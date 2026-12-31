@@ -24,6 +24,25 @@ export function commandList(data) {
   return out;
 }
 
+const TITLES = { rewind: 'Go back', undo: 'Undo', compact: 'Sum up the chat', cost: 'Tokens used', diff: 'Changes', inbox: 'Needs you', catchup: 'While you were away', digest: 'What missions did', org: 'The team', subagents: 'Helpers', agents: 'Kinds of helpers', todos: 'Plan', tasks: 'In the background', mcp: 'Connectors', swarm: 'Helpers at once', doctor: 'Is everything working', quick: 'A side question', ship: 'Review and commit', init: 'Learn this project', evolve: 'Turn into a skill', checkpoints: 'Files changed' };
+
+/** "/memory search dates" → "Memory": what a line is called when it stands in the conversation. */
+export function titleOfLine(line) {
+  const name = ((/^\/(\S+)/.exec(line) || [])[1] || '').toLowerCase();
+  const words = (Object.hasOwn(TITLES, name) && TITLES[name]) || name.replace(/[-_:]+/g, ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+// What people ask for most, until this person's own use says otherwise.
+const OFTEN = ['mission', 'plan', 'review', 'diff', 'rewind', 'inbox', 'memory', 'model', 'resume', 'help'];
+
+/** What a bare "/" offers: this person's commands of late, then the common ones. */
+export function oftenUsed(list, used = [], most = 9) {
+  const names = [...new Set([...used, ...OFTEN])];
+  const found = names.map((name) => list.find((c) => c.name === name)).filter((c) => c && !NOT_HERE.has(c.name)).slice(0, most);
+  return found.length > 3 ? found.map((command) => ({ command })) : findCommands(list, '').slice(0, most);
+}
+
 // What the window does itself in another way, or does not need.
 const NOT_HERE = new Set(['exit', 'transcript']);
 
@@ -83,12 +102,8 @@ export function lineKind(text, list = null) {
   return { kind: 'command', name: command ? command.name : name, args: (call[2] || '').trim(), known: list ? !!command : null, command: command || null };
 }
 
-// Two names for one thing: which point to go back to is asked by the other.
-const SAME = { checkpoints: '/rewind' };
-
 /**
- * Commands that have a place of their own in this window: { action, arg }, or
- * { line } where another command does it. Only without words after them:
+ * Commands that have a place of their own in this window: { action, arg }. Only without words after them:
  * "/model x" says all there is to say. The rest answers in the conversation.
  */
 const PLACES = {
@@ -118,13 +133,25 @@ const PLACES = {
   shortcuts: ['shortcuts.show'],
   help: ['help.show'],
   notify: ['settings.open', 'general'],
+  mission: ['mission.show'],
+  goal: ['mission.show'],
+  inbox: ['needs.show'],
+  talk: ['needs.show'],
+  catchup: ['needs.show', 'away'],
+  digest: ['needs.show', 'others'],
+  org: ['team.show', 'board'],
+  subagents: ['team.show'],
+  subagent: ['team.show'],
+  diff: ['changes.show'],
+  checkpoints: ['changes.show', 'prompts'],
+  rewind: ['rewind.show'],
+  context: ['context.show'],
+  cost: ['context.show', 'cost'],
+  usage: ['context.show', 'cost'],
+  status: ['context.show', 'status'],
   tasks: ['panel.show', 'tasks'],
   bashes: ['panel.show', 'tasks'],
   agents: ['panel.show', 'agents'],
-  subagents: ['panel.show', 'agents'],
-  subagent: ['panel.show', 'agents'],
-  mission: ['panel.show', 'mission'],
-  goal: ['panel.show', 'mission'],
   todos: ['panel.show', 'plan'],
   todo: ['panel.show', 'plan'],
 };
@@ -133,7 +160,6 @@ export function placeOf({ kind, name, args, command }) {
   if (kind !== 'command' || args) return null;
   // A command or skill of the person's own keeps its name.
   if (command && (command.skill || /^yours$/i.test(command.group))) return null;
-  if (Object.hasOwn(SAME, name)) return { line: SAME[name] };
   const place = Object.hasOwn(PLACES, name) ? PLACES[name] : null;
   return place && { action: place[0], arg: place[1] };
 }

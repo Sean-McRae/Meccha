@@ -725,17 +725,32 @@
   font-size: var(--fs-small);
 }
 
-/* Seen on any picture: the accent between two rings of light and dark. */
+/* A thin ring around the place, seen on any picture; what is pressed stays in sight. */
 .view-mark {
   position: absolute;
-  width: 22px;
-  height: 22px;
-  margin: -11px 0 0 -11px;
-  border: 3px solid var(--accent);
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  border: 2px solid var(--accent);
   border-radius: 50%;
-  outline: 1.5px solid #fff;
-  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.45), inset 0 0 0 1.5px #fff;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9), inset 0 0 0 1px rgba(255, 255, 255, 0.9);
   transition: left var(--t-slow) var(--ease), top var(--t-slow) var(--ease);
+}
+
+.view-fox {
+  position: absolute;
+  top: 22px;
+  left: 26px;
+  display: grid;
+  padding: 2px;
+  border-radius: 50%;
+  background: var(--raised);
+  box-shadow: var(--shadow-1);
+}
+
+.view-mark.left > .view-fox {
+  right: 26px;
+  left: auto;
 }
 
 .view-mark[hidden] {
@@ -777,8 +792,17 @@
 
 /* Large enough here to stand around what it acts on. */
 .view-large .view-mark {
-  width: 44px;
-  height: 44px;
-  margin: -22px 0 0 -22px;
-  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.35);
+  width: 56px;
+  height: 56px;
+  margin: -28px 0 0 -28px;
+}
+
+.view-large .view-fox {
+  top: 40px;
+  left: 46px;
+}
+
+.view-large .view-mark.left > .view-fox {
+  right: 46px;
+  left: auto;
 }

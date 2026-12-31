@@ -19,6 +19,7 @@
 
 pub mod aim;
 mod board;
+mod chooser;
 mod film;
 pub mod hide;
 pub mod page;
@@ -79,6 +80,8 @@ struct Tab {
     latest: Option<Arc<View>>,
     /// Every control of this document seen so far, by index.
     seen: Arc<BTreeMap<u64, Line>>,
+    /// The file field the page wants filled.
+    asks: Option<chooser::Asked>,
 }
 
 /// What the agent has seen, per tab.
@@ -87,6 +90,8 @@ pub struct Pilot {
     tabs: Mutex<HashMap<String, Tab>>,
 }
 
+/// Told when a page would have opened the system's file dialog.
+const ASKS: &str = "the page asks for a file: upload_file{path} gives it one";
 /// Of a step that failed and told nothing.
 const NO_REASON: &str = "it failed and gave no reason";
 
@@ -123,6 +128,7 @@ pub struct Drive<'a> {
     /// Elements found outside the index in this call: each capture replaces
     /// the index, so they are put back after it.
     found: Mutex<Vec<(u64, EnhancedNode)>>,
+    chooser: Mutex<Option<chooser::Chooser>>,
 }
 
 /// An action's outcome before it is put into words.
@@ -187,7 +193,7 @@ pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
     let Some(inst) = daemon.state.instance() else {
         return Reply::error("no browser session".into());
     };
-    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default() };
+    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default(), chooser: Mutex::default() };
     let mut call = call.clone();
     // `act {action, params}` is the action itself.
     if let (true, Some(Value::String(name))) = (call.action == "act", call.params.get("action").cloned()) {
@@ -319,6 +325,9 @@ impl Drive<'_> {
             let mut seen = if same { (*t.seen).clone() } else { BTreeMap::new() };
             seen.extend(v.controls().filter_map(|l| l.index.map(|i| (i, l.clone()))));
             t.seen = Arc::new(seen);
+            if !same {
+                t.asks = None;
+            }
             t.latest = Some(v.clone());
         });
         // What is shown of the page is the page's, not ours.
@@ -400,8 +409,31 @@ impl Drive<'_> {
         self.reply(Outcome { ok: true, status: 200, body: head }, below)
     }
 
+    /// An action, with the file dialogs it opens handed over.
+    async fn act(&self, call: Call) -> Reply {
+        let acts = ACTS.contains(&call.action.as_str()) || matches!(call.action.as_str(), "fill" | "batch");
+        if let (true, Ok(page)) = (acts, self.focused().await) {
+            let held = chooser::Chooser::hold(&self.inst, &page).await;
+            *self.chooser.lock().unwrap() = Some(held);
+        }
+        let reply = self.acted(call).await;
+        let held = self.chooser.lock().unwrap().take();
+        if let Some(held) = held {
+            held.release().await;
+        }
+        reply
+    }
+
+    /// Whether the page has just asked for a file.
+    fn asks_for_a_file(&self) -> bool {
+        let asked = self.chooser.lock().unwrap().as_mut().and_then(|c| c.asked());
+        let (Some(asked), Some(target)) = (asked, self.inst.focused_target()) else { return false };
+        self.update(&target, |t| t.asks = Some(asked));
+        true
+    }
+
     /// An action, and what it did.
-    async fn act(&self, mut call: Call) -> Reply {
+    async fn acted(&self, mut call: Call) -> Reply {
         let look = call.params.shift_remove("look").as_ref().is_none_or(on);
         let page = match self.focused().await {
             Ok(p) => p,
@@ -432,6 +464,9 @@ impl Drive<'_> {
         self.state.ext::<Watched>().0.store(false, Ordering::Relaxed);
         let acts = ACTS.contains(&call.action.as_str()) || matches!(call.action.as_str(), "fill" | "batch");
         if !look || !acts || fast {
+            if self.asks_for_a_file() {
+                notes.push(ASKS.into());
+            }
             return self.reply(outcome, notes.join("\n"));
         }
         let below = self.after(&page, before, &mut watch, &outcome, notes).await;
@@ -460,6 +495,13 @@ impl Drive<'_> {
                         let after = desc.find(". Automatically switched").map_or("", |i| &desc[i..]);
                         *said = format!("Clicked {} \"{}\"{after}", l.role, page::cap(&l.name, 80));
                     }
+                }
+                o
+            }
+            "upload_file" => {
+                let o = self.send(&call).await;
+                if let (true, Some(t)) = (o.ok, self.inst.focused_target()) {
+                    self.update(&t, |t| t.asks = None);
                 }
                 o
             }
@@ -497,6 +539,9 @@ impl Drive<'_> {
         }
         // What happened first: the notes can hold a whole page.
         let mut out = watch.facts(self.state).await;
+        if self.asks_for_a_file() {
+            out.push(ASKS.into());
+        }
         for (id, url) in watch.new_tabs() {
             let tab = crate::browser::session::tab_id(&id);
             if self.inst.focused_target().as_deref() != Some(id.as_str()) {

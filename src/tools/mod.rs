@@ -1433,7 +1433,9 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut found = registry::search(registry::catalog(ctx), &query, usize::MAX);
     let further: Vec<String> = found.split_off(found.len().min(max_results)).into_iter().map(|def| def.name).collect();
     if found.is_empty() {
-        return ToolOutcome::ok(format!("No tools matched '{query}'."));
+        let (of_servers, own): (Vec<String>, Vec<String>) = registry::catalog(ctx).into_iter().map(|def| def.name).partition(|name| name.starts_with("mcp__"));
+        let servers = if of_servers.is_empty() { String::new() } else { format!(", and {} of MCP servers", of_servers.len()) };
+        return ToolOutcome::ok(format!("No tools matched '{query}'. There are: {}{servers}. Load one with select:Name; for what none of them does, use a program with Bash.", own.join(", ")));
     }
     let mut loaded = ctx.state.loaded_tools.lock().unwrap();
     let mut out = String::new();
@@ -2840,7 +2842,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_action_a_tool_offers_is_there() {
         // These ask for something first, whatever the action.
-        const FIRST: &[(&str, &str)] = &[("Board", "a mission"), ("Talk", "a mission"), ("Computer", "to be turned on"), ("Terminal", "an open terminal"), ("Debug", "a debugged program"), ("Worktree", "a worktree")];
+        const FIRST: &[(&str, &str)] = &[("Board", "a mission"), ("Talk", "a mission"), ("Computer", "a desktop"), ("Terminal", "an open terminal"), ("Debug", "a debugged program"), ("Worktree", "a worktree")];
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let (mut wrong, mut judged) = (Vec::new(), 0);

@@ -239,7 +239,7 @@ test('a live session: background commands, helpers, mission and how full it is',
   const helpers = a.helpersOf(live, [{ id: 't1', title: 'Read the docs', task: 'Read all', report: 'Long', status: 'ok' }, { id: 't2', title: 'Older', task: '', report: '', status: 'ok' }]);
   assert.deepEqual(helpers.map((x) => [x.id, x.task, x.report]), [['s-1', '', ''], ['s-2', 'Read all', 'Long'], ['t2', '', '']]);
   const m = a.missionOf(live);
-  assert.deepEqual([m.phase, m.done, m.criteria[1].status, m.next, m.blockers], ['verify all', 1, 'pending', ['Start it'], ['Which port?']]);
+  assert.deepEqual([m.phase, m.done, m.criteria[1].status, m.next, m.blockers], ['Checking', 1, 'pending', ['Start it'], ['Which port?']]);
   assert.equal(a.missionOf({ mission: null }), null);
   assert.equal(a.contextOf(live).share, 0.62);
   assert.equal(a.contextOf({ context: { used: 5, window: 0 } }), null);

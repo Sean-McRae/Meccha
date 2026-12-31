@@ -747,6 +747,10 @@ pub async fn not_a_lookers(ctx: &ToolContext, tool: &str, input: &Value) -> Opti
     if let Some(refused) = settled(ctx, tool, input).await {
         return Some(refused);
     }
+    // The desktop is the person's own, signed in as them.
+    if tool == "Computer" && !crate::tools::registry::is_read_only(tool, input) {
+        return Some("Not done: it acts on the person's desktop, and that is for the main session, not for a helper that only looks. Say in your report what should be done and why; go on with the rest.".into());
+    }
     crate::permissions::not_a_lookers(&ctx.session_id, tool, input, &ctx.cwd, &ctx.permissions, &ctx.state.scope)
 }
 

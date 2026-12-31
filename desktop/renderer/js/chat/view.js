@@ -3,6 +3,7 @@
 import { h } from '../ui/dom.js';
 import { openDialog } from '../ui/dialog.js';
 import { icon } from '../ui/icon.js';
+import { foxMark } from '../brand.js';
 
 const SOURCES = { computer: 'Your computer', browser: 'The browser' };
 
@@ -28,14 +29,21 @@ async function load(path, size) {
 /** { el, update(view) }: a picture that changes without a flash of nothing between. */
 export function viewPicture({ size = 640 } = {}) {
   const img = h('img', { alt: '' });
-  const mark = h('span.view-mark', { hidden: true });
+  const mark = h('span.view-mark', { hidden: true }, h('span.view-fox', foxMark(18)));
   const el = h('div.view-picture', img, mark);
   let asked = 0;
   return {
     el,
     async update(view) {
       const mine = (asked += 1);
-      const url = await load(view.path, size);
+      // An act without a new picture: the one there stays, only the mark moves.
+      const url = view.path ? await load(view.path, size) : img.src;
+      if (url && url !== img.src) {
+        // Shown once it can be drawn at once: nothing blinks between two pictures.
+        const next = new Image();
+        next.src = url;
+        await next.decode().catch(() => {});
+      }
       if (mine !== asked) return;
       el.classList.toggle('gone', !url);
       if (url) img.src = url;
@@ -43,6 +51,8 @@ export function viewPicture({ size = 640 } = {}) {
       const at = url && markAt(view);
       mark.hidden = !at;
       if (at) Object.assign(mark.style, at);
+      // The fox stands beside what is pressed, on the side with room.
+      mark.classList.toggle('left', !!at && parseFloat(at.left) > 88);
     },
   };
 }

@@ -522,7 +522,7 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         )));
     }
     if tag == "input" && ty == "file" {
-        return Ok(validation(format!("Cannot click on file input element (index={idx}). File uploads must be handled using upload_file_to_element action.")));
+        return Ok(validation(format!("[{idx}] takes a file: give it one with upload_file{{index: {idx}, path}}.")));
     }
     let s = session_for_node(ctx, node).await?;
     let backend = node.backend_node_id;
