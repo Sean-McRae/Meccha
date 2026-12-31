@@ -299,15 +299,23 @@ async function twoHundred() {
     const [a, b] = [ofSet.get(node.text), ofSet.get(part.text)];
     (a && b && same(a, b) ? right : wrong).push([node.text, part.text, b?.mark || a?.mark || 'unrelated']);
   }
-  const marked = graph.links.filter((l) => l.kind === 'speaks against').length;
+  // A contradiction may be marked against both wordings of a thing before the
+  // two are made one: then it stands there twice, and is counted once.
+  const at = new Map(graph.nodes.map((n) => [n.id, n.text]));
+  const marks = graph.links.filter((l) => l.kind === 'speaks against');
+  const pairs = new Map(marks.map((l) => [at.get(l.from), at.get(l.to)].sort()).map((two) => [two.join('\n'), two.map((t) => ofSet.get(t))]));
+  const against = (a, b) => !!a && !!b && a.group === b.group && (a.mark === '!') !== (b.mark === '!') && a.mark !== '~' && b.mark !== '~';
+  const falsely = [...pairs].filter(([, two]) => !against(...two)).map(([both]) => both.split('\n'));
+  const known = new Set([...pairs.values()].filter((two) => against(...two)).map(([a]) => a.group)).size;
   const twice = set.filter((s) => s.mark === '=').length;
   const count = (mark) => wrong.filter((w) => w[2] === mark).length;
   console.log(`${set.length} entries, ${graph.nodes.filter((n) => !n.into && !n.gone).length} after it, ${told.compared ?? 0} pairs compared in ${seconds} s`);
   console.log(`made one rightly: ${right.length} of ${twice}`);
   console.log(`made one wrongly: ${wrong.length} (${count('~')} near ones, ${count('!')} that contradict, ${wrong.length - count('~') - count('!')} others)`);
   wrong.forEach((w) => console.log(`  ${w[0]}\n  ${w[1]}\n`));
-  console.log(`said to contradict: ${marked}, of ${set.filter((s) => s.mark === '!').length} that do`);
-  return { right: right.length, of: twice, wrong, marked, compared: told.compared, seconds };
+  console.log(`said to contradict: ${known} of ${set.filter((s) => s.mark === '!').length} that do, ${falsely.length} pairs that do not (${marks.length} marks in all)`);
+  falsely.forEach((two) => console.log(`  ${two.join('\n  ')}\n`));
+  return { right: right.length, of: twice, wrong, contradict: { known, falsely, marks: marks.length }, compared: told.compared, seconds };
 }
 
 let bad = false;
