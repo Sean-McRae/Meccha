@@ -101,10 +101,20 @@ impl Thing {
         PAUSE.max(self.slack * 5 / 2).max(beat)
     }
 
-    /// Part of the program the agent works in: a menu it opened itself.
-    fn menu_of(&self, pid: u32) -> bool {
-        self.window.as_ref().is_some_and(|w| w.popup && w.pid == pid)
+    /// A menu that the agent opened itself in the program it works in: its
+    /// controls are read with that program's. What comes up there without an
+    /// act right before it is news like any other.
+    fn menu_of(&self, at: &Work, done: Option<Instant>) -> bool {
+        self.window.as_ref().is_some_and(|w| w.popup && Some(w.pid) == at.pid) && (done.is_some_and(|d| self.at < d + PAUSE) || at.acts.is_some_and(|a| self.at >= a))
     }
+}
+
+/// Where the agent works, and since when it has been doing something there in
+/// this call.
+#[derive(Default)]
+struct Work {
+    pid: Option<u32>,
+    acts: Option<Instant>,
 }
 
 /// Whether the pauses are alike, as those of a clock are.
@@ -305,14 +315,13 @@ impl Seen {
     }
 
     /// What this session has not been told. `but`: the window it works in and
-    /// since when; what changes in there is told by the answer itself. `pid`:
-    /// the program it works in, whose menus are read with its controls.
-    fn fresh(&self, told: &Told, but: Option<(u64, Instant)>, pid: Option<u32>) -> Vec<Thing> {
+    /// since when; what changes in there is told by the answer itself.
+    fn fresh(&self, told: &Told, but: Option<(u64, Instant)>, work: &Work) -> Vec<Thing> {
         let shown = |t: &Thing| {
             let inside = matches!(t.what, What::Changed | What::State);
             // Seen while its last call was still being answered.
             let answered = told.done.is_some_and(|(id, at)| inside && t.id() == id && t.from < at && t.at < at + PAUSE && !t.goes);
-            answered || pid.is_some_and(|p| t.menu_of(p)) || but.is_some_and(|(id, since)| inside && t.id() == id && t.at >= since)
+            answered || t.menu_of(work, told.done.map(|d| d.1)) || but.is_some_and(|(id, since)| inside && t.id() == id && t.at >= since)
         };
         self.things.iter().filter(|t| Self::new_to(told, t) && !shown(t)).cloned().collect()
     }
@@ -788,8 +797,8 @@ impl Hands {
         let Some(s) = self.sessions.get(session) else { return false };
         let told = &s.told;
         let seen = lock(&self.sight.seen);
-        let pid = seen.pid(but.map(|b| b.0).or(s.window));
-        told.begun && seen.things.iter().rev().take_while(|t| t.no > told.upto).any(|t| t.what == What::Came && !pid.is_some_and(|p| t.menu_of(p)))
+        let work = Work { pid: seen.pid(but.map(|b| b.0).or(s.window)), acts: self.did.filter(|d| *d >= self.began).map(|_| self.began) };
+        told.begun && seen.things.iter().rev().take_while(|t| t.no > told.upto).any(|t| t.what == What::Came && !t.menu_of(&work, told.done.map(|d| d.1)))
     }
 
     /// Put a picture beside the one that places are said in, which stays the
@@ -895,15 +904,16 @@ impl Hands {
         }
         let now = Instant::now();
         let began = self.began;
+        let acts = self.did.filter(|d| *d >= began).map(|_| began);
         let (things, lost, screens) = {
             let mut s = lock(&seen);
             s.sweep(now);
             let of = self.sessions.entry(session.to_string()).or_default();
-            let pid = s.pid(but.map(|b| b.0).or(of.window));
+            let work = Work { pid: s.pid(but.map(|b| b.0).or(of.window)), acts };
             let told = &mut of.told;
             // What was before its first call is no news.
             let begun = std::mem::replace(&mut told.begun, true);
-            let things = if begun { s.fresh(told, but, pid) } else { s.things.iter().filter(|t| t.at >= began && t.what != What::Changed && !pid.is_some_and(|p| t.menu_of(p))).cloned().collect() };
+            let things = if begun { s.fresh(told, but, &work) } else { s.things.iter().filter(|t| t.at >= began && t.what != What::Changed && !t.menu_of(&work, None)).cloned().collect() };
             let lost = if begun { s.things.front().map_or(0, |t| t.no.saturating_sub(told.upto + 1)) } else { 0 };
             s.mark(told);
             (things, lost, s.screens.clone())
@@ -1103,30 +1113,30 @@ mod tests {
         for i in 0..3u64 {
             s.put(What::Changed, Some(&w), false, area, at(i * 500, t0), at(i * 500 + 20, t0), Duration::ZERO);
         }
-        let new = s.fresh(&told, None, None);
+        let new = s.fresh(&told, None, &Work::default());
         assert_eq!((new.len(), new[0].goes, new[0].times), (1, false, 3));
         s.mark(&mut told);
-        assert!(s.fresh(&told, None, None).is_empty());
+        assert!(s.fresh(&told, None, &Work::default()).is_empty());
         for i in 3..9u64 {
             s.put(What::Changed, Some(&w), false, area, at(i * 500, t0), at(i * 500 + 20, t0), Duration::ZERO);
         }
-        assert!(s.fresh(&told, None, None)[0].goes, "it goes on");
+        assert!(s.fresh(&told, None, &Work::default())[0].goes, "it goes on");
         s.mark(&mut told);
         for i in 9..20u64 {
             s.put(What::Changed, Some(&w), false, area, at(i * 500, t0), at(i * 500 + 20, t0), Duration::ZERO);
         }
-        assert!(s.fresh(&told, None, None).is_empty(), "that is known");
+        assert!(s.fresh(&told, None, &Work::default()).is_empty(), "that is known");
         // Something large comes up in the same place: that is news.
         s.put(What::Changed, Some(&w), false, Rect::new(0, 0, 300, 300), at(9_700, t0), at(9_720, t0), Duration::ZERO);
-        let new = s.fresh(&told, None, None);
+        let new = s.fresh(&told, None, &Work::default());
         assert_eq!((new.len(), new[0].goes, new[0].area.w), (1, false, 300));
         s.mark(&mut told);
         s.sweep(at(12_000, t0));
-        let new = s.fresh(&told, None, None);
+        let new = s.fresh(&told, None, &Work::default());
         assert_eq!((new.len(), new[0].goes, new[0].over), (1, true, true), "and that it has stopped");
         s.mark(&mut told);
         s.sweep(at(20_000, t0));
-        assert!(s.fresh(&told, None, None).is_empty());
+        assert!(s.fresh(&told, None, &Work::default()).is_empty());
     }
 
     #[test]
@@ -1137,14 +1147,14 @@ mod tests {
         for i in 0..8u64 {
             s.put(What::Changed, Some(&w), false, Rect::new(10, 10, 30, 12), at(i * 60_000, t0), at(i * 60_000 + 20, t0), Duration::ZERO);
             s.sweep(at(i * 60_000 + 30, t0));
-            news.push(s.fresh(&told, None, None).len());
+            news.push(s.fresh(&told, None, &Work::default()).len());
             s.mark(&mut told);
         }
         assert_eq!(news, [1, 1, 1, 1, 0, 0, 0, 0]);
         let mut news = Vec::new();
         for (i, ms) in [0u64, 9_000, 14_000, 60_000, 62_000, 90_000, 170_000].into_iter().enumerate() {
             s.put(What::Changed, Some(&window(2)), false, Rect::new(10, 10, 300, 40), at(600_000 + ms, t0), at(600_020 + ms, t0), Duration::ZERO);
-            news.push(s.fresh(&told, None, None).iter().filter(|t| t.id() == 2).count());
+            news.push(s.fresh(&told, None, &Work::default()).iter().filter(|t| t.id() == 2).count());
             assert_eq!(news[i], 1, "message {i}");
             s.mark(&mut told);
         }
@@ -1158,16 +1168,19 @@ mod tests {
         s.put(What::Changed, Some(&w), false, area, at(100, t0), at(120, t0), Duration::ZERO);
         s.put(What::Came, Some(&window(3)), false, area, at(100, t0), at(120, t0), Duration::ZERO);
         s.put(What::Came, Some(&Window { popup: true, ..w.clone() }), false, area, at(100, t0), at(120, t0), Duration::ZERO);
-        let new = s.fresh(&told, Some((1, t0)), Some(1));
+        let new = s.fresh(&told, Some((1, t0)), &Work { pid: Some(1), acts: Some(t0) });
         assert_eq!(new.iter().map(|t| (t.what, t.id())).collect::<Vec<_>>(), [(What::Came, 3)]);
+        // A hint of that program that comes by itself is news.
+        let new = s.fresh(&told, Some((1, t0)), &Work { pid: Some(1), acts: None });
+        assert_eq!(new.iter().map(|t| (t.what, t.id())).collect::<Vec<_>>(), [(What::Came, 3), (What::Came, 1)]);
         s.mark(&mut told);
         told.done = Some((1, at(200, t0)));
         // Seen only after the answer, but it may have been there before.
         s.put(What::Changed, Some(&w), false, area, at(190, t0), at(220, t0), Duration::ZERO);
-        assert!(s.fresh(&told, None, None).is_empty());
+        assert!(s.fresh(&told, None, &Work::default()).is_empty());
         s.mark(&mut told);
         s.put(What::Changed, Some(&w), false, area, at(5_000, t0), at(5_020, t0), Duration::ZERO);
-        assert_eq!(s.fresh(&told, None, None).len(), 1, "that came later");
+        assert_eq!(s.fresh(&told, None, &Work::default()).len(), 1, "that came later");
     }
 
     #[test]
