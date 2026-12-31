@@ -78,6 +78,7 @@ module.exports = [
     await wait(200);
     await shot('refused');
   } }),
+  settings('model-variable', 'model', { answers: { providerGet: { ok: true, configured: true, protocol: 'openai', baseUrl: 'https://openrouter.ai/api/v1', model: 'sonata-large', smallModel: '', auth: 'bearer', hasKey: false, keyEnv: 'OPENROUTER_API_KEY' } }, async act({ js, shot }) { await js(`document.querySelector('.set-lead').scrollIntoView(); document.querySelector('.settings-scroll').scrollTop = 200; 1`); await shot(); } }),
   settings('model-pass', 'model', { async act({ js, shot, wait, waitFor }) {
     await js(press('Test connection'));
     await waitFor(`!!document.querySelector('.form-success')`);
@@ -153,6 +154,7 @@ module.exports = [
   } }),
   settings('cap-connectors', 'capabilities', { answers: { connectorsList: { ok: true, items: [{ name: 'issues', status: 'connected', tools: 14, detail: '' }, { name: 'design', status: 'error', tools: 0, detail: 'The server closed the connection before it said anything. It was started with: design-server --stdio' }, { name: 'calendar', status: 'off', tools: 0, detail: '' }] } }, async act({ js, shot, wait }) { await js(press('Connectors')); await wait(200); await shot(); } }),
   settings('cap-empty', 'capabilities', { answers: { connectorsList: { ok: true, items: [] }, skillsList: { ok: false, error: 'meccha exited with code 1: settings.json: unknown field `skilz` at line 3' } }, async act({ js, shot, wait }) { await shot('error'); await js(press('Connectors')); await wait(200); await shot(); } }),
+  settings('about-data', 'about', { answers: { info: { appVersion: '0.23.0', cliVersion: '0.22.5', platform: 'win32', arch: 'x64', binary: '', binaryFound: true, home: 'C:\\Users\\Robin', cwd: 'C:\\code\\atlas', pty: true, isPackaged: true, userData: 'C:\\Users\\Robin\\AppData\\Roaming\\Meccha' } }, async act({ js, wait, shot }) { await js(press('Copy')); await wait(150); await shot(); } }),
   settings('update', 'about', { answers: { updateCheck: release }, speed: 0.6, async act({ js, shot, wait, waitFor }) {
     await waitFor(`document.querySelector('.update-line').textContent.includes('is out')`);
     await shot('available');

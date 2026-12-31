@@ -30,7 +30,7 @@ export function updateView(u, version) {
     case 'installing':
       return { icon: 'loader-circle', spin: true, title: 'Installing', text: 'Meccha opens again by itself.' };
     case 'error':
-      if (/no build/.test(u.message)) return { icon: 'info', title: `Version ${u.latest} is out, but not for this system yet.`, text: 'Installers can follow a little later. Look again tomorrow.', action: 'Check again' };
+      if (/no build/.test(u.message)) return { icon: 'info', title: `${u.latest ? `Version ${u.latest}` : 'A new version'} is out, but not for this system yet.`, text: 'Installers can follow a little later. Look again tomorrow.', action: 'Check again' };
       if (!u.latest) return { icon: 'circle-alert', tone: 'bad', title: 'Looking for a new version did not work.', text: 'Check that this computer is online, then try again.', error: u.message, action: 'Try again' };
       return { icon: 'circle-alert', tone: 'bad', title: 'The update did not go through.', text: 'Try again, or get the installer from the release page.', error: u.message, action: 'Try again' };
     case 'current':
@@ -93,7 +93,7 @@ export default {
     });
     const place = (label, detail, path) =>
       row({ label, detail: [detail, h('span.set-path.selectable', path)], control: h('button.btn.sm', { type: 'button', onclick: () => window.meccha.showItem(path) }, 'Show') });
-    if (appInfo.dataDir) data.append(place('Chats and preferences', 'Kept by this app on this computer.', appInfo.dataDir));
+    if (appInfo.userData) data.append(place('Chats and preferences', 'Kept by this app on this computer.', appInfo.userData));
 
     const copy = h('button.btn', {
       type: 'button',

@@ -133,6 +133,7 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
   const keyField = field('key', 'Key', [keyMode, savedKey, keyBox], [keyHelp, keepKey, keyLink]);
   const envField = field('env', 'Name of the variable', env, 'Set it for your account, then restart Meccha. A variable set only in a terminal is not seen here.');
   envField.classList.add('sub');
+  const noValue = h('div.form-help.warn', icon('triangle-alert', 14), 'This variable has no value here yet.');
   const exposed = h('div.form-help.warn', icon('triangle-alert', 14), 'This address is not encrypted: others on the network could read the key. Use https:// if the server has it.');
 
   const modelHelp = h('span');
@@ -142,13 +143,14 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
   );
   const addressField = field('address', 'Address', address, null);
   const styleField = h('div.form-field', { dataset: { setting: 'model-protocol' } }, h('div.set-label', 'API style'), protocol, goesTo);
-  const all = h('button.btn.quiet.sm.show-all', { type: 'button', onclick: () => { showAll = true; sync(); address.focus(); } }, icon('sliders-horizontal', 14), 'Address and key');
+  const all = h('button.btn.quiet.sm.show-all', { type: 'button', onclick: () => { showAll = true; sync(); address.focus(); } }, icon('sliders-horizontal', 14), h('span', 'Address and key'));
   const rest = h(
     'div.form-rest',
     addressField,
     styleField,
     keyField,
     envField,
+    noValue,
     exposed,
     field('model', 'Model', h('div.with-button', model, modelButton), modelHelp),
     first ? all : more
@@ -184,6 +186,7 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     for (const part of [addressField, styleField]) part.classList.toggle('hidden', !showAll);
     keyField.classList.toggle('hidden', !showAll && !!preset && !!preset.local);
     all.classList.toggle('hidden', showAll);
+    all.lastChild.textContent = preset && preset.local ? 'Address and key' : 'Address and API style';
     other.classList.toggle('hidden', started);
     protocol.set(form.protocol);
     goesTo.textContent = url ? `Messages go to ${requestUrl(url, form.protocol)}` : 'Most servers speak the OpenAI style, those on your own computer too.';
@@ -202,6 +205,7 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
       form.keyMode === 'none' ? (preset && preset.keyPage ? `${preset.name} does not answer without a key.` : 'Right for most servers on your own computer.')
       : form.keyMode === 'env' ? 'Meccha reads the key from your system and never writes it down.'
       : `Kept in Meccha’s configuration on this computer and sent only to ${hostOf(url) || 'this server'}.`;
+    noValue.classList.toggle('hidden', !(form.keyMode === 'env' && saved && saved.hasKey === false && saved.keyEnv && saved.keyEnv === form.env.trim()));
     exposed.classList.toggle('hidden', form.keyMode === 'none' || !url || !keyIsExposed(url));
     const listable = canList();
     for (const button of [modelButton, smallButton]) button.disabled = !listable;
@@ -394,7 +398,7 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     const checks = answer.checks || [];
     const lines = list();
     lines.lastChild.remove();
-    for (const check of checks) step(check.name)(check.ok, check.name, check.detail || '');
+    for (const check of checks) step(check.name)(check.ok, check.name, check.ok ? check.detail || '' : '');
     if (answer.ok) {
       report.append(h('div.form-success', { role: 'status' }, icon('circle-check'), h('span', h('strong', `${shownModel(answer.model) || form.model} is ready.`), answer.ms ? ` It answered in ${seconds(answer.ms)}.` : '')));
       setPhase('passed');

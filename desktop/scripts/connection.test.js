@@ -100,4 +100,24 @@ test('errors become something to do', async () => {
   assert.match(explainProblem('dns error: no such host is known', far).title, /No server named/);
   assert.equal(explainProblem('EXAMPLE_KEY is not set, no key', { ...far, env: 'EXAMPLE_KEY' }).field, 'env');
   assert.ok(explainProblem('', far).title);
+  assert.deepEqual(explainProblem('The model did not reply within two minutes. If it is still loading, try again in a while.', far), { title: 'The model did not reply within two minutes.', hint: 'If it is still loading, try again in a while.' });
+});
+
+test('sentences the main process already made lead to the same field', async () => {
+  const { explainProblem } = await load();
+  const far = { address: 'https://models.example.com/v1', model: 'big' };
+  const fields = {
+    'This server needs a key. The model server at https://models.example.com answered, but it was given no key. Add your key in Settings, then try again.': 'key',
+    'The key was refused. The model server at https://models.example.com does not accept the saved key. Check the key in Settings, then try again.': 'key',
+    'The server refused access. The key works, but not for this model or address. Check the model in Settings, or ask whoever runs the server.': 'model',
+    'Choose a model: the server does not list big.': 'model',
+    'The model replies, but does not use tools. Meccha needs that to work on files. Try another model.': 'model',
+    'The model was not found. The server at https://models.example.com does not have this model. Choose another model, then try again.': 'model',
+    'The address does not fit. Something answers at https://models.example.com, but not as a model server. Check the address and the model in Settings.': 'address',
+    'The model server cannot be found. There is no server at https://models.example.com. Check your internet connection and the address in Settings.': 'address',
+    'The model server is not answering. Nothing answers at https://models.example.com. Check that the server is running, then try again.': 'address',
+    'The model server cannot be reached. The connection to the server at https://models.example.com failed. Check your internet connection and that the server is running, then try again.': 'address',
+    'The model server is busy. Too many requests, or your limit there is used up. Wait a little, then try again.': undefined,
+  };
+  for (const [text, field] of Object.entries(fields)) assert.equal(explainProblem(text, far).field, field, text);
 });

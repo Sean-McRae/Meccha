@@ -141,34 +141,42 @@ export function savedAfter(saved, change) {
   return next;
 }
 
-/** A server's or the CLI's error → { title, hint, field? } a person can act on. */
+/**
+ * An error → { title, hint, field? } a person can act on beside the form. It
+ * may be a server's own words or a sentence the main process already made.
+ */
 export function explainProblem(text, { address = '', model = '', env = '' } = {}) {
   const raw = String(text == null ? '' : text);
   const t = raw.toLowerCase();
   const host = hostOf(address) || 'the server';
   const preset = presetOf(address);
   const status = (code) => new RegExp(`\\b${code}\\b`).test(t);
-  if (/(key|variable)\b.{0,60}(not set|is missing|no value|is empty)|no api key/.test(t) || (env && t.includes(env.toLowerCase()) && /not set|missing|empty/.test(t))) {
+  if (/(key|variable)\b.{0,60}(not set|is missing|no value|is empty)|no api key|needs a key|given no key/.test(t) || (env && t.includes(env.toLowerCase()) && /not set|missing|empty/.test(t))) {
     return env
       ? { title: `The variable ${env} has no value here.`, hint: 'Set it for your account, not only in a terminal, then restart Meccha.', field: 'env' }
       : { title: `${host} wants a key.`, hint: 'Add the key above, then try again.', field: 'key' };
   }
-  if (status(401) || status(403) || /unauthori[sz]ed|authentication|forbidden|invalid.{0,12}key|incorrect.{0,12}key/.test(t)) {
+  if (/refused access|key works, but not/.test(t)) return { title: `${host} does not let this key use ${model || 'this model'}.`, hint: 'Choose another model, or ask whoever runs the server.', field: 'model' };
+  if (status(401) || status(403) || /unauthori[sz]ed|authentication|forbidden|invalid.{0,12}key|incorrect.{0,12}key|key was refused|accept the saved key/.test(t)) {
     return { title: `${host} did not accept the key.`, hint: 'Check that it is complete, still valid and made for this server.', field: 'key' };
   }
-  if (/model.{0,80}(not found|not exist|unknown|not available|no longer)|(unknown|invalid|no such) model/.test(t)) {
+  if (/not use tools|tool.?call/.test(t)) return { title: `${model || 'This model'} answers, but does not use tools.`, hint: 'Meccha needs tools to read files and run commands. Choose another model.', field: 'model' };
+  if (/does not list|model.{0,80}(not found|not exist|unknown|not available|no longer)|(unknown|invalid|no such) model/.test(t)) {
     return { title: model ? `${host} has no model named ${model}.` : `${host} does not know this model.`, hint: 'Pick one from the list beside the field. Names must match exactly.', field: 'model' };
   }
-  if (/dns|resolve|enotfound|no such host|name or service|unknown host/.test(t)) return { title: `No server named ${host} was found.`, hint: 'Check the spelling, and that this computer is online.', field: 'address' };
+  if (/dns|resolve|enotfound|no such host|name or service|unknown host|cannot be found|there is no server/.test(t)) return { title: `No server named ${host} was found.`, hint: 'Check the spelling, and that this computer is online.', field: 'address' };
   if (/certificate|\btls\b|\bssl\b/.test(t)) return { title: `The secure connection to ${host} failed.`, hint: 'If the server is your own, its address may start with http:// instead of https://.', field: 'address' };
-  if (/refused|can't reach|cannot reach|could not connect|connect error|unreachable|timed? ?out|econn|error sending request/.test(t)) {
+  if (/refused|not answering|nothing (is running|answers)|be reached|can't reach|cannot reach|could not connect|connect error|unreachable|timed? ?out|econn|error sending request/.test(t)) {
     if (isThisComputer(address)) return { title: `Nothing answers at ${host}.`, hint: `${preset ? `Start ${preset.name}` : 'Start the server'} on this computer, then try again.`, field: 'address' };
     return { title: `${host} is not answering.`, hint: 'Check the address, and that the server is running and can be reached from here.', field: 'address' };
   }
   if (status(402) || /quota|billing|credit|insufficient/.test(t)) return { title: `${host} refused: the account has no credit left.`, hint: 'Check the account on the website of the server.' };
-  if (status(429) || /rate.?limit/.test(t)) return { title: `${host} is receiving too many requests.`, hint: 'The connection works. Wait a minute, then try again.' };
-  if (status(404) || status(405) || /not found/.test(t)) return { title: `${host} answers, but not at this address.`, hint: 'Many addresses end in /v1. If yours does, try the other style.', field: 'address' };
-  if (/\b5\d\d\b|overloaded|internal server/.test(t)) return { title: `${host} has a problem of its own.`, hint: 'The connection is right. Try again in a moment.' };
+  if (status(429) || /rate.?limit|server is busy/.test(t)) return { title: `${host} is receiving too many requests.`, hint: 'The connection works. Wait a minute, then try again.' };
+  if (status(404) || status(405) || /not found|address does not fit|not as a model server/.test(t)) return { title: `${host} answers, but not at this address.`, hint: 'Many addresses end in /v1. If yours does, try the other style.', field: 'address' };
+  if (/\b5\d\d\b|overloaded|internal server|has a problem/.test(t)) return { title: `${host} has a problem of its own.`, hint: 'The connection is right. Try again in a moment.' };
+  // Anything else that reads like words for a person is said as it is.
+  const words = /^([A-Z][^{}<>]{8,160}?[.])\s+([A-Z][^{}<>]{4,300})$/s.exec(raw.trim());
+  if (words && !/HTTP \d|exit code/.test(raw)) return { title: words[1], hint: words[2] };
   return { title: 'The test did not pass.', hint: 'The details say what the server answered.' };
 }
 
