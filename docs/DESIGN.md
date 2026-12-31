@@ -3822,8 +3822,8 @@ played and fills the rest with silence, so the samples are also the time.
 **Silence is said only where it is known.** macOS gives zeros where Meccha
 may not hear the system's sound, and a tap can stop. Where a program says
 that it plays and nothing comes, `Played::doubt` says so; that stretch is
-told first, as not known, with the reason, and is left out of the pauses. A
-tap that gives nothing at all is made again. Waiting for quiet does not end
+told first, as not known, with the reason, and is left out of the pauses. New
+taps are made after two seconds, then ever more seldom. Waiting for quiet does not end
 as quiet while there is doubt.
 
 **Hearing wakes, it does not act.** A sound, a word or quiet that was waited

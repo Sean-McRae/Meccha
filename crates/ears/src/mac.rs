@@ -438,7 +438,8 @@ impl Tap {
 }
 
 /// Silence can be believed only where nothing plays: macOS gives zeros where
-/// it does not let Meccha hear, and a tap can die.
+/// it does not let Meccha hear, and now and then a tap goes on with zeros
+/// though its program plays. A new tap hears again.
 #[derive(Default)]
 struct Trust {
     /// Something says that it plays, and since then only zeros came.
@@ -447,6 +448,8 @@ struct Trust {
     lost: bool,
     /// More than zeros came at some time.
     sounded: bool,
+    /// So often new taps were made since.
+    tried: u32,
 }
 
 /// A program may be silent for so long before that is odd.
@@ -457,7 +460,7 @@ impl Trust {
     fn came(&mut self, loud: bool, now: Instant) {
         if loud {
             self.sounded = true;
-            self.lost = false;
+            (self.lost, self.tried) = (false, 0);
             self.silent = self.silent.map(|_| now);
         }
     }
@@ -465,7 +468,7 @@ impl Trust {
     /// Whether something plays now; `died`: when a tap gave its last.
     fn looked(&mut self, plays: bool, died: Option<Instant>, now: Instant) {
         if !plays {
-            (self.silent, self.lost) = (None, false);
+            (self.silent, self.lost, self.tried) = (None, false, 0);
             return;
         }
         let since = *self.silent.get_or_insert(now);
@@ -474,11 +477,19 @@ impl Trust {
         }
     }
 
+    /// Whether to try new taps now: after two seconds, then after twice as
+    /// long each time, for a program may well play silence.
+    fn again(&mut self, now: Instant) -> bool {
+        let due = self.silent.is_some_and(|s| now.saturating_duration_since(s) >= ODD * 2u32.saturating_pow(self.tried.min(12)));
+        self.tried += due as u32;
+        due
+    }
+
     fn doubt(&self, now: Instant) -> Option<(Duration, &'static str)> {
         let ago = now.saturating_duration_since(self.silent?);
         let why = match (self.lost, self.sounded) {
             (true, _) => "macOS stopped passing the sound on for that time.",
-            (false, true) => "It says that it played on, but macOS gave only silence: either it played silence, or macOS stopped passing its sound on. Look at the program, or listen anew.",
+            (false, true) => "It says that it played on, but macOS gave only silence: either it played silence, or macOS stopped passing its sound on. Only a look at the program tells which.",
             (false, false) => "It says that it plays, but macOS gave only silence. It does so where Meccha was not allowed to hear the system's sound: the person allows it in System Settings, Privacy & Security, Screen & System Audio Recording, for Meccha or the terminal it runs in.",
         };
         (self.lost || ago >= ODD).then_some((ago, why))
@@ -531,7 +542,11 @@ impl Mac {
             lives
         });
         self.trust.looked(plays, last, Instant::now());
-        let died = last.is_some();
+        let again = self.trust.again(Instant::now());
+        if again {
+            self.taps.drain().for_each(|(o, _)| self.mixer.remove(o as u64));
+        }
+        let died = last.is_some() || again;
         if self.target == Target::Everything {
             if died {
                 self.taps.insert(ALL, Tap::on(ALL, None, self.to.clone())?);
@@ -619,6 +634,12 @@ mod tests {
         assert!(why(&t, 92.0).is_some_and(|(ago, why)| ago == 1.0 && why.contains("stopped passing")));
         t.came(true, at(92.5));
         assert!(why(&t, 93.0).is_none());
+        // New taps after 2, 4, 8 seconds of zeros, and from the start again
+        // once something came.
+        let tried: Vec<u32> = (93..110).filter(|s| t.again(at(*s as f64))).collect();
+        assert_eq!(tried, [95, 97, 101, 109]);
+        t.came(true, at(110.0));
+        assert!(!t.again(at(111.0)) && t.again(at(112.0)));
     }
 
     #[test]
