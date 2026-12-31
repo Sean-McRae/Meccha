@@ -165,6 +165,17 @@ const expectFound = async (js, want) => {
   for (const [k, v] of Object.entries(want)) if (got[k] !== v) await js(`console.error(${JSON.stringify(`find: ${k} is ${JSON.stringify(got[k])}, not ${JSON.stringify(v)}`)})`);
 };
 
+const check = async (js, what, code) => (await js(code)) || js(`console.error(${JSON.stringify(`failed: ${what}`)})`);
+/** Press a control with the keyboard, and see that the keyboard is somewhere after it. */
+const pressAndKeep = async ({ js, key, wait }, selector, where) => {
+  await check(js, `${selector} is there`, `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (el) el.focus(); return !!el && document.activeElement === el; })()`);
+  await key('Space');
+  await wait(400);
+  const at = await js(`document.activeElement.tagName + '.' + document.activeElement.className + '#' + document.activeElement.id`);
+  await check(js, `after ${selector} the keyboard is at ${at}, not ${where}`, `document.activeElement.matches(${JSON.stringify(where)})`);
+};
+const COMPOSER = 'textarea';
+
 module.exports = [
   scene('prose', [user('How does the importer work?'), reply([text(prose)])], {
     async run({ js, shot, wait }) {
@@ -302,12 +313,65 @@ module.exports = [
       ],
     }),
   ]),
+  scene('focus', [user('Do one of everything.'), reply([...kinds, text('Half of it is')], { stopped: true, meta: null })], {
+    chat: { untrusted: true },
+    script: [{ wait: 600 }, { tools: [{ name: 'Bash', input: { command: 'npm test' }, result: longLog, ms: 1800 }] }, { wait: 1200 }, { text: 'Done.' }],
+    async run(t) {
+      const { js, wait, waitFor, shot, key } = t;
+      await pressAndKeep(t, '.trust-bar .notice > .btn', COMPOSER);
+      await press(js, '.work-line');
+      const steps = await js(`document.querySelectorAll('.work-step-main').length`);
+      for (let i = 0; i < steps; i += 1) await press(js, '.work-step-main', i);
+      await wait(200);
+      await pressAndKeep(t, '.numbered > .unfold', '.box-body[tabindex="0"]');
+      await shot('all-lines');
+      await pressAndKeep(t, '.shell .unfold', '.box-body[tabindex="0"]');
+      await pressAndKeep(t, '.reply-stopped .btn', COMPOSER);
+      await check(js, 'a reply that starts is said', `document.querySelector('#transcript > [aria-live]').textContent === 'Meccha is working'`);
+
+      // The only step of a run ends while its detail has the keyboard.
+      const step = '.msg.reply:last-child .work';
+      await waitFor(`/Running/.test(document.querySelector('${step}')?.textContent)`);
+      await press(js, `${step}-line`);
+      await js(`document.querySelector('${step}-step-main').focus()`);
+      await key('Space');
+      await js(`(() => { const el = document.querySelector('${step}-step .icon-btn'); el.focus(); return document.activeElement === el; })()`);
+      await waitFor('window.__meccha.idle()');
+      await wait(500);
+      await check(js, 'the keyboard stays in a step that ends', `!!document.activeElement.closest('${step}-step')`);
+      await check(js, 'the end is said', `/Meccha replied: Done/.test(document.querySelector('#transcript > [aria-live]').textContent)`);
+      await shot('ended');
+      await press(js, `${step}-line`);
+      await press(js, `${step}-line`);
+      await check(js, 'one step alone is laid out so when it opens again', `!!document.querySelector('${step}-body.lone')`);
+
+      await pressAndKeep(t, '.msg.reply:last-child [aria-haspopup="dialog"]', '.reply-about');
+      await key('Tab');
+      await check(js, 'Tab reaches the copy button', `document.activeElement.matches('.reply-about .btn')`);
+      await shot('about');
+      await key('Escape');
+      await wait(150);
+      await check(js, 'Esc closes it and gives the keyboard back', `document.activeElement.matches('[aria-haspopup="dialog"][aria-expanded="false"]') && !document.querySelector('.reply-about')`);
+      await t.click('.msg.reply:last-child [aria-haspopup="dialog"]');
+      await wait(150);
+      await t.click('.msg.reply:last-child [aria-haspopup="dialog"]');
+      await wait(150);
+      await check(js, 'a second click closes it', `!document.querySelector('.reply-about')`);
+    },
+  }),
+  scene('focus-again', [user('Why?'), reply([], { error: true, meta: null, failure: { title: 'The model server is not answering', detail: 'Try again.' } })], {
+    async run(t) {
+      await pressAndKeep(t, '.failure-actions .btn', COMPOSER);
+      await t.shot();
+    },
+  }),
   scene('denied-one', [user('Publish it.'), reply([tool('Bash', { command: 'npm publish' }, 'Permission denied', { status: 'denied' }), text('Publishing needs your yes.')], { denials: [{ tool: 'Bash', input: { command: 'npm publish' }, reason: '', summary: 'npm publish', toolUseId: 'a' }] })], { chat: { untrusted: true }, size: '720x520' }),
   scene('failed', [
     user('Why is the nightly import so slow?'),
-    reply([], { error: true, meta: null, failure: { title: 'The model server is not answering', detail: 'Nothing answers at https://models.example.com. Check that the server is running, then try again.', raw: 'connect ECONNREFUSED models.example.com:443\nTried 5 times in 42 seconds.', action: 'settings.open' } }),
+    reply([], { error: true, meta: null, failure: { title: 'The model server is not answering', detail: 'Nothing answers at https://models.example.com. Check that the server is running, then try again.', raw: 'connect ECONNREFUSED models.example.com:443\nTried 5 times in 42 seconds.', action: { id: 'settings.open', label: 'Model settings', arg: 'model' } } }),
   ], {
     async run({ js, shot, wait }) {
+      await check(js, 'the way to the settings is offered at launch', `/Model settings/.test(document.querySelector('.failure-actions').textContent)`);
       await shot();
       await press(js, '.reply-failure .disclosure');
       await wait(100);

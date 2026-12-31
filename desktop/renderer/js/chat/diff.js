@@ -197,6 +197,19 @@ function markedNodes(tokens, ranges) {
   return out;
 }
 
+/** A "Show all" button goes, and what it brought takes the keyboard from it. */
+export function giveWay(button, to, label = '') {
+  const had = document.activeElement === button;
+  button.remove();
+  if (label) {
+    // It scrolls by itself from here on, so the keyboard must get to it.
+    to.tabIndex = 0;
+    to.setAttribute('role', 'group');
+    to.setAttribute('aria-label', label);
+  } else if (!to.hasAttribute('tabindex')) to.tabIndex = -1;
+  if (had) to.focus({ preventScroll: true });
+}
+
 const KEEP = 3; // unchanged lines shown around a change
 
 /**
@@ -249,7 +262,11 @@ export function diffView(oldText, newText, { path = '', rows = null, max = 24, l
     );
   const foldEl = (hidden) => {
     const button = h('button.diff-fold', { type: 'button' }, `${hidden.length} unchanged lines`);
-    button.addEventListener('click', () => button.replaceWith(...hidden.map(rowEl)));
+    button.addEventListener('click', () => {
+      const rows = hidden.map(rowEl);
+      button.after(...rows);
+      giveWay(button, rows[0]);
+    });
     return button;
   };
 
@@ -271,13 +288,14 @@ export function diffView(oldText, newText, { path = '', rows = null, max = 24, l
   }
   const draw = (part) => (Array.isArray(part) ? foldEl(part) : part.type === 'gap' ? h('div.diff-gap', { 'aria-hidden': 'true' }) : rowEl(part));
   const body = h('div.diff-body');
-  const el = h('div.diff.selectable', { dir: 'ltr', class: line ? '' : 'no-numbers', style: { '--digits': String(digits) } }, h('div.diff-scroll', body));
+  const scroll = h('div.diff-scroll', body);
+  const el = h('div.diff.selectable', { dir: 'ltr', class: line ? '' : 'no-numbers', style: { '--digits': String(digits) } }, scroll);
   if (parts.length > max + 4) {
     body.append(...parts.slice(0, max).map(draw));
     const more = h('button.unfold', { type: 'button' }, `Show all ${all.filter((r) => r.type !== 'gap').length.toLocaleString()} lines`);
     more.addEventListener('click', () => {
       body.append(...parts.slice(max).map(draw));
-      more.remove();
+      giveWay(more, scroll, 'All lines of the change');
     });
     el.append(more);
   } else body.append(...parts.map(draw));

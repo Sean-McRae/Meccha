@@ -324,16 +324,46 @@
   overflow-wrap: anywhere;
 }
 
-.menu-label:has(> .reply-facts) {
-  padding: 8px 8px 6px;
+.reply-about {
+  position: fixed;
+  inset: auto;
+  position-area: top span-right;
+  position-try-fallbacks: flip-block;
+  width: 250px;
+  margin: 5px 0;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--overlay);
+  color: var(--text);
+  box-shadow: var(--shadow-3);
+  animation: pop-in var(--t-base) var(--ease-out);
+}
+
+.reply-about:focus {
+  outline: none;
+}
+
+.reply-about > .btn {
+  justify-content: flex-start;
+  width: 100%;
+  padding: 0 8px;
 }
 
 .reply-facts {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 7px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 5px;
+  padding: 8px 8px 10px;
+  border-bottom: 1px solid var(--line);
   font-size: var(--fs-small);
-  font-weight: 400;
+}
+
+.reply-facts > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
 }
 
 .reply-facts dt {

@@ -7,13 +7,14 @@ import { on, emit } from '../bus.js';
 import { action, getAction, runAction } from '../actions.js';
 import { $, h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
-import { showMenu } from '../ui/menu.js';
 import { toast } from '../ui/toast.js';
+import { focusHome, keepFocus } from '../ui/focus.js';
 import { foxWorking } from '../brand.js';
 import { fillComposer, focusComposer } from '../composer.js';
 import * as engine from './engine.js';
 import { markdownView, plainText } from './markdown.js';
 import { copyButton } from './highlight.js';
+import { giveWay } from './diff.js';
 import { workGroup, describeStep, formatDuration, plural } from './tools.js';
 
 let scroller;
@@ -250,11 +251,13 @@ function replyView(msg, chat) {
       if (key === endKey) return;
       endKey = key;
       footKey = '';
-      clear(extras).append(...[...endingEls(msg, chat, last)].filter(Boolean));
-      foot.className = 'reply-foot msg-foot';
-      foot.classList.toggle('last', last);
       const text = replyText(msg);
-      clear(foot).append(...[text ? copyButton(() => text, { tip: 'Copy reply' }) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
+      keepFocus(el, () => {
+        clear(extras).append(...[...endingEls(msg, chat, last)].filter(Boolean));
+        foot.className = 'reply-foot msg-foot';
+        foot.classList.toggle('last', last);
+        clear(foot).append(...[text ? copyButton(() => text, { tip: 'Copy reply' }) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
+      });
     },
     tick(now) {
       if (msg.done) return;
@@ -265,11 +268,34 @@ function replyView(msg, chat) {
 }
 
 function infoButton(msg) {
-  const button = h('button.icon-btn.sm', { type: 'button', 'aria-haspopup': 'menu', dataset: { tip: 'About this reply' } }, icon('info', 14));
+  const button = h('button.icon-btn.sm', { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', dataset: { tip: 'About this reply' } }, icon('info', 14));
   button.addEventListener('click', () => {
+    if (button.popoverTargetElement) return; // open: the browser closes it
     const facts = replyFacts(msg);
-    const list = h('dl.reply-facts', facts.map(([name, value]) => [h('dt', name), h('dd.tnum', value)]));
-    showMenu(button, [{ heading: list }, { separator: true }, { label: 'Copy these details', icon: 'copy', run: () => window.meccha.clipboardWrite(facts.map((f) => f.join(': ')).join('\n')) }], { side: 'top', width: 250 });
+    const copy = () => {
+      window.meccha.clipboardWrite(facts.map((f) => f.join(': ')).join('\n'));
+      about.hidePopover();
+      toast('Details copied', { tone: 'ok' });
+    };
+    // Facts to read, not things to choose, so no menu.
+    const about = h(
+      'div.reply-about',
+      { popover: 'auto', role: 'dialog', tabindex: '-1', 'aria-label': 'About this reply', 'aria-describedby': 'reply-facts' },
+      h('dl.reply-facts.selectable', { id: 'reply-facts' }, facts.map(([name, value]) => h('div', h('dt', name), h('dd.tnum', value)))),
+      h('button.btn.quiet.sm', { type: 'button', onclick: copy }, icon('copy', 14), 'Copy these details')
+    );
+    about.addEventListener('toggle', (ev) => {
+      if (ev.newState !== 'closed') return;
+      about.remove();
+      button.popoverTargetElement = null;
+      button.setAttribute('aria-expanded', 'false');
+    });
+    document.body.append(about);
+    about.showPopover({ source: button });
+    about.focus();
+    button.setAttribute('aria-expanded', 'true');
+    // Only after this click, which would close it again.
+    setTimeout(() => about.isConnected && (button.popoverTargetElement = about));
   });
   return button;
 }
@@ -306,7 +332,7 @@ function* endingEls(msg, chat, last) {
       'div.reply-stopped',
       icon('circle-stop', 14),
       h('span', msg.blocks.length ? 'Stopped before it was finished' : 'Stopped before it began'),
-      last ? h('button.btn.quiet.sm', { type: 'button', onclick: () => (msg.blocks.length ? engine.send('Continue.', { chatId: chat.id }) : tryAgain(msg, chat)) }, msg.blocks.length ? 'Continue' : 'Try again') : null
+      last ? h('button.btn.quiet.sm', { type: 'button', onclick: () => (msg.blocks.length ? goOn(chat) : tryAgain(msg, chat)) }, msg.blocks.length ? 'Continue' : 'Try again') : null
     );
   }
   const notes = (msg.notes || []).filter((line) => line && line.trim());
@@ -325,6 +351,12 @@ function disclosure(label, build) {
   return h('div.disclosed', button);
 }
 
+// The button that was pressed goes away; the message box is where to go on.
+function goOn(chat) {
+  engine.send('Continue.', { chatId: chat.id });
+  focusHome();
+}
+
 /** A failed reply gives its place to the new try; one that did work stays. */
 function tryAgain(msg, chat) {
   if (engine.isRunning(chat.id)) return;
@@ -333,6 +365,7 @@ function tryAgain(msg, chat) {
   if (at < 1 || !asked || asked.role !== 'user') return;
   if (!msg.blocks.length && at === chat.messages.length - 1) chat.messages.splice(at - 1, 2);
   engine.send(asked.text, { chatId: chat.id, attachments: asked.attachments || [] });
+  focusHome();
 }
 
 function failureEl(failure, msg, chat, last) {
@@ -380,8 +413,9 @@ function denialsEl(denials, chat) {
   if (denials.length > 6) {
     const more = h('button.unfold', { type: 'button' }, `Show all ${denials.length}`);
     more.addEventListener('click', () => {
-      list.append(...denials.slice(6).map(row));
-      more.remove();
+      const rows = denials.slice(6).map(row);
+      list.append(...rows);
+      giveWay(more, rows[0]);
     });
     hint.before(more);
   }
@@ -404,8 +438,12 @@ function denialsEl(denials, chat) {
         const yes = ev.currentTarget;
         yes.disabled = true;
         const res = await engine.allowAndContinue(chat.id, allowed);
-        if (!res || !res.error) return;
+        if (!res || !res.error) {
+          focusHome();
+          return;
+        }
         yes.disabled = false;
+        yes.focus();
         toast(res.error, { tone: 'error' });
       }),
       ...others('quiet')
@@ -426,7 +464,11 @@ function denialsEl(denials, chat) {
 function drawTrust() {
   const show = !!shown && shown.untrusted && !dismissed.has(shown.id);
   trustBar.hidden = !show;
-  if (!show || trustBar.firstChild) return;
+  if (!show) {
+    keepFocus(trustBar, () => clear(trustBar));
+    return;
+  }
+  if (trustBar.firstChild) return;
   const put = h('button.icon-btn.sm', { type: 'button', dataset: { tip: 'Not now' } }, icon('x', 14));
   put.addEventListener('click', () => {
     dismissed.add(shown.id);
@@ -683,6 +725,7 @@ function onMessage({ chatId, msg, added }) {
     if (added) {
       following = true;
       holdUntil = 0;
+      if (msg.role === 'assistant' && !msg.done && state.view === 'chat') spoken.textContent = 'Meccha is working';
     }
     startTicking();
   }
@@ -780,7 +823,8 @@ export function installTranscript() {
     },
   });
 
-  show(currentChat());
+  // Once every part has added its actions: what a failed reply offers depends on them.
+  queueMicrotask(() => (shown && shown === currentChat() ? null : show(currentChat())));
   on('chat', (chat) => {
     if (chat && shown === chat) sync();
     else show(chat);

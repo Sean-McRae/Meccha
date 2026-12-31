@@ -7,10 +7,11 @@
 //   workGroup(options)         → { el, update(blocks, state), tick() }
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
+import { keepFocus } from '../ui/focus.js';
 import { foxWorking } from '../brand.js';
 import { markdownView, renderMarkdown } from './markdown.js';
 import { codeBlock, copyButton, highlightLines, languageOf, tokenNodes } from './highlight.js';
-import { diffLines, diffView, parseUnified, countChanges } from './diff.js';
+import { diffLines, diffView, giveWay, parseUnified, countChanges } from './diff.js';
 import { duration } from '../activity.js';
 
 // ── Words ────────────────────────────────────────────────────────────────
@@ -306,7 +307,7 @@ function lineBox(lines, { max = 12, from = 'start', row = (line) => h('span', li
     if (from === 'end') body.prepend(...lines.slice(0, at).map(row));
     else body.append(...lines.slice(max).map((line, i) => row(line, max + i)));
     el.classList.add('tall');
-    more.remove();
+    giveWay(more, body, `All ${lines.length.toLocaleString()} ${what}`);
   });
   if (from === 'end') el.prepend(more);
   else el.append(more);
@@ -513,8 +514,9 @@ export function stepDetail(block, root) {
       if (files.length > max) {
         const more = h('button.unfold', { type: 'button' }, `Show all ${files.length.toLocaleString()} files`);
         more.addEventListener('click', () => {
-          ul.append(...files.slice(max).map(row));
-          more.remove();
+          const rows = files.slice(max).map(row);
+          ul.append(...rows);
+          giveWay(more, rows[0]);
         });
         add(more);
       }
@@ -639,7 +641,7 @@ function stepRow(root) {
         clear(body).append(thought.el);
       }
       thought.update(block.text, !!block.live);
-    } else clear(body).append(stepDetail(block, root));
+    } else keepFocus(body, () => clear(body).append(stepDetail(block, root)), main);
   };
   main.addEventListener('click', () => {
     if (openSteps.has(block)) openSteps.delete(block);
@@ -707,26 +709,33 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
   const drawBody = () => {
     line.setAttribute('aria-expanded', String(open));
     body.hidden = !open;
-    if (!open) return;
-    const lone = blocks.length === 1 && !state.live;
+    if (!open) {
+      // How it is laid out is settled anew when it opens, never under the
+      // eyes and the keyboard of somebody who is in it.
+      if (steps && blocks.length === 1) {
+        steps = null;
+        clear(body);
+      }
+      return;
+    }
+    const lone = blocks.length === 1 && !state.live && !steps;
     if (lone) {
       const next = `${stamp(blocks[0])}`;
       if (single === next) return;
       single = next;
-      steps = null;
       body.className = 'work-body lone';
       if (blocks[0].type === 'thinking') {
         const view = thoughtBody();
         view.update(blocks[0].text, false);
         clear(body).append(view.el);
-      } else clear(body).append(stepDetail(blocks[0], root));
+      } else keepFocus(body, () => clear(body).append(stepDetail(blocks[0], root)), line);
       return;
     }
     if (!steps) {
       single = null;
       steps = [];
       body.className = 'work-body';
-      clear(body).append(h('ul.work-steps'));
+      keepFocus(body, () => clear(body).append(h('ul.work-steps')), line);
     }
     const ul = body.firstChild;
     while (steps.length > blocks.length) steps.pop().el.remove();

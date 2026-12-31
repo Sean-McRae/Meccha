@@ -349,6 +349,13 @@
   color: var(--danger);
 }
 
+/* Inside: the box around them would cut the ring off. */
+.box-body:focus-visible,
+.diff-scroll:focus-visible {
+  border-radius: var(--r-sm);
+  outline-offset: -2px;
+}
+
 .box.tall .box-body {
   max-height: 460px;
   overflow-y: auto;
