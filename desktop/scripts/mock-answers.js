@@ -32,6 +32,8 @@ const settings = [
   set('autonomy', 'Autonomy', 'Computer', 'Ask me', 'Work in programs and in the browser without asking', ['Ask me', 'Full autonomy'], { from: 'default' }),
   set('own-cursor', 'Own cursor', 'Computer', 'on', 'Show where Meccha points and clicks', ['on', 'off'], { from: 'default' }),
   set('shared-mouse', 'Shared mouse', 'Computer', 'ask me', 'When a program only listens to the real mouse', ['ask me', 'when I am idle', 'never'], { from: 'default' }),
+  set('pictures-it-saw', 'Pictures it saw', 'Computer', 'keep', 'How long the pictures of programs and pages stay with the chat', ['keep', '30 days', '90 days'], { from: 'default' }),
+  set('pictures-per-chat', 'Pictures per chat', 'Computer', 'no limit', 'When the pictures of one chat take more, the oldest go', ['no limit', '500 MB', '2 GB'], { from: 'default' }),
   set('prompt-polish', 'Prompt polish', 'Input', 'off', 'Turn what you type into a clear prompt before it is sent', ['on', 'ask me', 'off'], { from: 'default' }),
   set('notify-me', 'Notify me', 'Notices', 'when I am away', 'When something needs you or is done, through this terminal', ['when I am away', 'always', 'never'], { from: 'default' }),
   set('on-the-desktop-too', 'On the desktop too', 'Notices', 'off', 'Also as a notification of your system', ['off', 'on'], { from: 'default' }),

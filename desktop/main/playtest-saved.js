@@ -197,6 +197,34 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
     check('a short turn elsewhere right after a reply here comes too', short.ok && (await until(`chat.messages.length === ${had + 6} && ${page}.includes('hello right after')`, 8000)), await get('chat.messages.length'));
   }
 
+  // Deleted for good, while it is open here, with the pictures that were kept.
+  const report = write(project(), [said('PLAY: hello, write the report'), answer('![The fault](pictures/00000000000000aa.png)')]);
+  const projects = path.join(configDir(), 'projects');
+  const home = path.join(projects, fs.readdirSync(projects).find((dir) => fs.existsSync(path.join(projects, dir, `${report}.jsonl`))));
+  const pictures = path.join(home, `${report}.files`, 'pictures');
+  fs.mkdirSync(pictures, { recursive: true });
+  const shown = ['00000000000000aa.png', '00000000000000bb.png'];
+  for (const name of shown) fs.writeFileSync(path.join(pictures, name), Buffer.alloc(1000));
+  fs.writeFileSync(path.join(pictures, 'index.jsonl'), shown.map((file, i) => `${JSON.stringify({ name: String(i + 1), file, at: 't', seen: [60, 40] })}\n`).join(''));
+  const kept = await js(`window.meccha.keptPictures({ id: ${JSON.stringify(report)}, cwd: ${JSON.stringify(project())} })`);
+  if (kept.old) console.log('  (this program cannot delete a chat: not looked at)');
+  else {
+    check('what the pictures of a chat take is known', kept.ok && kept.pictures === 2 && kept.bytes === 2000 && kept.in_use === 1, kept);
+    const all = await js(`window.meccha.keptClear()`);
+    check('deleting them leaves what a report shows', all.ok && all.pictures === 1 && fs.existsSync(path.join(pictures, shown[0])) && !fs.existsSync(path.join(pictures, shown[1])), all);
+    await call('sessions.openSession', report, project());
+    await call('engine.send', 'PLAY: hello before it goes');
+    await until(`last.done && !last.error && chat.sessionId === ${JSON.stringify(report)} && chat.messages.length === 4`, 15000);
+    const files = () => fs.readdirSync(home).filter((name) => name.startsWith(report));
+    await js(`window.__meccha.runAction('chat.deleteForGood'); 1`);
+    const asks = await until(`!!document.querySelector('dialog[open]') && document.querySelector('dialog[open]').innerText.includes('cannot be undone')`, 8000);
+    check('deleting a chat for good is asked about first', asks && files().length >= 2, files());
+    await shot('saved-7-for-good');
+    await press(`[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent === 'Delete for good')`);
+    const gone = await until(`!Object.values(m.state.chats).some((c) => c.sessionId === ${JSON.stringify(report)})`, 15000);
+    check('then nothing of it is left', gone && files().length === 0, [files(), await js(`document.getElementById('toasts').innerText`)]);
+  }
+
   // One folder by other names: its real one, a link to it, and the short one Windows may have.
   const real = path.join(path.dirname(project()), 'A harbor with a long name');
   fs.mkdirSync(real);

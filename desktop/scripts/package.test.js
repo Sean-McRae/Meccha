@@ -40,3 +40,12 @@ test('an app without those words does not pass, in a trial or in a release', () 
   const step = flow.split('      - ').find((one) => one.includes('made-for-mac.js'));
   assert.ok(step && !/outputs\.tag/.test(step), 'the check must not depend on the tag');
 });
+
+test('every file of the main process can be read, also those only the play test loads', () => {
+  const vm = require('node:vm');
+  const dir = path.join(__dirname, '..', 'main');
+  for (const file of fs.readdirSync(dir).filter((name) => name.endsWith('.js'))) {
+    const text = fs.readFileSync(path.join(dir, file), 'utf8');
+    assert.doesNotThrow(() => new vm.Script(`(function () {${text}\n})`, { filename: file }));
+  }
+});

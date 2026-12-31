@@ -88,6 +88,7 @@ const scriptFor = (dir) => ({ ask, results, all = '' }) => {
     return results.length ? [{ text: `FOLDER-${name}` }] : [{ tool: 'Bash', input: { command: `node make.js of-${name}`, description: `Make a folder for ${name}` } }];
   }
   // A program that is not there: nothing on this computer is heard.
+  if (said('film')) return results.length ? [{ text: `FILM: ${results[0].slice(0, 300)}` }] : [{ tool: 'Record', input: { do: 'begin', of: 'Meccha', to: 'walk.mp4', goes_on: true } }];
   if (said('listen')) return results.length ? [{ text: `LISTEN-${/^(Error|User denied)/.test(results[0]) ? results[0] : 'ON'}` }] : [{ tool: 'Computer', input: { action: 'listen', program: 'Playtest Radio', on: true } }];
   if (said('sending')) {
     const sends = [{ place: 'Mail', recipient: 'Anna', what: 'the weekly report' }];

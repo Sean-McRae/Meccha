@@ -526,6 +526,36 @@ pub enum SessionsAction {
         #[arg(short = 'o', long = "output", value_name = "FILE")]
         output: Option<PathBuf>,
     },
+    /// Say what the pictures Meccha was shown take on the disk, or delete them
+    Pictures {
+        /// Session id or unique prefix [default: all sessions]
+        #[arg(value_name = "ID")]
+        id: Option<String>,
+        /// Delete them for good; those a report in the session shows stay
+        #[arg(long)]
+        delete: bool,
+        /// With --delete: do not ask
+        #[arg(long, requires = "delete")]
+        yes: bool,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a session for good, with its pictures and its helpers' work
+    Delete {
+        /// Session id or unique prefix
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
+        /// No other window has it open, where Meccha cannot tell that itself
+        #[arg(long)]
+        closed: bool,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

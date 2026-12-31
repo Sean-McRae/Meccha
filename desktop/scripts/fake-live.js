@@ -81,6 +81,7 @@ function remember(message) {
 const tasks = new Map(); // id -> { id, command, status, tail, proc }
 const agents = new Map();
 const more = { todos: [], mission: null, listening: [] }; // what a script sets
+let filmed = null; // what is being filmed; the recorded sessions are from before there was such a thing
 const rules = new Set(); // "don't ask again" for this session
 const trusted = () => !fs.existsSync(path.join(options.cwd, '.meccha')) || Object.keys((() => {
   try {
@@ -106,6 +107,7 @@ const stateNow = () => ({
   title: options.title || (messages.find((m) => m.said) || { said: null }).said,
   trust: trusted() ? 'trusted' : 'restricted',
   ...more,
+  ...(filmed ? { recording: filmed } : {}),
 });
 let due = null;
 /** On any change, at most five a second. */
@@ -372,6 +374,18 @@ const TOOLS = {
     more.todos = todos;
     state();
     return 'Noted.';
+  },
+  async Record(input) {
+    if (input.do === 'end') {
+      const [film] = filmed || [];
+      filmed = [];
+      state();
+      return film ? `The film is finished: ${film.to}` : 'Nothing is recorded.';
+    }
+    if (input.do !== 'begin') return 'The next chapter began.';
+    filmed = [{ name: input.of, to: path.resolve(options.cwd, input.to), goes_on: !!input.goes_on }];
+    state();
+    return `Recording ${input.of} into ${input.to}.`;
   },
   async Computer(input, id) {
     if (input.action === 'listen') {
@@ -812,6 +826,7 @@ function hear(line) {
   } else if (msg.type === 'interrupt') {
     if (turn) turn.stop();
     more.listening = [];
+    if (filmed) filmed = [];
     state();
     for (const kill of commands.values()) kill();
   } else if (msg.type === 'dictate') dictate(msg);

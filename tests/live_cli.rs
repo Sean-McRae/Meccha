@@ -1415,6 +1415,51 @@ fn the_terminal_talks_as_well() {
     assert!(last(&asked).contains("and now by hand"));
 }
 
+/// `meccha sessions` beside the windows, as another program runs it.
+fn sessions(folders: &Folders, args: &[&str]) -> (bool, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_meccha"));
+    command.arg("sessions").args(args).current_dir(folders.work.path()).env("MECCHA_CONFIG_DIR", folders.config.path()).env_remove("MECCHA_SESSION_ID").stdin(Stdio::null());
+    let out = command.output().unwrap();
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// Open and idle, and no command ever ran in it: it cannot be deleted from
+/// beside it, in the app and in a terminal. Killed, it leaves nothing that
+/// stands in the way.
+#[test]
+fn a_session_that_stands_open_is_deleted_only_after_it_is_closed() {
+    let (url, _) = model(vec![text("Hello to the app."), text("Hello to the terminal.")]);
+    let folders = folders(&url);
+    let ids = || -> Vec<String> {
+        let list: Value = serde_json::from_str(&sessions(&folders, &["list", "--json"]).1).unwrap();
+        list.as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect()
+    };
+    let delete = |id: &str| sessions(&folders, &["delete", id, "--yes", "--closed"]);
+
+    let mut live = Live::start(&folders, &[]);
+    live.user("u1", "Hello");
+    live.of("result");
+    let app = live.get("state")["session_id"].as_str().unwrap().to_string();
+    let (done, said) = delete(&app);
+    assert!(!done && said.contains("open in another window"), "{said}");
+    // Killed, as after a crash.
+    drop(live);
+    assert!(sessions(&folders, &["delete", &app, "--yes"]).0);
+    assert!(ids().is_empty());
+
+    let window = Window::open(&folders, &[]);
+    window.settles();
+    window.enter("Hello");
+    window.until("the answer", |s| s.contains("Hello to the terminal."));
+    window.settles();
+    let terminal = ids().remove(0);
+    let (done, said) = delete(&terminal);
+    assert!(!done && said.contains("open in another window"), "{said}");
+    drop(window);
+    let (done, said) = sessions(&folders, &["delete", &terminal, "--yes"]);
+    assert!(done, "{said}");
+}
+
 // ── Real sound ──────────────────────────────────────────────────────────
 
 /// What the made-up loudspeaker plays from now on, and when: milliseconds

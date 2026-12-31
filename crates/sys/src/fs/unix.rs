@@ -120,6 +120,16 @@ pub fn try_lock(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Like [`try_lock`], for a lock that any number may have together, as long as
+/// nobody has it alone.
+pub fn try_share(file: &File) -> io::Result<()> {
+    // SAFETY: flock on a descriptor we own.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Bytes this user can still write on the disk that holds `path`.
 #[allow(clippy::unnecessary_cast)] // The fields' types differ between systems.
 pub fn free_bytes(path: &Path) -> Option<u64> {

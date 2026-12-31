@@ -120,7 +120,7 @@ test('what is watched along ends at a stop also when no reply runs', async () =>
   const { isAlong } = await import('../renderer/js/activity.js');
   const stops = () => calls.filter(([n]) => n === 'liveInterrupt').map(([, p]) => p.chat);
   assert.strictEqual(isAlong(chat), false);
-  for (const now of [{ watching: [{ name: 'a film' }] }, { watching: [{ name: 'the camera', camera: true }] }, { listening: ['this computer'], watching: [] }]) {
+  for (const now of [{ watching: [{ name: 'a film' }] }, { watching: [{ name: 'the camera', camera: true }] }, { listening: ['this computer'], watching: [] }, { listening: [], recording: [{ name: 'Harbor', to: '/a/guide.mp4', goes_on: false }] }]) {
     tells(chat, { type: 'state', ...now });
     assert.strictEqual(isAlong(chat), true, JSON.stringify(now));
   }
@@ -129,9 +129,32 @@ test('what is watched along ends at a stop also when no reply runs', async () =>
   assert.deepStrictEqual(stops(), [], 'only a reply is meant by that');
   engine.stopListening(chat.id);
   assert.deepStrictEqual(stops(), [chat.id]);
-  tells(chat, { type: 'state', listening: [], watching: [] });
+  tells(chat, { type: 'state', listening: [], watching: [], recording: [] });
   assert.strictEqual(isAlong(chat), false);
   assert.strictEqual(isAlong(null), false);
+});
+
+test('a recording is known in every chat, with its file, until it ends or its program is gone', async () => {
+  const { chat, store } = await talking();
+  const { recordingOf } = await import('../renderer/js/activity.js');
+  const { chatsOf, endsWhat } = await import('../renderer/js/composer/control-line.js');
+  assert.strictEqual(recordingOf(chat), null);
+  tells(chat, { type: 'state', recording: [{ name: 'Harbor', to: 'C:\\Films\\guide.mp4', goes_on: true }, { name: 'the page', to: '/a/page.mp4', goes_on: false }, null] });
+  assert.deepStrictEqual(recordingOf(chat), { names: ['Harbor', 'the page'], what: 'guide.mp4 · page.mp4' });
+  chat.title = 'The guide';
+  assert.deepStrictEqual(chatsOf(recordingOf, true).map(({ chat: c, now }) => [c.id, now.what]), [[chat.id, 'guide.mp4 · page.mp4']]);
+  store.createChat();
+  assert.deepStrictEqual(chatsOf(recordingOf, true).map(({ now }) => now.what), ['guide.mp4 · page.mp4 · The guide'], 'also while another chat is on the screen');
+  assert.deepStrictEqual(chatsOf(recordingOf), [], 'what is only for its own chat is not here');
+  // One stop ends all of it: it says so.
+  assert.strictEqual(endsWhat([chat]), 'Stop recording');
+  tells(chat, { type: 'state', listening: ['Firefox'], watching: [{ name: 'a film' }] });
+  assert.strictEqual(endsWhat([chat]), 'Stop listening, watching, and recording');
+  // A program from before says nothing of it.
+  tells(chat, { type: 'state', listening: [], watching: [] });
+  assert.ok(recordingOf(chat));
+  listeners.closed({ chat: chat.id, run: 1, why: 'crash', code: 1, signal: null, error: null });
+  assert.strictEqual(recordingOf(chat), null);
 });
 
 test('while it speaks or the computer plays, the view says that nothing is heard', async () => {

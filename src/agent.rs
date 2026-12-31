@@ -342,6 +342,9 @@ pub struct Agent {
     pub state: Arc<AppState>,
     pub permissions: Arc<PermissionEngine>,
     pub session: Option<SessionStore>,
+    /// Says to every other program that the session is open here.
+    #[allow(dead_code)]
+    open: Option<std::fs::File>,
     pub session_id: String,
     pub session_dir: PathBuf,
     pub messages: Vec<Message>,
@@ -1069,6 +1072,7 @@ impl Agent {
             }
         }
         let listed_tools = state.loaded_tools.lock().unwrap().clone();
+        let open = session.as_ref().filter(|_| depth == 0).and_then(|s| crate::sessions::held::open(&s.path));
         // A helper's prompt was made this moment, with all there is.
         let knows_since = runtime.abilities.changes();
         Self {
@@ -1076,6 +1080,7 @@ impl Agent {
             state,
             permissions,
             session,
+            open,
             session_id,
             session_dir,
             messages,
@@ -6912,6 +6917,7 @@ impl Agent {
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
+        self.open = crate::sessions::held::open(&store.path);
         self.session = Some(store);
         self.messages.clear();
         self.history_rewritten();
@@ -6932,6 +6938,7 @@ impl Agent {
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
+        self.open = crate::sessions::held::open(&store.path);
         self.session = Some(store);
         self.messages = messages;
         self.history_rewritten();

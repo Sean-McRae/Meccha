@@ -27,6 +27,13 @@ each leaf remembering the layer that set it:
    `effort` (or `MECCHA_EFFORT`, or `--effort` for one run) and a
    free-form `provider.profile` patch
 
+Sampling has one step more, off until it is switched on
+(`"provider": {"profile": {"sampling": {"follow_server": true}}}`): what the
+server reports for the model (`/props`, `/api/show`, or a `temperature` in the
+model list) then goes before layers 1 to 3 and after 6 and 7, value by value.
+A greedy report is not used, and Meccha's own values are sent. No report, or
+one with a value that cannot be, changes nothing. `doctor --model` shows it.
+
 Sections: `limits`, `reasoning`, `effort`, `sampling`, `request`,
 `messages`, `calls`, `cache`, `speed`, `errors`, and two extension
 sections other modules own: `tools` (per-model tool profile: `tier` and
