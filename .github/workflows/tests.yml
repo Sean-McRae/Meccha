@@ -58,3 +58,34 @@ jobs:
           name: meccha-linux
           path: target/release/meccha
           retention-days: 3
+
+  # A browser with a window, and a person typing in another beside it.
+  beside:
+    name: beside (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      TESTS: cargo test --locked -p meccha-browser --lib beside:: -- --ignored --test-threads=1 --nocapture
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: beside-${{ matrix.os }}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -yq --no-install-recommends xvfb dbus-x11 libxtst6 openbox >/dev/null
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash -c 'openbox & sleep 2; $TESTS'
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: $TESTS

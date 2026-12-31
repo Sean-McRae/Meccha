@@ -18,6 +18,7 @@
 //! per target, so a slow target never holds up the connection or another
 //! target.
 
+use super::beside::Beside;
 use super::cdp::{CdpClient, CdpError, EventFilter, EventStream, SessionId};
 use super::error::{BrowserError, Result};
 use super::graphics::{self, Way};
@@ -488,6 +489,8 @@ pub struct BrowserInstance {
     extension_dirs: Vec<PathBuf>,
     stealth_all: bool,
     cursor: Option<Arc<Cursor>>,
+    /// For one with a window.
+    pub(crate) beside: Option<Beside>,
 }
 
 impl std::fmt::Debug for BrowserInstance {
@@ -666,6 +669,7 @@ impl BrowserInstance {
             extension_dirs,
             stealth_all: config.stealth_all_tabs,
             cursor,
+            beside: (!headless).then(|| Beside::new(&profile.path)),
         });
         // From here, dropping `instance` on error kills Chrome and removes
         // the profile.
@@ -999,6 +1003,12 @@ impl BrowserInstance {
             .await
     }
 
+    /// Whether the person is in this tab, or was since it was last looked at
+    /// (`seen`: it is looked at now). `None` where they have no window.
+    pub async fn met(&self, target_id: &str, seen: bool) -> Option<super::beside::Met> {
+        Some(self.beside.as_ref()?.met(self, target_id, seen).await)
+    }
+
     /// Close a place with its tabs and all that was kept in it.
     pub async fn close_place(&self, place: &str) {
         let _ = self.cdp.send("Target.disposeBrowserContext", json!({"browserContextId": place}), None).await;
@@ -1027,11 +1037,26 @@ impl BrowserInstance {
         if let Some(place) = place {
             tab["browserContextId"] = json!(place);
         }
+        let mut opens = false;
+        if self.beside.is_some() {
+            // Where the person works nothing comes over it, nor takes the
+            // keyboard.
+            let ours = |t: &TargetInfo| match place {
+                Some(place) => t.browser_context_id.as_deref() == Some(place),
+                None => t.browser_context_id.as_ref().is_none_or(|p| !self.places.lock().unwrap().0.contains(p)),
+            };
+            opens = !self.registry.snapshot().iter().any(|t| t.is_page() && ours(t));
+            tab["background"] = json!(true);
+            tab["newWindow"] = json!(opens);
+        }
         let r = self
             .cdp
             .send("Target.createTarget", tab, None)
             .await
             .map_err(|e| self.dead_or(e.into()))?;
+        if opens {
+            super::beside::behind(self.pid);
+        }
         let target_id = r
             .get("targetId")
             .and_then(Value::as_str)
@@ -1449,12 +1474,25 @@ impl Page {
     }
 
     /// Make this the tab Chrome treats as visible and focused (the contract's
-    /// `ensure_foreground`: `Page.bringToFront` plus focus emulation).
+    /// `ensure_foreground`: `Page.bringToFront` plus focus emulation). A
+    /// window stays where it is ([`super::beside`]).
     pub async fn bring_to_front(&self) -> Result<()> {
-        self.send("Page.bringToFront", Value::Null).await?;
+        match &self.instance.beside {
+            Some(beside) => beside.pick(&self.instance, &self.target_id).await,
+            None => drop(self.send("Page.bringToFront", Value::Null).await?),
+        }
         self.send("Emulation.setFocusEmulationEnabled", json!({"enabled": true}))
             .await?;
         Ok(())
+    }
+
+    /// Bring the window with this tab in front of the person, who wants to
+    /// see it. An error where there is no window.
+    pub async fn show(&self) -> Result<()> {
+        if self.instance.headless {
+            return Err(BrowserError::Launch("this browser has no window; start {headless: false, force: true} opens one".into()));
+        }
+        self.send("Page.bringToFront", Value::Null).await.map(drop)
     }
 
     /// Close the tab and wait (briefly) for Chrome to confirm it is gone.

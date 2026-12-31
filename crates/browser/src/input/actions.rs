@@ -1,4 +1,4 @@
-//! The 24 custom registry entries, in registration order,
+//! The 25 custom registry entries, in registration order,
 //! with verbatim descriptions and param declarations: [`input_actions`].
 //! Two of them override browser-use built-ins of the same name
 //! (`screenshot`, `evaluate`); `batch` runs its steps through
@@ -8,6 +8,7 @@
 //! (defaults filled from the declaration, pydantic-style lax coercion) and
 //! calls the named function.
 
+use super::super::daemon_state::DaemonState;
 use super::super::pyfmt::{py_float, py_float_str, py_json, py_round_int, py_str, truthy};
 use super::frames::py_type as py_type_name;
 use super::super::traits::{
@@ -443,6 +444,8 @@ pub const RESOLVE_DIALOG_PARAMS: &[ParamSpec] = &[
     p("accept", ParamKind::Bool, false, Some("true")),
     p("text", ParamKind::Str, true, Some("null")),
 ];
+
+pub const SHOW_WINDOW_DESCRIPTION: &str = "Bring the browser's window in front of the person, on this tab. It works behind their windows otherwise; use this only when they want to see it or have to do something in it themselves.";
 
 pub const BATCH_DESCRIPTION: &str = "Run an ORDERED list of other /act actions in ONE HTTP + CDP round-trip -- steps=[{\"action\":\"...\", \"params\":{...}}, ...], same action names and params shapes a normal /act call uses. Cuts round-trip count for a multi-step gesture (a paint stroke, a short sequence of game inputs). Aborts on the FIRST step that errors; the response always reports a status array covering every step actually attempted (steps after an abort are never run). Stealth timing (the WindMouse human-motion curve + jitter already built into mouse_move/click/down/up/drag) is preserved between steps by default -- exactly as if each step had been issued as its own /act call; fast=true opts out of it for this call (forces an instant straight-line move) when evasion does not matter.";
 pub const BATCH_PARAMS: &[ParamSpec] = &[
@@ -1024,6 +1027,10 @@ run_fn!(run_resolve_dialog, |ctx, a| {
     let accept = a.raw("accept").map(truthy).unwrap_or(true);
     resolve_dialog(ctx, accept, a.str("text")).await
 });
+run_fn!(run_show_window, |ctx, _a| {
+    ctx.page.show().await.map_err(|e| ActionError::runtime(e.to_string()))?;
+    Ok(ActionResult::content("The window is in front of the person now"))
+});
 run_fn!(run_batch, |ctx, a| {
     let steps: Vec<Value> = a.raw("steps").and_then(Value::as_array).cloned().unwrap_or_default();
     batch(ctx, &steps, a.bool("fast")).await
@@ -1040,7 +1047,7 @@ fn entry(name: &'static str, description: &'static str, params: &'static [ParamS
 }
 
 /// the registry entries `make_tools` adds, in registration order
-/// (24). `evaluate` is the only one with `terminates_sequence`.
+/// (25). `evaluate` is the only one with `terminates_sequence`.
 pub fn input_actions() -> Vec<Arc<dyn Action>> {
     vec![
         entry("viewport_size", VIEWPORT_SIZE_DESCRIPTION, VIEWPORT_SIZE_PARAMS, run_viewport_size),
@@ -1080,6 +1087,7 @@ pub fn input_actions() -> Vec<Arc<dyn Action>> {
         entry("dialog_mode", DIALOG_MODE_DESCRIPTION, DIALOG_MODE_PARAMS, run_dialog_mode),
         entry("resolve_dialog", RESOLVE_DIALOG_DESCRIPTION, RESOLVE_DIALOG_PARAMS, run_resolve_dialog),
         entry("batch", BATCH_DESCRIPTION, BATCH_PARAMS, run_batch),
+        entry("show_window", SHOW_WINDOW_DESCRIPTION, &[], run_show_window),
     ]
 }
 
@@ -1109,6 +1117,7 @@ pub const BROWSER_ACTION_NAMES: &[&str] = &[
     "dialog_mode",
     "resolve_dialog",
     "batch",
+    "show_window",
 ];
 
 #[cfg(test)]
@@ -1121,7 +1130,7 @@ mod tests {
         let a = input_actions();
         let names: Vec<&str> = a.iter().map(|x| x.name()).collect();
         assert_eq!(names, BROWSER_ACTION_NAMES);
-        assert_eq!(a.len(), 24);
+        assert_eq!(a.len(), 25);
         let term: Vec<&str> = a.iter().filter(|x| x.terminates_sequence()).map(|x| x.name()).collect();
         assert_eq!(term, vec!["evaluate"]);
         assert!(VIEWPORT_SIZE_DESCRIPTION.contains("With width and height it sets it"));

@@ -28,7 +28,8 @@ Setup (idempotent):
    through a proxy the user has; also the `MECCHA_BROWSER_PROXY` /
    `MECCHA_BROWSER_PROFILE_DIR` environment; `"headless": false` to open a real, visible Chrome window on
    this machine — e.g. to watch the session live or hand off a manual step (login, CAPTCHA) —
-   instead of MECCHA_BROWSER_HEADLESS / `$DISPLAY`; only useful when a real display is attached. Its
+   instead of MECCHA_BROWSER_HEADLESS / `$DISPLAY`; only useful when a real display is attached. It
+   opens behind the person's windows and works there at full speed; `show_window` brings it to the front. Its
    response advertises the authoritative `actions` and `keys` lists — trust them over this prose.
    A repeat `start` from the client that owns the live session is a no-op that returns the same
    contract (`already_running: true`, current `url`) — safe to call again to re-read the docs;

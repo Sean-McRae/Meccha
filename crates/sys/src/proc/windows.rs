@@ -267,6 +267,26 @@ pub fn close_windows(pid: i32) -> bool {
     search.found
 }
 
+/// Put the windows of a program behind all others, without a change of who
+/// has the keyboard. The one the person is in stays.
+pub fn send_behind(pid: i32) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    unsafe extern "system" fn each(window: HWND, pid: LPARAM) -> windows_sys::core::BOOL {
+        let mut owner = 0;
+        // SAFETY: a window the system just named, and a place for a number.
+        unsafe {
+            GetWindowThreadProcessId(window, &mut owner);
+            if owner as LPARAM == pid && IsWindowVisible(window) != 0 && GetForegroundWindow() != window {
+                SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            }
+        }
+        1
+    }
+    // SAFETY: `each` is handed a number.
+    unsafe { EnumWindows(Some(each), pid as LPARAM) };
+}
+
 fn stop_event(pid: u32) -> Vec<u16> {
     wide(format!(r"Local\meccha-stop-{pid}"))
 }

@@ -44,7 +44,8 @@ When something does not work the answer says why, and nothing was done unless it
 
 When only the user can go on (signing in, a code sent to them, a robot check, a payment to confirm), leave the
 page open, ask them, do other work meanwhile, and carry on from `state` once they answer. If they have no window
-to do it in, start {headless: false, force: true} opens one. Never get round a robot check or a site that turns
+to do it in, start {headless: false, force: true} opens one, behind what they do; show_window brings it in front of
+them. A tab they are in is theirs: go on in another. Never get round a robot check or a site that turns
 programs away: another source, or the user.
 
 JavaScript with its value back: js {code}. A JS dialog that asks something waits for your answer:

@@ -103,6 +103,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("stop_loading", ""),
     ("dialog_mode", "mode"),
     ("resolve_dialog", "accept,text"),
+    ("show_window", ""),
 ];
 
 /// Each endpoint in tool wording: (tool action, its params, what it does).
@@ -554,6 +555,17 @@ impl Hub {
             }
             if let Err(r) = self.focus_tab(client).await {
                 return Reply::from_response(&r);
+            }
+        }
+        if let Some(inst) = self.state().instance() {
+            let asked = inner(&call).filter(|_| call.action == "act");
+            let asked = asked.as_ref().unwrap_or(&call);
+            if let Some(why) = meccha_browser::beside::theirs(&inst, &asked.action, &Value::Object(asked.params.clone())).await {
+                return Reply { is_error: true, ..Reply::text(json!({"ok": false, "error": why}).to_string()) };
+            }
+            // Shown to the agent as it is now, whoever was in it.
+            if let Some(tab) = inst.focused_target().filter(|_| matches!(call.action.as_str(), "state" | "shot" | "read")) {
+                inst.met(&tab, true).await;
             }
         }
         let stood = if leaves_asleep(&call) { None } else { meccha_browser::capture::rest::wake(self.state()).await };

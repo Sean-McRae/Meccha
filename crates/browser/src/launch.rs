@@ -765,6 +765,8 @@ pub fn build_args(
         // not over it.
         let (w, h) = cfg.viewport.unwrap_or(DEFAULT_VIEWPORT);
         pre.push(format!("--window-size={w},{}", h + WINDOW_FRAME));
+        // For the extension of `beside`, and Meccha alone can load one.
+        pre.push("--enable-unsafe-extension-debugging".into());
     }
     if let Some(dirs) = extension_dirs {
         pre.extend(super::extensions::extension_args(dirs));
@@ -980,7 +982,8 @@ pub(crate) fn spawn_chrome(chrome: &Path, args: &[String], way: Way) -> Result<S
         if cfg!(windows) {
             cmd.arg(format!("--remote-debugging-io-pipes={reads},{writes}"));
         }
-        cmd.arg("about:blank");
+        // One with a window opens it itself, behind the others (`beside`).
+        cmd.arg(if args.iter().any(|a| a.starts_with("--headless")) { "about:blank" } else { "--no-startup-window" });
     })
     .map_err(|e| BrowserError::Launch(format!("could not start {}: {e}", chrome.display())))?;
     let pid = child

@@ -537,10 +537,14 @@ pub async fn switch_tab(ctx: &ActionCtx, target_id: Option<&str>) -> BuResult<St
     };
     let page = ctx.instance.page(&target_id).await?;
     ctx.instance.set_focus(&target_id);
-    ctx.instance
-        .cdp()
-        .send("Target.activateTarget", json!({"targetId": target_id}), None)
-        .await?;
+    if ctx.instance.headless() {
+        ctx.instance
+            .cdp()
+            .send("Target.activateTarget", json!({"targetId": target_id}), None)
+            .await?;
+    } else {
+        page.bring_to_front().await?;
+    }
     Ok(page.target_id().to_string())
 }
 

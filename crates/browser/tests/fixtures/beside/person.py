@@ -1,0 +1,202 @@
+"""The person's window: it holds the focus, covers the screen's middle and is
+typed into with real keys the whole time. Whatever takes the focus, covers it
+or moves the pointer is written down. Commands by line on stdin:
+`say NAME` answers with one JSON line of what happened since the last one,
+`end` stops. Linux (X11) and Windows, with what the system has."""
+import ctypes, json, sys, threading, time
+
+W, H = 1200, 820
+wrong, typed, got = [], 0, ""
+
+
+def note(what):
+    if not wrong or wrong[-1] != what:
+        wrong.append(what)
+
+
+class X11:
+    def __init__(self):
+        from ctypes import byref, c_char, c_int, c_long, c_ulong, c_uint, c_void_p
+        x = self.x = ctypes.CDLL("libX11.so.6")
+        t = self.t = ctypes.CDLL("libXtst.so.6")
+        x.XOpenDisplay.restype = c_void_p
+        for f in ("XDefaultRootWindow", "XCreateSimpleWindow", "XStringToKeysym"):
+            getattr(x, f).restype = c_ulong
+        x.XDefaultRootWindow.argtypes = [c_void_p]
+        x.XCreateSimpleWindow.argtypes = [c_void_p, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong]
+        x.XSelectInput.argtypes = [c_void_p, c_ulong, c_long]
+        x.XMapRaised.argtypes = x.XRaiseWindow.argtypes = [c_void_p, c_ulong]
+        x.XStoreName.argtypes = [c_void_p, c_ulong, ctypes.c_char_p]
+        x.XSetInputFocus.argtypes = [c_void_p, c_ulong, c_int, c_ulong]
+        x.XGetInputFocus.argtypes = [c_void_p, c_void_p, c_void_p]
+        x.XSync.argtypes = [c_void_p, c_int]
+        x.XPending.argtypes = [c_void_p]
+        x.XNextEvent.argtypes = [c_void_p, c_void_p]
+        x.XKeysymToKeycode.argtypes = [c_void_p, c_ulong]
+        x.XQueryPointer.argtypes = [c_void_p, c_ulong] + [c_void_p] * 7
+        x.XLookupString.argtypes = [c_void_p, c_void_p, c_int, c_void_p, c_void_p]
+        t.XTestFakeKeyEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
+        t.XTestFakeMotionEvent.argtypes = [c_void_p, c_int, c_int, c_int, c_ulong]
+        self.d = x.XOpenDisplay(None)
+        assert self.d, "no X display"
+        self.root = x.XDefaultRootWindow(self.d)
+        self.w = x.XCreateSimpleWindow(self.d, self.root, 0, 0, W, H, 0, 0, 0xFFFFFF)
+        x.XStoreName(self.d, self.w, b"the person's window")
+        # Keys, visibility, structure, focus.
+        x.XSelectInput(self.d, self.w, 1 | 1 << 16 | 1 << 17 | 1 << 21)
+        x.XMapRaised(self.d, self.w)
+        x.XSync(self.d, 0)
+        time.sleep(0.5)
+        self.front()
+
+    def front(self):
+        self.x.XRaiseWindow(self.d, self.w)
+        self.x.XSetInputFocus(self.d, self.w, 1, 0)
+        self.t.XTestFakeMotionEvent(self.d, -1, 600, 400, 0)
+        self.x.XSync(self.d, 0)
+        time.sleep(0.3)
+        self.events(False)
+
+    def key(self, c):
+        code = self.x.XKeysymToKeycode(self.d, ord(c))
+        self.t.XTestFakeKeyEvent(self.d, code, 1, 0)
+        self.t.XTestFakeKeyEvent(self.d, code, 0, 0)
+        self.x.XSync(self.d, 0)
+
+    def events(self, count=True):
+        global got
+        ev = (ctypes.c_char * 192)()
+        while self.x.XPending(self.d):
+            self.x.XNextEvent(self.d, ev)
+            kind = ctypes.cast(ev, ctypes.POINTER(ctypes.c_int))[0]
+            if not count:
+                continue
+            if kind == 2:
+                s = (ctypes.c_char * 8)()
+                n = self.x.XLookupString(ev, s, 8, None, None)
+                got += s.raw[:n].decode()
+            elif kind == 10:
+                note("it lost the focus")
+            elif kind == 15 and ctypes.cast(ctypes.byref(ev, 40), ctypes.POINTER(ctypes.c_int))[0] != 0:
+                note("something came over it")
+
+    def look(self):
+        self.events()
+        f, r = ctypes.c_ulong(), ctypes.c_int()
+        self.x.XGetInputFocus(self.d, ctypes.byref(f), ctypes.byref(r))
+        if f.value != self.w:
+            note("the focus is elsewhere")
+        a = [ctypes.c_ulong(), ctypes.c_ulong()] + [ctypes.c_int() for _ in range(4)] + [ctypes.c_uint()]
+        self.x.XQueryPointer(self.d, self.root, *[ctypes.byref(v) for v in a])
+        if (a[2].value, a[3].value) != (600, 400):
+            note("the pointer moved")
+
+
+class Windows:
+    def __init__(self):
+        import tkinter
+        self.u = ctypes.windll.user32
+        self.u.SetProcessDPIAware()
+        self.u.GetForegroundWindow.restype = self.u.GetAncestor.restype = self.u.WindowFromPoint.restype = ctypes.c_void_p
+        self.u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        self.tk = tkinter.Tk()
+        self.tk.title("the person's window")
+        self.tk.geometry(f"{W}x{H}+0+0")
+        self.text = tkinter.Text(self.tk)
+        self.text.pack(fill="both", expand=True)
+        self.front()
+
+    def front(self):
+        self.tk.update()
+        self.top = self.u.GetAncestor(ctypes.c_void_p(self.tk.winfo_id()), 2)
+        # A key of the person's own lets a program come to the front.
+        self.u.keybd_event(0x12, 0, 0, 0)
+        self.u.keybd_event(0x12, 0, 2, 0)
+        self.u.SetForegroundWindow(ctypes.c_void_p(self.top))
+        self.tk.lift()
+        self.text.focus_force()
+        self.u.SetCursorPos(600, 400)
+        for _ in range(20):
+            self.tk.update()
+            time.sleep(0.02)
+        self.text.delete("1.0", "end")
+
+    def key(self, c):
+        k = ord(c.upper())
+        self.u.keybd_event(k, 0, 0, 0)
+        self.u.keybd_event(k, 0, 2, 0)
+
+    def look(self):
+        global got
+        self.tk.update()
+        got = self.text.get("1.0", "end").strip()
+        if self.u.GetForegroundWindow() != self.top:
+            note("it lost the focus")
+
+        class P(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+        p = P()
+        self.u.GetCursorPos(ctypes.byref(p))
+        if (p.x, p.y) != (600, 400):
+            note("the pointer moved")
+        for x, y in ((60, 200), (600, 400), (1000, 200), (400, 700), (900, 600)):
+            self.u.WindowFromPoint.argtypes = [P]
+            if self.u.GetAncestor(self.u.WindowFromPoint(P(x, y)), 2) != self.top:
+                note("something came over it")
+
+
+class Mac:
+    def __init__(self):
+        import subprocess
+        self.run = lambda *a: subprocess.run(a, capture_output=True, text=True).stdout
+        self.run("open", "-a", "TextEdit", __file__)
+        time.sleep(4)
+        self.front()
+
+    def front(self):
+        self.run("open", "-a", "TextEdit")
+        time.sleep(1)
+
+    def key(self, c):
+        global got
+        got += c
+
+    def look(self):
+        now = self.run("lsappinfo", "info", "-only", "name", self.run("lsappinfo", "front").strip())
+        if "TextEdit" not in now:
+            note("in front is " + now.strip())
+
+
+asked = []
+
+
+def read():
+    for line in sys.stdin:
+        asked.append(line.strip())
+    asked.append("end")
+
+
+me = Windows() if sys.platform == "win32" else Mac() if sys.platform == "darwin" else X11()
+print(json.dumps({"ready": True}), flush=True)
+threading.Thread(target=read, daemon=True).start()
+sent, last = "", 0
+while True:
+    if time.time() - last > 0.04:
+        last = time.time()
+        c = "abcdefghijklmnopqrstuvwxyz"[len(sent) % 26]
+        sent += c
+        me.key(c)
+    me.look()
+    if asked:
+        what = asked.pop(0)
+        time.sleep(0.05)
+        me.look()
+        if got != sent:
+            wrong.append(f"{len(sent)} keys were typed and {len(got)} arrived")
+        print(json.dumps({"at": what, "keys": len(sent), "wrong": wrong}), flush=True)
+        wrong, sent, got = [], "", ""
+        me.front()
+        if what == "end":
+            break
+    time.sleep(0.005)

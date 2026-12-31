@@ -612,6 +612,9 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
     if let Some(why) = dialogs::blocked_by(&state, &inst).filter(|_| !PAST_A_DIALOG.contains(&name.as_str())) {
         return (500, json!({"ok": false, "error": why}));
     }
+    if let Some(why) = super::super::beside::theirs(&inst, &name, &params).await {
+        return (500, json!({"ok": false, "error": why}));
+    }
     let wiring = state.ext::<Wiring>();
     // ensure_foreground: best effort, not time-bounded.
     for h in wiring.before_dispatch() {

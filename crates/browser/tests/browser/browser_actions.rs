@@ -282,7 +282,7 @@ fn action_list_docs_and_coercion() {
     );
     assert!(!names.iter().any(|n| n == "extract"));
     let full = Registry::browser_use(&[]);
-    assert_eq!(full.names().len(), 24);
+    assert_eq!(full.names().len(), 25);
     assert_eq!(full.names()[10], "extract");
 
     let docs = reg.action_docs();
