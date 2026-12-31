@@ -4047,12 +4047,12 @@ mod tests {
         // A letter alone answers a question, and the keys a control names are it.
         d.0.borrow_mut().nodes[4].keys = "Alt+S".into();
         assert_eq!(h.presses("a", &json!({"action": "key", "keys": "alt+s"}))[0].names, ["Send"]);
-        assert_eq!(h.presses("a", &json!({"action": "type", "text": "s"})), []);
+        assert!(h.presses("a", &json!({"action": "type", "text": "s"})).is_empty());
         d.0.borrow_mut().windows[0].rect = Rect::new(0, 0, 400, 300);
         assert_eq!(h.presses("a", &json!({"action": "type", "text": "s"}))[0].names, ["Send"]);
         d.0.borrow_mut().windows[0].rect = Rect::new(0, 0, 800, 600);
         for quiet in [json!({"action": "key", "keys": "delete"}), json!({"action": "key", "keys": "ctrl+c down"}), json!({"action": "click", "target": "Title"}), json!({"action": "right", "target": "Send"}), json!({"action": "scroll", "target": "Send"}), json!({"action": "state"})] {
-            assert_eq!(h.presses("a", &quiet), [], "{quiet}");
+            assert!(h.presses("a", &quiet).is_empty(), "{quiet}");
         }
         d.0.borrow_mut().windows[0].file = "explorer".into();
         assert!(h.presses("a", &json!({"action": "key", "keys": "delete"}))[0].deletes);
