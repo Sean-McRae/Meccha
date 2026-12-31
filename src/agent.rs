@@ -5364,7 +5364,13 @@ impl Agent {
                                     VISUAL_CHECKS
                                 )),
                             );
-                            if let Some(report) = self.run_visual_check(tx, &job).await {
+                            // What the person writes meanwhile comes first.
+                            let checked = in_time!(self, self.unless_steered(self.run_visual_check(tx, &job)), None);
+                            if checked.is_none() && self.inject_steered_messages(tx) {
+                                heard = None;
+                                continue;
+                            }
+                            if let Some(report) = checked.flatten() {
                                 visual_checks += 1;
                                 let feedback = Message::from_meccha(format!(
                                     "<auto_verify>\nAn independent critic, who did not make this, checked the result against the request and real examples before the person sees it. Its findings, biggest first:\n\n{}\n\nFix what is real and look again; if a finding is wrong, say what you saw that shows it. Do not hand over a result you know falls short: close the gaps or change the way, then give the person the final result.\n</auto_verify>",

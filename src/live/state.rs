@@ -170,6 +170,7 @@ fn now() -> Option<Value> {
         "title": seen.title,
         "trust": seen.trust,
         "listening": crate::tools::listen::now_here(&seen.ctx.session_id),
+        "listening_waits": crate::tools::listen::waits_here(&seen.ctx.session_id),
     }))
 }
 

@@ -597,7 +597,7 @@ impl Mac {
             step("look for the program", || ears.look())?;
             if ears.waits() {
                 // Before anybody is told to start the program.
-                let but = objects();
+                let but = step("list who uses sound", objects);
                 ears.early = Some(Early::new(Tap::on(EARLY, &Whose::AllBut(but.clone()), ears.to.clone())?, but));
             }
         }

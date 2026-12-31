@@ -47,7 +47,7 @@ const faults = [
   ["crates", desk + "order.rs", "const leave = b.reach + 6 + pace * every", "const leave = -b.reach", "meccha-desk", "the_good_is_met_and_the_bad_is_not"],
   ["crates", desk + "hands/play.rs", "            if keys.contains(&key) {\n", "            if keys.is_empty() {\n", "meccha-desk", "the_next_order_takes_over_without_a_gap"],
   ["crates", desk + "hands/play.rs", "p.order.hears(heard);", "p.order.hears(heard.map(|_| Vec::new()));", "meccha-desk", "a_sound_wakes_an_order"],
-  ["crates", desk + "hands.rs", "if again(self)? != pic {", "if again(self)? != pic && false {", "meccha-desk", "what_moves_is_told_with_the_picture"],
+  ["crates", desk + "hands.rs", "if now != pic {", "if now != pic && false {", "meccha-desk", "what_moves_is_told_with_the_picture"],
   ["macos", ears + "mac.rs", "self.odd(now).map(|(from, why)|", "None::<(Instant, &'static str)>.map(|(from, why)|", "meccha-ears", "silence_is_believed_only_where_nothing_plays"],
   ["program", "src/tools/listen.rs", "json!(format!(\"{SOUND_OF}{}\", it.name)));", "json!(it.name.clone()));", "meccha", "sound_is_asked_for_apart_from_the_hands"],
   ["program", "src/tools/registry.rs", "before.now |= now;", "", "meccha", "what_is_worded_when_it_is_read_is_never_old"],

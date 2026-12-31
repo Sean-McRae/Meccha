@@ -303,6 +303,7 @@ function shortcutGroups() {
   const newline = prefs().sendKey === 'mod+enter' ? 'enter' : 'shift+enter';
   add('Writing', 'Send the message', prefs().sendKey === 'mod+enter' ? 'mod+enter' : 'enter');
   add('Writing', 'New line', newline);
+  add('Writing', 'Interrupt and send', 'mod+shift+enter');
   for (const a of everyAction()) if (a.keys) add(/^composer|^mode|^model/.test(a.id) ? 'Writing' : a.group || 'More', a.title, a.keys);
   add('List of chats', 'Move', ['up', 'down']);
   add('List of chats', 'Open', 'enter');

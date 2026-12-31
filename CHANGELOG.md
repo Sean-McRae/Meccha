@@ -17,6 +17,7 @@ All notable changes to Meccha, newest first.
 - **A program that hangs no longer slows Meccha down on macOS.** With one in front, every look at the desktop waited three seconds for it. The answer also no longer claims that such a program waits for an answer: it may only be busy.
 - **Full autonomy for work in programs and the browser.** Switched on by you in `/config`, in the app or with `--autonomy full`, Meccha works there to the end without one question, sending, deleting, sharing and buying included, and uses your mouse in a pause of yours where nothing else works. Commands and files keep the mode you chose. The answer ends with what was done, what is left for you and what it decided; the audit log has each act.
 - **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so.
+- **Listening never holds up the reply.** Where the computer does not open its sound, for example while macOS waits for your answer to its question, the agent reads that after two seconds and goes on. Listening begins by itself once you say yes, and Stop ends the waiting at once.
 
 ### Speed
 - **Your words count the moment you send them.** Write while Meccha thinks, writes or works, and it holds at once and goes on with what you said, not only after the step it was in. What it had thought and written so far is not lost: it is handed back to the model, and a half-written file is kept. A thought is lost only where the server does not show it.
@@ -76,7 +77,6 @@ All notable changes to Meccha, newest first.
 ### Computer
 - **Games that do not wait.** The agent hears at once what moves on the screen, in which color, where and how fast. It can give its hands an order before a game starts, let the order start it, and replace it with a better one while the hands go on. The answer says what came of it: how many were caught, lost or never seen.
 - **Hands that hear.** While the agent listens to a program, an order can act on a beep at once, and knows whether it came from the left or the right. A game that is only heard can be played too.
-- **Listening never holds up the reply.** Where the computer does not open its sound, for example while macOS waits for your answer to its question, the agent reads that after two seconds and goes on. Listening begins by itself once you say yes, and Stop ends the waiting at once.
 - **What comes nearer is told as such.** The answer says what grows and how fast, and an order knows which thing is there first and in how many seconds. While things touch or cover each other it says that this is not known, instead of a wrong number.
 - **An order clicks only what it aims at.** Right before each click Meccha looks once more: at the controls, and at the place itself. If a dialog, a link or an ad came up there in that moment, nothing is pressed and the agent hears of it.
 - **A window whose title is a number, like "2048", is found by it.**

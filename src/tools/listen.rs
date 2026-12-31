@@ -130,6 +130,16 @@ pub fn now_here(session: &str) -> Vec<String> {
     names
 }
 
+/// Those of [`now_here`] of whom nothing is heard yet, because the system has
+/// not opened the sound: macOS may wait for the person's answer.
+pub fn waits_here(session: &str) -> Vec<String> {
+    let mut names = now_here(session);
+    let all = going();
+    let heard: Vec<&Going> = all.iter().flatten().flat_map(|(s, mine)| mine.iter().filter(move |g| s == session || g.helper)).filter(|g| g.listening.is_on() && !g.listening.waits()).collect();
+    names.retain(|name| heard.iter().all(|g| g.name != *name));
+    names
+}
+
 /// Whether this agent wants to be told of something that may still come.
 pub fn awaits(session: &str) -> bool {
     let all = going();
@@ -1247,6 +1257,7 @@ mod tests {
             assert!(!registry::blocking(id), "the turn may end meanwhile");
             assert!(meccha_desk::hands::sounds(id).is_none(), "nothing is heard yet");
             assert_eq!(now(id), ["Some Player"], "the person sees it and can end it");
+            assert!(waits_here(id).contains(&"Some Player".to_string()), "and that nothing is heard yet");
             if begins {
                 answer.send(()).unwrap();
                 let until = Instant::now() + Duration::from_secs(10);
@@ -1256,6 +1267,7 @@ mod tests {
                     told = registry::take_notices(id);
                 }
                 assert!(told.len() == 1 && told[0].contains("Listening to Some Player has begun"), "{told:?}");
+                assert!(!waits_here(id).contains(&"Some Player".to_string()));
                 assert!(registry::blocking(id) && meccha_desk::hands::sounds(id).is_some());
                 stop(id);
             } else {
