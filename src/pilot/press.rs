@@ -690,7 +690,7 @@ impl Guard {
         // The same button may send to somebody else by now.
         let goes = |w: &Pressed| match (&w.sends, &now.sends) {
             (Some(a), Some(b)) if a.to.is_empty() && b.to.is_empty() => !w.first || known_by(&a.title) == known_by(&b.title),
-            (Some(a), Some(b)) => a.to.contains(&b.to) || b.to.contains(&a.to),
+            (Some(a), Some(b)) => !a.to.is_empty() && !b.to.is_empty() && (a.to.contains(&b.to) || b.to.contains(&a.to)),
             _ => true,
         };
         let asked = |e: &str| self.was.iter().all(|look| look.presses.iter().filter(same).any(|w| w.effects.contains(&e) && (e != POSTS || goes(w))));
