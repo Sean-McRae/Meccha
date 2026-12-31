@@ -66,6 +66,9 @@ pub fn hear(cwd: &Path, session: &str, text: &str) {
     let row = Row { ts: chrono::Utc::now().to_rfc3339(), session: session.to_string(), text: super::entries::short(&super::codes::for_another_chat(text), PIECE) };
     let Ok(line) = serde_json::to_string(&row) else { return };
     let path = store(cwd).join(FILE);
+    if super::clear::barred(&path).is_err() {
+        return;
+    }
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(cwd));
     if let Ok(_lock) = crate::config::lock_beside(&path) {
         let _ = crate::durable::append_line(&path, &crate::security::secrets::redact_persisted(&line), false);
@@ -286,6 +289,7 @@ fn keep(own: &Path, global: &Path, line: Line, quote: String, row: &Row) -> Resu
 /// Those were read; what came in meanwhile stays.
 fn done_with(store: &Path, read: &[Row]) -> Result<()> {
     let path = store.join(FILE);
+    super::clear::barred(&path)?;
     let _lock = crate::config::lock_beside(&path)?;
     let left: String = rows(store).iter().filter(|r| !read.contains(r)).filter_map(|r| serde_json::to_string(r).ok()).map(|l| l + "\n").collect();
     crate::durable::write_atomic(&path, left.as_bytes(), Some(0o600))?;

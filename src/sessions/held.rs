@@ -127,6 +127,11 @@ pub(crate) fn elsewhere(log: &Path) -> bool {
     meccha_sys::fs::try_lock(&file).is_err_and(|err| taken(&err))
 }
 
+/// Does anybody work in this session now, this process too?
+pub(crate) fn works(log: &Path) -> bool {
+    lock(&HERE).contains(log) || elsewhere(log)
+}
+
 /// This process works in a session, until this is dropped.
 pub(crate) struct Working {
     log: PathBuf,

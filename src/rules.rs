@@ -18,7 +18,7 @@ use std::sync::Mutex;
 pub const HEADING: &str = "## Still holds (the person's standing wishes, in their exact words)";
 /// How the section opens in a model's reply.
 const REPLY_HEADING: &str = "## Still holds";
-const FILE: &str = "rules.json";
+pub(crate) const FILE: &str = "rules.json";
 /// Longer is a text, not a rule.
 const MAX_RULE: usize = 1_000;
 /// A helper does not wait longer than this for its rules to be named.
@@ -111,6 +111,14 @@ impl Register {
             kept.unread.extend(new.unread);
         }
         known
+    }
+
+    /// The person cleared what this session holds: nothing stands any more,
+    /// and nothing is written before it is opened again.
+    pub fn forget(&self) {
+        *self.file.lock().unwrap() = None;
+        *self.kept.lock().unwrap() = Kept::default();
+        self.said.lock().unwrap().clear();
     }
 
     /// Take over the list of a session this one goes on from.

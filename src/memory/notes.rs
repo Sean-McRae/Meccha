@@ -346,6 +346,9 @@ pub fn guard_write(writer: &Writer<'_>, path: &Path, old: Option<&str>, new: &st
     let Some(mp) = classify(path, writer.config_dir) else {
         return allow(new.to_string(), Vec::new());
     };
+    if let Err(why) = super::clear::barred(path) {
+        return Verdict::Refuse(why.to_string());
+    }
     match mp.kind {
         Kind::Episode | Kind::Register | Kind::Internal | Kind::Inbox => {
             return Verdict::Refuse(format!(

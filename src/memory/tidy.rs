@@ -224,7 +224,7 @@ impl Compared {
 
     fn add(&mut self, pairs: impl Iterator<Item = String>) {
         let new: Vec<String> = pairs.filter(|key| self.pairs.insert(key.clone())).collect();
-        if !new.is_empty() {
+        if !new.is_empty() && super::clear::barred(&self.file).is_ok() {
             let _ = crate::durable::append_line(&self.file, &new.join("\n"), false);
         }
     }

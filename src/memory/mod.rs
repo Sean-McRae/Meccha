@@ -27,6 +27,7 @@
 //! (`verify`).
 
 pub mod asked;
+pub mod clear;
 pub mod codemap;
 pub mod codes;
 pub mod consolidate;
@@ -855,6 +856,7 @@ pub(crate) fn read(path: &Path) -> Option<String> {
 /// Write a file atomically (temp file in the same directory, then
 /// rename), creating parent directories.
 pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    clear::barred(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -868,6 +870,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// lines don't interleave).
 pub(crate) fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
+    clear::barred(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

@@ -304,24 +304,59 @@ pub struct Entry {
     pub source: String,
     /// The file it lives in.
     pub path: PathBuf,
+    /// Every folder has it; the tally is this folder's alone.
+    pub everywhere: bool,
     pub tally: Tally,
 }
 
-/// The project's skill files.
-pub fn project_skills(cwd: &Path) -> Vec<(String, PathBuf)> {
-    let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(crate::evolve::skills_root(cwd))
+impl Entry {
+    /// One folder does not decide over what others use too.
+    pub fn suggests_removal(&self) -> bool {
+        !self.everywhere && self.tally.suggests_removal()
+    }
+}
+
+/// A skill in a file of its own, by the name of its folder.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SkillFile {
+    pub everywhere: bool,
+    pub name: String,
+    pub path: PathBuf,
+}
+
+fn skills_in(root: &Path, everywhere: bool) -> Vec<SkillFile> {
+    let mut out: Vec<SkillFile> = std::fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
-        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path().join("SKILL.md")))
-        .filter(|(_, path)| path.is_file())
+        .map(|e| SkillFile { everywhere, name: e.file_name().to_string_lossy().to_string(), path: e.path().join("SKILL.md") })
+        .filter(|skill| skill.path.is_file())
         .collect();
     out.sort();
     out
 }
 
+/// The project's skill files.
+pub fn project_skills(cwd: &Path) -> Vec<SkillFile> {
+    skills_in(&crate::evolve::skills_root(cwd), false)
+}
+
+/// Those every folder has.
+pub fn shared_skills(config_dir: &Path) -> Vec<SkillFile> {
+    skills_in(&config_dir.join("skills"), true)
+}
+
+/// All that a session in `cwd` has. In the home folder the two are one.
+pub fn skills(config_dir: &Path, cwd: &Path) -> Vec<SkillFile> {
+    let mut out = project_skills(cwd);
+    let shared = shared_skills(config_dir);
+    out.retain(|skill| !shared.iter().any(|s| s.path == skill.path));
+    out.extend(shared);
+    out
+}
+
 /// Every lesson, learning and skill, and the notes with a record.
-pub fn entries(cwd: &Path, skills: &[(String, PathBuf)]) -> Vec<Entry> {
+pub fn entries(cwd: &Path, skills: &[SkillFile]) -> Vec<Entry> {
     let root = super::project_root(cwd);
     let mut tallies = tallies(&turns(&root));
     let mut take = |id: &str| tallies.remove(id).unwrap_or_default();
@@ -335,17 +370,22 @@ pub fn entries(cwd: &Path, skills: &[(String, PathBuf)]) -> Vec<Entry> {
     for (_, lesson) in crate::evolve::feedback_rows(cwd) {
         let id = lesson_id(&lesson.lesson);
         let source = recorded.get(&id).cloned().unwrap_or_else(|| lesson.created_at.get(..10).unwrap_or("undated").to_string());
-        out.push(Entry { tally: take(&id), id, name: lesson.lesson, source, path: crate::evolve::feedback_path(cwd) });
+        out.push(Entry { tally: take(&id), id, name: lesson.lesson, source, path: crate::evolve::feedback_path(cwd), everywhere: false });
     }
     let learnings = root.join(super::consolidate::LEARNINGS);
     for (id, name, source) in super::read(&learnings).unwrap_or_default().lines().filter_map(learning_row) {
-        out.push(Entry { tally: take(&id), id, name, source, path: learnings.clone() });
+        out.push(Entry { tally: take(&id), id, name, source, path: learnings.clone(), everywhere: false });
     }
-    for (name, path) in skills {
+    for SkillFile { everywhere, name, path } in skills {
         let Some(text) = super::read(path) else { continue };
-        let id = file_id("skill", name, &text);
-        let source = notes::parse_list(&field(&text, "derived_from")).join(", ");
-        out.push(Entry { tally: take(&id), id, name: name.clone(), source: if source.is_empty() { "written by hand".into() } else { source }, path: path.clone() });
+        // Its record goes by the name it is opened by.
+        let name = crate::context::skill_at(path).map_or_else(|| name.clone(), |s| s.name);
+        let id = file_id("skill", &name, &text);
+        let source = match notes::parse_list(&field(&text, "derived_from")).join(", ") {
+            none if none.is_empty() => crate::skill_record::made(path).map_or("written by hand".to_string(), |m| format!("Meccha's own work, {}", m.since.get(..10).unwrap_or("undated"))),
+            events => events,
+        };
+        out.push(Entry { tally: take(&id), id, name, source, path: path.clone(), everywhere: *everywhere });
     }
     for rel in notes::note_states(&root, Scope::Project).into_keys() {
         let Some(text) = super::read(&root.join(&rel)) else { continue };
@@ -353,7 +393,7 @@ pub fn entries(cwd: &Path, skills: &[(String, PathBuf)]) -> Vec<Entry> {
         let tally = take(&id);
         if tally.cited() > 0 {
             let source = notes::parse_list(&field(&text, "derived_from")).join(", ");
-            out.push(Entry { tally, id, name: rel.clone(), source: if source.is_empty() { field(&text, "updated") } else { source }, path: root.join(&rel) });
+            out.push(Entry { tally, id, name: rel.clone(), source: if source.is_empty() { field(&text, "updated") } else { source }, path: root.join(&rel), everywhere: false });
         }
     }
     out
@@ -363,17 +403,22 @@ pub const COARSE: &str = "Coarse: every entry in context shares the turn's resul
 
 /// `/memory credit`: every entry with its id, source and record, the
 /// suggested ones first.
-pub fn report(cwd: &Path, skills: &[(String, PathBuf)]) -> Option<String> {
+pub fn report(cwd: &Path, skills: &[SkillFile]) -> Option<String> {
     let mut all = entries(cwd, skills);
     if all.is_empty() {
         return None;
     }
-    all.sort_by_key(|e| (!e.tally.suggests_removal(), std::cmp::Reverse(e.tally.cited())));
+    all.sort_by_key(|e| (!e.suggests_removal(), std::cmp::Reverse(e.tally.cited())));
     let rows: Vec<String> = all
         .iter()
         .map(|e| {
-            let mark = if e.tally.suggests_removal() { "consider removing · " } else { "" };
-            format!("- {mark}{} · {} · {} · from {}", e.id, crate::tools::truncate_text(&e.name, 100), e.tally.line(), e.source)
+            let mark = match (e.tally.suggests_removal(), e.everywhere) {
+                (true, true) => "went worse with it here · ",
+                (true, false) => "consider removing · ",
+                _ => "",
+            };
+            let reach = if e.everywhere { "in every folder · " } else { "" };
+            format!("- {mark}{} · {} · {reach}{} · from {}", e.id, crate::tools::truncate_text(&e.name, 100), e.tally.line(), e.source)
         })
         .collect();
     Some(format!("Lessons, skills and notes in context when checks settled:\n{}", rows.join("\n")))
@@ -388,7 +433,7 @@ pub fn suggestions(cwd: &Path, since: chrono::DateTime<chrono::Utc>) -> Vec<Stri
     let used: BTreeSet<&str> = turns.iter().filter(|t| chrono::DateTime::parse_from_rfc3339(&t.ts).is_ok_and(|at| at > since)).flat_map(|t| t.entries.iter().map(String::as_str)).collect();
     entries(cwd, &project_skills(cwd))
         .into_iter()
-        .filter(|e| e.tally.suggests_removal() && used.contains(e.id.as_str()))
+        .filter(|e| e.suggests_removal() && used.contains(e.id.as_str()))
         .map(|e| format!("Consider removing {} \"{}\": {} (see /memory credit)", e.id, crate::tools::truncate_text(&e.name, 100), e.tally.line()))
         .collect()
 }
