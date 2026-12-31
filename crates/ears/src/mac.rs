@@ -100,6 +100,9 @@ const INT: isize = 9;
 /// programs that are new.
 const MOMENT: Duration = Duration::from_millis(30);
 const LOOK: Duration = Duration::from_secs(1);
+/// A tap gives silence too, a hundred times a second: one that gives nothing
+/// for so long has died and is made again.
+const STILL: Duration = Duration::from_millis(700);
 /// The tap on everything, beside the numbers of the processes.
 const ALL: u32 = 0;
 /// No sound: a program has begun or ended to use sound.
@@ -352,6 +355,8 @@ struct Tap {
     device: u32,
     id: Ptr,
     feed: *mut Feed,
+    /// When it last gave something, be it silence.
+    last: Instant,
 }
 
 impl Drop for Tap {
@@ -399,7 +404,7 @@ impl Tap {
         if description.0.is_null() {
             return Err(OLD.into());
         }
-        let mut made = Tap { tap: 0, device: 0, id: null(), feed: Box::into_raw(Box::new(Feed { key, rate: 48_000, to })) };
+        let mut made = Tap { tap: 0, device: 0, id: null(), last: Instant::now(), feed: Box::into_raw(Box::new(Feed { key, rate: 48_000, to })) };
         // SAFETY: pointers valid for the call.
         check(unsafe { create(description.0, &mut made.tap) })?;
         let uid = string(made.tap, b"tuid").ok_or("macOS made a tap without a name")?;
@@ -415,7 +420,8 @@ impl Tap {
             ("name", Cf::string("Meccha hears")),
             ("private", Cf::truth(true)),
             ("stacked", Cf::truth(false)),
-            ("tapautostart", Cf::truth(true)),
+            // Not only when something plays: that comes half a second late.
+            ("tapautostart", Cf::truth(false)),
             ("subdevices", Cf::array(&[])),
             ("taps", Cf::array(&[Cf::dictionary(&[("uid", Cf::string(&uid)), ("drift", Cf::truth(true))])])),
         ]);
@@ -425,6 +431,8 @@ impl Tap {
             check(AudioDeviceCreateIOProcID(made.device, deliver, made.feed.cast(), &mut made.id))?;
             check(AudioDeviceStart(made.device, made.id))?;
         }
+        // The person may have taken their time to answer macOS.
+        made.last = Instant::now();
         Ok(made)
     }
 }
@@ -467,12 +475,19 @@ impl Mac {
         self.looked = Instant::now();
         let players = players();
         self.plays = players.iter().any(|(o, _, playing)| *playing && (self.taps.contains_key(o) || self.taps.contains_key(&ALL)));
+        let mixer = &mut self.mixer;
+        let before = self.taps.len();
+        self.taps.retain(|o, tap| tap.last.elapsed() < STILL || { mixer.remove(*o as u64); false });
+        let died = self.taps.len() < before;
         if self.target == Target::Everything {
+            if died {
+                self.taps.insert(ALL, Tap::on(ALL, None, self.to.clone())?);
+            }
             return Ok(());
         }
         // Only when one is new or gone is it worth asking who they are.
         let known = |o: &u32| self.taps.contains_key(o);
-        if self.open.is_some() && players.iter().all(|(o, _, _)| known(o)) && self.taps.len() == players.len() {
+        if self.open.is_some() && !died && players.iter().all(|(o, _, _)| known(o)) && self.taps.len() == players.len() {
             return Ok(());
         }
         let all = processes();
@@ -482,7 +497,12 @@ impl Mac {
         self.taps.retain(|o, _| ours.contains(o) || { mixer.remove(*o as u64); false });
         for object in &ours {
             if !self.taps.contains_key(object) {
-                self.taps.insert(*object, Tap::on(*object, Some(&[*object]), self.to.clone())?);
+                match Tap::on(*object, Some(&[*object]), self.to.clone()) {
+                    Ok(tap) => drop(self.taps.insert(*object, tap)),
+                    // It may just have ended.
+                    Err(why) if self::players().iter().any(|(o, ..)| o == object) => return Err(why),
+                    Err(_) => {}
+                }
             }
         }
         self.open = Some(!ours.is_empty());
@@ -499,7 +519,8 @@ impl Played for Mac {
         let mut news = false;
         while let Some((key, rate, channels, sound)) = next {
             news |= key == NEWS;
-            if self.taps.contains_key(&key) {
+            if let Some(tap) = self.taps.get_mut(&key) {
+                tap.last = Instant::now();
                 self.sounded |= sound.iter().any(|s| *s != 0.0);
                 self.mixer.add(key as u64, rate, channels, &sound, self.began.elapsed());
             }
