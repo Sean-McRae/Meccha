@@ -672,6 +672,11 @@ impl Hands {
             let nodes = self.desk.tree(p.window.id, MOST)?.nodes;
             p.fence.add(began.elapsed().as_secs_f64() * 1_000.0);
             if let Some(n) = nodes.iter().find(|n| ordinary(n) && n.rect.holds(dx, dy)) {
+                // It aimed at something else, and that is not there: then the
+                // order is right and goes on.
+                if !self.aim(p, &mut what)? {
+                    return Ok(());
+                }
                 return Err(format!("its click at {x:.0}, {y:.0} would have pressed {}. An order is only for what moves in a picture: give it the region of the game, and press such a control yourself with click", called(n)));
             }
             // The person's own mouse reaches whatever lies on top.
@@ -679,20 +684,8 @@ impl Hands {
                 return Err(format!("another window lies where it would have clicked, at {x:.0}, {y:.0}"));
             }
             // Last of all, for it shows first: is what it aims at still there?
-            let began = Instant::now();
-            let place = p.order.around(x, y).meet(&p.inner);
-            let fresh = self.again(p, place)?;
-            let aimed = p.order.aims(x, y, place, &fresh);
-            p.aim.add(began.elapsed().as_secs_f64() * 1_000.0);
-            match aimed {
-                Ok((x, y)) => what = Do::Click(x, y),
-                Err(why) => {
-                    p.back += 1;
-                    if p.back == 1 {
-                        p.order.says(format!("its click at {x:.0}, {y:.0} was not made: {why}. It may be a control: look at it and decide"));
-                    }
-                    return Ok(());
-                }
+            if !self.aim(p, &mut what)? {
+                return Ok(());
             }
         }
         // A control may have the keyboard now.
@@ -755,6 +748,27 @@ impl Hands {
         }
         p.vain.get_or_insert(now);
         Ok(())
+    }
+
+    /// Whether what a click goes to is there still; it goes along with that.
+    fn aim(&mut self, p: &mut Playing, what: &mut Do) -> Result<bool> {
+        let Do::Click(x, y) = *what else { return Ok(true) };
+        let began = Instant::now();
+        let place = p.order.around(x, y).meet(&p.inner);
+        let fresh = self.again(p, place)?;
+        let aimed = p.order.aims(x, y, place, &fresh);
+        p.aim.add(began.elapsed().as_secs_f64() * 1_000.0);
+        match aimed {
+            Ok((x, y)) => *what = Do::Click(x, y),
+            Err(why) => {
+                p.back += 1;
+                if p.back == 1 {
+                    p.order.says(format!("its click at {x:.0}, {y:.0} was not made: {why}. It may be a control: look at it and decide"));
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// A place of the order's picture as it is at this moment.

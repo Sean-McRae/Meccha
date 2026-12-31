@@ -413,8 +413,18 @@ const FLICKER: f64 = 0.1;
 /// What came up less than so long ago may be a control the program has not yet
 /// told of.
 const SETTLED: f64 = 0.3;
+/// So long after it came a thing may still be drawn bit by bit.
+const DRAWN: f64 = 0.05;
 /// As far as a thing may go from the picture to the click.
 const AROUND: i32 = 48;
+
+/// Since when a thing is as it is: it has just come, it became all at once as
+/// it never was before, or neither.
+enum Age {
+    New,
+    Strange,
+    Known,
+}
 
 struct World {
     now: Picture,
@@ -685,19 +695,24 @@ impl World {
     }
 
     /// The thing at a place in this picture, of those it named or found: its
-    /// look, how it is, whether it is as it never was before, and its name.
-    fn aimed(&self, x: f64, y: f64) -> Option<(&Look, Found, bool, &str)> {
+    /// look, how it is, since when, and its name.
+    fn aimed(&self, x: f64, y: f64) -> Option<(&Look, Found, Age, &str)> {
         let here = |f: &Found| Rect::new(f.rect.x - 1, f.rect.y - 1, f.rect.w + 2, f.rect.h + 2).holds(x as i32, y as i32);
-        let mut all: Vec<(&Look, Found, bool, &str)> = Vec::new();
+        let mut all: Vec<(&Look, Found, Age, &str)> = Vec::new();
+        let age = |track: &Track, size: &Size| match track.front() {
+            Some(first) if self.t - first.0 < DRAWN => Age::New,
+            _ if self.strange(size) => Age::Strange,
+            _ => Age::Known,
+        };
         for n in &self.named {
             let name = n.name.as_str();
             if n.many {
-                all.extend(n.all.iter().filter(|i| i.seen == self.t).map(|i| (&n.look, i.at, self.strange(&i.size), name)));
+                all.extend(n.all.iter().filter(|i| i.seen == self.t).map(|i| (&n.look, i.at, age(&i.track, &i.size), name)));
             } else if let Some(at) = n.at {
-                all.push((&n.look, at, self.strange(&n.size), name));
+                all.push((&n.look, at, age(&n.track, &n.size), name));
             }
         }
-        all.extend(self.given.iter().map(|(look, f)| (look, *f, false, "what it found")));
+        all.extend(self.given.iter().map(|(look, f)| (look, *f, Age::Known, "what it found")));
         all.into_iter().filter(|a| here(&a.1)).min_by_key(|a| a.1.rect.area())
     }
 
@@ -1102,11 +1117,13 @@ impl Order {
             let all = search(fresh, look, whole(fresh), 6, 2);
             all.into_iter().map(|f| Found { rect: Rect::new(f.rect.x + area.x, f.rect.y + area.y, f.rect.w, f.rect.h), ..f }).collect()
         };
-        if let Some((look, f, strange, name)) = w.aimed(x, y) {
+        if let Some((look, f, age, name)) = w.aimed(x, y) {
             let far = |o: &Found| (middle(&o.rect).0 - middle(&f.rect).0).hypot(middle(&o.rect).1 - middle(&f.rect).1);
-            let now = there(look).into_iter().filter(|o| like(of(o), of(&f))).min_by(|a, b| far(a).total_cmp(&far(b)));
+            // What has only just come may have been drawn in part so far.
+            let whole = |o: &Found| matches!(age, Age::New) && (f.n..=f.n * 4).contains(&o.n) && o.rect.meet(&f.rect).area() * 10 >= f.rect.area() * 9;
+            let now = there(look).into_iter().filter(|o| like(of(o), of(&f)) || whole(o)).min_by(|a, b| far(a).total_cmp(&far(b)));
             let Some(now) = now.filter(|o| far(o) <= AROUND as f64) else { return Err(format!("{name} is no longer there as it was: something else has come up")) };
-            if strange {
+            if matches!(age, Age::Strange) {
                 return Err(format!("{name} is not as it was a moment ago ({}x{} now): something else may lie there", f.rect.w, f.rect.h));
             }
             return Ok((x + middle(&now.rect).0 - middle(&f.rect).0, y + middle(&now.rect).1 - middle(&f.rect).1));
@@ -1482,6 +1499,12 @@ mod tests {
         let c = o.step(there.clone(), 0.0);
         let [Do::Click(x, y)] = c.wants[..] else { panic!("{c:?}") };
         assert_eq!(now(&o, x, y, &there), Ok((x, y)));
+        // It was drawn only by half when it was decided on.
+        let half = scene(&|p| { disc(p, 200, 100, 18, orange); paint(p, Rect::new(170, 100, 60, 30), [255, 255, 255]) });
+        let c = clicks("if (disc[0]) click(disc[0])");
+        let half = c.step(half, 0.0);
+        let [Do::Click(a, b)] = half.wants[..] else { panic!("{half:?}") };
+        assert_eq!(now(&c, a, b, &there), Ok((x, y)));
         // It went on a little: the click goes with it.
         assert_eq!(now(&o, x, y, &scene(&|p| disc(p, 205, 103, 18, orange))), Ok((x + 5.0, y + 3.0)));
         let gone: [&dyn Fn(&mut Picture); 4] = [

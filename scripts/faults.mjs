@@ -38,7 +38,7 @@ const faults = [
   ["crates", desk + "order.rs", "if w.named.iter().any(|n| n.must && n.seen.is_none()) {", "if false {", "meccha-desk", "the_code_waits_for_what_it_names"],
   ["crates", desk + "hands/play.rs", "if let Some(n) = nodes.iter().find(|n| ordinary(n)", "if let Some(n) = nodes.iter().take(0).find(|n| ordinary(n)", "meccha-desk", "a_button_that_comes_up_under_the_aim_is_not_pressed"],
   ["crates", desk + "hands/play.rs", "match aimed {", "match Ok::<_, String>((x, y)).or(aimed) {", "meccha-desk", "a_button_that_comes_up_under_the_aim_is_not_pressed"],
-  ["crates", desk + "order.rs", "if strange {", "if false {", "meccha-desk", "a_click_goes_only_to_what_it_aims_at"],
+  ["crates", desk + "order.rs", "if matches!(age, Age::Strange) {", "if false {", "meccha-desk", "a_click_goes_only_to_what_it_aims_at"],
   ["crates", desk + "order.rs", "w.before.front().map(|b| &b.1)", "w.before.back().map(|b| &b.1)", "meccha-desk", "a_click_goes_only_to_what_it_aims_at"],
   ["crates", desk + "order.rs", "if (to <= 0) continue;", "", "meccha-desk", "who_reaches_me_first_and_when"],
   ["crates", desk + "order.rs", "What::Starts { .. } | What::Moves { .. })", "What::Moves { .. })", "meccha-desk", "a_sound_is_heard_once"],

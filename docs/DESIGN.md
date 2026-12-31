@@ -4972,7 +4972,8 @@ command to run; never ask for secrets in chat.
   then; any other place has to look as it did 0.3 s ago, but for what was named and has come there. A thing that became
   another size all at once, as it never was before, is not clicked for that
   long. What does not hold is not pressed, and the model hears of it at once.
-  Nobody can tell a button that looks just like the thing, or one that is drawn
+  What has only just come may have been drawn in part: it may still become
+  whole. Nobody can tell a button that looks just like the thing, or one that is drawn
   in the very frame of the press.
   `region` keeps the window's frame and letters out of what it sees.
 - What comes straight on goes nowhere in a picture, it grows: `grow` is the part
