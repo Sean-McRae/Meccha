@@ -67,7 +67,7 @@ pub(super) enum At<'a> {
 
 /// A window as it is right now, without giving its controls indexes.
 pub(super) struct Seen {
-    view: View,
+    pub(super) view: View,
     nodes: Vec<Node>,
 }
 

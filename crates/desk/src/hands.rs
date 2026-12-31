@@ -27,6 +27,7 @@ mod same;
 pub use play::{events, Event};
 pub use press::{judged_by, Press};
 use press::At;
+use same::ONE_MOMENT;
 
 /// Characters of a whole window, of a new one, of what changed.
 const WHOLE: usize = 16_000;
@@ -340,6 +341,8 @@ pub struct Hands {
     wrote: Option<(u64, String)>,
     /// The windows in which something always moves.
     lively: HashSet<u64>,
+    /// The window went on while it was last read.
+    went: bool,
     /// The order that runs, or the last one until it is told what came of it.
     playing: Option<play::Playing>,
 }
@@ -591,7 +594,7 @@ fn is_document(name: &str) -> bool {
 
 impl Hands {
     pub fn new(desk: Box<dyn Desk>) -> Hands {
-        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, wrote: None, lively: HashSet::new(), playing: None }
+        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, wrote: None, lively: HashSet::new(), went: false, playing: None }
     }
 
     pub fn desk(&mut self) -> &mut dyn Desk {
@@ -715,7 +718,9 @@ impl Hands {
             return Err(format!("{} is Meccha itself or the terminal it runs in: it is not worked in from here", w.program));
         }
         let popups: Vec<u64> = self.desk.windows()?.iter().filter(|p| p.popup && p.pid == w.pid && p.id != w.id).map(|p| p.id).collect();
-        let main = self.desk.tree(w.id, MOST)?;
+        let began = Instant::now();
+        let mut main = self.desk.tree(w.id, MOST)?;
+        self.went = began.elapsed() > ONE_MOMENT && self.of_one_moment(&mut main.nodes)?;
         let mut had: HashSet<String> = main.nodes.iter().map(|n| n.id.clone()).collect();
         let mut tree = Tree { nodes: Vec::new(), cut: main.cut };
         for p in popups {
@@ -1896,7 +1901,7 @@ impl Hands {
         };
         let Some(line) = place.line.clone() else {
             let (x, y) = self.reach(run, &mut place)?;
-            let (what, known) = self.lies_at(&run.ask.session, &place.window, x, y);
+            let (what, known) = self.lies_now(run, &place.window, x, y)?;
             if button == Button::Left {
                 self.pressing_seen(run, &place.window, step, At::Point(x, y), true, known)?;
             }
@@ -1905,8 +1910,8 @@ impl Hands {
                     run.surprised = true;
                     return Err(format!("the window went on since the picture you saw: at that place is {} now. Nothing was pressed. Take the one you mean by its [index], or by the new picture", self.brief(l)));
                 }
-                if l.alike {
-                    self.yet(run, &place.window, l)?;
+                if l.alike && !self.yet(run, &place.window, l)?.lies(x, y) {
+                    return Err(MOVED.into());
                 }
             }
             self.click_at(run, x, y, button, times, &with)?;
@@ -3916,6 +3921,8 @@ mod tests {
         rolled: i32,
         /// A window that comes up when the list was asked for this often.
         late: Option<(usize, Window)>,
+        /// What a slow reading gives: the rows of several moments.
+        torn: Option<Vec<Node>>,
     }
 
     #[derive(Clone, Default)]
@@ -3939,6 +3946,10 @@ mod tests {
             Ok(s.windows.clone())
         }
         fn tree(&mut self, window: u64, _: usize) -> Result<Tree> {
+            if let Some(nodes) = self.0.borrow().torn.clone().filter(|_| window == 1) {
+                std::thread::sleep(ONE_MOMENT * 2);
+                return Ok(Tree { nodes, cut: false });
+            }
             Ok(Tree { nodes: if window == 1 { self.0.borrow().nodes.clone() } else { vec![] }, cut: false })
         }
         fn node(&mut self, id: &str) -> Result<Option<Node>> {
@@ -4239,6 +4250,25 @@ mod tests {
             assert!(r.error && r.text.contains("(Request 39) is gone") && r.text.contains("Request 41"), "{}", r.text);
             assert_eq!(d.0.borrow().acts.len(), before);
         }
+    }
+
+    #[test]
+    fn a_window_that_moves_while_it_is_read_is_read_as_it_is() {
+        let (mut h, d) = desk();
+        requests(&d, &[39, 38, 37], true);
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        // Its row was still on its way when it was read, so that nothing
+        // seemed to be where the button is.
+        let mut torn = d.0.borrow().nodes.clone();
+        torn.iter_mut().filter(|n| n.id.ends_with("38")).for_each(|n| n.rect.y -= 25);
+        d.0.borrow_mut().torn = Some(torn);
+        let r = call(&mut h, json!({"action": "click", "x": 240, "y": 240}));
+        assert!(!r.error && r.text.contains("\"Accept\" (Request 38)"), "{}", r.text);
+        // A gap in a window that rests is a place like any other.
+        d.0.borrow_mut().torn = None;
+        d.0.borrow_mut().nodes.retain(|n| n.id != "b38");
+        let r = call(&mut h, json!({"action": "click", "x": 240, "y": 240}));
+        assert!(!r.error && r.text.contains("no control has a name"), "{}", r.text);
     }
 
     #[test]

@@ -42,7 +42,62 @@ pub(super) fn resolve(l: &Line, view: &View) -> Option<Line> {
     (!row && others.is_empty() && !l.alike || mine).then(|| (*own).clone())
 }
 
+/// What takes longer to read may be of several moments.
+pub(super) const ONE_MOMENT: Duration = Duration::from_millis(50);
+
+impl Node {
+    /// Whether it is there, as far as it says where it is.
+    pub(super) fn lies(&self, x: i32, y: i32) -> bool {
+        self.rect.empty() || self.rect.holds(x, y)
+    }
+}
+
 impl Hands {
+    /// A window that goes on while it is read gives its upper rows as they
+    /// were and its lower ones as they are, and between them a place where
+    /// nothing seems to be. A few are asked again; when they have moved, all
+    /// that are in view are, each by itself, which takes less time.
+    pub(super) fn of_one_moment(&mut self, nodes: &mut [Node]) -> Result<bool> {
+        let seen: Vec<usize> = (0..nodes.len()).filter(|i| !nodes[*i].away && !nodes[*i].rect.empty()).collect();
+        let mut went = false;
+        for _ in 0..3 {
+            let mut other = false;
+            for i in seen.iter().step_by((seen.len() / 12).max(1)) {
+                other |= self.desk.node(&nodes[*i].id)?.is_some_and(|n| n.rect != nodes[*i].rect);
+            }
+            if !other {
+                break;
+            }
+            went = true;
+            for i in &seen {
+                if let Some(n) = self.desk.node(&nodes[*i].id)? {
+                    nodes[*i] = Node { depth: nodes[*i].depth, ..n };
+                }
+            }
+        }
+        Ok(went)
+    }
+
+    /// The control at a place right now. A window that moves is read until
+    /// it is certain what lies there: a button that is just on its way must
+    /// not pass for a place where nothing is.
+    pub(super) fn lies_now(&mut self, run: &mut Run, w: &Window, x: i32, y: i32) -> Result<(Option<Line>, Option<Seen>)> {
+        let session = run.ask.session.clone();
+        for _ in 0..4 {
+            let (line, seen) = self.lies_at(&session, w, x, y);
+            let near = |l: &Line| l.alike && Rect::new(l.rect.x, l.rect.y - l.rect.h, l.rect.w, l.rect.h * 3).holds(x, y);
+            let sure = match &line {
+                Some(l) if l.alike => self.desk.node(&l.node)?.is_none_or(|n| n.lies(x, y)),
+                _ => !self.went || !seen.as_ref().is_some_and(|s| s.view.lines.iter().any(near)),
+            };
+            if sure {
+                return Ok((line, seen));
+            }
+            self.pause(run, 15)?;
+        }
+        Err(RESTLESS.into())
+    }
+
     /// A control as it is now, if it still stands where it stood. None: it or
     /// what stands with it has become another, and the window has to be read.
     pub(super) fn stands(&mut self, l: &Line) -> Result<Option<Node>> {
