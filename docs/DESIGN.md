@@ -4960,14 +4960,25 @@ command to run; never ask for secrets in chat.
   answer says what came of each kind of thing (`fish: 12 came, 11 went at
   basket`), never what that is worth. `gather` meets what the model calls good
   and keeps clear of what it calls bad.
-- An order may click anywhere in its place but on a control: each click is
-  looked up where it goes, and one that would press a button ends the order.
+- An order may click anywhere in its place but on a control: the controls are
+  read anew for each click, after the picture it was decided on, and one that
+  would press a button, a link, a menu or the window's own frame ends the
+  order, also when that came up under the aim just then or has no name. With
+  the person's mouse another window lying there ends it too.
   `region` keeps the window's frame and letters out of what it sees.
 - What comes straight on goes nowhere in a picture, it grows: `grow` is the part
   of its size it gains in a second, and at an even pace it is there after
   1 / `grow`, however large it looks. `first(list, me)` and `first(list)` say
   which one is there first, with the seconds until then and until it is past,
-  counted from when a key pressed now takes effect.
+  counted from when a key pressed now takes effect. One over the size of what
+  comes at an even pace falls evenly; a size that does not follow that, or that
+  was seen while the thing touches another, is partly covered or lies at the
+  edge of the place, says nothing: then `grow`, `in` and `out` are missing and
+  the answer says "not known". Such a one is ranked by its size beside the
+  others. A size that changed only because something moved away from in front
+  of it made small discs far off look close, and cost more than it gave.
+- The code runs once everything with a plain name has been seen, so it need not
+  ask whether a thing is there. `name?` and `name*` it has to ask about.
   In a list each keeps its `id`, so that an order does a thing once.
 - While `listen` is on, an order hears what `tell` would tell, by the same
   words and with its side, at once and not at the next picture. An order that

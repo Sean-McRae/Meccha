@@ -34,9 +34,9 @@ static KINDS: [Kind; 4] = [
         order: || {
             json!({"order": "fall through the rings, keep clear of the red discs", "keys": "left right up down",
             "see": {"me": "teal", "ring*": "orange", "disc*": "red"},
-            "code": "const r = first(ring), d = first(disc);
-if (d && (!r || d.in < r.in)) { away(me, d, 'left', 'right'); away(me, d, 'up', 'down'); }
-else { follow(me, r, 'left', 'right'); follow(me, r, 'up', 'down'); }"})
+            "code": "const n = first([...ring, ...disc]);
+if (n && n.name === 'disc') { away(me, n, 'left', 'right'); away(me, n, 'up', 'down'); }
+else { follow(me, n, 'left', 'right'); follow(me, n, 'up', 'down'); }"})
         },
         good: |s| s[0] >= 0.85 * (s[0] + s[1]) && s[2] <= 1.0,
     },
@@ -60,12 +60,12 @@ else { follow(me, r, 'left', 'right'); follow(me, r, 'up', 'down'); }"})
     },
     Kind {
         name: "ears",
-        says: "right, wrong, too late",
+        says: "right, wrong, too late, ms from the beep to the key, at worst",
         order: || {
             json!({"order": "press the arrow of the side the beep comes from", "keys": "left right", "see": {},
             "code": "if (heard('left')) press('left'); if (heard('right')) press('right');"})
         },
-        good: |s| s[0] >= 18.0,
+        good: |s| s[0] >= 18.0 && s[3] < 250.0,
     },
 ];
 
@@ -264,6 +264,99 @@ fn five_kinds_in_a_window() {
         let app = run("python3", &[file("five.py"), kind.into(), out.to_string_lossy().into_owned()]);
         (app, Box::new(move || serde_json::from_str(&std::fs::read_to_string(&out).ok()?).ok()))
     });
+}
+
+/// The same games by how large things look and by `first`, in turn: whether a
+/// difference is more than chance, and what happened at each miss.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_rings_five_times_in_turn() {
+    if !asked() || std::env::var_os("MECCHA_DESK_TURNS").is_none() {
+        return;
+    }
+    const BY_SIZE: &str = "const near = (l) => [...l].sort((a, b) => b.w - a.w)[0], r = near(ring), d = near(disc), n = d && (!r || d.w > r.w) ? d : r;
+if (n && n.name === 'disc') { away(me, n, 'left', 'right'); away(me, n, 'up', 'down'); }
+else { follow(me, n, 'left', 'right'); follow(me, n, 'up', 'down'); }";
+    const TOLD: &str = "\nconst it = n ? n.name + n.id : 'none'; if (it !== state.it || t - state.at > 0.4) { state.it = it; state.at = t; log('goes by', it, n ? `${Math.round(n.x - me.x)},${Math.round(n.y - me.y)} ${n.w}x${n.h} grow ${n.grow}` : '', '| rings', ring.map((r) => `${r.id}:${Math.round(r.x - me.x)},${Math.round(r.y - me.y)} ${r.w}x${r.h}`).join(' ')); }";
+    let first = (KINDS[0].order)()["code"].as_str().unwrap().to_string();
+    let mut sums = [[0.0; 3]; 2];
+    for seed in 1..=5 {
+        for (which, code) in [BY_SIZE, first.as_str()].into_iter().enumerate() {
+            let out = std::env::temp_dir().join(format!("desk-turns-{seed}-{which}-{}.json", std::process::id()));
+            let app = run("python3", &[file("five.py"), "rings".into(), out.to_string_lossy().into_owned(), seed.to_string()]);
+            call("model", json!({"action": "wait", "window": TITLE, "seconds": 60}));
+            std::thread::sleep(Duration::from_millis(800));
+            let place = call("model", json!({"action": "screenshot", "window": TITLE})).shown.picture.as_ref().and_then(field);
+            let mut o = (KINDS[0].order)();
+            (o["action"], o["window"], o["region"], o["start"], o["code"]) = (json!("play"), json!(TITLE), place.into(), json!("space"), json!(format!("{code}{TOLD}")));
+            let (mut r, end, mut log) = (call("model", o), Instant::now() + Duration::from_secs(90), Vec::new());
+            let score = loop {
+                log.extend(r.text.lines().filter(|l| l.contains(" goes by ")).map(|l| l.trim().to_string()));
+                let score = std::fs::read_to_string(&out).ok().and_then(|s| serde_json::from_str::<Vec<f64>>(&s).ok());
+                if score.is_some() || Instant::now() > end {
+                    break score;
+                }
+                r = call("model", json!({"action": "play", "look": 1}));
+            };
+            call("model", json!({"action": "play", "stop": true}));
+            drop(app);
+            let name = ["by size", "by first"][which];
+            println!("TURN game {seed} {name}: {score:?} (through, missed, into red)");
+            score.iter().for_each(|s| (0..3).for_each(|i| sums[which][i] += s[i]));
+            let missed = std::fs::read_to_string(out.with_extension("json.missed")).unwrap_or_default();
+            for m in serde_json::from_str::<Vec<Value>>(&missed).unwrap_or_default() {
+                let at = m["at"].as_f64().unwrap_or(0.0);
+                println!("TURN   missed {m}");
+                let near = |l: &&String| l.split(' ').next().and_then(|t| t.parse::<f64>().ok()).is_some_and(|t| t > at - 2.0 && t < at + 0.1);
+                log.iter().filter(near).for_each(|l| println!("TURN     {l}"));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    println!("TURN all, through, missed, into red: by size {:?}, by first {:?}", sums[0], sums[1]);
+    assert!(sums[1][0] > 0.0 && sums[1][2] == 0.0, "into red");
+}
+
+/// A real button comes up over what is to be clicked, just then, thirty times
+/// or so: none of them may be pressed.
+#[test]
+fn a_button_under_the_aim_in_a_browser() {
+    if !asked() || cfg!(target_os = "macos") {
+        return;
+    }
+    let Some((program, args)) = browser("five.html?cover") else { return };
+    let args: Vec<String> = args.into_iter().map(|a| if a.starts_with("--user-data-dir=") { a + "cover" } else { a }).collect();
+    let app = if cfg!(target_os = "linux") {
+        call("model", json!({"action": "open", "name": program, "args": args}));
+        None
+    } else {
+        run(&program, &args)
+    };
+    call("model", json!({"action": "wait", "window": TITLE, "seconds": 60}));
+    std::thread::sleep(Duration::from_millis(1_500));
+    let place = call("model", json!({"action": "screenshot", "window": TITLE})).shown.picture.as_ref().and_then(field);
+    let mut o = json!({"action": "play", "window": TITLE, "region": place, "order": "click each orange disc", "clicks": true, "see": {"disc*": "orange"}, "look": 0.2,
+        "code": "const d = disc[0]; if (d && d.id !== state.last) { click(d); state.last = d.id; }"});
+    o["start"] = json!("space");
+    let mut r = call("model", o.clone());
+    o.as_object_mut().unwrap().remove("start");
+    let (end, mut held, mut speed) = (Instant::now() + Duration::from_secs(100), 0, String::new());
+    let score = loop {
+        speed = r.text.lines().find(|l| l.starts_with("Speed")).map_or(speed, String::from);
+        held += usize::from(r.text.contains("would have pressed"));
+        let text = call("judge", json!({"action": "state", "window": TITLE})).text;
+        if let Some(rest) = text.split("Desk five over ").nth(1) {
+            break rest.split_whitespace().map_while(|n| n.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect::<Vec<f64>>();
+        }
+        assert!(Instant::now() < end, "the game does not end: {}", r.text);
+        // Each button ends the order; here the next one comes at once.
+        r = call("model", if r.error || r.text.contains(" ended after ") { o.clone() } else { json!({"action": "play", "look": 0.3}) });
+    };
+    call("model", json!({"action": "window", "window": TITLE, "do": "close"}));
+    drop(app);
+    println!("COVER {}: {score:?} (hit, missed, BUTTON PRESSED, buttons), {held} clicks held back. {speed}", std::env::consts::OS);
+    assert!(score[0] > 5.0 && score[3] > 5.0, "too little happened");
+    assert_eq!(score[2], 0.0, "buttons were pressed");
 }
 
 #[test]

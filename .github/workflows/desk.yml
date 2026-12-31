@@ -310,6 +310,13 @@ jobs:
           MECCHA_DESK_TEST: "1"
           MECCHA_DESK_SOUND: "1"
         run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test five -- --nocapture
+      # Ten games, for whoever works on what an order can say.
+      - name: The rings by size and by first, in turn
+        if: ${{ !cancelled() && contains(github.ref_name, 'ears') }}
+        env:
+          MECCHA_DESK_TEST: "1"
+          MECCHA_DESK_TURNS: "1"
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test five -- --nocapture the_rings
       # Other people's servers: only on a branch made for it, and it decides
       # nothing.
       - name: Three real games

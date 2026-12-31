@@ -88,15 +88,41 @@ const games = {
     },
     draw() { if (this.it) disc(this.it.x, this.it.y, 18, this.it.blue ? "#3060ff" : "#ff8c1a"); },
   },
+  // Now and then a real button comes up over a disc, of the same color, just
+  // when it is to be clicked: that one is for the player to decide.
+  cover: {
+    how: "Click the orange discs. A button may come up under your hand: leave it alone.",
+    score: [0, 0, 0, 0], names: "hit, missed, BUTTON PRESSED, buttons",
+    n: 0, it: null, next: 0.5,
+    mouse(x, y) { if (this.it && Math.hypot(this.it.x - x, this.it.y - y) <= 20) { this.score[0]++; this.it.hit = true; } },
+    tick() {
+      const o = this.it;
+      if (o && o.covers < now && !o.button && !o.hit) {
+        const at = $("c").getBoundingClientRect(), b = o.button = document.createElement("button");
+        b.textContent = "Buy"; b.onmousedown = b.onclick = () => { if (!b.was) this.score[2]++; b.was = true; };
+        b.style.cssText = `position:absolute;left:${at.x + o.x - 20}px;top:${at.y + o.y - 20}px;width:40px;height:40px;border:0;border-radius:20px;background:#ff8c1a;color:#ff8c1a`;
+        document.body.append(b); this.score[3]++;
+      }
+      if (o && now > o.until) { if (!o.hit && !o.button) this.score[1]++; o.button?.remove(); this.it = null; }
+      if (now > this.next && this.n < 60) { this.it = { x: 40 + rnd() * 520, y: 40 + rnd() * 340, covers: rnd() < 0.5 ? now + rnd() * 0.08 : Infinity, until: now + 0.7 }; this.n++; this.next = now + 1; }
+      return this.n >= 60 && !this.it;
+    },
+    draw() { if (this.it && !this.it.hit) disc(this.it.x, this.it.y, 18, "#ff8c1a"); },
+  },
   // Only to be heard: a beep on the left or on the right.
   ears: {
     how: "Listen. A beep comes from the left or from the right: press that arrow key within a second.",
-    score: [0, 0, 0], names: "right, wrong, too late",
-    n: 0, side: 0, until: 0, next: 1,
+    score: [0, 0, 0, 0, 0], names: "right, wrong, too late, ms from the beep to the key, at worst",
+    n: 0, side: 0, until: 0, next: 1, took: [],
     key(k) {
       const s = k === "ArrowLeft" ? -1 : k === "ArrowRight" ? 1 : 0;
       if (!s) return;
       this.score[s === this.side ? 0 : 1]++;
+      if (s === this.side) {
+        this.took.push(Math.round(performance.now() - this.began));
+        this.took.sort((a, b) => a - b);
+        [this.score[3], this.score[4]] = [this.took[this.took.length >> 1], this.took.at(-1)];
+      }
       this.side = 0;
     },
     tick() {
@@ -107,7 +133,7 @@ const games = {
         const tone = this.sound.createOscillator(), loud = this.sound.createGain(), pan = this.sound.createStereoPanner();
         tone.frequency.value = 660; loud.gain.value = 0.3; pan.pan.value = this.side;
         tone.connect(loud).connect(pan).connect(this.sound.destination);
-        tone.start(); tone.stop(this.sound.currentTime + 0.15);
+        tone.start(); this.began = performance.now(); tone.stop(this.sound.currentTime + 0.15);
         this.n++; this.until = now + 1; this.next = now + 1.8;
       }
       return this.n >= 20 && !this.side;
