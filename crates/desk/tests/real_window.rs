@@ -3,71 +3,12 @@
 //! `MECCHA_DESK_TEST=1`, and `MECCHA_DESK_APP` starts the window (on Windows
 //! the example `test_window` is found by itself).
 
-use meccha_desk::hands::{Ask, Hands, Reply, Shown, Watch};
-use meccha_desk::{Backend, Step};
-use serde_json::{json, Value};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+mod common;
+
+use common::*;
+use meccha_desk::Step;
+use serde_json::json;
 use std::time::{Duration, Instant};
-
-struct All;
-
-impl Watch for All {
-    fn may(&mut self, program: &str, _: &Value) -> Result<(), String> {
-        if program == "the desktop" { Err("not the desktop".into()) } else { Ok(()) }
-    }
-    fn shown(&mut self, _: &Shown) {}
-}
-
-fn backend() -> Backend {
-    if cfg!(windows) {
-        Backend::Windows
-    } else if cfg!(target_os = "macos") {
-        Backend::MacOs
-    } else {
-        Backend::X11(std::env::var("DISPLAY").unwrap_or_default())
-    }
-}
-
-struct Session(Hands);
-
-impl Session {
-    fn call(&mut self, input: Value) -> Reply {
-        let began = Instant::now();
-        let ask = Ask { session: "t".into(), input: input.clone(), sees: true, pointer: true, stop: Arc::new(AtomicBool::new(false)) };
-        let r = self.0.run(&ask, &mut All);
-        println!("\n>>> {input}\n    {} ms{}\n{}", began.elapsed().as_millis(), if r.error { ", an error" } else { "" }, r.text);
-        r
-    }
-
-    fn ok(&mut self, input: Value) -> Reply {
-        let r = self.call(input.clone());
-        assert!(!r.error, "{input}: {}", r.text);
-        r
-    }
-
-    /// The window says it, now or in a moment.
-    fn says(&mut self, text: &str) {
-        self.ok(json!({"action": "wait", "text": text, "seconds": 8}));
-    }
-}
-
-struct App(std::process::Child);
-
-impl Drop for App {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn app() -> App {
-    let line = std::env::var("MECCHA_DESK_APP").unwrap_or_else(|_| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/examples/test_window.exe").to_string_lossy().into_owned()
-    });
-    let mut parts = line.split('|');
-    App(std::process::Command::new(parts.next().unwrap()).args(parts).spawn().unwrap_or_else(|e| panic!("{line}: {e}")))
-}
 
 fn many(ms: &mut [u128]) -> String {
     ms.sort_unstable();
@@ -76,12 +17,11 @@ fn many(ms: &mut [u128]) -> String {
 
 #[test]
 fn a_window_is_worked_with_from_start_to_end() {
-    if std::env::var_os("MECCHA_DESK_TEST").is_none() {
-        eprintln!("not asked for (MECCHA_DESK_TEST=1)");
+    if !asked() {
         return;
     }
-    let _app = app();
-    let mut s = Session(Hands::new(meccha_desk::open(&backend()).unwrap()));
+    let _app = app(&[]);
+    let mut s = hands();
     s.ok(json!({"action": "wait", "window": "Desk test", "seconds": 60}));
     s.ok(json!({"action": "window", "window": "Desk test", "do": "focus"}));
     s.ok(json!({"action": "wait", "text": "Greet", "seconds": 20}));
@@ -211,10 +151,10 @@ fn a_window_is_worked_with_from_start_to_end() {
 #[cfg(windows)]
 #[test]
 fn a_program_is_started_by_name_and_written_in() {
-    if std::env::var_os("MECCHA_DESK_TEST").is_none() {
+    if !asked() {
         return;
     }
-    let mut s = Session(Hands::new(meccha_desk::open(&backend()).unwrap()));
+    let mut s = hands();
     let r = s.ok(json!({"action": "open", "name": "notepad"}));
     assert!(r.text.contains("Opened") && r.text.contains("Notepad"), "{}", r.text);
     let r = s.ok(json!({"action": "type", "text": "Line one\nLine two: äöü 語 😀"}));

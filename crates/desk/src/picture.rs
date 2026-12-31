@@ -162,6 +162,42 @@ impl Picture {
         (self.w, self.h) != (other.w, other.h) || self.rgb.chunks_exact(3).zip(other.rgb.chunks_exact(3)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 24)).take(6).count() > 5
     }
 
+    /// Where this picture is different from one of the same size, as few
+    /// places as describe it.
+    pub fn changes(&self, was: &Picture) -> Vec<Rect> {
+        const TILE: usize = 16;
+        let (w, h) = (self.w as usize, self.h as usize);
+        if (was.w, was.h) != (self.w, self.h) || w == 0 {
+            return vec![Rect::new(0, 0, self.w as i32, self.h as i32)];
+        }
+        let mut out: Vec<Rect> = Vec::new();
+        for top in (0..h).step_by(TILE) {
+            let bottom = (top + TILE).min(h);
+            let rows = top * w * 3..bottom * w * 3;
+            // Most of a screen stays as it is: whole rows are told at once.
+            if self.rgb[rows.clone()] == was.rgb[rows] {
+                continue;
+            }
+            for left in (0..w).step_by(TILE) {
+                let right = (left + TILE).min(w);
+                let other = (top..bottom).any(|y| {
+                    let (a, b) = ((y * w + left) * 3, (y * w + right) * 3);
+                    self.rgb[a..b] != was.rgb[a..b] && self.rgb[a..b].iter().zip(&was.rgb[a..b]).any(|(a, b)| a.abs_diff(*b) > 12)
+                });
+                if other {
+                    let mut r = Rect::new(left as i32, top as i32, (right - left) as i32, (bottom - top) as i32);
+                    // Together with whatever it is next to.
+                    let near = |a: &Rect, b: &Rect| !Rect::new(a.x - 17, a.y - 17, a.w + 34, a.h + 34).meet(b).empty();
+                    while let Some(i) = out.iter().position(|o| near(o, &r)) {
+                        r = r.join(&out.swap_remove(i));
+                    }
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
     /// Nothing but one color: what a protected window or a dark screen gives.
     pub fn plain(&self) -> bool {
         self.rgb.chunks_exact(3).skip(1).step_by(7).all(|p| p == &self.rgb[..3])
@@ -252,6 +288,19 @@ mod tests {
     fn gradient(w: u32, h: u32) -> Picture {
         let rgb = (0..h).flat_map(|y| (0..w).flat_map(move |x| [(x % 256) as u8, (y % 256) as u8, 90])).collect();
         Picture { w, h, rgb }
+    }
+
+    #[test]
+    fn only_what_changed_is_told() {
+        let was = Picture::new(200, 100);
+        assert!(was.changes(&was).is_empty());
+        let mut now = was.clone();
+        now.fill(Rect::new(20, 20, 30, 5), [255, 0, 0]);
+        now.fill(Rect::new(150, 80, 4, 4), [0, 9, 0]);
+        assert_eq!(now.changes(&was), [Rect::new(16, 16, 48, 16)], "a shade is no change");
+        now.fill(Rect::new(150, 80, 4, 4), [0, 90, 0]);
+        assert_eq!(now.changes(&was).len(), 2);
+        assert_eq!(now.changes(&Picture::new(9, 9)), [Rect::new(0, 0, 200, 100)]);
     }
 
     #[test]

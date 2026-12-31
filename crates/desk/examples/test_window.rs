@@ -15,10 +15,12 @@ fn main() {
 mod app {
     use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{GetStockObject, COLOR_BTNFACE, DEFAULT_GUI_FONT, HBRUSH};
+    use windows::Win32::Graphics::Gdi::{GetDC, GetStockObject, LineTo, MoveToEx, ReleaseDC, COLOR_BTNFACE, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
     use windows::Win32::UI::WindowsAndMessaging::*;
+    use std::sync::Mutex;
 
     const NAME: i32 = 10;
     const LOUD: i32 = 11;
@@ -29,6 +31,46 @@ mod app {
     const SECRET: i32 = 16;
     const SAID: i32 = 17;
     const NOTES: i32 = 18;
+    const WIPE: i32 = 19;
+
+    /// Where a line is being drawn from, and where to.
+    static LINE: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+
+    /// A place that draws what the mouse does and is no control to anybody.
+    unsafe extern "system" fn board(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+        let mut line = LINE.lock().unwrap();
+        match msg {
+            WM_LBUTTONDOWN => {
+                *line = Some([x, y, x, y]);
+                unsafe { SetCapture(w) };
+            }
+            WM_MOUSEMOVE => {
+                if let Some(l) = line.as_mut() {
+                    unsafe {
+                        let dc = GetDC(Some(w));
+                        let _ = MoveToEx(dc, l[2], l[3], None);
+                        let _ = LineTo(dc, x, y);
+                        ReleaseDC(Some(w), dc);
+                    }
+                    (l[2], l[3]) = (x, y);
+                }
+            }
+            WM_LBUTTONUP => {
+                let done = line.take();
+                drop(line);
+                let _ = unsafe { ReleaseCapture() };
+                if let (Some(l), Ok(top)) = (done, unsafe { GetParent(w) }) {
+                    say(top, &format!("Drew {} across and {} down", x - l[0], y - l[1]));
+                }
+            }
+            _ => {
+                drop(line);
+                return unsafe { DefWindowProcW(w, msg, wp, lp) };
+            }
+        }
+        LRESULT(0)
+    }
 
     fn item(w: HWND, id: i32) -> HWND {
         unsafe { GetDlgItem(Some(w), id) }.unwrap_or_default()
@@ -50,6 +92,7 @@ mod app {
                 let (id, what) = ((wp.0 & 0xffff) as i32, (wp.0 >> 16) as u32);
                 match (id, what) {
                     (GREET, 0) => say(w, &format!("Hello {}", text(w, NAME))),
+                    (WIPE, 0) => say(w, "Wiped"),
                     (LOUD, 0) => {
                         let on = unsafe { SendMessageW(item(w, LOUD), BM_GETCHECK, None, None) }.0 == 1;
                         say(w, if on { "Loud on" } else { "Loud off" });
@@ -86,7 +129,14 @@ mod app {
             let me: HINSTANCE = GetModuleHandleW(None).unwrap().into();
             let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: me, lpszClassName: w!("DeskTest"), hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _), hCursor: LoadCursorW(None, IDC_ARROW).unwrap(), ..Default::default() };
             RegisterClassW(&class);
-            let win = CreateWindowExW(WINDOW_EX_STYLE(0), w!("DeskTest"), w!("Desk test"), WS_OVERLAPPEDWINDOW, 120, 90, 640, 520, None, None, Some(me), None).unwrap();
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(board), lpszClassName: w!("DeskBoard"), hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut _), ..class });
+            // The person's twin has a name and a place of its own.
+            let title = HSTRING::from(std::env::args().nth(1).unwrap_or_else(|| "Desk test".into()));
+            let at = |n: usize, or: i32| std::env::args().nth(n).and_then(|a| a.parse().ok()).unwrap_or(or);
+            let (menu, tools) = (CreateMenu().unwrap(), CreatePopupMenu().unwrap());
+            let _ = AppendMenuW(tools, MF_STRING, WIPE as usize, w!("Wipe board"));
+            let _ = AppendMenuW(menu, MF_POPUP, tools.0 as usize, w!("Tools"));
+            let win = CreateWindowExW(WINDOW_EX_STYLE(0), w!("DeskTest"), &title, WS_OVERLAPPEDWINDOW, at(2, 120), at(3, 90), 640, 560, None, Some(menu), Some(me), None).unwrap();
             let font = GetStockObject(DEFAULT_GUI_FONT);
             let make = |class: PCWSTR, text: PCWSTR, style: u32, at: [i32; 4], id: i32| {
                 let c = CreateWindowExW(WINDOW_EX_STYLE(0), class, text, WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style), at[0], at[1], at[2], at[3], Some(win), Some(HMENU(id as isize as *mut _)), Some(me), None).unwrap();
@@ -121,6 +171,7 @@ mod app {
             make(w!("STATIC"), w!("Notes:"), 0, [240, 180, 80, 20], 0);
             make(w!("EDIT"), w!(""), tab | border | (ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32, [240, 204, 340, 120], NOTES);
             make(w!("STATIC"), w!("Nothing yet"), 0, [20, 350, 560, 24], SAID);
+            make(w!("DeskBoard"), w!(""), border, [240, 380, 340, 100], 20);
             let _ = ShowWindow(win, SW_SHOW);
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {

@@ -44,9 +44,10 @@ jobs:
         shell: bash
         env:
           MECCHA_DESK_TEST: "1"
-        run: cargo test --locked -p meccha-desk --test real_window -- --nocapture --test-threads=1
+        run: cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside -- --nocapture --test-threads=1
       # What reaches Windows from inside WSL without Meccha for Windows.
       - name: A real window through the PowerShell helper
+        if: ${{ !cancelled() }}
         shell: bash
         env:
           MECCHA_DESK_TEST: "1"
@@ -78,7 +79,7 @@ jobs:
           MECCHA_DESK_TEST: "1"
         run: |
           swiftc -O -o "$RUNNER_TEMP/DeskTest" crates/desk/tests/window.swift
-          MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" cargo test --locked -p meccha-desk --test real_window -- --nocapture --test-threads=1
+          MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside -- --nocapture --test-threads=1
 
   linux:
     name: Linux
@@ -108,6 +109,6 @@ jobs:
           openbox &
           sleep 1
           export MECCHA_DESK_APP="python3|$GITHUB_WORKSPACE/crates/desk/tests/window.py"
-          exec cargo test --locked -p meccha-desk --test real_window -- --nocapture --test-threads=1
+          exec cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside -- --nocapture --test-threads=1
           EOF
           xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh"

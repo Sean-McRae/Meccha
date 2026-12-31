@@ -22,6 +22,10 @@ pub(super) struct Handed {
     /// The control the button went down in: it has the mouse until it is up.
     grip: Option<HWND>,
     buttons: Vec<Button>,
+    /// The press of a button, kept until it is let go or moved: between the
+    /// two the system tells a control where the real mouse is, and one that
+    /// is not under it forgets the press.
+    late: Option<(HWND, u32, usize, isize)>,
     /// The control a click was last handed to, and where.
     clicked: Option<(HWND, i32, i32)>,
     /// Keys held, with the control they went to; Shift, Ctrl and Alt among
@@ -34,7 +38,7 @@ pub(super) struct Handed {
 
 impl Handed {
     pub(super) fn new() -> Handed {
-        Handed { at: (0, 0), grip: None, buttons: Vec::new(), clicked: None, keys: Vec::new(), joined: None, secrets: HashMap::new() }
+        Handed { at: (0, 0), grip: None, buttons: Vec::new(), late: None, clicked: None, keys: Vec::new(), joined: None, secrets: HashMap::new() }
     }
 }
 
@@ -202,6 +206,9 @@ impl Windows {
     pub(super) fn hand(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Result<()> {
         let top = hwnd(window);
         for step in steps {
+            if let Some((w, msg, wp, lp)) = self.handed.late.take() {
+                post(w, msg, wp, lp)?;
+            }
             let (x, y) = self.handed.at;
             match step {
                 Step::Move { x, y } => {
@@ -220,7 +227,12 @@ impl Windows {
                         Button::Middle => WM_MBUTTONDOWN,
                     };
                     // The second press of a double click has a message of its own.
-                    post(w, if *count == 2 { first + 2 } else { first }, self.mask(), inner(w, x, y))?;
+                    let press = (w, if *count == 2 { first + 2 } else { first }, self.mask(), inner(w, x, y));
+                    if kind(w) == Sent::Yes {
+                        self.handed.late = Some(press);
+                    } else {
+                        post(press.0, press.1, press.2, press.3)?;
+                    }
                 }
                 Step::Up { button, .. } => {
                     self.handed.buttons.retain(|b| b != button);
@@ -346,6 +358,9 @@ impl Windows {
 
     /// Let go of all that is held in the window worked in.
     pub(super) fn let_go(&mut self) {
+        if let Some((w, msg, wp, lp)) = self.handed.late.take() {
+            let _ = post(w, msg, wp, lp);
+        }
         for (_, vk, _) in self.handed.keys.clone().into_iter().rev() {
             let _ = self.key_up(vk);
         }

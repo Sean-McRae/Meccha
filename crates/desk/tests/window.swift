@@ -1,18 +1,46 @@
 // A small window to try the desktop's hands on, of AppKit's own controls.
 import AppKit
 
+let said = NSTextField(labelWithString: "Nothing yet")
+
+/// A place that draws what the mouse does and is no control to anybody.
+final class Board: NSView {
+    var line: [NSPoint] = []
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
+    func at(_ e: NSEvent) -> NSPoint { convert(e.locationInWindow, from: nil) }
+    override func mouseDown(with e: NSEvent) { line = [at(e)]; needsDisplay = true }
+    override func mouseDragged(with e: NSEvent) { line.append(at(e)); needsDisplay = true }
+    override func mouseUp(with e: NSEvent) {
+        guard let a = line.first else { return }
+        let b = at(e)
+        said.stringValue = "Drew \(Int((b.x - a.x).rounded())) across and \(Int((b.y - a.y).rounded())) down"
+    }
+    override func draw(_ r: NSRect) {
+        NSColor.white.setFill()
+        bounds.fill()
+        let p = NSBezierPath()
+        for (i, q) in line.enumerated() { if i == 0 { p.move(to: q) } else { p.line(to: q) } }
+        NSColor.black.setStroke()
+        p.stroke()
+    }
+}
+
 final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    let win = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 640, height: 480), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-    let name = NSTextField(), secret = NSSecureTextField(), said = NSTextField(labelWithString: "Nothing yet")
+    let win = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 640, height: 560), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+    let name = NSTextField(), secret = NSSecureTextField()
     let color = NSPopUpButton(), notes = NSTextView(), fruits = NSTableView()
 
     func add(_ v: NSView, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) {
-        v.frame = NSRect(x: x, y: 480 - y - h, width: w, height: h)
+        v.frame = NSRect(x: x, y: 560 - y - h, width: w, height: h)
         win.contentView!.addSubview(v)
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        win.title = "Desk test"
+        // The person's twin has a name and a place of its own.
+        let args = CommandLine.arguments
+        win.title = args.count > 1 ? args[1] : "Desk test"
+        if args.count > 3, let x = Double(args[2]), let y = Double(args[3]) { win.setFrameTopLeftPoint(NSPoint(x: x, y: NSScreen.screens[0].frame.height - y)) }
         // Select all, copy and paste come from a Mac program's own menu.
         let menu = NSMenu(), first = NSMenuItem(), edit = NSMenuItem(), items = NSMenu(title: "Edit")
         items.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
@@ -20,8 +48,13 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         items.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         first.submenu = NSMenu()
         edit.submenu = items
+        let tools = NSMenuItem(), one = NSMenu(title: "Tools")
+        let wipe = one.addItem(withTitle: "Wipe board", action: #selector(wiped), keyEquivalent: "")
+        wipe.target = self
+        tools.submenu = one
         menu.addItem(first)
         menu.addItem(edit)
+        menu.addItem(tools)
         NSApp.mainMenu = menu
         add(NSTextField(labelWithString: "Name:"), 20, 22, 80, 20)
         name.setAccessibilityLabel("Name")
@@ -55,10 +88,12 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         text.documentView = notes
         add(text, 240, 190, 340, 160)
         add(said, 20, 380, 560, 24)
+        add(Board(), 240, 420, 340, 100)
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    @objc func wiped() { said.stringValue = "Wiped" }
     @objc func greet() { said.stringValue = "Hello " + name.stringValue }
     @objc func loud(_ b: NSButton) { said.stringValue = b.state == .on ? "Loud on" : "Loud off" }
     @objc func colored() { said.stringValue = "Color " + (color.titleOfSelectedItem ?? "none") }

@@ -1799,7 +1799,14 @@ impl SessionGrant {
                 None => format!("requests to {host}, also ones that send data"),
             },
             SessionGrant::Sites(sites) => format!("the browser on {}", listed(&named(sites))),
-            SessionGrant::Programs(programs) => format!("mouse and keyboard in {} in this session", listed(programs)),
+            // Meccha's own mouse and keyboard, in these programs; the person's
+            // own are asked for by themselves.
+            SessionGrant::Programs(programs) => {
+                let (own, there): (Vec<String>, Vec<String>) = programs.iter().cloned().partition(|p| p == meccha_desk::hands::MOUSE);
+                let there = (!there.is_empty()).then(|| format!("mouse and keyboard in {}", listed(&there)));
+                let own = (!own.is_empty()).then(|| format!("{} when you pause", meccha_desk::hands::MOUSE));
+                format!("{} in this session", [there, own].into_iter().flatten().collect::<Vec<_>>().join(", and "))
+            }
             SessionGrant::Tool(tool) => match tool.as_str() {
                 "WebSearch" => "web searches".to_string(),
                 name => match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {

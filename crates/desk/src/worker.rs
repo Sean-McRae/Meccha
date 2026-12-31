@@ -2,7 +2,7 @@
 //! two hands on one mouse would undo each other, and what the systems hand
 //! out (COM objects, connections) belongs to the thread that asked.
 
-use crate::hands::{Ask, Hands, Reply, Watch};
+use crate::hands::{Ask, Hands, Reply, Shared, Watch};
 use crate::{Backend, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -78,12 +78,12 @@ pub fn run(backend: &Backend, ask: Ask, mut watch: Box<dyn Watch + Send>) -> Res
 
 /// The programs a call acts in; `None` for one that is not known, and all of
 /// them when the desktop does not answer at once.
-pub fn programs(backend: &Backend, session: &str, input: &Value) -> Vec<Option<String>> {
+pub fn programs(backend: &Backend, session: &str, input: &Value, shared: Shared) -> Vec<Option<String>> {
     let (tx, rx) = sync_channel(1);
     let (session, input) = (session.to_string(), input.clone());
     let sent = worker(backend).map(|w| {
         w.send(Box::new(move |hands| {
-            let _ = tx.send(hands.programs(&session, &input));
+            let _ = tx.send(hands.programs(&session, &input, shared));
         }))
     });
     match sent {
