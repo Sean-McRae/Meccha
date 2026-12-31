@@ -10,7 +10,7 @@ test('rows are found in any list, with their names, states and what can be done'
   const held = factLists({ kind: 'held', held: [{ id: 'H1', tool: 'Bash', target: 'npm publish', reason: 'Publishes outside', at: '2026-03-01T10:00:00Z', actions: [{ label: 'Approve', line: '/mission approve H1' }, { label: 'broken' }] }] });
   assert.equal(held[0].heading, 'May Meccha do this?');
   assert.deepEqual([held[0].rows[0].title, held[0].rows[0].code, held[0].rows[0].detail], ['npm publish', true, 'Publishes outside']);
-  assert.deepEqual(held[0].rows[0].actions, [{ label: 'Publish', line: '/mission approve H1' }]);
+  assert.deepEqual(held[0].rows[0].actions, [{ label: 'Yes', line: '/mission approve H1' }]);
   const { actionsOf } = await facts;
   const answers = ['approve', 'always', 'deny'].map((word) => ({ label: 'Theirs', line: `/mission ${word} H1` }));
   assert.deepEqual(actionsOf({ reason: 'Changes a cluster', actions: answers }).map((a) => a.label), ['Yes', 'Yes, and don’t ask again in this mission', 'No']);
@@ -37,7 +37,7 @@ test('every line of a page is a command, and every button leads on', async () =>
     assert.equal(new Set(page.tabs.map((t) => t.id)).size, page.tabs.length, name);
     for (const tab of page.tabs) {
       assert.ok(tab.line === null || /^\/[a-z]/.test(tab.line), `${name}#${tab.id}`);
-      for (const it of [...(tab.buttons || []), ...(tab.more || [])]) assert.ok(it.separator || it.open || page.tabs.some((t) => t.id === it.tab) || /^\/[a-z]/.test(it.line), it.label);
+      for (const it of [...(tab.buttons || []), ...(tab.more || []).flatMap((m) => m.more || [m])]) assert.ok(it.separator || it.open || page.tabs.some((t) => t.id === it.tab) || /^\/[a-z]/.test(it.line), it.label);
       if (tab.fields) assert.match(tab.fields.line(Object.fromEntries(tab.fields.names.map((n) => [n.name, 'x y']))), /^\/[a-z]+( [a-z]+)? .*x y/);
     }
   }

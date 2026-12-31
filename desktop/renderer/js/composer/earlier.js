@@ -2,7 +2,7 @@
 import { state } from '../state.js';
 import { showMenu } from '../ui/menu.js';
 import { toast } from '../ui/toast.js';
-import { ago } from './words.js';
+import { shortTime } from '../chat-list.js';
 
 /** The latest first, each text once: [{ text, at, title }]. */
 export function earlierMessages(chats) {
@@ -18,5 +18,5 @@ export function openEarlier(anchor, take) {
     const flat = text.replace(/\s+/g, ' ').trim();
     return flat.length > 100 ? `${flat.slice(0, 99).trimEnd()}…` : flat;
   };
-  showMenu(anchor, list.map((m) => ({ label: line(m.text), words: m.text, detail: [m.text.startsWith(m.title) ? '' : m.title, ago(m.at)].filter(Boolean).join(' · '), run: () => take(m.text) })), { search: 'Search what you wrote before', width: Math.round(anchor.getBoundingClientRect().width) });
+  showMenu(anchor, list.map((m) => ({ label: line(m.text), words: m.text, detail: [m.text.startsWith(m.title) ? '' : m.title, shortTime(m.at)].filter(Boolean).join(' · '), run: () => take(m.text) })), { search: 'Search what you wrote before', width: Math.round(anchor.getBoundingClientRect().width) });
 }

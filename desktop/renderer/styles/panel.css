@@ -590,10 +590,6 @@
   overflow-wrap: anywhere;
 }
 
-.mission-part.warn > .act-label {
-  color: var(--warn);
-}
-
 .act-section > .act-head > .act-head-side {
   color: var(--text-3);
 }

@@ -111,12 +111,8 @@ test('starting points fit the folder', async () => {
 });
 
 test('times and sizes in words', async () => {
-  const { ago, clock, megabytes, timeLeft } = await words;
+  const { clock, megabytes, timeLeft } = await words;
   const noon = new Date(2026, 4, 12, 12).getTime();
-  assert.equal(ago(noon - 20e3, noon), 'just now');
-  assert.equal(ago(noon - 5 * 60e3, noon), '5 min');
-  assert.equal(ago(noon - 3 * 3600e3, noon), '3 h');
-  assert.equal(ago(noon - 13 * 3600e3, noon), 'Yesterday');
   assert.equal(clock(7400), '0:07');
   assert.equal(clock(3723e3), '1:02:03');
   assert.equal(megabytes(482e6), '482 MB');

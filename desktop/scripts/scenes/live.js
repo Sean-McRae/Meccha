@@ -26,7 +26,7 @@ const ASKS = {
   rule: ask({ input: { command: 'npm publish' }, warnings: ['Publishes a package', 'Your rule Bash(npm publish:*) asks every time'], reason: 'ask rule `Bash(npm publish:*)`', always: null }),
   outside: ask({ tool: 'Write', title: 'Create notes.txt', input: { file_path: 'C:\\Users\\Robin\\notes.txt', content: 'Tides at six.\n' }, warnings: ['Write outside the working directory: C:\\Users\\Robin\\notes.txt'], reason: 'write outside the working directory: C:\\Users\\Robin\\notes.txt', always: 'Yes, allow all edits this session' }),
   many: ask({ input: { command: 'node get.js && git push', description: 'Load the tides and publish them' }, warnings: ['Pushes to a remote repository', 'Runs outside the sandbox: it can change any file and use the network', 'Goes on running after Meccha exits', 'Get.js came from tides.example in this session and has not run before'], reason: 'get.js came from tides.example in this session and has not run before', always: null }),
-  works: ask({ tool: 'Browser', title: 'Press “Send” on mail.example', input: { action: 'click', index: 4 }, warnings: ['Sends to Anna on mail.example: “Lunch at one?”', 'A lasting yes is for working there: sending is asked for by itself'], reason: 'Browser requires approval', always: 'Yes, and let Meccha work on mail.example in this chat' }),
+  works: ask({ tool: 'Browser', title: 'Use the browser · mail.example', input: { action: 'click', index: 4, '@page': { sites: ['mail.example'], names: { 4: 'Send' } } }, warnings: ['Sends to Anna on mail.example: “Lunch at one?”', 'A lasting yes is for working there: sending is asked for by itself'], reason: 'Browser requires approval', always: 'Yes, and let Meccha work on mail.example in this chat' }),
   plain: ask({ input: { command: 'npm test', description: 'Run the tests' }, reason: 'Bash requires approval', always: "Yes, and don't ask again for `npm test` commands" }),
 };
 const PLAN = ask({ id: 'a4', kind: 'plan', tool: 'ExitPlanMode', title: 'Start on this plan?', text: '## Read dates the same way everywhere\n\n1. Read plain dates as local time in `src/dates.ts`.\n2. Add a test that runs in three time zones.\n3. Find bookings that were imported a day early and list them, without changing them.\n\n**Not part of this:** the export, which already writes full timestamps.', always: 'Yes, and accept edits as you go' });
@@ -128,9 +128,9 @@ module.exports = [
       await give(s, { asks: [{ ...one, id: name }], live: live() });
       await s.wait(300);
       await s.shot(name);
-      if (await s.js('document.querySelector(".ask-body").matches(".more")')) {
+      if (await s.js('document.querySelector(".ask").matches(".more")')) {
         await must(s, 'getComputedStyle(document.querySelector(".ask-more")).visibility === "visible"', 'What goes on below should say so');
-        await s.js('document.querySelector(".ask-body").scrollTop = 1e5');
+        await s.js('for (const el of document.querySelectorAll(".ask, .ask-body")) el.scrollTop = 1e5');
         await s.wait(200);
         await must(s, 'getComputedStyle(document.querySelector(".ask-more")).visibility === "hidden"', 'At the end nothing goes on');
       }

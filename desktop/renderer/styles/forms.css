@@ -5,9 +5,8 @@
   display: flex;
   flex-direction: column;
   width: min(800px, calc(100vw - 48px));
-  min-height: min(var(--held, 0px), 640px, calc(100vh - 48px));
   max-height: min(640px, calc(100vh - 48px));
-  margin-top: max(24px, calc((100vh - 640px) / 2)); /* it grows downwards: the tabs stay where they are */
+  margin-top: max(24px, calc((100vh - 640px) / 2)); /* it grows downwards: the top and the tabs stay where they are */
   max-width: none;
 }
 

@@ -68,6 +68,7 @@ dialog.settings {
 
 .nav-group {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
 }
 
@@ -88,6 +89,7 @@ dialog.settings {
   gap: 10px;
   min-height: 32px;
   flex: none;
+  scroll-margin: 4px;
   padding: 0 10px;
   border: none;
   border-radius: var(--r-sm);
@@ -158,6 +160,8 @@ dialog.settings {
 }
 
 .settings-head h2 {
+  /* It takes the keyboard when a page opens, but nothing can be done to it. */
+  outline: none;
   font-size: var(--fs-heading);
   font-weight: 600;
   letter-spacing: -0.015em;
@@ -196,6 +200,48 @@ dialog.settings {
   .settings-scroll {
     padding-left: var(--s6);
     padding-right: calc(var(--s6) - 12px);
+  }
+}
+
+/* Both only with one column. */
+.settings-list,
+.settings-side-head {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .settings-frame:not(.listing) > .settings-side,
+  .settings-frame.listing > .settings-main {
+    display: none;
+  }
+
+  .settings-side {
+    flex: 1;
+    width: auto;
+    border-right: none;
+  }
+
+  .settings-side-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--s1) var(--s1) 0 var(--s2);
+  }
+
+  .settings-side-head > h2 {
+    font-size: var(--fs-heading);
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+
+  .settings-list {
+    display: inline-grid;
+    margin: 0 var(--s2) 0 -6px;
+  }
+
+  .settings-head > h2 {
+    flex: 1;
+    min-width: 0;
   }
 }
 
@@ -269,9 +315,11 @@ dialog:is(.settings, .first-run) > .menu {
 
 .set-row {
   display: flex;
+  /* What does not fit beside the words goes under them. */
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--s6);
+  gap: var(--s2) var(--s6);
   min-height: 52px;
   padding: 10px 0;
 }
@@ -282,6 +330,7 @@ dialog:is(.settings, .first-run) > .menu {
 }
 
 .set-words {
+  flex: 1 1 180px;
   min-width: 0;
 }
 
@@ -639,7 +688,7 @@ dialog:is(.settings, .first-run) > .menu {
 
 .preset-group {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(auto-fill, minmax(max(116px, 30%), 1fr));
   gap: var(--s2);
 }
 
@@ -897,12 +946,13 @@ dialog:is(.settings, .first-run) > .menu {
 
 .state-line {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
-  gap: var(--s3);
+  gap: var(--s2) var(--s3);
 }
 
 .state-line > .grow {
-  flex: 1;
+  flex: 1 1 min(180px, calc(100% - 32px));
   min-width: 0;
 }
 
@@ -956,6 +1006,7 @@ dialog:is(.settings, .first-run) > .menu {
 
 .cap-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--s2);
   margin-bottom: var(--s4);
@@ -963,6 +1014,10 @@ dialog:is(.settings, .first-run) > .menu {
 
 .cap-bar > .grow {
   flex: 1;
+}
+
+.cap-bar > .icon-btn {
+  margin-left: auto;
 }
 
 .cap-bar + .form-error:not(:empty) {
@@ -1140,6 +1195,7 @@ dialog:is(.settings, .first-run) > .menu {
 
 .about-links {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--s1);
   margin: var(--s2) 0 var(--s6) -9px;
 }
@@ -1154,8 +1210,9 @@ dialog:is(.settings, .first-run) > .menu {
 
 .known {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
-  gap: var(--s3);
+  gap: 6px var(--s3);
   padding: 10px 0;
   /* A memory can hold hundreds: only what is on screen is laid out. */
   content-visibility: auto;
@@ -1185,7 +1242,7 @@ dialog:is(.settings, .first-run) > .menu {
 }
 
 .known-words {
-  flex: 1;
+  flex: 1 1 min(180px, calc(100% - 32px));
   min-width: 0;
 }
 
@@ -1415,15 +1472,37 @@ dialog.set-ask {
   overflow-wrap: anywhere;
 }
 
-.set-ask .q-code {
-  max-height: 180px;
-  padding: var(--s3);
-  border-radius: var(--r-sm);
-  background: var(--sunken);
-  font-size: var(--fs-small);
-  white-space: pre-wrap;
-  overflow: auto;
-  overflow-wrap: anywhere;
+/* What it is about, as above the message box. */
+.set-ask-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-bottom: 4px;
+}
+
+.set-ask > .dialog-foot {
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.set-ask > .dialog-foot > .btn {
+  max-width: 100%;
+  height: auto;
+  min-height: var(--control);
+  white-space: normal;
+}
+
+.set-ask > .ask-dangers {
+  padding: 8px 22px 0;
+}
+
+dialog.set-ask.flow {
+  display: block;
+  overflow-y: auto;
+}
+
+.set-ask.flow > .dialog-body {
+  overflow: visible;
 }
 
 .q-own {

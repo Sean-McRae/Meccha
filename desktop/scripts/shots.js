@@ -42,6 +42,7 @@ const scenes = fs
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let problems = 0;
+let windows = 0;
 
 async function shoot(scene, theme) {
   const [width, height] = (forcedSize || scene.size || '1320x860').split('x').map(Number);
@@ -55,6 +56,7 @@ async function shoot(scene, theme) {
     frame: false,
     webPreferences: {
       preload: path.join(__dirname, 'mock-preload.js'),
+      partition: `shot-${(windows += 1)}`, // windows of one session share their zoom
       contextIsolation: true,
       sandbox: false,
       offscreen: true,
@@ -87,7 +89,7 @@ async function shoot(scene, theme) {
     return false;
   };
   const point = async (selector) => {
-    const at = await js(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; el.scrollIntoView({ block: 'nearest' }); const r = el.getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`);
+    const at = await js(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; el.scrollIntoView({ block: 'nearest' }); const r = el.getBoundingClientRect(); return { x: Math.round((r.x + r.width / 2) * ${zoom}), y: Math.round((r.y + r.height / 2) * ${zoom}) }; })()`); // the page counts in its own pixels, the mouse in those of the window
     if (!at) say(`nothing matches ${selector}`);
     return at;
   };
@@ -123,7 +125,7 @@ async function shoot(scene, theme) {
     await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
     await waitFor(`'ready' in document.documentElement.dataset`);
     await wait(250);
-    if (scene.run) await scene.run({ js, wait, waitFor, shot, click, hover, key, type, win, theme });
+    if (scene.run) await scene.run({ js, wait, waitFor, shot, click, hover, key, type, win, theme, zoom });
     else await shot();
   } catch (err) {
     say(String((err && err.stack) || err));

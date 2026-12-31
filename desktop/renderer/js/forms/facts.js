@@ -4,7 +4,7 @@
 // stands in its `actions` ({ label, line }). A kind nobody thought of here
 // still shows. No page in the first half: scripts/facts.test.js checks it.
 import { duration, tokens } from '../activity.js';
-import { yesWord } from '../composer/ask-rules.js';
+import { isCommand, yesWord } from '../composer/ask-rules.js';
 import { modeInfo } from '../state.js';
 
 const str = (v) => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '').trim();
@@ -52,7 +52,7 @@ export function factRow(row) {
 
 // What was held for the person is answered with the words of every other question.
 const ANSWERS = [
-  [/^\/mission approve \S/, (row) => yesWord([row.reason])],
+  [/^\/mission approve \S/, (row) => (isCommand(row.tool) ? 'Yes' : yesWord([row.reason]))],
   [/^\/mission always \S/, () => 'Yes, and don’t ask again in this mission'],
   [/^\/mission deny \S/, () => 'No'],
 ];

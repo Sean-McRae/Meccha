@@ -3,7 +3,7 @@ import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { showMenu } from '../ui/menu.js';
 import { confirmDialog } from '../ui/dialog.js';
-import { ago } from '../composer/words.js';
+import { shortTime } from '../chat-list.js';
 import { markdownView } from '../chat/markdown.js';
 import { actionsOf, factLists, isFinal, typedOf } from './facts.js';
 import { runQuietly } from './run.js';
@@ -11,7 +11,7 @@ import { runQuietly } from './run.js';
 const when = (at) => {
   if (!at) return '';
   const t = /^\d+$/.test(at) ? +at * (at.length < 12 ? 1000 : 1) : Date.parse(at);
-  return Number.isFinite(t) ? ago(t) : at;
+  return Number.isFinite(t) ? shortTime(t) : at;
 };
 const count = (add, del) => (add || del ? h('span.act-counts.tnum', { 'aria-label': `${add} added, ${del} removed` }, add ? h('span.add', `+${add}`) : null, del ? h('span.del', `−${del}`) : null) : null);
 

@@ -3,7 +3,9 @@
 // answers it; closing the dialog says no.
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
-import { withCode, warningsEl } from '../composer/ask-body.js';
+import { state } from '../state.js';
+import { layer } from '../composer/ask-body.js';
+import { fit } from '../composer/ask-fit.js';
 import { openDialog } from '../ui/dialog.js';
 import { askWords, choicesOf, optionsOf } from '../composer/ask-rules.js';
 
@@ -30,19 +32,39 @@ export function askDialog(ask) {
 }
 
 function permission(ask, shown) {
-  const { command, file_path: file } = ask.input || {};
   const words = askWords(ask);
   const ways = choicesOf(ask);
   const label = (choice) => ways.find((w) => w.choice === choice).label;
-  return shown(() => ({
+  const does = h('div.set-ask-body');
+  const dangers = h('div.ask-dangers');
+  let unfolded = false;
+  const parts = layer({ ask, words, root: state.activeWorkspace, onfold: () => { unfolded = true; relay(); } });
+  // The same rule as above the message box: what it does is in sight before the answers.
+  const relay = () => {
+    const el = does.closest('dialog');
+    if (!el) return;
+    const lay = (shape) => {
+      const now = parts.lay(shape, !unfolded);
+      el.classList.toggle('flow', shape === 'flow');
+      does.replaceChildren(...now.body, ...ways.filter((w) => w.detail).map((w) => h('p.ask-by', w.detail)));
+      dangers.replaceChildren(...[now.dangers].filter(Boolean));
+    };
+    const foot = el.querySelector('.dialog-foot');
+    foot.before(dangers);
+    fit({ root: el, shapes: ['', 'tight', 'flow'], lay, first: parts.first, whole: () => [foot, ...dangers.querySelectorAll('li:first-child')] });
+  };
+  window.addEventListener('resize', relay);
+  const answer = shown(() => ({
     title: words.title,
-    body: [warningsEl(words.warnings), ...paragraphs(ask.text), command || file ? h('pre.selectable.q-code', String(command || file)) : null, words.why ? h('p.selectable.q-words', withCode(words.why)) : null, ...ways.filter((w) => w.detail).map((w) => h('p.selectable.q-words', w.detail))].filter(Boolean),
+    body: [...paragraphs(ask.text), does],
     actions: [
       { label: label('deny'), value: NO, autofocus: true },
       ask.always ? { label: label('always').replaceAll('`', ''), value: { choice: 'always' } } : null,
       { label: label('allow'), kind: 'primary', value: { choice: 'allow' } },
     ].filter(Boolean),
   }));
+  relay();
+  return answer.finally(() => window.removeEventListener('resize', relay));
 }
 
 function input(ask, shown) {
