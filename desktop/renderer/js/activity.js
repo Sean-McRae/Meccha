@@ -748,7 +748,8 @@ export function helpersOf(live, fromMessages, asks = []) {
       same.task = old.task || ' ';
       same.report = old.report || same.report;
       if (['running', 'queued'].includes(same.status)) continue;
-      if (old.status === 'error' || old.status === 'stopped') same.status = old.status;
+      // One that was stopped comes back to the reply as an error; it did not fail.
+      if (same.status === 'ok' && (old.status === 'error' || old.status === 'stopped')) same.status = old.status;
     }
   }
   const going = (a) => a.status === 'running' || a.status === 'queued';

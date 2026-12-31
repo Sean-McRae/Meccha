@@ -20,7 +20,7 @@ import { giveWay } from './diff.js';
 import { worksElsewhere } from '../sessions.js';
 import { foxDoes, workLine } from './working.js';
 import { aloudButton } from '../aloud.js';
-import { isEcho } from './describe.js';
+import { isEcho, simplerWords } from './describe.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
 import { chatPictures } from './pictures.js';
 import { commandText, commandView } from './command.js';
@@ -384,7 +384,7 @@ function replyView(msg, chat) {
         foot.className = 'reply-foot msg-foot';
         foot.classList.toggle('last', last);
         foot.classList.toggle('ended', !!nods);
-        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy reply' }) : null, text ? aloudButton(msg, el) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
+        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy reply' }) : null, text ? aloudButton(msg, el) : null, msg.meta || msg.model ? infoButton(msg) : null, text && !chat.helper && !worksElsewhere(chat) ? simplerButton(chat, msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
       });
     },
     tick(now) {
@@ -394,6 +394,14 @@ function replyView(msg, chat) {
     },
   };
 }
+
+/** The answer once more in simpler words, below. The first one stays: it may be needed again. */
+async function saySimpler(chat, msg) {
+  const res = await engine.send(simplerWords(isLast(msg) ? '' : replyText({ blocks: msg.blocks.filter((b, i, all) => b.type === 'text' && b.text.trim() && !isEcho(all, i)).slice(-1) })), { chatId: chat.id, plain: true });
+  if (res.error) toast(res.error, { tone: 'error' });
+}
+
+const simplerButton = (chat, msg) => h('button.btn.quiet.sm.simpler', { type: 'button', dataset: { tip: 'The same again in plain words, below this one', tipSide: 'top' }, onclick: () => saySimpler(chat, msg) }, 'Say it simpler');
 
 function infoButton(msg) {
   const button = h('button.icon-btn.sm', { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', dataset: { tip: 'About this reply' } }, icon('info', 14));
@@ -1016,6 +1024,14 @@ export function installTranscript() {
       if (on) setPref('showThinking', true);
       setPref('openThoughts', on);
     },
+  });
+  action({
+    id: 'reply.simpler',
+    title: 'Say the last answer simpler',
+    group: 'Chat',
+    icon: 'message-square',
+    when: () => !!shown && !shown.helper && !engine.isRunning(shown.id) && !worksElsewhere(shown) && !!shown.messages.length && !!replyText(shown.messages.at(-1)),
+    run: () => saySimpler(shown, shown.messages.at(-1)),
   });
   action({
     id: 'reply.copy',

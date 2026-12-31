@@ -32,6 +32,13 @@ test('an answer that only repeats the one before, or says only OK, is not shown'
   assert.deepEqual(seen([text('OK'), { ...tool('Bash', { command: 'ls' }), id: 't' }, text('OK')]), ['OK', 'OK']);
 });
 
+test('an answer is asked for again in simpler words, the last one or an earlier one', async () => {
+  const { simplerWords } = await import('../renderer/js/chat/describe.js');
+  assert.match(simplerWords(), /^Say that again in simpler words/);
+  assert.match(simplerWords('## The **old** importer\n\nreads dates as UTC. '.repeat(4)), /^Say your answer that begins with “The old importer reads dates as UTC\. The old importer reads dates as…” again/);
+  assert.match(simplerWords('Done.'), /begins with “Done\.” again/);
+});
+
 test('thoughts stand behind a line, open, or not at all', () => {
   const blocks = [{ type: 'thinking', text: 'Where is it?' }, { type: 'text', text: 'Here.' }];
   const kinds = (how) => transcript.segments(blocks, how).map((s) => s.type);

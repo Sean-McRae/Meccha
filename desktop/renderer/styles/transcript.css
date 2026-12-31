@@ -161,8 +161,13 @@
   opacity: 1;
 }
 
-.msg-foot .icon-btn {
+.msg-foot .icon-btn,
+.msg-foot .simpler {
   color: var(--text-3);
+}
+
+.msg-foot .simpler:hover {
+  color: var(--text);
 }
 
 .msg-foot .icon-btn:hover,
@@ -245,6 +250,11 @@
 
 .crew-count > svg {
   color: var(--text-3);
+}
+
+/* Beside no words of its own it stands in their place. */
+.reply-foot.working > :is(.work-mark, .work-words):empty {
+  display: none;
 }
 
 .reply-foot.working .work-words {

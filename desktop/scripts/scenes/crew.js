@@ -85,6 +85,19 @@ module.exports = [
     await s.wait(500);
     await s.shot();
   }) },
+  // An answer once more in simpler words: from the foot of the last one and of an earlier one.
+  { name: 'simpler', state: withChat(fixedDates), sessions, async run(s) {
+    await s.wait(500);
+    await s.shot('before');
+    await s.js('[...document.querySelectorAll(".msg.reply .simpler")].at(-1).click()');
+    await s.waitFor('[...document.querySelectorAll("#transcript .bubble-text")].at(-1).textContent.startsWith("Say that again in simpler words")', 3000);
+    await must(s, 'document.querySelectorAll("#transcript .msg.reply").length > 1', 'The first answer stays');
+    await s.waitFor('window.__meccha.idle()', 20000);
+    await s.js('document.querySelector(".msg.reply .simpler").click()');
+    await s.waitFor('/^Say your answer that begins with “Fixed\\. Plain dates.*” again/.test([...document.querySelectorAll("#transcript .bubble-text")].at(-1).textContent)', 3000);
+    await s.wait(600);
+    await s.shot('after');
+  } },
   scene('crew-fold', at$({ agents: MANY }, manyDo), async (s) => {
     await panel(s);
     const parent = '.act-item:has(.act-fold:not(.hidden))';

@@ -23,6 +23,13 @@ export function describeTool(name, input) {
   return text.length > 140 ? `${text.slice(0, 140)}…` : text;
 }
 
+/** What goes to the model when the person wants an answer in simpler words. `begins`: of an answer that is not the last one. */
+export function simplerWords(begins = '') {
+  const start = begins.replace(/[#*_`>|]+/g, '').replace(/\s+/g, ' ').trim();
+  const which = start ? `your answer that begins with “${start.length > 70 ? `${start.slice(0, 70).replace(/\s+\S*$/, '')}…` : start}”` : 'that';
+  return `Say ${which} again in simpler words: shorter, and without terms I would have to look up. Leave out nothing I have to decide or do. Stay in the language we speak here.`;
+}
+
 /**
  * A text that adds nothing to the one before it. Meccha has the model look
  * back at its work once more, and it says only "OK", or the same again.

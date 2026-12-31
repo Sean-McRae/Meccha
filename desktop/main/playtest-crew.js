@@ -27,6 +27,7 @@ async function crew({ win, js, call, get, until, shot, check, wait, project, num
   const both = async (name) => {
     for (const theme of ['light', 'dark']) {
       await call('setPref', 'theme', theme);
+      await wait(400); // the colours change slowly
       await shot(`${name}-${theme}`);
     }
   };
@@ -66,6 +67,7 @@ async function crew({ win, js, call, get, until, shot, check, wait, project, num
   await until(title('Watch the tide'), 5000);
   await press(`[...document.querySelectorAll('.look-bar .btn')].find((b) => b.textContent === 'Stop' && b.getClientRects().length)`);
   check('one is stopped', await until(`chat.live.agents.some((a) => a.description === 'Watch the tide' && !a.running && a.ended === 'stopped')`, 10000), await get('chat.live.agents'));
+  check('and stands there as stopped, not as failed', await until(`/^Stopped/.test(${row('Watch the tide')}.querySelector('.act-under').textContent) && !document.querySelector('.act-section[aria-label=Helpers] .act-head-side').textContent.includes('failed')`, 8000), await panel());
   check('and the reply goes on without it', await until(`last.done && !last.error && !last.stopped && m.replyText().includes('CREW-BACK')`, 40000), await get('last'));
   await js(`window.__meccha.runAction('thoughts.toggle'); document.activeElement.blur(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); 1`);
   check('Esc leads back to the chat', await until(`document.querySelector('#look').classList.contains('hidden') && ${bubbles}[0] === 'PLAY: crew' && ${page}.includes('CREW-BACK')`, 5000), await js(page));
