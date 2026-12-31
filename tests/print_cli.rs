@@ -319,8 +319,9 @@ fn what_a_session_with_free_hands_puts_into_the_settings_waits_for_the_person() 
 
         let (ran, said) = again.asks_nothing();
         assert!(!ran && !again.work.path().join("hooked").exists(), "{how} {more}: {said}");
-        let lines: Vec<&str> = said.lines().filter(|l| l.contains("left out")).collect();
-        assert!(lines.len() == 1 && lines[0].contains("allows Bash") && lines[0].contains("bypassPermissions"), "{how} {more}: {said}");
+        // One line, which the width of the output may wrap.
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.matches("left out").count() == 1 && said.contains("left out: allows Bash; starts in bypassPermissions mode; runs touch"), "{how} {more}: {said}");
     }
 }
 

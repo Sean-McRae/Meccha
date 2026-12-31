@@ -94,7 +94,7 @@ start of the version that brought this counts as the person's.
   and what it does, and when the files changed. "Leave them out" is not asked
   again; `/security settings` brings it up at any time.
 - **In the app, headless and in the daemon** one line names it, and it stays
-  out. In the app `/security settings take` and `leave` decide.
+  out. In the app `/security settings` asks the same question.
 - **In full autonomy and bypass** nothing is asked and nothing is taken away. A
   server or plugin such a session installs works in it. The next session that
   asks shows it to the person.
