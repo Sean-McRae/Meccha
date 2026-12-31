@@ -440,14 +440,20 @@ const parts = {
       if (how === 'one') {
         // From the line to the next request, leg by leg.
         const legs = new Map();
-        for (const e of hits.slice(1)) {
+        let slowest = [0, 0, ''];
+        for (const [i, e] of hits.entries()) {
           const end = model.asked.find((t) => t > e.at) ?? e.at;
           let last = before(model.lines, e.at) ?? e.at;
+          const [from, way] = [last, []];
           for (const m of [...marks.filter((m) => m.at > last && m.at < end), { what: 'asked', at: end }]) {
-            legs.set(m.what, [...(legs.get(m.what) ?? []), m.at - last]);
+            // The first one finds nothing ready: it is not typical.
+            if (i) legs.set(m.what, [...(legs.get(m.what) ?? []), m.at - last]);
+            way.push(`${m.what} ${(m.at - last).toFixed(0)}`);
             last = m.at;
           }
+          if (end - from > slowest[0]) slowest = [end - from, i + 1, way.join(' · ')];
         }
+        notes.push(`${name}, the slowest step was number ${slowest[1]}, legs in ms: ${slowest[2]}`);
         notes.push(`${name}, typical leg in ms: ${[...legs].map(([what, all]) => `${what} ${typical(all).toFixed(1)}${all.length > hits.length ? ` (×${(all.length / (hits.length - 1)).toFixed(0)})` : ''}`).join(' · ')}`);
       }
       if (how === 'one') row(`${name}: a target`, hits.slice(1).map((e, i) => e.at - hits[i].at), first + 1200);
