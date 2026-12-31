@@ -398,7 +398,7 @@ pub async fn theirs(inst: &BrowserInstance, action: &str, params: &Value) -> Opt
     }
     let named = params.get("tab_id").and_then(Value::as_str).filter(|_| action == "close");
     let target = match named {
-        Some(id) => inst.targets().into_iter().map(|t| t.target_id).find(|t| t.ends_with(id))?,
+        Some(id) => inst.targets().into_iter().find(|t| t.is_page() && t.target_id.ends_with(id))?.target_id,
         None => inst.focused_target()?,
     };
     let met = inst.met(&target, false).await?;

@@ -63,6 +63,10 @@ pub struct TargetInfo {
     pub ready: bool,
     /// The renderer crashed (`Inspector.targetCrashed`).
     pub crashed: bool,
+    /// Chrome says when it closes, as of every tab and frame. Of a worker,
+    /// or a window of Chrome's own, only the end of our session is told.
+    #[serde(skip)]
+    pub(crate) listed: bool,
 }
 
 impl TargetInfo {
@@ -90,6 +94,7 @@ impl TargetInfo {
             parent_session_id: None,
             ready: false,
             crashed: false,
+            listed: false,
         })
     }
 
@@ -192,6 +197,31 @@ impl TargetRegistry {
         let targets = self.targets.lock().unwrap();
         let order = self.order.lock().unwrap();
         order.iter().filter_map(|id| targets.get(id).cloned()).collect()
+    }
+
+    /// What Chrome says a target is now, and whether it is a new one.
+    fn told(&self, info: TargetInfo, new: bool) {
+        self.update(|m| match m.get_mut(&info.target_id) {
+            Some(t) => {
+                t.merge_cdp(info);
+                t.listed |= new;
+            }
+            None if new => drop(m.insert(info.target_id.clone(), TargetInfo { listed: true, ..info })),
+            // One that is gone.
+            None => {}
+        });
+    }
+
+    /// A session ended. Nothing more is heard of a target that is not listed:
+    /// kept, it would be taken for a tab whose short name is the same.
+    fn detached(&self, session_id: &str) {
+        self.update(|m| {
+            m.retain(|_, t| t.listed || t.session_id.as_deref() != Some(session_id));
+            for t in m.values_mut().filter(|t| t.session_id.as_deref() == Some(session_id)) {
+                t.session_id = None;
+                t.ready = false;
+            }
+        });
     }
 
     fn update(&self, f: impl FnOnce(&mut HashMap<String, TargetInfo>)) {
@@ -302,12 +332,7 @@ async fn target_manager(
                             url: info.url.clone(),
                         });
                     }
-                    registry.update(|m| match m.get_mut(&info.target_id) {
-                        Some(t) => t.merge_cdp(info),
-                        None => {
-                            m.insert(info.target_id.clone(), info);
-                        }
-                    });
+                    registry.told(info, ev.method == "Target.targetCreated");
                 }
             }
             "Target.targetDestroyed" => {
@@ -360,14 +385,7 @@ async fn target_manager(
             }
             "Target.detachedFromTarget" => {
                 if let Some(sid) = p.get("sessionId").and_then(Value::as_str) {
-                    registry.update(|m| {
-                        for t in m.values_mut() {
-                            if t.session_id.as_deref() == Some(sid) {
-                                t.session_id = None;
-                                t.ready = false;
-                            }
-                        }
-                    });
+                    registry.detached(sid);
                 }
             }
             "Inspector.targetCrashed" => {
@@ -1811,6 +1829,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, BrowserError::Js { ref text, .. } if text.starts_with("Error: boom")));
+    }
+
+    #[test]
+    fn of_what_is_gone_nothing_is_kept() {
+        let registry = TargetRegistry::default();
+        let info = |id: &str, kind: &str| TargetInfo::from_cdp(&json!({"targetId": id, "type": kind})).unwrap();
+        let attached = |id: &str, kind: &str| {
+            registry.update(|m| m.entry(id.into()).or_insert(info(id, kind)).session_id = Some(format!("to {id}")));
+        };
+        registry.told(info("tab", "page"), true);
+        for (id, kind) in [("tab", "page"), ("worker", "service_worker"), ("popup", "browser_ui")] {
+            attached(id, kind);
+        }
+        // Chrome calls a window of its own a page once it closes.
+        registry.told(info("popup", "page"), false);
+        for id in ["worker", "popup", "tab"] {
+            registry.detached(&format!("to {id}"));
+        }
+        registry.told(info("popup", "page"), false);
+        let left = registry.snapshot();
+        assert_eq!(left.iter().map(|t| (t.target_id.as_str(), &t.session_id)).collect::<Vec<_>>(), [("tab", &None)]);
     }
 
     #[tokio::test]
