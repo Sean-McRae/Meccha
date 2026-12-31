@@ -414,7 +414,10 @@ pub fn list(brains: &[std::sync::Arc<Brain>], open: Option<&str>) -> String {
         }
         let count = |state: &str| b.live().filter(|i| b.entries[*i].state == state).count();
         let (holds, open_ends) = (count("holds"), count("open") + count("under test"));
-        let mark = if open == Some(b.about.id.as_str()) { " (open now)" } else if b.about.stays { " (stays in this folder)" } else if b.about.closed { " (closed)" } else { "" };
+        let is_open = open == Some(b.about.id.as_str());
+        let marks = [(is_open, "open now"), (b.about.closed && !is_open, "closed"), (b.about.stays, "stays in this folder")];
+        let marks: Vec<&str> = marks.iter().filter(|(is, _)| *is).map(|(_, mark)| *mark).collect();
+        let mark = if marks.is_empty() { String::new() } else { format!(" ({})", marks.join(", ")) };
         let line = format!("- “{}”{mark}: {} · {} entries, {holds} hold, {open_ends} open · last {}", b.about.name, short(&b.about.goal, 120), b.live().count(), b.updated.get(..10).unwrap_or("?"));
         let rest = b.where_it_stands(&line).replace('\n', " · ");
         format!("{line}{rest}")
