@@ -321,8 +321,8 @@ const parts = {
       if (i === 5) marks = run.marks.map((m) => ({ ...m, at: m.at - run.began })).filter((m) => m.at <= run.model.asked[0] - run.began + 1);
     }
     sweep(place);
-    row('Program started to first request, first time', all.slice(0, 1), 8000);
-    row('Program started to first request', all.slice(1), 3000);
+    row('Program started to first request, first time', all.slice(0, 1), 2500);
+    row('Program started to first request', all.slice(1), 700);
     if (marks.length) notes.push(`Start, in ms: ${marks.map((m) => `${m.what} ${m.at.toFixed(0)}`).join(' · ')}`);
   },
 
@@ -342,7 +342,7 @@ const parts = {
     await run.over;
     model.close();
     sweep(place);
-    row('Message to first request, session open (-p)', all, 400);
+    row('Message to first request, session open (-p)', all, 150);
   },
 
   async live() {
@@ -367,7 +367,7 @@ const parts = {
     await run.over;
     model.close();
     sweep(place);
-    row('Message to first request, session open (live)', all, 400);
+    row('Message to first request, session open (live)', all, 150);
   },
 
   async tools() {
@@ -384,9 +384,9 @@ const parts = {
     const first = 250;
     const { model } = await once((step) => (step < each * names.length ? { first, calls: [kinds[names[Math.floor(step / each)]](step % each)] } : null));
     const all = gaps(model);
-    const limits = { Read: 120, Grep: 160, Write: 160 };
+    const limits = { Read: 40, Grep: 60, Write: 100 };
     // The first of a kind warms up what the others find ready.
-    names.forEach((name, k) => row(`Between two answers: ${name}`, all.slice(k * each + 1, (k + 1) * each), limits[name] ?? 1200));
+    names.forEach((name, k) => row(`Between two answers: ${name}`, all.slice(k * each + 1, (k + 1) * each), limits[name] ?? 250));
     row('Requests that made the server read again', [model.rereads], 0, 'count, not ms');
   },
 
@@ -394,18 +394,18 @@ const parts = {
     for (const protocol of ['anthropic', 'openai']) {
       const n = 5;
       const { model, files } = await once((step) => (step < n ? { calls: [['Write', { file_path: `w${step}.txt`, content: 'x' }]], after: 400 } : null), { protocol });
-      row(`Call complete to done, 0.4 s of words behind it (${protocol})`, model.callDone.map((at, i) => files[`w${i}.txt`] - at), 700);
-      row(`Last words to next request, work done meanwhile (${protocol})`, gaps(model), 160);
+      row(`Call complete to done, 0.4 s of words behind it (${protocol})`, model.callDone.map((at, i) => files[`w${i}.txt`] - at), 120);
+      row(`Last words to next request, work done meanwhile (${protocol})`, gaps(model), 100);
     }
     // Side by side: three commands that only look, one second of words.
     const { model } = await once((step) => (step < 3 ? { calls: [1, 2, 3].map((i) => ['Grep', { pattern: `ordinary${i}` }]), after: 300 } : null));
-    row('Three searches begun, 0.3 s of words, next request', gaps(model), 200);
+    row('Three searches begun, 0.3 s of words, next request', gaps(model), 80);
   },
 
   async history() {
     const n = 32;
     const { model } = await once((step) => (step < n ? { calls: [['Read', { file_path: 'big.txt', offset: 1 + step * 300, limit: 300 }]] } : null));
-    row(`Between two answers, ${Math.round(model.bytes.at(-1) / 1024)} KB of history`, gaps(model).slice(-10), 250);
+    row(`Between two answers, ${Math.round(model.bytes.at(-1) / 1024)} KB of history`, gaps(model).slice(-10), 80);
     row('Requests that made the server read again, long history', [model.rereads], 0, 'count, not ms');
   },
 
@@ -464,7 +464,7 @@ const parts = {
     const n = 8;
     for (let i = 0; i < n; i++) fs.writeFileSync(path.join(place.folder, `s${i}.png`), png(1280, 800, i));
     const { model } = await once((step) => (step < n ? { calls: [['Read', { file_path: `s${step}.png` }]] } : null), { place });
-    row(`Between two answers, a picture each time (${Math.round(model.bytes.at(-1) / 1024)} KB)`, gaps(model).slice(1), 900);
+    row(`Between two answers, a picture each time (${Math.round(model.bytes.at(-1) / 1024)} KB)`, gaps(model).slice(1), 400);
   },
 };
 
