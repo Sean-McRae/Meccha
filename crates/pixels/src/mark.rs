@@ -154,6 +154,11 @@ impl Ground<'_> {
         self.ink.share(&self.of(at))
     }
 
+    /// What a line that lies here goes over.
+    fn under(&self, line: &Place) -> f32 {
+        self.ink.touched(&self.of(line))
+    }
+
     fn framed(&self, at: &Place) -> bool {
         self.ink.framed(&self.of(at))
     }
@@ -242,7 +247,7 @@ impl Plan {
                     // What it goes over, seen at points along it.
                     let over = |pen: f32| (0..48).map(|n| {
                         let (turn, r) = (n as f32 * std::f32::consts::TAU / 48.0, r(pen));
-                        ground.share(&Place::new(middle.0 + r.0 * turn.cos(), middle.1 + r.1 * turn.sin(), 0.0, 0.0).grown(whole_line(pen) / 2.0))
+                        ground.under(&Place::new(middle.0 + r.0 * turn.cos(), middle.1 + r.1 * turn.sin(), 0.0, 0.0).grown(whole_line(pen) / 2.0))
                     }).sum::<f32>();
                     let (_, thin) = THINNER.iter().map(|(share, cost)| (over((pen * share).max(THIN)) + cost, (pen * share).max(THIN))).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, pen));
                     let r = r(thin);
@@ -415,7 +420,7 @@ fn round_it(at: &Place, pen: f32, places: &[Place], ground: &Ground) -> (Place, 
         let (mut best, mut out) = ((f32::MAX, usual), usual);
         while out >= -long / 4.0 {
             let strip = strip(out);
-            let on = ground.share(&strip) + others.iter().map(|p| p.within(&strip).area()).sum::<f32>() / strip.area().max(1.0);
+            let on = ground.under(&strip) + others.iter().map(|p| p.within(&strip).area()).sum::<f32>() / strip.area().max(1.0);
             let cost = on * 100.0 + (usual - out) / pen * 0.02;
             if cost < best.0 - 1e-6 {
                 best = (cost, out);

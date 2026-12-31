@@ -56,6 +56,13 @@ impl Ink {
         if points == 0 { 0.0 } else { self.count(x, y, right, bottom) as f32 / points as f32 }
     }
 
+    /// The same with every point that the place touches, also where it covers
+    /// only a part of it: a line that is drawn there colours it.
+    pub fn touched(&self, at: &Place) -> f32 {
+        let (x, y) = ((at.x + 0.01).floor(), (at.y + 0.01).floor());
+        self.share(&Place::new(x, y, (at.x + at.w - 0.01).ceil() - x, (at.y + at.h - 0.01).ceil() - y))
+    }
+
     /// Whether a place is inside something hardly higher than itself, as in a
     /// field: that is empty, and still not free.
     pub fn framed(&self, at: &Place) -> bool {
