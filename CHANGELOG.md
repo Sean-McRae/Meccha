@@ -16,6 +16,7 @@ All notable changes to Meccha, newest first.
 - In voice mode what it sees and says is spoken, when nobody else has the word. While a film can be heard it does not hear you, and says so: Stop, Esc or a written "stop watching" ends it. A voice alone does not open the camera, for it may come from a loudspeaker: one click does, or in the terminal one written word.
 - When it watches several things in the app, each stands by its name above the message box and can be ended alone; "Stop all" ends them together.
 - The camera needs nothing installed. Films and streams need ffmpeg; a film that is open in a window can be watched without it.
+- **Known limit when Meccha listens on a Mac:** now and then a short piece of the sound is missing, seldom more than a second, and Meccha does not notice.
 
 ### Pictures as evidence
 - **A report or a guide shows how it really looked.** Meccha keeps every picture it was shown of a program or a page, in full size, with the chat. When it writes about a fault it found an hour ago, the picture of that moment is still there, though the window is long closed.
@@ -54,6 +55,7 @@ All notable changes to Meccha, newest first.
 - **Choosing from a list on a Mac takes no letters from you.** While a list that Meccha opened is open, what you type goes on to the window you are in, and Meccha waits for no pause of yours.
 - **Known limits with very long lists**, to be mended next: finding something far below in a thousand rows can take about 20 to 40 s over several calls in Windows programs, and a look there takes up to about half a second. On a Mac, a look at a list that goes on without an end takes 1.5 s as a rule and 2.5 s at worst. Where Meccha did not get to a control, it says so and has pressed nothing.
 - **Known limit: a checkbox on a web page in Chrome on a Mac.** Chrome can take the press, do nothing, and not tell whether the box is checked. Meccha then says that it does not know, and does not press again by itself.
+- **Known limit when Meccha has to borrow your keyboard:** a few programs only take real key presses. A letter you type in just that moment can go into its window.
 
 ### Agent
 - **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, with its files, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
