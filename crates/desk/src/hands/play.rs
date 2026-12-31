@@ -80,7 +80,7 @@ impl Laps {
 }
 
 pub(super) struct Playing {
-    session: String,
+    pub(super) session: String,
     what: String,
     order: Order,
     window: Window,
