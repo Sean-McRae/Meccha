@@ -1852,6 +1852,7 @@ impl Agent {
             self.state.security.note_user(theirs);
             self.state.rules.hear(theirs);
             crate::tools::watch::heed(&self.session_id, theirs);
+            crate::tools::record::heed(&self.session_id, theirs);
             self.hear_for_good(theirs);
         }
         // They may ask for more than the request did, a helper's as well.
@@ -1952,6 +1953,7 @@ impl Agent {
         crate::pilot::order::let_go(&self.session_id);
         crate::tools::listen::stop(&self.session_id);
         crate::tools::watch::stop(&self.session_id);
+        crate::tools::record::stop(&self.session_id);
         // A command cut short still printed something: the model sees it.
         let reason = match crate::tools::shell::take_partial_output() {
             Some(partial) => format!(
@@ -4493,7 +4495,11 @@ impl Agent {
     /// Run one user turn to completion. Errors during the turn are represented as
     /// a `TurnResult` with `is_error = true` and emitted as a Result event.
     pub fn run_turn<'a>(&'a mut self, prompt: &'a str, tx: &'a Option<UnboundedSender<AgentEvent>>) -> BoxFuture<'a, TurnResult> {
-        Box::pin(self.run_turn_unboxed(prompt, tx))
+        Box::pin(async move {
+            let done = self.run_turn_unboxed(prompt, tx).await;
+            crate::tools::record::reply_over(&self.session_id).await;
+            done
+        })
     }
 
     /// The session is this process's for a turn, with what was said in it
@@ -4608,6 +4614,7 @@ impl Agent {
             }
             self.state.rules.hear(&said);
             crate::tools::watch::heed(&self.session_id, &said);
+            crate::tools::record::heed(&self.session_id, &said);
             self.hear_for_good(&said);
         }
         let mut effective_prompt = request.to_string();
@@ -7717,6 +7724,7 @@ impl Drop for SubagentAbandonGuard {
         self.state.org.clear_scope(&self.id);
         crate::tools::listen::leave(&self.id);
         crate::tools::watch::leave(&self.id);
+        crate::tools::record::leave(&self.id);
         // Likewise its session view (a no-op once it ended).
         if let Some(screen) = crate::render::screen::get(&self.id) {
             screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);

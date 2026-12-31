@@ -1715,3 +1715,52 @@ async fn a_picture_of_a_page_knows_its_words_and_where_they_are() {
     }
     a.stop().await;
 }
+
+// A film of the page needs no window: it is what the browser draws, and it
+// goes along when the agent goes to another tab.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_gives_its_pictures_for_a_film_and_so_does_the_next_tab() {
+    let Some(a) = Agent::on(&[("/", "<body style='background:#c81e1e'>"), ("/two", "<body style='background:#1e1ec8'>")]).await else { return };
+    a.go("/").await;
+    let inst = a.hub.state().instance().expect("a browser");
+    let front = inst.clone();
+    let opens = crate::tools::record::page::opens(inst.clone(), move || front.focused_target());
+    let (say, seen) = std::sync::mpsc::channel();
+    let film = std::thread::spawn(move || {
+        let mut views = opens().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        let mut last = [0; 3];
+        while std::time::Instant::now() < until {
+            match views.next() {
+                meccha_watch::stream::Look::New(_, image) => {
+                    let now = image.get_pixel(image.width() / 2, image.height() / 2).0;
+                    if now.iter().zip(last).any(|(a, b)| a.abs_diff(b) > 40) {
+                        last = now;
+                        if say.send((now, image.dimensions())).is_err() {
+                            return;
+                        }
+                    }
+                }
+                meccha_watch::stream::Look::Gone(_) => return,
+                _ => {}
+            }
+        }
+    });
+    let like = |c: [u8; 3], red: bool| if red { c[0] > 150 && c[2] < 90 } else { c[2] > 150 && c[0] < 90 };
+    let next = |red: bool| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let (color, size) = seen.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).expect("a picture in time");
+            if like(color, red) {
+                break size;
+            }
+        }
+    };
+    let size = tokio::task::block_in_place(|| next(true));
+    assert!(size.0 >= 300 && size.1 >= 200, "{size:?}");
+    a.ok("navigate", json!({"url": format!("{}/two", a.base), "new_tab": true})).await;
+    tokio::task::block_in_place(|| next(false));
+    drop(seen);
+    a.stop().await;
+    drop(film);
+}

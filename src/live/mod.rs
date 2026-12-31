@@ -228,6 +228,7 @@ fn heard(line: &str) {
             if !turn_open() {
                 crate::tools::listen::stop(&session());
                 crate::tools::watch::stop(&session());
+                crate::tools::record::stop(&session());
             }
             interrupt();
         }

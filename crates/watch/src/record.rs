@@ -1,0 +1,1792 @@
+//! A film of what is there: the pictures of any [`Views`] are written as they
+//! come, with chapters and, where somebody speaks, their sentences.
+//!
+//! The film has a clock of its own. It stands still while nothing can be seen
+//! and, after a moment, while nothing changes: whoever shows something thinks
+//! in between. It goes on with the last picture where a sentence takes longer
+//! than what is shown. The hands are quicker than an eye: what is about to
+//! happen waits, in the film, until the sentence is over and the pointer has
+//! gone there. A chapter can be shown close, and with marks on it.
+//! An installed ffmpeg writes it, called directly, first
+//! into a file that can be played also when it breaks off in the middle.
+
+use crate::stream::{ffmpeg, last_words, not_started, Look, Views};
+use crate::source::Source;
+use image::{imageops, Rgb, RgbImage};
+pub use meccha_pixels::mark::{Mark, Place};
+use meccha_pixels::ink::Ink;
+use meccha_pixels::mark::{strip, Plan};
+use std::collections::VecDeque;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Pictures in a second of the film, and at least. A source gives fewer; the
+/// last one stays until the next.
+const RATE: u32 = 15;
+const RATE_LEAST: u32 = 5;
+/// So many points of a picture are written that often. Larger ones come more
+/// seldom, or a slow computer would fall behind what happens.
+const POINTS: u64 = 2_500_000;
+/// How long a standstill lasts in the film, if nobody says otherwise.
+pub const STILL: f64 = 2.0;
+/// How long a source may take until its first picture.
+const FIRST: Duration = Duration::from_secs(15);
+/// Samples in a second of the sound.
+const SOUND: u32 = 24_000;
+/// Between two sentences.
+const BREATH: f64 = 0.3;
+/// The film ends no sooner than this after its last picture came.
+const LAST: f64 = 0.5;
+/// How long the ring of a press is seen, and how much of that before
+/// anything comes of it.
+const RING_FOR: f64 = 0.6;
+const RING_BEFORE: f64 = 0.25;
+/// The pointer takes this long to a place beside it, and this much longer to
+/// the other end of the picture.
+const GOES: f64 = 0.3;
+const GOES_FAR: f64 = 0.5;
+/// What came of an action is seen at least this long.
+const RESULT: f64 = 1.5;
+/// What changed by it lights up for so long.
+const LIT: f64 = 1.0;
+/// Going close and back, and what the eye needs then before something happens.
+const CLOSER: f64 = 0.7;
+const LOOKS: f64 = 0.4;
+const READS_MARKS: f64 = 1.2;
+/// A picture is shown so many times as large, and no more: it has no more
+/// points than it has.
+const CLOSEST: f32 = 3.0;
+/// And so many points across are always shown: what is around a place tells
+/// where it is.
+const ACROSS: f32 = 440.0;
+/// Less than this is no going close, only a restless picture: then all of it
+/// stays to be seen.
+const CLOSE: f32 = 1.25;
+/// Pictures that wait to be written. The hands may be quicker for a moment.
+const WAITING: usize = 6;
+/// Around a picture that has another shape than the first.
+const EDGE: Rgb<u8> = Rgb([24, 24, 24]);
+
+/// Opens the source, on the thread that will ask it for pictures.
+pub type Opens = Box<dyn FnOnce() -> Result<Box<dyn Views>, String> + Send>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chapter {
+    /// Seconds from the beginning of the film.
+    pub at: f64,
+    pub title: String,
+}
+
+/// A time in which nothing could be seen. It is not in the film.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unseen {
+    /// Where in the film it would be.
+    pub at: f64,
+    pub seconds: f64,
+    pub why: String,
+}
+
+/// What a chapter is called and how it is shown.
+#[derive(Clone, Debug, Default)]
+pub struct Step {
+    pub title: String,
+    /// Spoken from its beginning on: samples of one side, and how many a second.
+    pub sound: Option<(u32, Vec<f32>)>,
+    /// Seconds it is to be seen at least.
+    pub least: f64,
+    /// Shown close until the next chapter, with what names it.
+    pub close: Option<Place>,
+    /// That is the place of a whole control: only what is seen of it is meant.
+    pub snug: bool,
+    /// Drawn on the picture until the next chapter.
+    pub marks: Vec<Mark>,
+    /// The size of the picture the places are said in; without it they are
+    /// said in points of the film.
+    pub seen: Option<(u32, u32)>,
+}
+
+/// How a chapter began.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Begun {
+    /// Seconds from the beginning of the film.
+    pub at: f64,
+    /// So many times as large as it is.
+    pub times: f32,
+    /// Why its title does not stand under the picture.
+    pub uncaptioned: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Done {
+    pub path: PathBuf,
+    pub seconds: f64,
+    pub size: (u32, u32),
+    pub chapters: Vec<Chapter>,
+    /// Seconds in which nothing changed that are not in the film.
+    pub left_out: f64,
+    /// Seconds in which the last picture stood until a sentence was over.
+    pub held: f64,
+    pub unseen: Vec<Unseen>,
+    /// When something was pressed beside what was shown close.
+    pub outside: Vec<f64>,
+    /// The source ended by itself, and why.
+    pub over: Option<String>,
+    /// Pictures the source gave in a second.
+    pub pace: f64,
+    /// Whether browsers play it: some ffmpegs cannot write such a film.
+    pub in_browsers: bool,
+}
+
+enum Order {
+    Chapter { step: Step, tell: Sender<Result<Begun, String>> },
+    Pointer { x: i32, y: i32, pressed: bool },
+    /// Something is about to be done, by other hands than the desktop's.
+    Acts,
+    End,
+}
+
+/// What the source had, and when that was known.
+struct Seen {
+    until: Instant,
+    look: Look,
+}
+
+/// Looks on a thread of its own: writing the film takes nothing away from it.
+fn looks(opens: Opens, to: &SyncSender<Result<Seen, String>>) {
+    let mut views = match opens() {
+        Ok(views) => views,
+        Err(why) => {
+            let _ = to.send(Err(why));
+            return;
+        }
+    };
+    loop {
+        let look = views.next();
+        let over = matches!(look, Look::Gone(_));
+        if to.send(Ok(Seen { until: Instant::now(), look })).is_err() || over {
+            return;
+        }
+    }
+}
+
+/// A film that is being made. Dropped without [`Recording::end`], it is
+/// finished all the same.
+pub struct Recording {
+    orders: Sender<(Instant, Order)>,
+    thread: Option<JoinHandle<Result<Done, String>>>,
+    size: (u32, u32),
+}
+
+impl Recording {
+    /// Begins a new film at `path`, which ends in .mp4 and is not there yet.
+    /// `still`: how many seconds of a standstill are shown; `None`: all, and
+    /// nothing is put in either. `captions`: a strip under the picture says
+    /// the title. Returns with the first picture.
+    pub fn begin(path: &Path, opens: Opens, still: Option<f64>, captions: bool) -> Result<Recording, String> {
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
+            return Err(format!("{} must end in .mp4: that is what is written.", path.display()));
+        }
+        // Also what is left of one that broke off.
+        if let Some(there) = [path.to_path_buf(), part(path, "mkv"), part(path, "mp4")].iter().find(|p| p.exists()) {
+            return Err(format!("There is a {} already, and it is left as it is. Give another name.", there.display()));
+        }
+        if let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) {
+            std::fs::create_dir_all(folder).map_err(|e| format!("The folder {} cannot be made: {e}.", folder.display()))?;
+        }
+        let how = Encoder::find()?;
+        let (orders, given) = channel();
+        let (ready, begun) = channel();
+        let given_up = Arc::new(AtomicBool::new(false));
+        let (to, gone) = (path.to_path_buf(), given_up.clone());
+        let thread = std::thread::Builder::new()
+            .name("record".into())
+            .spawn(move || {
+                let (give, seen) = sync_channel(WAITING);
+                let looking = std::thread::Builder::new().name("record-looks".into()).spawn(move || looks(opens, &give));
+                let first = looking.map_err(|e| format!("The recording could not begin: {e}.")).and_then(|looking| Ok((looking, first(&seen, &gone)?)));
+                let (looking, (clock, image)) = match first {
+                    Ok(first) => first,
+                    Err(why) => {
+                        let _ = ready.send(Err(why));
+                        return Err(String::new());
+                    }
+                };
+                let done = match Making::new(&to, how, &image, still, captions) {
+                    Ok(making) => {
+                        if ready.send(Ok(making.whole())).is_err() || gone.load(Ordering::SeqCst) {
+                            making.throw_away();
+                            Err(String::new())
+                        } else {
+                            makes(&seen, clock, making, &given)
+                        }
+                    }
+                    Err(why) => {
+                        let _ = ready.send(Err(why));
+                        Err(String::new())
+                    }
+                };
+                // Its source is closed when the film is there.
+                drop(seen);
+                let _ = looking.join();
+                done
+            })
+            .map_err(|e| format!("The recording could not begin: {e}."))?;
+        match begun.recv_timeout(FIRST) {
+            Ok(Ok(size)) => Ok(Recording { orders, thread: Some(thread), size }),
+            Ok(Err(why)) => Err(why),
+            Err(_) => {
+                given_up.store(true, Ordering::SeqCst);
+                Err(format!("No picture came within {} seconds, so nothing is recorded.", FIRST.as_secs()))
+            }
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// A new chapter begins, after the sentence of the one before. Where a
+    /// place or a mark cannot be shown, nothing begins and it is said why.
+    pub fn chapter(&self, step: Step) -> Result<Begun, String> {
+        let gone = |_| "The recording has ended.".to_string();
+        let (tell, told) = channel();
+        self.gives(Order::Chapter { step, tell }).map_err(gone)?;
+        told.recv().map_err(|_| gone(()))?
+    }
+
+    fn gives(&self, order: Order) -> Result<(), ()> {
+        self.orders.send((Instant::now(), order)).map_err(drop)
+    }
+
+    /// The pointer goes there now, in points of the source's picture, or is
+    /// there and presses. Told before anything comes of it. It does not wait.
+    pub fn pointer(&self, x: i32, y: i32, pressed: bool) {
+        let _ = self.gives(Order::Pointer { x, y, pressed });
+    }
+
+    /// Something is about to be done whose pointer the source shows itself.
+    pub fn acts(&self) {
+        let _ = self.gives(Order::Acts);
+    }
+
+    /// Ends it and puts the film together.
+    pub fn end(mut self) -> Result<Done, String> {
+        let _ = self.gives(Order::End);
+        let thread = self.thread.take().expect("ended once");
+        thread.join().unwrap_or_else(|_| Err("The recording broke off.".into()))
+    }
+}
+
+/// Waits for a first picture.
+fn first(seen: &Receiver<Result<Seen, String>>, given_up: &AtomicBool) -> Result<(Instant, RgbImage), String> {
+    loop {
+        match seen.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(Seen { until, look })) => match look {
+                Look::New(_, image) => return Ok((until, image)),
+                Look::Unseen(_, why) => return Err(format!("It cannot be seen now: {why}.")),
+                Look::Gone(why) => return Err(if why.is_empty() { "There is nothing to see.".into() } else { format!("There is nothing to see: {why}.") }),
+                Look::Same(_) => {}
+            },
+            Ok(Err(why)) => return Err(why),
+            Err(RecvTimeoutError::Disconnected) => return Err("There is nothing to see.".into()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if given_up.load(Ordering::SeqCst) {
+            return Err(String::new());
+        }
+    }
+}
+
+/// From the first picture, that came at `clock`, to the finished film. What
+/// was seen and what was called for are put together by when each was.
+fn makes(seen: &Receiver<Result<Seen, String>>, mut clock: Instant, mut film: Making, orders: &Receiver<(Instant, Order)>) -> Result<Done, String> {
+    let mut waiting: VecDeque<(Instant, Order)> = VecDeque::new();
+    let (mut over, mut left) = (None, false);
+    loop {
+        // Once the source has ended only words can still come.
+        let now = if over.is_some() {
+            match orders.recv_timeout(Duration::from_secs(3600)) {
+                Ok(order) => waiting.push_back(order),
+                Err(why) => left = why == RecvTimeoutError::Disconnected,
+            }
+            None
+        } else {
+            Some(match seen.recv() {
+                Ok(Ok(now)) => now,
+                _ => Seen { until: Instant::now(), look: Look::Gone(String::new()) },
+            })
+        };
+        loop {
+            match orders.try_recv() {
+                Ok(order) => waiting.push_back(order),
+                Err(why) => {
+                    left |= why == TryRecvError::Disconnected;
+                    break;
+                }
+            }
+        }
+        let mut since = None;
+        if let Some(Seen { until, look }) = now {
+            let passed = until.saturating_duration_since(clock).as_secs_f64();
+            clock = until;
+            // What was there until now belongs to the time until now.
+            let mut went = match &look {
+                Look::Unseen(_, why) => {
+                    film.unseen(passed, why);
+                    Ok(())
+                }
+                _ => film.goes_on(passed),
+            };
+            // The hands were on their way before this could be seen.
+            while went.is_ok() && waiting.front().is_some_and(|(when, order)| *when <= until && matches!(order, Order::Pointer { .. } | Order::Acts)) {
+                went = match waiting.pop_front() {
+                    Some((_, Order::Pointer { x, y, pressed })) => film.points(x, y, pressed),
+                    _ => film.waits(),
+                };
+            }
+            if let Err(why) = went {
+                return Err(film.broke(why));
+            }
+            since = match look {
+                Look::New(at, image) => {
+                    film.shows(&image);
+                    Some(at)
+                }
+                Look::Same(at) => Some(at),
+                Look::Unseen(..) => Some(until),
+                Look::Gone(why) => {
+                    over = Some(why);
+                    None
+                }
+            };
+        }
+        // What was done before it was called for is seen before it, too: a
+        // chapter begins with a picture that is no older than the call.
+        while waiting.front().is_some_and(|(when, _)| over.is_some() || left || since.is_some_and(|at| *when <= at)) {
+            let went = match waiting.pop_front() {
+                Some((_, Order::Chapter { step, tell })) => {
+                    let begun = match film.fits(&step) {
+                        Ok(shows) => film.chapter(step, shows),
+                        // Only this one does not begin.
+                        Err(why) => {
+                            let _ = tell.send(Err(why));
+                            continue;
+                        }
+                    };
+                    let _ = tell.send(begun.clone());
+                    begun.map(drop)
+                }
+                Some((_, Order::Pointer { x, y, pressed })) => film.points(x, y, pressed),
+                Some((_, Order::Acts)) => film.waits(),
+                Some((_, Order::End)) | None => return film.finish(over),
+            };
+            if let Err(why) = went {
+                return Err(film.broke(why));
+            }
+        }
+        if left {
+            return film.finish(over);
+        }
+    }
+}
+
+/// The film as far as it is made.
+struct Making {
+    path: PathBuf,
+    /// Of the picture, without the strip under it.
+    size: (u32, u32),
+    strip: Option<RgbImage>,
+    rate: u32,
+    how: Encoder,
+    writer: Writer,
+    still: Option<f64>,
+    /// What is there now, in the shape of the film.
+    image: RgbImage,
+    /// The size it came in.
+    came: (u32, u32),
+    view: Close,
+    marks: Option<Laid>,
+    /// The picture as it is written, until something in it is another.
+    ready: Option<RgbImage>,
+    pointer: Option<Pointer>,
+    /// How it was before the hands did something, and when that was.
+    before: Option<(RgbImage, f64)>,
+    lit: Option<Lit>,
+    /// How it was when something changed last.
+    mark: RgbImage,
+    still_for: f64,
+    /// Pictures written, and time that is not one yet.
+    written: u64,
+    credit: f64,
+    chapters: Vec<Chapter>,
+    /// The sentences, each with the sample it begins at.
+    spoken: Vec<(u64, Vec<i16>)>,
+    /// When the last chapter has had its time.
+    speaks_until: f64,
+    /// Before this nothing is done in it.
+    acts_from: f64,
+    left_out: f64,
+    held: f64,
+    unseen: Vec<Unseen>,
+    outside: Vec<f64>,
+    seen_for: f64,
+    pictures: u64,
+}
+
+impl Making {
+    fn new(path: &Path, how: Encoder, first: &RgbImage, still: Option<f64>, captions: bool) -> Result<Making, String> {
+        // The usual way of a film to keep its colors wants even sides.
+        let even = |side: u32| (side & !1).max(16);
+        let size = (even(first.width()), even(first.height()));
+        let strip = if captions { Some(strip("", size.0, even(size.1 / 11).max(48))?) } else { None };
+        let whole = (size.0, size.1 + strip.as_ref().map_or(0, RgbImage::height));
+        let rate = rate(whole);
+        let writer = Writer::start(&part(path, "mkv"), how, whole, rate)?;
+        let image = shaped(first, size);
+        Ok(Making {
+            path: path.to_path_buf(), size, strip, rate, how, writer, still, came: first.dimensions(), view: Close::all(size), marks: None, ready: None, pointer: None, before: None, lit: None,
+            mark: image.clone(), image, still_for: 0.0, written: 0, credit: 0.0, chapters: Vec::new(), spoken: Vec::new(),
+            speaks_until: 0.0, acts_from: 0.0, left_out: 0.0, held: 0.0, unseen: Vec::new(), outside: Vec::new(), seen_for: 0.0, pictures: 1,
+        })
+    }
+
+    /// How large the film is.
+    fn whole(&self) -> (u32, u32) {
+        (self.size.0, self.size.1 + self.strip.as_ref().map_or(0, RgbImage::height))
+    }
+
+    /// The seconds the film has so far.
+    fn at(&self) -> f64 {
+        self.written as f64 / f64::from(self.rate)
+    }
+
+    fn writes(&mut self, pictures: u64) -> Result<(), String> {
+        for _ in 0..pictures {
+            let at = self.at();
+            let moves = at < self.view.until;
+            let light = self.lit.as_ref().map_or(0.0, |lit| lit.strength(at));
+            let picture = match self.ready.take() {
+                Some(ready) => ready,
+                None => self.drawn(at, moves, light),
+            };
+            match &self.pointer {
+                Some(pointer) => {
+                    let mut with = picture.clone();
+                    pointer.draw(&mut with, at, &self.view.at(at));
+                    self.writer.write(with.as_raw())?;
+                }
+                None => self.writer.write(picture.as_raw())?,
+            }
+            if let Some(strip) = &self.strip {
+                self.writer.write(strip.as_raw())?;
+            }
+            // The next one is the same unless something in it goes on.
+            self.ready = (!moves && light == 0.0).then_some(picture);
+            self.written += 1;
+        }
+        Ok(())
+    }
+
+    /// The picture with all that belongs to it but the pointer.
+    fn drawn(&self, at: f64, moves: bool, light: f32) -> RgbImage {
+        let view = self.view.at(at);
+        let mut out = if view == all(self.size) { self.image.clone() } else { larger(&self.image, &view, moves) };
+        let marks = self.marks.as_ref().filter(|_| !moves).map(|laid| (laid, laid.still(&out)));
+        if let Some(lit) = self.lit.as_ref().filter(|_| light > 0.0) {
+            lights(&mut out, &on(&lit.at, &view, self.size), light);
+        }
+        if let Some((laid, still)) = marks {
+            laid.plan.paint(&mut out, |n| still[n]);
+        }
+        out
+    }
+
+    /// Nothing is put into a film that shows the time as it was.
+    fn puts_in(&self) -> bool {
+        self.still.is_some()
+    }
+
+    /// Something is about to be done: first the sentence is over, and the
+    /// picture is as close as it will be.
+    fn waits(&mut self) -> Result<(), String> {
+        if self.puts_in() {
+            self.holds_until(self.acts_from)?;
+        }
+        self.still_for = 0.0;
+        self.speaks_until = self.speaks_until.max(self.at() + RESULT);
+        Ok(())
+    }
+
+    fn points(&mut self, x: i32, y: i32, pressed: bool) -> Result<(), String> {
+        let to = placed((x as f32, y as f32), self.came, self.size);
+        let middle = (self.size.0 as f32 / 2.0, self.size.1 as f32 / 2.0);
+        let first = self.pointer.is_none();
+        let (from, had) = self.pointer.take().map_or((middle, None), |p| (p.at(self.at()), p.ring));
+        let far = f64::from((to.0 - from.0).hypot(to.1 - from.1));
+        // Pressed all the way: that is something being dragged, and it goes
+        // as the hand does.
+        let dragged = pressed && far >= 2.0 && !first;
+        self.pointer = Some(Pointer { ring: had, ..Pointer::there(from) });
+        self.waits()?;
+        let at = self.at();
+        let takes = if dragged || far < 2.0 { 0.0 } else { GOES + GOES_FAR * far / f64::from(self.size.0).hypot(f64::from(self.size.1)) };
+        self.pointer = Some(Pointer { from, to, since: at, takes, ring: if pressed { Some((to, at + takes + RING_FOR)) } else { had } });
+        if pressed && !shown(&on(&Place::new(to.0, to.1, 1.0, 1.0), &self.view.to, self.size), self.size) && self.outside.last().is_none_or(|last| at - last > 1.0) {
+            self.outside.push(at);
+        }
+        if self.puts_in() {
+            let more = if pressed && !dragged { takes + RING_BEFORE } else { takes };
+            self.writes((more * f64::from(self.rate)).ceil() as u64)?;
+            // Told again at the same place, it is the same action.
+            if !dragged && (far >= 2.0 || self.before.is_none()) {
+                (self.before, self.lit, self.ready) = (Some((self.image.clone(), self.at())), None, None);
+            }
+        }
+        self.speaks_until = self.speaks_until.max(self.at() + RESULT);
+        Ok(())
+    }
+
+    /// The last picture stays until the film is this long.
+    fn holds_until(&mut self, at: f64) -> Result<(), String> {
+        // A hair more than a whole picture is that picture.
+        let whole = (at * f64::from(self.rate) - 1e-6).ceil() as u64;
+        let more = whole.saturating_sub(self.written);
+        self.held += more as f64 / f64::from(self.rate);
+        self.writes(more)
+    }
+
+    fn goes_on(&mut self, passed: f64) -> Result<(), String> {
+        self.seen_for += passed;
+        self.still_for += passed;
+        // Somebody speaks: then it is no standstill.
+        if self.still.is_some_and(|most| self.still_for > most) && self.at() >= self.speaks_until {
+            self.left_out += passed;
+            return Ok(());
+        }
+        self.credit += passed;
+        let whole = (self.credit * f64::from(self.rate)) as u64;
+        self.credit -= whole as f64 / f64::from(self.rate);
+        self.writes(whole)
+    }
+
+    fn shows(&mut self, image: &RgbImage) {
+        self.pictures += 1;
+        self.came = image.dimensions();
+        let new = shaped(image, self.size);
+        if new != self.image {
+            self.image = new;
+            self.ready = None;
+        }
+        if changed(&self.mark, &self.image) {
+            self.mark = self.image.clone();
+            self.still_for = 0.0;
+        }
+        let at = self.at();
+        match (&self.before, &self.pointer) {
+            // What comes of it may come in parts, letter by letter.
+            (Some((before, since)), Some(pointer)) if at - since < RESULT => {
+                if let Some(place) = came_of(before, &self.image, pointer.to) {
+                    // Something else than until now: it has its own time.
+                    let since = self.lit.as_ref().filter(|lit| shares(&lit.at, &place)).map_or(at, |lit| lit.since);
+                    self.lit = Some(Lit { at: place, since });
+                    self.ready = None;
+                }
+            }
+            _ => self.before = None,
+        }
+    }
+
+    fn unseen(&mut self, passed: f64, why: &str) {
+        let at = self.at();
+        match self.unseen.last_mut() {
+            Some(last) if last.why == why && last.at == at => last.seconds += passed,
+            _ => self.unseen.push(Unseen { at, seconds: passed, why: why.to_string() }),
+        }
+    }
+
+    /// A place as it was said, in points of the film.
+    fn put(&self, at: &Place, seen: Option<(u32, u32)>) -> Place {
+        let (w, h) = seen.unwrap_or(self.size);
+        let came = if seen.is_some() { self.came } else { self.size };
+        let (kx, ky) = (came.0 as f32 / w.max(1) as f32, came.1 as f32 / h.max(1) as f32);
+        let one = |x: f32, y: f32| placed((x * kx, y * ky), came, self.size);
+        let (from, to) = (one(at.x, at.y), one(at.x + at.w, at.y + at.h));
+        Place::new(from.0, from.1, to.0 - from.0, to.1 - from.1)
+    }
+
+    /// How all that is asked for is shown, or why it cannot be. Nothing has
+    /// begun yet.
+    fn fits(&self, step: &Step) -> Result<Shows, String> {
+        if step.close.is_none() && step.marks.is_empty() {
+            return Ok(Shows { view: all(self.size), marks: None });
+        }
+        if let Some((w, h)) = step.seen {
+            let (is, was) = (self.came.0 as f32 / self.came.1.max(1) as f32, w as f32 / h.max(1) as f32);
+            if (is / was - 1.0).abs() > 0.03 {
+                return Err(format!("The picture the places are from ({w}x{h}) shows another part, or it has another shape now ({}x{}): look at the whole of what is filmed once more, and say them from that.", self.came.0, self.came.1));
+            }
+        }
+        let ink = Ink::of(&self.image);
+        let marks: Vec<Mark> = step.marks.iter().map(|m| Mark { at: self.put(&m.at, step.seen), ..m.clone() }).collect();
+        let close = step.close.as_ref().map(|at| self.put(at, step.seen));
+        if let Some(at) = close.iter().chain(marks.iter().map(|m| &m.at)).find(|at| !shown(at, self.size)) {
+            return Err(format!("[{:.0},{:.0},{:.0},{:.0}] is not in the picture ({}x{}).", at.x, at.y, at.w, at.h, self.size.0, self.size.1));
+        }
+        let views = close.map_or(vec![all(self.size)], |at| {
+            let at = if step.snug { ink.snug(&at) } else { at };
+            views(&ink.name_of(&at).map_or(at, |name| at.and(&name)), self.size)
+        });
+        if marks.is_empty() {
+            return Ok(Shows { view: views[0], marks: None });
+        }
+        // As close as it can be with room for what is written.
+        let mut best: Option<(Place, Plan)> = None;
+        for view in views {
+            let there: Vec<Mark> = marks.iter().filter(|m| m.at.within(&view).w > 0.0 && m.at.within(&view).h > 0.0).cloned().collect();
+            let times = self.size.0 as f32 / view.w;
+            let plan = Plan::new(&self.image, &ink, &view, &there, (times * 0.85).clamp(1.0, 2.0)).map_err(|why| format!("{why}."))?;
+            let clear = plan.clear;
+            if clear || best.as_ref().is_none_or(|(_, last)| plan.cost < last.cost) {
+                best = Some((view, plan));
+            }
+            if clear {
+                break;
+            }
+        }
+        let Some((view, plan)) = best else { return Err("The marks have no place in the picture.".into()) };
+        let bare = if view == all(self.size) { self.image.clone() } else { larger(&self.image, &view, false) };
+        Ok(Shows { view, marks: Some(Laid::new(plan, bare)) })
+    }
+
+    fn chapter(&mut self, step: Step, shows: Shows) -> Result<Begun, String> {
+        self.holds_until(self.speaks_until)?;
+        let at = self.at();
+        // What is said right after the beginning is for the beginning.
+        let begins = if self.chapters.is_empty() && at < 1.0 { 0.0 } else { at };
+        // One that nothing was shown in is no chapter.
+        if self.chapters.last().is_some_and(|last| last.at == begins) {
+            self.chapters.pop();
+        }
+        let title = step.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut uncaptioned = None;
+        if let Some(under) = &mut self.strip {
+            let (w, h) = under.dimensions();
+            *under = strip(&title, w, h).or_else(|why| {
+                uncaptioned = Some(why);
+                strip("", w, h)
+            })?;
+        }
+        self.chapters.push(Chapter { at: begins, title });
+        self.speaks_until = at + step.least.max(0.0);
+        self.acts_from = at;
+        if let Some((rate, samples)) = step.sound.as_ref().filter(|(rate, samples)| *rate > 0 && !samples.is_empty()) {
+            let samples = to_rate(samples, *rate);
+            self.acts_from = at + samples.len() as f64 / f64::from(SOUND);
+            self.speaks_until = self.speaks_until.max(self.acts_from + BREATH);
+            self.spoken.push(((at * f64::from(SOUND)).round() as u64, samples));
+        }
+        let to = shows.view;
+        let from = self.view.at(at);
+        // The first picture of a film is close already.
+        let goes = from != to && at > 0.0;
+        self.view = Close { from, to, since: at, until: if goes { at + CLOSER } else { at } };
+        self.marks = shows.marks;
+        if goes || self.marks.is_some() {
+            self.acts_from = self.acts_from.max(self.view.until + if self.marks.is_some() { READS_MARKS } else { LOOKS });
+            self.speaks_until = self.speaks_until.max(self.acts_from);
+        }
+        (self.still_for, self.ready) = (0.0, None);
+        Ok(Begun { at: begins, times: self.size.0 as f32 / to.w, uncaptioned })
+    }
+
+    /// It could not be finished; what there is of it is told.
+    fn broke(self, why: String) -> String {
+        let part = part(&self.path, "mkv");
+        drop(self.writer);
+        match std::fs::metadata(&part) {
+            Ok(m) if m.len() > 0 => format!("{why} What was recorded until then is in {}.", part.display()),
+            _ => why,
+        }
+    }
+
+    fn throw_away(self) {
+        let part = part(&self.path, "mkv");
+        drop(self.writer);
+        let _ = std::fs::remove_file(part);
+    }
+
+    fn finish(mut self, over: Option<String>) -> Result<Done, String> {
+        let last = (LAST * f64::from(self.rate)).ceil() as u64;
+        let written = self.holds_until(self.speaks_until).and_then(|()| self.writes(last)).and_then(|()| self.writer.end());
+        if let Err(why) = written {
+            return Err(self.broke(why));
+        }
+        let seconds = self.at();
+        if let Err(why) = put_together(&self.path, seconds, &self.chapters, &self.spoken) {
+            return Err(self.broke(why));
+        }
+        for kind in ["mkv", "wav", "txt"] {
+            let _ = std::fs::remove_file(part(&self.path, kind));
+        }
+        Ok(Done {
+            pace: if self.seen_for > 0.0 { self.pictures as f64 / self.seen_for } else { 0.0 },
+            size: self.whole(), path: self.path, seconds, chapters: self.chapters, left_out: self.left_out, held: self.held, unseen: self.unseen, outside: self.outside, over, in_browsers: self.how != Encoder::Plain,
+        })
+    }
+}
+
+fn rate((w, h): (u32, u32)) -> u32 {
+    let points = (u64::from(w) * u64::from(h)).max(1);
+    ((u64::from(RATE) * POINTS / points) as u32).clamp(RATE_LEAST, RATE)
+}
+
+/// A file beside the film that is there while it is made.
+fn part(path: &Path, kind: &str) -> PathBuf {
+    path.with_extension(format!("part.{kind}"))
+}
+
+/// `image` in the shape of the film: as it is where it fits, else smaller,
+/// and in the middle.
+fn shaped(image: &RgbImage, (w, h): (u32, u32)) -> RgbImage {
+    if image.dimensions() == (w, h) {
+        return image.clone();
+    }
+    let mut out = RgbImage::from_pixel(w, h, EDGE);
+    // One line too many is cut and no reason to draw it anew.
+    let small;
+    let image = if image.width() > w + 1 || image.height() > h + 1 {
+        let (sw, sh) = crate::source::fit(image.width(), image.height(), w, h);
+        small = imageops::resize(image, sw, sh, imageops::FilterType::Triangle);
+        &small
+    } else {
+        image
+    };
+    let middle = |all: u32, part: u32| i64::from(all.saturating_sub(part) / 2);
+    imageops::replace(&mut out, image, middle(w, image.width()), middle(h, image.height()));
+    out
+}
+
+/// Where a place of a picture of this size is in the film: as [`shaped`] puts it.
+fn placed((x, y): (f32, f32), came: (u32, u32), (w, h): (u32, u32)) -> (f32, f32) {
+    let (sw, sh) = if came.0 > w + 1 || came.1 > h + 1 { crate::source::fit(came.0, came.1, w, h) } else { came };
+    let one = |v: f32, from: u32, to: u32, all: u32| v * to as f32 / from.max(1) as f32 + (all.saturating_sub(to) / 2) as f32;
+    (one(x, came.0, sw, w), one(y, came.1, sh, h))
+}
+
+fn all((w, h): (u32, u32)) -> Place {
+    Place::new(0.0, 0.0, w as f32, h as f32)
+}
+
+fn shown(at: &Place, size: (u32, u32)) -> bool {
+    let part = at.within(&all(size));
+    part.w > 0.0 && part.h > 0.0
+}
+
+/// The parts of the picture that show this place close, in the shape of the
+/// film: the closest first, with the place in the middle, then with more room
+/// on one side of it, then less close.
+fn views(at: &Place, size: (u32, u32)) -> Vec<Place> {
+    let whole = all(size);
+    let at = at.within(&whole);
+    let least = (at.w / whole.w * 1.15).max(at.h / whole.h * 1.15).max(1.0 / CLOSEST).max(ACROSS / whole.w).min(1.0);
+    let mut out: Vec<Place> = Vec::new();
+    for less in [1.0, 1.12, 1.25, 1.4, 1.6, 1.8] {
+        let part = (least * less).min(1.0);
+        let (w, h, (x, y)) = (whole.w * part, whole.h * part, at.middle());
+        let (x, y) = (x - w / 2.0, y - h / 2.0);
+        // A little stays around it on the narrow side, too.
+        let (mx, my) = (((w - at.w) / 2.0).min(w * 0.04), ((h - at.h) / 2.0).min(h * 0.04));
+        for (x, y) in [(x, y), (at.x - mx, y), (at.x + at.w + mx - w, y), (x, at.y - my), (x, at.y + at.h + my - h)] {
+            let view = Place::new(x.clamp(0.0, whole.w - w), y.clamp(0.0, whole.h - h), w, h);
+            if !out.contains(&view) && whole.w >= view.w * CLOSE {
+                out.push(view);
+            }
+        }
+    }
+    out.push(whole);
+    out
+}
+
+/// How a chapter is shown.
+struct Shows {
+    view: Place,
+    marks: Option<Laid>,
+}
+
+/// The marks of a chapter where they lie.
+struct Laid {
+    plan: Plan,
+    /// What was there when they were put there.
+    bare: RgbImage,
+    /// The points each one is drawn on.
+    over: Vec<Vec<u32>>,
+}
+
+impl Laid {
+    fn new(plan: Plan, bare: RgbImage) -> Laid {
+        let over = plan.over(&bare);
+        Laid { plan, bare, over }
+    }
+
+    /// Which of them are still to be seen: one that lies over something new
+    /// would hide it.
+    fn still(&self, now: &RgbImage) -> Vec<bool> {
+        let (bare, now) = (self.bare.as_raw(), now.as_raw());
+        self.over.iter().map(|over| {
+            let new = over.iter().filter(|at| {
+                let at = **at as usize * 3;
+                other(&bare[at..at + 3], &now[at..at + 3])
+            }).count();
+            // A caret that blinks is nothing new.
+            new <= (over.len() / 100).max(40)
+        }).collect()
+    }
+}
+
+/// Where a place of the picture is while only `view` of it is shown.
+fn on(at: &Place, view: &Place, (w, h): (u32, u32)) -> Place {
+    let (kx, ky) = (w as f32 / view.w, h as f32 / view.h);
+    Place::new((at.x - view.x) * kx, (at.y - view.y) * ky, at.w * kx, at.h * ky)
+}
+
+/// Slow at both ends.
+fn eased(part: f64) -> f32 {
+    let t = part.clamp(0.0, 1.0) as f32;
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The part of the picture that is shown, and the way there.
+struct Close {
+    from: Place,
+    to: Place,
+    since: f64,
+    until: f64,
+}
+
+impl Close {
+    fn all(size: (u32, u32)) -> Close {
+        Close { from: all(size), to: all(size), since: 0.0, until: 0.0 }
+    }
+
+    fn at(&self, at: f64) -> Place {
+        if at >= self.until {
+            return self.to;
+        }
+        let t = eased((at - self.since) / (self.until - self.since));
+        let one = |a: f32, b: f32| a + (b - a) * t;
+        Place::new(one(self.from.x, self.to.x), one(self.from.y, self.to.y), one(self.from.w, self.to.w), one(self.from.h, self.to.h))
+    }
+}
+
+/// `view` as large as the picture is. On the way there it need not be sharp,
+/// but it must not tremble: then parts of a point count.
+fn larger(image: &RgbImage, view: &Place, moves: bool) -> RgbImage {
+    let (w, h) = image.dimensions();
+    if !moves {
+        let end = |v: f32, most: u32| (v.round().max(0.0) as u32).min(most);
+        let (x, y) = (end(view.x, w - 1), end(view.y, h - 1));
+        let part = imageops::crop_imm(image, x, y, end(view.w, w - x).max(1), end(view.h, h - y).max(1)).to_image();
+        return imageops::resize(&part, w, h, imageops::FilterType::CatmullRom);
+    }
+    // For each line and column: the one before, the one after, and how much
+    // of that, in 256ths.
+    let ways = |from: f32, long: f32, count: u32| -> Vec<(usize, usize, u32)> {
+        (0..count).map(|n| {
+            let at = (from + (n as f32 + 0.5) * long / count as f32 - 0.5).clamp(0.0, (count - 1) as f32);
+            let low = at as usize;
+            (low, (low + 1).min(count as usize - 1), ((at - low as f32) * 256.0) as u32)
+        }).collect()
+    };
+    let (columns, lines) = (ways(view.x, view.w, w), ways(view.y, view.h, h));
+    let (raw, wide) = (image.as_raw(), w as usize * 3);
+    let mut out = Vec::with_capacity(raw.len());
+    for (top, bottom, down) in lines {
+        let (top, bottom) = (&raw[top * wide..][..wide], &raw[bottom * wide..][..wide]);
+        for (left, right, over) in &columns {
+            for c in 0..3 {
+                let one = |line: &[u8]| u32::from(line[left * 3 + c]) * (256 - over) + u32::from(line[right * 3 + c]) * over;
+                out.push(((one(top) * (256 - down) + one(bottom) * down) >> 16) as u8);
+            }
+        }
+    }
+    RgbImage::from_raw(w, h, out).unwrap_or_else(|| image.clone())
+}
+
+/// What an action changed, and since when it is seen.
+struct Lit {
+    at: Place,
+    since: f64,
+}
+
+impl Lit {
+    fn strength(&self, at: f64) -> f32 {
+        if at < self.since + LIT { 0.5 * (1.0 - ((at - self.since) / LIT) as f32) } else { 0.0 }
+    }
+}
+
+/// Lays a light over a place that lets everything through.
+fn lights(image: &mut RgbImage, at: &Place, share: f32) {
+    let at = at.within(&all(image.dimensions()));
+    for y in at.y as u32..((at.y + at.h).ceil() as u32).min(image.height()) {
+        for x in at.x as u32..((at.x + at.w).ceil() as u32).min(image.width()) {
+            for (is, light) in image.get_pixel_mut(x, y).0.iter_mut().zip([255.0, 214.0, 60.0]) {
+                *is = (f32::from(*is) * (1.0 - share) + light * share) as u8;
+            }
+        }
+    }
+}
+
+/// Whether a point is plainly another one.
+fn other(a: &[u8], b: &[u8]) -> bool {
+    a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 24)
+}
+
+fn shares(a: &Place, b: &Place) -> bool {
+    let both = a.within(b);
+    both.w > 0.0 && both.h > 0.0
+}
+
+/// Something that is another in one picture than in the one before.
+#[derive(Debug, PartialEq)]
+struct Part {
+    at: Place,
+    /// Only a line around something: it is chosen now, or no longer.
+    frame: bool,
+}
+
+/// All that is another between two pictures, each thing by itself: what is
+/// close together is one. A caret alone is nothing.
+fn parts(before: &RgbImage, now: &RgbImage) -> Vec<Part> {
+    /// Points along a side of the squares that are looked at.
+    const SIDE: usize = 8;
+    let (w, h) = (now.width() as usize, now.height() as usize);
+    let (across, down) = (w.div_ceil(SIDE), h.div_ceil(SIDE));
+    // In each square: left, top, right, bottom of what is another.
+    let mut squares: Vec<Option<[usize; 4]>> = vec![None; across * down];
+    for (y, (a, b)) in before.as_raw().chunks_exact(w * 3).zip(now.as_raw().chunks_exact(w * 3)).enumerate().filter(|(_, (a, b))| a != b) {
+        for (x, _) in a.chunks_exact(3).zip(b.chunks_exact(3)).enumerate().filter(|(_, (a, b))| other(a, b)) {
+            let is = squares[y / SIDE * across + x / SIDE].get_or_insert([x, y, x + 1, y + 1]);
+            *is = [is[0].min(x), is[1].min(y), is[2].max(x + 1), is[3].max(y + 1)];
+        }
+    }
+    let caret = (h / 250).max(3);
+    let mut out = Vec::new();
+    for first in 0..squares.len() {
+        let Some(mut all) = squares[first].take() else { continue };
+        let (mut next, mut had) = (vec![first], vec![all]);
+        while let Some(at) = next.pop() {
+            let (x, y) = (at % across, at / across);
+            for y in y.saturating_sub(1)..(y + 2).min(down) {
+                // Between words is more room than between lines.
+                for x in x.saturating_sub(2)..(x + 3).min(across) {
+                    if let Some(one) = squares[y * across + x].take() {
+                        all = [all[0].min(one[0]), all[1].min(one[1]), all[2].max(one[2]), all[3].max(one[3])];
+                        next.push(y * across + x);
+                        had.push(one);
+                    }
+                }
+            }
+        }
+        let (wide, high) = (all[2] - all[0], all[3] - all[1]);
+        if wide <= caret && high > 2 * wide {
+            continue;
+        }
+        let edge = (high / 5).max(4);
+        let inside = |[left, top, right, bottom]: &[usize; 4]| *left < all[2].saturating_sub(edge) && *right > all[0] + edge && *top < all[3].saturating_sub(edge) && *bottom > all[1] + edge;
+        let frame = high > 2 * edge && wide > 2 * edge && !had.iter().any(inside);
+        out.push(Part { at: Place::new(all[0] as f32, all[1] as f32, wide as f32, high as f32), frame });
+    }
+    out
+}
+
+/// What came of an action at this place: of all that is another now the one
+/// nearest to it, first of all in the same line. Of a whole new page there is
+/// nothing to point out.
+fn came_of(before: &RgbImage, now: &RgbImage, (x, y): (f32, f32)) -> Option<Place> {
+    const PAGE: usize = 12;
+    let all = parts(before, now);
+    let area: f32 = all.iter().filter(|p| !p.frame).map(|p| p.at.w * p.at.h).sum();
+    if all.len() > PAGE || area > now.width() as f32 * now.height() as f32 / 6.0 {
+        return None;
+    }
+    let far = |p: &&Part| {
+        let (dx, dy) = ((p.at.x - x).max(x - p.at.x - p.at.w).max(0.0), (p.at.y - y).max(y - p.at.y - p.at.h).max(0.0));
+        (dx / 4.0).hypot(dy)
+    };
+    let nearest = |frames: bool| all.iter().filter(|p| p.frame == frames).min_by(|a, b| far(a).total_cmp(&far(b)));
+    nearest(false).or_else(|| nearest(true)).map(|p| p.at.grown(3.0))
+}
+
+struct Pointer {
+    from: (f32, f32),
+    to: (f32, f32),
+    since: f64,
+    takes: f64,
+    /// Where it pressed, and until when that is shown.
+    ring: Option<((f32, f32), f64)>,
+}
+
+impl Pointer {
+    /// The arrow, its tip at 0, 0, in twentieths of its height.
+    const SHAPE: [(f64, f64); 7] = [(0.0, 0.0), (0.0, 16.5), (3.8, 12.9), (6.4, 19.0), (9.2, 17.8), (6.6, 11.9), (11.7, 11.7)];
+
+    fn there(at: (f32, f32)) -> Pointer {
+        Pointer { from: at, to: at, since: 0.0, takes: 0.0, ring: None }
+    }
+
+    fn at(&self, at: f64) -> (f32, f32) {
+        let t = if self.takes > 0.0 { eased((at - self.since) / self.takes) } else { 1.0 };
+        (self.from.0 + (self.to.0 - self.from.0) * t, self.from.1 + (self.to.1 - self.from.1) * t)
+    }
+
+    /// As large as ever, also where the picture is shown close.
+    fn draw(&self, image: &mut RgbImage, at: f64, view: &Place) {
+        let scale = (f64::from(image.height()) / 36.0).max(18.0) / 20.0;
+        let size = image.dimensions();
+        let place = |(x, y): (f32, f32)| {
+            let at = on(&Place::new(x, y, 0.0, 0.0), view, size);
+            (at.x.round() as i32, at.y.round() as i32)
+        };
+        if let Some((x, y)) = self.ring.filter(|(_, until)| at < *until).map(|(at, _)| place(at)) {
+            let (outer, inner) = (13.0 * scale, 10.0 * scale);
+            paint(image, x, y, outer.ceil() as i32, |dx, dy| {
+                let away = dx.hypot(dy);
+                (inner..outer).contains(&away).then_some(Rgb([235, 90, 30]))
+            });
+        }
+        let (x, y) = place(self.at(at));
+        paint(image, x, y, (21.0 * scale).ceil() as i32, |dx, dy| {
+            let (px, py) = (dx / scale, dy / scale);
+            let (mut inside, mut near) = (false, f64::MAX);
+            for (n, a) in Pointer::SHAPE.iter().enumerate() {
+                let b = Pointer::SHAPE[(n + 1) % Pointer::SHAPE.len()];
+                if (a.1 > py) != (b.1 > py) && px < (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0 {
+                    inside = !inside;
+                }
+                let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+                let along = (((px - a.0) * vx + (py - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+                near = near.min((px - a.0 - along * vx).hypot(py - a.1 - along * vy));
+            }
+            // White on dark and dark on white: seen on every page.
+            if near < 1.1 { Some(Rgb([20, 20, 20])) } else { inside.then_some(Rgb([255, 255, 255])) }
+        });
+    }
+}
+
+/// Colors the points around a place that `color` has one for.
+fn paint(image: &mut RgbImage, x: i32, y: i32, reach: i32, color: impl Fn(f64, f64) -> Option<Rgb<u8>>) {
+    for dy in -reach..=reach {
+        for dx in -reach..=reach {
+            let (Ok(px), Ok(py)) = (u32::try_from(x + dx), u32::try_from(y + dy)) else { continue };
+            if px < image.width() && py < image.height() {
+                if let Some(color) = color(f64::from(dx), f64::from(dy)) {
+                    image.put_pixel(px, py, color);
+                }
+            }
+        }
+    }
+}
+
+/// Whether something happened between two pictures. A caret that blinks is
+/// nothing; letters that are typed add up to something.
+fn changed(before: &RgbImage, now: &RgbImage) -> bool {
+    let enough = (before.as_raw().len() / 3 / 13_000).max(60);
+    let mut count = 0;
+    for (a, b) in before.as_raw().chunks_exact(3).zip(now.as_raw().chunks_exact(3)) {
+        if a != b && a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 8) {
+            count += 1;
+            if count > enough {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Samples as the sound of the film has them.
+fn to_rate(samples: &[f32], rate: u32) -> Vec<i16> {
+    let count = (samples.len() as u64 * u64::from(SOUND) / u64::from(rate)) as usize;
+    let step = f64::from(rate) / f64::from(SOUND);
+    (0..count)
+        .map(|n| {
+            let at = n as f64 * step;
+            let (low, part) = (at as usize, at.fract() as f32);
+            let a = samples.get(low).copied().unwrap_or(0.0);
+            let b = samples.get(low + 1).copied().unwrap_or(a);
+            ((a + (b - a) * part).clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
+        })
+        .collect()
+}
+
+/// What of an ffmpeg writes the pictures: not every one has the same parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoder {
+    X264,
+    Open,
+    Apple,
+    Windows,
+    /// In every ffmpeg. Players take it, browsers do not.
+    Plain,
+}
+
+impl Encoder {
+    const ALL: [(Encoder, &'static str); 5] = [(Encoder::X264, "libx264"), (Encoder::Open, "libopenh264"), (Encoder::Apple, "h264_videotoolbox"), (Encoder::Windows, "h264_mf"), (Encoder::Plain, "mpeg4")];
+
+    fn find() -> Result<Encoder, String> {
+        let list = ffmpeg().args(["-hide_banner", "-v", "error", "-encoders"]).stdin(Stdio::null()).output().map_err(|e| not_started(&e, "a recording"))?;
+        Encoder::among(&String::from_utf8_lossy(&list.stdout)).ok_or_else(|| "The ffmpeg here cannot write a film: it has no part for that. A complete ffmpeg can.".into())
+    }
+
+    fn among(list: &str) -> Option<Encoder> {
+        Encoder::ALL.iter().find(|(_, name)| list.lines().any(|line| line.split_whitespace().nth(1) == Some(*name))).map(|(how, _)| *how)
+    }
+
+    fn words(self) -> Vec<&'static str> {
+        let name = Encoder::ALL.iter().find(|(how, _)| *how == self).map_or("mpeg4", |(_, name)| *name);
+        let mut out = vec!["-c:v", name];
+        let more: &[&str] = match self {
+            // Keeps no picture back: if it breaks off, what was given is there.
+            Encoder::X264 => &["-preset", "veryfast", "-crf", "20", "-tune", "zerolatency"],
+            Encoder::Plain => &["-q:v", "3"],
+            _ => &["-b:v", "4M"],
+        };
+        out.extend(more);
+        out
+    }
+}
+
+/// An ffmpeg that is given one picture after the other.
+struct Writer {
+    child: Child,
+    to: Option<ChildStdin>,
+    said: Arc<Mutex<String>>,
+    words: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    fn start(path: &Path, how: Encoder, (w, h): (u32, u32), rate: u32) -> Result<Writer, String> {
+        let mut child = ffmpeg()
+            .args(["-hide_banner", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-video_size", &format!("{w}x{h}"), "-framerate", &rate.to_string(), "-i", "pipe:0", "-an"])
+            .args(["-vf", "scale=out_color_matrix=bt709:out_range=tv"])
+            .args(how.words())
+            // A whole picture every two seconds: a player can begin there.
+            .args(["-g", &(2 * rate).to_string(), "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"])
+            // Written down at once, and in short parts: ended in the middle,
+            // even by force, it can be played up to there.
+            .args(["-flush_packets", "1", "-cluster_time_limit", "500", "-f", "matroska"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| not_started(&e, "a recording"))?;
+        let (to, err) = (child.stdin.take(), child.stderr.take().expect("piped"));
+        let (said, words) = last_words(err);
+        Ok(Writer { child, to, said, words })
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let Some(to) = &mut self.to else { return Err("The film is closed already.".into()) };
+        match to.write_all(bytes) {
+            Ok(()) => Ok(()),
+            // Its own words say more than that nobody listens any more.
+            Err(e) => Err(self.end().err().unwrap_or_else(|| format!("The film could not be written: {e}."))),
+        }
+    }
+
+    /// No picture comes any more; waits until all are written.
+    fn end(&mut self) -> Result<(), String> {
+        drop(self.to.take());
+        let good = self.child.wait().is_ok_and(|s| s.success());
+        if let Some(words) = self.words.take() {
+            let _ = words.join();
+        }
+        let said = self.said.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if good { Ok(()) } else { Err(format!("ffmpeg could not write the film: {}.", if said.is_empty() { "it gave no reason" } else { said.trim_end_matches('.') })) }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // Given no more, it closes its file by itself.
+        drop(self.to.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// The pictures with the sentences and the chapters, as one file.
+fn put_together(path: &Path, seconds: f64, chapters: &[Chapter], spoken: &[(u64, Vec<i16>)]) -> Result<(), String> {
+    let file = |kind: &str| part(path, kind);
+    let failed = |e: std::io::Error| format!("The film could not be put together: {e}.");
+    let mut command = ffmpeg();
+    command.args(["-hide_banner", "-v", "error", "-y", "-i"]).arg(file("mkv"));
+    let mut maps = vec!["-map".to_string(), "0:v".into()];
+    let mut inputs = 1;
+    if !spoken.is_empty() {
+        write_sound(&file("wav"), (seconds * f64::from(SOUND)).round() as u64, spoken).map_err(failed)?;
+        command.arg("-i").arg(file("wav"));
+        maps.extend(["-map".into(), format!("{inputs}:a")]);
+        inputs += 1;
+    }
+    if !chapters.is_empty() {
+        std::fs::write(file("txt"), contents(chapters, seconds)).map_err(failed)?;
+        command.args(["-f", "ffmetadata", "-i"]).arg(file("txt"));
+        maps.extend(["-map_metadata".into(), inputs.to_string(), "-map_chapters".into(), inputs.to_string()]);
+    }
+    let whole = file("mp4");
+    let out = command.args(maps).args(["-c:v", "copy", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", "-f", "mp4"]).arg(&whole).stdin(Stdio::null()).output().map_err(failed)?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&whole);
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("The film could not be put together: {}.", said.trim().lines().last().unwrap_or("ffmpeg gave no reason").trim_end_matches('.')));
+    }
+    // Something of that name may have come in the meantime.
+    if path.exists() {
+        return Err(format!("There is a {} by now, and it is left as it is. The finished film is {}.", path.display(), whole.display()));
+    }
+    std::fs::rename(&whole, path).map_err(failed)
+}
+
+/// The chapters as ffmpeg reads them.
+fn contents(chapters: &[Chapter], seconds: f64) -> String {
+    let mut out = String::from(";FFMETADATA1\n");
+    let thousandths = |s: f64| (s * 1000.0).round() as u64;
+    for (n, chapter) in chapters.iter().enumerate() {
+        let from = thousandths(chapter.at);
+        let to = thousandths(chapters.get(n + 1).map_or(seconds, |next| next.at)).max(from + 1);
+        let mut title = String::new();
+        for c in chapter.title.chars().filter(|c| !c.is_control()) {
+            if matches!(c, '=' | ';' | '#' | '\\') {
+                title.push('\\');
+            }
+            title.push(c);
+        }
+        out += &format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={from}\nEND={to}\ntitle={title}\n");
+    }
+    out
+}
+
+/// One WAV of `count` samples: the sentences at their places, else silence.
+fn write_sound(path: &Path, count: u64, spoken: &[(u64, Vec<i16>)]) -> std::io::Result<()> {
+    let bytes = u32::try_from(count * 2).unwrap_or(u32::MAX - 36);
+    let mut to = BufWriter::new(std::fs::File::create(path)?);
+    to.write_all(b"RIFF")?;
+    to.write_all(&(bytes + 36).to_le_bytes())?;
+    to.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x01\0")?;
+    to.write_all(&SOUND.to_le_bytes())?;
+    to.write_all(&(SOUND * 2).to_le_bytes())?;
+    to.write_all(b"\x02\0\x10\0data")?;
+    to.write_all(&bytes.to_le_bytes())?;
+    let mut at = 0;
+    for (from, samples) in spoken {
+        silence(&mut to, from.saturating_sub(at))?;
+        at = at.max(*from);
+        for sample in samples {
+            to.write_all(&sample.to_le_bytes())?;
+        }
+        at += samples.len() as u64;
+    }
+    silence(&mut to, count.saturating_sub(at))?;
+    to.flush()
+}
+
+fn silence(to: &mut impl Write, samples: u64) -> std::io::Result<()> {
+    std::io::copy(&mut std::io::repeat(0).take(samples * 2), to).map(|_| ())
+}
+
+// ── Covering ────────────────────────────────────────────────────────────
+
+/// A place of a film that is not to be seen, and when.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hidden {
+    /// Seconds of the film.
+    pub from: f64,
+    pub until: f64,
+    /// x, y, width, height in points of the film.
+    pub place: [u32; 4],
+}
+
+/// Writes a second film in which these places are solid. The first one stays
+/// as it is, and shows them still. Chapters and sound are kept as they are:
+/// what is said or written there is not covered.
+pub fn cover(film: &Path, to: &Path, hidden: &[Hidden]) -> Result<(), String> {
+    if to.exists() {
+        return Err(format!("There is a {} already, and it is left as it is. Give another name.", to.display()));
+    }
+    let source = Source::open(film, &crate::Options::default(), None)?;
+    let Some(sight) = &source.sight else { return Err(format!("{} has no pictures.", film.display())) };
+    let boxes = boxes(hidden, (sight.w, sight.h), source.seconds)?;
+    let how = Encoder::find()?;
+    // Under another name until it is whole: half a film is not one.
+    let whole = part(to, "mp4");
+    if whole.exists() {
+        return Err(format!("There is a {} already, and it is left as it is. Give another name.", whole.display()));
+    }
+    let out = ffmpeg()
+        .args(["-hide_banner", "-v", "error", "-n", "-protocol_whitelist", "file", "-i"])
+        .arg(source.named())
+        .args(["-map", "0:v:0", "-map", "0:a?", "-map_chapters", "0", "-vf", &boxes])
+        .args(how.words())
+        .args(["-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(&whole)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| not_started(&e, "this"))?;
+    let failed = |why: &str| {
+        let _ = std::fs::remove_file(&whole);
+        format!("The places could not be covered, and there is no new film: {}.", why.trim_end_matches('.'))
+    };
+    if !out.status.success() {
+        return Err(failed(String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("ffmpeg gave no reason")));
+    }
+    if to.exists() {
+        return Err(failed("something else has its name by now"));
+    }
+    std::fs::rename(&whole, to).map_err(|e| failed(&e.to_string()))
+}
+
+/// The places as ffmpeg takes them, a little larger and longer than asked:
+/// the colors of a point reach into its neighbors.
+fn boxes(hidden: &[Hidden], (w, h): (u32, u32), seconds: f64) -> Result<String, String> {
+    if hidden.is_empty() {
+        return Err("Say what is to be covered: from when until when, and where.".into());
+    }
+    let mut out = Vec::new();
+    for Hidden { from, until, place: [x, y, width, height] } in hidden {
+        // One that covers nothing is a mistake somebody relies on.
+        if !(from.is_finite() && until.is_finite() && *from >= 0.0 && from < until && *from < seconds) {
+            return Err(format!("From {from} to {until} s is no time in this film: it is {seconds:.1} s long."));
+        }
+        let (right, bottom) = (x.saturating_add(*width), y.saturating_add(*height));
+        if *width == 0 || *height == 0 || right > w || bottom > h {
+            return Err(format!("{x}, {y}, {width}x{height} is no place in this film: its pictures are {w}x{h}."));
+        }
+        let (left, top) = (x.saturating_sub(4), y.saturating_sub(4));
+        let (right, bottom) = ((right + 4).min(w), (bottom + 4).min(h));
+        out.push(format!(
+            "drawbox=x={left}:y={top}:w={}:h={}:color=black:t=fill:enable='between(t,{:.3},{:.3})'",
+            right - left, bottom - top, (from - 0.25).max(0.0), until + 0.25
+        ));
+    }
+    Ok(out.join(","))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// A page with a square on it, as `steps` tells at each time.
+    struct Drawn<F: FnMut(f64) -> Look> {
+        begun: Instant,
+        steps: F,
+    }
+
+    impl<F: FnMut(f64) -> Look> Views for Drawn<F> {
+        fn next(&mut self) -> Look {
+            std::thread::sleep(Duration::from_millis(80));
+            (self.steps)(self.begun.elapsed().as_secs_f64())
+        }
+    }
+
+    fn drawn(steps: impl FnMut(f64) -> Look + Send + 'static) -> Opens {
+        Box::new(move || Ok(Box::new(Drawn { begun: Instant::now(), steps }) as Box<dyn Views>))
+    }
+
+    fn page(w: u32, h: u32, x: u32, color: [u8; 3]) -> RgbImage {
+        RgbImage::from_fn(w, h, |px, py| if (x..x + 80).contains(&px) && (40..120).contains(&py) { Rgb(color) } else { Rgb([240, 240, 240]) })
+    }
+
+    fn step(title: &str) -> Step {
+        Step { title: title.into(), ..Step::default() }
+    }
+
+    fn folder(name: &str) -> Option<PathBuf> {
+        let there = Command::new("ffprobe").arg("-version").output().is_ok() && Encoder::find().is_ok();
+        if !there {
+            assert!(std::env::var_os("MECCHA_HAS_FFMPEG").is_none(), "no ffmpeg that writes a film");
+            println!("skipped: no ffmpeg here");
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("meccha-record-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Some(dir)
+    }
+
+    fn told(path: &Path) -> serde_json::Value {
+        let out = Command::new("ffprobe").args(["-v", "error", "-count_frames", "-show_format", "-show_streams", "-show_chapters", "-of", "json"]).arg(path).output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// The color at one place of the film at one second.
+    fn color(path: &Path, second: f64, x: u32, y: u32) -> [u8; 3] {
+        let out = Command::new("ffmpeg").args(["-v", "error", "-ss", &second.to_string(), "-i"]).arg(path).args(["-frames:v", "1", "-vf", &format!("scale=in_color_matrix=bt709,format=rgb24,crop=1:1:{x}:{y}"), "-f", "rawvideo", "pipe:1"]).output().unwrap();
+        out.stdout[..3].try_into().unwrap()
+    }
+
+    fn near(a: [u8; 3], b: [u8; 3]) -> bool {
+        a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 25)
+    }
+
+    #[test]
+    fn a_film_has_its_chapters_and_sentences_where_they_belong() {
+        let Some(dir) = folder("chapters") else { return };
+        let path = dir.join("steps.mp4");
+        // Red for a second, then green, on a page with odd sides.
+        let film = Recording::begin(&path, drawn(|t| Look::New(Instant::now(), page(641, 361, 100, if t < 1.0 { [220, 30, 30] } else { [30, 160, 30] }))), None, false).unwrap();
+        assert_eq!(film.size(), (640, 360));
+        let tone: Vec<f32> = (0..16_000 * 3).map(|n| (n as f32 * 0.17).sin() * 0.5).collect();
+        assert_eq!(film.chapter(Step { sound: Some((16_000, tone)), ..step("Red; then = green") }), Ok(Begun { at: 0.0, times: 1.0, uncaptioned: None }));
+        std::thread::sleep(Duration::from_millis(1500));
+        // Too early: the sentence takes three seconds.
+        let second = film.chapter(step("Second\nstep")).unwrap().at;
+        assert!((3.2..3.9).contains(&second), "{second}");
+        std::thread::sleep(Duration::from_millis(600));
+        let done = film.end().unwrap();
+        println!("{done:?}");
+        assert!(done.held > 1.2 && done.held < 2.2 && done.left_out == 0.0 && done.unseen.is_empty() && done.over.is_none());
+        let all = told(&path);
+        let titles: Vec<&str> = all["chapters"].as_array().unwrap().iter().map(|c| c["tags"]["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["Red; then = green", "Second step"]);
+        let begins: f64 = all["chapters"][1]["start_time"].as_str().unwrap().parse().unwrap();
+        let length: f64 = all["format"]["duration"].as_str().unwrap().parse().unwrap();
+        assert!((begins - second).abs() < 0.01 && (length - done.seconds).abs() < 0.15, "{begins} {length} {}", done.seconds);
+        assert!(near(color(&path, 0.4, 140, 80), [220, 30, 30]), "{:?}", color(&path, 0.4, 140, 80));
+        assert!(near(color(&path, 2.5, 140, 80), [30, 160, 30]), "{:?}", color(&path, 2.5, 140, 80));
+        // Spoken from the beginning for three seconds, then quiet.
+        let loud = |from: &str, long: &str| {
+            let out = Command::new("ffmpeg").args(["-v", "error", "-ss", from, "-t", long, "-i"]).arg(&path).args(["-map", "0:a", "-f", "s16le", "-c:a", "pcm_s16le", "pipe:1"]).output().unwrap();
+            out.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0)
+        };
+        assert!(loud("0.2", "2.5") > 8_000 && loud("3.4", "0.4") < 200, "{} {}", loud("0.2", "2.5"), loud("3.4", "0.4"));
+        // Nothing is left beside it, and it is not written over.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(Recording::begin(&path, drawn(|_| Look::Same(Instant::now())), None, false).is_err_and(|why| why.contains("already")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_standstill_is_shortened_and_what_cannot_be_seen_is_told() {
+        let Some(dir) = folder("still") else { return };
+        let path = dir.join("still.mp4");
+        // Still for three seconds, then covered for one, then something new.
+        let film = Recording::begin(&path, drawn(|t| match t {
+            t if t < 3.0 => Look::New(Instant::now(), page(640, 360, 100, [30, 30, 200])),
+            t if t < 4.0 => Look::Unseen(Instant::now(), "it is minimised".into()),
+            t if t < 5.0 => Look::New(Instant::now(), page(640, 360, 300, [30, 30, 200])),
+            _ => Look::Gone("it was closed".into()),
+        }), Some(1.0), false).unwrap();
+        std::thread::sleep(Duration::from_millis(5600));
+        let done = film.end().unwrap();
+        println!("{done:?}");
+        assert!((1.6..2.4).contains(&done.left_out), "{}", done.left_out);
+        assert!((2.0..3.2).contains(&done.seconds), "{}", done.seconds);
+        let [unseen] = &done.unseen[..] else { panic!("{:?}", done.unseen) };
+        assert!((0.8..1.3).contains(&unseen.seconds) && unseen.at < 1.3 && unseen.why == "it is minimised");
+        assert_eq!(done.over.as_deref(), Some("it was closed"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_covered_place_is_gone_from_the_new_film_and_only_there() {
+        let Some(dir) = folder("cover") else { return };
+        let (first, second) = (dir.join("first.mp4"), dir.join("second.mp4"));
+        let film = Recording::begin(&first, drawn(|_| Look::New(Instant::now(), page(640, 360, 100, [220, 30, 30]))), None, false).unwrap();
+        // Three seconds, and no sound.
+        film.chapter(Step { least: 3.0, ..step("All of it") }).unwrap();
+        let done = film.end().unwrap();
+        assert!((3.0..4.5).contains(&done.seconds), "{done:?}");
+        cover(&first, &second, &[Hidden { from: 1.5, until: 2.0, place: [100, 40, 80, 80] }]).unwrap();
+        // The square is there before and after, and black in between, also
+        // at its edges.
+        for (when, x, y, seen) in [(0.5, 140, 80, [220, 30, 30]), (1.7, 140, 80, [0; 3]), (1.7, 101, 41, [0; 3]), (1.7, 178, 118, [0; 3]), (1.7, 400, 80, [240; 3]), (2.8, 140, 80, [220, 30, 30])] {
+            let is = color(&second, when, x, y);
+            assert!(near(is, seen), "{when} {x} {y} {is:?}");
+        }
+        assert!(near(color(&first, 1.7, 140, 80), [220, 30, 30]), "the first one stays");
+        let all = told(&second);
+        assert_eq!((all["chapters"][0]["tags"]["title"].as_str(), all["streams"].as_array().unwrap().iter().filter(|s| s["codec_type"] == "audio").count()), (Some("All of it"), 0));
+        assert!(cover(&first, &second, &[Hidden { from: 0.0, until: 1.0, place: [0, 0, 9, 9] }]).is_err_and(|why| why.contains("already")));
+        // One that would cover nothing is refused, and leaves no film.
+        let third = dir.join("third.mp4");
+        for (from, until, place) in [(60.0, 61.0, [0, 0, 9, 9]), (2.0, 1.0, [0, 0, 9, 9]), (0.0, 1.0, [636, 0, 9, 9]), (0.0, 1.0, [5, 5, 0, 9])] {
+            assert!(cover(&first, &third, &[Hidden { from, until, place }]).is_err() && !third.exists());
+        }
+        assert!(cover(&first, &third, &[]).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The hands do it a moment after the chapter was called for, while its
+    // sentence takes two seconds.
+    #[test]
+    fn what_is_done_is_seen_after_the_sentence_and_after_the_pointer_went_there() {
+        let Some(dir) = folder("after") else { return };
+        let path = dir.join("after.mp4");
+        let done_it = Arc::new(AtomicBool::new(false));
+        let there = done_it.clone();
+        let film = Recording::begin(&path, drawn(move |_| {
+            let mut now = page(640, 360, 500, if there.load(Ordering::SeqCst) { [30, 160, 30] } else { [220, 30, 30] });
+            now.pixels_mut().filter(|p| p.0 == [240; 3]).for_each(|p| p.0 = [90; 3]);
+            Look::New(Instant::now(), now)
+        }), Some(STILL), false).unwrap();
+        let tone: Vec<f32> = (0..32_000).map(|n| (n as f32 * 0.17).sin() * 0.5).collect();
+        let begun = film.chapter(Step { sound: Some((16_000, tone)), ..step("Press it") }).unwrap().at;
+        film.pointer(520, 90, false);
+        done_it.store(true, Ordering::SeqCst);
+        film.pointer(520, 90, true);
+        std::thread::sleep(Duration::from_millis(400));
+        // It is known at once, and shown when it had its time.
+        let next = film.chapter(step("Next")).unwrap().at;
+        film.pointer(60, 300, false);
+        std::thread::sleep(Duration::from_millis(400));
+        let done = film.end().unwrap();
+        println!("{begun} {next} {done:?}");
+        assert!(next >= begun + 2.0 + GOES + RING_BEFORE + RESULT && next < begun + 6.5, "{begun} {next}");
+        let square = |second: f64| color(&path, second, 570, 50);
+        assert!(near(square(begun + 1.9), [220, 30, 30]) && near(square(next - 0.1), [30, 160, 30]), "{:?} {:?}", square(begun + 1.9), square(next - 0.1));
+        // It lights up first.
+        let light = square(begun + 2.0 + GOES + GOES_FAR + RING_BEFORE + 0.1);
+        assert!(!near(light, [220, 30, 30]) && !near(light, [30, 160, 30]), "{light:?}");
+        // Inside the arrow, a little below its tip: it stays, then it goes.
+        let white = |second: f64, x: u32, y: u32| color(&path, second, x + 3, y + 8).iter().all(|c| *c > 200);
+        assert!(white(next - 0.2, 520, 90) && !white(next - 0.2, 60, 300));
+        assert!(white(done.seconds - 0.2, 60, 300) && !white(done.seconds - 0.2, 520, 90));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_chapter_goes_close_marks_it_and_the_next_one_comes_back() {
+        let Some(dir) = folder("close") else { return };
+        let path = dir.join("close.mp4");
+        let film = Recording::begin(&path, drawn(|_| Look::New(Instant::now(), page(640, 360, 100, [30, 30, 200]))), Some(STILL), true).unwrap();
+        assert_eq!(film.size(), (640, 408), "with the strip under it");
+        // Said in a picture of half the size.
+        let place = Place::new(50.0, 20.0, 40.0, 40.0);
+        let ring = |at: Place, text: &str| Mark { kind: meccha_pixels::mark::Kind::Box, at, text: text.into(), color: None, times: None, snug: false };
+        let close = Step { least: 3.0, close: Some(place), marks: vec![ring(place, "")], seen: Some((320, 180)), ..step("Close") };
+        // What cannot be shown does not begin, and the film goes on.
+        for (seen, at, why) in [((180, 320), place, "another part"), ((320, 180), Place::new(400.0, 20.0, 40.0, 40.0), "not in the picture")] {
+            assert!(film.chapter(Step { seen: Some(seen), close: Some(at), ..close.clone() }).is_err_and(|e| e.contains(why)));
+        }
+        let begun = film.chapter(close).unwrap();
+        assert!((begun.times - 640.0 / ACROSS).abs() < 0.01, "{}", begun.times);
+        film.pointer(600, 300, true);
+        let back = film.chapter(Step { least: 2.0, ..step("Back") }).unwrap();
+        assert_eq!(back.times, 1.0);
+        let done = film.end().unwrap();
+        println!("{begun:?} {back:?} {done:?}");
+        // 220, 140 is in the square only while it is close, and 141, 140 on
+        // the line around it.
+        let (near_it, away) = (begun.at + 2.0, back.at + 1.5);
+        assert!(near(color(&path, near_it, 220, 140), [30, 30, 200]) && near(color(&path, away, 220, 140), [240; 3]));
+        let row: Vec<[u8; 3]> = (130..150).map(|x| color(&path, near_it, x, 140)).collect();
+        assert!(row.iter().any(|c| c[0] > c[1].saturating_add(50) && c[0] > c[2].saturating_add(30)), "{row:?}");
+        assert_eq!(done.outside.len(), 1, "what was pressed was not to be seen");
+        assert_eq!(done.chapters.len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_place_is_the_same_place_in_a_film_of_another_size() {
+        assert_eq!(placed((10.0, 20.0), (641, 361), (640, 360)), (10.0, 20.0));
+        // Half as large, and in the middle.
+        assert_eq!(placed((100.0, 40.0), (1000, 200), (500, 400)), (50.0, 170.0));
+        // Smaller than the film.
+        assert_eq!(placed((0.0, 0.0), (300, 200), (500, 400)), (100.0, 100.0));
+        let mut image = RgbImage::from_pixel(200, 100, Rgb([120, 120, 200]));
+        Pointer { ring: Some(((2.0, 2.0), 1.0)), ..Pointer::there((195.0, 95.0)) }.draw(&mut image, 0.0, &all((200, 100)));
+        assert!(image.pixels().any(|p| p.0 == [20, 20, 20]) && image.pixels().any(|p| p.0 == [235, 90, 30]));
+        // Close, and never beyond the edge.
+        let place = Place::new(1_840.0, 10.0, 80.0, 40.0);
+        let some = views(&place, (1920, 1080));
+        assert!(some[0].y == 0.0 && (some[0].w * CLOSEST - 1920.0).abs() < 0.1, "{some:?}");
+        for view in &some {
+            assert!(view.x + view.w <= 1920.1 && view.y + view.h <= 1080.1 && (place.within(view).w - place.w).abs() < 0.1 && (place.within(view).h - place.h).abs() < 0.1, "{view:?}");
+        }
+        assert_eq!(views(&Place::new(0.0, 100.0, 640.0, 20.0), (640, 360)), [all((640, 360))]);
+    }
+
+    #[test]
+    fn a_picture_shown_larger_is_that_part_of_it() {
+        let image = page(640, 360, 100, [30, 30, 200]);
+        let view = Place::new(100.0, 40.0, 80.0, 45.0);
+        for moves in [false, true] {
+            let out = larger(&image, &view, moves);
+            assert_eq!(out.dimensions(), (640, 360));
+            assert!(near(out.get_pixel(320, 180).0, [30, 30, 200]) && near(out.get_pixel(10, 10).0, [30, 30, 200]), "{moves}");
+        }
+        assert!(larger(&image, &all((640, 360)), true) == image);
+    }
+
+    /// A form as a program or a page draws it: fields with a word in them, on
+    /// light ground or dark.
+    struct Form(RgbImage, bool);
+
+    impl Form {
+        fn new(dark: bool) -> Form {
+            Form(RgbImage::from_pixel(760, 520, Rgb(if dark { [52; 3] } else { [246; 3] })), dark)
+        }
+
+        fn block(mut self, x: u32, y: u32, w: u32, h: u32) -> Form {
+            imageops::replace(&mut self.0, &RgbImage::from_pixel(w, h, Rgb(if self.1 { [225; 3] } else { [30; 3] })), i64::from(x), i64::from(y));
+            self
+        }
+
+        fn words(self, x: u32, y: u32, letters: u32) -> Form {
+            (0..letters).fold(self, |form, n| form.block(x + n * 7, y, 2, 10))
+        }
+
+        fn frame(self, x: u32, y: u32, w: u32, h: u32) -> Form {
+            self.block(x, y, w, 1).block(x, y + h - 1, w, 1).block(x, y, 1, h).block(x + w - 1, y, 1, h)
+        }
+
+        /// Three fields, each named to its left, and a button.
+        fn fields(dark: bool) -> Form {
+            [(24, 16), (66, 7), (108, 12)].into_iter().fold(Form::new(dark), |form, (y, letters)| form.words(14, y, letters).frame(146, y - 10, 304, 34)).frame(14, 212, 122, 34).words(30, 224, 12)
+        }
+    }
+
+    #[test]
+    fn what_changed_apart_stays_apart_and_only_what_belongs_to_the_act_lights_up() {
+        for dark in [false, true] {
+            let form = || Form::fields(dark);
+            let (before, box_at) = (form().block(155, 22, 1, 17).0, (298.0, 193.0));
+            // A caret goes in the first field while a box is ticked below: the
+            // pointer is in the middle of its row, far to the right of it.
+            let ticked = form().block(150, 185, 16, 16);
+            assert_eq!(came_of(&before, &ticked.0, box_at), Some(Place::new(147.0, 182.0, 22.0, 22.0)), "{dark}");
+            // The line around the field above, that is no longer chosen, is nearer.
+            let framed = form().block(150, 185, 16, 16).frame(142, 138, 312, 34);
+            assert_eq!(came_of(&before, &framed.0, box_at), Some(Place::new(147.0, 182.0, 22.0, 22.0)), "{dark}");
+            // A caret alone is nothing, and so is nothing.
+            assert_eq!((came_of(&before, &form().0, box_at), came_of(&before, &before, box_at)), (None, None));
+            // Of all that a button changes, what appears nearest to it.
+            let filled = form().words(155, 20, 3).words(155, 62, 10).0;
+            let saved = form().words(15, 256, 10).words(14, 290, 30).0;
+            let place = came_of(&filled, &saved, (75.0, 229.0)).unwrap();
+            assert!(place.y > 250.0 && place.y + place.h < 285.0 && place.w < 90.0, "{dark} {place:?}");
+            // A whole new page has nothing to point out.
+            let page = (0..30).fold(Form::new(dark), |form, n| form.words(20, 20 + n * 16, 60)).0;
+            let blocks = (0..5).flat_map(|x| (0..4).map(move |y| (x, y))).fold(Form::new(dark), |form, (x, y)| form.words(20 + x * 150, 20 + y * 120, 6)).0;
+            assert_eq!((came_of(&before, &page, box_at), came_of(&before, &blocks, box_at)), (None, None), "{dark}");
+        }
+    }
+
+    /// A film that has begun with this picture.
+    fn making(dir: &Path, first: &RgbImage) -> Making {
+        Making::new(&dir.join("form.mp4"), Encoder::find().unwrap(), first, Some(STILL), false).unwrap()
+    }
+
+    #[test]
+    fn a_field_is_shown_with_its_name_and_what_is_written_lies_free_beside_it() {
+        let Some(dir) = folder("form") else { return };
+        for dark in [false, true] {
+            let form = Form::fields(dark).0;
+            let film = making(&dir, &form);
+            // Hardly closer is not closer.
+            assert_eq!(views(&Place::new(20.0, 100.0, 600.0, 34.0), (760, 520)), [all((760, 520))]);
+            let field = Place::new(146.0, 56.0, 304.0, 34.0);
+            let label = |kind, at, text: &str| Mark { kind, at, text: text.into(), color: None, times: None, snug: false };
+            let shows = film.fits(&Step { close: Some(field), marks: vec![label(meccha_pixels::mark::Kind::Label, field, "DD.MM.YYYY")], ..step("Arrival") });
+            film.throw_away();
+            let shows = match shows {
+                Err(why) if why.contains("font") => return println!("skipped: {why}"),
+                shows => shows.unwrap(),
+            };
+            let times = 760.0 / shows.view.w;
+            assert!(shows.view.x <= 14.0 && shows.view.x + shows.view.w >= 450.0 && (CLOSE..2.0).contains(&times), "{dark} {:?}", shows.view);
+            let laid = shows.marks.unwrap();
+            let lies = laid.plan.lies()[0];
+            println!("{dark}: {times:.2} times, {lies:?}");
+            assert!(laid.plan.clear, "{dark} {lies:?}");
+            // Nothing stands where it is written.
+            assert_eq!(Ink::of(&laid.bare).share(&lies), 0.0, "{dark} {lies:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_mark_goes_when_something_new_appears_under_it_and_the_others_stay() {
+        let Some(dir) = folder("goes") else { return };
+        for dark in [false, true] {
+            let film = making(&dir, &Form::fields(dark).0);
+            let mark = |kind, at| Mark { kind, at, text: String::new(), color: None, times: None, snug: false };
+            let (row, button) = (Place::new(146.0, 98.0, 304.0, 34.0), Place::new(14.0, 212.0, 122.0, 34.0));
+            let shows = film.fits(&Step { marks: vec![mark(meccha_pixels::mark::Kind::Arrow, button), mark(meccha_pixels::mark::Kind::Box, row)], ..step("Save") }).unwrap();
+            film.throw_away();
+            let laid = shows.marks.unwrap();
+            let arrow = laid.plan.lies()[0];
+            assert!(arrow.y + arrow.h / 2.0 < button.y, "what comes of it appears below: {arrow:?}");
+            // A caret where the arrow is, and words in the field inside the box.
+            let (x, y) = (arrow.x + arrow.w / 2.0, arrow.y + arrow.h / 2.0);
+            let typed = Form::fields(dark).words(155, 104, 5).block(x as u32, y as u32 - 8, 1, 17).0;
+            assert_eq!(laid.still(&typed), [true, true], "{dark}");
+            let under = Form::fields(dark).block(arrow.x as u32, arrow.y as u32, arrow.w as u32, arrow.h as u32).0;
+            assert_eq!(laid.still(&under), [false, true], "{dark}");
+            assert_eq!(laid.still(&Form::fields(dark).0), [true, true]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn what_was_recorded_can_be_played_when_it_ends_by_force() {
+        let Some(dir) = folder("force") else { return };
+        let path = dir.join("cut.mkv");
+        let how = Encoder::find().unwrap();
+        let mut writer = Writer::start(&path, how, (640, 360), RATE).unwrap();
+        for n in 0..60 {
+            writer.write(page(640, 360, n * 8, [200, 30, 30]).as_raw()).unwrap();
+            std::thread::sleep(Duration::from_millis(66));
+        }
+        writer.child.kill().unwrap();
+        writer.child.wait().unwrap();
+        let count: u32 = told(&path)["streams"][0]["nb_read_frames"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
+        println!("{count} of 60 pictures can be played after it was ended by force ({how:?})");
+        drop(writer);
+        // The other ways of writing keep some back.
+        assert!(count >= if how == Encoder::X264 { 45 } else { 1 }, "{count}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_film_of_a_large_window_keeps_up() {
+        let Some(dir) = folder("large") else { return };
+        let path = dir.join("large.mp4");
+        let mut n = 0;
+        let film = Recording::begin(&path, drawn(move |_| {
+            n += 1;
+            Look::New(Instant::now(), page(1920, 1080, n * 8 % 1800, [200, 30, 30]))
+        }), None, false).unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+        let begun = Instant::now();
+        let done = film.end().unwrap();
+        println!("1920x1080: {:.1} pictures a second, a film of {:.1} s, put together in {:?}", done.pace, done.seconds, begun.elapsed());
+        assert!((4.5..7.5).contains(&done.seconds), "{}", done.seconds);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_caret_is_nothing_and_a_word_is_something() {
+        let with = |w: u32| RgbImage::from_fn(1920, 1080, |x, y| if x < w && y < 18 { Rgb([0, 0, 0]) } else { Rgb([255, 255, 255]) });
+        assert!(!changed(&with(0), &with(2)) && changed(&with(0), &with(40)));
+        let small = shaped(&RgbImage::from_pixel(1000, 200, Rgb([9, 9, 9])), (500, 400));
+        assert_eq!((small.get_pixel(250, 200)[0], small.get_pixel(250, 10)[0]), (9, 24));
+        assert_eq!([rate((1920, 1080)), rate((2560, 1440)), rate((3840, 2160))], [15, 10, 5]);
+        assert_eq!(to_rate(&[0.0, 1.0], 12_000), [0, 16_383, 32_767, 32_767]);
+    }
+
+    #[test]
+    fn an_ffmpeg_is_used_with_what_it_has() {
+        let list = " V....D mpeg4                MPEG-4 part 2\n V....D libopenh264          OpenH264 (codec h264)\n";
+        assert_eq!(Encoder::among(list), Some(Encoder::Open));
+        assert_eq!(Encoder::among(" V....D mpeg4   MPEG-4 part 2, not libx264\n"), Some(Encoder::Plain));
+        assert_eq!(Encoder::among(" V..... = Video\n"), None);
+    }
+}

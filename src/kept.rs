@@ -193,14 +193,45 @@ pub fn begin(ctx: &crate::tools::ToolContext) {
     meccha_desk::hands::counted(&ctx.session_id, &chat.to_string_lossy(), last_number(&chat));
 }
 
+/// One that was saved by name.
+struct Saved {
+    file: PathBuf,
+    /// The chat, and its picture.
+    chat: PathBuf,
+    name: String,
+    /// How the file was then.
+    was: (u64, Option<std::time::SystemTime>),
+}
+
+static COPIES: Mutex<Vec<Saved>> = Mutex::new(Vec::new());
+
+fn is_now(file: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    std::fs::metadata(file).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+/// This file is that picture of the chat from now on, until somebody changes it.
+pub fn copy_is(session_dir: &Path, file: &Path, name: &str) {
+    let Some(was) = is_now(file) else { return };
+    let mut all = COPIES.lock().unwrap_or_else(|p| p.into_inner());
+    all.retain(|c| c.file != file);
+    all.push(Saved { file: file.to_path_buf(), chat: chat_of(session_dir), name: name.to_string(), was });
+}
+
+/// The picture of the chat that a file is a copy of.
+pub fn copied(session_dir: &Path, file: &Path) -> Option<Shown> {
+    let chat = chat_of(session_dir);
+    let name = COPIES.lock().unwrap_or_else(|p| p.into_inner()).iter().find(|c| c.file == file && c.chat == chat).filter(|c| is_now(file) == Some(c.was)).map(|c| c.name.clone())?;
+    Some(find(session_dir, &name)?.ok()?.0)
+}
+
 /// Save the picture this answer shows under the name the agent gave, and say
 /// where it is. The person is asked where a new file needs their yes.
 pub async fn save_as(ctx: &crate::tools::ToolContext, to: &str, name: &str) -> String {
     let to = crate::config::resolve_user_path(to.trim(), &ctx.cwd);
     let _ = tokio::task::spawn_blocking(settled).await;
     let not = |why: String| format!("The picture was not saved: {why}");
-    let from = match find(&ctx.session_dir, name) {
-        Some(Ok((_, from))) => from,
+    let (shown, from) = match find(&ctx.session_dir, name) {
+        Some(Ok(there)) => there,
         Some(Err(why)) => return not(why),
         None => return not("it could not be kept".into()),
     };
@@ -220,7 +251,9 @@ pub async fn save_as(ctx: &crate::tools::ToolContext, to: &str, name: &str) -> S
     if let Err(why) = crate::tools::fs_tools::save_made(ctx, &to, &bytes) {
         return not(why);
     }
-    let said = format!("Saved in full size: {} ({w}x{h}, {} KB).", crate::tools::fs_tools::rel_display(&ctx.cwd, &to), bytes.len().div_ceil(1024));
+    let of = if shown.of.is_empty() { String::new() } else { format!(" of {}", shown.of) };
+    let said = format!("Saved in full size{of}: {} ({w}x{h}, {} KB).", crate::tools::fs_tools::rel_display(&ctx.cwd, &to), bytes.len().div_ceil(1024));
+    copy_is(&ctx.session_dir, &to, name);
     note.map_or(said.clone(), |n| format!("{said} The person said: {n}"))
 }
 
@@ -538,6 +571,11 @@ pub fn find(session_dir: &Path, name: &str) -> Option<Result<(Shown, PathBuf), S
     Some(Ok((shown, path)))
 }
 
+/// The newest one this agent was shown that `fits`.
+pub fn newest(session_dir: &Path, fits: impl Fn(&Shown) -> bool) -> Option<Shown> {
+    list(&dir(session_dir)).into_iter().rev().find(fits)
+}
+
 /// The last ones of the chat, for whoever asks for one that is not there.
 pub fn latest(session_dir: &Path, count: usize) -> String {
     let mut all: Vec<(usize, Shown)> = row(&chat_of(session_dir)).iter().flat_map(|d| list(d).into_iter().enumerate()).collect();
@@ -614,7 +652,8 @@ mod tests {
             let from = std::time::Instant::now();
             keep(&chat, Source::Pixels(Picture { w, h, rgb }), shown("1"));
             settled();
-            println!("kept {w}x{h} in {} ms", from.elapsed().as_millis());
+            // Past the test's own capture: the figure stands in a green log too.
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("kept {w}x{h} in {} ms\n", from.elapsed().as_millis()));
             assert!(find(&chat, "1").unwrap().is_ok());
         }
     }

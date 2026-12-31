@@ -148,6 +148,8 @@ pub trait Watch {
     }
     /// What was just done, and where.
     fn shown(&mut self, shown: &Shown);
+    /// The pointer is at this place of the desktop now, and presses or not.
+    fn at(&mut self, _x: i32, _y: i32, _pressed: bool) {}
 }
 
 /// What a person who follows along is shown.
@@ -182,6 +184,13 @@ pub struct Reply {
     pub kept: Vec<Kept>,
 }
 
+impl Reply {
+    /// The picture the call was for, and not the desktop beside it.
+    pub fn asked(&self) -> Option<&Kept> {
+        self.kept.iter().rev().find(|k| !k.aside)
+    }
+}
+
 /// A picture as it was given out, every pixel of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kept {
@@ -193,6 +202,8 @@ pub struct Kept {
     pub of: String,
     /// What was read there then, and where it is in the seen picture.
     pub words: Vec<(String, Rect)>,
+    /// Nobody asked for it: the desktop beside the picture that was.
+    pub aside: bool,
 }
 
 /// The pixel of a picture that a step names: {"to":[10,20]},
@@ -1045,6 +1056,9 @@ impl Hands {
     /// keyboard when it is their turn.
     fn send(&mut self, run: &mut Run, steps: &[Step]) -> Result<()> {
         self.acted |= steps.iter().any(|s| !matches!(s, Step::Move { .. }));
+        if let Some((x, y)) = run.pointer.filter(|_| steps.iter().any(|s| matches!(s, Step::Down { .. }))) {
+            run.watch.at(x, y, true);
+        }
         if run.shared {
             self.unmixed(steps)?;
             self.ours = Some(Instant::now());
@@ -1397,6 +1411,7 @@ impl Hands {
     fn point(&mut self, run: &mut Run, x: i32, y: i32) {
         self.own = (x, y);
         run.pointer = Some((x, y));
+        run.watch.at(x, y, run.dragging);
         if !run.shared && run.ask.pointer {
             self.drawn = Some(Instant::now());
             self.desk.cursor(Some((x, y)), run.window);
@@ -1574,6 +1589,9 @@ impl Hands {
     fn glide(&mut self, run: &mut Run, x: i32, y: i32, steps: i32, ms: u64) -> Result<()> {
         let from = if run.shared { self.desk.pointer().map(|p| (p.x, p.y))? } else { self.own };
         let steps = if from == (x, y) || !run.shared && !run.dragging { 1 } else { steps.max(1) };
+        if run.shared && !run.dragging {
+            run.watch.at(x, y, false);
+        }
         for i in 1..=steps {
             // Slow at both ends.
             let t = i as f64 / steps as f64;
@@ -1582,6 +1600,9 @@ impl Hands {
             self.send(run, &[Step::Move { x: to.0, y: to.1 }])?;
             if run.shared {
                 run.at = Some(to);
+                if run.dragging {
+                    run.watch.at(to.0, to.1, true);
+                }
             } else {
                 self.point(run, to.0, to.1);
             }
@@ -1928,10 +1949,23 @@ impl Hands {
 
     /// The part of the desktop a step means with `region`, in the pixels of
     /// the picture it speaks in; before the first one, in those of the window
-    /// or the desktop itself.
+    /// or the desktop itself. Who names a window and has seen another one or
+    /// the whole desktop last means that window, where all of it lies in it.
     fn part(&mut self, session: &str, step: &Value, window: Option<&Window>) -> Result<Option<Rect>> {
         let Some(Rect { x, y, w, h }) = get(step, &["region", "clip"]).and_then(crate::order::place) else { return Ok(None) };
-        let Some((_, frame)) = self.base(session, step)? else {
+        let base = self.base(session, step)?;
+        let named = window.filter(|_| get(step, &["window"]).is_some() && get(step, &["picture"]).is_none());
+        if let Some(it) = named.filter(|it| base.as_ref().is_some_and(|b| b.1.window.map(|w| w.0) != Some(it.id))) {
+            let now = it.rect;
+            // As it was seen last, else as large as it is.
+            let seen = self.session(session).frames.iter().rev().map(|f| &f.1).find(|f| f.window.is_some_and(|(id, was)| id == it.id && was == f.area && (was.w, was.h) == (now.w, now.h))).cloned();
+            let own = seen.unwrap_or(Frame { area: now, w: now.w.max(1) as u32, h: now.h.max(1) as u32, window: Some((it.id, now)) });
+            if own.holds(x as f64, y as f64) && own.holds((x + w) as f64, (y + h) as f64) {
+                let (a, b) = (own.point(x as f64, y as f64, Some(now)), own.point((x + w) as f64, (y + h) as f64, Some(now)));
+                return Ok(Some(Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1)));
+            }
+        }
+        let Some((_, frame)) = base else {
             let o = window.map(|w| w.rect).unwrap_or_default();
             return Ok(Some(Rect::new(o.x + x, o.y + y, w, h)));
         };
@@ -2314,6 +2348,11 @@ impl Hands {
                 }
                 self.aim(run, &place.window, &mut line, if act == Act::Press { For::Press } else { For::Change })?;
                 (what, place.line) = (format!("{how} {}", self.brief(&line)), Some(line.clone()));
+                if !n.rect.empty() {
+                    // Before it happens: a film shows first where.
+                    let (x, y) = n.rect.center();
+                    run.watch.at(x, y, false);
+                }
                 let looked = Instant::now();
                 let done = self.tell(&line.node, &act)?;
                 self.needed(&line, For::Press, looked.elapsed());
@@ -2323,6 +2362,7 @@ impl Hands {
                     if !n.rect.empty() {
                         let (x, y) = n.rect.center();
                         self.point(run, x, y);
+                        run.watch.at(x, y, true);
                     }
                     let done = match &was {
                         Some(was) => self.selected(run, &line.node, &place.window, was)?,
@@ -3568,7 +3608,7 @@ impl Hands {
                 (l.name.clone(), Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1))
             });
             let words = words.collect();
-            s.kept.push(Kept { number: s.count, picture: whole.clone().unwrap_or_else(|| small.clone()), seen: (small.w, small.h), of, words });
+            s.kept.push(Kept { number: s.count, picture: whole.clone().unwrap_or_else(|| small.clone()), seen: (small.w, small.h), of, words, aside: false });
         }
         s.shots.push_back(Shot { number: s.count, picture: small.clone(), whole, frame: frame.clone(), at: Instant::now() });
         // Whoever looks often still means one of half a minute ago.
@@ -3671,7 +3711,7 @@ impl Hands {
             window = Some(w);
         } else if let Some(r) = region {
             area = r.meet(&whole);
-            what = "that part".into();
+            what = window.as_ref().map_or_else(|| "that part".into(), |w| format!("that part of {}", self.label(&session, w)));
         } else if let Some(w) = &window {
             if w.minimised {
                 return Err(format!("{} is minimised: bring it back with window{{\"window\":\"{}\",\"do\":\"restore\"}}", w.program, cap(&w.title, 60)));
@@ -6412,6 +6452,52 @@ mod tests {
         // And it can be asked for later.
         let r = call(&mut h, json!({"action": "watch", "since": 20}));
         assert!(!r.error && r.text.contains("Mail") && r.shown.picture.is_some(), "{}", r.text);
+    }
+
+    // Something else moved meanwhile, and the desktop goes along: who saves
+    // the picture of a window does not get that one.
+    #[test]
+    fn the_desktop_beside_a_window_is_not_the_picture_that_was_asked_for() {
+        let (mut h, d) = watched();
+        d.0.borrow_mut().windows.retain(|w| w.program != "1Password");
+        call(&mut h, json!({"action": "state"}));
+        think(&mut h, 1_200);
+        d.0.borrow_mut().paint.push((Rect::new(1_420, 40, 80, 30), [255, 200, 0]));
+        think(&mut h, 2_500);
+        let r = call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        assert_eq!((r.beside.len(), r.kept.len()), (1, 2), "{}", r.text);
+        let k = r.asked().unwrap();
+        assert_eq!((k.of.as_str(), k.picture.w, k.picture.h), ("Writer \"Letter\"", 800, 600));
+        assert!(r.text.contains(&format!("Picture {} of w1", k.number)), "{}", r.text);
+    }
+
+    // The whole desktop was seen last, as after steps that end with a
+    // screenshot: a part of a window that is named is still that window's.
+    #[test]
+    fn a_part_of_a_named_window_is_counted_from_its_corner() {
+        let (mut h, d) = desk();
+        {
+            let mut s = d.0.borrow_mut();
+            s.screens = vec![Rect::new(0, 0, 1_500, 900)];
+            s.windows.truncate(1);
+            s.windows[0].rect = Rect::new(100, 50, 800, 600);
+        }
+        let mut part = |ask: Value| {
+            let r = call(&mut h, ask);
+            assert!(!r.error, "{}", r.text);
+            (h.session("a").frames.back().unwrap().1.area, r.text)
+        };
+        part(json!({"action": "screenshot"}));
+        let (at, said) = part(json!({"action": "screenshot", "window": "Letter", "region": [10, 20, 200, 100]}));
+        assert_eq!(at, Rect::new(110, 70, 200, 100));
+        assert!(said.contains("that part of w1"), "{said}");
+        // A picture that is named counts, and so does one of the window itself.
+        assert_eq!(part(json!({"action": "screenshot", "window": "Letter", "region": [150, 100, 200, 100], "picture": 1})).0, Rect::new(150, 100, 200, 100));
+        part(json!({"action": "screenshot", "window": "Letter"}));
+        assert_eq!(part(json!({"action": "screenshot", "window": "Letter", "region": [10, 20, 200, 100]})).0, Rect::new(110, 70, 200, 100));
+        // What does not fit into the window was read off the desktop.
+        part(json!({"action": "screenshot"}));
+        assert_eq!(part(json!({"action": "screenshot", "window": "Letter", "region": [600, 550, 250, 90]})).0, Rect::new(600, 550, 250, 90));
     }
 
     #[test]

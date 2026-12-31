@@ -1599,6 +1599,7 @@ version = "0.25.0"
 dependencies = [
  "image",
  "libc",
+ "meccha-pixels",
  "meccha-sys",
  "serde_json",
  "windows",

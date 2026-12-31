@@ -13,6 +13,7 @@ pub mod along;
 pub mod camera;
 mod live;
 pub mod moments;
+pub mod record;
 mod sheet;
 mod sight;
 mod sound;

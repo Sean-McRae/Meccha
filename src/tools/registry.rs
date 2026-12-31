@@ -143,12 +143,21 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: super::mark::NAME,
-        summary: "show where something is in a picture (box, circle, arrow, number, label, a part enlarged), cover what others must not read, or save a picture seen earlier in this chat: for reports, guides and answers",
+        summary: "show in a picture for a report or guide where to press or look, wherever a reader would have to search (box, circle, arrow, number, label, inset), cover what others must not read, or save an earlier one",
         def: super::mark::tool_def,
         run: super::mark::run,
         access: super::mark::access,
         parallel: false,
         label: |i| ("Mark".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
+    },
+    ExtTool {
+        name: super::record::NAME,
+        summary: "film a window, the browser's page or the screen while you work in it, with chapters and spoken sentences: walkthroughs, how-tos, proof of what happened",
+        def: super::record::tool_def,
+        run: super::record::run,
+        access: super::record::access,
+        parallel: false,
+        label: |i| ("Record".into(), super::record::label(i)),
     },
     ExtTool {
         name: "Terminal",
