@@ -161,6 +161,12 @@ struct Size {
     jumped: Option<f64>,
     /// Two of a kind are one shape.
     joined: bool,
+    /// How many of its pixels fit, and how it looked before each change that
+    /// came all at once.
+    n: usize,
+    known: Vec<(i32, i32, usize)>,
+    /// Since when it is as it never was before.
+    strange: Option<f64>,
     /// One of its sides ends at another thing, or where the order's place does.
     cut: bool,
     grew: bool,
@@ -169,8 +175,28 @@ struct Size {
 /// Over these times it is looked at how a size changes, the longest first.
 const SPANS: [f64; 4] = [0.6, 0.4, 0.25, 0.15];
 
+/// Whether two sizes are those of one thing in one pose.
+fn like(a: (i32, i32, usize), b: (i32, i32, usize)) -> bool {
+    let near = |a: f64, b: f64, by: f64, least: f64| (a - b).abs() <= (a.max(b) * by).max(least);
+    near(a.0 as f64, b.0 as f64, 0.08, 2.0) && near(a.1 as f64, b.1 as f64, 0.08, 2.0) && near(a.2 as f64, b.2 as f64, 0.15, 4.0)
+}
+
 impl Size {
-    fn see(&mut self, t: f64, r: &Rect, cut: bool) {
+    fn see(&mut self, t: f64, f: &Found, cut: bool) {
+        let (r, now) = (&f.rect, (f.rect.w, f.rect.h, f.n));
+        // Growing takes time; what is another size from one picture to the
+        // next is in another pose, or it is something else.
+        if let Some((at, w, h)) = self.last {
+            let grows = 1.0 + 3.0 * (t - at).max(0.0);
+            let same = like((w, h, self.n), now) || (0.9 / grows..=1.1 * grows).contains(&(f.n as f64 / self.n.max(1) as f64));
+            if !same && !cut && !self.cut {
+                self.strange = (!self.known.iter().any(|k| like(*k, now))).then_some(t);
+                if self.known.len() < 24 && !self.known.iter().any(|k| like(*k, (w, h, self.n))) {
+                    self.known.push((w, h, self.n));
+                }
+            }
+        }
+        self.n = f.n;
         if let Some((at, w, h)) = self.last.replace((t, r.w, r.h)) {
             let room = |was: i32| 2.0 + was as f64 * (3.0 * (t - at)).max(0.1);
             if (r.w - w).abs() as f64 > room(w) || (r.h - h).abs() as f64 > room(h) {
@@ -199,6 +225,7 @@ impl Size {
     /// Two have become one shape, or two again.
     fn join(&mut self, joined: bool) {
         self.joined = joined;
+        self.strange = None;
         self.was.clear();
     }
 
@@ -322,7 +349,7 @@ impl Named {
                     let (was, is) = (far(&item.at.rect), far(&f.rect));
                     (item.at, item.seen, item.told) = (f, t, false);
                     on_track(&mut item.track, t, &f.rect);
-                    item.size.see(t, &f.rect, cuts[j]);
+                    item.size.see(t, &f, cuts[j]);
                     if is > was {
                         (item.steps, item.stepped) = (item.steps + 1, t);
                     } else if t - item.stepped > 0.3 {
@@ -352,7 +379,7 @@ impl Named {
             }
             let (mut track, mut size) = (Track::new(), Size::default());
             on_track(&mut track, t, &f.rect);
-            size.see(t, &f.rect, cut);
+            size.see(t, &f, cut);
             self.ids += 1;
             self.all.push(Item { id: self.ids, at: f, seen: t, track, size, told: false, from: spot(&f.rect), moved: false, steps: 0, stepped: t });
         }
@@ -383,6 +410,11 @@ impl Named {
 
 /// So long one of several may be out of sight and still be the same.
 const FLICKER: f64 = 0.1;
+/// What came up less than so long ago may be a control the program has not yet
+/// told of.
+const SETTLED: f64 = 0.3;
+/// As far as a thing may go from the picture to the click.
+const AROUND: i32 = 48;
 
 struct World {
     now: Picture,
@@ -392,6 +424,10 @@ struct World {
     region: Rect,
     t: f64,
     named: Vec<Named>,
+    /// What its lines found by themselves in this picture, and by which look.
+    given: Vec<(Look, Found)>,
+    /// The pictures of the last moments, where it may click.
+    before: VecDeque<(f64, Picture)>,
     keys: Vec<String>,
     clicks: bool,
     held: Vec<String>,
@@ -643,6 +679,28 @@ fn thing(f: &Found, speed: (f64, f64)) -> Value {
 }
 
 impl World {
+    /// Whether it became, a moment ago and all at once, as it never was before.
+    fn strange(&self, s: &Size) -> bool {
+        !s.joined && s.strange.is_some_and(|at| self.t - at < SETTLED)
+    }
+
+    /// The thing at a place in this picture, of those it named or found: its
+    /// look, how it is, whether it is as it never was before, and its name.
+    fn aimed(&self, x: f64, y: f64) -> Option<(&Look, Found, bool, &str)> {
+        let here = |f: &Found| Rect::new(f.rect.x - 1, f.rect.y - 1, f.rect.w + 2, f.rect.h + 2).holds(x as i32, y as i32);
+        let mut all: Vec<(&Look, Found, bool, &str)> = Vec::new();
+        for n in &self.named {
+            let name = n.name.as_str();
+            if n.many {
+                all.extend(n.all.iter().filter(|i| i.seen == self.t).map(|i| (&n.look, i.at, self.strange(&i.size), name)));
+            } else if let Some(at) = n.at {
+                all.push((&n.look, at, self.strange(&n.size), name));
+            }
+        }
+        all.extend(self.given.iter().map(|(look, f)| (look, *f, false, "what it found")));
+        all.into_iter().filter(|a| here(&a.1)).min_by_key(|a| a.1.rect.area())
+    }
+
     /// Find every named thing in a new picture: near where it was, else
     /// anywhere.
     fn see(&mut self) {
@@ -690,7 +748,7 @@ impl World {
                     (n.track, n.size) = Default::default();
                 }
                 on_track(&mut n.track, self.t, &f.rect);
-                n.size.see(self.t, &f.rect, cut(&self.now, place, &whose, i, f));
+                n.size.see(self.t, f, cut(&self.now, place, &whose, i, f));
                 n.seen = Some(self.t);
                 n.color = n.color.or_else(|| middle_color(&self.now, &n.look, f));
             } else {
@@ -740,6 +798,7 @@ impl World {
                 let n = |k: &str, or: f64| o.get(k).and_then(Value::as_f64).unwrap_or(or);
                 let l = look(arg(0), &self.base, n("near", 28.0).clamp(0.0, 255.0) as u8)?;
                 let all = search(&self.now, &l, area(o.get("in").unwrap_or(&nil)), n("least", 6.0) as usize, n("gap", 2.0) as i32);
+                self.given.extend(all.iter().take(200).map(|f| (l.clone(), *f)));
                 Value::Array(all.iter().take(200).map(|f| thing(f, (0.0, 0.0))).collect())
             }
             "color" => {
@@ -751,7 +810,11 @@ impl World {
                 json!(format!("#{:02x}{:02x}{:02x}", self.now.rgb[at], self.now.rgb[at + 1], self.now.rgb[at + 2]))
             }
             "changed" => json!(eyes::changed(&self.was, &self.now, area(arg(0)))),
-            "moving" => Value::Array(eyes::moving(&self.was, &self.now, area(arg(0)), 6, 12).iter().take(50).map(|f| thing(f, (0.0, 0.0))).collect()),
+            "moving" => {
+                let all = eyes::moving(&self.was, &self.now, area(arg(0)), 6, 12);
+                self.given.extend(all.iter().take(50).map(|f| (Look::Piece(self.now.cut(f.rect)), *f)));
+                Value::Array(all.iter().take(50).map(|f| thing(f, (0.0, 0.0))).collect())
+            }
             "slid" => {
                 let (x, y) = eyes::shift(&self.was, &self.now, area(arg(0)));
                 json!({"x": x, "y": y})
@@ -869,6 +932,8 @@ impl Order {
             region,
             t: 0.0,
             named,
+            given: Vec::new(),
+            before: VecDeque::new(),
             keys,
             clicks,
             held: Vec::new(),
@@ -930,6 +995,9 @@ impl Order {
         }
         let (mut new, mut old) = (self.world.borrow_mut(), old.world.borrow_mut());
         new.held = held.to_vec();
+        if same {
+            new.before = std::mem::take(&mut old.before);
+        }
         for n in new.named.iter_mut().filter(|_| same) {
             if let Some(o) = old.named.iter_mut().find(|o| o.name == n.name && o.many == n.many) {
                 (n.all, n.count, n.track) = (std::mem::take(&mut o.all), std::mem::take(&mut o.count), std::mem::take(&mut o.track));
@@ -964,6 +1032,16 @@ impl Order {
             let mut w = self.world.borrow_mut();
             w.t = t;
             w.was = std::mem::replace(&mut w.now, picture);
+            w.given.clear();
+            if w.clicks {
+                if w.before.back().is_none_or(|b| t - b.0 >= 0.04) {
+                    let now = w.now.clone();
+                    w.before.push_back((t, now));
+                }
+                while w.before.len() > 1 && t - w.before[1].0 >= SETTLED {
+                    w.before.pop_front();
+                }
+            }
             w.see();
             let gone = w.named.iter().find(|n| n.must && !n.many && n.at.is_none() && n.seen.is_some_and(|s| t - s > GONE)).map(|n| format!("{} is not to be seen since {:.1} s", n.name, n.seen.unwrap_or(0.0)));
             if let Some(gone) = gone {
@@ -1001,6 +1079,81 @@ impl Order {
             came.end = Some((false, if slow { format!("the code took more than {} ms for one picture: search less, or in smaller places", LONGEST.as_millis()) } else { format!("the code failed: {}", said(&e)) }));
         }
         came
+    }
+
+    /// The place to look at once more right before a click there: what it
+    /// aims at, with some ground around it.
+    pub fn around(&self, x: f64, y: f64) -> Rect {
+        let w = self.world.borrow();
+        let long = |r: &Rect| r.w.max(r.h);
+        // What may come to an empty place has to fit in.
+        let most = w.named.iter().flat_map(|n| n.all.iter().map(|i| &i.at).chain(&n.at)).map(|f| long(&f.rect)).max().unwrap_or(0);
+        let (r, more) = w.aimed(x, y).map_or((Rect::new(x as i32, y as i32, 1, 1), most.min(200)), |a| (a.1.rect, 0));
+        let more = more.max(AROUND);
+        Rect::new(r.x - more, r.y - more, r.w + more * 2, r.h + more * 2).meet(&whole(&w.now))
+    }
+
+    /// Whether what it aims at is still there: `fresh` shows `area` at this
+    /// moment. Gives where that is now, or in words what is there instead.
+    pub fn aims(&self, x: f64, y: f64, area: Rect, fresh: &Picture) -> Result<(f64, f64)> {
+        let w = self.world.borrow();
+        let of = |f: &Found| (f.rect.w, f.rect.h, f.n);
+        let there = |look: &Look| -> Vec<Found> {
+            let all = search(fresh, look, whole(fresh), 6, 2);
+            all.into_iter().map(|f| Found { rect: Rect::new(f.rect.x + area.x, f.rect.y + area.y, f.rect.w, f.rect.h), ..f }).collect()
+        };
+        if let Some((look, f, strange, name)) = w.aimed(x, y) {
+            let far = |o: &Found| (middle(&o.rect).0 - middle(&f.rect).0).hypot(middle(&o.rect).1 - middle(&f.rect).1);
+            let now = there(look).into_iter().filter(|o| like(of(o), of(&f))).min_by(|a, b| far(a).total_cmp(&far(b)));
+            let Some(now) = now.filter(|o| far(o) <= AROUND as f64) else { return Err(format!("{name} is no longer there as it was: something else has come up")) };
+            if strange {
+                return Err(format!("{name} is not as it was a moment ago ({}x{} now): something else may lie there", f.rect.w, f.rect.h));
+            }
+            return Ok((x + middle(&now.rect).0 - middle(&f.rect).0, y + middle(&now.rect).1 - middle(&f.rect).1));
+        }
+        // A place, and no thing: it has to look as it did a while ago, for a
+        // program tells of a new control later than it shows it.
+        let was = w.before.front().map(|b| &b.1).filter(|b| (b.w, b.h) == (w.now.w, w.now.h)).unwrap_or(&w.now);
+        let r = Rect::new(x as i32 - 10, y as i32 - 10, 21, 21).meet(&area).meet(&whole(was));
+        let same = |mine: &[Rect], dx: i32, dy: i32| {
+            let (mut off, mut n) = (0, 0);
+            for b in r.y..r.y + r.h {
+                for a in r.x..r.x + r.w {
+                    let (i, j) = (a - area.x + dx, b - area.y + dy);
+                    if i < 0 || j < 0 || i >= fresh.w as i32 || j >= fresh.h as i32 || mine.iter().any(|m| m.holds(a + dx, b + dy)) {
+                        continue;
+                    }
+                    let (k, l) = ((b as usize * was.w as usize + a as usize) * 3, (j as usize * fresh.w as usize + i as usize) * 3);
+                    n += 1;
+                    off += usize::from((0..3).map(|c| was.rgb[k + c].abs_diff(fresh.rgb[l + c]) as u32).sum::<u32>() > 48);
+                }
+            }
+            off * 25 <= n
+        };
+        let still = |mine: &[Rect]| (-1..=1).any(|dy| (-1..=1).any(|dx| same(mine, dx, dy)));
+        if still(&[]) {
+            return Ok((x, y));
+        }
+        // What was named may have come there.
+        let mut mine: Vec<Rect> = Vec::new();
+        for n in &w.named {
+            let many = n.all.iter().filter(|i| i.track.len() > 1 && !w.strange(&i.size)).map(|i| of(&i.at));
+            let known: Vec<_> = many.chain(n.at.iter().filter(|_| !n.many && !w.strange(&n.size)).map(of)).collect();
+            if !known.is_empty() {
+                mine.extend(there(&n.look).iter().filter(|f| known.iter().any(|k| like(of(f), *k))).map(|f| Rect::new(f.rect.x - 2, f.rect.y - 2, f.rect.w + 4, f.rect.h + 4)));
+            }
+        }
+        if still(&mine) {
+            return Ok((x, y));
+        }
+        Err("what lies there came up only now, and it is nothing the order names. Name what to click, or click where the picture stays the same".into())
+    }
+
+    /// The model hears of this at once.
+    pub fn says(&self, line: String) {
+        let mut w = self.world.borrow_mut();
+        let t = w.t;
+        w.news.push((t, line));
     }
 
     pub fn region(&self) -> Rect {
@@ -1303,6 +1456,84 @@ mod tests {
         }
         assert!(o.log().is_empty());
         assert!(o.step(falls(&[], &[], 170), 0.2).end.is_none() && o.log().len() == 1);
+    }
+
+    /// Right before a click it is looked once more: only what it aims at is
+    /// pressed.
+    #[test]
+    fn a_click_goes_only_to_what_it_aims_at() {
+        let (orange, grey) = ([255, 140, 26], [90, 90, 90]);
+        let disc = |p: &mut Picture, x: i32, y: i32, r: i32, c| (-r..=r).for_each(|dy| {
+            let wide = ((r * r - dy * dy) as f64).sqrt() as i32;
+            paint(p, Rect::new(x - wide, y + dy, wide * 2 + 1, 1), c);
+        });
+        let scene = |things: &dyn Fn(&mut Picture)| {
+            let mut p = Picture::new(400, 300);
+            things(&mut p);
+            p
+        };
+        let clicks = |code: &str| order(json!({"see": {"disc*": "orange"}, "keys": [], "clicks": true, "code": code})).unwrap();
+        let now = |o: &Order, x: f64, y: f64, p: &Picture| {
+            let place = o.around(x, y);
+            o.aims(x, y, place, &p.cut(place))
+        };
+        let there = scene(&|p| disc(p, 200, 100, 18, orange));
+        let o = clicks("if (disc[0]) click(disc[0])");
+        let c = o.step(there.clone(), 0.0);
+        let [Do::Click(x, y)] = c.wants[..] else { panic!("{c:?}") };
+        assert_eq!(now(&o, x, y, &there), Ok((x, y)));
+        // It went on a little: the click goes with it.
+        assert_eq!(now(&o, x, y, &scene(&|p| disc(p, 205, 103, 18, orange))), Ok((x + 5.0, y + 3.0)));
+        let gone: [&dyn Fn(&mut Picture); 4] = [
+            // A button over all of it, over a part, in its own color, or none.
+            &|p| paint(p, Rect::new(170, 80, 60, 40), grey),
+            &|p| { disc(p, 200, 100, 18, orange); paint(p, Rect::new(190, 90, 60, 40), grey) },
+            &|p| paint(p, Rect::new(180, 85, 40, 30), orange),
+            &|_| {},
+        ];
+        for (i, other) in gone.into_iter().enumerate() {
+            let e = now(&o, x, y, &scene(other)).unwrap_err();
+            assert!(e.contains("disc is no longer there as it was"), "{i}: {e}");
+        }
+        // One of its own color came over it before the picture it decided on:
+        // it became another size all at once. After a while that is how it is.
+        let larger = scene(&|p| disc(p, 200, 100, 20, orange));
+        o.step(there.clone(), 0.1);
+        o.step(larger.clone(), 0.12);
+        assert!(now(&o, x, y, &larger).unwrap_err().contains("not as it was a moment ago"));
+        o.step(larger.clone(), 0.5);
+        assert!(now(&o, x, y, &larger).is_ok());
+        // Poses it has been seen in are its own.
+        o.step(there.clone(), 0.52);
+        assert!(now(&o, x, y, &there).is_ok());
+
+        // A place that is no thing has to look the same for a while.
+        let o = clicks("0");
+        let empty = scene(&|_| {});
+        for i in 0..10 {
+            o.step(empty.clone(), i as f64 * 0.05);
+        }
+        assert_eq!(now(&o, 300.0, 200.0, &empty), Ok((300.0, 200.0)));
+        let button = scene(&|p| paint(p, Rect::new(280, 180, 60, 40), grey));
+        assert!(now(&o, 300.0, 200.0, &button).is_err(), "it came up after the picture");
+        o.step(button.clone(), 0.5);
+        o.step(button.clone(), 0.6);
+        assert!(now(&o, 300.0, 200.0, &button).unwrap_err().contains("came up only now"));
+        for i in 0..8 {
+            o.step(button.clone(), 0.65 + i as f64 * 0.05);
+        }
+        assert!(now(&o, 300.0, 200.0, &button).is_ok(), "by now a control has been told of");
+        // A thing that comes to the place it was sent ahead to is no button.
+        let o = clicks("0");
+        for i in 0..10 {
+            o.step(scene(&|p| disc(p, 100 + i * 8, 100, 18, orange)), i as f64 * 0.05);
+        }
+        let ahead = scene(&|p| disc(p, 184, 100, 18, orange));
+        assert_eq!(now(&o, 205.0, 100.0, &ahead), Ok((205.0, 100.0)));
+        // What its lines find by themselves is a thing too.
+        let o = clicks("const b = find('orange'); if (b) click(b)");
+        o.step(there.clone(), 0.0);
+        assert!(now(&o, x, y, &there).is_ok() && now(&o, x, y, &button).is_err());
     }
 
     #[test]

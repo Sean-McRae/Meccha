@@ -3982,6 +3982,8 @@ mod tests {
         vague: bool,
         /// Where a ball is, and a paddle that goes by the arrow keys.
         game: Option<(i32, i32)>,
+        /// What came up in the game's picture and is no control yet.
+        new: Option<Rect>,
         /// How far the list is rolled down that holds only what it shows.
         rolled: i32,
         /// A window that comes up when the list was asked for this often.
@@ -4051,8 +4053,10 @@ mod tests {
                 }) == Some(true);
                 let paddle = paddle + 10 * (down("right") as i32 - down("left") as i32);
                 s.game = Some((ball, paddle));
-                for (r, c) in [(Rect::new(ball, 300, 12, 12), [255, 0, 0]), (Rect::new(paddle, 500, 80, 10), [0, 200, 0])] {
-                    for y in r.y..r.y + r.h {
+                let new = s.new.map(|r| (r, [90, 90, 90]));
+                for (r, c) in [(Rect::new(ball, 300, 12, 12), [255, 0, 0]), (Rect::new(paddle, 500, 80, 10), [0, 200, 0])].into_iter().chain(new) {
+                    let r = Rect::new(r.x - area.x, r.y - area.y, r.w, r.h);
+                    for y in r.y.max(0)..(r.y + r.h).min(area.h) {
                         for x in r.x.max(0)..(r.x + r.w).min(area.w) {
                             let at = (y * area.w + x) as usize * 3;
                             p.rgb[at..at + 3].copy_from_slice(&c);
@@ -4720,6 +4724,18 @@ mod tests {
             assert!(before > 0 && r.text.contains(says), "{}", r.text);
             assert_eq!(clicks(), before, "{role}");
         }
+        // It shows before the program tells of it.
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().takes = Some(Sent::Yes);
+        fake.0.borrow_mut().game = Some((400, 300));
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        call(&mut h, order(json!({"clicks": true, "code": "click(500, 400)", "look": 0.05})));
+        let clicks = || fake.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count();
+        let before = clicks();
+        fake.0.borrow_mut().new = Some(Rect::new(480, 380, 60, 40));
+        let r = call(&mut h, json!({"action": "play", "look": 0.2}));
+        assert!(before > 0 && r.text.contains("its click at 500, 400 was not made: what lies there came up only now") && r.text.contains("Before each click it looks once more"), "{}", r.text);
+        assert_eq!(clicks(), before);
     }
 
     #[test]

@@ -4965,6 +4965,15 @@ command to run; never ask for secrets in chat.
   would press a button, a link, a menu or the window's own frame ends the
   order, also when that came up under the aim just then or has no name. With
   the person's mouse another window lying there ends it too.
+  A program tells of a new control later than it shows it (a browser on
+  Windows by more than a tenth of a second), so last of all, right before the
+  press, a small picture of the place is taken: a thing that was named or found
+  has to be there still in its size and form, and the click goes where it is by
+  then; any other place has to look as it did 0.3 s ago, but for what was named and has come there. A thing that became
+  another size all at once, as it never was before, is not clicked for that
+  long. What does not hold is not pressed, and the model hears of it at once.
+  Nobody can tell a button that looks just like the thing, or one that is drawn
+  in the very frame of the press.
   `region` keeps the window's frame and letters out of what it sees.
 - What comes straight on goes nowhere in a picture, it grows: `grow` is the part
   of its size it gains in a second, and at an even pace it is there after

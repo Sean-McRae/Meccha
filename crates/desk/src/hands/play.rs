@@ -175,6 +175,11 @@ pub(super) struct Playing {
     eye: Laps,
     mind: Laps,
     hand: Laps,
+    /// Looking once more before a click: at the controls, and at the picture.
+    fence: Laps,
+    aim: Laps,
+    /// Clicks that were not made since the last answer.
+    back: u32,
     film: VecDeque<(f64, Picture)>,
     log: Vec<String>,
     over: Option<(bool, String)>,
@@ -502,6 +507,9 @@ impl Hands {
             eye: Laps::default(),
             mind: Laps::default(),
             hand: Laps::default(),
+            fence: Laps::default(),
+            aim: Laps::default(),
+            back: 0,
             film: VecDeque::new(),
             log: Vec::new(),
             over: None,
@@ -551,7 +559,8 @@ impl Hands {
             new.order.set(state)?;
         }
         (new.began, new.frames, new.stir, new.started) = (old.began, old.frames, old.stir, old.started);
-        (new.eye, new.mind, new.hand) = (old.eye, old.mind, old.hand);
+        (new.eye, new.mind, new.hand, new.fence, new.aim) = (old.eye, old.mind, old.hand, old.fence, old.aim);
+        new.back = old.back;
         if same {
             (new.film, new.last, new.ring) = (old.film, old.last, old.ring);
         }
@@ -654,18 +663,36 @@ impl Hands {
         self.desk.deliver(p.window.id, None, steps)
     }
 
-    fn does(&mut self, p: &mut Playing, what: Do) -> Result<()> {
+    fn does(&mut self, p: &mut Playing, mut what: Do) -> Result<()> {
         // Each click is looked at where it goes, as it is now: a dialog may
         // have come up there since the picture. A control is never pressed.
         if let Do::Click(x, y) = what {
             let (dx, dy) = p.on_desktop(x, y);
+            let began = Instant::now();
             let nodes = self.desk.tree(p.window.id, MOST)?.nodes;
+            p.fence.add(began.elapsed().as_secs_f64() * 1_000.0);
             if let Some(n) = nodes.iter().find(|n| ordinary(n) && n.rect.holds(dx, dy)) {
                 return Err(format!("its click at {x:.0}, {y:.0} would have pressed {}. An order is only for what moves in a picture: give it the region of the game, and press such a control yourself with click", called(n)));
             }
             // The person's own mouse reaches whatever lies on top.
             if p.shared && self.desk.at(dx, dy)?.is_some_and(|id| id != p.window.id) {
                 return Err(format!("another window lies where it would have clicked, at {x:.0}, {y:.0}"));
+            }
+            // Last of all, for it shows first: is what it aims at still there?
+            let began = Instant::now();
+            let place = p.order.around(x, y).meet(&p.inner);
+            let fresh = self.again(p, place)?;
+            let aimed = p.order.aims(x, y, place, &fresh);
+            p.aim.add(began.elapsed().as_secs_f64() * 1_000.0);
+            match aimed {
+                Ok((x, y)) => what = Do::Click(x, y),
+                Err(why) => {
+                    p.back += 1;
+                    if p.back == 1 {
+                        p.order.says(format!("its click at {x:.0}, {y:.0} was not made: {why}. It may be a control: look at it and decide"));
+                    }
+                    return Ok(());
+                }
             }
         }
         // A control may have the keyboard now.
@@ -728,6 +755,21 @@ impl Hands {
         }
         p.vain.get_or_insert(now);
         Ok(())
+    }
+
+    /// A place of the order's picture as it is at this moment.
+    fn again(&mut self, p: &Playing, place: Rect) -> Result<Picture> {
+        let (w, h) = (p.inner.w.max(1), p.inner.h.max(1));
+        let (x, y) = (place.x - p.inner.x, place.y - p.inner.y);
+        if p.covered {
+            if let Some(all) = self.desk.portrait(p.window.id)?.filter(|s| !s.plain()) {
+                return Ok(sized(all, w as u32, h as u32).cut(Rect::new(x, y, place.w, place.h)));
+            }
+        }
+        let on = |v: i32, long: i32, size: i32| (v as f64 * long as f64 / size as f64).round() as i32;
+        let (l, t) = (on(x, p.area.w, w), on(y, p.area.h, h));
+        let area = Rect::new(p.area.x + l, p.area.y + t, on(x + place.w, p.area.w, w) - l, on(y + place.h, p.area.h, h) - t);
+        Ok(sized(self.desk.capture(area)?, place.w as u32, place.h as u32))
     }
 
     fn pointed(&mut self, p: &Playing, x: i32, y: i32) {
@@ -901,6 +943,11 @@ impl Hands {
         out.push_str(&format!("Seen: {}.\nDone: {}{}.\n", p.order.seen(), p.done(), if p.shared { ", with the person's mouse and keyboard" } else { "" }));
         if p.frames > 0 {
             out.push_str(&format!("Speed: {:.0} new pictures a second; from a picture to the act {}, of it taking the picture {}, looking and deciding {}.\n", p.frames as f64 / time.max(0.05), p.hand.said(), p.eye.said(), p.mind.said()));
+        }
+        if p.aim.0.len() + p.fence.0.len() > 0 {
+            let back = std::mem::take(&mut p.back);
+            let back = if back > 0 { format!(" {back} clicks were not made, as something else lay there.") } else { String::new() };
+            out.push_str(&format!("Before each click it looks once more: at the controls {}, at the picture {}.{back}\n", p.fence.said(), p.aim.said()));
         }
         let log = std::mem::take(&mut p.log);
         if !log.is_empty() {

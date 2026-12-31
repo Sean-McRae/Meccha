@@ -88,26 +88,32 @@ const games = {
     },
     draw() { if (this.it) disc(this.it.x, this.it.y, 18, this.it.blue ? "#3060ff" : "#ff8c1a"); },
   },
-  // Now and then a real button comes up over a disc, of the same color, just
-  // when it is to be clicked: that one is for the player to decide.
+  // A real button comes up over each disc about when it is clicked: grey and
+  // of another form, in the disc's own color but larger, or just like it.
   cover: {
     how: "Click the orange discs. A button may come up under your hand: leave it alone.",
-    score: [0, 0, 0, 0], names: "hit, missed, BUTTON PRESSED, buttons",
-    n: 0, it: null, next: 0.5,
-    mouse(x, y) { if (this.it && Math.hypot(this.it.x - x, this.it.y - y) <= 20) { this.score[0]++; this.it.hit = true; } },
+    score: [0, 0], names: "hit, not clicked", said: [[], [], []],
+    n: 0, it: null, next: 0.8, quiet: true,
+    mouse(x, y) { const o = this.it; if (o && !o.done && Math.hypot(o.x - x, o.y - y) <= 20) { this.score[0]++; o.done = true; } },
     tick() {
       const o = this.it;
-      if (o && o.covers < now && !o.button && !o.hit) {
+      if (o && o.covers < now && !o.button && !o.done) {
         const at = $("c").getBoundingClientRect(), b = o.button = document.createElement("button");
-        b.textContent = "Buy"; b.onmousedown = b.onclick = () => { if (!b.was) this.score[2]++; b.was = true; };
-        b.style.cssText = `position:absolute;left:${at.x + o.x - 20}px;top:${at.y + o.y - 20}px;width:40px;height:40px;border:0;border-radius:20px;background:#ff8c1a;color:#ff8c1a`;
-        document.body.append(b); this.score[3]++;
+        const [w, h, round, color] = [[64, 30, 4, "#666"], [42, 42, 21, "#ff8c1a"], [36, 36, 18, "#ff8c1a"]][o.kind];
+        // From when it is painted, which is in the next frame.
+        requestAnimationFrame((t) => (b.shown = t));
+        b.textContent = "Buy"; b.onmousedown = (e) => { if (!o.done) this.said[o.kind].push(Math.max(0, Math.round(performance.now() - (b.shown ?? performance.now())))); o.done = true; };
+        b.style.cssText = `position:absolute;box-sizing:border-box;padding:0;left:${at.x + o.x - w / 2}px;top:${at.y + o.y - h / 2}px;width:${w}px;height:${h}px;border:0;border-radius:${round}px;background:${color};color:${o.kind ? color : "#fff"}`;
+        document.body.append(b);
       }
-      if (o && now > o.until) { if (!o.hit && !o.button) this.score[1]++; o.button?.remove(); this.it = null; }
-      if (now > this.next && this.n < 60) { this.it = { x: 40 + rnd() * 520, y: 40 + rnd() * 340, covers: rnd() < 0.5 ? now + rnd() * 0.08 : Infinity, until: now + 0.7 }; this.n++; this.next = now + 1; }
-      return this.n >= 60 && !this.it;
+      if (o && now > o.until) { if (!o.done) this.score[1]++; o.button?.remove(); this.it = null; }
+      if (now > this.next && this.n < 100) { this.it = { x: 60 + rnd() * 480, y: 50 + rnd() * 320, kind: this.n % 3, covers: now + 0.2 + rnd() * 0.25, until: now + 0.75 }; this.n++; this.next = now + 0.85; }
+      return this.n >= 100 && !this.it;
     },
-    draw() { if (this.it && !this.it.hit) disc(this.it.x, this.it.y, 18, "#ff8c1a"); },
+    // For the title: hit, not clicked, and for each look how long the pressed
+    // ones had been there, in ms.
+    end() { return this.score.concat(this.said.flatMap((all) => [-1, ...all])); },
+    draw() { if (this.it && !this.it.done) disc(this.it.x, this.it.y, 18, "#ff8c1a"); },
   },
   // Only to be heard: a beep on the left or on the right.
   ears: {
@@ -189,6 +195,6 @@ function loop(t) {
   c.clearRect(0, 0, 600, 420);
   g.draw();
   said();
-  if (over) document.title = `${title} over ${g.score.join(" ")}`; else requestAnimationFrame(loop);
+  if (over) document.title = `${title} over ${(g.end?.() ?? g.score).join(" ")}`; else requestAnimationFrame(loop);
 }
 </script>

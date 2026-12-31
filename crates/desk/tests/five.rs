@@ -317,11 +317,12 @@ else { follow(me, n, 'left', 'right'); follow(me, n, 'up', 'down'); }";
     assert!(sums[1][0] > 0.0 && sums[1][2] == 0.0, "into red");
 }
 
-/// A real button comes up over what is to be clicked, just then, thirty times
-/// or so: none of them may be pressed.
+/// A real button comes up over each of a hundred discs about when it is
+/// clicked. Of those that show what they are, none that had been there for more
+/// than two frames may be pressed.
 #[test]
 fn a_button_under_the_aim_in_a_browser() {
-    if !asked() || cfg!(target_os = "macos") {
+    if !asked() {
         return;
     }
     let Some((program, args)) = browser("five.html?cover") else { return };
@@ -332,31 +333,42 @@ fn a_button_under_the_aim_in_a_browser() {
     } else {
         run(&program, &args)
     };
-    call("model", json!({"action": "wait", "window": TITLE, "seconds": 60}));
+    let r = call("model", json!({"action": "wait", "window": TITLE, "seconds": 60}));
+    assert!(!r.error, "{}", r.text);
     std::thread::sleep(Duration::from_millis(1_500));
     let place = call("model", json!({"action": "screenshot", "window": TITLE})).shown.picture.as_ref().and_then(field);
-    let mut o = json!({"action": "play", "window": TITLE, "region": place, "order": "click each orange disc", "clicks": true, "see": {"disc*": "orange"}, "look": 0.2,
-        "code": "const d = disc[0]; if (d && d.id !== state.last) { click(d); state.last = d.id; }"});
+    // It takes a third of a second before it clicks: the thing itself, or, one
+    // time in two, the place where it was.
+    let mut o = json!({"action": "play", "window": TITLE, "region": place, "order": "click each orange disc", "clicks": true, "see": {"disc*": "orange"}, "look": 0.2, "seconds": 60,
+        "code": "const d = disc[0]; if (d && (!state.x || Math.hypot(d.x - state.x, d.y - state.y) > 30)) { state.x = d.x; state.y = d.y; state.at = t; state.n = (state.n ?? 0) + 1; }
+if (state.at && t - state.at > 0.33) { state.at = 0; if (state.n % 2) click(state.x, state.y); else if (d) click(d); }"});
     o["start"] = json!("space");
     let mut r = call("model", o.clone());
     o.as_object_mut().unwrap().remove("start");
-    let (end, mut held, mut speed) = (Instant::now() + Duration::from_secs(100), 0, String::new());
+    let (end, mut ended, mut back, mut speed) = (Instant::now() + Duration::from_secs(150), 0, 0.0, [String::new(), String::new()]);
     let score = loop {
-        speed = r.text.lines().find(|l| l.starts_with("Speed")).map_or(speed, String::from);
-        held += usize::from(r.text.contains("would have pressed"));
+        for (i, begins) in ["Speed: ", "Before each click"].into_iter().enumerate() {
+            if let Some(l) = r.text.lines().find(|l| l.starts_with(begins)) {
+                speed[i] = l.to_string();
+            }
+        }
+        back += r.text.split("picture ").filter_map(|l| l.split_once(" clicks were not made")?.0.rsplit(' ').next()?.parse::<f64>().ok()).sum::<f64>();
+        ended += usize::from(r.text.contains("would have pressed"));
         let text = call("judge", json!({"action": "state", "window": TITLE})).text;
         if let Some(rest) = text.split("Desk five over ").nth(1) {
             break rest.split_whitespace().map_while(|n| n.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect::<Vec<f64>>();
         }
         assert!(Instant::now() < end, "the game does not end: {}", r.text);
-        // Each button ends the order; here the next one comes at once.
-        r = call("model", if r.error || r.text.contains(" ended after ") { o.clone() } else { json!({"action": "play", "look": 0.3}) });
+        // The agent would look at the button; here the game goes on.
+        r = call("model", if r.error || r.text.contains(" ended after ") { o.clone() } else { json!({"action": "play", "look": 0.5}) });
     };
     call("model", json!({"action": "window", "window": TITLE, "do": "close"}));
     drop(app);
-    println!("COVER {}: {score:?} (hit, missed, BUTTON PRESSED, buttons), {held} clicks held back. {speed}", std::env::consts::OS);
-    assert!(score[0] > 5.0 && score[3] > 5.0, "too little happened");
-    assert_eq!(score[2], 0.0, "buttons were pressed");
+    let ages: Vec<Vec<f64>> = score[2..].split(|n| *n < 0.0).skip(1).map(<[f64]>::to_vec).collect();
+    println!("COVER {}: {} discs hit, {} not clicked. Buttons pressed, by the ms each had been there: grey {:?}, larger in the same color {:?}, just like the disc {:?}. {back} clicks held back by the picture, {ended} by the controls. {} {}", std::env::consts::OS, score[0], score[1], ages[0], ages[1], ages[2], speed[0], speed[1]);
+    assert!(score[0] > 20.0, "too little happened");
+    // Two frames and the one in which a page tells of them.
+    assert!(ages[0].iter().chain(&ages[1]).all(|a| *a <= 50.0), "{ages:?}");
 }
 
 #[test]
