@@ -1,0 +1,471 @@
+# Execution tools
+
+The tools that run things for the agent: interactive terminals, event
+streams, code mode, persistent interpreters, isolated worktrees, the
+desktop, and the OS sandbox under all of them. Each is an ordinary tool
+call with the same hooks and permission checks as the rest; none adds
+prompt bytes or requests until it is used.
+
+## Deferred tools and profiles (`src/tools/registry.rs`)
+
+- Every tool schema costs context on every request, and a long tool list
+  makes models choose worse. The core set stays as it was; the new tools
+  are *deferred*: ToolSearch's description ends with a catalog,
+  `Deferred tools (not in your tool list until loaded; load with select:Name,
+  then call them):` and one `- Name — summary` line each, and
+  `ToolSearch(select:Terminal)` adds the schema for the rest of the session.
+  The catalog is fixed per profile, so loading a tool never changes the
+  cached prompt prefix before the tool list.
+- A native tool registers in one place: an `ExtTool` entry in
+  `EXT_TOOLS` (schema, handler, permission access, catalog line, whether it
+  may run in a parallel batch). Dispatch, validation,
+  the permission engine (`Access::ReadOnly`, `Access::Like(tool, input)`,
+  `Access::Ask`), ToolSearch and the tool list read it from there. A call
+  checked as another (`Access::Like`) is also shown as that call in the
+  approval dialog (`Terminal · Bash command` with the command), and its
+  "don't ask again" grants exactly what the other call's would (for
+  `python3 -q -i`, that exact command). Any other
+  tool, built-in or MCP, leaves the prompt with `register_deferred(&def)`;
+  `search(catalog, query, n)` is ToolSearch's ranking.
+- `ToolProfile { defaultSet, load, deferred, scriptMode }` is one model's
+  tool profile. `defaultSet` (also `tier`) names one of the session tiers
+  ("Tiers" under "Model adaptivity": `full`, `standard`, `compact`, `lean`,
+  `minimal`; `auto` or unset lets the window choose, `all` is `full`,
+  `small` is `minimal`). What is deferred is decided in one place,
+  `Profile::deferred(def, tier, mcp_count)`: `load` and code mode keep a
+  tool, `deferred` (and `register_deferred`) defers it, and otherwise the
+  session's tier decides; `offered_defs(all, profile, tier, loaded,
+  sandboxed, can_search)` builds every request's list from it, shaped by
+  the tier, with the catalog in ToolSearch's description. `scriptMode:
+  true` puts Script up front (code mode), `false` hides it.
+  `resolve_profile` layers, lowest first: registered deferrals, a model
+  table's profiles (`register_model_profile`), the `tools` section of the
+  model's resolved profile (`assets/models.json`, user profile files), the
+  user's `"tools"` settings, then the user's `"tools": {"models":
+  {"<pattern>": {…}}}` entries (`*` wildcards, case-insensitive). A `load`
+  always beats a `deferred`; ToolSearch, Read and Bash are never deferred.
+- Computer is offered, behind ToolSearch, wherever there is a desktop
+  (`registry::desktop_here`: Windows and macOS outside an SSH session, a
+  Linux session with `DISPLAY` or `WAYLAND_DISPLAY`, WSL with Windows
+  around it). Elsewhere it is not listed, and a call says what to use
+  instead; `"tools": {"enable": ["Computer"]}` offers it all the same.
+  Whether it may act is the permission engine's to say, not the list's. A
+  helper that only looks may look at the desktop, not act on it.
+
+## Terminal (`src/tools/terminal.rs`)
+
+- PTY sessions (portable-pty; Unix PTYs and Windows ConPTY) with a `vt100`
+  screen per session. Actions: `start` (a command line, or a login shell),
+  `write` (text and named keys: enter, tab, esc, arrows honouring the
+  program's cursor-key mode, ctrl+x, alt+x, f1–f12…), `paste` (bracketed
+  when the program asked for it), `read` (screen, or `mode=log`: output
+  since the last log read, escapes stripped, progress lines collapsed to
+  their last state), `handover`, `take`, `kill`, `list`.
+- Every call waits for output to settle (`settle_ms`, default 300) or for
+  `wait_for` (a regex over the screen and new output), up to `wait_seconds`
+  (default 10), and returns `[term_1 · running · 40x120 · cursor
+  3:5 · wait_for matched />>> ?$/]` then the screen. After the first look
+  only the changed rows are shown (`  7│text`) when that is shorter.
+- The reader thread answers cursor-position and device-attribute queries,
+  so programs that wait for them (readline, prompt toolkits) start.
+- Permissions: `start` is checked as `Bash(command)`. Typing into a shell
+  (bash, zsh, fish, sh, pwsh, cmd…) is free until Enter; the line Enter
+  submits (what was typed since the last Enter) is checked as a Bash
+  command. Text or Enter sent to any other program needs the terminal's
+  approval as itself; navigation and control keys alone are free.
+- Any number of sessions. One stays open as long as its agent is there;
+  those of a helper that is done end after 30 minutes without use.
+  TaskStop takes a terminal id.
+
+### Handover
+
+`Terminal(action=handover)` gives the user's keyboard to the program, for
+passwords, 2FA codes and choices that are the user's. The TUI switches to
+the alternate screen, resizes the PTY to the terminal (one row less), draws
+the program's screen and keeps it current with `vt100` diffs; the bottom row
+is a reverse-video bar: ` Meccha handed you the terminal · <command> ·
+Ctrl+] hands it back `. Keys go to the program as the terminal would send
+them (pastes bracketed when asked for). Ctrl+] or the program exiting ends
+it; the alternate screen closes, the PTY size is restored, and the agent
+gets `The user handed the terminal back. Their keystrokes were not recorded;
+the program's screen now:` and the screen. Keystrokes are never logged or sent to the
+model. Without a person at a terminal (headless, daemon, piped) the call
+fails with: use AskUserQuestion for decisions, or tell the user which
+command to run; never ask for secrets in chat.
+
+## Monitor (`src/tools/monitor.rs`)
+
+- One source per monitor: `command` (stdout and stderr lines, in its own
+  process group), `file` (a tail from the current end, surviving
+  truncation), `watch` (a path or glob; `created`, `modified`, `removed`
+  lines), `socket` (`tcp://host:port`, `unix:/path`; link-local and cloud
+  metadata addresses refused) or `task_id` (a background Bash task's new
+  output, ending with the task).
+- Lines pass `filter` (regex), are gathered until a burst is over (20 ms
+  without a new one, 500 ms at most; or for `coalesce_ms`) and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
+  the agent's next model call, the way `<agent-report>` messages are. The
+  last one carries `ended="until matched"` (or the timeout, `max_events`,
+  the source closing). What a source says before the agent has read the last
+  of it joins that event, and `seen="2.4s ago"` tells how old the newest line
+  is where it waited.
+- `cut_in`: the agent wants to know at once. Such an event ends a thought
+  that was begun without it (never a text or a call that is being written),
+  and the wait for a running command; the next reply is thought to its end.
+- `until` ends the watch at its first match, and keeps the agent's turn
+  open until then (or `timeout_ms`, default 5 min, max 30): "start the dev
+  server and tell me when it listens" takes one tool call and no polling.
+  A command source is checked as Bash; the others only read.
+
+## Script — code mode (`src/tools/script.rs`)
+
+- A JavaScript program (QuickJS via rquickjs, its own thread, 256 MB, a
+  deadline, interrupted with the turn) that calls tools: `read`,
+  `readText`, `write`, `edit`, `glob`, `grep`, `bash`, `webFetch`,
+  `webSearch`, `agent`, and `call(name, input)` for any other. Each is
+  synchronous (`await` works too, top-level included), returns the tool's
+  text and throws on a tool error. The value of the last expression is the
+  result (objects as JSON); `console.log` prints. Output is capped at 20,000
+  characters and ends with `[4 tool calls: Glob, Read ×3]`.
+- Every inner call goes through `registry::guarded_call`: PreToolUse hooks,
+  the permission engine, an approval dialog when someone can answer, then
+  PostToolUse hooks. Script, plan-mode switches and Handoff cannot be called
+  from a script. The engine itself has no file, network or process access.
+- Deferred by default; on up front only where a model profile sets
+  `scriptMode: true`.
+
+## Repl (`src/tools/repl.rs`)
+
+- Persistent Python (the workspace `.venv` or `venv`, then `$VIRTUAL_ENV`,
+  `python3`, `python`) and Node sessions, named (`session`, default
+  `default`), at most six per agent. A small embedded driver reads JSON
+  requests on stdin and answers behind a per-session random token on
+  stdout, so stray output from C extensions cannot break the protocol.
+- Python shows a final expression's repr (`Out: …`) like a notebook, runs
+  top-level `await`, trims tracebacks to the user's cells (`<cell 3>`), and
+  returns matplotlib figures as an image (Agg backend). Node shares one
+  global scope across calls and awaits promises.
+- `timeout_ms` (default 120 s) sends SIGINT: the code stops with
+  `KeyboardInterrupt` and the session keeps its state; one that does not
+  stop is killed and the result says the state is lost. `sys.exit()` ends
+  the session. Each exec is checked as `python3 -c '<code>'` / `node -e
+  '<code>'`; sessions run under the sandbox like Bash.
+
+## Read for documents and images (`src/tools/readers.rs`)
+
+- PDFs come back as text page by page (`--- page 3 of 12 ---`), `pages="1-5"`
+  / `"2,7-9"`, cut at the output budget with the range to continue from.
+  `pdftotext` is used when installed; otherwise the page tree is followed in
+  process (`research::pdf::page_texts`, object streams included). A single
+  selected page without a text layer comes back as an image.
+- `look: true` shows the pages of a PDF, a document, slides or a sheet as
+  they look (`src/tools/pages.rs`): one large, several on one sheet with
+  their numbers; `region` draws a part of a page larger. Word, PowerPoint,
+  Excel or LibreOffice draw their files where they are installed
+  (`src/tools/office.rs`; from WSL those of Windows). Without them
+  `crates/office` turns the file into a page (`docs`, `slides`, `sheets`),
+  which a browser of Meccha's own lays out (`layout.js`: line breaks, page
+  breaks, columns, what stands beside text) and draws; the result says that
+  it is close, which fonts are missing and what is not shown (SmartArt).
+- A PDF page is drawn by `pdftoppm` where it is installed, otherwise by the
+  browser's own viewer, asked through `viewer.js`. The viewer paints only in
+  the tab in front, so one file at a time is drawn in one tab that turns the
+  pages. A picture counts once two in a row are the same, differ from the
+  page before and are not one plain color.
+- Notebooks come back as cells with their outputs: `[cell 2 · code · In
+  [3]]`, the source, `[stdout]`, `[result]`, `[error] Name: value` with a
+  trimmed traceback; image outputs are named, and attached when one cell is
+  read (`cells="4"`). `offset`/`limit` show the raw JSON for editing.
+- docx (headings as `#`, tables as `| a | b |`, footnotes), pptx (`--- slide
+  N ---` in slide order, speaker notes, `pages=` picks slides), xlsx
+  (`## Sheet 1: Name (rows, columns)`, rows as `  12 | a | b`, formulas as
+  `3 (=SUM(A1:A2))`, `sheet=` by name or number) and odt/ods/odp, through
+  an in-house ZIP reader (stored and deflate, size-capped) and XML scanner.
+- Images larger than 2048 px or 3.75 MB are downscaled to fit instead of
+  refused; `region={x,y,width,height}` crops and `zoom` scales, and the
+  result says how shown pixels map to the original.
+
+## Worktree isolation and BestOf (`src/tools/worktree.rs`)
+
+- `Agent(isolation="worktree")` snapshots the workspace (uncommitted and
+  untracked files included, through a temporary index; the user's index,
+  branches and stash are untouched), checks it out at
+  `<repo>/.meccha/worktrees/wt-<id>` on `meccha/agent/wt-<id>`, and runs the
+  subagent there from the same subdirectory. Its report ends with
+  `[worktree wt-…: 2 file(s), 14 line(s) changed, not yet in the workspace]`,
+  the diff stat and the next steps; one that changed nothing is removed.
+- `Worktree`: `list`, `diff` (or `stat`), `merge` (applies the changes as a
+  patch on the workspace as it is now, three-way when it moved on, conflicts
+  named; `check` must pass in the worktree first; the worktree and branch
+  are removed unless `keep`), `discard`. list/diff only read; merge and
+  discard need approval.
+- `BestOf(prompt, check, n=2..4, select=smallest_diff|first_pass)`: n
+  attempts from one snapshot run as parallel subagents, each told it is one
+  of n and judged by `check` (run through the Bash checks in its worktree).
+  The winner is merged (unless `apply=false`) and the rest discarded; when
+  none passes, every worktree is kept and each attempt's check output is
+  shown.
+
+## Computer (`src/tools/computer.rs`, `crates/desk`)
+
+- Desktop control, wherever there is a desktop. `state` and `find` read windows and controls as
+  short lines with an `[index]`; `click`, `double`, `right`, `hover`,
+  `drag`, `scroll`, `type`, `set`, `key`, `hold`, `open`, `window`,
+  `clipboard` act by index, by words or by a point of a picture: the
+  last one the model had seen when it wrote the reply, however many calls
+  the reply holds and whatever pictures they bring, or the one a step names
+  (`"picture": 5`). The agent tells it at each request (`has_read`);
+  `wait` and `batch` join them. `screenshot` shows the screen, a window or
+  a region in full detail. Pictures are at most 1568 px long; points are
+  scaled back and follow a window that has moved.
+- Several alike are told apart by what they stand with (`hands/same.rs`): a
+  line keeps the words of its row and the control that says the first of
+  them, not only its own identity, since some programs hand their controls on
+  from row to row. An index means the control the model saw when it wrote the
+  call. Right before a press or a letter both are asked for once more; if the
+  row has moved it is found again, if it is gone nothing is done. A place in a
+  picture is not judged by the list as it was read, which may be older than a
+  row that came since: the system is asked what lies at that one point
+  (`Desk::under`), right before the press and right after, and the words of
+  that row have to look as they did in the picture. Between that last look
+  and the act nothing can be stopped: `tests/moving.rs` prints how long it is,
+  and the answer says so when the window moved in just that time.
+- `crates/desk`: the trait `Desk` has few plain primitives, one backend per
+  system; everything clever is in `hands.rs` and the same everywhere: a
+  control is found again when it moved, does its work through its own
+  pattern where it has one and by mouse otherwise, and each act ends with
+  what changed. One thread per desktop (`worker.rs`).
+- Backends: Windows by Win32 and UI Automation; WSL through one lasting
+  helper (`meccha.exe --desk-helper wsl`, else one PowerShell with
+  `helper.ps1`), newline-separated JSON both ways; macOS by CoreGraphics
+  and the Accessibility API; X11 by its protocol; Wayland by `grim`,
+  `ydotool`, `wtype`; on both of these the controls come over AT-SPI.
+  Browsers there name their controls only when they are told at their start:
+  `open` tells them. On Wayland only controls work beside the person (read,
+  press, fill in); points, keys and scrolling need the shared mouse, and
+  there are no covered windows, no own pointer and no places of windows.
+  No test proves that system yet, and `state` says so.
+- Looking only reads. Acting asks, per program: `placed` names the programs
+  a call acts in, a grant is `Computer(Notepad)`, and at each step the
+  program really acted in is checked again. Text for a terminal is judged as
+  a command too.
+- What a press does is told from the control, by the judge the browser's
+  pages have (`permissions/acts.rs`). When a call is asked about, every step
+  of it is looked up: the name of the control at the index, the words or the
+  point, for Enter the buttons that follow the field, for a shortcut the
+  control that goes by it (`hands/press.rs`). `computer::placed` writes it on
+  the call as `@desk` (whatever a caller wrote there is dropped). Right
+  before the press it is looked at again (`Watch::press`): under another
+  name, to somebody else, or with an effect nobody was asked about, nothing
+  is pressed. Where the program names nothing, the question says so, and
+  `does` in the call says what the press does. An order of `play` ends when a
+  control comes up where it clicks.
+- For pages and programs alike, a yes to working there is none to sending
+  there (`permissions/acts/sending.rs`). Sending is asked for by itself, with
+  what goes out, to whom and where, once for every place; somebody else to
+  send to is another place. Who gets it is read from the field for it, from
+  the field written in ("Message Anna"), else only the title is known, and
+  the question says so. The lasting yes is `SessionGrant::Sending`, the
+  person's rule `Computer(send:Mail)` or `Browser(send:example.com)`. A form
+  that only searches or filters sends nothing. Buying, deleting for good and
+  giving access are asked each time, also where the program is allowed.
+- What shall happen while nobody is there the person allows beforehand
+  (`Rule::gives`): `send:PLACE` or `send:*`, `delete:PLACE` and
+  `share:PLACE` for one named place, nothing for paying. Such rules count
+  from their own settings and the command line only; a folder's are left out
+  (`context::restrict_project_settings`), and a hook's "allow" does not stand
+  for them. A mission does what they allow instead of holding it. A refusal
+  names the rule that is missing, to the agent and at the end of the run.
+- Password fields, password managers, the system's security questions,
+  Meccha's own windows and its terminal are never acted on.
+- Meccha works beside the person. An act is done the first way that shows an
+  effect: by the control itself; by input handed to that window alone, also
+  where it is covered (posted messages on Windows, events for one process on
+  macOS); last, and only with the person's yes, by their own
+  mouse and keyboard in a pause of theirs, after which pointer, focus and
+  order of the windows are put back. A window they are working in is left
+  alone until they leave it. Its own pointer is a small window that is in no
+  picture: a teal arrow with a white rim, and a small fox beside it that goes
+  after a second without movement, so that it covers no text; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
+  stops it from anywhere. Held keys are always let go.
+- Killed in the middle of something, Meccha leaves nothing held down: a small
+  process that outlives it knows what is owed, told before each act, and pays
+  it (`keeper.rs`; on X11 `x11/keeper.rs`).
+- On X11 Meccha has no pointer and keyboard of its own (`Desk::beside`), and
+  shows none: what the controls do themselves works beside the person, for
+  the rest they are asked for theirs. The server can give a second pair, and
+  `x11/beside.rs` knows how to use it, but Chromium before the end of 2026
+  (Chrome, Electron) heeds only the keyboard made last, so the person could
+  no longer write there; and once it is taken away, GTK ends its programs.
+  The question to the person says so (`computer::why_the_mouse`).
+  Beside the person there, as measured: read, pictures of covered windows,
+  press buttons, tick, choose from lists and menus (while they stay shut: an
+  open one takes every key), dialogs, rows, also those out of view, and
+  writing into fields of GTK and Qt programs. With the person's mouse and
+  keyboard, after asking: writing in Chrome and Electron, key combinations,
+  scrolling, aiming at a place, drawing; in Qt also rows and lists.
+- Which of several alike: a press goes to the control itself where that can
+  be, and its row is read right before and right after. A list that goes on
+  by itself (`hands/same.rs`, `aim`) is watched, and pressed in right after it
+  went on, when the next time is furthest away; with less than ten times the
+  room a press has needed, nothing is pressed and the model hears what else
+  there is.
+- Open: an X display of Meccha's own for the programs it opens itself. It
+  would work there without asking. It needs an X server and a window manager
+  that few desktops have installed, more memory, and a view of it for the
+  person. What would not work: a browser profile that is open on the person's
+  desktop, programs that run only once, and the graphics card for 3D as a
+  rule; the clipboard has to be carried across. Estimated, not tried.
+- Steps written ahead go on only while the screen is as the model knows it:
+  a window that came up unseen ends them.
+- `play` is an order the model gives its hands about what it has just seen,
+  never a player of its own: it names its things, keys and place, runs a few
+  lines of script in QuickJS for every new picture (`order.rs`, no files, no
+  network), and ends when a thing is gone, another screen comes up, its acts
+  have no effect or the model has not looked for `seconds` (30). `watch` shows
+  a stretch of time as one sheet of pictures.
+- A game does not wait for a model that thinks, so the way to an order is
+  short. An act or a look after which something moves is answered with what
+  moves (`moves.rs`: a few pictures over some 200 ms; color, size, place and
+  speed of each thing, and what stands still), and the answer after that says
+  how much time went by. `start` begins the game once the order stands, and
+  what is named may come up later. The next order takes over while the hands
+  go on: keys both may hold stay held, `state`, time and counts go on. The
+  answer says what came of each kind of thing (`fish: 12 came, 11 went at
+  basket`), never what that is worth. `gather` meets what the model calls good
+  and keeps clear of what it calls bad.
+- An order may click anywhere in its place but on a control: the controls are
+  read anew for each click, after the picture it was decided on, and one that
+  would press a button, a link, a menu or the window's own frame ends the
+  order, also when that came up under the aim just then or has no name. With
+  the person's mouse another window lying there ends it too.
+  A program tells of a new control later than it shows it (a browser on
+  Windows by more than a tenth of a second), so last of all, right before the
+  press, a small picture of the place is taken: a thing that was named or found
+  has to be there still in its size and form, and the click goes where it is by
+  then; any other place has to look as it did 0.3 s ago, but for what was named and has come there. A thing that became
+  another size all at once, as it never was before, is not clicked for that
+  long. What does not hold is not pressed, and the model hears of it at once.
+  What has only just come may have been drawn in part: it may still become
+  whole. Nobody can tell a button that looks just like the thing, or one that is drawn
+  in the very frame of the press.
+  `region` keeps the window's frame and letters out of what it sees.
+- What comes straight on goes nowhere in a picture, it grows: `grow` is the part
+  of its size it gains in a second, and at an even pace it is there after
+  1 / `grow`, however large it looks. `first(list, me)` and `first(list)` say
+  which one is there first, with the seconds until then and until it is past,
+  counted from when a key pressed now takes effect. One over the size of what
+  comes at an even pace falls evenly; a size that does not follow that, or that
+  was seen while the thing touches another, is partly covered or lies at the
+  edge of the place, says nothing: then `grow`, `in` and `out` are missing and
+  the answer says "not known". Such a one is ranked by its size beside the
+  others. A size that changed only because something moved away from in front
+  of it made small discs far off look close, and cost more than it gave.
+- The code runs once everything with a plain name has been seen, so it need not
+  ask whether a thing is there. `name?` and `name*` it has to ask about.
+  In a list each keeps its `id`, so that an order does a thing once.
+- While `listen` is on, an order hears what `tell` would tell, by the same
+  words and with its side, at once and not at the next picture. An order that
+  goes by sound may name nothing to see, and its acts need no effect in the
+  picture. What waits for its player needs no order: the model looks, judges
+  and acts. `crates/desk/tests/five.rs` plays five kinds that differ in this.
+- What the screen says marks the session as a web page does.
+
+## ContextStatus and Handoff (`src/tools/context_tools.rs`)
+
+- `ContextStatus` reports `Context: 41,200 of 200,000 tokens used (21%),
+  158,800 left. Automatic compaction starts near 170,000 tokens.` and the
+  largest tool results in the history (tool, id, size, first line);
+  `clear=[ids]` replaces those results with a one-line stub before the next
+  request.
+- `Handoff(summary, next_steps, keep_files)` ends the context window on purpose:
+  before the next request the history is replaced by the agent's own
+  summary (no summarizer call), with `## Next steps` and `## Re-read first`,
+  through the same path as automatic compaction (hooks, transcript,
+  `Compacting`/`Compacted` events).
+
+## Sandbox (`src/tools/sandbox.rs`)
+
+- Off unless `"sandbox": {"mode": "read-only" | "workspace-write"}`, or
+  the permission mode is `sandbox` (`Shift+Tab`, `/permissions`): then
+  workspace-write with an empty allowlist (network off below Landlock ABI 4),
+  and what it holds runs without a question. `sandbox: false` on a call asks,
+  and so do a redirect into a protected file and a line sent to a Terminal
+  or Repl session that began outside the sandbox. An untrusted folder's
+  sandbox settings are ignored.
+  `network`: `off` (default), `on`, or `allowlist` with `allowHosts`
+  (`example.com`, `*.example.com`). `allowWrite` adds writable paths;
+  temp, the workspace (workspace-write), extra directories and tool caches
+  are writable. `backend`: `auto`, `bwrap`, `landlock`, `seatbelt`.
+- Linux: bubblewrap when it works here (read-only root, writable binds,
+  `--unshare-net`), else Landlock (the raw syscalls; ABI 1–7) plus a
+  seccomp filter (no mount, pivot_root, kexec, reboot, swap or module
+  syscalls; `socket(AF_INET*)` denied with network off; raw and datagram
+  sockets denied for allowlist)
+  applied by re-executing `meccha __sandbox <policy> -- <command>`, which
+  fails closed (exit 125 for a bad policy, 126 when the sandbox cannot be
+  applied) instead of running the command unconfined. macOS:
+  `sandbox-exec` with a generated profile.
+- Allowlist mode runs a local HTTP CONNECT and plain-HTTP proxy on
+  127.0.0.1; with Landlock ABI ≥ 4 only the proxy port may be connected to,
+  and children get `HTTP(S)_PROXY`. Refused hosts are reported with the
+  setting that would allow them.
+- Wrapped: Bash (foreground and background), Terminal, Monitor commands,
+  Repl, and the daemon's managed jobs.
+- With `autoAllow` (default on) a sandboxed Bash command needs no approval
+  where the mode would ask only because it might write or reach out:
+  read-only sandboxes in default, acceptEdits and dontAsk, workspace-write
+  in acceptEdits. Never with network on, never when the call sets
+  `sandbox: false` (then the normal rules apply); deny rules always apply.
+  Bash gains a `sandbox` parameter only while a sandbox is active.
+- When the sandbox cannot be set up, commands run as before and the startup
+  notice says why (`sandbox requested but unavailable: …`); `/doctor` shows
+  the active policy (`workspace-write · net off · landlock`). Output of a
+  sandboxed command ends with `[sandbox: …]`, and a failure that looks like
+  a sandbox refusal names the setting to change.
+
+## Time (`src/clock.rs`, `src/tools/behind.rs`, `src/again.rs`, `src/here.rs`)
+
+- A result that took five seconds or more ends with what it cost, and with
+  the cost of one piece when it made several numbered files: `[took 1m 00s:
+  3 files frames/f_#.png, 20 s each; 6m 10s of 12m 00s left, room for about
+  17 more like these]`. Quicker results carry nothing, and without pieces to
+  reckon with the time left is not repeated: behind every step it read as a
+  countdown, and models handed in at half time.
+- Limits: `--time-limit`, a `timeout` command above the process (read from
+  `/proc`), the mission's minutes, or the person's own words (first look
+  quotes them, and a quote that is not in the request is dropped). The live
+  state tells the limit at the start and at a half, a quarter and an eighth
+  left, with what is new in the folder.
+- Only `--time-limit` and `timeout` end the process, so only they stop the
+  work early: about three model steps before the end everything running is
+  stopped and the model is asked for its last message, without calls. A
+  signal before that prints what lies in the folder.
+- A foreground command the model called itself is waited for as long as four
+  of the model's own steps take (20 to 120 s), then goes on in the background
+  as a task; the rest of that batch is not run, and its end comes as a
+  `<background-task>` notice. A command whose earlier run took far longer is
+  not waited for; one that differs from an earlier run in a single number is
+  taken to grow with it. A `timeout` says how long to wait for a
+  command and stops none: stopped, it would be started again from the
+  beginning. Calls from Script
+  and other tools wait for the end, as they need the result.
+- An answer given while such a command still runs does not end the work: that
+  is said once, before the turn is over. A one-shot run says it of every
+  command in the background that would end with it. An answer that names a result lying
+  only in the scratch folder stands, and where the result is now comes after it.
+- `Generate` downloads and runs do the same. A download that breaks is taken
+  up again while that brings more, is not started when the measured line is
+  too slow for the time left, and is stopped (what came is kept) when it
+  turns out so.
+- The same command on the same program files with nothing changed in between
+  and another outcome is said once to hang on chance or timing. Times, speeds
+  and shares in the output are not an outcome.
+- When something is to be made, `machine.json` in the config folder gets what
+  runs here, tried in the background at the lowest priority: Blender's
+  renderers with their times, encoders, compilers, Python packages, fonts,
+  sound, installed models. Each is tried again when its program changes, the
+  cheap ones once a day; what was only too slow at that moment is not known
+  and tried again another day. What the programs can do stands in the
+  environment of every later session, the lists only where something is made.
+  Failures that name none of the person's files are
+  kept by program and recognised in later sessions.

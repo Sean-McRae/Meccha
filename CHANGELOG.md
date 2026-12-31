@@ -69,7 +69,7 @@ All notable changes to Meccha, newest first.
 - **"Clicked" means that the page took it.** On a page that draws a button anew while it is pressed, a click could be lost and was still called done. Now the page is listened to, and what it did not take is told.
 - **Whoever is added to the recipients after your yes is asked about.** To, Cc and Bcc are compared whole at the press, by name and address: "Anna, Eve", "Annabel" or another address behind "Anna" is a new question, fewer recipients is not.
 - **You are shown all that is sent**, not its first 200 characters, and which of several things with the same name is meant. A yes you give later is for those words, that row and those recipients; if one of them has changed, you are asked anew.
-- **A press or a text never lands on the neighbour.** When a page pushes in a new row at the last moment, another "Accept" lies under the pointer. Meccha compares the button and its row at the press itself; if it is another, the page gets nothing and the agent is told. The answer names the row: Clicked "Accept" (Request 39). The same for text that would go into another field.
+- **A press or a text never lands on the neighbor.** When a page pushes in a new row at the last moment, another "Accept" lies under the pointer. Meccha compares the button and its row at the press itself; if it is another, the page gets nothing and the agent is told. The answer names the row: Clicked "Accept" (Request 39). The same for text that would go into another field.
 - **A script that sends by itself is asked about like the button**: requests that change something, forms it sends off, and functions of the page such as `buyNow()`, by where it sends to.
 - **Several steps in one call stop at a surprise**, such as a page that went somewhere else by itself.
 - **Cookie banners are the agent's to answer.** The extension that answers cookie banners by itself is off; `"cookie_banners": true` under `browser` turns it on.
@@ -110,7 +110,7 @@ All notable changes to Meccha, newest first.
 - **Search** over chats and commands (Ctrl+K), find in the open chat (Ctrl+F), pinned and renamed chats, delete with undo, export as Markdown.
 - **The message box** names files with `@`, picks skills with `/`, takes dropped and pasted files and pictures, and has model, thinking effort and permissions at hand.
 - **Settings and a first start.** The model connection is tested before it is saved, and a saved key never goes to another server. Settings also cover permissions, voice, skills, helpers, connectors, shortcuts and updates.
-- **Terminal** has readable colours in both themes, find, a right-click menu, and says plainly when it ended or could not start.
+- **Terminal** has readable colors in both themes, find, a right-click menu, and says plainly when it ended or could not start.
 - **Keyboard and screen readers.** Every screen works without a mouse, the focus is always visible and stays where it was, and high contrast and reduced motion are respected.
 - **Chats are saved more safely.** Saving no longer holds up the window, a damaged file is set aside and you are told where, and a failed save is said.
 - **Updates are checked before they run**, against the checksum GitHub publishes for each file.
@@ -151,7 +151,7 @@ All notable changes to Meccha, newest first.
 ## v0.22.0 (2026-12-29)
 
 ### Desktop
-- **Voice input works in Chat and Terminal.** Chat has a microphone button (Ctrl+Shift+M) that puts live words at the cursor: Enter finishes and leaves the text in the box, Esc cancels and restores the input. The first use offers the speech model with its size, licence, source and folder, then shows download progress. Terminal has a Voice button that runs `/voice`, and the CLI's own `/voice` and Ctrl+T keys work unchanged. If Chat turns voice on, an already-open Terminal picks it up on the next Ctrl+T.
+- **Voice input works in Chat and Terminal.** Chat has a microphone button (Ctrl+Shift+M) that puts live words at the cursor: Enter finishes and leaves the text in the box, Esc cancels and restores the input. The first use offers the speech model with its size, license, source and folder, then shows download progress. Terminal has a Voice button that runs `/voice`, and the CLI's own `/voice` and Ctrl+T keys work unchanged. If Chat turns voice on, an already-open Terminal picks it up on the next Ctrl+T.
 - **Windows microphones work.** Microphone capture now uses WinMM waveIn on Windows, with event-driven buffers and automatic sample-rate fallback. Windows config and model paths match the CLI (`%APPDATA%\meccha` and `%LOCALAPPDATA%\meccha\voice`).
 - **New `meccha voice` command.** It uses the same speech engine as the CLI's `/voice` and emits JSON events, so the desktop Chat view does not reimplement speech. It supports `--status`, `--download`, `--enable`, and reads `stop` or `cancel` from stdin.
 - **The update button no longer fails on Windows with `spawn UNKNOWN`.** The downloaded installer is checked for a PE header and a minimum size, child processes are stopped, and the NSIS installer is started through `cmd.exe` after the app quits, with `shell.openPath` as fallback. Update files now live under the app's `userData/updates` folder.
@@ -269,7 +269,7 @@ All notable changes to Meccha, newest first.
 - Subagents that may open skills see the same list. A skill that was asked for and is not there is named without the advice to go on without it.
 - After a long talk was summed up, the skills in use come back first, with the folder their files are in, also after the second time.
 - When a session is taken up again, one line says which skills came and went since. Sessions from earlier versions say so from their next time on.
-- Which installed skills fit which part of a request is now chosen before the work begins, and all of them are open when it starts; a line says which one is for what. A model that has begun to work hardly ever stops to fetch one, and often does several parts at once. Tried with Claude Haiku: on ten kinds of task a fitting one was chosen in 14 of 20 runs, in 0.18.1 in none, and in nine runs where none fits none was. On a game with three parts all three were open before the first step, in both runs. Whether the finished work gets better is not measured yet. After a long talk was summed up they are there again. Where the model can hold little, a long one is named with its size instead.
+- Which installed skills fit which part of a request is now chosen before the work begins, and all of them are open when it starts; a line says which one is for what. A model that has begun to work hardly ever stops to fetch one, and often does several parts at once. Tried with a small hosted model: on ten kinds of task a fitting one was chosen in 14 of 20 runs, in 0.18.1 in none, and in nine runs where none fits none was. On a game with three parts all three were open before the first step, in both runs. Whether the finished work gets better is not measured yet. After a long talk was summed up they are there again. Where the model can hold little, a long one is named with its size instead.
 - Skills of plugins open by their own name, by `plugin:skill`, or by a part of the name that fits only one. A wrong name is answered with the nearest. A plugin whose folder is gone is named instead of being silently absent.
 - What a plugin cannot do on this computer, because a program or a screen is missing, is said when it is offered, found, installed and opened, not only when it fails.
 
@@ -297,8 +297,8 @@ All notable changes to Meccha, newest first.
 ### Pictures in a long talk
 - Pictures a model has looked at stay with it as long as they fit into about a quarter of what it can hold. Before, only the newest few reached it, and it was told of the others that they "did not reach" it, also when it had seen them.
 - When they no longer fit, or a slow connection makes sending them again cost more than it helps, the older ones are made smaller, all at once and seldom. Only then does the oldest go. In its place stands that the model saw it and how to look again; beside a smaller one stands by how much, so that places read off it are right.
-- Tried with Claude Haiku and twelve pictures to look at one after another: where the model can hold 64,000 tokens it named all twelve in three runs of three (83 to 122 seconds); before, in none of three.
-- Six runs each of a detail task with Claude Haiku gave more even answers: 4 or 5 of 6 missing parts found every time; before, 2 to 6, and one run of the six was stopped after 15 minutes without an answer. The speed was about the same.
+- Tried with a small hosted model and twelve pictures to look at one after another: where the model can hold 64,000 tokens it named all twelve in three runs of three (83 to 122 seconds); before, in none of three.
+- Six runs each of a detail task with the same model gave more even answers: 4 or 5 of 6 missing parts found every time; before, 2 to 6, and one run of the six was stopped after 15 minutes without an answer. The speed was about the same.
 - Known limit: where the model can hold only about 40,000 tokens and the line is slow, it left three of four questions open in the one run tried.
 
 ### Several agents at work
@@ -324,7 +324,7 @@ All notable changes to Meccha, newest first.
 - When Meccha changes a picture or a page of a document that was there before the session, it is now shown what changed.
 
 ### The browser
-- `wait_for_visual_change` sees what moves. It compared the average colour of a region, so a figure moving across it was reported as "no change". It now compares point by point, says how much of the region changed and where, and watches a named element whole instead of one point in its middle.
+- `wait_for_visual_change` sees what moves. It compared the average color of a region, so a figure moving across it was reported as "no change". It now compares point by point, says how much of the region changed and where, and watches a named element whole instead of one point in its middle.
 - `wait` with `still: true` waits until nothing moves any more, on the page or in a part of it, and says how long it was at rest. On a page that never rests it ends at its limit and says so.
 - `stream` and `screencast` are gone from the `Browser` tool. They were named in it but never connected, so every call was refused. What they were meant for is done by `play`, `shot`, `diff`, `js` and `wait_for_visual_change`.
 - A file to upload can be named by its path from the working folder, as everywhere else in Meccha. Before, only its whole path worked, and the refusal advised something nobody using Meccha can do.
@@ -356,7 +356,7 @@ All notable changes to Meccha, newest first.
 - PDF pages no longer need `pdftoppm`; it is still used where it is installed. A part of a page can be shown larger.
 - When a model looks at several files in one step it now gets all the pictures, up to about a quarter of what it can hold. Before, only the newest few reached it.
 - Helpers that only look things up share one browser of their own, apart from yours and signed in nowhere. Each has its own place in it and does not see the cookies of the others. When memory is too short to open that browser, a helper waits for room and is told so, instead of losing the browser.
-- Not there yet: SmartArt is a grey box with its words, 3D charts are drawn flat. Not tried: Windows without WSL, Mac, LibreOffice, password-protected files.
+- Not there yet: SmartArt is a gray box with its words, 3D charts are drawn flat. Not tried: Windows without WSL, Mac, LibreOffice, password-protected files.
 
 ## v0.17.1 (2026-12-26)
 
@@ -416,7 +416,7 @@ All notable changes to Meccha, newest first.
 ### Safer without getting in the way
 - A test of your own system no longer asks about every command. You name the target in your request and say once that it may be tested; commands for it then run in a sandbox that reaches only the target and what Meccha started itself, not the web, and changes nothing but temp folders (in accept-edits mode also the project). Anything else still asks. Where a system has no such sandbox every command asks as before, and a line says why. In three trial runs on each side this was about 2 questions instead of 15; 11 against 12 of 15 planted holes were found, too few runs to tell a difference.
 - Before you have agreed to a test, Meccha does not even knock at the target; one you leave out of several is not touched. The question says that testing can slow a system down or stop it.
-- Sending, pushing and publishing are recognised in loops, conditions, groups and functions too (`for r in a b; do git push $r; done`). They used to slip past the hold while you are away, too.
+- Sending, pushing and publishing are recognized in loops, conditions, groups and functions too (`for r in a b; do git push $r; done`). They used to slip past the hold while you are away, too.
 - In the sandbox, programs that use several processes (Python's `multiprocessing`, for data, pictures and sums) run: a command has shared memory of its own there. They used to stop with "Permission denied".
 - While a system is tested, the sandbox's network proxy reaches of this machine and its network only the target, by address and port and whatever name leads there, and what the work started itself. It used to reach every port of this machine.
 - What a command reads, writes, deletes and runs is worked out in one place, through variables, loops, folders and nested shells. The check for deletes of the home folder, the system or the project goes by the resolved paths, not by the spelling.
@@ -492,16 +492,16 @@ All notable changes to Meccha, newest first.
 
 ### Fixed
 - The first click into a freshly loaded embedded page of another site no longer gets lost.
-- Newer Claude models refused the wish to think briefly, and it was then dropped for the whole session. It is now sent in the form the server takes, and remembered.
-- One refused request no longer keeps all pictures from the model for the rest of the session: only the refused picture stays out. A failed step that comes with a picture reaches Claude models again.
+- Some newer hosted models refused the wish to think briefly, and it was then dropped for the whole session. It is now sent in the form the server takes, and remembered.
+- One refused request no longer keeps all pictures from the model for the rest of the session: only the refused picture stays out. A failed step that comes with a picture reaches models behind the Anthropic protocol again.
 - A connection that breaks off no longer ends the background service.
 
 ## v0.14.0 (2026-12-25)
 
 ### Plugins
-- `meccha plugin`, `/plugins`, and a tool the model uses itself. Plugins and marketplaces made for Claude Code work as they are, and any repository with skills can be installed by its name.
+- `meccha plugin`, `/plugins`, and a tool the model uses itself. Plugins and marketplaces in the common plugin format work as they are, and any repository with skills can be installed by its name.
 - Meccha's own marketplace: 40 entries for making (3D, games, video, music, sound), documents, security and research, each pinned to the exact commit that was read. What will start programs by itself is shown before it is installed.
-- More of what plugins made for Claude Code rely on works: commands inside a skill (run only when it is opened, under the usual rules and questions), arguments by number and name, a plugin's own settings, programs, dependencies and agents in subfolders, and hooks with `if`, `args` and `async`.
+- More of what plugins in that format rely on works: commands inside a skill (run only when it is opened, under the usual rules and questions), arguments by number and name, a plugin's own settings, programs, dependencies and agents in subfolders, and hooks with `if`, `args` and `async`.
 - A big plugin takes one line of the prompt instead of crowding everything else out, and opens by its name. Small set-ups are unchanged.
 - Eight of the 40 entries are Meccha's own and ship inside the program: speech, music, word and beat timing, 3D from a photo, ComfyUI, game engines, pixel and block art, surfaces and landscapes.
 - `meccha plugin search` understands everyday words, and says so and shows everything when little fits.
@@ -601,7 +601,7 @@ All notable changes to Meccha, newest first.
 
 ### Voice
 - `/voice` or `Ctrl+T` starts dictation in any text field, with the words appearing as you speak and a live waveform. Nothing is sent until you press Enter, and speech never approves anything.
-- Speech is recognised on your machine, in 14 languages. The first use offers a 546 MB model download. Sound is never written to disk.
+- Speech is recognized on your machine, in 14 languages. The first use offers a 546 MB model download. Sound is never written to disk.
 - It picks up names and terms from your project, so they are spelled right.
 
 ### Browser
@@ -611,7 +611,7 @@ All notable changes to Meccha, newest first.
 
 ### Security
 - Text typed through a browser form, dropdown or nested action is checked like any other typing.
-- More spellings of `curl` upload options are recognised.
+- More spellings of `curl` upload options are recognized.
 
 ### Known limits
 - Voice was tested with recordings on Linux. Capture on macOS has not been tried yet, and results with your own microphone and room will vary.
@@ -625,7 +625,7 @@ All notable changes to Meccha, newest first.
 - The daemon refuses approvals and other user decisions that come from an agent's own shell.
 - An API key is only ever sent to the host it was configured for.
 - Data hidden in a host name, a variable, or an upload to an address only a page mentioned now asks first.
-- Uploads written with short or combined options, in a header, or through `ssh`, `scp`, `rsync` or `nc` are recognised as uploads.
+- Uploads written with short or combined options, in a header, or through `ssh`, `scp`, `rsync` or `nc` are recognized as uploads.
 - Commands that look read-only but can start other programs ask first, and a repository's git settings cannot start programs when Meccha reads its state.
 - An agent's refused `daemon stop` leaves the daemon running.
 
@@ -709,8 +709,6 @@ Linux (x86_64 and ARM) and macOS (Intel). The macOS build is new and has had no 
 
 Update with `meccha update`.
 
-
-
 ## v0.9.0 (2026-12-24)
 
 ### A whole browser, natively
@@ -783,8 +781,6 @@ These wait behind `ToolSearch` until the model needs them:
 - **Live composer editing:** readline keys (Ctrl+U/W/A/E/K/Y, Alt+D) work while a turn runs.
 - **No stale menu:** no slash menu is left behind after a turn.
 - **Small fixes** from a full playtest pass.
-
-
 
 ## v0.8.0 (2026-12-24)
 
@@ -859,7 +855,6 @@ Meccha can now take on work that runs for hours, days or weeks, without waiting 
 - A quiet command approved in a dialog shows "Running…".
 - Streamed tool-call arguments count as output, so a long Write no longer looks like a frozen counter.
 
-
 ## v0.6.0 (2026-12-22)
 
 ### Highlights
@@ -872,7 +867,7 @@ Meccha can now take on work that runs for hours, days or weeks, without waiting 
 
 ### Better everyday experience
 
-- **Answers:** long code lines wrap instead of being cut off. Half-streamed markdown never shows markers that disappear later. Wide tables squeeze the right column. Diff blocks are coloured, and inline code stays visible without colour.
+- **Answers:** long code lines wrap instead of being cut off. Half-streamed markdown never shows markers that disappear later. Wide tables squeeze the right column. Diff blocks are colored, and inline code stays visible without color.
 - **Long runs:** goal and todo progress appear as quiet checklists that show only what changed. Compaction says when it starts and finishes. Connection states say what actually happened, e.g. "Can't reach host (connection refused)" vs "Connection lost". A provider that has never answered fails after 5 minutes; once it has answered, outages are retried indefinitely.
 - **Keys and paste:** pasted text never leaks escape sequences. Unknown keys never type junk. Ctrl+Z suspends from anywhere. Dragged files become @-mentions. Large pastes collapse into a chip, mid-turn too. Shift+Enter inserts a newline.
 - **Errors** are cut down to their cause, with one next step.
@@ -896,7 +891,6 @@ Meccha can now take on work that runs for hours, days or weeks, without waiting 
 - Four real-world trials completed correctly from goals alone: a library bug fix, a full-stack app, an architecture write-up with subagents, and a long-running training job interrupted and resumed.
 - A long multi-turn retest had no thinking blocks cut off by the server's budget.
 
-
 ## v0.5.1 (2026-12-22)
 
 ### Fixes
@@ -910,7 +904,6 @@ Meccha can now take on work that runs for hours, days or weeks, without waiting 
 ### Verified
 
 Replication on the same tasks reproduced the looping on v0.4.0 only: 5 reasoning blocks were cut off by the server's budget, and none on the fixed build.
-
 
 ## v0.5.0 (2026-12-21)
 
@@ -951,7 +944,6 @@ Replication on the same tasks reproduced the looping on v0.4.0 only: 5 reasoning
 
 **The fox** — a higher-resolution robot fox drops in, circles like a cat and curls up, then breathes, blinks and dozes.
 
-
 ## v0.4.0 (2026-12-21)
 
 ### Highlights
@@ -972,10 +964,7 @@ Replication on the same tasks reproduced the looping on v0.4.0 only: 5 reasoning
 - **NO_COLOR**: a monochrome mode that keeps bold and dim.
 - Exit prints `meccha -r <id>` so you can resume the session.
 
-
 ## v0.3.0 (2026-12-21)
-
-### Meccha v0.3.0
 
 A full interactive UX overhaul: calmer, more consistent, and built for keyboard flow.
 
@@ -989,70 +978,57 @@ A full interactive UX overhaul: calmer, more consistent, and built for keyboard 
 - **Composer.** Resize-safe frame with exact wrapping, `Shift+Tab` permission modes, live `/` menu, `@` file completion that respects `.gitignore`, paste chips, `!` shell mode whose output Meccha can see, and `/commands` queued while a turn runs.
 - **Commands.** First-run guidance when no provider is configured, a shared `/doctor` and `meccha doctor`, resume replay for `-c`/`-r`/`/resume`, arrow-key pickers for `/model`, `/theme`, `/permissions`, `/resume`, and `/rewind`, plus improved `/diff`, `/compact`, `/cost`, `/export`, and a shorter `/help`.
 - **Robustness.** Terminal state is restored on SIGTERM/SIGHUP/SIGQUIT, and smarter "don't ask again" grants cover filtered pipelines like `pytest | tail`.
-- The design system is documented in `docs/DESIGN.md`.
+- The design system is documented (now under `docs/design/`).
 
 ### Verification
 
 - `cargo test`: 190 passed, 0 failed
-- Release build: `meccha 0.3.0 (linux/x86_64)`, no warnings
+- Release build: `meccha 0.3.0 (linux/x86_64)`, no warnings.
 - Play-tested end to end in tmux against a live model at 40–110 columns, with and without `NO_COLOR`
 
-Licensed under Apache-2.0.
-
-
 ## v0.2.0 (2026-12-20)
-
-### Meccha v0.2.0
 
 Interactive terminal UX overhaul and local self-update.
 
 ### Highlights
 
-- Rounded teal welcome banner, permission-aware rule-bounded composer, and footer stats
-- Grouped slash-command palette with live hints, Tab completion, unknown-command suggestions, and `@` file completion
-- Cascading visible thinking tree with nested branches and thought timing/counts
-- Markdown rendering with word-wrapped streaming, styled tool rows, colored Edit diffs, Bash output, and todo checklist
-- Boxed permission and question dialogs with clear numbered choices
-- Live subagent trees showing tagged thinking and tool activity, plus `/subagents` picker and inspector for thinking, activity, and final report
-- New `meccha update` subcommand: rebuilds from the local source tree with `cargo build --release` and safely replaces the installed binary
-- Optional `mech` shortcut documented for launching Meccha
-- README refreshed with new interactive screenshots and usage notes
+- Rounded teal welcome banner, permission-aware rule-bounded composer, and footer stats.
+- Grouped slash-command palette with live hints, Tab completion, unknown-command suggestions, and `@` file completion.
+- Cascading visible thinking tree with nested branches and thought timing/counts.
+- Markdown rendering with word-wrapped streaming, styled tool rows, colored Edit diffs, Bash output, and todo checklist.
+- Boxed permission and question dialogs with clear numbered choices.
+- Live subagent trees showing tagged thinking and tool activity, plus `/subagents` picker and inspector for thinking, activity, and final report.
+- New `meccha update` subcommand: rebuilds from the local source tree with `cargo build --release` and safely replaces the installed binary.
+- Optional `mech` shortcut documented for launching Meccha.
+- README refreshed with new interactive screenshots and usage notes.
 
 ### Verification
 
 - `cargo test`: 32 passed, 0 failed
 - Release build: `meccha 0.2.0 (linux/x86_64)`
 - `meccha update` verified from `/tmp`, including binary replacement and `mech version`
-- Screenshot review at 112 columns truecolor: welcome banner, slash palette, edit diff, permission dialog, question dialog, live parallel subagents, completion summary, and subagent inspector
-
-Licensed under Apache-2.0.
+- Screenshot review at 112 columns truecolor: welcome banner, slash palette, edit diff, permission dialog, question dialog, live parallel subagents, completion summary, and subagent inspector.
 
 ## v0.1.0 (2026-12-20)
-
-### Meccha v0.1.0
 
 The first release of **Meccha** — a local-first, provider-agnostic, self-evolving terminal coding agent written entirely in Rust.
 
 ### Highlights
 
-- Single native Rust binary with a streaming agent loop over Anthropic Messages and OpenAI Chat Completions protocols
-- 23 built-in coding tools: files, search, shell, background processes, web, notebooks, tasks, subagents, and MCP resources
-- Layered permissions with wildcard rules, workspace boundaries, plan/accept-edits/bypass modes, and catastrophic-command blocking
-- Isolated subagents, parallel agent batches, and automatic multi-file code review
-- Lifecycle command hooks with JSON output, updated input, permission decisions, and blocking behavior
+- Single native Rust binary with a streaming agent loop over Anthropic Messages and OpenAI Chat Completions protocols.
+- 23 built-in coding tools: files, search, shell, background processes, web, notebooks, tasks, subagents, and MCP resources.
+- Layered permissions with wildcard rules, workspace boundaries, plan/accept-edits/bypass modes, and catastrophic-command blocking.
+- Isolated subagents, parallel agent batches, and automatic multi-file code review.
+- Lifecycle command hooks with JSON output, updated input, permission decisions, and blocking behavior.
 - MCP support for stdio and Streamable HTTP (JSON and SSE responses)
-- Project memory, custom commands, skills, durable lessons, and model-generated skills
-- Resumable and forkable JSONL sessions, export, compaction, and single-step undo checkpoints
-- Interactive REPL with slash commands, shell passthrough, and approval prompts
-- Headless text, JSON, stream-JSON, and stream-JSON input modes
-- `doctor --full`, model listing, retries, and non-stream fallback
+- Project memory, custom commands, skills, durable lessons, and model-generated skills.
+- Resumable and forkable JSONL sessions, export, compaction, and single-step undo checkpoints.
+- Interactive REPL with slash commands, shell passthrough, and approval prompts.
+- Headless text, JSON, stream-JSON, and stream-JSON input modes.
+- `doctor --full`, model listing, retries, and non-stream fallback.
 
 ### Verification
 
 - `cargo test`: 32 passed, 0 failed
 - Release build: `target/release/meccha` (7.6 MB), `meccha 0.1.0`
-- End-to-end checks against a local model server cover headless formats, tools, permissions, hooks, MCP transports, sessions, subagents, auto-review, compaction, interactive tmux flows, and self-evolution
-
-Licensed under Apache-2.0.
-
-
+- End-to-end checks against a local model server cover headless formats, tools, permissions, hooks, MCP transports, sessions, subagents, auto-review, compaction, interactive tmux flows, and self-evolution.
