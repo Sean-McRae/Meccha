@@ -167,6 +167,9 @@ pub struct Node {
     pub fixed: bool,
     /// Not in view: scrolled away, or on a page that is not shown.
     pub away: bool,
+    /// The part of the screen it can only be seen in: the pane it scrolls
+    /// with, where the system does not bring it into view by itself.
+    pub within: Option<Rect>,
     pub checked: Option<bool>,
     /// Neither on nor off.
     pub mixed: bool,

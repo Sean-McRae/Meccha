@@ -9,7 +9,7 @@
 
 use crate::picture::{differing, Picture};
 use crate::view::{cap, squash, Line, Picked, View, Want};
-use crate::{guard, keys, Act, Button, Can, Desk, Focus, Rect, Result, Step, Tree, Window, WindowDo};
+use crate::{guard, keys, Act, Button, Can, Desk, Focus, Node, Rect, Result, Step, Tree, Window, WindowDo};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -848,6 +848,28 @@ impl Hands {
         Ok(Some(Place { window, line: None, point: Some((px, py)) }))
     }
 
+    /// Turn the wheel over a pane until a control in it is in view, for as
+    /// long as that brings it nearer.
+    fn wheel_to(&mut self, run: &mut Run, mut node: Node, pane: Rect) -> Result<Option<Node>> {
+        let (x, y) = pane.center();
+        self.glide(run, x, y, 4, 4)?;
+        let far = |n: &Node| (n.rect.center().0 - x).abs() + (n.rect.center().1 - y).abs();
+        while node.away {
+            let (cx, cy) = node.rect.center();
+            let (down, right) = if cy < pane.y + pane.h / 4 { (-1, 0) } else if cy >= pane.y + pane.h * 3 / 4 { (1, 0) } else { (0, if cx < pane.x { -1 } else { 1 }) };
+            self.check(run)?;
+            self.desk.input(&[Step::Wheel { down, right }])?;
+            self.pause(run, 80)?;
+            let Some(now) = self.desk.node(&node.id)? else { return Ok(None) };
+            let nearer = far(&now) < far(&node);
+            node = now;
+            if !nearer {
+                break;
+            }
+        }
+        Ok(Some(node))
+    }
+
     /// A point of the control the mouse can reach, brought into view.
     fn reach(&mut self, run: &mut Run, place: &mut Place) -> Result<(i32, i32)> {
         let session = run.ask.session.clone();
@@ -855,7 +877,12 @@ impl Hands {
             if line.away || line.rect.empty() {
                 self.desk.act(&line.node, &Act::Show)?;
                 self.pause(run, 120)?;
-                match self.desk.node(&line.node)? {
+                let mut now = self.desk.node(&line.node)?;
+                if let Some((n, pane)) = now.clone().and_then(|n| Some((n.clone(), n.within.filter(|_| n.away && !n.rect.empty())?))) {
+                    self.front(run, &place.window.clone())?;
+                    now = self.wheel_to(run, n, pane)?;
+                }
+                match now {
                     Some(n) if !n.away && !n.rect.empty() => line.rect = n.rect,
                     _ => return Err(format!("{} is out of view and could not be brought into view: scroll to it first", cap(&line.text, 80))),
                 }
@@ -1108,9 +1135,8 @@ impl Hands {
         }
         self.keyboard()?;
         if yes(step, "clear") || yes(step, "replace") {
-            let all = if self.desk.kind() == "macOS" { ["win", "a"] } else { ["ctrl", "a"] };
-            self.press(run, &all.map(String::from), 5)?;
-            self.press(run, &["delete".into()], 5)?;
+            let field = self.desk.focus()?.node.map(|n| n.id);
+            self.emptied(run, field.as_deref())?;
         }
         if yes(step, "paste") {
             self.paste(run, &text)?;
@@ -1131,6 +1157,31 @@ impl Hands {
             self.press(run, &["enter".into()], 8)?;
         }
         Ok(format!("Typed \"{}\"{}", cap(&squash(&text), 60), if into.is_empty() { format!(" in {}", window.program) } else { into }))
+    }
+
+    /// Take everything out of the field with the keyboard. Not every program
+    /// marks all with the same keys, so it is looked whether it is empty.
+    fn emptied(&mut self, run: &mut Run, node: Option<&str>) -> Result<()> {
+        let mac = self.desk.kind() == "macOS";
+        let ways: [&[&[&str]]; 2] = if mac { [&[&["win", "a"]], &[&["win", "up"], &["win", "shift", "down"]]] } else { [&[&["ctrl", "a"]], &[&["ctrl", "home"], &["ctrl", "shift", "end"]]] };
+        for marks in ways {
+            for combo in marks {
+                self.press(run, &combo.iter().map(|k| k.to_string()).collect::<Vec<_>>(), 5)?;
+            }
+            self.press(run, &["delete".into()], 5)?;
+            self.pause(run, 40)?;
+            let left = match node {
+                Some(id) => self.desk.node(id)?.and_then(|n| n.value),
+                None => None,
+            };
+            if left.is_none_or(|v| v.trim().is_empty()) {
+                return Ok(());
+            }
+        }
+        if let Some(id) = node {
+            self.desk.act(id, &Act::Set(String::new()))?;
+        }
+        Ok(())
     }
 
     fn paste(&mut self, run: &mut Run, text: &str) -> Result<()> {
@@ -1228,11 +1279,8 @@ impl Hands {
         // As a person does it: into the field, everything out, the new text in.
         self.enter(run, &mut place)?;
         self.keyboard()?;
-        let all = if self.desk.kind() == "macOS" { ["win", "a"] } else { ["ctrl", "a"] };
-        self.press(run, &all.map(String::from), 5)?;
-        if text.is_empty() {
-            self.press(run, &["delete".into()], 5)?;
-        } else {
+        self.emptied(run, Some(&line.node))?;
+        if !text.is_empty() {
             self.write(run, &place.window.clone(), &text)?;
         }
         self.pause(run, 60)?;
@@ -2125,7 +2173,7 @@ fn with_notes(mut text: String, notes: &mut Vec<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Node, Pointer, Screen};
+    use crate::{Pointer, Screen};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -2332,10 +2380,10 @@ mod tests {
         d.0.borrow_mut().windows[0].program = "Mail".into();
         let r = call(&mut h, json!({"action": "click", "target": "Save"}));
         assert!(r.error && r.text.contains("Not in Mail"), "{}", r.text);
-        let r = call(&mut h, json!({"action": "key", "keys": "win"}));
+        let r = call(&mut h, json!({"action": "key", "keys": "win+tab"}));
         assert!(r.error && r.text.contains("the desktop"), "{}", r.text);
         assert!(d.0.borrow().acts.is_empty() && d.0.borrow().steps.is_empty());
-        assert_eq!(h.programs("a", &json!({"action": "batch", "steps": [{"action": "click", "target": "Save"}, {"action": "open", "name": "paint"}, {"action": "type", "text": "x"}, {"action": "key", "keys": "win+d"}]})), [Some("Mail".into()), Some("Paint".into()), Some(DESKTOP.into())]);
+        assert_eq!(h.programs("a", &json!({"action": "batch", "steps": [{"action": "click", "target": "Save"}, {"action": "open", "name": "paint"}, {"action": "type", "text": "x"}, {"action": "key", "keys": "win+tab"}]})), [Some("Mail".into()), Some("Paint".into()), Some(DESKTOP.into())]);
         assert_eq!(h.programs("a", &json!({"action": "click", "target": 99})), [None]);
     }
 

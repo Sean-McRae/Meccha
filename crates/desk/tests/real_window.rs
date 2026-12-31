@@ -131,6 +131,9 @@ fn a_window_is_worked_with_from_start_to_end() {
     s.ok(json!({"action": "set", "target": "Color", "value": "Blue"}));
     s.says("Color Blue");
     s.ok(json!({"action": "scroll", "target": "Cherry", "amount": 5}));
+    // One far down the list is brought into view first.
+    let r = s.ok(json!({"action": "click", "target": "Fruit 33", "by": "mouse"}));
+    assert!(r.text.contains("Took Fruit 33") || r.text.contains("selected"), "{}", r.text);
 
     // Several lines.
     s.ok(json!({"action": "type", "target": "Notes", "text": "one\ntwo\nthree"}));

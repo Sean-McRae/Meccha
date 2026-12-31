@@ -42,6 +42,8 @@ pub struct Atspi {
     pids: HashMap<String, u32>,
     /// What holds a control, for what only that can do (choosing in a list).
     parents: HashMap<String, Ref>,
+    /// The pane a control scrolls in.
+    panes: HashMap<String, Rect>,
 }
 
 fn id(r: &Ref) -> String {
@@ -82,6 +84,7 @@ fn role(n: u32) -> &'static str {
         43 | 129 => "button",
         44 => "radio button",
         48 => "scroll bar",
+        49 => "scroll area",
         50 => "separator",
         52 => "spinner",
         54 => "status bar",
@@ -148,6 +151,12 @@ fn rect(v: &V) -> Rect {
     }
 }
 
+/// Whether people read `a` before `b`: further left in one row, or above.
+fn before(a: &Rect, b: &Rect) -> bool {
+    let shared = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    if shared * 2 > a.h.min(b.h) { a.x < b.x } else { a.y < b.y }
+}
+
 impl Atspi {
     pub fn open() -> Result<Atspi> {
         let mut session = Bus::session()?;
@@ -160,7 +169,7 @@ impl Atspi {
             address = session.ask(Call::new("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress"));
         }
         let address = address.map_err(|e| format!("the service that names controls (AT-SPI, package at-spi2-core) is not here: {e}"))?;
-        Ok(Atspi { bus: Bus::open(address.text())?, pids: HashMap::new(), parents: HashMap::new() })
+        Ok(Atspi { bus: Bus::open(address.text())?, pids: HashMap::new(), parents: HashMap::new(), panes: HashMap::new() })
     }
 
     fn call(r: &Ref, on: &'static str, what: &'static str) -> Call {
@@ -381,15 +390,36 @@ impl Atspi {
         }
         // In the order they are read, parents first.
         let mut nodes: Vec<(Node, bool)> = Vec::with_capacity(all.len());
-        let mut stack = if all.is_empty() { Vec::new() } else { vec![(0usize, 0usize)] };
-        while let Some((i, depth)) = stack.pop() {
+        let mut stack = if all.is_empty() { Vec::new() } else { vec![(0usize, 0usize, None)] };
+        while let Some((i, depth, pane)) = stack.pop() {
             let mut n = std::mem::take(&mut all[i].node);
             n.depth = depth;
+            Self::clip(&mut n, pane);
+            if let Some(p) = pane {
+                self.panes.insert(n.id.clone(), p);
+            }
+            let pane = if n.role == "scroll area" && !n.rect.empty() { Some(pane.map_or(n.rect, |p: Rect| p.meet(&n.rect))) } else { pane };
             nodes.push((n, all[i].text));
-            stack.extend(all[i].kids.iter().rev().map(|k| (*k, depth + 1)));
+            // Some programs name what they hold from the last to the first.
+            let mut kids = all[i].kids.clone();
+            let places: Vec<Rect> = kids.iter().map(|k| all[*k].node.rect).filter(|r| !r.empty()).collect();
+            if places.len() > 1 && places.windows(2).all(|w| before(&w[1], &w[0])) {
+                kids.reverse();
+            }
+            stack.extend(kids.iter().rev().map(|k| (*k, depth + 1, pane)));
         }
         self.values(&mut nodes, left().max(Duration::from_millis(300)));
         Tree { nodes: nodes.into_iter().map(|n| n.0).collect(), cut }
+    }
+
+    /// What lies outside the pane it scrolls in is not to be seen, whatever
+    /// its program says.
+    fn clip(n: &mut Node, pane: Option<Rect>) {
+        n.within = pane;
+        if let Some(p) = pane.filter(|p| !p.empty() && !n.rect.empty()) {
+            let seen = n.rect.meet(&p);
+            n.away |= seen.w < n.rect.w.min(8) || seen.h < n.rect.h.min(p.h) / 2;
+        }
     }
 
     pub fn node(&mut self, id: &str) -> Option<Node> {
@@ -398,7 +428,8 @@ impl Atspi {
         if told[1].is_err() || told[2].is_err() {
             return None;
         }
-        let (node, _, text, _) = Self::make(&r, 0, &told, self.parents.contains_key(id));
+        let (mut node, _, text, _) = Self::make(&r, 0, &told, self.parents.contains_key(id));
+        Self::clip(&mut node, self.panes.get(id).copied());
         let mut one = [(node, text)];
         self.values(&mut one, Duration::from_millis(500));
         let [(node, _)] = one;
@@ -418,7 +449,11 @@ impl Atspi {
         Ok(match act {
             Act::Press | Act::Toggle => ask(Self::call(&r, ACTION, "DoAction").with("i", vec![V::I32(0)])),
             Act::Open(_) => {
-                let names = self.bus.ask(Self::call(&r, ACTION, "GetActions")).map(|v| v.list().iter().filter_map(|a| a.list().first().map(|n| n.text().to_string())).collect::<Vec<_>>()).unwrap_or_default();
+                // One by one: some versions of the toolkits' bridge end their
+                // program when all are asked for at once (GetActions).
+                let many = self.bus.ask(Call::property(&r.0, &r.1, ACTION, "NActions")).ok().and_then(|v| v.number()).unwrap_or(0.0) as i32;
+                let asked: Vec<Call> = (0..many.min(20)).map(|i| Self::call(&r, ACTION, "GetName").with("i", vec![V::I32(i)])).collect();
+                let names: Vec<String> = self.bus.all(&asked, Duration::from_millis(500)).into_iter().map(|n| n.map(|n| n.text().to_string()).unwrap_or_default()).collect();
                 let at = names.iter().position(|n| n.contains("expand") || n.contains("press") || n.contains("open") || n.contains("popup")).unwrap_or(0);
                 self.bus.ask(Self::call(&r, ACTION, "DoAction").with("i", vec![V::I32(at as i32)])).is_ok_and(|v| v.yes())
             }
@@ -460,6 +495,10 @@ mod tests {
         assert!(s.has(SHOWING) && s.has(ENABLED) && s.has(41) && !s.has(FOCUSED));
         assert_eq!((role(43), role(79), role(23)), ("button", "text box", "window"));
         assert_eq!(rect(&V::List(vec![V::I32(1), V::I32(2), V::I32(-1), V::I32(4)])), Rect::default());
+        assert!(before(&Rect::new(0, 0, 10, 10), &Rect::new(20, 2, 10, 10)) && before(&Rect::new(50, 0, 10, 10), &Rect::new(0, 20, 10, 10)));
+        let mut low = Node { rect: Rect::new(0, 95, 50, 20), ..Node::default() };
+        Atspi::clip(&mut low, Some(Rect::new(0, 0, 100, 100)));
+        assert!(low.away, "less than half of it shows");
         assert_eq!(of(&id(&(":1.4".into(), "/a/b".into()))), Some((":1.4".into(), "/a/b".into())));
     }
 }
