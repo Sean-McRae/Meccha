@@ -50,8 +50,8 @@ async fn a_form_over_several_pages_with_errors() {
          <label>Start <input id=start type=date></label><label>Phone <input id=phone></label><p id=bad></p><button>Next</button></form>{keep}"
     );
     let three = format!(
-        "<h1>Apply: 3 of 3</h1><p id=all></p><form onsubmit=\"event.preventDefault();if(sessionStorage.email=='ada@example.com'){{sessionStorage.taken=1;location='/one'}}else document.body.innerHTML='<h1>Received</h1>'+all.textContent\">\
-         <label><input type=checkbox id=agree required> I agree</label><button>Send application</button></form>{keep}<script>all.textContent=['name','email','country','start','phone'].map(k=>sessionStorage[k]).join(' / ')</script>"
+        "<h1>Apply: 3 of 3</h1><p id=given></p><form onsubmit=\"event.preventDefault();if(sessionStorage.email=='ada@example.com'){{sessionStorage.taken=1;location='/one'}}else document.body.innerHTML='<h1>Received</h1>'+given.textContent\">\
+         <label><input type=checkbox id=agree required> I agree</label><button>Send application</button></form>{keep}<script>given.textContent=['name','email','country','start','phone'].map(k=>sessionStorage[k]).join(' / ')</script>"
     );
     let Some(c) = Counted::on(&[("/one", &one), ("/two", &two), ("/three", &three)]).await else { return };
     c.go("/one").await;
