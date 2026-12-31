@@ -15,8 +15,42 @@ use std::time::Duration;
 const GAMES: [(&str, &str, &str); 3] = [
     ("runner", "https://wayou.github.io/t-rex-runner/", "t-rex runner"),
     ("bird", "https://ellisonleao.github.io/clumsy-bird/", "Clumsy Bird"),
-    ("tiles", "https://gabrielecirulli.github.io/2048/", "2048"),
+    ("tiles", "https://ovolve.github.io/2048-AI/", "2048"),
 ];
+
+/// The orders a model gives that has seen one picture of each: where things
+/// are in it, and what color they have.
+fn order_for(name: &str) -> Value {
+    if name == "runner" {
+        // The ground has the color of all the rest: the region ends above it.
+        json!({"action": "play", "order": "jump over what comes", "start": "space", "region": [30, 200, 900, 156], "see": {"me": [41, 304, 62, 50], "block*": "#535353"}, "keys": "up", "seconds": 60,
+            "code": "const b = first(block.filter(b => b.left > me.left + me.w), me); if (b && b.in < 0.12) press('up')"})
+    } else {
+        // The dark edge of the lower pipe says where the gap ends.
+        json!({"action": "play", "order": "fly through the gaps", "start": "space", "region": [0, 78, 942, 522], "see": {"me": "#ffee2c", "pipe*": "#53821e"}, "keys": "space", "seconds": 60,
+            "code": "const low = pipe.filter(p => p.top + p.h > 560 && p.x > me.left - 30).sort((a, b) => a.x - b.x)[0]; const deep = low ? low.top - 100 : 340; if (me.y + me.vy * 0.05 > deep && t - (state.at ?? -1) > 0.15) { state.at = t; press('space') }"})
+    }
+}
+
+/// Two tries of 40 seconds each, a look every five.
+fn plays(name: &str, on: &dyn Fn(Value) -> Reply) {
+    for go in 1..=2 {
+        let r = on(order_for(name));
+        println!("REAL {name}, try {go}: {}", r.text.lines().next().unwrap_or(""));
+        for look in 1..=8 {
+            std::thread::sleep(Duration::from_secs(5));
+            let r = on(json!({"action": "play"}));
+            keep(&format!("{name}-{go}-{look}"), &r);
+            if r.error || r.text.contains(" ended after ") {
+                println!("REAL {name}, try {go}: {}", r.text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+        on(json!({"action": "play", "stop": true}));
+        keep(&format!("{name}-{go}-end"), &on(json!({"action": "screenshot"})));
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
 
 /// What the model was shown, kept for the person who reads the run.
 fn keep(name: &str, r: &Reply) {
@@ -168,11 +202,8 @@ fn three_real_games() {
         keep(&format!("{name}-1"), &on(json!({"action": "screenshot"})));
         if name == "tiles" {
             println!("REAL tiles: {}", slides(&on));
-        }
-        for (n, keys) in ["space", "space", "up"].into_iter().enumerate().filter(|_| name != "tiles") {
-            on(json!({"action": "key", "keys": keys}));
-            std::thread::sleep(Duration::from_millis(700));
-            keep(&format!("{name}-{}", n + 2), &on(json!({"action": "screenshot"})));
+        } else {
+            plays(name, &on);
         }
         on(json!({"action": "window", "do": "close"}));
         drop(app);
