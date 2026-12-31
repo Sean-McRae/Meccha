@@ -471,7 +471,7 @@ async fn the_notes_take_a_quarter_of_any_window_and_none_is_lost() {
         *server.summary.lock().unwrap() = Reply::Text("Goal: the books of the shop.\n\n## Tried and failed\n- asked the old till for June; failed because its paper roll is gone\n".into());
         let mut agent = session_agent(dir.path(), &server.url, window);
         let mut mission = harness::Mission::new("Go through the books of the shop");
-        mission.criteria.push(harness::Criterion::new("Every month is checked"));
+        mission.criteria.push(harness::Criterion { id: "C1".into(), ..harness::Criterion::new("Every month is checked") });
         let slips = "The slips lie in the green box and were read twice. ".repeat(3);
         mission.facts = (1..=1_500).map(|i| {
             let mut fact = crate::evidence::Belief::inferred(&format!("F{i}"), &format!("Invoice R-{} of month {i} is off by {}. {slips}", 4_000 + i * 13, i * 37));

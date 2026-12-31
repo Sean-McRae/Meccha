@@ -2101,6 +2101,8 @@ pub fn final_report(mission: &Mission, verdict: &str, audit_report: Option<&str>
             unverified.push(format!("auditor: {}", line.trim_start_matches(['-', '*', ' '])));
         }
     }
+    let missing = mission.autonomy.audits.last().map(|a| a.missing.as_slice()).unwrap_or_default();
+    unverified.extend(missing.iter().map(|gap| format!("still missing at the last audit: {gap}")));
     if !unverified.is_empty() {
         out.push_str("Unverified:\n");
         for line in unverified {
@@ -2121,6 +2123,7 @@ pub fn final_report(mission: &Mission, verdict: &str, audit_report: Option<&str>
                 out.push_str(&format!("- {}\n", truncate_chars(line.trim_start_matches(['-', '*', ' ']), 240)));
             }
         }
+        None if !missing.is_empty() => out.push_str("what is still missing, above.\n"),
         None => out.push_str("the audit named nothing further.\n"),
     }
     out.push_str(&crate::mission::report_lines(mission));
@@ -2643,6 +2646,11 @@ mod tests {
         assert_eq!(head[0], "Mission report · not met");
         assert!(head[1].starts_with("Summary: 1 of 2 criteria verified"), "{report}");
         assert_eq!(head[2], "Next: profiling the parser could reach 2x");
+        // What the last audit found missing stands in it too.
+        let mut stuck = mission.clone().unwrap();
+        stuck.autonomy.audits.push(crate::autonomy::audit::AuditRecord { missing: vec!["page 2 is empty".into()], ..Default::default() });
+        let report = final_report(&stuck, "not confirmed", None, &inputs);
+        assert!(report.contains("- still missing at the last audit: page 2 is empty") && report.contains("buy: what is still missing, above.") && !report.contains("nothing further"), "{report}");
     }
 
     fn ran(command: &str, exit: i32, excerpt: &str, at: &str) -> Observation {
