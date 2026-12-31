@@ -17,17 +17,17 @@ pub(crate) fn db(power: f32) -> f32 {
     (10.0 * power.max(1e-10).log10()).max(FLOOR)
 }
 
-struct Fft {
+pub(crate) struct Fft {
     n: usize,
     turn: Vec<(f32, f32)>,
 }
 
 impl Fft {
-    fn new(n: usize) -> Self {
+    pub fn new(n: usize) -> Self {
         Fft { n, turn: (0..n / 2).map(|k| (-std::f32::consts::TAU * k as f32 / n as f32).sin_cos()).map(|(s, c)| (c, s)).collect() }
     }
 
-    fn run(&self, re: &mut [f32], im: &mut [f32]) {
+    pub fn run(&self, re: &mut [f32], im: &mut [f32]) {
         let n = self.n;
         let mut j = 0;
         for i in 1..n {
@@ -405,7 +405,7 @@ fn tempo(rise: &[f32], step: f64, hits: usize) -> Option<(f32, f32)> {
     (best.2 > 0.3).then_some((best.1, best.2.min(1.0)))
 }
 
-pub(crate) fn note(hz: f32) -> String {
+pub fn note(hz: f32) -> String {
     const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
     let n = (69.0 + 12.0 * (hz / 440.0).log2()).round() as i32;
     format!("{}{}", NAMES[n.rem_euclid(12) as usize], n.div_euclid(12) - 1)

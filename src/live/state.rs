@@ -164,6 +164,7 @@ fn now() -> Option<Value> {
         "needs": needs(),
         "title": seen.title,
         "trust": seen.trust,
+        "listening": crate::tools::listen::now_here(&seen.ctx.session_id),
     }))
 }
 
