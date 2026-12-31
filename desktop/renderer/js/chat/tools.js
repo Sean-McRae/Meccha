@@ -829,7 +829,9 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
   /** The last lines of a command that runs, under the quiet line. */
   const drawTail = () => {
     const running = state.live && !open ? blocks.filter((b) => b.type === 'tool' && b.status === 'running' && kindOf(b) === 'command' && (b.tail || []).length) : [];
-    const text = running.length === 1 ? tailOf(running[0]).slice(-4).map((l) => cut(l, 200)).join('\n') : '';
+    const lines = running.length === 1 ? tailOf(running[0]).slice(-4) : [];
+    const indent = Math.min(...lines.filter((l) => l.trim()).map((l) => /^\s*/.exec(l)[0].length));
+    const text = lines.map((l) => cut(l.slice(indent), 200)).join('\n');
     tail.hidden = !text.trim();
     if (tail.textContent !== text) tail.textContent = text;
   };

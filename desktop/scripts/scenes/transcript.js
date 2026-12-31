@@ -474,11 +474,11 @@ module.exports = [
       await check('the palette opens it with the keyboard in it', `document.activeElement.matches('.find-bar input')`);
       await key('Escape');
       await findBar(t, 'date');
-      await js(`window.__meccha.setView('terminal')`);
-      await wait(400);
+      await js(`window.__meccha.runAction('terminal.toggle')`);
+      await wait(600);
       await findBar(t);
       await check('Ctrl+F in Terminal is the terminal\'s', `document.activeElement.matches('.term-find input')`);
-      await js(`window.__meccha.setView('chat')`);
+      await js(`window.__meccha.runAction('terminal.toggle')`);
       await wait(200);
       await findBar(t);
       await check('Ctrl+F takes the keyboard back to an open bar', `document.activeElement.matches('.find-bar input') && document.activeElement.value === 'date'`);

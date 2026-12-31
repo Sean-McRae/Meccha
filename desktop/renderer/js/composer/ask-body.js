@@ -10,9 +10,10 @@ import { revealHidden, revealIn } from './ask-rules.js';
 
 const ALL = 400; // lines drawn at once; a button brings the rest
 
-const place = (path, root) => {
+const place = (path, root, title = '') => {
   const shown = relPath(path, root);
-  return /[\\/]/.test(shown) ? h('p.ask-place', { dir: 'ltr' }, shown) : null;
+  // Said once: the title often has it whole.
+  return /[\\/]/.test(shown) && !String(title).includes(shown) ? h('p.ask-place', { dir: 'ltr' }, shown) : null;
 };
 const block = (code, lang) => h('pre.ask-code.selectable', { dir: 'ltr' }, highlightLines(code, lang).flatMap((line, i) => [i ? '\n' : '', ...tokenNodes(line)]));
 
@@ -27,9 +28,9 @@ export function askBody(ask, root) {
     return [block(input.command.replace(/^\n+|\s+$/g, ''), 'bash'), fields(rest)];
   }
   if (/^(Script|Repl)$/.test(tool) && input.code) return [block(input.code, input.language || ''), fields(input, ['code', 'description'])];
-  if (tool === 'Write' && typeof input.content === 'string') return [place(path, root), listing(input.content, path, 1, ALL)];
+  if (tool === 'Write' && typeof input.content === 'string') return [place(path, root, ask.title), listing(input.content, path, 1, ALL)];
   const rows = changesOf({ type: 'tool', name: tool, input, status: 'running', result: '' });
-  if (rows && rows.length) return [place(path, root), diffView(null, null, { path, rows, max: ALL, line: 0 }), input.replace_all ? h('p.ask-place', 'Everywhere in the file') : null];
+  if (rows && rows.length) return [place(path, root, ask.title), diffView(null, null, { path, rows, max: ALL, line: 0 }), input.replace_all ? h('p.ask-place', 'Everywhere in the file') : null];
   if (tool === 'WebFetch' && input.url) return [block(input.url, ''), fields(input, ['url'])];
   if (/^(Agent|Task)$/.test(tool) && input.prompt) return [input.description ? h('p.selectable', input.description) : null, textBox(input.prompt, { max: ALL, cls: 'wrap prose' }), fields(input, ['prompt', 'description'])];
   if (tool === 'Read' && path) return [block(relPath(path, root), '')];

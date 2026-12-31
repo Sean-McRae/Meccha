@@ -5,6 +5,7 @@ import { state, appInfo, modeInfo, currentChat, prefs, setPref } from './state.j
 import { action, runAction } from './actions.js';
 import { on, emit } from './bus.js';
 import { isRunning } from './chat/engine.js';
+import { refreshSessionsSoon } from './sessions.js';
 import { $, h, append, clear } from './ui/dom.js';
 import { focusHome } from './ui/focus.js';
 import { icon } from './ui/icon.js';
@@ -382,6 +383,8 @@ export async function activateTerminal(line = '') {
   const entry = await ensureTerminal();
   if (entry.key !== keyNow()) return;
   if (ui.find && ui.findFor !== entry.key) closeFind(false);
+  // In a narrow window the panel lies over it.
+  if ($('stage').inert) emit('panel', { open: false });
   entry.open = true;
   entry.type = line;
   place();
@@ -403,6 +406,7 @@ function end(entry) {
   const { id } = entry;
   Object.assign(entry, { id: null, mode: null, phase: '', type: '' });
   if (id) window.meccha.termKill(id);
+  if (id && !entry.chatId) refreshSessionsSoon(entry.ws); // it stands in the list now
 }
 
 /**
@@ -619,7 +623,7 @@ function openFind() {
     });
     ui.stage.append(ui.find);
   }
-  ui.findFor = entry.ws;
+  ui.findFor = entry.key;
   entry.term.options.theme = theme(entry);
   const selected = entry.term.getSelection();
   if (selected && !selected.includes('\n')) ui.findField.value = selected;

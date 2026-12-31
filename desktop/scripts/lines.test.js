@@ -21,6 +21,12 @@ test('the list of a session is read in either form', async () => {
   assert.deepEqual(commandList(null), []);
 });
 
+test('a list without groups still tells commands and skills apart', async () => {
+  const { commandList } = await import('../renderer/js/composer/lines.js');
+  const list = commandList([{ name: 'compact', kind: 'command', argument_hint: '[what to keep]' }, { name: 'notes', kind: 'skill' }]);
+  assert.deepEqual(list.map((c) => [c.name, c.args, c.group, c.skill]), [['compact', '[what to keep]', 'Commands', false], ['notes', '', 'Skills', true]]);
+});
+
 test('"/" offers all of them by group, words narrow them', async () => {
   const { commandList, findCommands } = await load();
   const list = commandList(LISTED);

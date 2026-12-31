@@ -23,5 +23,4 @@ module.exports = [
       await shot('3-done');
     },
   },
-  { name: 'terminal', state: base({ view: 'terminal' }), sessions, async run({ wait, shot }) { await wait(500); await shot(); } },
 ];

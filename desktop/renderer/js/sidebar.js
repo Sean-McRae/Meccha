@@ -740,7 +740,7 @@ export function installSidebar() {
   renderStatus();
   lastChat = currentChat();
 
-  for (const name of ['chats', 'busy', 'view', 'sessions', 'workspace']) on(name, renderSoon);
+  for (const name of ['chats', 'busy', 'ask', 'sessions', 'workspace']) on(name, renderSoon);
   on('sessions', (path) => readAt.set(path, Date.now()));
   on('chat', (chat) => {
     // Where the person is has to be visible in the list.
@@ -763,7 +763,6 @@ export function installSidebar() {
     renderStatus();
   });
   on('provider', readProvider);
-  on('ask', drawSoon);
   on('message', ({ msg }) => {
     if (msg.role !== 'assistant') return;
     if (msg.status && /not answering/i.test(msg.status)) setConnection('down');

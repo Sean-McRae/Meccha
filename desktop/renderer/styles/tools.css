@@ -844,3 +844,11 @@
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
+
+/* Large enough here to stand around what it acts on. */
+.view-large .view-mark {
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.35);
+}

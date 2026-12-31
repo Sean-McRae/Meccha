@@ -16,9 +16,10 @@ export function commandList(data) {
     const usage = str(item.usage) || str(item.name) || str(item.command) || (typeof item === 'string' ? item : '');
     const [, name, rest] = /^\/?(\S+)\s*(.*)$/.exec(usage) || [];
     if (!name) continue;
-    const group = str(item.group);
+    const skill = item.kind === 'skill' || /^skills$/i.test(str(item.group));
+    const group = str(item.group) || (skill ? 'Skills' : 'Commands');
     const subs = (item.subcommands || item.subs || []).map((s) => (Array.isArray(s) ? { name: str(s[0]), what: str(s[1]) } : { name: str(s.name) || str(s.usage), what: str(s.description) || str(s.what) })).filter((s) => s.name);
-    out.push({ name, args: str(item.args) || rest, what: (str(item.description) || str(item.what)).replace(/\s+/g, ' '), group, subs, quiet: !!item.quiet, aliases: (item.aliases || []).map((a) => str(a).replace(/^\//, '')), skill: /^skills$/i.test(group) || item.kind === 'skill' });
+    out.push({ name, args: str(item.args) || str(item.argument_hint) || rest, what: (str(item.description) || str(item.what)).replace(/\s+/g, ' '), group, subs, quiet: !!item.quiet, aliases: (item.aliases || []).map((a) => str(a).replace(/^\//, '')), skill });
   }
   return out;
 }

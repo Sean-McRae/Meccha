@@ -4,7 +4,7 @@
 // part of the activity panel, what it sees, and the terminal as a drawer.
 // asks and live are not saved with a chat, so they are put in once it is open.
 
-const { ATLAS, fixedDates, now, reply, sessions, text, tool, user, withChat } = require('./fixtures.js');
+const { ATLAS, fixedDates, now, sessions, withChat } = require('./fixtures.js');
 
 const SIZES = ['1320x860', '900x700', '720x520'];
 const E = '\x1b[';
@@ -62,7 +62,6 @@ const BUSY = live({
 
 const SCREEN = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#dfe5ea"/><rect x="160" y="110" width="1280" height="780" rx="14" fill="#fff"/><rect x="160" y="110" width="1280" height="56" rx="14" fill="#eef1f4"/><g fill="#c9d2da"><rect x="200" y="210" width="260" height="22" rx="6"/><rect x="200" y="262" width="1200" height="2"/><rect x="200" y="300" width="420" height="18" rx="6"/><rect x="200" y="346" width="380" height="18" rx="6"/><rect x="200" y="392" width="440" height="18" rx="6"/><rect x="200" y="438" width="350" height="18" rx="6"/></g><rect x="1210" y="800" width="180" height="52" rx="10" fill="#3d6f8f"/><text x="1300" y="834" font-family="sans-serif" font-size="24" fill="#fff" text-anchor="middle">Save</text></svg>')}`;
 const view = (fields = {}) => ({ source: 'computer', path: 'C:\\Users\\Robin\\AppData\\view-1.png', width: 1600, height: 1000, pointer: [1300, 826], what: 'Click “Save”', at: now, ...fields });
-const working = (blocks) => [user('Enter the corrected bookings in the calendar app.'), { ...reply(blocks), done: false, endedAt: null, meta: null, startedAt: now - 41e3 }];
 const seen = { thumbnail: { ok: true, dataUrl: SCREEN } };
 
 const LOG = Array.from({ length: 46 }, (_, i) => `${E}90m${String(i + 1).padStart(3)}${E}0m  ${i % 9 === 4 ? `${E}33mwarning${E}0m  the date is missing` : `${E}32mok${E}0m       row ${1200 + i} imported`}`).join('\n');
@@ -155,25 +154,44 @@ module.exports = [
     await s.shot();
   }),
   {
+    // The whole way: asked, answered with one key, something put in meanwhile, and a message for later.
     name: 'live-steer',
     state: withChat(fixedDates),
     sessions,
-    script: [{ wait: 200 }, { text: 'I will run the whole import once to see which rows move.' }, { tools: [{ name: 'Bash', input: { command: 'node scripts/import.js --all', description: 'Run the whole import' }, ms: 60000 }] }],
+    script: [
+      { text: 'I will run the whole import once to see which rows move.' },
+      { ask: { kind: 'permission', tool: 'Bash', tool_use_id: 'imp', input: { command: 'node scripts/import.js --all' }, title: 'Run a command', always: "Yes, and don't ask again for this exact command" } },
+      { tools: [{ id: 'imp', name: 'Bash', input: { command: 'node scripts/import.js --all', description: 'Run the whole import' }, result: 'done', ms: 2500, tail: ['  row 1200 imported'] }] },
+      { tools: [{ id: 'imp2', name: 'Bash', input: { command: 'node scripts/import.js --since 2020', description: 'Run it again' }, ms: 60000, tail: ['  row 1200 imported', '  row 1201 imported', `  ${E}33mwarning${E}0m the date is missing in row 1202`, '  row 1203 imported'] }] },
+    ],
     async run(s) {
-      await s.wait(500);
-      await s.js('window.__meccha.engine.send("Run the whole import once.")');
-      await s.wait(2600);
-      await s.js(`(() => {
-        const m = window.__meccha; const c = m.currentChat(); const msg = c.messages[c.messages.length - 1];
-        const at = msg.blocks.findIndex((b) => b.type === 'tool');
-        msg.blocks.splice(at, 0, { type: 'user', id: 'u9', text: 'Leave out the rows from before 2020.', attachments: [], at: Date.now() });
-        msg.blocks[at + 1].tail = ['  row 1200 imported', '  row 1201 imported', '  \\u001b[33mwarning\\u001b[0m the date is missing in row 1202', '  row 1203 imported'];
-        c.queue = [{ id: 'q1', text: 'And write down how long it took', attachments: [], when: 'now', sent: true }, { id: 'q2', text: 'Then draft the release notes', attachments: [], when: 'next', sent: true }];
-        m.emit('message', { chatId: c.id, msg }); m.emit('queue', c.id);
-      })()`);
-      await s.js('document.getElementById("input").focus()');
-      await s.type('Use the copy, not the real database');
+      const box = async (words) => { await s.js('document.getElementById("input").focus()'); await s.type(words); };
       await s.wait(400);
+      await box('Run the whole import once.');
+      await s.key('Enter');
+      await s.waitFor('!document.querySelector(".ask").classList.contains("hidden")');
+      await s.wait(100);
+      await must(s, 'document.activeElement.matches("[data-choice=allow]")', 'With an empty message box the question should have the keyboard');
+      await s.key('y');
+      await s.wait(550);
+      await must(s, '!document.querySelector(".ask").matches(".hidden, .answering") && document.getElementById("input").value === "y"', 'A letter counted before the question could be seen');
+      await s.key('Backspace');
+      await s.wait(300);
+      await s.key('a', ['control', 'shift']);
+      await s.key('y');
+      await s.waitFor('document.querySelector(".ask").classList.contains("hidden")', 3000);
+      await must(s, 'document.activeElement.id === "input"', 'After the answer the message box should have the keyboard');
+      await box('Leave out the rows from before 2020.');
+      await s.key('Enter');
+      await s.wait(100);
+      await must(s, 'document.querySelector(".queue-goes").textContent === "Goes in at the next step"', 'The message on its way is not shown');
+      await s.waitFor('!!document.querySelector(".said")', 5000);
+      await box('Then draft the release notes');
+      await s.key('Enter', ['alt']);
+      await s.wait(100);
+      await must(s, 'document.querySelector(".queue-goes").textContent === "After this reply"', 'Alt+Enter should wait for the end');
+      await box('Use the copy, not the real database');
+      await s.wait(700);
       await s.shot();
     },
   },
@@ -199,22 +217,29 @@ module.exports = [
       await s.shot();
     },
   },
-  ...each('live-screen', withChat(working([text('I will put them in one by one.'), tool('Computer', { action: 'click' }, 'Clicked', { id: 'see', views: [view()] })])), async (s) => {
-    await s.js('(() => { const m = window.__meccha; const c = m.currentChat(); c.messages[c.messages.length - 1].done = false; m.emit("chat", c); })()');
-    await s.js('window.__meccha.runAction("panel.show", "screen")');
+  ...each('live-screen', withChat([]), async (s) => {
+    await s.js('window.__meccha.engine.send("Enter the corrected bookings in the calendar app.")');
+    await s.waitFor('!document.querySelector(".control-line").classList.contains("hidden")', 5000);
+    await s.wait(400);
+    await s.shot('line');
+    await s.js('document.querySelector(".control-line .btn").click()');
     await s.wait(900);
     await s.shot();
     await s.js('document.querySelector("#panel .view-small").click()');
     await s.wait(500);
     await s.shot('large');
-  }, { answers: seen }),
+  }, { answers: seen, script: [
+    { text: 'I will put them in one by one.' },
+    { lines: [{ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'see', name: 'Computer', input: { action: 'click', target: 'Save' } }] } }, { type: 'view', tool_use_id: 'see', ...view() }] },
+    { wait: 60000 },
+  ] }),
   {
     name: 'live-waiting',
     state: withChat(fixedDates),
     sessions,
     async run(s) {
       await s.wait(400);
-      await s.js(`(() => { const m = window.__meccha; const c = m.state.chats.c5; c.asks = [${JSON.stringify(PUSH)}]; m.emit('ask', 'c5'); })()`);
+      await s.js(`(() => { const m = window.__meccha; const c = m.state.chats.c4; c.asks = [${JSON.stringify(PUSH)}]; m.emit('ask', 'c4'); })()`);
       await s.wait(300);
       await must(s, `!!document.querySelector('[data-mark="asks"]')`, 'A chat that asks should say so in the list');
       await s.shot();

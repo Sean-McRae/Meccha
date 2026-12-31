@@ -1,8 +1,8 @@
 'use strict';
 
-// The Terminal view in every state it can be in.
+// The terminal of a chat, the drawer, in every state it can be in.
 
-const { base, sessions } = require('./fixtures.js');
+const { base, fixedDates, sessions, withChat } = require('./fixtures.js');
 
 const E = '\x1b[';
 const teal = (t) => `${E}38;2;98;205;189m${t}${E}0m`;
@@ -54,11 +54,16 @@ const colours = [
   `${E}3mitalic${E}0m ${E}4munderlined${E}0m ${E}9mstruck${E}0m ${E}7minverse${E}0m`,
 ].join('\r\n');
 
-const open = base({ view: 'terminal' });
+const open = withChat(fixedDates);
+const toggle = (s) => s.js(`window.__meccha.runAction('terminal.toggle')`);
 const say = (s, text) => s.js(`window.mock.fire('term:data', { id: 'mock-term', data: ${JSON.stringify(text)} })`);
 const end = (s, exitCode) => s.js(`window.mock.fire('term:exit', { id: 'mock-term', exitCode: ${exitCode} })`);
 const many = Array.from({ length: 400 }, (_, i) => `\r\n${E}90m${String(i + 1).padStart(4)}${E}0m  row ${i + 1} imported${i % 7 ? '' : `  ${E}33mwarning${E}0m the date is missing`}`).join('');
-const ready = async (s) => {
+const ready = async (s, opens = true) => {
+  if (opens) {
+    await s.wait(250);
+    await toggle(s);
+  }
   await s.waitFor('window.__meccha.terminal.activeTerminalText().length > 20');
   await s.waitFor('!!document.activeElement.closest(".xterm")');
 };
@@ -77,25 +82,24 @@ module.exports = [
       };
       const rows = `[...document.querySelectorAll('.xterm-accessibility-tree > *')].map((r) => r.textContent).join('\\n')`;
       await ready(s);
-      await s.waitFor(`${rows}.includes('Bookings land')`, 3000);
-      await must(`/goes back to Chat/.test(document.getElementById(document.activeElement.getAttribute('aria-describedby')).textContent)`, 'The input does not say how to leave it');
+      await s.waitFor(`${rows}.includes('February')`, 3000);
+      await must(`/goes back to the conversation/.test(document.getElementById(document.activeElement.getAttribute('aria-describedby')).textContent)`, 'The input does not say how to leave it');
       await s.shot();
       await s.js(`window.__meccha.setPref('terminalScreenReader', 'off')`);
       await must(`!document.querySelector('.xterm-accessibility-tree')`, 'Off did not take the rows away');
       await s.js(`window.__meccha.setPref('terminalScreenReader', 'on')`);
       await must(`!!document.querySelector('.xterm-accessibility-tree')`, 'On did not bring the rows');
 
-      // The arrow keys on the tabs leave the focus there; a click goes in.
-      await s.key('1', ['control']);
-      await must(`!!document.activeElement.closest('#composer')`, 'Ctrl+1 did not go to the message box');
-      await s.js(`document.querySelector('[role="tab"][aria-selected="true"]').focus()`);
-      await s.key('Right');
-      await s.wait(400);
-      await must(`window.__meccha.state.view === 'terminal' && document.activeElement.matches('[role="tab"]')`, 'The arrow key left the tabs');
-      await s.key('Left');
-      await s.click('[role="tab"]:last-child');
-      await s.wait(400);
-      await must(`!!document.activeElement.closest('.xterm')`, 'A click on Terminal did not go in');
+      // The handle takes the arrow keys; Ctrl+` goes back to the message box.
+      await s.js(`document.querySelector('.drawer-handle').focus()`);
+      const height = await s.js(`document.getElementById('terminal-drawer').offsetHeight`);
+      await s.key('Up');
+      await s.wait(100);
+      await must(`document.getElementById('terminal-drawer').offsetHeight === ${height + 24}`, 'The arrow key did not make it higher');
+      await must(`window.__meccha.prefs().drawerHeight === ${height + 24}`, 'The height was not kept');
+      await s.js(`window.__meccha.runAction('terminal.toggle')`);
+      await s.wait(300);
+      await must(`!!document.activeElement.closest('#composer')`, 'Closing it did not go to the message box');
     },
   },
   {
@@ -106,9 +110,9 @@ module.exports = [
     async run(s) {
       await ready(s);
       const lines = async () => (await s.js('window.__meccha.terminal.activeTerminalText()')).split('\n').map((l) => l.trim());
-      const view = () => s.js('window.__meccha.state.view');
+      const shown = () => s.js('!document.getElementById("terminal-drawer").classList.contains("hidden")');
       await s.key('a');
-      await s.key('j', ['control']); // opens the panel in Chat; here it is the CLI's new line
+      await s.key('j', ['control']); // opens the panel in the conversation; here it is the CLI's new line
       await s.key('b');
       await s.wait(100);
       const now = await lines();
@@ -116,20 +120,20 @@ module.exports = [
       await s.key('v', ['control']);
       await s.wait(200);
       if (!(await lines()).some((l) => l.includes('pasted text'))) throw new Error('Ctrl+V did not paste');
-      await s.key('1', ['control']);
-      if ((await view()) !== 'chat') throw new Error('Ctrl+1 did not show the chat');
-      await s.key('2', ['control']);
-      await s.wait(300);
-      if ((await view()) !== 'terminal') throw new Error('Ctrl+2 did not show the terminal');
-      if (!(await lines()).includes('b') && !(await lines()).some((l) => l.startsWith('b'))) throw new Error('The terminal lost its text');
-      if (!(await s.js('!!document.activeElement.closest(".xterm")'))) throw new Error('The terminal did not get the keyboard back');
+      await toggle(s);
+      await s.wait(100);
+      if (await shown()) throw new Error('The drawer did not close');
+      if (await s.js('getComputedStyle(document.getElementById("composer")).display === "none"')) throw new Error('The message box did not come back');
+      await toggle(s);
+      await ready(s, false);
+      if (!(await shown())) throw new Error('The drawer did not open again');
     },
   },
   { name: 'terminal-session', state: open, sessions, terminal: session, async run(s) { await ready(s); await s.shot(); } },
   { name: 'terminal-colours', state: open, sessions, terminal: colours, async run(s) { await ready(s); await s.shot(); } },
   {
     name: 'terminal-full-access',
-    state: base({ view: 'terminal', permissionMode: 'bypassPermissions' }),
+    state: { ...withChat(fixedDates), permissionMode: 'bypassPermissions' },
     sessions,
     terminal: session,
     async run(s) {
@@ -203,13 +207,30 @@ module.exports = [
     sessions,
     answers: { termCreate: { error: 'spawn C:\\Program Files\\Meccha\\resources\\bin\\meccha.exe ENOENT <b>not markup</b>' } },
     async run(s) {
-      await s.wait(700);
+      await s.wait(300);
+      await toggle(s);
+      await s.wait(500);
       if (await s.js('document.getElementById("terminal-error").classList.contains("hidden")')) return; // the mock does not answer termCreate from the scene yet
       await s.shot('1');
       await s.click('#terminal-error summary');
       await s.shot('2-details');
     },
   },
+  {
+    // A reply is being written: only one of the two may write the session.
+    name: 'terminal-busy',
+    state: open,
+    sessions,
+    answers: { termCreate: { busy: true, error: 'Meccha is still writing here.' } },
+    async run(s) {
+      await s.wait(300);
+      await toggle(s);
+      await s.wait(400);
+      if (await s.js('document.getElementById("stage").classList.contains("in-terminal")')) throw new Error('The message box went away though the chat is still here');
+      await s.shot();
+    },
+  },
+  { name: 'terminal-home', state: base(), sessions, terminal: session, async run(s) { await ready(s); await s.shot(); } },
   {
     name: 'terminal-folders',
     state: open,
@@ -221,7 +242,8 @@ module.exports = [
       await s.wait(100);
       await s.js(`window.__meccha.openWorkspace('C:\\\\code\\\\harbor-site')`);
       await s.wait(400);
-      await s.js(`window.__meccha.openWorkspace('C:\\\\code\\\\atlas')`);
+      if (await s.js('!document.getElementById("terminal-drawer").classList.contains("hidden")')) throw new Error('The drawer of one chat is open in another');
+      await s.js(`window.__meccha.openChat('x1')`);
       await s.wait(300);
       const text = await s.js('window.__meccha.terminal.activeTerminalText()');
       if (!text.includes('still here')) throw new Error('The terminal of the first folder lost its text');
