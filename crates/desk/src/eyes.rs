@@ -158,16 +158,44 @@ pub fn find(p: &Picture, want: Range, area: Rect, gap: i32, least: usize) -> Vec
     find_by(p, |c| want.holds(c), area, gap, least)
 }
 
-/// Where pixels are that pass.
+/// Where pixels are that pass. A long line and what stands on it are apart,
+/// also in one color: the ground stays while the others come along it.
 pub fn find_by(p: &Picture, passes: impl Fn(&[u8]) -> bool, area: Rect, gap: i32, least: usize) -> Vec<Found> {
     let area = area.meet(&whole(p));
     let w = p.w as usize;
-    let mut out = places(area, gap, |x, y| {
+    let fits = |x: i32, y: i32| {
         let at = (y as usize * w + x as usize) * 3;
         passes(&p.rgb[at..at + 3])
-    });
+    };
+    let mut out = places(area, gap, fits);
+    let lines: Vec<Rect> = out.iter().filter(|f| f.rect.w.max(f.rect.h) * 3 >= area.w.max(area.h)).flat_map(|f| lines(&f.rect, fits)).collect();
+    if !lines.is_empty() {
+        out = places(area, gap, |x, y| fits(x, y) && !lines.iter().any(|l| l.holds(x, y)));
+        out.extend(lines.iter().map(|l| Found { rect: *l, n: (l.y..l.y + l.h).flat_map(|y| (l.x..l.x + l.w).map(move |x| (x, y))).filter(|(x, y)| fits(*x, *y)).count() }));
+        out.sort_by_key(|f| std::cmp::Reverse(f.n));
+    }
     out.retain(|f| f.n >= least);
     out
+}
+
+/// The thin lines that go through a shape from end to end. None where it is
+/// nothing but a line, or no part of it is thin for its length.
+fn lines(r: &Rect, fits: impl Fn(i32, i32) -> bool) -> Vec<Rect> {
+    let across = r.w >= r.h;
+    let (long, deep) = if across { (r.w, r.h) } else { (r.h, r.w) };
+    let on = |k: i32| (0..long).filter(|i| if across { fits(r.x + i, r.y + k) } else { fits(r.x + k, r.y + i) }).count() as i32 * 5 >= long * 3;
+    let mut bands: Vec<(i32, i32)> = Vec::new();
+    for k in (0..deep).filter(|k| on(*k)) {
+        match bands.last_mut() {
+            Some(b) if b.0 + b.1 == k => b.1 += 1,
+            _ => bands.push((k, 1)),
+        }
+    }
+    let thick: i32 = bands.iter().map(|b| b.1).sum();
+    if thick == deep || thick * 12 > long {
+        return Vec::new();
+    }
+    bands.into_iter().map(|(k, d)| if across { Rect::new(r.x, r.y + k, r.w, d) } else { Rect::new(r.x + k, r.y, d, r.h) }).collect()
 }
 
 fn differs(a: &[u8], b: &[u8]) -> bool {
@@ -347,6 +375,25 @@ mod tests {
         assert_eq!(find(&p, Range::near([245, 5, 15], 20), Rect::new(90, 40, 50, 50), 0, 1).len(), 1);
         assert_eq!(find(&p, Range::near([245, 5, 15], 20), whole(&p), 0, 100).len(), 1);
         assert_eq!((color("#0af"), color("ff8000"), color("#12"), color("#äöü")), (Some([0, 170, 255]), Some([255, 128, 0]), None, None));
+    }
+
+    #[test]
+    fn a_line_and_what_stands_on_it_are_apart() {
+        let grey = [83, 83, 83];
+        let seen = |all: &[Rect]| {
+            let mut p = Picture::new(600, 80);
+            all.iter().for_each(|r| paint(&mut p, *r, grey));
+            find(&p, Range::near(grey, 28), whole(&p), 2, 12).into_iter().map(|f| f.rect).collect::<Vec<_>>()
+        };
+        let (ground, stone, far) = (Rect::new(0, 50, 540, 2), Rect::new(300, 14, 18, 34), Rect::new(560, 14, 18, 34));
+        assert_eq!(seen(&[ground, stone, far]), [ground, stone, far]);
+        // It may stand before the line and reach below it.
+        assert_eq!(seen(&[ground, Rect::new(300, 24, 18, 34)]), [ground, Rect::new(300, 24, 18, 34)]);
+        let wall = Rect::new(20, 0, 3, 80);
+        assert_eq!(seen(&[wall, stone]), [stone, wall]);
+        // A line alone is one thing, and so is a shape with a broad foot.
+        assert_eq!(seen(&[ground]), [ground]);
+        assert_eq!(seen(&[Rect::new(100, 20, 20, 30), Rect::new(60, 50, 100, 10)]), [Rect::new(60, 20, 100, 40)]);
     }
 
     #[test]

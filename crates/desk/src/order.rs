@@ -1259,6 +1259,11 @@ impl Order {
                 out.push_str("none in sight");
             } else {
                 out.push_str(&format!("{} in sight, none that moves", n.all.len()));
+                // What it takes for one, where none has ever come.
+                if let Some(i) = n.all.iter().max_by_key(|i| i.at.n).filter(|_| c.came == 0) {
+                    let ((x, y), r) = (i.at.rect.center(), i.at.rect);
+                    out.push_str(&format!(" (the largest at {x}, {y}, {}x{})", r.w, r.h));
+                }
             }
             if c.came > 0 {
                 let met: String = c.met.iter().map(|(name, k)| format!(", {k} went at {name}")).collect();
@@ -1395,6 +1400,22 @@ mod tests {
 
     fn catches(code: &str) -> Order {
         order(json!({"see": {"basket": "green", "fish*": "orange", "stone*": "grey"}, "code": code})).unwrap()
+    }
+
+    // The ground has the color of what comes along it, and touches it.
+    #[test]
+    fn what_comes_along_a_line_of_its_own_color_is_followed() {
+        let o = catches("const n = first(stone, basket); if (due(n)) log('due')");
+        for i in 0..40 {
+            let mut p = Picture::new(400, 300);
+            let grey = [136, 136, 153];
+            paint(&mut p, Rect::new(0, 280, 320, 2), grey);
+            paint(&mut p, Rect::new(300 - i * 5, 244, 18, 34), grey);
+            paint(&mut p, Rect::new(20, 240, 30, 38), [0, 200, 0]);
+            assert!(o.step(p, i as f64 * 0.033).end.is_none());
+            println!("{:.2} s {}", i as f64 * 0.033, o.seen());
+        }
+        assert!(o.seen().contains("(18x34) left 15") && o.seen().contains("so far 1 came"), "{}", o.seen());
     }
 
     #[test]

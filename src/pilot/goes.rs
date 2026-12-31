@@ -99,9 +99,11 @@ fn first_order(m: &Moves, (w, h): (i32, i32), keys: &[&str], start: Option<&str>
     let [r, g, b] = one.color;
     let color = format!("#{r:02x}{g:02x}{b:02x}");
     // Whatever goes that way comes, also far slower than it was seen: many
-    // games slow down with the machine. What stands or goes back does not.
-    let comes = if across { ("vx", vx) } else { ("vy", vy) };
-    let comes = format!("it.filter(i => i.{} {} {:.0})", comes.0, if comes.1 < 0.0 { "<" } else { ">" }, comes.1 / 10.0);
+    // games slow down with the machine. What stands or goes back does not,
+    // nor do the bits of the ground that go along with it.
+    let comes = if across { ("vx", vx, "h") } else { ("vy", vy, "w") };
+    let small = quick.iter().filter(|b| like(one, b)).map(|b| if across { b.rect.h } else { b.rect.w }).min().unwrap_or(0) / 2;
+    let comes = format!("it.filter(i => i.{} {} {:.0} && i.{} > {small})", comes.0, if comes.1 < 0.0 { "<" } else { ">" }, comes.1 / 10.0, comes.2);
     let mut order = if across {
         let key = ["space", "up", "enter"].into_iter().find(|k| keys.contains(k)).or(start).unwrap_or("space");
         // Only what is still to come to it, and nothing of itself.
