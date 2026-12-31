@@ -269,7 +269,8 @@ and, when the brief names files or identifiers the code map knows, a code
 map around them (about 1k tokens). Resumed subagents get nothing extra.
 
 What one agent put down must not come back to another as a second voice
-(`works.rs`). What the same work (the session and its helpers) put down is
+(`works.rs`). The log's line that an entry was put down is in no brief:
+the entry itself is. What the same work (the session and its helpers) put down is
 never among a brief's memory hits; an entry of earlier work that says the
 same still is. A helper that searches does find it, with whose it is and
 what was run or looked at for it, for nobody should find out again what is
