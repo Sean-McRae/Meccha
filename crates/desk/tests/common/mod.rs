@@ -85,6 +85,8 @@ timed! {
     own() -> Vec<u32>;
     closed() -> Option<String>;
     release() -> ();
+    next(most: std::time::Duration) -> ();
+    rest() -> ();
 }
 
 pub struct Session(pub Hands);
@@ -126,11 +128,18 @@ impl Drop for App {
 
 /// The test window, or its twin with a name and a place of its own.
 pub fn app(twin: &[&str]) -> App {
-    let line = std::env::var("MECCHA_DESK_APP").unwrap_or_else(|_| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/examples/test_window.exe").to_string_lossy().into_owned()
-    });
+    start("MECCHA_DESK_APP", "test_window", twin)
+}
+
+/// One of the games.
+pub fn game(args: &[&str]) -> App {
+    start("MECCHA_DESK_GAME", "test_game", args)
+}
+
+fn start(named: &str, or: &str, args: &[&str]) -> App {
+    let line = std::env::var(named).unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/debug/examples/{or}.exe")).to_string_lossy().into_owned());
     let mut parts = line.split('|');
-    App(std::process::Command::new(parts.next().unwrap()).args(parts).args(twin).spawn().unwrap_or_else(|e| panic!("{line}: {e}")))
+    App(std::process::Command::new(parts.next().unwrap()).args(parts).args(args).spawn().unwrap_or_else(|e| panic!("{line}: {e}")))
 }
 
 /// Whether this is a machine nobody else works on.
