@@ -41,7 +41,7 @@ pub fn fields() -> serde_json::Map<String, Value> {
     let mut entry = json!({
         "id": {"type": "string", "description": "E3 to change it; for a new one any name, for links in this call."},
         "text": {"type": "string"},
-        "kind": {"type": "string", "description": "Any word: idea, experiment, result, source, place, rule, goal, person."},
+        "kind": {"type": "string", "description": "Any word: idea, experiment, result, source, place, rule, goal, person. Other folders find results, methods, findings, sources, rules and dead ends."},
         "state": {"type": "string", "enum": ["open", "under test", "holds", "refuted", "dormant", "struck"]},
         "why": {"type": "string"},
         "proof": {"type": "array", "items": {"type": "object"}, "description": "As in GoalUpdate: {call}, {command}, {file} or {url, quote}."}
@@ -516,7 +516,7 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
     let mut said = Vec::new();
     let looks = matches!(action.as_str(), "around" | "way" | "rests" | "against" | "ends" | "since" | "list");
     match action.as_str() {
-        "list" => return Ok(look::list(&super::all_from(&root, &here), ctx.state.brain.brain().map(|b| b.about.id.clone()).as_deref())),
+        "list" => return Ok(listed(&root, &here, ctx.state.brain.brain().map(|b| b.about.id.clone()).as_deref())),
         "rename" | "merge" | "close" | "beside" | "begin" | "here" | "everywhere" if ctx.depth > 0 => bail!("only the main agent opens, renames, merges and closes a brain, and says who finds it"),
         "rename" => {
             let path = to_write(ctx).context("no brain is open")?;
@@ -592,14 +592,28 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
         said.push(looked(ctx, &root, &action, &name, input)?);
     }
     if said.is_empty() {
-        let brain = facts::seen(ctx).with_context(|| format!("No brain is open: give name and goal to begin one, or the name of one there is.\n{}", look::list(&super::all_from(&root, &here), None)))?;
+        let brain = facts::seen(ctx).with_context(|| format!("No brain is open: give name and goal to begin one, or the name of one there is.\n{}", listed(&root, &here, None)))?;
         said.push(opened(&brain));
     }
     Ok(said.join("\n\n"))
 }
 
 fn unknown(root: &Path, name: &str, here: &Path) -> String {
-    format!("there is no brain “{name}”. Those there are:\n{}", look::list(&super::all_from(root, here), None))
+    format!("there is no brain “{name}”. Those there are:\n{}", listed(root, here, None))
+}
+
+/// The brains by name and goal. One of work elsewhere that learned nothing for
+/// others is counted, not named: its goal may be about a person.
+fn listed(root: &Path, here: &Path, open: Option<&str>) -> String {
+    let folder = here.display().to_string();
+    let named = |b: &Arc<Brain>| open == Some(b.about.id.as_str()) || b.about.folders.contains(&folder) || b.live().any(|i| learned(&b.entries[i]));
+    let (named, others): (Vec<_>, Vec<_>) = super::all_from(root, here).into_iter().filter(|b| b.about.into.is_empty()).partition(named);
+    let list = look::list(&named, open);
+    if others.is_empty() {
+        return list;
+    }
+    let list = if named.is_empty() { String::new() } else { format!("{list}\n") };
+    format!("{list}Not named here, because they learned nothing for other work yet: {} from other folders. The exact name opens one.", others.len())
 }
 
 /// The whole of a small brain, of a large one what counts most.

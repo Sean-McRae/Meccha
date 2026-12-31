@@ -922,3 +922,18 @@ fn a_request_is_close_to_a_goal_when_most_of_the_shorter_is_in_the_other() {
     let engine = about("Chess engine", "Write a chess engine that beats level 1800");
     assert!(!tool::near(&engine, "write a letter to the car dealer, the engine is broken and the level of oil is low"));
 }
+
+#[test]
+fn a_brain_that_learned_nothing_for_others_is_counted_elsewhere_and_not_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = context(dir.path());
+    use_brain(&home, json!({"name": "Offer", "goal": "An offer for the garden of Mrs. Vance", "text": "She likes roses", "kind": "person"}));
+    let there = elsewhere(dir.path(), "there");
+    for told in [use_brain(&there, json!({"do": "list"})), refused(&there, json!({"name": "Sofa"}))] {
+        assert!(!told.contains("Vance") && !told.contains("“Offer”") && told.contains("1 from other folders"), "{told}");
+    }
+    assert!(use_brain(&home, json!({"do": "list"})).contains("Vance"));
+    // Asked for by its name it opens, and is named from then on.
+    assert!(use_brain(&there, json!({"name": "Offer"})).contains("roses"));
+    assert!(use_brain(&there, json!({"do": "list"})).contains("“Offer” (open now)"));
+}
