@@ -720,6 +720,12 @@ const LIVE_LINES = {
     // What Meccha looks up beside its steps belongs to the reply.
     const holder = tool || msg;
     if (!holder || !event.id) return;
+    // Its first line can come before the step does: then it moves there, and is not there twice.
+    const early = tool && msg && (msg.web || []).find((it) => it.id === event.id);
+    if (early) {
+      msg.web = msg.web.filter((it) => it !== early);
+      tool.web = [...(tool.web || []), early];
+    }
     const agent = !own && event.agent_id ? chat.live.agents.find((a) => a.id === event.agent_id) : null;
     holder.web = webWith(holder.web || [], event, !own && event.agent_id ? { agentId: event.agent_id, helper: (agent && agent.description) || 'A helper' } : {});
     emit('web', { chatId: chat.id, msg, toolId: tool ? tool.id : null });

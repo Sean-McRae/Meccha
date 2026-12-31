@@ -369,14 +369,16 @@ function killGroups(pid) {
   }
 }
 
+const taskkill = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`;
+const wholeTree = (proc) => ['/pid', String(proc.pid), '/T', '/F'];
+
 function killTree(proc) {
   if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
   if (process.platform !== 'win32') {
     killGroups(proc.pid);
     return;
   }
-  const taskkill = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`;
-  spawn(taskkill, ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {
+  spawn(taskkill, wholeTree(proc), { windowsHide: true, stdio: 'ignore' }).on('error', () => {
     try { proc.kill(); } catch {}
   });
 }
@@ -845,7 +847,12 @@ module.exports = {
   working: () => [...sessions.values()].filter((s) => !s.closing && !s.quiet && working(s)).length,
   running: () => sessions.size,
   /** For the playtest: the process of a chat is gone from one moment to the next. */
-  breakDown: (chat) => { killTree(sessions.get(chat).proc); },
+  breakDown: (chat) => {
+    const { proc } = sessions.get(chat);
+    // Windows takes its time with it, and the program would go on meanwhile.
+    if (process.platform === 'win32') spawnSync(taskkill, wholeTree(proc), { windowsHide: true, stdio: 'ignore' });
+    else killTree(proc);
+  },
   /** Nothing is started any more: the app ends. */
   end: () => { ending = true; },
   useStandIn: (program) => { standIn = program; },
