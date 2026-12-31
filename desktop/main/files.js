@@ -146,6 +146,28 @@ async function saveImage({ bytes, type }) {
 }
 
 const thumbs = new Map(); // `path size mtime` -> dataUrl
+const SYSTEM_WAIT = 2000;
+let systemDraws = process.platform !== 'linux';
+
+/**
+ * The system's own thumbnail, or null. macOS and Windows ask another program
+ * for it, and that may never answer: then the app draws them all itself.
+ */
+async function systemThumbnail(file, wanted) {
+  if (!systemDraws) return null;
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      systemDraws = false;
+      resolve(null);
+    }, SYSTEM_WAIT);
+  });
+  try {
+    return await Promise.race([nativeImage.createThumbnailFromPath(file, { width: wanted, height: wanted }).catch(() => null), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function thumbnail({ path: file, size }) {
   const wanted = Math.min(1024, Math.max(16, Math.round(Number(size)) || 96));
@@ -162,8 +184,7 @@ async function thumbnail({ path: file, size }) {
         url = `data:image/${mime};base64,${(await fs.promises.readFile(file)).toString('base64')}`;
       } else {
         // The system's own thumbnails are quickest, where there are any.
-        let image = null;
-        if (process.platform !== 'linux') image = await nativeImage.createThumbnailFromPath(file, { width: wanted, height: wanted }).catch(() => null);
+        let image = await systemThumbnail(file, wanted);
         if ((!image || image.isEmpty()) && stat.size < MAX_IMAGE) {
           image = nativeImage.createFromPath(file);
           const { width, height } = image.getSize();
@@ -277,4 +298,4 @@ function installFiles() {
   handle('git:info', gitInfo);
 }
 
-module.exports = { installFiles, searchFiles, openFile, opensSafely, isBundle };
+module.exports = { installFiles, searchFiles, thumbnail, openFile, opensSafely, isBundle };
