@@ -666,7 +666,7 @@ impl Page for MemoryPage<'_> {
                     self.notice = match commands::adopt_skill(self.agent, &name) {
                         Ok(_) => {
                             self.done.push(format!("Took up the skill {name}"));
-                            format!("{name} is a skill of this project now, from the next session")
+                            format!("{name} is a skill of this project now")
                         }
                         Err(err) => format!("{err:#}"),
                     };

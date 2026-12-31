@@ -339,6 +339,9 @@ pub struct Agent {
     /// Those of [`loaded_tools::LATE`] in the list the server has read; none
     /// before the first request and after the history was rewritten.
     late_listed: Option<HashSet<String>>,
+    /// The changes to what there is that its prompt has in it already (see
+    /// `abilities::news`).
+    knows_since: u64,
     pub prompter: Arc<dyn Prompter>,
     pub interactive: bool,
     pub depth: usize,
@@ -1032,6 +1035,8 @@ impl Agent {
             }
         }
         let listed_tools = state.loaded_tools.lock().unwrap().clone();
+        // A helper's prompt was made this moment, with all there is.
+        let knows_since = runtime.abilities.changes();
         Self {
             runtime,
             state,
@@ -1044,6 +1049,7 @@ impl Agent {
             asked_at: None,
             listed_tools,
             late_listed: None,
+            knows_since: if depth == 0 { 0 } else { knows_since },
             prompter,
             interactive,
             depth,
@@ -1138,6 +1144,10 @@ impl Agent {
         };
         let mut all: Vec<ToolDef> = crate::tools::builtin_tools().iter().filter(|def| offered(def)).cloned().collect();
         all.extend(self.runtime.mcp.tool_defs().into_iter().filter(|def| offered(def)));
+        // One in the list that was sent stays in it when its server is gone:
+        // a list that changes is read anew, and the call says why it fails.
+        let stays = |def: &ToolDef| self.late_listed.as_ref().is_some_and(|listed| listed.contains(&def.name));
+        all.extend(self.runtime.mcp.past_defs().into_iter().filter(|def| stays(def) && offered(def)));
         let mut profile = crate::tools::registry::profile_for(&self.runtime.loaded.settings.tools, &self.runtime.provider.models, &self.model);
         // In a small window it waits with the others: it is a long one.
         let look = crate::first_look::TOOL;
@@ -1232,6 +1242,9 @@ impl Agent {
         if spent.is_some() && !helpers.is_empty() {
             let names: Vec<&str> = helpers.iter().map(|(_, what)| what.as_str()).collect();
             body.push_str(&format!("\nHelpers still at work: {}", names.join(", ")));
+        }
+        if let Some(came) = crate::abilities::news(&self.runtime, self.knows_since, &|tool| self.may_use(tool), self.window()) {
+            body.push_str(&format!("\n\n{came}"));
         }
         if self.outputs_go_soon {
             body.push_str(OUTPUTS_GO_SOON);
@@ -2637,8 +2650,9 @@ impl Agent {
         let mut input = original_input.clone();
         // By its own name from here on: rules and hooks go by it.
         if name == "Agent" {
+            let kinds = self.runtime.kinds();
             for key in ["subagent_type", "subagentType"] {
-                if let Some((named, _)) = input.get(key).and_then(Value::as_str).and_then(|t| agent_named(&self.runtime.agents, t)) {
+                if let Some((named, _)) = input.get(key).and_then(Value::as_str).and_then(|t| agent_named(&kinds, t)) {
                     input[key] = json!(named);
                 }
             }
@@ -2684,7 +2698,8 @@ impl Agent {
             .or_else(|| (!self.may_use(name)).then(|| format!("{name} is not a tool you can use here. Call one of the tools in your tool list.")))
             .or_else(|| {
                 let kind = ["subagent_type", "subagentType"].iter().find_map(|key| input.get(*key)).and_then(Value::as_str).filter(|_| name == "Agent")?;
-                agent_named(&self.runtime.agents, kind).is_none().then(|| no_such_agent(&self.runtime.agents, kind))
+                let kinds = self.runtime.kinds();
+                agent_named(&kinds, kind).is_none().then(|| no_such_agent(&kinds, kind))
             })
             .or_else(|| invalid_tool_input(name, &input).map(|problem| format!("Invalid input for {name}: {problem}. Fix the arguments and call it again.")));
         let refused = match refused {
@@ -4369,7 +4384,7 @@ impl Agent {
             effective_prompt = format!("{effective_prompt}\n\n{}", crate::sessions::RESUMED_NOTE);
         }
         // What is installed may be another set than the one it worked with.
-        let skills = if self.depth == 0 && self.asked_at.is_none() && self.session.is_some() { crate::skill_list::changed(&self.session_dir, &self.runtime.loaded) } else { None };
+        let skills = if self.depth == 0 && self.asked_at.is_none() && self.session.is_some() { crate::skill_list::changed(&self.session_dir, &self.runtime.now()) } else { None };
         let mut user_message = Message::from_person(effective_prompt, said.as_str());
         if !left.is_empty() {
             user_message.content.push(Block::Text { text: format!("<background_commands>\nCommands the earlier run of this session had in the background:\n{}\n</background_commands>", left.join("\n")) });
@@ -4733,6 +4748,7 @@ impl Agent {
                     self.push_harness_message(tx, text);
                 }
             }
+            crate::abilities::look_again(&self.runtime);
             self.meet_late_tools(tx);
             if let Some(more) = workspace.as_mut().filter(|_| turns > 0).and_then(|w| w.late()) {
                 self.push_harness_message(tx, more);
@@ -6870,7 +6886,7 @@ fn subagent_system_prompt(
     // What it can open it has to know of.
     let has = |list: &[String]| list.iter().any(|t| t == "Skill" || t.starts_with("Skill("));
     if def.tools.as_deref().is_none_or(has) && !def.disallowed_tools.iter().any(|t| t == "Skill") {
-        prompt.push_str(&crate::skill_list::fit(&crate::skill_list::section(&runtime.loaded, &runtime.cwd), runtime.context_window));
+        prompt.push_str(&crate::skill_list::fit(&crate::skill_list::section(&runtime.now(), &runtime.cwd), runtime.context_window));
     }
     // Per-agent persistent memory file.
     if def.memory {
@@ -7380,8 +7396,9 @@ async fn run_subagent_inner(
         .map(str::to_string)
         .or_else(|| saved_meta.as_ref().map(|meta| meta.agent_type.clone()))
         .unwrap_or_else(|| "general-purpose".to_string());
-    let Some((agent_type, def)) = agent_named(&ctx.runtime.agents, &agent_type).map(|(name, def)| (name.clone(), def.clone())) else {
-        return Err(anyhow!(no_such_agent(&ctx.runtime.agents, &agent_type)));
+    let kinds = ctx.runtime.kinds();
+    let Some((agent_type, def)) = agent_named(&kinds, &agent_type).map(|(name, def)| (name.clone(), def.clone())) else {
+        return Err(anyhow!(no_such_agent(&kinds, &agent_type)));
     };
     let parent_mode = ctx.permissions.current_mode();
     let child_mode = subagent_mode(parent_mode, def.permission_mode);

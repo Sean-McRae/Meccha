@@ -122,8 +122,8 @@ async fn what_is_installed_meanwhile_opens_by_its_plugin_and_the_model_hears_of_
     install(&ctx, &from).await;
     let (well, text) = open(&ctx, "games").await;
     assert!(well && text.contains("- look: What look is for") && text.contains("- light: "), "{text}");
-    let told = crate::plugins::came(&ctx.runtime, &["games".to_string()]);
-    assert!(told.contains("- games: ") && told.contains("game-making, light, look") && told.contains("Skill tool"), "{told}");
+    let told = crate::abilities::news(&ctx.runtime, 0, &|_| true, 200_000).unwrap();
+    assert!(told.contains("\n- games (plugin): ") && told.contains("\n  - light: What light is for\n") && told.contains("Skill tool"), "{told}");
     // The list and the search say that it is here and how it is used.
     for (action, query) in [("list", ""), ("find", "game making look"), ("find", "")] {
         let done = execute_tool(&ctx, "Plugins", &json!({"action": action, "query": query})).await;

@@ -213,9 +213,8 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
             subcommands: builtin_subcommands(name.split_whitespace().next().unwrap_or("")),
         })
         .collect();
-    let mut custom: Vec<SlashEntry> = agent
-        .runtime
-        .loaded
+    let now = agent.runtime.now();
+    let mut custom: Vec<SlashEntry> = now
         .commands
         .values()
         .map(|command| SlashEntry {
@@ -231,9 +230,7 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
         .collect();
     custom.sort_by(|a, b| a.name.cmp(&b.name));
     entries.extend(custom);
-    let mut skills: Vec<SlashEntry> = agent
-        .runtime
-        .loaded
+    let mut skills: Vec<SlashEntry> = now
         .skills
         .values()
         .filter(|skill| skill.user_invocable)

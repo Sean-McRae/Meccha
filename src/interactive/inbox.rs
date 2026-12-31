@@ -632,7 +632,7 @@ async fn reply(agent: &mut Agent, store: &talk::Store, id: MsgId, text: &str, ve
 
 fn post(agent: &mut Agent, store: &talk::Store, name: &str, text: &str, color: bool) -> Result<()> {
     if store.identity(name).is_none() {
-        match agent.runtime.agents.get(name) {
+        match agent.runtime.kinds().get(name) {
             Some(def) => {
                 let mut ident = talk::Identity::agent(name, &def.description, talk::YOU);
                 ident.specialist = def.name.clone();

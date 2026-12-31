@@ -160,8 +160,8 @@ fn post(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
     let mut batch = Vec::new();
     for item in items {
         let task = board::NewTask::from_value(item)?;
-        if !task.specialist.is_empty() && !ctx.runtime.agents.contains_key(&task.specialist) && !dispatch::maintenance_roles().iter().any(|r| r.name == task.specialist) {
-            let names: Vec<String> = ctx.runtime.agents.keys().cloned().collect();
+        if !task.specialist.is_empty() && !ctx.runtime.kinds().contains_key(&task.specialist) && !dispatch::maintenance_roles().iter().any(|r| r.name == task.specialist) {
+            let names: Vec<String> = ctx.runtime.kinds().into_keys().collect();
             bail!("task \"{}\" names specialist '{}', which is not defined (available: {})", task.title, task.specialist, names.join(", "));
         }
         batch.push(task);

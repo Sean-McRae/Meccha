@@ -7,7 +7,7 @@
 //! harness verified). With no such outcome nothing is proposed. Adopting a
 //! proposal (`/memory adopt <name>`, or Memory action=adopt_skill for the
 //! main agent when the proposal is trusted) moves it to `.meccha/skills/`,
-//! where it loads from the next session.
+//! where it is in use at once (`abilities::take_up`).
 //!
 //! Each use of a skill is an episode (`skill`). A learned skill nobody has
 //! used for `memory.skillDormantSessions` (10) sessions leaves the skill
@@ -123,8 +123,7 @@ pub fn pending(cwd: &Path) -> Vec<Pending> {
     out
 }
 
-/// Adopt a proposal: it moves to `.meccha/skills/<name>/` (loads from the
-/// next session). `by_user` may adopt an untrusted proposal; an agent may
+/// Adopt a proposal: it moves to `.meccha/skills/<name>/`. `by_user` may adopt an untrusted proposal; an agent may
 /// not.
 pub fn adopt(cwd: &Path, name: &str, by_user: bool) -> Result<PathBuf> {
     let name = crate::evolve::sanitize_skill_name(name);

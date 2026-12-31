@@ -125,7 +125,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: "Plugins",
-        summary: "add a capability that is missing here: find and install plugins, skills and tool servers for programs (3D, game engines, video, sound and more)",
+        summary: "add a capability that is missing here: find and install plugins, skills and tool servers for programs (3D, game engines, video, sound and more), or connect a tool server you wrote yourself",
         def: crate::plugins::tool_def,
         run: crate::plugins::run,
         access: crate::plugins::access,
@@ -713,13 +713,27 @@ pub fn catalog(ctx: &ToolContext) -> Vec<ToolDef> {
     all
 }
 
-/// Rank `catalog` against a ToolSearch query: `select:A,B` picks by exact
-/// name; other words score by name (high) and description (low) matches.
-/// Returns at most `max_results`, best first.
+/// The native tools that wait behind ToolSearch, each with what it is for.
+pub fn waiting(ctx: &ToolContext) -> Vec<(String, String)> {
+    let profile = profile_for(settings(ctx), &ctx.runtime.provider.models, &ctx.runtime.model);
+    let spec = &ctx.runtime.plan.tier.spec;
+    super::builtin_tools().iter().filter(|d| profile.offered(&d.name) && profile.deferred(d, spec, 0)).map(|d| (d.name.clone(), catalog_line(d))).collect()
+}
+
+/// Rank `catalog` against a ToolSearch query: `select:A,B` gives those by
+/// exact name, all of them and no others; other words score by name (high)
+/// and description (low) matches, at most `max_results`, best first.
 pub fn search(catalog: Vec<ToolDef>, query: &str, max_results: usize) -> Vec<ToolDef> {
     let query = query.trim();
     let lower = query.to_ascii_lowercase();
     let direct: Vec<&str> = query.strip_prefix("select:").map(|rest| rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+    // Asked for by name, those come and no others: "select" and "computer"
+    // are words of many tools.
+    let named: Vec<ToolDef> = catalog.iter().filter(|def| direct.iter().any(|want| want.eq_ignore_ascii_case(&def.name))).cloned().collect();
+    if !named.is_empty() {
+        return named;
+    }
+    let lower = lower.trim_start_matches("select:").to_string();
     let terms: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').filter(|s| !s.is_empty()).collect();
     // The catalog's line says in plain words what a tool is for.
     let texts: Vec<(String, String)> = catalog.iter().map(|def| (def.name.to_ascii_lowercase(), format!("{} {}", catalog_line(def), def.description).to_ascii_lowercase())).collect();
@@ -737,9 +751,6 @@ pub fn search(catalog: Vec<ToolDef>, query: &str, max_results: usize) -> Vec<Too
     let mut scored: Vec<(f64, ToolDef)> = Vec::new();
     for (def, (name, description)) in catalog.into_iter().zip(&texts) {
         let mut score = 0.0;
-        if direct.iter().any(|want| *want == def.name || want.eq_ignore_ascii_case(&def.name)) {
-            score += 1000.0;
-        }
         if *name == lower {
             score += 500.0;
         }

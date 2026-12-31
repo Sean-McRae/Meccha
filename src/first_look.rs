@@ -108,11 +108,11 @@ Reply with only JSON:
 /// Asked with the first list in sight: a model that has just named what came
 /// to mind first sees what is missing from it, part by part.
 const MORE: &str = "You are the best there is in the field of the request below. An able colleague listed what will set the result apart. Go through the finished work in your mind part by part, near and far, at rest and in motion (or, for something found out, step by step), and say what is still missing: what the real thing or the best one does there, that nobody would get from this list. Name each by the exact term the field uses. Reply with only JSON: {\"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"a few search words for how it is done\"}]}";
-/// Where skills are installed, the form asks for them like for the rest: what
-/// only stands beside the form is left out of a short answer.
+/// The form asks for what is ready here like for the rest: what only stands
+/// beside the form is left out of a short answer.
 const PAIRS: &str = "\"hard\": false, \"skills\": [{\"skill\": \"its name\", \"for\": \"the part of the work it is for\"}]";
 /// Added to [`SYSTEM`] then, with their list.
-const PAIR: &str = "Skills are installed here: each tells whoever does the work how experts do one kind of it, step by step. Say which of them this request needs, by what has to be done, not by the subject alone. \"skills\" in the JSON: each by its name, with the part of the work it is \"for\" in the words whoever is at that part would use, in the order the work gets to them. One is enough for a part. \"skills\": [] when none of them teaches what has to be done, which is so for most requests.\nThe installed skills:\n";
+const PAIR: &str = "This is ready here for whoever does the work: skills, each of which tells how experts do one kind of work, step by step, and tools and tool servers they have at hand. Say what of it this request needs, by what has to be done, not by the subject alone. \"skills\" in the JSON: each by its name, of whatever kind it is, with the part of the work it is \"for\" in the words whoever is at that part would use, in the order the work gets to them. One is enough for a part. \"skills\": [] when nothing of it helps with what has to be done, which is so for most requests.\nWhat is ready:\n";
 /// The same where the web may not be asked without the person's word.
 const PAIR_ONLY: &str = "Somebody is about to do the request below. Reply with only JSON: {\"hard\": false}. Answer right away: they are waiting.";
 const CHOOSE: &str = "The numbered sheets (A, B, C) show pictures found for a request, and under them are the pages the searches named. Say which pictures are the very thing the result will be held against, in its own original form: finished pieces by whoever makes them best, as many of one kind as there are.
@@ -1758,8 +1758,8 @@ fn pair(ctx: &ToolContext, board: &Board, value: &Value, begun: &mut Begun) {
         if name.is_empty() {
             continue;
         }
-        if let Some(skill) = ctx.runtime.find_skill(&name).filter(|s| !s.builtin) {
-            crate::skill_due::add(ctx, skill.name, part);
+        if let Some(name) = ctx.runtime.find_skill(&name).map(|s| s.name).or_else(|| crate::skill_list::tool_named(ctx, &name)) {
+            crate::skill_due::add(ctx, name, part);
             board.change(|s| s.paired = true);
         }
     }
@@ -1956,27 +1956,28 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
             all.insert_str(0, &text);
         }
     }
-    // Which installed skill is for which part of the work is chosen before
-    // it: whoever is at work does not stop to fetch one. The list stands at
-    // the end of what is the same every time.
-    let installed = crate::skill_list::installed(&ctx.runtime.loaded, &ctx.cwd, window);
+    // What of all there is is for which part of the work is chosen before it:
+    // whoever is at work does not stop to fetch it. The list stands at the
+    // end of what is the same every time, what depends on the request with it.
+    let ready = crate::skill_list::ready(ctx, prompt, window);
     crate::pace::mark("skills");
-    if let Some(list) = &installed {
-        what.system = format!("{}\n\n{PAIR}{list}", if web { SYSTEM } else { PAIR_ONLY }.replacen("\"hard\": false", PAIRS, 1));
+    what.system = format!("{}\n\n{PAIR}{}", if web { SYSTEM } else { PAIR_ONLY }.replacen("\"hard\": false", PAIRS, 1), ready.all);
+    if let Some(Block::Text { text: all }) = what.messages.last_mut().and_then(|m| m.content.last_mut()).filter(|_| !ready.near.is_empty()) {
+        all.insert_str(0, &format!("<ready>\nOf what is ready here, more about what has words of the request; the list has the rest.\n{}</ready>\n", ready.near));
     }
-    let board = Arc::new(Board::new(model, true, window, kept, !web && installed.is_none()));
+    let board = Arc::new(Board::new(model, true, window, kept, !web && !ready.added));
     let (tx, events) = unbounded_channel();
     let mut own = ctx.clone();
     own.event_tx = Some(tx);
     let mut looking = Looking { board, task: None, waiting: None, events, id: look_id(), lines: Vec::new(), prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole: None };
     if web {
-        let (shared, asked, skills) = (looking.board.clone(), prompt.to_string(), installed.is_some());
+        let (shared, asked, skills) = (looking.board.clone(), prompt.to_string(), ready.added);
         looking.task = Some(tokio::spawn(async move {
             run(&own, &shared, &asked, What::Ask { question: what, skills }, Some(method)).await;
             shared.change(|s| s.over = true);
         }));
     } else {
-        if installed.is_some() {
+        if ready.added {
             let (shared, own) = (looking.board.clone(), own.clone());
             looking.task = Some(tokio::spawn(async move {
                 let value = answered(&own, what.clone(), None).await.as_deref().and_then(object).unwrap_or_default();
@@ -1998,7 +1999,7 @@ pub const TOOL: &str = "LookUp";
 /// Goes with a request the agent itself decides about, as the last thing it
 /// reads: a model that feels sure does not look, unless it has just been asked
 /// whether it should.
-pub const DECIDE: &str = "<before_you_start>\nDecide first: does this rest on something out in the world that you have not opened in this session (a real thing it has to look, sound or work like, the best work of its kind, facts that may have changed, what is known or disputed)? What you remember of it is a guess that feels like knowledge. If so, or if the person says how long this may take, your first step is LookUp, before a word to them. If an installed skill is for this kind of work, open it in the same step. If all it needs is here, go straight on.\n</before_you_start>";
+pub const DECIDE: &str = "<before_you_start>\nDecide first: does this rest on something out in the world that you have not opened in this session (a real thing it has to look, sound or work like, the best work of its kind, facts that may have changed, what is known or disputed)? What you remember of it is a guess that feels like knowledge. If so, or if the person says how long this may take, your first step is LookUp, before a word to them. If a skill or a tool that waits behind ToolSearch is for this kind of work, open it in the same step. If all it needs is here, go straight on.\n</before_you_start>";
 
 pub fn tool_def() -> ToolDef {
     let rests_on = SYSTEM.split_once("Look up the real thing the result will be held against:\n").and_then(|(_, rest)| rest.split_once("\n\nReply with only JSON")).map_or("", |(text, _)| text);
@@ -3012,7 +3013,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_skills_are_open_before_the_work() {
         let dir = tempfile::tempdir().unwrap();
-        let pairs = [("no-such-skill", "the wires"), ("lamp-frame", "bending the frame"), ("lamp-finish", "varnish and polish"), ("expert", "tassel")];
+        let pairs = [("no-such-skill", "the wires"), ("lamp-frame", "bending the frame"), ("lamp-finish", "varnish and polish"), ("paint", "the shade"), ("expert", "tassel")];
         let (server, _ctx, mut look) = with_skills(dir.path(), LARGE - 1, crate::mock_server::Reply::Text("{}".into()), &pairs).await;
         let (tx, mut seen) = unbounded_channel();
         let tx = Some(tx);
@@ -3024,12 +3025,14 @@ pub(crate) mod tests {
         while let Ok(event) = seen.try_recv() {
             if let AgentEvent::Notice(text) = event { lines.push(text) }
         }
-        assert_eq!(lines, ["Opened the skill lamp-frame for this part of the work: bending the frame", "Opened the skill lamp-finish for this part of the work: varnish and polish"]);
+        assert_eq!(lines, ["Opened the skill lamp-frame for this part of the work: bending the frame", "Opened the skill lamp-finish for this part of the work: varnish and polish", "Got Paint ready for this part of the work: the shade", "Opened the skill expert for this part of the work: tassel"]);
+        assert!(opening.contains("The tool Paint is there for this part of the work: the shade.") && opening.contains("## Paint"), "{opening}");
         // They count as open: a summing-up brings them back.
-        assert_eq!(crate::compaction::skills_used(&[Message::user_text(opening)]), ["lamp-frame", "lamp-finish"]);
+        assert_eq!(crate::compaction::skills_used(&[Message::user_text(opening)]), ["lamp-frame", "lamp-finish", "expert"]);
         // Asked with the first question and with no other.
         for body in server.bodies.lock().unwrap().iter() {
             assert_eq!(body["system"].to_string().contains("- lamp-finish: all about lamp-finish"), asks(body) == "what", "{body}");
+            assert_eq!(body["system"].to_string().contains("- Paint (tool): make a picture"), asks(body) == "what", "{body}");
         }
 
         // What is open already is not opened again.

@@ -1510,7 +1510,7 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         crate::security::audit::record("restricted", "daemon", &cwd.display().to_string(), &loaded.restricted.join(", "));
     }
     let mcp = Arc::new(crate::mcp::McpManager::connect_all(&loaded.mcp_servers, cwd).await);
-    loaded.warnings.extend(mcp.warnings.clone());
+    loaded.warnings.extend(mcp.warnings());
     // The configured model; the record's pin is applied by the caller.
     let model = loaded.settings.model.clone().unwrap_or_else(|| resolved.config.model.clone());
     let auto_verify = loaded.settings.auto_verify.or(app.auto_verify).unwrap_or(true);
@@ -1572,6 +1572,7 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         cwd: cwd.to_path_buf(),
         config_dir: crate::config::config_dir(),
         loaded,
+        abilities: Default::default(),
         system_prompt: start.system_prompt,
         permissions,
         hooks,

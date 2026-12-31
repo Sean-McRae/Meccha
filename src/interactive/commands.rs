@@ -425,7 +425,7 @@ async fn memory_subcommand(agent: &mut Agent, line: &str, args: &str, verbose: b
                 return;
             }
             match adopt_skill(agent, rest) {
-                Ok(path) => out_ok(&format!("Adopted {} · loads next session", nice_path(&path, &cwd)), color),
+                Ok(path) => out_ok(&format!("Adopted {} · in use from now on", nice_path(&path, &cwd)), color),
                 Err(err) => out_err(&format!("Could not adopt it: {err:#}"), color),
             }
         }
@@ -510,7 +510,9 @@ fn registers_facts(root: &Path) -> Value {
 /// the file that changed in it is the one they just chose.
 pub(super) fn adopt_skill(agent: &Agent, name: &str) -> Result<PathBuf> {
     let cwd = &agent.runtime.cwd;
-    crate::security::trust::keeping(&agent.runtime.config_dir, cwd, ".meccha/skills/", || crate::memory::skills::adopt(cwd, name, true))
+    let path = crate::security::trust::keeping(&agent.runtime.config_dir, cwd, ".meccha/skills/", || crate::memory::skills::adopt(cwd, name, true))?;
+    crate::abilities::take_up(&agent.runtime, &path);
+    Ok(path)
 }
 
 /// Open a file in `$VISUAL` or `$EDITOR` (which may carry arguments) and
@@ -1178,7 +1180,9 @@ pub(crate) async fn handle_slash(
     verbose: bool,
 ) -> Result<bool> {
     let raw = line.trim().trim_start_matches('/');
-    let own = |name: &str| agent.runtime.loaded.commands.contains_key(name) || agent.runtime.loaded.skills.contains_key(name);
+    crate::abilities::look_again(&agent.runtime);
+    let now = agent.runtime.now();
+    let own = |name: &str| now.commands.contains_key(name) || now.skills.contains_key(name);
     let (cmd, args) = match raw.split_once(char::is_whitespace) {
         Some((c, rest)) => (command_named(c, own), rest.trim()),
         None => (command_named(raw, own), ""),
@@ -1190,8 +1194,7 @@ pub(crate) async fn handle_slash(
         "plan" | "research" | "spec" => !args.is_empty(),
         "exit" | "clear" | "transcript" => true,
         other => {
-            agent.runtime.loaded.commands.contains_key(other)
-                || agent.runtime.loaded.skills.contains_key(other)
+            own(other)
         }
     };
     if !runs_turn {
@@ -1443,7 +1446,7 @@ pub(crate) async fn handle_slash(
             if args.trim().is_empty() {
                 out_usage("/research <question>", color);
             } else {
-                let prompt = research_command_prompt(agent.runtime.loaded.skills.get("research"), args.trim());
+                let prompt = research_command_prompt(now.skills.get("research"), args.trim());
                 run_command_turn(agent, line, &prompt, verbose, color).await;
             }
         }
@@ -1532,11 +1535,11 @@ pub(crate) async fn handle_slash(
         "cost" => status::print_usage(agent, color),
         "memory" => memory_subcommand(agent, line, args, verbose, color).await,
         "skills" => {
-            if agent.runtime.loaded.skills.is_empty() {
+            if now.skills.is_empty() {
                 out_note("No skills · add .meccha/skills/<name>/SKILL.md or run /evolve", color);
             } else {
                 out_heading("Skills", color);
-                let mut skills: Vec<_> = agent.runtime.loaded.skills.values().collect();
+                let mut skills: Vec<_> = now.skills.values().collect();
                 skills.sort_by(|a, b| a.name.cmp(&b.name));
                 let rows: Vec<(String, String, String)> = skills
                     .iter()
@@ -1552,7 +1555,7 @@ pub(crate) async fn handle_slash(
         }
         "agents" => {
             out_heading("Subagent types", color);
-            let mut defs: Vec<_> = agent.runtime.loaded.agents.values().collect();
+            let mut defs: Vec<_> = now.agents.values().collect();
             defs.sort_by(|a, b| b.builtin.cmp(&a.builtin).then(a.name.cmp(&b.name)));
             let rows: Vec<(String, String, String)> = defs
                 .iter()
@@ -1645,12 +1648,9 @@ pub(crate) async fn handle_slash(
             }
             match crate::plugins::act(&crate::config::config_dir(), &agent.runtime.cwd.clone(), act, &ask).await {
                 Ok(mut done) => {
+                    // The model hears of it with the next message.
+                    done.notes.extend(crate::abilities::settle(&agent.runtime).await);
                     crate::plugins::as_opened(&agent.runtime, &mut done);
-                    if !done.added.is_empty() {
-                        let message = crate::provider::Message::from_meccha(crate::plugins::came(&agent.runtime, &done.added));
-                        agent.messages.push(message.clone());
-                        agent.persist_message(&message);
-                    }
                     if done.rows.is_empty() {
                         out_ok(&done.title, color);
                     } else {
@@ -2176,7 +2176,7 @@ pub(crate) async fn handle_slash(
             }
         }
         other => {
-            if let Some(command) = agent.runtime.loaded.commands.get(other).cloned() {
+            if let Some(command) = now.commands.get(other).cloned() {
                 let prompt = crate::skill_text::command(&agent.tool_context(), &command, args).await;
                 run_one_interactive_turn_with(
                     agent,
@@ -2188,7 +2188,7 @@ pub(crate) async fn handle_slash(
                     color,
                 )
                 .await;
-            } else if let Some(skill) = agent.runtime.loaded.skills.get(other).cloned() {
+            } else if let Some(skill) = now.skills.get(other).cloned() {
                 if !skill.user_invocable {
                     out_note(
                         &format!("Skill {} is model-only · ask Meccha to use it", skill.name),

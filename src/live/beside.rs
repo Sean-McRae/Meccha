@@ -72,7 +72,7 @@ pub(super) fn answer(id: &Option<String>, line: &str) -> bool {
     let raw = line.trim_start_matches('/');
     let (name, args) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
     // A command or a skill of the person's own may do anything.
-    let loaded = &seen.ctx.runtime.loaded;
+    let loaded = seen.ctx.runtime.now();
     let own = |name: &str| loaded.commands.contains_key(name) || loaded.skills.contains_key(name);
     if own(&name.to_ascii_lowercase()) || !only_looks(&crate::interactive::complete::canonical_command(name), args) {
         return false;

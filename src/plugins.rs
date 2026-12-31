@@ -181,19 +181,6 @@ pub fn as_opened(runtime: &Runtime, done: &mut Said) {
     }
 }
 
-/// What the model hears once when the person installed something while it
-/// works.
-pub fn came(runtime: &Runtime, added: &[String]) -> String {
-    let packs = crate::skill_names::packs(runtime);
-    let rows: String = added.iter().filter_map(|name| packs.iter().rev().find(|p| p.name == *name)).map(|p| {
-        let skills: Vec<String> = crate::skill_names::of(runtime, &p.name).into_iter().map(|s| s.name).collect();
-        let about = if p.description.is_empty() { format!("{}.", p.brings()) } else { p.description.clone() };
-        let open = if skills.is_empty() { String::new() } else { format!(" Its skills, each opened by its name with the Skill tool: {}. The name {} shows what each is for.", skills.join(", "), p.name) };
-        format!("- {}: {about}{open}{}\n", p.name, when(p).map(|w| format!(" {w}")).unwrap_or_default())
-    }).collect();
-    format!("<system-reminder>\nThe person has just installed, for this session too:\n{rows}</system-reminder>")
-}
-
 /// Of a list of plugins, what the model does with those that are here.
 fn how_to_open(runtime: &Runtime, rows: &mut [(String, String, String)]) {
     for (name, _, about) in rows {
@@ -225,8 +212,9 @@ fn told(one: &Installed, plugin: &Plugin) -> Vec<String> {
     out
 }
 
+/// What of a plugin is not there before Meccha starts again.
 pub fn when(plugin: &Plugin) -> Option<String> {
-    let parts: Vec<&str> = [(!plugin.servers.is_empty(), "tool servers"), (!plugin.languages.is_empty(), "language servers"), (!plugin.hooks.is_empty(), "hooks"), (!plugin.commands.is_empty(), "commands"), (!plugin.agents.is_empty(), "agents"), (plugin.bin.is_some(), "shell commands")].into_iter().filter(|(any, _)| *any).map(|(_, what)| what).collect();
+    let parts: Vec<&str> = [(!plugin.languages.is_empty(), "language servers"), (!plugin.hooks.is_empty(), "hooks")].into_iter().filter(|(any, _)| *any).map(|(_, what)| what).collect();
     (!parts.is_empty()).then(|| format!("Its {} are there from the next start; `{} -c` goes on with this session.", parts.join(", "), crate::cli_out::program_name()))
 }
 
@@ -416,7 +404,7 @@ pub async fn act(config_dir: &Path, cwd: &Path, act: Act, ask: Ask<'_>) -> Resul
         Act::Off { name } => {
             let one = on(&dir).find(&name)?;
             on(&dir).enable(&one.id(), false)?;
-            Ok(said(format!("{} is off from the next start; its files stay", one.name)))
+            Ok(said(format!("{} is off; its files stay", one.name)))
         }
         Act::Market { words } => match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             [] | ["list"] => {
@@ -457,13 +445,18 @@ pub async fn act(config_dir: &Path, cwd: &Path, act: Act, ask: Ask<'_>) -> Resul
 pub fn tool_def() -> ToolDef {
     ToolDef::new(
         "Plugins",
-        "Adds a capability that is missing here: plugins others made for coding agents, with skills, tool servers for programs (Blender, game engines, editors), agents and local models. When a task would come out clearly better with a program or a way of working you do not have, look here, and install what fits; the person need not know that it exists. find searches by what is needed; install takes a name from find, or any repository (owner/name), address or folder that has skills or a plugin, also one made for another agent; its skills are ready at once. A plugin is somebody else's work: prefer known ones, and tell the person what you added.",
+        "Adds a capability that is missing here: plugins others made for coding agents, with skills, tool servers for programs (Blender, game engines, editors), agents and local models. When a task would come out clearly better with a program or a way of working you do not have, look here, and install what fits; the person need not know that it exists. find searches by what is needed; install takes a name from find, or any repository (owner/name), address or folder that has skills or a plugin, also one made for another agent; all of it is ready at once. A plugin is somebody else's work: prefer known ones, and tell the person what you added. connect starts a tool server (MCP), one you wrote yourself or one that is ready, and gives you its tools now, or its errors to mend; after a change to its program connect it again. disconnect takes it away.",
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["find", "install", "list"]},
+                "action": {"type": "string", "enum": ["find", "install", "list", "connect", "disconnect"]},
                 "query": {"type": "string", "description": "find: what is to be done, in a few words. Empty lists all."},
-                "name": {"type": "string", "description": "install: the name, owner/name, address or folder."}
+                "name": {"type": "string", "description": "install: the name, owner/name, address or folder. connect, disconnect: the server's name."},
+                "command": {"type": "string", "description": "connect: the program that speaks MCP over its input and output, with its arguments, e.g. python3 tools/server.py"},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "connect: the arguments, where they are not in command."},
+                "env": {"type": "object", "description": "connect: values the program needs; it sees no others of yours."},
+                "url": {"type": "string", "description": "connect: the address, instead of command, of a server that runs already."},
+                "headers": {"type": "object", "description": "connect: headers the address asks for."}
             },
             "required": ["action"]
         }),
@@ -498,9 +491,6 @@ fn fitting(config_dir: &Path, names: &[String]) -> String {
             let tools = entry.raw["mcpServers"].is_object();
             line.extend([said("compatibility")].iter().filter(|c| !c.is_empty()).map(|c| format!(" It needs {c}")));
             line.extend(short_of(&entry.name, &meccha_plugins::engines(&entry.raw), !tools).into_iter().map(|l| format!(" {l}")));
-            if tools {
-                line.push_str(" Its tools are there only after Meccha is started again.");
-            }
         }
         line
     }).collect::<String>();
@@ -528,7 +518,11 @@ fn others(config_dir: &Path, found: &[(String, String, String)]) -> Option<Strin
 }
 
 pub fn access(input: &Value) -> crate::tools::registry::Access {
-    if input["action"].as_str() == Some("install") { crate::tools::registry::Access::Ask } else { crate::tools::registry::Access::ReadOnly }
+    match input["action"].as_str() {
+        Some("install") => crate::tools::registry::Access::Ask,
+        Some("connect") => crate::abilities::access(input),
+        _ => crate::tools::registry::Access::ReadOnly,
+    }
 }
 
 pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
@@ -550,7 +544,9 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
                 Act::Add { what: text("name"), yes }
             }
             "install" => return ToolOutcome::err("install takes a name."),
-            _ => return ToolOutcome::err("action is find, install or list."),
+            "connect" => return crate::abilities::connect(ctx, input).await,
+            "disconnect" => return crate::abilities::disconnect(ctx, &text("name")),
+            _ => return ToolOutcome::err("action is find, install, list, connect or disconnect."),
         };
         let ask = |title: &str, runs: &[String]| {
             let question = format!("{title}:\n{}\nInstall it?", runs.join("\n"));
@@ -560,9 +556,11 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
         let install = matches!(what, Act::Add { .. });
         let finding = matches!(&what, Act::Search { words } if !words.is_empty());
         match act(&ctx.config_dir, &ctx.cwd, what, &ask).await {
-            Ok(mut done) if install && !done.rows.is_empty() => {
+            Ok(mut done) if install => {
+                done.notes.extend(crate::abilities::settle(&ctx.runtime).await);
                 as_opened(&ctx.runtime, &mut done);
-                ToolOutcome::ok(format!("{}\nLoad a skill with the Skill tool, by its name, before you use it.", done.plain()))
+                let open = if done.rows.is_empty() { "" } else { "\nLoad a skill with the Skill tool, by its name, before you use it." };
+                ToolOutcome::ok(format!("{}{open}", done.plain()))
             }
             Ok(mut done) => {
                 how_to_open(&ctx.runtime, &mut done.rows);
@@ -622,6 +620,10 @@ mod tests {
 
         let done = act(&ctx.config_dir, dir.path(), install(true), &no).await.unwrap();
         assert!(done.title.contains("2 skills") && done.plain().contains("Makes films"), "{}", done.plain());
+        // Its server does not start, and says why; the rest is there.
+        let said = crate::abilities::settle(&ctx.runtime).await.join("\n");
+        assert!(said.starts_with("The tool server cam does not run: ") && said.contains("was not found on this computer"), "{said}");
+        assert!(ctx.runtime.kinds().contains_key("critic") && ctx.runtime.now().commands.contains_key("go"));
         // Ready in the session that installed it.
         let used = crate::tools::execute_tool(&ctx, "Skill", &json!({"skill": "film"})).await;
         assert!(!used.is_error && used.output.contains(&meccha_sys::path::shown(made.join("x.py"))), "{}", used.output);
@@ -630,7 +632,8 @@ mod tests {
         assert!(skills.iter().any(|s| s.name == "made:research") && skills.iter().all(|s| s.model.is_none()));
 
         act(&ctx.config_dir, dir.path(), Act::Off { name: "made".into() }, &no).await.unwrap();
-        assert!(ctx.runtime.find_skill("film").is_none());
+        crate::abilities::settle(&ctx.runtime).await;
+        assert!(ctx.runtime.find_skill("film").is_none() && !ctx.runtime.kinds().contains_key("critic"));
         act(&ctx.config_dir, dir.path(), Act::Remove { name: "made".into() }, &no).await.unwrap();
         assert!(made.join("skills/film/SKILL.md").is_file() && act(&ctx.config_dir, dir.path(), Act::Remove { name: "made".into() }, &no).await.is_err());
     }
@@ -667,7 +670,7 @@ mod tests {
         assert_eq!(said[0], "p needs an open window.");
         assert!(said.len() == 3 && said[1].contains("it does nothing until no-such-program-here is here") && said[2].contains("tool server cam starts with no-such-runner-here"), "{said:?}");
         let offered = fitting(dir.path(), &["mcp-for-blender".into()]);
-        assert!(offered.contains("needs a screen") && offered.contains("only after Meccha is started again"), "{offered}");
+        assert!(offered.contains("needs a screen") && !offered.contains("started again"), "{offered}");
     }
 
     #[test]
