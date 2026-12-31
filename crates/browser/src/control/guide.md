@@ -20,7 +20,7 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
   (controls and text anywhere on the page, with their index), shot {clip?: "x,y,w,h", scale?, marks?}
   (a picture: for canvas, charts, images, layout; clip + scale zooms in). Coordinates in a full shot are
   the ones mouse_click {x, y} takes.
-- Act: click, input {text, clear?}, fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
+- Act: click, input {text, clear?} (without a target: where the focus is), fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
   submit?: "Create account"} (any kind of field, in one call), select_dropdown {text} (native or custom),
   upload_file {path: one or a list} (after a click on the page's own upload button, or with target), send_keys {keys: "Enter" | "Control+a" | "Tab ArrowDown Enter"}, mouse_move (hover: menus stay open for the
   next click), mouse_drag {target, to} (sliders, canvas, cards),

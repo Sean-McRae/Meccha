@@ -6,6 +6,7 @@ use super::aim::{as_index, Picked, Want};
 use super::page::{cap, Change, Line};
 use super::watch::{change_within, Watch};
 use super::{on, Drive, Outcome};
+use crate::browser::actions::builtin::input::something_has_the_focus;
 use crate::browser::input::WINDMOUSE_ACTIONS;
 use crate::browser::traits::IndexSource;
 use crate::tools::browser::{parse_call, Call};
@@ -98,6 +99,20 @@ impl Drive<'_> {
     pub(super) fn line(&self, index: u64) -> Option<Line> {
         let t = self.inst.focused_target()?;
         self.tab(&t).seen.get(&index).cloned()
+    }
+
+    /// `input` with no field named is for what has the keyboard, as when a
+    /// person types: an editor that is only drawn has no other.
+    pub(super) async fn at_the_focus(&self, call: &mut Call) -> Result<(), String> {
+        if ["index", "frame_id", "selector"].iter().any(|k| call.params.contains_key(*k)) {
+            return Ok(());
+        }
+        let page = self.focused().await?;
+        if !something_has_the_focus(&page).await && !self.view().await?.takes_keys {
+            return Err("nothing on the page has the focus, so nothing was typed: name the field (target), or click where the text goes first".into());
+        }
+        call.params.insert("index".into(), json!(0));
+        Ok(())
     }
 
     pub(super) fn disabled(&self, call: &Call) -> bool {

@@ -73,6 +73,9 @@ async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
     let text = p["text"].as_str().unwrap_or_default().to_string();
     let clear = p["clear"].as_bool().unwrap_or(true);
     let Some(node) = element_by_index(ctx, index) else {
+        if index == 0 {
+            return type_where_the_focus_is(ctx, &text).await;
+        }
         return Ok(ActionResult::content(not_available(index)));
     };
     if let Ok(s) = session_for_node(ctx, &node).await {
@@ -127,6 +130,27 @@ async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
     }
 }
 
+/// Whether something has the keyboard, and whether that is a password field.
+const FOCUS_JS: &str = "(() => { let e = document.activeElement; while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement; \
+    return [!!e && e !== document.body && e !== document.documentElement, e?.type === 'password']; })()";
+
+/// Index 0: no element, but whatever has the keyboard.
+async fn type_where_the_focus_is(ctx: &ActionCtx, text: &str) -> BuResult<ActionResult> {
+    let (page, _) = focused_session(ctx).await?;
+    let secret = page.evaluate(FOCUS_JS).await.is_ok_and(|v| v[1] == true);
+    if secret {
+        crate::input::secret::typed(&ctx.state, text);
+    }
+    type_to_page(ctx, text).await?;
+    let said = if secret { DOTS.to_string() } else { format!("'{text}'") };
+    Ok(ActionResult::content(format!("Typed {said} where the focus was")))
+}
+
+/// Whether the page has given something the keyboard.
+pub async fn something_has_the_focus(page: &crate::session::Page) -> bool {
+    page.evaluate(FOCUS_JS).await.is_ok_and(|v| v[0] == true)
+}
+
 /// browser-use: DefaultActionWatchdog.on_TypeTextEvent
 pub async fn on_type_text(
     ctx: &ActionCtx,
@@ -166,12 +190,9 @@ pub async fn type_to_page(ctx: &ActionCtx, text: &str) -> BuResult<()> {
                 )
                 .await?;
             } else {
-                let ch = c.to_string();
-                s.send("Input.dispatchKeyEvent", json!({"type": "keyDown", "key": ch})).await?;
-                s.send("Input.dispatchKeyEvent", json!({"type": "char", "text": ch})).await?;
-                s.send("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": ch})).await?;
+                type_char(&s, c, Some(Duration::from_millis(5))).await?;
             }
-            sleep(0.010).await;
+            sleep(0.001).await;
         }
         Ok(())
     }

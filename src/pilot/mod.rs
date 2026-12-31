@@ -516,6 +516,11 @@ impl Drive<'_> {
         if let Err(e) = self.aim(&mut call, notes).await {
             return Outcome::failed(e);
         }
+        if call.action == "input" {
+            if let Err(e) = self.at_the_focus(&mut call).await {
+                return Outcome::failed(e);
+            }
+        }
         match call.action.as_str() {
             "wait" => self.wait(&call).await,
             "find_text" => self.find_text(&call).await,
