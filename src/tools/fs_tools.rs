@@ -648,7 +648,7 @@ pub fn write_file(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 
 /// Saves a file a tool made (a picture, data): the rules of Write for what
 /// may be replaced, its checkpoint, its place in what was edited.
-pub(super) fn save_made(ctx: &ToolContext, path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn save_made(ctx: &ToolContext, path: &Path, bytes: &[u8]) -> Result<(), String> {
     if path.is_dir() {
         return Err(format!("'{}' is a directory, not a file.", meccha_sys::path::shown(&path)));
     }

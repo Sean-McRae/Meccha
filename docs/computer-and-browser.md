@@ -28,6 +28,7 @@ The `Computer` tool works the programs on your desktop: screenshots, mouse and k
 
 - **Beside you.** Where a program allows it, Meccha acts in its window without your mouse or your focus, and shows its own pointer there. Where it does not, Meccha asks before it takes your mouse and says why. `"computer": {"shared_mouse": "never"}` rules that out, and `"own_cursor": false` hides its pointer.
 - **It looks before it presses.** Rows and buttons are found by name, and checked once more right before the press; if something else is there by then, nothing is pressed and the agent is told.
+- **What it saw it can show later.** Every picture of a program or a page stays in full size with the chat, so a report or a guide can show how it looked at the time: with the place marked, a small part enlarged, and tokens or names covered. How long they stay is a [setting](settings.md): 30 days after the chat was last used, 90, or until you delete them.
 - **It can listen** to what a program plays, never to your microphone.
 
 What does not work everywhere yet is under [Known limits](troubleshooting.md#known-limits). How it works inside: [Computer](design/tools.md#computer-srctoolscomputerrs-cratesdesk).

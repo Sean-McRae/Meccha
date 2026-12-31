@@ -11,6 +11,12 @@ All notable changes to Meccha, newest first.
 - In voice mode what it sees and says is spoken, when nobody else has the word. While a film can be heard it does not hear you, and says so: Stop, Esc or a written "stop watching" ends it. A voice alone does not open the camera, for it may come from a loudspeaker: one click does, or in the terminal one written word.
 - The camera needs nothing installed. Films and streams need ffmpeg; a film that is open in a window can be watched without it.
 
+### Pictures as evidence
+- **A report or a guide shows how it really looked.** Meccha keeps every picture it was shown of a program or a page, in full size, with the chat. When it writes about a fault it found an hour ago, the picture of that moment is still there, though the window is long closed.
+- **It shows where it means.** Boxes, circles, arrows, highlights, numbers for steps, labels and enlarged parts, also in a picture you give it. The original stays as it is.
+- **Tokens, names and cookies are covered for good**, in solid black, also in enlarged parts, and what else a picture file tells is left out. Meccha is told when something that looks like a key is still to be read.
+- **The pictures stay until you delete them.** If you want, they go 30 or 90 days after a chat was last used, or the oldest go when a chat has more than so many megabytes: both are off until you choose them in the settings. What a report uses never goes by itself, and only your account can read them.
+
 ## v0.25.0 (2026-12-31)
 
 ### Agent
