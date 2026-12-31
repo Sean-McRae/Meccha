@@ -35,6 +35,7 @@ let open = false;
 let signature = null;
 let drawnChat = null;
 let timer = null;
+let drawnAt = 0;
 let clock = null;
 const memory = new Map(); // chat id -> { open: Set of row ids, all: Set of sections, scroll }
 const chosen = new Map(); // section -> open or not, as the person left it, in every chat
@@ -590,6 +591,7 @@ function draw(force = false) {
   const now = `${(chat && chat.id) || ''}${activitySignature(messages)}${liveSignature(live)}${webSignature(web)}`;
   if (!force && !other && now === signature) return;
   signature = now;
+  drawnAt = performance.now();
 
   const hold = other ? null : anchor();
   if (other) {
@@ -649,9 +651,10 @@ function stopClock() {
   clock = null;
 }
 
-// A reply sends up to 200 events a second; the panel follows a few times a second.
+// A reply sends up to 200 events a second; the panel follows a few
+// times a second. After a quiet moment the first of them is drawn at once.
 function drawSoon() {
-  if (!timer && shown()) timer = setTimeout(draw, 120);
+  if (!timer && shown()) timer = setTimeout(draw, Math.max(0, drawnAt + 120 - performance.now()));
 }
 
 function flash(el) {

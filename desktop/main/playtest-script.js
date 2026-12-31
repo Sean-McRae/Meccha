@@ -83,6 +83,16 @@ const scriptFor = (dir) => ({ ask, results }) => {
     if (results.length === 2) return [{ tool: 'GoalUpdate', input: { criteria: criteria('done'), status: 'done' }, wait: 1500 }];
     return [{ text: 'MISSION-DONE' }];
   }
+  if (said('web')) {
+    const [base] = /http:\/\/127\.0\.0\.1:\d+/.exec(ask);
+    return [
+      [{ tool: 'WebSearch', input: { query: 'harbor hours public holidays' } }],
+      [{ tool: 'WebFetch', input: { url: `${base}/closed`, prompt: 'when the harbor opens' } }],
+      [{ tool: 'WebFetch', input: { url: `${base}/hours`, prompt: 'when the harbor opens on public holidays' } }],
+    ][results.length] || [{ text: `WEB-DONE: ${results.at(-1).includes('opens at nine') ? 'at nine' : results.at(-1).slice(0, 600)}` }];
+  }
+  if (said('look it up')) return results.length ? [{ text: `LOOKED-UP: ${(results[0].match(/harbor\.example/g) || []).length} places` }] : [{ tool: 'WebSearch', input: { query: 'gate of the harbor on public holidays' } }];
+  if (said('pictures')) return results.length < 2 ? [{ tool: 'Read', input: { file_path: path.join(dir, ['sea.png', 'shore.png'][results.length]) } }] : [{ text: 'PICTURES-SEEN' }];
   if (said('slow')) return [{ text: `${/slow (\w+)/.exec(ask)[1]}-START ${'and on it goes '.repeat(30)}${/slow (\w+)/.exec(ask)[1]}-END`, pace: 40 }];
   if (said('endless')) return results.length ? [{ text: LONG, pace: 60 }] : [{ text: 'STOP-ME: starting a command that runs for a minute.' }, { tool: 'Bash', input: { command: BEAT } }];
   if (said('after the stop')) return [{ text: 'AFTER-STOP-OK' }];
