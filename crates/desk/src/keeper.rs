@@ -3,7 +3,7 @@
 //! it once the first one says nothing more. (On X11 `x11::keeper` does this
 //! and more.)
 
-use crate::{Desk, Step};
+use crate::Step;
 use std::io::{BufRead, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 

@@ -4266,7 +4266,7 @@ mod tests {
         has_read("reply", "1");
         // Nothing seen yet: a place in the same reply can be of no picture.
         assert!(!h.run(&said("reply", json!({"action": "screenshot"})), &mut all).error);
-        assert!(h.run(&said("reply", json!({"action": "click", "x": 20, "y": 30})), &mut all).text.contains("take a screenshot first"));
+        assert!(h.run(&said("reply", json!({"action": "click", "x": 20, "y": 30})), &mut all).text.contains("ake a screenshot first"));
         has_read("reply", "2");
         // The whole desktop is shown smaller than it is, and three parts of it
         // are asked for in one reply.
@@ -4294,7 +4294,7 @@ mod tests {
             let asked = h.presses("reply", &named);
             assert!(matches!(asked.as_slice(), [p] if p.names == ["Save"]), "{named}: {asked:?}");
         }
-        assert!(h.run(&said("reply", json!({"action": "click", "x": 1, "y": 1, "picture": 99})), &mut all).text.contains("no picture 99"));
+        assert!(h.run(&said("reply", json!({"action": "click", "x": 1, "y": 1, "picture": 99})), &mut all).text.contains("here is no picture 99"));
         // Asked the same again it has seen nothing new; then it has.
         has_read("reply", "2");
         h.catch_up("reply");
