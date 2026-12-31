@@ -58,6 +58,7 @@ contextBridge.exposeInMainWorld('meccha', {
 
   // Meccha's own configuration
   providerGet: call('provider:get'),
+  autonomyGet: call('autonomy:get'),
   providerSet: call('provider:set'),
   providerTest: call('provider:test'),
   modelsList: call('models:list'),

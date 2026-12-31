@@ -96,6 +96,8 @@ const stateNow = () => ({
   modes: ['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions'],
   model: options.model,
   effort: options.effort,
+  // Once it was set; the recording is from before there was such a thing.
+  ...(options.autonomy ? { autonomy: options.autonomy } : {}),
   context: { used: 1200 + JSON.stringify(messages).length, window: 200000 },
   tasks: [...tasks.values()].map(({ proc, ...t }) => t),
   agents: [...agents.values()].map(({ id, parent_id, agent_type, description, model, status, started_at }) => ({ id, parent_id, agent_type, description, model, status, started_at, tool_calls: 0 })),
@@ -704,6 +706,7 @@ function hear(line) {
   else if (msg.type === 'answer') closeAsk(msg.id, msg);
   else if (msg.type === 'command') command(msg);
   else if (msg.type === 'set') {
+    if ('autonomy' in msg) options.autonomy = msg.autonomy || 'ask';
     for (const name of ['mode', 'model', 'effort']) if (msg[name] !== undefined) options[name] = msg[name] === null && name === 'model' ? provider().model || 'play-large' : msg[name];
     say(stateNow());
   } else if (msg.type === 'get') {

@@ -80,6 +80,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `workspace` | path | another folder is current |
 | `sessions` | path | the CLI's saved sessions of a folder were read |
 | `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |
+| `autonomy` | | full autonomy went on or off, here or for every chat; `autonomy-refused`: the session said no |
 | `prefs` | `{ key, value }` | a preference changed |
 | `theme` | dark? | light became dark or the reverse |
 | `voice` | voice | microphone state or its line of text changed |
@@ -94,7 +95,8 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 `DEFAULT_PREFS` in `state.js`). `state.hiddenSessions` holds ids of CLI
 sessions whose chat was deleted here; `prefs.paletteUsed` counts chosen actions,
 `state.homeDrafts` keeps what was typed on each folder's home screen, and
-`prefs.fullAccessExplained` that full access was explained once.
+`prefs.fullAccessExplained` that full access was explained once,
+`prefs.autonomyExplained` that full autonomy was.
 `#home-below` is added by home.js after `#composer`. Files written by older versions load.
 
 There is one view, and no terminal: everything the program can do is in the chat.
@@ -214,6 +216,17 @@ wants and changes one with `put(one, label)`. The Computer page takes the
 settings `own-cursor` (on, off) and `shared-mouse` (ask me, when I am idle,
 never) of the section Computer, and says so when the program has neither.
 
+## Full autonomy (`autonomy.js`)
+
+Meccha works in programs and in the browser without asking; files and commands
+keep the mode. For every chat it is the setting `autonomy` of `/config` (kept as
+`computer.autonomy`, which `autonomyGet` reads before any session runs). For one
+chat it is `chat.settings.autonomy` (`full`, `ask` or null: as for every chat),
+sent as `{"type":"set","autonomy":…}`: the first line a new process reads, and at
+once to one that runs. What the window shows is what the session answers in
+`state.autonomy`, for it may refuse. `result.account` (`did`, `decided`, `left`)
+is listed under the reply (`chat/account.js`).
+
 ## The engine (`chat/engine.js`)
 
 | Call | What it does |
@@ -254,6 +267,7 @@ something that can happen in normal use.
 | `openFile({ path })` | opens in the usual program; programs and scripts are shown in their folder, never run |
 | `gitInfo({ cwd })` | `{ ok, repo, branch, changed }` |
 | `providerGet()` | `{ ok, configured, protocol, baseUrl, model, smallModel, auth, hasKey, keyEnv, configPath }`; never the key itself |
+| `autonomyGet()` | `{ ok, autonomy }`: `full` or `ask`, what the configuration says for every chat |
 | `providerSet({ protocol, baseUrl, model, smallModel, auth, apiKey, apiKeyEnv })` | given fields only |
 | `providerTest(draft?)`, `modelsList(draft?)` | an unsaved draft (same fields as `providerSet`) is tried without saving it |
 | → | `{ ok, model, ms, checks: [{ name, ok, detail }], error }` |

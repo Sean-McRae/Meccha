@@ -86,6 +86,10 @@
   flex: none;
 }
 
+.composer-tools .autonomy-chip {
+  flex: none;
+}
+
 .model-chip > em {
   color: var(--text-3);
   font-style: normal;
@@ -562,7 +566,7 @@
 
 /* The icon alone still says it: its tip and its colour stay. */
 @container (max-width: 450px) {
-  .composer-tools .mode-chip > span {
+  .composer-tools :is(.mode-chip, .autonomy-chip) > span {
     display: none;
   }
 }

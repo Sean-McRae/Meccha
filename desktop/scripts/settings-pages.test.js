@@ -98,12 +98,16 @@ test('the settings of the program show without those that have a page of their o
   assert.deepEqual(sections[0].rows[0].more.map((o) => o.line), ['/look-first']);
 });
 
-test('the computer page has its two settings, or says that the program has none', async () => {
+test('the computer page has its settings, or says that the program has none', async () => {
   const { computerSettings } = await import('../renderer/js/settings/computer.js');
   const set = (name, ...values) => ({ name, section: 'Computer', label: name, value: values[0], actions: values.map((v) => ({ label: v, line: `/config set ${name} ${v}` })) });
   const { cursor, mouse } = computerSettings([set('own-cursor', 'on', 'off'), set('shared-mouse', 'ask me', 'when I am idle', 'never')]);
   assert.deepEqual([cursor.value, mouse.options.length], ['on', 3]);
-  assert.deepEqual(computerSettings([set('theme', 'auto')]), { cursor: null, mouse: null });
+  const { autonomySetting } = await import('../renderer/js/autonomy.js');
+  const { autonomy } = computerSettings([set('autonomy', 'Full autonomy', 'Ask me')]);
+  assert.deepEqual([autonomySetting(autonomy).on, autonomySetting(autonomy).ask.line], [true, '/config set autonomy Ask me']);
+  assert.equal(autonomySetting(null), null);
+  assert.deepEqual(computerSettings([set('theme', 'auto')]), { autonomy: null, cursor: null, mouse: null });
 });
 
 test('a folder and its secrets read without commands, and without values', async () => {

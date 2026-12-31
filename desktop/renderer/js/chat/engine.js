@@ -2,7 +2,7 @@
 // by the main process: this turns its lines into messages, blocks, questions
 // and state, and what the person does into calls. Nothing here touches the
 // DOM; the parts listen to 'message', 'ask', 'live' and 'view'.
-import { state, noLive, persist, persistSoon, createChat, currentChat, newId, settingsOf, takeSettings } from '../state.js';
+import { state, noLive, persist, persistSoon, createChat, currentChat, newId, settingsOf, takeSettings, chatAutonomy, setChatAutonomy } from '../state.js';
 import { emit, on } from '../bus.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
@@ -49,7 +49,7 @@ export function titleOf(text) {
 function startOf(chat) {
   if (!chat.settings) chat.settings = settingsOf(chat);
   const { mode, model, effort } = chat.settings;
-  return { chat: chat.id, cwd: chat.workspace, sessionId: chat.sessionId, mode, model, effort };
+  return { chat: chat.id, cwd: chat.workspace, sessionId: chat.sessionId, mode, model, effort, autonomy: chatAutonomy(chat) };
 }
 
 const call = async (name, payload) => {
@@ -67,7 +67,7 @@ let startedAt = 0;
 export function sessionHere() {
   const chat = currentChat();
   const { mode, model, effort } = settingsOf(chat);
-  return { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, sessionId: chat ? chat.sessionId : null, mode, model, effort };
+  return { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, sessionId: chat ? chat.sessionId : null, mode, model, effort, autonomy: chatAutonomy(chat) };
 }
 
 /**
@@ -95,7 +95,7 @@ export async function toSession(name, chat, payload) {
   started = '';
   const start = startOf(chat);
   if (chat.live.status === 'none' || chat.live.status === 'closed') {
-    life.sent = { mode: start.mode, model: start.model, effort: start.effort };
+    life.sent = { mode: start.mode, model: start.model, effort: start.effort, autonomy: start.autonomy };
     chat.live.status = 'starting';
     emit('live', chat.id);
   }
@@ -427,7 +427,7 @@ const LIVE_LINES = {
     const life = lifeOf(chat.id);
     life.first = true;
     life.session = event.session_id || null;
-    chat.live = { ...chat.live, status: 'ready', full: event.protocol !== 0 };
+    chat.live = { ...chat.live, status: 'ready', full: event.protocol !== 0, autonomy: null };
     emit('live', chat.id);
   },
   turn(chat, event) {
@@ -620,7 +620,8 @@ function takeState(chat, event) {
   if (life.first && life.sent.mode && has('mode') && event.mode !== life.sent.mode) own.mode = event.mode;
   life.first = false;
   for (const name of names) if (has(name) && live[name] !== null && event[name] !== live[name] && event[name] !== life.sent[name] && !life.reset.delete(name)) own[name] = event[name];
-  for (const name of ['mode', 'modes', 'model', 'effort', 'context', 'todos', 'mission', 'trust']) if (has(name)) live[name] = event[name] ?? noLive()[name];
+  for (const name of ['mode', 'modes', 'model', 'effort', 'context', 'todos', 'mission', 'trust', 'autonomy']) if (has(name)) live[name] = event[name] ?? noLive()[name];
+  if (has('autonomy')) life.told = event.autonomy;
   const needs = has('needs') ? Number(event.needs) || 0 : live.needs;
   const waits = needs !== live.needs;
   if (has('listening')) live.listening = (Array.isArray(event.listening) ? event.listening : []).filter((name) => typeof name === 'string' && name);
@@ -767,6 +768,7 @@ function takeResult(msg, event) {
     ...spent(event),
     subtype: event.subtype,
   };
+  if (event.account && typeof event.account === 'object') msg.account = event.account;
   msg.denials = (Array.isArray(event.permission_denials) ? event.permission_denials : []).map((d) => ({
     tool: d.tool_name,
     input: d.tool_input,
@@ -872,6 +874,36 @@ function pushSettings() {
     life.sent.mode = mode;
     takeSettings(chat, { mode });
   }, 1500);
+}
+
+/**
+ * Full autonomy reaches the sessions that run: `null` is what the configuration
+ * says. `again`: that has changed, to `now`. What a session then says of itself
+ * is what holds: it may refuse.
+ */
+export function pushAutonomy({ again = false, now = 'ask' } = {}) {
+  for (const [chatId, life] of lives) {
+    const chat = state.chats[chatId];
+    if (!chat || !['starting', 'ready'].includes(chat.live.status)) continue;
+    const own = chatAutonomy(chat);
+    if (own === (life.sent.autonomy || null) && !(again && !own)) continue;
+    life.sent.autonomy = own;
+    const before = chat.live.autonomy;
+    const wish = own || now;
+    chat.live.autonomy = wish; // until it answers
+    life.told = null;
+    call('liveSet', { chat: chatId, autonomy: own });
+    emit('live', chatId);
+    clearTimeout(life.autonomy);
+    life.autonomy = setTimeout(() => {
+      if (chat.live.status !== 'ready') return;
+      chat.live.autonomy = life.told || (before === wish ? wish : 'ask');
+      const refused = wish === 'full' && chat.live.autonomy === 'ask';
+      if (refused && own) setChatAutonomy(chat, life.sent.autonomy = null);
+      emit('live', chatId);
+      if (refused && chat === currentChat()) emit('autonomy-refused');
+    }, 1500);
+  }
 }
 
 // What the CLI writes for a terminal and the window shows in its own way.

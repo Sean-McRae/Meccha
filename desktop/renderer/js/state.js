@@ -10,7 +10,7 @@ export const PERMISSION_MODES = [
   { value: 'sandbox', label: 'Sandbox', detail: 'Runs commands closed off: writes only here, no network.', icon: 'box' },
   { value: 'plan', label: 'Plan only', detail: 'Reads and thinks, changes nothing.', icon: 'notebook-pen' },
   { value: 'dontAsk', label: 'Refuse, don’t ask', detail: 'Reads freely. Whatever would need your yes is refused.', icon: 'shield' },
-  { value: 'bypassPermissions', label: 'Full access', detail: 'Changes and runs anything without asking.', icon: 'shield-off', warn: true },
+  { value: 'bypassPermissions', label: 'Full access', detail: 'Changes and runs anything without asking, also in programs and in the browser.', icon: 'shield-off', warn: true },
 ];
 /** Without a sandbox in the system the CLI works as in Accept edits. */
 export function fitModesTo({ platform, sandbox }) {
@@ -125,7 +125,7 @@ function migrateChat(id, chat, workspace) {
 
 /** What a chat has only while its process runs. */
 const unsaved = () => ({ asks: [], live: noLive() });
-export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, context: null, todos: [], tasks: [], agents: [], mission: null, trust: null, needs: 0, listening: [] });
+export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, autonomy: null, context: null, todos: [], tasks: [], agents: [], mission: null, trust: null, needs: 0, listening: [] });
 const saved = ({ asks, live, run, ...chat }) => JSON.stringify(chat);
 
 export async function loadState({ fresh = false } = {}) {
@@ -266,6 +266,19 @@ function choose(fields) {
 /** { mode, model, effort } a chat works with. */
 export const settingsOf = (chat) => ({ ...state.chosen, ...(chat && chat.settings) });
 
+// Full autonomy of one chat (autonomy.js): never taken over by the next one.
+// What is chosen before there is a chat goes to the one that is then begun.
+let forNext = null;
+export const chatAutonomy = (chat) => (chat ? (chat.settings && chat.settings.autonomy) || null : forNext);
+export function setChatAutonomy(chat, value) {
+  if (!chat) {
+    forNext = value;
+    return;
+  }
+  chat.settings = { ...settingsOf(chat), autonomy: value };
+  persist(chat.id);
+}
+
 /** A running session changed them itself, by a command or an approved plan. */
 export function takeSettings(chat, fields) {
   chat.settings = { ...settingsOf(chat), ...fields };
@@ -360,8 +373,10 @@ export function createChat(fields = {}) {
     updatedAt: now,
     queue: [],
     ...unsaved(),
+    ...(forNext ? { settings: { ...state.chosen, autonomy: forNext } } : {}),
     ...fields,
   };
+  forNext = null;
   state.chats[chat.id] = chat;
   state.activeChat[chat.workspace] = chat.id;
   persist();

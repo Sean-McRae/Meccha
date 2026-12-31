@@ -13,6 +13,7 @@ import { installSidebar } from './sidebar.js';
 import { installTopbar } from './topbar.js';
 import { installPalette } from './palette.js';
 import { installHome } from './home.js';
+import { installAutonomy } from './autonomy.js';
 import { installComposer, focusComposer } from './composer.js';
 import { installPanel } from './panel.js';
 import { installForms } from './forms/form.js';
@@ -61,6 +62,7 @@ async function init() {
   installHome();
   installTranscript();
   installFind();
+  installAutonomy();
   installComposer();
   installPanel();
   installForms();

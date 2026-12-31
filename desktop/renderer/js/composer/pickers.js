@@ -8,6 +8,7 @@ import { icon } from '../ui/icon.js';
 import { showMenu, closeMenu } from '../ui/menu.js';
 import { openDialog } from '../ui/dialog.js';
 import { say as sayAloud } from '../ui/say.js';
+import { autonomyItems } from '../autonomy.js';
 import { shownModel } from '../settings/connection.js';
 
 const EFFORTS = [
@@ -31,7 +32,7 @@ export function choosePermissionMode(mode) {
   openDialog({
     title: 'Turn on full access?',
     body: [
-      'Meccha will change files and run commands without asking you first. That includes deleting files, installing programs and using the network, also outside this folder.',
+      'Meccha will change files and run commands without asking you first. That includes deleting files, installing programs and using the network, also outside this folder. It covers your programs and the browser too: there Meccha sends, buys and deletes without asking.',
       h('p', { style: { marginTop: 'var(--s2)' } }, 'Use it for work you can restore, such as a folder with a backup or in Git. The message box shows that it is on, and you can switch back there at any time.'),
     ],
     actions: [
@@ -87,8 +88,11 @@ export function modeChip(done) {
       [
         { heading: 'What Meccha may do without asking' },
         ...modeItems(done),
+        { separator: true },
+        { heading: 'In programs and in the browser' },
+        ...autonomyItems(done),
       ],
-      { side: 'top', width: MODE_MENU_WIDTH }
+      { side: 'top', width: MODE_MENU_WIDTH, tall: true }
     );
   chip.addEventListener('click', open);
   on('mode', draw);

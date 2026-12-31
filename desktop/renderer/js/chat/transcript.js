@@ -12,6 +12,7 @@ import { foxWorking } from '../brand.js';
 import { fillComposer, focusComposer } from '../composer.js';
 import * as engine from './engine.js';
 import { markdownView, plainText } from './markdown.js';
+import { accountOf } from './account.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
@@ -364,6 +365,8 @@ function* endingEls(msg, chat, last) {
   // What the person said no to themselves is not news to them.
   const answered = new Set(msg.blocks.filter((b) => b.decision).map((b) => b.id));
   const denials = (msg.denials || []).filter((d) => !answered.has(d.toolUseId));
+  const account = accountOf(msg.account);
+  if (account.length) yield accountEl(account);
   if (denials.length && last) yield denialsEl(denials, chat);
   if (msg.stopped) {
     yield h(
@@ -425,6 +428,12 @@ function failureEl(failure, msg, chat, last) {
       : null
   );
 }
+
+const accountEl = (groups) =>
+  h('section.account', { 'aria-label': 'What Meccha did by itself' }, groups.map(({ title, rows }) => [
+    h('h4', title),
+    h('ul.selectable', rows.map((r) => h('li', icon(r.icon, 14), h('div', r.did ? h('span.account-did', `${r.did} `) : null, h('span', { dir: 'auto' }, r.what), r.more ? h('span.account-more', { dir: 'auto' }, r.more) : null)))),
+  ]));
 
 const REFUSED = { command: 'Run', edit: 'Edit', create: 'Write', read: 'Read', page: 'Open', web: 'Search the web for', search: 'Search for', find: 'Look for', agent: 'Start a helper:', skill: 'Use the skill' };
 

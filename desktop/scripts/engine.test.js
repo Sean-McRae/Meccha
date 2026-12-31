@@ -68,7 +68,54 @@ test('the first content of the box is told to a session that runs, the letters a
   assert.strictEqual(asked('liveAhead').length, 0);
   engine.startAhead(true);
   assert.deepStrictEqual(asked('liveAhead').map((p) => [p.chat, p.first]), [[chat.id, true]]);
-  assert.deepStrictEqual(Object.keys(asked('liveAhead')[0]).sort(), ['chat', 'cwd', 'effort', 'first', 'mode', 'model', 'sessionId']);
+  assert.deepStrictEqual(Object.keys(asked('liveAhead')[0]).sort(), ['autonomy', 'chat', 'cwd', 'effort', 'first', 'mode', 'model', 'sessionId']);
+});
+
+test('full autonomy: for one chat, told to its session, and shown as that session says', async () => {
+  const { store, engine } = await parts;
+  const autonomy = await import('../renderer/js/autonomy.js');
+  const on = () => autonomy.autonomyHere().on;
+  // Before there is a chat it waits for the one that is begun, and only for that.
+  store.setChatAutonomy(null, 'full');
+  assert.ok(on());
+  const chat = store.createChat();
+  assert.strictEqual(store.chatAutonomy(null), null);
+  await engine.send('go', { chatId: chat.id });
+  assert.strictEqual(asked('liveSend')[0].autonomy, 'full');
+  event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', autonomy: 'full' });
+  assert.ok(on());
+  // Off, in the middle of the reply.
+  store.setChatAutonomy(chat, null);
+  engine.pushAutonomy();
+  assert.deepStrictEqual(asked('liveSet'), [{ chat: chat.id, autonomy: null }]);
+  assert.ok(!on());
+  event(chat, { type: 'state', autonomy: 'ask' });
+  // A session may refuse: then it is not on, and is not wished again.
+  store.setChatAutonomy(chat, 'full');
+  engine.pushAutonomy();
+  assert.ok(on());
+  await tick(1600);
+  assert.ok(!on());
+  assert.strictEqual(store.chatAutonomy(chat), null);
+  // On for every chat: those without a choice of their own read it again.
+  calls.length = 0;
+  autonomy.everywhereIs(true);
+  assert.deepStrictEqual(asked('liveSet'), [{ chat: chat.id, autonomy: null }]);
+  assert.deepStrictEqual(autonomy.autonomyHere(), { on: true, chat: false, everywhere: true });
+  event(chat, { type: 'state', autonomy: 'full' }, result({ account: { did: [{ kind: 'sent', what: 'Hello', to: 'Robin' }], left: [] } }));
+  assert.strictEqual(chat.messages.at(-1).account.did[0].what, 'Hello');
+  autonomy.everywhereIs(false);
+  assert.ok(!on());
+  assert.strictEqual(store.createChat().settings, undefined, 'the next chat does not take it over');
+});
+
+test('what was done without asking is listed in words, also a kind nobody named', async () => {
+  const { accountOf } = await import('../renderer/js/chat/account.js');
+  assert.deepStrictEqual(accountOf(undefined), []);
+  assert.deepStrictEqual(accountOf({ did: 'x', left: [null, {}] }), []);
+  const [done, decided, left] = accountOf({ did: [{ kind: 'sent', what: 'Hello', where: 'Mail', to: 'Robin' }, { kind: 'moved', what: 'a.txt' }], decided: [{ question: 'A or B?' }], left: [{ what: 'Sign in', why: 'needs your password' }] });
+  assert.deepStrictEqual(done.rows.map((r) => [r.did, r.what, r.more]), [['Sent', 'Hello', 'to Robin, in Mail'], ['Moved', 'a.txt', '']]);
+  assert.deepStrictEqual([decided.rows[0].what, left.rows[0].more], ['A or B?', 'needs your password']);
 });
 
 test('two chats answer at the same time without mixing', async () => {
