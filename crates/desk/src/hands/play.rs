@@ -692,7 +692,7 @@ impl Hands {
         }
         if let Do::Hold(key) | Do::Press(key, _) = &what {
             let presses = matches!(key.as_str(), "enter" | "space" | "delete");
-            self.keyboard(p, &what, presses)?;
+            self.still_free(p, &what, presses)?;
         }
         let now = Instant::now();
         // A press that is still down ends before the next of the same.
@@ -748,7 +748,7 @@ impl Hands {
     /// be pressed or written in. While the one that had it has it still,
     /// asking that one will do; where none is known to have it, all are
     /// looked at.
-    fn keyboard(&mut self, p: &mut Playing, what: &Do, presses: bool) -> Result<()> {
+    fn still_free(&mut self, p: &mut Playing, what: &Do, presses: bool) -> Result<()> {
         let began = Instant::now();
         let still = match &p.keyed {
             Some(id) => self.desk.node(id).ok().flatten().is_some_and(|n| n.focused),
