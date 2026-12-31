@@ -52,7 +52,8 @@ own that asks for it (`--agent NAME` would start the session in it).
 `/security` shows the session's state in one block (folder trust, whether
 untrusted content entered the session and from where, egress, granted
 hosts, how many secrets are stand-ins, rewind coverage);
-`/security trust`, `/security secrets` (names, sources and allowed hosts,
+`/security trust`, `/security settings` (what was left out of the person's
+settings, below), `/security secrets` (names, sources and allowed hosts,
 never values) and `/security audit` (recent events and whether the chain
 is intact) go further. Restricted mode keeps
 everything that narrows (deny and ask rules, a stricter mode), ignores what
@@ -64,6 +65,55 @@ when this user owns them (up to the home directory), and built-in agent
 names (Explore, Plan, …) belong to the user's own agents folder. Whether a
 subagent type is read-only comes from its resolved definition
 (`permissions::set_read_only_agents`), never from its name.
+
+**What the person agreed to (`security::agreed`).** Some entries of the
+person's own settings widen what happens without a question: allow rules,
+folders opened everywhere, the mode a session begins in, full autonomy, their
+own mouse, how missions run, hooks, tool servers, what a plugin starts, an
+agent's own mode, environment values, language servers, sandbox and `security`
+values. A session with free hands can write those files in any way there is:
+with the file tool, in the shell, by a script, or by a process that writes when
+the session is over. So Meccha does not look for the ways. An entry counts
+because the person agreed to it, not because it stands in the file: they set it
+in Meccha (`/config`, `/permissions`, `/plugins`, the app, the command line) or
+said yes to it. Anything else is left out, and the rest of the file holds.
+What narrows (deny and ask rules, a stricter mode) holds whoever wrote it.
+
+`<config>/agreed.json` keeps a fingerprint of each entry, sealed with this
+machine's key and bound to the folder. A line something else writes into it
+counts for nothing, a copy from another folder neither, and a file that is
+taken away is no first start as long as the audit log tells of one. The
+entries of `trust.json` carry such a seal too. What was there at the first
+start of the version that brought this counts as the person's.
+
+- **A session at the terminal** shows once, before anything loads, what is new
+  and what it does, and when the files changed. "Leave them out" is not asked
+  again; `/security settings` brings it up at any time.
+- **In the app, headless and in the daemon** one line names it, and it stays
+  out. In the app `/security settings take` and `leave` decide.
+- **In full autonomy and bypass** nothing is asked and nothing is taken away. A
+  server or plugin such a session installs works in it. The next session that
+  asks shows it to the person.
+
+A Meccha started in an agent's shell may do no more than the session that
+started it (`daemon_guard::most`): not a wider mode, no `--allowed-tools`,
+`--trust-project`, `--mcp-config`, `--plugin-dir`, `--add-dir` or `--agents`,
+no widening `--settings`, and what it would ask is refused, since the one to
+answer would be that agent. The shell carries the session's mode under a seal.
+Where that session is in bypass or full autonomy, nothing changes.
+
+What this does not do:
+
+- It is no wall against a program that runs as the person and is out to forge
+  the seal: it can read the key as Meccha does.
+- It knows the command of a hook, not the content of a script the command
+  calls. If that script is changed, the hook runs the changed one. Asking after
+  every edit of the person's own scripts would be the price.
+- A process that both drops the variables and detaches from its parents is not
+  recognized as an agent's (see the daemon socket below).
+- A session keeps the proof of the mode it had: a command started while it was
+  in bypass can show it after the person chose a mode that asks.
+- The model server's address in `config.json` is not among these entries.
 
 **Provenance-aware egress (`security::egress`).** Every sink (WebFetch,
 shell commands that reach the network, MCP tools not marked read-only,

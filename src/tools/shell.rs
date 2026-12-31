@@ -546,13 +546,14 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         let child = if managed {
             drop((log_file, stderr_file));
             let run = prepared.shell_line();
-            crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, &ctx.session_id, &id, command, run.as_deref(), &description, &output_path)
+            crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, (&ctx.session_id, ctx.permissions.current_mode()), &id, command, run.as_deref(), &description, &output_path)
                 .map(|(child, _)| child)
         } else {
             let mut run = prepared.command().0;
             run.current_dir(dir)
                 .env("MECCHA", "1")
                 .env("MECCHA_SESSION_ID", &ctx.session_id)
+                .envs([crate::security::daemon_guard::rights(&ctx.session_id, ctx.permissions.current_mode())])
                 .envs(crate::security::shell_env(command, &ctx.cwd))
                 .envs(super::stops::env(ctx, command))
                 .stdin(Stdio::null())
@@ -642,7 +643,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
     let prepared = crate::tools::sandbox::prepare(ctx, command, input);
     let (mut command_builder, sandboxed) = prepared.command();
     let denial_mark = crate::tools::sandbox::denial_mark();
-    let mut env = vec![("MECCHA_SESSION_ID".to_string(), ctx.session_id.clone())];
+    let mut env = vec![("MECCHA_SESSION_ID".to_string(), ctx.session_id.clone()), crate::security::daemon_guard::rights(&ctx.session_id, ctx.permissions.current_mode())];
     // Read-only runs neutralize repository config that runs programs;
     // the canary rides along (security::shell_env).
     env.extend(crate::security::shell_env(command, &ctx.cwd));

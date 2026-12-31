@@ -15,13 +15,27 @@ const SETTINGS = ['.meccha/settings.json', '.meccha/settings.local.json', '.mecc
 
 const sameKey = (dir) => (process.platform === 'win32' ? dir.replace(/^\\\\\?\\(?:UNC\\)?/i, '').toLowerCase() : dir);
 
+/**
+ * That the CLI wrote this entry for the person: its seal, made with this
+ * computer's key (src/security/trust.rs, TrustEntry). Before the CLI began to
+ * keep what they agreed to there were none.
+ */
+function genuine(folder, entry) {
+  if (!fs.existsSync(path.join(configDir(), 'agreed.json'))) return true;
+  const key = Buffer.from(fs.readFileSync(path.join(configDir(), 'talk.key'), 'utf8').trim(), 'hex');
+  const files = Object.entries(entry.files || {}).map(([file, hash]) => `${file}\0${hash}`);
+  const text = [folder, entry.trustedAt, entry.controlHash, entry.scope, ...files].join('\n');
+  const seal = crypto.createHmac('sha256', key).update(`meccha-trust-v1\0${text}`).digest('hex');
+  return key.length === 32 && entry.seal === seal;
+}
+
 /** Trusted, and its settings are still those the person saw. */
 function isTrusted(dir) {
   try {
     const real = fs.realpathSync.native(dir);
     const { folders } = JSON.parse(fs.readFileSync(path.join(configDir(), 'trust.json'), 'utf8'));
     const name = Object.keys(folders || {}).find((key) => sameKey(key) === sameKey(real));
-    if (!name) return false;
+    if (!name || !genuine(name, folders[name])) return false;
     const seen = folders[name].files || {};
     if (SETTINGS.some((file) => !(file in seen) && fs.existsSync(path.join(real, file)))) return false;
     return Object.entries(seen).every(([file, hash]) => {

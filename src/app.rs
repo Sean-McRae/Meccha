@@ -129,12 +129,20 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         }
     }
     crate::render::set_key_env(resolved.config.key_env_name());
-    let app: AppConfigFile = load_app_config().unwrap_or_default();
-
     let interactive = runs_interactive(cli);
     // The security layer: the user's own settings, the secret registry,
     // the canary and the audit log (see `security`).
     crate::security::init(&crate::config::config_dir());
+    // What came into the person's settings without them: they are asked where
+    // they sit, once, before any of it could count.
+    if interactive && start_session && !crate::live::on() && !crate::security::daemon_guard::held_back() {
+        use crate::security::agreed;
+        let new = agreed::strangers(&config_dir());
+        if let Some(yes) = (!new.is_empty()).then(|| agreed::ask(&config_dir(), &new, cli_out::stdout_color(cli.no_color))).flatten() {
+            agreed::answer(&config_dir(), &new, yes).map_err(|e| anyhow!(e))?;
+        }
+    }
+    let app: AppConfigFile = crate::security::agreed::app_config().unwrap_or_default();
 
     let mut sources = match &cli.setting_sources {
         Some(value) => SettingSources::parse(value)?,
@@ -159,6 +167,25 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         trust: None,
     };
     crate::context::check_command_line(&mut options)?;
+    // From the shell of an agent whose session asks: what the command line
+    // gives beyond that session is refused, not quietly less.
+    let held_back = crate::security::daemon_guard::held_back();
+    if held_back {
+        let more = [
+            (cli.dangerously_skip_permissions || cli.permission_mode.is_some_and(|m| crate::security::daemon_guard::at_most(m) != m), "a permission mode that asks less"),
+            (cli.trust_project, "--trust-project"),
+            (!cli.allowed_tools.is_empty(), "--allowed-tools"),
+            (!cli.mcp_configs.is_empty(), "--mcp-config"),
+            (!cli.plugin_dirs.is_empty(), "--plugin-dir"),
+            (!cli.add_dirs.is_empty(), "--add-dir"),
+            (cli.agents.is_some(), "--agents"),
+        ];
+        let more: Vec<&str> = more.iter().filter(|(is, _)| *is).map(|(_, what)| *what).collect();
+        if !more.is_empty() {
+            crate::security::audit::record("refused-from-agent", &more.join(", "), &cwd.display().to_string(), "a session from an agent's shell");
+            return Err(anyhow!("Refused: a Meccha started in the shell of a Meccha session may do no more than that session, so it takes no {}. The person can start it in their own terminal.", more.join(", no ")));
+        }
+    }
     // Nobody hears a live session yet: it says that the folder is restricted,
     // and `/security trust` asks.
     options.trust = decide_trust(cli, &cwd, interactive && start_session && !crate::live::on());
@@ -178,6 +205,8 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         loaded.warnings.push(format!("Restricted folder: its {} are ignored until you trust it · {remedy}", join_list(&loaded.restricted)));
     }
     loaded.warnings.extend(app.problems());
+    let remedy = if interactive { "/security settings".to_string() } else { crate::cli_out::as_typed("start meccha in a terminal to decide") };
+    loaded.warnings.extend(crate::security::agreed::line(&crate::security::agreed::strangers(&config_dir()), &remedy));
     // Which subagent types only read, from their resolved definitions.
     crate::permissions::set_read_only_agents(&cwd, &loaded.agents.values().cloned().collect::<Vec<_>>());
     let model = cli
@@ -228,6 +257,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
             .or(app.permission_mode)
             .unwrap_or(PermissionMode::Default)
     };
+    let mode = crate::security::daemon_guard::at_most(mode);
     let allowed_patterns = split_tool_patterns(&cli.allowed_tools);
     let disallowed_patterns = split_tool_patterns(&cli.disallowed_tools);
     let tools_patterns = cli
@@ -1460,8 +1490,12 @@ async fn run_plugin(act: crate::plugins::Act, cwd: &Path, color: bool) -> Result
     let (listing, adding) = (act == crate::plugins::Act::List, matches!(act, crate::plugins::Act::Add { yes: false, .. }));
     // A question and a moving line do not share the screen.
     let spinner = (!adding).then(|| cli_out::Spinner::start("Working", color && std::io::stdout().is_terminal()));
+    let change = crate::security::agreed::Change::of_plugins(&config_dir());
     let done = crate::plugins::act(&config_dir(), cwd, act, &ask).await;
     drop(spinner);
+    if done.is_ok() {
+        change.done(&config_dir());
+    }
     let done = done.map_err(|why| anyhow!("{why}{}", if why.contains("By itself it would start") { "\nAdd --yes to install it" } else { "" }))?;
     if done.rows.is_empty() {
         cli_out::put(&theme::status_ok(&done.title, color));

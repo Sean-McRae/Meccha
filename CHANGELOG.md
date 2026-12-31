@@ -16,6 +16,10 @@ All notable changes to Meccha, newest first.
 - **A tool server that does not run says why**, in the words of the program, in `/mcp`, `meccha mcp list` and to the agent.
 - **A skill file that comes with a download instructs nobody.** Only what you installed, what lies in a folder you trust from the start, or what Meccha wrote itself is used.
 
+### Permissions
+- **Your settings hold what you agreed to.** Allow rules, hooks, tool servers, the mode a session begins in and full autonomy count when you set them in Meccha or say yes to them. If something else wrote them there, an agent or a script, they are left out and named, and the next session at your terminal asks you once. What you have today stays as it is. `/security settings` shows what is left out.
+- **A Meccha that an agent starts in its shell may do no more than that agent.**
+
 ### Reading aloud
 - **A speaker under every reply reads it to you**, and one appears beside text you mark in a chat. The sentence being read is marked; pause, speed and stop stand above the message box, and Space or Esc makes it silent. File names, addresses and commands are said as a person would say them, and long code or a long table is named and passed over, unless you marked it. The voices are those of your computer, chosen per language in the settings under Voice, and no text leaves it.
 

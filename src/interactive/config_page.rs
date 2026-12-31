@@ -413,14 +413,16 @@ fn save(agent: &Agent, setting: &Setting, value: &Value, files: &Files) -> Resul
         result
     };
     let in_settings = |path: &[&str]| crate::config::update_user_settings(&agent.runtime.config_dir, path, entry.clone());
-    match setting.saved {
+    // They choose it here: it counts, also where the file said so already.
+    let also = if setting.what == What::Autonomy { vec![crate::security::agreed::AUTONOMY.to_string()] } else { Vec::new() };
+    crate::security::agreed::by_the_person(&agent.runtime.config_dir, &also, || match setting.saved {
         Saved::Config(["provider", ..]) if files.config.get("provider").is_none_or(Value::is_null) => Err(anyhow!("connect a provider with /provider first")),
         Saved::Config(path) => in_config(path),
         Saved::Settings(path) => in_settings(path),
         Saved::Either(settings, _) if at(&files.user, settings).is_some() => in_settings(settings),
         Saved::Either(_, config) => in_config(config),
         Saved::ByCommand => Ok(()),
-    }
+    })
 }
 
 /// One row, ready to be shown.
