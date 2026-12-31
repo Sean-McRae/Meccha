@@ -60,6 +60,8 @@ struct Newest {
     id: u64,
     data: Arc<String>,
     size: (i32, i32),
+    /// When the browser drew it.
+    drawn: Option<Instant>,
     /// How often the page has gone elsewhere, and whether it is gone itself.
     went: u64,
     over: bool,
@@ -123,6 +125,7 @@ struct Tab {
     cast: Arc<Cast>,
     /// The newest picture, read.
     seen: (u64, Option<Picture>),
+    drawn: Option<Instant>,
     /// The buttons and keys that are down, and where the pointer is.
     keys: Vec<String>,
     button: Option<Button>,
@@ -247,8 +250,13 @@ impl Desk for Tab {
             self.seen = (now.id, Some(p.sized(now.size.0.max(1) as u32, now.size.1.max(1) as u32)));
         }
         let all = self.seen.1.as_ref().ok_or("the page has shown no picture yet")?;
+        self.drawn = now.drawn;
         let whole = Rect::new(0, 0, all.w as i32, all.h as i32);
         Ok(if area == whole { all.clone() } else { all.cut(area) })
+    }
+
+    fn taken(&mut self) -> Option<Instant> {
+        self.drawn
     }
 
     fn next(&mut self, most: Duration) {
@@ -365,10 +373,21 @@ pub fn let_go(session: &str) {
     });
 }
 
+/// How long a picture drawn at this time of the browser's clock was on its way.
+/// A browser on another computer may have another clock: then it is how much
+/// longer than the quickest one.
+fn on_its_way(at: f64, least: &mut f64) -> Option<Duration> {
+    let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64() - at;
+    *least = least.min(age);
+    let one_clock = (-0.002..0.25).contains(least);
+    Some(Duration::from_secs_f64((if one_clock { age } else { age - *least }).clamp(0.0, 1.0)))
+}
+
 /// The pictures and the address of the page, as long as it is there.
 async fn follow(cdp: CdpClient, own: String, page: String, live: Weak<Live>) {
     let mut events = cdp.subscribe(EventFilter::methods(["Page.screencastFrame", "Page.frameNavigated"]));
     let mut gate = SizeGate::new(None);
+    let mut least = f64::MAX;
     while let Some(e) = events.recv().await {
         let Some(live) = live.upgrade() else { return };
         if live.now().over {
@@ -388,7 +407,8 @@ async fn follow(cdp: CdpClient, own: String, page: String, live: Weak<Live>) {
         let size = SizeGate::key(&e.params["metadata"]);
         // A picture of a part, taken meanwhile, shows up here in its size.
         if let (Some(data), Some((w, h)), true) = (e.params["data"].as_str(), size, gate.admit(size, Instant::now())) {
-            live.change(|n| *n = Newest { id: n.id + 1, data: Arc::new(data.to_string()), size: (w as i32, h as i32), ..n.clone() });
+            let drawn = e.params.pointer("/metadata/timestamp").and_then(Value::as_f64).and_then(|at| on_its_way(at, &mut least)).and_then(|age| Instant::now().checked_sub(age));
+            live.change(|n| *n = Newest { id: n.id + 1, drawn, data: Arc::new(data.to_string()), size: (w as i32, h as i32), ..n.clone() });
         }
     }
     if let Some(live) = live.upgrade() {
@@ -452,7 +472,7 @@ impl Follows for Settled {
 }
 
 impl Player {
-    async fn of(state: &Arc<DaemonState>, inst: &Arc<BrowserInstance>, page: &Page) -> Result<Arc<Player>, String> {
+    async fn of(state: &Arc<DaemonState>, inst: &Arc<BrowserInstance>, page: &Page, who: &str) -> Result<Arc<Player>, String> {
         let players = state.ext::<Players>();
         let (pid, target) = (inst.pid(), page.target_id().to_string());
         let there = players.0.lock().unwrap().clone().filter(|p| p.pid == pid && p.target == target && !p.cast.live.now().over);
@@ -463,13 +483,17 @@ impl Player {
         let (cdp, live) = (inst.cdp().clone(), Arc::new(Live::default()));
         tokio::spawn(follow(cdp.clone(), session.clone(), page.session_id().to_string(), Arc::downgrade(&live)));
         let cast = Arc::new(Cast { state: Arc::downgrade(state), cdp, session, rt: Handle::current(), live, on: Mutex::default() });
-        let tab = Tab { inst: inst.clone(), target: target.clone(), cast: cast.clone(), seen: (0, None), keys: Vec::new(), button: None, at: (0, 0) };
+        let tab = Tab { inst: inst.clone(), target: target.clone(), cast: cast.clone(), seen: (0, None), drawn: None, keys: Vec::new(), button: None, at: (0, 0) };
         let (jobs, work) = channel::<Job>();
         let at = cast.clone();
         std::thread::Builder::new().name("play".into()).spawn(move || at_work(tab, at, work)).map_err(|e| e.to_string())?;
         let new = Arc::new(Player { pid, target, jobs: Arc::new(jobs), cast });
         ALL.lock().unwrap_or_else(|p| p.into_inner()).push(Arc::downgrade(&new.jobs));
-        *players.0.lock().unwrap() = Some(new.clone());
+        let before = players.0.lock().unwrap().replace(new.clone());
+        if let Some(before) = before {
+            let session = session_of(who);
+            before.does(move |h| h.gives_way(&session)).await;
+        }
         Ok(new)
     }
 
@@ -510,7 +534,7 @@ pub(super) async fn ended(state: &DaemonState, who: &str) -> Option<String> {
 /// Give an order, look at the one that runs, change or end it.
 pub(super) async fn play(state: &Arc<DaemonState>, inst: &Arc<BrowserInstance>, page: &Page, who: &str, params: &Map<String, Value>) -> Result<Told, String> {
     crate::tools::order_news::follow();
-    let player = Player::of(state, inst, page).await?;
+    let player = Player::of(state, inst, page, who).await?;
     let session = session_of(who);
     let mut input = Value::Object(params.clone());
     input["action"] = json!("play");

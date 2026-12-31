@@ -400,6 +400,16 @@ module.exports = [
   ]),
   scene('empty-reply', [user('Go on.'), reply([], {})]),
   scene('untrusted', fixedDates, { chat: { untrusted: true } }),
+  scene('untrusted-said', fixedDates, {
+    chat: { untrusted: true },
+    size: '1024x720',
+    async run({ js, wait, shot }) {
+      await js(`window.__meccha.toast('Remembered for this folder', { tone: 'ok', ms: 60000 }); 1`);
+      await wait(400);
+      await check(js, 'what is said for a moment lies under the band', `document.querySelector('.toast').getBoundingClientRect().top >= document.querySelector('.trust-bar').getBoundingClientRect().bottom`);
+      await shot();
+    },
+  }),
   {
     name: 'tr-long',
     state: base(),

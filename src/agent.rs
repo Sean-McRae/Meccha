@@ -1029,6 +1029,9 @@ fn runs_without_the_model(name: &str) -> bool {
         || name.starts_with("mcp__")
 }
 
+/// Behind the first summary a request lives through.
+const OUTGROWN: &str = "\n\nThis one request has outgrown the context, and no mission holds it together: what was found out and what is done stand only in this summary, and the next one shortens it again. If much is still to do, begin one now with GoalUpdate: the goal, what must hold at the end and the check for each, and what is known so far as facts. That stays whole. If it is nearly done, finish it.";
+
 /// What a message of the model says and does, as text.
 fn step_text(message: &Message) -> String {
     message.content.iter().filter_map(|b| match b {
@@ -1713,7 +1716,23 @@ impl Agent {
     /// With a person at the prompt, what they say is gone through in the
     /// quiet for what goes on holding.
     fn keeps_what_is_said(&self) -> bool {
-        self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon() && self.runtime.loaded.settings.memory.tidy != Some(false)
+        self.may_tidy().remember
+    }
+
+    /// What it may do with the memory by itself: only with a person there.
+    fn may_tidy(&self) -> crate::memory::tidy::May {
+        let person = self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon();
+        if person { crate::memory::tidy::May::by(&self.runtime.loaded.settings.memory) } else { crate::memory::tidy::May { remember: false, merge: false } }
+    }
+
+    /// The chat opens: what an earlier one was closed on is read now.
+    pub(crate) fn hear_what_was_left(&self) {
+        if self.keeps_what_is_said() {
+            let mut ctx = self.tool_context();
+            (ctx.event_tx, ctx.interactive) = (None, false);
+            crate::memory::heard::opens(&ctx.state, &ctx.config_dir, &ctx.cwd);
+            crate::memory::tidy::when_opened(ctx, self.model.clone());
+        }
     }
 
     fn hear_for_good(&self, said: &str) {
@@ -1949,6 +1968,7 @@ impl Agent {
             long_goes_on: false,
             steps: None,
             call: String::new(),
+            can: None,
         }
     }
 
@@ -2338,6 +2358,17 @@ impl Agent {
         let tail: Vec<Message> = self.messages[split..].to_vec();
 
         let number = cmp::next_compaction_number(&prefix);
+        // One request that is longer than the context, and nothing that holds
+        // it together: said where it is read next, when the request itself
+        // goes into a summary. So once, and not for a long chat of short ones.
+        let outgrown = self.depth == 0
+            && trigger == "auto"
+            && self.messages.last().is_some_and(|m| m.role == "user")
+            && prefix.iter().rposition(|m| m.person_said().is_some()).is_some_and(|at| json_len(&prefix[at..]) * 2 > json_len(&prefix))
+            && !tail.iter().any(|m| m.person_said().is_some())
+            && self.may_use("GoalUpdate")
+            && !self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live())
+            && !crate::again::left_out("mission");
         // What the summarized part is in the session log, which keeps every
         // message verbatim: the summary and the episode cite it by id.
         let log = self.history_log();
@@ -2495,6 +2526,9 @@ impl Agent {
             if let Some(Block::Text { text }) = summary_message.content.first_mut() {
                 text.push_str(&format!("\n\n{note}."));
             }
+        }
+        if let Some(Block::Text { text }) = summary_message.content.first_mut().filter(|_| outgrown) {
+            text.push_str(OUTGROWN);
         }
         let mut new_messages = vec![summary_message];
         if tail.is_empty() {
@@ -3087,7 +3121,9 @@ impl Agent {
                     });
                     return call(Some(ToolOutcome::err(text)), input, pre_context);
                 }
-                if !self.interactive {
+                // Where an agent's shell started this session, who would answer
+                // is that agent, not the person.
+                if !self.interactive || crate::security::daemon_guard::held_back() {
                     // Nobody can approve: deny with a message that keeps the
                     // model from retrying (the user sees it in the transcript).
                     let reason = self.permissions.waits_for_the_person(name, &placed).unwrap_or(reason);
@@ -4113,6 +4149,10 @@ impl Agent {
                 if beside && call.name == "Bash" && !crate::live::on() {
                     ctx.event_tx = None;
                 }
+                if call.name == "ToolSearch" {
+                    let names = |defs: Vec<ToolDef>| defs.into_iter().map(|def| def.name).collect();
+                    ctx.can = Some(Arc::new(crate::tools::find::Can { listed: names(self.definitions(true)), all: names(self.definitions(false)) }));
+                }
                 let (id, name, input, known) = (call.id.clone(), call.name.clone(), call.input.clone(), call.pre_outcome.clone());
                 async move {
                     match known {
@@ -4621,6 +4661,10 @@ impl Agent {
                     user_message.content.extend(crate::memory::heard::waiting(&self.runtime.cwd, &self.session_id).map(|text| Block::Text { text }));
                 }
             }
+            if self.keeps_what_is_said() {
+                let since = crate::memory::heard::since(&self.state, &self.runtime.config_dir, &self.runtime.cwd, &self.session_id, &self.runtime.loaded.memory);
+                user_message.content.extend(since.map(|text| Block::Text { text }));
+            }
             // How similar work went well before, once.
             if self.runtime.loaded.settings.memory.limits().keep_methods {
                 if let Some(method) = crate::memory::methods::find(&crate::memory::methods::root(&self.runtime.config_dir), prompt) {
@@ -4630,6 +4674,16 @@ impl Agent {
                     user_message.content.push(Block::Text { text: crate::memory::methods::block(&method) });
                     method_used = Some(method.id);
                 }
+                // What they said to the like in other chats.
+                let (root, session, state, text) = (crate::memory::project_root(&self.runtime.cwd), self.session_id.clone(), self.state.clone(), request.to_string());
+                let (reaction, alone) = (!self.messages.is_empty(), self.permissions.nothing_waits());
+                let (cwd, config) = (self.runtime.cwd.clone(), self.runtime.config_dir.clone());
+                let before = tokio::task::spawn_blocking(move || {
+                    let known = |said: &str| crate::memory::heard::told_already(&config, &cwd, &session, said).is_some();
+                    crate::memory::asked::before(&root, &session, &state.memory, &crate::memory::asked::told(&cwd, &config), &known, &text, reaction, alone)
+                })
+                .await;
+                user_message.content.extend(before.ok().flatten().map(|text| Block::Text { text }));
             }
             crate::pace::mark("remembered");
             if crate::first_look::enabled(&self.runtime.app_config) {
@@ -4709,6 +4763,8 @@ impl Agent {
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
+        // A summary stands for the answers before it: some keep no message.
+        self.state.memory.follows(self.messages.iter().any(|m| m.role == "assistant" || crate::compaction::is_summary(m)));
         crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, request, false);
         // A message to a live mission steers it: in the decision log for
         // every agent.
@@ -4974,6 +5030,11 @@ impl Agent {
                 self.history_rewritten();
                 if let Some(session) = &mut self.session {
                     let _ = session.save_snapshot(&self.messages);
+                }
+            }
+            if let Some(title) = crate::tools::context_tools::take_title(&self.session_id) {
+                if let Some(Err(err)) = self.session.as_mut().map(|session| session.set_title(&title)) {
+                    self.emit_tx(tx, AgentEvent::Notice(format!("The session keeps its name: {err:#}")));
                 }
             }
             if crate::tools::context_tools::handoff_pending(&self.session_id) {
@@ -5928,10 +5989,11 @@ impl Agent {
             crate::polish::look_around(&self.runtime.cwd);
             // With a person at the prompt: what was put down twice is drawn
             // together once they are quiet.
-            if self.keeps_what_is_said() {
+            let may = self.may_tidy();
+            if may.remember || may.merge {
                 let mut ctx = self.tool_context();
                 (ctx.event_tx, ctx.interactive) = (None, false);
-                crate::memory::tidy::when_quiet(ctx, self.model.clone());
+                crate::memory::tidy::when_quiet(ctx, self.model.clone(), may);
             }
             // What this session observed about the model, for the next one.
             self.runtime.provider.models.flush_ledger();
@@ -8654,6 +8716,49 @@ pub(crate) mod tests {
         assert!(!has(&small), "the list the server has read stays as it is");
         small.history_rewritten();
         assert!(has(&small));
+    }
+
+    /// What the person says after an answer is a reply, also when the answer
+    /// only stands in a summary.
+    #[tokio::test]
+    async fn a_reply_after_a_summary_that_kept_no_message_counts_as_one() {
+        let followup = |history: Vec<Message>| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let server = MockServer::start(vec![Reply::Text("fine".into())]).await;
+            let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+            agent.messages = history;
+            tokio::time::timeout(std::time::Duration::from_secs(60), agent.run_turn("leave Sunday out", &None)).await.expect("it does not end");
+            let all = crate::memory::episodes::read_all(&crate::memory::project_root(dir.path()));
+            all.iter().find(|e| e.kind == "user").unwrap().data["followup"].clone()
+        };
+        assert_eq!(followup(Vec::new()).await, false);
+        assert_eq!(followup(vec![Message::user_text(format!("{} the plan was made", crate::compaction::SUMMARY_OPEN))]).await, true);
+    }
+
+    /// Said where a request has outgrown the context and no mission holds it;
+    /// not again, and not to work that has one.
+    #[tokio::test]
+    async fn work_longer_than_the_context_hears_once_that_a_mission_holds_it_together() {
+        let run = |mission: bool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut script: Vec<Reply> = (0..60).map(big_output_call).collect();
+            script.push(Reply::Text("done".into()));
+            let server = MockServer::start(script).await;
+            let mut agent = mock_agent(dir.path(), &server.url, 8_000);
+            if mission {
+                let ctx = agent.tool_context();
+                crate::tools::execute_tool(&ctx, "GoalUpdate", &json!({"goal": "migrate", "criteria": [{"text": "60 steps"}]})).await;
+            }
+            agent.messages.push(Message::user_text("earlier"));
+            agent.messages.push(Message::assistant_text("answered"));
+            tokio::time::timeout(std::time::Duration::from_secs(120), agent.run_turn("Run the 60-step migration.", &None)).await.expect("it does not end");
+            let bodies = server.bodies.lock().unwrap();
+            let heard = bodies.iter().map(|b| b.to_string().matches("no mission holds it together").count()).max().unwrap_or(0);
+            (server.summaries.load(std::sync::atomic::Ordering::SeqCst), heard)
+        };
+        let (summaries, heard) = run(false).await;
+        assert!(summaries >= 1 && heard == 1, "{summaries} {heard}");
+        assert_eq!(run(true).await.1, 0);
     }
 
     #[tokio::test]

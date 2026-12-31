@@ -293,11 +293,24 @@ pub fn is_source_language(lang: &str) -> bool {
 /// regular file (a FIFO, a device) is an error instead of a read that never
 /// ends or never stops growing.
 pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
-    let path = path.as_ref();
-    if !std::fs::metadata(path)?.is_file() {
+    regular(path.as_ref())?;
+    std::fs::read_to_string(path)
+}
+
+/// The same for bytes.
+pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    regular(path.as_ref())?;
+    std::fs::read(path)
+}
+
+/// Its size, when it is a regular file. Whatever looks at a file that a call
+/// names, also before the call runs, asks here first.
+pub fn regular(path: &Path) -> std::io::Result<u64> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
     }
-    std::fs::read_to_string(path)
+    Ok(meta.len())
 }
 
 /// One file's new state, written through [`apply_changes`].

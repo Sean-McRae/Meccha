@@ -197,7 +197,7 @@ meccha skills [--json]
 meccha agents [--json]
 meccha init
 meccha mission "<goal>" [--allow-commands] [--mission-mode MODE] [--mission-model MODEL] [--cwd DIR] [--json]
-meccha daemon start|stop|status [--json]|steer ID "msg"|cancel ID|pause [ID]|resume ID|all
+meccha daemon start|stop|at-login [on|off]|status [--json]|steer ID "msg"|cancel ID|pause [ID]|resume ID|all
 meccha inbox                          what needs you, numbered
 meccha approve 1|all|2 --always       meccha deny 1 · meccha answer 3 "…"   (all: only commands that stay in their project)
 meccha talk inbox | adopt | …         the project's messages (see meccha talk --help)

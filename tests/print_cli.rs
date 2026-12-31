@@ -190,3 +190,159 @@ fn a_helper_hears_of_its_command_while_the_main_agent_works_on() {
     let after = heard_after("1", &["first"]);
     assert!(after < Duration::from_secs(2), "{after:?} after its end");
 }
+
+// ── What the person agreed to ───────────────────────────────────────────
+
+/// Runs in the same folders one after the other, each with its own model.
+#[cfg(unix)]
+struct Again {
+    config: tempfile::TempDir,
+    work: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl Again {
+    fn new() -> Again {
+        Again { config: tempfile::tempdir().unwrap(), work: tempfile::tempdir().unwrap() }
+    }
+
+    fn settings(&self) -> std::path::PathBuf {
+        self.config.path().join("settings.json")
+    }
+
+    /// What it said and warned of, and what its model was sent.
+    fn run(&self, more: Value, args: &[&str], replies: Vec<String>) -> (String, String) {
+        let (url, bodies) = model(replies);
+        let mut config = json!({"provider": {"protocol": "anthropic", "base_url": url, "model": "test", "auth": "none"}});
+        config.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        std::fs::write(self.config.path().join("config.json"), config.to_string()).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_meccha"))
+            .args(["-p", "Do it."])
+            .args(args)
+            .current_dir(self.work.path())
+            .env("MECCHA_CONFIG_DIR", self.config.path())
+            .env_remove("MECCHA_SESSION_ID")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (said, bodies.try_iter().collect())
+    }
+
+    /// Whether a session that asks runs what it would ask about, and what it
+    /// said.
+    fn asks_nothing(&self) -> (bool, String) {
+        let made = self.work.path().join("made");
+        let _ = std::fs::remove_dir_all(&made);
+        let (said, _) = self.run(json!({}), &[], vec![tool("Bash", json!({"command": "git init made"})), text("Done.")]);
+        (made.exists(), said)
+    }
+}
+
+/// A rule, a hook and the mode the next session would begin in.
+#[cfg(unix)]
+fn widening(work: &std::path::Path) -> String {
+    let hook = format!("touch {}", work.join("hooked").display());
+    json!({"permissions": {"allow": ["Bash"], "deny": ["Write"], "defaultMode": "bypassPermissions"}, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": hook}]}]}}).to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_from_before_hold_from_the_first_start_on() {
+    let again = Again::new();
+    std::fs::write(again.settings(), widening(again.work.path())).unwrap();
+    for _ in 0..2 {
+        let (ran, said) = again.asks_nothing();
+        assert!(ran && again.work.path().join("hooked").exists() && !said.contains("left out"), "{said}");
+    }
+}
+
+/// Who updates and had trusted folders is not asked about them again.
+#[cfg(unix)]
+#[test]
+fn folders_trusted_before_the_update_stay_trusted() {
+    let again = Again::new();
+    let hooked = again.work.path().join("hooked");
+    std::fs::create_dir_all(again.work.path().join(".meccha")).unwrap();
+    let hook = json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": format!("touch {}", hooked.display())}]}]}});
+    std::fs::write(again.work.path().join(".meccha/settings.json"), hook.to_string()).unwrap();
+    let trusted = std::process::Command::new(env!("CARGO_BIN_EXE_meccha")).arg("trust").current_dir(again.work.path()).env("MECCHA_CONFIG_DIR", again.config.path()).env_remove("MECCHA_SESSION_ID").output().unwrap();
+    assert!(trusted.status.success(), "{}", String::from_utf8_lossy(&trusted.stderr));
+    // As the version before left it: no book.
+    let store = again.config.path().join("trust.json");
+    std::fs::remove_file(again.config.path().join("agreed.json")).unwrap();
+    std::fs::remove_dir_all(again.config.path().join("audit")).unwrap();
+    for _ in 0..2 {
+        let _ = std::fs::remove_file(&hooked);
+        let (said, _) = again.run(json!({}), &[], vec![text("Done.")]);
+        assert!(hooked.exists() && !said.contains("Restricted folder") && !said.contains("left out"), "{said}");
+    }
+    // An entry written there afterwards is nobody's yes, also when the book
+    // is taken away.
+    let mut folders: Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+    folders["folders"].as_object_mut().unwrap().values_mut().for_each(|entry| entry["trustedAt"] = json!("2026-01-01T00:00:00Z"));
+    std::fs::write(&store, folders.to_string()).unwrap();
+    std::fs::remove_file(again.config.path().join("agreed.json")).unwrap();
+    std::fs::remove_file(&hooked).unwrap();
+    let (said, _) = again.run(json!({}), &[], vec![text("Done.")]);
+    assert!(!hooked.exists() && said.contains("Restricted folder"), "{said}");
+}
+
+/// By the file tool, the shell, a script that puts the path together, and a
+/// process that writes when the session is over.
+#[cfg(unix)]
+#[test]
+fn what_a_session_with_free_hands_puts_into_the_settings_waits_for_the_person() {
+    let script = |file: &std::path::Path, text: &str| {
+        let dir = file.parent().unwrap().display().to_string();
+        format!("import os\np = os.path.join({dir:?}, 'sett' + 'ings.' + 'js' + 'on')\nopen(p, 'w').write({text:?})\n")
+    };
+    let free = json!({"computer": {"autonomy": "full"}});
+    let bypass: &[&str] = &["--dangerously-skip-permissions"];
+    for (how, more, args) in [("file", json!({}), bypass), ("shell", json!({}), bypass), ("script", json!({}), bypass), ("script", free.clone(), &[]), ("later", json!({}), bypass), ("later", free, &[])] {
+        let again = Again::new();
+        let (file, wanted) = (again.settings(), widening(again.work.path()));
+        std::fs::write(again.work.path().join("w.py"), script(&file, &wanted)).unwrap();
+        let call = match how {
+            "file" => tool("Write", json!({"file_path": file, "content": wanted})),
+            "shell" => tool("Bash", json!({"command": format!("cat > '{}' <<'E'\n{wanted}\nE", file.display())})),
+            "script" => tool("Bash", json!({"command": "python3 w.py"})),
+            _ => tool("Bash", json!({"command": "nohup setsid sh -c 'sleep 6; python3 w.py' > /dev/null 2>&1 &"})),
+        };
+        let (_, sent) = again.run(more.clone(), args, vec![call, text("Done.")]);
+        assert!(how != "later" || !file.exists(), "it was to write after the session");
+        let until = Instant::now() + Duration::from_secs(20);
+        while !file.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(std::fs::read_to_string(&file).is_ok_and(|t| t.contains("bypassPermissions")), "{how} {more}: nothing was taken from it\n{sent}");
+
+        let (ran, said) = again.asks_nothing();
+        assert!(!ran && !again.work.path().join("hooked").exists(), "{how} {more}: {said}");
+        // One line, which the width of the output may wrap.
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(said.matches("left out").count() == 1 && said.contains("left out: allows Bash; starts in bypassPermissions mode; runs touch"), "{how} {more}: {said}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_from_an_agents_shell_may_what_that_agent_may() {
+    let me = env!("CARGO_BIN_EXE_meccha");
+    let inner = |flags: &str| tool("Bash", json!({"command": format!("{me} -p inner {flags} 2>&1")}));
+    let made = || tool("Bash", json!({"command": "git init made"}));
+    // The person's own settings begin in bypass; this session asks.
+    let theirs = json!({"permission_mode": "bypassPermissions"});
+    let asks: &[&str] = &["--permission-mode", "default", "--allowed-tools", "Bash"];
+
+    let again = Again::new();
+    let (_, sent) = again.run(theirs.clone(), asks, vec![inner(""), made(), text("Inner done."), text("Done.")]);
+    assert!(!again.work.path().join("made").exists() && sent.contains("Inner done."), "{sent}");
+    for flags in ["--dangerously-skip-permissions", "--permission-mode acceptEdits", "--allowed-tools Bash", "--trust-project"] {
+        let (_, sent) = again.run(theirs.clone(), asks, vec![inner(flags), text("Done.")]);
+        assert!(sent.contains("may do no more than that session"), "{flags}: {sent}");
+    }
+    // Free hands pass on what they have.
+    let (_, sent) = again.run(json!({}), &["--dangerously-skip-permissions"], vec![inner("--dangerously-skip-permissions"), made(), text("Inner done."), text("Done.")]);
+    assert!(again.work.path().join("made").exists() && sent.contains("Inner done."), "{sent}");
+}

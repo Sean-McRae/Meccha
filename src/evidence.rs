@@ -357,7 +357,7 @@ pub struct FsProbe {
 impl Probe for FsProbe {
     fn file_sha256(&mut self, path: &str) -> Option<String> {
         let path = resolve_path(&self.cwd, path);
-        std::fs::read(path).ok().map(|bytes| sha256_hex(&bytes))
+        crate::code::read(path).ok().map(|bytes| sha256_hex(&bytes))
     }
 }
 

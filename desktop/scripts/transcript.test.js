@@ -149,6 +149,8 @@ test('what is going on now', () => {
   assert.deepEqual([one.lead, one.target, one.since], ['Running', 'npm test', 5]);
   const agents = [1, 2, 3].map((i) => tool('Agent', { description: `d${i}` }, '', running));
   assert.equal(tools.liveWords(agents, '', { a: 'running', b: 'running', c: 'queued' }).lead, '2 helpers at work, 1 waiting for a turn');
+  // One of the three has a helper of its own: the same number as everywhere else.
+  assert.equal(tools.liveWords(agents, '', null, 4).lead, '4 helpers at work');
 });
 
 test('results are read the way the CLI writes them', () => {
