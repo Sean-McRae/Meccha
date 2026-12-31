@@ -3086,7 +3086,7 @@ impl Agent {
                 // the work: past the away limit it moves to the held queue.
                 let while_there = name != "ExitPlanMode" && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
                 let asker = crate::ui::Asker { call: id, helper: subagent.map(|kind| (kind, self.session_id.as_str())) };
-                let runs = !hook_asked && self.permissions.as_if_free().check(name, &placed) == Decision::Allow && egress_ask.as_ref().is_none_or(|ask| !ask.stays(name, &self.state));
+                let runs = !hook_asked && self.permissions.runs_if_free(name, &placed) && egress_ask.as_ref().is_none_or(|ask| !ask.stays(name, &self.state));
                 let choice = self.prompter.permission(crate::ui::PermissionAsk { asker, tool: name, input: &shown, reason: &told, while_there, judge: Some((self.permissions.as_ref(), runs)) }).await;
                 event_tx(tx, AgentEvent::PromptActive(false));
                 // They switched on full autonomy meanwhile, which is no yes to
