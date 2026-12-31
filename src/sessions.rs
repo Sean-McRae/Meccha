@@ -875,6 +875,47 @@ impl SessionStore {
         self.path.with_extension("files")
     }
 
+    /// The bytes of the session on the disk, with everything in its folder.
+    pub fn size(&self) -> u64 {
+        let in_it = walkdir::WalkDir::new(self.files_dir()).into_iter().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file());
+        in_it.map(|m| m.len()).sum::<u64>() + fs::metadata(&self.path).map_or(0, |m| m.len())
+    }
+
+    /// Delete the session for good: what was said, its pictures, its helpers'
+    /// work and what undoing needs. Nothing goes while Meccha works in it or
+    /// has it open. What it noted in its memory and what was exported stays.
+    pub fn delete(self) -> Result<()> {
+        // A link would lead out of Meccha's own folder.
+        let linked = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+        let files = self.files_dir();
+        if linked(&self.path) || linked(&files) || self.path.parent().is_some_and(linked) {
+            return Err(anyhow!("nothing was deleted: {} is a link to another place", self.path.display()));
+        }
+        let Some(_working) = held::Working::begin(&self.path) else {
+            return Err(anyhow!("nothing was deleted: Meccha works in this session now. Stop it first"));
+        };
+        if crate::daemon::janitor::copies::held(&files) {
+            return Err(anyhow!("nothing was deleted: this session is open in another program. Close it there first"));
+        }
+        // The folder first, in one step: where a file in it is in use, Windows
+        // refuses this, and the session is still whole.
+        let gone = self.path.with_extension("gone");
+        let had = files.is_dir();
+        if had {
+            fs::rename(&files, &gone).with_context(|| format!("nothing was deleted: {} is in use", files.display()))?;
+        }
+        if let Err(err) = fs::remove_file(&self.path) {
+            if had {
+                let _ = fs::rename(&gone, &files);
+            }
+            return Err(err).with_context(|| format!("nothing was deleted: {}", self.path.display()));
+        }
+        if had {
+            fs::remove_dir_all(&gone).with_context(|| format!("the session is deleted, but not all of its files: {}", gone.display()))?;
+        }
+        Ok(())
+    }
+
     pub fn id(&self) -> &str {
         &self.meta.id
     }
@@ -1289,6 +1330,64 @@ pub fn prompt_timeline(path: &Path) -> Vec<(DateTime<Utc>, String)> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_deleted_session_is_gone_with_all_of_its_files() {
+        let dir = tempdir().unwrap();
+        let make = |id: &str| {
+            let mut store = SessionStore::create(dir.path(), "m", Some(id.into()), None, None).unwrap();
+            store.append_message(&Message::user_text("one")).unwrap();
+            for file in ["pictures/1.png", "subagents/a1/transcript.jsonl"] {
+                let file = store.files_dir().join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, [0; 1000]).unwrap();
+            }
+            store
+        };
+        let (store, other) = (make("delete-this"), make("delete-not"));
+        let (log, files) = (store.path.clone(), store.files_dir());
+        assert_eq!(store.size(), 2000 + fs::metadata(&log).unwrap().len());
+        store.delete().unwrap();
+        let left = |name: &str| fs::read_dir(log.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(name)).count();
+        assert!(!log.exists() && !files.exists() && SessionStore::open(dir.path(), "delete-this").is_err());
+        assert_eq!((left("delete-this"), left("delete-not")), (0, 2), "nothing of it is left, and the other is whole");
+        other.delete().unwrap();
+    }
+
+    #[test]
+    fn a_session_another_program_has_open_is_not_deleted() {
+        let dir = tempdir().unwrap();
+        for (id, mark) in [("delete-at-work", "delete-at-work.working"), ("delete-open", "delete-open.files/undo.lock")] {
+            let mut store = SessionStore::create(dir.path(), "m", Some(id.into()), None, None).unwrap();
+            store.append_message(&Message::user_text("one")).unwrap();
+            fs::create_dir_all(store.files_dir()).unwrap();
+            let (log, mark) = (store.path.clone(), store.path.with_file_name(mark));
+            // As the other program holds it: by a handle of its own.
+            let theirs = fs::File::create(&mark).unwrap();
+            meccha_sys::fs::try_lock(&theirs).unwrap();
+            let why = store.delete().unwrap_err().to_string();
+            assert!(why.starts_with("nothing was deleted"), "{why}");
+            assert!(log.is_file() && log.with_extension("files").is_dir());
+            drop(theirs);
+            SessionStore::open(dir.path(), id).unwrap().0.delete().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_folder_is_not_followed() {
+        let (dir, away) = (tempdir().unwrap(), tempdir().unwrap());
+        let mut store = SessionStore::create(dir.path(), "m", Some("delete-link".into()), None, None).unwrap();
+        store.append_message(&Message::user_text("one")).unwrap();
+        fs::write(away.path().join("theirs.txt"), "theirs").unwrap();
+        let (log, files) = (store.path.clone(), store.files_dir());
+        let _ = fs::remove_dir_all(&files);
+        std::os::unix::fs::symlink(away.path(), &files).unwrap();
+        assert!(store.delete().is_err());
+        assert!(log.is_file() && away.path().join("theirs.txt").is_file());
+        fs::remove_file(files).unwrap();
+        fs::remove_file(log).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

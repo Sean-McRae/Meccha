@@ -767,8 +767,86 @@ fn latest_or(cwd: &Path, id: Option<String>) -> Result<(SessionStore, Vec<Messag
     }
 }
 
+/// The person's yes to something that cannot be undone.
+fn said_yes(question: &str, yes: bool) -> Result<bool> {
+    use std::io::{BufRead as _, IsTerminal as _, Write as _};
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(anyhow!("nothing was deleted: this cannot be undone. Add --yes to delete it"));
+    }
+    cli_out::raw(&format!("  {question} This cannot be undone. [y/N] "));
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// `312 pictures, 1.2 GB`.
+fn pictures_said(sum: &crate::kept::Sum) -> String {
+    let size = crate::tools::human_bytes(sum.bytes);
+    if sum.pictures == 1 { format!("1 picture, {size}") } else { format!("{} pictures, {size}", theme::format_number(sum.pictures)) }
+}
+
+fn run_pictures(id: Option<String>, delete: bool, yes: bool, json_out: bool, cwd: &Path, color: bool) -> Result<()> {
+    let store = id.map(|id| open_session(cwd, &id)).transpose()?.map(|(store, _)| store);
+    let chat = store.as_ref().map(SessionStore::files_dir);
+    let mut sum = crate::kept::takes(chat.as_deref());
+    if delete {
+        let whose = store.as_ref().map_or("of all sessions".to_string(), |s| format!("of session {}", short_id(s.id())));
+        if !said_yes(&format!("Delete the pictures {whose} ({})? Those a report in a session shows stay.", pictures_said(&sum)), yes)? {
+            return Ok(());
+        }
+        sum = crate::kept::forget_all(chat.as_deref());
+    }
+    if json_out {
+        let mut said = serde_json::to_value(sum)?;
+        if let Some(store) = &store {
+            said["id"] = json!(store.id());
+            said["session_bytes"] = json!(store.size());
+        }
+        print_json(&said);
+        return Ok(());
+    }
+    let mut line = pictures_said(&sum);
+    if delete {
+        line = format!("Deleted {line}");
+    }
+    if sum.in_use > 0 {
+        line.push_str(&format!(" · {} {}", sum.in_use, if delete { "stay: a report in the session shows them, or it cannot be read" } else { "shown by a report in the session" }));
+    }
+    if sum.working > 0 {
+        line.push_str(&format!(" · {} left out: Meccha works there now", theme::format_number(sum.working)));
+    }
+    cli_out::put(&theme::status_ok(&line, color));
+    Ok(())
+}
+
 fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
+    // Deleting for good is the person's own.
+    if matches!(action, SessionsAction::Delete { .. } | SessionsAction::Pictures { delete: true, .. }) {
+        crate::security::daemon_guard::refuse_from_agent("delete a session or its pictures").map_err(|e| anyhow!(e))?;
+    }
     match action {
+        SessionsAction::Pictures { id, delete, yes, json } => run_pictures(id, delete, yes, json, cwd, color),
+        SessionsAction::Delete { id, yes, json } => {
+            let (store, _) = open_session(cwd, &id)?;
+            let (id, bytes, pictures) = (store.id().to_string(), store.size(), crate::kept::takes(Some(&store.files_dir())));
+            let title = store.meta.title.as_deref().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+            let shows = if pictures.in_use > 0 { format!(" A report in it shows {} of the pictures.", pictures.in_use) } else { String::new() };
+            let question = format!("Delete session {}{} ({}, with {})?{shows}", short_id(&id), if title.is_empty() { title } else { format!(" \"{}\"", crate::render::sanitize(&title)) }, crate::tools::human_bytes(bytes), pictures_said(&pictures));
+            if !said_yes(&question, yes)? {
+                return Ok(());
+            }
+            store.delete()?;
+            if json {
+                print_json(&json!({"id": id, "bytes": bytes, "pictures": pictures.pictures}));
+            } else {
+                cli_out::put(&theme::status_ok(&format!("Deleted session {} ({})", short_id(&id), crate::tools::human_bytes(bytes)), color));
+            }
+            Ok(())
+        }
         SessionsAction::List { json, all } => print_session_list(cwd, all, json, color),
         SessionsAction::Show { id, json, whole, helpers, helper } => {
             let (store, messages) = latest_or(cwd, id)?;

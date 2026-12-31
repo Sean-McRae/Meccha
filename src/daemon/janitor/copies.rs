@@ -83,6 +83,11 @@ pub fn hold(dir: &Path) {
     });
 }
 
+/// Has a program this session open, as far as its lock tells?
+pub(crate) fn held(session: &Path) -> bool {
+    std::fs::OpenOptions::new().read(true).write(true).open(session.join(LOCK)).is_ok_and(|file| !take(&file, 5))
+}
+
 fn is_open(session: &Path) -> bool {
     match std::fs::OpenOptions::new().read(true).write(true).open(session.join(LOCK)) {
         Ok(file) => !take(&file, 5),

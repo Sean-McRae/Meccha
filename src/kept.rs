@@ -321,15 +321,76 @@ fn in_use(chat: &Path) -> Option<HashSet<String>> {
     Some(out)
 }
 
-/// The bytes the pictures of all chats take, for the settings.
-pub fn takes() -> u64 {
-    all_of(&crate::sessions::sessions_root()).iter().map(|(d, _)| size_of(d)).sum()
+/// What the pictures of a chat or of all take, or what went when they were
+/// deleted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Sum {
+    pub pictures: usize,
+    pub bytes: u64,
+    /// How many are named in their chat, as a report does that shows them, or
+    /// may be: those stay. Not counted when asked about all chats, whose texts
+    /// would all have to be read.
+    pub in_use: usize,
+    /// Chats left out because Meccha works in them now.
+    pub working: usize,
 }
 
-/// Delete the pictures of all chats now, because the person said so.
-pub fn forget_all() -> usize {
+/// One chat, or all that have pictures.
+fn chats(root: &Path, chat: Option<&Path>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = match chat {
+        Some(one) => vec![one.to_path_buf()],
+        None => all_of(root).iter().filter_map(|(d, _)| d.parent().map(chat_of)).collect(),
+    };
+    out.dedup();
+    out.retain(|c| row(c).iter().any(|d| files_of(d).next().is_some()));
+    out
+}
+
+/// What the pictures of this chat take, or those of all.
+pub fn takes(chat: Option<&Path>) -> Sum {
+    takes_in(&crate::sessions::sessions_root(), chat)
+}
+
+fn takes_in(root: &Path, chat: Option<&Path>) -> Sum {
+    let mut sum = Sum::default();
+    for one in chats(root, chat) {
+        let used = chat.map(|_| in_use(&one));
+        for (path, size) in row(&one).iter().flat_map(|d| files_of(d)) {
+            sum.pictures += 1;
+            sum.bytes += size;
+            let named = |used: &HashSet<String>| path.file_name().is_some_and(|n| used.contains(&*n.to_string_lossy()));
+            sum.in_use += used.as_ref().is_some_and(|used| used.as_ref().is_none_or(named)) as usize;
+        }
+    }
+    sum
+}
+
+/// Delete the pictures of this chat, or of all, because the person said so.
+/// Says what went, and what stays because it is in use.
+pub fn forget_all(chat: Option<&Path>) -> Sum {
     settled();
-    all_of(&crate::sessions::sessions_root()).iter().filter(|(d, _)| std::fs::remove_dir_all(d).is_ok()).count()
+    forget_in(&crate::sessions::sessions_root(), chat)
+}
+
+fn forget_in(root: &Path, chat: Option<&Path>) -> Sum {
+    let mut sum = Sum::default();
+    for one in chats(root, chat) {
+        // Whoever works there writes into the same list.
+        let Some(_working) = crate::sessions::held::Working::begin(&one.with_extension("jsonl")) else {
+            sum.working += 1;
+            continue;
+        };
+        let used = in_use(&one);
+        for dir in row(&one) {
+            let before = size_of(&dir);
+            if let Some(used) = &used {
+                sum.pictures += forget(&dir, used);
+            }
+            sum.bytes += before.saturating_sub(size_of(&dir));
+            sum.in_use += files_of(&dir).count();
+        }
+    }
+    sum
 }
 
 /// Keep a picture of this chat.
@@ -563,6 +624,50 @@ mod tests {
         assert!(find(&chat, &name).unwrap().unwrap().1.is_file());
         assert!(find(&chat, "screenshot-1.png").unwrap().is_ok());
         assert_eq!(last_number(&chat), 0);
+    }
+
+    // Two pictures of its own and one of its helper; the chat's report shows
+    // the first.
+    fn chat_with_a_report(project: &Path, name: &str) -> PathBuf {
+        let chat = project.join(name).with_extension("files");
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::write(chat.with_extension("jsonl"), "").unwrap();
+        for n in 1..=2u8 {
+            keep(&chat, Source::Pixels(picture(n)), shown(&n.to_string()));
+        }
+        keep(&chat.join("subagents/a1"), Source::Pixels(picture(3)), shown("3"));
+        settled();
+        let shows = find(&chat, "1").unwrap().unwrap().1;
+        std::fs::write(chat.with_extension("jsonl"), format!("{{\"text\":\"![The fault]({})\"}}\n", shows.file_name().unwrap().to_string_lossy())).unwrap();
+        chat
+    }
+
+    #[test]
+    fn the_person_deletes_them_and_a_report_keeps_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let [one, two] = ["one", "two"].map(|name| chat_with_a_report(&root.path().join("project"), name));
+        let had = takes_in(root.path(), Some(&one));
+        assert_eq!((had.pictures, had.in_use, had.working), (3, 1, 0));
+        let all = takes_in(root.path(), None);
+        assert_eq!((all.pictures, all.bytes, all.in_use), (6, had.bytes * 2, 0));
+
+        let gone = forget_in(root.path(), Some(&one));
+        assert_eq!((gone.pictures, gone.in_use, gone.working), (2, 1, 0));
+        assert_eq!(gone.bytes + takes_in(root.path(), Some(&one)).bytes, had.bytes);
+        assert!(find(&one, "1").unwrap().is_ok() && find(&one, "2").unwrap().is_err() && find(&one, "3").unwrap().is_err());
+        assert_eq!(last_number(&one), 3, "no number is given twice");
+        assert_eq!(takes_in(root.path(), Some(&two)), had, "the other chat has all of its own");
+        assert_eq!(forget_in(root.path(), None).pictures, 2);
+    }
+
+    #[test]
+    fn those_of_a_chat_that_cannot_be_read_stay() {
+        let root = tempfile::tempdir().unwrap();
+        let chat = chat_with_a_report(&root.path().join("project"), "one");
+        std::fs::remove_file(chat.with_extension("jsonl")).unwrap();
+        assert_eq!(takes_in(root.path(), Some(&chat)).in_use, 3);
+        let gone = forget_in(root.path(), None);
+        assert_eq!((gone.pictures, gone.bytes, gone.in_use), (0, 0, 3));
     }
 
     #[test]
