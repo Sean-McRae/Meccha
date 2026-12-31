@@ -249,11 +249,13 @@ fn a_microphone_is_never_heard() {
     };
     let speaker = pactl(&["get-default-sink"]);
     pactl(&["load-module", "module-null-sink", "sink_name=room"]);
-    pactl(&["load-module", "module-remap-source", "master=room.monitor", "source_name=microphone"]);
-    pactl(&["set-default-source", "microphone"]);
     pactl(&["set-default-sink", &speaker]);
     let mut c = Command::new("paplay");
     let _voice = Player(c.args(["--device=room", "--client-name=EarsRoom"]).arg(tone(2100.0, 25.0)).spawn().unwrap());
+    // PulseAudio passes on nothing of a room that was still when it began.
+    std::thread::sleep(Duration::from_secs(1));
+    pactl(&["load-module", "module-remap-source", "master=room.monitor", "source_name=microphone"]);
+    pactl(&["set-default-source", "microphone"]);
     // It does record: the tone is there for a program that opens it.
     let mut there = -200.0;
     for _ in 0..4 {

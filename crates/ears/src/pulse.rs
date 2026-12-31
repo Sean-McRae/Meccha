@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 /// How long a read waits for the next sound.
 const MOMENT: Duration = Duration::from_millis(30);
 /// Sound per packet, in milliseconds.
-const PACKET: u32 = 20;
+const PACKET: u32 = 10;
 /// Streams that play, the default loudspeaker, loudspeakers coming and going.
 const WATCH: u32 = 0x0004 | 0x0080 | 0x0001;
 
