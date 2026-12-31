@@ -68,8 +68,14 @@ fn person(ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Told {
         left = (x + (i as i32 % 40) - 20, y + (i as i32 % 14) - 7);
         desk.input(&[Step::Move { x: left.0, y: left.1 }]).unwrap();
         std::thread::sleep(Duration::from_millis(18));
-        // Where it came to rest: the system may round.
-        let p = desk.pointer().unwrap();
+        // Where it came to rest: the system may round, and a busy one moves
+        // it late. What is elsewhere after that was pushed.
+        let late = Instant::now() + Duration::from_millis(500);
+        let mut p = desk.pointer().unwrap();
+        while (p.x - left.0).abs().max((p.y - left.1).abs()) > 1 && Instant::now() < late {
+            std::thread::sleep(Duration::from_millis(5));
+            p = desk.pointer().unwrap();
+        }
         if (p.x - left.0).abs().max((p.y - left.1).abs()) <= 1 {
             left = (p.x, p.y);
         }

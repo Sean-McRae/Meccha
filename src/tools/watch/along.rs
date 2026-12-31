@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -37,10 +37,16 @@ const WIDE: u32 = 160;
 const FRESH: Duration = Duration::from_secs(6);
 /// A look that takes longer is about something that is over.
 const LONGEST: Duration = Duration::from_secs(12);
+/// So long the end of a film waits for what is still being looked at: what
+/// happens in its last second is told before it. What comes later is told
+/// after it.
+const LAST: Duration = Duration::from_secs(3);
 /// How long a source may take until its first picture.
 const FIRST: Duration = Duration::from_secs(12);
 /// The most the agent reads at once; the whole is in a file then.
 const MOST: usize = 4_000;
+/// What has not moved for so long stands still.
+const RESTS: f64 = 0.3;
 /// How long back words count as just heard.
 const HEARD: Duration = Duration::from_secs(12);
 
@@ -125,7 +131,9 @@ struct Awaited {
     /// One word, by which the looker answers.
     name: String,
     when: String,
-    /// What the person is told then; empty: only the agent hears of it.
+    /// The very words the person hears then; empty: only the agent hears of
+    /// it. Whether they are that, and do not only say what to say, is asked
+    /// once ([`is_spoken`]).
     say: String,
     /// It wakes the agent.
     tell: bool,
@@ -173,7 +181,8 @@ fn wish(input: &Value) -> Result<Wish, String> {
         if name.is_empty() || ["yes", "no", "not"].contains(&name.as_str()) || events.iter().any(|e| e.name == name) {
             name = format!("event{}", i + 1);
         }
-        let say = text(&one, "say");
+        // Read out as it stands, with its question mark.
+        let say = one["say"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
         let tell = one["tell"].as_bool().unwrap_or(say.is_empty());
         events.push(Awaited { name, when, say, tell, after: Some(word(&text(&one, "after"))).filter(|a| !a.is_empty()), still });
     }
@@ -402,6 +411,17 @@ pub(super) enum Lost {
     MadeWay,
 }
 
+/// What each look did and when, one line each, into the file that
+/// `MECCHA_WATCH_STEPS` names: it shows where the time goes. No picture and
+/// nothing that was seen stands in it.
+fn step(of: &str, line: impl FnOnce() -> String) {
+    static TO: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| std::fs::OpenOptions::new().create(true).append(true).open(std::env::var_os("MECCHA_WATCH_STEPS")?).ok().map(Mutex::new));
+    if let Some(file) = to {
+        _ = std::io::Write::write_all(&mut *lock(file), format!("{of}: {}\n", line()).as_bytes());
+    }
+}
+
 fn picture(leaf: &Leaf) -> Block {
     Block::Image { media_type: "image/jpeg".into(), data: base64::engine::general_purpose::STANDARD.encode(&leaf.jpeg), source: "live".into(), width: leaf.w, height: leaf.h }
 }
@@ -418,6 +438,8 @@ struct Job {
     measured: String,
     heard: String,
     mark: Mark,
+    /// Nothing moved any more at its end.
+    rests: bool,
     wish: Wish,
 }
 
@@ -442,6 +464,10 @@ struct Notes {
     before: Option<Leaf>,
     /// Looks in a row that brought nothing, and whether that was told.
     failed: u32,
+    /// Of what is to be said: whether it can be read out as it stands.
+    spoken: HashMap<String, bool>,
+    /// The moment of the last thing that was waited for and came.
+    came: Option<f64>,
 }
 
 #[derive(Default)]
@@ -457,6 +483,8 @@ struct Sees {
 }
 
 pub(super) struct Along {
+    /// Its number, by which the person ends it alone.
+    id: usize,
     session: String,
     /// As the person knows it.
     pub(super) name: String,
@@ -473,6 +501,9 @@ pub(super) struct Along {
     began: Instant,
     stop: AtomicBool,
     over: Mutex<Option<String>>,
+    /// The call that began it has answered that it goes on: from then on its
+    /// end is told.
+    given: AtomicBool,
     changed: tokio::sync::Notify,
     wish: Mutex<(u64, Wish)>,
     sees: Mutex<Sees>,
@@ -486,6 +517,8 @@ pub(super) struct Along {
     spent: Mutex<VecDeque<(Instant, u64)>>,
     ears: Mutex<Option<Arc<Listening>>>,
     heard: Mutex<VecDeque<(Instant, String)>>,
+    /// A look has come back, or all is over.
+    back: (Mutex<()>, Condvar),
     /// Keeps a place at the server for looks.
     spare: Mutex<Option<order::Spare>>,
 }
@@ -507,12 +540,48 @@ impl Along {
 
     /// No picture is taken any more, and none is kept.
     fn end(&self) {
+        self.shut();
+        self.leaves();
+    }
+
+    fn shut(&self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(ears) = lock(&self.ears).take() {
             ears.end();
         }
         self.forget();
         lock(&self.spare).take();
+        self.is_back();
+    }
+
+    fn is_back(&self) {
+        drop(lock(&self.back.0));
+        self.back.1.notify_all();
+    }
+
+    /// Until fewer looks than this are out for what is waited for; false: not
+    /// by then, or the person ended it.
+    fn has_fewer(&self, than: usize, until: Instant) -> bool {
+        let mut held = lock(&self.back.0);
+        while self.is_on() && self.out[Lane::Events as usize].load(Ordering::SeqCst) >= than {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            held = self.back.1.wait_timeout(held, left).unwrap_or_else(|p| p.into_inner()).0;
+        }
+        self.is_on()
+    }
+
+    /// Whether what a look saw still matters: until the person ends it, also
+    /// where the source itself has ended meanwhile.
+    fn counts(&self) -> bool {
+        self.is_on() || lock(&self.over).is_some()
+    }
+
+    /// Nobody waits for it any more. What there is to tell of its end is told
+    /// before: an agent that waits for nothing ends its turn.
+    fn leaves(&self) {
         lock(&GOING).retain(|one| !std::ptr::eq(one.as_ref(), self));
         self.changed.notify_one();
         registry::bump();
@@ -549,20 +618,42 @@ impl Along {
 
     /// The source itself has ended.
     fn gone(&self, why: String) {
-        if !self.is_on() {
-            return;
-        }
         let why = why.trim().trim_end_matches('.').to_string();
-        *lock(&self.over) = Some(why.clone());
-        let began = lock(&self.sees).pictures > 0;
-        let awaited = self.wakes();
-        self.end();
+        // Another wish comes before the end or is told of it.
+        let wish = lock(&self.wish);
+        let given = {
+            let mut over = lock(&self.over);
+            if self.stop.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            *over = Some(why.clone());
+            self.given.load(Ordering::SeqCst)
+        };
+        let awaited = wish.1.events.iter().any(|e| e.tell);
+        drop(wish);
+        self.shut();
         // What never began is the answer to the call.
-        if began {
+        if given {
             let why = if why.is_empty() { String::new() } else { format!(": {why}") };
             self.tells(Instant::now(), &format!("it is over{why}. Watching {} has ended.", self.name), awaited);
             voice::chat(format!("Watching {} has ended{why}.", self.name));
         }
+        self.leaves();
+    }
+
+    /// Another wish for the same source. Not where that has just ended: then
+    /// it says so.
+    fn wishes(&self, wish: Wish) -> Result<(), String> {
+        let mut now = lock(&self.wish);
+        if !self.is_on() {
+            let why = lock(&self.over).clone().filter(|why| !why.is_empty()).map(|why| format!(": {why}")).unwrap_or_default();
+            return Err(format!("Watching {} has just ended{why}. So nothing is watched for this. Begin again if it still matters.", self.name));
+        }
+        *now = (now.0 + 1, wish);
+        let mut notes = lock(&self.notes);
+        notes.standing = Standing::default();
+        notes.came = None;
+        Ok(())
     }
 
     /// Whether the agent wants to act on something of it itself.
@@ -628,7 +719,14 @@ impl Along {
     }
 
     fn picture_is_same(&self, mark: &Mark) -> bool {
-        self.is_on() && !lock(&self.sees).eye.another_since(mark)
+        self.counts() && !lock(&self.sees).eye.another_since(mark)
+    }
+
+    /// Whether something has begun to move since a picture in which all
+    /// stood still: what was so then need not be so now.
+    fn is_overtaken(&self, job: &Job) -> bool {
+        let now = self.at(Instant::now());
+        job.rests && lock(&self.sees).eye.still_for(now) < now - job.turn.to
     }
 }
 
@@ -671,7 +769,10 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
                 }
                 continue;
             }
-            Look::Gone(why) => return it.gone(why),
+            Look::Gone(why) => {
+                closes(it, &paces[0], firsts[0], version, jobs, most);
+                return it.gone(why);
+            }
         };
         let wish = {
             let wish = lock(&it.wish);
@@ -713,19 +814,14 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
             if !first && (sent || !paces[i].is_due(now, &lock(&it.sees).eye) || !has_place()) {
                 continue;
             }
-            let sees = lock(&it.sees);
-            let Some(turn) = paces[i].due(now, &sees.eye) else { continue };
+            let Some(turn) = paces[i].due(now, &lock(&it.sees).eye) else { continue };
             // Where nothing changes nothing can have happened, and nobody
             // wants to be talked to. The eye goes on seeing every picture.
             if turn.why == Why::Quiet {
                 continue;
             }
-            let frames = sees.reel.pick(turn.from, turn.to, FRAMES);
-            let (Ok(sheet), Some(mark)) = (leaf(&frames, WIDE, None), sees.eye.mark()) else { continue };
-            let last = frames.last().and_then(|f| leaf(&[*f], WIDE, None).ok());
-            let measured = sees.eye.words(turn.from, turn.to);
-            drop(sees);
-            let job = Job { lane, turn, first: std::mem::take(&mut firsts[i]), sheet, last, measured, heard: it.just_heard(), mark, wish: wish.clone() };
+            let Some(job) = job(it, lane, turn, firsts[i], &wish) else { continue };
+            firsts[i] = false;
             it.out[i].fetch_add(1, Ordering::SeqCst);
             if jobs.send(job).is_err() {
                 return;
@@ -733,6 +829,40 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
             sent = true;
         }
     }
+}
+
+/// One look at this time.
+fn job(it: &Along, lane: Lane, turn: Turn, first: bool, wish: &Wish) -> Option<Job> {
+    let sees = lock(&it.sees);
+    let frames = sees.reel.pick(turn.from, turn.to, FRAMES);
+    let (sheet, mark) = (leaf(&frames, WIDE, None).ok()?, sees.eye.mark()?);
+    let last = frames.last().and_then(|f| leaf(&[*f], WIDE, None).ok());
+    let measured = sees.eye.words(turn.from, turn.to);
+    let rests = sees.eye.still_for(turn.to) >= RESTS.min(turn.to - turn.from);
+    drop(sees);
+    step(&it.name, || format!("{:.2} a look of {lane:?} at {:.2} to {:.2} begins", it.at(Instant::now()), turn.from, turn.to));
+    Some(Job { lane, turn, first, sheet, last, measured, heard: it.just_heard(), mark, rests, wish: wish.clone() })
+}
+
+/// The source has ended: what nobody has looked at yet is looked at, and
+/// what is still out may come back, within [`LAST`].
+fn closes(it: &Along, pace: &Pace, first: bool, version: u64, jobs: &UnboundedSender<Job>, most: usize) {
+    let until = Instant::now() + LAST;
+    let (now, wish) = lock(&it.wish).clone();
+    if !wish.events.iter().any(|e| e.still.is_none()) || !it.has_fewer(most, until) {
+        return;
+    }
+    // Nothing was looked at yet for a wish that has just come.
+    let new = Pace::new(true);
+    let pace = if now == version { pace } else { &new };
+    let turn = pace.last(it.at(Instant::now()), &lock(&it.sees).eye);
+    if let Some(job) = turn.and_then(|turn| job(it, Lane::Events, turn, first || now != version, &wish)) {
+        it.out[Lane::Events as usize].fetch_add(1, Ordering::SeqCst);
+        if jobs.send(job).is_err() {
+            return;
+        }
+    }
+    it.has_fewer(1, until);
 }
 
 /// Every look on its own: one that takes long holds up no other.
@@ -747,6 +877,7 @@ async fn looks(it: Arc<Along>, by: By, mut jobs: UnboundedReceiver<Job>) {
                 Lane::Company => keeps_company(&it, &by, &job).await,
             };
             it.out[lane].fetch_sub(1, Ordering::SeqCst);
+            it.is_back();
             let failed = {
                 let mut notes = lock(&it.notes);
                 match looked {
@@ -809,12 +940,10 @@ fn question(asked: &[&Awaited]) -> String {
     // Who comes back must be who was there.
     let same = |e: &Awaited| if e.after.is_some() { ". The picture \"at the beginning\" shows who or what it was: somebody or something else is not it" } else { "" };
     if let [e] = asked {
-        let say = if e.say.is_empty() { String::new() } else { format!(" After yes add {}.", e.say) };
-        return format!("{FIRST_LINE}Line 2: is this what is waited for: {}{}? Write yes, no or not sure.{say}", e.when, same(e));
+        return format!("{FIRST_LINE}Line 2: is this what is waited for: {}{}? Write yes, no or not sure.", e.when, same(e));
     }
     let all: Vec<String> = asked.iter().map(|e| format!("{}: {}{}.", e.name, e.when, same(e))).collect();
-    let say: Vec<String> = asked.iter().filter(|e| !e.say.is_empty()).map(|e| format!("After a yes for {} add {}.", e.name, e.say)).collect();
-    format!("First what happens now, in at most eight words. Then for each of these, on a line of its own, its name and yes, no or not sure:\n{}\n{}", all.join("\n"), say.join(" "))
+    format!("First what happens now, in at most eight words. Then for each of these, on a line of its own, its name and yes, no or not sure:\n{}", all.join("\n"))
 }
 
 /// What is asked in one request. Whether it is the same one as before is a
@@ -829,7 +958,7 @@ fn requests(asked: Vec<&Awaited>) -> Vec<Vec<&Awaited>> {
 async fn looks_for(it: &Arc<Along>, by: &By, job: &Job) -> Result<(), Lost> {
     let asked: Vec<Awaited> = lock(&it.notes).standing.asked(&job.wish).into_iter().cloned().collect();
     for together in requests(asked.iter().collect()) {
-        if it.is_on() {
+        if it.counts() {
             asks_about(it, by, job, &together).await?;
         }
     }
@@ -839,23 +968,35 @@ async fn looks_for(it: &Arc<Along>, by: &By, job: &Job) -> Result<(), Lost> {
 async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> Result<(), Lost> {
     let beginning = if asked.iter().any(|e| e.after.is_some()) { lock(&it.notes).before.clone() } else { None };
     let read = |answer: &str, e: &Awaited| if asked.len() == 1 { read_one(answer) } else { read_named(answer, &e.name) };
+    let (began, first) = (Instant::now(), std::sync::Once::new());
     let news: Mutex<HashSet<String>> = Mutex::default();
     let done: Mutex<HashSet<String>> = Mutex::default();
+    let out: Mutex<HashSet<String>> = Mutex::default();
     // The agent hears of it with the yes, not with the end of the sentence.
     let on = |answer: &str| {
+        first.call_once(|| step(&it.name, || format!("{:.2} the look at {:.2}: first word after {:.2} s", it.at(Instant::now()), job.turn.to, began.elapsed().as_secs_f64())));
         let answer = whole(answer);
         for e in asked {
             if lock(&done).contains(&e.name) || read(answer, e).0 != Some(Plain::Yes) {
                 continue;
             }
             lock(&done).insert(e.name.clone());
-            if !it.is_on() || !lock(&it.notes).standing.yes(&job.wish, e, job.turn.to, job.first) {
+            if !it.counts() || !lock(&it.notes).standing.yes(&job.wish, e, job.turn.to, job.first) {
                 continue;
             }
             lock(&news).insert(e.name.clone());
             let seen = lines(answer).first().map(|s| format!(" ({})", s.trim_end_matches('.'))).unwrap_or_default();
             let quiet = if e.tell && !e.say.is_empty() { ". They are told so at once: write nothing about it unless there is something to do" } else { "" };
             it.tells(it.began + Duration::from_secs_f64(job.turn.to), &format!("{}: {}{seen}{quiet}", e.name, e.when), e.tell);
+            step(&it.name, || format!("{:.2} the look at {:.2}: {} is there, after {:.2} s", it.at(Instant::now()), job.turn.to, e.name, began.elapsed().as_secs_f64()));
+            let mut notes = lock(&it.notes);
+            notes.came = Some(job.turn.to);
+            let ready = notes.spoken.get(&e.say) == Some(&true);
+            drop(notes);
+            if ready {
+                lock(&out).insert(e.name.clone());
+                says(it, job, e.say.clone(), true);
+            }
         }
     };
     let content = context(it, job, beginning.as_ref(), question(asked));
@@ -863,15 +1004,18 @@ async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> 
     it.spends(tokens);
     // The end of the answer ends its last word.
     on(&format!("{answer}\n"));
+    step(&it.name, || format!("{:.2} the look at {:.2}: over after {:.2} s", it.at(Instant::now()), job.turn.to, began.elapsed().as_secs_f64()));
     notes_seen(it, job.turn.to, &answer);
     let mut unsure = false;
     for e in asked {
         match read(&answer, e) {
-            (Some(Plain::Yes), say) if lock(&news).contains(&e.name) && !e.say.is_empty() => {
-                // What is seen is no greeting, and often it stands there again.
+            (Some(Plain::Yes), _) if lock(&news).contains(&e.name) => {
+                // Words that were known to be ready went out with the yes.
+                if e.say.is_empty() || lock(&out).contains(&e.name) {
+                    continue;
+                }
                 let seen = lines(&answer).first().filter(|l| begins(l).is_none()).map(|l| sentence(l)).unwrap_or_default();
-                let say = if is_said(&say, &seen) { Some(say) } else { words_for(it, by, e, &seen).await };
-                match say {
+                match words_for(it, by, e, &seen).await {
                     Some(say) => says(it, job, say, true),
                     None => it.tells(Instant::now(), &format!("they were told nothing, because no words came for {}: say it to them yourself, if it still fits", e.name), true),
                 }
@@ -895,27 +1039,66 @@ async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> 
     Ok(())
 }
 
-/// Whether these are words to the person, and not once more what is seen.
-fn is_said(say: &str, seen: &str) -> bool {
+/// Whether these are words to the person, and not once more one of those.
+fn is_said(say: &str, not: &[&str]) -> bool {
     let plain = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-    !plain(say).is_empty() && plain(say) != plain(seen)
+    let say = plain(say);
+    !say.is_empty() && not.iter().all(|not| plain(not) != say)
 }
 
-/// What is said to the person, where the look gave no words for it: asked
-/// for alone and without pictures, which takes a moment only.
+/// Whether this can be read out to somebody as it stands. A model that calls
+/// the tool may write what is to be said, not the words: "a short greeting".
+/// Read out, that is worse than nothing. None: nobody could tell.
+async fn is_spoken(it: &Arc<Along>, by: &By, say: &str) -> Option<bool> {
+    if let Some(known) = lock(&it.notes).spoken.get(say) {
+        return Some(*known);
+    }
+    let question = format!("Somebody wrote this down for a moment in which a person is spoken to:\n\"{say}\"\nAre these the very words, so that the person can be told exactly that? Or do they only describe what to say to them, as \"a short greeting\" or \"tell them the time\" do? Write one word: words or describes.");
+    let (answer, tokens) = by.ask(Need::Look, "You answer with one word.", vec![Block::Text { text: question }], 20, FRESH, &|_| {}).await.ok()?;
+    it.spends(tokens);
+    let first = word(lines(&answer).first()?);
+    let is = if first == "words" { true } else if first.starts_with("describ") { false } else { return None };
+    lock(&it.notes).spoken.insert(say.to_string(), is);
+    Some(is)
+}
+
+/// Settles that for all that may have to be said, before it is needed.
+fn settles(it: &Arc<Along>, by: &By) {
+    let all: Vec<String> = lock(&it.wish).1.events.iter().map(|e| e.say.clone()).filter(|say| !say.is_empty()).collect();
+    let (it, by) = (it.clone(), by.clone());
+    tokio::spawn(async move {
+        for say in all {
+            if it.is_on() {
+                is_spoken(&it, &by, &say).await;
+            }
+        }
+    });
+}
+
+/// What is said to the person: the words that were given for it, or, where
+/// those only describe them, words made now, without pictures, which takes a
+/// moment only.
 async fn words_for(it: &Arc<Along>, by: &By, e: &Awaited, seen: &str) -> Option<String> {
-    let question = format!("Somebody is watched, and just now this has happened: {}. Speak to them now. What you say is: {}. Write only the words you say to them, one short sentence, in the language of that wish. Do not describe what is seen.", e.when, e.say);
+    if is_spoken(it, by, &e.say).await == Some(true) {
+        return Some(e.say.clone());
+    }
+    let saw = if seen.is_empty() { String::new() } else { format!("What was seen: {seen}. ") };
+    let question = format!("Somebody is watched, and just now this has happened: {}. {saw}Speak to them now. What you say is: {}. Write only the words you say to them, one short sentence, in the language of that wish. Do not describe what is seen, and do not repeat this instruction.", e.when, e.say);
     let content = vec![Block::Text { text: question }];
     let (answer, tokens) = by.ask(Need::Look, "You speak to a person.", content, 60, FRESH, &|_| {}).await.ok()?;
     it.spends(tokens);
     let say = sentence(lines(&answer).first()?);
-    is_said(&say, seen).then_some(say)
+    // The same judge as before: what is read out has to be speech.
+    (is_said(&say, &[seen, e.say.as_str()]) && is_spoken(it, by, &say).await == Some(true)).then_some(say)
 }
 
 /// Whether there is a word to say about it.
 async fn keeps_company(it: &Arc<Along>, by: &By, job: &Job) -> Result<(), Lost> {
+    // What is waited for is told by itself.
+    let waited: Vec<&str> = job.wish.events.iter().map(|e| e.when.as_str()).collect();
+    let not = if waited.is_empty() { String::new() } else { format!(" They are told of these without you, so if it is one of them, write nothing: {}.", waited.join("; ")) };
     let question = format!(
-        "You watch this together with a person who wants: {}.\n{FIRST_LINE}Line 2: what you say to them about what is there now, not what is over: one short sentence as to a friend beside you on the sofa, in everyday words, no poetry, no mere description, in the language of their wish. Or only the word nothing.",
+        "You watch this together with a person who wants: {}.\n{FIRST_LINE}Line 2: what you say to them about what is there now, not what is over: one short sentence as to a friend beside you on the sofa, in everyday words, no poetry, no mere description, in the language of their wish. Or only the word nothing: when there is nothing worth it, or when what they want is quiet.{not}",
         job.wish.company
     );
     let content = context(it, job, None, question);
@@ -924,7 +1107,14 @@ async fn keeps_company(it: &Arc<Along>, by: &By, job: &Job) -> Result<(), Lost> 
     notes_seen(it, job.turn.to, &answer);
     let all = lines(&answer);
     let say = all.get(1).map(|l| sentence(l)).unwrap_or_default();
-    if !say.is_empty() && !say.to_lowercase().starts_with("nothing") {
+    if say.is_empty() || say.to_lowercase().starts_with("nothing") {
+        return Ok(());
+    }
+    // A look at the same moment may still find what is waited for in it.
+    while it.out[Lane::Events as usize].load(Ordering::SeqCst) > 0 && it.at(Instant::now()) < job.turn.to + FRESH.as_secs_f64() {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    if lock(&it.notes).came.is_none_or(|at| at < job.turn.from) {
         says(it, job, say, false);
     }
     Ok(())
@@ -936,6 +1126,10 @@ fn says(it: &Arc<Along>, job: &Job, text: String, answers: bool) {
     if Instant::now() > until || !it.picture_is_same(&job.mark) {
         return;
     }
+    if !answers && it.is_overtaken(job) {
+        return;
+    }
+    step(&it.name, || format!("{:.2} the look at {:.2}: they are told {}", it.at(Instant::now()), job.turn.to, if answers { "words" } else { "a remark" }));
     if answers {
         // Goes with the event it belongs to.
         it.tells(Instant::now(), &format!("they were told: \"{text}\""), false);
@@ -969,7 +1163,7 @@ pub(crate) fn now_here(session: &str) -> Vec<Value> {
     here(session).iter().map(|one| {
         let waits: Vec<String> = lock(&one.wish).1.events.iter().map(|e| e.name.clone()).collect();
         json!({
-            "name": one.name, "camera": one.camera, "to": one.to, "for": waits, "company": !lock(&one.wish).1.company.is_empty(),
+            "id": one.id, "name": one.name, "camera": one.camera, "to": one.to, "for": waits, "company": !lock(&one.wish).1.company.is_empty(),
             // To the thousand: a number that changes with every look is noise.
             "tokens_a_minute": one.a_minute().div_ceil(1_000) * 1_000,
             "unseen": lock(&one.sees).unseen.clone(),
@@ -1001,10 +1195,22 @@ pub(crate) fn stop(session: &str) {
     sessions.sort();
     sessions.dedup();
     for of in sessions {
-        for name in leave(&of) {
-            registry::post_notice(&of, format!("<monitor-event id=\"watching {}\">\nThe person ended the watching.\n</monitor-event>", name.replace('"', "'")));
-        }
+        mine(&of).iter().for_each(ended);
     }
+}
+
+/// The person's stop for this one alone. False: it is over already.
+pub(crate) fn stop_one(session: &str, id: usize) -> bool {
+    let one = here(session).into_iter().find(|one| one.id == id);
+    one.iter().for_each(ended);
+    one.is_some()
+}
+
+fn ended(one: &Arc<Along>) {
+    one.shut();
+    registry::drop_live(&one.session, &one.source_id());
+    registry::post_notice(&one.session, format!("<monitor-event id=\"watching {}\">\nThe person ended the watching.\n</monitor-event>", one.name.replace('"', "'")));
+    one.leaves();
 }
 
 /// What the footer of the terminal shows as long as something is watched.
@@ -1036,8 +1242,9 @@ pub(crate) fn heed(session: &str, said: &str) {
 pub(crate) fn stop_camera(session: &str) {
     for one in here(session).into_iter().filter(|one| one.camera) {
         let awaited = one.wakes();
-        one.end();
+        one.shut();
         one.tells(Instant::now(), "The person closed the camera.", awaited);
+        one.leaves();
     }
 }
 
@@ -1113,12 +1320,8 @@ async fn run_or(ctx: &ToolContext, input: &Value) -> Result<ToolOutcome, String>
     }
     if let Some(one) = going {
         // Another wish: the source stays open and nobody is asked again.
-        let mut now = lock(&one.wish);
-        *now = (now.0 + 1, wish);
-        drop(now);
-        let mut notes = lock(&one.notes);
-        notes.standing = Standing::default();
-        drop(notes);
+        one.wishes(wish)?;
+        settles(&one, &By::of(ctx));
         registry::bump();
         return Ok(ToolOutcome::ok(format!("Still watching {}, from now on for this. {}", one.name, goes_on(&one))));
     }
@@ -1227,7 +1430,9 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
         let more = (2..).map(|k| format!("{name} ({k})"));
         std::iter::once(name.clone()).chain(more).find(|n| !taken(n)).expect("endless")
     };
+    static NUMBERS: AtomicUsize = AtomicUsize::new(1);
     let one = Arc::new(Along {
+        id: NUMBERS.fetch_add(1, Ordering::SeqCst),
         session: ctx.session_id.clone(),
         name: name.clone(),
         live: live.trim().to_string(),
@@ -1239,6 +1444,7 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
         began: Instant::now(),
         stop: AtomicBool::new(false),
         over: Mutex::default(),
+        given: AtomicBool::new(false),
         changed: tokio::sync::Notify::new(),
         wish: Mutex::new((1, wish)),
         sees: Mutex::default(),
@@ -1250,6 +1456,7 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
         spent: Mutex::default(),
         ears: Mutex::default(),
         heard: Mutex::default(),
+        back: Default::default(),
         spare: Mutex::new(Some(order::spare())),
     });
     lock(&GOING).push(one.clone());
@@ -1260,11 +1467,16 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
         let by = by.clone();
         move || by.has_place()
     };
+    settles(&one, &by);
     tokio::spawn(looks(one.clone(), by, jobs));
     let it = one.clone();
-    let thread = std::thread::Builder::new().name("watching".into()).spawn(move || match opens() {
-        Ok(views) => watches(&it, views, &give, most, &has_place),
-        Err(why) => it.gone(why),
+    let thread = std::thread::Builder::new().name("watching".into()).spawn(move || {
+        // However this comes to its end, it is told.
+        let it = Ends(it);
+        match opens() {
+            Ok(views) => watches(&it.0, views, &give, most, &has_place),
+            Err(why) => it.0.gone(why),
+        }
     });
     if let Err(e) = thread {
         one.end();
@@ -1275,12 +1487,16 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
     let mut held = Held(Some(one.clone()));
     loop {
         let late = tokio::time::timeout_at(until, one.changed.notified()).await.is_err();
-        if let Some(why) = lock(&one.over).clone() {
-            return Err(if why.is_empty() { format!("{name} has nothing to see.") } else { format!("{name} cannot be watched: {why}.") });
-        }
-        let (pictures, unseen) = { let sees = lock(&one.sees); (sees.pictures, sees.unseen.clone()) };
-        if pictures > 0 || unseen.is_some() {
-            break;
+        let seen = { let sees = lock(&one.sees); sees.pictures > 0 || sees.unseen.is_some() };
+        {
+            let over = lock(&one.over);
+            if let Some(why) = over.as_ref() {
+                return Err(if why.is_empty() { format!("{name} has nothing to see.") } else { format!("{name} cannot be watched: {why}.") });
+            }
+            if seen {
+                one.given.store(true, Ordering::SeqCst);
+                break;
+            }
         }
         if late || !one.is_on() {
             one.end();
@@ -1294,6 +1510,14 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
     let sent = to.map(|to| format!(" Small pictures of it go to {to}, your model's server.")).unwrap_or_default();
     voice::chat(format!("Watching {name}. Stop, or \"stop watching\", ends it at once.{sent}"));
     Ok(one)
+}
+
+struct Ends(Arc<Along>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.gone("something in it failed".into());
+    }
 }
 
 struct Held(Option<Arc<Along>>);
@@ -1412,6 +1636,14 @@ pub(super) mod tests {
         (ctx, server)
     }
 
+    /// Whether it was asked if these are words to read out, and the answer:
+    /// they are when they begin with "Hello".
+    fn judged(body: &str) -> Option<Reply> {
+        let of = body.split("a person is spoken to:").nth(1)?;
+        let of = of.trim_start_matches(['\\', 'n', '"']);
+        Some(answer(Duration::ZERO, if of.starts_with("Hello") { "words" } else { "Describes." }))
+    }
+
     fn drawn(began: Instant, draws: impl Fn(f64) -> Option<RgbImage> + Send + 'static) -> Opens {
         Box::new(move || Ok(Box::new(Drawn::new(began, draws)) as Box<dyn Views>))
     }
@@ -1437,11 +1669,11 @@ pub(super) mod tests {
         let began = Instant::now();
         let waves = 2.0;
         // It waves for the server once the pictures show it.
-        let (ctx, server) = at(dir.path(), "along-wave", move |_| {
+        let (ctx, server) = at(dir.path(), "along-wave", move |body| judged(body).unwrap_or_else(|| {
             let waving = began.elapsed().as_secs_f64() > waves + 0.5;
-            answer(Duration::from_millis(400), if waving { "Line 1: A person waves.\nLine 2: Yes. Hello there, wave!" } else { "Line 1: A person sits.\nLine 2: No." })
-        }).await;
-        let wish = wish(&json!({"for": [{"name": "wave", "when": "a person waves an open hand", "say": "a short greeting", "tell": true}]})).unwrap();
+            answer(Duration::from_millis(400), if waving { "Line 1: A person waves.\nLine 2: Yes." } else { "Line 1: A person sits.\nLine 2: No." })
+        })).await;
+        let wish = wish(&json!({"for": [{"name": "wave", "when": "a person waves an open hand", "say": "Hello there, wave!", "tell": true}]})).unwrap();
         let one = over(&ctx, "camera", "the drawn wave".into(), true, None, drawn(began, move |t| Some(room(t, Some(waves)))), wish).await.unwrap();
         assert!(awaits("along-wave") && camera_is_on("along-wave"));
         assert!(until(8.0, || registry::urgent("along-wave")).await, "the agent was not woken");
@@ -1459,7 +1691,7 @@ pub(super) mod tests {
         assert_eq!(read.matches("wave: a person").count(), 1, "{read}");
         // The question alone, and one small sheet.
         let body = server.bodies.lock().unwrap().last().unwrap().to_string();
-        assert!(body.contains("is this what is waited for: a person waves an open hand?") && body.matches("image/jpeg").count() == 1);
+        assert!(body.contains("is this what is waited for: a person waves an open hand?") && !body.contains("Hello there") && body.matches("image/jpeg").count() == 1);
         assert!(one.a_minute() > 500);
         // The person's stop: at once, and nothing of it is kept.
         stop("along-wave");
@@ -1475,13 +1707,15 @@ pub(super) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_wave_is_answered_at_a_server_that_is_full() {
         let dir = tempfile::tempdir().unwrap();
-        let (ctx, _server) = at(dir.path(), "along-full", |_| answer(Duration::from_millis(1_400), "Line 1: A person waves.\nLine 2: Yes. Hello in the crowd!")).await;
+        let (ctx, _server) = at(dir.path(), "along-full", |body| judged(body).unwrap_or_else(|| {
+            answer(Duration::from_millis(1_400), if body.contains("You watch this together") { "Line 1: A person waves.\nLine 2: nothing" } else { "Line 1: A person waves.\nLine 2: Yes." })
+        })).await;
         let order = order::at(&ctx.runtime.provider.config.base_url);
         let mut busy = Vec::new();
         for _ in 0..16 {
             busy.push(order.enter(order::ticket(), Need::Step, false, || order::Room::MANY).await);
         }
-        let wish = wish(&json!({"for": [{"when": "a person waves", "say": "a short greeting"}], "company": "short remarks"})).unwrap();
+        let wish = wish(&json!({"for": [{"when": "a person waves", "say": "Hello in the crowd!"}], "company": "short remarks"})).unwrap();
         let one = over(&ctx, "camera", "the crowd".into(), true, None, drawn(Instant::now(), |t| Some(room(t, Some(1.0)))), wish).await.unwrap();
         assert!(until(9.0, || said("Hello in the crowd!") > 0).await, "{:?}", lock(&voice::SAID));
         // A look that has made way is no fault of the model.
@@ -1489,29 +1723,79 @@ pub(super) mod tests {
         one.end();
     }
 
-    /// Told as a greeting, "The person waves a hand" is worse than nothing.
+    /// The very words are read out as they stand. What only describes them
+    /// never is, and neither is what was seen: each is worse than nothing.
     #[tokio::test(flavor = "multi_thread")]
-    async fn what_is_seen_is_not_said_as_the_greeting() {
-        for (session, look, greets) in [("along-words", "Line 1: The person waves a hand.\nLine 2: Yes.", true), ("along-again", "Line 1: The person waves a hand.\nLine 2: Yes. The person waves a hand", true), ("along-none", "Line 1: The person waves a hand.\nLine 2: Yes.", false)] {
+    async fn only_words_to_the_person_are_said_to_them() {
+        for (session, say, made) in [
+            ("along-exact", "Hello, very exact you!", None),
+            ("along-made", "A short, warm greeting to the person", Some("\"Hello, dear made one!\"")),
+            ("along-seen", "A short, warm greeting to the person", Some("The person waves a hand.")),
+            ("along-order", "A short, warm greeting to the person", Some("A short, warm greeting to the person: be welcome.")),
+        ] {
             let dir = tempfile::tempdir().unwrap();
-            let words = format!("Hello, dear {session}!");
-            let (ctx, _server) = at(dir.path(), session, move |body| match body.contains("Speak to them now") {
-                true if greets => answer(Duration::ZERO, &format!("\"{words}\"")),
-                true => answer(Duration::ZERO, "The person waves a hand."),
-                false => answer(Duration::ZERO, look),
-            }).await;
-            let wish = wish(&json!({"for": [{"name": "wave", "when": "a person waves", "say": "a short greeting"}]})).unwrap();
+            let (ctx, server) = at(dir.path(), session, move |body| judged(body).unwrap_or_else(|| match body.contains("Speak to them now") {
+                true => answer(Duration::ZERO, made.unwrap_or("Hello from nowhere")),
+                false => answer(Duration::ZERO, "Line 1: The person waves a hand.\nLine 2: Yes. A short, warm greeting to the person."),
+            })).await;
+            let wish = wish(&json!({"for": [{"name": "wave", "when": "a person waves", "say": say}]})).unwrap();
             let one = over(&ctx, "camera", format!("the room of {session}"), true, None, drawn(Instant::now(), |t| Some(room(t, Some(1.0)))), wish).await.unwrap();
-            if greets {
-                assert!(until(8.0, || said(&format!("Hello, dear {session}!")) == 1).await, "{:?}", lock(&voice::SAID));
+            let hears = match session {
+                "along-exact" => Some("Hello, very exact you!"),
+                "along-made" => Some("Hello, dear made one!"),
+                _ => None,
+            };
+            if let Some(words) = hears {
+                assert!(until(8.0, || said(words) == 1).await, "{session}: {:?}", lock(&voice::SAID));
             } else {
                 // Then the agent is asked to say it.
-                assert!(until(8.0, || registry::urgent(session)).await);
+                assert!(until(8.0, || registry::urgent(session)).await, "{session}");
                 assert!(registry::take_notices(session).join("").contains("say it to them yourself"));
             }
+            // No words are made where they were given.
+            assert_eq!(server.bodies.lock().unwrap().iter().any(|b| b.to_string().contains("Speak to them now")), made.is_some(), "{session}");
             one.end();
         }
-        assert_eq!(said("The person waves a hand"), 0);
+        assert_eq!((said("The person waves a hand"), said("warm greeting to the person")), (0, 0));
+    }
+
+    /// "Nobody is here", said to somebody who has just come in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_has_been_overtaken_is_not_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let began = Instant::now();
+        let (ctx, server) = at(dir.path(), "along-overtaken", |_| answer(Duration::from_millis(1_200), "Line 1: An empty room.\nLine 2: Nobody moves in this old room.")).await;
+        let (asked, comes) = (server.bodies.clone(), Mutex::new(None));
+        let wish = wish(&json!({"company": "short remarks"})).unwrap();
+        let one = over(&ctx, "camera", "the overtaken room".into(), true, None, drawn(began, move |t| {
+            let mut comes = lock(&comes);
+            if comes.is_none() && !asked.lock().unwrap().is_empty() {
+                *comes = Some(t + 0.5);
+            }
+            Some(room(if comes.is_some_and(|from| t >= from) { t } else { 0.0 }, *comes))
+        }), wish).await.unwrap();
+        assert!(until(4.0, || !server.bodies.lock().unwrap().is_empty()).await);
+        tokio::time::sleep(Duration::from_millis(1_700)).await;
+        assert_eq!(said("Nobody moves in this old room."), 0);
+        one.end();
+    }
+
+    /// What is waited for is told once, and not once more as a remark.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remark_does_not_tell_what_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, server) = at(dir.path(), "along-twice", |body| judged(body).unwrap_or_else(|| match body.contains("You watch this together") {
+            // The remark is there before the yes.
+            true => answer(Duration::from_millis(100), "Line 1: The person waves.\nLine 2: They are waving at us twice."),
+            false => answer(Duration::from_millis(500), "Line 1: The person waves.\nLine 2: Yes."),
+        })).await;
+        let wish = wish(&json!({"for": [{"name": "wave", "when": "a person waves", "say": "Hello, only once!"}], "company": "short remarks"})).unwrap();
+        let one = over(&ctx, "camera", "the room for two".into(), true, None, drawn(Instant::now(), |t| Some(room(t, Some(1.0)))), wish).await.unwrap();
+        assert!(until(8.0, || said("Hello, only once!") == 1).await, "{:?}", lock(&voice::SAID));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(said("They are waving at us twice."), 0, "{:?}", lock(&voice::SAID));
+        assert!(server.bodies.lock().unwrap().iter().any(|b| b.to_string().contains("They are told of these without you, so if it is one of them, write nothing: a person waves.")));
+        one.end();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1547,6 +1831,27 @@ pub(super) mod tests {
         one.end();
     }
 
+    /// Of two that are watched the person ends one, and the other goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_of_two_is_ended_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let began = Instant::now();
+        let (ctx, _server) = at(dir.path(), "along-two", |_| answer(Duration::ZERO, "Line 1: A field.\nLine 2: no")).await;
+        for name in ["one.mp4", "two.mp4"] {
+            over(&ctx, name, name.into(), false, None, drawn(began, |t| Some(room(t, Some(1.0)))), wish(&json!({"for": [{"when": "a goal"}]})).unwrap()).await.unwrap();
+        }
+        let id = |name: &str| now_here("along-two").iter().find(|w| w["name"] == name).and_then(|w| w["id"].as_u64()).map(|id| id as usize);
+        let (one, two) = (id("one.mp4").unwrap(), id("two.mp4").unwrap());
+        assert!(one != two && stop_one("along-two", one));
+        assert!(id("one.mp4").is_none() && id("two.mp4") == Some(two) && awaits("along-two"));
+        let told = registry::take_notices("along-two").join("");
+        assert!(told.contains("watching one.mp4") && told.contains("The person ended the watching.") && !told.contains("two.mp4"), "{told}");
+        // It is over already, and another session's is not to be ended here.
+        assert!(!stop_one("along-two", one) && !stop_one("along-other", two));
+        stop("along-two");
+        assert!(now_here("along-two").is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn another_wish_keeps_the_source_open_and_the_end_is_told() {
         let dir = tempfile::tempdir().unwrap();
@@ -1558,11 +1863,98 @@ pub(super) mod tests {
         assert!(!out.is_error && out.output.starts_with("Still watching match.mp4") && out.output.contains("<monitor-event>"), "{}", out.output);
         assert_eq!(mine("along-wish").len(), 1);
         assert!(until(5.0, || registry::urgent("along-wish")).await);
-        assert!(registry::take_notices("along-wish").join("").contains("goal: the ball is in the goal"));
+        // On a slow machine both may come in one.
+        let mut told = registry::take_notices("along-wish").join("");
+        assert!(told.contains("goal: the ball is in the goal"), "{told}");
         assert!(until(12.0, || !awaits("along-wish")).await, "it goes on after its end");
-        assert!(registry::take_notices("along-wish").join("").contains("it is over: the film is over"));
+        told += &registry::take_notices("along-wish").join("");
+        assert!(told.contains("it is over: the film is over"), "{told}");
         let out = run(&ctx, &json!({"on": false})).await;
         assert!(out.is_error && out.output.contains("Nothing"), "{}", out.output);
+    }
+
+    /// Goes on until the test says so, and then ends in its way.
+    struct Until(Arc<AtomicBool>, fn(bool) -> Look);
+
+    impl Views for Until {
+        fn next(&mut self) -> Look {
+            std::thread::sleep(Duration::from_millis(20));
+            (self.1)(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    /// Whoever sees that nothing is waited for any more has been told of the
+    /// end, however it came: at no moment is there neither.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_end_is_told_before_nobody_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _server) = at(dir.path(), "along-end", |_| answer(Duration::ZERO, "Line 1: A field.\nLine 2: no")).await;
+        let ways: [(&str, fn(bool) -> Look); 3] = [
+            ("the film is over", |ends| if ends { Look::Gone("the film is over".into()) } else { Look::New(Instant::now(), room(1.0, None)) }),
+            // It was never to be seen.
+            ("its window was closed", |ends| if ends { Look::Gone("its window was closed.".into()) } else { Look::Unseen(Instant::now(), "it is hidden".into()) }),
+            ("something in it failed", |ends| if ends { panic!("made up by a test") } else { Look::Same(Instant::now()) }),
+        ];
+        for (why, way) in ways.into_iter().cycle().take(12) {
+            // One that shows nothing new still has to begin.
+            let begins: fn(bool) -> Look = if why == "something in it failed" { ways[0].1 } else { way };
+            let (go, mut first) = (Arc::new(AtomicBool::new(false)), true);
+            let views = Until(go.clone(), way);
+            struct Then(Until, fn(bool) -> Look, bool);
+            impl Views for Then {
+                fn next(&mut self) -> Look {
+                    if std::mem::take(&mut self.2) { (self.1)(false) } else { self.0.next() }
+                }
+            }
+            let opens: Opens = Box::new(move || Ok(Box::new(Then(views, begins, std::mem::take(&mut first))) as Box<dyn Views>));
+            let one = over(&ctx, "it", "it".into(), false, None, opens, wish(&json!({"for": [{"when": "a goal"}]})).unwrap()).await.unwrap();
+            assert!(awaits("along-end"));
+            let told = tokio::task::spawn_blocking(move || {
+                go.store(true, Ordering::SeqCst);
+                let from = Instant::now();
+                while awaits("along-end") && from.elapsed() < Duration::from_secs(20) {
+                    std::hint::spin_loop();
+                }
+                registry::take_notices("along-end").join("")
+            });
+            let told = told.await.unwrap();
+            assert!(told.contains(&format!("it is over: {why}. Watching it has ended.")), "{why}: {told}");
+            // Another wish that comes too late is told so.
+            let late = one.wishes(wish(&json!({"for": [{"when": "a fall"}]})).unwrap()).unwrap_err();
+            assert!(late.contains(&format!("has just ended: {why}. So nothing is watched")), "{late}");
+        }
+        assert_eq!(said("Watching it has ended: the film is over."), 4);
+    }
+
+    /// What happens in the last moment of a film is told before its end; if
+    /// the look takes too long the end does not wait for it, and it is told
+    /// after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_moment_of_a_film_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        for (session, takes) in [("along-last", 0.6), ("along-late", 5.0)] {
+            let (began, ends) = (Instant::now(), 4.0);
+            // Too short to be looked at while it runs.
+            let comes = ends - 0.4;
+            let (ctx, _server) = at(dir.path(), session, move |_| {
+                let there = began.elapsed().as_secs_f64() > comes;
+                answer(Duration::from_secs_f64(if there { takes } else { 0.1 }), if there { "Line 1: A goal.\nLine 2: yes" } else { "Line 1: A field.\nLine 2: no" })
+            }).await;
+            over(&ctx, "match.mp4", session.into(), false, None, drawn(began, move |t| (t < ends).then(|| room(t, Some(comes)))), wish(&json!({"for": [{"name": "goal", "when": "the ball is in the goal"}]})).unwrap()).await.unwrap();
+            assert!(until(20.0, || !awaits(session)).await);
+            let after = began.elapsed().as_secs_f64() - ends;
+            let told = registry::take_notices(session).join("");
+            println!("a look of {takes} s at the last moment: the end is told {after:.2} s after it");
+            let end = told.find("it is over: the film is over").unwrap_or_else(|| panic!("{told}"));
+            if takes < 1.0 {
+                assert!(told.find("goal: the ball is in the goal").is_some_and(|goal| goal < end), "{told}");
+                assert!(after < 2.5, "{after}");
+            } else {
+                assert!(!told.contains("goal: ") && after < 4.5, "{after}: {told}");
+                assert!(until(10.0, || registry::urgent(session)).await, "it was lost");
+                assert!(registry::take_notices(session).join("").contains("goal: the ball is in the goal"));
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
