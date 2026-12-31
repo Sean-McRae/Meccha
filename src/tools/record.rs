@@ -401,19 +401,19 @@ async fn begin_with(ctx: &ToolContext, input: &Value, (name, of): (String, Of), 
         let going = Arc::new(going);
         lock(&GOING).push(going.clone());
         registry::bump();
-        if dropped.load(Ordering::SeqCst) {
-            // Nobody has heard of it, and it shows nothing.
-            for one in taken(|one| std::ptr::eq(one, &*going)) {
-                if one.ends().is_ok() {
-                    let _ = std::fs::remove_file(&to);
-                }
+        // Nobody has heard of it, and it shows nothing: the name is free again.
+        let away = || for one in taken(|one| std::ptr::eq(one, &*going)) {
+            if one.ends().is_ok() {
+                let _ = std::fs::remove_file(&to);
             }
+        };
+        if dropped.load(Ordering::SeqCst) {
+            away();
             return Err(String::new());
         }
         let first = words.map(|(title, say, seconds)| going.chapter(Step { title, ..shows }, say.as_deref(), seconds)).transpose();
         if first.is_err() {
-            // It broke off at once: nothing goes on that nobody ends.
-            drop(taken(|one| std::ptr::eq(one, &*going)));
+            away();
         }
         Ok::<_, String>((size, first?.map(|said| format!(" {said}")).unwrap_or_default()))
     });
@@ -709,6 +709,12 @@ mod tests {
         }
         let out = run(&ctx, &json!({"do": "end"})).await;
         assert!(out.is_error && out.output.contains("not recording"));
+        if can() {
+            // A first chapter that cannot be shown leaves nothing behind.
+            let (path, input) = (dir.path().join("a.mp4"), json!({"title": "One", "close": [5000, 5000, 10, 10]}));
+            let why = begin_with(&ctx, &input, ("a bar".into(), Of::Window), path, bar(), watch::Sits::default()).await.unwrap_err();
+            assert!(why.contains("not in the picture") && mine("record-none").is_none(), "{why}");
+        }
         assert!(!dir.path().join("a.mp4").exists());
     }
 
