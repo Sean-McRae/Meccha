@@ -1544,19 +1544,24 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let looks = parse_call(input).is_ok_and(|c| looks_only(&c));
     let after = crate::kept::after(&ctx.session_id, (!looks && !failed).then(|| crate::render::browser::action_phrase(input)).filter(|s| !s.is_empty()));
     if let (Some(path), Some(crate::provider::Block::Image { width, height, .. })) = (&picture, &out.image) {
-        let there = crate::browser::capture::words_in(hub.state(), path).unwrap_or_default();
         let size = std::fs::read(path).ok().and_then(|b| super::fs_tools::image_info(&b)).map_or((*width, *height), |(_, w, h)| (w, h));
         let k = (f64::from(*width) / f64::from(size.0.max(1)), f64::from(*height) / f64::from(size.1.max(1)));
         let shown = crate::kept::Shown {
             name: path.display().to_string(),
             at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
             seen: (*width, *height),
-            of: there.page,
             after,
-            words: there.words.into_iter().map(|(w, [x, y, wide, high])| (w, [x * k.0, y * k.1, wide * k.0, high * k.1].map(|n| n.round() as i32))).collect(),
             ..Default::default()
         };
-        crate::kept::keep(&ctx.session_dir, crate::kept::Source::File(path.clone()), shown);
+        crate::kept::keep(&ctx.session_dir, crate::kept::Source::File(path.clone()), shown.clone());
+        // The page tells its words a moment later, and nobody waits for them:
+        // then the list says once more what this picture is.
+        let (state, shot, session_dir) = (hub.state().clone(), path.clone(), ctx.session_dir.clone());
+        tokio::spawn(async move {
+            let Some(there) = crate::browser::capture::words_in(&state, &shot).await else { return };
+            let words = there.words.into_iter().map(|(w, [x, y, wide, high])| (w, [x * k.0, y * k.1, wide * k.0, high * k.1].map(|n| n.round() as i32))).collect();
+            crate::kept::keep(&session_dir, crate::kept::Source::File(shot), crate::kept::Shown { of: there.page, words, ..shown });
+        });
         crate::kept::written().await;
         if let Some(to) = keep.filter(|_| !failed) {
             out.output = format!("{}\n{}", out.output, crate::kept::save_as(ctx, &to, &path.display().to_string()).await);

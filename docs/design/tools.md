@@ -460,7 +460,9 @@ same picture to whoever reads it.
   their first letters.
 - The marked picture is a new file and is shown to the agent: whether a mark
   lies where it should is for it to see.
-- The words of a page are read right after its picture. Of a page that moves,
+- The words of a page are asked for right after its picture, before anything
+  else can be done to it, and no answer waits for them (50 to 130 ms on a cold
+  page of an encyclopedia or a handbook, 6 to 30 ms later). Of a page that moves,
   or a picture taken of a copy, none are kept: they would be of another moment.
 
 ## ContextStatus and Handoff (`src/tools/context_tools.rs`)

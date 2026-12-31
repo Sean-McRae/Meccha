@@ -394,7 +394,9 @@ pub fn latest(session_dir: &Path, count: usize) -> String {
     let mut all: Vec<(usize, Shown)> = row(&chat_of(session_dir)).iter().flat_map(|d| list(d).into_iter().enumerate()).collect();
     all.sort_by(|a, b| (&a.1.at, a.0).cmp(&(&b.1.at, b.0)));
     let one = |(_, s): &(usize, Shown)| format!("{}{}{}", s.name, if s.of.is_empty() { String::new() } else { format!(" ({})", s.of) }, if s.after.is_empty() { String::new() } else { format!(", after: {}", s.after) });
-    all.iter().rev().take(count).map(one).collect::<Vec<_>>().join("; ")
+    // One whose words came later stands there twice: the later line counts.
+    let mut named = std::collections::HashSet::new();
+    all.iter().rev().filter(|(_, s)| named.insert(s.name.clone())).take(count).map(one).collect::<Vec<_>>().join("; ")
 }
 
 #[cfg(test)]

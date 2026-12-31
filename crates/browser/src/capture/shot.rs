@@ -123,21 +123,27 @@ const COARSE_JS: &str = "(() => { let b = null, most = innerWidth * innerHeight 
 
 /// The words in view, each run of text and each field with its place: what a
 /// picture shows and does not say. A password shows as dots there as well.
-const WORDS_JS: &str = "(() => { const out = [], put = (t, r) => { t = t.replace(/\\s+/g, ' ').trim().slice(0, 200);
-  if (t && r.width > 1 && r.height > 1 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight) out.push([t, r.left, r.top, r.width, r.height]); };
+/// Measured on a cold page of an encyclopedia or a handbook: 50 to 130 ms, so
+/// no answer waits for it. It stops after 250 ms: on a page with tens of
+/// thousands of texts the last ones may be missing, and a place there is said
+/// in pixels.
+const WORDS_JS: &str = "(() => { const out = [], end = performance.now() + 250, W = innerWidth, H = innerHeight;
+  const inView = r => r.width > 1 && r.height > 1 && r.right > 0 && r.bottom > 0 && r.left < W && r.top < H;
+  const put = (t, r) => { t = t.slice(0, 1000).replace(/\\s+/g, ' ').trim().slice(0, 200); if (t) out.push([t, r.left, r.top, r.width, r.height]); };
   const walk = document.createTreeWalker(document.body || document, NodeFilter.SHOW_TEXT), range = document.createRange();
-  for (let n, seen = 0; (n = walk.nextNode()) && seen < 20000 && out.length < 1500; seen++) { const p = n.parentElement;
-    if (!n.data.trim() || !p || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA|OPTION)$/.test(p.tagName) || p.checkVisibility && !p.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) continue;
-    range.selectNodeContents(n); put(n.data, range.getBoundingClientRect()); }
-  for (const e of document.querySelectorAll('input, textarea, select, button, [role=button], img[alt]')) { if (out.length >= 1800) break;
+  for (let n, seen = 1; (n = walk.nextNode()) && out.length < 1500 && (seen++ % 64 || performance.now() < end);) { const p = n.parentElement;
+    if (!p || !/\\S/.test(n.data) || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA|OPTION)$/.test(p.tagName)) continue;
+    range.selectNodeContents(n); const r = range.getBoundingClientRect();
+    if (inView(r) && (!p.checkVisibility || p.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}))) put(n.data, r); }
+  for (const e of document.querySelectorAll('input, textarea, select, button, [role=button], img[alt]')) { if (out.length >= 1800) break; const r = e.getBoundingClientRect(); if (!inView(r)) continue;
     const said = e.getAttribute('aria-label') || (e.type === 'password' || e.type === 'hidden' || /password|one-time|cc-/.test(e.autocomplete || '') ? '' : e.tagName === 'SELECT' ? e.selectedOptions[0]?.text : e.value) || e.placeholder || e.alt || (e.labels && e.labels[0]?.innerText) || '';
-    put(String(said), e.getBoundingClientRect()); }
+    put(String(said), r); }
   return [document.title, location.href, out]; })()";
 
 /// What stands in the picture: `clip` is the part of the page it shows,
 /// `size` its pixels.
-async fn read(page: &Page, clip: Option<[f64; 4]>, css: Option<(f64, f64)>, size: (u32, u32)) -> Option<super::Read> {
-    let said = tokio::time::timeout(std::time::Duration::from_millis(400), page.evaluate(WORDS_JS)).await.ok()?.ok()?;
+async fn read(page: Page, clip: Option<[f64; 4]>, css: Option<(f64, f64)>, size: (u32, u32)) -> Option<super::Read> {
+    let said = tokio::time::timeout(Duration::from_secs(3), page.evaluate(WORDS_JS)).await.ok()?.ok()?;
     let [x, y, w, h] = clip.or_else(|| css.map(|(w, h)| [0.0, 0.0, w, h]))?;
     let k = (f64::from(size.0) / w.max(1.0), f64::from(size.1) / h.max(1.0));
     let words = said.get(2)?.as_array()?.iter().filter_map(|one| {
@@ -398,8 +404,9 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
     let maps = mapping(&data, clip, css);
     // Of one that moves, or that is taken of a copy, the page says no more
     // where things were.
+    // It is asked right now, before anything else can be done to the page.
     let words = match (&page, image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok())) {
-        (Ok(p), Some(size)) if moves.is_none() && !open => read(p, clip, css, size).await,
+        (Ok(p), Some(size)) if moves.is_none() && !open => Some(tokio::spawn(read(p.clone(), clip, css, size))),
         _ => None,
     };
     let mut marks_out = None;

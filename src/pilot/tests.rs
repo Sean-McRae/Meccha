@@ -1673,7 +1673,7 @@ async fn a_picture_of_a_page_knows_its_words_and_where_they_are() {
     for (asked, scale, off) in [(json!({}), 1.0, (0.0, 0.0)), (json!({"clip": "20,50,200,100", "scale": 2}), 2.0, (20.0, 50.0))] {
         let r = a.call("shot", asked).await;
         let path = r.image_path.expect("a picture");
-        let read = crate::browser::capture::words_in(a.hub.state(), &path).unwrap_or_else(|| panic!("nothing was read: {}", r.output));
+        let read = crate::browser::capture::words_in(a.hub.state(), &path).await.unwrap_or_else(|| panic!("nothing was read: {}", r.output));
         assert!(read.page.ends_with("/ \"Shop\""), "{}", read.page);
         let place = |words: &str| read.words.iter().filter(|(w, _)| w == words).map(|(_, at)| *at).max_by(|a, b| a[2].total_cmp(&b[2]));
         let [x, y, w, h] = place("Send order").unwrap_or_else(|| panic!("{:?}", read.words));
