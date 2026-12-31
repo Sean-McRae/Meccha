@@ -68,15 +68,33 @@ fn tone(hz: f32, seconds: f32) -> PathBuf {
     wav(&format!("{hz}-{seconds}"), (0..(RATE as f32 * seconds) as usize).map(move |i| (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() * 0.3))
 }
 
-/// How strong one pitch is in interleaved sound, in dB below full.
-fn strength(sound: &[f32], hz: f32) -> f32 {
+/// How strong one pitch is in each tenth of a second, in dB below full, the
+/// weakest first.
+fn strengths(sound: &[f32], hz: f32) -> Vec<f32> {
     let turn = hz * std::f32::consts::TAU / RATE as f32;
-    let (mut best, part) = (0.0f32, RATE as usize / 10);
-    for part in sound.chunks_exact(2).map(|f| f[0]).collect::<Vec<_>>().chunks_exact(part) {
-        let (re, im) = part.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, s)| (re + s * (i as f32 * turn).cos(), im + s * (i as f32 * turn).sin()));
-        best = best.max(2.0 * (re * re + im * im).sqrt() / part.len() as f32);
-    }
-    20.0 * best.max(1e-6).log10()
+    let left: Vec<f32> = sound.chunks_exact(2).map(|f| f[0]).collect();
+    let mut all: Vec<f32> = left
+        .chunks_exact(RATE as usize / 10)
+        .map(|part| {
+            // Faded in and out, or a loud pitch would seem to hold others.
+            let fade = |i: usize| 1.0 - (i as f32 * std::f32::consts::TAU / part.len() as f32).cos();
+            let (re, im) = part.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, s)| (re + s * fade(i) * (i as f32 * turn).cos(), im + s * fade(i) * (i as f32 * turn).sin()));
+            20.0 * (2.0 * (re * re + im * im).sqrt() / part.len() as f32).max(1e-6).log10()
+        })
+        .collect();
+    all.sort_by(f32::total_cmp);
+    all
+}
+
+/// At its strongest.
+fn strength(sound: &[f32], hz: f32) -> f32 {
+    strengths(sound, hz).last().copied().unwrap_or(-120.0)
+}
+
+/// Most of the time: a sound that begins holds every pitch for a moment.
+fn steady(sound: &[f32], hz: f32) -> f32 {
+    let all = strengths(sound, hz);
+    all.get(all.len() / 2).copied().unwrap_or(-120.0)
 }
 
 fn hear(source: &mut dyn Played, seconds: f64) -> Vec<f32> {
@@ -103,9 +121,8 @@ fn all_that_plays_is_heard_in_time() {
     assert!((0.7..1.1).contains(&clock), "silence passes too: {clock}");
     let _player = play(&tone(440.0, 6.0), "EarsAlpha");
     let sound = hear(ears.as_mut(), 6.0);
-    println!("440 Hz: {:.1} dB, 700 Hz: {:.1} dB, programs: {:?}", strength(&sound, 440.0), strength(&sound, 700.0), meccha_ears::running());
-    assert!(strength(&sound, 440.0) > -30.0);
-    assert!(strength(&sound, 440.0) - strength(&sound, 700.0) > 25.0);
+    println!("440 Hz: {:.1} dB, 700 Hz: {:.1} dB, programs: {:?}", steady(&sound, 440.0), steady(&sound, 700.0), meccha_ears::running());
+    assert!(steady(&sound, 440.0) > -30.0 && steady(&sound, 700.0) < -80.0);
 }
 
 /// Two at once: only the one that was asked for is heard, by its name and by
@@ -128,16 +145,16 @@ fn one_program_is_heard_without_the_other() {
     let one = play(&low, "EarsAlpha");
     if let Some(ears) = &mut before {
         let sound = hear(ears.as_mut(), 5.0);
-        println!("by name: 500 Hz {:.1} dB, the other's 1300 Hz {:.1} dB", strength(&sound, 500.0), strength(&sound, 1300.0));
-        assert!(strength(&sound, 500.0) > -30.0 && strength(&sound, 1300.0) < -60.0);
+        println!("by name: 500 Hz {:.1} dB, the other's 1300 Hz {:.1} dB", steady(&sound, 500.0), steady(&sound, 1300.0));
+        assert!(steady(&sound, 500.0) > -30.0 && steady(&sound, 1300.0) < -80.0);
         assert_eq!(ears.open(), Some(true));
     }
     std::thread::sleep(Duration::from_secs(if named { 0 } else { 4 }));
     let mut ears = meccha_ears::open(&Target::Own { name: "it".into(), pid: one.pid() }).unwrap();
     let mut all = meccha_ears::open(&Target::Everything).unwrap();
     let sound = hear(ears.as_mut(), 3.0);
-    println!("by process: 500 Hz {:.1} dB, the other's 1300 Hz {:.1} dB", strength(&sound, 500.0), strength(&sound, 1300.0));
-    assert!(strength(&sound, 500.0) > -30.0 && strength(&sound, 1300.0) < -60.0);
+    println!("by process: 500 Hz {:.1} dB, the other's 1300 Hz {:.1} dB", steady(&sound, 500.0), steady(&sound, 1300.0));
+    assert!(steady(&sound, 500.0) > -30.0 && steady(&sound, 1300.0) < -80.0);
     let both = hear(all.as_mut(), 2.0);
     assert!(strength(&both, 500.0) > -30.0 && strength(&both, 1300.0) > -30.0, "both do play");
 }
