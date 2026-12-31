@@ -170,7 +170,10 @@ async fn nothing_the_browser_does_disturbs_the_person() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     desk.ask("setTimeout(() => confirm('sure?'), 0), 1").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
+    let t0 = Instant::now();
     desk.does("resolve_dialog", json!({"accept": false})).await;
+    println!("a dialog answered: {} ms", t0.elapsed().as_millis());
+    assert!(t0.elapsed() < Duration::from_secs(1));
     wrong.push(("dialogs", person.met_with("dialogs")));
 
     desk.ask("(() => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['x'])); a.download = 'x.txt'; a.click(); })()").await;

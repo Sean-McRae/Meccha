@@ -343,7 +343,8 @@ fn wire_input(w: &Wiring) {
     }));
     w.add_before_dispatch(Arc::new(|st: Arc<DaemonState>| {
         Box::pin(async move {
-            if let Some(inst) = st.instance() {
+            // Behind an open dialog a page answers nothing, this neither.
+            if let Some(inst) = st.instance().filter(|inst| input::pending_dialog(&st, inst).is_none()) {
                 if let Ok(page) = inst.focused_page().await {
                     input::ensure_foreground(&page).await;
                 }
