@@ -230,7 +230,7 @@ function start(place, model, options, stdin = 'ignore') {
   if (place.many) {
     // As measured before: two answers at once cost no more than one.
     const known = { k: 8, tok_s: 400, samples: [[1, 50], [2, 100], [8, 400]], measured_at: '2026-01-01' };
-    fs.writeFileSync(path.join(place.config, 'swarm.json'), JSON.stringify({ entries: { [`v2|${model.url}|m`]: known } }));
+    fs.writeFileSync(path.join(place.config, 'swarm.json'), JSON.stringify({ entries: { [`v3|${model.url}|m`]: known } }));
   }
   if (place.home) env.HOME = place.home;
   const base = model.protocol === 'openai' ? `${model.url}/v1` : model.url;
