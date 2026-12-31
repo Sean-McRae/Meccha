@@ -63,7 +63,9 @@ fn press(name: &str, program: &str, effect: &str, to: &str) -> Value {
         desk["sends"] = json!([{"place": program, "to": to, "what": "See you at eight"}]);
         desk["alone"] = json!(true);
     }
-    json!({"action": "batch", "steps": [format!("click {name}")], "display": "test", "program": program, "@desk": desk})
+    // The steps come last: they begin as soon as they are written, with what
+    // stands before them.
+    json!({"action": "batch", "display": "test", "program": program, "@desk": desk, "steps": [format!("click {name}")]})
 }
 
 async fn told(agent: &Agent, tool: &str, call: Value) -> Option<String> {
@@ -79,7 +81,7 @@ async fn a_whole_task_runs_to_its_end_without_a_question_and_the_report_names_it
         use_(press("Delete", "Files", DELETES, "")),
         use_(press("Place order", "Shop", SPENDS, "")),
         // A program that takes nothing but the real mouse.
-        use_(json!({"action": "batch", "steps": ["click 10, 10"], "by": "shared", "display": "test", "program": meccha_desk::hands::MOUSE})),
+        use_(json!({"action": "batch", "by": "shared", "display": "test", "program": meccha_desk::hands::MOUSE, "steps": ["click 10, 10"]})),
         Reply::Tool { name: "AskUserQuestion".into(), input: json!({"questions": [{"header": "Colour", "question": "Which colour did you mean?", "default": "Blue", "options": [{"label": "Blue"}, {"label": "Green"}]}]}) },
         Reply::Text("All of it is done. I took blue.".into()),
     ])
@@ -88,7 +90,7 @@ async fn a_whole_task_runs_to_its_end_without_a_question_and_the_report_names_it
     agent.permissions.put_full_autonomy(true, "test");
     let result = agent.run_turn("Write to Anna, tidy up, order the paint and draw the door.", &None).await;
     assert!(!result.is_error, "{}", result.result);
-    let log = std::fs::read_to_string(dir.path().join("log.txt")).unwrap();
+    let log = std::fs::read_to_string(dir.path().join("log.txt")).unwrap_or_else(|e| panic!("{e}: {}", serde_json::to_string(&agent.messages).unwrap()));
     assert_eq!(log.lines().collect::<Vec<_>>(), ["click Send", "click Delete", "click Place order", "click 10, 10"]);
     let did: Vec<(&str, &str, &str)> = result.account.did.iter().map(|d| (d.kind.as_str(), d.place.as_str(), d.to.as_str())).collect();
     assert_eq!(did, [("sent", "Mail", "Anna"), ("deleted", "Files", ""), ("bought", "Shop", "")]);
