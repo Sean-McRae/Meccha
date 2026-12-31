@@ -5350,9 +5350,7 @@ impl Agent {
                             let turn = &self.messages[turn_start.min(self.messages.len())..];
                             let own = visual_check::Own::of(turn, &final_text, crate::config::is_home_or_above(&self.runtime.cwd));
                             if own.any() {
-                                let mut changed = crate::last_word::changed(&self.runtime.cwd, turn_began);
-                                changed.retain(|path| own.made(path));
-                                files = visual_check::deliverables(&changed);
+                                files = visual_check::deliverables(&own.results(&self.runtime.cwd, turn_began));
                             }
                         }
                         if !files.is_empty() {

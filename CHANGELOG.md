@@ -23,6 +23,7 @@ All notable changes to Meccha, newest first.
 - **A search that hangs no longer holds your message up.** It goes on in the background, and what it finds later is still marked as text from outside.
 - **On a server of your own, making a folder or moving a file no longer waits for a question beside the work.** Commands that cannot connect to anything are known as such.
 - **In your home folder a command starts at once.** Before a command Meccha copies what it may change, so that you can undo it. In a home folder that meant thousands of files that had nothing to do with it. Now it keeps what the command names, and says that the rest is not covered. Nothing Meccha looks up by itself goes through your home folder any more.
+- **A picture or page a command made is checked there too**, however deep it lies, if the command or the answer names it. What other programs write meanwhile is not taken for it.
 - **No folder holds a command up for longer than about a second**, however large it is or slow the disk. What could not be copied in time is named when you undo.
 
 ### Security
