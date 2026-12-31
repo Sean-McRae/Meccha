@@ -16,6 +16,9 @@ All notable changes to Meccha, newest first.
 - **Terminal** has readable colours in both themes, find, a right-click menu, and says plainly when it ended or could not start.
 - **Keyboard and screen readers.** Every screen works without a mouse, the focus is always visible and stays where it was, and high contrast and reduced motion are respected.
 - **Chats are saved more safely.** Saving no longer holds up the window, a damaged file is set aside and you are told where, and a failed save is said.
+- **Updates are checked before they run**, against the checksum GitHub publishes for each file.
+- **If the update button does nothing for you in 0.22:** on Windows, 0.22 cannot update itself when your user folder has letters such as `ü` or signs such as `&` in its name. Download the installer below once; from this version on it works.
+- **A folder you have not trusted cannot start programs.** Opening one no longer runs git in it.
 
 ## v0.22.5 (2026-12-29)
 
