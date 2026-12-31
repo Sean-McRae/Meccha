@@ -381,16 +381,24 @@ contextBridge.exposeInMainWorld('meccha', {
   },
   voiceDownloadCancel: async () => { downloading = false; return { ok: true }; },
   voiceStart: async ({ id }) => {
+    const { state, offer } = (scene.answers || {}).voiceStatus || {};
+    if (state === 'needs_model') {
+      fire('voice:event', { id, event: { type: 'needs_model', offer } });
+      return { ok: true, id, levels: true };
+    }
     const words = 'read plain dates as local time and add a test for it'.split(' ');
     (async () => {
       fire('voice:event', { id, event: { type: 'state', state: 'listening' } });
       for (let i = 1; i <= words.length; i += 1) {
-        await wait(220 / speed);
+        for (let n = 0; n < 4; n += 1) {
+          fire('voice:event', { id, event: { type: 'levels', levels: [0.5 + 0.4 * Math.sin(i * 3 + n), 0.3] } });
+          await wait(55 / speed);
+        }
         fire('voice:event', { id, event: { type: 'state', state: 'speech' } });
         fire('voice:event', { id, event: { type: 'text', text: words.slice(0, i).join(' ') } });
       }
     })();
-    return { ok: true, id };
+    return { ok: true, id, levels: true };
   },
   voiceStop: async (id) => { fire('voice:event', { id, event: { type: 'final', text: 'read plain dates as local time and add a test for it' } }); fire('voice:done', { id, code: 0 }); return true; },
   voiceCancel: async (id) => { fire('voice:event', { id, event: { type: 'cancelled' } }); fire('voice:done', { id, code: 0 }); return true; },

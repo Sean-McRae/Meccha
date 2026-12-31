@@ -247,7 +247,7 @@ export function createAsks({ input, type }) {
   /** Whether the question may take the keyboard: nobody is in the middle of something. */
   const free = () => {
     const at = document.activeElement;
-    if (menuIsOpen() || document.querySelector('dialog[open]') || voice.active || voice.busy) return false;
+    if (menuIsOpen() || document.querySelector('dialog[open]') || voice.active) return false;
     if (at === input) return !input.value;
     return !at || at === document.body || el.contains(at);
   };

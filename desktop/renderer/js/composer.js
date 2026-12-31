@@ -405,7 +405,7 @@ export function installComposer() {
   document.addEventListener(
     'keydown',
     (ev) => {
-      if (ev.key !== 'Escape' || ev.isComposing || !(voice.active || voice.busy)) return;
+      if (ev.key !== 'Escape' || ev.isComposing || !voice.active) return;
       if (menuIsOpen() || mention.isOpen() || document.querySelector('dialog[open]')) return;
       ev.preventDefault();
       ev.stopPropagation();
@@ -423,8 +423,8 @@ export function installComposer() {
       return;
     }
     const free = document.activeElement === document.body;
-    if (voice.active || voice.busy) {
-      if (!voice.active || ev.key !== 'Enter' || ev.shiftKey || document.activeElement.tagName === 'BUTTON') return;
+    if (voice.active) {
+      if (ev.key !== 'Enter' || ev.shiftKey || document.activeElement.tagName === 'BUTTON') return;
       if (!free && !$('composer').contains(document.activeElement)) return;
       stopVoice();
       ev.preventDefault();
@@ -481,7 +481,7 @@ export function installComposer() {
 
   // ── Voice ──
   setVoiceBox({
-    read: () => ({ key, value: input.value, start: input.selectionStart, end: input.selectionEnd }),
+    read: () => ({ key, value: input.value, start: input.selectionStart, end: input.selectionEnd, session: engine.sessionHere() }),
     write(where, value, start, end) {
       writeDraft(where, { text: value });
       if (where !== key) return;
@@ -491,6 +491,8 @@ export function installComposer() {
       redraw();
     },
     focus: (where) => where === key && focusComposer(),
+    // Only what the person sees goes out, and never a command.
+    send: (where) => where === key && lineNow().kind === 'message' && submit(),
     discarded: ({ key: where, value, end }) =>
       toast('Your spoken words were removed', {
         action: {

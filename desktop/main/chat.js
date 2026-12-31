@@ -25,7 +25,7 @@ const timing = {
   answer: 15000, // `get`
 };
 
-// chat id -> { chat, run, proc, full, quiet, unheard, opts, turn, asks, commands, gets, state, queue, connection, closing, stale, last, gone }
+// chat id -> { chat, run, proc, full, quiet, unheard, dictation, opts, turn, asks, commands, gets, state, queue, connection, closing, stale, last, gone }
 const sessions = new Map();
 const opening = new Map(); // chat id -> promise
 let runs = 0;
@@ -98,7 +98,7 @@ async function open(opts) {
   const now = sessions.get(chat);
   // Changed by hand, or by another program: nobody told this window.
   if (now && now.connection !== provider.connection()) now.stale = true;
-  if (now && !now.closing && !(now.stale && !working(now) && !now.asks.size)) return { session: now };
+  if (now && !now.closing && !(now.stale && !needed(now))) return { session: now };
   const starting = (async () => {
     if (now) await close(now, 'idle');
     return (await takeOver(chat, opts)) || begin(chat, opts);
@@ -117,6 +117,7 @@ async function ahead(opts) {
   if (opening.has(AHEAD)) await opening.get(AHEAD);
   const now = sessions.get(AHEAD);
   if (now && !now.closing && !now.stale && now.connection === provider.connection() && sameStart(now.opts, opts)) return { ok: true };
+  if (now && now.dictation && !now.closing) return { ok: true }; // the person is speaking to it
   if (now) await close(now, 'idle');
   // One process per message has nothing to start before there is one.
   if (opening.has(AHEAD) || !(await program()).full) return { ok: true };
@@ -245,6 +246,11 @@ function heard(s, event) {
     if (answer) answer(event);
     return;
   }
+  if (event.type === 'dictation' && event.id !== null) {
+    if (s.dictation && event.id === s.dictation.id) s.dictation.tell(event.event || {});
+    if (s.stale && !needed(s)) close(s, 'idle');
+    return;
+  }
   // Said before anybody listened: told when a chat takes it over.
   if (s.quiet) s.unheard = [...s.unheard.filter((e) => e.type !== event.type || e.type !== 'state'), event];
   if (event.type === 'turn') s.turn = true;
@@ -259,7 +265,7 @@ function heard(s, event) {
   else if (event.type === 'queue') s.queue = Array.isArray(event.ids) ? event.ids : [];
   else if (event.type === 'output' && event.done) s.commands.delete(event.id);
   s.out.add(event);
-  if (s.stale && !working(s) && !s.asks.size) close(s, 'idle');
+  if (s.stale && !needed(s)) close(s, 'idle');
 }
 
 function ended(s, { code = null, signal = null, error = null } = {}) {
@@ -269,6 +275,7 @@ function ended(s, { code = null, signal = null, error = null } = {}) {
   if (sessions.get(s.chat) === s) sessions.delete(s.chat);
   for (const answer of s.gets.values()) answer(null);
   s.gets.clear();
+  if (s.dictation) s.dictation.over(1);
   // By itself, with nothing to do: it was told to leave (/exit).
   const why = s.closing || (code === 0 && !working(s) ? 'idle' : 'crash');
   if (!s.quiet) send('live:closed', { chat: s.chat, run: s.run, why, code, signal, error });
@@ -349,9 +356,12 @@ function working(s) {
   return s.turn || s.commands.size > 0 || (s.queue.length > 0 && !s.held) || runs(s.state.tasks) || runs(s.state.agents);
 }
 
+/** It has something to do, or something open with the person: a question, or their voice. */
+const needed = (s) => working(s) || s.asks.size > 0 || !!s.dictation;
+
 /** Long idle ones go. A mission goes on by itself, and a question waits for the person. */
 function closeIdle(now = Date.now()) {
-  for (const s of sessions.values()) if (!working(s) && !s.asks.size && !s.state.mission && now - s.last > timing.idle) close(s, 'idle');
+  for (const s of sessions.values()) if (!needed(s) && !s.state.mission && now - s.last > timing.idle) close(s, 'idle');
 }
 setInterval(closeIdle, 60000).unref();
 
@@ -361,7 +371,7 @@ function refresh(cwd = null, except = null) {
     if (s.chat === except) continue;
     if (cwd && path.resolve(s.opts.cwd) !== path.resolve(cwd)) continue;
     s.stale = true;
-    if (!working(s) && !s.asks.size) close(s, 'idle');
+    if (!needed(s)) close(s, 'idle');
   }
 }
 
@@ -482,6 +492,46 @@ async function runCommand(opts) {
     once(s, { id, text: line, files: [] });
   } else s.out.add({ type: 'output', id, markdown: 'This version of the Meccha program can do this only in a terminal. Update it to have it here.', done: true, ok: false });
   return outcome(opened);
+}
+
+/**
+ * Speaking: the session of the chat listens, or the one that is started ahead
+ * for it. `tell` gets each event, `over` is called once when nothing more can
+ * come. Answers { say(word) }, or null when there is no session to be had.
+ */
+async function dictate(opts, id, { tell, over }) {
+  let s = running(opts.chat);
+  if (!s && cli.isDir(opts.cwd) && provider.isConfigured() && (standIn || cli.binaryFound().found)) {
+    await ahead(opts);
+    s = sessions.get(AHEAD);
+    if (s && !sameStart(s.opts, opts)) s = null;
+  }
+  if (!s || s.closing || !s.full) return null;
+  const end = (code = 0) => {
+    if (!s.dictation || s.dictation.id !== id) return;
+    s.dictation = null;
+    over(code);
+  };
+  let heardOf = false;
+  s.dictation = {
+    id,
+    tell(event) {
+      heardOf = true;
+      tell(event);
+      if (/^(final|cancelled|needs_model|error)$/.test(event.type)) end();
+    },
+    over: end,
+  };
+  write(s, { type: 'dictate', id, do: 'start' });
+  return {
+    say(word) {
+      if (s.dictation && s.dictation.id === id) write(s, { type: 'dictate', id, do: word });
+      if (heardOf) return;
+      // A program that does not know the word never answers it.
+      tell({ type: 'cancelled', text: '' });
+      end();
+    },
+  };
 }
 
 function interrupt({ chat }) {
@@ -660,6 +710,7 @@ function installChat() {
 
 module.exports = {
   installChat,
+  dictate,
   stopAll,
   settled,
   refresh,

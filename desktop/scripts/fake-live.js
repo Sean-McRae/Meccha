@@ -635,6 +635,30 @@ async function command({ id, line }) {
 }
 const commands = new Map(); // id -> kill
 
+// Speaking: invented words, at the pace of speech.
+let speech = null;
+function dictate({ id, do: what }) {
+  const tell = (event) => say({ type: 'dictation', id, event });
+  if (what === 'start') {
+    if (speech) return tell({ type: 'error', kind: 'busy', message: 'Meccha is listening already', fix: 'Finish that first', text: '' });
+    const words = 'look at the tide tables'.split(' ');
+    speech = { id, heard: '' };
+    tell({ type: 'state', state: 'preparing' });
+    tell({ type: 'state', state: 'listening' });
+    speech.timer = setInterval(() => {
+      tell({ type: 'levels', levels: [0.2, 0.6, 0.4] });
+      if (words.length) speech.heard = `${speech.heard} ${words.shift()}`.trim();
+      tell({ type: 'text', settled: speech.heard, changing: '', text: speech.heard });
+    }, 50);
+    return;
+  }
+  if (!speech || speech.id !== id) return;
+  clearInterval(speech.timer);
+  const { heard } = speech;
+  speech = null;
+  tell(what === 'cancel' ? { type: 'cancelled', text: heard } : { type: 'final', text: heard, doubts: [], send: false });
+}
+
 // ── Lines in ───────────────────────────────────────────────────────────────
 
 function hear(line) {
@@ -652,7 +676,8 @@ function hear(line) {
   } else if (msg.type === 'interrupt') {
     if (turn) turn.stop();
     for (const kill of commands.values()) kill();
-  } else if (msg.type === 'answer') closeAsk(msg.id, msg);
+  } else if (msg.type === 'dictate') dictate(msg);
+  else if (msg.type === 'answer') closeAsk(msg.id, msg);
   else if (msg.type === 'command') command(msg);
   else if (msg.type === 'set') {
     for (const name of ['mode', 'model', 'effort']) if (msg[name] !== undefined) options[name] = msg[name] === null && name === 'model' ? provider().model || 'play-large' : msg[name];

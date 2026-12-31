@@ -7,6 +7,7 @@ import { emit, on } from '../bus.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
 import { messagesFromCli } from '../sessions.js';
+import { megabytes } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
 
@@ -61,12 +62,18 @@ const call = async (name, payload) => {
 
 let started = ''; // what was started ahead last
 
+/** The session of the chat on the screen, or of the new one that would be made. */
+export function sessionHere() {
+  const chat = currentChat();
+  const { mode, model, effort } = settingsOf(chat);
+  return { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, sessionId: chat ? chat.sessionId : null, mode, model, effort };
+}
+
 /** The person writes: the program starts meanwhile, so that Enter finds it there. */
 export function startAhead() {
   const chat = currentChat();
   if (chat ? !['none', 'closed'].includes(chat.live.status) : !state.activeWorkspace) return;
-  const { mode, model, effort } = settingsOf(chat);
-  const start = { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, sessionId: chat ? chat.sessionId : null, mode, model, effort };
+  const start = sessionHere();
   if (started === JSON.stringify(start)) return;
   started = JSON.stringify(start);
   call('liveAhead', start);
@@ -159,6 +166,7 @@ export async function command(text, { chatId } = {}) {
 }
 
 function endCommand(chat, entry, { ok, markdown = '', data = null }) {
+  delete entry.tail;
   entry.markdown += markdown;
   if (data !== null) entry.data = data;
   Object.assign(entry, { done: true, ok, endedAt: Date.now() });
@@ -487,8 +495,21 @@ const LIVE_LINES = {
     }
   },
   progress(chat, event) {
+    if (event.id) {
+      const entry = chat.messages.find((m) => m.role === 'command' && m.id === event.id && !m.done);
+      if (!entry) return;
+      entry.tail = Array.isArray(event.tail) ? event.tail : [];
+      return void emit('message', { chatId: chat.id, msg: entry });
+    }
     const tool = toolOf(chat, event.tool_use_id);
     if (tool && tool.status === 'running') tool.tail = Array.isArray(event.tail) ? event.tail : [];
+  },
+  /** The speech model that `/voice` fetches. What is spoken goes to the message box, not here. */
+  dictation(chat, { event }) {
+    const entry = chat.messages.findLast((m) => m.role === 'command' && !m.done && /^\/voice\b/.test(m.line));
+    if (!entry || !event || event.type !== 'progress' || !event.total) return;
+    entry.tail = [`Downloading the speech model: ${Math.floor(event.done / 1e6)} of ${megabytes(event.total)}`];
+    emit('message', { chatId: chat.id, msg: entry });
   },
   agent(chat, event) {
     const before = chat.live.agents.find((a) => a.id === event.id);

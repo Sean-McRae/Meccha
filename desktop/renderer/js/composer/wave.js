@@ -1,7 +1,7 @@
-// The line that moves while voice listens. The CLI reports no loudness, so
-// this is not a level meter: it is the last seconds as a trail. A slice of
-// time stands tall when words arrived in it, low while someone is heard and
-// flat in silence, so a glance says whether Meccha is hearing you.
+// The line that moves while voice listens: how loud the last seconds were, as
+// the program tells it. One that does not tell gets a trail of its words: a
+// slice of time stands tall when words arrived in it, low while someone is
+// heard and flat in silence, so a glance says whether Meccha is hearing you.
 
 const SLICE = 80; // ms per bar
 const STEP = 5; // px per bar
@@ -14,6 +14,11 @@ export class Trail {
     this.bars = [];
     this.energy = 0;
     this.speaking = false;
+    this.levels = null; // told since the last slice; null: none ever
+  }
+
+  loud(levels) {
+    (this.levels = this.levels || []).push(...levels);
   }
 
   /** Words grew by this many characters. */
@@ -23,13 +28,23 @@ export class Trail {
 
   /** Close one slice of time. */
   tick() {
+    if (this.levels) {
+      const last = this.bars[this.bars.length - 1] || 0;
+      this.add(this.levels.length ? Math.max(...this.levels) : last / 2);
+      this.levels = [];
+      return;
+    }
     const n = (this.count = (this.count || 0) + 1);
     // Neighbours differ a little, always in the same way: speech is not a block.
     const uneven = 0.55 + 0.45 * Math.abs(Math.sin(n * 2.4) * Math.cos(n * 0.7));
     const level = Math.max(this.energy, this.speaking ? 0.3 : 0);
-    this.bars.push(level < 0.04 ? 0 : Math.min(1, level * uneven));
-    if (this.bars.length > this.max) this.bars.shift();
+    this.add(level * uneven);
     this.energy *= 0.8;
+  }
+
+  add(level) {
+    this.bars.push(level < 0.04 ? 0 : Math.min(1, level));
+    if (this.bars.length > this.max) this.bars.shift();
   }
 }
 
@@ -93,6 +108,7 @@ export function createWave() {
     reset() {
       trail = new Trail();
       rest = 0;
+      canvas.style.visibility = 'hidden';
       look();
       requestAnimationFrame(draw);
     },
@@ -104,6 +120,14 @@ export function createWave() {
       look();
       // With reduced motion the trail moves one step when words arrive.
       if (on && !calm && !frame) frame = requestAnimationFrame(loop);
+    },
+    /** The program tells no loudness: the words stand for it. Else the line shows once a level came (`/voice` can turn it off). */
+    fromWords(on) {
+      if (on) canvas.style.visibility = '';
+    },
+    loud(levels) {
+      canvas.style.visibility = '';
+      trail.loud(levels);
     },
     speaking(on) {
       trail.speaking = on;
