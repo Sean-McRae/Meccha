@@ -184,6 +184,25 @@ pub fn window(desk: &mut dyn Desk, title: &str) -> Window {
     }
 }
 
+pub fn file(name: &str) -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name).to_string_lossy().replace('\\', "/")
+}
+
+/// This machine's browser, made like Chrome, and what makes it show one of
+/// the pages here in a window of its own.
+pub fn browser(page: &str) -> Option<(String, Vec<String>)> {
+    let web = ["C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome"];
+    let program = web.iter().find(|p| std::path::Path::new(p).exists())?;
+    let (page, place) = (file(page), std::env::temp_dir().join(format!("desk-web-{}", std::process::id())));
+    let mut args = vec![format!("--app=file://{}{page}", if page.starts_with('/') { "" } else { "/" }), format!("--user-data-dir={}", place.display())];
+    args.extend(["--no-first-run", "--no-default-browser-check", "--window-position=120,90", "--window-size=640,600"].map(String::from));
+    if cfg!(target_os = "linux") {
+        // The machine lets no program make the browser's walls.
+        args.push("--no-sandbox".into());
+    }
+    Some((program.to_string(), args))
+}
+
 /// Any program.
 pub fn run(program: &str, args: &[String]) -> Option<App> {
     std::process::Command::new(program).args(args).spawn().ok().map(App)

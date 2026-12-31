@@ -4717,6 +4717,11 @@ command to run; never ask for secrets in chat.
   `helper.ps1`), newline-separated JSON both ways; macOS by CoreGraphics
   and the Accessibility API; X11 by its protocol; Wayland by `grim`,
   `ydotool`, `wtype`; on both of these the controls come over AT-SPI.
+  Browsers there name their controls only when they are told at their start:
+  `open` tells them. On Wayland only controls work beside the person (read,
+  press, fill in); points, keys and scrolling need the shared mouse, and
+  there are no covered windows, no own pointer and no places of windows.
+  No test proves that system yet, and `state` says so.
 - Looking only reads. Acting asks, per program: `placed` names the programs
   a call acts in, a grant is `Computer(Notepad)`, and at each step the
   program really acted in is checked again. Text for a terminal is judged as

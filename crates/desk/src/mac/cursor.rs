@@ -121,7 +121,8 @@ pub fn run() {
         let Some(png) = png() else { return };
         let data = say!(class(c"NSData"), c"dataWithBytes:length:", png.as_ptr() as Ptr => Ptr, png.len() => usize => Ptr);
         let image = say!(say!(class(c"NSImage"), c"alloc" => Ptr), c"initWithData:", data => Ptr => Ptr);
-        let whole = Point { x: sprite::SIZE, y: sprite::SIZE };
+        let scale = sprite::larger();
+        let whole = Point { x: sprite::SIZE * scale, y: sprite::SIZE * scale };
         say!(image, c"setSize:", whole => Point => ());
         let window = say!(class(c"NSWindow"), c"alloc" => Ptr);
         let window = say!(window, c"initWithContentRect:styleMask:backing:defer:", Place { at: Point::default(), size: whole } => Place, 0 => usize, 2 => usize, false => bool => Ptr);
@@ -135,7 +136,9 @@ pub fn run() {
         say!(window, c"setBackgroundColor:", say!(class(c"NSColor"), c"clearColor" => Ptr) => Ptr => ());
         // In nobody's pictures, on every space, not among the windows one
         // goes through.
-        say!(window, c"setSharingType:", 0 => usize => ());
+        if !sprite::filmed() {
+            say!(window, c"setSharingType:", 0 => usize => ());
+        }
         say!(window, c"setCollectionBehavior:", 1usize | 1 << 4 | 1 << 6 | 1 << 8 => usize => ());
         say!(window, c"setContentView:", view => Ptr => ());
         let calm = say!(say!(class(c"NSWorkspace"), c"sharedWorkspace" => Ptr), c"accessibilityDisplayShouldReduceMotion" => bool);
@@ -172,7 +175,7 @@ pub fn run() {
                 at = Some(now);
                 // AppKit counts from the bottom of the main screen.
                 let high = CGDisplayBounds(CGMainDisplayID()).size.y;
-                let corner = Point { x: now.0 - sprite::TIP, y: high - (now.1 - sprite::TIP) - sprite::SIZE };
+                let corner = Point { x: now.0 - sprite::TIP * scale, y: high - (now.1 - sprite::TIP * scale) - whole.y };
                 say!(window, c"setFrameOrigin:", corner => Point => ());
                 // Right over the window worked in, under whatever covers it.
                 say!(window, c"orderWindow:relativeTo:", 1 => isize, over => isize => ());

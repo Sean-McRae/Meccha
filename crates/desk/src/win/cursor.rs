@@ -59,7 +59,9 @@ fn draw(rx: Receiver<Option<(i32, i32, u64)>>) {
         RegisterClassW(&class);
         let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
         let Ok(w) = CreateWindowExW(style, name, name, WS_POPUP, 0, 0, 1, 1, None, None, None, None) else { return };
-        let _ = SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE);
+        if !sprite::filmed() {
+            let _ = SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE);
+        }
         let (mut drawn, mut size) = (0.0f64, 0usize);
         // Where it is, where it began, where it goes and since when.
         let mut at: Option<(f64, f64)> = None;
@@ -83,7 +85,7 @@ fn draw(rx: Receiver<Option<(i32, i32, u64)>>) {
                 }
                 Ok(Some((x, y, over))) => {
                     let to = (x as f64, y as f64);
-                    let scale = scale_at(x, y);
+                    let scale = scale_at(x, y) * sprite::larger();
                     if scale != drawn {
                         let (s, bits) = sprite::draw(scale);
                         paint(w, s, &bits);

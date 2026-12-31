@@ -65,6 +65,8 @@ pub enum Shared {
 
 const SECRET: &str = "the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on";
 const STOPPED: &str = "stopped";
+/// What a program can do there, said with the first look.
+const WAYLAND: &str = "This desktop (Wayland) lets Meccha do less, and none of it is proven yet: what works beside the person is naming controls, pressing them and filling them in by their [index]. By point, by key or by scrolling it takes their real mouse and keyboard (needs ydotool). It shows no covered windows, no pointer of its own, and nobody tells where a window lies.\n";
 
 /// How long the person must have been still before the shared mouse is used,
 /// how long Meccha waits for that, and when they have left a window.
@@ -839,6 +841,8 @@ impl Hands {
     fn ways(&mut self, run: &mut Run, step: &Value, f: &mut dyn FnMut(&mut Self, &mut Run) -> Result<String>) -> Result<String> {
         let begun = run.shared;
         let mut only = begun || word(step, "by").as_deref() == Some("shared");
+        // Why it was the shared ones.
+        let mut why = "";
         let mut tries = 0;
         while !only {
             (run.unsure, run.was, run.field) = (None, None, None);
@@ -849,9 +853,9 @@ impl Hands {
             match done {
                 Err(e) if e == AGAIN && tries < 4 => {}
                 Err(e) if e == AGAIN => return Err(format!("the person keeps going back to {}, so nothing was done there. Go on elsewhere and try again later", run.program)),
-                Err(e) if e == SHARED => only = true,
+                Err(e) if e == SHARED => (only, why) = (true, ": this window takes that from no other"),
                 Ok(text) if self.heeded(run)? => return Ok(text),
-                Ok(_) => only = true,
+                Ok(_) => (only, why) = (true, ": handed to this window alone, it did nothing"),
                 Err(e) => return Err(e),
             }
         }
@@ -866,7 +870,7 @@ impl Hands {
         run.shared = begun;
         if !begun {
             if done.is_ok() {
-                run.notes.push(format!("with the shared mouse and keyboard, for {:.1} s", began.elapsed().as_secs_f64()));
+                run.notes.push(format!("with the shared mouse and keyboard, for {:.1} s{why}", began.elapsed().as_secs_f64()));
                 std::thread::sleep(Duration::from_millis(60));
                 // Only this way did something happen: the next time at once.
                 if let (Some(a), Some(b)) = (before, self.trace(run.window)) {
@@ -2645,6 +2649,9 @@ impl Hands {
                 };
                 out.push_str(&format!("The person is in {label}{when}. {STOP} stops Meccha.\n"));
             }
+            if self.desk.kind() == "Wayland" {
+                out.push_str(WAYLAND);
+            }
             let screens = self.desk.screens()?;
             if screens.len() > 1 {
                 let list: Vec<String> = screens.iter().enumerate().map(|(i, s)| format!("{} is {}x{} at {}, {}", i + 1, s.rect.w, s.rect.h, s.rect.x, s.rect.y)).collect();
@@ -2672,7 +2679,13 @@ impl Hands {
             Ok(w) => {
                 let label = self.label(&session, &w);
                 match self.look(&session, &w) {
-                    Ok(view) => out.push_str(&format!("Controls of {label}:\n{}", view.show(from, WHOLE))),
+                    Ok(view) => {
+                        out.push_str(&format!("Controls of {label}:\n{}", view.show(from, WHOLE)));
+                        // Browsers and what is made like them ask only once.
+                        if view.lines.is_empty() && view.away.is_empty() && matches!(self.desk.kind(), "X11" | "Wayland") {
+                            out.push_str("(some programs name them only when Meccha opened them: once this one is closed, open it with open)\n");
+                        }
+                    }
                     Err(e) => out.push_str(&format!("{label}: {e}\n")),
                 }
             }

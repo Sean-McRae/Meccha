@@ -5,6 +5,18 @@
 pub const SIZE: f64 = 40.0;
 pub const TIP: f64 = 2.0;
 
+/// Whether it shall be in pictures of the screen too, for whoever films it.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn filmed() -> bool {
+    std::env::var_os("MECCHA_POINTER_IN_PICTURES").is_some()
+}
+
+/// How much larger than the screen asks for: tests see so what a finer
+/// screen shows.
+pub fn larger() -> f64 {
+    std::env::var("MECCHA_POINTER_SCALE").ok().and_then(|s| s.parse().ok()).filter(|k| (0.5..=4.0).contains(k)).unwrap_or(1.0)
+}
+
 type Shape = (&'static [(f64, f64)], u32);
 
 const ARROW: &[Shape] = &[

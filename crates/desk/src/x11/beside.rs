@@ -105,8 +105,12 @@ fn looks(c: &mut Conn) -> Result<(u32, u32)> {
     c.ask(render, 0, &[0, 11])?;
     let r = c.ask(render, 1, &[])?;
     let format = (0..le32(&r, 8) as usize).map(|i| 32 + i * 28).find(|at| r.len() >= at + 28 && r[at + 4] == 1 && r[at + 5] == 32 && le16(&r, at + 8) == 16 && le16(&r, at + 20) == 24 && le16(&r, at + 22) == 255).map(|at| le32(&r, at)).ok_or("no colors with cover")?;
-    let (size, bits) = sprite::draw(1.0);
-    Ok((picture(c, render, format, 8, size, &bits, sprite::TIP as u32)?, picture(c, render, format, 16, 1, &[0; 4], 0)?))
+    // The desktop's own word for how fine the screen is.
+    let root = c.root;
+    let dots = c.text(root, "RESOURCE_MANAGER").lines().find_map(|l| l.strip_prefix("Xft.dpi:")?.trim().parse::<f64>().ok()).unwrap_or(96.0);
+    let scale = (dots / 96.0).clamp(1.0, 4.0) * sprite::larger();
+    let (size, bits) = sprite::draw(scale);
+    Ok((picture(c, render, format, 8, size, &bits, (sprite::TIP * scale) as u32)?, picture(c, render, format, 16, 1, &[0; 4], 0)?))
 }
 
 impl Second {

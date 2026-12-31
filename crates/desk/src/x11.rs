@@ -1050,6 +1050,8 @@ impl Desk for X11 {
     }
 
     fn open(&mut self, name: &str, args: &[String]) -> Result<()> {
+        // Programs look for whoever reads controls while they start.
+        let _ = self.at();
         nix::open(name, args)
     }
 

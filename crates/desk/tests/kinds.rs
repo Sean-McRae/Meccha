@@ -10,41 +10,13 @@ use serde_json::{json, Value};
 
 const FORM: &str = "Desk form";
 
-fn file(name: &str) -> String {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name).to_string_lossy().replace('\\', "/")
-}
-
-/// The kinds that this machine has.
-fn kinds() -> Vec<(&'static str, App)> {
-    let mut out = Vec::new();
-    let page = file("form.html");
-    let place = std::env::temp_dir().join(format!("desk-form-{}", std::process::id()));
-    let mut args = vec![format!("--app=file://{}{page}", if page.starts_with('/') { "" } else { "/" }), format!("--user-data-dir={}", place.display())];
-    args.extend(["--no-first-run", "--no-default-browser-check", "--window-position=120,90", "--window-size=640,600"].map(String::from));
-    if cfg!(target_os = "linux") {
-        // The machine lets no program make the browser's walls.
-        args.push("--no-sandbox".into());
+/// Work through the form in a program of this kind, which `open` starts.
+fn work(kind: &str, open: impl FnOnce(&mut Session) -> Option<App>) {
+    if !asked() {
+        return;
     }
-    let web = ["C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome"];
-    if let Some(app) = web.iter().filter(|p| std::path::Path::new(p).exists()).find_map(|p| run(p, &args)) {
-        out.push(("Chromium", app));
-    }
-    out
-}
-
-fn others() -> Vec<(&'static str, App)> {
-    let args = |all: &[&str]| all.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-    if cfg!(windows) {
-        run("powershell", &args(&["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", &file("form.ps1")])).map(|a| ("WPF", a)).into_iter().collect()
-    } else if cfg!(target_os = "linux") {
-        run("python3", &args(&[&file("form_qt.py")])).map(|a| ("Qt", a)).into_iter().collect()
-    } else {
-        Vec::new()
-    }
-}
-
-fn work(kind: &str, _app: App) -> Vec<Row> {
     let mut s = hands();
+    let started = open(&mut s);
     s.ok(json!({"action": "wait", "window": FORM, "seconds": 60}));
     s.ok(json!({"action": "wait", "window": FORM, "text": "Greet", "seconds": 30}));
     let _theirs = app(&["Person", "430", "190"]);
@@ -84,21 +56,39 @@ fn work(kind: &str, _app: App) -> Vec<Row> {
     println!("\nKIND {kind} on {}", std::env::consts::OS);
     table(&rows);
     println!("KEPT for the person: window in front and pointer{}", if lost.is_empty() { String::new() } else { format!(", but not after: {lost:?}") });
-    rows
+    // One that Meccha opened has nobody else to close it.
+    if started.is_none() {
+        let id = window(s.0.desk(), FORM).id;
+        let _ = s.0.desk().window(id, WindowDo::Close);
+    }
+    // What a person does most must work everywhere.
+    let most = ["read", "type into a field", "press a button", "clear and type", "tick a box"];
+    let failed: Vec<&str> = rows.iter().filter(|r| !r.ok && most.contains(&r.what)).map(|r| r.what).collect();
+    assert!(failed.is_empty(), "{kind}: {failed:?}");
 }
 
 #[test]
-fn one_form_in_programs_of_every_kind() {
-    if !asked() {
-        return;
-    }
-    let mut failed = Vec::new();
-    for all in [kinds, others] {
-        for (kind, app) in all() {
-            // What a person does most must work everywhere.
-            let most = ["read", "type into a field", "press a button", "clear and type", "tick a box"];
-            failed.extend(work(kind, app).iter().filter(|r| !r.ok && most.contains(&r.what)).map(|r| format!("{kind}: {}", r.what)));
+fn a_form_in_a_browser() {
+    let Some((program, args)) = browser("form.html").filter(|_| asked()) else { return };
+    work("Chromium", |s| {
+        if cfg!(target_os = "linux") {
+            // There it names its controls only when Meccha opens it.
+            s.0.desk().open(&program, &args).unwrap();
+            return None;
         }
-    }
-    assert!(failed.is_empty(), "{failed:?}");
+        run(&program, &args)
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_form_in_wpf() {
+    let args = ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", &file("form.ps1")].map(String::from);
+    work("WPF", |_| run("powershell", &args));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_form_in_qt() {
+    work("Qt", |_| run("python3", &[file("form_qt.py")]));
 }

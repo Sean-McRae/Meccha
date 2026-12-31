@@ -99,6 +99,9 @@ fn start(program: &Path, args: &[String]) -> Result<()> {
     if let Some(home) = std::env::var_os("HOME") {
         c.current_dir(home);
     }
+    // Browsers, what is made like them, and Qt look only here, and only when
+    // they start, whether they should name their controls.
+    c.envs([("ACCESSIBILITY_ENABLED", "1"), ("GNOME_ACCESSIBILITY", "1"), ("QT_ACCESSIBILITY", "1"), ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")]);
     // Its own group: it lives on when Meccha ends.
     c.process_group(0);
     let mut child = c.spawn().map_err(|e| format!("{}: {e}", program.display()))?;
