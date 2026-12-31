@@ -88,6 +88,8 @@ pub struct Heard {
     pub ended: Option<String>,
     /// Whether the program has its sound open, where that is known.
     pub open: Option<bool>,
+    /// Why silence may be none.
+    pub doubt: Option<&'static str>,
 }
 
 impl Heard {
@@ -119,6 +121,7 @@ struct State {
     loud: Option<f64>,
     level: f32,
     open: Option<bool>,
+    doubt: Option<&'static str>,
     kept: Option<Wav>,
     not_kept: Option<String>,
     ended: Option<String>,
@@ -190,6 +193,7 @@ impl Listening {
             loud: None,
             level: -100.0,
             open: None,
+            doubt: None,
             kept,
             not_kept: None,
             ended: None,
@@ -358,6 +362,7 @@ impl Listening {
             },
             ended: state.ended.clone().filter(|e| !e.is_empty()).or_else(|| state.not_kept.take()),
             open: state.open,
+            doubt: state.doubt,
         }
     }
 }
@@ -396,6 +401,7 @@ impl Shared {
             let mut guard = self.lock();
             let state = &mut *guard;
             state.open = open;
+            state.doubt = source.doubt();
             state.level = level;
             state.frames += middle.len() as u64;
             if level > SILENT {

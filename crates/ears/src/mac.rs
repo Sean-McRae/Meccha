@@ -403,13 +403,17 @@ pub struct Mac {
     sound: Receiver<Part>,
     to: Sender<Part>,
     open: Option<bool>,
+    /// Something of what is tapped says that it plays.
+    plays: bool,
+    /// More came than zeros.
+    sounded: bool,
 }
 
 impl Mac {
     pub fn open(target: &Target) -> Result<Mac> {
         let (to, sound) = channel();
         let now = Instant::now();
-        let mut ears = Mac { target: target.clone(), mixer: Mixer::default(), began: now, looked: now, taps: HashMap::new(), sound, to, open: None };
+        let mut ears = Mac { target: target.clone(), mixer: Mixer::default(), began: now, looked: now, taps: HashMap::new(), sound, to, open: None, plays: false, sounded: false };
         if *target == Target::Everything {
             ears.taps.insert(ALL, Tap::on(ALL, None, ears.to.clone())?);
         } else {
@@ -424,6 +428,10 @@ impl Mac {
     fn look(&mut self) -> Result<()> {
         self.looked = Instant::now();
         let players = players();
+        self.plays = players.iter().any(|(o, _, playing)| *playing && (self.taps.contains_key(o) || self.taps.contains_key(&ALL)));
+        if self.target == Target::Everything {
+            return Ok(());
+        }
         // Only when one is new or gone is it worth asking who they are.
         let known = |o: &u32| self.taps.contains_key(o);
         if self.open.is_some() && players.iter().all(|(o, _, _)| known(o)) && self.taps.len() == players.len() {
@@ -452,11 +460,12 @@ impl Played for Mac {
         };
         while let Some((key, rate, channels, sound)) = next {
             if self.taps.contains_key(&key) {
+                self.sounded |= sound.iter().any(|s| *s != 0.0);
                 self.mixer.add(key as u64, rate, channels, &sound, self.began.elapsed());
             }
             next = self.sound.try_recv().ok();
         }
-        if self.target != Target::Everything && self.looked.elapsed() >= LOOK {
+        if self.looked.elapsed() >= LOOK {
             self.look()?;
         }
         Ok(self.mixer.take(self.began.elapsed()))
@@ -464,6 +473,10 @@ impl Played for Mac {
 
     fn open(&self) -> Option<bool> {
         self.open
+    }
+
+    fn doubt(&self) -> Option<&'static str> {
+        (self.plays && !self.sounded).then_some("But macOS says that it plays. macOS gives silence where it was not allowed to hear the system's sound: the person allows it in System Settings, Privacy & Security, Screen & System Audio Recording, for Meccha or the terminal it runs in.")
     }
 }
 

@@ -96,6 +96,8 @@ pub fn told(heard: &Heard, whom: &str) -> String {
         out += " Nothing was heard: silence all the time.";
         if heard.open == Some(false) {
             out += &format!(" {whom} has no sound open now, so nothing is playing there.");
+        } else if let Some(doubt) = heard.doubt {
+            out += &format!(" {doubt}");
         }
     }
     if spoken {
@@ -134,7 +136,7 @@ mod tests {
     use super::*;
 
     fn heard(lines: Vec<Line>, briefs: Vec<Brief>) -> Heard {
-        Heard { from: 60.0, to: 60.0 + briefs.iter().map(|b| b.to - b.from).sum::<f64>(), lines, unfinished: String::new(), briefs, sounds: None, written: Written::No, ended: None, open: None }
+        Heard { from: 60.0, to: 60.0 + briefs.iter().map(|b| b.to - b.from).sum::<f64>(), lines, unfinished: String::new(), briefs, sounds: None, written: Written::No, ended: None, open: None, doubt: None }
     }
 
     fn piece(n: usize, loud: Option<f32>, beat: Option<f32>, silent: Vec<(f64, f64)>) -> Brief {
@@ -157,6 +159,8 @@ mod tests {
         quiet.open = Some(false);
         let text = told(&quiet, "VLC");
         assert!(text.contains("silence all the time. VLC has no sound open now") && !text.contains("LUFS"), "{text}");
+        (quiet.open, quiet.doubt) = (Some(true), Some("But it plays."));
+        assert!(told(&quiet, "VLC").ends_with("silence all the time. But it plays."));
     }
 
     #[test]

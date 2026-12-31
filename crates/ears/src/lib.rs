@@ -92,6 +92,12 @@ pub trait Played {
     fn open(&self) -> Option<bool> {
         None
     }
+
+    /// Why there may be nothing but silence, where the system gives a reason
+    /// to think so.
+    fn doubt(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Meccha runs in WSL, where the person's desktop and its sound are those of
