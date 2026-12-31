@@ -128,3 +128,125 @@ fn letting_a_host_be_reached_allows_no_command() {
     assert!(allowed(&e, "Bash", &send));
     assert!(!allowed(&e, "Bash", &json!({"command": "make install TO=allowed-host.example"})));
 }
+
+/// Calls of every tool, with something in every field, for every action.
+fn every_call() -> Vec<(String, Value)> {
+    fn filled(name: &str, about: &Value, yes: bool) -> Value {
+        if let Some(first) = about["enum"].as_array().and_then(|all| all.first()) {
+            return first.clone();
+        }
+        let kind = about["type"].as_str().or_else(|| about["type"].as_array().and_then(|kinds| kinds.first()?.as_str())).unwrap_or("string");
+        match kind {
+            "integer" | "number" => json!(1),
+            "boolean" => json!(yes),
+            "array" => json!([filled(name, &about["items"], yes)]),
+            "object" => Value::Object(about["properties"].as_object().into_iter().flatten().map(|(name, about)| (name.clone(), filled(name, about, yes))).collect()),
+            _ => match name {
+                "command" | "code" | "check" => json!("touch made"),
+                "patch" => json!("*** Begin Patch\n*** Add File: src/made.txt\n+x\n*** End Patch"),
+                "url" => json!("https://example.org/x"),
+                "path" | "file" | "file_path" | "to" | "program" => json!("src/made.txt"),
+                "notebook_path" => json!("src/made.ipynb"),
+                _ => json!("x"),
+            },
+        }
+    }
+    let mut out = Vec::new();
+    for def in crate::tools::builtin_tool_defs() {
+        let mut actions: Vec<Value> = def.input_schema["properties"]["action"]["enum"].as_array().cloned().unwrap_or_default();
+        if def.name == "Browser" {
+            use crate::tools::browser::{BROWSER_ACTIONS, ENDPOINTS};
+            actions = BROWSER_ACTIONS.iter().map(|(action, _)| json!(action)).chain(ENDPOINTS.iter().map(|(action, ..)| json!(action))).collect();
+        }
+        for yes in [false, true] {
+            let call = filled("", &json!({"type": "object", "properties": def.input_schema["properties"]}), yes);
+            if actions.is_empty() {
+                out.push((def.name.clone(), call));
+                continue;
+            }
+            for action in &actions {
+                let mut call = call.clone();
+                call["action"] = action.clone();
+                out.push((def.name.clone(), call));
+            }
+        }
+    }
+    for tool in ["mcp__files__write_file", "mcp__files__read_file", "mcp__other__send"] {
+        out.push((tool.into(), json!({"path": "src/made.txt", "content": "x"})));
+    }
+    out
+}
+
+/// The tool whose rules a call is meant to go by: a terminal's command is
+/// one of Bash, a picture made from others is written.
+fn judged_as(tool: &str, call: &Value) -> String {
+    if let Some((tool, call)) = crate::tools::registry::permission_alias(tool, call) {
+        return judged_as(&tool, &call);
+    }
+    if crate::tools::registry::makes(tool, call).is_some() { "Write".into() } else { tool.into() }
+}
+
+/// The calls somebody is asked about in a project without rules.
+fn asked(cwd: &Path) -> Vec<(String, Value)> {
+    let plain = engine(cwd, PermissionMode::Default, &[]);
+    let all: Vec<(String, Value)> = every_call().into_iter().filter(|(tool, call)| matches!(plain.check(tool, call), Decision::Ask(_))).collect();
+    for tool in ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "ApplyPatch", "SymbolEdit", "Terminal", "Browser", "Computer", "Agent", "Generate", "Plugins", "mcp__other__send"] {
+        assert!(all.iter().any(|(asked, _)| asked == tool), "nobody is asked about {tool}: this test says nothing of it");
+    }
+    all
+}
+
+#[test]
+fn a_rule_that_allows_one_tool_allows_no_other() {
+    let (_dir, cwd) = project();
+    let asked = asked(&cwd);
+    let mut names: Vec<String> = every_call().into_iter().map(|(tool, _)| tool).collect();
+    names.dedup();
+    let mut wrong = Vec::new();
+    for name in &names {
+        for rule in [name.clone(), format!("{name}(*)"), format!("{name}(**)"), format!("{name}(src/**)")] {
+            let e = engine(&cwd, PermissionMode::Default, &[&rule]);
+            for (tool, call) in &asked {
+                let own = judged_as(tool, call) == *name;
+                let runs = allowed(&e, tool, call);
+                if runs && !own {
+                    wrong.push(format!("{rule} allows {tool} {call}"));
+                }
+                if !runs && own && rule == *name {
+                    wrong.push(format!("{rule} does not allow {tool} {call}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_lasting_answer_on_one_tool_covers_no_other() {
+    let (_dir, cwd) = project();
+    // Every tool that changes files does so under one answer.
+    let kind = |tool: &str, call: &Value| {
+        let tool = judged_as(tool, call);
+        if is_edit_tool(&tool) || crate::code::edit_targets(&tool, call, &cwd).is_some_and(|files| !files.is_empty()) { "files".to_string() } else { tool }
+    };
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let some: Vec<(String, Value)> = asked(&cwd)
+        .into_iter()
+        .filter(|(tool, _)| {
+            let n = seen.entry(tool.clone()).or_default();
+            *n += 1;
+            *n <= 8
+        })
+        .collect();
+    let mut wrong = Vec::new();
+    for (tool, call) in &some {
+        let e = engine(&cwd, PermissionMode::Default, &[]);
+        e.remember_session(tool, call);
+        for (other, its) in &some {
+            if allowed(&e, other, its) && kind(tool, call) != kind(other, its) {
+                wrong.push(format!("an answer on {tool} {call} covers {other} {its}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
