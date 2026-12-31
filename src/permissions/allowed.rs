@@ -111,3 +111,20 @@ fn the_rule_saved_for_edits_in_this_folder_stays_in_it() {
     assert!(edit("a.rs") && edit("src/deep/a.rs"));
     assert!(!edit("../beside/a.rs") && !edit(&cwd.join("../a.rs").display().to_string()) && !edit(".git/config"));
 }
+
+#[test]
+fn letting_a_host_be_reached_allows_no_command() {
+    let (_dir, cwd) = project();
+    let send = json!({"command": "make upload TO=allowed-host.example"});
+    let host = || SessionGrant::Domain("allowed-host.example".into());
+    // The question came up, and was answered with no.
+    crate::security::egress::set_grant_hint("Bash", &send, host());
+    let e = engine(&cwd, PermissionMode::Default, &[]);
+    e.grant_host("allowed-host.example");
+    assert!(e.host_granted("allowed-host.example"));
+    assert!(!allowed(&e, "Bash", &send));
+    // Answered with "don't ask again", this command is covered as it stands.
+    e.remember_session("Bash", &send);
+    assert!(allowed(&e, "Bash", &send));
+    assert!(!allowed(&e, "Bash", &json!({"command": "make install TO=allowed-host.example"})));
+}

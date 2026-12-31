@@ -1260,6 +1260,9 @@ impl PermissionEngine {
         let each = match grant {
             SessionGrant::BashPrefixes(prefixes) => prefixes.into_iter().map(SessionGrant::BashPrefix).collect(),
             SessionGrant::Sites(sites) => sites.into_iter().map(|s| SessionGrant::Sites(vec![s])).collect(),
+            // The answer was about a host; the call it came up in was seen
+            // too, and is covered as it stands.
+            grant @ SessionGrant::Domain(_) if tool != "WebFetch" => vec![grant, as_shown(tool, input, &self.cwd)],
             grant => vec![grant],
         };
         let mut grants = self.session_allowed.lock().unwrap();
@@ -1276,6 +1279,14 @@ impl PermissionEngine {
             return false;
         }
         match session_grant_with(tool, input, &self.cwd, self.scratch()) {
+            // Letting a host be reached is no answer to what the call does.
+            SessionGrant::Domain(_) if tool != "WebFetch" => {
+                grants.contains(&as_shown(tool, input, &self.cwd))
+                    || match usual_grant(tool, input, &self.cwd, self.scratch()) {
+                        SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
+                        grant => grants.contains(&grant),
+                    }
+            }
             SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
             grant => grants.contains(&grant),
         }
@@ -2064,6 +2075,21 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
     if let Some(grant) = crate::security::egress::grant_hint(tool, input) {
         return grant;
     }
+    usual_grant(tool, input, cwd, scratch)
+}
+
+/// This call and no other.
+fn as_shown(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
+    let target = match tool {
+        "Bash" => crate::shell::strip_cd_cwd(input["command"].as_str().unwrap_or("").trim(), cwd).trim().to_string(),
+        "Browser" => crate::tools::browser::unplaced(input).to_string(),
+        _ => input.to_string(),
+    };
+    SessionGrant::Exact { tool: tool.to_string(), target }
+}
+
+/// The scope an answer has by the tool alone.
+fn usual_grant(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) -> SessionGrant {
     let str_field = |key: &str| input.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match tool {
         "Bash" => {
