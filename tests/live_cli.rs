@@ -1474,6 +1474,8 @@ fn the_terminal_talks_as_well() {
     let window = Window::open(&folders, &[("MECCHA_VOICE_SCRIPT", "What is in the folder? [said] [pause:60]")]);
     window.settles();
     window.enter("/talk");
+    window.until("the one question about Meccha's own voice", |s| s.contains("huggingface.co") && s.contains("2. Not now"));
+    window.keys.lock().unwrap().write_all(b"2").unwrap();
     window.until("the row over the prompt", |s| s.contains("/talk to end"));
     window.until("the answer", |s| s.contains("There are three files in the folder."));
     assert!(last(&asked).contains("What is in the folder?"), "{}", last(&asked));
