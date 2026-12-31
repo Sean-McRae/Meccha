@@ -79,6 +79,11 @@ fn shown(out: &Stream, err: &Stream) -> String {
     [end(out), end(err)].into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
+/// What was typed unseen is shown nowhere.
+fn masked(text: String, secrets: &[String]) -> String {
+    secrets.iter().fold(text, |text, secret| text.replace(secret.as_str(), "••••"))
+}
+
 /// What came of a question: whether they stopped the command, and the secret
 /// that was typed.
 struct Answered {
@@ -116,10 +121,14 @@ pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<R
     let (mut out, mut err) = (Stream { open: true, ..Default::default() }, Stream { open: true, ..Default::default() });
     let mut status = None;
     let mut secrets: Vec<String> = Vec::new();
-    let mut looked: Option<u64> = None;
-    let mut open: Option<Pin<Box<dyn Future<Output = io::Result<Answered>> + Send + '_>>> = None;
+    // The terminal when something was last typed, and when it last asked.
+    let (mut looked, mut at_ask) = (None, 0);
+    let mut open: Option<Pin<Box<dyn Future<Output = io::Result<Answered>> + Send>>> = None;
     let (mut pause, mut next) = (QUIET, Instant::now() + QUIET);
     while status.is_none() || out.open || err.open {
+        for stream in [&mut out, &mut err] {
+            stream.bytes.reserve(16 << 10);
+        }
         let news = tokio::select! {
             biased;
             // First, so that no answer is lost to output that comes with it.
@@ -130,6 +139,7 @@ pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<R
                     return Ok(None);
                 }
                 secrets.extend(answered.secret);
+                looked = Some(at_ask);
                 (out.before, err.before) = (out.bytes.len(), err.bytes.len());
                 true
             }
@@ -148,9 +158,10 @@ pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<R
         let look = tokio::task::spawn_blocking(move || at.look()).await?;
         match asked(&look, looked, &out, &err) {
             Some(prompt) => {
-                looked = Some(look.at);
-                let prompt = if prompt.is_empty() { command.to_string() } else { prompt };
-                open = Some(Box::pin(ask(ctx.clone(), keys.clone(), program_of(command), prompt, shown(&out, &err), look.echo)));
+                at_ask = look.at;
+                let prompt = if prompt.is_empty() { command.to_string() } else { masked(prompt, &secrets) };
+                let screen = masked(shown(&out, &err), &secrets);
+                open = Some(Box::pin(ask(ctx.clone(), keys.clone(), program_of(command), prompt, screen, look.echo)));
             }
             None => {
                 pause = (pause * 2).min(SELDOM);
@@ -159,10 +170,7 @@ pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<R
         }
     }
     group.finished = true;
-    let text = |stream: Stream| {
-        let text = meccha_sys::term::decode(&stream.bytes);
-        secrets.iter().fold(text, |text, secret| text.replace(secret.as_str(), "••••"))
-    };
+    let text = |stream: Stream| masked(meccha_sys::term::decode(&stream.bytes), &secrets);
     Ok(Some(Ran { stdout: text(out), stderr: text(err), code: status.and_then(|status| status.code()) }))
 }
 

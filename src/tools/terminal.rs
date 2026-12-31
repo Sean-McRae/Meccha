@@ -773,9 +773,10 @@ fn asked_in(session: &Session) -> String {
 /// Whether the session's program shows what is typed.
 fn echo(session: &Session) -> Echo {
     #[cfg(unix)]
-    return session.master.lock().unwrap().as_raw_fd().map_or(Echo::Unsure, meccha_sys::keyboard::echo);
+    let echo = session.master.lock().unwrap().as_raw_fd().map(meccha_sys::keyboard::echo);
     #[cfg(windows)]
-    session.pid.map_or(Echo::Unsure, |pid| meccha_sys::keyboard::look(pid).echo)
+    let echo = session.pid.map(|pid| meccha_sys::keyboard::look(pid).echo);
+    echo.unwrap_or(Echo::Unsure)
 }
 
 /// Whether a line typed for a program is to be hidden while it is typed: also
