@@ -69,18 +69,30 @@ else { follow(me, r, 'left', 'right'); follow(me, r, 'up', 'down'); }"})
     },
 ];
 
+/// Where the game is in the picture: what a model sees at once. Its ground is
+/// one color, and the frame and the words around it are another.
+fn field(p: &Picture) -> Option<Value> {
+    let is = |q: &[u8]| q.iter().zip([0x11u8, 0x22, 0x33]).all(|(a, b)| a.abs_diff(b) < 2);
+    let (w, h) = (p.w as usize, p.h as usize);
+    let ends = |all: Vec<usize>| Some((*all.first()?, *all.last()? - *all.first()? + 1));
+    let (x, wide) = ends((0..w).filter(|x| (0..h).filter(|y| is(&p.rgb[(y * w + x) * 3..][..3])).count() > 100).collect())?;
+    let (y, high) = ends((0..h).filter(|y| (0..w).filter(|x| is(&p.rgb[(y * w + x) * 3..][..3])).count() > 100).collect())?;
+    Some(json!([x, y, wide, high]))
+}
+
 /// The score, once the game is over.
 type Over = Box<dyn Fn() -> Option<Vec<f64>>>;
 
 /// Give the order before the game begins, let it begin the game, and look
 /// after it every turn.
 fn plays(kind: &Kind, over: &Over) -> Result<Vec<f64>, String> {
+    let seen = call("model", json!({"action": "screenshot", "window": TITLE}));
+    let place = seen.shown.picture.as_ref().and_then(field).ok_or("the game is not in the picture")?;
     let order = || {
         let mut o = (kind.order)();
-        (o["action"], o["window"]) = (json!("play"), json!(TITLE));
+        (o["action"], o["window"], o["region"]) = (json!("play"), json!(TITLE), place.clone());
         o
     };
-    call("model", json!({"action": "screenshot", "window": TITLE}));
     std::thread::sleep(THINKS);
     let mut first = order();
     first["start"] = json!("space");

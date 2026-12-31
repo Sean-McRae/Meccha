@@ -173,6 +173,12 @@ fn on_track(track: &mut Track, t: f64, r: &Rect) {
 }
 
 impl Named {
+    /// A word for a color fits many, and the frame of a window has some too:
+    /// a line is not what is meant by it.
+    fn is_one(&self, f: &Found) -> bool {
+        !matches!(self.look, Look::Word(_)) || f.rect.w.min(f.rect.h) > 2
+    }
+
     /// Follow each of its kind from the picture before to this one. Gives
     /// back those that are gone.
     fn follow(&mut self, found: Vec<Found>, t: f64) -> Vec<Item> {
@@ -346,6 +352,8 @@ const PRELUDE: &str = r#"
   // that is not to be seen yet.
   G.first = (all, me) => {
     let best = null;
+    // From when what is done now takes effect.
+    const late = 0.03 + every / 2;
     for (const it of [].concat(all || [])) {
       if (!it) continue;
       let from = Infinity, to = Infinity;
@@ -353,9 +361,10 @@ const PRELUDE: &str = r#"
         const [x, v, w] = Math.abs(it.vx) >= Math.abs(it.vy) ? ["x", "vx", "w"] : ["y", "vy", "h"];
         if (Math.abs(it[v]) < 15) continue;
         const d = me[x] - it[x], half = Math.sign(it[v]) * (me[w] + it[w]) / 2;
-        [from, to] = [Math.max(0, (d - half) / it[v]), (d + half) / it[v]];
+        [from, to] = [(d - half) / it[v] - late, (d + half) / it[v] - late];
         if (to <= 0) continue;
-      } else if (it.grow > 0.05) from = to = 1 / it.grow;
+      } else if (it.grow > 0.05) from = to = 1 / it.grow - late;
+      from = Math.max(0, from);
       if (!best || from < best.in || from === best.in && it.w > best.w) best = { ...it, in: from, out: to };
     }
     return best;
@@ -516,14 +525,14 @@ impl World {
                 let (dx, dy) = ((f.rect.w * 2).max(48), (f.rect.h * 2).max(48));
                 let area = Rect::new(f.rect.x - dx, f.rect.y - dy, f.rect.w + dx * 2, f.rect.h + dy * 2).meet(&self.region);
                 let mut all = search(&self.now, &n.look, area, 6, 2);
-                all.retain(|o| o.n * 10 >= f.n * 4);
+                all.retain(|o| o.n * 10 >= f.n * 4 && n.is_one(o));
                 let (x, y) = f.rect.center();
                 all.into_iter().min_by_key(|o| {
                     let c = o.rect.center();
                     (c.0 - x).pow(2) + (c.1 - y).pow(2)
                 })
             });
-            n.at = near.or_else(|| search(&self.now, &n.look, self.region, 6, 2).into_iter().next());
+            n.at = near.or_else(|| search(&self.now, &n.look, self.region, 6, 2).into_iter().find(|f| n.is_one(f)));
             if let Some(f) = &n.at {
                 let at = (self.t, f.rect.x as f64 + f.rect.w as f64 / 2.0, f.rect.y as f64 + f.rect.h as f64 / 2.0);
                 // A jump is another one, not a quick one.
@@ -1083,8 +1092,9 @@ mod tests {
             // One falls past it at 200 a second, one stands still, one goes away.
             o.step(falls(&[], &[(180, 100 + i * 10), (20, 200), (300, 200 - i * 10)], 170), i as f64 * 0.05);
         }
-        // Its lower edge is at 200, the basket's upper one at 280.
-        assert!(o.log().pop().unwrap().ends_with("185 0.40 0.49"));
+        // Its lower edge is at 200, the basket's upper one at 280: 0.40 s from
+        // the picture, 0.35 from when a key takes effect.
+        assert!(o.log().pop().unwrap().ends_with("185 0.35 0.44"));
     }
 
     /// A line of text that grows with its number moves nothing.

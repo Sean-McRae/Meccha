@@ -4931,10 +4931,14 @@ command to run; never ask for secrets in chat.
   answer says what came of each kind of thing (`fish: 12 came, 11 went at
   basket`), never what that is worth. `gather` meets what the model calls good
   and keeps clear of what it calls bad.
+- An order may click anywhere in its place but on a control: each click is
+  looked up where it goes, and one that would press a button ends the order.
+  `region` keeps the window's frame and letters out of what it sees.
 - What comes straight on goes nowhere in a picture, it grows: `grow` is the part
   of its size it gains in a second, and at an even pace it is there after
   1 / `grow`, however large it looks. `first(list, me)` and `first(list)` say
-  which one is there first, with the seconds until then and until it is past.
+  which one is there first, with the seconds until then and until it is past,
+  counted from when a key pressed now takes effect.
   In a list each keeps its `id`, so that an order does a thing once.
 - While `listen` is on, an order hears what `tell` would tell, by the same
   words and with its side, at once and not at the next picture. An order that
