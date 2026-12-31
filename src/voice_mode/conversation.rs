@@ -1,6 +1,7 @@
 //! One talk from the moment the mode is switched on until it is off: what is
 //! heard, what is said, and who has the word.
 
+use super::consent::{self, Needs};
 use super::{lock, own, Do, Hands, News, Port, Remark, HEARD, REMARKS};
 use crate::dictate;
 use crate::pace;
@@ -9,7 +10,7 @@ use crate::voice::talk::hears::{self, Heard};
 use crate::voice::talk::mouth::{Mouth, System};
 use crate::voice::talk::says::{Opens, Says, Told};
 use crate::voice::{features::RATE, sound::Resampler};
-use crate::voice::{play, talk, Event, Listen, Session, State, VoiceError};
+use crate::voice::{play, talk, Beside, Event, Listen, Session, State, VoiceError};
 use crate::voice_cli::{error_json, not_ready};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -56,14 +57,27 @@ struct Question {
     labels: Vec<String>,
 }
 
+/// A yes to a question that was asked longer ago may be meant for something
+/// else: it is asked again.
+const FRESH: Duration = Duration::from_secs(45);
+
 /// An open question.
 struct Asking {
     id: String,
     /// Those that can be answered by voice, else none: then the screen does.
     questions: Vec<Question>,
     answers: Vec<Value>,
+    /// What is said, and what allows it where it allows something.
+    say: String,
+    needs: Needs,
+    /// It was put. One at a time, or nobody knows what a yes was for.
+    put: bool,
     /// When it began to be said: words from before are no answer to it.
     begun: Option<Instant>,
+    /// It was said in whole once, not only a reminder of it.
+    whole: bool,
+    /// When Meccha had finished saying it: a yes from before is none.
+    ended: Option<Instant>,
 }
 
 struct Talk<'a> {
@@ -75,6 +89,8 @@ struct Talk<'a> {
     /// The microphone is opening.
     opening: bool,
     speech: bool,
+    /// Whether this computer played something while the last words were said.
+    beside: Beside,
     /// Since when something is heard, and what of it is the person's.
     since: Option<Instant>,
     live: String,
@@ -138,6 +154,7 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
         muted: false,
         opening: false,
         speech: false,
+        beside: Beside::default(),
         since: None,
         live: String::new(),
         says: Says::new(mouth, opens, tell),
@@ -247,12 +264,14 @@ impl Talk<'_> {
                 self.port.tell(json!({"type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone())}));
             }
             Some(Event::Said(said, began)) => {
+                self.beside = said.beside;
                 pace::mark_at("speech over", began + said.recorded);
                 pace::mark("understood");
                 self.said(&said.text, began).await;
             }
             Some(Event::Final(said)) => {
                 let began = self.since.unwrap_or_else(Instant::now);
+                self.beside = said.beside;
                 let text = if said.text.trim().is_empty() { self.live.clone() } else { said.text };
                 self.close();
                 self.said(&text, began).await;
@@ -287,6 +306,9 @@ impl Talk<'_> {
         match heard {
             // "Yes" is also what a listener says; as one of the answers it is one.
             Heard::Along if self.is_choice(text) && self.answers(text, began).await => {}
+            Heard::Along if hears::yes(text) && self.asks_leave() && self.answers(text, began).await => {}
+            // What allows it has just been said by Meccha itself, word for word.
+            Heard::Nothing if self.repeats_order(text, began) && self.answers(text, began).await => {}
             Heard::Nothing | Heard::Along => self.go_on(),
             Heard::Stop => {
                 self.silent().await;
@@ -410,10 +432,16 @@ impl Talk<'_> {
                 self.sounds = None;
                 own::ends(None);
                 if let Some(line) = self.place(n).and_then(|at| self.line.remove(at)) {
-                    if matches!(line.whose, Whose::Reply) {
-                        self.last = line.text;
-                    } else if let Whose::Remark(tell) = line.whose {
-                        let _ = tell.send(true);
+                    match line.whose {
+                        Whose::Reply => self.last = line.text,
+                        Whose::Remark(tell) => _ = tell.send(true),
+                        Whose::Ask(id) => {
+                            if let Some(ask) = self.asks.iter_mut().find(|ask| ask.id == id) {
+                                ask.whole |= line.text == ask.say;
+                                ask.ended = Some(Instant::now());
+                            }
+                        }
+                        Whose::Mode => {}
                     }
                 }
                 self.port.tell(json!({"type": "spoken", "n": n, "heard": 1.0}));
@@ -487,6 +515,7 @@ impl Talk<'_> {
             News::Settled(id) => {
                 self.asks.retain(|ask| ask.id != id);
                 self.without(|whose| matches!(whose, Whose::Ask(of) if *of == id));
+                self.put_next();
             }
             News::Remark(remark, tell) => {
                 self.remarks.retain(|(other, _)| other.about != remark.about);
@@ -550,16 +579,31 @@ impl Talk<'_> {
         let spoken = event["kind"] == "question" && event["tool_use_id"].is_string() && !all.is_empty() && !all.iter().any(|q| q["secret"] == true);
         let label = |option: &Value| text(&option["label"]);
         let question = |q: &&Value| Question { say: text(&q["question"]), labels: q["options"].as_array().into_iter().flatten().map(label).collect() };
+        // It is told again when something about it changes.
+        if self.asks.iter().any(|ask| ask.id == id) {
+            return;
+        }
         let questions: Vec<Question> = if spoken { all.iter().map(question).collect() } else { Vec::new() };
-        let say = match questions.first() {
-            Some(first) => words_of(first),
+        let (say, needs) = match questions.first() {
+            Some(first) => (words_of(first), Needs::Screen),
             None => {
-                let title = all.first().map(|q| text(&q["question"])).filter(|q| !q.is_empty()).unwrap_or_else(|| text(&event["title"]));
-                format!("{} It is on the screen, please answer there.", full_stop(&title))
+                let mut event = event.clone();
+                if let Some(question) = all.first().map(|q| text(&q["question"])).filter(|q| !q.is_empty()) {
+                    event["title"] = json!(question);
+                }
+                consent::of(&event)
             }
         };
-        self.port.tell(json!({"type": "question", "ask": id, "say": say, "aloud": spoken}));
-        self.asks.push(Asking { id: id.clone(), questions, answers: Vec::new(), begun: None });
+        self.asks.push(Asking { id, questions, answers: Vec::new(), say, needs, put: false, begun: None, whole: false, ended: None });
+        self.put_next();
+    }
+
+    /// Asks what is open, one after the other.
+    fn put_next(&mut self) {
+        let Some(ask) = self.asks.first_mut().filter(|ask| !ask.put) else { return };
+        ask.put = true;
+        let (id, say, aloud) = (ask.id.clone(), ask.say.clone(), !ask.questions.is_empty() || ask.needs != Needs::Screen);
+        self.port.tell(json!({"type": "question", "ask": id, "say": say, "aloud": aloud}));
         self.say(say, "en", Whose::Ask(id));
     }
 
@@ -568,26 +612,59 @@ impl Talk<'_> {
         self.asks.first().and_then(|ask| ask.questions.get(ask.answers.len())).is_some_and(|question| hears::choice(text, &question.labels).is_some())
     }
 
+    /// Whether what is open can be allowed by voice.
+    fn asks_leave(&self) -> bool {
+        self.asks.first().is_some_and(|ask| ask.needs != Needs::Screen)
+    }
+
+    /// Whether they are the order that was asked for, begun after the asking.
+    fn repeats_order(&self, text: &str, began: Instant) -> bool {
+        self.asks.first().is_some_and(|ask| ask.ended.is_some_and(|ended| began >= ended) && ask.needs.are_met_by(text))
+    }
+
     /// Whether these words answer the question that is open, or turn it down.
     async fn answers(&mut self, words: &str, began: Instant) -> bool {
         let Some(ask) = self.asks.first_mut().filter(|ask| ask.begun.is_some_and(|begun| began >= begun)) else { return false };
         let id = ask.id.clone();
         let Some(question) = ask.questions.get(ask.answers.len()) else {
-            // It allows something. A no is enough to leave it; a yes is not
-            // enough to do it.
+            // It allows something. A no is enough to leave it, whoever says it.
             if hears::no(words) {
                 self.port.tell(json!({"type": "heard", "ask": id, "text": words, "means": "deny"}));
                 self.silent().await;
                 self.port.answer(&id, json!({"choice": "deny"}));
                 return true;
             }
-            if hears::agrees(words) {
-                self.port.tell(json!({"type": "heard", "ask": id, "text": words, "means": "unclear"}));
-                self.silent().await;
-                self.say("Please allow it on the screen.".into(), "en", Whose::Ask(id));
-                return true;
+            let fits = ask.needs.are_met_by(words);
+            if !fits && !hears::agrees(words) {
+                return false;
             }
-            return false;
+            let (beside, now) = (self.beside, Instant::now());
+            let heard_out = ask.whole && ask.ended.is_some_and(|ended| began >= ended);
+            // Its own last word is still in the room.
+            let quick = ask.ended.is_some_and(|ended| began < ended + Duration::from_millis(600));
+            let fresh = ask.ended.is_some_and(|ended| now.duration_since(ended) < FRESH);
+            let more = match &ask.needs {
+                Needs::Screen => "Please allow it on the screen.".to_string(),
+                _ if !ask.whole => ask.say.clone(),
+                _ if beside == Beside::Sounds && quick => "Once more, please.".into(),
+                _ if beside == Beside::Sounds => "This computer is playing something, so I cannot be sure that it was you. Say it again when it is silent, or allow it on the screen.".into(),
+                _ if beside == Beside::Unknown => "I cannot tell what this computer plays, so please allow it on the screen.".into(),
+                Needs::Order(order) if !fits => format!("To allow it, say: {order}."),
+                Needs::Yes if !fits => "Yes, or no?".into(),
+                // Said too early, or long after.
+                _ if !heard_out || !fresh => ask.say.clone(),
+                _ => {
+                    self.port.tell(json!({"type": "heard", "ask": id, "text": words, "means": "allow"}));
+                    self.silent().await;
+                    self.port.answer(&id, json!({"choice": "allow"}));
+                    return true;
+                }
+            };
+            ask.ended = None;
+            self.port.tell(json!({"type": "heard", "ask": id, "text": words, "means": "unclear"}));
+            self.silent().await;
+            self.say(more, "en", Whose::Ask(id));
+            return true;
         };
         let answer = match hears::choice(words, &question.labels) {
             Some(at) => json!({"labels": [question.labels[at]]}),

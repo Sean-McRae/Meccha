@@ -17,7 +17,7 @@ use super::recognizer::Recognizer;
 use super::settings::Settings;
 use super::sound::{level, OneChannel, Resampler, LEVEL};
 use super::vad::{Memory, SpeechDetector, FRAME};
-use super::{download, env, server, Backend, DownloadEvent, Event, Listen, Microphone, Notice, NoticeKind, Output, Readiness, Scribe, State, Transcript, Word};
+use super::{download, env, server, Backend, Beside, DownloadEvent, Event, Listen, Microphone, Notice, NoticeKind, Output, Readiness, Scribe, State, Transcript, Word};
 
 /// Recording goes on this long after stop: people press the key while the
 /// last syllable is still in the air.
@@ -71,6 +71,8 @@ fn recognition(error: Error) -> VoiceError {
 struct Queue {
     sound: Vec<f32>,
     speech: Vec<bool>,
+    /// What was played beside it.
+    beside: Vec<Beside>,
     /// When the last of it came.
     at: Option<Instant>,
     /// The microphone is closed; nothing more will come.
@@ -88,14 +90,22 @@ struct Said {
     frames: usize,
     first: Option<usize>,
     last: usize,
+    /// What was played from the first to the last, and since then.
+    beside: Option<Beside>,
+    since: Option<Beside>,
 }
 
 impl Said {
-    fn hear(&mut self, speech: &[bool]) {
-        for speech in speech {
+    fn hear(&mut self, speech: &[bool], beside: &[Beside]) {
+        for (speech, beside) in speech.iter().zip(beside) {
+            if *speech && self.first.is_none() {
+                self.first = Some(self.frames);
+                (self.beside, self.since) = (None, None);
+            }
+            self.since = Some(self.since.map_or(*beside, |since| since.and(*beside)));
             if *speech {
-                self.first.get_or_insert(self.frames);
                 self.last = self.frames;
+                self.beside = self.beside.into_iter().chain(self.since.take()).reduce(Beside::and);
             }
             self.frames += 1;
         }
@@ -265,6 +275,7 @@ impl<P: Parts> Engine<P> {
             frames.extend_from_slice(&new);
             let whole = frames.len() - frames.len() % FRAME;
             let mut speech = Vec::with_capacity(whole / FRAME);
+            let beside = echo.as_ref().map_or(Beside::Unknown, Echo::beside);
             for frame in frames[..whole].chunks_exact(FRAME) {
                 let probability = detector(frame);
                 speech.push(probability > super::live::SPEECH);
@@ -279,6 +290,7 @@ impl<P: Parts> Engine<P> {
             if whole > 0 {
                 let mut queue = locked(queue);
                 queue.sound.extend(frames.drain(..whole));
+                queue.beside.extend(speech.iter().map(|_| beside));
                 queue.speech.extend(speech);
                 queue.at = Some(Instant::now());
             }
@@ -290,6 +302,7 @@ impl<P: Parts> Engine<P> {
             let speech = frames.chunks_exact(FRAME).map(|f| detector(f) > super::live::SPEECH).collect::<Vec<_>>();
             let mut queue = locked(queue);
             queue.sound.extend(frames);
+            queue.beside.extend(speech.iter().map(|_| echo.as_ref().map_or(Beside::Unknown, Echo::beside)));
             queue.speech.extend(speech);
         }
         Ok(())
@@ -323,9 +336,9 @@ impl<P: Parts> Engine<P> {
         let mut samples = 0;
         let mut said = Said::default();
         loop {
-            let (sound, speech, closed, at) = {
+            let (sound, speech, beside, closed, at) = {
                 let mut queue = locked(queue);
-                (std::mem::take(&mut queue.sound), std::mem::take(&mut queue.speech), queue.closed, queue.at)
+                (std::mem::take(&mut queue.sound), std::mem::take(&mut queue.speech), std::mem::take(&mut queue.beside), queue.closed, queue.at)
             };
             if out.cancelled() {
                 return;
@@ -333,7 +346,7 @@ impl<P: Parts> Engine<P> {
             samples += sound.len();
             let idle = sound.is_empty();
             dictation.add(&sound, &speech);
-            said.hear(&speech);
+            said.hear(&speech, &beside);
             if closed {
                 break;
             }
@@ -348,7 +361,7 @@ impl<P: Parts> Engine<P> {
                         let words: Vec<Word> = words.into_iter().map(|timed| timed.word).collect();
                         if let Some((from, to)) = said.over(at.unwrap_or_else(Instant::now)) {
                             let text: String = words.iter().map(|w| w.text.as_str()).collect();
-                            out.send(Event::Said(Transcript { text: text.trim().to_string(), words, recorded: to - from }, from));
+                            out.send(Event::Said(Transcript { text: text.trim().to_string(), words, recorded: to - from, beside: said.beside.unwrap_or_default() }, from));
                         }
                         false
                     });
@@ -378,6 +391,7 @@ impl<P: Parts> Engine<P> {
                 text: words.iter().map(|w| w.text.as_str()).collect(),
                 words,
                 recorded: Duration::from_secs_f64(samples as f64 / RATE as f64),
+                beside: said.beside.unwrap_or_default(),
             })),
         }
     }

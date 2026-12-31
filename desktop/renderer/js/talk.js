@@ -63,7 +63,8 @@ export function showLarge(large) {
   changed();
 }
 
-const HEARD = { deny: 'Turned down.', unclear: 'Please answer that on the screen.' };
+// What was missing for a yes Meccha says itself.
+const HEARD = { allow: 'Allowed this once.', deny: 'Turned down.' };
 
 const heard = {
   state(event) {

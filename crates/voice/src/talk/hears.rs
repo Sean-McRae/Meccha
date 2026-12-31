@@ -122,7 +122,33 @@ pub fn no(text: &str) -> bool {
 
 /// Whether it only agrees: "yes", "okay".
 pub fn agrees(text: &str) -> bool {
-    is_one_of(text, ALONG)
+    is_one_of(text, ALONG) || yes(text)
+}
+
+const YES: &str = "yes|yes please|yes do it|yes go ahead|go ahead|do it|allow it|yes allow it|\
+    ja|ja bitte|ja mach das|mach das|mach es|erlaube es|oui|oui vas-y|vas-y|sì|sì fallo|fallo|sí|sí hazlo|hazlo|sim|sim faz isso|faz isso|\
+    ja doe maar|doe maar|ja graag|tak|tak zrób to|zrób to|ναι|ναι κάν' το|vâng|có|làm đi|نعم|نعم افعل|네|네 해주세요|はい|はいお願いします|お願いします|是|是的|可以";
+
+/// A plain yes that nobody says only to show that they listen: "okay",
+/// "right" and "mhm" are none.
+pub fn yes(text: &str) -> bool {
+    is_one_of(text, YES)
+}
+
+/// Whether these words are the order `order` ("delete it"), said as an
+/// answer to it: "yes, delete them", "delete it please".
+pub fn is_order(text: &str, order: &str) -> bool {
+    let words = |text: &str| units(text).into_iter().map(|(_, unit)| unit).collect::<Vec<_>>();
+    let mut said = words(text);
+    if said.first().is_some_and(|first| first == "yes") {
+        said.remove(0);
+    }
+    if said.last().is_some_and(|last| last == "please") {
+        said.pop();
+    }
+    let any = |word: &str| matches!(word, "it" | "them" | "that" | "this");
+    let order = words(order);
+    said.len() == order.len() && said.iter().zip(&order).all(|(said, meant)| said == meant || any(said) && any(meant))
 }
 
 /// Whether what is heard so far, while Meccha speaks, is reason enough to
@@ -157,6 +183,22 @@ pub fn up_to(text: &str, share: f32) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_yes_is_more_than_a_sound_of_agreement_and_an_order_is_said_whole() {
+        for text in ["Yes.", "yes, please", "Go ahead!", "Ja.", "はい。"] {
+            assert!(yes(text), "{text}");
+        }
+        for text in ["okay", "mhm", "right", "yeah", "yes but wait", "yesterday", "no", "", "I said yes to him"] {
+            assert!(!yes(text), "{text}");
+        }
+        for text in ["Delete it.", "delete them", "Yes, delete that, please."] {
+            assert!(is_order(text, "delete it"), "{text}");
+        }
+        for text in ["yes", "delete", "do not delete it", "don't delete it", "delete it not", "send it", "delete everything", ""] {
+            assert!(!is_order(text, "delete it"), "{text}");
+        }
+    }
 
     const OWN: &str = "The tests are green again, and I have saved your changes.";
 

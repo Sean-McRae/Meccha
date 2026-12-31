@@ -15,6 +15,7 @@ use sonora::config::EchoCanceller;
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::features::RATE;
+use crate::Beside;
 
 /// Opens what this computer plays, on the thread that then reads it: mono at
 /// [`RATE`], in step with the clock, silence included.
@@ -28,18 +29,28 @@ const LEAD: usize = PART * 8;
 /// More than this waiting has lost its time (the machine stood still).
 const LATE: usize = PART * 25;
 
+/// Quieter than this is nothing that could be heard as a word.
+const SILENT: f32 = 0.0003;
+/// Its echo goes round the room for so many parts more, or comes late from a
+/// wireless loudspeaker.
+const ROOM: usize = 25;
+
 /// Both sounds side by side, and what is left of the microphone's.
 struct Clear {
     canceller: AudioProcessing,
     mic: Vec<f32>,
     began: bool,
+    /// Parts since something was played.
+    silent: usize,
+    /// Something was played during what [`Clear::take`] gave last.
+    sounds: bool,
 }
 
 impl Clear {
     fn new() -> Clear {
         let mono = StreamConfig::new(RATE as u32, 1);
         let config = Config { echo_canceller: Some(EchoCanceller::default()), ..Default::default() };
-        Clear { canceller: AudioProcessing::builder().config(config).capture_config(mono).render_config(mono).build(), mic: Vec::new(), began: false }
+        Clear { canceller: AudioProcessing::builder().config(config).capture_config(mono).render_config(mono).build(), mic: Vec::new(), began: false, silent: ROOM, sounds: false }
     }
 
     /// What came from the microphone now, and what was played up to now.
@@ -51,7 +62,10 @@ impl Clear {
             return Vec::new();
         }
         if !self.began || played.len() < needs || played.len() > needs + LATE {
-            self.began = true;
+            // What was played meanwhile is not known for sure.
+            if std::mem::replace(&mut self.began, true) {
+                self.silent = 0;
+            }
             let level = needs + LEAD;
             while played.len() > level {
                 played.pop_front();
@@ -61,9 +75,13 @@ impl Clear {
             }
         }
         let mut left = Vec::with_capacity(needs);
+        self.sounds = false;
         let (mut heard, mut gone) = ([0.0f32; PART], [0.0f32; PART]);
         for mic in self.mic[..needs].chunks_exact(PART) {
             let sounds: Vec<f32> = played.drain(..PART).collect();
+            let loud = sounds.iter().map(|s| s * s).sum::<f32>() / PART as f32 > SILENT * SILENT;
+            self.silent = if loud { 0 } else { self.silent + 1 };
+            self.sounds |= self.silent < ROOM;
             let taken = self.canceller.process_render_f32(&[&sounds], &mut [&mut gone]).is_ok() && self.canceller.process_capture_f32(&[mic], &mut [&mut heard]).is_ok();
             left.extend_from_slice(if taken { &heard } else { mic });
         }
@@ -77,6 +95,8 @@ struct Shared {
     played: Mutex<VecDeque<f32>>,
     /// Why nothing is known of what is played.
     unknown: Mutex<Option<String>>,
+    /// What is played is known by now.
+    known: AtomicBool,
     over: AtomicBool,
 }
 
@@ -100,6 +120,7 @@ impl Echo {
                 let mut read = open()?;
                 while !to.over.load(Ordering::SeqCst) {
                     let sound = read()?;
+                    to.known.store(true, Ordering::SeqCst);
                     let mut played = lock(&to.played);
                     played.extend(sound);
                     // Nobody takes it before the microphone is open.
@@ -109,6 +130,7 @@ impl Echo {
                 Ok(())
             };
             if let Err(why) = read() {
+                to.known.store(false, Ordering::SeqCst);
                 *lock(&to.unknown) = Some(why);
                 lock(&to.played).clear();
             }
@@ -119,6 +141,15 @@ impl Echo {
     /// The microphone's sound without what was played.
     pub fn take(&mut self, sound: &[f32]) -> Vec<f32> {
         self.clear.take(sound, &mut lock(&self.shared.played))
+    }
+
+    /// Whether something was played during what was taken last.
+    pub fn beside(&self) -> Beside {
+        match self.shared.known.load(Ordering::SeqCst) {
+            false => Beside::Unknown,
+            true if self.clear.sounds => Beside::Sounds,
+            true => Beside::Silent,
+        }
     }
 
     /// Told once: why what is played stays in.
@@ -193,6 +224,25 @@ mod tests {
             let lost = power(&person[end.clone()]) - power(&left[end]);
             assert!(lost < 6.0, "{lost:.0} dB of the person were lost");
         }
+    }
+
+    #[test]
+    fn what_is_played_is_known_while_it_can_be_heard() {
+        let (mut clear, mut waits) = (Clear::new(), VecDeque::new());
+        let mut plays = |sound: f32| {
+            waits.extend([sound; PART]);
+            clear.take(&[0.0; PART], &mut waits);
+            clear.sounds
+        };
+        assert!((0..50).all(|_| !plays(0.0)));
+        // It is known later by the lead, and for as long as the room has it.
+        let heard: Vec<bool> = (0..100).map(|n| plays(if n < 10 { 0.2 } else { 0.0 })).collect();
+        let first = heard.iter().position(|h| *h).unwrap();
+        assert!(first <= LEAD / PART + 1, "{first}");
+        assert_eq!(heard.iter().filter(|h| **h).count(), 10 + ROOM - 1);
+        assert!(!heard[99]);
+        // Nobody tells any more what is played: that is not silence.
+        assert!(!clear.take(&[0.0; PART * 20], &mut waits).is_empty() && clear.sounds);
     }
 
     #[test]

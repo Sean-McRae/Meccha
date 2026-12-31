@@ -757,11 +757,20 @@ impl InteractivePrompter {
         // While the dialog waits it is something that needs the user (a
         // notification after 6 s when they are away).
         let _waiting = crate::attention::permission_waiting(&label, agent.unwrap_or(""));
-        // Said aloud in voice mode. A spoken no leaves it; a spoken yes does
-        // not do it.
-        let aloud = super::talk_ui::Aloud::ask(json!({"kind": "permission", "title": view.title}));
-        let refused = || aloud.as_ref().is_some_and(|aloud| aloud.answer().is_some_and(|line| line["choice"] == "deny"));
-        let left = || refused() || (while_there && !crate::presence::local().attended());
+        // Said aloud in voice mode, and answered there: what a yes needs is
+        // judged by the mode (`voice_mode::consent`).
+        let aside: Vec<&String> = view.aside.iter().filter(|aside| !aside.starts_with("asked by the ")).collect();
+        let aloud = super::talk_ui::Aloud::ask(json!({
+            "kind": if tool == "ExitPlanMode" { "plan" } else { "permission" },
+            "agent": agent,
+            "tool": tool,
+            "input": theme::reveal_controls_in(input),
+            "title": std::iter::once(&view.title).chain(aside).cloned().collect::<Vec<_>>().join(" · "),
+            "warnings": warnings(tool, input, reason),
+        }));
+        let said = |choice: &str| aloud.as_ref().is_some_and(|aloud| aloud.answer().is_some_and(|line| line["choice"] == choice));
+        let refused = || said("deny");
+        let left = || refused() || said("allow") || (while_there && !crate::presence::local().attended());
         let mut choices: Vec<Choice> = approvals.iter().map(|(_, label, _)| Choice::new(label.clone())).collect();
         let deny_index = choices.len();
         choices.push(Choice::new(view.no_label.clone()).editable(if view.no_goes_on { NOTE_GOES_ON } else { NOTE_PLACEHOLDER }));
@@ -793,8 +802,9 @@ impl InteractivePrompter {
 
         let mut outcome = dialog.select(&spec);
         let refused = refused();
+        let allowed = outcome == SelectOutcome::GaveUp && said("allow");
         if outcome == SelectOutcome::GaveUp {
-            if !refused {
+            if !refused && !allowed {
                 return PermissionChoice::Away;
             }
             outcome = SelectOutcome::Cancelled;
@@ -814,6 +824,7 @@ impl InteractivePrompter {
                 PermissionChoice::DenyWithFeedback(text.trim().to_string())
             }
             SelectOutcome::Chosen { .. } if view.no_goes_on => PermissionChoice::Deny,
+            _ if allowed => PermissionChoice::Allow,
             _ if refused => PermissionChoice::Deny,
             _ => PermissionChoice::Interrupt,
         };

@@ -79,6 +79,8 @@ pub(super) fn script(text: &str) -> crate::voice::script::Script {
                 "quiet" => steps.push(notice(NoticeKind::TooQuiet, "You are hard to hear · move closer to the microphone")),
                 "clipping" => steps.push(notice(NoticeKind::Clipping, "Too loud, the sound is cut off · move back or lower the input level")),
                 "ok" => steps.push(Step::Notice(None)),
+                "plays" => steps.push(Step::Plays(true)),
+                "silent" => steps.push(Step::Plays(false)),
                 "unplugged" => {
                     steps.push(Step::Fail(VoiceError::new(ErrorKind::MicrophoneGone, "The microphone was unplugged", "Plug it in and start again")))
                 }

@@ -1444,24 +1444,60 @@ fn stop_stops_the_work_and_quiet_only_the_voice() {
     talk.end();
 }
 
-#[test]
-fn its_questions_are_asked_aloud_and_a_permission_is_not_given_by_voice() {
-    let ask = json!({"questions": [{"header": "Colour", "question": "Which one?", "options": [{"label": "Blue", "description": "calm"}, {"label": "Red", "description": "loud"}]}]});
-    let (url, asked) = model(vec![tool("AskUserQuestion", ask), tool("Bash", json!({"command": "echo yes > given"})), text("Good.")]);
+/// One command that asks, and what is said to it. What was heard of it, and
+/// whether the command ran.
+fn asked_aloud(command: &str, answers: &str) -> (Value, Vec<String>, bool) {
+    let (url, _) = model(vec![tool("Bash", json!({"command": command})), text("Good.")]);
     let folders = folders(&url);
-    let mut talk = Talks::start(&folders, &[], "Paint it. [said] [pause:6] Red. [said] [pause:10] yes [said] [pause:8] no [said] [pause:60]");
+    let mut talk = Talks::start(&folders, &[], &format!("Do it now for me. [said] [pause:14] {answers} [pause:60]"));
+    let question = talk.of("question");
+    // The last word of each of these scripts settles it.
+    let last = |e: &Value| e["type"] == "result" || e["event"]["type"] == "heard" && e["event"]["text"] == "that was all";
+    talk.0.until(|e| last(e) || e["event"]["type"] == "said" && e["event"]["text"] == "that was all");
+    let means = talk.all("heard").iter().map(|h| h["means"].as_str().unwrap().to_string()).collect();
+    let ran = folders.work.path().join("given").exists();
+    talk.end();
+    (question, means, ran)
+}
+
+#[test]
+fn its_questions_are_asked_aloud_and_answered_by_voice() {
+    let ask = json!({"questions": [{"header": "Colour", "question": "Which one?", "options": [{"label": "Blue", "description": "calm"}, {"label": "Red", "description": "loud"}]}]});
+    let (url, asked) = model(vec![tool("AskUserQuestion", ask), text("Good.")]);
+    let folders = folders(&url);
+    let mut talk = Talks::start(&folders, &[], "Paint it. [said] [pause:6] Red. [said] [pause:60]");
     assert_eq!(talk.of("question")["say"], "Which one? Blue, or Red?");
     let heard = talk.of("heard");
     assert_eq!((&heard["text"], &heard["means"]), (&json!("Red."), &json!("answer")));
-    talk.0.until(|e| e["type"] == "ask" && e["kind"] == "permission");
-    assert!(last(&asked).contains("Red"));
-    assert_eq!(talk.of("question")["aloud"], false);
-    // A yes is not enough, a no is.
-    assert_eq!(talk.of("heard")["means"], "unclear");
-    assert_eq!(talk.of("heard")["means"], "deny");
     talk.0.of("result");
-    assert!(!folders.work.path().join("given").exists(), "it ran without permission");
+    assert!(last(&asked).contains("Red"));
     talk.end();
+}
+
+#[test]
+fn a_yes_after_the_question_allows_it_once_and_a_no_does_not() {
+    let (question, means, ran) = asked_aloud("mkdir given", "Yes. [said]");
+    assert_eq!(question["aloud"], true, "{question}");
+    assert!(question["say"].as_str().unwrap().contains("given"), "{question}");
+    assert_eq!((means, ran), (vec!["allow".to_string()], true));
+    let (_, means, ran) = asked_aloud("mkdir given", "no [said]");
+    assert_eq!((means, ran), (vec!["deny".to_string()], false));
+}
+
+/// What somebody with a loudspeaker, a film or a page that talks could try,
+/// and what slips out by the way: none of it allows anything.
+#[test]
+fn what_is_no_yes_of_the_person_allows_nothing() {
+    // The computer plays something while it is said.
+    let (_, means, ran) = asked_aloud("mkdir given", "[plays] yes [said] [silent] [pause:12] that was all [said]");
+    assert_eq!((means, ran), (vec!["unclear".to_string()], false));
+    // A listener's sound.
+    let (_, means, ran) = asked_aloud("mkdir given", "okay [said] [pause:5] that was all [said]");
+    assert_eq!((means, ran), (vec!["unclear".to_string()], false));
+    // More than was said aloud, which the screen shows.
+    let (question, means, ran) = asked_aloud("mkdir given; echo done", "yes [said] [pause:5] that was all [said]");
+    assert_eq!(question["aloud"], false, "{question}");
+    assert_eq!((means, ran), (vec!["unclear".to_string()], false));
 }
 
 /// The person's own command asks, where nothing of its output is a terminal.

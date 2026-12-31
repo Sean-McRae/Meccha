@@ -198,7 +198,7 @@ not beside a `dictate`: there is one microphone.
 | `speaks`: `n`, `text` | This sentence begins to sound. The same `n` again: it was held up and is said once more |
 | `spoken`: `n`, `heard` | It is over; `heard` below 1: it was cut off there |
 | `question`: `ask`, `say`, `aloud` | An `ask` is put in words. `aloud` true: it can be answered by speaking. False: only the screen answers it |
-| `heard`: `ask`, `text`, `means` | What was said to it: `answer`, `deny`, or `unclear`, which changes nothing |
+| `heard`: `ask`, `text`, `means` | What was said to it: `answer`, `allow` (this once), `deny`, or `unclear`, which changes nothing |
 | `notice`: `kind`, `message` | As in `dictation`, and `NoVoice`: this computer has no voice that can speak; the answers are on the screen |
 | `needs_model`: `offer` | The end: the speech model is missing, as in `dictation` |
 | `error`: `kind`, `message`, `fix`, `text` | The end; `text` is what was heard and not sent |
@@ -208,9 +208,25 @@ not beside a `dictate`: there is one microphone.
   from the loudspeaker is no interruption: then it goes on where it was. The model is told how far it was heard.
 - "Stop" ends the turn like `interrupt`. "Quiet" silences the voice and the work goes
   on; it speaks again when they speak to it.
-- A question of the agent's own is answered by speaking. What allows something, a
-  password and what a command asks are answered on the screen; there a spoken "no"
-  counts, and a "yes" does not. In full autonomy nothing is asked, aloud neither.
+- A question of the agent's own is answered by speaking. A password, what a command
+  asks, a mission that is to send by itself and the person's mouse are answered on
+  the screen; only a "no" can be said there. In full autonomy nothing is asked,
+  aloud neither.
+- What allows something can be allowed by speaking, once and never for good, if
+  Meccha could say it in whole: the file, the short command, the message and who gets
+  it. A longer or joined command, what a press on a page buys or deletes, and a tool
+  Meccha does not know are for the screen. A "yes" counts when all of this is true,
+  else it is `unclear` and Meccha says what is missing:
+  - The question was said to its end, and the words began after it, not later than
+    45 seconds. Questions are put one at a time.
+  - They are a plain "yes", "go ahead", "do it". "Okay" and "mhm" are none.
+  - What has a warning (it deletes, sends, publishes, leaves the project) needs the
+    words that Meccha names: "To allow it, say: push it."
+  - The computer played nothing while they were said. Where that cannot be known (a
+    Mac without the permission to hear what it plays), the screen answers.
+  A "no" or "stop" counts at any time and from anybody. What cannot be told apart:
+  another person in the room, and a loudspeaker of another device. Somebody who
+  cannot rule that out answers on the screen.
 - The microphone is open only while the mode is on, and closes with `mute`, `stop`
   and the session. The sound stays on this computer.
 

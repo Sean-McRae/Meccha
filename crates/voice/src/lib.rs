@@ -107,6 +107,28 @@ pub struct Transcript {
     pub words: Vec<Word>,
     /// How much sound was recorded.
     pub recorded: Duration,
+    pub beside: Beside,
+}
+
+/// Whether this computer played something while the person spoke. Words that
+/// came from a loudspeaker of its own are known by that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Beside {
+    #[default]
+    Unknown,
+    Silent,
+    Sounds,
+}
+
+impl Beside {
+    /// Of two moments the one that says less for the person.
+    fn and(self, other: Beside) -> Beside {
+        match (self, other) {
+            (Beside::Sounds, _) | (_, Beside::Sounds) => Beside::Sounds,
+            (Beside::Silent, Beside::Silent) => Beside::Silent,
+            _ => Beside::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

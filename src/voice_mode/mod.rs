@@ -8,6 +8,7 @@
 //! [`conversation`] holds the talk, [`Port`] is the way back into the
 //! session, [`note`] tells the agent that it is heard and not read.
 
+mod consent;
 mod conversation;
 mod own;
 #[cfg(test)]
