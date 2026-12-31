@@ -13,12 +13,42 @@ const { handle, send } = require('./ipc.js');
 const QUIET = 2000; // after the last change of a session file, before the window is told
 const LATEST = 10000; // it is told after this long while one keeps changing
 
-/** The sessions of every folder; each says its folder (`cwd`). */
-async function list() {
+const realNames = new Map(); // a folder as the window has it -> as the system names it
+const asked = new Set(); // folders the system was asked about and has not answered
+const PATIENCE = 300; // for a drive that does not answer
+const AT_ONCE = 2; // of the few threads that read files for the whole app, so many may hang there
+
+/**
+ * The program writes the real name of a folder; the window may have it by a
+ * link or by a short name (C:\Users\ROBIN~1). Over when all are known, or
+ * when it took too long: a late answer is there for the next reading.
+ */
+function learnNames(folders, patience = PATIENCE) {
+  const left = [...new Set(Array.isArray(folders) ? folders : [])].filter((dir) => typeof dir === 'string' && path.isAbsolute(dir) && !asked.has(dir));
+  const next = async () => {
+    while (left.length && asked.size < AT_ONCE) {
+      const dir = left.shift();
+      asked.add(dir);
+      await new Promise((done) => {
+        fs.realpath.native(dir, (err, real) => {
+          asked.delete(dir);
+          if (!err) realNames.set(dir, real); // one that is gone keeps the name it had
+          done();
+        });
+      });
+    }
+  };
+  const all = Promise.all(Array.from({ length: AT_ONCE }, next));
+  let timer;
+  return Promise.race([all, new Promise((done) => { timer = setTimeout(done, patience); })]).finally(() => clearTimeout(timer));
+}
+
+/** The sessions of every folder; each says its folder (`cwd`). `folders`: those the window has; the answer names the real ones. */
+async function list({ folders } = {}) {
   watch();
-  const res = await cli.cliJson(['sessions', 'list', '--all', '--json'], 30000);
+  const [res] = await Promise.all([cli.cliJson(['sessions', 'list', '--all', '--json'], 30000), learnNames(folders)]);
   if (!res.ok) return { ok: false, sessions: [], error: res.error };
-  return { ok: true, sessions: Array.isArray(res.data) ? res.data : [] };
+  return { ok: true, sessions: Array.isArray(res.data) ? res.data : [], names: [...realNames] };
 }
 
 async function show({ id, cwd }) {
@@ -100,4 +130,4 @@ function installSessions() {
   handle('folder:trust', trust);
 }
 
-module.exports = { installSessions, withoutPictures };
+module.exports = { learnNames, installSessions, withoutPictures };
