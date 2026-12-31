@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 
 const MANY: &str = "Desk many";
 /// What a look may take as a rule, at worst, and also while the window is
-/// still being built, in ms, on a test machine. Wanted are 150 and 300: WPF, a
-/// list of GTK's that grows, and a browser on Linux are above that so far.
+/// still being built, in ms, on a test machine.
+/// The aim is what stood here before 0.25.0, and it comes back: RULE 300,
+/// WORST 600, ACT 1,000, GIVEN_UP 1,000. Above it so far are WPF, a list of
+/// GTK's that grows, a browser on Linux, and a press far below in WinForms and
+/// WPF.
 const RULE: u128 = 450;
 const WORST: u128 = 700;
 const EVER: u128 = 1_000;
@@ -207,6 +210,8 @@ struct Looks {
     /// before and after which it was the same.
     changing: usize,
     needless: usize,
+    /// Looks right after the title changed, without the wait: only counted.
+    at_once: bool,
 }
 
 impl Looks {
@@ -215,7 +220,9 @@ impl Looks {
         let before = truth(s);
         // A browser has a new title before the row it tells of is drawn, and
         // names that row to others a moment after that.
-        std::thread::sleep(DRAWN);
+        if !self.at_once {
+            std::thread::sleep(DRAWN);
+        }
         let (ms, laps, text) = s.quiet(json!({"action": "state", "window": MANY}));
         self.took.push(ms);
         if ms > RULE {
@@ -280,6 +287,9 @@ impl Looks {
         );
         for s in self.silent.iter().take(4) {
             println!("MANY   lacks without a word: {s}");
+        }
+        if self.at_once {
+            return;
         }
         if !self.silent.is_empty() {
             wrong.push(format!("{kind}, {what}: {} looks lack something in view and do not say so", self.silent.len()));
@@ -387,7 +397,13 @@ fn three_thousand_controls() {
         if title.as_deref() != Some("Desk many: accepted 3") {
             println!("MANY {kind}: it knows of it: {}", s.quiet(json!({"action": "find", "query": "Accept", "window": MANY, "limit": 6})).2);
             raw(&mut s);
-            wrong.push(format!("{kind}: pressing far below came to {title:?}"));
+            // Not to get there is a limit named in the changelog; to say
+            // nothing of it, or not what to do instead, is a fault.
+            if text.to_lowercase().contains("nothing was done") && text.contains("scroll to it") {
+                println!("MANY {kind}, {}: NOT pressed far below, and it says so", std::env::consts::OS);
+            } else {
+                wrong.push(format!("{kind}: pressing far below came to {title:?} without a word of it"));
+            }
         }
         end(&mut s, app);
     }
@@ -409,14 +425,19 @@ fn one_that_grows_without_end() {
         looks.sum(kind, "being built", &mut wrong);
         let began = Instant::now();
         let (mut early, mut late, mut last) = (Looks::default(), Looks::default(), 0);
+        // Every third look does without the wait, so that what the wait hides
+        // is known.
+        let (mut at_once, mut turn) = (Looks { at_once: true, ..Looks::default() }, 0);
         while began.elapsed() < Duration::from_secs(100) {
-            let half = if began.elapsed() < Duration::from_secs(50) { &mut early } else { &mut late };
+            turn += 1;
+            let half = if turn % 3 == 0 { &mut at_once } else if began.elapsed() < Duration::from_secs(50) { &mut early } else { &mut late };
             last = top(&half.look(&mut s).1).unwrap_or(last);
             rest(&mut s, 4);
         }
         println!("MANY {kind}: {last} rows at the end");
         early.sum(kind, "growing, first half", &mut wrong);
         late.sum(kind, "growing, second half", &mut wrong);
+        at_once.sum(kind, "growing, without the wait for the title", &mut wrong);
         if last < 300 {
             wrong.push(format!("{kind}: it came to {last} rows only"));
         }

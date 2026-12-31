@@ -717,11 +717,11 @@ const parts = {
       : process.platform === 'linux' ? [['GTK', (n) => ['python3', [path.join(own, 'many.py'), String(n), '0']]]] : [];
     if (fs.existsSync(edge)) kinds.push(['a browser', (n, place) => [edge, [`--app=file:///${page}#${n},0`, `--user-data-dir=${path.join(place.work, 'web')}`, '--no-first-run', '--no-default-browser-check', '--window-position=120,90', '--window-size=640,600']]]);
     const names = ['look', 'write into a field', 'press a button', 'look again'];
-    for (const n of [100, 1000]) {
+    for (const n of [12, 100, 1000]) {
       for (const [kind, open] of kinds) {
         const took = names.map(() => []);
         const [whole, failed] = [[], []];
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < (n > 500 ? 3 : 7); i++) {
           const place = workplace();
           place.most = 200_000;
           const [program, line] = open(n, place);
