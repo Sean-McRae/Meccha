@@ -387,6 +387,9 @@ pub struct Agent {
     /// it (`crate::polish`): this is what is sent, stored and shown, and the
     /// polished version goes along with it.
     pub polish_original: Option<String>,
+    /// The prompt of this turn is in the conversation: the next request has
+    /// it, whatever becomes of the turn.
+    pub took_prompt: bool,
     /// What the person typed when the next prompt is not that itself: the
     /// line of a command that stands for instructions, or nothing (empty)
     /// when Meccha wrote the prompt.
@@ -1102,6 +1105,7 @@ impl Agent {
             prompt_states: Vec::new(),
             unsaved: None,
             polish_original: None,
+            took_prompt: false,
             typed: None,
             readings: Default::default(),
             finished_results: Default::default(),
@@ -4761,6 +4765,7 @@ impl Agent {
             self.prompt_states.push((shown, self.harness_state()));
         }
         self.messages.push(user_message.clone());
+        self.took_prompt = true;
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
         // A summary stands for the answers before it: some keep no message.

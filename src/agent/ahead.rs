@@ -294,6 +294,7 @@ impl Agent {
             prompt_states: Vec::new(),
             unsaved: None,
             polish_original: None,
+            took_prompt: false,
             typed: None,
             readings: self.readings.clone(),
             finished_results: self.finished_results.clone(),

@@ -148,6 +148,11 @@ impl Live {
     }
 
     fn with(folders: &Folders, args: &[&str], env: &[(&str, &str)]) -> Live {
+        Live::told(folders, args, env, &[])
+    }
+
+    /// The same, with `first` in its input before it is ready.
+    fn told(folders: &Folders, args: &[&str], env: &[(&str, &str)], first: &[Value]) -> Live {
         let mut child = Command::new(env!("CARGO_BIN_EXE_meccha"))
             .arg("live")
             .args(args)
@@ -179,6 +184,9 @@ impl Live {
         });
         let input = child.stdin.take();
         let mut live = Live { child, input, lines, said: Vec::new(), looked: 0, errors };
+        for line in first {
+            live.send(line.clone());
+        }
         let ready = live.next();
         assert_eq!((ready["type"].as_str(), ready["protocol"].as_i64()), (Some("ready"), Some(1)), "{ready}");
         live
@@ -466,6 +474,67 @@ fn messages_steer_wait_and_come_back_and_a_turn_stops() {
     live.user("m6", "heron goes on");
     live.until(is("turn", "m6"));
     assert_eq!(live.of("result")["result"], "Third done.");
+    live.close();
+}
+
+/// What the model never got is with the person again, once: the next request
+/// knows nothing of it.
+#[test]
+fn a_message_stopped_before_its_first_request_comes_back() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let (begun, hold) = (folders.config.path().join("begun"), folders.config.path().join("hold"));
+    // A hook that takes its time is what stands before the request here.
+    #[cfg(unix)]
+    let command = format!("touch '{}'; while [ -e '{}' ]; do sleep 0.1; done", begun.display(), hold.display());
+    #[cfg(windows)]
+    let command = format!("Set-Content '{}' ''; while (Test-Path '{}') {{ Start-Sleep -Milliseconds 100 }}", begun.display(), hold.display());
+    let hooks = json!({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": command}]}]}});
+    std::fs::write(folders.config.path().join("settings.json"), hooks.to_string()).unwrap();
+    std::fs::write(&hold, "").unwrap();
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "heron begins");
+    live.until(is("turn", "m1"));
+    soon("the hook runs", || begun.exists());
+    live.send(json!({"type": "interrupt"}));
+    let event = live.until(|e| e["type"] == "draft" || e["type"] == "result");
+    assert_eq!((&event["type"], &event["text"]), (&json!("draft"), &json!("heron begins")), "{event}");
+    assert_eq!(live.of("result")["subtype"], "not_sent");
+    assert!(asked.lock().unwrap().is_empty());
+    std::fs::remove_file(&hold).unwrap();
+    live.user("m2", "heron goes on");
+    live.until(is("turn", "m2"));
+    assert_eq!(live.of("result")["result"], "Done.");
+    assert!(last(&asked).contains("heron goes on") && !last(&asked).contains("heron begins"));
+    live.close();
+}
+
+/// A stop can be quicker than the turn it is meant for. What is written after
+/// it is not stopped by it.
+#[test]
+fn a_stop_before_the_turn_begins_counts() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let first = [
+        json!({"type": "user", "id": "m1", "text": "heron begins"}),
+        json!({"type": "user", "id": "m2", "text": "heron turns left", "when": "next"}),
+        json!({"type": "interrupt"}),
+        json!({"type": "user", "id": "m3", "text": "heron goes on"}),
+    ];
+    let mut live = Live::told(&folders, FREE, &[], &first);
+    live.until(is("turn", "m1"));
+    live.until(is("steered", "m2"));
+    let event = live.until(|e| e["type"] == "draft" || e["type"] == "result" || e["type"] == "steered");
+    assert_eq!((&event["type"], &event["text"]), (&json!("draft"), &json!("heron begins\n\nheron turns left")), "{event}");
+    assert_eq!(live.of("result")["subtype"], "not_sent");
+    live.until(is("turn", "m3"));
+    assert_eq!(live.of("result")["result"], "Done.");
+    assert!(asked.lock().unwrap().iter().all(|request| request.contains("heron goes on") && !request.contains("heron begins") && !request.contains("heron turns left")));
+    // A stop while nothing waits is for nothing that comes later.
+    live.send(json!({"type": "interrupt"}));
+    live.user("m4", "heron comes later");
+    live.until(is("turn", "m4"));
+    assert_eq!(live.of("result")["result"], "Done.");
     live.close();
 }
 
