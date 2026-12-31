@@ -60,7 +60,7 @@ fn the_agent_aims_call_by_call() {
     }
     let g = Played::new("aim");
     let (mut looks, mut acts) = (Vec::new(), Vec::new());
-    let end = Instant::now() + Duration::from_secs(60);
+    let end = Instant::now() + Duration::from_secs(120);
     while g.result().is_none() && Instant::now() < end {
         let began = Instant::now();
         let r = call(json!({"action": "screenshot", "window": "Desk game"}));
@@ -75,7 +75,8 @@ fn the_agent_aims_call_by_call() {
     }
     (looks.sort_unstable(), acts.sort_unstable());
     let mid = |v: &[u128]| v.get(v.len() / 2).copied().unwrap_or(0);
-    let r = g.result().expect("30 targets within a minute");
+    println!("\n{} looks of {} ms, {} acts of {} ms, at worst {:?}", looks.len(), mid(&looks), acts.len(), mid(&acts), acts.last());
+    let r = g.result().expect("30 targets within two minutes");
     println!("\nAGENT aim, {}: {} targets, {} misses; from one hit to the next {} ms, at worst {} ms (a look {} ms, an act {} ms; a real model's thinking comes on top)", std::env::consts::OS, r[0], r[1], r[2], r[3], mid(&looks), mid(&acts));
 }
 

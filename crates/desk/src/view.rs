@@ -448,6 +448,10 @@ fn score(l: &Line, near: &str, label: &str, w: &Wanted) -> Option<u8> {
     if !name.is_empty() && name == w.bare || also.contains(&w.bare) {
         return Some(2);
     }
+    // One that is called something else, as a list by what is chosen in it.
+    if l.field && !label.is_empty() && (label == w.full || label == w.bare) {
+        return Some(3);
+    }
     let any = |f: &dyn Fn(&str) -> bool| f(&name) || also.iter().any(|a| f(a));
     for q in [&w.full, &w.bare] {
         if any(&|n| n.starts_with(q.as_str())) {

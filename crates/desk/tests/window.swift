@@ -98,12 +98,23 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
     @objc func loud(_ b: NSButton) { said.stringValue = b.state == .on ? "Loud on" : "Loud off" }
     @objc func colored() { said.stringValue = "Color " + (color.titleOfSelectedItem ?? "none") }
     @objc func ask() {
-        let a = NSAlert()
-        a.messageText = "Go on with it?"
-        a.addButton(withTitle: "Yes")
-        a.addButton(withTitle: "No")
-        said.stringValue = a.runModal() == .alertFirstButtonReturn ? "Said yes" : "Said no"
+        // Not NSAlert: it looks for the program's icon first, and this one
+        // is no more than a file.
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 280, height: 110), styleMask: [.titled], backing: .buffered, defer: false)
+        p.title = "Question"
+        let text = NSTextField(labelWithString: "Go on with it?")
+        text.frame = NSRect(x: 20, y: 70, width: 240, height: 20)
+        let yes = NSButton(title: "Yes", target: self, action: #selector(answered)), no = NSButton(title: "No", target: self, action: #selector(answered))
+        yes.tag = 1
+        yes.frame = NSRect(x: 150, y: 15, width: 100, height: 32)
+        no.frame = NSRect(x: 40, y: 15, width: 100, height: 32)
+        for v in [text, yes, no] { p.contentView!.addSubview(v) }
+        p.center()
+        let answer = NSApp.runModal(for: p)
+        p.orderOut(nil)
+        said.stringValue = answer.rawValue == 1 ? "Said yes" : "Said no"
     }
+    @objc func answered(_ b: NSButton) { NSApp.stopModal(withCode: NSApplication.ModalResponse(rawValue: b.tag)) }
 
     func fruit(_ i: Int) -> String { i < 3 ? ["Apple", "Banana", "Cherry"][i] : "Fruit \(i + 1)" }
     func numberOfRows(in t: NSTableView) -> Int { 40 }

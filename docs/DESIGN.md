@@ -4739,6 +4739,11 @@ command to run; never ask for secrets in chat.
   `helper.ps1`), newline-separated JSON both ways; macOS by CoreGraphics
   and the Accessibility API; X11 by its protocol; Wayland by `grim`,
   `ydotool`, `wtype`; on both of these the controls come over AT-SPI.
+  Browsers there name their controls only when they are told at their start:
+  `open` tells them. On Wayland only controls work beside the person (read,
+  press, fill in); points, keys and scrolling need the shared mouse, and
+  there are no covered windows, no own pointer and no places of windows.
+  No test proves that system yet, and `state` says so.
 - Looking only reads. Acting asks, per program: `placed` names the programs
   a call acts in, a grant is `Computer(Notepad)`, and at each step the
   program really acted in is checked again. Text for a terminal is judged as
@@ -4752,7 +4757,8 @@ command to run; never ask for secrets in chat.
   mouse and keyboard in a pause of theirs, after which pointer, focus and
   order of the windows are put back. A window they are working in is left
   alone until they leave it. Its own pointer is a small window that is in no
-  picture; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
+  picture: a teal arrow with a white rim, and a small fox beside it that goes
+  after a second without movement, so that it covers no text; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
   stops it from anywhere. Held keys are always let go.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.

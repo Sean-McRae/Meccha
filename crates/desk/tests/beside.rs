@@ -29,17 +29,6 @@ struct Told {
     looked: usize,
 }
 
-fn window(desk: &mut dyn Desk, title: &str) -> meccha_desk::Window {
-    let end = Instant::now() + Duration::from_secs(40);
-    loop {
-        if let Some(w) = desk.windows().unwrap().into_iter().find(|w| w.title == title) {
-            return w;
-        }
-        assert!(Instant::now() < end, "no window {title}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
 /// The person, until they are told to stop.
 fn person(ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Told {
     let mut desk = meccha_desk::open(&backend()).unwrap();
@@ -91,28 +80,6 @@ fn person(ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Told {
     told
 }
 
-/// What was tried, whether it worked, by which way and how long it took.
-struct Row {
-    what: &'static str,
-    ok: bool,
-    way: &'static str,
-    ms: u128,
-    said: String,
-}
-
-fn attempt(s: &mut Session, rows: &mut Vec<Row>, what: &'static str, input: Value, text: &str) {
-    let began = Instant::now();
-    let r = s.call(input);
-    let ms = began.elapsed().as_millis();
-    let way = if r.text.contains("shared mouse") { "shared" } else if r.text.contains("only the real mouse") { "none" } else { "beside" };
-    let mut ok = !r.error && r.text.contains(text);
-    if !ok && !r.error {
-        // It may be told a moment later.
-        ok = !s.call(json!({"action": "wait", "window": "Desk test", "text": text, "seconds": 2})).error;
-    }
-    rows.push(Row { what, ok, way, ms, said: r.text.lines().next().unwrap_or("").chars().take(110).collect() });
-}
-
 #[test]
 fn two_work_at_one_desk() {
     if !asked() {
@@ -137,39 +104,50 @@ fn two_work_at_one_desk() {
         v["window"] = json!("Desk test");
         v
     };
-    attempt(&mut s, &mut rows, "read", on(json!({"action": "state"})), "Nothing yet");
-    attempt(&mut s, &mut rows, "picture of a covered window", on(json!({"action": "screenshot"})), "Picture ");
-    attempt(&mut s, &mut rows, "type into a field", on(json!({"action": "type", "target": "Name", "text": "Ada Ünal 語"})), "Ada Ünal 語");
-    attempt(&mut s, &mut rows, "press a button", on(json!({"action": "click", "target": "Greet"})), "Hello Ada Ünal 語");
-    attempt(&mut s, &mut rows, "clear and type", on(json!({"action": "type", "target": "Name", "text": "Bob", "clear": true})), "Bob");
-    attempt(&mut s, &mut rows, "aim at a button", on(json!({"action": "click", "target": "Greet", "by": "mouse"})), "Hello Bob");
+    attempt(&mut s, &mut rows, "Desk test", "read", on(json!({"action": "state"})), "Nothing yet");
+    attempt(&mut s, &mut rows, "Desk test", "picture of a covered window", on(json!({"action": "screenshot"})), "Picture ");
+    attempt(&mut s, &mut rows, "Desk test", "type into a field", on(json!({"action": "type", "target": "Name", "text": "Ada Ünal 語"})), "Ada Ünal 語");
+    attempt(&mut s, &mut rows, "Desk test", "press a button", on(json!({"action": "click", "target": "Greet"})), "Hello Ada Ünal 語");
+    attempt(&mut s, &mut rows, "Desk test", "clear and type", on(json!({"action": "type", "target": "Name", "text": "Bob", "clear": true})), "Bob");
+    attempt(&mut s, &mut rows, "Desk test", "aim at a button", on(json!({"action": "click", "target": "Greet", "by": "mouse"})), "Hello Bob");
     #[cfg(target_os = "macos")]
     println!("OWN CURSOR is drawn at {:?}", meccha_desk::mac::cursor::seen());
-    attempt(&mut s, &mut rows, "tick a box", on(json!({"action": "set", "target": "Loud", "value": true})), "Loud on");
-    attempt(&mut s, &mut rows, "choose from a list", on(json!({"action": "set", "target": "Color", "value": "Blue"})), "Color Blue");
-    attempt(&mut s, &mut rows, "take a row", on(json!({"action": "click", "target": "Banana"})), "Took Banana");
-    attempt(&mut s, &mut rows, "scroll", on(json!({"action": "scroll", "target": "Cherry", "amount": 5})), "Scrolled");
-    attempt(&mut s, &mut rows, "a row out of view", on(json!({"action": "click", "target": "Fruit 33"})), "Took Fruit 33");
-    attempt(&mut s, &mut rows, "several lines", on(json!({"action": "type", "target": "Notes", "text": "one\ntwo"})), "two");
-    attempt(&mut s, &mut rows, "a key combination", on(json!({"action": "batch", "steps": [{"action": "key", "window": "Desk test", "target": "Name", "keys": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }}, {"action": "key", "window": "Desk test", "target": "Name", "keys": "delete"}, {"action": "type", "window": "Desk test", "target": "Name", "text": "Eve"}, {"action": "click", "window": "Desk test", "target": "Greet"}]})), "Hello Eve");
+    attempt(&mut s, &mut rows, "Desk test", "tick a box", on(json!({"action": "set", "target": "Loud", "value": true})), "Loud on");
+    let choose = on(json!({"action": "set", "target": "Color", "value": "Blue"}));
+    if cfg!(target_os = "macos") {
+        // An open menu takes everybody's keys there: it waits for a pause,
+        // which this person never makes.
+        let r = s.call(choose.clone());
+        assert!(r.error && r.text.contains("takes the keyboard for a moment"), "{}", r.text);
+    } else {
+        attempt(&mut s, &mut rows, "Desk test", "choose from a list", choose.clone(), "Color Blue");
+    }
+    attempt(&mut s, &mut rows, "Desk test", "take a row", on(json!({"action": "click", "target": "Banana"})), "Took Banana");
+    attempt(&mut s, &mut rows, "Desk test", "scroll", on(json!({"action": "scroll", "target": "Cherry", "amount": 5})), "Scrolled");
+    attempt(&mut s, &mut rows, "Desk test", "a row out of view", on(json!({"action": "click", "target": "Fruit 33"})), "Took Fruit 33");
+    attempt(&mut s, &mut rows, "Desk test", "several lines", on(json!({"action": "type", "target": "Notes", "text": "one\ntwo"})), "two");
+    attempt(&mut s, &mut rows, "Desk test", "a key combination", on(json!({"action": "batch", "steps": [{"action": "key", "window": "Desk test", "target": "Name", "keys": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }}, {"action": "key", "window": "Desk test", "target": "Name", "keys": "delete"}, {"action": "type", "window": "Desk test", "target": "Name", "text": "Eve"}, {"action": "click", "window": "Desk test", "target": "Greet"}]})), "Hello Eve");
     #[cfg(windows)]
-    attempt(&mut s, &mut rows, "a shortcut", on(json!({"action": "batch", "steps": [{"action": "type", "window": "Desk test", "target": "Name", "text": "Mia", "clear": true}, {"action": "key", "window": "Desk test", "keys": "ctrl+g"}]})), "Hello Mia");
-    attempt(&mut s, &mut rows, "an entry of a menu", on(json!({"action": "batch", "steps": [{"action": "click", "window": "Desk test", "target": "Tools"}, {"action": "click", "target": "Wipe board"}]})), "Wiped");
-    attempt(&mut s, &mut rows, "a dialog", on(json!({"action": "click", "target": "Ask me"})), "Go on with it?");
-    attempt(&mut s, &mut rows, "its answer", json!({"action": "click", "target": "Yes"}), "Said yes");
+    attempt(&mut s, &mut rows, "Desk test", "a shortcut", on(json!({"action": "batch", "steps": [{"action": "type", "window": "Desk test", "target": "Name", "text": "Mia", "clear": true}, {"action": "key", "window": "Desk test", "keys": "ctrl+g"}]})), "Hello Mia");
+    attempt(&mut s, &mut rows, "Desk test", "an entry of a menu", on(json!({"action": "batch", "steps": [{"action": "click", "window": "Desk test", "target": "Tools"}, {"action": "click", "target": "Wipe board"}]})), "Wiped");
+    attempt(&mut s, &mut rows, "Desk test", "a dialog", on(json!({"action": "click", "target": "Ask me"})), "Go on with it?");
+    attempt(&mut s, &mut rows, "Desk test", "its answer", json!({"action": "click", "target": "Yes"}), "Said yes");
     // On a surface without controls, partly under the person's window.
     let shot = s.ok(on(json!({"action": "screenshot"}))).shown.picture.unwrap();
     let w = window(s.0.desk(), "Desk test");
     let k = shot.w as f64 / w.rect.w as f64;
     let (x, y) = if cfg!(windows) { (300, 470) } else if cfg!(target_os = "macos") { (300, 485) } else { (300, w.rect.h - 60) };
-    attempt(&mut s, &mut rows, "draw by dragging", json!({"action": "drag", "x": x as f64 * k, "y": y as f64 * k, "to_x": (x + 100) as f64 * k, "to_y": (y + 20) as f64 * k}), "Drew ");
+    attempt(&mut s, &mut rows, "Desk test", "draw by dragging", json!({"action": "drag", "x": x as f64 * k, "y": y as f64 * k, "to_x": (x + 100) as f64 * k, "to_y": (y + 20) as f64 * k}), "Drew ");
 
     stop.store(true, Ordering::Relaxed);
     let told = hand.join().unwrap();
-    println!("\nBESIDE {} ({})", std::env::consts::OS, s.0.desk().kind());
-    for r in &rows {
-        println!("| {:<28} | {} | {:<6} | {:>5} ms | {}", r.what, if r.ok { "yes" } else { "NO " }, r.way, r.ms, r.said);
+    if cfg!(target_os = "macos") {
+        attempt(&mut s, &mut rows, "Desk test", "choose, once they pause", choose, "Color Blue");
+        let theirs = window(s.0.desk(), "Person").id;
+        assert_eq!(s.0.desk().person().unwrap().window, theirs, "their window has the keyboard again");
     }
+    println!("\nBESIDE {} ({})", std::env::consts::OS, s.0.desk().kind());
+    table(&rows);
     println!("PERSON typed {} letters, {} arrived in order; pointer pushed {} times; keyboard lost {} of {} times", told.typed.len(), told.read.len(), told.pushed.len(), told.lost, told.looked);
     if told.lost > 0 {
         println!("KEYBOARD their window; who had it, from which letter on: {:?}", told.who);
