@@ -32,7 +32,7 @@ let updates = null;
 let copied = '';
 let standIn = false; // for `meccha live`
 
-const clipboard = { writeText: (text) => { copied = text; }, readText: () => copied };
+const clipboard = { writeText: (text) => { copied = text; }, readText: () => copied, writeImage: (image) => { copied = `picture ${Object.values(image.getSize()).join('x')}`; } };
 const project = () => path.join(work, 'project');
 const answer = (request) => scriptFor(project())(request);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

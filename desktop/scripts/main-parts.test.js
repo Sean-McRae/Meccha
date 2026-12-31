@@ -322,6 +322,26 @@ test('on macOS replies are counted on the icon, without a bar', () => {
   assert.deepStrictEqual(bars, [2, -1], 'only where the system draws it without the icon');
 });
 
+test('a picture comes as it is, and only a picture', async () => {
+  const file = path.join(work, 'shot.png');
+  fs.writeFileSync(file, 'the picture');
+  fs.writeFileSync(path.join(work, 'key.txt'), 'a secret');
+  const got = await files.picture({ path: file });
+  assert.deepStrictEqual([got.ok, got.type, String(got.bytes)], [true, 'image/png', 'the picture']);
+  for (const wrong of [path.join(work, 'key.txt'), 'shot.png', path.join(work, 'gone.png'), '\\\\server\\share\\a.png', null, 7]) assert.strictEqual((await files.picture({ path: wrong })).ok, false, String(wrong));
+  let copied = null;
+  electron.nativeImage.createFromBuffer = (bytes) => ({ isEmpty: () => String(bytes) !== 'the picture', bytes });
+  assert.deepStrictEqual(await files.copyPicture({ path: file }, { writeImage: (image) => { copied = String(image.bytes); } }), { ok: true });
+  assert.strictEqual(copied, 'the picture');
+  assert.strictEqual((await files.copyPicture({ path: path.join(work, 'gone.png') }, {})).ok, false);
+});
+
+test('of a saved session the pictures that are files are shown, and the rest stays here', () => {
+  const { withoutPictures } = require('../main/sessions.js');
+  const session = { messages: [{ content: [{ type: 'text', text: 'a' }, { type: 'image', data: 'AAAA', path: 'v.png', width: 2, height: 1, source: 'x' }, { type: 'image', data: 'BBBB' }] }, { content: 'text' }, null] };
+  assert.deepStrictEqual(withoutPictures(session).messages[0].content, [{ type: 'text', text: 'a' }, { type: 'image', path: 'v.png', width: 2, height: 1 }]);
+});
+
 test('a picture has its preview when the system never answers', { skip: process.platform === 'linux' }, async () => {
   const file = path.join(work, 'photo.png');
   fs.writeFileSync(file, 'a picture');

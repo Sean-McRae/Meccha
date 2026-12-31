@@ -2,7 +2,7 @@
 
 // Files and folders for the window: choosing, finding, previewing, opening.
 
-const { app, dialog, nativeImage, shell } = require('electron');
+const { app, clipboard, dialog, nativeImage, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 
@@ -202,6 +202,30 @@ async function thumbnail({ path: file, size }) {
   }
 }
 
+const TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', avif: 'image/avif', svg: 'image/svg+xml' };
+
+async function readPicture(file) {
+  const type = TYPES[path.extname(String(file)).slice(1).toLowerCase()];
+  if (typeof file !== 'string' || !type || !path.isAbsolute(file) || blockedShare(file)) return null;
+  const stat = await fs.promises.stat(file).catch(() => null);
+  if (!stat || !stat.isFile() || !stat.size || stat.size > MAX_IMAGE) return null;
+  return { type, bytes: await fs.promises.readFile(file) };
+}
+
+/** A picture as it is. Making it small and drawing it is work for the window's helper threads, not for this one. */
+async function picture({ path: file }) {
+  const read = await readPicture(file).catch(() => null);
+  return read ? { ok: true, ...read } : { ok: false, error: 'This picture is no longer there.' };
+}
+
+async function copyPicture({ path: file }, board = clipboard) {
+  const read = await readPicture(file).catch(() => null);
+  const image = read && nativeImage.createFromBuffer(read.bytes);
+  if (!image || image.isEmpty()) return { ok: false, error: 'This kind of picture cannot be copied. Open the file instead.' };
+  board.writeImage(image);
+  return { ok: true };
+}
+
 // ── Opening ────────────────────────────────────────────────────────────────
 
 // Opened in the program the person uses for them. Everything else, above all
@@ -283,13 +307,15 @@ async function saveText({ text: content, name }) {
   }
 }
 
-function installFiles() {
+function installFiles({ board = clipboard } = {}) {
   handle('dialog:pickFolder', async () => (await pick({ title: 'Open a folder', properties: ['openDirectory', 'createDirectory'] }))[0] || null);
   handle('dialog:pickFiles', () => pick({ title: 'Attach files', properties: ['openFile', 'multiSelections'] }));
   handle('files:saveImage', saveImage);
   handle('files:saveText', saveText);
   handle('files:search', searchFiles);
   handle('files:thumbnail', thumbnail);
+  handle('files:picture', picture);
+  handle('files:copyPicture', (payload) => copyPicture(payload, board));
   handle('files:open', openFile);
   handle('app:showItem', ({ value }) => {
     if (typeof value === 'string' && path.isAbsolute(value) && !blockedShare(value) && fs.existsSync(value)) shell.showItemInFolder(path.normalize(value));
@@ -298,4 +324,4 @@ function installFiles() {
   handle('git:info', gitInfo);
 }
 
-module.exports = { installFiles, searchFiles, thumbnail, openFile, opensSafely, isBundle };
+module.exports = { installFiles, searchFiles, thumbnail, picture, copyPicture, openFile, opensSafely, isBundle };

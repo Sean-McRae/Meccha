@@ -42,6 +42,8 @@ contextBridge.exposeInMainWorld('meccha', {
   saveText: call('files:saveText'),
   searchFiles: call('files:search'),
   thumbnail: call('files:thumbnail'),
+  picture: call('files:picture'),
+  copyPicture: call('files:copyPicture'),
   openFile: call('files:open'),
   showItem: call('app:showItem'),
   gitInfo: call('git:info'),

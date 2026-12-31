@@ -15,7 +15,9 @@ import * as engine from './chat/engine.js';
 import { textBox } from './chat/tools.js';
 import { renderMarkdown } from './chat/markdown.js';
 import { drawMessages } from './chat/transcript.js';
-import { viewEl, viewWords, followView, showWindowButton } from './chat/view.js';
+import { viewEl, viewWords, showWindowButton } from './chat/view.js';
+import { followLarge, openLarge } from './chat/large.js';
+import { chatPictures } from './chat/pictures.js';
 import { messagesFromCli } from './chat/saved.js';
 import { activityOf, activitySignature, pathInfo, duration, count, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
 import { diffView } from './chat/diff.js';
@@ -505,6 +507,13 @@ export function helperRows(helpers) {
   }));
 }
 
+/** The newest picture of the chat, large; newer ones take its place. */
+function openWatched(el) {
+  const all = () => chatPictures(currentChat());
+  const last = all().pop();
+  if (last) openLarge(last, { pictures: all, from: el, follow: true });
+}
+
 function drawScreen(screen, control) {
   const section = ui.sections.screen;
   section.el.classList.toggle('hidden', !screen);
@@ -516,9 +525,9 @@ function drawScreen(screen, control) {
   section.side.textContent = control || screen.live ? 'Now' : 'Seen last';
   if (section.shown === screen.view && section.view) return;
   section.shown = screen.view;
-  followView(screen.view);
+  followLarge();
   if (!section.view) {
-    section.view = viewEl(screen.view, { follow: true });
+    section.view = viewEl(screen.view, { onclick: (el) => openWatched(el) });
     section.words = h('p.act-note.selectable', { dir: 'auto' });
     section.foot = h('div.act-foot');
     section.list.replaceChildren(h('div.act-screen', section.view, section.words, section.foot));
