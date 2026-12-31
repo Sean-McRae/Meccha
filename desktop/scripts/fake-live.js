@@ -457,11 +457,18 @@ async function polished(message) {
 const notice = (message) => say({ type: 'system', subtype: 'status', status: 'notice', message, session_id: session });
 
 /** The person's own hook before each message. False: stopped meanwhile, and the message goes nowhere. */
-async function hooked(now) {
-  let hooks = [];
+const hooksOf = () => {
   try {
-    hooks = JSON.parse(fs.readFileSync(path.join(configDir, 'settings.json'), 'utf8')).hooks.UserPromptSubmit.flatMap((h) => h.hooks);
-  } catch {}
+    return JSON.parse(fs.readFileSync(path.join(configDir, 'settings.json'), 'utf8')).hooks.UserPromptSubmit.flatMap((h) => h.hooks);
+  } catch {
+    return [];
+  }
+};
+// As the program does: a hook nobody set in Meccha counts once the person has said yes, from the next session on.
+const agreed = path.join(configDir, 'agreed.txt');
+const isAgreed = ({ command }) => fs.existsSync(agreed) && fs.readFileSync(agreed, 'utf8').split('\n').includes(command);
+const hooks = hooksOf().filter(isAgreed);
+async function hooked(now) {
   for (const { command } of hooks) {
     const child = spawn(command, { shell: true, cwd: options.cwd, stdio: 'ignore', windowsHide: true });
     await Promise.race([new Promise((resolve) => child.on('close', resolve)), new Promise((resolve) => now.onStop(resolve))]);
@@ -711,6 +718,14 @@ async function command({ id, line }) {
   if (line.startsWith('#')) return learn(line.slice(1).trim());
   const [, name, rest = ''] = /^\/(\S+)\s*([\s\S]*)$/.exec(line) || [];
   if (name === 'learn') return learn(rest);
+  if (name === 'security' && rest === 'settings') {
+    const left = hooksOf().filter((hook) => !isAgreed(hook));
+    if (!left.length) return good('Everything in your settings is yours; nothing is left out');
+    const answer = await ask({ kind: 'question', title: 'New in your settings', text: `These did not come in through Meccha.\n\n${left.map((hook) => `runs ${hook.command}`).join('\n')}`, questions: [{ header: '', question: '', other: false, options: [{ label: 'Leave them out', description: '' }, { label: 'Take them', description: 'If you wrote them yourself, or want them' }] }] });
+    if (!answer.answers || answer.answers[0].labels[0] !== 'Take them') return good('Left out · it stays in the file and does nothing');
+    fs.appendFileSync(agreed, left.map((hook) => `${hook.command}\n`).join(''));
+    return good('Taken · it counts from the next session');
+  }
   if (name === 'memory' && process.env.MECCHA_PLAY_MEMORY) {
     // For the memory view: a whole memory that can be worked with. `/memory play 300` begins another.
     const [, count] = /^play (\d+)$/.exec(rest) || [];

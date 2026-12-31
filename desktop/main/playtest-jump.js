@@ -99,6 +99,12 @@ async function jump({ win, js, call, get, until, shot, check, wait, project, mod
   for (const file of files) fs.writeFileSync(file, 'The boats leave at six.\n');
   const hooks = path.join(process.env.MECCHA_CONFIG_DIR, 'settings.json');
   fs.writeFileSync(hooks, JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'node hook.js' }] }] } }));
+  // Nobody set it in Meccha, so it counts only once the person has said yes to it.
+  await call('engine.send', '/security settings');
+  await until(`document.querySelector('.ask-option')`, 10000);
+  await shot('jump-6-new-in-the-settings');
+  await js(`(() => { const b = [...document.querySelectorAll('.ask-option')].find((x) => x.textContent.includes('Take them')); if (b) b.click(); return 1; })()`);
+  check('a hook from elsewhere is asked about, and taken with a yes', await until(`m.idle() && !chat.asks.length && last.role === 'command' && last.done && /Taken/.test(last.markdown)`, 10000), await get('[last, chat.asks]'));
   await call('openWorkspace', mind); // the program reads its hooks as it starts
   await call('createChat');
   const before = model.requests.length;
@@ -109,7 +115,7 @@ async function jump({ win, js, call, get, until, shot, check, wait, project, mod
   const back = await until(`m.idle() && !chat.messages.length && document.querySelector('#composer textarea').value === 'PLAY: hello, and look at both'`, 10000);
   const box = await js(inBox);
   check('stopped before the model had it, a message is in the box again with its files, and not in the chat', back && box.files.length === 2 && files.every((file, i) => box.files[i].includes(path.basename(file))) && model.requests.length === before, [box, await get('chat')]);
-  await shot('jump-6-back-in-the-box');
+  await shot('jump-7-back-in-the-box');
   fs.rmSync(hold);
   await js(`[...document.querySelectorAll('#composer button')].find((b) => /^Send/.test(b.dataset.tip || b.getAttribute('aria-label') || '')).click(); 1`);
   const went = await until(`m.idle() && m.replyText().includes('HELLO-OK')`, 20000);
