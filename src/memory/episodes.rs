@@ -56,6 +56,12 @@ impl Event {
         }
     }
 
+    /// Something was run or changed, or the person spoke. Every other entry
+    /// is what an agent said about the work.
+    pub fn is_observation(&self) -> bool {
+        matches!(self.kind.as_str(), "command" | "fail_to_pass" | "edit" | "user" | "steer")
+    }
+
     /// A user message or steer that reacted to the agent's earlier work, or
     /// a command that went from failing to passing: the only signals
     /// consolidation learns from.

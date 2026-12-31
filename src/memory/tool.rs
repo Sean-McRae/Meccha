@@ -261,7 +261,8 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             }
             let mut text = match &outcome {
                 ClaimOutcome::Recorded => format!("Recorded claim {key}: {value}"),
-                ClaimOutcome::Corroborated => format!("Claim {key}: {value} was already recorded; sources added"),
+                ClaimOutcome::Corroborated => format!("Claim {key}: {value} was already recorded; the new source is added"),
+                ClaimOutcome::Repeated => format!("{key} is already kept as {value}; nothing was added, for no new observation was named"),
                 ClaimOutcome::Superseded { previous } => format!("Claim {key} is now {value} (was {previous}; the old value stays in history)"),
                 ClaimOutcome::Conflict { id, existing } => format!(
                     "CONFLICT {id} on {key}: \"{}\" ({}) vs \"{value}\". It stays open until resolved with evidence (Memory action=resolve id={id}).",
@@ -271,7 +272,9 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if everywhere {
                 text.push_str(" · in every folder");
             }
-            log(ctx, if matches!(outcome, ClaimOutcome::Conflict { .. }) { "conflict" } else { "claim" }, text.clone(), &list_of(input, "sources"), trust);
+            if outcome != ClaimOutcome::Repeated {
+                log(ctx, if matches!(outcome, ClaimOutcome::Conflict { .. }) { "conflict" } else { "claim" }, text.clone(), &list_of(input, "sources"), trust);
+            }
             Ok(text)
         }
         "forget" => {
