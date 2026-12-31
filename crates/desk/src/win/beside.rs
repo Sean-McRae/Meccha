@@ -103,7 +103,7 @@ pub(super) fn front() -> HWND {
 }
 
 /// The control that has the keyboard as far as the window's own program knows.
-fn focused(top: HWND) -> HWND {
+pub(super) fn focused(top: HWND) -> HWND {
     let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
     let thread = unsafe { GetWindowThreadProcessId(top, None) };
     let known = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();

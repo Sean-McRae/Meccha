@@ -409,6 +409,46 @@ fn places_in_old_pictures_where_they_hand_them_on() {
     }
 }
 
+/// Asking only for what may have changed has to give the very same as reading
+/// all, and quickly.
+#[test]
+fn a_long_list_read_again_is_the_same_as_read_whole() {
+    if !asked() || !cfg!(windows) {
+        return;
+    }
+    let (_app, _) = list("crowd", "wild");
+    let mut s = hands();
+    s.ok(json!({"action": "wait", "window": LIST, "seconds": 60}));
+    let id = window(s.0.desk(), LIST).id;
+    let (mut quick, mut whole) = (Vec::new(), Vec::new());
+    for round in 0..8 {
+        s.ok(json!({"action": "set", "target": "Pause", "value": false, "window": LIST}));
+        std::thread::sleep(Duration::from_millis(1_800));
+        // A field holds something else, too.
+        if round % 2 == 1 {
+            let field = s.0.desk().tree(id, 4_000).unwrap().nodes.iter().filter(|n| n.role == "text box").nth(3).unwrap().id.clone();
+            assert!(s.0.desk().act(&field, &meccha_desk::Act::Set(format!("note {round}"))).unwrap());
+        }
+        s.ok(json!({"action": "set", "target": "Pause", "value": true, "window": LIST}));
+        std::thread::sleep(Duration::from_millis(300));
+        let began = Instant::now();
+        let again = s.0.desk().again(id, 4_000).unwrap().expect("a list that was read before is read again");
+        quick.push(began.elapsed().as_millis());
+        let began = Instant::now();
+        let all = s.0.desk().tree(id, 4_000).unwrap();
+        whole.push(began.elapsed().as_millis());
+        assert!(all.nodes.len() > 300, "{} controls", all.nodes.len());
+        assert_eq!(again.nodes.len(), all.nodes.len(), "round {round}");
+        for (a, b) in again.nodes.iter().zip(&all.nodes) {
+            assert_eq!(a, b, "round {round}");
+        }
+    }
+    quick.sort_unstable();
+    whole.sort_unstable();
+    println!("\nAGAIN crowd, windows: {} ms as a rule, at worst {} ms; reading all {} ms, at worst {} ms", quick[quick.len() / 2], quick[quick.len() - 1], whole[whole.len() / 2], whole[whole.len() - 1]);
+    assert!(quick[quick.len() / 2] < 300, "{quick:?}");
+}
+
 /// Ninety rows: on Windows new ones come while they are read.
 #[test]
 fn places_in_old_pictures_of_a_list_that_takes_long_to_read() {

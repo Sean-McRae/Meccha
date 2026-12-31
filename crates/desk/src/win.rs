@@ -1,6 +1,7 @@
 //! Windows, by its own interfaces: Win32 for windows, pictures, mouse and
 //! keyboard, UI Automation for what is in the windows.
 
+mod again;
 mod beside;
 mod cursor;
 mod eyes;
@@ -68,6 +69,8 @@ pub struct Windows {
     one: IUIAutomationCacheRequest,
     /// The controls handed out, by id.
     els: HashMap<String, IUIAutomationElement>,
+    /// Windows that take long to read, as they were at the last reading.
+    kept: HashMap<u64, again::Kept>,
     programs: HashMap<u32, Program>,
     own: Vec<u32>,
     raised: bool,
@@ -373,7 +376,7 @@ impl Windows {
             };
             let whole = request(TreeScope_Subtree).map_err(bad("UI Automation"))?;
             let one = request(TreeScope_Element).map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
+            Ok(Windows { uia, whole, one, els: HashMap::new(), kept: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
         }
     }
 
@@ -1008,6 +1011,7 @@ impl Desk for Windows {
         let browser = class(w).starts_with("Chrome_WidgetWin") && !self.woken.contains(&window);
         let mut tries = 0;
         loop {
+            let (first, began) = (again::stands(w), Instant::now());
             let mut out = Tree::default();
             let whole = if dropped(w) { None } else { unsafe { self.uia.ElementFromHandleBuildCache(w, &self.whole) }.ok() };
             match whole {
@@ -1023,11 +1027,16 @@ impl Desk for Windows {
                 if browser {
                     self.woken.push(window);
                 }
+                self.note_tree(w, &out, first, began.elapsed());
                 self.menus(w, &mut out);
                 return Ok(out);
             }
             std::thread::sleep(Duration::from_millis(180));
         }
+    }
+
+    fn again(&mut self, window: u64, most: usize) -> Result<Option<Tree>> {
+        Ok(self.read_again(hwnd(window), most))
     }
 
     fn node(&mut self, id: &str) -> Result<Option<Node>> {

@@ -131,6 +131,7 @@ timed! {
     screens() -> Got<Vec<Screen>>;
     windows() -> Got<Vec<Window>>;
     tree(window: u64, most: usize) -> Got<Tree>;
+    again(window: u64, most: usize) -> Got<Option<Tree>>;
     node(id: &str) -> Got<Option<Node>>;
     under(window: u64, x: i32, y: i32, until: &str) -> Got<Option<Vec<Node>>>;
     focus() -> Got<Focus>;

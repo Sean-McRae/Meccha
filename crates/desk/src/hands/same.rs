@@ -528,7 +528,7 @@ impl Hands {
             return Ok(now);
         }
         let session = run.ask.session.clone();
-        let view = self.look(&session, w)?;
+        let view = self.look_again(&session, w)?;
         let Some(now) = resolve(l, &view) else {
             let there = view.lines.iter().find(|o| o.node == l.node && !tells(o).is_empty()).map(|o| format!(", and \"{}\" stands there now", cap(tells(o), 60))).unwrap_or_default();
             return Err(format!("{} is gone{there}: nothing was done. The window now:\n{}", self.brief(&Line { alike: true, ..l.clone() }), view.show(0, CHANGED)));
@@ -635,7 +635,7 @@ impl Hands {
         self.pause(run, 200)?;
         let Some(w) = self.desk.windows()?.into_iter().find(|o| o.id == w) else { return Ok(None) };
         let session = run.ask.session.clone();
-        let view = self.look(&session, &w)?;
+        let view = self.look_again(&session, &w)?;
         let is = |words: &str| view.lines.iter().any(|l| tells(l) == words);
         let gone = |words: &str| !is(words) && rows.iter().rposition(|l| tells(l) == words).is_some_and(|i| rows[i + 1..].iter().any(|l| tells(l) != words && !tells(l).is_empty() && is(tells(l))));
         Ok(match (gone(&meant), gone(there)) {
