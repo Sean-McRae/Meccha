@@ -121,6 +121,38 @@ const COARSE_JS: &str = "(() => { let b = null, most = innerWidth * innerHeight 
   if (!b) return null; const [c, r] = b, w = Math.round(r.width * devicePixelRatio), h = Math.round(r.height * devicePixelRatio);
   return c.width < w * 0.9 && !/pixelated|crisp/.test(getComputedStyle(c).imageRendering) ? `${c.width}×${c.height} pixels, enlarged to ${w}×${h}` : null; })()";
 
+/// The words in view, each run of text and each field with its place: what a
+/// picture shows and does not say. A password shows as dots there as well.
+const WORDS_JS: &str = "(() => { const out = [], put = (t, r) => { t = t.replace(/\\s+/g, ' ').trim().slice(0, 200);
+  if (t && r.width > 1 && r.height > 1 && r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight) out.push([t, r.left, r.top, r.width, r.height]); };
+  const walk = document.createTreeWalker(document.body || document, NodeFilter.SHOW_TEXT), range = document.createRange();
+  for (let n, seen = 0; (n = walk.nextNode()) && seen < 20000 && out.length < 1500; seen++) { const p = n.parentElement;
+    if (!n.data.trim() || !p || /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA|OPTION)$/.test(p.tagName) || p.checkVisibility && !p.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) continue;
+    range.selectNodeContents(n); put(n.data, range.getBoundingClientRect()); }
+  for (const e of document.querySelectorAll('input, textarea, select, button, [role=button], img[alt]')) { if (out.length >= 1800) break;
+    const said = e.getAttribute('aria-label') || (e.type === 'password' || e.type === 'hidden' || /password|one-time|cc-/.test(e.autocomplete || '') ? '' : e.tagName === 'SELECT' ? e.selectedOptions[0]?.text : e.value) || e.placeholder || e.alt || (e.labels && e.labels[0]?.innerText) || '';
+    put(String(said), e.getBoundingClientRect()); }
+  return [document.title, location.href, out]; })()";
+
+/// What stands in the picture: `clip` is the part of the page it shows,
+/// `size` its pixels.
+async fn read(page: &Page, clip: Option<[f64; 4]>, css: Option<(f64, f64)>, size: (u32, u32)) -> Option<super::Read> {
+    let said = tokio::time::timeout(std::time::Duration::from_millis(400), page.evaluate(WORDS_JS)).await.ok()?.ok()?;
+    let [x, y, w, h] = clip.or_else(|| css.map(|(w, h)| [0.0, 0.0, w, h]))?;
+    let k = (f64::from(size.0) / w.max(1.0), f64::from(size.1) / h.max(1.0));
+    let words = said.get(2)?.as_array()?.iter().filter_map(|one| {
+        let n = |i: usize| one.get(i)?.as_f64();
+        // What lies in the picture of it.
+        let (l, t) = (n(1)?.max(x), n(2)?.max(y));
+        let (r, b) = ((n(1)? + n(3)?).min(x + w), (n(2)? + n(4)?).min(y + h));
+        (r > l && b > t).then(|| Some((one.get(0)?.as_str()?.to_string(), [(l - x) * k.0, (t - y) * k.1, (r - l) * k.0, (b - t) * k.1])))?
+    });
+    let (title, at) = (said.get(0)?.as_str()?, said.get(1)?.as_str()?);
+    // An address may hold a key behind its question mark.
+    let at = at.split(['?', '#']).next().unwrap_or(at);
+    Some(super::Read { page: if title.is_empty() { at.to_string() } else { format!("{at} \"{title}\"") }, words: words.collect() })
+}
+
 pub(super) async fn coarse(page: &Page) -> Option<String> {
     page.evaluate(COARSE_JS).await.ok()?.as_str().map(str::to_string)
 }
@@ -364,6 +396,12 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
         }
     }
     let maps = mapping(&data, clip, css);
+    // Of one that moves, or that is taken of a copy, the page says no more
+    // where things were.
+    let words = match (&page, image::ImageReader::new(std::io::Cursor::new(&data)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok())) {
+        (Ok(p), Some(size)) if moves.is_none() && !open => read(p, clip, css, size).await,
+        _ => None,
+    };
     let mut marks_out = None;
     if query_flag(&req, "marks") {
         let p = page.as_ref().map_err(Clone::clone)?;
@@ -377,6 +415,14 @@ async fn shot_of(state: std::sync::Arc<DaemonState>, req: Request) -> Result<Res
         Some(Some(at)) => format!("-at{at:.0}"),
     };
     let path = keep_picture(&state, &data, &kind).map_err(|e| ActionError::new("OSError", e.to_string()))?;
+    if let Some(words) = words {
+        let cap = state.ext::<CaptureState>();
+        let mut read = cap.read.lock().unwrap();
+        read.push_back((path.clone(), words));
+        if read.len() > 8 {
+            read.pop_front();
+        }
+    }
     let mut out = Map::new();
     out.insert("ok".into(), Value::Bool(true));
     out.insert("path".into(), Value::String(path.to_string_lossy().into_owned()));

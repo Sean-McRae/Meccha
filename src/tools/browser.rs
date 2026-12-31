@@ -110,7 +110,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
 /// Each endpoint in tool wording: (tool action, its params, what it does).
 pub const ENDPOINTS: &[(&str, &str, &str)] = &[
     ("state", "lite?", "url/title/indexed DOM ([index] targets for click/input, cross-origin frames included), memory_keys, loop + visual signals; lite:1 = fast visible-element boxes of the main frame"),
-    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?,at?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; at: the moment of a moving page, seconds after opening, or now"),
+    ("shot", "clip?,clip_index?,scale?,marks?,fresh?,quality?,at?,keep?", "screenshot (shown to you) -> {path, visual, frame}; marks:1 draws [index] labels; keep: a file to save it in; at: the moment of a moving page, seconds after opening, or now"),
     ("decode", "clip?,clip_index?", "QR/barcode/datamatrix decode of the viewport or a region"),
     ("diff", "shot_a,shot_b,threshold?,min_area?", "changed regions between two screenshots + a heatmap image"),
     ("align", "img_a,img_b,y0?,x_min?,x_max?", "x offset where image B best matches inside image A"),
@@ -1533,9 +1533,38 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     let client = Client::for_session(&ctx.session_id);
+    let mut given = input.clone();
+    let keep = crate::kept::asked(&mut given);
+    let input = &given;
+    crate::kept::begin(ctx);
     let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(Rights { files: openable(ctx), acts: may_act(ctx) }))).await;
     note_provenance(ctx, input, &reply);
-    reply.into_outcome()
+    let (picture, failed) = (reply.image_path.clone(), reply.is_error);
+    let mut out = reply.into_outcome();
+    let looks = parse_call(input).is_ok_and(|c| looks_only(&c));
+    let after = crate::kept::after(&ctx.session_id, (!looks && !failed).then(|| crate::render::browser::action_phrase(input)).filter(|s| !s.is_empty()));
+    if let (Some(path), Some(crate::provider::Block::Image { width, height, .. })) = (&picture, &out.image) {
+        let there = crate::browser::capture::words_in(hub.state(), path).unwrap_or_default();
+        let size = std::fs::read(path).ok().and_then(|b| super::fs_tools::image_info(&b)).map_or((*width, *height), |(_, w, h)| (w, h));
+        let k = (f64::from(*width) / f64::from(size.0.max(1)), f64::from(*height) / f64::from(size.1.max(1)));
+        let shown = crate::kept::Shown {
+            name: path.display().to_string(),
+            at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            seen: (*width, *height),
+            of: there.page,
+            after,
+            words: there.words.into_iter().map(|(w, [x, y, wide, high])| (w, [x * k.0, y * k.1, wide * k.0, high * k.1].map(|n| n.round() as i32))).collect(),
+            ..Default::default()
+        };
+        crate::kept::keep(&ctx.session_dir, crate::kept::Source::File(path.clone()), shown);
+        if let Some(to) = keep.filter(|_| !failed) {
+            out.output = format!("{}\n{}", out.output, crate::kept::save_as(ctx, &to, &path.display().to_string()).await);
+        }
+    } else if keep.is_some() {
+        out.output.push_str("\nNo picture was saved: this answer has none.");
+    }
+    out.output.push_str(crate::kept::in_a_step(input).unwrap_or_default());
+    out
 }
 
 /// The local files the browser opens for this agent: those in its working
@@ -1624,7 +1653,7 @@ pub fn description(reg: &dyn ActionRegistry) -> String {
          need to decide; its source is for debugging it. Act by index, or target: a description: click{target:\"Save\"}, \
          input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. send_keys{keys:\"Enter\"} is the \
          keyboard: Tab, ArrowDown, Control+a, several apart by spaces. Each action, a key too, replies with how what changed now \
-         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures; play for what moves by itself: with steps, input over time answered with timed pictures; with an order, hands that follow it at every new picture while you think. help{about:NAME} \
+         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures (each stays: Mark saves, marks or covers one, also later); play for what moves by itself: with steps, input over time answered with timed pictures; with an order, hands that follow it at every new picture while you think. help{about:NAME} \
          explains any name below.\n\nEndpoints: ",
     );
     let eps: Vec<&str> = ENDPOINTS.iter().map(|(name, _, _)| *name).collect();

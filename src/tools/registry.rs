@@ -142,6 +142,15 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         label: |i| ("Paint".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
     },
     ExtTool {
+        name: super::mark::NAME,
+        summary: "show where something is in a picture (box, circle, arrow, number, label, a part enlarged), cover what others must not read, or save a picture seen earlier in this chat: for reports, guides and answers",
+        def: super::mark::tool_def,
+        run: super::mark::run,
+        access: super::mark::access,
+        parallel: false,
+        label: |i| ("Mark".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
+    },
+    ExtTool {
         name: "Terminal",
         summary: "interactive PTY sessions (REPLs, TUIs, git rebase -i, prompts) with keys, screens and handover to the user",
         def: super::terminal::tool_def,

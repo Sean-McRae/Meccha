@@ -65,6 +65,7 @@ enum What {
     Memory,
     OwnCursor,
     SharedMouse,
+    Pictures,
     Autonomy,
 }
 
@@ -153,6 +154,15 @@ const SETTINGS: &[Setting] = &[
         options: &[Opt("\"ask\"", "ask me", ""), Opt("\"idle\"", "when I am idle", "In a pause of yours, for a moment"), Opt("\"never\"", "never", "Meccha says what it could not do")],
         opens: None,
         about: "Use my mouse and keyboard when a program listens to nothing else",
+    },
+    Setting {
+        section: "Computer",
+        label: "Pictures it saw",
+        what: What::Pictures,
+        saved: Saved::Config(&["computer", "pictures"]),
+        options: &[Opt("30", "30 days", ""), Opt("90", "90 days", ""), Opt("\"keep\"", "keep", "Until you delete them")],
+        opens: None,
+        about: "How long the pictures of programs and pages stay after a chat was last used, for reports and guides; only you can read them",
     },
     Setting { section: "Look", label: "Theme", what: What::Theme, saved: Saved::ByCommand, options: &[], opens: Some(("/appearance", true)), about: "Colours, light or dark, and the background, with a live preview" },
     Setting {
@@ -297,6 +307,7 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Recheck => json!(settings.memory.limits().verify_when_idle),
         What::OwnCursor => json!(crate::tools::computer::own_cursor(&agent.runtime.app_config)),
         What::SharedMouse => json!(crate::tools::computer::shared_mouse(&agent.runtime.app_config)),
+        What::Pictures => crate::kept::days(&agent.runtime.app_config).map_or(json!("keep"), |d| json!(d)),
         What::Autonomy => json!(if agent.permissions.chose_full_autonomy() { "full" } else { "ask" }),
         // Fixed when the session starts: what is saved is what comes.
         What::Effort => files.decided(setting.saved).map(|(v, _)| v).unwrap_or(Value::Null),
@@ -367,10 +378,11 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Sandbox => settings.sandbox.mode = text(),
         What::Review => runtime.auto_verify = value.as_bool().unwrap_or(true),
         What::LookFirst => runtime.app_config.look_first = value.as_bool(),
-        What::OwnCursor | What::SharedMouse | What::Autonomy => {
+        What::OwnCursor | What::SharedMouse | What::Pictures | What::Autonomy => {
             let key = match what {
                 What::OwnCursor => "own_cursor",
                 What::SharedMouse => "shared_mouse",
+                What::Pictures => "pictures",
                 _ => "autonomy",
             };
             let _ = crate::config::set_json_key(runtime.app_config.computer.get_or_insert(Value::Null), &[key], Some(value.clone()));

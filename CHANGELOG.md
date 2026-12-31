@@ -2,6 +2,14 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Pictures as evidence
+- **A report or a guide shows how it really looked.** Meccha keeps every picture it was shown of a program or a page, in full size, with the chat. When it writes about a fault it found an hour ago, the picture of that moment is still there, though the window is long closed.
+- **It shows where it means.** Boxes, circles, arrows, highlights, numbers for steps, labels and enlarged parts, also in a picture you give it. The original stays as it is.
+- **Tokens, names and cookies are covered for good**, in solid black, also in enlarged parts, and what else a picture file tells is left out. Meccha is told when something that looks like a key is still to be read.
+- **How long the pictures stay is yours to choose** in the settings: 30 days after a chat was last used, 90 days, or until you delete them. Only your account can read them.
+
 ## v0.25.0 (2026-12-31)
 
 ### Agent

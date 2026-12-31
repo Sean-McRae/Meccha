@@ -431,6 +431,36 @@ command to run; never ask for secrets in chat.
   and acts. `crates/desk/tests/five.rs` plays five kinds that differ in this.
 - What the screen says marks the session as a web page does.
 
+## Mark and the pictures seen earlier (`src/tools/mark.rs`, `src/kept.rs`, `crates/pixels/src/mark.rs`)
+
+Evidence has to be there before anybody knows that it is needed: when a report
+is written, the state it speaks of is gone. So nobody has to think of it. Every
+picture `Computer` and `Browser` give the agent is kept with its number or
+path, every pixel, the program or page, what was done just before, and the
+words in it with their places. A thread beside the work writes them; the same
+picture is one file.
+
+- `keep` with `screenshot` and `shot` saves one under a name at once. `Mark`
+  does the same later, by number, and marks: `box`, `circle`, `arrow`,
+  `highlight`, `number`, `label`, `inset`, `cover`.
+- A place is said in the pixels of the picture **as the agent saw it**. The
+  store knows that size, so it holds for a window that was made smaller, a part
+  that was shown larger and a screen of any scaling. In a picture of our own the
+  words on a control do as well; several that fit are listed with their places.
+- Sizes go by the picture's: a pen of a 320th of its longer side, letters of a
+  52nd. Every line has a light and a dark edge, so that it is seen on both.
+  Labels keep clear of the places that are marked.
+- Letters come from a font of the system. One that no font has is named, and
+  nothing is drawn; scripts whose letters join or run from the right are not
+  drawn yet, and the answer says to use a number with the words in the text.
+- Covers are painted first, solid, and enlarged parts are cut from the covered
+  picture. The answer names words that look like a key and are still open, by
+  their first letters.
+- The marked picture is a new file and is shown to the agent: whether a mark
+  lies where it should is for it to see.
+- The words of a page are read right after its picture. Of a page that moves,
+  or a picture taken of a copy, none are kept: they would be of another moment.
+
 ## ContextStatus and Handoff (`src/tools/context_tools.rs`)
 
 - `ContextStatus` reports `Context: 41,200 of 200,000 tokens used (21%),

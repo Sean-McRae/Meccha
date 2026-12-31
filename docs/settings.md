@@ -70,7 +70,7 @@ More keys, all optional:
 | `standingRules` | `false` stops Meccha from picking out what you want kept to for as long as the work goes on (`/rules` lists it) |
 | `research` | Which search services are asked (`backends`) and keys for them |
 | `browser` | [The browser](computer-and-browser.md#browser): `keep_logins`, `cursor`, `cookie_banners` and how it is started |
-| `computer` | [The desktop](computer-and-browser.md#the-desktop): `own_cursor`, and `shared_mouse` (`ask`, `idle` or `never`) |
+| `computer` | [The desktop](computer-and-browser.md#the-desktop): `own_cursor`, `shared_mouse` (`ask`, `idle` or `never`), and `pictures`: how many days the pictures it was shown stay after a chat was last used (30), or `keep` |
 | `voice` | [Voice](terminal.md#voice). Read only from this file, never from a project's settings |
 | `daemon` | [Missions in the background](missions.md) |
 
