@@ -3643,7 +3643,7 @@ impl Agent {
                     match known {
                         Some(outcome) => outcome,
                         None => {
-                            let (began, at) = (Instant::now(), std::time::SystemTime::now());
+                            let (began, at, acts) = (Instant::now(), std::time::SystemTime::now(), ctx.state.runs.acts());
                             let outcome = crate::daemon::journal::run_journaled(&ctx, &id, &name, &input).await;
                             crate::live::view::after(&ctx, &name, &input, &outcome);
                             // What it cost, for the choice of the next step.
@@ -3663,7 +3663,7 @@ impl Agent {
                                     Some(Block::Image { data, .. }) => Some(data.as_str()),
                                     _ => None,
                                 };
-                                let call = crate::again::Call { name: &name, input: &input, output: &outcome.output, picture, failed: outcome.is_error, reads, took: began.elapsed(), acts: ctx.state.runs.acts() };
+                                let call = crate::again::Call { name: &name, input: &input, output: &outcome.output, picture, failed: outcome.is_error, reads, took: began.elapsed(), acts: (acts, ctx.state.runs.acts()) };
                                 if let Some(circle) = ctx.state.calls.note(&ctx.session_id, &call) {
                                     let mut all = costs.lock().unwrap();
                                     let said = all.entry(id.clone()).or_default();

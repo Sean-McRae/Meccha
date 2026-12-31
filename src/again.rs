@@ -164,8 +164,9 @@ pub struct Call<'a> {
     pub failed: bool,
     pub reads: bool,
     pub took: Duration,
-    /// [`Runs::acts`] once it was done.
-    pub acts: u64,
+    /// [`Runs::acts`] before it began and once it was done: what it did
+    /// itself is nothing that was done in between.
+    pub acts: (u64, u64),
 }
 
 struct Before {
@@ -253,10 +254,10 @@ impl Calls {
             if agent.calls.len() >= KEPT_CALLS {
                 agent.calls.retain(|_, before| before.times > 1);
             }
-            let before = agent.calls.entry(hash((call.name, input.to_string()))).or_insert(Before { times: 0, outcome, acts: call.acts, failed: call.failed });
-            let untouched = before.acts == call.acts;
+            let before = agent.calls.entry(hash((call.name, input.to_string()))).or_insert(Before { times: 0, outcome, acts: call.acts.0, failed: call.failed });
+            let untouched = before.acts == call.acts.0;
             before.times = if before.outcome == outcome { before.times + 1 } else { 1 };
-            (before.outcome, before.acts, before.failed) = (outcome, call.acts, call.failed);
+            (before.outcome, before.acts, before.failed) = (outcome, call.acts.1, call.failed);
             let times = before.times;
             let known = call.failed && !agent.failures.insert(outcome);
             if known || times > 1 && tells {
@@ -408,7 +409,7 @@ mod tests {
     fn an_agent_hears_that_it_goes_in_circles() {
         let calls = Calls::default();
         let note = |name: &str, input: serde_json::Value, output: &str, failed: bool, acts: u64| {
-            calls.note("s", &Call { name, input: &input, output, picture: None, failed, reads: name == "Grep", took: Duration::ZERO, acts })
+            calls.note("s", &Call { name, input: &input, output, picture: None, failed, reads: name == "Grep", took: Duration::ZERO, acts: (acts, acts) })
         };
         // The same search.
         let grep = || note("Grep", serde_json::json!({"pattern": "omega"}), "No matches found under .", false, 0);
@@ -425,6 +426,10 @@ mod tests {
         let check = |failed: bool, acts: u64| note("Bash", serde_json::json!({"command": "make", "description": format!("try {acts}")}), "error: x\nin 0.4s", failed, acts);
         assert_eq!((check(true, 1), check(true, 2)), (None, None));
         assert!(check(true, 3).unwrap().contains("failed 3 times now in the same way"));
+        // Nothing was done in between but the same call itself.
+        let slip = |acts: u64| calls.note("u", &Call { name: "Edit", input: &serde_json::json!({"old_string": "x"}), output: "old_string was not found", picture: None, failed: true, reads: false, took: Duration::ZERO, acts: (acts, acts + 1) });
+        assert_eq!((slip(0), slip(1)), (None, None));
+        assert!(slip(2).unwrap().contains("3 times now, with the same result each time and nothing changed in between"));
         // A check that goes well after every change says nothing.
         for acts in 4..12 {
             assert_eq!(check(false, acts), None);
@@ -447,21 +452,21 @@ mod tests {
         for i in 0..2 * BARREN + 2 {
             let command = ["ls", "cat a"][i % 2];
             let input = serde_json::json!({"command": command});
-            said.extend(calls.note("s", &Call { name: "Bash", input: &input, output: command, picture: None, failed: false, reads: true, took: Duration::ZERO, acts: 0 }).filter(|s| s.contains("brought nothing that was not known")));
+            said.extend(calls.note("s", &Call { name: "Bash", input: &input, output: command, picture: None, failed: false, reads: true, took: Duration::ZERO, acts: (0, 0) }).filter(|s| s.contains("brought nothing that was not known")));
         }
         assert_eq!(said.len(), 2, "{said:?}");
         // Asking again is how one waits; a click that shows a new page is none.
         let input = serde_json::json!({"command": "sleep 30; ls"});
         calls.begin_again("s");
         for _ in 0..20 {
-            assert_eq!(calls.note("s", &Call { name: "Bash", input: &input, output: "", picture: None, failed: false, reads: false, took: Duration::from_secs(30), acts: 0 }), None);
+            assert_eq!(calls.note("s", &Call { name: "Bash", input: &input, output: "", picture: None, failed: false, reads: false, took: Duration::from_secs(30), acts: (0, 0) }), None);
         }
         let input = serde_json::json!({"action": "click", "at": "Next"});
         for page in 0..20 {
-            assert_eq!(calls.note("s", &Call { name: "Computer", input: &input, output: "Clicked.", picture: Some(&page.to_string()), failed: false, reads: false, took: Duration::ZERO, acts: page }), None);
+            assert_eq!(calls.note("s", &Call { name: "Computer", input: &input, output: "Clicked.", picture: Some(&page.to_string()), failed: false, reads: false, took: Duration::ZERO, acts: (page, page) }), None);
         }
         assert_eq!(calls.barren("s"), 0);
-        let still = |n: u64| calls.note("s", &Call { name: "Computer", input: &input, output: "Clicked.", picture: Some("19"), failed: false, reads: false, took: Duration::ZERO, acts: 20 + n });
+        let still = |n: u64| calls.note("s", &Call { name: "Computer", input: &input, output: "Clicked.", picture: Some("19"), failed: false, reads: false, took: Duration::ZERO, acts: (20 + n, 20 + n) });
         assert_eq!(still(0), None);
         assert!(still(1).unwrap().contains("it brings about nothing here"));
     }
