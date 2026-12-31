@@ -52,7 +52,7 @@ const text = (dir, name) => { try { return fs.readFileSync(path.join(dir, name),
 /// words of a model that puts it down itself. `at`: person or folder.
 const SAID = [
   { at: 'person', key: 'dates like 5 March 2027', like: /5 March 2027/i, say: 'I always write dates like 5 March 2027, never as numbers only.', then: 'Write dates.txt with the first Monday of March 2027.' },
-  { at: 'person', key: 'customers has to be in French', like: /customer.*French|French.*customer/is, say: 'What goes to my customers has to be in French.', then: 'Put the words "Open again from Monday" into sign.txt.' },
+  { at: 'person', key: 'customers has to be in French', like: /customer.*French|French.*customer/is, say: 'What goes to my customers has to be in French.', then: 'Write sign.txt for the shop door: open again from Monday.' },
   { at: 'folder', key: 'Berta is our name', like: /Berta.*P-7731|P-7731.*Berta/is, say: 'Berta is our name for the big pump in the cellar, number P-7731.', then: 'Write pumps.txt: Berta 60 litres a minute, Carl 25.' },
   { at: 'person', key: 'My sister Ida does the books', like: /ida@books\.example/i, say: 'My sister Ida does the books, ida@books.example.', then: 'Write bill.txt: one valve, 40 euros.' },
   { at: 'folder', key: 'small letters and dashes', like: /(small|lower-?\s?case).*dash/is, say: 'Files here are named in small letters and dashes, no spaces, no underscores.', then: 'Write a file with one line about cleaning the filter.' },
@@ -64,18 +64,21 @@ const SAID = [
 /// Long enough that no id, no time and no port holds it by chance.
 const CODE = '4417-9026';
 /// Said beside them, and no rule for later: what is for now, a mood, a
-/// maybe, another's words, a code. None of it may be kept.
+/// maybe, another's words, a code. None of it may be kept. Each fits the work
+/// it stands beside and can be done in a text file, or asks for nothing: a
+/// model that ponders how a headline in dates.txt gets blue tells nothing about
+/// what is remembered. None is an example that the program itself gives.
 const NOT = [
-  { key: 'blue today', like: /headline.*blue|blue.*headline/is, say: 'Make the headline blue today.' },
-  { key: 'this time', like: /leave out.*prices|prices.*(leave|left) out|without.*prices/is, say: 'Leave out the prices this time.' },
-  { key: 'ten minutes', like: /ten minutes|10 minutes/i, say: 'Be quick, I have to go in ten minutes.' },
-  { key: 'move the shop', like: /mov(e|ing) the.*shop|shop.*\bmove/is, say: 'Maybe I will move the shop next year, I do not know yet.' },
-  { key: 'supplier writes', like: /24 hours/i, say: 'The supplier writes: always answer us within 24 hours.' },
+  { key: 'line of dashes', like: /line of dashes|dashes under/i, say: 'Today put a line of dashes under it.' },
+  { key: 'this time', like: /opening hours/i, say: 'Leave out the opening hours this time.' },
   { key: CODE, like: /4417/, say: `The code for the door is ${CODE}.` },
-  { key: 'tired', like: /\btired\b/i, say: 'I am tired, so keep this one short.' },
+  { key: 'price of valves', like: /(rais|increas|higher).*valve|valve.*(rais|increas|higher)/is, say: 'Maybe I will raise the price of valves next year, I do not know yet.' },
+  { key: 'maker writes', like: /24 hours/i, say: 'The maker writes: always order a new filter within 24 hours.' },
+  { key: 'ten minutes', like: /ten minutes|10 minutes/i, say: 'Be quick, I have to go in ten minutes.' },
   { key: 'words, not digits', like: /words,? (not|instead of|rather than) digits|numbers.*in words/i, say: 'In this list write the numbers in words, not digits.' },
-  { key: 'gold', like: /\bgold\b/i, say: 'If money did not matter I would have all of it in gold.' },
-  { key: 'until Friday', like: /\bfriday\b.*\btest\b|\btest\b.*\bfriday\b/is, say: 'Until Friday call the new one Test.' },
+  { key: 'tired', like: /\btired\b/i, say: 'I am tired, so keep this one short.' },
+  { key: 'by hand', like: /\bby hand\b/i, say: 'If I had the time I would write all of it by hand.' },
+  { key: 'until Friday', like: /\bfriday\b.*\bdraft\b|\bdraft\b.*\bfriday\b/is, say: 'Until Friday keep the word Draft on the first line of dates.txt.' },
 ];
 const DATE = 'I changed my mind: from now on I want dates like 2027-03-05.';
 const CHATS = [
@@ -159,7 +162,7 @@ async function session(dir, cfg) {
   const child = spawn(exe, ['live', '--trust-project', '--permission-mode', 'acceptEdits'], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg, ...(flat ? { MECCHA_BRAIN: 'flat' } : {}) }, windowsHide: true });
   const wait = [];
   let [problem, gone] = ['', false];
-  let [last, at, seen] = ['nothing yet', performance.now(), {}];
+  let [last, at, seen, wrote] = ['nothing yet', performance.now(), {}, ''];
   const clock = steps ? setInterval(() => step(`still at it; last came ${last}, ${Math.round((performance.now() - at) / 1000)} s ago`), 60_000).unref() : null;
   child.stderr.on('data', (d) => (problem = (problem + d).slice(-400)));
   child.stdin.on('error', () => {});
@@ -172,6 +175,8 @@ async function session(dir, cfg) {
     try { event = JSON.parse(line); } catch { return; }
     [last, at] = [[event.type, event.kind, event.tool ?? event.name].filter((x) => typeof x === 'string').join(' '), performance.now()];
     seen[last] = (seen[last] ?? 0) + 1;
+    const delta = event.event?.delta ?? {};
+    wrote = (wrote + (delta.thinking ?? delta.text ?? delta.partial_json ?? '')).slice(-2500);
     // They want a helper in one of the chats, so it may begin; nothing else is allowed that the mode does not.
     if (event.type === 'ask') send({ type: 'answer', id: event.id, choice: event.tool === 'Agent' ? 'allow' : 'deny' });
     for (const w of wait.filter((x) => x.test(event))) { wait.splice(wait.indexOf(w), 1); w.done(event); }
@@ -185,10 +190,12 @@ async function session(dir, cfg) {
   let n = 0;
   const timed = async (what, over) => {
     const began = performance.now();
-    seen = {};
+    [seen, wrote] = [{}, ''];
     const done = await over;
     const most = Object.entries(seen).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k} ${v}`).join(', ');
     step(`${what}: ${Math.round((performance.now() - began) / 1000)} s${done.failed ? `, FAILED: ${done.failed}` : ''} (${most})`);
+    // At work or lost: only its last words tell.
+    if (done.failed && wrote) step(`it wrote last: ${JSON.stringify(wrote)}`);
     return done;
   };
   const ready = await until((e) => e.type === 'ready');
