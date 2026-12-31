@@ -51,6 +51,8 @@ function answer({ ask, results }) {
     if (results.length) return [{ text: `CHOSEN: ${/(Red|Blue|The old one)/.exec(results[0])[1]}` }];
     return [{ tool: 'AskUserQuestion', input: { questions: [{ header: 'Boat', question: 'Which boat goes first?', multiSelect: false, options: [{ label: 'Red', description: 'The fast one' }, { label: 'Blue', description: 'The big one' }] }] } }];
   }
+  if (said('plan')) return results.length ? [{ text: 'PLAN-GOES' }] : [{ tool: 'ExitPlanMode', input: { plan: '# Paint the boats\n\n1. Sand\n2. Paint' } }];
+  if (said('see')) return results.length ? [{ text: 'SEEN-OK' }] : [{ tool: 'Computer', input: { what: 'Look at the harbor' } }];
   if (said('steered')) return [{ text: 'STEERED-OK' }];
   if (said('next one')) return [{ text: 'NEXT-OK' }];
   if (said('crash')) return [{ text: 'CRASH-START and then' }, { crash: 9 }];
@@ -347,6 +349,31 @@ async function withScriptedModel(t) {
   check('a question has its options', (await get(`chat.asks[0].kind === 'question' && chat.asks[0].questions[0].options.map((o) => o.label).join()`)) === 'Red,Blue', await get('chat.asks'));
   await answerIt({ answers: [{ labels: ['Blue'] }] });
   check('and the answer arrives', await until(`last.done && m.replyText().includes('CHOSEN: Blue')`), await get('last'));
+
+  await call('engine.send', 'PLAY: plan');
+  await asking();
+  check('a plan is there to read', (await get('chat.asks[0].kind')) === 'plan' && (await get('chat.asks[0].text')).includes('2. Paint'), await get('chat.asks'));
+  await answerIt({ choice: 'allow' });
+  check('and is worked on after a yes', await until(`last.done && m.replyText().includes('PLAN-GOES')`), await get('last'));
+  await call('createChat');
+  await call('engine.send', 'PLAY: needs a yes');
+  await asking();
+  const news = require('./notify.js').told;
+  const chatNow = await get('chat.id');
+  check('a question that waits is notified, once', win.isFocused() || news.filter((n) => n.chatId === chatNow && /Needs your yes: node make\.js/.test(n.body)).length === 1, news);
+  await answerIt({ choice: 'always' });
+  await until('last.done');
+  fs.rmdirSync(made);
+  await call('engine.send', 'PLAY: needs a yes');
+  check('always means always', (await until(`last.done && last.blocks.at(-1).text === 'WAS-ALLOWED'`)) && fs.existsSync(made), await get('last'));
+  if (standIn) {
+    await call('engine.send', 'PLAY: see');
+    await until('last.done');
+    const view = await get(`(last.blocks.find((b) => b.type === 'tool').views || [])[0]`);
+    check('what Meccha sees is kept with the step', !!view && view.source === 'computer' && fs.existsSync(view.path), await get('last'));
+    await call('engine.send', '/settings');
+    check('a page of the terminal says so', await until(`last.role === 'command' && last.done && last.needsTerminal === true`), await get('last'));
+  }
 
   // Commands, as in the terminal.
   await call('engine.send', '/memory');
