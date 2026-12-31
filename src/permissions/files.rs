@@ -54,6 +54,8 @@ const OF_TOOL: &[(&str, &[(&str, Names)])] = &[
             ("text", Names::Perhaps),
             ("value", Names::Perhaps),
             ("fields", Names::Perhaps),
+            // The sound that `listen` saves.
+            ("keep", Names::Made),
         ],
     ),
     ("Generate", &[("to", Names::Made), ("input", Names::Perhaps)]),

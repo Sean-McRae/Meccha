@@ -156,6 +156,12 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
                 [a, rest @ ..] => view.aside.push(format!("{a} and {} more", rest.len())),
             }
         }
+        "Computer" if crate::tools::listen::is(input) => {
+            let (title, more) = crate::tools::listen::question(input);
+            view.title = title;
+            view.aside.push(more);
+            view.allow_always = !crate::tools::listen::asks_each_time(input);
+        }
         "Agent" => view.title = "Start another agent".into(),
         "Skill" => view.title = format!("Use the skill {}", str_field(input, "skill")),
         "ExitPlanMode" => {

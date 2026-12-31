@@ -6,7 +6,7 @@
 //! recogniser lies in a file once it is more than ten minutes.
 
 use crate::keep::{Backlog, Wav};
-use crate::{Played, Result, Target, CHANNELS, RATE};
+use crate::{Doubt, Played, Result, Target, CHANNELS, RATE};
 use meccha_voice::live::{Dictation, Listener, Timed, Upto, SPEECH};
 use meccha_voice::model::Error;
 use meccha_voice::sound::Resampler;
@@ -88,7 +88,9 @@ pub struct Heard {
     pub ended: Option<String>,
     /// Whether the program has its sound open, where that is known.
     pub open: Option<bool>,
-    /// Why silence may be none.
+    /// Where nothing came although something may have been played: this is
+    /// not silence, it is not known. And why.
+    pub unsure: Vec<(f64, f64)>,
     pub doubt: Option<&'static str>,
 }
 
@@ -121,7 +123,11 @@ struct State {
     loud: Option<f64>,
     level: f32,
     open: Option<bool>,
+    /// Now, as [`Played::doubt`].
     doubt: Option<&'static str>,
+    /// The latest reason, also when it is over.
+    why: Option<&'static str>,
+    unsure: Vec<(f64, f64)>,
     kept: Option<Wav>,
     not_kept: Option<String>,
     ended: Option<String>,
@@ -194,6 +200,8 @@ impl Listening {
             level: -100.0,
             open: None,
             doubt: None,
+            why: None,
+            unsure: Vec::new(),
             kept,
             not_kept: None,
             ended: None,
@@ -276,6 +284,11 @@ impl Listening {
         self.shared.lock().open
     }
 
+    /// Whether the silence of just now may be none.
+    pub fn in_doubt(&self) -> bool {
+        self.shared.lock().doubt.is_some()
+    }
+
     /// How loud it is now, in dB below full.
     pub fn level(&self) -> f32 {
         self.shared.lock().level
@@ -354,6 +367,8 @@ impl Listening {
         }
         let (from, to) = (state.told, seconds(state.frames));
         state.told = to;
+        let unsure: Vec<(f64, f64)> = std::mem::take(&mut state.unsure).into_iter().map(|u| (u.0.max(from), u.1)).filter(|u| u.1 > u.0).collect();
+        let doubt = if unsure.is_empty() { None } else { state.why };
         let whole = state.briefs.is_empty();
         let sounds = state.close_piece();
         Heard {
@@ -373,12 +388,27 @@ impl Listening {
             },
             ended: state.ended.clone().filter(|e| !e.is_empty()).or_else(|| state.not_kept.take()),
             open: state.open,
-            doubt: state.doubt,
+            unsure,
+            doubt,
         }
     }
 }
 
 impl State {
+    /// Notes since when what comes is not known to be silence.
+    fn doubted(&mut self, doubt: Option<Doubt>) {
+        let now = seconds(self.frames);
+        if let Some(d) = doubt {
+            let to = (now - d.to.as_secs_f64()).max(0.0);
+            match self.unsure.last_mut().filter(|_| self.doubt.is_some()) {
+                Some(last) => last.1 = to,
+                None => self.unsure.push(((now - d.from.as_secs_f64()).max(0.0), to)),
+            }
+            self.why = Some(d.why);
+        }
+        self.doubt = doubt.filter(|d| d.to.is_zero()).map(|d| d.why);
+    }
+
     /// Ends the piece that is being measured, puts it in short, and gives it.
     fn close_piece(&mut self) -> Option<Sounds> {
         let from = seconds(self.began);
@@ -412,9 +442,9 @@ impl Shared {
             let mut guard = self.lock();
             let state = &mut *guard;
             state.open = open;
-            state.doubt = source.doubt();
             state.level = level;
             state.frames += middle.len() as u64;
+            state.doubted(source.doubt());
             if level > SILENT {
                 state.loud = Some(seconds(state.frames));
             }
@@ -570,6 +600,8 @@ mod tests {
         seconds: Vec<f32>,
         /// Wait at the end instead of ending.
         stays: bool,
+        /// Silence from this second on may be none.
+        deaf: usize,
     }
 
     impl Played for Tape {
@@ -591,6 +623,13 @@ mod tests {
         }
         fn open(&self) -> Option<bool> {
             Some(self.seconds.get(self.at / RATE as usize).is_some_and(|v| *v > 0.0))
+        }
+        fn doubt(&mut self) -> Option<Doubt> {
+            let last = (self.at - 1) / RATE as usize;
+            let silent = self.seconds[..=last].iter().rev().take_while(|v| **v == 0.0).count();
+            let since = (last + 1 - silent).max(self.deaf) * RATE as usize;
+            // Known a second after it began.
+            (silent > 0 && self.at > since + RATE as usize).then(|| Doubt { from: Duration::from_secs_f64((self.at - since) as f64 / RATE as f64), to: Duration::ZERO, why: "The tape hung." })
         }
     }
 
@@ -627,7 +666,7 @@ mod tests {
 
     fn play(seconds: Vec<f32>, stays: bool, words: bool, scribes: Scribes) -> Listening {
         let options = Options { words, keep: None, scratch: std::env::temp_dir() };
-        Listening::over(Target::Everything, options, Box::new(move || Ok(Box::new(Tape { at: 0, seconds, stays }))), scribes).unwrap()
+        Listening::over(Target::Everything, options, Box::new(move || Ok(Box::new(Tape { at: 0, seconds, stays, deaf: usize::MAX / RATE as usize / 2 }))), scribes).unwrap()
     }
 
     fn all_of(l: &Listening) -> Heard {
@@ -654,6 +693,28 @@ mod tests {
         assert!(again.lines.is_empty() && again.from == first.to, "nothing is told twice");
         assert!(!l.anything_new());
         assert!(l.quiet_for().unwrap() > 1.5, "{:?}", l.quiet_for());
+    }
+
+    /// A system that stops passing sound on: that stretch is not known, and
+    /// is told once.
+    #[test]
+    fn what_did_not_come_is_not_silence() {
+        let options = Options { words: false, keep: None, scratch: std::env::temp_dir() };
+        // Silent for a second, sound, then nothing for four, sound again.
+        let tape = Tape { at: 0, seconds: vec![0.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.3], stays: true, deaf: 2 };
+        let l = Listening::over(Target::Everything, options, Box::new(move || Ok(Box::new(tape))), scribe()).unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        while l.seconds() < 6.99 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!l.in_doubt(), "it sounds again");
+        let heard = l.heard(Duration::ZERO, &AtomicBool::new(false));
+        let [(from, to)] = heard.unsure[..] else { panic!("{:?}", heard.unsure) };
+        assert!((from - 2.0).abs() < 0.1 && (to - 6.0).abs() < 0.1, "{from} to {to}");
+        assert_eq!(heard.doubt, Some("The tape hung."));
+        let again = l.heard(Duration::ZERO, &AtomicBool::new(false));
+        assert!(again.unsure.is_empty() && again.doubt.is_none());
     }
 
     #[test]
