@@ -102,6 +102,16 @@ text and loses none. Recording starts before the model has loaded.
 - **Notices** (`condition.rs`): muted, digital silence, too quiet, clipping,
   another microphone, lost sound.
 
+### Who speaks
+
+One place decides, `talk/mouth.rs`: Meccha's own voice where the language is English and it is downloaded, else the system's, and it says which one it was. Voice mode, reading aloud, `meccha voice --say` and the recorder all go through it.
+
+- The voice is a model of 31 million values (Phonon, by Gradium, Apache 2.0) with 30 voices, run by the crate `ptts` on the processor, without a library of the system. Its files are pinned by hash. The first sound is there long before the sentence is finished, and `emit` answering "no" stops it within a sentence.
+- One model is loaded for the whole program and let go when nothing has been said for five minutes.
+- The weights are kept small in memory where the processor's fast arithmetic for them is known when the program is built (ARM); elsewhere they are unpacked, because that arithmetic is chosen while the program runs, and the first sound comes about eight times sooner.
+- Speed is a matter of the sound, not of the voice (`talk/tempo.rs`): pieces are laid over each other where they fit, so every voice can speak faster without a higher tone.
+- Text is cut into the model's pieces by `talk/pieces.rs`, which a trial compared with the crate everybody uses.
+
 ### Privacy
 
 The microphone is open from `Preparing` to `Finishing` and closes when the

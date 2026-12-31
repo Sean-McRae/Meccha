@@ -32,6 +32,7 @@ export const DEFAULT_PREFS = {
   sidebarCollapsed: false,
   panelWidth: 380,
   aloudSpeed: 1, // how fast texts are read aloud
+  askedVoice: false, // whether they want Meccha's own voice was asked
   talkHands: 'free', // voice mode listens all the time, or while a key is held: 'key'
   aloudVoices: {}, // language -> the voice chosen for it
   onboarded: false,
