@@ -253,3 +253,26 @@ test('chats that cannot be read are set aside, and the person hears where', asyn
     names.forEach((n, i) => { require.cache[n] = kept[i]; });
   }
 });
+
+test('on macOS replies are counted on the icon, without a bar', () => {
+  const ipc = require('../main/ipc.js');
+  const { setBusy } = require('../main/notify.js');
+  const bars = [];
+  const badges = [];
+  const real = Object.getOwnPropertyDescriptor(process, 'platform');
+  ipc.setWindow({ isDestroyed: () => false, setProgressBar: (value) => bars.push(value) });
+  electron.app.dock = { setBadge: (value) => badges.push(value) };
+  try {
+    for (const platform of ['darwin', 'win32']) {
+      Object.defineProperty(process, 'platform', { ...real, value: platform });
+      setBusy({ running: 2 });
+      setBusy({ running: 0 });
+    }
+  } finally {
+    Object.defineProperty(process, 'platform', real);
+    delete electron.app.dock;
+    ipc.setWindow(null);
+  }
+  assert.deepStrictEqual(badges, ['2', '']);
+  assert.deepStrictEqual(bars, [2, -1], 'only where the system draws it without the icon');
+});

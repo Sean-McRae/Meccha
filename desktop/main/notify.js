@@ -42,8 +42,13 @@ function notify({ title, body, chatId }) {
 function setBusy({ running }) {
   const win = getWindow();
   const count = Math.max(0, Math.floor(Number(running)) || 0);
-  if (win) win.setProgressBar(count ? 2 : -1, { mode: count ? 'indeterminate' : 'none' });
-  if (process.platform === 'darwin' && app.dock) app.dock.setBadge(count ? String(count) : '');
+  if (process.platform === 'darwin') {
+    // The number alone: to draw a bar, macOS first asks its icon service for
+    // our icon, and the whole app stands still until that answers.
+    if (app.dock) app.dock.setBadge(count ? String(count) : '');
+  } else if (win) {
+    win.setProgressBar(count ? 2 : -1, { mode: count ? 'indeterminate' : 'none' });
+  }
   return { ok: true };
 }
 
@@ -52,4 +57,4 @@ function installNotifications() {
   handle('app:setBusy', setBusy);
 }
 
-module.exports = { installNotifications, told };
+module.exports = { installNotifications, setBusy, told };

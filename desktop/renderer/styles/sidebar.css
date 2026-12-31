@@ -11,7 +11,7 @@
 }
 
 :root[data-platform='darwin']:not([data-fullscreen]) .side-top {
-  padding-left: 76px;
+  padding-left: 86px;
 }
 
 .side-brand {
