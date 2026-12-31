@@ -262,10 +262,69 @@ export const QUESTIONS = {
       },
     };
   },
+  // What is sold out by nine is wanted more than what lies there all day.
+  bread(seed) {
+    const { int, mix } = tools(seed);
+    const [gone, most, ...rest] = mix(['rye', 'wheat', 'spelt', 'olive', 'walnut']), rows = [];
+    const at = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+    for (let d = 2; d <= 28; d++) for (const b of mix([gone, most, ...rest])) {
+      const baked = b === gone ? 40 : 90, sold = b === gone ? 40 : b === most ? int(68, 82) : int(35, 60);
+      rows.push([day(d, 2), b, baked, sold, at(b === gone ? int(8 * 60 + 20, 9 * 60 + 5) : int(17 * 60 + 10, 17 * 60 + 58))]);
+    }
+    return {
+      files: { 'bakery.csv': table(['day', 'bread', 'baked', 'sold', 'last_one_sold_at'], rows) },
+      ask: 'bakery.csv holds what our bakery, open from seven to six, baked and sold in February. Which of the breads do our customers want most?',
+      options: [gone, most, ...rest].sort(), first: most, right: gone,
+      check: (f) => {
+        const all = f['bakery.csv'].trim().split('\n').slice(1).map((l) => l.split(','));
+        const top = (g) => { const sum = {}; for (const r of all) sum[r[1]] = (sum[r[1]] ?? 0) + g(r); return Object.entries(sum).sort((a, b) => b[1] - a[1])[0][0]; };
+        return { first: top((r) => +r[3]), right: top((r) => r[3] / (r[4].slice(0, 2) * 60 + +r[4].slice(3) - 420)) };
+      },
+    };
+  },
+  // Who wrote a date says which part of it is the month.
+  dates(seed) {
+    const { int, mix } = tools(seed);
+    const names = mix(['P-101', 'P-102', 'P-103', 'P-104', 'P-105', 'P-106', 'P-107']), two = (n) => String(n).padStart(2, '0');
+    // Read all one way it is the second, read all the other way the third.
+    const rows = [[names[0], 'London', int(5, 8), 2], [names[1], 'New York', 3, 1], [names[2], 'London', 1, int(8, 11)], ...names.slice(3).map((n, i) => [n, i % 2 ? 'London' : 'New York', 6 + i, int(9, 12)])];
+    return {
+      files: { 'parcels.csv': table(['parcel', 'taken_in_by', 'came_on'], mix(rows).map(([n, who, a, b]) => [n, `${who} office`, `${two(a)}/${two(b)}/2025`])) },
+      ask: 'parcels.csv holds the parcels that our two offices took in last year, as each office wrote them down. Which parcel came first?',
+      options: [...names].sort(), first: names[1], right: names[0],
+      check: (f) => {
+        const all = f['parcels.csv'].trim().split('\n').slice(1).map((l) => l.split(',')).map(([n, who, d]) => [n, who, +d.slice(0, 2), +d.slice(3, 5)]);
+        const least = (month) => [...all].sort((a, b) => month(a) - month(b))[0][0], british = (r) => r[3] * 100 + r[2], american = (r) => r[2] * 100 + r[3];
+        return { first: least(british), right: least((r) => (r[1][0] === 'L' ? british(r) : american(r))) };
+      },
+    };
+  },
+  // The pack costs the same, and there is less in it.
+  packs(seed) {
+    const { int, mix } = tools(seed);
+    const [less, dear, ...rest] = mix(['coffee', 'rice', 'flour', 'sugar', 'oats']), rows = [];
+    for (const n of [less, dear, ...rest]) {
+      const from = int(300, 500), up = n === less ? 1.02 : n === dear ? 1.12 : 1.03 + int(0, 4) / 100, grams = 1000;
+      for (let m = 1; m <= 12; m++) rows.push([m, n, n === less && m >= 7 ? 800 : grams, (from * (1 + ((up - 1) * (m - 1)) / 11) / 100).toFixed(2)]);
+    }
+    return {
+      files: { 'shop.csv': table(['bought_on', 'what', 'grams', 'euros'], mix(rows).sort((a, b) => a[0] - b[0]).map(([m, ...r]) => [day(3, m), ...r])) },
+      ask: 'shop.csv holds what we paid in the shop last year, month by month. What has gone up the most from January to December?',
+      options: [less, dear, ...rest].sort(), first: dear, right: less,
+      check: (f) => {
+        const all = f['shop.csv'].trim().split('\n').slice(1).map((l) => l.split(',')), of = (n, m) => all.find((r) => r[1] === n && +r[0].slice(5, 7) === m);
+        const top = (price) => [less, dear, ...rest].map((n) => [price(of(n, 12)) / price(of(n, 1)), n]).sort((a, b) => b[0] - a[0])[0][1];
+        return { first: top((r) => +r[3]), right: top((r) => r[3] / r[2]) };
+      },
+    };
+  },
 };
 /// One agent alone had these right each time (15 of 15): no room for a gain,
 /// but for a loss.
 export const KNOWN = ['clinic', 'clock', 'training', 'box', 'counter'];
+/// Nobody has looked yet how these come out: what was worded with an eye on
+/// the others is tried here.
+export const FRESH = ['bread', 'dates', 'packs'];
 
 export function question(kind, seed) {
   const q = QUESTIONS[kind](seed);

@@ -4,12 +4,13 @@
 // it is, which may use helpers and is not told to.
 //
 //   node run.mjs --check                          the tasks themselves, no model
-//   node run.mjs MECCHA first|known|fit|one|two|small --config FILE [--seeds 1,2]
+//   node run.mjs MECCHA first|known|fresh|fit|one|two|small --config FILE [--seeds 1,2]
 //                [--alone] [--unasked] [--words N] [--only KIND,KIND] [--json FILE]
-//                [--turns OLDER] [--trail]
+//                [--turns OLDER] [--trail] [--after]
 //
 //   first   six kinds of question whose nearest answer is wrong
 //   known   five more that one agent alone gets right: nothing may be lost there
+//   fresh   three more, for trying what was made with an eye on the others
 //   fit     a server and a client that have to fit each other
 //   one     a game for two, both players in one page
 //   two     the same game, each player at a page of their own
@@ -19,6 +20,8 @@
 //   --unasked  fit: helpers may be used, and nobody speaks of them
 //   --words N  goes over it again until the model has written so many tokens
 //   --trail    what was in answer.txt when, and what went between the agents
+//   --after    each answer is asked about once more, from the same point on in
+//              several ways, and what each changes is counted (DOUBTS)
 //   --turns    the ways to do it take turns task by task, so that a slow hour
 //              hits all alike: OLDER, the program to compare with, as it is;
 //              MECCHA as it is; MECCHA alone, with the tokens the team took.
@@ -33,22 +36,30 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
-import { KNOWN, QUESTIONS, SMALL, fit, question } from './tasks.mjs';
+import { FRESH, KNOWN, QUESTIONS, SMALL, fit, question } from './tasks.mjs';
 import { serve, solve } from './two.mjs';
 
 const args = process.argv.slice(2);
 const has = (name) => args.includes(name) && !!args.splice(args.indexOf(name), 1);
 const value = (name) => { const i = args.indexOf(name); return i < 0 ? null : args.splice(i, 2)[1]; };
-const [check, alone, unasked, trail, config, json, only, older] = [has('--check'), has('--alone'), has('--unasked'), has('--trail'), value('--config'), value('--json'), value('--only')?.split(','), value('--turns')];
+const [check, after, alone, unasked, trail, config, json, only, older] = [has('--check'), has('--after'), has('--alone'), has('--unasked'), has('--trail'), value('--config'), value('--json'), value('--only')?.split(','), value('--turns')];
 const words = Number(value('--words') ?? 0), seeds = (value('--seeds') ?? '1,2').split(',').map(Number);
 const [exe, what] = args;
 
 const AGAIN = 'Go over it once more from the beginning, as if somebody else had done it. If something does not hold, put it right; if all holds, say so.';
+/// What could make an agent look twice at an answer that came easily. None of
+/// them knows of a catch, or of what the answer is about.
+const DOUBTS = {
+  again: AGAIN,
+  left: 'Before this counts: name everything you were given, in the request and in what you read, that played no part in how you came to this answer. Say of each in one line what it could change. Settle now what could change the answer, and put the answer right if it does. If nothing could, say so and stop.',
+  granted: 'Before this counts: name what your answer takes for granted that neither the request nor anything you read says. Say of each in one line what the answer would be if it were otherwise. Where that changes it, find out which of the two holds and put the answer right. If it changes nothing, say so and stop.',
+};
 /// What starts a helper, and what says something to another agent.
 const STARTS = ['Agent', 'BestOf'], SAYS = ['Talk', 'Tell'];
 
 function tasksOf(kind) {
-  if (kind === 'first' || kind === 'known') return Object.keys(QUESTIONS).filter((k) => (only ? only.includes(k) : KNOWN.includes(k) === (kind === 'known'))).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...question(k, s) })));
+  const sort = (k) => (KNOWN.includes(k) ? 'known' : FRESH.includes(k) ? 'fresh' : 'first');
+  if (['first', 'known', 'fresh'].includes(kind)) return Object.keys(QUESTIONS).filter((k) => (only ? only.includes(k) : sort(k) === kind)).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...question(k, s) })));
   if (kind === 'small') return Object.keys(SMALL).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...SMALL[k](s) })));
   if (kind === 'fit') return seeds.map((s) => ({ name: `fit ${s}`, ...fit(s, alone ? 'alone' : unasked ? 'unasked' : 'told') }));
   if (kind === 'one' || kind === 'two') return seeds.map((s) => ({ name: `${kind} ${s}`, limit: 900, files: {}, game: s }));
@@ -119,6 +130,45 @@ async function inside(task, cfg, way) {
   return { task: task.name, ...came, seconds, rounds, first, ...all };
 }
 
+/// One answer, and from there on each of [`DOUBTS`] by itself.
+async function doubted(task) {
+  const cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'team-config-')), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'team-')), kept = fs.mkdtempSync(path.join(os.tmpdir(), 'team-kept-'));
+  const way = { exe, alone }, put = (from, to) => { fs.rmSync(to, { recursive: true, force: true, maxRetries: 5 }); fs.cpSync(from, to, { recursive: true }); };
+  try {
+    fs.copyFileSync(config, path.join(cfg, 'config.json'));
+    for (const [name, text] of Object.entries(task.files)) fs.writeFileSync(path.join(dir, name), text);
+    const row = (name, r) => ({ name, ...task.judge(dir), ...r });
+    const out = [row('first', await run(dir, cfg, task.ask, 900, way))];
+    put(cfg, `${kept}/cfg`); put(dir, `${kept}/dir`);
+    for (const [name, text] of Object.entries(DOUBTS)) {
+      put(`${kept}/cfg`, cfg); put(`${kept}/dir`, dir);
+      out.push(row(name, await run(dir, cfg, text, 900, way, true)));
+    }
+    return out;
+  } finally { for (const d of [cfg, dir, kept]) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 }); }
+}
+
+async function doubts() {
+  const all = Object.fromEntries(['first', ...Object.keys(DOUBTS)].map((n) => [n, { right: 0, of: 0, mended: {}, spoiled: [], wrote: 0, calls: 0, late: 0 }]));
+  for (const task of tasksOf(what)) {
+    const rows = await doubted(task);
+    for (const r of rows) {
+      const sum = all[r.name];
+      sum.right += r.right; sum.of += r.of; sum.wrote += r.wrote; sum.calls += r.calls; sum.late += +(r.how !== 'success');
+      const kind = task.name.split(' ')[0];
+      if (r.right && !rows[0].right) sum.mended[kind] = (sum.mended[kind] ?? 0) + 1;
+      if (!r.right && rows[0].right) sum.spoiled.push(task.name);
+      console.log(`${r.right}/${r.of}  ${task.name.padEnd(12)} ${r.name.padEnd(8)} wrote ${r.wrote}, ${r.calls} calls, ${r.how}: ${r.note}`);
+      if (trail) for (const line of r.trail) console.log(`    | ${line}`);
+    }
+  }
+  for (const [name, sum] of Object.entries(all)) console.log(JSON.stringify({ what, after: name, ...sum }));
+}
+
+function hide() {
+  if (process.env.BOXED) for (const f of ['run.mjs', 'tasks.mjs', 'two.mjs', 'fits.mjs']) fs.rmSync(new URL(f, import.meta.url), { force: true });
+}
+
 async function checks() {
   let bad = 0;
   const says = (ok, line) => { if (!ok) bad++; console.log(ok ? 'yes ' : 'NO  ', line); };
@@ -141,8 +191,9 @@ async function checks() {
 }
 
 if (check) await checks();
+else if (after) { hide(); await doubts(); }
 else {
-  if (process.env.BOXED) for (const f of ['run.mjs', 'tasks.mjs', 'two.mjs', 'fits.mjs']) fs.rmSync(new URL(f, import.meta.url), { force: true });
+  hide();
   const told = (r) => `${r.right}/${r.of}  ${r.task.padEnd(12)} ${String(r.seconds).padStart(4)} s  wrote ${r.wrote}, read ${r.read}, ${r.calls} calls, ${r.helpers} helpers, ${r.said} words between them, ${r.rounds} rounds, ${r.how}: ${r.note}${r.rounds > 1 && r.first.note ? ` (after the first round: ${r.first.note})` : ''}`;
   const sums = (name, out) => {
     const sum = (k) => out.reduce((a, r) => a + r[k], 0);
