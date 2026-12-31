@@ -6,7 +6,7 @@ import { state, noLive, persist, persistSoon, createChat, currentChat, newId, se
 import { emit, on } from '../bus.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
-import { messagesFromCli } from '../sessions.js';
+import { messagesFromCli } from './saved.js';
 import { megabytes } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
@@ -798,6 +798,8 @@ function handleSystem(ctx, chat, msg, event) {
     else if (event.message) msg.status = String(event.message);
   } else if (event.subtype === 'compact_boundary') {
     msg.status = '';
+    // What stands above it stays on the page; the model goes on with a summary of it.
+    msg.blocks.push({ type: 'summary', text: '', at: Date.now() });
   } else if (event.subtype === 'subagent_state') {
     const raw = typeof event.state === 'string' ? event.state : event.state && typeof event.state === 'object' ? Object.keys(event.state)[0] : '';
     if (event.agent_id && raw) ctx.subagents[event.agent_id] = String(raw).toLowerCase();

@@ -9,7 +9,9 @@ import { showMenu } from './ui/menu.js';
 import { foxMark } from './brand.js';
 import { isRunning } from './chat/engine.js';
 import { carryDraft, fillComposer, focusComposer } from './composer.js';
-import { shortTime } from './chat-list.js';
+import { mergeEntries, shortTime } from './chat-list.js';
+import { goToSession, hiddenSessions } from './chat-actions.js';
+import { sessionsIn } from './sessions.js';
 import { firstName, greeting, startingPoints } from './composer/words.js';
 
 const git = new Map(); // folder -> the last answer, so nothing flickers on the way back
@@ -20,9 +22,10 @@ export function installHome() {
 
   const folder = h('button.chip.folder-chip', { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => pickFolder() });
   const starts = h('div.home-starts');
+  const goOn = h('div.home-go-on.hidden');
   const recent = h('div.home-recent');
   // The rest stands under the message box, which lies between the two.
-  const below = h('div', { id: 'home-below' }, folder, starts, recent);
+  const below = h('div', { id: 'home-below' }, folder, goOn, starts, recent);
   $('composer').after(below);
 
   const path = () => state.activeWorkspace;
@@ -92,21 +95,34 @@ export function installHome() {
   let drawnRecent = '';
   const drawRecent = () => {
     if (currentChat()) return;
-    const chats = chatsIn(path()).filter((c) => c.messages.length).slice(0, 3);
-    const now = JSON.stringify(chats.map((c) => [c.id, c.title, c.unread, isRunning(c.id), shortTime(c.updatedAt)]));
+    const entries = mergeEntries(chatsIn(path()).filter((c) => c.messages.length), sessionsIn(path()), path(), hiddenSessions()).slice(0, 3);
+    const rows = entries.map((e) => {
+      const { chat, session } = e;
+      const works = !!chat && isRunning(chat.id);
+      const last = chat && chat.messages[chat.messages.length - 1];
+      const unfinished = !works && (chat ? !!last.stopped : !!session.unfinished);
+      return { id: e.id, title: e.title, unfinished, glyph: chat ? 'message-square' : 'history', end: works ? 'Working' : chat && chat.unread ? 'New reply' : unfinished ? 'Not finished' : shortTime(e.at), fresh: !works && !!chat && chat.unread, saved: !chat };
+    });
+    const now = JSON.stringify([path(), rows]);
     if (now === drawnRecent) return;
     drawnRecent = now;
-    recent.classList.toggle('hidden', !chats.length);
-    if (!chats.length) return void recent.replaceChildren();
+    const folder = path();
+    const openRow = (r) => (r.saved ? goToSession(r.id, folder) : openChat(r.id));
+    const [newest] = rows;
+    const wanted = !!newest && newest.unfinished;
+    goOn.classList.toggle('hidden', !wanted);
+    goOn.replaceChildren(...(wanted ? [h('button.btn', { type: 'button', onclick: () => openRow(newest) }, icon('play', 14), h('span.truncate', { dir: 'auto' }, `Go on with “\u2068${newest.title}\u2069”`))] : []));
+    recent.classList.toggle('hidden', !rows.length);
+    if (!rows.length) return void recent.replaceChildren();
     recent.replaceChildren(
       h('h2', 'Recent in this folder'),
-      ...chats.map((c) =>
+      ...rows.map((r) =>
         h(
           'button.recent-row',
-          { type: 'button', onclick: () => openChat(c.id) },
-          icon('message-square', 14),
-          h('span.truncate', c.title),
-          h('span.recent-when.tnum', isRunning(c.id) ? 'Working' : c.unread ? h('span.recent-new', 'New reply') : shortTime(c.updatedAt))
+          { type: 'button', onclick: () => openRow(r) },
+          icon(r.glyph, 14),
+          h('span.truncate', { dir: 'auto' }, r.title),
+          h('span.recent-when.tnum', r.fresh ? h('span.recent-new', r.end) : r.end)
         )
       )
     );
@@ -142,5 +158,6 @@ export function installHome() {
   show();
   on('chat', show);
   on('chats', () => !currentChat() && (drawFolder(), drawRecent()));
+  on('sessions', () => drawRecent());
   window.addEventListener('focus', () => !currentChat() && (draw(), readGit()));
 }

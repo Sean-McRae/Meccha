@@ -16,7 +16,7 @@ import { textBox } from './chat/tools.js';
 import { renderMarkdown } from './chat/markdown.js';
 import { drawMessages } from './chat/transcript.js';
 import { viewEl, viewWords, followView, showWindowButton } from './chat/view.js';
-import { messagesFromCli } from './sessions.js';
+import { messagesFromCli } from './chat/saved.js';
 import { activityOf, activitySignature, pathInfo, duration, count, contextOf, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
 import { diffView } from './chat/diff.js';
 import { runQuietly } from './forms/run.js';

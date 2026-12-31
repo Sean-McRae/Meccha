@@ -1,14 +1,14 @@
 // The left side of the window: new chat, search, one list of everything said
 // in every folder, settings. Rows are kept and changed in place: a reply that
 // runs, a new title or a chat that moves up touches only its own row.
-import { state, prefs, appInfo, currentChat, setPref, persist } from './state.js';
+import { state, prefs, appInfo, baseName, currentChat, setPref, persist } from './state.js';
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
 import { needsCount } from './activity.js';
 import { isRunning } from './chat/engine.js';
-import { sessionsIn, refreshSessions } from './sessions.js';
+import { reading, sessionFolders, sessionsIn, refreshSessions } from './sessions.js';
 import { update, advanceUpdate } from './updates.js';
-import { listModel, chatOrder, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
+import { listModel, chatOrder, cutEntries, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
 import {
   tryAction, goToChat, goToSession, renameChat, togglePin, exportChat, deleteChat, hiddenSessions, hideFromList, chatMenu, sessionMenu,
   newChatIn, openFolder, renameFolder, moveFolder, removeFolder, folderMenu, editInPlace,
@@ -29,6 +29,7 @@ const NARROW = matchMedia('(max-width: 899px)');
 
 const root = document.documentElement;
 const limits = new Map(); // folder path → rows shown
+const OTHERS = 'others'; // in `limits`: how many of the other folders
 const rows = new Map(); // key → row
 const folders = new Map(); // folder path → { row, group, more, empty, el }
 const infoOf = new WeakMap(); // row element → what it stands for
@@ -124,7 +125,7 @@ function makeFolder(ws) {
   );
   const group = h('div.side-group', { role: 'group' });
   const more = h('div.side-row.more-row', { role: 'treeitem', tabindex: '-1', 'aria-level': '2', dataset: { key: `more:${ws.path}` } }, h('span.side-mark'), h('span.side-title'), h('span.side-end', h('span.side-time.tnum')));
-  const empty = h('div.side-empty', 'No chats yet');
+  const empty = h('div.side-empty');
   const folder = { ws, row: { el, title, inside, mark }, group, more, empty, el: h('div.side-folder', { role: 'presentation' }, el, group), seen: {} };
   infoOf.set(el, { folder });
   infoOf.set(more, { more: folder });
@@ -160,6 +161,9 @@ function drawFolder(part, currentId, now) {
   if (seen.more !== more) folder.more.querySelector('.side-time').textContent = more || '';
   folder.seen = { name: ws.name, open, current, mark, moreText, more };
   if (open) {
+    // Nothing is said to be missing before it was looked for.
+    const none = reading.done ? 'No chats yet' : reading.error ? 'Saved chats could not be read' : '';
+    if (folder.empty.textContent !== none) folder.empty.textContent = none;
     const list = shown.map((e) => rowFor(e, currentId, now));
     if (!entries.length) list.push(folder.empty);
     if (moreText) list.push(folder.more);
@@ -169,6 +173,13 @@ function drawFolder(part, currentId, now) {
 }
 
 // ── The list ─────────────────────────────────────────────────────────────
+
+// Folders nobody opened here: each keeps its object while the window is open.
+const otherFolders = new Map();
+function workspaceOf(path) {
+  if (!otherFolders.has(path)) otherFolders.set(path, { path, name: baseName(path) || path, collapsed: true });
+  return otherFolders.get(path);
+}
 
 let queued = 0;
 const renderSoon = () => {
@@ -193,7 +204,7 @@ function draw() {
   const now = Date.now();
   const chat = currentChat();
   const currentId = chat ? chat.id : null;
-  model = listModel({ workspaces: state.workspaces, chats: state.chats, sessionsIn, hidden: hiddenSessions(), limits, currentId: chat && chat.id });
+  model = listModel({ workspaces: state.workspaces, chats: state.chats, sessionsIn, sessionFolders: sessionFolders(), removed: state.removedFolders, workspaceOf, hidden: hiddenSessions(), limits, currentId: chat && chat.id });
 
   const waits = needsCount(Object.values(state.chats));
   ui.needs.classList.toggle('hidden', !waits);
@@ -202,10 +213,16 @@ function draw() {
   ui.pinned.classList.toggle('hidden', !model.pinned.length);
   arrange(ui.pinnedRows, model.pinned.map((e) => rowFor(e, currentId, now)));
   arrange(ui.folders, model.folders.map((part) => drawFolder(part, currentId, now)));
+  const others = cutEntries(model.others, limits.get(OTHERS) || PAGE);
+  ui.others.classList.toggle('hidden', !model.others.length);
+  arrange(ui.otherFolders, others.shown.map((part) => drawFolder(part, currentId, now)));
+  ui.moreOthers.classList.toggle('hidden', !others.more);
+  ui.moreOthers.querySelector('.side-time').textContent = others.more || '';
 
-  const live = new Set([...model.pinned, ...model.folders.flatMap((f) => (f.open ? f.shown : []))].map((e) => e.key));
+  const live = new Set([...model.pinned, ...[...model.folders, ...others.shown].flatMap((f) => (f.open ? f.shown : []))].map((e) => e.key));
   for (const key of rows.keys()) if (!live.has(key)) rows.delete(key);
-  for (const path of folders.keys()) if (!state.workspaces.some((w) => w.path === path)) folders.delete(path);
+  const drawn = new Set([...model.folders, ...others.shown].map((f) => f.ws.path));
+  for (const path of folders.keys()) if (!drawn.has(path)) folders.delete(path);
   keepOneTabStop(currentId);
 }
 
@@ -220,7 +237,7 @@ function updateTimes() {
   }
 }
 
-const visibleRows = () => [...ui.list.querySelectorAll('[role="treeitem"]')];
+const visibleRows = () => [...ui.list.querySelectorAll('[role="treeitem"]:not(.hidden)')];
 
 function keepOneTabStop(currentId) {
   const now = ui.list.querySelector('[tabindex="0"]');
@@ -244,7 +261,6 @@ function toggleFolder(folder, open = !!folder.ws.collapsed) {
   if (!open) limits.delete(folder.ws.path);
   persist();
   render();
-  if (open) loadSessions(folder.ws.path);
 }
 
 function showMore(folder) {
@@ -258,14 +274,12 @@ function showMore(folder) {
   if (had) focusRow(limits.has(path) ? visibleRows()[before] : folder.row.el);
 }
 
-// Asking the CLI starts a process, so one folder at a time, and a folder that
-// was read a minute ago is not read again for being opened.
-const readAt = new Map();
-let reading = Promise.resolve();
-function loadSessions(path) {
-  if (Date.now() - (readAt.get(path) || 0) < 60e3) return;
-  readAt.set(path, Date.now());
-  reading = reading.then(() => refreshSessions(path)).catch(() => {});
+function showMoreOthers() {
+  const at = visibleRows().indexOf(ui.moreOthers);
+  const had = ui.moreOthers === document.activeElement;
+  limits.set(OTHERS, nextLimit(limits.get(OTHERS) || PAGE));
+  render();
+  if (had) focusRow(visibleRows()[at]);
 }
 
 // ── What a row does ──────────────────────────────────────────────────────
@@ -274,6 +288,7 @@ function openRow(el, { stay = false } = {}) {
   const info = infoOf.get(el);
   if (!info) return;
   if (info.folder) toggleFolder(info.folder);
+  else if (info.others) showMoreOthers();
   else if (info.more) showMore(info.more);
   else if (info.entry.kind === 'chat') {
     if (!stay) closeOverlay(); // first: nothing under it takes the keyboard
@@ -292,7 +307,7 @@ function openRow(el, { stay = false } = {}) {
 
 function renameRow(el) {
   const info = infoOf.get(el);
-  if (!info || info.more || (info.entry && info.entry.kind !== 'chat')) return;
+  if (!info || info.more || (info.entry && info.entry.kind !== 'chat') || (info.folder && !state.workspaces.includes(info.folder.ws))) return;
   const title = info.folder ? info.folder.row.title : info.title;
   el.classList.add('renaming');
   const save = info.folder ? (text) => renameFolder(info.folder.ws, text) : (text) => renameChat(info.entry.id, text);
@@ -572,6 +587,7 @@ function status() {
   if (!appInfo.binaryFound) return { icon: 'triangle-alert', tone: 'warn', text: 'A part of Meccha is missing', say: 'A part of Meccha is missing', run: explainMissing };
   if (connection === 'none') return { icon: 'unplug', tone: 'warn', text: 'No model connected', say: 'No model connected', run: () => tryAction('settings.open', 'model') };
   if (connection === 'down') return { icon: 'wifi-off', tone: 'warn', text: 'The model is not answering', say: 'The model is not answering', run: () => tryAction('settings.open', 'model') };
+  if (reading.error) return { icon: 'triangle-alert', tone: 'warn', text: 'Chats not read. Try again', say: `The saved chats could not be read. ${reading.error}`, tip: reading.error, run: refreshSessions };
   if (update.status === 'ready') return { icon: 'rotate-cw', text: 'Restart to update', say: 'The update is ready. Restart to update.', end: update.latest, run: restartToUpdate };
   if (update.status === 'installing') return { icon: 'loader-circle', spin: true, text: 'Updating Meccha' };
   if (update.status === 'downloading') return { icon: 'download', text: 'Downloading update', say: 'Downloading the update', end: update.percent == null ? '' : `${Math.round(update.percent)}%`, percent: update.percent || 0 };
@@ -613,6 +629,8 @@ function renderStatus() {
       row.children[0].replaceChildren(glyph);
       row.children[1].textContent = s.text;
       row.classList.toggle('warn', s.tone === 'warn');
+      if (s.tip) row.dataset.tip = s.tip;
+      else delete row.dataset.tip;
       if (s.run) row.removeAttribute('aria-disabled');
       else row.setAttribute('aria-disabled', 'true');
     }
@@ -658,6 +676,11 @@ function build() {
     pinned,
     h('div.side-section', { role: 'presentation' }, h('div.side-label', h('span', 'Folders'), h('button.icon-btn.sm', { type: 'button', dataset: { tip: 'Open folder', keys: 'mod+o' }, onclick: () => runAction('folder.open') }, icon('folder-plus'))), h('div.side-folders-box', { role: 'presentation' }, dropHost, folderHost))
   );
+  const otherFolders = h('div.side-folders', { role: 'presentation' });
+  const moreOthers = h('div.side-row.more-row.hidden', { role: 'treeitem', tabindex: '-1', 'aria-level': '1', dataset: { key: OTHERS } }, h('span.side-mark'), h('span.side-title', 'Show more'), h('span.side-end', h('span.side-time.tnum')));
+  infoOf.set(moreOthers, { more: true, others: true });
+  const others = h('div.side-section.hidden', { role: 'presentation' }, h('div.side-label', { dataset: { tip: 'Meccha was used here, in a terminal for example' } }, 'Other folders'), otherFolders, moreOthers);
+  list.append(others);
   const statusRow = h('button.side-row.status-row.hidden', { type: 'button', onclick: () => (status() || {}).run?.() }, h('span.side-mark'), h('span.side-title'), h('span.side-time.tnum'));
   const statusBar = h('div.status-bar.hidden', { role: 'progressbar', 'aria-label': 'Downloading update', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('div'));
   const statusLive = h('div.sr-only', { role: 'status' });
@@ -673,7 +696,7 @@ function build() {
   );
   const scrim = h('div', { id: 'sidebar-scrim', onclick: closeOverlay });
   $('app').append(scrim);
-  ui = { side, list, needs, pinned, pinnedRows, folders: folderHost, dropHost, status: { row: statusRow, bar: statusBar, live: statusLive }, hide, settings, edge };
+  ui = { side, list, needs, pinned, pinnedRows, folders: folderHost, others, otherFolders, moreOthers, dropHost, status: { row: statusRow, bar: statusBar, live: statusLive }, hide, settings, edge };
 
   list.addEventListener('click', (ev) => {
     const el = ev.target.closest('[role="treeitem"]');
@@ -701,7 +724,7 @@ function build() {
   });
   list.addEventListener('pointerdown', (ev) => {
     const el = ev.target.closest('.folder-row');
-    if (ev.button === 0 && el && !ev.target.closest('button, input')) startFolderDrag(ev, infoOf.get(el).folder);
+    if (ev.button === 0 && el && ui.folders.contains(el) && !ev.target.closest('button, input')) startFolderDrag(ev, infoOf.get(el).folder);
   });
   // A title gets a tooltip only when it does not fit.
   list.addEventListener('pointerover', (ev) => {
@@ -751,13 +774,12 @@ export function installSidebar() {
   lastChat = currentChat();
 
   for (const name of ['chats', 'busy', 'ask', 'sessions', 'workspace']) on(name, renderSoon);
-  on('sessions', (path) => readAt.set(path, Date.now()));
+  on('sessions', renderStatus);
   on('chat', (chat) => {
     // Where the person is has to be visible in the list.
     const ws = chat && chat !== lastChat && state.workspaces.find((w) => w.path === chat.workspace);
     if (ws && ws.collapsed && !chat.pinned) {
       ws.collapsed = false;
-      loadSessions(ws.path);
     }
     lastChat = chat;
     render();
@@ -790,10 +812,7 @@ export function installSidebar() {
     ev.preventDefault();
     closeOverlay();
   });
-  setTimeout(() => {
-    for (const ws of state.workspaces) if (!ws.collapsed) loadSessions(ws.path);
-    readProvider();
-  }, 700);
+  setTimeout(readProvider, 700);
   // The first move of the sidebar is not at the start of the app.
   requestAnimationFrame(() => root.setAttribute('data-sidebar-ready', ''));
 }

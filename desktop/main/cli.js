@@ -141,7 +141,7 @@ async function cliJson(args, timeoutMs, env) {
     // `doctor` says what is wrong in its JSON and exits with 1.
     return { ok: true, data: JSON.parse(res.stdout), code: res.code };
   } catch {
-    return { ok: false, error: res.error || 'Meccha gave an answer this window does not understand.', timedOut: !!res.timedOut };
+    return { ok: false, error: res.error || 'Meccha gave an answer this window does not understand.', code: res.code, timedOut: !!res.timedOut };
   }
 }
 

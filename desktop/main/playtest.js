@@ -601,7 +601,7 @@ async function withScriptedModel(t) {
   // Saved sessions, and a folder that brings its own instructions.
   const session = await get('chat.sessionId');
   await call('sessions.refreshSessions');
-  check('sessions of the CLI are listed', (await call('sessions.allSessionsIn', dir)).some((s) => s.id === session));
+  check('sessions of the CLI are listed', (await call('sessions.allSessionsIn', project())).some((s) => s.id === session));
   await call('removeChat', await get('chat.id'));
   await call('sessions.openSession', session);
   check('a session opens as a chat', await get(`chat && chat.fromCli && m.replyText().includes('HELLO-OK')`), await get('chat'));

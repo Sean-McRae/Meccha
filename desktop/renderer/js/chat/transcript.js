@@ -1,7 +1,7 @@
 // The conversation. Each message has a view that is told to update and only
 // touches what changed; a reply that streams is drawn once per frame. Of a
 // long chat only the messages in sight and near it are built.
-import { state, currentChat, prefs, persist } from '../state.js';
+import { state, currentChat, prefs, persist, setPlace } from '../state.js';
 import { on, emit } from '../bus.js';
 import { action, getAction, runAction } from '../actions.js';
 import { $, h, clear } from '../ui/dom.js';
@@ -30,7 +30,6 @@ let lastTop = 0;
 let lastFrame = 0;
 let frameAsked = false;
 let ticker = null;
-const places = new Map(); // chat id → { index, offset }, only when not at the end
 const dismissed = new Set(); // chats whose folder notice was put away
 const openGroups = new WeakSet(); // first block of a run of work that is open
 
@@ -144,6 +143,7 @@ export function segments(blocks, { thinking = true } = {}) {
     if (block.type === 'text') {
       if (block.text && block.text.trim()) out.push({ type: 'text', block });
     } else if (block.type === 'user') out.push({ type: 'said', block });
+    else if (block.type === 'summary') out.push({ type: 'summary', block });
     else if (block.type === 'tool' || (block.type === 'thinking' && thinking && block.text)) {
       const last = out[out.length - 1];
       if (last && last.type === 'work') last.blocks.push(block);
@@ -193,6 +193,19 @@ function saidPart({ block }) {
       if (block.clearer && !clearer.firstChild) clearer.append(clearerEl(block));
       return false;
     },
+    tick() {},
+  };
+}
+
+export const SUMMED_UP = 'Meccha summed up the chat so far';
+
+/** Meccha made room: what stands above is still here to read, and this is what it goes on with. */
+function summaryPart({ block }) {
+  return {
+    type: 'summary',
+    block,
+    el: h('div.summed-up', { role: 'note' }, block.text ? disclosure(SUMMED_UP, () => h('pre.reply-notes.selectable', { dir: 'auto' }, block.text)) : h('span', SUMMED_UP)),
+    update: () => false,
     tick() {},
   };
 }
@@ -255,9 +268,9 @@ function replyView(msg, chat) {
       let more = false;
       list.forEach((part, i) => {
         const last = i === list.length - 1;
-        if (parts[i] && (parts[i].type !== part.type || (part.type === 'said' && parts[i].block !== part.block))) for (const old of parts.splice(i)) old.el.remove();
+        if (parts[i] && (parts[i].type !== part.type || (['said', 'summary'].includes(part.type) && parts[i].block !== part.block))) for (const old of parts.splice(i)) old.el.remove();
         if (!parts[i]) {
-          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : workPart(part.blocks[0], chat.workspace);
+          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : part.type === 'summary' ? summaryPart(part) : workPart(part.blocks[0], chat.workspace);
           body.append(parts[i].el);
         }
         if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last, dt }) || more;
@@ -366,11 +379,13 @@ function* endingEls(msg, chat, last) {
   const denials = (msg.denials || []).filter((d) => !answered.has(d.toolUseId));
   if (denials.length && last) yield denialsEl(denials, chat);
   if (msg.stopped) {
+    // What was asked is in the session, also when nothing of the answer is yet.
+    const kept = msg.blocks.length || chat.sessionId;
     yield h(
       'div.reply-stopped',
       icon('circle-stop', 14),
       h('span', msg.blocks.length ? 'Stopped before it was finished' : 'Stopped before it began'),
-      last ? h('button.btn.quiet.sm', { type: 'button', onclick: () => (msg.blocks.length ? goOn(chat) : tryAgain(msg, chat)) }, msg.blocks.length ? 'Continue' : 'Try again') : null
+      last ? h('button.btn.sm', { type: 'button', onclick: () => (kept ? goOn(chat) : tryAgain(msg, chat)) }, kept ? 'Continue' : 'Try again') : null
     );
   }
   const notes = (msg.notes || []).filter((line) => line && line.trim());
@@ -420,7 +435,7 @@ function failureEl(failure, msg, chat, last) {
       ? h(
           'div.failure-actions',
           known ? h('button.btn.sm', { type: 'button', onclick: () => runAction(known.id, ...(wanted.arg == null ? [] : [wanted.arg])) }, wanted.label || known.title) : null,
-          h('button.btn.sm', { type: 'button', onclick: () => tryAgain(msg, chat) }, 'Try again')
+          msg.blocks.length ? h('button.btn.sm', { type: 'button', onclick: () => goOn(chat) }, 'Continue') : h('button.btn.sm', { type: 'button', onclick: () => tryAgain(msg, chat) }, 'Try again')
         )
       : null
   );
@@ -535,13 +550,10 @@ let placeTimer = null;
 function rememberPlace() {
   clearTimeout(placeTimer);
   if (!shown || !scroller.clientHeight) return;
-  if (following) {
-    places.delete(shown.id);
-    return;
-  }
+  if (following) return void setPlace(shown.id, null);
   const top = scroller.getBoundingClientRect().top;
   const low = firstBelow(top);
-  if (views[low]) places.set(shown.id, { index: low, offset: top - views[low].el.getBoundingClientRect().top });
+  if (views[low]) setPlace(shown.id, { index: low, offset: Math.round(top - views[low].el.getBoundingClientRect().top) });
 }
 
 function onScroll() {
@@ -743,7 +755,7 @@ function show(chat) {
   if (!chat) return;
 
   views = chat.messages.map((msg) => makeView(msg, chat));
-  const place = places.get(chat.id);
+  const place = state.places[chat.id];
   const at = place && views[place.index] ? place.index : views.length - 1;
   following = !place;
 
@@ -930,6 +942,17 @@ export function installTranscript() {
     else show(chat);
   });
   on('message', onMessage);
+  // Messages came in front or behind: the person stays where they were reading.
+  on('joined', ({ chatId, before }) => {
+    if (!shown || shown.id !== chatId) return;
+    rememberPlace();
+    const place = state.places[chatId];
+    if (place) setPlace(chatId, { ...place, index: Math.max(0, place.index + before) });
+    const chat = shown;
+    shown = null; // its place is known, and the views are of the old list
+    show(chat);
+  });
+  window.addEventListener('beforeunload', rememberPlace, { capture: true });
   on('trust', (chatId) => {
     if (shown && shown.id === chatId) drawTrust();
   });
