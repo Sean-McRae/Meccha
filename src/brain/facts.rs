@@ -242,12 +242,20 @@ fn keep_in(open: &Open, path: &Path, mission: &mut Mission, by: &str, task: &str
     let mut lines = Vec::new();
     if !news.is_empty() {
         let (names, moved) = super::change(path, by, |draft| {
-            // Another session may have used a number in the meantime.
+            // Another session may have used a number in the meantime. What has
+            // which number is asked before any is given, and a new one comes
+            // after those that this mission's own facts bring along.
+            let olds: Vec<Option<Entry>> = news.iter().map(|f| draft.brain.at(&f.id).map(|i| draft.brain.entries[i].clone())).collect();
+            let mut top = news.iter().map(|f| super::number(&f.id)).fold(draft.brain.top, u64::max);
             let mut names: HashMap<String, String> = HashMap::new();
-            for fact in &news {
-                let old = draft.brain.at(&fact.id).map(|i| draft.brain.entries[i].clone());
+            for (fact, old) in news.iter().zip(olds) {
                 let same = old.as_ref().is_none_or(|old| old.created == fact.created_at || old.text == fact.text);
-                let id = if same { fact.id.clone() } else { draft.free_id('F') };
+                let id = if same {
+                    fact.id.clone()
+                } else {
+                    top += 1;
+                    format!("F{top}")
+                };
                 let mut entry = entry(fact, &id, old.as_ref().filter(|_| same));
                 if entry.task.is_empty() && old.is_none() {
                     entry.task = task.to_string();
