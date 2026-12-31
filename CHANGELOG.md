@@ -9,6 +9,7 @@ All notable changes to Meccha, newest first.
 - **What it only remembers is checked.** You have the answer at once, see what is being checked, and the same reply ends with "confirmed", what was wrong, or that it could not be checked. What you write meanwhile goes first. Before something is sent or bought, the question to you names what was not checked.
 - **"Every Monday" also holds when the computer was off.** Background missions go on when Meccha is opened again, and what was missed is done once and named as late. If you want, they come back by themselves when you sign in; Meccha asks you once, and `meccha daemon at-login off` takes it back.
 - **No made-up phone number on your page.** A number, mail address, street or opening hour that you did not give and that Meccha did not read anywhere is noticed while it writes. It asks, looks it up, or leaves a gap you can see and tells you what is missing.
+- **It tries first and studies later.** What can be tried without harm is tried at once, and each result shapes the next try.
 - **It does not give up without having looked**, and what was not right twice is not tried a third time from memory.
 - **Where a search does not hold the answer, it looks elsewhere by itself**: source code and issues, forums, papers, encyclopedias and archives.
 - **What it is missing it makes, and uses in the same task.** Meccha writes a skill or a tool server, connects it, calls it, and when it fails reads its own error text and mends it. No restart in between. A server starts under the same question as any command, and one that worked is there again the next time you work in that folder. What you install or add yourself is there for the very next thing you ask.
@@ -83,9 +84,6 @@ All notable changes to Meccha, newest first.
 - **The end of a round reaches the agent at once.** When all that moved stands still, it is told, with how long the round went on and pictures of its last moments, also while it thinks about something else. One word begins the next round with the same order, and an order may be told beforehand to do that by itself. Before, what an order told was heard only at the next look.
 - **Hands keep time on a slow computer.** An order can act "when it is due" by the pace at which pictures really come, where a fixed number of tenths of a second was too late with seven pictures a second. Where things are goes by when the page drew its picture, and an order says when it let something pass or acted too late.
 
-### Agent
-- **It tries first and studies later.** What can be tried without harm is tried at once, and each result shapes the next try.
-
 ### Speed
 - **You can see where the time of each step goes.** With `--verbose` every step says how long the model took to begin, to think and to write, how much it read anew, how many pictures went along and how long the tools took. `/cost` sums it up.
 - **Your words count the moment you send them.** Write while Meccha thinks, writes or works, and it holds at once and goes on with what you said, not only after the step it was in. What it had thought and written so far is not lost: it is handed back to the model, and a half-written file is kept. A thought is lost only where the server does not show it.
@@ -104,6 +102,15 @@ All notable changes to Meccha, newest first.
 
 ### Voice
 - **Windows: what you say is taken down in order.** On a busy machine a short piece of sound could come before an older one. Listing the microphones no longer opens one for a moment.
+
+### Known limits
+- **Games in the browser are still played badly.** On a very slow computer an order given in the middle of a round acts too late about one time in twelve.
+- **One order at a time.** When several agents want to play or work with keys at once, the newest order takes the hands. The one that has to give way is told now, but two cannot play side by side yet.
+- **"Remember by itself" and "Merge what is twice" are off.** They were shown with a stand-in for a model, not yet with real ones.
+- **A page that redraws itself several times a second** can win against the browser: a text may not go in, or a press is not made. Look at the field after typing.
+- **In a game, a button that looks just like the target** and comes up in the moment of a click can still be pressed.
+- **macOS** builds are tested by machines only, not by hand. Working with programs on a Mac is the least proven part. On **Linux with Wayland** working beside you is not proven, and with X11 Meccha's own pointer is not drawn on the desktop.
+- **The installers are not signed yet**, so Windows and macOS warn before the first start.
 
 ## v0.24.0 (2026-12-31)
 
