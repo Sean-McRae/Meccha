@@ -398,7 +398,7 @@ fn the_inbox_shows_cards_for_questions_decisions_and_held_actions() {
     assert!(text.contains("Activity") && text.contains("can I touch Config?"), "{text}");
     // The decision card: votes, rejected options, door, blast radius.
     let card = inbox::plain(&inbox::thread_lines(&s, t2, YOU, &[]).unwrap());
-    for want in ["Q2 Which store?", "1. Postgres — server · hard to undo", "2. SQLite — file  (default)", "adviser 2 (m2): Postgres — scales", "Rejected:", "Postgres — chosen by 1 of 3", "two-way door", "blast radius module", "checkpoint abcdef1234", "[Keep SQLite] [Overrule → Postgres]", "/inbox press m"] {
+    for want in ["Q2 Which store?", "1. Postgres — server · hard to undo", "2. SQLite — file  (Meccha leans to this)", "adviser 2 (m2): Postgres — scales", "Rejected:", "Postgres — chosen by 1 of 3", "two-way door", "blast radius module", "checkpoint abcdef1234", "[Keep SQLite] [Overrule → Postgres]", "/inbox press m"] {
         assert!(card.contains(want), "missing {want:?} in\n{card}");
     }
     // Held: approve and deny, only for you.

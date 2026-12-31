@@ -711,12 +711,6 @@ pub(crate) fn picker_available() -> bool {
     live::on() || !crate::bottom::plain() && std::io::stdin().is_terminal()
 }
 
-/// True when a page one looks around in can be a picker. A program gets the
-/// list, with the lines that act on it.
-pub(crate) fn page_picker() -> bool {
-    picker_available() && !live::on()
-}
-
 fn model_details(model: &crate::provider::ModelInfo) -> String {
     match (model.context_window, model.max_output) {
         (Some(c), Some(m)) => format!(
