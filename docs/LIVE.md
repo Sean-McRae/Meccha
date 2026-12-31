@@ -35,8 +35,8 @@ It never denies because "nobody can be asked": it asks.
 
 ## From Meccha
 
-Every event of `--output-format stream-json` with partial messages (README,
-"Headless"), where `result` ends a turn and not the process, and counts what that
+Every event of `--output-format stream-json` with partial messages
+([Scripting](scripting.md#input-and-output)), where `result` ends a turn and not the process, and counts what that
 turn used; one that was stopped is no error. And:
 
 | Line | Meaning |
