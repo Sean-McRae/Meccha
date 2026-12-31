@@ -5,6 +5,7 @@
 //! is still the act the person said yes to. Anything else is asked anew.
 
 use super::{same_act, HeldAction, ALLOWED};
+use crate::permissions::acts::sending::Sending;
 use crate::provider::{Block, Message};
 use crate::tools::browser;
 use serde_json::{Map, Value};
@@ -62,13 +63,23 @@ fn steps(tool: &str, input: &Value) -> Vec<(String, Map<String, Value>)> {
 }
 
 /// What the thing at `place` is called: by the page, or by the words the
-/// call names it with. None for a number nothing is known of.
-fn called(place: Option<&Value>, seen: &Value) -> Option<String> {
+/// call names it with, and what it stands with if others are called so. None
+/// for a number nothing is known of.
+fn called(place: Option<&Value>, seen: &Value) -> Option<(String, String)> {
     let place = place.filter(|p| !p.is_null())?;
     let said = place.as_str().map_or_else(|| place.to_string(), str::to_string);
     let name = seen.get("names").and_then(|n| n.get(&said)).and_then(Value::as_str);
     let name = name.or_else(|| (!place.is_number() && crate::pilot::aim::as_index(place).is_none()).then_some(said.as_str()))?;
-    Some(name.trim().to_lowercase())
+    let of = seen.get("of").and_then(|of| of.get(&said)).and_then(Value::as_str).unwrap_or_default();
+    Some((name.trim().to_lowercase(), of.trim().to_lowercase()))
+}
+
+/// Whether the same words go out, and to nobody who was not to get them.
+fn same_sent(then: &Value, now: &Value) -> bool {
+    let sent = |seen: &Value| seen.get("sends").and_then(|s| serde_json::from_value::<Vec<Sending>>(s.clone()).ok()).unwrap_or_default();
+    let words = |s: &Sending| s.what.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    let had = sent(then);
+    sent(now).iter().all(|s| had.iter().any(|h| s.within(h, true) && words(s) == words(h)))
 }
 
 /// The same steps with the same words, wherever on the page they act.
@@ -93,14 +104,15 @@ fn like(held: &HeldAction, input: &Value, now: &Stood) -> bool {
     sites(&held.seen) == sites(&now.seen) && same_steps(&held.tool, &held.input, input)
 }
 
-/// Whether it is that act: what it points at has the name it had.
+/// Whether it is that act: what it points at has the name it had, in the row
+/// it had it in, and what it sends is the same.
 fn same_deed(held: &HeldAction, input: &Value, now: &Stood) -> bool {
     if !on_screen(&held.tool) {
         return true;
     }
     let (then, new) = (steps(&held.tool, &held.input), steps(&held.tool, input));
     let name = |step: &Map<String, Value>, ways: &[&str], seen: &Value| ways.iter().find_map(|way| called(step.get(*way), seen));
-    then.len() == new.len() && then.iter().zip(&new).all(|((_, a), (_, b))| POINTS.iter().all(|ways| name(a, ways, &held.seen) == name(b, ways, &now.seen)))
+    same_sent(&held.seen, &now.seen) && then.len() == new.len() && then.iter().zip(&new).all(|((_, a), (_, b))| POINTS.iter().all(|ways| name(a, ways, &held.seen) == name(b, ways, &now.seen)))
 }
 
 /// Whether the agent has to look before it acts on the yes to `held`.
@@ -258,6 +270,17 @@ mod tests {
         assert!(!is(&click(12), &page("bank.example", json!({}))), "nothing is known of it now");
         assert!(!is(&click(12), &page("bank.example.evil.example", json!({"12": "Pay 40 to Ada"}))), "another site");
         assert!(look_first(&send, &click(12), &page("bank.example", json!({"12": "Pay 40 to Ada"}))), "never without a look");
+        // Of several with that name it is the one of its row.
+        let accept = held("Browser", json!({"action": "click", "index": 4}), json!({"sites": ["shop.example"], "names": {"4": "Accept"}, "of": {"4": "Request 39"}}));
+        let row = |i: &str, of: &str| Stood { seen: json!({"sites": ["shop.example"], "names": {i: "Accept"}, "of": {i: of}}), rests: String::new() };
+        assert!(same_deed(&accept, &click(6), &row("6", "Request 39")) && !same_deed(&accept, &click(4), &row("4", "Request 40")));
+        assert!(!same_deed(&accept, &click(4), &page("shop.example", json!({"4": "Accept"}))), "it cannot be told which");
+        // The same words, and nobody else gets them.
+        let mail = |to: &str, what: &str| json!({"sites": ["mail.example"], "names": {"9": "Send"}, "sends": [{"place": "mail.example", "to": to, "what": what}]});
+        let sent = held("Browser", json!({"action": "click", "index": 9}), mail("Anna, Bob", "At one?"));
+        let goes = |seen: Value| same_deed(&sent, &click(9), &Stood { seen, rests: String::new() });
+        assert!(goes(mail("Bob, Anna", "At  one?")) && goes(mail("Anna", "At one?")));
+        assert!(!goes(mail("Anna, Eve", "At one?")) && !goes(mail("Anna", "At two?")));
         let typed = held("Browser", json!({"action": "input", "index": 3, "text": "40"}), json!({"sites": ["bank.example"], "names": {"3": "Amount"}}));
         assert!(!like(&typed, &json!({"action": "input", "index": 3, "text": "400"}), &page("bank.example", json!({"3": "Amount"}))));
         let post = held("Browser", json!({"action": "fetch", "url": "https://api.example/x", "method": "POST"}), json!({"sites": ["api.example"]}));

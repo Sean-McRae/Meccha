@@ -13,6 +13,8 @@ use crate::browser::dom::selector_map::DomState;
 use crate::browser::input::press::{self, Gate, How, Press, Under};
 use crate::browser::session::{BrowserInstance, Page};
 use crate::browser::{DaemonState, IndexSource};
+use crate::permissions::acts::sending::{put_pieces, typed_beside};
+use crate::permissions::acts::whom::shown;
 use crate::permissions::acts::{agreed, agrees, entered, own_machine, pressed, said, sending, sends_nothing, Sending, POSTS};
 use crate::tools::browser::{site_of, Call};
 use serde_json::{json, Value};
@@ -88,6 +90,13 @@ pub struct Pressed {
     inner: bool,
     /// Into a field.
     field: bool,
+    /// What it stands with, what tells it from others like it, and whether
+    /// there are any.
+    beside: Vec<String>,
+    row: String,
+    among: bool,
+    /// The number of its step, counted from 0, where the call has steps.
+    step: Option<usize>,
 }
 
 /// What a call presses, and whether it does nothing beside writing and
@@ -105,7 +114,19 @@ impl Judged {
         self.presses.iter().flat_map(|p| &p.effects).for_each(|e| if !effects.contains(e) { effects.push(e) });
         let mut sends: Vec<&Sending> = Vec::new();
         self.presses.iter().filter_map(|p| p.sends.as_ref()).for_each(|s| if !sends.contains(&s) { sends.push(s) });
-        let names: serde_json::Map<String, Value> = self.presses.iter().filter(|p| !p.guess && !p.name.is_empty() && !p.at.is_empty()).map(|p| (p.at.clone(), json!(p.name))).collect();
+        // What it is called, and what it stands with if others are called so.
+        let (mut names, mut of) = (serde_json::Map::new(), serde_json::Map::new());
+        for p in self.presses.iter().filter(|p| !p.guess && !p.name.is_empty() && !p.at.is_empty()) {
+            names.insert(p.at.clone(), json!(p.name));
+            if p.row.is_empty() { of.remove(&p.at) } else { of.insert(p.at.clone(), json!(p.row)) };
+        }
+        let steps: Vec<Value> = self.presses.iter().filter(|p| !p.effects.is_empty()).filter_map(|p| {
+            let mut step = json!({"at": p.step?, "acts": p.effects});
+            if !p.at.is_empty() {
+                step["key"] = json!(p.at);
+            }
+            Some(step)
+        }).collect();
         if !effects.is_empty() {
             page.insert("acts".into(), json!(effects));
         }
@@ -117,6 +138,12 @@ impl Judged {
         }
         if !names.is_empty() {
             page.insert("names".into(), Value::Object(names));
+        }
+        if !of.is_empty() {
+            page.insert("of".into(), Value::Object(of));
+        }
+        if !steps.is_empty() {
+            page.insert("steps".into(), Value::Array(steps));
         }
         if self.presses.iter().any(|p| p.unnamed) {
             page.insert("unnamed".into(), json!(true));
@@ -158,18 +185,20 @@ fn told(how: How, u: &Under, does: &str, inner: bool, site: &str, wrote: &[(Stri
     let mut all = effects(how, u, inner);
     all.extend(said(does).filter(|_| !does.trim().is_empty()).map(|e| (e, String::new())));
     let mut fields = u.fields.clone();
+    typed_beside(&mut fields, &u.pieces);
     for (name, text) in wrote {
         match fields.iter_mut().find(|(n, _)| n == name) {
             Some(had) => had.1 = text.clone(),
             None => fields.push((name.clone(), text.clone())),
         }
     }
+    put_pieces(&mut fields, &u.pieces);
     let first = all.iter().map(|(_, name)| name.as_str()).find(|n| !n.is_empty());
     let name = first.or(u.names.first().map(|(_, n)| n.as_str())).unwrap_or("").to_string();
     let sends = all.iter().find(|(e, _)| *e == POSTS).map(|(_, by)| sending(if by.is_empty() { does } else { by }, site, &u.title, &pairs(&u.near), &fields));
     let mut kinds: Vec<&'static str> = Vec::new();
     all.iter().for_each(|(e, _)| if !kinds.contains(e) { kinds.push(*e) });
-    Pressed { how: Some(how), name, effects: kinds, sends, does: does.to_string(), unnamed: u.unknown, inner, field: u.field.is_some(), ..Pressed::default() }
+    Pressed { how: Some(how), name, effects: kinds, sends, does: does.to_string(), unnamed: u.unknown, inner, field: u.field.is_some(), beside: u.beside.clone(), row: u.row.clone(), among: u.among, ..Pressed::default() }
 }
 
 /// What a script presses and sends: the controls its words lead to, or else
@@ -210,7 +239,9 @@ fn scripted(code: &str, u: Option<&Under>, does: &str, site: &str) -> Option<Pre
     if p.effects.contains(&POSTS) {
         // It goes where the script says, which need not be this site.
         let to = press::sent_to(code).iter().filter_map(|url| site_of(url)).find(|to| to != site && !own_machine(to));
-        let fields = u.map(|u| u.fields.clone()).unwrap_or_default();
+        let (mut fields, pieces) = u.map(|u| (u.fields.clone(), u.pieces.as_slice())).unwrap_or_default();
+        typed_beside(&mut fields, pieces);
+        put_pieces(&mut fields, pieces);
         p.sends = Some(sending("", to.as_deref().unwrap_or(site), &here.title, &[], &fields));
     }
     Some(p)
@@ -411,6 +442,15 @@ fn typed(c: &Call) -> Typed {
     out
 }
 
+/// The steps of a call, each with the number of the one it stands in.
+fn numbered(call: &Call) -> Vec<(Option<usize>, Call)> {
+    let steps = call.params.get("steps").and_then(Value::as_array).filter(|_| matches!(call.action.as_str(), "batch" | "play"));
+    match steps.and_then(|s| s.iter().map(|s| crate::tools::browser::parse_call(s).ok()).collect::<Option<Vec<_>>>()) {
+        Some(steps) => steps.iter().enumerate().flat_map(|(n, s)| steps_of(s).into_iter().map(move |c| (Some(n), c))).collect(),
+        None => steps_of(call).into_iter().map(|c| (None, c)).collect(),
+    }
+}
+
 /// Where the keyboard is, as far as the steps so far say.
 enum Focus {
     AsItIs,
@@ -427,7 +467,7 @@ pub async fn judge(known: &Known, eye: Option<&Eye>, call: &Call, here: Option<S
     let (mut acted, mut changed) = (false, false);
     let mut focus = Focus::AsItIs;
     let mut wrote: Vec<(String, String)> = Vec::new();
-    for c in steps_of(call) {
+    for (step, c) in numbered(call) {
         let kind = does(&c.action);
         if kind == Some(Does::Looks) {
             continue;
@@ -600,6 +640,7 @@ pub async fn judge(known: &Known, eye: Option<&Eye>, call: &Call, here: Option<S
             }
         }
         for p in &mut out.presses[had..] {
+            p.step = step;
             if p.effects.contains(&POSTS) && p.sends.is_none() {
                 p.sends = Some(sending(&word, &place, "", &[], &wrote));
             }
@@ -646,6 +687,16 @@ fn known_by(name: &str) -> String {
     kept.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether what has the same name stands in another place than what was
+/// judged: another row, or most of what is written around it is new.
+fn elsewhere(was: &Pressed, now: &Pressed) -> bool {
+    // A clock runs on.
+    let clock = |t: &str| t.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b':' && w[2].is_ascii_digit());
+    let kept: Vec<&String> = was.beside.iter().filter(|t| !clock(t)).collect();
+    let lost = kept.iter().filter(|t| !now.beside.contains(t)).count();
+    if was.among || now.among { lost > 0 } else { lost * 2 > kept.len() }
+}
+
 const LOOK: &str = "Look at the page as it is now and decide";
 
 impl Guard {
@@ -684,6 +735,11 @@ impl Guard {
                 let is = if now.name.is_empty() { "something without a name".to_string() } else { format!("\"{}\"", now.name) };
                 return Err(format!("what is there now is {is}, not \"{}\" as when this was allowed. {LOOK}", had.name));
             }
+            if !(had.effects.is_empty() && now.effects.is_empty()) && elsewhere(had, &now) {
+                let of = |p: &Pressed| if p.row.is_empty() { format!("\"{}\"", p.name) } else { format!("\"{}\" ({})", p.name, p.row) };
+                let is = if of(had) == of(&now) { format!("what is written beside {} has changed since this was allowed", of(&now)) } else { format!("what is there now is {}, not {} as when this was allowed", of(&now), of(had)) };
+                return Err(format!("{is}. {LOOK}"));
+            }
         }
         if now.unnamed && now.effects.is_empty() && was().all(|w| w.does.trim().is_empty()) {
             if p.how == How::Script {
@@ -699,9 +755,8 @@ impl Guard {
         };
         // The same button may send to somebody else by now.
         let goes = |w: &Pressed| match (&w.sends, &now.sends) {
-            (Some(a), Some(b)) if a.to.is_empty() && b.to.is_empty() => !w.first || known_by(&a.title) == known_by(&b.title),
-            (Some(a), Some(b)) => !a.to.is_empty() && !b.to.is_empty() && (a.to.contains(&b.to) || b.to.contains(&a.to)),
-            _ => true,
+            (Some(had), Some(now)) => now.within(had, w.first),
+            (had, now) => had.is_none() && now.is_none(),
         };
         let asked = |e: &str| self.was.iter().all(|look| look.presses.iter().filter(same).any(|w| w.effects.contains(&e) && (e != POSTS || goes(w))));
         let new: Vec<&str> = now.effects.iter().copied().filter(|e| !asked(e)).collect();
@@ -717,7 +772,7 @@ impl Guard {
             return Ok(());
         }
         let what = if now.name.is_empty() { "this".to_string() } else { format!("\"{}\"", now.name) };
-        let whom = now.sends.as_ref().filter(|s| new.contains(&POSTS) && !s.to.is_empty()).map(|s| format!(" (to {})", s.to)).unwrap_or_default();
+        let whom = now.sends.as_ref().filter(|s| new.contains(&POSTS) && !s.to.is_empty()).map(|s| format!(" (to {})", shown(&s.to))).unwrap_or_default();
         Err(format!("{what} {}{whom}, and the person was not asked about that. {LOOK}; if it is right, make it a call of its own: then they are asked", new.join(" and ")))
     }
 }

@@ -13,7 +13,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::cursor;
-use crate::input::heard::{Heard, UNANSWERED};
+use crate::input::heard::{self, Heard, UNANSWERED};
 use crate::input::{mouse::TargetArgs, num::PyNum, reach::reach};
 use crate::net;
 use crate::net::downloads::{DownloadSignal, FileDownloaded};
@@ -556,13 +556,32 @@ async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<Place> {
     }
 }
 
+/// How long one that the page keeps drawing anew is followed.
+const FOLLOWED: Duration = Duration::from_millis(1_500);
+
+/// [`ready`] for what is meant, also where the page has drawn it anew: then
+/// `node` is the new one, beside the same texts.
+async fn ready_or_next(s: &CdpSession, node: &mut EnhancedNode, heard: &Option<Heard>, until: Instant) -> BuResult<Place> {
+    loop {
+        let left = match ready(s, node).await {
+            Err(e) if e.message().contains(LEFT) => e,
+            other => return other,
+        };
+        let next = match heard {
+            Some(h) if Instant::now() < until => h.next().await,
+            _ => None,
+        };
+        node.backend_node_id = next.ok_or(left)?;
+    }
+}
+
 /// browser-use: DefaultActionWatchdog._click_element_node_impl
 pub async fn click_element_node_impl(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<Option<Map<String, Value>>> {
     let r = click_element_inner(ctx, node).await;
     match r {
         Err(e @ BuError::Browser { .. }) => Err(e),
         // Nothing is wrong with the element: it was not to be pressed.
-        Err(e) if crate::input::press::is_refused(e.message()) => {
+        Err(e) if crate::input::press::is_refused(e.message()) || heard::has_moved(e.message()) => {
             let why = e.message().trim_start_matches("Failed to click element: ").to_string();
             Err(BuError::browser_ltm(why.clone(), why))
         }
@@ -605,20 +624,22 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
     let s = session_for_node(ctx, node).await?;
     let backend = node.backend_node_id;
     let is_toggle = tag == "input" && (ty == "checkbox" || ty == "radio");
-    let mut pre_checked: Option<Value> = None;
-    let mut checkbox_oid: Option<String> = None;
-    if is_toggle && backend != 0 {
-        if let Ok(Some(oid)) = s.resolve_node(backend).await {
-            if let Ok(v) = s.call_value(&oid, CHECKED_JS, &[]).await {
-                pre_checked = Some(v);
-            }
-            checkbox_oid = Some(oid);
+    // What is meant, before the page can move on.
+    let was = ctx.state.ext::<heard::Meant>().take(backend);
+    let heard = Heard::node(&s.cdp, &ctx.instance, &s.session_id, backend, was, false, false).await;
+    let still = || async {
+        match &heard {
+            Some(h) => h.still("pressed").await.map_err(|why| BuError::browser_ltm(why.clone(), why)),
+            None => Ok(()),
         }
-    }
+    };
     let force = FORCE.try_with(|f| *f).unwrap_or(false);
-    let mut at = if force { None } else { Some(ready(&s, node).await?) };
+    let mut node = node.clone();
+    let until = Instant::now() + FOLLOWED;
+    let mut at = if force { None } else { Some(ready_or_next(&s, &mut node, &heard, until).await?) };
     // One that never holds still is pressed where it was last.
-    for _ in 0..4 {
+    let mut moved = 0;
+    while moved < 4 {
         let Some(p) = &at else {
             cursor::approach_node(ctx, &s, backend).await;
             break;
@@ -629,11 +650,26 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         sleep(FRAME).await;
         match still_there(&s, p).await {
             Still::There => break,
-            Still::Moved => at = Some(ready(&s, node).await?),
-            Still::Left => return Err(BuError::browser_ltm(LEFT.to_string(), LEFT.to_string())),
+            Still::Moved => {
+                moved += 1;
+                at = Some(ready(&s, &node).await?);
+            }
+            Still::Left => at = Some(ready_or_next(&s, &mut node, &heard, until).await?),
         }
     }
-    let Some(Place { x: cx, y: cy, oid, .. }) = at else {
+    let backend = node.backend_node_id;
+    let mut pre_checked: Option<Value> = None;
+    let mut checkbox_oid: Option<String> = None;
+    if is_toggle && backend != 0 {
+        if let Ok(Some(oid)) = s.resolve_node(backend).await {
+            if let Ok(v) = s.call_value(&oid, CHECKED_JS, &[]).await {
+                pre_checked = Some(v);
+            }
+            checkbox_oid = Some(oid);
+        }
+    }
+    still().await?;
+    let Some(Place { x: cx, y: cy, .. }) = at else {
         // Asked for: a click by script, which nothing on top can stop.
         return match js_click(&s, backend, "Failed to find DOM element based on backendNodeId, maybe page content changed?").await {
             Ok(()) => Ok(None),
@@ -653,14 +689,14 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
     }
     let result: BuResult<Option<Map<String, Value>>> = async {
-        let heard = Heard::on(&s.cdp, &s.session_id, &oid).await;
         let event = |kind: &str| json!({"type": kind, "x": cx, "y": cy, "button": "left", "clickCount": 1});
         let held = Duration::from_secs_f64(FRAME);
         let done = s.cdp.press_and_release(event("mousePressed"), event("mouseReleased"), held, &s.session_id, Duration::from_secs(5)).await?;
-        let answered = match heard {
-            Some(h) => h.taken(done).await.map_err(|why| BuError::browser_ltm(why.clone(), why))?,
-            None => done,
+        let (answered, row) = match heard {
+            Some(h) => h.taken(done).await.map(|t| (!t.unanswered, t.row)).map_err(|why| BuError::browser_ltm(why.clone(), why))?,
+            None => (done, String::new()),
         };
+        ctx.state.ext::<heard::Meant>().pressed(&row);
         if let (true, Some(pre), Some(oid)) = (is_toggle, pre_checked.as_ref().filter(|v| !v.is_null()), checkbox_oid.as_deref()) {
             let verify: BuResult<Value> = async {
                 // One that takes a moment is waited for, never clicked again:

@@ -95,7 +95,11 @@ struct Shop {
 
 impl Shop {
     async fn open(may_work: bool) -> Option<Shop> {
-        let a = Agent::away(&[("/", SHOP)]).await?;
+        Shop::with(SHOP, may_work).await
+    }
+
+    async fn with(page: &'static str, may_work: bool) -> Option<Shop> {
+        let a = Agent::away(&[("/", page)]).await?;
         let engine = Arc::new(PermissionEngine::new("/w".into(), vec![], crate::config::PermissionMode::Default, true, &Default::default(), &[], &[]));
         let s = Shop { a, engine };
         if may_work {
@@ -243,6 +247,87 @@ async fn nothing_is_pressed_that_nobody_was_asked_about() {
         assert!(!r.is_error, "{call}: {}", r.output);
         assert!(s.done().await.contains(want), "{call}: {}", r.output);
     }
+    s.a.stop().await;
+}
+
+const MAIL: &str = "<title>Write</title><div><b>To</b> <span id=chips></span><input aria-label=To id=to></div><div><input aria-label=Cc id=cc></div>\
+<div><input name=bcc id=bcc></div><div><textarea aria-label=Text>At one?</textarea></div><button id=send onclick=\"(window.done||=[]).push('sent')\">Send</button>\
+<script>function chip(n,a){const s=document.createElement('span');s.textContent=n;if(a)s.title=a;const b=document.createElement('button');b.textContent='x';s.append(b);chips.append(s)}\
+function set(t,c,b,l){to.value=t;cc.value=c;bcc.value=b;chips.textContent='';for(const [n,a] of l||[])chip(n,a)}</script>";
+
+/// Between the yes and the press somebody is put to those who get it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_gets_it_who_was_not_among_those_that_were_allowed() {
+    let Some(s) = Shop::with(MAIL, true).await else { return };
+    let mut wrong = Vec::new();
+    for (had, now, same) in [
+        ("set('Anna','','')", "set('Anna','','')", true),
+        ("set('anna@x.example, bob@x.example','','')", "set('Bob@x.example','','')", true),
+        ("set('Anna, Bob','','')", "set('Anna','Bob','')", true),
+        ("set('','','',[['Anna','anna@x.example'],['Bob','bob@x.example']])", "set('','','',[['Bob','bob@x.example']])", true),
+        ("set('anna@x.example','','')", "set('','','',[['Anna','anna@x.example']])", true),
+        ("set('Anna','','')", "set('Anna, Eve','','')", false),
+        ("set('Anna','','')", "set('Annabel','','')", false),
+        ("set('Anna','','')", "set('Anna','Eve','')", false),
+        ("set('Anna','','')", "set('Anna','','Eve')", false),
+        ("set('Anna','','')", "set('Anna','','Eve');bcc.style.display='none'", false),
+        ("set('#team','','')", "set('#team-leads','','')", false),
+        ("set('','','',[['Anna','anna@x.example']])", "set('','','',[['Anna','anna@x.example'],['Eve','eve@x.example']])", false),
+        ("set('','','',[['Anna','anna@x.example']])", "set('','','',[['Anna','anna@y.example']])", false),
+        ("set('','','',[['Smith, Anna']])", "set('','','',[['Anna']])", false),
+    ] {
+        for call in [json!({"action": "click", "target": "Send"}), json!({"action": "js", "code": "document.querySelector('#send').click()"}), json!({"action": "fill", "fields": {"Text": "At two?"}, "submit": "Send"})] {
+            s.page("bcc.style.display=''").await;
+            s.page(had).await;
+            s.done().await;
+            let (page, free) = s.judge(&call);
+            s.page(now).await;
+            let r = s.run(&call).await;
+            let sent = s.done().await.contains("sent");
+            if free || sent != same || !same && !press::is_refused(&r.output) {
+                wrong.push(format!("{call}, {had} then {now}: sent {sent}, asked {page}: {}", r.output));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    // The question names all of them, and the yes is for them.
+    let call = json!({"action": "click", "target": "Send"});
+    s.page("set('carl@x.example','','Eve',[['Smith, Anna','anna@x.example']])").await;
+    let (page, _) = s.judge(&call);
+    assert_eq!(page["sends"][0]["to"], "carl@x.example, Eve, \"Smith, Anna\" <anna@x.example>", "{page}");
+    s.a.stop().await;
+}
+
+const FILES: &str = "<title>Files</title><p>March <button>Delete</button></p><p>April <button>Delete</button></p><textarea aria-label=Text></textarea><button>Send</button>";
+
+/// Whoever is asked can be told which step does what, to which of several,
+/// and reads all that is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_tells_the_step_the_row_and_the_whole_text() {
+    let Some(s) = Shop::with(FILES, true).await else { return };
+    let batch = json!({"action": "batch", "steps": [{"action": "input", "target": "Text", "text": "hi"}, {"action": "click", "target": "Delete April"}, {"action": "click", "target": "Send"}]});
+    let (page, _) = s.judge(&batch);
+    assert!(page["names"]["Delete April"] == "Delete" && page["of"] == json!({"Delete April": "April"}), "{page}");
+    assert_eq!(page["steps"], json!([{"at": 1, "key": "Delete April", "acts": [DELETES]}, {"at": 2, "key": "Send", "acts": [POSTS]}]), "{page}");
+    assert_eq!(page["acts"], json!([DELETES, POSTS]), "{page}");
+    // Of one alone nothing more is said.
+    let send = json!({"action": "click", "target": "Send"});
+    let (page, _) = s.judge(&send);
+    assert!(page.get("of").is_none() && page.get("steps").is_none(), "{page}");
+    // Long, in lines, with characters of two units each.
+    let write = async |code: &str| {
+        s.page(&format!("document.querySelector('textarea').value = {code}; 1")).await;
+        // One look serves whoever asks at once.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    write("'First\\n' + '\u{1f600}'.repeat(50000) + '\\nlast'").await;
+    let (page, _) = s.judge(&send);
+    let what = page["sends"][0]["what"].as_str().unwrap_or_default().to_string();
+    assert!(what.starts_with("First\n\u{1f600}") && what.ends_with("\nlast") && what.chars().count() == 50_011 && page["sends"][0].get("cut").is_none(), "{} characters", what.chars().count());
+    write("'\u{1f600}'.repeat(200000)").await;
+    let (page, _) = s.judge(&send);
+    let what = page["sends"][0]["what"].as_str().unwrap_or_default().to_string();
+    assert!(what.chars().count() == 100_000 && what.chars().all(|c| c == '\u{1f600}') && page["sends"][0]["cut"] == true, "{} characters", what.chars().count());
     s.a.stop().await;
 }
 
