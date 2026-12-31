@@ -88,11 +88,14 @@ jobs:
           # out of what it hears, as it should.
           pactl load-module module-null-sink sink_name=booth
           pactl load-module module-null-sink sink_name=room
-          pactl load-module module-loopback source=booth.monitor sink=room latency_msec=20
           pactl set-default-sink booth
           pactl load-module module-remap-source master=room.monitor source_name=speaker_booth
           export MECCHA_TALK_MOUTH=room
           pactl set-default-source speaker_booth
+          # Last, and nailed down: when the default changes the sound server
+          # moves what was on the old one, and the room would hear itself.
+          pactl load-module module-loopback source=booth.monitor sink=room latency_msec=20 source_dont_move=true sink_dont_move=true
+          pactl list short source-outputs; pactl list short sink-inputs; pactl list short sources
           timeout -k 10 600 cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
           timeout -k 10 600 cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture || failed=1
           timeout -k 10 600 cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture || failed=1
