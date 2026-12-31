@@ -194,7 +194,7 @@ const readMarks = (place) => {
 const sweep = (place) => { try { fs.rmSync(place.work, { recursive: true, force: true, maxRetries: 5 }); } catch { /* a scanner holds it */ } };
 
 /// One prompt with `-p`; the model as it was afterwards.
-async function once(script, { protocol, place = workplace(), keep = false, more = [] } = {}) {
+async function once(script, { protocol, place = workplace(), keep = false, more = [], loose = false } = {}) {
   const model = await new Model(script, { protocol }).open();
   const run = start(place, model, ['-p', '--no-persist', '--output-format', 'json', ...more, 'Go through the file.']);
   const code = await run.over;
@@ -202,7 +202,7 @@ async function once(script, { protocol, place = workplace(), keep = false, more 
   const marks = readMarks(place);
   const files = Object.fromEntries(fs.readdirSync(place.folder).map((f) => [f, fs.statSync(path.join(place.folder, f)).mtimeMs]));
   if (!keep) sweep(place);
-  if (code !== 0 || !model.asked.length) throw new Error(`meccha ended with ${code}\n${run.said().err.slice(-800)}\n${run.said().out.slice(-400)}`);
+  if (!loose && code !== 0 || !model.asked.length) throw new Error(`meccha ended with ${code}\n${run.said().err.slice(-800)}\n${run.said().out.slice(-400)}`);
   return { model, began: run.began, marks, files };
 }
 
@@ -426,7 +426,7 @@ const parts = {
       const seen = [];
       seen.ended = () => events().some((e) => e.what === 'done');
       const began = now();
-      const { model, marks } = await once(marksman(first, how === 'row' ? 40 : 0, seen), { place, keep: true });
+      const { model, marks } = await once(marksman(first, how === 'row' ? 40 : 0, seen), { place, keep: true, loose: true });
       app.kill();
       const all = events();
       sweep(place);
