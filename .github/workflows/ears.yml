@@ -217,7 +217,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           key: ears
-          cache-directories: ~/Library/Application Support/meccha/voice
+          # "?" is the space: the list is split at each one.
+          cache-directories: ~/Library/Application?Support/meccha/voice
           cache-on-failure: true
       - run: cargo test --locked -p meccha-ears --no-run
       - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
