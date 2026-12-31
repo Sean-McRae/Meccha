@@ -1143,11 +1143,18 @@ impl Hands {
         Err(format!("at {x}, {y} it no longer looks as in picture {number}. So this step was not done: look and decide"))
     }
 
-    /// The model knows how things stand now.
-    fn told(&mut self, session: &str) {
-        if let Ok(all) = self.desk.windows() {
-            self.session(session).met = all.iter().map(|w| w.id).collect();
-        }
+    /// The model knows how things stand now, once it reads this: what came up
+    /// that nothing has told it of.
+    #[must_use]
+    fn told(&mut self, session: &str) -> String {
+        let Ok(all) = self.windows(session) else { return String::new() };
+        let met = std::mem::replace(&mut self.session(session).met, all.iter().map(|w| w.id).collect());
+        let new = all.iter().filter(|w| !met.is_empty() && !w.popup && !w.shell && !met.contains(&w.id));
+        new.map(|w| self.came(session, w)).collect()
+    }
+
+    fn came(&mut self, session: &str, w: &Window) -> String {
+        format!("New window: {}{}\n", self.label(session, w), if w.front { ", in front" } else { "" })
     }
 
     /// Make a window ready to be worked in: beside the person it stays where it
@@ -2242,7 +2249,8 @@ impl Hands {
             if let Some(w) = hit {
                 self.session(&session).window = Some(w.id);
                 if !self.session(&session).met.is_empty() {
-                    self.told(&session);
+                    // All that this program shows was asked for.
+                    self.session(&session).met.extend(all.iter().filter(|o| o.pid == w.pid).map(|o| o.id));
                 }
                 run.opened.push(w.pid);
                 run.window = w.id;
@@ -2772,10 +2780,12 @@ impl Hands {
     fn news(&mut self, run: &mut Run, input: &Value, before: &Before) -> Result<(String, Option<Window>)> {
         let session = run.ask.session.clone();
         let all = self.windows(&session)?;
+        // What comes up from here on is for the next time.
+        self.session(&session).met = all.iter().map(|w| w.id).collect();
         let mut out = String::new();
         for w in all.iter().filter(|w| !w.popup && !w.shell) {
             match before.windows.iter().find(|o| o.id == w.id) {
-                None => out.push_str(&format!("New window: {}{}\n", self.label(&session, w), if w.front { ", in front" } else { "" })),
+                None => out.push_str(&self.came(&session, w)),
                 Some(o) if o.title != w.title => out.push_str(&format!("Window title now: {}\n", self.label(&session, w))),
                 _ => {}
             }
@@ -2954,8 +2964,7 @@ impl Hands {
         match act.as_str() {
             "state" | "find" => {
                 let done = if act == "state" { self.state(run, &input) } else { self.find(run, &input) };
-                self.told(&session);
-                return done.map_or_else(bad, fine);
+                return done.map_or_else(bad, |text| fine(and(text, &self.told(&session))));
             }
             "clipboard" if only_looks(&input) => return self.put(run, &input).map_or_else(bad, fine),
             "cursor" => {
@@ -2981,10 +2990,11 @@ impl Hands {
             "screenshot" | "watch" => {
                 return match if act == "watch" { self.film(run, &input) } else { self.screenshot(run, &input) } {
                     Ok((text, picture)) => {
-                        self.told(&session);
+                        let new = self.told(&session);
                         let shown = Shown { what: what.clone(), picture, ..Shown::default() };
                         run.watch.shown(&shown);
-                        Reply { shown, ..fine(with_notes(text, &mut run.notes)) }
+                        let text = with_notes(text, &mut run.notes);
+                        Reply { shown, ..fine(and(text, &new)) }
                     }
                     Err(e) => bad(e),
                 };
@@ -3011,11 +3021,14 @@ impl Hands {
             }
         }
         let mut before = Before { view: self.session(&session).view.clone(), ..Before::default() };
-        before.windows = match self.windows(&session) {
+        let all = match self.windows(&session) {
             Ok(w) => w,
             Err(e) => return bad(e),
         };
-        if let Some(w) = if brief { None } else { self.current_of(&session, &before.windows.clone()).ok() } {
+        // One that came up since the last answer is new to the model.
+        let met = &self.session(&session).met;
+        before.windows = all.iter().filter(|w| met.is_empty() || met.contains(&w.id)).cloned().collect();
+        if let Some(w) = if brief { None } else { self.current_of(&session, &all).ok() } {
             before.window = Some(w.id);
             before.glimpse = self.glance(&w);
             run.glimpse = Some((w.id, before.glimpse.clone()));
@@ -3055,9 +3068,9 @@ impl Hands {
                 "state" => self.state(run, step),
                 "find" => self.find(run, step),
                 "wait" => self.wait(run, step).inspect(|_| {
-                    // It named what it goes on with.
+                    // It named what it goes on with; the news tell of it.
                     if ["text", "window"].iter().any(|k| get(step, &[k]).is_some()) {
-                        self.told(&session);
+                        let _ = self.told(&session);
                     }
                 }),
                 "clipboard" if only_looks(step) => self.put(run, step),
@@ -3098,8 +3111,10 @@ impl Hands {
         self.desk.release();
         let mut text = told.join("\n");
         text.push('\n');
-        // Stopped, taken over, or nothing was done: nothing to look for.
-        if failed.as_deref().is_some_and(|e| e == STOPPED || e.starts_with("the person took over") || told.len() == 1 && run.pointer.is_none() && act != "wait" && !run.surprised) {
+        let waited = steps.get(i.min(steps.len() - 1)).is_some_and(|s| action(s) == "wait");
+        // Stopped, taken over, or nothing was done: nothing to look for. Who
+        // waited in vain has to see why.
+        if failed.as_deref().is_some_and(|e| e == STOPPED || e.starts_with("the person took over") || told.len() == 1 && run.pointer.is_none() && !waited && !run.surprised) {
             return Reply { error: true, ..fine(text) };
         }
         if brief && !run.surprised {
@@ -3115,7 +3130,7 @@ impl Hands {
         if acts || act == "wait" {
             let w = self.current(&session).ok();
             // A list that ends with a wait is over when that is.
-            if acts && !(failed.is_none() && steps.len() > 1 && steps.last().is_some_and(|s| action(s) == "wait")) {
+            if acts && !waited {
                 match self.settle(run, w.as_ref(), PATIENCE) {
                     Ok(true) => text.push_str("(still moving)\n"),
                     Ok(false) => {}
@@ -3150,7 +3165,9 @@ impl Hands {
         }
         shown.picture = picture;
         crate::mark("picture");
-        self.told(&session);
+        if !acts && act != "wait" {
+            text.push_str(&self.told(&session));
+        }
         run.watch.shown(&shown);
         Reply { text, error: failed.is_some(), shown, quotes: true }
     }
@@ -3208,6 +3225,11 @@ fn sentence(s: &str) -> String {
     out
 }
 
+/// `more` on lines of its own.
+fn and(text: String, more: &str) -> String {
+    if more.is_empty() { text } else { format!("{}\n{more}", text.trim_end()) }
+}
+
 fn with_notes(mut text: String, notes: &mut Vec<String>) -> String {
     for n in notes.drain(..) {
         if text.ends_with('\n') {
@@ -3249,6 +3271,8 @@ mod tests {
         heeds: bool,
         /// Where a ball is, and a paddle that goes by the arrow keys.
         game: Option<(i32, i32)>,
+        /// A window that comes up when the list was asked for this often.
+        late: Option<(usize, Window)>,
     }
 
     #[derive(Clone, Default)]
@@ -3262,7 +3286,14 @@ mod tests {
             Ok(vec![Screen { rect: Rect::new(0, 0, 2_000, 1_000), main: true, ..Screen::default() }])
         }
         fn windows(&mut self) -> Result<Vec<Window>> {
-            Ok(self.0.borrow().windows.clone())
+            let mut s = self.0.borrow_mut();
+            if let Some((left, w)) = s.late.take() {
+                match left {
+                    0 => s.windows.insert(0, w),
+                    _ => s.late = Some((left - 1, w)),
+                }
+            }
+            Ok(s.windows.clone())
         }
         fn tree(&mut self, window: u64, _: usize) -> Result<Tree> {
             Ok(Tree { nodes: if window == 1 { self.0.borrow().nodes.clone() } else { vec![] }, cut: false })
@@ -3507,6 +3538,35 @@ mod tests {
         d.0.borrow_mut().windows.insert(0, Window { title: "Sure?".into(), ..dialog(10) });
         let r = call(&mut h, json!({"action": "key", "window": "Sure?", "keys": "enter"}));
         assert!(!r.error, "{}", r.text);
+    }
+
+    #[test]
+    fn a_window_is_told_of_whenever_it_comes_up() {
+        let dialog = Window { id: 8, title: "Replace it?".into(), program: "Writer".into(), pid: 1, rect: Rect::new(100, 100, 200, 100), ..Window::default() };
+        let in_vain = json!({"action": "batch", "steps": [{"action": "wait", "change": true, "seconds": 0.02}]});
+        for first in [json!({"action": "click", "target": "Save"}), json!({"action": "screenshot"}), json!({"action": "find", "text": "Save"}), json!({"action": "state"}), in_vain.clone()] {
+            let mut moments = 0;
+            loop {
+                let (mut h, d) = desk();
+                call(&mut h, json!({"action": "state"}));
+                d.0.borrow_mut().late = Some((moments, dialog.clone()));
+                let mut said = call(&mut h, first.clone()).text;
+                // Not in this call any more: between it and the next.
+                let between = d.0.borrow_mut().late.take().is_some();
+                if between {
+                    d.0.borrow_mut().windows.insert(0, dialog.clone());
+                }
+                let r = call(&mut h, in_vain.clone());
+                assert!(r.error && r.text.contains("Nothing changed") && r.shown.picture.is_some(), "who waits in vain sees how things stand: {}", r.text);
+                said.push_str(&r.text);
+                assert!(said.contains("Replace it?"), "it came up at moment {moments} of {first}, and nobody said so: {said}");
+                moments += 1;
+                if between {
+                    break;
+                }
+            }
+            assert!(moments > 2, "{first}");
+        }
     }
 
     #[test]

@@ -227,7 +227,7 @@ impl Hands {
         if let Some(p) = &mut self.playing {
             p.looked = Instant::now();
         }
-        self.told(&session);
+        let text = and(text, &self.told(&session));
         let shown = Shown { what, picture, app: run.program.clone(), window: run.window, ..Shown::default() };
         run.watch.shown(&shown);
         Reply { text, error: false, shown, quotes: true }
