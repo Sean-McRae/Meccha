@@ -12,6 +12,7 @@ use crate::tools::ToolContext;
 use crate::ui::{Asker, PermissionAsk, PermissionChoice, Prompter};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
+use std::sync::Mutex;
 
 pub(crate) struct LivePrompter;
 
@@ -44,23 +45,16 @@ fn takes_the_mouse(tool: &str, input: &Value) -> Option<String> {
 struct Permission {
     ask: Ask,
     rule: String,
+    /// What the person was told last becomes of it in full autonomy.
+    told: Mutex<&'static str>,
     /// While it is open it is something that needs the person.
     _waiting: PermissionWait,
-}
-
-/// How a permission ends without an answer: judged again when the person
-/// switched on full autonomy, else given up when they are not there.
-fn unanswered(ask: &PermissionAsk) -> Option<End> {
-    if ask.judge.is_some_and(|(engine, _)| engine.full_autonomy()) {
-        return Some(End::Freed);
-    }
-    (ask.while_there && !crate::presence::local().attended()).then_some(End::Away)
 }
 
 /// What becomes of it when they switch it on now, for the app to say before.
 fn in_full_autonomy(ask: &PermissionAsk) -> &'static str {
     match ask.judge {
-        Some((engine, _)) if !engine.as_if_free().full_autonomy() => "waits",
+        Some((engine, _)) if engine.holds_autonomy_back() => "waits",
         Some((_, true)) => "runs",
         Some((_, false)) => "left",
         None => "waits",
@@ -75,6 +69,7 @@ impl Permission {
         let label = |meant: PermissionChoice| words.approvals.iter().find(|(_, _, choice)| *choice == meant).map(|(_, label, _)| label.clone());
         let always = label(PermissionChoice::AllowAlways);
         let warned = words.warned(ask.reason);
+        let told = in_full_autonomy(ask);
         let mut event = json!({
             "kind": if plan { "plan" } else { "permission" },
             "agent": kind,
@@ -90,7 +85,7 @@ impl Permission {
             "allow": label(PermissionChoice::Allow),
             "always": always,
             "deny": words.no_label(),
-            "autonomy": in_full_autonomy(ask),
+            "autonomy": told,
         });
         let parts: Vec<Value> = warned.iter().enumerate().flat_map(|(at, (_, parts))| parts.iter().map(move |text| json!({"warning": at, "text": text}))).collect();
         if !parts.is_empty() {
@@ -110,7 +105,27 @@ impl Permission {
         let waiting = crate::attention::permission_waiting(&words.label, kind.unwrap_or(""));
         let may_always = always.is_some();
         let fits = move |line: &Value| matches!(choice(line), "allow" | "deny" | "stop") || (may_always && choice(line) == "always");
-        Self { ask: Ask::open(event, ask.asker.helper.is_some(), fits), rule: words.grant.rule_text(), _waiting: waiting }
+        Self { ask: Ask::open(event, ask.asker.helper.is_some(), fits), rule: words.grant.rule_text(), told: Mutex::new(told), _waiting: waiting }
+    }
+
+    /// How it ends without an answer: judged again when the person switched on
+    /// full autonomy, else given up when they are not there. What they were
+    /// told waits for them does wait, whatever they choose then; when a mode
+    /// changes what becomes of it, they are told first.
+    fn unanswered(&self, ask: &PermissionAsk) -> Option<End> {
+        if let Some((engine, _)) = ask.judge {
+            let mut told = lock(&self.told);
+            let now = in_full_autonomy(ask);
+            if engine.full_autonomy() {
+                if *told != "waits" {
+                    return Some(End::Freed);
+                }
+            } else if *told != now {
+                *told = now;
+                self.ask.say_again("autonomy", json!(now));
+            }
+        }
+        (ask.while_there && !crate::presence::local().attended()).then_some(End::Away)
     }
 
     fn settle(&self, end: End) -> PermissionChoice {
@@ -141,7 +156,7 @@ impl Permission {
 
 fn permission_now(ask: PermissionAsk) -> PermissionChoice {
     let open = Permission::open(&ask);
-    open.settle(open.ask.wait(Some(&|| unanswered(&ask))))
+    open.settle(open.ask.wait(Some(&|| open.unanswered(&ask))))
 }
 
 // ── Questions ───────────────────────────────────────────────────────────
@@ -149,7 +164,15 @@ fn permission_now(ask: PermissionAsk) -> PermissionChoice {
 struct Questions {
     ask: Ask,
     all: Vec<Question>,
+    /// Whether a plan holds full autonomy back, as they were told last. None:
+    /// it waits for them in any mode.
+    held: Option<Mutex<bool>>,
     _waiting: PermissionWait,
+}
+
+/// What becomes of a question of the agent's in full autonomy.
+fn question_in_full_autonomy(held: bool) -> &'static str {
+    if held { "waits" } else { "decided" }
 }
 
 fn labels(answer: &Value) -> Vec<&str> {
@@ -184,13 +207,15 @@ impl Questions {
             })
             .collect();
         let (kind, id) = asker.helper.unzip();
+        let theirs = asker.call.is_empty() || all.iter().any(|q| q.secret);
+        let held = super::state::holds_autonomy_back();
         let event = json!({
             "kind": "question",
             "agent": kind,
             "agent_id": id,
             "tool_use_id": (!asker.call.is_empty()).then_some(asker.call),
             "questions": shown,
-            "autonomy": if asker.call.is_empty() || all.iter().any(|q| q.secret) { "waits" } else { "decided" },
+            "autonomy": question_in_full_autonomy(theirs || held),
         });
         let waiting = crate::attention::question_waiting(&first.question);
         let known: Vec<Vec<String>> = all.iter().map(|q| q.options.iter().map(|(label, _)| label.clone()).collect()).collect();
@@ -198,7 +223,17 @@ impl Questions {
             let given = line["answers"].as_array();
             turned_down(line) || given.is_some_and(|given| given.len() <= known.len() && given.iter().zip(&known).all(|(answer, known)| labels(answer).iter().all(|label| known.iter().any(|k| k == label))))
         };
-        Ok(Self { ask: Ask::open(event, asker.helper.is_some(), fits), all, _waiting: waiting })
+        Ok(Self { ask: Ask::open(event, asker.helper.is_some(), fits), all, held: (!theirs).then(|| Mutex::new(held)), _waiting: waiting })
+    }
+
+    /// Tell them when another mode changes what would become of it.
+    fn tell_what_becomes(&self) {
+        let Some(held) = &self.held else { return };
+        let (mut held, now) = (lock(held), super::state::holds_autonomy_back());
+        if *held != now {
+            *held = now;
+            self.ask.say_again("autonomy", json!(question_in_full_autonomy(now)));
+        }
     }
 
     /// The answers, and how many questions they cover.
@@ -263,7 +298,7 @@ impl Prompter for LivePrompter {
     fn permission<'a>(&'a self, ask: PermissionAsk<'a>) -> BoxFuture<'a, PermissionChoice> {
         Box::pin(async move {
             let open = Permission::open(&ask);
-            let end = open.ask.answered(Some(&|| unanswered(&ask))).await;
+            let end = open.ask.answered(Some(&|| open.unanswered(&ask))).await;
             open.settle(end)
         })
     }
@@ -275,7 +310,13 @@ impl Prompter for LivePrompter {
     fn questions<'a>(&'a self, asker: Asker<'a>, questions: &'a Value, gone: &'a (dyn Fn() -> bool + Send + Sync)) -> BoxFuture<'a, Result<(String, usize), String>> {
         Box::pin(async move {
             let open = Questions::open(asker, questions)?;
-            let ends = || gone().then(|| if super::state::nothing_waits() { End::Freed } else { End::Away });
+            let ends = || {
+                let end = gone().then(|| if super::state::nothing_waits() { End::Freed } else { End::Away });
+                if end.is_none() {
+                    open.tell_what_becomes();
+                }
+                end
+            };
             let end = open.ask.answered(Some(&ends)).await;
             open.settle(end)
         })
