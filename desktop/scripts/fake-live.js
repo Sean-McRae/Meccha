@@ -96,7 +96,7 @@ const stateNow = () => ({
   effort: options.effort,
   context: { used: 1200 + JSON.stringify(messages).length, window: 200000 },
   tasks: [...tasks.values()].map(({ proc, ...t }) => t),
-  agents: [...agents.values()],
+  agents: [...agents.values()].map(({ transcript, ...a }) => a),
   title: options.title || null,
   trust: trusted() ? 'trusted' : 'restricted',
   ...more,

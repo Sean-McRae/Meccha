@@ -476,11 +476,16 @@ async function openConfig({ which }) {
   }
 }
 
-function installProvider() {
+/** `changed`: another connection was saved. */
+function installProvider({ changed = () => {} } = {}) {
   // What a test left behind when the app was ended in the middle of it.
   fs.rm(draftsDir(), { recursive: true, force: true }, () => {});
   handle('provider:get', guarded(get));
-  handle('provider:set', guarded(set));
+  handle('provider:set', guarded(async (fields) => {
+    const res = await set(fields);
+    if (res.ok) changed();
+    return res;
+  }));
   handle('provider:test', guarded((draft) => test(draft)));
   handle('models:list', guarded((draft) => models(draft)));
   handle('skills:list', skills);

@@ -75,12 +75,20 @@ contextBridge.exposeInMainWorld('meccha', {
   onTermData: on('term:data'),
   onTermExit: on('term:exit'),
 
-  // Chat
-  chatSend: call('chat:send'),
-  chatAbort: (id) => ipcRenderer.invoke('chat:abort', { id }),
-  onChatEvent: on('chat:event'),
-  onChatStderr: on('chat:stderr'),
-  onChatDone: on('chat:done'),
+  // Chats: one live session each
+  liveOpen: call('live:open'),
+  liveSend: call('live:send'),
+  liveUnqueue: call('live:unqueue'),
+  liveInterrupt: call('live:interrupt'),
+  liveAnswer: call('live:answer'),
+  liveCommand: call('live:command'),
+  liveSet: call('live:set'),
+  liveGet: call('live:get'),
+  liveStopTask: call('live:stopTask'),
+  liveClose: call('live:close'),
+  onLiveEvent: on('live:event'),
+  onLiveStderr: on('live:stderr'),
+  onLiveClosed: on('live:closed'),
 
   // Updates
   updateCheck: call('update:check'),

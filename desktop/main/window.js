@@ -209,7 +209,7 @@ async function agreeToStop(verb) {
     defaultId: 0,
     cancelId: 0,
     noLink: true,
-    message: count === 1 ? 'Meccha is still working on a reply' : `Meccha is still working on ${count} replies`,
+    message: count === 1 ? 'Meccha is still working in one chat' : `Meccha is still working in ${count} chats`,
     detail: 'What is done so far is kept, and each chat can go on from there later.',
   });
   return response === 1;

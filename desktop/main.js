@@ -2,11 +2,11 @@
 
 // Electron main process for the Meccha desktop client.
 //
-// Nothing of the CLI is reimplemented here: the Terminal view runs the real
-// `meccha` binary inside a real PTY (node-pty), so every interactive feature
-// works unchanged, and the Chat view runs the same binary with
-// `-p --output-format stream-json` against the same sessions, config and
-// permissions. The app is a window around the CLI, not a second product.
+// Nothing of the CLI is reimplemented here: every open chat is one live
+// session of the real `meccha` binary (`meccha live`, docs/LIVE.md), and the
+// drawer runs its terminal interface in a real PTY (node-pty), against the
+// same sessions, config and permissions. The app is a window around the CLI,
+// not a second product.
 // Each part of the bridge (preload.js) has its own file under main/.
 
 const { app, clipboard, powerMonitor } = require('electron');
@@ -83,7 +83,7 @@ async function start() {
   installMenu();
   installStore();
   installFiles();
-  installProvider();
+  installProvider({ changed: () => chat.refresh() });
   installSessions();
   installNotifications();
   terminal.installTerminal();
@@ -113,6 +113,7 @@ if (!playtest && !app.requestSingleInstanceLock()) {
   let settled = false;
   app.on('will-quit', (event) => {
     flushNow();
+    chat.end();
     if (settled || !chat.running()) return;
     event.preventDefault();
     chat.stopAll();
