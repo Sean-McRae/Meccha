@@ -79,6 +79,8 @@ jobs:
           MECCHA_DESK_TEST: "1"
         run: |
           swiftc -O -o "$RUNNER_TEMP/DeskTest" crates/desk/tests/window.swift
+          cargo build --locked -p meccha-desk --example pointer
+          export MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
           MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside -- --nocapture --test-threads=1
 
   probe:

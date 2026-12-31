@@ -446,6 +446,15 @@ pub fn maybe_run_helper() {
     }
 }
 
+/// `meccha --desk-pointer` is Meccha's own pointer on macOS.
+#[cfg(target_os = "macos")]
+pub fn maybe_run_helper() {
+    if std::env::args().nth(1).as_deref() == Some(meccha_desk::mac::cursor::FLAG) {
+        meccha_desk::mac::cursor::run();
+        std::process::exit(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

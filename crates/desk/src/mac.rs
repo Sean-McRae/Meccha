@@ -5,6 +5,8 @@
 //! for controls and input, once for pictures; what is missing is said with
 //! the place where it is turned on.
 
+pub mod cursor;
+
 use crate::{run_in, run_out, Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
@@ -378,6 +380,8 @@ pub struct Mac {
     /// Programs that did not answer: they show a question of
     /// their own and say nothing before it is answered.
     deaf: HashSet<u32>,
+    /// The drawn pointer; the outer none: not tried yet.
+    cursor: Option<Option<cursor::Cursor>>,
     /// Where a pointer of its own was left, there.
     beside: Point,
     own: Vec<u32>,
@@ -548,7 +552,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), deaf: HashSet::new(), beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), deaf: HashSet::new(), cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -975,6 +979,9 @@ impl Desk for Mac {
                 continue;
             }
             let (id, pid) = (n("kCGWindowNumber") as u64, n("kCGWindowOwnerPID") as u32);
+            if self.cursor.iter().flatten().any(|c| c.pid() == pid) || d.at("kCGWindowName").and_then(|v| v.text()).as_deref() == Some(cursor::NAME) {
+                continue;
+            }
             let program = d.at("kCGWindowOwnerName").and_then(|v| v.text()).unwrap_or_default();
             let mut title = d.at("kCGWindowName").and_then(|v| v.text()).unwrap_or_default();
             if title.is_empty() && !popup && !self.deaf.contains(&pid) {
@@ -1198,6 +1205,17 @@ impl Desk for Mac {
             return Err("the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on".into());
         }
         Ok(if there || clicked.is_some() { Sent::Perhaps } else { Sent::No })
+    }
+
+    fn cursor(&mut self, at: Option<(i32, i32)>, window: u64) {
+        if at.is_none() && self.cursor.is_none() {
+            return;
+        }
+        let one = self.cursor.get_or_insert_with(cursor::Cursor::start);
+        // One that ended is started again the next time.
+        if one.as_mut().is_some_and(|c| !c.go(at, window)) {
+            self.cursor = None;
+        }
     }
 
     fn deliver(&mut self, window: u64, _: Option<&str>, steps: &[Step]) -> Result<()> {

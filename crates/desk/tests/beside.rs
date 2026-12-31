@@ -141,6 +141,8 @@ fn two_work_at_one_desk() {
     attempt(&mut s, &mut rows, "press a button", on(json!({"action": "click", "target": "Greet"})), "Hello Ada Ünal 語");
     attempt(&mut s, &mut rows, "clear and type", on(json!({"action": "type", "target": "Name", "text": "Bob", "clear": true})), "Bob");
     attempt(&mut s, &mut rows, "aim at a button", on(json!({"action": "click", "target": "Greet", "by": "mouse"})), "Hello Bob");
+    #[cfg(target_os = "macos")]
+    println!("OWN CURSOR is drawn at {:?}", meccha_desk::mac::cursor::seen());
     attempt(&mut s, &mut rows, "tick a box", on(json!({"action": "set", "target": "Loud", "value": true})), "Loud on");
     attempt(&mut s, &mut rows, "choose from a list", on(json!({"action": "set", "target": "Color", "value": "Blue"})), "Color Blue");
     attempt(&mut s, &mut rows, "take a row", on(json!({"action": "click", "target": "Banana"})), "Took Banana");
