@@ -529,6 +529,8 @@ struct Telling {
     said: HashMap<String, usize>,
     /// When a sound was told to have stopped.
     stopped: Option<f64>,
+    /// How late words come, as that was last told.
+    late: f64,
     /// When the agent last heard of anything.
     since: Instant,
     open: bool,
@@ -540,7 +542,7 @@ impl Teller {
     }
 
     fn begin(ctx: &ToolContext, name: &str, ears: &Arc<Listening>, kinds: Vec<Kind>, patience: f64, call: &Value) -> Arc<Teller> {
-        let telling = Telling { waits: Vec::new(), draft: String::new(), quiet: false, said: HashMap::new(), stopped: None, since: Instant::now(), open: true };
+        let telling = Telling { waits: Vec::new(), draft: String::new(), quiet: false, said: HashMap::new(), stopped: None, late: 0.0, since: Instant::now(), open: true };
         let teller = Arc::new(Teller {
             session: ctx.session_id.clone(),
             name: name.into(),
@@ -639,6 +641,12 @@ impl Teller {
         if !words.unfinished.is_empty() && words.unfinished != t.draft {
             out.push(format!("[{}, not final] {}", say::clock(words.since), more(&t.draft, &words.unfinished)));
             t.draft = words.unfinished;
+        }
+        // Once, and again when it has become much worse.
+        let late = self.ears.upgrade().filter(|_| !out.is_empty() && self.kinds.iter().any(Kind::needs_words)).and_then(|e| e.late());
+        if let Some(late) = late.filter(|l| *l >= say::LATE && *l > 1.5 * t.late) {
+            t.late = late;
+            out.push(format!("({})", say::late(late)));
         }
         drop(t);
         if out.is_empty() {

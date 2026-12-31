@@ -182,6 +182,14 @@ pub fn no_words(why: &Readiness) -> String {
     }
 }
 
+/// Words that come later than this are told to be late, in seconds.
+pub const LATE: f64 = 3.0;
+
+/// How late words come, for whoever acts by them.
+pub fn late(seconds: f64) -> String {
+    format!("Words come late here, about {seconds:.0} s after they are said: this computer takes that long to write them down. A beep or a start is known at once.")
+}
+
 /// Everything about one stretch. `whom`: "Firefox".
 pub fn told(heard: &Heard, whom: &str) -> String {
     let mut out = format!("Heard {whom} for {} ({} to {}).", length(heard.to - heard.from), clock(heard.from), clock(heard.to));
@@ -218,6 +226,9 @@ pub fn told(heard: &Heard, whom: &str) -> String {
         Written::Cannot(why) => out += &format!("\n\n{}", no_words(why)),
         _ => {}
     }
+    if let Some(late) = heard.late.filter(|l| *l >= LATE && spoken) {
+        out += &format!("\n{}", self::late(late));
+    }
     if heard.silence() {
         return out;
     }
@@ -243,7 +254,7 @@ mod tests {
     use super::*;
 
     fn heard(lines: Vec<Line>, briefs: Vec<Brief>) -> Heard {
-        Heard { from: 60.0, to: 60.0 + briefs.iter().map(|b| b.to - b.from).sum::<f64>(), lines, unfinished: String::new(), moments: Vec::new(), briefs, sounds: None, written: Written::No, ended: None, open: None, unsure: Vec::new(), doubt: None }
+        Heard { from: 60.0, to: 60.0 + briefs.iter().map(|b| b.to - b.from).sum::<f64>(), lines, unfinished: String::new(), moments: Vec::new(), briefs, sounds: None, written: Written::No, ended: None, open: None, unsure: Vec::new(), doubt: None, late: None }
     }
 
     fn piece(n: usize, loud: Option<f32>, beat: Option<f32>, silent: Vec<(f64, f64)>) -> Brief {
@@ -258,6 +269,15 @@ mod tests {
         assert!(text.contains("\n[1:05] Hello there."), "{text}");
         assert!(text.contains("\n1:00 to 3:00: -18 LUFS, no steady beat; silent at 2:10 for 3 s\n3:00 to 4:00: -12 LUFS, a steady beat of 120 a minute"), "{text}");
         assert!(text.ends_with("4:00 to 5:00: silent"), "{text}");
+    }
+
+    #[test]
+    fn words_that_come_late_are_told_to() {
+        let mut all = heard(vec![Line { at: 65.0, to: 66.0, text: "Hello there.".into() }], vec![piece(1, Some(-18.0), None, vec![])]);
+        all.late = Some(1.4);
+        assert!(!told(&all, "Firefox").contains("late"));
+        all.late = Some(6.4);
+        assert!(told(&all, "Firefox").contains("about 6 s after they are said"));
     }
 
     #[test]
