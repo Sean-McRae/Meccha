@@ -72,6 +72,7 @@ pub enum Shared {
 
 const SECRET: &str = "the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on";
 const STOPPED: &str = "stopped";
+const THEIR_KEY: &str = "the person holds a key down themselves, and with their own keyboard it would mix with yours. Nothing more was pressed: try again in a moment, or go on with other work";
 /// How long a list that has no end is turned through for a row.
 const LOOK: Duration = Duration::from_secs(20);
 /// What a program can do there, said with the first look.
@@ -895,6 +896,7 @@ impl Hands {
     /// keyboard when it is their turn.
     fn send(&mut self, run: &mut Run, steps: &[Step]) -> Result<()> {
         if run.shared {
+            self.unmixed(steps)?;
             self.ours = Some(Instant::now());
             let done = self.desk.input(steps);
             self.ours = Some(Instant::now());
@@ -902,6 +904,23 @@ impl Hands {
         }
         if self.weigh(run, steps)? {
             self.desk.deliver(run.window, run.field.clone().as_deref(), steps)?;
+        }
+        Ok(())
+    }
+
+    /// With the person's own keyboard nothing is pressed while they hold a key
+    /// themselves: the two would mix, and letting go of the same key would
+    /// take it out of their hand.
+    fn unmixed(&mut self, steps: &[Step]) -> Result<()> {
+        if !steps.iter().any(|s| matches!(s, Step::Press { .. } | Step::Text { .. } | Step::Down { .. })) {
+            return Ok(());
+        }
+        let end = Instant::now() + Duration::from_secs(1);
+        while self.desk.person()?.key == Some(true) {
+            if Instant::now() >= end {
+                return Err(THEIR_KEY.into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
         Ok(())
     }
@@ -4114,6 +4133,8 @@ mod tests {
         /// Since when the person has been still, in milliseconds.
         idle: Option<u64>,
         stop: bool,
+        /// The person holds a key.
+        key: bool,
         /// A click handed to a window is heeded.
         heeds: bool,
         /// Nobody tells whether what was handed over got there.
@@ -4266,7 +4287,7 @@ mod tests {
         }
         fn person(&mut self) -> Result<Person> {
             let s = self.0.borrow();
-            Ok(Person { window: s.windows.iter().find(|w| w.front).map_or(0, |w| w.id), idle: s.idle, stop: s.stop, ..Person::default() })
+            Ok(Person { window: s.windows.iter().find(|w| w.front).map_or(0, |w| w.id), idle: s.idle, stop: s.stop, key: Some(s.key), ..Person::default() })
         }
         fn takes(&mut self, _: u64, _: Option<&str>, _: &Step) -> Result<Sent> {
             Ok(self.0.borrow().takes.unwrap_or(Sent::No))
@@ -4459,6 +4480,18 @@ mod tests {
         d.0.borrow_mut().nodes.push(Node { id: "t".into(), depth: 1, role: "toggle button".into(), name: "Pause".into(), checked: Some(true), can: vec![Can::Toggle], rect: Rect::new(10, 160, 100, 20), ..Node::default() });
         let r = call(&mut h, json!({"action": "set", "target": "Pause", "value": true}));
         assert!(!r.error && r.text.contains("is checked"), "{}", r.text);
+    }
+
+    #[test]
+    fn nothing_is_pressed_with_their_keyboard_while_they_hold_a_key() {
+        let (mut h, d) = desk();
+        d.0.borrow_mut().key = true;
+        let r = call(&mut h, json!({"action": "key", "keys": "ctrl+s", "by": "shared"}));
+        assert!(r.error && r.text.contains("person holds a key down themselves"), "{}", r.text);
+        assert!(!d.0.borrow().steps.iter().any(|s| matches!(s, Step::Press { .. })), "{:?}", d.0.borrow().steps);
+        d.0.borrow_mut().key = false;
+        let r = call(&mut h, json!({"action": "key", "keys": "ctrl+s", "by": "shared"}));
+        assert!(!r.error, "{}", r.text);
     }
 
     #[test]
