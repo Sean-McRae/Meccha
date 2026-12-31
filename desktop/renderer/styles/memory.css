@@ -608,6 +608,71 @@
   outline-offset: 6px;
 }
 
+/* ── Clear memory ─────────────────────────────────────────────────────── */
+
+.mem-clear {
+  align-self: flex-start;
+  margin-left: -8px;
+}
+
+/* In a view with nothing to count it stands at the foot all the same. */
+.bare .mem-clear {
+  margin-top: auto;
+}
+
+.dialog.clear-memory {
+  width: min(500px, calc(100vw - 48px));
+}
+
+.clear-asks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  margin: var(--s2) 0 var(--s3);
+  color: var(--text);
+}
+
+.clear-asks > div:empty {
+  display: none;
+}
+
+.clear-much {
+  display: block;
+  color: var(--text);
+}
+
+.clear-known {
+  color: var(--text-2);
+}
+
+.clear-skills {
+  display: flex;
+  gap: 9px;
+}
+
+.clear-stay > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  cursor: default;
+}
+
+.clear-stay > summary > svg {
+  transition: transform var(--t-fast) var(--ease);
+}
+
+.clear-stay[open] > summary > svg {
+  transform: rotate(90deg);
+}
+
+.clear-left {
+  max-height: 30vh;
+  margin: 6px 0 0;
+  padding-left: 18px;
+  overflow-y: auto;
+}
+
 /* ── Narrow ───────────────────────────────────────────────────────────── */
 
 @media (max-width: 1099px) {

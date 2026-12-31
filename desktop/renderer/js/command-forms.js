@@ -141,6 +141,7 @@ export const FORMS = {
   'memory tidy': reply('merge duplicates twice double remember what i said'),
   'memory apart': reply('take a merged one apart again'),
   'memory keep': reply('remember for good from this chat'),
+  'memory clear': menu('memory.clear', 'purge all delete everything wipe reset erase'),
   'memory sort': reply('what is about me everywhere'),
   'memory graph': menu('memory.open', 'picture map network web'),
   'memory brain': menu('memory.open', 'project brain second brain ideas'),

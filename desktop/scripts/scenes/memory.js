@@ -25,7 +25,26 @@ const glance = async ({ shot, js, wait }) => {
   await shot();
 };
 
+// Clear memory: what the program counts, and what it says when it is done.
+const COUNTED = { kind: 'memory_clear', long: { entries: 214, notes: 41, brains: 3, skills: 2 }, short: { entries: 9, chats: 4 }, chat: { entries: 2 }, folders: 6, running: 0, left: [],
+  stays: ['Your chats stay, and Meccha can still look things up in them.', 'Your own instruction files, settings and sign-ins stay too.'] };
+const LEFT = [{ name: 'notes/dates.md', why: 'another program has it open' }, { name: 'release-notes', why: 'you changed this skill yourself' }];
+const cleared = (left) => ({ markdown: '', ms: 1500, data: { kind: 'memory_cleared', scope: 'all', said: '', gone: { entries: 223, notes: 41 - left.length, brains: 3, skills: 2 }, left, running: 0 } });
+const clearing = (name, { counted = {}, left = [], run, ...extra }) => ({ name, state: base({ activeChat: { 'C:\\code\\atlas': 'c1' } }), sessions, ...extra, async run(tools) {
+  const { js, wait, waitFor } = tools;
+  await wait(400);
+  await js(`window.mock.commands(${JSON.stringify({ '/memory clear now': cleared(left), '/memory clear': { markdown: '', data: { ...COUNTED, ...counted } } })}); window.__meccha.runAction('memory.clear'); 1`);
+  await waitFor(`/214|Nothing/.test(document.querySelector('.clear-memory').textContent)`);
+  await wait(400);
+  await run({ ...tools, pick: (words) => js(`[...document.querySelectorAll('.clear-memory .choice, .clear-memory [role=radio]')].find((el) => el.textContent.startsWith('${words}')).click(); 1`), yes: () => js(`document.querySelector('.clear-memory .danger').click(); 1`) });
+} });
+const steps = async ({ shot, pick, wait }) => { await shot('1-all'); await pick('Long-term'); await wait(150); await shot('2-long'); await pick('Short-term'); await wait(150); await pick('Only this chat'); await wait(150); await shot('3-short'); };
+
 module.exports = [
+  clearing('memory-clear', { run: steps }),
+  clearing('memory-clear-small', { size: '720x520', counted: { running: 1, left: LEFT }, run: steps }),
+  clearing('memory-clear-left', { left: LEFT, async run({ shot, yes, wait }) { await yes(); await wait(400); await shot('1-works'); await wait(1900); await shot('2-left'); } }),
+  clearing('memory-clear-nothing', { counted: { long: { entries: 0, notes: 0, brains: 0, skills: 0 }, short: { entries: 0, chats: 0 }, chat: null, folders: 0 }, run: async ({ shot }) => shot() }),
   scene('memory-none', 0, async ({ shot }) => shot()),
   scene('memory-five', 5, async ({ shot }) => shot()),
   scene('memory-new', 8, glance),

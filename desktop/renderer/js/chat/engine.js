@@ -30,6 +30,16 @@ const lifeOf = (chatId) => {
 
 const openCommands = (chat) => (chat ? chat.messages.filter((m) => m.role === 'command' && !m.done) : []);
 
+/** `scope`: all, long, short or chat. The brains go with the long-term memory. */
+export function memoryCleared(scope) {
+  for (const chat of Object.values(state.chats)) {
+    if (scope === 'short' || scope === 'chat' || !chat.live || !chat.live.brain) continue;
+    chat.live.brain = null;
+    emit('live', chat.id);
+  }
+  emit('memory-cleared', scope);
+}
+
 /** A reply is being written, or a command runs. */
 export const isRunning = (chatId) => !!chatId && (turns.has(chatId) || openCommands(state.chats[chatId]).length > 0);
 export const runningChats = () => [...new Set([...turns.keys(), ...Object.keys(state.chats).filter((id) => openCommands(state.chats[id]).length)])];
@@ -693,6 +703,8 @@ const LIVE_LINES = {
     chat.live.agents = before ? chat.live.agents.map((a) => (a === before ? agent : a)) : [...chat.live.agents, agent];
     emit('live', chat.id);
   },
+  /** Somebody cleared the memory, here or elsewhere: every page that shows it begins anew. */
+  memory_cleared: (chat, { scope }) => memoryCleared(scope),
   /** What a helper does that somebody looks at (look.js). */
   helper: (chat, { agent_id: id, whole, error, event }) => emit('helper', { chat, id, whole, error, event }),
   /** What a background command prints that somebody looks at. */

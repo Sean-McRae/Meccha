@@ -205,9 +205,42 @@ function mind(count) {
     back = before;
     return out;
   }
+  let skills = 2;
+  let others = { entries: 7, chats: 3 }; // short-term memory of chats that are not on screen
+  const NONE = { entries: 0, notes: 0, brains: 0, skills: 0 };
+  /** What `/memory clear` counts, as in docs/LIVE.md. */
+  const there = () => {
+    const own = long.nodes.filter((n) => n.reach);
+    const notes = own.filter((n) => n.kind === 'note').length;
+    return {
+      long: { entries: own.length - notes, notes, brains: webs.length, skills },
+      short: { entries: chat.nodes.length + others.entries, chats: others.chats + (chat.nodes.length ? 1 : 0) },
+      chat: { entries: chat.nodes.length }, folders: own.length ? 2 : 0, running: 0, left: [],
+      stays: ['Your chats stay, and Meccha can still look things up in them.', 'Your own instruction files, settings and sign-ins stay too.'],
+    };
+  };
+  function wipe([what, keep]) {
+    if (!['all', 'long', 'short', 'chat'].includes(what)) return bad('Say what to clear: all, long, short or chat');
+    const had = there();
+    const gone = { ...NONE };
+    if (what === 'all' || what === 'long') {
+      Object.assign(gone, had.long, keep === 'keep-skills' && { skills: 0 });
+      if (keep !== 'keep-skills') skills = 0;
+      Object.assign(long, { nodes: [], links: [], folders: [] });
+      webs.length = 0;
+    }
+    if (what !== 'long') {
+      gone.entries += what === 'chat' ? had.chat.entries : had.short.entries;
+      Object.assign(chat, { nodes: [], links: [] });
+      if (what !== 'chat') others = { entries: 0, chats: 0 };
+    }
+    back = null;
+    return { markdown: 'Cleared.', data: { kind: 'memory_cleared', scope: what, said: 'Cleared.', gone, left: [], running: 0 } };
+  }
   return function run(line) {
     const [name = '', ...rest] = line.replace(/^\/memory\s*/, '').split(' ').filter(Boolean);
     if (name === 'graph') return { markdown: '', data: copy(rest[0] === 'chat' ? chat : { ...long, scope: rest[0] === 'all' ? 'all' : 'folder' }) };
+    if (name === 'clear') return rest[0] === 'now' ? wipe(rest.slice(1)) : { markdown: '', data: { kind: 'memory_clear', ...there() } };
     if (name === 'undo') {
       if (!back) return bad('There is nothing to take back');
       all().forEach((web, i) => Object.assign(web, back[i]));
@@ -219,7 +252,7 @@ function mind(count) {
       return { markdown: `${ids.length} are about you.`, data: ids.length ? { kind: 'memory_sort', ids, actions: [] } : null };
     }
     if (name === 'brain') {
-      if (!rest.length) return { markdown: '', data: { kind: 'memory_brains', open: webs[0].brain.id, brains: webs.map((w, i) => ({ ...w.brain, open: !i, closed: false, entries: w.nodes.length, ends: 4, holds: 8, doubtful: 2 })) } };
+      if (!rest.length) return { markdown: '', data: { kind: 'memory_brains', open: webs.length ? webs[0].brain.id : null, brains: webs.map((w, i) => ({ ...w.brain, open: !i, closed: false, entries: w.nodes.length, ends: 4, holds: 8, doubtful: 2 })) } };
       const web = webs.find((w) => w.brain.id === rest[0]);
       if (!web) return bad(`There is no brain ${rest[0]}`);
       const [, does, ...more] = rest;
