@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Starts the name a helper writes under.
+const HELPER: &str = "subagent ";
 /// Characters of a brain told when it is opened.
 const OPENED: usize = 8_000;
 /// Kinds that are open until something settles them, when nobody says how
@@ -65,7 +67,7 @@ pub fn fields() -> serde_json::Map<String, Value> {
 }
 
 pub fn who(ctx: &ToolContext) -> String {
-    if ctx.depth == 0 { "main".into() } else { format!("subagent {}", ctx.session_id) }
+    if ctx.depth == 0 { "main".into() } else { format!("{HELPER}{}", ctx.session_id) }
 }
 
 /// The task of the helper `ctx` belongs to; empty for the main agent.
@@ -245,6 +247,17 @@ fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
         if there.is_none() && entry.text.is_empty() {
             out.problems.push(format!("{} is not in this brain, and a new entry needs text", if entry.id.is_empty() { "an entry" } else { &entry.id }));
             ids.push(None);
+            continue;
+        }
+        // The person's word is not a helper's to change.
+        let theirs = there.map(|i| &draft.brain.entries[i]).filter(|old| old.by == "you" && draft.by.starts_with(HELPER));
+        if let Some(old) = theirs.filter(|old| !entry.text.is_empty() && old.text != entry.text || !entry.state.is_empty() && super::state(&entry.state) != Some(old.state.as_str())) {
+            let id = old.id.clone();
+            out.problems.push(format!("{id} is the person's word and stays as it is; put yours down as an entry of its own that speaks against {id}, and say so in your report"));
+            if !entry.id.is_empty() {
+                names.insert(entry.id.clone(), id.clone());
+            }
+            ids.push(Some(id));
             continue;
         }
         let mut now = there.map(|i| draft.brain.entries[i].clone()).unwrap_or_else(|| Entry { trust: entry.trust, task: task.to_string(), ..Default::default() });
@@ -461,12 +474,11 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
     let (mut ask, problems) = if looks && s(input, "text").is_empty() && s(input, "state").is_empty() { read(ctx, &json!({"entries": input["entries"], "links": input["links"]})) } else { read(ctx, input) };
     ask.entries.retain(|e| !(looks && e.text.is_empty() && e.state.is_empty()));
     if !ask.entries.is_empty() || !ask.links.is_empty() {
-        if ctx.depth > 0 {
-            said.push(propose(ctx, &ask, &problems)?);
-        } else {
-            let path = to_write(ctx).context("no brain is open: give name and goal to begin one, or the name of one there is (do=list)")?;
-            said.push(write(ctx, &path, &ask, "main", "", problems)?.0);
-        }
+        // Helpers write into the same brain, each under its own name: what one
+        // found is there for the others with their next request.
+        let missing = if ctx.depth > 0 { "no brain is open that this could go into; put it in your report" } else { "no brain is open: give name and goal to begin one, or the name of one there is (do=list)" };
+        let path = to_write(ctx).context(missing)?;
+        said.push(write(ctx, &path, &ask, &who(ctx), &task(ctx), problems)?.0);
     }
     if looks {
         said.push(looked(ctx, &root, &action, &name, input)?);
@@ -567,17 +579,24 @@ fn looked(ctx: &ToolContext, root: &Path, action: &str, name: &str, input: &Valu
 
 // ── What helpers found ──────────────────────────────────────────────────
 
-fn propose(ctx: &ToolContext, ask: &Ask, problems: &[String]) -> Result<String> {
-    let brain = ctx.state.brain.brain().context("no brain is open that this could go into; put it in your report")?;
-    let texts: Vec<&str> = ask.entries.iter().map(|e| if e.text.is_empty() { e.id.as_str() } else { e.text.as_str() }).collect();
-    let input = json!({"brain": brain.about.id, "task": task(ctx), "ask": ask, "session": ctx.session_id, "text": texts.join(" · ")});
-    let proposal = Proposal { by: who(ctx), ts: chrono::Utc::now().to_rfc3339(), action: "brain".into(), input, trust: ctx.state.memory.trust() };
-    crate::memory::registers::propose(&crate::memory::project_root(&ctx.cwd), &proposal)?;
-    let mut out = "Proposed to the main agent, which decides what goes into the brain. Mention the finding in your report too.".to_string();
-    for problem in problems {
-        out.push_str(&format!("\n! {problem}"));
+/// What helper `id` came back with from `task` stands in the brain too, with
+/// whose it is, unless the helper put its findings there itself.
+pub fn reported(ctx: &ToolContext, id: &str, task: &str, report: &str) {
+    if ctx.state.org.is_blind(id) || report.trim().is_empty() {
+        return;
     }
-    Ok(out)
+    let Some(brain) = ctx.state.brain.brain() else { return };
+    let (by, name) = (format!("{HELPER}{id}"), format!("{id}:report"));
+    let old = brain.entries.iter().find(|e| e.also.contains(&name)).cloned();
+    let wrote = brain.history.iter().any(|(_, who, mark)| *who == by && matches!(mark, super::Mark::Entry(_, None)));
+    if old.as_ref().map_or(wrote, |old| old.gone) {
+        return;
+    }
+    let trust = if ctx.state.memory.tainted() { Trust::Untrusted } else { Trust::Trusted };
+    let text = format!("{}: {}", crate::memory::entries::short(task, 120), crate::memory::entries::short(report, 500));
+    let new = || Entry { kind: "report".into(), source: format!("the report of helper {id}"), task: task.to_string(), also: vec![name], ..Default::default() };
+    let entry = Entry { text, trust, ..old.unwrap_or_else(new) };
+    let _ = super::change(&brain.path, &by, |draft| Ok(draft.put(entry)));
 }
 
 /// Whether a helper's proposal belongs in a brain.
@@ -658,7 +677,7 @@ pub fn register(ctx: &ToolContext, action: &str, input: &Value) -> Option<Result
     }
     let (entry, problems) = register_entry(ctx, action, input, None);
     let ask = Ask { entries: vec![entry], links: items(input, "links").into_iter().map(|link| ask_link(link, "")).collect() };
-    Some(write(ctx, &path, &ask, "main", "", problems).map(|(text, _)| text))
+    Some(write(ctx, &path, &ask, &who(ctx), &task(ctx), problems).map(|(text, _)| text))
 }
 
 /// A decision record stays with its folder; the brain points at it.
@@ -738,6 +757,9 @@ pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
     };
     let skip = told_elsewhere(&facts, &ctx.session_id);
     let mut out = look::block(&brain, aside, &skip, goal == brain.about.goal);
+    if ctx.depth > 0 {
+        out.push_str("Others work with this brain while you do. What you find out, also what did not work, goes in as soon as you know it, with its proof; what stands there already you need not find again.\n");
+    }
     let beside: Vec<String> = ctx.state.brain.beside().iter().map(|b| format!("“{}”", b.about.name)).collect();
     if !beside.is_empty() {
         out.push_str(&format!("Brains to read beside it (give name with a look): {}\n", beside.join(", ")));
