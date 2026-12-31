@@ -2,6 +2,17 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Computer
+- **A window with thousands of controls is seen at once.** Meccha reads what is in view first and does not wait for the rest: that is read beside the work and remembered, and the answer says how much is still to come. `find`, and a click by name on something far below, still reach all of it. Before, a long list was read whole at every step, which took seconds and more with every row.
+- **What a look may lack, it says.** The answer tells when something in view may be missing, when the window was changing while it was read, when a page does not say yet what it holds, and how much is out of view.
+- **All texts of a page in view are told.** Of a web page the agent was told only the first twelve texts, and nothing of the others. Now each is a line of its own, and a paragraph is told whole. What is longer than a screen is cut with a word, and `find` tells all of it.
+- **A look no longer holds up the program it looks at.** One question of Meccha's made a Windows program with very many small windows stand still, for more than a minute in one with a thousand rows. Every question is now measured alone against such a window, and none may hold it up for longer than a quarter of a second.
+- **A program that is busy no longer keeps Meccha waiting.** A look ends after a fraction of a second, whatever the program does. What it did not say in time is shown as it was, or on Windows as the system itself knows it, and the answer says so.
+- **A list that is shut is chosen from without opening it, also when it is long.** Its entries are read first, so that your keyboard is not needed for it, and an entry of another list is not taken for one of this one.
+- **Known limits with very long lists**, to be mended next: finding something far below in a thousand rows can take about 20 to 40 s over several calls in Windows programs, and a look there takes up to about half a second. Where Meccha did not get to a control, it says so and has pressed nothing.
+
 ## v0.25.0 (2026-12-31)
 
 ### Agent
@@ -66,12 +77,7 @@ All notable changes to Meccha, newest first.
 - **Nothing stays pressed in a program when Meccha is killed.** A key or a drag handed to one window alone comes up as well now, on Windows and macOS.
 - **A press by its place in a picture means what the picture showed there.** When the list has gone on since, Meccha finds that row where it is now and presses it there. When it is gone, or is there twice, nothing is pressed and the agent hears why.
 - **A press by its place in a long list no longer reads the whole list first.** Only what lies there is asked, which takes milliseconds.
-- **A window with thousands of controls is seen at once.** Meccha reads what is in view first and does not wait for the rest: that is read beside the work and remembered, and the answer says how much is still to come. `find`, and a click by name on something far below, still reach all of it. Before, a long list was read whole at every step, which took seconds and more with every row.
-- **What a look may lack, it says.** The answer tells when something in view may be missing, when the window was changing while it was read, when a page does not say yet what it holds, and how much is out of view.
-- **All texts of a page in view are told.** Of a web page the agent was told only the first twelve texts, and nothing of the others. Now each is a line of its own, and a paragraph is told whole. What is longer than a screen is cut with a word, and `find` tells all of it.
-- **A look no longer holds up the program it looks at.** One question of Meccha's made a Windows program with very many small windows stand still, for more than a minute in one with a thousand rows. Every question is now measured alone against such a window, and none may hold it up for longer than a quarter of a second.
-- **Known limits with very long lists**, to be mended next: in some Windows programs (those made with WPF) finding or pressing something far below in a thousand rows can take up to a minute over several calls, and a look there takes about 0.3 to 0.5 s. Where Meccha did not get to a control, it says so and has pressed nothing.
-- **A program that is busy no longer keeps Meccha waiting.** A look ends after a fraction of a second, whatever the program does. What it did not say in time is shown as it was, or on Windows as the system itself knows it, and the answer says so.
+- **The answer after a press in a long list comes sooner on Windows.** In programs of the older kinds the whole window was gone through each time. Now only what may have changed is asked, and all is read again when the agent asks for the state.
 - **A picture right after a quick click shows what came of it.** On Windows it could still be the screen from before the click, and the agent clicked the same place again. When nothing has changed there, the answer says so.
 - **A look right after a click is quick again.** What the click changed was taken for something that moves and watched for up to 0.3 s. Now it is over as soon as the picture stays the same; what does move is still told with its speed.
 - **A program that hangs no longer slows Meccha down on macOS.** With one in front, every look at the desktop waited three seconds for it. The answer also no longer claims that such a program waits for an answer: it may only be busy.

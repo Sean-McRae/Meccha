@@ -135,6 +135,10 @@ fn rest(s: &mut Session, times: usize) {
 }
 
 /// So long after its title a window has drawn and named what that tells of.
+/// Looks that lacked a row without a word, on GitHub's machines: with this
+/// wait none on Windows and Linux; without it 1 of 71 and 1 of 65, both in a
+/// browser, and none of 150 in WinForms, WPF and GTK. Every third look goes
+/// without the wait and is counted apart.
 const DRAWN: Duration = Duration::from_millis(100);
 const SLOW: &str = "this program answers slowly";
 const WENT: &str = "changing while it was read";
