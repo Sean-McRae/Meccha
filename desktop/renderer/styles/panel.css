@@ -584,16 +584,6 @@
   padding-top: var(--s2);
 }
 
-.act-body > .box {
-  margin-top: 0;
-  border-top: 1px solid var(--line);
-  border-radius: 0 0 var(--r-md) var(--r-md);
-}
-
-.act-code:has(+ .box) {
-  border-radius: var(--r-md) var(--r-md) 0 0;
-}
-
 /* Two lines: who works and for how long, and what it does now. Under the one
    that started it. */
 .act-item.two {

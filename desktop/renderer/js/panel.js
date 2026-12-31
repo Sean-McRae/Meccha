@@ -9,6 +9,7 @@ import { $, h, append, clear } from './ui/dom.js';
 import { keepFocus, focusHome } from './ui/focus.js';
 import { icon } from './ui/icon.js';
 import { showMenu, menuIsOpen } from './ui/menu.js';
+import { dialogIsOpen } from './ui/dialog.js';
 import { toast } from './ui/toast.js';
 import * as engine from './chat/engine.js';
 import { cleanOutput } from './chat/tools.js';
@@ -941,7 +942,7 @@ export function installPanel() {
   // the top bar and from nowhere too, but not from what lies above the panel.
   document.addEventListener('keydown', (ev) => {
     if (controlOf(currentChat())) return; // Esc stops Meccha then (composer.js)
-    if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || !shown() || menuIsOpen() || document.querySelector('dialog[open]')) return;
+    if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || !shown() || menuIsOpen() || dialogIsOpen()) return;
     const over = isOverlay() && !('sidebarOver' in document.documentElement.dataset);
     if (!over && !$('panel').contains(ev.target)) return;
     ev.preventDefault();

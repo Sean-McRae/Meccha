@@ -9,6 +9,7 @@ import { $, h } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { IS_MAC, keyParts } from './ui/keys.js';
 import { menuIsOpen } from './ui/menu.js';
+import { dialogIsOpen } from './ui/dialog.js';
 import { toast } from './ui/toast.js';
 import { voice, startVoice, stopVoice, cancelVoice, setVoiceBox } from './voice.js';
 import { draftKey, homeKey, moveDraft, readDraft, writeDraft } from './composer/drafts.js';
@@ -447,7 +448,7 @@ export function installComposer() {
     'keydown',
     (ev) => {
       if (ev.key !== 'Escape' || ev.isComposing || !voice.active) return;
-      if (menuIsOpen() || mention.isOpen() || document.querySelector('dialog[open]')) return;
+      if (menuIsOpen() || mention.isOpen() || dialogIsOpen()) return;
       ev.preventDefault();
       ev.stopPropagation();
       cancelVoice();
@@ -455,7 +456,7 @@ export function installComposer() {
     true
   );
   document.addEventListener('keydown', (ev) => {
-    if (ev.defaultPrevented || ev.isComposing || menuIsOpen() || document.querySelector('dialog[open]')) return;
+    if (ev.defaultPrevented || ev.isComposing || menuIsOpen() || dialogIsOpen()) return;
     // While it works on this computer, Esc anywhere in this window ends it.
     // Only what lies open above the page, or a field that is typed in, closes first.
     if (ev.key === 'Escape' && controlOf(currentChat()) && !document.documentElement.hasAttribute('data-sidebar-over') && !(ev.target instanceof Element && ev.target.closest('input, textarea'))) {
@@ -487,7 +488,7 @@ export function installComposer() {
   document.addEventListener('keydown', (ev) => (pasteAsIs = ev.shiftKey), true);
   document.addEventListener('pointerdown', () => (pasteAsIs = false), true);
   document.addEventListener('paste', (ev) => {
-    if (voice.active || looking() || document.querySelector('dialog[open]')) return;
+    if (voice.active || looking() || dialogIsOpen()) return;
     const target = ev.target instanceof Element ? ev.target : null;
     if (target && target !== input && target.closest('input, textarea, [contenteditable="true"]')) return;
     const data = ev.clipboardData;

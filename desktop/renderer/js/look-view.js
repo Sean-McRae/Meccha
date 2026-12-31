@@ -7,6 +7,7 @@ import { action, runAction } from './actions.js';
 import { $, h } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { menuIsOpen } from './ui/menu.js';
+import { dialogIsOpen } from './ui/dialog.js';
 import { toast } from './ui/toast.js';
 import * as engine from './chat/engine.js';
 import { cleanOutput } from './chat/tools.js';
@@ -404,7 +405,7 @@ export function installLookView() {
   action({ id: 'look.before', title: 'The helper or command before', group: 'Chat', icon: 'chevron-up', keys: 'alt+up', when: () => !!neighbours().before, run: () => go(neighbours().before) });
   action({ id: 'look.next', title: 'The next helper or command', group: 'Chat', icon: 'chevron-down', keys: 'alt+down', when: () => !!neighbours().after, run: () => go(neighbours().after) });
   document.addEventListener('keydown', (ev) => {
-    if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || !looking() || menuIsOpen() || $('chat-view').inert || document.querySelector('dialog[open]')) return;
+    if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || !looking() || menuIsOpen() || $('chat-view').inert || dialogIsOpen()) return;
     if ('sidebarOver' in document.documentElement.dataset) return;
     ev.preventDefault();
     if (ev.target === ui.field && ui.field.value) {
