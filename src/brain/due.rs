@@ -46,7 +46,11 @@ pub fn after(ctx: &ToolContext, name: &str, input: &Value, mended: bool) -> Opti
     let mut due = ctx.state.brain_due.lock().unwrap();
     due.calls += 1;
     let written = match name {
-        "Memory" => matches!(input["action"].as_str(), Some("brain" | "question" | "dead_end" | "decide")),
+        // One that only begins or opens a brain has put nothing down.
+        "Memory" => match input["action"].as_str() {
+            Some("brain") => ["text", "id", "entries", "links"].iter().any(|k| !input[*k].is_null()),
+            action => matches!(action, Some("question" | "dead_end" | "decide")),
+        },
         "GoalUpdate" => input["facts"].as_array().is_some_and(|f| !f.is_empty()),
         _ => false,
     };
