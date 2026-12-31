@@ -1661,3 +1661,29 @@ async fn what_moves_is_seen_and_rest_can_be_waited_for() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     a.stop().await;
 }
+
+// What a picture of a page shows is known with its places, in the pixels of
+// the picture, also of a part that is shown larger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picture_of_a_page_knows_its_words_and_where_they_are() {
+    let page = "<title>Shop</title><style>body{margin:0;background:#fff}#b{position:absolute;left:40px;top:60px;width:120px;height:30px;background:#c00;border:0;color:#c00}\
+        #t{position:absolute;left:40px;top:120px}#h{display:none}</style><button id=b>Send order</button><div id=t>Order 1041</div><div id=h>hidden words</div><input type=password value=hunter22 style='position:absolute;top:200px'>";
+    let Some(a) = Agent::on(&[("/", page)]).await else { return };
+    a.go("/").await;
+    for (asked, scale, off) in [(json!({}), 1.0, (0.0, 0.0)), (json!({"clip": "20,50,200,100", "scale": 2}), 2.0, (20.0, 50.0))] {
+        let r = a.call("shot", asked).await;
+        let path = r.image_path.expect("a picture");
+        let read = crate::browser::capture::words_in(a.hub.state(), &path).await.unwrap_or_else(|| panic!("nothing was read: {}", r.output));
+        assert!(read.page.ends_with("/ \"Shop\""), "{}", read.page);
+        let place = |words: &str| read.words.iter().filter(|(w, _)| w == words).map(|(_, at)| *at).max_by(|a, b| a[2].total_cmp(&b[2]));
+        let [x, y, w, h] = place("Send order").unwrap_or_else(|| panic!("{:?}", read.words));
+        let wanted = [(40.0 - off.0) * scale, (60.0 - off.1) * scale, 120.0 * scale, 30.0 * scale];
+        assert!([x, y, w, h].iter().zip(wanted).all(|(is, should)| (is - should).abs() < 2.0), "{:?} is not {wanted:?}", [x, y, w, h]);
+        let picture = image::open(&path).unwrap().to_rgb8();
+        let [red, green, _] = picture.get_pixel((x + w / 2.0) as u32, (y + 4.0) as u32).0;
+        assert!(red > 150 && green < 60, "{red} {green}");
+        assert!(place("Order 1041").is_some() && place("hidden words").is_none());
+        assert!(!read.words.iter().any(|(w, _)| w.contains("hunter22")));
+    }
+    a.stop().await;
+}

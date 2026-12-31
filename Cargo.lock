@@ -1416,6 +1416,7 @@ dependencies = [
 name = "meccha-pixels"
 version = "0.25.0"
 dependencies = [
+ "ab_glyph",
  "flate2",
  "image",
  "meccha-sys",

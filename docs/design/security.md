@@ -303,6 +303,17 @@ results, MCP answers and shell fetches reach the model inside
 content cannot close the tag early. The tag is advisory; enforcement does
 not depend on the model heeding it.
 
+**The pictures the agent was shown (`src/kept.rs`).** Those of `Computer` and
+`Browser` lie in full size in the chat's folder, with what was read in them
+and where, readable by the person's account only, at most 500 MB for a chat.
+They go 30 days after the chat was last used (`"computer": {"pictures": 90}`
+or `"keep"` for longer). Known keys are written into the list by name only,
+but a picture shows what the screen showed. None are kept of a chat that is
+not saved, of a password program, of the whole desktop while one is open
+there, or of the camera. `Mark` covers with solid black before anything else
+is drawn or enlarged, and writes pixels only, without what the file said
+beside them.
+
 **What the browser keeps (`crates/browser/src/kept.rs`).** In a session at the
 terminal Chrome's profile stays in `browser/profile` in Meccha's config
 folder: cookies, logins, site data, history and cache, for every site. A
