@@ -1859,7 +1859,16 @@ alone:
   the model, and are dropped and asked anew when it does (`provider::Reach`).
 - While the person types, the server reads what the next request begins with
   (`src/agent/warming.rs`). For that the start of the prompt is the same in
-  every session and folder: paths stand in `<turn_context>`.
+  every session and folder: paths stand in `<turn_context>`. Other programs
+  at that server come first: it waits until none is served (`/slots`) and
+  stops when one waits (`/metrics`), where the server tells. Keeping several
+  beginnings beside each other is the server's own work, not Meccha's:
+  llama.cpp puts what it has read aside in memory (`--cache-ram`, on by
+  default) or on disk (`--cache-disk`, also over a restart) and takes back
+  what fits a request best.
+- The LookUp call lasts as long as its look and says each search and page as
+  it comes, and before the first word it is shown how far the server has read
+  (`return_progress`), where it tells.
 
 `scripts/pace.mjs --only own` holds this with a stand-in that does one thing
 at a time and reads and writes at the speed of such a machine.

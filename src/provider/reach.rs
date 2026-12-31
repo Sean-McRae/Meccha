@@ -97,6 +97,59 @@ impl Drop for Out {
     }
 }
 
+/// How often a server is looked at while others use it, and how long it has to
+/// be left alone before they count as gone: a program at work asks again and
+/// again, with short pauses.
+const GLANCE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
+const LEFT: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 5_000 });
+
+/// Work that only saves time later gives way to every other program that uses
+/// the server. llama.cpp tells who is served (`/slots`) and, where it was
+/// started with `--metrics`, who waits; of others nothing is known.
+impl super::ProviderClient {
+    /// `None` when it does not tell; an empty text when it is too busy to.
+    async fn tells(&self, path: &str) -> Option<String> {
+        let url = format!("{}{path}", super::probe::server_root(&self.config.base_url));
+        match self.client.get(url).headers(self.headers().ok()?).timeout(FIRST).send().await {
+            Ok(said) if said.status().is_success() => said.text().await.ok(),
+            Err(late) if late.is_timeout() && !late.is_connect() => Some(String::new()),
+            _ => None,
+        }
+    }
+
+    /// Until no other program is served there.
+    pub async fn left_alone(&self) {
+        let mut since: Option<Instant> = None;
+        let mut met = false;
+        while let Some(said) = self.tells("/slots").await {
+            let busy = match serde_json::from_str::<Vec<serde_json::Value>>(&said) {
+                Ok(slots) => slots.iter().any(|slot| slot["is_processing"] == true),
+                Err(_) if said.is_empty() => true,
+                Err(_) => return,
+            };
+            if busy {
+                (since, met) = (None, true);
+            } else if !met || since.get_or_insert_with(Instant::now).elapsed() >= LEFT {
+                return;
+            }
+            tokio::time::sleep(GLANCE).await;
+        }
+    }
+
+    /// Until somebody has to wait there.
+    pub async fn others_wait(&self) {
+        while let Some(said) = self.tells("/metrics").await {
+            let waiting = said.lines().find_map(|line| line.strip_prefix("llamacpp:requests_deferred ")?.trim().parse::<f64>().ok());
+            match waiting {
+                Some(n) if n > 0.0 => return,
+                None if !said.is_empty() => break,
+                _ => tokio::time::sleep(GLANCE).await,
+            }
+        }
+        std::future::pending().await
+    }
+}
+
 impl super::ProviderClient {
     /// Whether a question of Meccha's own beside the person's work costs that
     /// work nothing. A service does many things at once. On one graphics card
@@ -410,6 +463,39 @@ mod tests {
         assert!(reach.cold().now_or_never().is_some());
         drop(reach.takes(Lane::SideShared));
         assert!(reach.cold().now_or_never().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_only_saves_time_later_gives_way_to_other_programs_at_the_server() {
+        use crate::mock_server::{MockServer, Reply};
+        use serde_json::json;
+        let server = MockServer::start(vec![Reply::Text("unused".into())]).await;
+        let config = crate::config::ProviderConfig { base_url: format!("{}/v1", server.url), auth: Some("none".into()), ..Default::default() };
+        let provider = super::super::ProviderClient::new(config).unwrap();
+        let soon = Duration::from_millis(400);
+        let tells = |path: &str, said: String| { server.routes.lock().unwrap().insert(path.into(), (200, said)); };
+        // One that does not tell is not waited for, nor given up for others.
+        tells("/slots", "{}".into());
+        tells("/metrics", "# other".into());
+        tokio::time::timeout(soon, provider.left_alone()).await.unwrap();
+        assert!(tokio::time::timeout(soon, provider.others_wait()).await.is_err());
+        // Nobody is there: at once.
+        server.route("/slots", json!([{"is_processing": false}]));
+        tokio::time::timeout(soon, provider.left_alone()).await.unwrap();
+        // Somebody is, and pauses between two questions.
+        server.route("/slots", json!([{"is_processing": false}, {"is_processing": true}]));
+        assert!(tokio::time::timeout(soon, provider.left_alone()).await.is_err());
+        let free = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            server.route("/slots", json!([{"is_processing": false}, {"is_processing": false}]));
+            Instant::now()
+        };
+        let (freed, over) = tokio::join!(free, async { provider.left_alone().await; Instant::now() });
+        assert!(over.duration_since(freed) >= LEFT, "{:?}", over.duration_since(freed));
+        tells("/metrics", "# HELP x\nllamacpp:requests_deferred 0\n".into());
+        assert!(tokio::time::timeout(soon, provider.others_wait()).await.is_err());
+        tells("/metrics", "# HELP x\nllamacpp:requests_deferred 1\n".into());
+        tokio::time::timeout(soon, provider.others_wait()).await.unwrap();
     }
 
     #[test]

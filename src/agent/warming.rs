@@ -2,8 +2,12 @@
 //! instructions, and later the conversation. A server that has read it goes
 //! on from there. On the person's own machine, which reads it before every
 //! first word, it is read while they still type: when a session opens, and
-//! after anything else that machine was asked in between. A service is paid
-//! for each reading and is never asked for this.
+//! after anything else this session asked that machine in between. Other
+//! programs come first: it waits until none is served and stops when one
+//! waits. After them nothing is read again: a server that keeps what it has
+//! read (llama.cpp does, `--cache-ram`) takes it back by itself, and on one
+//! that does not it would cost them theirs. A service is paid for each
+//! reading and is never asked for this.
 
 use super::*;
 
@@ -43,8 +47,17 @@ impl Agent {
             }
             loop {
                 provider.reach.cold().await;
+                let read = async {
+                    loop {
+                        provider.left_alone().await;
+                        tokio::select! {
+                            _ = own.read_ahead() => return,
+                            _ = provider.others_wait() => {}
+                        }
+                    }
+                };
                 tokio::select! {
-                    _ = own.read_ahead() => {}
+                    _ = read => {}
                     _ = provider.reach.needed() => return,
                 }
             }
