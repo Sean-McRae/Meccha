@@ -400,6 +400,8 @@ public static class Desk {
                 case "set":
                     var text = (string)d["set"]; double v; if (Choose(e, text)) return true;
                     if (e.TryGetCurrentPattern(ValuePattern.Pattern, out p)) { try { ((ValuePattern)p).SetValue(text); return true; } catch { } }
+                    if (e.Current.ControlType == ControlType.ComboBox) foreach (AutomationElement o in e.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, text)))
+                        if (o.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) { ((SelectionItemPattern)p).Select(); return true; }
                     if (e.TryGetCurrentPattern(RangeValuePattern.Pattern, out p) && double.TryParse(text, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out v)) { ((RangeValuePattern)p).SetValue(v); return true; }
                     return false;
             }

@@ -2302,6 +2302,10 @@ impl Hands {
                 if !done && can.as_ref().is_some_and(|n| n.can(Can::Press)) {
                     done = self.desk.act(&hit.node, &Act::Press)?;
                 }
+                // What is seen may be a mere picture of what the list holds.
+                if !done {
+                    done = self.desk.act(&line.node, &Act::Set(hit.name.clone()))?;
+                }
                 if !done {
                     let mut at = Place { window: place.window.clone(), line: Some(hit.clone()), point: None };
                     let (x, y) = self.reach(run, &mut at)?;

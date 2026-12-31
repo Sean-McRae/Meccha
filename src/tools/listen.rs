@@ -30,6 +30,9 @@ const OWN: &str = "Meccha's browser";
 /// So long without a sound is quiet, in seconds: once the program has closed
 /// its sound, and while it may only be a pause.
 const QUIET: (f64, f64) = (1.5, 4.0);
+/// So long nothing came although it may still play: more waiting does not
+/// tell whether that is quiet.
+const UNSURE: f64 = 10.0;
 /// How long a call listens that says neither how long nor until when.
 const SECONDS: f64 = 10.0;
 /// How long it waits for something to begin at all, or for words.
@@ -331,6 +334,8 @@ enum End {
     Time,
     /// Nothing at all was heard, so there was no end of it either.
     NeverBegan,
+    /// Nothing comes, and that may not be silence.
+    Unsure,
     /// No words can be heard here.
     Mute,
     Stopped,
@@ -351,7 +356,7 @@ fn wait(ears: &Listening, until: &Until, seconds: Option<f64>, stop: &AtomicBool
         }
         let came = match until {
             Until::Time => false,
-            Until::Quiet => ears.quiet_for().is_some_and(|q| q >= if ears.open() == Some(false) { QUIET.0 } else { QUIET.1 }),
+            Until::Quiet => !ears.in_doubt() && ears.quiet_for().is_some_and(|q| q >= if ears.open() == Some(false) { QUIET.0 } else { QUIET.1 }),
             // Also what came just before the question.
             Until::Sound => ears.anything_new(),
             Until::Words(words) => ears.said(words),
@@ -363,6 +368,9 @@ fn wait(ears: &Listening, until: &Until, seconds: Option<f64>, stop: &AtomicBool
             break End::Mute;
         }
         let passed = began.elapsed().as_secs_f64();
+        if matches!(until, Until::Quiet) && ears.in_doubt() && passed >= UNSURE && ears.quiet_for().is_none_or(|q| q >= UNSURE) {
+            break End::Unsure;
+        }
         if matches!(until, Until::Quiet) && seconds.is_none() && ears.last_heard().is_none() && passed >= PATIENCE {
             break End::NeverBegan;
         }
@@ -575,10 +583,11 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
             failed = true;
             text += &format!("\"{words}\" cannot be waited for: no words are written down here.\n");
         }
+        End::Unsure => text += "It cannot be told from here whether it is quiet.\n",
         End::NeverBegan => text += &format!("Nothing began to play within {}, so there was no end to wait for.\n", say::length(PATIENCE)),
         End::Time if !words.is_empty() => {
             failed = true;
-            text += &format!("\"{words}\" was not said within {}. Here is what was; seconds waits longer.\n", say::length(heard.to - heard.from));
+            text += &format!("\"{words}\" was not heard within {}. Here is what was; seconds waits longer.\n", say::length(heard.to - heard.from));
         }
         End::Time if quiet => text += "It did not get quiet.\n",
         End::Time => {}

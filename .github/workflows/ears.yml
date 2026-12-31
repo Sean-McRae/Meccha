@@ -77,7 +77,7 @@ jobs:
           if command -v pipewire-pulse >/dev/null; then
             pipewire & sleep 1; wireplumber & pipewire-pulse & sleep 3
           else
-            pulseaudio --start --exit-idle-time=-1
+            pulseaudio --start --exit-idle-time=-1 --log-level=info --log-target="file:$RUNNER_TEMP/server.log"
           fi
           pactl load-module module-null-sink sink_name=loudspeaker
           pactl set-default-sink loudspeaker
@@ -86,6 +86,8 @@ jobs:
           if [ -n "$WHOLE" ]; then
             CARGO_PROFILE_DEV_OPT_LEVEL=0 cargo test --locked -p meccha --lib tools::listen -- --nocapture || failed=1
           fi
+          # Seen once: the server itself was gone. Its last words tell why.
+          pactl info > /dev/null || { echo "The sound server has ended:"; tail -60 "$RUNNER_TEMP/server.log"; }
           exit ${failed:-0}
           EOS
           dbus-run-session -- bash "$RUNNER_TEMP/sound.sh"
