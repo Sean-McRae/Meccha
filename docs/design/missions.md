@@ -415,7 +415,9 @@ does not ask about sends and nothing is held. Questions that are a consent
 to more than the task (testing a system, installing a plugin) are never
 taken for a yes. In a terminal window typed words and keys are judged as a
 Bash command, as is a program or script opened by its path
-(`tools::computer::runs`). `account::Book` keeps what was done (read from
+(`tools::computer::runs`), and a path that is opened, typed or put on the
+clipboard is held to `protected_write` as an Edit of it is
+(`tools::computer::places`). `account::Book` keeps what was done (read from
 the button and the window before the press, counted when the call ended
 well; else named as a doubt), what is left and what was decided; it goes
 into the turn's result (`account`), the answer and the audit log.
