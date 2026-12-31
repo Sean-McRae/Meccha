@@ -203,6 +203,36 @@ async fn noted(c: &Counted, row: u64) -> String {
     said.split("is<").nth(1).and_then(|s| s.split('>').next()).unwrap_or("").to_string()
 }
 
+/// One try at a press or a text: what came of it, by which way the text went,
+/// and how long it took. Said in a line of its own, to be counted over many
+/// rounds.
+struct Try<'a> {
+    c: &'a Counted,
+    page: &'a str,
+    what: &'a str,
+    from: std::time::Instant,
+}
+
+impl<'a> Try<'a> {
+    async fn new(c: &'a Counted, page: &'a str, what: &'a str) -> Try<'a> {
+        c.a.js("window.ks = window.ins = 0; if (!window.counted) { window.counted = 1; addEventListener('keydown', () => window.ks++, true); addEventListener('input', () => window.ins++, true); } return 1").await;
+        Try { c, page, what, from: std::time::Instant::now() }
+    }
+
+    /// `came`: whether the page has it.
+    async fn told(self, took: std::time::Duration, came: bool, out: &str) {
+        let done = out.contains("\"ok\":true");
+        let end = if came { "arrived" } else if done { "WRONG: called done" } else { "not arrived, said so" };
+        let way = match (self.what, self.c.a.js("return 'k' + (window.ks > 0) + 'i' + (window.ins > 0)").await) {
+            ("press", _) => "a press",
+            (_, n) if n.contains("ktrue") => "letter by letter",
+            (_, n) if n.contains("itrue") => "all at once",
+            _ => "not begun",
+        };
+        println!("tally|{}|{}|{end}|{way}|{}", self.page, self.what, took.as_millis());
+    }
+}
+
 // Drawn anew five times a second, with rows pushed in above. Every press and
 // every text goes where it was meant, or nowhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -218,8 +248,10 @@ const f=r.querySelector('input');f.value=(window.notes||={})[i]||'';f.oninput=()
         async move {
             let mut said = Vec::new();
             for _ in 0..8 {
+                let t = Try::new(c, "drawn anew", "press").await;
                 let out = c.call("click", json!({"target": format!("Accept Request {which}")})).await;
-                let did = done_so_far(c).await;
+                let (took, did) = (t.from.elapsed(), done_so_far(c).await);
+                t.told(took, did == want, &out).await;
                 assert!(did.iter().all(|n| want.contains(n)), "another row was pressed: {did:?} {out}");
                 if did == want {
                     assert!(out.contains(&format!("Clicked button \"Accept\" (Request {which})")) || out.contains("did not take it"), "{out}");
@@ -234,8 +266,10 @@ const f=r.querySelector('input');f.value=(window.notes||={})[i]||'';f.oninput=()
     accept(38, &[38]).await;
     let mut said = Vec::new();
     for _ in 0..8 {
+        let t = Try::new(&c, "drawn anew", "text").await;
         let out = c.call("input", json!({"target": "Note 39", "text": "call back"})).await;
-        let has = noted(&c, 39).await;
+        let (took, has) = (t.from.elapsed(), noted(&c, 39).await);
+        t.told(took, has == "call back", &out).await;
         said.push(out.chars().take(500).collect::<String>());
         if out.contains("Typed") {
             assert_eq!(has, "call back", "{out}");
@@ -302,11 +336,15 @@ else if(on==='between')l.addEventListener('keydown',e=>{{if(e.target.value.lengt
                 let view = c.go(&format!("{page}?on={on}")).await;
                 let case = format!("{page} {on} {by}");
                 let index = line(&view, 39, "textbox");
+                let kind = format!("moves once: {}{}", if on.is_empty() { "never" } else { on }, if page == "/same" { ", same rows" } else { "" });
+                let t = Try::new(&c, &kind, "text").await;
                 let out = match by {
                     "index" => c.call("input", json!({"index": index, "text": "call back"})).await,
                     _ => c.call("fill", json!({"fields": [{"index": index, "value": "call back"}]})).await,
                 };
-                assert_eq!(noted(&c, 39).await, "call back", "{case}: {out}");
+                let (took, has) = (t.from.elapsed(), noted(&c, 39).await);
+                t.told(took, has == "call back", &out).await;
+                assert_eq!(has, "call back", "{case}: {out}");
             }
         }
     }
@@ -324,14 +362,33 @@ r.innerHTML='Request '+i+' <button>Accept</button> <input aria-label=\"Note '+i+
     c.go("/").await;
     let mut said = Vec::new();
     for _ in 0..4 {
-        said.push(c.call("input", json!({"target": "Note 31", "text": "call back"})).await);
-        if noted(&c, 31).await == "call back" {
+        let t = Try::new(&c, "below the view", "text").await;
+        let out = c.call("input", json!({"target": "Note 31", "text": "call back"})).await;
+        let (took, has) = (t.from.elapsed(), noted(&c, 31).await);
+        t.told(took, has == "call back", &out).await;
+        said.push(out);
+        if has == "call back" {
             break;
         }
     }
     assert_eq!(noted(&c, 31).await, "call back", "{}", said.join("\n~~ "));
     assert!(said.last().unwrap().contains("Typed"), "{}", said.join("\n~~ "));
     println!("a field below the view: {} calls", c.calls());
+    // A button that only its row tells from the others, out of view as well.
+    c.a.js("scrollTo(0, 0); return 1").await;
+    said.clear();
+    for _ in 0..4 {
+        let t = Try::new(&c, "below the view", "press").await;
+        let out = c.call("click", json!({"target": "Accept Request 30"})).await;
+        let (took, did) = (t.from.elapsed(), done_so_far(&c).await);
+        t.told(took, did == [30], &out).await;
+        assert!(did.is_empty() || did == [30], "another row was pressed: {did:?} {out}");
+        said.push(out);
+        if did == [30] {
+            break;
+        }
+    }
+    assert_eq!(done_so_far(&c).await, [30], "{}", said.join("\n~~ "));
     c.a.stop().await;
 }
 
