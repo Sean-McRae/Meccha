@@ -24,7 +24,7 @@ It never denies because "nobody can be asked": it asks.
 | `{"type":"unqueue","id":"m1"}` | Take back a message or command that waits. Answered by `queue`. |
 | `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. Without a running turn it ends listening to this computer, if that goes on. |
 | `{"type":"answer","id":"a1","choice":"allow"}` | The answer to an `ask`, see below. |
-| `{"type":"command","id":"c1","line":"/memory"}` | A slash command, `!shell command` or `#lesson`, as typed in the terminal. While a turn runs, one that only looks (`/status`, `/context`, `/tasks`, `/memory search …`, `/mission status`, `/help` and the like) is answered at once, beside it; one that changes something waits for the end of the turn, in the `queue`. |
+| `{"type":"command","id":"c1","line":"/memory"}` | A slash command, `!shell command` or `#lesson`, as typed in the terminal. While a turn runs, one that only looks (`/status`, `/context`, `/tasks`, `/memory search …`, `/mission status`, `/help` and the like) is answered at once, beside it, and so is what a person does to memory by hand (`/memory forget …`, `/memory brain …`); one that changes something waits for the end of the turn, in the `queue`. |
 | `{"type":"dictate","id":"d1","do":"start"}` | The person wants to speak: the microphone opens, with the settings of `/voice`. `stop` finishes, `cancel` throws the words away. Answered by `dictation`. Send it only at the person's own act; nothing else opens the microphone. |
 | `{"type":"set","mode":"acceptEdits","model":"…","effort":"high"}` | Change what is given. `null` for `model` or `effort` is the default again. `"autonomy":"full"` lets everything run without a question: files, commands, programs, the browser and listening, sending, deleting, giving access and buying included; `"ask"` ends it, `null` is the setting again. The mode from before comes back by itself, so none has to be sent with it; a `mode` that asks (`default`, `acceptEdits`, `sandbox`) ends it. It settles the open `ask`s too, each as its `autonomy` says: say so before the person switches. Send it only at the person's own act. Answered by `state`. Counts at once, also in a turn. Where the shell of an agent started this Meccha, full autonomy is refused with a `notice`. |
 | `{"type":"get","id":"g1","what":"commands"}` | `commands`, `state`, `models`, `agent` (with `agent_id`: that helper's own transcript). Answered by `{"type":"got","id":"g1","what":"…","value":…}`, or `error` in place of `value`. |
@@ -47,7 +47,7 @@ turn used; one that was stopped is no error. And:
 | `{"type":"steered","id":"m1"}` | The running turn took that message in. |
 | `{"type":"system","subtype":"status","status":"notice","checking":true,"message":"…"}` | The answer is there and a helper looks at the result. A message written now ends that and is taken in; `interrupt` ends it too, and the answer stays. Without `checking` a notice is a word to the person. |
 | `{"type":"queue","ids":["m2"]}` | Messages and commands that wait. After an `interrupt` the messages stay until the person writes again. |
-| `{"type":"state", …}` | On any change, at most 5 a second: `mode` (the one that was chosen, also while full autonomy is on), `modes` (those possible here), `autonomy` (`"ask"`, or `"full"`: then nothing asks, whatever `mode` is, but it does nothing while that is `plan` or `dontAsk`), `model`, `effort`, `context` (see below), `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers, and `sends`: what it may send without asking, as `[{"place":"Mail","recipient":"Anna"}]`, `recipient` `""` for nobody in particular) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `needs`, `title`, `trust`, `listening`, `listening_waits`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `listening_waits` are those names in `listening` of whom nothing is heard yet, because the system has not opened the sound: on macOS its question to the person may be waiting for an answer. Usually `[]`; it empties by itself once the sound is there. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
+| `{"type":"state", …}` | On any change, at most 5 a second: `mode` (the one that was chosen, also while full autonomy is on), `modes` (those possible here), `autonomy` (`"ask"`, or `"full"`: then nothing asks, whatever `mode` is, but it does nothing while that is `plan` or `dontAsk`), `model`, `effort`, `context` (see below), `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers, and `sends`: what it may send without asking, as `[{"place":"Mail","recipient":"Anna"}]`, `recipient` `""` for nobody in particular) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `brain` (the one this chat works with: `id`, `name`, and `rev`, which grows with every change to it) or null, `needs`, `title`, `trust`, `listening`, `listening_waits`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `listening_waits` are those names in `listening` of whom nothing is heard yet, because the system has not opened the sound: on macOS its question to the person may be waiting for an answer. Usually `[]`; it empties by itself once the sound is there. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
 | `{"type":"ask", …}` | Needs the person. The turn waits. |
 | `{"type":"ask_closed","id":"a1","why":"answered\|away\|stopped\|autonomy"}` | No longer needed. `autonomy`: the person switched on full autonomy (or, for a question of the agent's, bypass); that is no yes, the call was judged again and the question is the agent's. |
 | `{"type":"output","id":"c1","markdown":"…","data":{…},"done":false}` | What a command says, see below. |
@@ -201,6 +201,11 @@ The microphone closes with `stop`, `cancel` and the end of the session.
 | `config` | `/config [word]` | `settings`: name, section, value, `from`, about |
 | `provider` | `/provider now` | protocol, endpoint, model and the rest of it, never a key; `from` |
 | `memory` | `/memory` | `items`: id, section, text, about, path, `change` |
+| `memory_graph` | `/memory graph`, `/memory graph all`, `/memory graph chat`, `/memory brain ID` | What is remembered, to be drawn: `scope` (`folder`, `all`, `chat`, `brain`), `nodes`, `links`, `folders`, `do`. See below |
+| `memory_brains` | `/memory brain` | `brains`: id, name, goal, closed, open (in this chat), `entries`, `ends` (still open), `holds`, `doubtful`, updated |
+| `memory_entry` | `/memory read ID`, `/memory brain ID read E4` | One entry whole: `whole`, `before` (what it said until when), `sources`, `learned` (session, at, event), `doubtful` |
+| `memory_changed` | every `/memory` command that changes something | `said`: what was done, in one sentence that can be spoken; `ids`; `undo`: the line that takes it back, or null |
+| `memory_sort` | `/memory sort` | `ids` of what the person said for this folder that is about themselves, with one action that lets them hold everywhere. Nothing is moved by looking |
 | `memory_index`, `memory_open` | `/memory index`, `/memory open` | `parts`, as they load; `questions`, `dead_ends`, `decisions`, `claims`, `conflicts`, how many `proposals` wait |
 | `memory_search`, `memory_credit` | `/memory search WORDS`, `/memory credit` | `words`, `found`; `entries` |
 | `memory_inbox` | `/memory inbox` | `proposals` of helpers. None is kept by itself: only when the person says so (`/memory accept ID` or `all`; `/memory leave ID` sets one aside), or the agent, which names each one it takes. `/memory consolidate` begins a turn for that |
@@ -237,11 +242,39 @@ Lines that stand for what a page or a picker does, beside those `/help all` list
 - `/config set SETTING VALUE`
 - `/config set browser-sign-ins keep-none` for always, `/browser private` for this
   session
-- `/memory read|forget|move ID`, `/memory change ID WORDS`, `/memory undo`,
-  `/memory accept|leave ID` (or `all`)
+- `/memory add WORDS` (`add everywhere WORDS`), `read ID`, `change ID WORDS`,
+  `forget ID …` (or words of it), `reach ID … everywhere|folder`, `link ID ID`,
+  `unlink ID ID`, `join ID ID WORDS`, `keep ID` (of this chat, for good), `sort`,
+  `undo`, `accept|leave ID` (or `all`)
+- `/memory brain ID` with `open`, `close`, `rename NAME`, `add WORDS`, `read E4`,
+  `change E4 WORDS`, `state E4 refuted: why`, `strike E4`, `restore E4`,
+  `link E4 E2 rests on: why`, `unlink E4 E2`; `/memory brain begin NAME: goal`
 - `/rewind POINT all|conversation|code|diff` (without the last word it asks)
 - `/inbox settle ID ANSWER`, or `approve`, `always`, `deny`, `resume`: anything
   that waits, in this session, another one or a background mission. A yes to a
   held action does not carry it out: it begins a turn, in which the agent looks
   again and does it if it still is what was approved, or asks anew
 - `/voice set microphone|language|send|waveform VALUE`
+
+## `memory_graph`
+
+A node: `id`; `kind` (`asked`, `told`, `fact`, `note`, `learned`, `decision`,
+`question`, `dead_end`, `conflict`, `research`, `method`, `skill`; of a chat
+`rule`, `chat_fact`, `to_self`, `failed`, `summary`; of a brain any word; and
+`source`, `chat`, `folder` for a place that several entries share); `text`, and
+`more: true` when `memory_entry` has more of it; `about`; `reach` (`everywhere`,
+`folder`, `chat`, `brain`); `folder`, a key of `folders`; `trust` (`person`: their
+own words, `own`: Meccha noted it, `outside`: from a page or file); `created`,
+`updated`, `used`, `used_at`; `doubtful`: why it should be looked at; `learned`;
+`before`; `can`: what may be done to it. A field that has nothing to say is left
+out. In a brain also `state` (`open`, `under test`, `holds`, `refuted`,
+`dormant`), `why`, `by`, `seen_in`, and `gone` for one that was struck.
+
+A link: `from`, `to`, `kind`, `why`. Each stands for something that is so:
+`derived`, `mentions`, `source`, `chat`, `folder`, `replaces`, `contradicts`,
+`linked` (by the person); in a brain the words it was linked with. Only `similar`
+is a guess from words alike, at most three for one node; draw it otherwise.
+
+`do` has the command of each act, once for all nodes: `"forget": "/memory forget
+{id}"`. Fill in `{id}`, `{to}` and `{words}`. `move` in `can` means `everywhere` and
+`folder`. The answer is made without a model and may be asked for during a turn.

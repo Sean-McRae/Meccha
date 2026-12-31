@@ -146,7 +146,7 @@ fn eight_weeks_on_the_answers_are_still_cited() {
     // Week 8: the same failure again, from another checkout: one factual
     // line citing the week-2 failure and its fix.
     let sig = super::recall::signature("error: undefined symbol: cuInit (libcuda.so.1 not on the loader path)").unwrap();
-    let line = super::recall::recall_line(&root, &sig, 0.8).unwrap();
+    let line = super::recall::recall_line(&root, &sig, 0.8, Vec::new()).unwrap();
     assert!(line.contains(&format!("ep:{gpu_fail} failed the same way ({})", &day(2, 3)[..10])) && line.contains("$ cargo test --features gpu"), "{line}");
 }
 

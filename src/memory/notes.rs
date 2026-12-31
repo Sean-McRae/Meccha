@@ -75,16 +75,16 @@ fn format_list(items: &[String]) -> String {
     format!("[{}]", items.join(", "))
 }
 
-fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
+pub(super) fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
     fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
-fn is_url(source: &str) -> bool {
+pub(super) fn is_url(source: &str) -> bool {
     source.starts_with("http://") || source.starts_with("https://") || source.starts_with("url:")
 }
 
 /// Resolve a source path against the project the store belongs to.
-fn resolve_source(base: &Path, path: &str) -> PathBuf {
+pub(super) fn resolve_source(base: &Path, path: &str) -> PathBuf {
     let path = path.strip_prefix("file:").unwrap_or(path);
     let expanded = crate::config::resolve_user_path(path, base);
     crate::config::normalize_path(&expanded)
@@ -130,6 +130,12 @@ pub fn stamp(new_text: &str, old_text: Option<&str>, base: &Path, trust: Trust, 
     for (key, value) in &new_fields {
         if !STAMPED.contains(&key.as_str()) {
             out.push_str(&format!("{key}: {value}\n"));
+        }
+    }
+    // What the person linked it with goes on, whoever writes it anew.
+    if field(&new_fields, "links").is_none() {
+        if let Some(links) = field(&old_fields, "links") {
+            out.push_str(&format!("links: {links}\n"));
         }
     }
     out.push_str(&format!("updated: {}\n", now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
@@ -206,7 +212,7 @@ impl NoteInfo {
     }
 }
 
-fn summary_of(fields: &[(String, String)], body: &str) -> String {
+pub(super) fn summary_of(fields: &[(String, String)], body: &str) -> String {
     let from_front = field(fields, "description").or_else(|| field(fields, "summary")).map(unquote);
     let line = from_front.unwrap_or_else(|| {
         body.lines()

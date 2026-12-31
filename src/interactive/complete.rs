@@ -1353,7 +1353,7 @@ mod tests {
     fn subcommand_tables_match_usage_and_signatures() {
         assert_eq!(
             subcommand_usage("/memory", super::super::commands::MEMORY_SUBCOMMANDS),
-            "/memory [index|open|search <words>|consolidate|inbox|accept <id|all>|leave <id|all>|read <id>|change <id> <words>|move <id>|forget <id>|undo|credit|adopt <skill>]"
+            "/memory [index|open|search <words>|consolidate|inbox|accept <id|all>|leave <id|all>|add <words>|read <id>|change <id> <words>|reach <id> <everywhere|folder>|forget <id|words>|link <id> <id>|unlink <id> <id>|join <id> <id> <words>|keep <id>|sort|graph [all|chat]|brain [<id>]|undo|credit|adopt <skill>]"
         );
         // Every literal in a registry signature's `a|b|c` list has a row in
         // the dispatcher's table, so the two cannot drift apart.
