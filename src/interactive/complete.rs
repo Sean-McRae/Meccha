@@ -89,6 +89,12 @@ pub(crate) struct SlashEntry {
     pub(crate) subcommands: Subcommands,
 }
 
+/// The names of all built-in commands, without the slash.
+#[cfg(test)]
+pub(crate) fn command_names() -> impl Iterator<Item = &'static str> {
+    BUILTIN_COMMANDS.iter().filter_map(|(_, usage, _)| usage.split_whitespace().next()).map(|name| name.trim_start_matches('/')).collect::<std::collections::BTreeSet<_>>().into_iter()
+}
+
 /// A top-level command with this name is built in (`/inbox`).
 pub(crate) fn command_exists(name: &str) -> bool {
     BUILTIN_COMMANDS.iter().any(|(_, usage, _)| usage.split_whitespace().next() == Some(name))

@@ -1914,6 +1914,7 @@ impl Agent {
             long_goes_on: false,
             steps: None,
             call: String::new(),
+            can: None,
         }
     }
 
@@ -4050,6 +4051,10 @@ impl Agent {
                 if beside && call.name == "Bash" && !crate::live::on() {
                     ctx.event_tx = None;
                 }
+                if call.name == "ToolSearch" {
+                    let names = |defs: Vec<ToolDef>| defs.into_iter().map(|def| def.name).collect();
+                    ctx.can = Some(Arc::new(crate::tools::find::Can { listed: names(self.definitions(true)), all: names(self.definitions(false)) }));
+                }
                 let (id, name, input, known) = (call.id.clone(), call.name.clone(), call.input.clone(), call.pre_outcome.clone());
                 async move {
                     match known {
@@ -4902,6 +4907,11 @@ impl Agent {
                 self.history_rewritten();
                 if let Some(session) = &mut self.session {
                     let _ = session.save_snapshot(&self.messages);
+                }
+            }
+            if let Some(title) = crate::tools::context_tools::take_title(&self.session_id) {
+                if let Some(Err(err)) = self.session.as_mut().map(|session| session.set_title(&title)) {
+                    self.emit_tx(tx, AgentEvent::Notice(format!("The session keeps its name: {err:#}")));
                 }
             }
             if crate::tools::context_tools::handoff_pending(&self.session_id) {

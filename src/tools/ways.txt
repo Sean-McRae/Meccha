@@ -1,0 +1,93 @@
+# What a person starts with a slash, and how an agent does the same. One line
+# each: command | who | how, or what to tell them | words people use for it.
+# `you`: the agent does it itself. `person`: it stays with them.
+init | you | Write or update MECCHA.md in the project's root yourself: purpose, folders, commands to build and test, conventions. It is read at the start of every session here. | teach project instructions onboarding
+model | person | /model picks the model of the session. A helper can have another one: Agent with `model`. | switch change choose another model faster smarter
+provider | person | /provider connects an API key or a local server; keys and signing in are theirs. | api key login account server connect
+config | person | /config shows every setting and changes it. `meccha config show` with Bash tells you what is set. | setting settings option preference configure change
+help | you | Ask here: ToolSearch {"query": "…"} searches the commands and the documentation of this version. | how does meccha work manual documentation commands what can you do
+plan | you | EnterPlanMode, then ExitPlanMode with the plan. | plan first before editing agree
+diff | you | Checkpoint {"action":"diff"} for this session's edits; `git diff` with Bash for the rest. | what changed changes compare before
+review | you | Agent {"subagent_type":"code-reviewer","prompt":"…"}: give it the request and the changes, not your opinion of them. | second opinion check my changes critic look over
+undo | you | Checkpoint {"action":"restore","count":1} takes back your last edit; "list" shows them. | take back revert last change undo restore mistake
+rewind | person | /rewind takes the conversation back to an earlier prompt. Files alone you take back with Checkpoint. | go back earlier prompt conversation
+ship | you | With Bash: run the checks, read the diff, commit. Push only when they asked for it. | commit push release publish changes
+research | you | Skill {"skill":"research"} has the way of working; WebSearch, WebFetch and helpers do it. | investigate find out sources study
+verify | you | Run what proves it: TestImpact names the tests a change touches, Bash runs them. | test check prove works
+spec | you | Write it to .meccha/specs/NAME.md: goal, what is left out, what counts as done, how it is checked. | specification requirements acceptance
+ux | you | Agent {"subagent_type":"ux-reviewer","prompt":"…"}. | interface usability look feel design audit
+checkpoints | you | Checkpoint {"action":"list"}; "save" with a name keeps the state of the folder now. | file changes versions save state snapshot
+workflow | person | /workflow lists the optional steps from idea to commit. | steps idea to commit
+status | you | ContextStatus tells your context and the tokens of this session. | where things stand tokens context
+resume | person | /resume opens an earlier session. What was said and done in it you read with History {"action":"grep","pattern":"…"} and MemorySearch. | continue earlier session yesterday last time go on where we stopped
+clear | person | /clear begins a new session. | start over new conversation fresh
+compact | you | Handoff {"summary":"…"} at the end of a finished part: you go on in a fresh window from your own summary. ContextStatus {"clear":["id"]} drops single results. | free context summarize conversation full window space shorten compress
+rename | you | ContextStatus {"title":"…"} names this session. | name title session chat call it
+copy | person | /copy puts the last answer or one of its code blocks on the clipboard. | clipboard
+export | you | With Bash: meccha sessions export "$MECCHA_SESSION_ID" -o FILE.md writes this conversation as Markdown. | save conversation chat transcript to a file document download
+voice | person | /voice lets them speak instead of typing. | speak microphone talk dictate
+exit | person | /exit leaves Meccha. | quit close leave
+transcript | person | /transcript shows the whole session (ctrl+o). | read whole session scroll
+sessions | you | With Bash: meccha sessions list, and show ID. Search in them with History and MemorySearch. | earlier sessions chats past history yesterday
+context | you | ContextStatus: what fills your window, and what can go. | window full tokens left space
+cost | you | ContextStatus: the tokens of this session. Meccha knows no prices. | cost tokens used price spent money session
+mission | you | GoalUpdate with a goal, criteria that can be checked (`check`: a command) and nextSteps begins one here; you go on until an audit confirms it. In the background, also with the window closed: meccha mission "GOAL" with Bash. Pausing it is theirs: /mission pause. | begin start mission long task keep going until done goal overnight background close window finish by tomorrow without me
+schedule | you | At a time or in a rhythm: `meccha mission "every Monday at 7: …"` with Bash; the agent of that mission sleeps with Wait {"condition":{"type":"cron","schedule":"0 7 * * 1"},"reason":"…"} (in the tool list while a mission runs, so also here once GoalUpdate began one). Say it as it is: Meccha's background part runs it while this computer is on, also with the window closed. It does not start with the computer: after a restart `meccha daemon start` brings it back, and what was due meanwhile then runs once. To survive restarts by itself it needs the system's own scheduler (cron, Task Scheduler). | every morning monday daily weekly each day schedule remind later at night regularly repeat recurring timer week month hour friday
+inbox | person | /inbox holds the questions and actions that wait for them. | waiting for me approve questions held
+catchup | person | /catchup tells them what changed while they were away. You read it with History and `git log`. | what changed while away
+tasks | you | BashOutput looks at a background command, TaskStop ends one. | background jobs running commands stop kill
+subagents | you | Agent starts a helper, AgentWait collects reports, TaskStop ends one. | helpers parallel agents at work several at once
+todos | you | TodoWrite. | steps list plan progress
+rules | person | /rules shows what they want kept to and strikes what no longer holds. You have these rules in your instructions. | rules user gave always never wishes
+quick | person | /quick asks something in between while work goes on. | side question
+answer | person | /answer answers what a mission waits for. | answer question mission
+digest | person | /digest tells what background missions did. | background missions news
+org | person | /org runs a big mission as an organization of many agents; it is begun when they ask for one. | team organization many agents
+pause | person | /mission pause, or /pause all. If you cannot go on: GoalUpdate {"status":"blocked","blockers":["…"]}, or Wait for a time. | pause stop hold mission
+memory | you | Memory {"action":"claim","from_user":true,"key":"…","value":"…","about":"person"} keeps what they told you, "forget" drops it, "list" shows what there is; MemorySearch finds. Notes are files you write. | remember forget keep in mind notes knows about me write down finding likes wants preference
+permissions | person | /permissions, or the switch in the app. You never widen your own rights: say what you need and why. | allow without asking permission approve rights sandbox
+appearance | person | /appearance changes theme, colours, background and motion. | theme dark light colour font look
+polish | person | /polish turns what they type into a clear prompt. | reword prompt
+browser | person | /browser says whether the browser keeps their logins. You use the Browser tool. | logins cookies
+skills | you | Write .meccha/skills/NAME/SKILL.md (front matter: name, description; then the way of working); it is in use at once, also by helpers. Edit it when it proves wrong. `meccha skills` lists them. | make a skill turn this into a skill reuse way of working learn repeat own
+agents | you | `meccha agents` lists the kinds of helpers. A kind of your own is a file: .meccha/agents/NAME.md. | kinds of helpers own agent specialist
+plugins | you | Plugins {"action":"find","query":"…"}, then "install"; "update" and "remove" with a name. | add extend capability missing plugin install remove uninstall update
+mcp | you | Plugins {"action":"connect","name":"…","command":"…"} connects a tool server, also one you wrote yourself, "disconnect" ends it. | tool server connect program api own server
+doctor | you | With Bash: meccha doctor. | check everything works broken diagnose problem connection
+security | person | /security shows trust in folders, granted hosts and secrets; `meccha audit` reads the log. | trust folder secrets hosts
+notify | person | /notify sets how Meccha calls them. They are told by themselves when something needs them or long work ended. | notification tell me when done ping alert
+tidy | person | /tidy deletes old copies for undoing. | disk space old copies clean
+swarm | person | /swarm sets how many agents work at once; it is measured by itself. | how many agents at once parallel limit
+hooks | person | Hooks are commands that run at set moments. They stand in settings.json, which is theirs to change: write the entry out for them. | hook run command automatically after every edit before when
+learn | you | Memory {"action":"claim", …}. | lesson remember
+evolve | you | Write the skill yourself, see /skills: what is the same every time, what went wrong, how it is checked. | turn session into skill learn from this
+# Tools that wait behind the search: only the words people use for them.
+Paint | tool | - | draw picture image illustration logo icon poster drawing artwork
+Generate | tool | - | generate picture image photo music video model AI made
+Watch | tool | - | listen sound music video animation film clip watch hear
+Compare | tool | - | same as original difference match measure closeness like the real thing
+Terminal | tool | - | interactive program shell prompt password login session vim repl
+Repl | tool | - | python node variables stay keep session notebook calculate
+Script | tool | - | many calls loop batch javascript
+Monitor | tool | - | watch wait log follow until ready event happens tell when finished
+Wait | tool | - | wait sleep until later finished time rhythm
+Computer | tool | - | desktop screen click mouse keyboard window program app button screenshot
+Browser | tool | - | website page click form open site log in web shop
+Lsp | tool | - | find references definition callers rename symbol function variable everywhere
+CodeSearch | tool | - | where in the code is what does code that
+SymbolEdit | tool | - | replace whole function class method
+AstGrep | tool | - | replace pattern code everywhere structural refactor
+TestImpact | tool | - | which tests affected run tests change
+Debug | tool | - | breakpoint step stack variables debugger crash
+ApplyPatch | tool | - | patch several files at once many edits diff
+Checkpoint | tool | - | undo take back restore before save state snapshot backup touched
+Worktree | tool | - | copy branch helper changes merge discard isolated
+BestOf | tool | - | several versions attempts variants try best choose compete
+DepSource | tool | - | source of a library dependency package inside
+CodeMap | tool | - | overview structure project important files map
+History | tool | - | exact words earlier said message old chat conversation before
+Handoff | tool | - | fresh context window summary full continue compact
+ContextStatus | tool | - | tokens left window full clear name title session cost
+NotebookEdit | tool | - | jupyter notebook cell
+TaskCreate | tool | - | tasks dependencies managed assign
+Plugins | tool | - | add missing capability install program connect server extend
