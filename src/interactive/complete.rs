@@ -1298,7 +1298,7 @@ mod tests {
         assert_eq!(labels(&pa), ["pause"]);
         assert_eq!(pa.items[0].replacement, "/mission pause");
         assert_eq!(labels(&slash_menu(&e, "/goal st").unwrap())[..2], ["status", "stop"]);
-        assert_eq!(labels(&slash_menu(&e, "/memory s").unwrap()), ["search <words>"]);
+        assert_eq!(labels(&slash_menu(&e, "/memory s").unwrap()), ["search <words>", "sort"]);
         // A complete subcommand, free text, a second word, a command without
         // subcommands, or a newline: no menu.
         for line in ["/mission pause", "/mission deploy", "/mission edit goal", "/model x", "/mi\nx", "/review @ap"] {
