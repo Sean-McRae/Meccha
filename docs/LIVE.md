@@ -112,6 +112,10 @@ Meccha works), each with its `count` except `own`. An empty part is left out.
   it when full autonomy is switched on now. `runs`: its act goes ahead. `left`: it is
   not done, for a rule, a hook or a check of data holds it, and is named in the
   `account`. `decided`: the agent decides it. `waits`, or absent: it stays open.
+  A mode can change that: then the same `ask` comes again under its `id` with the new
+  value and takes the place of the one before. A `permission` or `plan` that said `waits`
+  when full autonomy began to count stays open until it is answered, also when it began
+  to count by a mode (a plan was open and the person picked `bypassPermissions`).
 - `plan`: the same with the plan as `text` (`ExitPlanMode`).
 - Both also carry `agent_id` (the helper that asks), and `allow` and `deny`, the
   words of those two answers. In `input` characters that would not be seen are

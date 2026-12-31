@@ -518,9 +518,10 @@ fn full_autonomy_is_the_persons_to_switch_and_told_in_the_state_and_the_result()
     let ask = live.of("ask");
     assert_eq!(ask["autonomy"], "decided", "{ask}");
     live.send(json!({"type": "set", "autonomy": "full"}));
-    live.until(|e| e["type"] == "state" && e["autonomy"] == "full");
     // The open question is the agent's to decide now, and there is no second.
+    // The state is told five times a second at most: the turn may end first.
     let end = live.until(|e| e["type"] == "ask" || e["type"] == "result");
+    assert_eq!(live.get("state")["autonomy"], "full");
     assert!(live.said.iter().any(|e| e["type"] == "ask_closed" && e["id"] == ask["id"] && e["why"] == "autonomy"));
     assert_eq!(end["account"]["decided"], json!([{"question": "Which colour?"}, {"question": "Which shade?"}]), "{end}");
     assert_eq!(end["result"], "I took a dark blue.", "the app shows the account itself");
@@ -577,6 +578,40 @@ fn an_open_permission_goes_ahead_when_full_autonomy_is_switched_on() {
     live.answer(&ask, "deny");
     live.of("result");
     assert!(!folders.work.path().join("two").exists());
+    live.close();
+}
+
+/// What becomes of an open plan in full autonomy is told again when a mode
+/// changes it, and one that was said to wait does wait.
+#[test]
+fn an_open_plan_goes_ahead_only_when_that_was_said_before() {
+    let begin = || {
+        let (url, _) = model(vec![tool("ExitPlanMode", json!({"plan": "1. Paint it"})), text("Painted.")]);
+        let folders = folders(&url);
+        let mut live = Live::start(&folders, &["--permission-mode", "plan"]);
+        live.user("m1", "paint");
+        let ask = live.of("ask");
+        assert_eq!((ask["kind"].as_str(), ask["autonomy"].as_str()), (Some("plan"), Some("waits")), "{ask}");
+        (folders, live, ask)
+    };
+    let (_folders, mut live, ask) = begin();
+    live.send(json!({"type": "set", "autonomy": "full"}));
+    live.send(json!({"type": "set", "mode": "bypassPermissions"}));
+    live.until(|e| e["type"] == "state" && e["mode"] == "bypassPermissions" && e["autonomy"] == "full");
+    std::thread::sleep(Duration::from_millis(500));
+    live.get("state");
+    assert!(!live.said.iter().any(|e| e["type"] == "ask_closed"), "it was said to wait");
+    live.answer(&ask, "allow");
+    assert_eq!(live.of("ask_closed")["why"], "answered");
+    assert_eq!(live.of("result")["result"], "Painted.");
+    live.close();
+    let (_folders, mut live, ask) = begin();
+    live.send(json!({"type": "set", "mode": "default"}));
+    let again = live.of("ask");
+    assert_eq!((&again["id"], again["autonomy"].as_str(), again["text"].as_str()), (&ask["id"], Some("runs"), Some("1. Paint it")), "{again}");
+    live.send(json!({"type": "set", "autonomy": "full"}));
+    assert_eq!(live.of("ask_closed")["why"], "autonomy");
+    assert_eq!(live.of("result")["result"], "Painted.");
     live.close();
 }
 

@@ -53,13 +53,20 @@ let everywhere = (scene.answers && scene.answers.autonomyGet && scene.answers.au
 let runs = 0;
 let steps = 0;
 
-const say = (chat, ...events) => fire('live:event', { chat, run: chats.get(chat).run, events });
+const say = (chat, ...events) => {
+  const c = chats.get(chat);
+  for (const e of events) {
+    if (e.type === 'ask') c.open.set(e.id, e.autonomy);
+    if (e.type === 'ask_closed') c.open.delete(e.id);
+  }
+  fire('live:event', { chat, run: c.run, events });
+};
 const MODES = ['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions'];
 
 function open(opts) {
   if (chats.has(opts.chat)) return chats.get(opts.chat);
   runs += 1;
-  const c = { run: runs, turn: null, waiting: [], asks: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, autonomy: opts.autonomy || everywhere, context: scene.context || { used: 18400, window: 200000, compacts_at: 160000 }, todos: [], tasks: [], agents: [], mission: null, trust: scene.trust || 'trusted' } };
+  const c = { run: runs, turn: null, waiting: [], asks: new Map(), open: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, autonomy: opts.autonomy || everywhere, context: scene.context || { used: 18400, window: 200000, compacts_at: 160000 }, todos: [], tasks: [], agents: [], mission: null, trust: scene.trust || 'trusted' } };
   chats.set(opts.chat, c);
   setTimeout(() => say(opts.chat, { type: 'ready', protocol: 1, version: '0.23.0', session_id: c.session }, { type: 'state', ...c.state }), 0);
   return c;
@@ -231,7 +238,19 @@ const live = {
   },
   liveSet: async ({ chat, mode, model, effort, autonomy }) => {
     if (!chats.has(chat)) return { error: 'Nothing is running in this chat.' };
+    if (['default', 'acceptEdits', 'sandbox'].includes(mode) && autonomy === undefined) autonomy = 'ask';
     state$(chat, { ...(mode ? { mode } : {}), ...(model !== undefined ? { model: model || 'sonata-large' } : {}), ...(effort !== undefined ? { effort } : {}), ...(autonomy !== undefined && !scene.refuses ? { autonomy: autonomy || everywhere } : {}) });
+    // What is open is settled as each ask says of itself.
+    const c = chats.get(chat);
+    if (autonomy !== undefined && c.state.autonomy === 'full' && !['plan', 'dontAsk'].includes(c.state.mode)) {
+      for (const [id, becomes] of [...c.open]) {
+        if (!becomes || becomes === 'waits') continue;
+        say(chat, { type: 'ask_closed', id, why: 'autonomy' });
+        const resolve = c.asks.get(id);
+        c.asks.delete(id);
+        if (resolve) resolve({ choice: becomes === 'left' ? 'deny' : 'allow' });
+      }
+    }
     return { ok: true };
   },
   liveGet: async ({ chat, what }) => {

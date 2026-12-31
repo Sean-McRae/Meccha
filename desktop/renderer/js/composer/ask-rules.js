@@ -87,6 +87,23 @@ export function askWords(ask) {
   return { icon, title: (asked && title ? asQuestion(title) : title) || (ask.kind === 'plan' ? 'Start on this plan?' : ask.kind === 'question' ? 'Meccha asks' : ask.kind === 'input' ? 'A running command waits for you' : 'Allow this?'), by: agent ? `Asked by the helper “${flat(agent)}”` : '', warnings, why: [...notes, why].filter(Boolean).join('. '), said: flat(ask.said) };
 }
 
+const LINE = 300;
+/** An ask in one line, away from its card: its title, and what that leaves to the card. */
+export function askLine(ask) {
+  const cut = (text) => (text.length > LINE ? `${text.slice(0, LINE)}…` : text);
+  if (ask.kind === 'question') {
+    const all = (ask.questions || []).map((q) => flat(q.question)).filter(Boolean);
+    return all.length ? cut(revealHidden(all[0])) + (all.length > 1 ? ` (and ${all.length - 1} more)` : '') : 'It asks you something.';
+  }
+  const title = askWords(ask).title.replace(/\?$/, '');
+  const input = ask.input && typeof ask.input === 'object' ? ask.input : {};
+  const act = actOf(ask);
+  const to = act ? act.messages.map((m) => m.to).filter(Boolean).join(', ') : '';
+  const target = act ? (to ? `to ${to}` : flat(act.text || act.code)) : flat(input.command || input.file_path || input.notebook_path || input.url || input.code);
+  const line = cut(revealHidden(target && !title.includes(target) ? `${title}: ${target}` : title));
+  return /[.!…]$/.test(line) ? line : `${line}.`;
+}
+
 /** It says what cannot be taken back: nothing is chosen until the person chooses. */
 export const isRisky = (ask) => (ask.warnings || []).some((w) => flat(w));
 

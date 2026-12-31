@@ -26,6 +26,18 @@ test('a letter answers alone, and never as the start of a word', async () => {
   assert.equal(held.settle(later + LONE_MS * 9), '');
 });
 
+test('an ask in one line names what it does, and to whom', async () => {
+  const { askLine } = await load();
+  const mail = (sends) => ({ kind: 'permission', tool: 'Computer', title: 'Click [3] “Send” · Mail', warnings: [], input: { action: 'click', target: 3, program: 'Mail', '@desk': { names: { 3: 'Send' }, acts: ['sends or publishes something'], alone: true, sends } } });
+  assert.equal(askLine(mail([{ to: 'Anna', what: 'Hello', place: 'Mail' }])), 'Send this to Anna in Mail.');
+  const many = 'anna@one.example, robin@two.example, kim@three.example, lee@four.example';
+  assert.equal(askLine(mail([{ to: many, what: 'Hello', place: 'Mail' }])), `Send this in Mail: to ${many}.`);
+  assert.equal(askLine({ kind: 'permission', tool: 'Bash', title: 'Run a command', input: { command: 'npm test' } }), 'Run a command: npm test.');
+  assert.equal(askLine({ kind: 'permission', tool: 'Write', title: 'Create a.txt', input: { file_path: 'a.txt', content: 'x' } }), 'Create a.txt.');
+  assert.equal(askLine({ kind: 'plan', tool: 'ExitPlanMode', input: {}, text: '# Plan' }), 'Start on this plan.');
+  assert.equal(askLine({ kind: 'question', questions: [{ question: 'Which color?' }, { question: 'Which size?' }] }), 'Which color? (and 1 more)');
+});
+
 test('what was typed before the question could be seen is text', async () => {
   const { loneLetter, SEEN_MS } = await load();
   const keys = loneLetter({ letters: 'yan', since: 1000 });

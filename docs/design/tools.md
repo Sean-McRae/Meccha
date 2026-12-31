@@ -360,6 +360,11 @@ command to run; never ask for secrets in chat.
   would press a button, a link, a menu or the window's own frame ends the
   order, also when that came up under the aim just then or has no name. With
   the person's mouse another window lying there ends it too.
+  Before a key goes down it asks what has the keyboard: a field or a button
+  that took it in the meantime gets no key and ends the order. While the one
+  that had it has it still, that one alone is asked. Where a program names
+  nobody, a key that only writes or moves relies on a look of the last 250 ms
+  (longer where a look takes long).
   A program tells of a new control later than it shows it (a browser on
   Windows by more than a tenth of a second), so last of all, right before the
   press, a small picture of the place is taken: a thing that was named or found
