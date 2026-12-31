@@ -20,16 +20,17 @@ use crate::browser::control::{ActionRegistry, ControlState, Daemon, Wiring};
 use crate::browser::daemon_state::DaemonState;
 use crate::browser::dispatch::{Body, Request, Response, ROUTES};
 use crate::browser::net::{self, Provenance};
+use crate::pilot::press::Judged;
 use crate::pilot::OWN;
 use crate::browser::session::Browser;
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const TOOL_NAME: &str = "Browser";
 
@@ -64,7 +65,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("switch", "tab_id"),
     ("close", "tab_id"),
     ("wait", "seconds,for,gone,still"),
-    ("scroll", "down,pages"),
+    ("scroll", "down,pages,until"),
     ("screenshot", "file_name"),
     ("save_as_pdf", ""),
     ("done", "text,success"),
@@ -173,10 +174,46 @@ pub struct Hub {
     beat: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// What the net package's provenance hook reported during the current call.
     provenance: Arc<Mutex<Vec<Provenance>>>,
+    /// What the latest calls of each client were asked about under.
+    judged: Mutex<HashMap<String, VecDeque<Kept>>>,
+    /// Where a client was told to say what its presses do.
+    told_unnamed: Mutex<std::collections::HashSet<(String, String)>>,
     /// Clients that know their page rests between two calls.
     told_of_rest: Mutex<std::collections::HashSet<String>>,
     /// Where every client has cookies of its own.
     apart: Option<Mutex<Places>>,
+}
+
+/// A call as it was judged: when it was first looked at, and last.
+struct Kept {
+    call: String,
+    first: Judged,
+    last: Judged,
+    at: Instant,
+}
+
+/// One question looks at the page once, however many parts of it want to
+/// know.
+const AT_ONCE: Duration = Duration::from_millis(150);
+/// The longest a page is asked what a call would press; then the last view
+/// tells.
+const LOOKS: Duration = Duration::from_secs(6);
+
+/// Ends the watch over a browser's presses.
+struct Unwatched(Option<Arc<crate::browser::BrowserInstance>>);
+
+impl Drop for Unwatched {
+    fn drop(&mut self) {
+        if let Some(inst) = &self.0 {
+            meccha_browser::input::press::watch(inst, None);
+        }
+    }
+}
+
+/// What an agent may do in the browser without another question.
+pub(crate) struct Rights {
+    pub files: net::files::MayOpen,
+    pub acts: crate::pilot::press::May,
 }
 
 /// Client id -> (browser pid, its place there; `None` for the browser's own).
@@ -322,6 +359,8 @@ impl Hub {
             turn: tokio::sync::Mutex::new(()),
             beat: Mutex::new(None),
             provenance,
+            judged: Mutex::default(),
+            told_unnamed: Mutex::default(),
             told_of_rest: Mutex::default(),
             apart: None,
         })
@@ -515,17 +554,18 @@ impl Hub {
         self.call_with(client, input, None).await
     }
 
-    /// [`Hub::call`] for an agent that may open the local files `files` lets
-    /// it.
-    pub(crate) async fn call_with(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
-        let mut reply = self.call_read(client, input, files).await;
+    /// [`Hub::call`] for an agent with `rights`: nothing is pressed that
+    /// nobody was asked about.
+    pub(crate) async fn call_with(self: &Arc<Self>, client: &Client, input: &Value, rights: Option<Rights>) -> Reply {
+        let mut reply = self.call_read(client, input, rights).await;
         for guess in guesses(input) {
             reply.output.push_str(&format!("\n{guess}"));
         }
         reply
     }
 
-    async fn call_read(self: &Arc<Self>, client: &Client, input: &Value, files: Option<net::files::MayOpen>) -> Reply {
+    async fn call_read(self: &Arc<Self>, client: &Client, input: &Value, rights: Option<Rights>) -> Reply {
+        let judged = rights.is_some().then(|| self.asked_under(&client.id, input)).unwrap_or_default();
         let mut call = match parse_call(input) {
             Ok(c) => c,
             Err(e) => return Reply::error(e),
@@ -546,9 +586,10 @@ impl Hub {
             }
         }
         let _turn = self.turn.lock().await;
-        if let Some(may) = files {
-            net::files::allow(self.state(), may);
-        }
+        let may = rights.map(|r| {
+            net::files::allow(self.state(), r.files);
+            r.acts
+        });
         self.provenance.lock().unwrap().clear();
         let had_session = self.state().instance().is_some();
         let mut reopened = None;
@@ -578,6 +619,13 @@ impl Hub {
             }
         }
         let stood = if leaves_asleep(&call) { None } else { meccha_browser::capture::rest::wake(self.state()).await };
+        let guard = may.zip(self.state().instance()).map(|(may, inst)| {
+            let guard = Arc::new(crate::pilot::press::Guard::new(&inst, judged, may));
+            meccha_browser::input::press::watch(&inst, Some(guard.clone()));
+            (inst, guard)
+        });
+        // Also where this call is given up on its way.
+        let _over = Unwatched(guard.as_ref().map(|(inst, _)| inst.clone()));
         let mut reply = if reopened.is_some() && !starts_afresh(&call) {
             Reply { is_error: true, ..Reply::text(json!({"ok": false, "error": "the page this was for is gone; nothing done"}).to_string()) }
         } else {
@@ -587,6 +635,11 @@ impl Hub {
         let mut told: Vec<String> = reopened.into_iter().collect();
         if let Some(inst) = self.state().instance() {
             told.extend(crate::pilot::watch::answered_dialogs(self.state(), &inst));
+        }
+        if let Some(site) = guard.as_ref().and_then(|(_, g)| g.unnamed()) {
+            if self.told_unnamed.lock().unwrap().insert((client.id.clone(), site.clone())) {
+                told.push(format!("({site} does not say what is at that place. Where a press there sends, buys, deletes, publishes or gives access, say so in the call: \"does\": \"sends the message\")"));
+            }
         }
         if let Some(seconds) = stood.filter(|s| *s >= 1.0) {
             if self.told_of_rest.lock().unwrap().insert(client.id.clone()) {
@@ -649,9 +702,62 @@ impl Hub {
         let Ok(call) = parse_call(&placed) else { return placed };
         let names = self.tab_of(&client.id).map(|tab| crate::pilot::hide::names(self.state(), &tab, &call)).unwrap_or_default();
         if let (false, Some(o)) = (names.is_empty(), placed.as_object_mut()) {
-            o.entry(PAGE).or_insert_with(|| json!({}))["names"] = json!(names);
+            let page = o.entry(PAGE).or_insert_with(|| json!({}));
+            // What was asked from the page just now is newer.
+            let mut all = names;
+            all.extend(page.get("names").and_then(Value::as_object).cloned().unwrap_or_default());
+            page["names"] = Value::Object(all);
         }
         placed
+    }
+
+    /// What a call presses, asked from the page as it is now. The first and
+    /// the last such look at a call are kept until it runs.
+    fn judged(&self, client: &str, input: &Value, call: &Call, here: Option<String>) -> Judged {
+        let key = unplaced(input).to_string();
+        let just = self.judged.lock().unwrap().get(client).and_then(|all| all.iter().find(|k| k.call == key && k.at.elapsed() < AT_ONCE)).map(|k| k.last.clone());
+        if let Some(just) = just {
+            return just;
+        }
+        let tab = self.tab_of(client);
+        let seen = tab.as_deref().map(|t| crate::pilot::press::Known::of(self.state(), t)).unwrap_or_default();
+        let asked = tab.as_ref().and_then(|tab| {
+            waited(tokio::time::timeout(LOOKS, async {
+                let eye = crate::pilot::press::Eye::on(self.state(), tab).await;
+                crate::pilot::press::judge(&seen, eye.as_ref(), call, here.clone()).await
+            }))?
+            .ok()
+        });
+        let judged = asked.or_else(|| now(crate::pilot::press::judge(&seen, None, call, here))).unwrap_or_default();
+        let mut kept = self.judged.lock().unwrap();
+        let all = kept.entry(client.to_string()).or_default();
+        match all.iter_mut().find(|k| k.call == key) {
+            Some(k) => (k.last, k.at) = (judged.clone(), Instant::now()),
+            None => all.push_back(Kept { call: key, first: judged.clone(), last: judged.clone(), at: Instant::now() }),
+        }
+        if all.len() > 200 {
+            all.pop_front();
+        }
+        judged
+    }
+
+    /// The first and the last look a call was asked about under; they are used
+    /// once.
+    fn asked_under(&self, client: &str, input: &Value) -> [Judged; 2] {
+        let key = unplaced(input).to_string();
+        let mut kept = self.judged.lock().unwrap();
+        let Some(all) = kept.get_mut(client) else { return Default::default() };
+        all.iter().position(|k| k.call == key).and_then(|i| all.remove(i)).map(|k| [k.first, k.last]).unwrap_or_default()
+    }
+
+    /// See [`placed`].
+    #[cfg(test)]
+    pub(crate) fn placed(self: &Arc<Self>, client: &Client, input: &Value) -> Value {
+        let mut out = unplaced(input);
+        if let Some(page) = page_of(Some(self), &client.id, input) {
+            out[PAGE] = page;
+        }
+        out
     }
 
     /// See [`shown`].
@@ -830,6 +936,14 @@ fn sites_of(call: &Call, here: Option<String>) -> Vec<String> {
         if (quiet || !looks_only(c)) && !out.contains(&site) {
             out.push(site);
         }
+        // A script may send to another place than the page it runs on.
+        if let ("js" | "evaluate", Some(code)) = (c.action.as_str(), c.params.get("code").and_then(Value::as_str)) {
+            for to in meccha_browser::input::press::sent_to(code).iter().filter_map(|url| site_of(url)) {
+                if !out.contains(&to) {
+                    out.push(to);
+                }
+            }
+        }
     }
     out
 }
@@ -843,18 +957,59 @@ pub fn placed(session_id: &str, tool: &str, input: &Value) -> Value {
     let mut out = input.clone();
     let (true, Some(o)) = (tool == TOOL_NAME, out.as_object_mut()) else { return out };
     o.shift_remove(PAGE);
-    if let Ok(call) = parse_call(input) {
-        let (hub, client) = (open_hub(session_id), client_id_for(session_id));
-        let here = hub.and_then(|h| h.address(&client));
-        let sites = sites_of(&call, here.as_deref().and_then(site_of));
-        if !sites.is_empty() {
-            // A page that is being made here buys and sends nothing.
-            let away = sites.iter().any(|s| !crate::permissions::acts::own_machine(s));
-            let acts = if away { crate::pilot::hide::acts(hub.and_then(|h| Some((&**h.state(), h.tab_of(&client)?))), &call) } else { Vec::new() };
-            o.insert(PAGE.into(), if acts.is_empty() { json!({"sites": sites}) } else { json!({"sites": sites, "acts": acts}) });
-        }
+    if let Some(page) = page_of(open_hub(session_id), &client_id_for(session_id), input) {
+        o.insert(PAGE.into(), page);
     }
     out
+}
+
+/// What [`placed`] puts on a call of this client: the sites, and what it
+/// presses there.
+fn page_of(hub: Option<&Arc<Hub>>, client: &str, input: &Value) -> Option<Value> {
+    let call = parse_call(input).ok()?;
+    let here = hub.and_then(|h| h.address(client)).as_deref().and_then(site_of);
+    let sites = sites_of(&call, here.clone());
+    if sites.is_empty() {
+        return None;
+    }
+    let mut page = Map::new();
+    // A page that is being made here buys and sends nothing.
+    if !looks_only(&call) && sites.iter().any(|s| !crate::permissions::acts::own_machine(s)) {
+        let judged = match hub {
+            Some(hub) => hub.judged(client, input, &call, here),
+            None => now(crate::pilot::press::judge(&Default::default(), None, &call, here)).unwrap_or_default(),
+        };
+        judged.put(&mut page);
+    }
+    page.insert("sites".into(), json!(sites));
+    Some(Value::Object(page))
+}
+
+/// What is put on a script that runs on the page `here`.
+#[cfg(test)]
+pub(crate) fn page_of_script(here: &str, code: &str) -> Value {
+    let call = parse_call(&json!({"action": "js", "code": code})).unwrap();
+    let mut page = Map::new();
+    page.insert("sites".into(), json!(sites_of(&call, site_of(here))));
+    now(crate::pilot::press::judge(&Default::default(), None, &call, site_of(here))).unwrap().put(&mut page);
+    Value::Object(page)
+}
+
+/// The answer of something that waits for nothing.
+fn now<T>(asked: impl std::future::Future<Output = T>) -> Option<T> {
+    futures_util::FutureExt::now_or_never(asked)
+}
+
+/// The answer of a page, for one who cannot wait in the runtime's own way.
+fn waited<T>(asked: impl std::future::Future<Output = T>) -> Option<T> {
+    let rt = tokio::runtime::Handle::try_current().ok()?;
+    // With one thread nobody would read the answer meanwhile.
+    (rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread).then(|| tokio::task::block_in_place(|| rt.block_on(asked)))
+}
+
+/// Whether the page names nothing where a placed call presses.
+pub fn unread(input: &Value) -> bool {
+    input.get(PAGE).is_some_and(|p| p.get("unnamed") == Some(&Value::Bool(true)))
 }
 
 /// The sites [`placed`] put on a call; "" stands for one that is not known.
@@ -960,6 +1115,21 @@ pub struct Call {
 /// flattened call), and `params` may arrive as JSON text.
 pub fn parse_call(input: &Value) -> Result<Call, String> {
     read_call(input).map(|(call, _)| call)
+}
+
+/// Parameters without the agent's word for what a press does, which is for
+/// Meccha and not for the action.
+fn without_words(params: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = params.clone();
+    out.shift_remove("does");
+    for (key, v) in out.iter_mut() {
+        match v {
+            Value::Object(inner) if key == "params" => *inner = without_words(inner),
+            Value::Array(steps) if key == "steps" => steps.iter_mut().filter_map(Value::as_object_mut).for_each(|s| *s = without_words(s)),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The lengths of `input` and its steps whose unit was guessed, as they were
@@ -1086,6 +1256,7 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
         // `keys` may be several: that is send_keys' to press.
         "key_press" if params.contains_key("keys") && !params.contains_key("key") => return "send_keys".into(),
         "input" => rename(params, "value", "text"),
+        "scroll" => rename(params, "text", "until"),
         "select_dropdown" => {
             rename(params, "option", "text");
             rename(params, "value", "text");
@@ -1140,6 +1311,11 @@ fn query_value(v: &Value) -> Option<String> {
 impl Call {
     /// The daemon request this call is (as `client`).
     pub fn request(&self, client: &str) -> Request {
+        let own = Call { params: without_words(&self.params), ..self.clone() };
+        own.request_as_it_is(client)
+    }
+
+    fn request_as_it_is(&self, client: &str) -> Request {
         let writes_memory = ["value", "append", "delete"].iter().any(|k| self.params.contains_key(*k));
         let mut req = match endpoint_of(&self.action) {
             // `act` itself: params are the /act body.
@@ -1356,7 +1532,7 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     let client = Client::for_session(&ctx.session_id);
-    let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(openable(ctx)))).await;
+    let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(Rights { files: openable(ctx), acts: may_act(ctx) }))).await;
     note_provenance(ctx, input, &reply);
     reply.into_outcome()
 }
@@ -1368,6 +1544,17 @@ fn openable(ctx: &ToolContext) -> net::files::MayOpen {
     let permissions = ctx.permissions.clone();
     Arc::new(move |path| {
         roots.iter().any(|r| path.starts_with(r)) && matches!(permissions.check("Read", &json!({"file_path": path})), crate::permissions::Decision::Allow)
+    })
+}
+
+/// Whether the person lets an act of a page be done without a question: not
+/// where a mission holds such acts for them, nor for a helper that only looks.
+fn may_act(ctx: &ToolContext) -> crate::pilot::press::May {
+    let (permissions, state) = (ctx.permissions.clone(), ctx.state.clone());
+    let looker = crate::permissions::is_looker(&ctx.session_id);
+    Arc::new(move |placed| {
+        let held = state.mission.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|m| m.is_live());
+        !looker && !held && matches!(permissions.check(TOOL_NAME, placed), crate::permissions::Decision::Allow)
     })
 }
 
@@ -1595,7 +1782,10 @@ pub fn call_label(input: &Value) -> String {
     } else if let Some(f) = p.get("fields").and_then(Value::as_object) {
         short(&f.keys().cloned().collect::<Vec<_>>().join(", "), 50)
     } else if let (Some(x), Some(y)) = (n("x"), n("y")) {
-        format!("({x}, {y})")
+        match name_of(input, &format!("{x}, {y}")) {
+            Some(name) => format!("\"{}\" ({x}, {y})", short(&name, 40)),
+            None => format!("({x}, {y})"),
+        }
     } else if let Some(k) = s("key").or_else(|| s("keys")) {
         k
     } else if let Some(t) = s("text").or_else(|| s("pattern")).or_else(|| s("query")) {

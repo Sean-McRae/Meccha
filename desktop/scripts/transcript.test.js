@@ -74,6 +74,10 @@ test('one step in words', () => {
   assert.equal(say(tool('TaskCreate', { subject: 'Fix it' })), 'Added to the plan: Fix it');
   assert.equal(say(tool('SomethingNew', {})), 'Used something new');
   assert.equal(say(tool('Write', { file_path: 'a.ts', content: 'x' }, 'Updated a.ts.')), 'Edited a.ts');
+  const look = tools.describeStep(tool('LookUp', { hard: true, look: [{ for: 'the newest release' }, { for: 'its known faults' }, null] }), ROOT);
+  assert.deepEqual([look.live, look.done, look.target], ['Looking up', 'Looked up', 'the newest release, its known faults']);
+  assert.equal(tools.describeStep(tool('LookUp', { look: [] }), ROOT).done, 'Found nothing to look up');
+  for (const input of [null, undefined, 'text', 7, []]) assert.ok(tools.describeStep(tool('LookUp', input)));
   for (const input of [null, undefined, 'text', 7, []]) assert.ok(tools.describeStep(tool('Bash', input)));
 });
 

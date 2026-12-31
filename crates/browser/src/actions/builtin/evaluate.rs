@@ -100,6 +100,7 @@ async fn evaluate(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResu
     let (_, s) = focused_session(ctx).await?;
     let r: BuResult<ActionResult> = async {
         let validated = validate_and_fix_javascript(&code);
+        crate::input::press::script(&ctx.instance, &s.session_id, &validated).await.map_err(BuError::exception)?;
         let r = s
             .send(
                 "Runtime.evaluate",

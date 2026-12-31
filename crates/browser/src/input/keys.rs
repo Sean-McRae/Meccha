@@ -467,12 +467,25 @@ pub async fn type_paced(
     let mut requested = 0i64;
     for ch in text.chars() {
         requested += 1;
+        // A new line is made with Enter, as by hand; of "\r\n" once.
+        let key = match ch {
+            '\n' => "enter".to_string(),
+            '\r' => {
+                typed += 1;
+                continue;
+            }
+            _ => ch.to_string(),
+        };
         let one = async {
             ks.refocus_for(2).await?;
-            raw_key(&ks.cdp, &ks.session_id, &ch.to_string(), 0, None).await
+            raw_key(&ks.cdp, &ks.session_id, &key, 0, None).await
         };
-        if one.await.is_ok() {
-            typed += 1;
+        match one.await {
+            Ok(()) => typed += 1,
+            Err(e) if super::press::is_refused(&e.message) => {
+                return Err(ActionError::value(format!("{} (typed before it: {typed} of {} characters)", e.message, text.chars().count())));
+            }
+            Err(_) => {}
         }
         let delay = base_delay * (1.0 + super::windmouse::with_rng(|r| super::windmouse::uniform(r, -jitter, jitter)));
         if delay > 0.0 && delay.is_finite() {

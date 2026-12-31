@@ -15,6 +15,7 @@ use crate::browser::session::Page;
 use crate::browser::traits::{EnhancedNode, IndexSource};
 use crate::tools::browser::Call;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 const FIND_JS: &str = include_str!("find.js");
@@ -207,6 +208,27 @@ impl View {
         }
     }
 
+    /// The texts each control stands with: those before it, up to a control
+    /// that is before them.
+    pub(super) fn company(&self) -> BTreeMap<u64, String> {
+        let (mut texts, mut ended, mut out) = (Vec::new(), false, BTreeMap::new());
+        for l in &self.lines {
+            match l.index {
+                Some(index) => {
+                    ended = true;
+                    out.insert(index, texts.join("\n"));
+                }
+                None => {
+                    if std::mem::take(&mut ended) {
+                        texts.clear();
+                    }
+                    texts.push(l.text.as_str());
+                }
+            }
+        }
+        out
+    }
+
     /// The text above a control that says which one it is.
     fn beside(&self, index: u64) -> String {
         if let Some((r, c)) = self.line(index).and_then(|l| l.cell) {
@@ -365,7 +387,7 @@ impl Drive<'_> {
                 return Err(format!("{} elements match \"{q}\"; nothing done. Use one's index, or add a word from beside it:\n{}", hits.len(), list.join("\n")));
             }
             if t0.elapsed() >= APPEAR {
-                return Err(self.nothing(q, &view, want));
+                return Err(format!("{}{}", self.nothing(q, &view, want), self.more_below(q).await));
             }
             let page = self.focused().await?;
             if super::watch::change_within(&page, Duration::from_millis(400)).await.is_none() {
@@ -432,7 +454,15 @@ impl Drive<'_> {
         if tab.latest.is_some_and(|l| l.document != view.document && l.url != view.url) {
             return Err(format!("[{index}] {} was on the page before this one; nothing done", cap(&was.text, 100)));
         }
-        let now: Vec<&Line> = view.lines.iter().chain(&view.cells).filter(|l| l.index.is_some() && l.same_control(&was)).collect();
+        let mut now: Vec<&Line> = view.lines.iter().chain(&view.cells).filter(|l| l.index.is_some() && l.same_control(&was)).collect();
+        // Of several rows, the one with the texts it stood with.
+        if let Some(texts) = tab.with.get(&index).filter(|t| now.len() > 1 && !t.is_empty()) {
+            let with = view.company();
+            let beside: Vec<&Line> = now.iter().copied().filter(|l| l.index.and_then(|i| with.get(&i)) == Some(texts)).collect();
+            if beside.len() == 1 {
+                now = beside;
+            }
+        }
         match now.as_slice() {
             [l] => {
                 let i = l.index.unwrap_or(0);
@@ -562,16 +592,26 @@ impl Drive<'_> {
         for h in &hits {
             lines.push(if h.control { format!("[{}] {}", h.node.backend_node_id, h.about) } else { format!("[{}] text: {}", h.node.backend_node_id, h.about) });
         }
-        if let Ok(v) = self.view().await {
+        // Frames of another site: only a capture reads them.
+        let foreign = self.inst.registry().snapshot().iter().any(|t| t.kind == "iframe");
+        let view = if foreign { self.look().await.map(|(v, _)| v) } else { self.view().await };
+        if let (Ok(v), Ok(page)) = (view, self.focused().await) {
             let want = low(&q);
-            for l in v.lines.iter().filter(|l| l.index.is_some_and(|i| self.dom().is_synthetic(i)) && low(&l.text).contains(&want)) {
-                lines.push(Line { depth: 0, ..l.clone() }.show());
-                total += 1;
+            let elsewhere = |i: u64| {
+                let dom = self.dom();
+                dom.is_synthetic(i) || dom.engine_node(i).is_ok_and(|n| n.session_id.is_some_and(|s| s != page.session_id()))
+            };
+            let said = |l: &&Line| low(&l.text).contains(&want);
+            let mut also: Vec<&Line> = v.lines.iter().filter(said).filter(|l| l.index.is_some_and(elsewhere)).collect();
+            if foreign && lines.is_empty() && also.is_empty() {
+                also = v.lines.iter().filter(said).collect();
             }
+            total += also.len();
+            lines.extend(also.into_iter().map(|l| Line { depth: 0, ..l.clone() }.show()));
         }
         crate::browser::net::report_provenance(self.state, "GET /state", vec![crate::browser::net::focused_url(&self.inst)]);
         if lines.is_empty() {
-            return self.reply(Outcome::failed(format!("\"{q}\" is not on the page, on screen or off")), String::new());
+            return self.reply(Outcome::failed(format!("\"{q}\" is not on the page, on screen or off{}", self.more_below(&q).await)), String::new());
         }
         let more = if total > lines.len() { format!("\n… {} more (a longer query narrows it)", total - lines.len()) } else { String::new() };
         crate::tools::browser::Reply { output: format!("{}\n{}{more}", json!({"ok": true, "matches": total}), lines.join("\n")), ..Default::default() }
@@ -582,7 +622,7 @@ impl Drive<'_> {
         let q = call.params.get("text").and_then(Value::as_str).unwrap_or("").to_string();
         match self.search(&q, 8).await {
             Err(e) => Outcome::failed(e),
-            Ok((0, _)) => Outcome::failed(format!("Text '{q}' is not on the page, on screen or off")),
+            Ok((0, _)) => Outcome::failed(format!("Text '{q}' is not on the page, on screen or off{}", self.more_below(&q).await)),
             Ok((n, hits)) => {
                 // Text as it reads, before a control that is named by it.
                 let Some(h) = hits.iter().find(|h| !h.control).or(hits.first()) else {

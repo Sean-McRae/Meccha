@@ -228,8 +228,14 @@ function replyView(msg, chat) {
   const working = (fox, words) => {
     const key = `w:${fox}:${words}`;
     if (key === footKey) return;
+    const same = footKey.startsWith(`w:${fox}:`) && foot.querySelector('.work-words');
     footKey = key;
-    foot.className = 'reply-foot working';
+    // Only the words: the fox goes on as it was.
+    if (same) {
+      same.textContent = words;
+      return;
+    }
+    foot.className = 'reply-foot working tnum';
     clear(foot).append(h('span.work-mark', fox ? foxWorking(18) : ''), h('span.work-words', words));
   };
 

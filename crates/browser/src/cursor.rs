@@ -26,9 +26,9 @@
 //! and who reads cast frames for the agent holds a [`Covered`] meanwhile.
 //!
 //! **What it costs.** [`Cursor::approach`] gives the glide at most
-//! [`GLIDE_MAX`] before an action; everything else is drawn beside the input
-//! by a task of its own and waited for by nobody. Without a window there is no
-//! `Cursor` at all.
+//! [`GLIDE_MAX`] before an action, and nothing while the person is in another
+//! program; everything else is drawn beside the input by a task of its own
+//! and waited for by nobody. Without a window there is no `Cursor` at all.
 
 use super::actions::common::{element_coordinates, CdpSession};
 use super::host::still_cursor;
@@ -38,7 +38,7 @@ use super::session::{BrowserEvent, TargetRegistry};
 use super::traits::ActionCtx;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 
@@ -223,6 +223,7 @@ pub struct Cursor {
     registry: Arc<TargetRegistry>,
     state: Mutex<State>,
     wake: Notify,
+    watched: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Why the cursor is not drawn just now.
@@ -294,6 +295,7 @@ impl Cursor {
             registry: registry.clone(),
             state: Mutex::default(),
             wake: Notify::new(),
+            watched: OnceLock::new(),
         });
         cdp.set_cursor(&cursor);
         let pages = cdp.subscribe(EventFilter::methods(["Page.frameNavigated", "Page.domContentEventFired", "Page.loadEventFired"]));
@@ -325,7 +327,12 @@ impl Cursor {
         st.head_for(to, wait + lead, now);
         drop(st);
         self.wake.notify_one();
-        wait
+        if self.watched.get().is_some_and(|before_them| !before_them()) { Duration::ZERO } else { wait }
+    }
+
+    /// How to find out whether the person has the window before them.
+    pub(crate) fn watched_by(&self, before_them: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.watched.set(Box::new(before_them));
     }
 
     /// What a command about to be sent means for the cursor: input is
