@@ -155,7 +155,7 @@ pub(crate) fn stream_json(event: &AgentEvent, session_id: &str, answered: &mut A
     let line = match event {
         AgentEvent::TextDelta(text) => delta(serde_json::json!({"type": "text_delta", "text": text})),
         AgentEvent::ThinkingDelta(text) => delta(serde_json::json!({"type": "thinking_delta", "thinking": text})),
-        AgentEvent::AssistantMeta { model, stop_reason, usage } => {
+        AgentEvent::AssistantMeta { model, stop_reason, usage, .. } => {
             *answered = Some((model.clone(), stop_reason.clone(), usage.clone()));
             return None;
         }
