@@ -674,7 +674,7 @@ impl Hands {
             if let Some(n) = nodes.iter().find(|n| ordinary(n) && n.rect.holds(dx, dy)) {
                 // It aimed at something else, and that is not there: then the
                 // order is right and goes on.
-                if !self.aim(p, &mut what)? {
+                if !self.still_aims(p, &mut what)? {
                     return Ok(());
                 }
                 return Err(format!("its click at {x:.0}, {y:.0} would have pressed {}. An order is only for what moves in a picture: give it the region of the game, and press such a control yourself with click", called(n)));
@@ -684,7 +684,7 @@ impl Hands {
                 return Err(format!("another window lies where it would have clicked, at {x:.0}, {y:.0}"));
             }
             // Last of all, for it shows first: is what it aims at still there?
-            if !self.aim(p, &mut what)? {
+            if !self.still_aims(p, &mut what)? {
                 return Ok(());
             }
         }
@@ -751,7 +751,7 @@ impl Hands {
     }
 
     /// Whether what a click goes to is there still; it goes along with that.
-    fn aim(&mut self, p: &mut Playing, what: &mut Do) -> Result<bool> {
+    fn still_aims(&mut self, p: &mut Playing, what: &mut Do) -> Result<bool> {
         let Do::Click(x, y) = *what else { return Ok(true) };
         let began = Instant::now();
         let place = p.order.around(x, y).meet(&p.inner);
