@@ -187,11 +187,9 @@ function remarks(cfg) {
 function spent(cfg) {
   const [out, names] = [{}, {}];
   const add = (what, seconds) => (out[what] = (out[what] ?? 0) + seconds);
-  const root = path.join(cfg, 'projects');
-  const logs = fs.existsSync(root) ? fs.readdirSync(root, { recursive: true }).map(String).filter((f) => /^[^\\/]+[\\/][^\\/]+\.jsonl$/.test(f)) : [];
-  for (const log of logs) {
+  for (const log of logs(path.join(cfg, 'projects')).filter((f) => !/\.files[\\/]/.test(f))) {
     let before = null;
-    for (const line of fs.readFileSync(path.join(root, log), 'utf8').split('\n')) {
+    for (const line of fs.readFileSync(log, 'utf8').split('\n')) {
       let one;
       try { one = JSON.parse(line); } catch { continue; }
       if (one.type !== 'message' || !one.timestamp) continue;
