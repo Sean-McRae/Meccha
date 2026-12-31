@@ -213,7 +213,7 @@ fn run(ctx: ToolContext, job: ReviewJob, serial: u64) -> std::pin::Pin<Box<dyn s
     Box::pin(async move {
         let id = new_subagent_id(&ctx.session_id);
         let files = job.files.len();
-        let result = run_subagent_inner(&ctx, &job.call(&ctx.cwd), Some(id.clone()), None).await;
+        let result = run_subagent_inner(&ctx, &job.call(&ctx.cwd), Some(id.clone()), None, false).await;
         let (note, message) = match result {
             _ if crate::agent_control::is_stopped(&id) => (ReviewNote::Failed("stopped".to_string()), None),
             Err(err) => (ReviewNote::Failed(format!("{err:#}")), None),

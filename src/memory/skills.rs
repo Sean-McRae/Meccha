@@ -73,6 +73,7 @@ pub fn propose(cwd: &Path, name: &str, markdown: &str, evidence: &[String], trus
         ));
     }
     let dir = proposals_dir(cwd).join(&name);
+    super::clear::barred(&dir)?;
     std::fs::create_dir_all(&dir)?;
     let text = with_fields(
         markdown,

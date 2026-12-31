@@ -85,6 +85,33 @@ export function filesGiven(given) {
   return list.filter((f) => f && f.path).map((f) => ({ ...f, name: f.name || nameOf(f.path), kind: f.kind || kindOf(f.path) }));
 }
 
+/**
+ * A text that comes back from the session, taken apart again: { text, files }.
+ * `said` are the messages it may be made of, in their order; the session wrote
+ * the files of each as one line of names under its words. Null when anything
+ * else is in it: then it stays as it came.
+ */
+export function takenApart(text, said) {
+  let rest = text.trim();
+  const words = [];
+  const files = [];
+  for (const { text: own = '', attachments = [] } of said) {
+    const mine = own.trim();
+    if (!rest || !rest.startsWith(mine)) break;
+    rest = rest.slice(mine.length);
+    if (attachments.length) {
+      const line = /^\n?[^\n]*/.exec(rest)[0];
+      if (!attachments.every((f) => line.includes(nameOf(f.path)))) return null;
+      rest = rest.slice(line.length);
+    }
+    if (rest && !/^\s/.test(rest)) return null;
+    rest = rest.trimStart();
+    if (mine) words.push(mine);
+    files.push(...attachments);
+  }
+  return rest || !(words.length || files.length) ? null : { text: words.join('\n\n'), files };
+}
+
 /** What takes the place of the typed "@que". `mark`: put the mark in front. */
 export function mentionText(rel, { folder = false, into = false, after = '', rtl = false, mark = false } = {}) {
   const path = folder && !/[\\/]$/.test(rel) ? `${rel}/` : rel;

@@ -68,6 +68,7 @@ pub fn add_lesson_at(path: &Path, lesson: &Lesson) -> Result<()> {
 }
 
 fn append_rows_to(path: &Path, rows: &str) -> Result<()> {
+    crate::memory::clear::barred(path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -178,6 +179,7 @@ pub fn replace_lesson_at(path: &Path, lesson: &Lesson, new: Option<&Lesson>) -> 
         }
     }
     if found {
+        crate::memory::clear::barred(path)?;
         fs::write(path, kept)?;
     }
     Ok(found)

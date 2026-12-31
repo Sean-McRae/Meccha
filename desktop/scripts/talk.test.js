@@ -14,7 +14,7 @@ globalThis.window = {
   addEventListener() {},
   meccha: {
     initial: { platform: 'linux', prefs: {} },
-    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveInterrupt', 'liveTalk', 'liveCamera', 'liveUnqueue', 'liveClose'].map((name) => [name, async (p) => { calls.push([name, p]); return { ok: true, run: 1, full: true, ...answer }; }])),
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveInterrupt', 'liveTalk', 'liveCamera', 'liveUnwatch', 'liveUnqueue', 'liveClose'].map((name) => [name, async (p) => { calls.push([name, p]); return { ok: true, run: 1, full: true, ...answer }; }])),
     onLiveEvent: hear('event'),
     onLiveStderr: hear('stderr'),
     onLiveClosed: hear('closed'),
@@ -93,7 +93,7 @@ test('its states, words and questions are known, another talk is not listened to
 test('the camera opens at a click only, and an open one is known in every chat', async () => {
   const { chat, say, store } = await talking();
   const { cameraChat } = await import('../renderer/js/camera.js');
-  const { setCamera } = await import('../renderer/js/chat/engine.js');
+  const { setCamera, stopWatching } = await import('../renderer/js/chat/engine.js');
   const clicks = () => calls.filter(([n]) => n === 'liveCamera').map(([, p]) => [p.chat, p.on]);
   assert.strictEqual(chat.live.camera, null, 'a program without one shows no button');
   tells(chat, { type: 'state', camera: { on: false, allowed: false, asked: false } });
@@ -109,6 +109,13 @@ test('the camera opens at a click only, and an open one is known in every chat',
   tells(chat, { type: 'state', watching: [{ name: 'the camera', camera: true, to: 'api.example.com' }, { name: 'a film', unseen: 'its window is minimized', tokens_a_minute: 9000 }] });
   assert.deepStrictEqual(watchingOf(chat, true), { names: ['the camera'], what: 'Small pictures go to api.example.com' });
   assert.deepStrictEqual(watchingOf(chat), { names: ['a film'], what: 'Its window is minimized · about 9,000 tokens a minute' });
+  // Each of several can end alone; the camera has its own button, one alone the Stop, and an older program names no ids.
+  const { watchedApart } = await import('../renderer/js/activity.js');
+  const apart = (watching) => { tells(chat, { type: 'state', watching }); return watchedApart(chat); };
+  const [camera, film, log] = [{ id: 1, name: 'the camera', camera: true }, { id: 2, name: 'a film' }, { id: 3, name: 'a log' }];
+  assert.deepStrictEqual([[camera, film], [film, log], [film], [{ name: 'a film' }, { name: 'a log' }]].map((all) => apart(all).map((w) => w.id)), [[2], [2, 3], [], []]);
+  await stopWatching(chat.id, 2);
+  assert.deepStrictEqual(calls.at(-1), ['liveUnwatch', { chat: chat.id, id: 2 }]);
   store.createChat();
   assert.strictEqual(cameraChat(), chat, 'also while another chat is on the screen');
   listeners.closed({ chat: chat.id, run: 1, why: 'crash', code: 1, signal: null, error: null });

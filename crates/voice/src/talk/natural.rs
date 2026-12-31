@@ -4,6 +4,7 @@
 //! other languages.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
@@ -121,6 +122,8 @@ const LITTLE: u64 = 1_500_000_000;
 
 struct Loaded {
     synth: Synth,
+    /// The voices it has read. Reading one again makes it prepare them anew.
+    known: Vec<&'static str>,
     /// Voices that are ready to speak and do not speak now.
     ready: Vec<(&'static str, Session)>,
     used: Instant,
@@ -168,11 +171,44 @@ fn damaged(folder: &Path, error: impl std::fmt::Display) -> VoiceError {
     VoiceError::new(ErrorKind::ModelDamaged, format!("Meccha's voice cannot be used ({error})"), format!("Remove {} and download it again", folder.display()))
 }
 
+/// Found out on this computer: it would fall silent in every sentence.
+static TOO_SLOW: AtomicBool = AtomicBool::new(false);
+/// Times real time. Voice mode needs what is above one for the recognizer.
+const ENOUGH: f64 = 1.5;
+
+pub fn too_slow() -> bool {
+    TOO_SLOW.load(Ordering::Relaxed)
+}
+
+/// Without this arithmetic (processors from before 2013, and small ones much
+/// later) it can be too slow. Only there it is tried before it speaks.
+fn needs_trial() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"));
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// How many times faster than it is heard a sentence is made here, the better
+/// of two: the computer may be busy for a moment.
+fn trial(session: &Session) -> ptts::Result<f64> {
+    let mut best = 0f64;
+    for _ in 0..2 {
+        let (began, mut long) = (Instant::now(), 0);
+        for sound in session.stream("It works as it should.")? {
+            long += sound?.len();
+        }
+        best = best.max(long as f64 / f64::from(session.sample_rate()) / began.elapsed().as_secs_f64());
+    }
+    Ok(best)
+}
+
 /// This voice, ready to speak.
 fn session(speaker: &'static Speaker, folder: &Path) -> Result<Session, VoiceError> {
     let mut all = loaded();
-    if all.is_none() {
-        *all = Some(Loaded { synth: load(folder).map_err(|e| damaged(folder, e))?, ready: Vec::new(), used: Instant::now() });
+    let new = all.is_none();
+    if new {
+        *all = Some(Loaded { synth: load(folder).map_err(|e| damaged(folder, e))?, known: Vec::new(), ready: Vec::new(), used: Instant::now() });
         spawn("voice-unload", unload);
     }
     let Some(now) = all.as_mut() else { return Err(damaged(folder, "it is not there")) };
@@ -181,10 +217,19 @@ fn session(speaker: &'static Speaker, folder: &Path) -> Result<Session, VoiceErr
         return Ok(now.ready.swap_remove(at).1);
     }
     let mut begin = || -> ptts::Result<Session> {
-        now.synth.add_voice_file(speaker.name, &folder.join(speaker.file))?;
+        if !now.known.contains(&speaker.name) {
+            now.synth.add_voice_file(speaker.name, &folder.join(speaker.file))?;
+            now.known.push(speaker.name);
+        }
         now.synth.session_default(&SpeechOptions::default().voice(speaker.name))
     };
-    begin().map_err(|e| damaged(folder, e))
+    let session = begin().map_err(|e| damaged(folder, e))?;
+    if new && needs_trial() && trial(&session).map_err(|e| damaged(folder, e))? < ENOUGH {
+        TOO_SLOW.store(true, Ordering::Relaxed);
+        *all = None;
+        return Err(VoiceError::new(ErrorKind::Internal, "this computer is too slow for it", "Choose this computer's own voice in the settings under Voice"));
+    }
+    Ok(session)
 }
 
 /// Goes when nothing was said for a while, and the model with it.
@@ -217,8 +262,11 @@ fn give_to_system() {
     }
 }
 
-/// "Main St." is a street, "St. Paul" is a saint; the library knows saints only.
-fn streets(text: &str) -> String {
+/// As a person reads it: "e.g." is "for example", and "Main St." a street,
+/// while "St. Paul" is a saint. The library spells the first and knows only
+/// saints.
+fn read_out(text: &str) -> String {
+    let text = text.replace("e.g.", "for example").replace("E.g.", "For example").replace("i.e.", "that is");
     let words: Vec<&str> = text.split(' ').collect();
     let named = |word: &str| word.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit());
     let read = |(n, word): (usize, &&str)| {
@@ -256,30 +304,85 @@ pub fn say(speaker: &'static Speaker, text: &str, emit: Emit) -> Result<(), Voic
     say_from(&PACKAGE.folder(&env::model_folder()), speaker, text, emit)
 }
 
+/// How much sound is in hand before a sentence begins to sound. None on a
+/// computer that keeps up. One that was late once waits that much longer the
+/// next time, rather than fall silent in the middle of a word.
+struct Hand {
+    wait: Duration,
+    held: Vec<f32>,
+    /// When everything given so far will have been heard.
+    heard: Option<Instant>,
+    /// How long it was silent in between, all in all.
+    late: Duration,
+}
+
+/// What the sentences before have taught.
+static WAIT: Mutex<Duration> = Mutex::new(Duration::ZERO);
+const LONGEST_WAIT: Duration = Duration::from_millis(600);
+
+impl Hand {
+    fn new(wait: Duration) -> Hand {
+        Hand { wait, held: Vec::new(), heard: None, late: Duration::ZERO }
+    }
+
+    /// The sound to give now, if any; `last`: there is no more.
+    fn give(&mut self, rate: u32, sound: &[f32], last: bool, now: Instant) -> Option<Vec<f32>> {
+        self.held.extend_from_slice(sound);
+        let long = Duration::from_secs_f64(self.held.len() as f64 / f64::from(rate.max(1)));
+        if self.held.is_empty() || (self.heard.is_none() && !last && long < self.wait) {
+            return None;
+        }
+        if let Some(heard) = self.heard {
+            // All of it together would have had to be in hand at the start.
+            self.late += now.saturating_duration_since(heard);
+        }
+        self.heard = Some(self.heard.map_or(now, |heard| heard.max(now)) + long);
+        Some(std::mem::take(&mut self.held))
+    }
+
+    /// It was taken only now: who plays it may have paused.
+    fn taken(&mut self, now: Instant) {
+        self.heard = self.heard.map(|heard| heard.max(now));
+    }
+
+    /// The wait of the next sentence.
+    fn next(&self) -> Duration {
+        let less = if self.late.is_zero() { self.wait * 4 / 5 } else { self.wait + self.late };
+        if less < Duration::from_millis(10) { Duration::ZERO } else { less.min(LONGEST_WAIT) }
+    }
+}
+
 fn say_from(folder: &Path, speaker: &'static Speaker, text: &str, emit: Emit) -> Result<(), VoiceError> {
     let session = session(speaker, folder)?;
     let rate = session.sample_rate();
-    let text = streets(text);
+    let text = read_out(text);
     let mut pieces = session.stream(&text).map_err(|e| damaged(folder, e))?;
-    let said = loop {
-        match pieces.next() {
-            Some(Ok(sound)) => {
-                let sound: Vec<f32> = sound.iter().map(|s| s.clamp(-1.0, 1.0)).collect();
-                if !emit(rate, &sound) {
-                    break Ok(());
-                }
-            }
-            Some(Err(error)) => break Err(damaged(folder, error)),
-            None => break Ok(()),
+    let mut hand = Hand::new(*WAIT.lock().unwrap_or_else(|p| p.into_inner()));
+    loop {
+        let (sound, last): (Vec<f32>, bool) = match pieces.next() {
+            Some(Ok(sound)) => (sound.iter().map(|s| s.clamp(-1.0, 1.0)).collect(), false),
+            Some(Err(error)) => return Err(damaged(folder, error)),
+            None => (Vec::new(), true),
+        };
+        let goes_on = hand.give(rate, &sound, last, Instant::now()).is_none_or(|sound| emit(rate, &sound));
+        hand.taken(Instant::now());
+        if last {
+            *WAIT.lock().unwrap_or_else(|p| p.into_inner()) = hand.next();
+            drop(pieces);
+            give_back(speaker, session);
+            return Ok(());
         }
-    };
-    // Waits until nothing of the sentence is being made any more: a voice
-    // says one thing at a time.
-    drop(pieces);
-    if said.is_ok() {
-        give_back(speaker, session);
+        if !goes_on {
+            // The library makes up to 1.3 s of sound in one go and cannot be
+            // stopped in it. Nobody waits for that: the next sentence takes
+            // another session.
+            spawn("voice-stops", move || {
+                drop(pieces);
+                give_back(speaker, session);
+            });
+            return Ok(());
+        }
     }
-    said
 }
 
 #[cfg(test)]
@@ -287,10 +390,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_street_is_no_saint() {
-        assert_eq!(streets("Dr. Lee lives on Main St., near 5th St. in town."), "Dr. Lee lives on Main Street, near 5th Street in town.");
-        assert_eq!(streets("It is on Main St."), "It is on Main Street.");
-        assert_eq!(streets("Visit St. Paul, or fly to St. Louis."), "Visit St. Paul, or fly to St. Louis.");
-        assert_eq!(streets("Nothing  here."), "Nothing  here.");
+    fn a_slow_computer_has_more_in_hand_the_next_time() {
+        let (begin, ms) = (Instant::now(), Duration::from_millis);
+        let tenth = [0.1f32; 100];
+        // It keeps up: everything goes out at once, and nothing is learned.
+        let mut hand = Hand::new(Duration::ZERO);
+        for n in 0..5 {
+            assert_eq!(hand.give(1000, &tenth, false, begin + ms(50 * n)).map(|s| s.len()), Some(100));
+        }
+        assert_eq!(hand.next(), Duration::ZERO);
+        // The second piece comes 150 ms too late, the third 50.
+        let mut hand = Hand::new(Duration::ZERO);
+        assert!(hand.give(1000, &tenth, false, begin).is_some());
+        assert!(hand.give(1000, &tenth, false, begin + ms(250)).is_some());
+        assert!(hand.give(1000, &tenth, false, begin + ms(400)).is_some());
+        assert_eq!(hand.next(), ms(200));
+        // So the next sentence begins with 200 ms in hand, and unlearns it slowly.
+        let mut hand = Hand::new(ms(200));
+        assert!(hand.give(1000, &tenth, false, begin).is_none());
+        assert_eq!(hand.give(1000, &tenth, false, begin + ms(150)).map(|s| s.len()), Some(200));
+        assert!(hand.give(1000, &tenth, false, begin + ms(340)).is_some());
+        assert_eq!(hand.next(), ms(160));
+        // A short one is not kept back, and a pause of the player is no delay.
+        let mut hand = Hand::new(ms(200));
+        assert_eq!(hand.give(1000, &tenth, false, begin), None);
+        assert_eq!(hand.give(1000, &[], true, begin).map(|s| s.len()), Some(100));
+        hand.taken(begin + ms(5000));
+        assert!(hand.give(1000, &tenth, true, begin + ms(5000)).is_some());
+        assert_eq!(hand.next(), ms(160));
+    }
+
+    #[test]
+    fn short_forms_are_read_as_a_person_does() {
+        assert_eq!(read_out("Try another, e.g. Maeve (i.e., a British one)."), "Try another, for example Maeve (that is, a British one).");
+        assert_eq!(read_out("Dr. Lee lives on Main St., near 5th St. in town."), "Dr. Lee lives on Main Street, near 5th Street in town.");
+        assert_eq!(read_out("It is on Main St."), "It is on Main Street.");
+        assert_eq!(read_out("Visit St. Paul, or fly to St. Louis."), "Visit St. Paul, or fly to St. Louis.");
+        assert_eq!(read_out("Nothing  here."), "Nothing  here.");
     }
 }

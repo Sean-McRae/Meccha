@@ -43,7 +43,7 @@ pub(crate) enum Asked {
     Said(String),
     /// Stop the turn.
     Stop,
-    /// Between turns: end what is watched along.
+    /// Between turns: end what is watched along or recorded.
     StopWatching,
     /// Leave Meccha.
     Exit,
@@ -120,7 +120,7 @@ pub(crate) struct Composer {
     pub(crate) around: Around,
     /// A turn (or anything like one) is running.
     pub(crate) busy: bool,
-    /// Something is watched along: Esc ends it, also between turns.
+    /// Something is watched along or recorded: Esc ends it, also between turns.
     pub(crate) watched: bool,
     /// What the turn's footer says instead of its own.
     pub(crate) hint: Option<String>,
@@ -709,7 +709,8 @@ impl Composer {
         // The person sees it for as long as it lasts.
         let right = right.or_else(|| crate::tools::computer::watches().then(|| muted("watching the desktop"))).unwrap_or_default();
         // First of all their camera and what else is watched along.
-        let right = crate::tools::watch::sign().map_or(right, |sign| theme::paint_hex(theme::MODE_SHELL, &format!("{sign} · esc to stop"), color));
+        let signs: Vec<String> = [crate::tools::watch::sign(), crate::tools::record::sign()].into_iter().flatten().collect();
+        let right = if signs.is_empty() { right } else { theme::paint_hex(theme::MODE_SHELL, &format!("{} · esc to stop", signs.join(" · ")), color) };
         complete::footer_layout(&format!("  {left}"), &right, width)
     }
 }
@@ -960,7 +961,7 @@ fn read_from(composer: &Mutex<Composer>, reader: &mut KeyReader) -> Option<Asked
         }
         let mut composer = lock(composer);
         if let Some(key) = &key {
-            composer.watched = crate::tools::watch::sign().is_some();
+            composer.watched = crate::tools::watch::sign().or_else(crate::tools::record::sign).is_some();
             composer.key(key);
         }
         composer.tick();

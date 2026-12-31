@@ -107,7 +107,16 @@ fn more(had: &str, c: char, now: &str) -> bool {
 /// they click into theirs again.
 struct Typing {
     stop: Arc<AtomicBool>,
-    hand: std::thread::JoinHandle<(u128, usize, usize, Vec<String>)>,
+    hand: Option<std::thread::JoinHandle<(u128, usize, usize, Vec<String>)>>,
+}
+
+/// They stop however a test ends: a key of theirs that stays down would be in
+/// the way of every test after it.
+impl Drop for Typing {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.hand.take().map(|h| h.join());
+    }
 }
 
 impl Typing {
@@ -176,13 +185,13 @@ impl Typing {
             }
             (worst, letters, taken, wrong)
         });
-        Typing { stop, hand }
+        Typing { stop, hand: Some(hand) }
     }
 
     /// The longest a letter or a click of theirs took, in ms.
-    fn ends(self, during: &str) -> u128 {
+    fn ends(mut self, during: &str) -> u128 {
         self.stop.store(true, Ordering::Relaxed);
-        let (worst, letters, taken, wrong) = self.hand.join().unwrap();
+        let (worst, letters, taken, wrong) = self.hand.take().unwrap().join().unwrap();
         println!("STILL {during}: {worst} ms at most, {letters} letters, {taken} times another window came before theirs");
         assert!(letters > 10, "{during}: they had time to type");
         assert!(wrong.is_empty(), "{during}: a letter became another: {wrong:?}");

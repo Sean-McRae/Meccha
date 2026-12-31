@@ -493,7 +493,7 @@ export function agentsOf(calls) {
     };
     const id = agent.session;
     if (id) byId.set(id, agent);
-    if (call.status === 'ok' && /^(?:Started|Queued) background agent|^Still at work after|^The person wrote to you while/.test(result)) {
+    if (call.status === 'ok' && /^(?:Started|Queued) background agent|^Still at work after|^(?:The person|Another agent) wrote to you while/.test(result)) {
       // Background helpers end with the reply that started them.
       const state = str((call.msg.agents || {})[id]);
       agent.status = call.msg.done ? (call.msg.stopped ? 'stopped' : 'ok') : state === 'queued' ? 'queued' : 'running';
@@ -639,6 +639,15 @@ export function watchingOf(chat, camera = false) {
     names: once(all.map((w) => w.name)),
     what: [...once(unseen), to.length && `Small pictures go to ${to.join(', ')}`, cost && `about ${cost.toLocaleString('en-US')} tokens a minute`].filter(Boolean).join(' · ').replace(/^./, (c) => c.toUpperCase()),
   };
+}
+
+/**
+ * Those that can be ended one by one: [{ id, name }], when more than one thing
+ * is watched. The camera has a button of its own; an older program names no ids.
+ */
+export function watchedApart(chat) {
+  const all = (chat && chat.live && chat.live.watching) || [];
+  return all.length > 1 ? all.filter((w) => !w.camera && Number.isSafeInteger(w.id)).map((w) => ({ id: w.id, name: oneLine(w.name) })) : [];
 }
 
 /** What Meccha films just now: { names, what: the files }, else null. */

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+pub mod ink;
 pub mod mark;
 
 /// At most so many threads for one picture or one row of pictures: each

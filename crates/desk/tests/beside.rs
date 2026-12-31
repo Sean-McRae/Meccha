@@ -29,6 +29,29 @@ struct Told {
     looked: usize,
 }
 
+/// The person at their keyboard. They stop when the test ends, however it
+/// ends: a key of theirs that stays down would be taken for one held on
+/// purpose by every test after this.
+struct Typing {
+    stop: Arc<AtomicBool>,
+    hand: Option<std::thread::JoinHandle<Told>>,
+}
+
+impl Typing {
+    fn ends(&mut self) -> Option<std::thread::Result<Told>> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.hand.take().map(|h| h.join())
+    }
+}
+
+impl Drop for Typing {
+    fn drop(&mut self) {
+        if let Some(Ok(told)) = self.ends() {
+            println!("PERSON until then: {told:?}");
+        }
+    }
+}
+
 /// The person, until they are told to stop.
 fn person(ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Told {
     let mut desk = meccha_desk::open(&backend()).unwrap();
@@ -42,6 +65,14 @@ fn person(ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Told {
     desk.input(&[Step::Move { x, y }, Step::Down { button: meccha_desk::Button::Left, count: 1 }, Step::Up { button: meccha_desk::Button::Left, count: 1 }]).unwrap();
     let _ = desk.act(&n.id, &Act::Focus);
     std::thread::sleep(Duration::from_millis(400));
+    // A slow system brings their window to the front late: until then what
+    // they type is nobody's fault.
+    let end = Instant::now() + Duration::from_secs(20);
+    while desk.person().unwrap().window != w.id {
+        assert!(Instant::now() < end, "their window does not come to the front");
+        desk.window(w.id, WindowDo::Focus).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    }
     let mut left = (x, y);
     ready.store(true, Ordering::Relaxed);
     for (i, c) in WORDS.chars().cycle().enumerate() {
@@ -98,9 +129,9 @@ fn two_work_at_one_desk() {
     let _theirs = app(&["Person", "330", "250"]);
     let (ready, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (r, t) = (ready.clone(), stop.clone());
-    let hand = std::thread::spawn(move || person(r, t));
+    let mut typing = Typing { stop, hand: Some(std::thread::spawn(move || person(r, t))) };
     let end = Instant::now() + Duration::from_secs(60);
-    while !ready.load(Ordering::Relaxed) && Instant::now() < end && !hand.is_finished() {
+    while !ready.load(Ordering::Relaxed) && Instant::now() < end && typing.hand.as_ref().is_some_and(|h| !h.is_finished()) {
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(Duration::from_millis(300));
@@ -120,13 +151,15 @@ fn two_work_at_one_desk() {
     println!("OWN CURSOR is drawn at {:?}", meccha_desk::mac::cursor::seen());
     attempt(&mut s, &mut rows, "Desk test", "tick a box", on(json!({"action": "set", "target": "Loud", "value": true})), "Loud on");
     let choose = on(json!({"action": "set", "target": "Color", "value": "Blue"}));
+    // An open list takes everybody's keys on macOS: this person goes on typing
+    // all the while, and every letter has to arrive.
+    attempt(&mut s, &mut rows, "Desk test", "choose from a list", choose.clone(), "Color Blue");
     if cfg!(target_os = "macos") {
-        // An open menu takes everybody's keys there: it waits for a pause,
-        // which this person never makes.
-        let r = s.call(choose.clone());
-        assert!(r.error && r.text.contains("takes the keyboard for a moment"), "{}", r.text);
-    } else {
-        attempt(&mut s, &mut rows, "Desk test", "choose from a list", choose.clone(), "Color Blue");
+        for value in ["Green", "Red", "Nothing"] {
+            let r = s.call(on(json!({"action": "set", "target": "Color", "value": value})));
+            println!("CHOSE {value}: {}", r.text.lines().next().unwrap_or(""));
+            assert_eq!(r.error, value == "Nothing", "{}", r.text);
+        }
     }
     attempt(&mut s, &mut rows, "Desk test", "take a row", on(json!({"action": "click", "target": "Banana"})), "Took Banana");
     attempt(&mut s, &mut rows, "Desk test", "scroll", on(json!({"action": "scroll", "target": "Cherry", "amount": 5})), "Scrolled");
@@ -145,13 +178,28 @@ fn two_work_at_one_desk() {
     let (x, y) = if cfg!(windows) { (300, 470) } else if cfg!(target_os = "macos") { (300, 485) } else { (300, w.rect.h - 60) };
     attempt(&mut s, &mut rows, "Desk test", "draw by dragging", json!({"action": "drag", "x": x as f64 * k, "y": y as f64 * k, "to_x": (x + 100) as f64 * k, "to_y": (y + 20) as f64 * k}), "Drew ");
 
-    stop.store(true, Ordering::Relaxed);
-    let told = hand.join().unwrap();
+    let told = typing.ends().unwrap().unwrap();
     if cfg!(target_os = "macos") {
         attempt(&mut s, &mut rows, "Desk test", "choose, once they pause", choose, "Color Blue");
         let theirs = window(s.0.desk(), "Person").id;
         assert_eq!(s.0.desk().person().unwrap().window, theirs, "their window has the keyboard again");
     }
+    // What an open menu adds to each picture of its window, when one is watched
+    // or recorded: only told.
+    s.call(on(json!({"action": "click", "target": "Tools"})));
+    let w = window(s.0.desk(), "Desk test");
+    let menu = s.0.desk().windows().unwrap().into_iter().find(|m| m.popup && m.pid == w.pid);
+    for (what, id) in [("window", Some(w.id)), ("open menu", menu.map(|m| m.id))] {
+        let mut took = Vec::new();
+        let mut size = None;
+        for _ in 0..if id.is_some() { 10 } else { 0 } {
+            let t = Instant::now();
+            size = s.0.desk().portrait(id.unwrap()).ok().flatten().map(|p| (p.w, p.h));
+            took.push(t.elapsed().as_millis());
+        }
+        println!("PORTRAIT of the {what}: {size:?}, ms {took:?}");
+    }
+    s.call(on(json!({"action": "key", "keys": "escape"})));
     println!("\nBESIDE {} ({})", std::env::consts::OS, s.0.desk().kind());
     table(&rows);
     println!("PERSON typed {} letters, {} arrived in order; pointer pushed {} times; keyboard lost {} of {} times", told.typed.len(), told.read.len(), told.pushed.len(), told.lost, told.looked);
@@ -162,7 +210,11 @@ fn two_work_at_one_desk() {
     let squeeze = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(squeeze(&told.read), squeeze(&told.typed), "every letter arrives, in order");
     assert!(told.pushed.is_empty(), "their pointer stays where they put it: {:?}", told.pushed);
-    assert_eq!(told.lost, 0, "their window keeps the keyboard");
+    // macOS names the program of an open list as the one that has the keyboard,
+    // though the keys go elsewhere: that the letters arrived says it there.
+    if !cfg!(target_os = "macos") {
+        assert_eq!(told.lost, 0, "their window keeps the keyboard");
+    }
     let failed: Vec<&str> = rows.iter().filter(|r| !r.ok).map(|r| r.what).collect();
     if s.0.desk().beside() {
         assert!(failed.is_empty(), "not done beside the person: {failed:?}");

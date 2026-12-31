@@ -27,6 +27,7 @@
 //! (`verify`).
 
 pub mod asked;
+pub mod clear;
 pub mod codemap;
 pub mod codes;
 pub mod consolidate;
@@ -543,6 +544,13 @@ impl SessionMemory {
         self.inner.lock().unwrap().lead.clone()
     }
 
+    /// `session` begins afresh: what it was given once may be given again.
+    pub fn begin_afresh(&self, session: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.delivered.retain(|(of, _)| of != session);
+        inner.instructions.retain(|(of, ..)| of != session);
+    }
+
     /// The open chat's prompt takes this over before its next turn.
     pub fn later(&self, old: Option<crate::evolve::Lesson>, new: Option<crate::evolve::Lesson>) {
         self.inner.lock().unwrap().later.push((old, new));
@@ -855,6 +863,7 @@ pub(crate) fn read(path: &Path) -> Option<String> {
 /// Write a file atomically (temp file in the same directory, then
 /// rename), creating parent directories.
 pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    clear::barred(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -868,6 +877,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// lines don't interleave).
 pub(crate) fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
+    clear::barred(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

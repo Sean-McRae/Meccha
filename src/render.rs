@@ -1049,6 +1049,7 @@ fn tool_label(name: &str, input: &serde_json::Value, cwd: &Path, creates: bool) 
         "Browser" => ("Browser".into(), browser::header(input)),
         "Agent" => ("Task".into(), flat(input_str(input, "description"))),
         "AgentWait" => ("Wait".into(), waited_for(input)),
+        crate::tools::tell::TOOL => ("Tell".into(), crate::tools::tell::target(input)),
         "TodoWrite" => ("Update Todos".into(), String::new()),
         // Its result shows the mission; raw criteria JSON says nothing here.
         "GoalUpdate" => ("Update Goal".into(), String::new()),
@@ -1225,7 +1226,7 @@ pub fn activity_target(name: &str, input: &serde_json::Value) -> String {
             }
         }
         "Grep" | "Glob" => search_target(input, &std::env::current_dir().unwrap_or_default()),
-        "FieldNotes" | "Browser" | "AgentWait" => tool_label(name, input, Path::new(""), false).1,
+        "FieldNotes" | "Browser" | "AgentWait" | crate::tools::tell::TOOL => tool_label(name, input, Path::new(""), false).1,
         _ => permission_target(name, input),
     }
 }

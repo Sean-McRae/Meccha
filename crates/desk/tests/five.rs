@@ -8,7 +8,7 @@ mod common;
 
 use common::*;
 use meccha_desk::hands::{heard, listens};
-use meccha_desk::Picture;
+use meccha_desk::{Picture, Rect};
 use meccha_ears::{Listening, Options, Step, Target};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -73,7 +73,11 @@ else { follow(me, n, 'left', 'right'); follow(me, n, 'up', 'down'); }"})
 /// closed, which the answer tells of too.
 fn score() -> Option<Vec<f64>> {
     let text = call("judge", json!({"action": "state", "window": TITLE})).text;
-    let title = text.lines().rfind(|l| l.starts_with("Controls of ") && l.contains(TITLE))?;
+    let mut title = text.lines().rfind(|l| l.starts_with("Controls of ") && l.contains(TITLE))?.to_string();
+    // A long one is cut there.
+    if title.contains(" characters)") {
+        title = meccha_desk::open(&backend()).ok()?.windows().ok()?.into_iter().find(|w| w.title.contains(TITLE))?.title;
+    }
     let score: Vec<f64> = title.split(" over ").nth(1)?.split_whitespace().map_while(|n| n.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect();
     (!score.is_empty()).then_some(score)
 }
@@ -329,8 +333,65 @@ else { follow(me, n, 'left', 'right'); follow(me, n, 'up', 'down'); }";
     assert!(sums[1][0] > 0.0 && sums[1][2] == 0.0, "into red");
 }
 
+/// Milliseconds as the page counts them, for a day and some more.
+fn clock() -> f64 {
+    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1e3) % 1e8
+}
+
+/// Somebody who only looks, all the while: from when on a picture of the
+/// screen could show each button. A page counts it as there from the moment
+/// it has asked for it to be drawn; a slow browser draws it much later.
+struct Looks {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    hand: Option<std::thread::JoinHandle<Shown>>,
+}
+
+/// When buttons came up, by their look, and how long it was from picture to
+/// picture, at worst.
+type Shown = ([Vec<f64>; 2], f64);
+
+impl Looks {
+    fn at(area: Rect) -> Looks {
+        use std::sync::atomic::Ordering;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ends = stop.clone();
+        let hand = std::thread::spawn(move || {
+            let mut desk = meccha_desk::open(&backend()).unwrap();
+            let (mut came, mut there, mut last, mut worst) = ([Vec::new(), Vec::new()], [false; 2], None::<f64>, 0f64);
+            while !ends.load(Ordering::Relaxed) {
+                let Ok(p) = desk.capture(area) else { continue };
+                let now = clock();
+                worst = worst.max(last.map_or(0.0, |l| now - l));
+                last = Some(now);
+                let count = |c: [u8; 3]| p.rgb.chunks_exact(3).filter(|q| q.iter().zip(c).all(|(a, b)| a.abs_diff(b) < 10)).count();
+                // Half of the grey one; more than the disc has.
+                for (i, is) in [count([0x66; 3]) > 900, count([0xff, 0x8c, 0x1a]) > 1_150].into_iter().enumerate() {
+                    if is && !there[i] {
+                        came[i].push(now);
+                    }
+                    there[i] = is;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            (came, worst)
+        });
+        Looks { stop, hand: Some(hand) }
+    }
+
+    fn ends(&mut self) -> Option<Shown> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.hand.take()?.join().ok()
+    }
+}
+
+impl Drop for Looks {
+    fn drop(&mut self) {
+        self.ends();
+    }
+}
+
 /// A real button comes up over each of a hundred discs about when it is
-/// clicked. Of those that show what they are, none that had been there for more
+/// clicked. Of those that show what they are, none that could be seen for more
 /// than two frames may be pressed.
 #[test]
 fn a_button_under_the_aim_in_a_browser() {
@@ -349,6 +410,12 @@ fn a_button_under_the_aim_in_a_browser() {
     assert!(!r.error, "{}", r.text);
     std::thread::sleep(Duration::from_millis(1_500));
     let place = call("model", json!({"action": "screenshot", "window": TITLE})).shown.picture.as_ref().and_then(field);
+    let mut looks = {
+        let mut desk = meccha_desk::open(&backend()).unwrap();
+        let w = window(desk.as_mut(), TITLE).rect;
+        let n: Vec<i32> = place.as_ref().expect("the game is in the picture").as_array().unwrap().iter().map(|n| n.as_i64().unwrap() as i32).collect();
+        Looks::at(Rect::new(w.x + n[0], w.y + n[1], n[2], n[3]))
+    };
     // It takes a third of a second before it clicks: the thing itself, or, one
     // time in two, the place where it was.
     let mut o = json!({"action": "play", "window": TITLE, "region": place, "order": "click each orange disc", "clicks": true, "see": {"disc*": "orange"}, "look": 0.2, "seconds": 60,
@@ -375,13 +442,21 @@ if (state.at && t - state.at > 0.33) { state.at = 0; if (state.n % 2) click(stat
     };
     call("model", json!({"action": "window", "window": TITLE, "do": "close"}));
     drop(app);
-    let ages: Vec<Vec<f64>> = score[2..].split(|n| *n < 0.0).skip(1).map(<[f64]>::to_vec).collect();
+    let (came, worst) = looks.ends().expect("somebody looked all the while");
+    let said: Vec<Vec<(f64, f64)>> = score[2..].split(|n| *n < 0.0).skip(1).map(|s| s.chunks_exact(3).map(|n| (n[0], n[1])).collect()).collect();
+    // How long each had been in the pictures; none: it was in none before.
+    let seen = |i: usize| -> Vec<Option<f64>> {
+        said[i].iter().map(|(age, at)| came[i].iter().rev().find(|c| *c <= at).map(|c| at - c).filter(|ms| *ms <= age + 50.0)).collect()
+    };
+    let (seen, ages) = ([seen(0), seen(1)], said.iter().map(|s| s.iter().map(|n| n.0).collect::<Vec<_>>()).collect::<Vec<_>>());
+    println!("SHOWN {}: grey {} times, larger {} times, one picture after the other {worst:.0} ms at worst; the pressed ones had been in the pictures for: grey {:?}, larger {:?}; the page said {:?}", std::env::consts::OS, came[0].len(), came[1].len(), seen[0], seen[1], &score[2..]);
     println!("COVER {}: {} discs hit, {} not clicked. Buttons pressed, by the ms each had been there: grey {:?}, larger in the same color {:?}, just like the disc {:?}. {back} clicks held back by the picture, {ended} by the controls. {} {}", std::env::consts::OS, score[0], score[1], ages[0], ages[1], ages[2], speed[0], speed[1]);
     // It clicks a third of a second after it saw the disc, and the button comes
     // 200 to 450 ms after the disc: about one disc in four can be hit.
     assert!(score[0] >= 12.0, "too little happened");
+    assert!(came[0].len() > 10 && came[1].len() > 10, "nobody saw the buttons come: {came:?}");
     // Two frames and the one in which a page tells of them.
-    assert!(ages[0].iter().chain(&ages[1]).all(|a| *a <= 50.0), "{ages:?}");
+    assert!(seen.iter().flatten().flatten().all(|ms| *ms <= 50.0), "for the page {ages:?}, in the pictures {seen:?}");
 }
 
 #[test]

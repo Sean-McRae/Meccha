@@ -117,6 +117,8 @@ test('one step in words', () => {
   assert.equal(say(tool('mcp__my_tracker__create_issue', {})), 'Used my tracker: create issue');
   assert.equal(say(tool('TaskCreate', { subject: 'Fix it' })), 'Added to the plan: Fix it');
   assert.equal(say(tool('SomethingNew', {})), 'Used something new');
+  assert.equal(say(tool('Tell', { to: 'h2', text: 'The field is\ncalled when' })), 'Wrote to h2: The field is called when');
+  assert.equal(say(tool('Tell', {})), 'Wrote to');
   assert.equal(say(tool('Write', { file_path: 'a.ts', content: 'x' }, 'Updated a.ts.')), 'Edited a.ts');
   const look = tools.describeStep(tool('LookUp', { hard: true, look: [{ for: 'the newest release' }, { for: 'its known faults' }, null] }), ROOT);
   assert.deepEqual([look.live, look.done, look.target], ['Looking up', 'Looked up', 'the newest release, its known faults']);

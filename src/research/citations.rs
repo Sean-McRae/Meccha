@@ -1,7 +1,7 @@
 //! Citation check: a cited URL must have been fetched successfully in this
-//! session (by any tool: WebFetch, or a shell command such as `curl`) and a
-//! quoted passage must appear in what was fetched from that URL. Costs no
-//! model calls. Used three ways:
+//! session (by any tool: WebFetch, the Browser, or a shell command such as
+//! `curl`) and a quoted passage must appear in what was fetched from that
+//! URL. Costs no model calls. Used three ways:
 //!
 //! - on every final answer of every agent (main and subagents): problems go
 //!   back to the model once, before the turn ends, so it can correct the
@@ -11,7 +11,8 @@
 //!
 //! The record of what was fetched is per agent tree (the root session and
 //! its subagents): every fetch attempt with how it was made and its status,
-//! WebFetch's page text in the research cache, shell fetches' output here.
+//! WebFetch's page text in the research cache, shell fetches' output and what
+//! stood on the browser's pages here.
 
 use super::cache::{load_page, PageEntry};
 use super::shell_fetch::{self, ShellFetch};
@@ -33,7 +34,8 @@ struct Attempt {
     via: String,
     status: Option<u16>,
     ok: bool,
-    /// Output of a shell fetch (WebFetch's text is in the page cache).
+    /// Output of a shell fetch, or what stood on a page of the browser
+    /// (WebFetch's text is in the page cache).
     text: Option<Arc<str>>,
 }
 
@@ -103,6 +105,37 @@ pub fn record_shell(session_id: &str, fetches: &[ShellFetch], output: &str) {
     }
 }
 
+/// How a page of the browser is named in the record.
+const BROWSER: &str = "Browser";
+
+/// Record a page the browser showed: its address, the status it was answered
+/// with (0: it never loaded; `None`: as known before), and what stood on it.
+/// A page that changes while it is open stays one page: what stood on it
+/// earlier can still be quoted.
+pub fn record_page(session_id: &str, url: &str, status: Option<u16>, text: &str) {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return;
+    }
+    let url = normalize_url(url);
+    let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
+    let root = session_root(session_id).to_string();
+    let list = reg.attempts.entry(root.clone()).or_default();
+    let last = list.iter().rev().find(|a| a.via == BROWSER && a.url == url);
+    let status = status.or_else(|| last.and_then(|a| a.status.or((!a.ok).then_some(0))));
+    let ok = status.is_none_or(|s| (1..400).contains(&s));
+    let before = list.iter().position(|a| a.via == BROWSER && a.url == url && a.ok == ok).map(|at| list.remove(at));
+    let known = before.and_then(|a| a.text);
+    let text = match known {
+        Some(known) if known.contains(text) => known,
+        known => {
+            let all = format!("{}\n{text}", known.as_deref().unwrap_or_default());
+            let over = all.chars().count().saturating_sub(SHELL_TEXT_CAP);
+            Arc::from(all.chars().skip(over).collect::<String>())
+        }
+    };
+    push_attempt(&mut reg, &root, Attempt { url, via: BROWSER.into(), status: status.filter(|s| *s > 0), ok, text: ok.then_some(text) });
+}
+
 /// Record what a finished shell command fetched, if it fetched anything.
 /// For a lone URL that failed, returns a note naming a similar link a page
 /// fetched earlier this session contains (generic path similarity).
@@ -144,24 +177,13 @@ pub fn fetched_page(session_id: &str, url: &str, cache_root: &Path) -> Option<Pa
     }
 }
 
-/// Lowercase words only: markup, punctuation, quote styles and line breaks
-/// don't decide a match.
-pub fn normalize_for_match(text: &str) -> String {
+/// The letters and digits alone, in lower case: markup, punctuation, quote
+/// styles, line breaks and where a word was split don't decide a match, nor
+/// do the addresses of links.
+fn normalize_for_match(text: &str) -> String {
     static LINK: OnceLock<Regex> = OnceLock::new();
-    let link = LINK.get_or_init(|| Regex::new(r"\]\([^)\s]*\)").unwrap());
-    let text = link.replace_all(text, " ");
-    let mut out = String::with_capacity(text.len());
-    let mut space = true;
-    for c in text.chars() {
-        if c.is_alphanumeric() {
-            out.extend(c.to_lowercase());
-            space = false;
-        } else if !space {
-            out.push(' ');
-            space = true;
-        }
-    }
-    out.trim_end().to_string()
+    let link = LINK.get_or_init(|| Regex::new(r#"\]\((?:[^()\s]|\([^()\s]*\))*(?:\s+"[^"\n]*")?\s*\)"#).unwrap());
+    link.replace_all(text, "]").chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 fn quote_parts(quote: &str) -> Vec<String> {
@@ -198,6 +220,8 @@ pub fn quote_in_text(quote: &str, text: &str) -> bool {
 pub struct Citation {
     pub urls: Vec<String>,
     pub quote: Option<String>,
+    /// Its line, where an answer may say itself how the address answered.
+    pub line: String,
 }
 
 fn url_re() -> &'static Regex {
@@ -232,12 +256,12 @@ pub fn extract_citations(report: &str) -> Vec<Citation> {
         if quotes.is_empty() {
             for url in urls {
                 if url_only.insert(normalize_url(&url)) {
-                    out.push(Citation { urls: vec![url], quote: None });
+                    out.push(Citation { urls: vec![url], quote: None, line: line.to_string() });
                 }
             }
         } else {
             for quote in quotes {
-                out.push(Citation { urls: urls.clone(), quote: Some(quote) });
+                out.push(Citation { urls: urls.clone(), quote: Some(quote), line: line.to_string() });
             }
         }
     }
@@ -303,11 +327,9 @@ pub struct FetchView {
     cache_root: Option<PathBuf>,
 }
 
+/// All that WebFetch showed of a page, its title included.
 fn page_text(entry: &PageEntry) -> String {
-    match &entry.full_text {
-        Some(full) => format!("{}\n\n{full}", entry.text),
-        None => entry.text.clone(),
-    }
+    [entry.title.as_deref(), Some(entry.text.as_str()), entry.full_text.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
 }
 
 impl FetchView {
@@ -338,7 +360,8 @@ impl FetchView {
         for a in attempts {
             match (a.ok, a.text) {
                 (true, Some(raw)) => {
-                    let text: Arc<str> = Arc::from(shell_fetch::readable_text(&raw));
+                    // What stood on a page is no markup, whatever it says.
+                    let text = if a.via == BROWSER { raw.clone() } else { Arc::from(shell_fetch::readable_text(&raw)) };
                     view.docs.push(Doc { url: a.url, via: a.via, text, raw });
                 }
                 (true, None) => {}
@@ -382,9 +405,22 @@ impl FetchView {
         self.failures.iter().rev().find(|(u, _, _)| *u == key).map(|(_, s, v)| (*s, v.clone()))
     }
 
-    fn touched_host(&self, host: &str) -> bool {
-        let same = |u: &str| super::host_of(u) == host;
-        self.docs.iter().any(|d| same(&d.url)) || self.failures.iter().any(|(u, _, _)| same(u))
+    /// Whether the answer says itself with which error the address answered:
+    /// then that is what it reports, and it is so.
+    fn error_named(&self, c: &Citation) -> bool {
+        let line = url_re().replace_all(&c.line, " ");
+        let named = |status: u16| line.split(|c: char| !c.is_alphanumeric()).any(|w| w == status.to_string());
+        let urls: Vec<String> = c.urls.iter().map(|u| normalize_url(u)).collect();
+        self.failures.iter().any(|(u, status, _)| urls.contains(u) && status.is_some_and(named))
+    }
+
+    /// Whether a local address is one this session drew on: it opened that
+    /// page, or asked its host by command. Having looked at one page of what
+    /// it builds makes no source of the others.
+    fn drew_on(&self, url: &str) -> bool {
+        let (host, key) = (super::host_of(url), normalize_url(url));
+        let same = |u: &str, via: &str| if via == BROWSER { *u == key } else { super::host_of(u) == host };
+        self.docs.iter().any(|d| same(&d.url, &d.via)) || self.failures.iter().any(|(u, _, via)| same(u, via))
     }
 
     /// A fetched document (other than `except`) that contains `quote`.
@@ -512,7 +548,8 @@ fn links_in(raw: &str, base: &str) -> Vec<String> {
 pub enum Verdict {
     /// The quote is in a page fetched from the cited URL.
     Verified,
-    /// The URL was fetched; there is no quote to check.
+    /// The URL was fetched; there is no quote to check. Or it answered with
+    /// the error the answer reports.
     Fetched,
     /// Never fetched this session; `seen` when a search or the conversation
     /// showed it. `found_in`: a fetched page that has the quote. `close`: a
@@ -550,8 +587,11 @@ pub fn check(citations: &[Citation], view: &FetchView) -> Vec<(Citation, Verdict
                 match &c.quote {
                     None => Verdict::Fetched,
                     Some(q) if texts.iter().any(|t| quote_in_text(q, t)) => Verdict::Verified,
+                    Some(_) if view.error_named(c) => Verdict::Fetched,
                     Some(_) => Verdict::QuoteNotFound { found_in: found_in() },
                 }
+            } else if view.error_named(c) {
+                Verdict::Fetched
             } else if let Some((status, via)) = c.urls.iter().find_map(|u| view.failure_for(u)) {
                 Verdict::FetchFailed { status, via, found_in: found_in(), close: view.close_link(url) }
             } else {
@@ -583,8 +623,7 @@ fn relevant(citations: Vec<Citation>, view: &FetchView) -> Vec<Citation> {
         .into_iter()
         .filter_map(|mut c| {
             c.urls.retain(|u| {
-                let host = super::host_of(u);
-                !local_or_placeholder_host(&host) || view.touched_host(&host)
+                !local_or_placeholder_host(&super::host_of(u)) || view.drew_on(u)
             });
             if c.urls.is_empty() {
                 return None;
@@ -619,7 +658,7 @@ impl AnswerCheck {
             return None;
         }
         Some(format!(
-            "<citation_check>\nThe harness checked the URLs and quotes in your answer against what this session fetched (WebFetch, and shell commands such as curl or wget).\n{}\nCorrect the answer: cite the URL each quote was actually fetched from, fetch a page successfully before citing it, or drop the claim. Then give the corrected answer.\n</citation_check>",
+            "<citation_check>\nThe harness checked the URLs and quotes in your answer against what this session fetched (WebFetch, pages open in the Browser, and shell commands such as curl or wget).\n{}\nCorrect the answer: cite the URL each quote was actually fetched from, fetch a page successfully before citing it, or drop the claim. Then give the corrected answer.\n</citation_check>",
             problems.join("\n")
         ))
     }
@@ -674,14 +713,14 @@ pub fn quote_status(session_id: &str, url: &str, quote: &str, cache_root: &Path)
 /// One-line verdict for WebFetch's verify mode.
 pub fn verify_one(url: &str, quote: &str, session_id: &str, cache_root: &Path) -> (bool, String) {
     let view = FetchView::for_session(session_id, cache_root);
-    let citation = Citation { urls: vec![url.to_string()], quote: (!quote.trim().is_empty()).then(|| quote.to_string()) };
+    let citation = Citation { urls: vec![url.to_string()], quote: (!quote.trim().is_empty()).then(|| quote.to_string()), line: String::new() };
     let (c, verdict) = check(&[citation], &view).remove(0);
     match verdict {
         Verdict::Verified => (true, format!("Verified: the quote appears in what this session fetched from {url}.")),
         Verdict::Fetched => (true, format!("Fetched in this session: {url}.")),
         Verdict::NotFetched { .. } | Verdict::FetchFailed { .. } => {
             let detail = flag_line(&c, &verdict).unwrap_or_default();
-            (false, format!("Not verified: {}. WebFetch it first, then check the quote again.", detail.trim_start_matches("- ")))
+            (false, format!("Not verified: {}. Open it first, then check the quote again.", detail.trim_start_matches("- ")))
         }
         Verdict::QuoteNotFound { .. } => {
             let detail = flag_line(&c, &verdict).unwrap_or_default();
@@ -782,6 +821,71 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_is_its_words_and_not_the_markup_around_them() {
+        let page = "The **b**old choice: as much as is [necessary](https://d.example/necessary \"necessary (adj.)\"); see [Ada (language)](https://w.example/Ada_(programming_language)_today) and co\u{ad}operate, `snake_case`s.";
+        for quote in ["The bold choice", "as much as is necessary; see Ada (language) and cooperate", "snake_cases"] {
+            assert!(quote_in_text(quote, page), "{quote}");
+        }
+        for quote in ["as much as is needed", "programming language today", "necessary adj."] {
+            assert!(!quote_in_text(quote, page), "{quote}");
+        }
+        // Tags within a word, as a command shows them.
+        let mut view = FetchView::default();
+        view.add_doc("https://d.example/a", "Bash (curl)", "<p><b>E</b>nough is e<i>nou</i>gh</p>");
+        assert!(quote_in_text("Enough is enough", &view.docs[0].text));
+    }
+
+    #[test]
+    fn a_page_the_browser_showed_is_a_fetch() {
+        let (sid, root) = ("cite-browser-session", Path::new("/nonexistent"));
+        let none = |_: &str| false;
+        let order = "http://127.0.0.1:58114/orders/1042";
+        record_failure(sid, order, Some(401), "Bash (curl)");
+        let answer = format!("Signed in as another customer, {order} shows \"Jonas Weber, Birkenweg 7\".");
+        let check = check_answer(&answer, sid, root, none).unwrap();
+        assert!(check.problems()[0].contains("HTTP 401 via Bash (curl)"), "{:?}", check.problems());
+        // Opened in the browser, by a helper as well.
+        record_page(&format!("{sid}-sub-1-a"), order, Some(200), "Order 1042\nCustomer Jonas Weber\nBirkenweg 7, 24103 Kiel");
+        record_page(sid, order, None, "Customer\nJonas Weber, Birkenweg 7, 24103 Kiel if (a <b && c> d) stays");
+        assert!(check_answer(&answer, sid, root, none).unwrap().problems().is_empty());
+        assert_eq!(quote_status(sid, order, "if (a <b && c> d) stays", root), Some(true));
+        // What did not stand there is still found, and so is a page that failed.
+        let wrong = check_answer(&format!("{order} shows \"Ines Moreno, Birkenweg 9\"."), sid, root, none).unwrap();
+        assert!(wrong.problems()[0].contains("quote not found"), "{:?}", wrong.problems());
+        let gone = "http://127.0.0.1:58114/orders/1044";
+        record_page(sid, gone, Some(404), "no such order");
+        assert!(check_answer(&format!("The list is at {gone}."), sid, root, none).unwrap().problems()[0].contains("HTTP 404 via Browser"));
+        // Read again without its status, it is what it was.
+        record_page(sid, gone, None, "no such order");
+        assert_eq!(quote_status(sid, gone, "no such order", root), None);
+        // Reported as the error it is, it is no source that failed.
+        for said in [format!("- {gone} answers 404."), format!("- Without a cookie {order} gives 401: \"Please sign in\"")] {
+            let problems = check_answer(&said, sid, root, none).unwrap().problems();
+            assert!(problems.is_empty(), "{said}: {problems:?}");
+        }
+    }
+
+    #[test]
+    fn an_address_that_answers_with_an_error_may_be_reported_as_that() {
+        let mut view = FetchView::default();
+        view.add_failure("https://a.example/x", Some(401), "Bash (curl)");
+        view.add_failure("https://a.example/401", Some(401), "Bash (curl)");
+        let of = |answer: &str| check(&extract_citations(answer), &view)[0].1.clone();
+        assert_eq!(of("https://a.example/x answers (401)"), Verdict::Fetched);
+        assert!(matches!(of("https://a.example/x answers"), Verdict::FetchFailed { status: Some(401), .. }));
+        assert!(matches!(of("See https://a.example/401"), Verdict::FetchFailed { .. }), "the address says nothing");
+    }
+
+    #[test]
+    fn a_page_of_what_is_built_here_vouches_for_no_other() {
+        let mut view = FetchView::default();
+        view.docs.push(Doc { url: "http://localhost:3000/".into(), via: BROWSER.into(), text: "Hello".into(), raw: "Hello".into() });
+        let cites = |a: &str| extract_citations(a);
+        assert!(check_answer_with(cites("It runs at http://localhost:3000/ , settings at http://localhost:3000/settings"), &mut view, |_| false).unwrap().problems().is_empty());
+        assert!(check_answer_with(cites("Settings: http://localhost:3000/settings"), &mut view, |_| false).is_none());
+    }
+
+    #[test]
     fn extracts_quotes_and_urls_per_line() {
         let report = "Summary\n- select! cancels the others — \"cancelling the remaining branches\" — https://docs.rs/tokio/latest/tokio/macro.select.html.\n- Made-up claim “this API was removed in 2025” (https://example.com/fake)\n\nSources\n1. Tokio docs — https://docs.rs/tokio/latest/tokio/macro.select.html\n2. https://tokio.rs/tutorial";
         let cites = extract_citations(report);
@@ -831,7 +935,7 @@ mod tests {
         view.add_doc("https://blog.rust-lang.org/feed.xml", "Bash (curl)", feed);
         view.add_failure("https://blog.rust-lang.org/2026-11-12/Rust-1.100.0/", Some(404), "Bash (curl)");
         let quote = "The Rust team is happy to announce a new version, Rust 1.100.0";
-        let cite = |url: &str| vec![Citation { urls: vec![url.to_string()], quote: Some(quote.into()) }];
+        let cite = |url: &str| vec![Citation { urls: vec![url.to_string()], quote: Some(quote.into()), line: String::new() }];
         // Correct URL of the document the quote came from: verified.
         assert_eq!(check(&cite("https://blog.rust-lang.org/feed.xml"), &view)[0].1, Verdict::Verified);
         // The trial: a guessed URL that only 404'd, quote really from the feed.
@@ -861,6 +965,7 @@ mod tests {
         let both = vec![Citation {
             urls: vec!["https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/".into(), "https://blog.rust-lang.org/feed.xml".into()],
             quote: Some(quote.into()),
+            line: String::new(),
         }];
         assert_eq!(check(&both, &view)[0].1, Verdict::Verified);
     }
@@ -930,7 +1035,7 @@ mod tests {
             etag: None,
             last_modified: None,
             content_type: "text/html".into(),
-            title: None,
+            title: Some("select | The Book of Crates".into()),
             text: PAGE.into(),
             full_text: None,
             session: "other-session".into(),
@@ -943,6 +1048,8 @@ mod tests {
         // A subagent's fetch counts for its whole tree, under either URL.
         let (ok, msg) = verify_one("https://docs.rs/select/latest", "first branch completes", sid, root);
         assert!(ok, "{msg}");
+        // Its title was shown as well.
+        assert!(verify_one("https://docs.rs/select", "select | The Book of Crates", sid, root).0);
         let (ok, msg) = verify_one("https://docs.rs/select", "the last branch", sid, root);
         assert!(!ok && msg.contains("quote not found"), "{msg}");
         record_seen(sid, ["https://seen.example/x"]);

@@ -8,11 +8,13 @@ use crate::tools::computer;
 use image::RgbImage;
 use meccha_desk::{guard, Backend, Desk, Picture, Rect, Window};
 use meccha_watch::stream::{Look, Views};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Between two pictures. A film shows more; a look does not need them.
 const APART: Duration = Duration::from_millis(80);
-const WIDE: u32 = 640;
+/// As wide as a look needs it.
+pub(super) const WIDE: u32 = 640;
 
 #[derive(Clone, Debug, PartialEq)]
 enum What {
@@ -26,12 +28,15 @@ pub(super) fn means(name: &str, asked: &str) -> bool {
     !asked.is_empty() && (name.contains(&asked) || guard::same_program(&name, &asked))
 }
 
+/// Where on the desktop the newest picture is from, and how large it is.
+pub(in crate::tools) type Sits = Arc<Mutex<Option<(Rect, (u32, u32))>>>;
+
 /// The window or screen a call names, by its name for the person, and how it
-/// is opened.
-pub(super) async fn find(source: &Source, crop: Option<[i32; 4]>) -> Result<(String, Opens), String> {
+/// is opened. Its pictures are at most `wide`; `None`: as large as it is.
+pub(in crate::tools) async fn find(source: &Source, crop: Option<[i32; 4]>, wide: Option<u32>) -> Result<(String, Opens, Sits), String> {
     let backend = computer::pick(&serde_json::json!({}))?;
     if backend == Backend::Wayland {
-        return Err("This desktop (Wayland) lets no program look at windows all the time. A film can be watched by its file or address.".into());
+        return Err("This desktop (Wayland) lets no program look at windows all the time.".into());
     }
     let (source, on) = (source.clone(), backend.clone());
     // A desktop stays on the thread it was opened on.
@@ -39,12 +44,14 @@ pub(super) async fn find(source: &Source, crop: Option<[i32; 4]>) -> Result<(Str
         let mut desk = meccha_desk::open(&on)?;
         choose(desk.as_mut(), &source)
     }).await.map_err(|e| e.to_string())??;
+    let sits = Sits::default();
+    let tells = sits.clone();
     let opens: Opens = Box::new(move || {
         let mut desk = meccha_desk::open(&backend)?;
         let own = desk.own();
-        Ok(Box::new(Shown { desk, own, what, crop, next: Instant::now() }) as Box<dyn Views>)
+        Ok(Box::new(Shown { desk, own, what, crop, wide, sits: tells, next: Instant::now() }) as Box<dyn Views>)
     });
-    Ok((name, opens))
+    Ok((name, opens, sits))
 }
 
 fn choose(desk: &mut dyn Desk, source: &Source) -> Result<(String, What), String> {
@@ -66,7 +73,7 @@ fn choose(desk: &mut dyn Desk, source: &Source) -> Result<(String, What), String
         .or_else(|| windows.iter().find(|w| w.title.to_lowercase().contains(&wanted)));
     let Some(window) = found else {
         let names: Vec<String> = windows.iter().take(20).map(called).collect();
-        return Err(format!("No window is called \"{asked}\". Open are: {}. A film can also be watched by its file or address.", if names.is_empty() { "none".into() } else { names.join("; ") }));
+        return Err(format!("No window is called \"{asked}\". Open are: {}.", if names.is_empty() { "none".into() } else { names.join("; ") }));
     };
     if let Some(why) = guard::persons(window) {
         return Err(format!("{why}."));
@@ -85,17 +92,30 @@ struct Shown {
     own: Vec<u32>,
     what: What,
     crop: Option<[i32; 4]>,
+    wide: Option<u32>,
+    sits: Sits,
     next: Instant,
 }
 
 impl Shown {
+    /// Menus and lists that drop down are windows of their own.
+    fn with_menus(&mut self, mut picture: Picture, window: &Window, all: &[Window]) -> Picture {
+        // The one on top comes first.
+        for menu in all.iter().rev().filter(|m| m.popup && !m.minimised && m.pid == window.pid && m.id != window.id && !m.rect.meet(&window.rect).empty() && guard::persons(m).is_none()) {
+            if let Ok(Some(open)) = self.desk.portrait(menu.id) {
+                lay(&mut picture, &window.rect, &open, &menu.rect);
+            }
+        }
+        picture
+    }
+
     fn look(&mut self) -> Look {
         let at = Instant::now();
         let windows = match self.desk.windows() {
             Ok(windows) => windows,
             Err(why) => return Look::Unseen(at, why),
         };
-        let picture = match self.what {
+        let (picture, from) = match self.what {
             What::Window(id) => {
                 let Some(window) = windows.iter().find(|w| w.id == id) else { return Look::Gone("its window was closed".into()) };
                 if window.minimised {
@@ -104,8 +124,8 @@ impl Shown {
                 if guard::persons(window).is_some() {
                     return Look::Unseen(at, "it shows something that is the person's own".into());
                 }
-                match self.desk.portrait(id) {
-                    Ok(Some(picture)) => picture,
+                let picture = match self.desk.portrait(id) {
+                    Ok(Some(picture)) => self.with_menus(picture, window, &windows),
                     // Where it can only be seen as the screen shows it, it
                     // must be the one on top. Its own menus belong to it.
                     Ok(None) => match windows.iter().take_while(|w| w.id != id).find(|w| !w.shell && !w.minimised && !(w.popup && w.pid == window.pid && guard::persons(w).is_none()) && !w.rect.meet(&window.rect).empty()) {
@@ -116,18 +136,20 @@ impl Shown {
                         },
                     },
                     Err(why) => return Look::Unseen(at, why),
-                }
+                };
+                (picture, window.rect)
             }
             What::Screen(rect) => match self.desk.capture(rect) {
                 Ok(mut picture) => {
                     for w in windows.iter().filter(|w| !w.minimised && (self.own.contains(&w.pid) || guard::persons(w).is_some())) {
                         cover(&mut picture, &rect, &w.rect);
                     }
-                    picture
+                    (picture, rect)
                 }
                 Err(why) => return Look::Unseen(at, why),
             },
         };
+        *self.sits.lock().unwrap_or_else(|p| p.into_inner()) = Some((from, (picture.w, picture.h)));
         let picture = match self.crop {
             Some([x, y, w, h]) => picture.cut(Rect::new(x, y, w, h)),
             None => picture,
@@ -135,11 +157,28 @@ impl Shown {
         if picture.w == 0 || picture.h == 0 {
             return Look::Unseen(at, "nothing of it is on the screen".into());
         }
-        let small = picture.within(WIDE);
+        let small = match self.wide {
+            Some(wide) => picture.within(wide),
+            None => picture,
+        };
         match RgbImage::from_raw(small.w, small.h, small.rgb) {
             Some(image) => Look::New(at, image),
             None => Look::Same(at),
         }
+    }
+}
+
+/// Puts the picture of a menu into that of its window, what reaches out of it
+/// cut off. On a fine screen both have more points than the desktop counts;
+/// where they do not have as many more, there is no saying where it belongs.
+fn lay(picture: &mut Picture, window: &Rect, open: &Picture, menu: &Rect) {
+    if window.empty() || menu.empty() {
+        return;
+    }
+    let (kx, ky) = (f64::from(picture.w) / f64::from(window.w), f64::from(picture.h) / f64::from(window.h));
+    let at = |v: i32, k: f64| (f64::from(v) * k).round() as i32;
+    if (open.w as i32 - at(menu.w, kx)).abs() <= 2 && (open.h as i32 - at(menu.h, ky)).abs() <= 2 {
+        picture.lay(open, at(menu.x - window.x, kx), at(menu.y - window.y, ky));
     }
 }
 
@@ -169,6 +208,25 @@ impl Views for Shown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_is_laid_into_its_window_also_on_a_fine_screen() {
+        let (window, menu) = (Rect::new(100, 50, 40, 30), Rect::new(110, 60, 10, 5));
+        for k in [1u32, 2] {
+            let plain = |r: &Rect, v: u8| Picture { w: r.w as u32 * k, h: r.h as u32 * k, rgb: vec![v; (r.w as u32 * k * r.h as u32 * k * 3) as usize] };
+            let mut picture = plain(&window, 9);
+            lay(&mut picture, &window, &plain(&menu, 200), &menu);
+            let at = |x: u32, y: u32| picture.rgb[((y * picture.w + x) * 3) as usize];
+            assert_eq!([at(10 * k - 1, 10 * k), at(10 * k, 10 * k), at(20 * k - 1, 15 * k - 1), at(20 * k, 10 * k), at(10 * k, 15 * k)], [9, 200, 200, 9, 9], "{k}");
+            // One that reaches out of the window is cut at its edge.
+            let out = Rect::new(135, 60, 10, 5);
+            lay(&mut picture, &window, &plain(&out, 100), &out);
+            assert_eq!([picture.rgb[((10 * k * picture.w + 40 * k - 1) * 3) as usize], picture.rgb[((11 * k * picture.w) * 3) as usize]], [100, 9], "{k}");
+        }
+        let mut picture = Picture { w: 80, h: 60, rgb: vec![9; 80 * 60 * 3] };
+        lay(&mut picture, &window, &Picture { w: 10, h: 5, rgb: vec![200; 150] }, &menu);
+        assert!(picture.rgb.iter().all(|v| *v == 9), "a menu of another scale is left out");
+    }
 
     #[test]
     fn what_is_the_persons_own_is_not_in_the_picture_of_a_screen() {

@@ -143,12 +143,21 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: super::mark::NAME,
-        summary: "show where something is in a picture (box, circle, arrow, number, label, a part enlarged), cover what others must not read, or save a picture seen earlier in this chat: for reports, guides and answers",
+        summary: "show in a picture for a report or guide where to press or look, wherever a reader would have to search (box, circle, arrow, number, label, inset), cover what others must not read, or save an earlier one",
         def: super::mark::tool_def,
         run: super::mark::run,
         access: super::mark::access,
         parallel: false,
         label: |i| ("Mark".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
+    },
+    ExtTool {
+        name: super::record::NAME,
+        summary: "film a window, the browser's page or the screen while you work in it, with chapters and spoken sentences: walkthroughs, how-tos, proof of what happened",
+        def: super::record::tool_def,
+        run: super::record::run,
+        access: super::record::access,
+        parallel: false,
+        label: |i| ("Record".into(), super::record::label(i)),
     },
     ExtTool {
         name: "Terminal",
@@ -763,6 +772,8 @@ enum Says {
     /// What a source has to say is worded when it is read: words that were
     /// still changing are never old then.
     Live { id: String, body: Body },
+    /// Only that something is there to be read elsewhere (`tell`).
+    Bell,
 }
 
 /// Gives what was not told yet; nothing: an empty text.
@@ -793,6 +804,7 @@ impl Notice {
     fn text(self) -> String {
         let age = age(self.at);
         match self.says {
+            Says::Bell => String::new(),
             Says::Text(text) => match text.strip_prefix("<background-task ") {
                 Some(rest) => format!("<background-task{age} {rest}"),
                 None => text,
@@ -869,6 +881,24 @@ pub fn post_live(session: &str, id: &str, now: bool, body: &Body) {
     bump();
 }
 
+/// Tell `session` that there is something to read which is kept elsewhere;
+/// `now`: see [`cuts_in`].
+pub fn ring(session: &str, now: bool) {
+    {
+        let mut waiting = NOTICES.lock().unwrap();
+        match waiting.iter_mut().find(|n| n.session == session && matches!(n.says, Says::Bell)) {
+            Some(before) => before.now |= now,
+            None => waiting.push(Notice { session: session.to_string(), says: Says::Bell, at: std::time::Instant::now(), now, aside: false }),
+        }
+    }
+    bump();
+}
+
+/// It has been read.
+pub fn unring(session: &str) {
+    NOTICES.lock().unwrap().retain(|n| n.session != session || !matches!(n.says, Says::Bell));
+}
+
 /// The same for what `session` need not act on: it is read with whatever
 /// comes next, and wakes nobody.
 pub fn post_aside(session: &str, id: &str, body: &Body) {
@@ -912,6 +942,16 @@ pub fn urgent(session: &str) -> bool {
 pub async fn cuts_in(session: &str) {
     let mut rx = changed().subscribe();
     while !urgent(session) {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Until `done`, asked again with every change ([`bump`]).
+pub async fn until(done: impl Fn() -> bool) {
+    let mut rx = changed().subscribe();
+    while !done() {
         if rx.changed().await.is_err() {
             std::future::pending::<()>().await;
         }

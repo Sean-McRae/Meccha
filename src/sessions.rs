@@ -78,6 +78,10 @@ pub enum SessionRecord {
     /// it is still being written. The message with the whole of it follows.
     #[serde(rename = "begun")]
     Begun { blocks: Vec<Block> },
+    /// The person cleared the chat's short-term memory: everything above
+    /// stays to be read, and the model begins with nothing of it.
+    #[serde(rename = "cleared")]
+    Cleared { at: String },
 }
 
 /// What a log holds of a step its process did not live to finish.
@@ -413,6 +417,10 @@ fn parse_records_from(path: &Path, skip_to: Option<usize>) -> Result<Option<Pars
                 unfinished = Unfinished::default();
                 messages = snapshot;
             }
+            SessionRecord::Cleared { .. } => {
+                unfinished = Unfinished::default();
+                messages.clear();
+            }
             loose @ (SessionRecord::Result { .. } | SessionRecord::Piece { .. } | SessionRecord::Begun { .. }) => unfinished.note(loose),
         }
     })?;
@@ -447,6 +455,60 @@ pub fn append_log_message(path: &Path, message: &Message) -> Result<()> {
 /// Append a snapshot (the whole live history) to a subagent's log.
 pub fn append_log_snapshot(path: &Path, messages: &[Message]) -> Result<()> {
     append_line(path, &RecordRef::Snapshot { messages })
+}
+
+/// The last line of a log, if it is a short one.
+fn last_line(path: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const END: u64 = 4096;
+    let mut file = fs::File::open(path).ok()?;
+    let from = file.metadata().ok()?.len().saturating_sub(END);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end).ok()?;
+    let end = String::from_utf8_lossy(&end).trim_end().to_string();
+    match end.rsplit_once('\n') {
+        Some((_, last)) => Some(last.to_string()),
+        None => (from == 0).then_some(end),
+    }
+}
+
+/// Whether the model begins with nothing in this session: nothing was said
+/// in it, or it was cleared and nothing was said since.
+pub(crate) fn begins_empty(path: &Path) -> bool {
+    last_line(path).is_none_or(|line| line.is_empty() || line.starts_with(CLEARED_PREFIX) || line.starts_with("{\"type\":\"meta\"")) && path.is_file()
+}
+
+/// Whether nothing was said in this session since it was cleared.
+pub(crate) fn just_cleared(path: &Path) -> bool {
+    last_line(path).is_some_and(|line| line.starts_with(CLEARED_PREFIX))
+}
+
+/// The model begins afresh from here. The session keeps its place in the
+/// list, for nobody said anything in it.
+pub(crate) fn append_cleared(path: &Path) -> Result<()> {
+    let used = fs::metadata(path)?.modified()?;
+    append_log_record(path, &SessionRecord::Cleared { at: now_iso() })?;
+    if let Ok(file) = fs::File::options().append(true).open(path) {
+        let _ = file.set_modified(used);
+    }
+    Ok(())
+}
+
+/// The folder a session was begun in.
+pub(crate) fn folder_of(path: &Path) -> Option<PathBuf> {
+    use std::io::BufRead as _;
+    let mut first = String::new();
+    std::io::BufReader::new(fs::File::open(path).ok()?).read_line(&mut first).ok()?;
+    match serde_json::from_str(first.trim()).ok()? {
+        SessionRecord::Meta { meta } => Some(PathBuf::from(meta.cwd)),
+        _ => None,
+    }
+}
+
+/// What a session is called in the list.
+pub(crate) fn title_of(path: &Path) -> Option<String> {
+    scan_session(path).ok()?.title
 }
 
 /// One record as one line, in one write, torn-line safe like
@@ -564,13 +626,16 @@ pub fn read_message_log(path: &Path) -> Result<Vec<Message>> {
 struct SessionScan {
     meta: SessionMeta,
     title: Option<String>,
+    /// Of one that was cleared and has nothing new, those there are to read.
     message_count: usize,
     last_reply: Option<String>,
     unfinished: bool,
+    cleared: bool,
 }
 
 const MESSAGE_PREFIX: &str = "{\"type\":\"message\"";
 const SNAPSHOT_PREFIX: &str = "{\"type\":\"snapshot\"";
+const CLEARED_PREFIX: &str = "{\"type\":\"cleared\"";
 
 fn scan_session(path: &Path) -> Result<SessionScan> {
     let mut meta: Option<SessionMeta> = None;
@@ -585,10 +650,12 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
     let mut newest = String::new();
     // Something of a step stands behind it whose message never came.
     let mut loose = false;
+    let (mut spoken, mut cleared) = (0usize, false);
     for_each_line(path, |_, line| {
         if line.starts_with(MESSAGE_PREFIX) {
             count += 1;
-            loose = false;
+            spoken += 1;
+            (loose, cleared) = (false, false);
             newest.clear();
             newest.push_str(line);
             if derived.is_none() && line.contains("\"role\":\"user\"") {
@@ -607,6 +674,12 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
             loose = false;
             return;
         }
+        if line.starts_with(CLEARED_PREFIX) {
+            snapshot = None;
+            count = 0;
+            (loose, cleared) = (false, true);
+            return;
+        }
         match serde_json::from_str::<SessionRecord>(line) {
             Ok(SessionRecord::Meta { meta: m }) if meta.is_none() => meta = Some(m),
             Ok(SessionRecord::Title { title: t }) => title = Some(t),
@@ -622,11 +695,11 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
             None => every_snapshot_counted = Some(count_messages_in_full(path)?),
         }
     }
-    let count = every_snapshot_counted.unwrap_or(count);
+    let count = if cleared { spoken } else { every_snapshot_counted.unwrap_or(count) };
     let meta = meta.ok_or_else(|| anyhow!("session {} has no metadata record", path.display()))?;
     let title = title.or_else(|| meta.title.clone()).or(derived);
-    let unfinished = loose || stops_mid_turn(&newest);
-    Ok(SessionScan { meta, title, message_count: count, last_reply: closing_reply(&newest), unfinished })
+    let unfinished = !cleared && (loose || stops_mid_turn(&newest));
+    Ok(SessionScan { meta, title, message_count: count, last_reply: closing_reply(&newest), unfinished, cleared })
 }
 
 /// Whether nothing answered this newest message, or it is a step whose
@@ -674,6 +747,8 @@ fn count_messages_in_full(path: &Path) -> Result<usize> {
             if let Some(len) = snapshot_len(line) {
                 count = len;
             }
+        } else if line.starts_with(CLEARED_PREFIX) {
+            count = 0;
         }
     })?;
     Ok(count)
@@ -781,15 +856,15 @@ impl SessionStore {
         // Newest first; only the chosen session is fully loaded.
         candidates.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, path) in candidates {
-            match scan_session(&path) {
-                Ok(scan) if scan.message_count > 0 => {}
+            let cleared = match scan_session(&path) {
+                Ok(scan) if scan.message_count > 0 => scan.cleared,
                 _ => continue,
-            }
+            };
             held::reads(&path);
             let Ok((meta, messages, _, _, logged)) = parse_records(&path) else {
                 continue;
             };
-            if messages.is_empty() {
+            if messages.is_empty() && !cleared {
                 continue;
             }
             return Ok(Some(Self::loaded(meta, path, messages, logged)));
@@ -995,7 +1070,7 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let Ok(SessionScan { meta, title, message_count, last_reply, unfinished }) = scan_session(&path) else {
+            let Ok(SessionScan { meta, title, message_count, last_reply, unfinished, .. }) = scan_session(&path) else {
                 continue;
             };
             if message_count == 0 {

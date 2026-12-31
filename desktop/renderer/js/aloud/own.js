@@ -82,7 +82,7 @@ export async function offerOnce() {
   own.asked = true;
   const yes = await confirmDialog({
     title: 'Download a voice that sounds like a person?',
-    body: ['Meccha then speaks English with it, on this computer and without the internet. Until then, and in every other language, this computer’s own voice speaks.', `${offerFacts()}.`],
+    body: ['Meccha then speaks English with it, on this computer and without the internet. Every other language, and English until then, is spoken by this computer’s own voice.', `${offerFacts()}. It takes about 300 MB of memory while it is in use.`],
     confirm: `Download ${megabytes(own.offer.bytes - (own.offer.done || 0))}`,
     cancel: 'Not now',
   });

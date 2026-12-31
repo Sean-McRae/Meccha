@@ -24,6 +24,7 @@ pub const BESIDE: &[(&str, &str, &str)] = &[
     ("Repl", "sandbox", ""),
     ("TaskStop", "taskId", "task_id"),
     ("TaskStop", "shell_id", "task_id"),
+    ("Tell", "message", "text"),
     ("Terminal", "sandbox", ""),
     // A condition may be sent without its `condition` around it.
     ("Wait", "type", ""),
