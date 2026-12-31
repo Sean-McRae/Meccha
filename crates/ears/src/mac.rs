@@ -44,10 +44,14 @@ struct Buffer {
 
 type Callback = unsafe extern "C" fn(u32, Ptr, *const Buffers, Ptr, *mut Buffers, Ptr, *mut c_void) -> Status;
 
+type Changed = unsafe extern "C" fn(u32, u32, *const Address, *mut c_void) -> Status;
+
 #[link(name = "CoreAudio", kind = "framework")]
 extern "C" {
     fn AudioObjectGetPropertyDataSize(object: u32, address: *const Address, qualifier_size: u32, qualifier: Ptr, size: *mut u32) -> Status;
     fn AudioObjectGetPropertyData(object: u32, address: *const Address, qualifier_size: u32, qualifier: Ptr, size: *mut u32, data: *mut c_void) -> Status;
+    fn AudioObjectAddPropertyListener(object: u32, address: *const Address, call: Changed, user: *mut c_void) -> Status;
+    fn AudioObjectRemovePropertyListener(object: u32, address: *const Address, call: Changed, user: *mut c_void) -> Status;
     fn AudioHardwareCreateAggregateDevice(what: Ptr, device: *mut u32) -> Status;
     fn AudioHardwareDestroyAggregateDevice(device: u32) -> Status;
     fn AudioDeviceCreateIOProcID(device: u32, call: Callback, user: *mut c_void, id: *mut Ptr) -> Status;
@@ -95,9 +99,13 @@ const INT: isize = 9;
 /// How long a read waits for the next sound, and how often it looks for
 /// programs that are new.
 const MOMENT: Duration = Duration::from_millis(30);
-const LOOK: Duration = Duration::from_millis(300);
+const LOOK: Duration = Duration::from_secs(1);
 /// The tap on everything, beside the numbers of the processes.
 const ALL: u32 = 0;
+/// No sound: a program has begun or ended to use sound.
+const NEWS: u32 = u32::MAX;
+/// The list of the processes that use sound.
+const PLAYERS: Address = Address { selector: code(b"prs#"), scope: code(b"glob"), element: 0 };
 
 const fn code(name: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*name)
@@ -311,6 +319,34 @@ unsafe extern "C" fn deliver(_: u32, _: Ptr, sound: *const Buffers, _: Ptr, _: *
     0
 }
 
+/// Runs on a thread of the system when the list of players changes.
+unsafe extern "C" fn news(_: u32, _: u32, _: *const Address, user: *mut c_void) -> Status {
+    // SAFETY: `user` is the sender that `News` made and never frees.
+    let _ = unsafe { &*user.cast::<Sender<Part>>() }.send((NEWS, 0, 0, Vec::new()));
+    0
+}
+
+/// Says at once when a program begins to use sound.
+struct News(*mut Sender<Part>);
+
+impl News {
+    fn of(to: Sender<Part>) -> News {
+        let news = News(Box::into_raw(Box::new(to)));
+        // SAFETY: the sender lives until `Drop`. Without this the regular
+        // look finds it, a little later.
+        unsafe { AudioObjectAddPropertyListener(SYSTEM, &PLAYERS, self::news, news.0.cast()) };
+        news
+    }
+}
+
+impl Drop for News {
+    fn drop(&mut self) {
+        // SAFETY: the same call as was added. The system may be in it just
+        // now, so the sender is not freed: a few bytes for each listening.
+        unsafe { AudioObjectRemovePropertyListener(SYSTEM, &PLAYERS, news, self.0.cast()) };
+    }
+}
+
 struct Tap {
     tap: u32,
     device: u32,
@@ -407,16 +443,18 @@ pub struct Mac {
     plays: bool,
     /// More came than zeros.
     sounded: bool,
+    _news: Option<News>,
 }
 
 impl Mac {
     pub fn open(target: &Target) -> Result<Mac> {
         let (to, sound) = channel();
         let now = Instant::now();
-        let mut ears = Mac { target: target.clone(), mixer: Mixer::default(), began: now, looked: now, taps: HashMap::new(), sound, to, open: None, plays: false, sounded: false };
+        let mut ears = Mac { target: target.clone(), mixer: Mixer::default(), began: now, looked: now, taps: HashMap::new(), sound, to, open: None, plays: false, sounded: false, _news: None };
         if *target == Target::Everything {
             ears.taps.insert(ALL, Tap::on(ALL, None, ears.to.clone())?);
         } else {
+            ears._news = Some(News::of(ears.to.clone()));
             ears.look()?;
         }
         // The first time macOS asks the person, and all waits for that.
@@ -458,14 +496,16 @@ impl Played for Mac {
             Ok(part) => Some(part),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
         };
+        let mut news = false;
         while let Some((key, rate, channels, sound)) = next {
+            news |= key == NEWS;
             if self.taps.contains_key(&key) {
                 self.sounded |= sound.iter().any(|s| *s != 0.0);
                 self.mixer.add(key as u64, rate, channels, &sound, self.began.elapsed());
             }
             next = self.sound.try_recv().ok();
         }
-        if self.looked.elapsed() >= LOOK {
+        if news || self.looked.elapsed() >= LOOK {
             self.look()?;
         }
         Ok(self.mixer.take(self.began.elapsed()))

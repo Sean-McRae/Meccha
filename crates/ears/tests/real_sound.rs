@@ -219,16 +219,19 @@ fn the_delay_is_short() {
     c.args(if cfg!(windows) { ["-NoProfile", "-Command"].as_slice() } else { &["-l", "JavaScript", "-e"] }).arg(script);
     let mut player = Player(c.stdout(Stdio::piped()).spawn().unwrap());
     let options = Options { words: false, keep: None, scratch: std::env::temp_dir() };
+    let asked = Instant::now();
     let ears = Listening::start(Target::Own { name: "it".into(), pid: player.pid() }, options, Box::new(|| unreachable!())).unwrap();
+    println!("open after {} ms", asked.elapsed().as_millis());
     let mut delays = Vec::new();
     for line in std::io::BufReader::new(player.0.stdout.take().unwrap()).lines() {
         let Ok(said) = line.unwrap().trim().parse::<u128>() else { continue };
         let (before, began) = (ears.last_heard(), Instant::now());
-        while ears.last_heard() == before && began.elapsed() < Duration::from_millis(800) {
+        while ears.last_heard() == before && began.elapsed() < Duration::from_millis(1200) {
             std::thread::sleep(Duration::from_millis(1));
         }
         delays.push(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() - said);
     }
+    println!("one after another: {delays:?} ms, sound open: {:?}", meccha_ears::running().map(|r| r.into_iter().filter(|r| r.playing).collect::<Vec<_>>()));
     delays.sort();
     println!("from \"play\" to being heard: {delays:?} ms");
     assert!(delays.len() == 8 && delays[4] < 500);
@@ -304,7 +307,9 @@ fn speech_becomes_timed_lines() {
     let kept = std::env::temp_dir().join("meccha-ears-kept.wav");
     let options = Options { words: true, keep: Some(kept.clone()), scratch: std::env::temp_dir() };
     let one = play(&later(&file, 3), "EarsAlpha");
+    let asked = Instant::now();
     let ears = Listening::start(Target::Own { name: "it".into(), pid: one.pid() }, options, Box::new(move || scribes.scribe(None))).unwrap();
+    println!("open after {} ms", asked.elapsed().as_millis());
     let last: String = text.split_whitespace().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");
     ears.eager(true);
     let began = Instant::now();
