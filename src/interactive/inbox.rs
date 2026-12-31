@@ -9,7 +9,7 @@ use crate::talk::{self, inbox as view, Data, MsgId};
 pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
     ("history", "Every message between you and the agents, settled ones too"),
     ("reply <t12> <text>", "Reply in a thread (to a question: the answer)"),
-    ("approve <H1|m14>", "Approve a held action and run it"),
+    ("approve <H1|m14>", "Approve a held action: Meccha looks again and does it"),
     ("deny <H1|m14>", "Deny a held action"),
     ("press <m14> <action>", "Press an action: keep, an option to overrule…"),
     ("post @name <text>", "Ask an agent something (a new thread)"),

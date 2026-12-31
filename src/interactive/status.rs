@@ -18,7 +18,7 @@ impl Filling {
         let tools = serde_json::to_string(&agent.tool_definitions()).map(|s| s.len() / 4).unwrap_or(0);
         let system = agent.effective_system_prompt().len() / 4;
         let memory = (agent.runtime.loaded.memory.len() / 4).min(system);
-        let total = agent.estimate_request_tokens();
+        let total = live::beside::told().map_or_else(|| agent.estimate_request_tokens(), |(used, _)| used);
         Self { total, window: agent.window().max(1), conversation: total.saturating_sub(tools + system), memory, tools, own: system - memory }
     }
 
@@ -53,6 +53,10 @@ fn used(agent: &Agent) -> Option<String> {
         parts.push("since you resumed it".to_string());
     }
     Some(parts.join(" · "))
+}
+
+fn messages(agent: &Agent) -> usize {
+    live::beside::told().map_or(agent.messages.len(), |(_, messages)| messages)
 }
 
 fn next_steps(text: &str, color: bool) {
@@ -90,7 +94,7 @@ pub(crate) fn print_status(agent: &Agent, color: bool) {
         }
     }
     rows.push(("folder", folder));
-    rows.push(("session", format!("{short} · {}", pluralize(agent.messages.len(), "message"))));
+    rows.push(("session", format!("{short} · {}", pluralize(messages(agent), "message"))));
     if let Some(mission) = agent.state.mission.lock().unwrap().clone() {
         rows.push(("mission", format!("{} · {}", mission.status, meccha_stage::clean::clean(mission.goal.trim()))));
     }
@@ -111,7 +115,7 @@ pub(crate) fn print_status(agent: &Agent, color: bool) {
         page::note("/model, /permissions, /config for every setting, /compact to free context.");
         return page::data("status", json!({
             "session_id": agent.session_id, "title": name, "model": agent.model, "server": host, "mode": mode.to_string(),
-            "folder": agent.runtime.cwd, "messages": agent.messages.len(), "agents": agents, "context": filling.facts(),
+            "folder": agent.runtime.cwd, "messages": messages(agent), "agents": agents, "context": filling.facts(),
             "usage": agent.state.total_usage(),
             "actions": [page::action("Free context", "/compact"), page::action("Settings", "/config")],
         }));
@@ -143,7 +147,7 @@ pub(crate) fn print_context(agent: &Agent, color: bool) {
     let tools = pluralize(agent.tool_definitions().len(), "tool");
     out_kv(
         &[
-            ("conversation", about(filling.conversation, pluralize(agent.messages.len(), "message"))),
+            ("conversation", about(filling.conversation, pluralize(messages(agent), "message"))),
             ("memory", about(filling.memory, format!("{} · /memory", pluralize(agent.runtime.loaded.memory_files.len(), "file")))),
             ("tools", about(filling.tools, if mcp > 0 { format!("{tools}, {mcp} from connected servers · /mcp") } else { tools })),
             ("Meccha", about(filling.own, "how it works".to_string())),

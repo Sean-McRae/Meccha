@@ -49,17 +49,24 @@ pub(crate) async fn polish_prompt(
         }
     };
     let width = theme::content_width();
-    if settings.mode == PolishMode::Preview && picker_available() && !crate::live::on() {
+    if settings.mode == PolishMode::Preview && picker_available() {
         // The whole text, so the choice is made on what would be sent.
-        let rows = preview_rows(&crate::composer::paste::shown(&polished), width, color);
-        write_out(&rows.join("\n"));
-        write_out("\n");
+        if !live::on() {
+            let rows = preview_rows(&crate::composer::paste::shown(&polished), width, color);
+            write_out(&rows.join("\n"));
+            write_out("\n");
+        }
         let choices = vec![
             ("Send polished".to_string(), String::new()),
             ("Edit polished".to_string(), "open it in the composer".to_string()),
             ("Send as typed".to_string(), String::new()),
         ];
-        let decision = match pick_with("Polished prompt", Some("Send the polished prompt?"), &choices, None, color) {
+        const TITLE: (&str, &str) = ("Polished prompt", "Send the polished prompt?");
+        let picked = match live::on() {
+            true => live::prompter::polished(TITLE, &choices, &expand_pastes(&polished), &expanded).map_or(Picked::Cancelled, Picked::Chosen),
+            false => pick_with(TITLE.0, Some(TITLE.1), &choices, None, color),
+        };
+        let decision = match picked {
             Picked::Chosen(0) | Picked::Unavailable => Some(true),
             Picked::Chosen(1) => {
                 out_note("Edit the polished prompt, then press enter to send it", color);
@@ -226,6 +233,7 @@ async fn plain_summary(agent: &mut Agent, color: bool) -> Result<()> {
             out_heading("Plain summary", color);
             if live::on() {
                 page::prose(&polished, true);
+                page::data("plain", json!({"text": polished}));
                 return Ok(());
             }
             for line in theme::wrap_plain(&polished, out_width().saturating_sub(4)) {

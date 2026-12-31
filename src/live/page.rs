@@ -4,7 +4,8 @@
 //! from the same facts they draw in the terminal: nothing is read back out
 //! of a finished drawing.
 
-use super::{emit, lock, RUNNING};
+use super::beside::running_id;
+use super::emit;
 use crate::theme::glyph;
 use serde_json::{json, Value};
 
@@ -79,7 +80,7 @@ pub(crate) fn say(markdown: &str) {
     if markdown.is_empty() {
         return;
     }
-    let id = lock(&RUNNING).as_ref().and_then(|running| running.id.clone());
+    let id = running_id();
     match id {
         Some(id) => emit(json!({"type": "output", "id": id, "markdown": format!("{}\n\n", super::keys_as_commands(markdown)), "done": false})),
         None => super::notice(&plain(markdown)),
@@ -89,7 +90,7 @@ pub(crate) fn say(markdown: &str) {
 /// The facts behind what the command that runs says, for a program that
 /// lays them out itself.
 pub(crate) fn data(kind: &str, mut facts: Value) {
-    let id = lock(&RUNNING).as_ref().and_then(|running| running.id.clone());
+    let id = running_id();
     if let Some(id) = id {
         facts["kind"] = json!(kind);
         emit(json!({"type": "output", "id": id, "markdown": "", "data": facts, "done": false}));

@@ -1038,6 +1038,7 @@ async fn compact_with_spinner(agent: &mut Agent, color: bool) {
                 line.push_str(&format!(" · summary {} chars", theme::format_tokens(chars)));
             }
             out_ok_hint(&line, if live::on() { "" } else { "ctrl+o shows the summary" }, color);
+            page::data("compact", json!({"messages": summarized, "summary_chars": chars, "used": agent.estimate_request_tokens(), "window": agent.window()}));
         }
         Some(Err(err)) => out_err(&format!("{err:#}"), color),
     }
@@ -1389,6 +1390,10 @@ pub(crate) async fn handle_slash(
             out_kv(&rows, color);
             write_out("\n");
             out_note(&format!("From {} · secrets are never shown · /provider to change it", agent.runtime.provider_source), color);
+            let mut facts = summary;
+            facts["from"] = json!(agent.runtime.provider_source);
+            facts["actions"] = json!([page::action("Change it", "/provider")]);
+            page::data("provider", facts);
         }
         "permissions" => {
             let args = args.trim();
@@ -1617,6 +1622,7 @@ pub(crate) async fn handle_slash(
                 out_note("Nothing to show yet · the transcript fills in as you chat", color);
             } else if live::on() {
                 page::say(&export_markdown(&agent.messages, agent.session_meta()));
+                page::data("transcript", json!({"session_id": agent.session_id, "title": agent.session_meta().and_then(|m| m.title.clone()), "messages": agent.messages.len(), "path": log, "actions": [page::action("Save it", "/export")]}));
             } else if !crate::viewer::open_transcript(&agent.messages, log, records.clone(), &cwd, color) {
                 let width = theme::content_width();
                 write_out("\n");
@@ -2035,9 +2041,11 @@ pub(crate) async fn handle_slash(
                     .and_then(|meta| meta.title.clone())
                     .unwrap_or_else(|| "untitled".to_string());
                 out_note(&format!("Session name: {current} · /rename <name> to change it"), color);
+                page::data("name", json!({"title": agent.session_meta().and_then(|meta| meta.title.clone()), "rename": "/rename "}));
             } else if let Some(session) = agent.session.as_mut() {
                 session.set_title(name)?;
                 out_ok(&format!("Renamed session to {name}"), color);
+                page::data("name", json!({"title": name, "rename": "/rename "}));
             } else {
                 out_err("Sessions are not saved (--no-persist), so there is nothing to rename", color);
             }
@@ -2116,6 +2124,7 @@ pub(crate) async fn handle_slash(
                 std::fs::create_dir_all(parent).map_err(|err| anyhow!("cannot create {}: {err}", parent.display()))?;
             }
             std::fs::write(&path, markdown).map_err(|err| anyhow!("cannot write {}: {err}", path.display()))?;
+            page::data("export", json!({"path": path, "messages": agent.messages.len()}));
             let shown = nice_path(&path, &agent.runtime.cwd);
             match shown.rsplit_once('/') {
                 Some((dir, name)) if args.is_empty() => out_ok_hint(&format!("Exported {name}"), &format!("in {dir}"), color),
@@ -2152,13 +2161,16 @@ pub(crate) async fn handle_slash(
                     Ok((skill_name, markdown)) => {
                         let trust = agent.state.memory.trust();
                         match crate::memory::skills::propose(&agent.runtime.cwd, &skill_name, &markdown, &evidence, trust) {
-                            Ok(path) => out_ok(
-                                &format!(
-                                    "Proposed skill {skill_name} in {} · /memory adopt {skill_name} to use it",
-                                    nice_path(&path, &agent.runtime.cwd)
-                                ),
-                                color,
-                            ),
+                            Ok(path) => {
+                                out_ok(
+                                    &format!(
+                                        "Proposed skill {skill_name} in {} · /memory adopt {skill_name} to use it",
+                                        nice_path(&path, &agent.runtime.cwd)
+                                    ),
+                                    color,
+                                );
+                                page::data("skill_proposal", json!({"name": skill_name, "path": path, "actions": [page::action("Use it", format!("/memory adopt {skill_name}"))]}));
+                            }
                             Err(err) => out_err(&format!("Could not save the skill proposal: {err:#}"), color),
                         }
                     }
@@ -2566,6 +2578,7 @@ fn copy_answer(agent: &Agent, args: &str, color: bool) {
     } else {
         (format!("code block {choice}"), blocks[choice - 1].1.clone())
     };
+    page::data("copy", json!({"what": what, "text": text, "blocks": blocks.iter().enumerate().map(|(at, (language, code))| json!({"language": language, "code": code, "actions": [page::action("Copy", format!("/copy {}", at + 1))]})).collect::<Vec<_>>()}));
     let routes = crate::clipboard::copy(&text);
     use crate::clipboard::Route;
     if routes.is_empty() {

@@ -3,7 +3,7 @@
 //! terminal's dialogs, from the same code.
 
 use super::asks::{Ask, End};
-use super::lock;
+use super::{lock, page};
 use crate::attention::PermissionWait;
 use crate::interactive::{format_answers, PermissionWords, Question, DISMISSED};
 use crate::select::{Choice, SelectOutcome, SelectSpec};
@@ -24,6 +24,22 @@ fn choice(line: &Value) -> &str {
 }
 
 // ── Permission and plan ─────────────────────────────────────────────────
+
+/// What the Computer tool names beside the programs when it needs the mouse
+/// and keyboard they share (`meccha_desk::hands::MOUSE`).
+const MOUSE: &str = "your own mouse and keyboard";
+
+/// Whether a call takes the person's own mouse, and the programs it is for.
+fn takes_the_mouse(tool: &str, input: &Value) -> Option<String> {
+    let programs: Vec<&str> = match &input["program"] {
+        Value::String(one) => vec![one.as_str()],
+        Value::Array(all) => all.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let shared = |step: &Value| step["by"].as_str().is_some_and(|by| by.trim().eq_ignore_ascii_case("shared"));
+    let takes = programs.contains(&MOUSE) || shared(input) || input["steps"].as_array().is_some_and(|steps| steps.iter().any(shared));
+    (tool == "Computer" && takes).then(|| programs.into_iter().filter(|program| *program != MOUSE).collect::<Vec<_>>().join(", "))
+}
 
 struct Permission {
     ask: Ask,
@@ -61,6 +77,14 @@ impl Permission {
         });
         if plan {
             event["text"] = json!(words.input["plan"].as_str().unwrap_or(""));
+        }
+        // A program may ask for the mouse in one line; what has a warning is
+        // to be read whole.
+        if let Some(app) = takes_the_mouse(&words.tool, &words.input).filter(|_| event["warnings"].as_array().is_some_and(Vec::is_empty)) {
+            event["about"] = json!("mouse");
+            event["app"] = json!(app);
+            event["reason"] = json!(words.title());
+            event["deny"] = json!("Not now");
         }
         let waiting = crate::attention::permission_waiting(&words.label, kind.unwrap_or(""));
         let may_always = always.is_some();
@@ -255,7 +279,7 @@ pub(crate) async fn type_in(ctx: &ToolContext, program: &str, prompt: &str, scre
         "tool_use_id": (!ctx.call.is_empty()).then_some(&ctx.call),
         "title": format!("{} waits for you", plain(program)),
         "prompt": plain(prompt),
-        "text": plain(screen),
+        "text": if screen.trim().is_empty() { String::new() } else { page::code("", screen) },
         "secret": secret,
     });
     let _waiting = crate::attention::question_waiting(prompt);
@@ -333,8 +357,7 @@ pub(crate) fn pick(spec: &SelectSpec) -> SelectOutcome {
         "questions": [{"header": title, "question": question, "options": options, "multi": spec.multi, "other": editable.is_some()}],
     });
     if let Some(body) = &spec.body {
-        let text: Vec<String> = body(super::COLUMNS).iter().map(|line| plain(line)).collect();
-        event["text"] = json!(text.join("\n"));
+        event["text"] = json!(page::words(&body(super::COLUMNS).join("\n")));
     }
     let multi = spec.multi;
     let read = move |line: &Value| -> Option<SelectOutcome> {
@@ -366,6 +389,33 @@ pub(crate) fn pick(spec: &SelectSpec) -> SelectOutcome {
     }
 }
 
+/// A clearer wording of a message before it is sent: which of `choices`, or
+/// none, and it is not sent. `polished` and `typed` are both texts whole.
+pub(crate) fn polished((title, question): (&str, &str), choices: &[(String, String)], polished: &str, typed: &str) -> Option<usize> {
+    let options: Vec<Value> = choices.iter().map(|(label, about)| json!({"label": label, "description": about})).collect();
+    let event = json!({
+        "kind": "question",
+        "agent": null,
+        "about": "polish",
+        "text": page::words(polished),
+        "polished": polished,
+        "original": typed,
+        "questions": [{"header": title, "question": question, "options": options, "multi": false, "other": false}],
+    });
+    let names: Vec<String> = choices.iter().map(|(label, _)| label.clone()).collect();
+    let read = move |line: &Value| labels(&line["answers"][0]).first().and_then(|label| names.iter().position(|name| name == label));
+    let fits = read.clone();
+    let ask = Ask::open(event, false, move |line| turned_down(line) || fits(line).is_some());
+    match ask.wait(None) {
+        End::Answered(line) if choice(&line) == "stop" => {
+            super::interrupt();
+            None
+        }
+        End::Answered(line) if !turned_down(&line) => read(&line),
+        _ => None,
+    }
+}
+
 fn fill_in(spec: &SelectSpec, only: &Choice, input: &crate::select::ChoiceInput) -> SelectOutcome {
     let title = spec.title.as_deref().map(plain).unwrap_or_default();
     let mut event = json!({
@@ -378,8 +428,7 @@ fn fill_in(spec: &SelectSpec, only: &Choice, input: &crate::select::ChoiceInput)
         "secret": input.secret,
     });
     if let Some(body) = &spec.body {
-        let text: Vec<String> = body(super::COLUMNS).iter().map(|line| plain(line)).collect();
-        event["text"] = json!(text.join("\n"));
+        event["text"] = json!(page::words(&body(super::COLUMNS).join("\n")));
     }
     let ask = Ask::open(event, false, |line| turned_down(line) || line["text"].is_string());
     match ask.wait(spec.give_up) {
@@ -406,6 +455,15 @@ mod tests {
         for nothing in [json!({}), json!({"keys": []}), json!({"keys": [1]}), json!({"choice": "allow"})] {
             assert!(typed(&nothing).is_none(), "{nothing}");
         }
+    }
+
+    #[test]
+    fn the_mouse_they_share_is_asked_for_by_name() {
+        let takes = |input: Value| takes_the_mouse("Computer", &input);
+        assert_eq!(takes(json!({"action": "click", "target": "Save", "by": "shared", "program": ["Mail", MOUSE]})).as_deref(), Some("Mail"));
+        assert_eq!(takes(json!({"action": "batch", "steps": ["state", {"action": "key", "by": "shared"}]})).as_deref(), Some(""));
+        assert!(takes(json!({"action": "click", "by": "mouse", "program": "Mail"})).is_none());
+        assert!(takes_the_mouse("Browser", &json!({"by": "shared"})).is_none());
     }
 
     #[test]

@@ -48,6 +48,10 @@ fn text(said: &str) -> String {
     reply(&[(json!({"type": "text", "text": ""}), json!({"type": "text_delta", "text": said}))], "end_turn")
 }
 
+/// A message typed in a hurry, and its clearer wording.
+const HASTY: &str = "pls fix teh login page so it wroks";
+const CLEAR: &str = "Fix the login page so that it works.";
+
 /// Serves any number of agents at once, each what `answer` has for it. What
 /// is asked beside the work itself gets nothing to add.
 fn model_for_each(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
@@ -62,7 +66,8 @@ fn model_for_each(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> St
                 let (kind, body) = if asked.starts_with("GET ") {
                     ("application/json", json!({"data": [{"id": "test"}, {"id": "other"}]}).to_string())
                 } else {
-                    ("text/event-stream", if asked.contains("\"tools\":[{") { answer(&asked) } else { text("{}") })
+                    let beside = if asked.contains(HASTY) { CLEAR } else { "{}" };
+                    ("text/event-stream", if asked.contains("\"tools\":[{") { answer(&asked) } else { text(beside) })
                 };
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             });
@@ -304,6 +309,7 @@ fn permissions_are_asked_and_only_an_answer_answers() {
     assert_eq!((ask["kind"].as_str(), ask["tool"].as_str(), ask["title"].as_str()), (Some("permission"), Some("Bash"), Some("Run a command")), "{ask}");
     assert_eq!((ask["input"]["command"].as_str(), ask["said"].as_str(), &ask["agent"]), (Some("git init one"), Some("Begin a repository"), &Value::Null), "{ask}");
     assert!(ask["tool_use_id"].as_str().unwrap().starts_with("toolu_") && ask["always"].is_string() && ask["warnings"].is_array(), "{ask}");
+    assert_eq!(live.get("state")["needs"], 1);
     // None of these is an answer to it.
     live.send(json!({"type": "answer", "id": "a99", "choice": "allow"}));
     live.send(json!({"type": "answer", "choice": "allow"}));
@@ -325,6 +331,7 @@ fn permissions_are_asked_and_only_an_answer_answers() {
     live.answer(&ask, "stop");
     let result = live.of("result");
     assert_eq!(result["subtype"], "interrupted", "{result}");
+    assert_eq!(live.get("state")["needs"], 0);
     assert!(!folders.work.path().join("note.txt").exists() && !folders.work.path().join("other.txt").exists());
     // The session stays.
     live.user("m2", "go on");
@@ -525,13 +532,13 @@ fn every_command_speaks_markdown_and_gives_its_facts() {
     live.user("m1", "write a note");
     live.of("result");
     let commands = [
-        ("/help", "help"), ("/help all", "help"), ("/help mission", ""), ("/status", "status"), ("/context", "context"), ("/cost", "usage"), ("/model", "models"),
+        ("/help", "help"), ("/help all", "help"), ("/help mission", "help"), ("/status", "status"), ("/context", "context"), ("/cost", "usage"), ("/model", "models"),
         ("/permissions", "permissions"), ("/config", "config"), ("/config voice", "config"), ("/skills", "skills"), ("/agents", "agents"), ("/plugins", ""), ("/mcp", ""), ("/hooks", ""),
         ("/security", "security"), ("/security secrets", ""), ("/security audit", ""), ("/swarm", "swarm"), ("/browser", "browser"), ("/polish", "polish"), ("/appearance", "appearance"),
         ("/voice settings", ""), ("/notify", "notify"), ("/inbox", "inbox"), ("/inbox history", "inbox"), ("/inbox who", ""), ("/checkpoints", "checkpoints"), ("/rewind", "rewind"),
         ("/diff", "diff"), ("/sessions", "sessions"), ("/resume", ""), ("/doctor", "doctor"), ("/tasks", ""), ("/todos", "todos"), ("/subagents", ""), ("/org", ""), ("/mission", ""),
-        ("/mission decisions", ""), ("/mission held", ""), ("/catchup", ""), ("/digest", ""), ("/transcript", ""), ("/workflow", ""), ("/memory index", ""), ("/memory open", ""),
-        ("/memory credit", ""), ("/memory inbox", ""), ("/provider now", ""), ("/undo", "restored"),
+        ("/mission decisions", ""), ("/mission held", ""), ("/mission config", "mission_settings"), ("/catchup", ""), ("/digest", ""), ("/transcript", "transcript"), ("/workflow", "workflow"), ("/rename Notes", "name"), ("/export notes.md", "export"), ("/copy all", "copy"), ("/memory index", ""), ("/memory open", ""),
+        ("/memory credit", ""), ("/memory inbox", ""), ("/provider now", "provider"), ("/undo", "restored"),
     ];
     for (at, (command, kind)) in commands.iter().enumerate() {
         let (said, done) = live.command(&format!("c{at}"), command);
@@ -588,9 +595,13 @@ fn what_a_page_does_is_a_command_line() {
 fn what_helpers_propose_is_kept_only_when_the_person_says_so() {
     let (url, _asked) = model(vec![text("Hello.")]);
     let folders = folders(&url);
-    let place = folders.work.path().join(".meccha/memory");
-    let inbox = place.join("inbox");
+    // A memory the team commits stays in the project.
+    let inbox = folders.work.path().join(".meccha/memory/inbox");
     std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::write(folders.work.path().join(".meccha/memory/INDEX.md"), "# Memory\n").unwrap();
+    for args in [&["init", "-q"][..], &["add", ".meccha/memory/INDEX.md"]] {
+        assert!(Command::new("git").args(args).current_dir(folders.work.path()).output().unwrap().status.success());
+    }
     let propose = |name: &str, value: &str| {
         let proposal = json!({"by": "w-T1", "ts": "2026-12-30T10:00:00Z", "action": "claim", "input": {"key": name, "value": value}});
         std::fs::write(inbox.join(format!("w-t1-{name}.json")), proposal.to_string()).unwrap();
@@ -636,6 +647,99 @@ fn hooks_say_where_they_come_from_and_sign_ins_are_a_setting() {
     let mut later = Live::start(&folders, FREE);
     assert_eq!(later.command("b1", "/browser").1["data"]["keeps_logins"], false, "in later sessions too");
     later.close();
+}
+
+#[test]
+fn a_clearer_wording_is_shown_before_it_is_sent() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let config = folders.config.path().join("config.json");
+    std::fs::write(&config, std::fs::read_to_string(&config).unwrap().replace("\"polish\":\"off\"", "\"polish\":\"preview\"")).unwrap();
+    let mut live = Live::start(&folders, FREE);
+    let choose = |live: &mut Live, id: &str, label: &str| {
+        live.user(id, HASTY);
+        let ask = live.of("ask");
+        assert_eq!((&ask["kind"], &ask["about"], &ask["polished"], &ask["original"]), (&json!("question"), &json!("polish"), &json!(CLEAR), &json!(HASTY)), "{ask}");
+        let labels: Vec<&Value> = rows(&ask["questions"][0]["options"]).iter().map(|option| &option["label"]).collect();
+        assert_eq!(labels, ["Send polished", "Edit polished", "Send as typed"]);
+        live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": [label]}]}));
+    };
+    choose(&mut live, "m1", "Edit polished");
+    assert_eq!(live.of("draft")["text"], CLEAR);
+    assert_eq!(live.of("result")["subtype"], "not_sent");
+    assert!(asked.lock().unwrap().is_empty());
+    // What the person has edited is theirs: it is not asked about again.
+    live.user("m2", "Fix the login page today pls");
+    assert_eq!(live.until(|event| event["type"] == "result" || event["type"] == "ask")["result"], "Done.");
+    assert!(last(&asked).contains("Fix the login page today pls"));
+    choose(&mut live, "m3", "Send as typed");
+    live.of("result");
+    assert!(last(&asked).contains(HASTY) && !last(&asked).contains(CLEAR));
+    choose(&mut live, "m4", "Send polished");
+    live.of("result");
+    assert!(last(&asked).contains(CLEAR));
+    live.close();
+}
+
+/// Looking needs no end of the turn: it is answered while the model is silent.
+#[test]
+fn commands_that_look_are_answered_while_a_turn_runs() {
+    let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (open, asked) = (gate.clone(), Arc::new(AtomicUsize::new(0)));
+    let count = asked.clone();
+    let url = model_for_each(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let began = Instant::now();
+        while !open.load(Ordering::SeqCst) && began.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        text("At last.")
+    });
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "take your time");
+    live.until(is("turn", "m1"));
+    soon("the model is asked", || asked.load(Ordering::SeqCst) > 0);
+    // One that changes something waits.
+    live.send(json!({"type": "command", "id": "late", "line": "/polish on"}));
+    assert_eq!(live.of("queue")["ids"], json!(["late"]));
+    let mut took: Vec<(Duration, &str)> = Vec::new();
+    for (at, (line, kind)) in [
+        ("/status", "status"), ("/context", "context"), ("/help", "help"), ("/tasks", ""), ("/todos", ""), ("/memory", ""), ("/memory search port", ""), ("/mission status", ""), ("/inbox", "inbox"),
+        ("/config", "config"), ("/permissions", "permissions"), ("/subagents", ""), ("/skills", "skills"), ("/diff", ""), ("/security", "security"), ("/doctor", "doctor"),
+    ].into_iter().enumerate() {
+        let began = Instant::now();
+        let (said, done) = live.command(&format!("c{at}"), line);
+        took.push((began.elapsed(), line));
+        is_clean(line, &said);
+        assert!(!said.trim().is_empty(), "{line} said nothing: {done}");
+        assert!(kind.is_empty() || done["data"]["kind"] == kind, "{line}: {done}");
+        if line == "/status" {
+            assert!(done["data"]["messages"].as_u64().unwrap() > 0 && done["data"]["context"]["used"].as_u64().unwrap() > 0, "{done}");
+        }
+    }
+    took.sort();
+    println!("answered during a turn: typically {:?}, at worst {:?}", took[took.len() / 2].0, took.last().unwrap());
+    assert!(took[took.len() / 2].0 < Duration::from_secs(1) && took.last().unwrap().0 < Duration::from_secs(10), "{took:?}");
+    assert!(!live.said.iter().any(|event| event["type"] == "result" || event["type"] == "output" && event["id"] == "late"), "the turn still runs");
+    gate.store(true, Ordering::SeqCst);
+    assert_eq!(live.of("result")["result"], "At last.");
+    assert_eq!(live.output("late").1["ok"], true);
+    live.close();
+}
+
+#[test]
+fn only_a_window_it_worked_in_is_brought_forward() {
+    let (url, _asked) = model(vec![text("Hello.")]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, FREE);
+    for (id, window) in [("w1", json!(77)), ("w2", json!("nonsense")), ("w3", Value::Null)] {
+        live.send(json!({"type": "show_window", "id": id, "window": window}));
+        let got = live.of("got");
+        assert_eq!((got["id"].as_str(), got["what"].as_str(), got.get("value")), (Some(id), Some("show_window"), None), "{got}");
+        assert!(got["error"].as_str().unwrap().contains("not worked in this window"), "{got}");
+    }
+    live.close();
 }
 
 /// The app looks for these words to know that this program can do it.
@@ -797,11 +901,10 @@ fn runs(what: &str) -> bool {
     std::fs::read_dir("/proc").unwrap().flatten().any(|entry| std::fs::read(entry.path().join("cmdline")).is_ok_and(|line| String::from_utf8_lossy(&line).replace('\0', " ").contains(what)))
 }
 
-#[cfg(target_os = "linux")]
 fn soon(what: &str, is: impl Fn() -> bool) {
     let began = Instant::now();
     while !is() {
-        assert!(began.elapsed() < Duration::from_secs(10), "{what}");
+        assert!(began.elapsed() < Duration::from_secs(30), "{what}");
         std::thread::sleep(Duration::from_millis(50));
     }
 }

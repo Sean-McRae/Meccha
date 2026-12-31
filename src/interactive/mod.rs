@@ -496,6 +496,14 @@ pub(crate) fn set_up_now(agent: &mut Agent, line: &str) {
     publish_mode(agent);
 }
 
+/// Run a line that only looks, on a copy of the agent while it works.
+pub(crate) async fn look_up(agent: &mut Agent, line: &str) {
+    let (color, verbose) = (crate::panel::color(), agent.runtime.verbose);
+    if let Err(err) = handle_slash(agent, line, color, verbose).await {
+        out_failure(&err, color);
+    }
+}
+
 /// The first prompt waits for what the server says about itself: which
 /// window, tools and prompt the session gets. Mostly that is long there.
 async fn settle(agent: &mut Agent) {

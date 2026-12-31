@@ -821,6 +821,9 @@ pub(crate) fn say_help(entries: &[SlashEntry], about: &str) -> bool {
             if !others.is_empty() {
                 page::note(&format!("Also {}", others.join(", ")));
             }
+            let all = live::state::commands();
+            let one = all.as_array().into_iter().flatten().filter(|c| c["name"] == entry.name.as_str()).cloned().collect::<Vec<_>>();
+            page::data("help", json!({"commands": one, "other_names": others}));
             return true;
         }
     }
@@ -934,6 +937,9 @@ pub(crate) fn print_workflow_overview(color: bool) {
     out_list(&list, color);
     write_out("\n");
     out_note("Every station is optional · use them in any order, or not at all", color);
+    // What stands after the name is for the person to add.
+    let steps = rows.iter().map(|(usage, about)| json!({"command": usage, "about": about, "line": format!("{} ", usage.split_whitespace().next().unwrap_or(usage))}));
+    page::data("workflow", json!({"steps": steps.collect::<Vec<_>>()}));
 }
 
 /// Background commands still running, oldest first.
@@ -1602,7 +1608,7 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
         Some(problem) => Err(problem.summary()),
         None => agent.runtime.provider.list_models().await.map_err(|err| format!("{err:#}")),
     };
-    let estimate = agent.estimate_request_tokens();
+    let estimate = live::beside::told().map_or_else(|| agent.estimate_request_tokens(), |(used, _)| used);
     let window = agent.window().max(1);
     let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
     let shown_model = crate::setup::shown_model(&agent.model);

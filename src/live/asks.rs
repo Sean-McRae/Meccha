@@ -19,6 +19,16 @@ pub(crate) enum End {
     Stopped,
 }
 
+/// How many questions are open.
+pub(super) fn count() -> usize {
+    lock(&OPEN).len()
+}
+
+/// Whether one of them puts this question of a mission.
+pub(super) fn asks(question: &str) -> bool {
+    !question.is_empty() && lock(&OPEN).iter().any(|open| open.questions.iter().any(|asked| asked.contains(question)))
+}
+
 type Fits = Box<dyn Fn(&Value) -> bool + Send + Sync>;
 
 struct Open {
@@ -26,6 +36,7 @@ struct Open {
     /// A helper asks: stopping the turn is not about it. One that belongs to
     /// the turn ends with it.
     helper: bool,
+    questions: Vec<String>,
     fits: Fits,
     end: Mutex<Option<End>>,
     ended: Condvar,
@@ -46,7 +57,8 @@ impl Ask {
     /// says whether a line answers it at all.
     pub(crate) fn open(mut event: Value, helper: bool, fits: impl Fn(&Value) -> bool + Send + Sync + 'static) -> Ask {
         let id = format!("a{}", COUNT.fetch_add(1, Ordering::SeqCst) + 1);
-        let open = Arc::new(Open { id: id.clone(), helper, fits: Box::new(fits), end: Mutex::new(None), ended: Condvar::new(), told: tokio::sync::Notify::new() });
+        let questions = event["questions"].as_array().into_iter().flatten().filter_map(|q| q["question"].as_str().map(str::to_string)).collect();
+        let open = Arc::new(Open { id: id.clone(), helper, questions, fits: Box::new(fits), end: Mutex::new(None), ended: Condvar::new(), told: tokio::sync::Notify::new() });
         event["type"] = json!("ask");
         event["id"] = json!(id);
         // Open before it is said: an answer cannot come too early.

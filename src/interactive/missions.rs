@@ -350,6 +350,12 @@ fn print_mission_settings(agent: &Agent, color: bool) {
     );
     write_out("\n");
     out_note("settings.json \"missions\": questionDeadlineSecs, unattendedDeadlineSecs, awayAfterSecs, collectiveSize (3–5), collectiveModels", color);
+    page::data("mission_settings", json!({
+        "questions_wait_secs": attended, "unattended_wait_secs": unattended, "away_after_secs": s.away_after(), "advisers": s.collective(),
+        "models": if s.collective_models.is_empty() { vec![agent.model.clone()] } else { s.collective_models.clone() },
+        "unattended": agent.runtime.unattended,
+        "actions": [page::action("Change how long questions wait", "/config questions"), page::action("Change the advisers", "/config advisers")],
+    }));
 }
 
 /// The settings row `/config` shows.

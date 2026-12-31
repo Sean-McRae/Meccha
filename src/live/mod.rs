@@ -4,11 +4,13 @@
 //! It is the terminal's own session (`interactive::run_repl`) with other
 //! hands and eyes: [`waiting`] is what was sent and waits to be done,
 //! [`asks`] are the questions that are open, [`page`] is what commands say,
+//! [`beside`] answers those that only look while a turn runs,
 //! [`state`] tells how things stand. Standard input and output belong to this module alone (see
 //! `meccha_sys::term::take_streams`), so nothing else that prints can get
 //! between two lines.
 
 pub(crate) mod asks;
+pub(crate) mod beside;
 pub(crate) mod events;
 pub(crate) mod page;
 pub(crate) mod prompter;
@@ -195,7 +197,7 @@ fn heard(line: &str) {
     let text = |key: &str| said[key].as_str().unwrap_or("");
     let kind = text("type");
     // Whoever sends one of these is there.
-    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "set" | "stop") {
+    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "set" | "stop" | "show_window") {
         crate::presence::note_key();
     }
     match kind {
@@ -214,6 +216,7 @@ fn heard(line: &str) {
         "set" => state::set(&said),
         "get" => state::get(said["id"].clone(), text("what"), text("agent_id")),
         "stop" => state::stop(text("task_id")),
+        "show_window" => view::show_window(said["id"].clone(), &said["window"]),
         "presence" => {
             if let Some(focused) = said["focused"].as_bool() {
                 crate::presence::set_focused(focused);
@@ -309,9 +312,7 @@ pub(crate) fn command_done(id: &str, ok: bool) {
 
 /// The command that runs did not do what was asked.
 pub(crate) fn command_failed() {
-    if let Some(running) = lock(&RUNNING).as_mut() {
-        running.ok = false;
-    }
+    beside::failed();
 }
 
 /// Lines someone drew for a terminal: shown as they are. What says something

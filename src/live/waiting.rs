@@ -104,7 +104,8 @@ pub(crate) fn message(id: Option<String>, text: String, after: bool) {
 }
 
 /// A command, a shell line or a lesson came. While a turn runs it goes the
-/// way it goes in the terminal: some reach the turn at once.
+/// way it goes in the terminal: some reach the turn at once. One that only
+/// looks is answered beside it.
 pub(crate) fn command(id: Option<String>, line: &str) {
     let done = |ok: bool| {
         if let Some(id) = &id {
@@ -121,6 +122,9 @@ pub(crate) fn command(id: Option<String>, line: &str) {
         }
         if crate::mission::live_command(line).is_some_and(|applied| applied.is_ok()) {
             return done(true);
+        }
+        if super::beside::answer(&id, line) {
+            return;
         }
     }
     {

@@ -79,7 +79,9 @@ pub(crate) fn org_command(agent: &mut Agent, args: &str, color: bool) -> Result<
             };
             match crate::org::last_journal(&org.path()) {
                 Some(path) if live::on() => {
-                    page::prose(&std::fs::read_to_string(&path).unwrap_or_default(), true);
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    page::prose(&text, true);
+                    page::data("journal", json!({"path": path, "text": text}));
                     out_note(&format!("Saved at {}", theme::display_path(&path.to_string_lossy(), &agent.runtime.cwd)), color);
                 }
                 Some(path) => {

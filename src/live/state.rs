@@ -3,20 +3,26 @@
 
 use super::{closed, lock};
 use crate::agent::Agent;
+use crate::attention::Kind;
 use crate::config::PermissionMode;
 use crate::models::Effort;
 use crate::tools::ToolContext;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What is known of the agent, which is busy most of the time.
 #[derive(Clone)]
-struct Seen {
-    ctx: ToolContext,
-    model: String,
-    used: usize,
+pub(super) struct Seen {
+    pub(super) ctx: ToolContext,
+    pub(super) model: String,
+    pub(super) used: usize,
+    pub(super) messages: usize,
+    pub(super) session: Option<crate::sessions::SessionStore>,
+    pub(super) system_prompt: String,
+    pub(super) allowed_tools: Option<Vec<String>>,
+    pub(super) disallowed_tools: Vec<String>,
     window: usize,
     title: Option<String>,
     trust: &'static str,
@@ -47,11 +53,35 @@ pub(crate) fn watch(agent: &Agent) {
         ctx: ToolContext { event_tx: None, ..agent.tool_context() },
         model: agent.model.clone(),
         used: agent.estimate_request_tokens(),
+        messages: agent.messages.len(),
+        session: agent.session.clone(),
+        system_prompt: agent.system_prompt.clone(),
+        allowed_tools: agent.allowed_tools.clone(),
+        disallowed_tools: agent.disallowed_tools.clone(),
         window: agent.window(),
         title: agent.session_meta().and_then(|meta| meta.title.clone()),
         trust,
     };
     *lock(&SEEN) = Some(seen);
+}
+
+pub(super) fn seen() -> Option<Seen> {
+    lock(&SEEN).clone()
+}
+
+/// How many things wait for the person anywhere: what this session asks, and
+/// what its mission and the others left for them. That is read from disk, so
+/// once a second at most.
+fn needs() -> usize {
+    static LEFT: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    let mut left = lock(&LEFT);
+    if left.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1)) {
+        // The dialogs of this session are its open questions.
+        let items = crate::attention::needs_you().into_iter().filter(|item| item.kind != Kind::Permission);
+        *left = Some((Instant::now(), items.map(|item| item.detail).collect()));
+    }
+    let left = left.as_ref().map_or(&[][..], |(_, items)| items);
+    super::asks::count() + left.iter().filter(|text| !super::asks::asks(text)).count()
 }
 
 fn ask() {
@@ -93,7 +123,7 @@ fn tail(path: &std::path::Path) -> Vec<String> {
 }
 
 fn now() -> Option<Value> {
-    let seen = lock(&SEEN).clone()?;
+    let seen = seen()?;
     let (state, permissions) = (&seen.ctx.state, &seen.ctx.permissions);
     let effort = seen.ctx.runtime.provider.models.resolve(&seen.model).profile.effort.default;
     let modes: Vec<String> = crate::interactive::modes_here(permissions).iter().map(|(mode, _)| mode.to_string()).collect();
@@ -131,6 +161,7 @@ fn now() -> Option<Value> {
         "tasks": tasks,
         "agents": agents,
         "mission": mission,
+        "needs": needs(),
         "title": seen.title,
         "trust": seen.trust,
     }))

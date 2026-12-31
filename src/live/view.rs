@@ -75,6 +75,12 @@ impl ToolContext {
                 shown.push(self.call.clone());
             }
         }
+        if look.window != 0 {
+            let mut windows = lock(&WINDOWS);
+            if !windows.contains(&look.window) {
+                windows.push(look.window);
+            }
+        }
         let (path, width, height) = match look.picture {
             Some(Block::Image { media_type, data, width, height, .. }) => (keep(self, media_type, data), *width, *height),
             _ => (None, 0, 0),
@@ -93,6 +99,29 @@ impl ToolContext {
             wait: look.wait.map(str::to_string),
         })));
     }
+}
+
+/// The windows this session has worked in: only those are brought forward.
+static WINDOWS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// The person wants to see a window Meccha works in. Answered by `got`.
+pub(super) fn show_window(id: Value, window: &Value) {
+    let number = window.as_u64().or_else(|| window.as_str()?.parse().ok());
+    let done = match number.filter(|number| lock(&WINDOWS).contains(number)) {
+        Some(number) => bring_forward(number),
+        None => Err("Meccha has not worked in this window".to_string()),
+    };
+    let mut event = serde_json::json!({"type": "got", "id": id, "what": "show_window"});
+    match done {
+        Ok(()) => event["value"] = true.into(),
+        Err(why) => event["error"] = why.into(),
+    }
+    super::emit(event);
+}
+
+/// The hands on the desktop (`tools::computer`) do this where they can.
+fn bring_forward(_window: u64) -> Result<(), String> {
+    Err("This version of Meccha cannot bring a window forward. Choose it in the taskbar.".to_string())
 }
 
 /// The picture as a file of the session; the same picture is one file.
@@ -141,4 +170,29 @@ pub(crate) fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &Tool
     let click = input["action"].as_str().is_some_and(|action| action.contains("click"));
     ctx.look(source, Look { picture: outcome.image.as_ref(), pointer: at("x").zip(at("y")), click, what: &what, ..Look::default() });
     lock(&SHOWN).retain(|call| *call != ctx.call);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_says_where_and_what_it_waits_for() {
+        let view = View {
+            source: "computer".into(),
+            tool_use_id: "toolu_1".into(),
+            path: None,
+            width: 0,
+            height: 0,
+            pointer: Some((3, 4)),
+            click: Some(Point { x: 3, y: 4 }),
+            what: "Click “Save”".into(),
+            app: Some("Mail".into()),
+            window: Some(77),
+            wait: Some("pause".into()),
+        };
+        let line = serde_json::to_value(view).unwrap();
+        assert_eq!((&line["pointer"], &line["click"]), (&serde_json::json!([3, 4]), &serde_json::json!({"x": 3, "y": 4})), "{line}");
+        assert_eq!((&line["app"], &line["window"], &line["wait"], &line["path"]), (&"Mail".into(), &77.into(), &"pause".into(), &Value::Null), "{line}");
+    }
 }
