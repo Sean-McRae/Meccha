@@ -391,6 +391,8 @@ pub struct Mac {
     /// Programs that did not answer: they show a question of
     /// their own and say nothing before it is answered.
     deaf: HashSet<u32>,
+    /// The program in front that last let itself be waited for, and when.
+    slow: Option<(u32, Instant)>,
     /// When what was handed to a window last began and ended: the system
     /// counts it among what the person did.
     posted: std::cell::RefCell<Vec<(Instant, Instant)>>,
@@ -589,7 +591,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), slow: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -758,7 +760,7 @@ impl Mac {
                 Ok((w, e))
             }
             None if self.answers(w.pid) => Err("macOS does not say what this window is".into()),
-            None => Err(format!("{} names no controls while it waits for an answer to its question: look with screenshot, and click or press keys there by x and y", w.program)),
+            None => Err(format!("{} does not answer when it is asked for its controls: it is busy, or waits for an answer to a question of its own. Look with screenshot, and click or press keys there by x and y", w.program)),
         }
     }
 
@@ -1017,12 +1019,22 @@ impl Mac {
         self.shift(e, down as f64, 0.0) && (right == 0 || self.shift(e, 0.0, right as f64))
     }
 
-    fn front(&self) -> (u32, Option<u64>) {
+    fn front(&mut self) -> (u32, Option<u64>) {
         let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) else { return (0, None) };
         let Some(app) = attribute(&all, "AXFocusedApplication") else { return (0, None) };
         let mut pid = 0;
         unsafe { AXUIElementGetPid(app.0, &mut pid) };
-        (pid as u32, attribute(&app, "AXFocusedWindow").as_ref().and_then(number_of))
+        let pid = pid as u32;
+        // One that hangs must not hold up every look at the desktop: of its
+        // windows the upper one counts, until it is asked again.
+        if self.slow.is_some_and(|(p, at)| p == pid && at.elapsed() < Duration::from_secs(2)) {
+            return (pid, None);
+        }
+        unsafe { AXUIElementSetMessagingTimeout(app.0, 0.5) };
+        let began = Instant::now();
+        let window = attribute(&app, "AXFocusedWindow").as_ref().and_then(number_of);
+        self.slow = (window.is_none() && began.elapsed() > Duration::from_millis(400)).then(|| (pid, Instant::now()));
+        (pid, window)
     }
 }
 
