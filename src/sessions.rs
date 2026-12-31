@@ -452,6 +452,12 @@ pub fn append_log_message(path: &Path, message: &Message) -> Result<()> {
     append_line(path, &RecordRef::Message { message, timestamp: Utc::now().to_rfc3339() })
 }
 
+/// The same at a time of its own, for tests.
+#[cfg(test)]
+pub(crate) fn append_line_at(path: &Path, message: &Message, timestamp: &str) {
+    append_line(path, &RecordRef::Message { message, timestamp: timestamp.to_string() }).unwrap();
+}
+
 /// Append a snapshot (the whole live history) to a subagent's log.
 pub fn append_log_snapshot(path: &Path, messages: &[Message]) -> Result<()> {
     append_line(path, &RecordRef::Snapshot { messages })

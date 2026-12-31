@@ -854,10 +854,14 @@ fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
             Ok(())
         }
         SessionsAction::List { json, all } => print_session_list(cwd, all, json, color),
-        SessionsAction::Show { id, json, whole, helpers, helper } => {
+        SessionsAction::Show { id, json, whole, helpers, helper, words } => {
             let (store, messages) = latest_or(cwd, id)?;
-            if helpers || helper.is_some() {
+            if helpers || helper.is_some() || words {
                 let all = crate::agent::saved_helpers(&store.files_dir(), store.id());
+                if words {
+                    print_json(&json!(crate::tools::tell::kept(store.id(), &store.path, &all)));
+                    return Ok(());
+                }
                 let Some(wanted) = helper else {
                     print_json(&json!(all.iter().map(crate::live::state::told).collect::<Vec<_>>()));
                     return Ok(());

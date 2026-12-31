@@ -31,6 +31,17 @@ pub(super) fn tokens(id: &str) -> Option<u64> {
     lock(&HELPERS).as_ref()?.get(id).map(|helper| helper.tokens)
 }
 
+/// What an agent wrote to another, or that one ended before it read it
+/// (`tools::tell`): the `word` line. `fields` is only asked where somebody
+/// looks on.
+pub(crate) fn word(fields: impl FnOnce() -> Value) {
+    if super::on() {
+        let mut event = fields();
+        event["type"] = json!("word");
+        emit(event);
+    }
+}
+
 /// The last lines of a running command.
 pub(super) fn progress(call: &str, tail: &[String]) -> Value {
     let tail: Vec<String> = tail.iter().map(|line| crate::input::strip_terminal_sequences(line)).collect();

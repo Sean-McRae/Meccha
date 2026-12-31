@@ -7077,6 +7077,9 @@ struct SubagentMeta {
     tool_calls: usize,
     #[serde(default)]
     started_at: String,
+    /// As [`SubagentRecord::called`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    called: String,
 }
 
 /// Records of the subagents a saved session ran, read back from their
@@ -7124,6 +7127,7 @@ fn saved_records(session_dir: &Path, parent: &str) -> Vec<SubagentRecord> {
                 entries: Vec::new(),
                 prompt,
                 session_dir: dir.display().to_string(),
+                called: meta.called,
             })
         })
         .collect()
@@ -7914,19 +7918,18 @@ async fn run_subagent_inner(
     let started_at = chrono::Utc::now().to_rfc3339();
     // Known from now on, also when the process ends before it does: then it
     // was stopped.
-    save_subagent_meta(
-        &child_session_dir,
-        &SubagentMeta {
-            id: child_session_id.clone(),
-            agent_type: agent_type.clone(),
-            description: description.clone(),
-            model: model.clone(),
-            status: "stopped".to_string(),
-            duration_ms: 0,
-            tool_calls: 0,
-            started_at: started_at.clone(),
-        },
-    );
+    let mut known = SubagentMeta {
+        id: child_session_id.clone(),
+        agent_type: agent_type.clone(),
+        description: description.clone(),
+        model: model.clone(),
+        status: "stopped".to_string(),
+        duration_ms: 0,
+        tool_calls: 0,
+        started_at: started_at.clone(),
+        called: String::new(),
+    };
+    save_subagent_meta(&child_session_dir, &known);
     if ctx.state.has_subagent(&child_session_id) {
         ctx.state
             .prepare_subagent_resume(&child_session_id, &agent_type, &description, &model);
@@ -7948,6 +7951,7 @@ async fn run_subagent_inner(
             entries: Vec::new(),
             prompt: prompt.clone(),
             session_dir: child_session_dir.display().to_string(),
+            called: String::new(),
         });
     }
     // If this future is dropped (the turn was interrupted), the record must not
@@ -7968,6 +7972,10 @@ async fn run_subagent_inner(
     // One that judges is no part of the team, also when an agent sent it: it
     // says what it found to whoever asked, in its report.
     let at_work = (mate && !ctx.state.org.judges_alone(&child_session_id)).then(|| crate::tools::tell::join(&child_session_id, &ctx.session_id, &description));
+    if at_work.is_some() {
+        known.called = crate::tools::tell::name_of(&child_session_id).unwrap_or_default();
+        save_subagent_meta(&child_session_dir, &known);
+    }
     crate::live::view::sent_out(&child_session_id, ctx);
     // Its session view: the main view's renderer, fed its own stream.
     let screen = crate::render::screen::start(&child_session_id, &prompt);
@@ -8270,6 +8278,7 @@ async fn run_subagent_inner(
         duration_ms: turn.duration_ms,
         tool_calls,
         started_at,
+        called: known.called,
     };
     save_subagent_state(&child_session_dir, &meta, &child.messages);
     let report_for_record = if turn.result.trim().is_empty() {
@@ -8397,6 +8406,7 @@ fn finish_stopped(
         duration_ms,
         tool_calls,
         started_at,
+        called: crate::tools::tell::name_of(id).unwrap_or_default(),
     };
     save_subagent_state(&child.session_dir, &meta, &child.messages);
     let report = "Stopped by the user before it finished.".to_string();

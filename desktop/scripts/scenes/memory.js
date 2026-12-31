@@ -103,6 +103,10 @@ module.exports = [
     await js(`window.__memory.choose(window.__memory.model.byId.get('E7'), true)`);
     await wait(900);
     await shot('3-merged');
+    const from = async (id) => { await js(`window.__memory.choose(window.__memory.model.byId.get('${id}'), true)`); await wait(300); return js(`[...document.querySelectorAll('.mem-facts dt')].find((e) => e.textContent === 'From').nextElementSibling.textContent`); };
+    for (const [id, words] of [['E7', 'Meccha noted it\nRun: count.py ended with 0'], ['E11', 'You put it there\nNobody has tried it'], ['E12', 'Meccha noted it']]) if ((await from(id)) !== words) throw new Error(`By what ${id} is known should stand under where it is from`);
+    await from('E11');
+    await shot('4-untried');
   }, { open: { scope: 'brain' } }),
   scene('memory-places', 5, async ({ shot }) => shot(), { open: { scope: 'brain', brain: places().brain.id } }),
 ];

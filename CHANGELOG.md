@@ -62,6 +62,10 @@ All notable changes to Meccha, newest first.
 ### Desktop app
 - **A background command that is over at once says so at its step right away.** Before, how it ended could stand there only later.
 
+### Desktop app
+- **You can follow what the helpers write to each other**, as one conversation: who, to whom, and what. It is one line under "Helpers" and one under the reply until you open it, and it can be narrowed to one of them. It is there again whenever you open the chat, also one from before, and in a helper's own session, in find and in the export each message says whom it is from or for.
+- **A memory says by what it is known**, under where it is from, when Meccha has noted it.
+
 ## v0.25.0 (2026-12-31)
 
 ### Agent

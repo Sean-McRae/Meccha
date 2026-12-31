@@ -15,6 +15,8 @@ import { pattern, matchesIn } from './chat/find.js';
 import { focusHome } from './ui/focus.js';
 import { factsOf, isGoing, jobWords, nowOf, targetEl, tookOf } from './crew.js';
 import { prefs } from './state.js';
+import { wordsOf, wordsSum } from './chat/words.js';
+import { wordsView } from './words-view.js';
 import { look, lookAway, looking, neighbours, readBefore, sayTo, subject } from './look.js';
 
 let ui = null;
@@ -28,7 +30,7 @@ const copy = (text, said) => {
   toast(said, { tone: 'ok' });
 };
 
-const MARKS = { running: 'circle-dot', queued: 'clock', ok: 'circle-check', error: 'circle-x', denied: 'shield-alert', stopped: 'circle-stop' };
+const MARKS = { words: 'message-square', running: 'circle-dot', queued: 'clock', ok: 'circle-check', error: 'circle-x', denied: 'shield-alert', stopped: 'circle-stop' };
 
 async function stop() {
   const here = looking();
@@ -47,17 +49,18 @@ function drawBar() {
   const here = looking();
   const one = subject(here);
   const isJob = here.kind === 'task';
-  const status = one ? one.status : here.runs ? 'running' : 'ok';
-  const now = !one ? { lead: here.error || (here.reads ? 'Reading what it did' : ''), target: '' } : isJob ? { lead: jobWords(one), target: '' } : nowOf(one, here.parent.workspace);
+  const isWords = here.kind === 'words';
+  const status = isWords ? 'words' : one ? one.status : here.runs ? 'running' : 'ok';
+  const now = isWords ? { lead: wordsSum(wordsOf(here.parent)), target: '' } : !one ? { lead: here.error || (here.reads ? 'Reading what it did' : ''), target: '' } : isJob ? { lead: jobWords(one), target: '' } : nowOf(one, here.parent.workspace);
   // What it answered stands in the session itself.
-  const lead = !isJob && status === 'ok' ? 'Done' : now.lead;
+  const lead = !isJob && !isWords && status === 'ok' ? 'Done' : now.lead;
   const target = status === 'error' ? null : targetEl(now);
   if (ui.markOf !== status) {
     ui.markOf = status;
     ui.mark.className = `look-mark is-${status}`;
     ui.mark.replaceChildren(icon(MARKS[status] || 'circle-check', 16));
   }
-  setText(ui.title, one ? one.title : (here.chat && here.chat.title) || (isJob ? 'Background command' : 'Helper'));
+  setText(ui.title, isWords ? 'What they write to each other' : one ? one.title : (here.chat && here.chat.title) || (isJob ? 'Background command' : 'Helper'));
   ui.title.classList.toggle('code', isJob);
   ui.title.title = one && isJob ? one.code : '';
   const words = `${lead}\n${target ? now.target : ''}`;
@@ -78,7 +81,7 @@ function drawBar() {
   setText(ui.place, total > 1 && index >= 0 ? `${index + 1} of ${total}` : '');
   ui.before.disabled = !before;
   ui.after.disabled = !after;
-  ui.thoughts.classList.toggle('hidden', isJob);
+  ui.thoughts.classList.toggle('hidden', isJob || isWords);
   ui.thoughts.setAttribute('aria-pressed', String(prefs().showThinking && prefs().openThoughts));
   ui.stop.classList.toggle('hidden', !one || !isGoing(one));
 }
@@ -314,6 +317,7 @@ function change(what) {
     $('chat-view').classList.toggle('looks', !!here);
     ui.el.classList.toggle('hidden', !here);
     ui.job.classList.toggle('hidden', !here || !here.out);
+    ui.talk.show(!!here && here.kind === 'words');
     if (!here) {
       stopClock();
       ui.tell.classList.add('hidden');
@@ -366,7 +370,8 @@ export function installLookView() {
   ui.scroller = h('div.look-scroll', { tabindex: '0', role: 'region', 'aria-label': 'Output' }, ui.earlier, ui.log, ui.none);
   ui.jump = h('button.btn.jump', { type: 'button', inert: true, onclick: () => { atEnd = true; toEnd(); drawJump(); ui.scroller.focus({ preventScroll: true }); } }, icon('arrow-down', 14), 'Jump to latest');
   ui.job = h('div.look-job.hidden', h('div.look-tools', { role: 'search' }, ui.field, ui.total, ...ui.finds, h('span.grow'), ui.copy), h('div.look-frame', ui.scroller, ui.jump));
-  ui.el = h('section.hidden', { id: 'look', 'aria-label': 'What is looked at' }, bar, ui.job);
+  ui.talk = wordsView((id) => look('agent', id));
+  ui.el = h('section.hidden', { id: 'look', 'aria-label': 'What is looked at' }, bar, ui.job, ui.talk.el);
   $('transcript').before(ui.el);
 
   ui.field.addEventListener('input', searchFor);
@@ -417,6 +422,7 @@ export function installLookView() {
   on('look', change);
   on('prefs', () => looking() && drawBar());
   on('look-output', grows);
+  on('words', ({ chatId }) => looking() && looking().kind === 'words' && looking().parent.id === chatId && drawBar());
 }
 
 /** Open it, and make room when the panel lies over the page. */

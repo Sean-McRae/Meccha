@@ -870,6 +870,7 @@ mod tests {
             entries: Vec::new(),
             prompt: String::new(),
             session_dir: String::new(),
+            called: String::new(),
         };
         record.entries.push(SubagentEntry::new("text", None, "start".into(), false));
         let seen = 1;
