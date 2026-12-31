@@ -6,11 +6,12 @@ import { foxWorking } from '../brand.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { fillComposer } from '../composer.js';
-import { titleOfLine } from '../composer/lines.js';
+import { missedTerminal, titleOfLine } from '../composer/lines.js';
+import { terminalOffer } from './own-terminal.js';
 import { copyButton } from './highlight.js';
 import { markdownView } from './markdown.js';
 import { cleanOutput, workGroup } from './tools.js';
-import { actionsOf, factLists } from '../forms/facts.js';
+import { actionsOf, standsIn, typedOf } from '../forms/facts.js';
 import { factsView } from '../forms/rows.js';
 
 /** All a command said, as text. */
@@ -43,6 +44,7 @@ const closed = new WeakSet(); // finished commands whose output the person put a
 
 function shellView(msg, root) {
   let group = null;
+  let offered = false;
   const el = h('article.msg.command', { 'aria-label': 'Command' });
   return {
     el,
@@ -55,6 +57,10 @@ function shellView(msg, root) {
       const live = !msg.done;
       group.update([shellStep(msg)], { live });
       if (!live && !closed.has(msg)) group.open();
+      if (!live && !offered && missedTerminal(commandText(msg))) {
+        offered = true;
+        el.append(terminalOffer(shellStep(msg).input.command, root));
+      }
     },
     tick: (now) => group && !msg.done && group.tick(now),
   };
@@ -100,10 +106,12 @@ function pageView(msg) {
       const failed = msg.done && msg.ok === false;
       page.update(text, !msg.done);
       // Rows one can do something about stand as rows with their buttons.
-      const facts = msg.done && !failed && msg.data && (actionsOf(msg.data).length || factLists(msg.data).some((l) => l.rows.some((r) => r.actions.length)));
-      page.el.hidden = !!facts;
+      const data = msg.done && !failed ? msg.data : null;
+      const facts = standsIn(data);
+      page.el.hidden = facts;
       clear(rows);
-      if (facts) rows.append(factsView([msg.data]));
+      if (facts) rows.append(factsView([data]));
+      else if (actionsOf(data).length || typedOf(data)) rows.append(factsView([{ goal: data.goal, title: data.title, actions: data.actions, reply: data.reply }]));
       clear(note);
       if (failed) note.append(h('div.notice.danger', { role: 'alert' }, icon('circle-alert', 16), h('span', text ? 'This did not work.' : 'This did not work, and it did not say why.')));
       if (msg.done && !text && !failed) note.append(h('p.cmd-quiet', QUIET[line[0]] || 'Done.'));

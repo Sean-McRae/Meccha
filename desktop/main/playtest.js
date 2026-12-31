@@ -384,6 +384,20 @@ async function withScriptedModel(t) {
   const known = await call('engine.get', null, 'commands', { cwd: dir });
   check('the commands are known', known.ok && known.data.some((c) => (c.name || c) === 'memory'), known);
 
+  // The clearer prompt is shown first: changed, it is a draft again; sent, it is the message.
+  if (standIn) {
+    await call('createChat');
+    await call('engine.send', 'PLAY: polish this');
+    await until('chat.asks.length === 1');
+    await call('engine.answer', await get('chat.id'), await get('chat.asks[0].id'), { answers: [{ labels: ['Edit polished'] }] });
+    check('a polished prompt can be changed before it is sent', await until(`m.idle() && chat.messages.length === 0 && document.getElementById('input').value === 'PLAY: polished words'`), await get('chat'));
+    await js(`(() => { const i = document.getElementById('input'); i.value = ''; i.dispatchEvent(new Event('input')); return 1; })()`);
+    await call('engine.send', 'PLAY: polish this');
+    await until('chat.asks.length === 1');
+    await call('engine.answer', await get('chat.id'), await get('chat.asks[0].id'), { answers: [{ labels: ['Send as typed'] }] });
+    check('and what was typed can go as it is', await until(`last.done && !last.error && chat.messages[0].text === 'PLAY: polish this'`), await get('chat'));
+  }
+
   // Writing while it works.
   await call('createChat');
   await call('engine.send', 'PLAY: slow STEER');

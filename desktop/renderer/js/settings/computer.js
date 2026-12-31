@@ -1,6 +1,6 @@
 import { h } from '../ui/dom.js';
-import { section, row, segmented, choices, notice } from './kit.js';
-import { configSections, configPlace } from './config.js';
+import { section, row, choices, notice } from './kit.js';
+import { configSections, configPlace, configControl } from './config.js';
 
 // The program's names for the two settings, and for what the second can be.
 const CURSOR = 'own-cursor';
@@ -44,7 +44,7 @@ export default {
           id: CURSOR,
           label: 'Show Meccha’s cursor',
           detail: 'You see where Meccha points and clicks, as a second cursor beside yours.',
-          control: segmented({ label: 'Show Meccha’s cursor', options: [{ value: 'on', label: 'On' }, { value: 'off', label: 'Off' }], value: cursor.value, onchange: (value) => put(cursor, value, () => list[1].read()) }),
+          control: configControl(cursor, put, 'Show Meccha’s cursor'),
         })) : null,
         turns,
       ];

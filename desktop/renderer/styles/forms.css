@@ -329,6 +329,17 @@ ul.entry-list {
   gap: 6px;
 }
 
+.entry-type {
+  display: flex;
+  flex: 1 1 100%;
+  gap: 6px;
+}
+
+.entry-type > .field {
+  flex: 1;
+  height: var(--control);
+}
+
 /* ── Going back ───────────────────────────────────────────────────────── */
 
 .dialog.rewind {
@@ -337,7 +348,7 @@ ul.entry-list {
 }
 
 .points {
-  max-height: min(52vh, 440px);
+  max-height: min(100vh - 330px, 440px);
   margin: 12px -10px 0;
   overflow-y: auto;
 }
@@ -417,6 +428,13 @@ ul.entry-list {
 
 .point-diff {
   padding: 4px 10px 12px 44px;
+}
+
+.point-scope {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 14px;
 }
 
 .point-file {

@@ -19,8 +19,10 @@ import { controlOf } from './activity.js';
 import { countUse, knownCommands, loadCommands } from './composer/commands.js';
 import { installHelp } from './composer/help.js';
 import { lineKind, lineWords, placeOf } from './composer/lines.js';
+import { createEditor } from './composer/editor.js';
 import { createQueue } from './composer/queue.js';
 import { filesGiven, isLongPaste, missingMarks, withMarks, withoutMarks, withPastes } from './composer/words.js';
+import { openInTerminal } from './chat/own-terminal.js';
 import { modeChip, modelChip, nextMode } from './composer/pickers.js';
 import { openEarlier } from './composer/earlier.js';
 import { createListening, createMic, createVoiceCard } from './composer/voice-view.js';
@@ -28,6 +30,7 @@ import { createListening, createMic, createVoiceCard } from './composer/voice-vi
 let key = ''; // the draft on screen
 let input = null;
 let files = null;
+let editor = null;
 let redraw = () => {};
 
 /** The cursor at the end of the text, and the end in sight. */
@@ -126,6 +129,7 @@ const runningHere = () => engine.isRunning((currentChat() || {}).id);
 const replying = () => runningHere() && ((currentChat() || {}).messages || []).some((m) => m.role === 'assistant' && !m.done);
 const stop = () => engine.stop();
 
+let runHere = false; // the person said: here, although it wants a terminal
 let asWritten = false; // the person said: this is a message, whatever its first sign
 /** What Enter will make of what is written. With files it is always a message. */
 const lineNow = () => (asWritten || files.list().length ? { kind: 'message' } : lineKind(withoutMarks(input.value), knownCommands()));
@@ -137,10 +141,16 @@ async function submit(when = 'now') {
     return;
   }
   const at = key;
+  await editor.done(key); // what was saved in the person's editor last goes along
   await files.saved(); // a pasted picture may still be on its way to the disk
   if (key !== at || !hasContent()) return;
   const text = withoutMarks(input.value);
   const line = lineNow();
+  if (line.kind === 'shell' && line.terminal && !runHere) {
+    if (await openInTerminal(line.args, (currentChat() || {}).workspace || state.activeWorkspace) && key === at) replaceText(0, input.value.length, '');
+    return;
+  }
+  runHere = false;
   const place = placeOf(line);
   const attachments = files.list().filter((f) => f.path).map(({ path, name, kind }) => ({ path, name, kind }));
   const whole = withPastes(text, files.list());
@@ -272,6 +282,16 @@ export function installComposer() {
       redraw();
     },
   });
+  editor = createEditor({
+    read: (where) => withoutMarks(where === key ? input.value : readDraft(where).text),
+    write: (where, text, before) => {
+      if (where !== key) writeDraft(where, { text });
+      else if (withoutMarks(input.value).replace(/\n+$/, '') === before) replaceText(0, input.value.length, withMarks(text));
+      else fillComposer(text); // written in both places: this one can be had back
+    },
+    focus: focusComposer,
+    changed: () => redraw(),
+  });
   const mode = modeChip(focusComposer);
   const model = modelChip(focusComposer);
   const mic = createMic(focusComposer);
@@ -282,13 +302,14 @@ export function installComposer() {
   const queue = createQueue({ edit: (text, attachments) => fillComposer(text, attachments.length || files.list().length ? attachments : null) });
   const buttons = sendButtons();
   const attach = h('button.icon-btn', { type: 'button', dataset: { tip: 'Attach files or pictures', tipSide: 'top' }, onclick: () => runAction('composer.attach') }, icon('paperclip'));
-  const tools = h('div.composer-tools', attach, mode.el, h('span.grow'), model.el, mic.el, ...buttons.nodes);
+  const tools = h('div.composer-tools', attach, mode.el, h('span.grow'), editor.button, model.el, mic.el, ...buttons.nodes);
   // What the first sign makes of the line: a command, the shell, a lesson.
   const lineMark = h('span.line-mark');
   const lineText = h('span.line-text.truncate');
   const lineUsage = h('span.line-usage.mono');
-  const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
-  const box = h('div.composer-box', line, files.el, input, tools, listening.el);
+  const here = h('button.btn.quiet.sm.hidden', { type: 'button', onclick: () => { runHere = true; submit(); } }, 'Run it here');
+  const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), here, h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
+  const box = h('div.composer-box', line, editor.el, files.el, input, tools, listening.el);
   const hint = h('div.composer-hint', { role: 'status' });
   $('composer').append(h('div.composer-above', card.el, control.el, asks.el, queue.el), box, hint);
 
@@ -310,6 +331,7 @@ export function installComposer() {
     drawnLine = next;
     line.classList.toggle('hidden', !show);
     box.dataset.line = show ? now.kind : '';
+    here.classList.toggle('hidden', !now.terminal);
     if (!show) return;
     lineMark.replaceChildren(icon(words.icon, 14));
     lineText.textContent = words.text;
@@ -319,6 +341,7 @@ export function installComposer() {
   redraw = () => {
     buttons.draw();
     drawLine();
+    editor.draw(key, { quiet: voice.active });
     const home = !currentChat();
     $('composer').classList.toggle('at-home', home);
     box.classList.toggle('listening', voice.active);
@@ -516,6 +539,7 @@ export function installComposer() {
       focusComposer();
     },
   });
+  action({ id: 'composer.editor', title: 'Write in your editor', group: 'Chat', icon: 'external-link', keys: 'mod+shift+e', when: () => !voice.active, run: () => editor.open(key) });
   action({ id: 'composer.earlier', title: 'Search what you wrote before', group: 'Chat', icon: 'history', keys: 'mod+r', when: () => !voice.active, run: () => openEarlier(box, (text) => fillComposer(text)) });
   action({ id: 'composer.voice', title: 'Speak a message', group: 'Chat', icon: 'mic', keys: 'mod+shift+m', run: () => startVoice() });
   action({ id: 'mode.pick', title: 'Choose what Meccha may do', group: 'Chat', icon: 'hand', when: () => !voice.active, run: () => mode.open() });

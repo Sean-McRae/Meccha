@@ -15,8 +15,8 @@ import { markdownView } from '../chat/markdown.js';
 import { contextOf, helpersOf, missionOf, tokens, activityOf } from '../activity.js';
 import { helperRows, missionView } from '../panel.js';
 import { PAGES } from './pages.js';
-import { isFinal, showsFacts } from './facts.js';
 import { factsView } from './rows.js';
+import { factLists, isFinal, proofOf, standsIn } from './facts.js';
 import { runQuietly } from './run.js';
 import { openRewind } from './rewind.js';
 import { startMission } from './start-mission.js';
@@ -80,6 +80,7 @@ export function openForm(pageId, tabId) {
 
   async function press(it, button) {
     let line = it.line;
+    if (it.tab) return void go(it.tab, true);
     if (it.open) return void (close(), openPlace(it.open));
     if (it.ask) {
       const value = await promptDialog({ title: it.ask.title, placeholder: it.ask.placeholder, confirm: it.ask.confirm });
@@ -127,9 +128,15 @@ export function openForm(pageId, tabId) {
   }
 
   const listed = h('div.place-read', { 'aria-live': 'polite' });
+  let drawn = '';
   function show(res, done) {
-    const facts = res.data.filter(showsFacts);
-    if (facts.length) listed.replaceChildren(factsView(facts, { after: (r) => r.ok && mine === opened && tab.line && read() }));
+    // The end often adds nothing: what one already points at stays.
+    const now = JSON.stringify([res.ok, res.markdown.trim(), res.data]);
+    if (now === drawn && listed.childElementCount && res.data.length) return;
+    drawn = now;
+    const mission = tab.top === 'mission' && res.data.find((d) => Array.isArray(d.criteria));
+    const facts = mission ? [proofOf(mission)] : res.markdown.trim() ? res.data.filter(standsIn) : res.data;
+    if (mission || (facts.length && factLists(facts[0]).length)) listed.replaceChildren(factsView(facts, { whole: false, after: (r) => r.ok && mine === opened && tab.line && read() }));
     else if (res.markdown.trim()) {
       const view = markdownView();
       view.update(res.markdown, !done);
@@ -152,6 +159,7 @@ export function openForm(pageId, tabId) {
   function go(id, focus = false) {
     tab = page.tabs.find((t) => t.id === id) || page.tabs[0];
     round += 1;
+    drawn = '';
     clear(listed);
     for (const button of strip.children) {
       const here = button.dataset.tab === tab.id;

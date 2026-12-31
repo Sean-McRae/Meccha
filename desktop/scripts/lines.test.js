@@ -86,3 +86,11 @@ test('a bare "/" offers what this person uses, then what most do', async () => {
   assert.equal(oftenUsed(commandList([{ name: 'one' }, { name: 'two' }])).length, 2, 'an unknown list is shown as it is');
   assert.deepEqual(['/rewind', '/release-notes 2.1', '/constructor'].map(titleOfLine), ['Go back', 'Release notes', 'Constructor']);
 });
+
+test('a program that fills a terminal is known by its name, or by what it says without one', async () => {
+  const { needsTerminal, missedTerminal, lineKind, lineWords } = await import('../renderer/js/composer/lines.js');
+  for (const line of ['vim a.txt', 'FOO=1 nvim', 'cd src && htop', '/usr/bin/nano x', 'ssh host', 'ssh -p 22 host', 'python', 'sudo top']) assert.ok(needsTerminal(line), line);
+  for (const line of ['npm test', 'git log | less', 'ssh host ls', 'python x.py', 'echo 1 | python', 'top -b -n1', 'vim --version', 'echo vim', '']) assert.ok(!needsTerminal(line), line);
+  assert.ok(missedTerminal('the input device is not a TTY') && missedTerminal('Error opening terminal: unknown.') && !missedTerminal('12 tests passed'));
+  assert.match(lineWords(lineKind('!vim a.txt'), 'atlas').text, /Enter opens it there, in atlas/);
+});

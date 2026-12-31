@@ -518,6 +518,29 @@ function set({ chat, mode, model, effort }) {
 
 const lists = new Map(); // folder -> { at, answer }: the commands, for the home screen
 
+/** A line that a `got` answers; null when none came in time. */
+async function got(s, line) {
+  runs += 1;
+  const id = `g${runs}`;
+  const event = await new Promise((resolve) => {
+    s.gets.set(id, resolve);
+    setTimeout(resolve, timing.answer, null).unref();
+    write(s, { ...line, id });
+  });
+  s.gets.delete(id);
+  return event;
+}
+
+/** Bring a window forward that Meccha works in. Only a click of the person asks for it. */
+async function showWindow({ chat, window }) {
+  const s = running(chat);
+  if (!s) return { ok: false, ...NOT_RUNNING };
+  const named = Number.isSafeInteger(window) ? window : text(window, 200);
+  if (!s.full || !named) return { ok: false, error: 'This window cannot be shown from here.' };
+  const event = await got(s, { type: 'show_window', window: named });
+  return event && !event.error ? { ok: true } : { ok: false, error: event ? text(event.error, 1000) : 'Meccha gave no answer.' };
+}
+
 async function get({ chat, cwd, what, agent }) {
   if (!['commands', 'state', 'models', 'agent'].includes(what)) return { ok: false, error: 'Meccha does not know this.' };
   let s = running(chat);
@@ -535,14 +558,7 @@ async function get({ chat, cwd, what, agent }) {
     if (own) close(s, 'idle');
     return { ok: false, error: 'This version of the Meccha program cannot say.' };
   }
-  runs += 1;
-  const id = `g${runs}`;
-  const event = await new Promise((resolve) => {
-    s.gets.set(id, resolve);
-    setTimeout(resolve, timing.answer, null).unref();
-    write(s, { type: 'get', id, what, ...(what === 'agent' ? { agent_id: text(agent, 200) } : {}) });
-  });
-  s.gets.delete(id);
+  const event = await got(s, { type: 'get', what, ...(what === 'agent' ? { agent_id: text(agent, 200) } : {}) });
   if (own) close(s, 'idle');
   if (!event || event.error) return { ok: false, error: event ? text(event.error, 1000) : 'Meccha gave no answer.' };
   const result = { ok: true, data: event.value };
@@ -594,6 +610,7 @@ function installChat() {
   handle('live:get', get);
   handle('live:unqueue', simple(({ id }) => ({ type: 'unqueue', id: text(id, 100) })));
   handle('live:stopTask', simple(({ id }) => ({ type: 'stop', task_id: text(id, 200) })));
+  handle('live:showWindow', showWindow);
   handle('live:refresh', ({ cwd, except }) => {
     refresh(typeof cwd === 'string' && cwd ? cwd : null, chatId(except) || null);
     return { ok: true };

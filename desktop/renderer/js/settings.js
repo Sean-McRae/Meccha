@@ -24,7 +24,13 @@ import capabilities from './settings/capabilities.js';
 import keyboard from './settings/keyboard.js';
 import about from './settings/about.js';
 
-const PAGES = [general, appearance, model, permissions, work, computer, memory, capabilities, security, voice, keyboard, checkup, about];
+const GROUPS = [
+  ['Meccha', [model, work, memory, capabilities]],
+  ['What it may do', [permissions, computer, security]],
+  ['This app', [general, appearance, voice, keyboard]],
+  ['Help', [checkup, about]],
+];
+const PAGES = GROUPS.flatMap(([, pages]) => pages);
 const pageOf = (id) => PAGES.find((p) => p.id === id);
 
 let opened = null; // { go } while the dialog is open
@@ -101,11 +107,12 @@ export function openSettings(pageId, setting = '') {
       }
       return;
     }
-    for (const p of PAGES) {
+    const entry = (p) => {
       const here = !!page && p.id === page.id;
       const news = p.id === 'about' && ['available', 'ready'].includes(update.status);
-      nav.append(h('button.nav-item', { type: 'button', 'aria-current': here ? 'page' : null, tabindex: here ? '0' : '-1', dataset: { page: p.id }, onclick: () => { go(p.id); current().focus(); } }, icon(p.icon), h('span.truncate', p.title), news ? h('span.nav-dot', { 'aria-label': 'An update is waiting' }) : null));
-    }
+      return h('button.nav-item', { type: 'button', 'aria-current': here ? 'page' : null, tabindex: here ? '0' : '-1', dataset: { page: p.id }, onclick: () => { go(p.id); current().focus(); } }, icon(p.icon), h('span.truncate', p.title), news ? h('span.nav-dot', { 'aria-label': 'An update is waiting' }) : null);
+    };
+    nav.append(...GROUPS.map(([name, pages], i) => h('div.nav-group', { role: 'group', 'aria-labelledby': `nav-group-${i}` }, h('h3', { id: `nav-group-${i}` }, name), pages.map(entry))));
   }
   const current = () => nav.querySelector('[aria-current]') || search;
 

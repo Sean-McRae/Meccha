@@ -165,6 +165,7 @@ jobs:
           retention-days: 7
       - name: Test the app
         if: needs.meta.outputs.tag == ''
+        timeout-minutes: 10
         working-directory: desktop
         shell: bash
         run: |

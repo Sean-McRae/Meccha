@@ -5,7 +5,7 @@ import { showMenu } from '../ui/menu.js';
 import { confirmDialog } from '../ui/dialog.js';
 import { ago } from '../composer/words.js';
 import { markdownView } from '../chat/markdown.js';
-import { actionsOf, factLists, isFinal } from './facts.js';
+import { actionsOf, factLists, isFinal, typedOf } from './facts.js';
 import { runQuietly } from './run.js';
 
 const when = (at) => {
@@ -24,11 +24,37 @@ function buttons(actions, press, name) {
   return [...actions.slice(0, most).map((a) => h('button.btn.sm', { type: 'button', 'aria-label': `${a.label}: ${name}`, onclick: (ev) => press(a, ev.currentTarget) }, a.label)), other];
 }
 
+/** A button that becomes a field: what is typed ends its line. */
+function typedButton({ label, line }, press, name) {
+  const open = h('button.btn.sm', { type: 'button', 'aria-label': `${label}: ${name}`, onclick: () => {
+    const field = h('input.field', { type: 'text', dir: 'auto', autocomplete: 'off', 'aria-label': `${label}: ${name}` });
+    const send = h('button.btn.sm', { type: 'submit' }, 'Send');
+    const form = h('form.entry-type', { onsubmit: async (ev) => {
+      ev.preventDefault();
+      const words = field.value.replace(/\s+/g, ' ').trim();
+      const res = words && (await press({ label, line: line + words }, send));
+      if (!res || !res.ok || !form.isConnected) return;
+      form.replaceWith(open);
+      open.focus();
+    } }, field, send);
+    form.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      form.replaceWith(open);
+      open.focus();
+    });
+    open.replaceWith(form);
+    field.focus();
+  } }, label);
+  return open;
+}
+
 /**
  * factsView([data…], { after }) → a node. A button runs its line and says at
  * its row what came of it; after(result, action) may read everything again.
  */
-export function factsView(list, { after = () => {}, run = runQuietly } = {}) {
+export function factsView(list, { after = () => {}, run = runQuietly, whole: withWhole = true } = {}) {
   const el = h('div.entries');
   const presser = (name, note, page) => async (action, button) => {
     if (button.getAttribute('aria-expanded') === 'true') {
@@ -46,31 +72,36 @@ export function factsView(list, { after = () => {}, run = runQuietly } = {}) {
     if (res.ok && page && /\n\s*\S/.test(res.markdown)) {
       const view = markdownView();
       view.update(res.markdown, false);
-      page.replaceChildren(view.el);
+      // A thread that is opened can be answered where it stands.
+      const about = res.data && res.data.find((d) => actionsOf(d).length || typedOf(d));
+      page.replaceChildren(view.el, ...(about ? [factsView([{ actions: about.actions, reply: about.reply }], { after, run })] : []));
       note.textContent = '';
       if (button.isConnected) button.setAttribute('aria-expanded', 'true');
-      return;
+      return res;
     }
     const said = res.markdown.replace(/^[#>*\s-]+/, '').split('\n')[0].replace(/[*`\\]/g, '');
     note.classList.toggle('bad', !res.ok);
     note.textContent = said || (res.ok ? 'Done' : 'This did not work.');
     after(res, action);
+    return res;
   };
   for (const data of list) {
-    const whole = actionsOf(data);
+    const whole = withWhole ? actionsOf(data) : [];
+    const type = withWhole ? typedOf(data) : null;
     const lists = factLists(data);
-    for (const { heading, rows } of lists) {
+    for (const { key, heading, rows } of lists) {
       el.append(
         h(
           'section.entry-list',
-          heading && lists.length > 1 ? h('h3', heading) : null,
+          heading && (lists.length > 1 || key === 'proof') ? h('h3', heading) : null,
           h(
             'ul',
             rows.map((row) => {
               const note = h('p.entry-note', { role: 'status' });
               const page = h('div.entry-page');
-              const own = row.actions.length ? h('div.entry-do', buttons(row.actions, presser(row.title, note, page), row.title)) : null;
-              const small = row.actions.length === 1; // stands at the end of its row
+              const press = presser(row.title, note, page);
+              const own = row.actions.length || row.type ? h('div.entry-do', buttons(row.actions, press, row.title), row.type ? typedButton(row.type, press, row.title) : null) : null;
+              const small = row.actions.length === 1 && !row.type; // stands at the end of its row
               return h(
                 'li.entry',
                 h('div.entry-words', h('div.entry-name', h(row.code ? 'code.selectable' : 'span.selectable', { dir: 'auto' }, row.title), row.current ? h('span.badge', 'In use') : null), row.detail ? h('p.entry-more.selectable', { dir: 'auto' }, row.detail) : null, note),
@@ -83,9 +114,10 @@ export function factsView(list, { after = () => {}, run = runQuietly } = {}) {
         )
       );
     }
-    if (whole.length) {
+    if (whole.length || type) {
       const note = h('p.entry-note', { role: 'status' });
-      el.append(h('div.entry-whole', buttons(whole, presser(String(data.goal || data.title || 'this'), note), 'this'), note));
+      const press = presser(String(data.goal || data.title || 'this'), note);
+      el.append(h('div.entry-whole', buttons(whole, press, 'this'), type ? typedButton(type, press, 'this') : null, note));
     }
   }
   return el;

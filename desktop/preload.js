@@ -45,6 +45,10 @@ contextBridge.exposeInMainWorld('meccha', {
   openFile: call('files:open'),
   showItem: call('app:showItem'),
   gitInfo: call('git:info'),
+  draftEdit: call('draft:edit'),
+  draftDone: call('draft:done'),
+  onDraftSaved: on('draft:saved'),
+  terminalOpen: call('terminal:open'),
 
   // Saved state
   storeLoad: call('store:load'),
@@ -81,6 +85,7 @@ contextBridge.exposeInMainWorld('meccha', {
   liveSet: call('live:set'),
   liveGet: call('live:get'),
   liveStopTask: call('live:stopTask'),
+  liveShowWindow: call('live:showWindow'),
   liveClose: call('live:close'),
   liveRefresh: call('live:refresh'),
   onLiveEvent: on('live:event'),

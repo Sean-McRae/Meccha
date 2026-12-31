@@ -83,8 +83,13 @@ module.exports = [
   } }),
   settings('computer-turns', 'computer', { async act({ js, wait, shot }) {
     await js(`[...document.querySelectorAll('.choice input')].find((i) => i.value === 'when I am idle').click(); 1`);
-    await js(`document.querySelector('.segmented [aria-checked="false"]').click(); 1`);
+    await js(`document.querySelector('.settings-page .switch').click(); 1`);
     await wait(400);
+    await shot();
+  } }),
+  settings('permissions-hold', 'permissions', { async act({ js, wait, shot }) {
+    await js(`window.__meccha.runAction('settings.open', 'permissions', 'hold-back'); 1`);
+    await wait(500);
     await shot();
   } }),
   settings('computer-old', 'computer', { commands: { '/config': { markdown: '', data: { kind: 'config', settings: [] } } } }),

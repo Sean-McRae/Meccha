@@ -11,15 +11,13 @@
 //           that has a button for it
 //
 // `words` are what a person may look for instead of the command's name.
-// `planned`: the target is not built yet; until then the command replies.
 
-const form = (kind) => (target, words = '', more = {}) => ({ form: kind, target, words, ...more });
+const form = (kind) => (target, words = '') => ({ form: kind, target, words });
 const screen = form('screen');
 const panel = form('panel');
 const menu = form('menu');
 const turn = (words = '') => ({ form: 'turn', target: '', words });
 const reply = (words = '', at = '') => ({ form: 'reply', target: '', words, ...(at && { at }) });
-const planned = { planned: true };
 
 export const FORMS = {
   // Start
@@ -192,6 +190,5 @@ export function formOf(line) {
   const sub = args.length ? `${command} ${args[0].toLowerCase()}` : '';
   const name = Object.hasOwn(FORMS, sub) ? sub : Object.hasOwn(FORMS, command) ? command : '';
   if (!name) return null;
-  const found = { name, rest: args.slice(name === sub ? 1 : 0).join(' '), ...FORMS[name] };
-  return found.planned ? { ...found, form: 'reply', target: '' } : found;
+  return { name, rest: args.slice(name === sub ? 1 : 0).join(' '), ...FORMS[name] };
 }

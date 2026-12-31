@@ -425,6 +425,58 @@ module.exports = [
     },
   },
   {
+    // A long draft goes to the person's editor, and comes back with every save there.
+    name: 'live-editor',
+    state: withChat(fixedDates),
+    sessions,
+    saved: 'Look at the importer again.\n\nThe harbour in Lisbon sends plain dates, the one in Oslo sends times. Read both, and tell me which rows were a day early.',
+    async run(s) {
+      await s.wait(300);
+      await must(s, 'document.querySelector(\'[data-tip="Write in your editor"]\').classList.contains("hidden")', 'A short draft needs no editor');
+      await s.js(`(() => { const i = document.getElementById('input'); i.focus(); document.execCommand('insertText', false, ${JSON.stringify(Array.from({ length: 11 }, (_, i) => `Point ${i + 1}: look at the rows of March ${i + 1}`).join('\n'))}); })()`);
+      await s.wait(100);
+      await s.shot('1-long');
+      await s.js('document.querySelector(\'[data-tip="Write in your editor"]\').click()');
+      await s.waitFor('document.getElementById("input").value.startsWith("Look at the importer again.")', 3000);
+      await must(s, '!document.querySelector(".composer-line.editing").classList.contains("hidden")', 'It should say where the draft is open');
+      await s.shot('2-saved');
+      await s.js('[...document.querySelectorAll(".composer-line.editing .btn")].pop().click()');
+      await s.wait(100);
+      await must(s, 'document.querySelector(".composer-line.editing").classList.contains("hidden") && document.activeElement.id === "input"', 'Done should bring it back');
+    },
+  },
+  {
+    // A program that fills a terminal is opened in one, and says so before.
+    name: 'live-own-terminal',
+    state: withChat([{ role: 'command', id: 'c1', line: '!git rebase -i HEAD~3', markdown: '```text\nerror: Terminal is dumb, but EDITOR unset\n```', done: true, ok: false, at: 1772442000000, endedAt: 1772442000400 }]),
+    sessions,
+    async run(s) {
+      await s.wait(300);
+      await must(s, 'document.querySelector(".msg.command .notice").textContent.includes("needs a terminal of its own")', 'The output should lead to a terminal');
+      await s.type('!vim notes.md');
+      await s.wait(100);
+      await must(s, 'document.querySelector(".composer-line .line-text").textContent.startsWith("Needs a terminal of its own")', 'It should say so before Enter');
+      await s.shot();
+      const before = await s.js('window.__meccha.currentChat().messages.length');
+      await s.key('Enter');
+      await s.wait(200);
+      await must(s, `document.getElementById('input').value === '' && window.__meccha.currentChat().messages.length === ${before}`, 'Enter should open the terminal and leave the chat alone');
+    },
+  },
+  {
+    // "Ask me" for the clearer prompt: send it, change it, or send what was typed.
+    name: 'live-polish',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      await s.wait(300);
+      await give(s, { asks: [ask({ id: 'p1', kind: 'question', title: 'Polished prompt', text: 'Find every booking that the importer stored a day early in March, list them with the harbour they came from, and correct them. Keep the original date in the notes.', questions: [{ header: '', question: 'Send the polished prompt?', other: false, options: [{ label: 'Send polished' }, { label: 'Edit polished', description: 'open it in the message box' }, { label: 'Send as typed' }] }] })] });
+      await s.wait(300);
+      await must(s, 'document.querySelectorAll(".ask-option").length === 3 && document.querySelector(".ask-body").textContent.includes("Keep the original date")', 'The whole prompt and three answers');
+      await s.shot();
+    },
+  },
+  {
     name: 'live-waiting',
     state: withChat(fixedDates),
     sessions,

@@ -4,6 +4,7 @@
 import { state, prefs, appInfo, currentChat, setPref, persist } from './state.js';
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
+import { needsCount } from './activity.js';
 import { isRunning } from './chat/engine.js';
 import { sessionsIn, refreshSessions } from './sessions.js';
 import { update, advanceUpdate } from './updates.js';
@@ -194,10 +195,10 @@ function draw() {
   const currentId = chat ? chat.id : null;
   model = listModel({ workspaces: state.workspaces, chats: state.chats, sessionsIn, hidden: hiddenSessions(), limits, currentId: chat && chat.id });
 
-  const waits = Object.values(state.chats).reduce((n, c) => n + (c.asks || []).length, 0);
+  const waits = needsCount(Object.values(state.chats));
   ui.needs.classList.toggle('hidden', !waits);
   ui.needs.lastChild.textContent = waits;
-  ui.needs.setAttribute('aria-label', `Needs you: ${waits} ${waits === 1 ? 'question' : 'questions'}`);
+  ui.needs.setAttribute('aria-label', `Needs you: ${waits} ${waits === 1 ? 'thing' : 'things'}`);
   ui.pinned.classList.toggle('hidden', !model.pinned.length);
   arrange(ui.pinnedRows, model.pinned.map((e) => rowFor(e, currentId, now)));
   arrange(ui.folders, model.folders.map((part) => drawFolder(part, currentId, now)));
