@@ -1136,6 +1136,142 @@ impl Talks {
     }
 }
 
+// ── Real sound ──────────────────────────────────────────────────────────
+
+/// What the made-up loudspeaker plays from now on, and when: milliseconds
+/// since 1970 of its first sample, and how loud each hundredth of a second is.
+struct Recording {
+    done: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<(f64, Vec<f32>)>,
+}
+
+fn since_1970() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0
+}
+
+impl Recording {
+    fn start() -> Recording {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let end = done.clone();
+        let thread = std::thread::spawn(move || {
+            let mut ears = meccha_ears::open(&meccha_ears::Target::Everything).unwrap();
+            let (mut sound, mut began) = (Vec::new(), f64::MAX);
+            while !end.load(Ordering::SeqCst) {
+                sound.extend(ears.read().unwrap());
+                // The read that waited least tells best when it began.
+                began = began.min(since_1970() - sound.len() as f64 / 2.0 / f64::from(meccha_ears::RATE) * 1000.0);
+            }
+            let part = meccha_ears::RATE as usize / 100 * 2;
+            (began, sound.chunks_exact(part).map(|p| (p.iter().map(|s| s * s).sum::<f32>() / part as f32).sqrt()).collect())
+        });
+        Recording { done, thread }
+    }
+
+    fn end(self) -> (f64, Vec<f32>) {
+        self.done.store(true, Ordering::SeqCst);
+        self.thread.join().unwrap()
+    }
+}
+
+/// From the last sound of a question to the first sound of its answer, on a
+/// made-up loudspeaker and microphone. The model answers at once: what is
+/// measured is Meccha's own share of the wait, and where it goes. Only where
+/// `MECCHA_VOICE_TEST` names that microphone, which has to be the system's
+/// default (`.github/workflows/ears.yml`); no other is ever opened.
+#[test]
+fn a_spoken_question_is_answered_aloud_soon() {
+    let (Ok(wanted), Ok(speech)) = (std::env::var("MECCHA_VOICE_TEST"), std::env::var("MECCHA_TALK_SPEECH")) else { return println!("not run: MECCHA_VOICE_TEST is not set") };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let voice = meccha_voice::Voice::new();
+    assert_eq!(voice.readiness(), meccha_voice::Readiness::Ready, "whole_way.rs has fetched the speech model");
+    let found = runtime.block_on(voice.microphones()).unwrap();
+    let ours = found.iter().find(|m| m.is_default).expect("a default microphone");
+    assert!(!wanted.trim().is_empty() && (ours.name.contains(&wanted) || ours.id.contains(&wanted)), "the default is not the made-up microphone: {found:?}");
+
+    let mut questions: Vec<std::path::PathBuf> = std::fs::read_dir(speech).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "wav")).collect();
+    questions.sort();
+    assert!(!questions.is_empty());
+    let (url, _) = model(vec![text("It is done. Nothing else has changed.")]);
+    let folders = folders(&url);
+    let marks = folders.config.path().join("marks");
+    let mut live = Live::with(&folders, &[], &[("MECCHA_PACE", marks.to_str().unwrap())]);
+    let recording = Recording::start();
+    live.send(json!({"type": "talk", "id": "t1", "do": "start", "hands": "free"}));
+    let mut talk = Talks(live);
+    talk.0.until(|e| e["type"] == "talk" && (e["event"]["state"] == "listening" || e["event"]["type"] == "error"));
+    // The voice of the system loads beside it.
+    std::thread::sleep(Duration::from_secs(4));
+    let mut heard = Vec::new();
+    for question in &questions {
+        let mut player = if cfg!(windows) {
+            Command::new("powershell").args(["-NoProfile", "-Command", &format!("(New-Object Media.SoundPlayer '{}').PlaySync()", question.display())]).spawn().unwrap()
+        } else {
+            Command::new("paplay").arg(question).spawn().unwrap()
+        };
+        heard.push(talk.of("said")["text"].as_str().unwrap().to_string());
+        // Both sentences to their end.
+        talk.of("spoken");
+        talk.of("spoken");
+        player.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(2500));
+    }
+    let said = talk.all("said").len();
+    talk.end();
+    let (began, loud) = recording.end();
+    let marks: Vec<(f64, String)> = std::fs::read_to_string(&marks)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once('\t').map(|(at, what)| (at.parse().unwrap(), what.to_string())))
+        .collect();
+    println!("heard: {heard:#?}");
+    assert_eq!(said, questions.len(), "its own voice is no message: {:?}", talk.all("said"));
+
+    let is_loud = |at: usize| loud.get(at).is_some_and(|l| *l > 0.004);
+    let mut rows = Vec::new();
+    let mut from = 0;
+    for _ in &questions {
+        let after = |what: &str, from: usize| from + marks[from..].iter().position(|m| m.1 == what).unwrap_or_else(|| panic!("no {what} after line {from}: {marks:?}"));
+        // Its own voice is speech as well, but makes no message.
+        let message = after("a message", from);
+        let before = |what: &str| marks[..message].iter().rfind(|m| m.1 == what).unwrap().0;
+        let sent = after("sent", message);
+        let words = after("words", sent);
+        let to_say = after("to say", words);
+        let sounds = after("sounds", to_say);
+        let row = [before("speech over"), before("understood"), marks[sent].0, marks[words].0, marks[to_say].0, marks[sounds].0];
+        let from_there = ((row[5] - began) / 10.0) as usize;
+        let first = (from_there..loud.len()).find(|at| is_loud(*at)).expect("the answer sounds");
+        let last = (0..first).rev().skip_while(|at| *at + 5 > first).find(|at| is_loud(*at)).expect("the question sounded");
+        let (asked, answered) = (began + last as f64 * 10.0 + 10.0, began + first as f64 * 10.0);
+        from = sounds;
+        let mut all = vec![asked];
+        all.extend(row);
+        all.push(answered);
+        rows.push(all);
+    }
+    let mut table = String::from("| what | typical ms | worst ms |\n|---|---|---|\n");
+    let mut line = |what: &str, from: usize, to: usize| {
+        let mut all: Vec<f64> = rows.iter().map(|r| r[to] - r[from]).collect();
+        all.sort_by(f64::total_cmp);
+        table += &format!("| {what} | {:.0} | {:.0} |\n", all[all.len() / 2], all[all.len() - 1]);
+        all[all.len() / 2]
+    };
+    line("the last sound until the detector's last speech", 0, 1);
+    line("until it counts as the end, with the words", 1, 2);
+    line("until the request goes out", 2, 3);
+    line("until the first words of the answer (a model that answers at once)", 3, 4);
+    line("until the first sentence is whole", 4, 5);
+    line("until its sound is made", 5, 6);
+    line("until it is heard", 6, 7);
+    let whole = line("**from the end of the question to the answer**", 0, 7);
+    println!("{table}");
+    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
+        writeln!(file, "### A spoken question, {}\n\n{table}", std::env::consts::OS).unwrap();
+    }
+    assert!(whole < 10_000.0);
+}
+
 #[test]
 fn a_talk_goes_back_and_forth_and_the_person_may_cut_in() {
     let story = "There are three files in the folder. The first one holds the names of all the lamps that were ever sold in the shop on the corner with the year in which each of them was made and the price it had on its first day and the name of the person who took it home and what they said about it a year later. The second one is a list. And the third one is empty.";

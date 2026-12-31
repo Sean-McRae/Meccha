@@ -3,6 +3,7 @@
 
 use super::{lock, own, Do, Hands, News, Port, Remark, HEARD, REMARKS};
 use crate::dictate;
+use crate::pace;
 use crate::voice::aloud::{markdown::Reading, Sentence};
 use crate::voice::talk::hears::{self, Heard};
 use crate::voice::talk::mouth::{Mouth, System};
@@ -236,7 +237,11 @@ impl Talk<'_> {
             Some(Event::Notice(notice)) => {
                 self.port.tell(json!({"type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone())}));
             }
-            Some(Event::Said(said, began)) => self.said(&said.text, began).await,
+            Some(Event::Said(said, began)) => {
+                pace::mark_at("speech over", began + said.recorded);
+                pace::mark("understood");
+                self.said(&said.text, began).await;
+            }
             Some(Event::Final(said)) => {
                 let began = self.since.unwrap_or_else(Instant::now);
                 let text = if said.text.trim().is_empty() { self.live.clone() } else { said.text };
@@ -309,6 +314,7 @@ impl Talk<'_> {
         self.messages += 1;
         let id = format!("said-{}-{}", uuid::Uuid::new_v4().simple(), self.messages);
         self.port.tell(json!({"type": "said", "message": id, "text": words}));
+        pace::mark("a message");
         super::spoke(words);
         self.port.send(&id, words);
     }
@@ -320,6 +326,7 @@ impl Talk<'_> {
             return;
         }
         self.count += 1;
+        pace::mark("to say");
         let line = Line { n: self.count, text, language: language.to_string(), whose };
         if !self.held {
             self.says.say(line.n, &line.text, &line.language);
@@ -379,6 +386,7 @@ impl Talk<'_> {
         match told {
             Told::Begins(n) => {
                 let Some(at) = self.place(n) else { return };
+                pace::mark("sounds");
                 self.sounds = Some(n);
                 self.cut = None;
                 own::begins(&self.line[at].text);
@@ -441,6 +449,9 @@ impl Talk<'_> {
         match new {
             News::Do(what) => self.do_it(what).await,
             News::Text(text) => {
+                if !self.writes {
+                    pace::mark("words");
+                }
                 self.writes = true;
                 let sentences = self.reading.more(&text);
                 self.reply(sentences);
