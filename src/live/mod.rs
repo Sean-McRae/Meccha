@@ -203,11 +203,7 @@ fn heard(line: &str) {
     let text = |key: &str| said[key].as_str().unwrap_or("");
     let kind = text("type");
     // Whoever sends one of these is there.
-<<<<<<< HEAD
-    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "talk" | "typing" | "set" | "stop" | "show_window") {
-=======
-    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "typing" | "set" | "stop" | "tell" | "show_window") {
->>>>>>> one-window
+    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "talk" | "typing" | "set" | "stop" | "tell" | "show_window") {
         crate::presence::note_key();
     }
     // What was being written is here now.
