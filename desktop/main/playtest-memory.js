@@ -105,6 +105,31 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   check('one of them is kept for good', await holds('v.model?.nodes.length === 1') && /Kept for good/.test(await said()), await said());
   await close();
 
+  // ── What came by itself since yesterday, by keys ──
+  await answer('/memory play 8');
+  await open();
+  check('what is new since yesterday is counted', await holds('el.querySelector(".mem-new")?.textContent.includes("3 new")'), await shown('el.querySelector(".mem-filters").textContent'));
+  await js(`document.querySelector('.mem-new').focus(); 1`);
+  await key('Enter');
+  check('and stands there in one glance, the merged one with both wordings', await holds('el.querySelectorAll(".mem-fresh").length === 3 && /Also said: Use metres/.test(el.querySelector(".mem-card").textContent)'));
+  await shot('memory-9-new');
+  await tabTo('Forget: Berta');
+  await key('Enter');
+  check('one is forgotten there, and the glance stays', await holds('el.querySelectorAll(".mem-fresh").length === 2'), await said());
+  await js(`[...document.querySelectorAll('.toast button')].filter((b) => b.textContent.startsWith('Undo')).pop()?.click(); 1`);
+  check('with a way back', await holds('el.querySelectorAll(".mem-fresh").length === 3'), await said());
+  await tabTo('Change: Anything');
+  await key('Enter');
+  await wait(300);
+  await type(' and polite');
+  await key('Enter', process.platform === 'darwin' ? ['meta'] : ['control']);
+  check('one is changed there', await holds('/ and polite/.test(el.querySelector(".mem-card").textContent)'), await said());
+  await press('Take apart');
+  check('the merged one is taken apart there', await holds('el.querySelectorAll(".mem-fresh").length === 2'), await said());
+  await key('Escape');
+  check('Escape closes the glance, not the memory', await holds('el.querySelector(".mem-card").hidden && !!v.model'));
+  await close();
+
   // ── Hundreds ──
   // The view opens as it was left, and that was the list.
   await open();

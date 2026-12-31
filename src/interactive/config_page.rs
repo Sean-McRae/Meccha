@@ -60,6 +60,7 @@ enum What {
     Agents,
     Methods,
     Recheck,
+    Tidy,
     Memory,
     OwnCursor,
     SharedMouse,
@@ -185,6 +186,7 @@ const SETTINGS: &[Setting] = &[
     Setting { section: "Notices", label: "On the desktop too", what: What::Desktop, saved: Saved::Settings(&["notify", "desktop"]), options: OFF_ON, opens: None, about: "Also as a notification of your system" },
     Setting { section: "Notices", label: "Window title", what: What::Title, saved: Saved::Settings(&["terminal", "title"]), options: ON_OFF, opens: None, about: "Show in the title of the terminal's window what Meccha is doing" },
     Setting { section: "Memory", label: "Keep what worked", what: What::Methods, saved: Saved::Settings(&["memory", "keepMethods"]), options: ON_OFF, opens: None, about: "When a check proves a result, note the steps for similar work, on this machine only" },
+    Setting { section: "Memory", label: "Remember what you say", what: What::Tidy, saved: Saved::Settings(&["memory", "tidy"]), options: ON_OFF, opens: None, about: "While you are quiet, keep what goes on holding of what you wrote, and make one of what is there twice" },
     Setting { section: "Memory", label: "Recheck notes", what: What::Recheck, saved: Saved::Settings(&["memory", "verifyWhenIdle"]), options: ON_OFF, opens: None, about: "While idle in the background, check notes that became doubtful" },
     Setting { section: "Memory", label: "Memory", what: What::Memory, saved: Saved::ByCommand, options: &[], opens: Some(("/memory", true)), about: "What Meccha remembers: read it, change it, forget it" },
 ];
@@ -288,6 +290,7 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Desktop => json!(supervise::notify_prefs(agent).desktop.unwrap_or(false)),
         What::Title => json!(settings.terminal.title.unwrap_or(true)),
         What::Methods => json!(settings.memory.limits().keep_methods),
+        What::Tidy => json!(settings.memory.tidy != Some(false)),
         What::Recheck => json!(settings.memory.limits().verify_when_idle),
         What::OwnCursor => json!(crate::tools::computer::own_cursor(&agent.runtime.app_config)),
         What::SharedMouse => json!(crate::tools::computer::shared_mouse(&agent.runtime.app_config)),
@@ -375,6 +378,7 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Desktop => settings.notify.desktop = value.as_bool(),
         What::Title => settings.terminal.title = value.as_bool(),
         What::Methods => settings.memory.keep_methods = value.as_bool(),
+        What::Tidy => settings.memory.tidy = value.as_bool(),
         What::Recheck => settings.memory.verify_when_idle = value.as_bool(),
         _ => {}
     }

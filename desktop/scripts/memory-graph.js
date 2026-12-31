@@ -108,9 +108,23 @@ const places = () => web({
   links: [['E1', 'leads to', 'E2'], ['E2', 'leads to', 'E3'], ['E3', 'leads to', 'E4'], ['E6', 'part of', 'E3'], ['E7', 'part of', 'E2'], ['E8', 'part of', 'E1'], ['E11', 'supports', 'E10'], ['E12', 'leads to', 'E5'], ['E9', 'speaks against', 'E12'], ['E13', 'rests on', 'E12'], ['E14', 'rests on', 'E13'], ['E15', 'leads to', 'E5'], ['E8', 'part of', 'E15'], ['E16', 'rests on', 'E3'], ['E17', 'speaks against', 'E16'], ['E18', 'part of', 'E2'], ['E19', 'rests on', 'E16'], ['E20', 'leads to', 'E4']],
 });
 
+/** What came by itself since yesterday: two things that were said, and one that was there twice. */
+function withNew(web, now = Date.now()) {
+  const ago = (hours) => new Date(now - hours * 3600e3).toISOString();
+  const said = (id, text, reach, hours, more = {}) => ({ id, kind: 'told', text, about: more.about, reach, folder: 'f1', trust: 'person', created: ago(hours), updated: ago(hours), used: 0, can: ['change', 'move', 'forget', 'link', ...(more.drawn ? ['apart'] : [])], ...more });
+  web.nodes.push(
+    said('new-1', 'Anything for my customers has to be in French.', 'everywhere', 2, { about: 'customers.language' }),
+    said('new-2', 'Berta is our name for the big pump in the cellar, number P-7731.', 'folder', 3, { about: 'pump.name' }),
+    said('new-3', 'I always want metric units', 'everywhere', 900, { about: 'units', drawn: [{ text: 'Use metres and kilograms, please, never feet and pounds', at: ago(400), on: ago(1), how: 'same', seen_in: [] }] }),
+  );
+  web.do = { ...web.do, apart: '/memory apart {id}' };
+  return web;
+}
+
 /** A memory that can be worked with: what the program's memory commands do and answer, in short. */
 function mind(count) {
-  const long = graph(count);
+  // Eight: the five, and three that came by themselves.
+  const long = count === 8 ? withNew(graph(5)) : graph(count);
   const webs = [brain(), places()];
   const chat = { kind: 'memory_graph', scope: 'chat', session: 'mock-0001', nodes: [{ id: 'c1', kind: 'rule', text: 'In this chat, change nothing under src/api', reach: 'chat', trust: 'person', can: ['forget', 'keep'] }, { id: 'c2', kind: 'to_self', text: 'The second test needs the server', reach: 'chat', trust: 'own', can: ['forget', 'keep'] }], links: [], do: DO, ms: 1 };
   let back = null;
@@ -164,6 +178,10 @@ function mind(count) {
       web.links = web.links.filter((l) => !(l.kind === kind && [l.from, l.to].sort().join() === [...ids].sort().join()));
       if (name === 'link') web.links.push({ from: node.id, to: other.id, kind, why });
       out = changed(name === 'link' ? `Linked ${short(node)} and ${short(other)}.` : 'The link is gone.', ids);
+    } else if (name === 'apart' && web.scope !== 'brain') {
+      node.drawn = undefined;
+      node.can = node.can.filter((c) => c !== 'apart');
+      out = changed('By themselves again.', ids);
     } else if (name === 'same') {
       node.drawn = [...(node.drawn || []), { id: other.id, text: other.text, at: other.created }];
       node.can = [...new Set([...node.can, 'apart'])];
@@ -215,4 +233,4 @@ function mind(count) {
   };
 }
 
-module.exports = { graph, brain, places, mind };
+module.exports = { graph, brain, places, mind, withNew };

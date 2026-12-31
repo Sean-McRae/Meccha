@@ -4,10 +4,10 @@
 // as a picture and as a list, one entry chosen, the brain of a long work.
 
 const { base, sessions } = require('./fixtures.js');
-const { graph, brain, places } = require('../memory-graph.js');
+const { graph, brain, places, withNew } = require('../memory-graph.js');
 
 const item = (web, open) => ({ ...web.brain, open, closed: false, entries: web.nodes.filter((n) => !n.gone).length, ends: web.nodes.filter((n) => /open|test/.test(n.state)).length, holds: web.nodes.filter((n) => n.state === 'holds').length, doubtful: web.nodes.filter((n) => n.doubtful).length });
-const answers = (count) => ({ '/memory graph': { markdown: '', data: graph(count) }, [`/memory brain ${brain().brain.id}`]: { markdown: '', data: brain() }, [`/memory brain ${places().brain.id}`]: { markdown: '', data: places() }, '/memory brain': { markdown: '', data: { kind: 'memory_brains', open: brain().brain.id, brains: [item(brain(), true), item(places(), false)] } } });
+const answers = (count) => ({ '/memory graph': { markdown: '', data: count === 8 ? withNew(graph(5)) : graph(count) }, [`/memory brain ${brain().brain.id}`]: { markdown: '', data: brain() }, [`/memory brain ${places().brain.id}`]: { markdown: '', data: places() }, '/memory brain': { markdown: '', data: { kind: 'memory_brains', open: brain().brain.id, brains: [item(brain(), true), item(places(), false)] } } });
 // Too much for a scene's own state, which travels on a command line: the page is told.
 const scene = (name, count, run, extra = {}) => ({ name, state: base(), sessions, async run(tools) {
   const { js, waitFor, wait } = tools;
@@ -23,6 +23,11 @@ const largest = '[...window.__memory.model.nodes].filter((n) => n.reach).sort((a
 module.exports = [
   scene('memory-none', 0, async ({ shot }) => shot()),
   scene('memory-five', 5, async ({ shot }) => shot()),
+  scene('memory-new', 8, async ({ shot, js, wait }) => {
+    await js(`document.querySelector('.mem-new').click(); 1`);
+    await wait(500);
+    await shot();
+  }),
   scene('memory-some', 300, async ({ shot, js, wait, type, click }) => {
     await shot('1');
     await js(`window.__memory.choose(${largest}, true)`);

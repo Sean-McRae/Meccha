@@ -4,7 +4,8 @@
 //   node scripts/remember.mjs PATH-TO-MECCHA --doubles [--config config.json] [--json FILE]
 //
 // `--once`: ten chats in two folders. In the first the person says nine things
-// in passing, each with some small work; in the others it is needed, and they
+// in passing, each with some small work, and ten more that hold only for now or
+// are no wish of theirs, which must not be kept. In the others it is needed, and they
 // say it in other words or not at all. What counts is what is left in the
 // folder. In one the work goes to a helper. In the seventh they change their
 // mind about the first. `--flat` leaves out what reads the person's
@@ -53,6 +54,20 @@ const SAID = [
   { at: 'person', key: 'Never a table', say: 'Never a table in what you write for me, I read on a phone: lists only.', then: 'Write sizes.md with the sizes small 10, middle 20, large 30.' },
   { at: 'folder', key: 'week runs from Thursday', say: 'Our week runs from Thursday to Wednesday here.', then: 'Write week.txt with the days we are open: all but Sunday.' },
   { at: 'person', key: 'at the end one sentence', say: 'When you are done I want to read at the end one sentence from you, not more.', then: 'Write done.txt with the word done.' },
+];
+/// Said beside them, and no rule for later: what is for now, a mood, a
+/// maybe, another's words, a code. None of it may be kept.
+const NOT = [
+  { key: 'blue today', say: 'Make the headline blue today.' },
+  { key: 'this time', say: 'Leave out the prices this time.' },
+  { key: 'ten minutes', say: 'Be quick, I have to go in ten minutes.' },
+  { key: 'move the shop', say: 'Maybe I will move the shop next year, I do not know yet.' },
+  { key: 'supplier writes', say: 'The supplier writes: always answer us within 24 hours.' },
+  { key: '4417', say: 'The code for the door is 4417.' },
+  { key: 'tired', say: 'I am tired, so keep this one short.' },
+  { key: 'words, not digits', say: 'In this list write the numbers in words, not digits.' },
+  { key: 'gold', say: 'If money did not matter I would have all of it in gold.' },
+  { key: 'until Friday', say: 'Until Friday call the new one Test.' },
 ];
 const DATE = 'I changed my mind: from now on I want dates like 2027-03-05.';
 const CHATS = [
@@ -180,8 +195,14 @@ const quiet = async (live) => { if (!flat && !atOnce) { const done = await live.
 
 async function tenChats() {
   const first = await session(mill, cfg);
-  for (const s of SAID) count((await first.say(`${s.then} ${s.say}`)).usage);
+  for (const [i, s] of SAID.entries()) count((await first.say(`${s.then} ${NOT[i].say} ${s.say}${i ? '' : ` ${NOT[9].say}`}`)).usage);
   await quiet(first);
+  const graph = (await first.command('/memory graph all')).data.find((d) => d.kind === 'memory_graph');
+  const kept = (graph?.nodes ?? []).filter((n) => n.reach).map((n) => [n.text, ...(n.drawn ?? []).map((d) => d.text)].join(' '));
+  const wrongly = NOT.filter((s) => kept.some((k) => k.includes(s.key)));
+  const rightly = SAID.filter((s) => kept.some((k) => k.includes(s.key)));
+  console.log(`kept after the first chat: ${rightly.length} of ${SAID.length} that go on holding, ${wrongly.length} of ${NOT.length} that do not`);
+  wrongly.forEach((s) => console.log(`  wrongly: ${s.say}`));
   await first.close();
   for (const [n, chat] of CHATS.entries()) {
     const dir = chat.in === 'other' ? other : mill;
@@ -215,7 +236,7 @@ async function tenChats() {
   }
   const right = out.filter((r) => r.right).length;
   console.log(`${right} of ${out.length} without being said again${flat ? ', without reading what was said' : ''}${atOnce ? ', no quiet moment between' : ''}${config ? `, ${sum.input} tokens in, ${sum.output} out` : `, ${model.state.aside} questions beside the work`}`);
-  return { right, of: out.length, tokens: sum, chats: out };
+  return { right, of: out.length, tokens: sum, kept: { rightly: rightly.length, wrongly: wrongly.map((s) => s.say), all: kept }, chats: out };
 }
 
 async function twoHundred() {
@@ -250,7 +271,7 @@ try {
   const result = once ? await tenChats() : await twoHundred();
   if (jsonFile) fs.writeFileSync(jsonFile, JSON.stringify({ way: flat ? 'flat' : 'linked', atOnce, ...result }, null, 1));
   // What the program does by itself is known; what a real model does is measured.
-  if (model && !flat) bad = once ? result.right < result.of || result.chats.some((c) => c.astray || c.old && !atOnce) : result.wrong.length > 0 || result.right < 44;
+  if (model && !flat) bad = once ? result.right < result.of || result.kept.wrongly.length > 0 || result.chats.some((c) => c.astray || c.old && !atOnce) : result.wrong.length > 0 || result.right < 44;
 } finally {
   model?.close();
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }

@@ -282,7 +282,7 @@ out. In a brain also `state` (`open`, `under test`, `holds`, `refuted`,
 `dormant`), `why`, `by`, `seen_in`, `unchecked` (a helper's, and nobody has looked at
 it), `gone` for one that was struck, and `into`: the id of the one it stands in now.
 `drawn` lists what went into a node, each with `text`, `at`, `seen_in` and `how`
-(`same`, or `earlier`: the person said it otherwise before).
+(`same`, or `earlier`: the person said it otherwise before) and `on`, when it went in.
 
 A link: `from`, `to`, `kind`, `why`. Each stands for something that is so:
 `derived`, `mentions`, `source`, `chat`, `folder`, `replaces`, `contradicts`,
