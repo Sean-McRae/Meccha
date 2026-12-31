@@ -15,6 +15,7 @@ All notable changes to Meccha, newest first.
 ### Any model and server
 - **A reply that goes in circles is ended.** Some models fall into saying the same again and again and then write on for minutes, up to the longest answer they may give. Meccha notices it after about 1,200 characters of the same, keeps what was said once, and has the model go on from there. Where you asked for the same many times you get it, and what is written into files is never judged.
 - **A busy server of your own no longer costs Meccha its memory.** When the server did not say within 4 seconds how much it can hold, the whole session went on with a guess of 32,768 tokens and gave up older parts of long work far too early. Meccha now uses what the server said the last time, keeps asking, and takes the true number when it comes.
+- **Everything of Meccha's at one server of your own stands in one line.** Several open chats, the terminal and the background work count each other's requests now, so that what you say finds its place there too.
 
 ### Looking things up
 - **No crash when two pages share the answer.** If one page had the name and another the matter, the look beside the work ended without a word. Now both are read.

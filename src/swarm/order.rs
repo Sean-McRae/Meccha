@@ -17,8 +17,13 @@
 //! one ends. There, nothing is begun that may have to be given up while the
 //! person is about ([`Inner::keeps`]).
 //!
+//! Other programs of Meccha that ask the same server are counted too
+//! ([`Others`]): a helper and quiet work leave them their places, and quiet
+//! work gives way to them. Nothing of theirs can be given up from here.
+//!
 //! A hosted service that runs many at once is left alone.
 
+use super::others::Others;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -78,6 +83,8 @@ const NEXT: Duration = Duration::from_secs(2);
 /// A first word later than this has waited for more than the reading of a
 /// short prompt.
 const LATE: Duration = Duration::from_secs(1);
+/// So often it is looked whether another program has begun or ended one.
+const LOOK: Duration = Duration::from_millis(200);
 /// So often in a row it has to look as if the place was kept.
 const SURE: u32 = 2;
 
@@ -103,6 +110,8 @@ struct Inner {
     streams: usize,
     hung_up: Option<(Instant, Vec<u64>)>,
     kept: u32,
+    /// Those of `out` that other programs see.
+    seen: usize,
 }
 
 impl Inner {
@@ -137,15 +146,16 @@ impl Inner {
     }
 
     /// Lets it go out now, or says that it has to wait.
-    fn admit(&mut self, ticket: u64, firm: bool, room: Room) -> bool {
+    /// `others`: what other programs have out.
+    fn admit(&mut self, ticket: u64, firm: bool, room: Room, others: usize) -> bool {
         let Some(before) = self.waiting.iter().position(|(t, _)| *t == ticket) else { return false };
         let need = self.waiting[before].1;
         self.streams = room.streams;
         let place = match need {
             Need::Quiet | Need::Ahead if self.keeps() && (need == Need::Ahead || room.spare || !self.out.is_empty()) => false,
-            Need::Quiet => self.busy() < room.shared() && before == 0 && !self.waiting.iter().any(|(_, n)| *n > Need::Quiet),
-            Need::Helper => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() < room.shared() && !self.waiting[..before].iter().any(|(_, n)| *n == Need::Helper),
-            Need::Ahead => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() < room.streams,
+            Need::Quiet => self.busy() + others < room.shared() && before == 0 && !self.waiting.iter().any(|(_, n)| *n > Need::Quiet),
+            Need::Helper => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() < room.shared().saturating_sub(others).max(1) && !self.waiting[..before].iter().any(|(_, n)| *n == Need::Helper),
+            Need::Ahead => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() + others < room.streams,
             _ => true,
         };
         if !place {
@@ -168,6 +178,7 @@ impl Inner {
 pub struct Order {
     inner: Mutex<Inner>,
     news: watch::Sender<u64>,
+    others: Option<Others>,
 }
 
 /// A request that is out, until this is dropped.
@@ -175,6 +186,8 @@ pub struct Place {
     order: Arc<Order>,
     ticket: u64,
     over: bool,
+    /// What other programs see of it.
+    seen: Option<std::fs::File>,
 }
 
 impl Place {
@@ -188,6 +201,7 @@ impl Drop for Place {
     fn drop(&mut self) {
         let mut inner = self.order.lock();
         inner.out.retain(|o| o.ticket != self.ticket);
+        inner.seen -= usize::from(self.seen.take().is_some());
         // One that runs beside it tells whether the place is free now.
         if !self.over && !inner.out.is_empty() && inner.out.len() + 1 >= inner.streams {
             inner.hung_up = Some((Instant::now(), inner.out.iter().map(|o| o.ticket).collect()));
@@ -219,8 +233,16 @@ pub fn ticket() -> u64 {
 }
 
 impl Order {
-    fn new() -> Arc<Order> {
-        Arc::new(Order { inner: Mutex::default(), news: watch::channel(0).0 })
+    fn new(others: Option<Others>) -> Arc<Order> {
+        Arc::new(Order { inner: Mutex::default(), news: watch::channel(0).0, others })
+    }
+
+    /// What other programs have out at this server.
+    fn others(&self) -> usize {
+        let Some(others) = &self.others else { return 0 };
+        // Held while it counts, so that none of its own begins or ends.
+        let inner = self.lock();
+        others.out().saturating_sub(inner.seen)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -239,11 +261,18 @@ impl Order {
         self.lock().waiting.push((ticket, need));
         loop {
             news.borrow_and_update();
-            if self.lock().admit(ticket, firm, room()) {
-                self.changed();
-                return Place { order: self.clone(), ticket, over: false };
+            let room = room();
+            let counted = room.streams != usize::MAX && self.others.is_some();
+            // Whoever the person waits for goes in any case.
+            let others = if counted && matches!(need, Need::Quiet | Need::Helper | Need::Ahead) { self.others() } else { 0 };
+            if let Some(place) = self.takes(ticket, firm, room, others, counted) {
+                return place;
             }
-            let _ = news.changed().await;
+            if others > 0 {
+                let _ = tokio::time::timeout(LOOK, news.changed()).await;
+            } else {
+                let _ = news.changed().await;
+            }
         }
     }
 
@@ -251,6 +280,18 @@ impl Order {
     /// line.
     pub fn has_place(&self, room: Room) -> bool {
         self.lock().busy() < room.streams
+    }
+
+    fn takes(self: &Arc<Self>, ticket: u64, firm: bool, room: Room, others: usize, counted: bool) -> Option<Place> {
+        let mut inner = self.lock();
+        if !inner.admit(ticket, firm, room, others) {
+            return None;
+        }
+        let seen = self.others.as_ref().filter(|_| counted).and_then(Others::takes);
+        inner.seen += usize::from(seen.is_some());
+        drop(inner);
+        self.changed();
+        Some(Place { order: self.clone(), ticket, over: false, seen })
     }
 
     /// Its first word is here.
@@ -288,9 +329,33 @@ impl Order {
         true
     }
 
+    fn is_given_up(&self, ticket: u64) -> bool {
+        self.lock().out.iter().any(|o| o.ticket == ticket && o.given_up)
+    }
+
     /// Until it has to make way.
     pub async fn given_up(&self, ticket: u64) {
-        let _ = self.news.subscribe().wait_for(|_| self.lock().out.iter().any(|o| o.ticket == ticket && o.given_up)).await;
+        let mut news = self.news.subscribe();
+        while tokio::time::timeout(LOOK, news.wait_for(|_| self.is_given_up(ticket))).await.is_err() {
+            self.leaves_to_others(ticket);
+        }
+    }
+
+    /// What nobody waits for makes way for another program as well.
+    fn leaves_to_others(&self, ticket: u64) {
+        let quiet = |inner: &Inner| inner.out.iter().any(|o| o.ticket == ticket && o.need == Need::Quiet);
+        if !quiet(&self.lock()) {
+            return;
+        }
+        // Twice: another program that counts just now looks like one more.
+        let others = self.others().min(self.others());
+        let mut inner = self.lock();
+        if others == 0 || inner.busy() + others <= inner.streams {
+            return;
+        }
+        inner.out.iter_mut().filter(|o| o.ticket == ticket).for_each(|o| o.given_up = true);
+        drop(inner);
+        self.changed();
     }
 }
 
@@ -298,7 +363,7 @@ impl Order {
 pub fn at(base_url: &str) -> Arc<Order> {
     static ALL: OnceLock<Mutex<HashMap<String, Arc<Order>>>> = OnceLock::new();
     let mut all = ALL.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
-    all.entry(base_url.trim_end_matches('/').to_string()).or_insert_with(Order::new).clone()
+    all.entry(base_url.trim_end_matches('/').to_string()).or_insert_with(|| Order::new(Some(Others::at(base_url.trim_end_matches('/'))))).clone()
 }
 
 static SPARE: AtomicUsize = AtomicUsize::new(0);
@@ -361,13 +426,13 @@ mod tests {
     }
 
     fn ends(order: &Order, place: &Place) -> bool {
-        order.given_up(place.ticket).now_or_never().is_some()
+        order.is_given_up(place.ticket)
     }
 
     #[test]
     fn quiet_work_takes_what_is_left_over_and_gives_way_to_all() {
         for need in [Need::Helper, Need::Step, Need::Look, Need::Answer] {
-            let order = Order::new();
+            let order = Order::new(None);
             let _step = now(&order, Need::Step, TWO).unwrap();
             let quiet = now(&order, Need::Quiet, TWO).unwrap();
             assert!(now(&order, Need::Quiet, TWO).is_none() && !ends(&order, &quiet));
@@ -375,7 +440,7 @@ mod tests {
             assert!(ends(&order, &quiet), "{need:?}");
         }
         // A free place is enough.
-        let order = Order::new();
+        let order = Order::new(None);
         let quiet = now(&order, Need::Quiet, TWO).unwrap();
         let _answer = now(&order, Need::Answer, TWO).unwrap();
         assert!(!ends(&order, &quiet));
@@ -383,7 +448,7 @@ mod tests {
 
     #[test]
     fn a_helper_gives_way_to_the_persons_words_only_and_not_once_it_has_acted() {
-        let order = Order::new();
+        let order = Order::new(None);
         let helper = now(&order, Need::Helper, TWO).unwrap();
         let _step = now(&order, Need::Step, TWO).unwrap();
         let look = now(&order, Need::Look, TWO).unwrap();
@@ -394,7 +459,7 @@ mod tests {
         let _second = now(&order, Need::Answer, Room { streams: 3, spare: false }).unwrap();
         assert!(ends(&order, &helper));
 
-        let order = Order::new();
+        let order = Order::new(None);
         let helper = now(&order, Need::Helper, TWO).unwrap();
         order.holds(helper.ticket);
         let _step = now(&order, Need::Step, TWO).unwrap();
@@ -405,7 +470,7 @@ mod tests {
     #[test]
     fn an_answer_begun_ahead_takes_a_free_place_only_until_it_is_wanted() {
         // The place that is kept for the person is there for it.
-        let order = Order::new();
+        let order = Order::new(None);
         let helper = now(&order, Need::Helper, TALKING).unwrap();
         let ahead = now(&order, Need::Ahead, TALKING).unwrap();
         assert!(!ends(&order, &helper) && !ends(&order, &ahead));
@@ -415,7 +480,7 @@ mod tests {
         assert!(!order.rises(ahead.ticket, Need::Answer), "it is given up already");
 
         // Taken up, it gives way to nothing any more.
-        let order = Order::new();
+        let order = Order::new(None);
         let _helper = now(&order, Need::Helper, TALKING).unwrap();
         let ahead = now(&order, Need::Ahead, TALKING).unwrap();
         assert!(order.rises(ahead.ticket, Need::Answer));
@@ -423,7 +488,7 @@ mod tests {
         assert!(!ends(&order, &ahead));
 
         // With no place free it waits, and takes nobody's until it is wanted.
-        let order = Order::new();
+        let order = Order::new(None);
         let helper = now(&order, Need::Helper, TWO).unwrap();
         let _step = now(&order, Need::Step, TWO).unwrap();
         let ticket = ticket();
@@ -439,7 +504,7 @@ mod tests {
 
     #[test]
     fn a_server_that_writes_on_for_nobody_is_noticed() {
-        let order = Order::new();
+        let order = Order::new(None);
         // Hung up on beside one that goes on; the next one's first word comes
         // `late`, and before the other one's end or after it.
         let hangs_up = |after_the_other: bool| {
@@ -475,7 +540,7 @@ mod tests {
 
     #[test]
     fn a_newer_look_takes_the_place_of_an_older_one() {
-        let order = Order::new();
+        let order = Order::new(None);
         let _step = now(&order, Need::Step, TWO).unwrap();
         let old = now(&order, Need::Look, TWO).unwrap();
         let new = now(&order, Need::Look, TWO).unwrap();
@@ -484,7 +549,7 @@ mod tests {
 
     #[test]
     fn while_they_talk_one_place_stays_free() {
-        let order = Order::new();
+        let order = Order::new(None);
         let step = now(&order, Need::Step, TALKING).unwrap();
         assert!(now(&order, Need::Helper, TALKING).is_none() && now(&order, Need::Quiet, TALKING).is_none());
         drop(step);
@@ -494,12 +559,44 @@ mod tests {
         let _answer = now(&order, Need::Answer, TALKING).unwrap();
         assert!(!ends(&order, &helper));
         // A server with one place has none to spare.
-        assert!(now(&Order::new(), Need::Helper, Room { streams: 1, spare: true }).is_some());
+        assert!(now(&Order::new(None), Need::Helper, Room { streams: 1, spare: true }).is_some());
+    }
+
+    /// Two programs, as far as the locks can tell.
+    #[tokio::test]
+    async fn what_another_program_has_out_is_counted() {
+        let url = format!("http://two-programs-{}-{}", std::process::id(), ticket());
+        let program = || Order::new(Some(Others::at(&url)));
+        let (one, two) = (program(), program());
+        let quiet = now(&one, Need::Quiet, TWO).unwrap();
+        let step = now(&two, Need::Step, TWO).unwrap();
+        assert_eq!((one.others(), two.others()), (1, 1));
+        one.leaves_to_others(quiet.ticket);
+        assert!(!ends(&one, &quiet), "there is a place for each");
+        assert!(now(&two, Need::Quiet, TWO).is_none() && now(&two, Need::Ahead, TWO).is_none());
+        // The person's words there end the quiet work here, by themselves.
+        let answer = now(&two, Need::Answer, TWO).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), one.given_up(quiet.ticket)).await.unwrap();
+        drop(quiet);
+        assert!(now(&one, Need::Quiet, TWO).is_none());
+        // Full or not, each has one helper at work, or one would wait for as
+        // long as the other works.
+        let helper = now(&one, Need::Helper, TWO).unwrap();
+        assert!(now(&one, Need::Helper, TWO).is_none());
+        drop((step, answer, helper));
+        assert_eq!((one.others(), two.others()), (0, 0));
+        // It hears of a place that got free elsewhere.
+        let busy = (now(&two, Need::Step, TWO).unwrap(), now(&two, Need::Look, TWO).unwrap());
+        let waits = one.enter(ticket(), Need::Quiet, false, || TWO);
+        tokio::pin!(waits);
+        assert!(futures_util::poll!(&mut waits).is_pending());
+        drop(busy);
+        tokio::time::timeout(Duration::from_secs(20), waits).await.unwrap();
     }
 
     #[tokio::test]
     async fn who_waits_goes_in_turn_and_who_leaves_is_forgotten() {
-        let order = Order::new();
+        let order = Order::new(None);
         let one = Room { streams: 1, spare: false };
         let first = now(&order, Need::Helper, one).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

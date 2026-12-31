@@ -25,6 +25,7 @@
 //! are cached per endpoint and model in `<config dir>/swarm.json`.
 
 pub mod order;
+mod others;
 
 use crate::agent::{AgentEvent, SubagentState};
 use crate::config::ProviderConfig;

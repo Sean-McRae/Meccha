@@ -55,7 +55,7 @@ fn mark(log: &Path) -> PathBuf {
 }
 
 /// Whether trying a lock failed because someone else has it.
-fn taken(err: &std::io::Error) -> bool {
+pub(crate) fn taken(err: &std::io::Error) -> bool {
     const LOCK_VIOLATION: i32 = 33;
     err.kind() == std::io::ErrorKind::WouldBlock || (cfg!(windows) && err.raw_os_error() == Some(LOCK_VIOLATION))
 }
