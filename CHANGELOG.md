@@ -5,6 +5,11 @@ All notable changes to Meccha, newest first.
 ## Unreleased
 
 ### Agent
+- **An agent hears when it goes in circles.** The same search, edit, command or click with the same result is said to it as a fact, and it decides on another way. A mission that brings nothing new begins another attempt.
+- **What failed is not tried again after days.** Ways that did not work, facts with their source and what is still open go through every shortening of a long conversation; what no longer fits is counted, not dropped in silence.
+- **A mission gives up less easily.** A request the model's server refuses, a helper that never answers and an audit without a verdict no longer end it or hold it up, and gaps found in the last audit are worked on. After a crash, Meccha says that the mission is not finished and that `/mission resume` goes on with it.
+- **A Stop hook is heard as long as it has something new to say.** Where Meccha finishes over its objection, you see that and why it objected. Before, it was passed over in silence after two.
+- **An answer that misses its JSON Schema is no longer lost.** It comes with the error, and tries go on while each is wrong in another way.
 - **Nothing is decided by itself any more.** A mission's question nobody answered in time is decided by the agent, which hears its advisers, says what it chose and how to undo it. What only you may decide keeps waiting while the rest goes on.
 - **What helpers propose to remember is no longer merged into project memory by itself.** The agent sees each proposal with its evidence and keeps the ones it names, or you do with `/memory accept`. The others wait.
 - **A command after `!` can ask you in the app** for a line or a password, and shows what it prints while it runs. A password stays between you and the program.

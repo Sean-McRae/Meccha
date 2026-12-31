@@ -73,6 +73,13 @@ pub(super) fn may_pass(err: &anyhow::Error, limited: bool) -> bool {
     })
 }
 
+/// The server read the request and will not have it: the same one is refused
+/// again.
+pub(super) fn is_refused(err: &anyhow::Error) -> bool {
+    use crate::provider::ProviderError;
+    matches!(err.downcast_ref::<ProviderError>(), Some(ProviderError::Http { status: 400 | 413 | 422, .. }))
+}
+
 /// The same failure this often in a row, with nothing new between, is
 /// standing still even where the agent never stops by itself.
 pub(super) const STANDING: u64 = 12;
@@ -262,10 +269,11 @@ impl Agent {
     /// budget is used up.
     pub(super) async fn try_afresh(&self, tx: &Option<UnboundedSender<AgentEvent>>, final_text: &str) -> Option<String> {
         let k = self.knobs().attempt_summaries;
+        self.state.calls.begin_again(&self.session_id);
         let (proven, tests, best, begun, next) = {
             let guard = self.state.mission.lock().unwrap();
             let a = &guard.as_ref()?.autonomy;
-            (guard.as_ref()?.done_criteria(), guard.as_ref()?.measured.best_passed.values().sum::<u64>(), a.best.clone(), a.fresh_starts, format!("best-A{}", a.attempts.len() + 1))
+            (guard.as_ref()?.done_criteria(), guard.as_ref()?.measured.best_passed.values().sum::<u64>(), a.best.clone(), a.fresh_starts, format!("best-{}", attempts::next_id(&a.attempts)))
         };
         let further = best.as_ref().is_some_and(|b| proven > b.proven || tests > b.tests);
         let kept = if best.is_none() || further {

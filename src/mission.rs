@@ -1096,9 +1096,11 @@ pub fn prompt_lines(mission: &Mission) -> String {
     let steers: Vec<&LogEntry> = ext.log.iter().filter(|e| matches!(e.kind.as_str(), "steer" | "message")).collect();
     if !steers.is_empty() {
         out.push_str("Steering from the user (verbatim, oldest first; it applies to every agent of this mission):\n");
-        for entry in steers.iter().rev().take(8).collect::<Vec<_>>().into_iter().rev() {
-            out.push_str(&format!("- [{}] {}\n", clock(&entry.at), clip(&entry.text, 400)));
+        let (lines, earlier) = crate::harness::newest(&steers, 4_000, |entry| format!("- [{}] {}\n", clock(&entry.at), clip(&entry.text, 1_500)));
+        if earlier > 0 {
+            out.push_str(&format!("- … {earlier} earlier; {}\n", crate::harness::FIND_THEM));
         }
+        out.push_str(&lines.concat());
     }
     let (yours, pending): (Vec<&PendingQuestion>, Vec<&PendingQuestion>) = ext.pending_questions().into_iter().partition(|q| q.status == "with_agent");
     if !yours.is_empty() {

@@ -2092,6 +2092,9 @@ pub(crate) async fn handle_slash(
                     agent.permissions.start_in(agent.runtime.initial_permission_mode);
                     *agent.state.usage.lock().unwrap() = Default::default();
                     print_resumed(agent, color);
+                    if let Some(text) = cut_off_mission(agent) {
+                        out_note(text, color);
+                    }
                 }
                 None => out_note("No saved session in this directory", color),
             }

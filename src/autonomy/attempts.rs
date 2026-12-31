@@ -46,10 +46,16 @@ pub struct AttemptStart {
     pub untried: Vec<String>,
 }
 
+/// Old ones go from the list in time; their numbers are not used again.
+pub fn next_id(attempts: &[AttemptSummary]) -> String {
+    let last = attempts.last().and_then(|a| a.id.trim_start_matches('A').parse::<usize>().ok());
+    format!("A{}", last.unwrap_or(attempts.len()) + 1)
+}
+
 impl AttemptStart {
     pub fn begin(mission: &Mission, tokens: u64) -> Self {
         Self {
-            id: format!("A{}", mission.autonomy.attempts.len() + 1),
+            id: next_id(&mission.autonomy.attempts),
             started: now_iso(),
             tokens,
             files: mission.measured.files_changed.clone(),
@@ -269,7 +275,7 @@ pub fn afresh_prompt(mission: &Mission, closed: &str, k: usize) -> String {
     for line in ground_lines(mission, k.max(1)) {
         out.push_str(&format!("- {line}\n"));
     }
-    out.push_str("Work out first why these did not get there, and what they all took for granted. Then take an approach none of them tried, and record its hypothesis and approach with GoalUpdate `attempt`.\n");
+    out.push_str("Work out first why these did not get there, and what they all took for granted. If something is missing that others know (how this is done, what a message means, how the thing really behaves), look it up before you try again: search for the exact words, open the sources, look at the real thing, and record what you learn with its source. Then take an approach none of them tried, and record its hypothesis and approach with GoalUpdate `attempt`.\n");
     if let Some(best) = mission.autonomy.best.as_ref().map(|b| b.line(mission)).filter(|l| !l.is_empty()) {
         out.push_str(&format!("{best} Never leave the work worse than that.\n"));
     }

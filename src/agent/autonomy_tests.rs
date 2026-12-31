@@ -409,6 +409,28 @@ async fn a_mission_that_stands_still_begins_again_another_way_twice_and_then_end
     }
 }
 
+/// The same search for ever: the agent hears it, and a mission does not let
+/// it go on like that.
+#[tokio::test]
+async fn an_agent_that_goes_in_circles_hears_it_and_begins_another_way() {
+    let dir = tempfile::tempdir().unwrap();
+    repo(dir.path(), &[("a.txt", "alpha\n")]);
+    let server = MockServer::start(Vec::new()).await;
+    *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
+        let all = body["messages"].to_string();
+        Some(if all.contains("<attempt_closed>") || all.contains("<hand_over>") { text("I look in another place.") } else { tool("Grep", json!({"pattern": "omega"})) })
+    }));
+    let mut agent = agent_in(dir.path(), &server.url, |_| {});
+    agent.set_mission_goal("Find omega").unwrap();
+    agent.run_turn("Go.", &None).await;
+    let bodies: Vec<String> = server.bodies.lock().unwrap().iter().map(|b| b["messages"].to_string()).collect();
+    let circles = bodies.iter().take_while(|b| !b.contains("<attempt_closed>")).count();
+    assert_eq!(circles, crate::again::BARREN + 1);
+    assert!(!bodies[2].contains("[Meccha:") && bodies[3].contains("The same call, 3 times now, with the same result each time"), "{}", bodies[3]);
+    assert!(bodies[circles].contains("The last 12 calls brought nothing that was not known already"), "{}", bodies[circles]);
+    assert_eq!(mission(&agent).autonomy.attempts[0].trigger, "stall");
+}
+
 #[tokio::test]
 async fn a_mission_somebody_can_stop_goes_on_with_growing_pauses() {
     let dir = tempfile::tempdir().unwrap();
@@ -462,6 +484,14 @@ async fn a_mission_outlasts_a_model_that_gives_no_answer_for_a_while() {
     // Where nobody sits, the turn ends and whoever runs it decides.
     let (ended, pauses, _) = run(replies(), false).await;
     assert_eq!((ended.as_str(), pauses), ("error_during_execution", 0));
+    // Refused with a history: once from a summary of the work, and where even
+    // that is refused, with pauses.
+    let work = || tool("Bash", json!({"command": "echo b > b.txt"}));
+    let (ended, pauses, said) = run(vec![work(), refused(400), Reply::Text("Nothing to prove.".into())], true).await;
+    assert!(pauses == 0 && !ended.contains("execution"), "{ended} {said:?}");
+    assert_eq!(said.iter().filter(|n| n.contains("going on from a summary of the work")).count(), 1, "{said:?}");
+    let (ended, pauses, said) = run(vec![work(), refused(400), refused(400), Reply::Text("Nothing to prove.".into())], true).await;
+    assert!(pauses == 1 && !ended.contains("execution"), "{ended} {said:?}");
     // What the server cannot read is not sent again and again.
     let (ended, pauses, _) = run(vec![refused(400)], true).await;
     assert_eq!((ended.as_str(), pauses), ("error_during_execution", 0));

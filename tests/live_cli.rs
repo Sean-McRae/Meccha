@@ -1074,6 +1074,51 @@ fn closing_the_input_stops_everything_and_the_session_goes_on_later() {
     soon("nothing of it is left", || !runs("sleep 47.33") && !runs("sleep 47.34"));
 }
 
+/// A helper that never comes back: the one who waits for it hears so after a
+/// while, and goes on in the way it decides.
+#[test]
+fn a_helper_that_gives_no_sign_does_not_hold_the_work_up() {
+    let url = model_for_each(|asked| {
+        if asked.contains("You are helper one.") && !asked.contains("Lead them") {
+            std::thread::sleep(Duration::from_secs(300));
+        }
+        match asked.split_once("the helper you wait for:\\n- ") {
+            Some((_, rest)) if !asked.contains("\"name\":\"TaskStop\",\"input\"") => tool("TaskStop", json!({"task_id": rest.split(' ').next().unwrap()})),
+            Some(_) => text("I did its part myself."),
+            None => tool("Agent", json!({"description": "one", "prompt": "You are helper one.", "subagent_type": "general-purpose"})),
+        }
+    });
+    let folders = folders(&url);
+    let mut live = Live::with(&folders, FREE, &[("MECCHA_HELPER_QUIET", "1")]);
+    let began = Instant::now();
+    live.user("m1", "Lead them");
+    let result = live.of("result");
+    assert_eq!(result["result"], "I did its part myself.", "{result}");
+    assert!(began.elapsed() < Duration::from_secs(60), "{:?}", began.elapsed());
+    live.close();
+}
+
+/// Killed in the middle of a mission: opened again, it says so and how it
+/// goes on, and does nothing by itself.
+#[test]
+fn a_mission_that_was_cut_off_says_so_when_it_is_opened_again() {
+    let (url, asked) = model(vec![tool("GoalUpdate", json!({"goal": "Count the herons", "criteria": [{"text": "They are counted"}]})), tool("Bash", json!({"command": LONG}))]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "Count the herons, take the time you need");
+    soon("it is at work", || asked.lock().unwrap().len() >= 2);
+    let id = live.get("state")["session_id"].as_str().unwrap().to_string();
+    drop(live);
+
+    let before = asked.lock().unwrap().len();
+    let mut live = Live::start(&folders, &["--resume", &id]);
+    let said = live.until(|e| e["message"].as_str().is_some_and(|m| m.contains("/mission resume goes on with it")));
+    assert_eq!(said["status"], "notice", "{said}");
+    assert_eq!(live.get("state")["mission"]["phase"], "active");
+    assert_eq!(asked.lock().unwrap().len(), before, "nothing goes on by itself");
+    live.close();
+}
+
 /// Closed while a question is open: that is no yes.
 #[test]
 fn closing_the_input_allows_nothing() {
