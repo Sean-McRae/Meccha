@@ -1380,19 +1380,33 @@ mod tests {
         ctx.permissions.set_users_mode(crate::config::PermissionMode::BypassPermissions);
         assert!(shared(&app, &ctx.permissions) == Shared::Never, "bypass leaves this choice of theirs");
         ctx.permissions.set_mode(crate::config::PermissionMode::Default);
-        ctx.permissions.put_full_autonomy(true, "test");
         let mut guard = Guard { ctx: ctx.clone(), asked: Placed::default() };
+        // What never runs does not run in a terminal either, with it or
+        // without.
+        let never = |guard: &mut Guard| {
+            let typed = guard.may("Windows Terminal", &json!({"action": "type", "text": "rm -rf /"})).unwrap_err();
+            assert!(typed.contains("never runs"), "{typed}");
+        };
+        // Without it all of this is a question to them.
+        for program in [hands::MOUSE, "Windows Terminal", "Notepad"] {
+            let asked = guard.may(program, &json!({"action": "type", "text": "npm install x"})).unwrap_err();
+            assert!(asked.contains("then they are asked"), "{program}: {asked}");
+        }
+        never(&mut guard);
+        ctx.permissions.put_full_autonomy(true, "test");
         assert!(shared(&app, &ctx.permissions) == Shared::Ask);
         assert_eq!(guard.may(hands::MOUSE, &json!({"action": "click", "x": 1, "y": 1})), Ok(()));
-        // A terminal: what is typed is a command, and those still ask.
-        let typed = guard.may("Windows Terminal", &json!({"action": "type", "text": "npm install x"})).unwrap_err();
-        assert!(typed.contains("Give the command to Bash"), "{typed}");
-        assert_eq!(guard.may("Notepad", &json!({"action": "type", "text": "npm install x"})), Ok(()));
+        // A terminal, too, runs what is typed there.
+        for program in ["Windows Terminal", "Notepad"] {
+            assert_eq!(guard.may(program, &json!({"action": "type", "text": "npm install x"})), Ok(()), "{program}");
+        }
+        never(&mut guard);
         // What only they can do is left, and noted.
         let told = left_to_them(&ctx, meccha_desk::hands::SECRET.to_string());
         assert!(told.contains("Nobody is asked now") && ctx.state.account.take().left[0].what == "A password field");
         ctx.permissions.put_full_autonomy(false, "test");
         assert_eq!(left_to_them(&ctx, "x".into()), "x");
+        assert!(guard.may("Notepad", &json!({"action": "type", "text": "a"})).is_err(), "they are asked again");
     }
 
     /// Whatever program it is opened or saved with.

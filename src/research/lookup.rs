@@ -10,6 +10,7 @@
 use super::backends::{encode_component, short_duration, with_health};
 use super::rank::{self, SearchHit};
 use super::SearchQuery;
+use crate::live::web::Web;
 use crate::browser::launch::{self, LaunchConfig, ProfileMode};
 use crate::browser::session::{Browser, NavigateOptions, Page, WaitUntil};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -120,13 +121,18 @@ impl Drop for Claim {
 }
 
 /// A tab that closes with the search, also when that is no longer awaited.
-struct Tab(Page);
+struct Tab(Page, &'static str, Option<Arc<Web>>);
 
 impl Drop for Tab {
     fn drop(&mut self) {
-        let page = self.0.clone();
+        let (page, place, web) = (self.0.clone(), self.1, self.2.take());
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { page.close().await });
+            runtime.spawn(async move {
+                if let Some(web) = web {
+                    web.pictured(place, &page).await;
+                }
+                page.close().await
+            });
         }
     }
 }
@@ -174,8 +180,8 @@ async fn ask(site: &'static Site, words: &str) -> Seen {
         Err(e) => return Seen::NoBrowser(super::shorten(e.to_string().lines().next().unwrap_or(""), 160)),
     };
     close_later();
-    let tab = match instance.new_page(None).await {
-        Ok(page) => Tab(page),
+    let mut tab = match instance.new_page(None).await {
+        Ok(page) => Tab(page, site.host, None),
         Err(e) => return failed(e.to_string()),
     };
     let address = format!("{}{}", site.address, encode_component(words, true));
@@ -183,6 +189,8 @@ async fn ask(site: &'static Site, words: &str) -> Seen {
     if let Err(e) = tab.0.navigate_with(&address, arrive).await {
         return if began.elapsed() + Duration::from_secs(1) > ONE_PAGE { Seen::Failed("timed out".into()) } else { failed(e.to_string()) };
     }
+    // From here on there is something to see.
+    tab.2 = crate::live::web::now();
     let read = format!("{}({})", READ.trim().trim_end_matches(';'), json!(site.own));
     let mut last = 0;
     while began.elapsed() < ONE_PAGE {
@@ -250,6 +258,7 @@ pub async fn look(search: &SearchQuery) -> Answer {
         match seen {
             Seen::Results(found) => {
                 let found: Vec<SearchHit> = found.into_iter().filter(|h| search.admits(&h.url)).collect();
+                crate::live::web::found(site.host, &found);
                 let good = !found.is_empty() && (site.own.is_some() || about(&found, &terms));
                 answer.used.push(format!("{} ({}{})", site.name, found.len(), if good { "" } else { ", off topic" }));
                 if good {

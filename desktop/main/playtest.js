@@ -23,6 +23,7 @@ const { long } = require('./playtest-long.js');
 const { first } = require('./playtest-first.js');
 const { saved } = require('./playtest-saved.js');
 const { jump } = require('./playtest-jump.js');
+const { crew } = require('./playtest-crew.js');
 const { memory } = require('./playtest-memory.js');
 const { madeForMac } = require('./made-for-mac.js');
 const chat = require('./chat.js');
@@ -33,7 +34,7 @@ let updates = null;
 let copied = '';
 let standIn = false; // for `meccha live`
 
-const clipboard = { writeText: (text) => { copied = text; }, readText: () => copied };
+const clipboard = { writeText: (text) => { copied = text; }, readText: () => copied, writeImage: (image) => { copied = `picture ${Object.values(image.getSize()).join('x')}`; } };
 const project = () => path.join(work, 'project');
 const answer = (request) => scriptFor(project())(request);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -56,6 +57,8 @@ function filesWith(words) {
 
 /** A place of its own for everything, set before Electron asks where files go. */
 function prepare() {
+  // A window that another one covers draws nothing, and then nothing could be measured.
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
   // What earlier runs could not remove while they still had it open.
   for (const name of fs.readdirSync(os.tmpdir())) {
     if (!name.startsWith('meccha-playtest-')) continue;
@@ -245,6 +248,7 @@ async function run(win) {
     if (!realModel && part('long')) await long(t);
     if (!realModel && part('saved')) await saved(t);
     if (!realModel && part('jump')) await jump({ ...t, standIn, breakDown: chat.breakDown });
+    if (!realModel && part('crew')) await crew({ ...t, standIn, breakDown: chat.breakDown });
     if (!realModel && playtestPart === 'memory') await memory(t);
     // Needs a start of its own, with nothing saved.
     if (!realModel && playtestPart === 'first') await first(t);

@@ -580,6 +580,14 @@
   }
 }
 
+/* While something else than the chat is looked at, only what is asked and
+   what goes on stands here, and the line to a helper. */
+.looks > #composer > .composer-box,
+.looks > #composer > .composer-hint,
+.looks > #composer .queue {
+  display: none;
+}
+
 /* The narrowest: less air between, and everything still there. */
 @container (max-width: 380px) {
   .composer-tools {

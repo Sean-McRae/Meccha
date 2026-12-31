@@ -70,7 +70,7 @@ function build(first) {
     h('div.mem-body', side, h('div.mem-main', pic.el, table.el, h('div.mem-bottom', layouts, tools), grows, notice, empty), cardHost));
   const the = card(cardHost, {
     model: () => model, go: (n) => choose(n, true), close: () => { choose(null); (shape === 'graph' ? pic.el : search).focus(); }, chat: openChat,
-    act: (name, node) => perform(name, node), change, state: (node, to) => stand(node, to), link: (node) => pick('link', node), join: (node) => pick('join', node),
+    act: (name, node) => perform(name, node), change, state: (node, to) => stand(node, to), link: (node) => pick('link', node), join: (node) => pick('join', node), same: (node) => pick('same', node),
     unlink: (item) => unlink(item),
     canUnlink: ({ link }) => !!link && (link.kind === 'linked' || model.scope === 'brain') && !!(model.do || {}).unlink,
   });
@@ -205,7 +205,7 @@ function build(first) {
   function pick(act, node) {
     picking = { act, node };
     notice.classList.remove('hidden');
-    clear(notice).append(h('span', `${act === 'join' ? 'Merge' : 'Link'} “${nameOf(node, 40)}” with… Choose the other one.`), h('button.btn.sm.quiet', { type: 'button', onclick: endPick }, 'Cancel'));
+    clear(notice).append(h('span', `${act === 'link' ? 'Link' : 'Merge'} “${nameOf(node, 40)}” with… Choose the other one.`), h('button.btn.sm.quiet', { type: 'button', onclick: endPick }, 'Cancel'));
     search.focus();
   }
   function endPick() { picking = null; notice.classList.add('hidden'); }
@@ -213,6 +213,7 @@ function build(first) {
     const { act, node } = picking;
     if (other === node || !other.can.includes('link')) return toast(other === node ? 'That is the same one. Choose another.' : 'This one cannot be chosen. Choose an entry.');
     endPick();
+    if (act === 'same') return perform('same', node, { to: other.id });
     if (act === 'join') return write({ title: 'Make one of the two', value: `${node.text}\n${other.text}`, confirm: 'Merge', save: (words) => perform('join', node, { to: other.id, words }) });
     if (scope !== 'brain') return perform('link', node, { to: other.id });
     return linkInBrain(node, other);
@@ -249,7 +250,12 @@ function build(first) {
     field.value = value;
     const done = () => { const words = field.value.trim(); if (!words) { field.focus(); return false; } if (words !== value || confirm === 'Merge') save(words); return true; };
     const dialog = openDialog({ title, body: h('div.mem-form', field, extra), actions: [{ label: 'Cancel' }, { label: confirm, kind: 'primary', run: done }] });
-    field.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && done()) dialog.closeWith(); });
+    field.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' || !(ev.ctrlKey || ev.metaKey)) return;
+      // Or the same press goes on to the button that gets the focus back.
+      ev.preventDefault();
+      if (done()) dialog.closeWith();
+    });
     field.focus();
     field.setSelectionRange(field.value.length, field.value.length);
   }

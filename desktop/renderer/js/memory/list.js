@@ -2,7 +2,7 @@
 // for doing one thing to many entries.
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
-import { isPlace, kindName, nameOf } from './model.js';
+import { isPlace, kindName, mergedFrom, nameOf } from './model.js';
 import { dot, since, toneOf } from './card.js';
 
 const PART = 200; // rows at a time
@@ -40,7 +40,7 @@ export function list({ open, many }) {
       h('button.mem-row-go', { type: 'button', 'aria-current': n === chosen ? 'true' : null, onclick: () => open(n) },
         dot({ ...n, tone: toneOf(n, model) }), h('span.mem-row-text', { dir: 'auto' }, name),
         n.doubtful ? h('span.mem-row-warn', { dataset: { tip: n.doubtful } }, icon('triangle-alert', 14), h('span.sr-only', `Worth a look: ${n.doubtful}`)) : null,
-        h('span.mem-row-kind', kindName(n.kind)), h('span.mem-row-reach', holds(n)), h('span.mem-row-when.tnum', since(n.updated || n.created))));
+        h('span.mem-row-kind', [kindName(n.kind), mergedFrom(n)].filter(Boolean).join(', ')), h('span.mem-row-reach', holds(n)), h('span.mem-row-when.tnum', since(n.updated || n.created))));
   }
   function draw() {
     const at = document.activeElement && rows.contains(document.activeElement) ? document.activeElement.closest('.mem-row')?.dataset.id : null;

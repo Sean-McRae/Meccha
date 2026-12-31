@@ -1,7 +1,7 @@
 // A chat as a Markdown file someone can read, search and share: what was
 // asked, what was answered, and what was done, without the raw output.
 import { accountOf } from './chat/account.js';
-import { describeTool } from './chat/describe.js';
+import { describeTool, isEcho } from './chat/describe.js';
 import { fullTime } from './chat-list.js';
 import { duration } from './activity.js';
 
@@ -66,9 +66,9 @@ function replyText(msg) {
     if (steps.length) parts.push(steps.join('\n'));
     steps = [];
   };
-  for (const block of msg.blocks || []) {
+  for (const [i, block] of (msg.blocks || []).entries()) {
     if (block.type === 'tool') steps.push(toolLine(block));
-    else if (block.type === 'text' && block.text.trim()) {
+    else if (block.type === 'text' && block.text.trim() && !isEcho(msg.blocks, i)) {
       flush();
       parts.push(lowerHeadings(block.text.trim()));
     }

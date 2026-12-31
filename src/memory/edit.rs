@@ -2,7 +2,7 @@
 //! everywhere or in one folder, link, join. Every change says in one sentence
 //! what it did, short enough to be spoken, and can be taken back.
 
-use super::entries::{self, Entry};
+use super::entries::{self, Drawn, Entry};
 use super::{credit, notes, registers, Scope, Trust};
 use crate::evolve::{self, Lesson};
 use anyhow::{bail, ensure, Context, Result};
@@ -25,6 +25,11 @@ pub enum Act<'a> {
     Unlink(&'a Entry),
     /// The other goes into this one, which says these words from then on.
     Join(&'a Entry, &'a str),
+    /// The other goes into this one, which stays as it is; how, as in
+    /// [`entries::Drawn`]. With `against` both stay.
+    Draw(&'a Entry, &'a str),
+    /// What went into it stands by itself again.
+    Apart,
 }
 
 /// Where memory is written: Meccha's own store of the open folder, the store
@@ -65,6 +70,9 @@ pub fn run(place: &Place, entry: &Entry, act: &Act<'_>) -> Result<Did> {
         Act::Link(to) => format!("Linked {} with {}", quoted(entry), quoted(to)),
         Act::Unlink(to) => format!("{} and {} are no longer linked", quoted(entry), quoted(to)),
         Act::Join(_, words) => format!("The two are one now: “{}”", entries::short(words, 200)),
+        Act::Draw(other, "against") => format!("{} and {} disagree", quoted(entry), quoted(other)),
+        Act::Draw(other, _) => format!("{} stands in {} now", quoted(other), quoted(entry)),
+        Act::Apart => format!("What went into {} stands by itself again", quoted(entry)),
     };
     let paths = touched(place, entry, act);
     let before: Vec<Option<Vec<u8>>> = paths.iter().map(|p| std::fs::read(p).ok()).collect();
@@ -74,11 +82,15 @@ pub fn run(place: &Place, entry: &Entry, act: &Act<'_>) -> Result<Did> {
         Act::Change(words) => change(entry, words),
         Act::Link(to) => links(entry, to, true),
         Act::Unlink(to) => links(entry, to, false),
-        Act::Join(other, words) => change(entry, words).and_then(|()| {
-            ensure!(!other.carried, "{} came with its folder and stays there", quoted(other));
-            forget(other)
-        }),
+        Act::Join(other, words) => change(entry, words).and_then(|()| draw(&Entry { name: name_of(entry, words), ..entry.clone() }, other, "same")),
+        Act::Draw(other, how) => draw(entry, other, how),
+        Act::Apart => parted(entry),
     };
+    // Under new words it has a new name, and what went into it goes along.
+    let done = done.and_then(|()| match act {
+        Act::Change(words) | Act::Join(_, words) => renamed(entry, &name_of(entry, words)),
+        _ => Ok(()),
+    });
     if let Err(err) = done {
         for (path, before) in paths.iter().zip(&before) {
             restore(path, before.as_deref())?;
@@ -147,9 +159,11 @@ fn touched(place: &Place, entry: &Entry, act: &Act<'_>) -> Vec<PathBuf> {
     match act {
         Act::Reach(everywhere) => out.extend(target(place, entry, *everywhere).ok().into_iter().chain([place.store(*everywhere).join(registers::CONFLICTS)])),
         Act::Link(to) | Act::Unlink(to) => out.extend([to.file.clone(), to.store.join(LESSONS)]),
-        Act::Join(to, _) => out.extend([to.file.clone(), to.store.join("INDEX.md")]),
+        Act::Join(to, _) | Act::Draw(to, _) => out.extend([to.file.clone(), to.store.join("INDEX.md")]),
+        Act::Apart => out.extend(entry.drawn.iter().map(|row| row.file.clone())),
         _ => {}
     }
+    out.push(super::own::books(&entry.store).join(entries::DRAWN));
     out.sort();
     out.dedup();
     out
@@ -175,6 +189,85 @@ fn target(place: &Place, entry: &Entry, everywhere: bool) -> Result<PathBuf> {
 
 fn line(words: &str) -> String {
     words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The name an entry has once it says `words`.
+fn name_of(entry: &Entry, words: &str) -> String {
+    match entry.kind {
+        "asked" => credit::lesson_id(&line(words)),
+        "learned" => credit::learning_row(&format!("- {}", line(words))).map(|(name, ..)| name).unwrap_or_default(),
+        _ => entry.name.clone(),
+    }
+}
+
+fn renamed(entry: &Entry, name: &str) -> Result<()> {
+    let rows = entries::drawn(&entry.store);
+    if name == entry.name || !rows.iter().any(|row| row.into == entry.name) {
+        return Ok(());
+    }
+    keep_drawn(&entry.store, rows.into_iter().map(|row| if row.into == entry.name { Drawn { into: name.to_string(), ..row } } else { row }))
+}
+
+fn keep_drawn(store: &Path, rows: impl Iterator<Item = Drawn>) -> Result<()> {
+    let text = rows.map(|row| Ok(format!("{}\n", serde_json::to_string(&row)?))).collect::<Result<String>>()?;
+    crate::durable::write_atomic(&super::own::books(store).join(entries::DRAWN), text.as_bytes(), None)?;
+    Ok(())
+}
+
+/// `other` goes into `entry` with all it had.
+fn draw(entry: &Entry, other: &Entry, how: &str) -> Result<()> {
+    ensure!(!other.carried, "{} came with its folder and stays there", quoted(other));
+    let raw = match other.kind {
+        "told" | "fact" => registers::claim_history(&other.store).into_iter().rev().map(|l| l.claim).find(|c| c.key == other.about && !c.retracted).map(|c| serde_json::to_string(&c)).transpose()?.unwrap_or_default(),
+        "learned" => std::fs::read_to_string(&other.file)?.lines().find(|row| credit::learning_row(row).is_some_and(|(name, ..)| name == other.name)).unwrap_or_default().to_string(),
+        "note" => std::fs::read_to_string(&other.file)?,
+        _ => String::new(),
+    };
+    let row = Drawn {
+        at: chrono::Utc::now().to_rfc3339(),
+        how: how.to_string(),
+        into: entry.name.clone(),
+        kind: other.kind.to_string(),
+        name: other.name.clone(),
+        text: other.whole.clone(),
+        about: other.about.clone(),
+        created: other.created.clone(),
+        trust: other.trust.to_string(),
+        sources: other.sources.clone(),
+        file: other.file.clone(),
+        raw,
+    };
+    // What stood in the other comes along.
+    let mut rows = entries::drawn(&entry.store);
+    let came: Vec<Drawn> = if how == "against" { Vec::new() } else { entries::drawn(&other.store).into_iter().filter(|r| r.into == other.name).map(|r| Drawn { into: entry.name.clone(), ..r }).collect() };
+    if entry.store == other.store && !came.is_empty() {
+        rows.retain(|r| r.into != other.name);
+    }
+    rows.push(row);
+    rows.extend(came);
+    keep_drawn(&entry.store, rows.into_iter())?;
+    if how == "against" { Ok(()) } else { forget(other) }
+}
+
+/// Everything that went into `entry` is put back where it stood.
+fn parted(entry: &Entry) -> Result<()> {
+    let (mine, others): (Vec<Drawn>, Vec<Drawn>) = entries::drawn(&entry.store).into_iter().partition(|row| row.into == entry.name && row.how != "against");
+    ensure!(!mine.is_empty(), "Nothing went into {}", quoted(entry));
+    for row in &mine {
+        match row.kind.as_str() {
+            "asked" => evolve::add_lesson_at(&row.file, &Lesson { lesson: row.text.clone(), created_at: row.created.clone() })?,
+            "told" | "fact" => {
+                let store = row.file.parent().context("its store is gone")?;
+                let _ = registers::claim(store, serde_json::from_str(&row.raw)?, false)?;
+            }
+            "learned" => {
+                let there = std::fs::read_to_string(&row.file).unwrap_or_else(|_| "# Learnings\n\n".into());
+                crate::durable::write_atomic(&row.file, format!("{}\n{}\n", there.trim_end_matches('\n'), row.raw).as_bytes(), None)?;
+            }
+            _ => write_new(&row.file, &row.raw)?,
+        }
+    }
+    keep_drawn(&entry.store, others.into_iter())
 }
 
 fn as_lesson(entry: &Entry) -> Lesson {

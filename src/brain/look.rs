@@ -9,6 +9,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Lines of one answer; the rest is counted, with how to get it.
 const LINES: usize = 40;
+/// The kind of an entry that draws several small ones together; it rests on
+/// each of them.
+pub const SUMMARY: &str = "summary";
 /// Characters of an entry in a list; alone it is told whole.
 const MOST: usize = 400;
 
@@ -23,18 +26,21 @@ fn stand(brain: &Brain, i: usize) -> String {
     let entry = &brain.entries[i];
     let mut parts = Vec::new();
     if entry.gone {
-        parts.push("struck".to_string());
+        parts.push(if entry.into.is_empty() { "struck".to_string() } else { format!("stands in {}", entry.into) });
     } else if !entry.state.is_empty() {
         parts.push(entry.state.clone());
     }
     if entry.state == "holds" {
-        parts.push(if entry.evidence.is_empty() { "concluded" } else { "observed" }.into());
+        parts.push(if brain.observed(i) { "observed" } else { "concluded" }.into());
     }
     if entry.trust == Trust::Untrusted {
         parts.push("untrusted".into());
     }
     if entry.by == "you" {
         parts.push("the person's word".into());
+    }
+    if entry.unchecked && !entry.gone {
+        parts.push("a helper's, not checked".into());
     }
     let parts = if parts.is_empty() { String::new() } else { format!(" [{}]", parts.join(" · ")) };
     format!("{} {}{parts}", entry.id, if entry.kind.is_empty() { "entry" } else { &entry.kind })
@@ -50,6 +56,9 @@ pub fn line(brain: &Brain, i: usize, most: usize) -> String {
     let from = entry.seen_in();
     if !from.is_empty() {
         out.push_str(&format!(" · from {}", short(&from, 120)));
+    }
+    if !brain.holds[i].is_empty() {
+        out.push_str(&format!(" · also said in {}", brain.holds[i].iter().map(|j| brain.entries[*j].id.as_str()).collect::<Vec<_>>().join(", ")));
     }
     if let Some(why) = &brain.doubt[i] {
         out.push_str(&format!(" · DOUBTFUL: {why}"));
@@ -68,9 +77,11 @@ pub fn line(brain: &Brain, i: usize, most: usize) -> String {
 fn joins(brain: &Brain, i: usize) -> String {
     let mut by: Vec<(&str, Vec<&str>)> = Vec::new();
     for link in brain.out[i].iter().map(|l| &brain.links[*l]) {
+        let Some((_, end)) = brain.ends(link) else { continue };
+        let id = brain.entries[end].id.as_str();
         match by.iter_mut().find(|(how, _)| *how == link.how) {
-            Some((_, to)) => to.push(&link.to),
-            None => by.push((&link.how, vec![&link.to])),
+            Some((_, to)) => to.push(id),
+            None => by.push((&link.how, vec![id])),
         }
     }
     let mut parts: Vec<String> = by.into_iter().map(|(how, to)| format!("{how} {}", to.join(", "))).collect();
@@ -100,10 +111,12 @@ fn capped(mut lines: Vec<String>, how: &str) -> String {
 fn step(brain: &Brain, link: usize, from: usize) -> (usize, String) {
     let l = &brain.links[link];
     let why = if l.why.is_empty() { String::new() } else { format!(" ({})", short(&l.why, 200)) };
-    if brain.at(&l.from) == Some(from) {
-        (brain.at(&l.to).unwrap_or(from), format!("{} —{}→ {}{why}", l.from, l.how, l.to))
+    let (one, two) = brain.ends(l).unwrap_or((from, from));
+    let (a, b) = (&brain.entries[one].id, &brain.entries[two].id);
+    if one == from {
+        (two, format!("{a} —{}→ {b}{why}", l.how))
     } else {
-        (brain.at(&l.from).unwrap_or(from), format!("{} ←{}— {}{why}", l.to, l.how, l.from))
+        (one, format!("{b} ←{}— {a}{why}", l.how))
     }
 }
 
@@ -128,6 +141,12 @@ pub fn around(brain: &Brain, i: usize, steps: usize) -> String {
     }
     let task = if entry.task.is_empty() { String::new() } else { format!(", at the task “{}”", short(&entry.task, 120)) };
     head.push(format!("  put down {}, changed {} by {}{task}", entry.created.get(..16).unwrap_or("?"), entry.updated.get(..16).unwrap_or("?"), entry.by));
+    // Who else said it: whole, with where each has it from.
+    for other in brain.holds[i].iter().map(|j| &brain.entries[*j]) {
+        let seen: Vec<String> = other.evidence.iter().map(|e| e.label()).chain(other.cites.iter().cloned()).collect();
+        let seen = if seen.is_empty() { String::new() } else { format!("; seen in: {}", seen.join(", ")) };
+        head.push(format!("  the same in other words: {} {} ({} by {}{seen})", other.id, words(other, usize::MAX), other.created.get(..16).unwrap_or("?"), other.by));
+    }
     let mut seen = HashSet::from([i]);
     let mut ring = vec![i];
     let mut lines = Vec::new();
@@ -154,7 +173,7 @@ pub fn around(brain: &Brain, i: usize, steps: usize) -> String {
     if !same.is_empty() {
         out.push_str(&format!("\nSeen in the same place: {}", same.join(", ")));
     }
-    let close = close_to(brain, i);
+    let close = close_to(brain, &terms(brain), i);
     if !close.is_empty() {
         out.push_str(&format!("\nOnly similar in words, not linked: {close}"));
     }
@@ -349,6 +368,7 @@ pub fn since(brain: &Brain, at: &str) -> String {
         let now = &brain.entries[*i];
         let what = match &first[i] {
             None => "new".to_string(),
+            Some(_) if now.gone && !now.into.is_empty() => format!("says the same as {} and stands in it", now.into),
             Some(_) if now.gone => "struck".into(),
             Some(old) if old.state != now.state => format!("{} → {}", if old.state.is_empty() { "without a state" } else { &old.state }, now.state),
             Some(old) if old.text != now.text => "put differently".into(),
@@ -402,10 +422,11 @@ pub fn aside(brain: &Brain, work: &str, room: usize, skip: &dyn Fn(&Entry) -> bo
     let near: Vec<Vec<usize>> = live.iter().map(|i| brain.out[*i].iter().chain(&brain.into[*i]).filter_map(|l| place.get(&step(brain, *l, *i).0).copied()).collect()).collect();
     let bears = crate::in_view::bearing(&lines.iter().map(String::as_str).collect::<Vec<_>>(), work, &near);
     let contested: HashSet<usize> = contested(brain).into_iter().flat_map(|(a, b)| [a, b]).collect();
-    // Facts that a later one sums up stand in it.
+    // What a later one sums up stands in it.
     let summed = |i: usize| {
         let entry = &brain.entries[i];
-        entry.kind == super::facts::FACT && brain.from_which(i, RESTS).into_iter().any(|j| brain.entries[j].kind == super::facts::FACT && stands(brain, j))
+        let by = |j: usize| brain.entries[j].kind == SUMMARY || entry.kind == super::facts::FACT && brain.entries[j].kind == super::facts::FACT;
+        brain.from_which(i, RESTS).into_iter().any(|j| by(j) && stands(brain, j))
     };
     let (mut urgent, mut refuted, mut rest) = (Vec::new(), Vec::new(), Vec::new());
     for (at, i) in live.iter().enumerate() {
@@ -467,7 +488,7 @@ pub fn block(brain: &Brain, aside: &HashSet<String>, skip: &dyn Fn(&Entry) -> bo
 /// What the person did to it by hand of late, so that whoever works with it
 /// hears of it. Newest first.
 fn by_hand(brain: &Brain) -> String {
-    let stands = |e: &Entry| if e.gone { "struck".to_string() } else if e.state.is_empty() { "there".to_string() } else { e.state.clone() };
+    let stands = |e: &Entry| if e.gone && !e.into.is_empty() { format!("in {}", e.into) } else if e.gone { "struck".to_string() } else if e.state.is_empty() { "there".to_string() } else { e.state.clone() };
     let did = |mark: &Mark| match mark {
         Mark::Entry(i, None) => format!("put down {}", brain.entries[*i].id),
         Mark::Entry(i, Some(old)) => {
@@ -488,24 +509,41 @@ fn by_hand(brain: &Brain) -> String {
 
 /// Entries whose words are close to those of `i` and that are not linked with
 /// it: at most two, for whoever knows whether they belong together.
-pub fn close_to(brain: &Brain, i: usize) -> String {
-    let own = crate::in_view::terms(&brain.entries[i].text);
+pub fn close_to(brain: &Brain, terms: &[HashSet<String>], i: usize) -> String {
+    close(brain, terms, i).iter().map(|j| format!("{} {}", brain.entries[*j].id, words(&brain.entries[*j], 100))).collect::<Vec<_>>().join("; ")
+}
+
+/// What `i` may say once more: close in words, and nothing forbids it.
+pub fn twin(brain: &Brain, terms: &[HashSet<String>], i: usize) -> Option<String> {
+    let said = |i: usize| crate::memory::same::Said::read(&brain.entries[i].text);
+    let own = said(i);
+    let j = close(brain, terms, i).into_iter().find(|j| crate::memory::same::apart(&own, &said(*j)).is_none())?;
+    Some(format!("{} {}", brain.entries[j].id, words(&brain.entries[j], 160)))
+}
+
+/// What each entry can be found by, for [`close_to`] and [`twin`].
+pub fn terms(brain: &Brain) -> Vec<HashSet<String>> {
+    brain.entries.iter().map(|e| if e.gone { HashSet::new() } else { crate::in_view::terms(&e.text) }).collect()
+}
+
+fn close(brain: &Brain, terms: &[HashSet<String>], i: usize) -> Vec<usize> {
+    let own = &terms[i];
     if own.len() < 3 {
-        return String::new();
+        return Vec::new();
     }
     let linked: HashSet<usize> = brain.out[i].iter().chain(&brain.into[i]).map(|l| step(brain, *l, i).0).collect();
     let mut close: Vec<(f64, usize)> = brain
         .live()
         .filter(|j| *j != i && !linked.contains(j))
         .filter_map(|j| {
-            let theirs = crate::in_view::terms(&brain.entries[j].text);
-            let both = own.intersection(&theirs).count();
+            let theirs = &terms[j];
+            let both = own.intersection(theirs).count();
             let share = both as f64 / own.len().min(theirs.len()).max(1) as f64;
             (both >= 3 && share >= 0.4).then_some((share, j))
         })
         .collect();
     close.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-    close.iter().take(2).map(|(_, j)| format!("{} {}", brain.entries[*j].id, words(&brain.entries[*j], 100))).collect::<Vec<_>>().join("; ")
+    close.into_iter().take(2).map(|(_, j)| j).collect()
 }
 
 /// Its entries for `MemorySearch`; `prefix` names a brain that is not open.
@@ -515,7 +553,8 @@ pub fn documents(brain: &Brain, prefix: &str, skip: &dyn Fn(&Entry) -> bool) -> 
         .filter(|i| !skip(&brain.entries[*i]))
         .map(|i| {
             let entry = &brain.entries[i];
-            let text = [entry.text.as_str(), entry.why.as_str()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
+            let same = brain.holds[i].iter().map(|j| brain.entries[*j].text.as_str());
+            let text = [entry.text.as_str(), entry.why.as_str()].into_iter().chain(same).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
             let mut doc = Doc::new(format!("{prefix}{}", entry.id), "brain", text, entry.updated.clone(), entry.trust);
             let links = joins(brain, i);
             let doubt = brain.doubt[i].as_ref().map(|why| format!(" doubtful: {why}")).unwrap_or_default();
