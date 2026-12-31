@@ -19,6 +19,8 @@ ask('Password: ', (word) => ask('Name: ', (name) => { console.log('for ' + name 
 const scriptFor = (dir) => ({ ask, results }) => {
   // The first one: what Meccha adds below may quote earlier messages.
   const said = (name) => ask.slice(ask.indexOf('PLAY: ')).startsWith(`PLAY: ${name}`);
+  // `meccha doctor` tries whether the model uses tools at all.
+  if (/^Call the ping tool/.test(ask)) return [{ tool: 'ping', input: { value: 7 } }];
   if (/Read the file word\.txt/.test(ask)) return results.length ? [{ text: `It says ${/harbor-\w+/.exec(results[0])}.` }] : [{ tool: 'Read', input: { file_path: 'word.txt' } }];
   if (/^You are an independent auditor/.test(ask)) return [{ text: 'AUDIT: MET\nVerified: all' }];
   if (said('hello')) return [{ think: 'A greeting. Short is right.' }, { text: 'HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two' }];

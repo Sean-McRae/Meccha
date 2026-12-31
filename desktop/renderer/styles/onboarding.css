@@ -13,8 +13,9 @@ dialog.first-run {
   overflow: hidden;
 }
 
+/* There at once: whoever comes for the first time sees no window behind it. */
 dialog.first-run[open] {
-  animation: fade-in var(--t-slow) var(--ease);
+  animation: none;
 }
 
 .first-run > .dialog-body {

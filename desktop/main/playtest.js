@@ -8,7 +8,7 @@
 // A program that has no `meccha live` yet is stood in for by
 // scripts/fake-live.js, which asks the same server.
 
-const { app } = require('electron');
+const { app, dialog } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -20,6 +20,7 @@ const { scriptFor, SIGN_IN } = require('./playtest-script.js');
 const { walk } = require('./playtest-walk.js');
 const { measure } = require('./playtest-measure.js');
 const { long } = require('./playtest-long.js');
+const { first } = require('./playtest-first.js');
 const chat = require('./chat.js');
 
 let work = null; // everything this run writes, removed at the end
@@ -77,6 +78,16 @@ function prepare() {
   fs.writeFileSync(path.join(dir, 'sign-in.js'), SIGN_IN);
   // Not one of the commands that need no yes when edits are accepted.
   fs.writeFileSync(path.join(dir, 'make.js'), "require('fs').mkdirSync(process.argv[2]);\n");
+  if (playtestPart === 'first') {
+    // Nobody was ever here: nothing is saved, and home is an empty folder.
+    const home = path.join(work, 'home');
+    fs.mkdirSync(home);
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    app.setPath('home', home);
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [dir] });
+    return;
+  }
   // A window that was closed under version 0.22.5.
   fs.writeFileSync(
     path.join(app.getPath('userData'), 'desktop-state.json'),
@@ -106,7 +117,7 @@ async function servers() {
   }
   if (!realModel) {
     model = await startModelServer(answer);
-    configure(scripted());
+    if (playtestPart !== 'first') configure(scripted());
   }
   if (!process.env.MECCHA_PLAYTEST_REAL_UPDATE) {
     updates = await startFakeUpdateServer();
@@ -226,6 +237,8 @@ async function run(win) {
     if (!realModel && part('walk')) await walk(t);
     if (!realModel && part('measure')) await measure(t);
     if (!realModel && part('long')) await long(t);
+    // Needs a start of its own, with nothing saved.
+    if (!realModel && playtestPart === 'first') await first(t);
   } catch (err) {
     check('the playtest ran to its end', false, String((err && err.stack) || err));
   }
