@@ -83,7 +83,7 @@ const WORK = {
 
 class Model {
   constructor(work, folder, { reads, writes, slot }) {
-    Object.assign(this, { work, folder, reads, writes, slot, line: Promise.resolve(), known: '', asked: [], phase: '', thought: 0, wrote: 0 });
+    Object.assign(this, { work, folder, reads, writes, slot, line: Promise.resolve(), known: '', asked: [], beside: [], phase: '', thought: 0, wrote: 0 });
     this.server = http.createServer((q, r) => this.answer(q, r).catch(() => r.destroy()));
   }
 
@@ -112,6 +112,7 @@ class Model {
     const aside = !(body.tools ?? []).some((t) => t.name === 'AskUserQuestion');
     const typing = text.includes('(The person is still typing.)');
     if (!aside && !typing) this.asked.push({ at, text: JSON.stringify(body.messages) });
+    if (aside || typing) this.beside.push({ at, text: JSON.stringify(body.system ?? '').slice(0, 300) + ' … ' + JSON.stringify(body.messages).slice(-500) });
     if (this.slot) {
       const before = this.line;
       let done;
@@ -227,7 +228,7 @@ async function turn(work, server, words, when) {
   const all = work.acts(folder);
   const twice = all.length - new Set(all).size;
   const held = out.includes('"type":"holding"');
-  if (process.env.WORDS_LOG) fs.writeFileSync(process.env.WORDS_LOG, model.asked.map((a) => `${(a.at - at).toFixed(0)} ${a.text}`).join('\n\n'));
+  if (process.env.WORDS_LOG) fs.writeFileSync(process.env.WORDS_LOG, [...model.asked, ...model.beside.map((a) => ({ at: a.at, text: `beside ${a.text}` }))].sort((a, b) => a.at - b.at).map((a) => `${(a.at - at).toFixed(0)} ${a.text}`).join('\n\n'));
   run.stdin.end();
   await Promise.race([over, wait(5000)]);
   run.kill();

@@ -33,12 +33,14 @@ fn news(id: &str, thinks: bool) -> bool {
     !(before && thinks)
 }
 
-/// A step that waited for the person's words did not fail. The model and its
-/// reviewers are told that it did not run.
+/// A step that waited for the person's words did not fail, and it did not run
+/// either: a window is told both (`not_run`). The model and its reviewers read
+/// it in the text.
 pub(crate) fn held_is_no_failure(content: &mut Value) {
     for block in content.as_array_mut().into_iter().flatten() {
         if block["type"] == "tool_result" && block["content"].as_str().is_some_and(|said| said.starts_with(crate::agent::HELD_BACK)) {
             block["is_error"] = json!(false);
+            block["not_run"] = json!(true);
         }
     }
 }
