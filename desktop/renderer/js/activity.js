@@ -64,17 +64,6 @@ export function activityOf(messages, { cwd = '' } = {}) {
 /** 'a file' / 'n files' */
 export const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-export function summaryOf({ files, commands, agents, sources }) {
-  return [
-    files.length && count(files.length, 'file'),
-    commands.length && count(commands.length, 'command'),
-    agents.length && count(agents.length, 'helper'),
-    sources.length && count(sources.length, 'source'),
-  ]
-    .filter(Boolean)
-    .join(' · ');
-}
-
 /** 800 → '0.8 s', 48200 → '48 s', 125000 → '2 min 5 s' */
 export function duration(ms) {
   if (!(ms >= 0)) return '';
