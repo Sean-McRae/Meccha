@@ -1030,6 +1030,7 @@ pub fn save_checkpoints(state: &AppState) {
     }
     if let Some(dir) = index.parent() {
         let _ = fs::create_dir_all(dir);
+        crate::daemon::janitor::copies::hold(dir);
     }
     if let Ok(text) = serde_json::to_vec(&*list) {
         let _ = crate::durable::write_atomic(&index, &text, Some(0o600));
@@ -1040,6 +1041,9 @@ pub fn save_checkpoints(state: &AppState) {
 /// with those an earlier run of it made.
 pub fn open_checkpoints(state: &AppState, session_dir: &std::path::Path) {
     let index = session_dir.join("checkpoints").join("index.json");
+    if index.exists() {
+        crate::daemon::janitor::copies::hold(session_dir);
+    }
     let list: Vec<Checkpoint> = fs::read(&index).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     *state.checkpoints.lock().unwrap() = list;
     *state.checkpoint_index.lock().unwrap() = Some(index);

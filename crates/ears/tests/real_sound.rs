@@ -6,7 +6,7 @@ mod common;
 
 use common::{follow, hear, how_fast, play, steady, strength, tone, wanted, wav, Player};
 use meccha_ears::{letters, say, Listening, Options, Step, Target, Written, RATE};
-use meccha_voice::live::{Along, Dictation, Timed, Upto, SPEECH};
+use meccha_voice::live::{Along, Dictation, Listener, Timed, Upto, SPEECH};
 use meccha_voice::vad::FRAME;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -268,12 +268,13 @@ fn speech_becomes_timed_lines() {
         fetch(&voice);
     }
     let _music = play(&tone(300.0, 120.0), "EarsBeta");
-    let scribes = voice.clone();
+    let (scribes, passes) = (voice.clone(), Passes::default());
+    let clocked = passes.clone();
     let kept = std::env::temp_dir().join("meccha-ears-kept.wav");
     let options = Options { words: true, keep: Some(kept.clone()), scratch: std::env::temp_dir() };
     let one = play(&later(&file, 3), "EarsAlpha");
     let asked = Instant::now();
-    let ears = Arc::new(Listening::start(Target::Own { name: "it".into(), pid: one.pid() }, options, Box::new(move || scribes.scribe(None))).unwrap());
+    let ears = Arc::new(Listening::start(Target::Own { name: "it".into(), pid: one.pid() }, options, Box::new(move || scribes.scribe(None).map(|s| meccha_voice::Scribe { listener: Box::new(Clocked { listener: s.listener, hurry: false, passes: clocked }), ..s }))).unwrap());
     assert!(ears.until_open(Duration::from_secs(60)));
     println!("open after {} ms", asked.elapsed().as_millis());
     let seen = read_along(&ears);
@@ -303,7 +304,8 @@ fn speech_becomes_timed_lines() {
     // How soon each word was there, against its time in the same sound.
     let sound = spoken(&kept);
     let words = dictated(&voice, &sound, None).1;
-    costs(&voice, &sound);
+    let costs = costs(&voice, &sound);
+    let slower = slower(&passes.lock().unwrap(), &costs);
     let real = first_versions("read along, while it was played", &seen.lock().unwrap(), &words);
     for (name, along) in [
         ("as it was before", None),
@@ -318,16 +320,80 @@ fn speech_becomes_timed_lines() {
         println!("    in the end {:.0}% of the words are wrong", wrong(&text_of(&words), &text) * 100.0);
     }
     if !cfg!(target_os = "macos") {
-        assert!(real < 2.0, "a word came {real:.1} s after it was said");
+        // A word waits for the pass that is under way and for its own, so the
+        // limit is what a pass costs here, and what else this machine did
+        // meanwhile. No more than twice as much is put down to the machine.
+        let limit = 1.5 * at(&costs, 4.0, true) * slower.clamp(1.0, 2.0) + 0.6;
+        println!("a word may come {limit:.2} s after it was said on this machine");
+        assert!(real < limit, "a word came {real:.1} s after it was said, and on this machine {limit:.1} s is enough");
     }
 }
 
+/// Each pass of the recogniser: seconds of sound, in a hurry, seconds it took.
+type Passes = Arc<Mutex<Vec<(f64, bool, f64)>>>;
+
+/// The recogniser with a clock.
+struct Clocked {
+    listener: Box<dyn Listener>,
+    hurry: bool,
+    passes: Passes,
+}
+
+impl Listener for Clocked {
+    fn transcribe(&mut self, sound: &[f32], speech: &[bool]) -> Result<Vec<meccha_voice::Word>, meccha_voice::model::Error> {
+        let began = Instant::now();
+        let words = self.listener.transcribe(sound, speech);
+        self.passes.lock().unwrap().push((sound.len() as f64 / 16_000.0, self.hurry, began.elapsed().as_secs_f64()));
+        words
+    }
+
+    fn times(&self) -> Vec<(f64, f64)> {
+        self.listener.times()
+    }
+
+    fn live(&self) -> bool {
+        self.listener.live()
+    }
+
+    fn expect(&mut self, words: &[meccha_voice::Word]) {
+        self.listener.expect(words)
+    }
+
+    fn hurry(&mut self, on: bool) {
+        self.hurry = on;
+        self.listener.hurry(on)
+    }
+}
+
+/// How many times longer the passes took while the sound was played than the
+/// same ones take when this machine does nothing else.
+fn slower(passes: &[(f64, bool, f64)], costs: &[Cost]) -> f64 {
+    let mut times: Vec<f64> = passes.iter().map(|(seconds, hurry, took)| took / at(costs, *seconds, *hurry)).collect();
+    times.sort_by(f64::total_cmp);
+    let typical = times.get(times.len() / 2).copied().unwrap_or(1.0);
+    let each: Vec<String> = passes.iter().map(|(seconds, hurry, took)| format!("{seconds:.1}{} {took:.2}", if *hurry { "" } else { " in full" })).collect();
+    println!("while it was played a pass took {typical:.2} times as long as alone; seconds heard and taken: {}", each.join(", "));
+    typical
+}
+
+/// What a pass over so many seconds costs, as it is and in a hurry.
+type Cost = (f64, [f64; 2]);
+
+/// The cost of a pass over other seconds than were measured.
+fn at(costs: &[Cost], seconds: f64, hurry: bool) -> f64 {
+    let upper = costs.iter().position(|c| c.0 >= seconds).unwrap_or(costs.len() - 1).max(1);
+    let (a, b) = (costs[upper - 1], costs[upper]);
+    let (low, high) = (a.1[hurry as usize], b.1[hurry as usize]);
+    // Less than the shortest one costs as much as that.
+    low + (high - low) * ((seconds - a.0) / (b.0 - a.0)).max(0.0)
+}
+
 /// What a pass over the last seconds of a sound costs.
-fn costs(voice: &meccha_voice::Voice, sound: &[f32]) {
+fn costs(voice: &meccha_voice::Voice, sound: &[f32]) -> Vec<Cost> {
     let Ok(meccha_voice::Scribe { mut listener, .. }) = voice.scribe(None) else { panic!("the model is here") };
     let end = sound.len() / 2 / FRAME * FRAME;
     println!("{} cores", std::thread::available_parallelism().map_or(0, usize::from));
-    for seconds in [1, 2, 4, 6, 8] {
+    let all = [1, 2, 4, 6, 8].map(|seconds| {
         let part = &sound[end.saturating_sub(seconds * 16_000 / FRAME * FRAME)..end];
         let speech = vec![true; part.len() / FRAME];
         let took = [false, true].map(|hurry| {
@@ -336,10 +402,12 @@ fn costs(voice: &meccha_voice::Voice, sound: &[f32]) {
             listener.transcribe(part, &speech).unwrap();
             let began = Instant::now();
             listener.transcribe(part, &speech).unwrap();
-            began.elapsed().as_millis()
+            began.elapsed().as_secs_f64()
         });
-        println!("    a pass over {seconds} s takes {} ms, in a hurry {} ms", took[0], took[1]);
-    }
+        println!("    a pass over {seconds} s takes {:.0} ms, in a hurry {:.0} ms", took[0] * 1_000.0, took[1] * 1_000.0);
+        (seconds as f64, took)
+    });
+    all.to_vec()
 }
 
 fn text_of(words: &[Timed]) -> String {

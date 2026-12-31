@@ -45,6 +45,7 @@ function withoutPictures(session) {
 let watcher = null;
 let timer = null;
 let since = 0;
+let soon = false;
 const changed = new Set();
 
 /** Tell the window when a session was written: by a terminal, a script, another window. */
@@ -55,7 +56,9 @@ function watch() {
   try {
     watcher = fs.watch(first ? configDir() : projects, { recursive: !first, persistent: false }, (_kind, name) => {
       const file = path.parse(String(name || ''));
-      if (first ? file.base !== 'projects' : file.ext !== '.jsonl') return;
+      // A turn begins or ends (`.working`), or something was said.
+      if (first ? file.base !== 'projects' : !['.jsonl', '.working'].includes(file.ext)) return;
+      soon = soon || file.ext === '.working';
       if (first) {
         watcher.close();
         watcher = null;
@@ -65,7 +68,7 @@ function watch() {
       const now = Date.now();
       since = since || now;
       clearTimeout(timer);
-      timer = setTimeout(tell, Math.max(0, Math.min(QUIET, since + LATEST - now)));
+      timer = setTimeout(tell, Math.max(0, Math.min(soon ? 100 : QUIET, since + LATEST - now)));
     });
     watcher.on('error', () => {
       watcher.close();
@@ -78,6 +81,7 @@ function watch() {
 
 function tell() {
   since = 0;
+  soon = false;
   send('sessions:changed', { ids: [...changed] });
   changed.clear();
 }

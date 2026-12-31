@@ -73,6 +73,7 @@ Mistyped a command (`meccha doctr`)? In a terminal Meccha asks whether you meant
 | `/undo [force]` | Undo the last file change. A file that changed after Meccha's edit is left alone; `force` undoes it anyway and keeps a copy |
 | `/rewind [N]` | Pick a prompt to rewind to: restore the conversation, the code changed since, or both; or undo the newest `N` file changes |
 | `/checkpoints` | List file checkpoints, grouped by prompt |
+| `/tidy` | Say how much old copies for undoing take up that no session needs, and delete them if you say so. Chats and every other undo stay |
 | `/rename <NAME>` | Rename the current persisted session |
 | `/sessions` | Recent sessions in this directory |
 | `/resume [ID]` | Pick a recent session (or give an id); the last exchanges are replayed |
@@ -173,6 +174,8 @@ Auxiliary paths such as `--add-dir`, `--plugin-dir`, and `--mcp-config` resolve 
 | `--no-persist` | Do not write a transcript; resumed history can still be read |
 
 Cannot combine `--resume` with `--continue`. `--session-id` with `--resume` requires `--fork-session`. Empty sessions are hidden from listings and from `--continue`/latest lookups.
+
+A session may be open in several windows and terminals; one works in it at a time. A message sent while another works in it ends at once with the `subtype` `in_use`, and nothing is written. Each turn begins with what the others added. `sessions list --json` has `"working": true` on a session that another process works in now.
 
 ## Subcommands
 

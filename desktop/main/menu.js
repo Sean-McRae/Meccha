@@ -69,7 +69,7 @@ function template() {
         line,
         act('Rename…', 'chat.rename'),
         act('Pin or unpin', 'chat.pin'),
-        act('Delete', 'chat.delete'),
+        act('Remove from list', 'chat.delete'),
       ],
     },
     { role: 'windowMenu' },

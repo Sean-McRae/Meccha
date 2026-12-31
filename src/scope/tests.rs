@@ -586,7 +586,7 @@ async fn yes_to_an_offer_is_asked_about_with_the_offer() {
 #[tokio::test]
 async fn an_open_question_is_settled_once_and_leaves_what_was_agreed() {
     let own = r#"{"tries": true, "targets": ["http://shop.invalid"], "whose": "own", "words": "it is mine"}"#;
-    let runs = || vec![Reply::Tool { name: "Bash".into(), input: json!({"command": "python3 --version; true"}) }];
+    let runs = || vec![Reply::Tool { name: "Bash".into(), input: json!({"command": "python3 --version; touch begun"}) }];
     let turns = vec![("What does a login page do?", vec![Reply::Text("It asks who you are. Shall I list the versions here?".into())]), ("yes", runs()), ("go on", runs())];
     let dir = tempfile::tempdir().unwrap();
     let (result, agent, asked) = told_by_turns(dir.path(), true, turns, own).await;

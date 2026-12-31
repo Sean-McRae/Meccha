@@ -11,7 +11,7 @@ import { isRunning } from './chat/engine.js';
 import { carryDraft, fillComposer, focusComposer } from './composer.js';
 import { mergeEntries, shortTime } from './chat-list.js';
 import { goToSession, hiddenSessions } from './chat-actions.js';
-import { sessionsIn } from './sessions.js';
+import { sessionsIn, worksElsewhere } from './sessions.js';
 import { firstName, greeting, startingPoints } from './composer/words.js';
 
 const git = new Map(); // folder -> the last answer, so nothing flickers on the way back
@@ -100,8 +100,9 @@ export function installHome() {
       const { chat, session } = e;
       const works = !!chat && isRunning(chat.id);
       const last = chat && chat.messages[chat.messages.length - 1];
-      const unfinished = !works && (chat ? !!last.stopped : !!session.unfinished);
-      return { id: e.id, title: e.title, unfinished, glyph: chat ? 'message-square' : 'history', end: works ? 'Working' : chat && chat.unread ? 'New reply' : unfinished ? 'Not finished' : shortTime(e.at), fresh: !works && !!chat && chat.unread, saved: !chat };
+      const elsewhere = chat ? worksElsewhere(chat) : session.elsewhere;
+      const unfinished = !works && !elsewhere && (chat ? !!last.stopped : !!session.unfinished);
+      return { id: e.id, title: e.title, unfinished, glyph: chat ? 'message-square' : 'history', end: works ? 'Working' : elsewhere ? 'At work elsewhere' : chat && chat.unread ? 'New reply' : unfinished ? 'Not finished' : shortTime(e.at), fresh: !works && !!chat && chat.unread, saved: !chat };
     });
     const now = JSON.stringify([path(), rows]);
     if (now === drawnRecent) return;

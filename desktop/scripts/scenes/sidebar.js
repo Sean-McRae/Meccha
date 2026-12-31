@@ -223,7 +223,7 @@ module.exports = [
     await act(js, 'chat.delete', 'c4');
     await wait(200);
     await is('a running chat is asked about', `document.querySelector('dialog h2').textContent.startsWith('Stop the reply')`);
-    await press('Stop and delete', 'dialog');
+    await js(`[...document.querySelectorAll('dialog button')].find((b) => /^Stop and (remove|delete)$/.test(b.textContent)).click()`);
     await waitFor('window.__meccha.idle()');
     await wait(60);
     await is('then stopped and deleted', `!s.chats.c4 && m.idle()`);
@@ -317,7 +317,8 @@ module.exports = [
       const got = await js(`(() => { const m = window.__meccha; const s = m.state; const at = document.activeElement; return ${code}; })()`);
       if (got !== true) await js(`console.error(${JSON.stringify(`expected: ${what}; got `)} + ${JSON.stringify(JSON.stringify(got))} + ' at ' + document.activeElement.outerHTML.slice(0, 160))`);
     };
-    const item = (label) => js(`[...document.querySelectorAll('.menu-item')].find((b) => b.textContent.startsWith(${JSON.stringify(label)})).click()`);
+    const item = (words) => js(`[...document.querySelectorAll('.menu-item')].find((b) => ${words}.test(b.textContent)).click()`);
+    const away = /^(Delete|Remove from list)/;
     const push = () => js('document.activeElement.click()'); // Enter on a button, which the harness cannot send
     const toggle = async () => { await key('b', ['control']); await wait(350); };
 
@@ -338,7 +339,7 @@ module.exports = [
       await js(`(${row(title)}).focus()`);
       await key('F10', ['shift']);
       await wait(60);
-      await item(title === 'bench the parser' ? 'Remove' : 'Delete');
+      await item(away);
       await wait(120);
     };
     await remove('bench the parser');
@@ -355,7 +356,7 @@ module.exports = [
     await js(`document.querySelector('.topbar-title').focus()`);
     await push();
     await wait(60);
-    await item('Delete');
+    await item(away);
     await wait(150);
     await is('deleting from the title goes to the message box', `!m.currentChat() && !!at.closest('#composer')`);
 

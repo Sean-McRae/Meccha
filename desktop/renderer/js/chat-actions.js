@@ -5,7 +5,8 @@ import { emit, on } from './bus.js';
 import { getAction, runAction } from './actions.js';
 import { focusComposer } from './composer.js';
 import { isRunning, stop } from './chat/engine.js';
-import { openSession } from './sessions.js';
+import { findById, knownIds, openSession, reading, refreshSessions } from './sessions.js';
+import { terminalCommand } from './chat-id.js';
 import { chatToMarkdown, exportName } from './chat-export.js';
 import { fullTime, moveItem } from './chat-list.js';
 import { confirmDialog, openDialog } from './ui/dialog.js';
@@ -44,6 +45,18 @@ export async function goToSession(id, path) {
   }
   focusComposer();
   return true;
+}
+
+/** Open the chat with this id, wherever it was begun, also one that was taken off the list. */
+export async function goToId(id) {
+  if (!findById(id)) await refreshSessions(); // begun a moment ago
+  const found = findById(id);
+  if (!found) {
+    toast(reading.error ? 'Saved chats could not be read. Try again in a moment.' : `No chat with the id ${id} is saved on this computer.`, { tone: 'error' });
+    return false;
+  }
+  bringBack(found.id);
+  return goToSession(found.id, found.cwd);
 }
 
 export function renameChat(id, title) {
@@ -90,15 +103,25 @@ function unhideSession(id) {
   state.hiddenSessions = hiddenSessions().filter((x) => x !== id);
 }
 
+/** A chat that was taken off the list stands in it again. */
+function bringBack(id) {
+  if (!hiddenSessions().includes(id)) return;
+  unhideSession(id);
+  persist();
+  emit('sessions');
+}
+
+const WHERE = 'Chat removed from the list. Search finds it under “Removed chats”.';
+
 export async function deleteChat(id) {
   const chat = state.chats[id];
   if (!chat) return;
   if (isRunning(id)) {
     const yes = await confirmDialog({
-      title: 'Stop the reply and delete this chat?',
+      title: `Stop the reply and ${chat.sessionId ? 'remove this chat from the list' : 'delete this chat'}?`,
       body: `Meccha is still working in “\u2068${chat.title}\u2069”. What it has changed so far stays changed.`,
-      confirm: 'Stop and delete',
-      danger: true,
+      confirm: chat.sessionId ? 'Stop and remove' : 'Stop and delete',
+      danger: !chat.sessionId,
     });
     if (!yes) return;
     await stopped(id);
@@ -107,7 +130,7 @@ export async function deleteChat(id) {
   const wasOpen = currentChat() === chat;
   hideSession(chat.sessionId);
   removeChat(id);
-  toast(chat.sessionId ? 'Chat deleted here. Meccha’s own copy of it is kept.' : 'Chat deleted', {
+  toast(chat.sessionId ? WHERE : 'Chat deleted', {
     action: {
       label: 'Undo',
       run: () => {
@@ -123,7 +146,7 @@ export function hideFromList(session, path) {
   hideSession(session.id);
   persist();
   emit('sessions', path);
-  toast('Chat removed from the list', {
+  toast(WHERE, {
     action: {
       label: 'Undo',
       run: () => {
@@ -136,6 +159,8 @@ export function hideFromList(session, path) {
 }
 
 const copy = (text, said) => window.meccha.clipboardWrite(text).then(() => toast(said)).catch(() => toast('Could not copy.', { tone: 'error' }));
+
+export const copyCommand = (id, folder) => copy(terminalCommand(id, folder, { platform: appInfo.platform, ids: knownIds() }), 'Command copied. It goes on with this chat in a terminal.');
 
 export function showDetails(id) {
   const chat = state.chats[id];
@@ -168,15 +193,17 @@ export function chatMenu(chat, { rename, remove = () => deleteChat(chat.id) }) {
     { label: 'Rename', icon: 'pencil', keys: 'F2', run: rename },
     { label: chat.pinned ? 'Unpin' : 'Pin', icon: chat.pinned ? 'pin-off' : 'pin', run: () => togglePin(chat.id) },
     { label: 'Export as Markdown', icon: 'download', disabled: !chat.messages.length, run: () => exportChat(chat.id) },
+    chat.sessionId && { label: 'Copy command for the terminal', icon: 'square-terminal', run: () => copyCommand(chat.sessionId, chat.workspace) },
     { label: 'Details', icon: 'info', run: () => showDetails(chat.id) },
     { separator: true },
-    { label: 'Delete', icon: 'trash-2', danger: true, keys: 'Del', run: remove },
-  ];
+    chat.sessionId ? { label: 'Remove from list', icon: 'x', keys: 'Del', run: remove } : { label: 'Delete', icon: 'trash-2', danger: true, keys: 'Del', run: remove },
+  ].filter(Boolean);
 }
 
 export function sessionMenu(session, path, { remove = () => hideFromList(session, path) } = {}) {
   return [
     { label: 'Open', icon: 'message-square', run: () => goToSession(session.id, path) },
+    { label: 'Copy command for the terminal', icon: 'square-terminal', run: () => copyCommand(session.id, path) },
     { label: 'Copy chat id', icon: 'copy', run: () => copy(session.id, 'Chat id copied') },
     { separator: true },
     { label: 'Remove from list', icon: 'x', keys: 'Del', run: remove },
