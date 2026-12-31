@@ -2,6 +2,7 @@
 // touches what changed; a reply that streams is drawn once per frame. Of a
 // long chat only the messages in sight and near it are built.
 import { state, currentChat, prefs, persist, setPlace, setPref } from '../state.js';
+import { atWork } from '../activity.js';
 import { crewButton } from '../crew.js';
 import { looking, pageChat } from '../look.js';
 import { on, emit } from '../bus.js';
@@ -275,8 +276,8 @@ function workPart(first, chat, fox) {
   return {
     type: 'work',
     el: group.el,
-    update(part, { live, waits, agents }) {
-      group.update(part.blocks, { live, waits, agents });
+    update(part, { live, waits, agents, crew }) {
+      group.update(part.blocks, { live, waits, agents, crew });
       return false;
     },
     tick: (now) => group.tick(now),
@@ -349,7 +350,7 @@ function replyView(msg, chat) {
         }
         if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last, dt }) || more;
         else if (part.type === 'thought') parts[i].update(part, { live: live && last && !!part.block.live });
-        else if (part.type === 'work') parts[i].update(part, { live: live && last, waits, agents: msg.agents });
+        else if (part.type === 'work') parts[i].update(part, { live: live && last, waits, agents: msg.agents, crew: live && !chat.helper ? atWork(chat.live).helpers : 0 });
       });
       for (const old of parts.splice(list.length)) old.el.remove();
       el.classList.toggle('live', live);
@@ -965,6 +966,8 @@ export const page = {
 
 export function installTranscript() {
   trustBar = h('div.trust-bar', { hidden: true });
+  // What is said for a moment (toast) comes under the band, not over its words.
+  new ResizeObserver(() => document.documentElement.style.setProperty('--band', `${trustBar.offsetHeight && trustBar.offsetHeight + 8}px`)).observe(trustBar);
   column = h('div.transcript-column');
   scroller = h('div.transcript-scroll', { tabindex: '0', role: 'region', 'aria-label': 'Chat' }, column);
   jump = h('button.btn.jump', { type: 'button', inert: true }, icon('arrow-down', 14), 'Jump to latest');
