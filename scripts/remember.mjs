@@ -190,7 +190,8 @@ const [mill, other, cfg] = ['mill', 'other', 'config'].map((n) => path.join(base
 const model = config ? null : await standin(readsWell);
 if (config) fs.copyFileSync(config, path.join(cfg, 'config.json'));
 else fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: model.url, model: 'm', auth: 'none', context_window: 200_000 }, polish: 'off' }));
-if (flat) fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ memory: { tidy: false } }));
+// Said either way, whatever the program does unless told.
+fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ memory: { remember: !flat, tidy: !flat } }));
 const out = [];
 const sum = { input: 0, output: 0 };
 const count = (usage) => { for (const [k, v] of Object.entries(usage ?? {})) if (typeof v === 'number') { if (/input|cache/.test(k)) sum.input += v; else if (/output/.test(k)) sum.output += v; } };

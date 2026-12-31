@@ -20,6 +20,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+/// Whether it does this unless the person chose otherwise: each is on once a
+/// real model has shown on the sets of `scripts/remember.mjs` that it does it
+/// well enough.
+pub const REMEMBERS: bool = false;
+pub const MERGES: bool = false;
+
+/// What it may do by itself: keep what they said, make one of two.
+#[derive(Clone, Copy)]
+pub struct May {
+    pub remember: bool,
+    pub merge: bool,
+}
+
+impl May {
+    pub fn by(settings: &super::MemorySettings) -> Self {
+        Self { remember: settings.remember.unwrap_or(REMEMBERS), merge: settings.tidy.unwrap_or(MERGES) }
+    }
+}
+
 /// So long nobody has said anything before it begins.
 const QUIET: Duration = Duration::from_secs(40);
 const PATIENCE: Duration = Duration::from_secs(300);
@@ -48,7 +67,7 @@ impl Beside {
 }
 
 /// Once nobody has said anything for a while, go through what is new.
-pub fn when_quiet(ctx: ToolContext, model: String) {
+pub fn when_quiet(ctx: ToolContext, model: String, may: May) {
     let state = ctx.state.clone();
     state.tidy.pause();
     let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
@@ -57,7 +76,7 @@ pub fn when_quiet(ctx: ToolContext, model: String) {
         while ctx.state.review.is_running() {
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
-        let done = now(&ctx, &model).await;
+        let done = now(&ctx, &model, may).await;
         if let Some(said) = done.said() {
             crate::composer::say(&format!("{said} · /memory undo takes it back"));
         }
@@ -146,8 +165,11 @@ impl Done {
 }
 
 /// Go through this folder's memory, what holds everywhere, and the open brain.
-pub async fn now(ctx: &ToolContext, model: &str) -> Done {
-    let mut done = heard(ctx, model).await;
+pub async fn now(ctx: &ToolContext, model: &str, may: May) -> Done {
+    let mut done = if may.remember { heard(ctx, model).await } else { Done::default() };
+    if !may.merge {
+        return done;
+    }
     let ask = |question: String| ask(ctx, model, question);
     long_term(&ctx.config_dir, &ctx.cwd, &ask, &mut done).await;
     if let Some(path) = ctx.state.brain.path() {

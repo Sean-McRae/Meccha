@@ -431,7 +431,7 @@ pub(super) async fn tidy(agent: &mut Agent, color: bool) {
     agent.state.review.pause().await;
     agent.state.tidy.pause();
     let (ctx, model) = (agent.tool_context(), agent.model.clone());
-    let Some(done) = with_live_row("Comparing what is remembered", crate::memory::tidy::now(&ctx, &model)).await else {
+    let Some(done) = with_live_row("Comparing what is remembered", crate::memory::tidy::now(&ctx, &model, crate::memory::tidy::May { remember: true, merge: true })).await else {
         return out_note("Stopped · what was done so far stays", color);
     };
     let facts = json!({"kept": done.kept, "same": done.same, "against": done.against, "rows": done.rows, "compared": done.compared});

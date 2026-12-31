@@ -1695,7 +1695,13 @@ impl Agent {
     /// With a person at the prompt, what they say is gone through in the
     /// quiet for what goes on holding.
     fn keeps_what_is_said(&self) -> bool {
-        self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon() && self.runtime.loaded.settings.memory.tidy != Some(false)
+        self.may_tidy().remember
+    }
+
+    /// What it may do with the memory by itself: only with a person there.
+    fn may_tidy(&self) -> crate::memory::tidy::May {
+        let person = self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon();
+        if person { crate::memory::tidy::May::by(&self.runtime.loaded.settings.memory) } else { crate::memory::tidy::May { remember: false, merge: false } }
     }
 
     /// The chat opens: what an earlier one was closed on is read now.
@@ -5865,10 +5871,11 @@ impl Agent {
             crate::polish::look_around(&self.runtime.cwd);
             // With a person at the prompt: what was put down twice is drawn
             // together once they are quiet.
-            if self.keeps_what_is_said() {
+            let may = self.may_tidy();
+            if may.remember || may.merge {
                 let mut ctx = self.tool_context();
                 (ctx.event_tx, ctx.interactive) = (None, false);
-                crate::memory::tidy::when_quiet(ctx, self.model.clone());
+                crate::memory::tidy::when_quiet(ctx, self.model.clone(), may);
             }
             // What this session observed about the model, for the next one.
             self.runtime.provider.models.flush_ledger();
