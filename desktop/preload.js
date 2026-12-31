@@ -30,6 +30,8 @@ contextBridge.exposeInMainWorld('meccha', {
   notify: call('app:notify'),
   onNotifyClick: on('app:notifyClick'),
   setBusy: call('app:setBusy'),
+  onWake: on('app:wake'),
+  onAccessibility: on('app:accessibility'),
 
   // Files and folders
   pickFolder: call('dialog:pickFolder'),
@@ -45,6 +47,7 @@ contextBridge.exposeInMainWorld('meccha', {
 
   // Saved state
   storeLoad: call('store:load'),
+  storeAside: call('store:aside'),
   storeSave: call('store:save'),
   storeSaveNow: (state) => ipcRenderer.sendSync('store:saveNow', state),
 
@@ -88,6 +91,7 @@ contextBridge.exposeInMainWorld('meccha', {
   // Voice
   voiceStatus: call('voice:status'),
   voiceDownload: call('voice:download'),
+  voiceDownloadCancel: call('voice:downloadCancel'),
   voiceStart: call('voice:start'),
   voiceStop: (id) => ipcRenderer.invoke('voice:stop', { id }),
   voiceCancel: (id) => ipcRenderer.invoke('voice:cancel', { id }),

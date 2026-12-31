@@ -1,12 +1,14 @@
 // The connection to the model server, as a form. Settings and the first run
 // show the same one; whoever shows it draws the buttons from form.view().
+// What was typed is tried first and saved only when it works, or when the
+// person says so: a wrong key does not replace a connection that is in use.
 import { state, setModel } from './state.js';
 import { emit } from './bus.js';
 import { h, clear } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { showMenu, closeMenu } from './ui/menu.js';
 import { uid, segmented, details, errorText } from './settings/kit.js';
-import { PRESETS, readAddress, hostOf, isThisComputer, keyIsExposed, requestUrl, presetOf, shownModel, formFrom, formErrors, formChange, savedAfter, explainProblem, seconds } from './settings/connection.js';
+import { PRESETS, readAddress, hostOf, originOf, isThisComputer, keyIsExposed, requestUrl, presetOf, shownModel, formFrom, formErrors, formChange, savedAfter, explainProblem, seconds } from './settings/connection.js';
 
 const ask = async (call) => {
   try {
@@ -23,24 +25,29 @@ export const readProvider = () => ask(() => window.meccha.providerGet());
  *   { el, submit(), stop(), undo(), draft(), view(), focus() }
  * saved: what providerGet() answered. draft: draft() of an earlier form, to
  * go on where the person left. first: the first run, which shows the fields
- * once a server is chosen. onview(view) hears about { phase, dirty, saved }
- * with phase idle | working | choose | passed | failed.
+ * once a server is chosen. reveal: the id of the setting somebody looks for.
+ * onview(view) hears about { phase, dirty, saved }
+ * with phase idle | working | choose | passed | failed. passed: it is saved.
  */
-export function createProviderForm({ saved, draft = null, first = false, onview = () => {} }) {
+export function createProviderForm({ saved, draft = null, first = false, reveal = '', onview = () => {} }) {
   let form = { ...formFrom(saved), ...(draft || {}) };
   let phase = 'idle';
   let round = 0; // a new number makes the answers of an older test worthless
   let errors = {};
-  let models = null; // the list of the server that is saved now
+  let models = null; // { of, ids }: the list of the server and key in `of`
   let started = !first || !!form.address;
-  let showAll = !first; // the first run hides what a chosen server settles by itself
+  // What a well-known server settles by itself stays behind one button.
+  let showAll = first ? false : !presetOf(form.address) || /-(address|protocol|key|small)$/.test(reveal);
   const id = uid('provider');
 
   const dirty = () => !!formChange({ ...form, address: readAddress(form.address).url || form.address }, saved) || (form.keyMode === 'paste' && !!form.key);
   const view = () => ({ phase, dirty: started && dirty(), saved, started });
   const setPhase = (next) => {
     phase = next;
-    fields.disabled = phase === 'working';
+    // Not `disabled`: that would throw the keyboard's place away.
+    const busy = phase === 'working';
+    fields.setAttribute('aria-disabled', String(busy));
+    for (const control of fields.querySelectorAll('input')) control.readOnly = busy;
     onview(view());
   };
 
@@ -95,6 +102,7 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
       ev.preventDefault();
       pickModel(target, button);
     });
+    control.addEventListener('pointerdown', closeMenu);
   }
 
   const presets = h(
@@ -106,7 +114,9 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
       ))
     )
   );
-  const other = h('button.btn.quiet.other-server', { type: 'button', onclick: () => { started = true; showAll = true; sync(); onview(view()); address.focus(); } }, icon('server', 16), 'Another server');
+  const otherCard = h('button.preset', { type: 'button', onclick: () => useOther() }, h('span.preset-name', 'Another server'), h('span.preset-host', 'Any address'));
+  if (!first) presets.append(h('div.preset-group', otherCard));
+  const other = h('button.btn.quiet.other-server', { type: 'button', onclick: () => useOther() }, icon('server', 16), 'Another server');
 
   const protocol = segmented({
     label: 'API style',
@@ -143,7 +153,7 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
   );
   const addressField = field('address', 'Address', address, null);
   const styleField = h('div.form-field', { dataset: { setting: 'model-protocol' } }, h('div.set-label', 'API style'), protocol, goesTo);
-  const all = h('button.btn.quiet.sm.show-all', { type: 'button', onclick: () => { showAll = true; sync(); address.focus(); } }, icon('sliders-horizontal', 14), h('span', 'Address and key'));
+  const all = h('button.btn.quiet.sm.show-all', { type: 'button', onclick: () => { showAll = true; sync(); address.focus(); } }, icon('sliders-horizontal', 14), h('span'));
   const rest = h(
     'div.form-rest',
     addressField,
@@ -153,15 +163,26 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     noValue,
     exposed,
     field('model', 'Model', h('div.with-button', model, modelButton), modelHelp),
-    first ? all : more
+    first ? null : more,
+    all
   );
   const replaces = h('div.form-help.replaces');
   const report = h('div.form-report', { 'aria-live': 'polite' });
   const fields = h('fieldset.form-fields', presets, first ? other : null, rest);
+  // While it is tried, nothing in the form changes; moving through it and copying go on.
+  const hold = (ev) => {
+    if (phase !== 'working') return;
+    const typing = ev.target instanceof HTMLInputElement;
+    if (ev.type === 'click' ? typing : ['Tab', 'Escape'].includes(ev.key) || ev.ctrlKey || ev.metaKey || (typing && ev.key !== 'ArrowDown')) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  };
+  fields.addEventListener('click', hold, true);
+  fields.addEventListener('keydown', hold, true);
   // Enter in a field submits, and the CSP forbids a real submission anyway.
   const el = h('form.provider-form', { novalidate: true, autocomplete: 'off', onsubmit: (ev) => { ev.preventDefault(); submit(); } }, fields, replaces, report, h('button.sr-only', { type: 'submit', tabindex: '-1', 'aria-hidden': 'true' }));
 
-  const hasSavedKey = () => !!saved && saved.hasKey && !saved.keyEnv && saved.auth !== 'none' && hostOf(readAddress(form.address).url) === hostOf(saved.baseUrl);
+  const hasSavedKey = () => !!saved && saved.hasKey && !saved.keyEnv && saved.auth !== 'none' && originOf(readAddress(form.address).url) === originOf(saved.baseUrl);
   const moved = () => !!saved && saved.configured && hostOf(readAddress(form.address).url || '') !== hostOf(saved.baseUrl);
 
   // ── Drawing ────────────────────────────────────────────────────────────
@@ -180,16 +201,18 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     for (const [control, name] of [[address, 'address'], [key, 'key'], [env, 'env'], [model, 'model'], [small, 'small']]) {
       if (control.value !== form[name]) control.value = form[name];
     }
-    for (const button of presets.querySelectorAll('.preset')) button.setAttribute('aria-pressed', String(!!preset && preset.id === button.dataset.preset));
+    for (const button of presets.querySelectorAll('.preset')) button.setAttribute('aria-pressed', String(button === otherCard ? !preset : !!preset && preset.id === button.dataset.preset));
+    otherCard.lastChild.textContent = (!preset && hostOf(url)) || 'Any address';
     rest.classList.toggle('hidden', !started);
-    if (started && (!preset || errors.address || (preset.local && (errors.key || errors.env)))) showAll = true;
-    for (const part of [addressField, styleField]) part.classList.toggle('hidden', !showAll);
-    keyField.classList.toggle('hidden', !showAll && !!preset && !!preset.local);
+    if (started && (!preset || form.protocol !== preset.protocol || errors.address || errors.small || (preset.local && (errors.key || errors.env)))) showAll = true;
+    for (const part of [addressField, styleField, more]) part.classList.toggle('hidden', !showAll);
+    keyField.classList.toggle('hidden', !showAll && !!preset && !!preset.local && form.keyMode === 'none');
     all.classList.toggle('hidden', showAll);
-    all.lastChild.textContent = preset && preset.local ? 'Address and key' : 'Address and API style';
+    const second = keyField.classList.contains('hidden') ? 'key' : 'API style';
+    all.lastChild.textContent = first ? `Address and ${second}` : `Address, ${second} and small model`;
     other.classList.toggle('hidden', started);
     protocol.set(form.protocol);
-    goesTo.textContent = url ? `Messages go to ${requestUrl(url, form.protocol)}` : 'Most servers speak the OpenAI style, those on your own computer too.';
+    goesTo.textContent = url ? `Messages go to ${requestUrl(url, form.protocol)}` : 'How the server expects messages. Most use the OpenAI style, also those on your own computer.';
     keyMode.set(form.keyMode === 'keep' ? 'paste' : form.keyMode);
     savedKey.classList.toggle('hidden', form.keyMode !== 'keep' || !hasSavedKey());
     keyBox.classList.toggle('hidden', form.keyMode !== 'paste' && !(form.keyMode === 'keep' && !hasSavedKey()));
@@ -204,25 +227,21 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     keyHelp.textContent =
       form.keyMode === 'none' ? (preset && preset.keyPage ? `${preset.name} does not answer without a key.` : 'Right for most servers on your own computer.')
       : form.keyMode === 'env' ? 'Meccha reads the key from your system and never writes it down.'
-      : `Kept in Meccha’s configuration on this computer and sent only to ${hostOf(url) || 'this server'}.`;
+      : `Kept as plain text in Meccha’s configuration file on this computer, and sent only to ${hostOf(url) || 'this server'}.`;
     noValue.classList.toggle('hidden', !(form.keyMode === 'env' && saved && saved.hasKey === false && saved.keyEnv && saved.keyEnv === form.env.trim()));
     exposed.classList.toggle('hidden', form.keyMode === 'none' || !url || !keyIsExposed(url));
     const listable = canList();
     for (const button of [modelButton, smallButton]) button.disabled = !listable;
-    modelHelp.textContent = listable ? 'Choose from the list, or type the exact name.' : 'Type the exact name, or leave it empty: Meccha shows what the server has once it is connected.';
+    modelHelp.textContent = listable ? 'Choose from the list, or type the exact name.' : 'Type the exact name, or leave it empty: Meccha then asks the server what it has.';
     const losesKey = moved() && saved.hasKey && !saved.keyEnv && saved.auth !== 'none';
     replaces.classList.toggle('hidden', !moved() || !started);
-    replaces.textContent = moved() ? `This replaces the connection to ${hostOf(saved.baseUrl)}${losesKey ? ' and forgets its key' : ''}.` : '';
+    replaces.textContent = moved() ? `Once the test passes, this replaces the connection to ${hostOf(saved.baseUrl)}${losesKey ? ' and forgets its key' : ''}.` : '';
     drawErrors();
   }
 
-  // The list comes from the saved server, so it fits only while address and
-  // key are the saved ones.
-  function canList() {
-    if (!saved || !saved.configured) return false;
-    const change = formChange({ ...form, address: readAddress(form.address).url || form.address }, saved) || {};
-    return !['baseUrl', 'protocol', 'auth', 'apiKey', 'apiKeyEnv'].some((name) => name in change);
-  }
+  // A server can be asked as soon as address and key could be used.
+  const canList = () => started && !['address', 'key', 'env'].some((name) => formErrors(form, saved)[name]);
+  const change = () => formChange(form, saved);
 
   function edited(name) {
     delete errors[name];
@@ -248,6 +267,7 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     const { url } = readAddress(form.address);
     started = true;
     if (hostOf(url) !== hostOf(preset.address)) {
+      showAll = false;
       const back = !!saved && saved.configured && hostOf(saved.baseUrl) === hostOf(preset.address);
       const was = formFrom(saved);
       Object.assign(form, { model: back ? was.model : '', small: back ? was.small : '', key: '', keyMode: back ? was.keyMode : preset.key, env: back ? was.env : preset.env || '' });
@@ -258,19 +278,38 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     if (form.keyMode === 'paste') key.focus();
   }
 
+  function useOther() {
+    started = true;
+    showAll = true;
+    if (presetOf(readAddress(form.address).url)) {
+      // Back to the person's own server, or an empty form for a new one.
+      const was = saved && saved.configured && !presetOf(saved.baseUrl) ? saved : null;
+      form = formFrom(was);
+      errors = {};
+      edited('address');
+    } else {
+      sync();
+      onview(view());
+    }
+    address.focus();
+  }
+
   // ── The list of models ─────────────────────────────────────────────────
 
   async function loadModels() {
-    if (models) return { ok: true, models };
-    const answer = await ask(() => window.meccha.modelsList());
+    const { model: _model, smallModel: _small, ...server } = change() || {};
+    const of = JSON.stringify([saved && saved.baseUrl, server]);
+    if (models && models.of === of) return { ok: true, models: models.ids };
+    const answer = await ask(() => window.meccha.modelsList(Object.keys(server).length ? server : undefined));
     if (!answer.ok) return answer;
-    models = (answer.models || []).map((m) => m.id).filter(Boolean);
-    return { ok: true, models };
+    models = { of, ids: (answer.models || []).map((m) => m.id).filter(Boolean) };
+    return { ok: true, models: models.ids };
   }
 
   async function pickModel(target, button, list = null) {
     const control = target === 'model' ? model : small;
     if (!list) {
+      tidyAddress();
       button.replaceChildren(icon('loader-circle'));
       button.firstChild.classList.add('spin');
       const answer = await loadModels();
@@ -294,10 +333,19 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     const items = list.map((name) => ({ label: name, checked: name === form[target], run: () => choose(name) }));
     if (target === 'small') items.unshift({ label: 'Same as the model', checked: !form.small, run: () => choose('') }, { separator: true });
     control.setAttribute('aria-expanded', 'true');
-    showMenu(button, items, { align: 'end', width: control.parentElement.offsetWidth, search: list.length > 8 ? 'Find a model' : null, onClose: () => control.setAttribute('aria-expanded', 'false') });
+    const box = control.parentElement;
+    showMenu(box, items, {
+      width: box.offsetWidth,
+      search: list.length > 8 ? 'Find a model' : null,
+      onClose: () => {
+        control.setAttribute('aria-expanded', 'false');
+        box.removeAttribute('aria-expanded'); // the field says it, not the box around it
+      },
+    });
+    box.removeAttribute('aria-expanded');
   }
 
-  // ── Save and test ──────────────────────────────────────────────────────
+  // ── Test, then save ──────────────────────────────────────────────────────
 
   const where = () => ({ address: readAddress(form.address).url || '', model: form.model.trim(), env: form.keyMode === 'env' ? form.env : '' });
 
@@ -308,18 +356,20 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     const line = h('li.check-step', mark, words);
     list().append(line);
     line.scrollIntoView({ block: 'nearest' });
-    return (ok, next = text, detail = '') => {
+    const finish = (ok, next = text, detail = '') => {
       line.classList.add(ok ? 'ok' : 'bad');
       mark.replaceChildren(icon(ok ? 'check' : 'x'));
       clear(words).append(next, detail ? h('span.check-step-detail', detail) : '');
     };
+    finish.remove = () => line.remove();
+    return finish;
   }
   const list = () => report.querySelector('.check-steps') || report.appendChild(h('ul.check-steps'));
 
-  function fail(problem, raw) {
+  function fail(problem, raw, keep = null) {
     const target = problem.field && { address, key: form.keyMode === 'paste' ? key : null, env, model }[problem.field];
     report.append(
-      h('div.notice.danger.form-problem', icon('circle-alert'), h('div.grow.selectable', h('strong', problem.title), h('p', problem.hint), raw && raw !== problem.title ? details(raw) : null))
+      h('div.notice.danger.form-problem', icon('circle-alert'), h('div.grow.selectable', h('strong', problem.title), h('p', problem.hint), raw && raw !== problem.title ? details(raw) : null, keep))
     );
     setPhase('failed');
     sync();
@@ -343,37 +393,14 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
     const stale = () => mine !== round;
     clear(report);
     setPhase('working');
-    const save = async () => {
-      const change = formChange(form, saved);
-      if (!change) return true;
-      const done = step('Saving the connection');
-      const answer = await ask(() => window.meccha.providerSet(change));
-      if (stale() && !answer.ok) return false;
-      if (!answer.ok) {
-        done(false, 'Not saved');
-        fail({ title: 'The connection could not be saved.', hint: 'Nothing changed, and what you typed is still here.' }, answer.error);
-        return false;
-      }
-      saved = savedAfter(saved, change);
-      if (change.baseUrl || change.protocol || change.apiKey || change.apiKeyEnv) models = null;
-      if (change.apiKey) Object.assign(form, { key: '', keyMode: 'keep' });
-      // A model picked in the message box belonged to the old choice.
-      if (('model' in change || change.baseUrl) && state.model) setModel({ model: null });
-      emit('provider');
-      if (stale()) return false;
-      done(true, 'Saved');
-      sync();
-      return true;
-    };
 
-    if (!(await save())) return;
     if (!form.model.trim()) {
       const done = step(`Asking ${hostOf(form.address)} for its models`);
       const answer = await loadModels();
       if (stale()) return;
       if (!answer.ok) {
         done(false, 'No list of models');
-        fail(explainProblem(answer.error, where()), answer.error);
+        fail(explainProblem(answer.error, where()), answer.error, saveAnyway());
         return;
       }
       done(true, `${hostOf(form.address)} answers`);
@@ -389,27 +416,69 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
       }
       [form.model] = answer.models;
       sync();
-      if (!(await save())) return;
     }
 
     const done = step(isThisComputer(form.address) ? `Asking ${form.model} to answer. The first time can take a minute` : `Asking ${form.model} to answer`);
-    const answer = await ask(() => window.meccha.providerTest());
+    const answer = await ask(() => window.meccha.providerTest(change() || undefined));
     if (stale()) return;
+    done.remove();
     const checks = answer.checks || [];
-    const lines = list();
-    lines.lastChild.remove();
     for (const check of checks) step(check.name)(check.ok, check.name, check.ok ? check.detail || '' : '');
-    if (answer.ok) {
-      report.append(h('div.form-success', { role: 'status' }, icon('circle-check'), h('span', h('strong', `${shownModel(answer.model) || form.model} is ready.`), answer.ms ? ` It answered in ${seconds(answer.ms)}.` : '')));
-      setPhase('passed');
-      sync();
-      report.lastChild.scrollIntoView({ block: 'nearest' });
+    if (!answer.ok) {
+      if (!checks.length) step('Test')(false, 'No useful answer');
+      const bad = checks.find((c) => !c.ok);
+      const raw = answer.error || (bad && bad.detail) || '';
+      fail(explainProblem(raw, where()), raw, saveAnyway());
       return;
     }
-    if (!checks.length) step('Test')(false, 'No useful answer');
-    const bad = checks.find((c) => !c.ok);
-    const raw = answer.error || (bad && bad.detail) || '';
-    fail(explainProblem(raw, where()), raw);
+    if (!(await save(stale))) return;
+    settled(`${shownModel(answer.model) || form.model} is ready.`, answer.ms ? ` The test took ${seconds(answer.ms)}.` : '');
+  }
+
+  /** Write down what is in the form. False when that failed or nobody waits for it any more. */
+  async function save(stale) {
+    const now = change();
+    if (!now) return true;
+    const done = step('Saving the connection');
+    const answer = await ask(() => window.meccha.providerSet(now));
+    if (!answer.ok) {
+      if (stale()) return false;
+      done(false, 'Not saved');
+      fail({ title: 'The connection could not be saved.', hint: 'Nothing changed, and what you typed is still here.' }, answer.error);
+      return false;
+    }
+    saved = savedAfter(saved, now);
+    if (now.apiKey) Object.assign(form, { key: '', keyMode: 'keep' });
+    // A model picked in the message box belonged to the old choice.
+    if (('model' in now || now.baseUrl) && state.model) setModel({ model: null });
+    emit('provider');
+    if (stale()) return false;
+    done(true, 'Saved');
+    return true;
+  }
+
+  function settled(title, words) {
+    report.append(h('div.form-success', { role: 'status' }, icon('circle-check'), h('span', h('strong', title), words)));
+    setPhase('passed');
+    sync();
+    report.lastChild.scrollIntoView({ block: 'nearest' });
+  }
+
+  /** For a server that is off right now, or a test that is wrong. */
+  function saveAnyway() {
+    if (!change()) return null;
+    const kept = saved && saved.configured ? h('p', `Nothing was saved. Meccha still uses ${shownModel(saved.model) || 'the model'} at ${hostOf(saved.baseUrl)}.`) : null;
+    const button = h('button.btn.sm.save-anyway', {
+      type: 'button',
+      onclick: async () => {
+        if (phase === 'working') return;
+        const mine = (round += 1);
+        clear(report);
+        setPhase('working');
+        if (await save(() => mine !== round)) settled('Saved without a passed test.', ' Meccha uses this connection from now on.');
+      },
+    }, 'Save anyway');
+    return [kept, button];
   }
 
   function stop() {

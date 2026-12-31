@@ -62,11 +62,65 @@ export const appInfo = {
   cwd: '',
 };
 
+/**
+ * Bring a saved state of any version into today's shape. Chats that cannot be
+ * read are left out rather than breaking the window.
+ */
+export function migrate(saved, home = '/') {
+  const base = defaults();
+  const from = saved && typeof saved === 'object' ? saved : {};
+  const next = { ...base, ...from, version: base.version };
+  next.prefs = { ...DEFAULT_PREFS, ...(from.prefs || {}) };
+  next.workspaces = (Array.isArray(from.workspaces) ? from.workspaces : []).filter((w) => w && typeof w.path === 'string' && w.path).map((w) => ({ ...w, name: w.name || baseName(w.path) || w.path }));
+  if (!next.workspaces.length) next.workspaces.push({ path: home, name: baseName(home) || home });
+  if (!next.workspaces.some((w) => w.path === next.activeWorkspace)) next.activeWorkspace = next.workspaces[0].path;
+  if (!PERMISSION_MODES.some((m) => m.value === next.permissionMode)) next.permissionMode = base.permissionMode;
+  if (next.view !== 'terminal') next.view = 'chat';
+  next.chats = {};
+  for (const [id, chat] of Object.entries(from.chats || {})) {
+    if (chat && typeof chat === 'object') next.chats[id] = migrateChat(id, chat, next.activeWorkspace);
+  }
+  next.activeChat = {};
+  for (const [path, id] of Object.entries(from.activeChat || {})) if (next.chats[id]) next.activeChat[path] = id;
+  // Someone who already has chats does not need the first-run screens.
+  if (!(from.prefs && 'onboarded' in from.prefs) && Object.keys(next.chats).length) next.prefs.onboarded = true;
+  return next;
+}
+
+// Lines the CLI wrote for a terminal; the window shows these things itself.
+const TERMINAL_NOTE = /^Denied: \d+ action|restricted folder/i;
+
+function migrateChat(id, chat, workspace) {
+  const messages = (Array.isArray(chat.messages) ? chat.messages : []).filter((m) => m && (m.role === 'user' || m.role === 'assistant'));
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      msg.text = String(msg.text == null ? '' : msg.text);
+      msg.attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+      continue;
+    }
+    msg.blocks = Array.isArray(msg.blocks) ? msg.blocks.filter(Boolean) : [];
+    msg.notes = (Array.isArray(msg.notes) ? msg.notes : []).filter((n) => !TERMINAL_NOTE.test(n));
+    if (msg.done) continue;
+    // The window closed while this reply was being written.
+    msg.done = true;
+    msg.stopped = true;
+    msg.status = '';
+    for (const b of msg.blocks) {
+      b.live = false;
+      if (b.type === 'tool' && b.status === 'running') b.status = 'stopped';
+    }
+  }
+  return { title: 'New chat', sessionId: null, model: null, untrusted: false, pinned: false, unread: false, draft: '', ...chat, id, workspace: chat.workspace || workspace, messages };
+}
+
 export async function loadState({ fresh = false } = {}) {
   let saved = null;
+  let here = false; // the main process already has these chats
   if (!fresh) {
     try {
       saved = await window.meccha.storeLoad();
+      if (typeof saved === 'string') saved = JSON.parse(saved);
+      here = !!saved;
     } catch {}
     if (!saved) {
       try {
@@ -74,58 +128,89 @@ export async function loadState({ fresh = false } = {}) {
       } catch {}
     }
   }
-  const base = defaults();
-  Object.assign(state, base, saved || {}, { version: base.version });
-  state.prefs = { ...DEFAULT_PREFS, ...((saved && saved.prefs) || {}) };
-  state.chats = (saved && saved.chats) || {};
-  state.activeChat = (saved && saved.activeChat) || {};
-  state.workspaces = Array.isArray(state.workspaces) ? state.workspaces.filter((w) => w && w.path) : [];
-  // Someone who already has chats does not need the first-run screens.
-  if (saved && !(saved.prefs && 'onboarded' in saved.prefs) && Object.keys(state.chats).length) state.prefs.onboarded = true;
-  for (const chat of Object.values(state.chats)) {
-    chat.messages = Array.isArray(chat.messages) ? chat.messages : [];
-    for (const msg of chat.messages) {
-      if (msg.role !== 'assistant' || msg.done) continue;
-      // The window closed while this reply was being written.
-      msg.done = true;
-      msg.stopped = true;
-      msg.status = '';
-      for (const b of msg.blocks || []) {
-        b.live = false;
-        if (b.type === 'tool' && b.status === 'running') b.status = 'stopped';
-      }
-    }
-  }
-  if (!state.workspaces.length) {
-    const home = appInfo.home || appInfo.cwd || '/';
-    state.workspaces.push({ path: home, name: baseName(home) || home });
-  }
-  if (!state.workspaces.some((w) => w.path === state.activeWorkspace)) state.activeWorkspace = state.workspaces[0].path;
+  Object.assign(state, migrate(saved, appInfo.home || appInfo.cwd || '/'));
+  stamps.clear();
+  if (here) for (const chat of Object.values(state.chats)) stamps.set(chat.id, stampOf(chat));
 }
 
 // ── Saving ───────────────────────────────────────────────────────────────
+// Only chats that changed travel to the main process, which keeps the rest
+// and writes the file. Whoever changes a chat sets one of the fields in its
+// stamp (updatedAt does); the open chat and those at work always go along.
 
+const stamps = new Map(); // chat id -> its stamp when it was last sent
+const touched = new Set();
 let saveTimer = null;
+let sending = false;
+let cost = 0; // ms the last save took here
+let lastError = '';
+
+const stampOf = (c) => [c.updatedAt, c.messages.length, c.title, c.pinned, c.unread, c.draft, c.sessionId, c.untrusted, c.model, (c.queue || []).map((q) => q.id), JSON.stringify(c.draftFiles || []), c.pinnedAt, c.workspace].join('\u0001');
+
+/** { base, ids, chats } with the chats that changed since the last call. */
+export function changes() {
+  const { chats, ...rest } = state;
+  const open = currentChat();
+  const sent = {};
+  for (const [id, chat] of Object.entries(chats)) {
+    const stamp = stampOf(chat);
+    if (stamps.get(id) === stamp && !touched.has(id) && chat !== open) continue;
+    sent[id] = JSON.stringify(chat);
+    stamps.set(id, stamp);
+  }
+  touched.clear();
+  for (const id of stamps.keys()) if (!chats[id]) stamps.delete(id);
+  return { base: JSON.stringify(rest), ids: Object.keys(chats), chats: sent };
+}
 
 /** Save soon. Calls close together become one write. */
-export function persist() {
+export function persist(chatId) {
+  if (chatId) touched.add(chatId);
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(flush, 350);
 }
 
-/** While a reply streams: at most one write a second, none postponed forever. */
-export function persistSoon() {
-  if (!saveTimer) saveTimer = setTimeout(flush, 1000);
+/** While a reply streams: at most one write a second, none postponed forever. A long chat is saved less often. */
+export function persistSoon(chatId) {
+  if (chatId) touched.add(chatId);
+  if (!saveTimer) saveTimer = setTimeout(flush, Math.max(1000, cost * 40));
 }
 
-function flush() {
+async function flush() {
   saveTimer = null;
-  window.meccha.storeSave(state).catch(() => {});
+  if (sending) {
+    persistSoon();
+    return;
+  }
+  sending = true;
+  const started = performance.now();
+  try {
+    const saving = window.meccha.storeSave(changes());
+    cost = performance.now() - started;
+    const res = await saving;
+    if (res && res.missing && res.missing.length) {
+      for (const id of res.missing) stamps.delete(id);
+      persist();
+    }
+    const error = res && res.ok === false ? res.error || 'The disk did not take it.' : '';
+    if (error && error !== lastError) emit('saveFailed', error);
+    lastError = error;
+  } catch {
+    stamps.clear(); // nobody knows what arrived
+  } finally {
+    sending = false;
+  }
 }
 
-window.addEventListener('beforeunload', () => {
-  if (saveTimer) window.meccha.storeSaveNow(state);
-});
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', () => {
+    if (!saveTimer && !sending) return;
+    const res = window.meccha.storeSaveNow(changes());
+    if (!res || !res.missing || !res.missing.length) return;
+    for (const id of res.missing) stamps.delete(id);
+    window.meccha.storeSaveNow(changes());
+  });
+}
 
 // ── Preferences ──────────────────────────────────────────────────────────
 

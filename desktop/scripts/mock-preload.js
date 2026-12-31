@@ -26,6 +26,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 // ── A scripted reply ─────────────────────────────────────────────────────
 const running = new Map();
 const speed = Number(scene.speed || 1);
+let downloading = false; // the speech model
 
 async function play(id, script, sessionId) {
   const run = { stopped: false };
@@ -101,6 +102,8 @@ contextBridge.exposeInMainWorld('meccha', {
   notify: answer('notify', true),
   onNotifyClick: on('app:notifyClick'),
   setBusy: answer('setBusy', true),
+  onWake: on('app:wake'),
+  onAccessibility: on('app:accessibility'),
 
   pickFolder: answer('pickFolder', 'C:\\code\\harbor'),
   pickFiles: answer('pickFiles', ['C:\\code\\atlas\\docs\\import-format.md', 'C:\\Users\\Robin\\Pictures\\error.png']),
@@ -117,6 +120,7 @@ contextBridge.exposeInMainWorld('meccha', {
   gitInfo: answer('gitInfo', { ok: true, repo: true, branch: 'fix/import-dates', changed: 3 }),
 
   storeLoad: async () => later(state),
+  storeAside: answer('storeAside', ''),
   storeSave: answer('storeSave', true),
   storeSaveNow: () => true,
 
@@ -164,7 +168,21 @@ contextBridge.exposeInMainWorld('meccha', {
   onCliUpdated: on('cli:updated'),
 
   voiceStatus: answer('voiceStatus', { ready: true, on: true, state: 'ready', microphone: '', microphones: [{ id: 'm1', name: 'Headset microphone', default: true, muted: false }, { id: 'm2', name: 'Laptop microphone', default: false, muted: false }] }),
-  voiceDownload: answer('voiceDownload', { ok: true }),
+  voiceDownload: async () => {
+    if (scene.answers && 'voiceDownload' in scene.answers) return later(scene.answers.voiceDownload);
+    const total = 482e6;
+    downloading = true;
+    for (let done = 0; done <= total && downloading; done += total / 60) {
+      fire('voice:progress', { type: 'progress', done: Math.round(done), total });
+      await wait(120 / speed);
+    }
+    if (!downloading) return { ok: false, cancelled: true, error: 'The download was stopped.' };
+    fire('voice:progress', { type: 'checking' });
+    await wait(400 / speed);
+    downloading = false;
+    return { ok: true };
+  },
+  voiceDownloadCancel: async () => { downloading = false; return { ok: true }; },
   voiceStart: async ({ id }) => {
     const words = 'read plain dates as local time and add a test for it'.split(' ');
     (async () => {

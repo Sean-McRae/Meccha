@@ -60,7 +60,8 @@ export async function installUpdate() {
   } catch (err) {
     res = { ok: false, error: errorText(err) };
   }
-  if (!res || !res.ok) set({ status: 'error', message: (res && res.error) || 'The install failed.' });
+  if (res && res.cancelled) set({ status: 'ready' });
+  else if (!res || !res.ok) set({ status: 'error', message: (res && res.error) || 'The install failed.' });
 }
 
 /** The one next step, whatever the state is. */
@@ -70,7 +71,18 @@ export function advanceUpdate() {
   return checkForUpdates();
 }
 
+const RECHECK = 6 * 60 * 60 * 1000;
+
+/** A window that stays open for days, or a computer that slept, still hears of a new version. */
+function checkIfDue() {
+  const since = Date.now() - (update.checkedAt || 0);
+  if (update.checkedAt && since > (update.status === 'error' ? 10 * 60 * 1000 : RECHECK)) checkForUpdates();
+}
+
 export function installUpdates() {
+  setInterval(checkIfDue, 30 * 60 * 1000);
+  // The network needs a moment after sleep.
+  window.meccha.onWake?.(() => setTimeout(checkIfDue, 20000));
   window.meccha.onUpdateProgress((p) => {
     if (update.status === 'downloading' && p && p.percent != null) set({ percent: p.percent });
   });

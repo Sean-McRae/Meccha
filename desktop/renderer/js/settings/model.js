@@ -67,13 +67,13 @@ export default {
         test.classList.toggle('primary', view.dirty || working || !view.saved.configured);
         test.classList.toggle('busy', working);
         test.setAttribute('aria-disabled', String(working));
-        test.replaceChildren(...(working ? [icon('loader-circle')] : []), working ? 'Testing' : view.dirty || !view.saved.configured ? 'Save and test' : 'Test connection');
+        test.replaceChildren(...(working ? [icon('loader-circle')] : []), working ? 'Testing' : view.dirty || !view.saved.configured ? 'Test and save' : 'Test connection');
         stop.classList.toggle('hidden', !working);
         undo.classList.toggle('hidden', working || !view.dirty || !view.saved.configured);
         unsaved.classList.toggle('hidden', working || !view.dirty || !view.saved.configured);
         drawSummary(view.saved);
       };
-      form = createProviderForm({ saved, draft, onview });
+      form = createProviderForm({ saved, draft, onview, reveal: ctx.setting });
       draft = null;
       onview(form.view());
       clear(body).append(form.el, h('div.form-foot', test, stop, undo, unsaved));

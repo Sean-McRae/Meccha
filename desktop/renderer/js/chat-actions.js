@@ -188,14 +188,16 @@ export function newChatIn(path) {
   focusComposer();
 }
 
+/** Answers with the folder that was opened, or null. */
 export async function openFolder() {
   const path = await window.meccha.pickFolder().catch(() => null);
-  if (!path) return;
+  if (!path) return null;
   const known = folderOf(path);
   if (known) known.collapsed = false;
   openWorkspace(path);
   setView('chat');
   focusComposer();
+  return path;
 }
 
 export function renameFolder(ws, name) {

@@ -60,6 +60,10 @@ module.exports = [
     await waitFor(`!!document.querySelector('.form-problem')`);
     await wait(150);
     await shot('refused');
+    await js(press('Save anyway'));
+    await waitFor(`!!document.querySelector('.form-success')`);
+    await wait(150);
+    await shot('saved-anyway');
   } }),
   first('connected', { answers: {}, async run({ js, wait, shot }) { await wait(600); await shot(); await js(press('Get started')); await wait(350); await shot('folder'); } }),
   first('later', { async run({ wait, key, shot }) { await wait(300); await key('Escape'); await wait(400); await shot(); } }),

@@ -47,6 +47,15 @@ export function hostOf(address) {
   }
 }
 
+/** Scheme, host and port: a saved key goes nowhere else, and not from https to http. */
+export function originOf(address) {
+  try {
+    return new URL(address).origin;
+  } catch {
+    return '';
+  }
+}
+
 export const isThisComputer = (address) => LOOPBACK.test(hostOf(address).replace(/:\d+$/, ''));
 
 /** A key sent over plain http can be read on the way, except on this computer. */
@@ -90,7 +99,7 @@ export function formErrors(form, saved) {
     if (!form.key.trim()) errors.key = 'Paste the key, or choose “No key”.';
     else if (/\s/.test(form.key.trim())) errors.key = 'A key has no spaces or line breaks in it.';
   }
-  if (form.keyMode === 'keep' && url && saved && hostOf(url) !== hostOf(saved.baseUrl)) errors.key = `The saved key belongs to ${hostOf(saved.baseUrl)}. Add the key for this server.`;
+  if (form.keyMode === 'keep' && url && saved && originOf(url) !== originOf(saved.baseUrl)) errors.key = `The saved key belongs to ${hostOf(url) === hostOf(saved.baseUrl) ? originOf(saved.baseUrl) : hostOf(saved.baseUrl)}. Add the key for this server.`;
   if (form.keyMode === 'env') {
     const name = form.env.trim().replace(/^\$/, '');
     if (!name) errors.env = 'Enter the name of the variable.';
@@ -102,14 +111,14 @@ export function formErrors(form, saved) {
 
 /**
  * What providerSet() must be told to go from `saved` to `form`: only what
- * changed, or null. Call it with a form that has no errors.
+ * changed, or null. providerTest() and modelsList() try the same unsaved. Call it with a form that has no errors.
  */
 export function formChange(form, saved) {
   const was = formFrom(saved);
   const known = !!(saved && saved.ok && saved.configured);
   const change = {};
   const { url } = readAddress(form.address);
-  const moved = !known || hostOf(url) !== hostOf(was.address);
+  const moved = !known || originOf(url) !== originOf(was.address);
   if (!known || url !== was.address) change.baseUrl = url;
   if (!known || form.protocol !== was.protocol) change.protocol = form.protocol;
   const usual = form.protocol === 'anthropic' ? 'x-api-key' : 'bearer';
@@ -134,7 +143,7 @@ export function formChange(form, saved) {
 export function savedAfter(saved, change) {
   const { apiKey, apiKeyEnv, ...rest } = change;
   const next = { ...(saved || {}), ok: true, configured: true, ...rest };
-  if (rest.baseUrl && hostOf(rest.baseUrl) !== hostOf((saved || {}).baseUrl)) Object.assign(next, { hasKey: false, keyEnv: null });
+  if (rest.baseUrl && originOf(rest.baseUrl) !== originOf((saved || {}).baseUrl)) Object.assign(next, { hasKey: false, keyEnv: null });
   if (apiKey) Object.assign(next, { hasKey: true, keyEnv: null });
   if (apiKeyEnv) Object.assign(next, { hasKey: true, keyEnv: apiKeyEnv });
   if (next.auth === 'none') Object.assign(next, { hasKey: false, keyEnv: null });

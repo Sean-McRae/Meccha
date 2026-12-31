@@ -1,6 +1,6 @@
 // How voice looks in the message box: the microphone button with its menu,
 // the listening row, the card for the speech model, and what went wrong.
-import { voice, startVoice, stopVoice, cancelVoice, chooseMicrophone, refreshMicrophones, dismissVoiceProblem, downloadVoiceModel, closeVoiceModel } from '../voice.js';
+import { voice, startVoice, stopVoice, cancelVoice, chooseMicrophone, soundGoes, refreshMicrophones, dismissVoiceProblem, downloadVoiceModel, cancelVoiceDownload, closeVoiceModel } from '../voice.js';
 import { shortPath } from '../state.js';
 import { on } from '../bus.js';
 import { h, clear } from '../ui/dom.js';
@@ -161,7 +161,7 @@ export function createVoiceCard(done) {
         icon('mic'),
         'Voice needs a speech model',
         [
-          h('p', 'It listens on this computer. No sound leaves it.'),
+          h('p', soundGoes()),
           h('p.selectable', facts.join(', ')),
           offer.folder ? h('p.selectable', `Kept in ${shortPath(offer.folder)}`) : null,
         ],
@@ -174,7 +174,7 @@ export function createVoiceCard(done) {
     if (voice.model === 'downloading' || voice.model === 'checking') {
       live = { bar: h('div.voice-bar-fill'), facts: h('span.tnum'), track: null };
       live.track = h('div.voice-bar', { role: 'progressbar', 'aria-label': 'Download of the speech model', 'aria-valuemin': '0', 'aria-valuemax': '100' }, live.bar);
-      return card(icon('download'), voice.model === 'checking' ? 'Checking the speech model' : 'Downloading the speech model', [live.track, h('p', live.facts)]);
+      return card(icon('download'), voice.model === 'checking' ? 'Checking the speech model' : 'Downloading the speech model', [live.track, h('p', live.facts)], h('button.btn.sm.quiet', { type: 'button', onclick: () => { cancelVoiceDownload(); done(); } }, 'Cancel'));
     }
     if (voice.model === 'failed') {
       const e = voice.modelError || {};
