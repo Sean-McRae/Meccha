@@ -124,9 +124,26 @@ pub fn read_pidfile(state_dir: &Path) -> Option<PidFile> {
     serde_json::from_str(&std::fs::read_to_string(super::pid_path(state_dir)).ok()?).ok()
 }
 
+/// Written when the person stops it: then it stays away until they start it.
+const STOPPED: &str = "stopped";
+
+pub fn stay_away(state_dir: &Path) -> std::io::Result<()> {
+    if state_dir.is_dir() { std::fs::write(state_dir.join(STOPPED), "") } else { Ok(()) }
+}
+
+/// Whether a mission waits to go on while no daemon runs, and nobody stopped
+/// it: the computer was off, or it was ended with everything else.
+pub fn wants_back(state_dir: &Path) -> bool {
+    use super::mission::Status;
+    !state_dir.join(STOPPED).exists()
+        && super::mission::load_all(state_dir).iter().any(|m| matches!(m.status, Status::Queued | Status::Running | Status::Parked))
+        && !running(state_dir)
+}
+
 /// Start the daemon (detached) unless it is running. Returns its pid.
 pub fn start(state_dir: &Path) -> Result<(i32, bool)> {
     std::fs::create_dir_all(state_dir)?;
+    let _ = std::fs::remove_file(state_dir.join(STOPPED));
     if running(state_dir) {
         let pid = read_pidfile(state_dir).map(|p| p.pid).unwrap_or(0);
         return Ok((pid, false));
