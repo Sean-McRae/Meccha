@@ -576,6 +576,8 @@ struct Repl {
     /// The person stopped the last turn: what they had queued waits for
     /// them.
     stopped: bool,
+    /// Tells of old copies for undoing, once somebody has looked.
+    old_copies: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 /// Run the interactive session. `initial` (the prompt from the command line,
@@ -653,6 +655,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
         watched: Vec::new(),
         vocabulary_due: true,
         stopped: false,
+        old_copies: None,
     };
     repl.run(initial.filter(|line| !line.trim().is_empty()), fox).await;
     crate::composer::show(false);
@@ -712,6 +715,7 @@ impl Repl {
             // prints the same resume hint as a normal exit.
             crate::input::set_exit_note(session_saved_line(&self.agent, false, color));
             self.tell_ended_commands();
+            self.tell_old_copies();
             // Back after a while, and long-running work changed.
             // (The ledger is cloned first: building the rows reads attention,
             // which takes the mission lock.)
@@ -849,6 +853,23 @@ impl Repl {
             write_out(&format!("\n{}\n", review_line(&note, composer_width(), self.color)));
         }
         self.watched = running_background(&self.agent).into_iter().map(|t| t.id).collect();
+    }
+
+    /// Old copies nobody needs, said once ever, after an answer. A line and
+    /// no question: whoever types on must not answer it by that.
+    fn tell_old_copies(&mut self) {
+        use crate::daemon::janitor::copies;
+        if self.turn == 0 {
+            return;
+        }
+        let state_dir = crate::daemon::state_dir();
+        let looked = self.old_copies.get_or_insert_with(|| copies::look_beside(state_dir.clone(), crate::sessions::sessions_root()));
+        let Some(text) = looked.try_recv().ok().filter(|_| copies::say_once(&state_dir)) else { return };
+        if live::on() {
+            live::notice(&text);
+        } else {
+            out_note(&text, self.color);
+        }
     }
 
     /// What the prompt offers and says when it opens.

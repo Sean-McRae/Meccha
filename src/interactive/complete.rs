@@ -64,6 +64,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Setup", "/doctor", "Check that everything works"),
     ("Setup", "/security [trust|secrets|audit]", "Folder trust, untrusted content, granted hosts, secrets"),
     ("Setup", "/notify [test]", "How Meccha tells you that something needs you"),
+    ("Setup", "/tidy", "Delete old copies for undoing that no session needs, after asking you"),
     ("Setup", "/swarm [N|auto|bench]", "How many agents work at once"),
     ("Setup", "/hooks", "Commands of yours that run at set moments"),
     ("Setup", "/learn <lesson>", "Remember one thing, like # does"),
@@ -74,7 +75,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
 /// or leads to them. Typing or searching finds them, and `/help all`.
 const QUIET: &[&str] = &[
     "/verify", "/spec", "/ux", "/checkpoints", "/workflow", "/transcript", "/sessions", "/context", "/cost", "/rules", "/quick", "/answer", "/digest", "/org",
-    "/pause all", "/resume all", "/security", "/notify", "/swarm", "/browser", "/hooks", "/learn", "/evolve",
+    "/pause all", "/resume all", "/security", "/notify", "/tidy", "/swarm", "/browser", "/hooks", "/learn", "/evolve",
 ];
 
 pub(crate) type Subcommands = &'static [(&'static str, &'static str)];

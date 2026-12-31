@@ -30,6 +30,7 @@ All notable changes to Meccha, newest first.
 - **A "yes" to an offer is held to it too.** If Meccha only answered such a request and offered to begin, your "yes" is judged together with that request and the offer, also some messages later or after a restart. What it then asks you names that request.
 - **Keys, passwords and browser profiles are never copied for undoing.** If a command deletes one, Meccha tells you that it cannot bring it back.
 - **Undoing a command in your home folder no longer touches what other programs changed meanwhile.**
+- **`/tidy` deletes old copies for undoing that nothing needs any more**, those of keys and browser data too. Earlier versions could leave thousands of them after commands in the home folder. Meccha mentions them once, says how much room they take, and deletes them only after your yes. Your chats and every other undo stay.
 
 ### Voice
 - **Windows: what you say is taken down in order.** On a busy machine a short piece of sound could come before an older one. Listing the microphones no longer opens one for a moment.
