@@ -757,6 +757,10 @@ fn refresh_settings() {
 
 /// Start a dictation in a field, or say under it why not.
 pub(crate) fn begin(slot: &mut Option<Dictation>, editor: &LineEditor, pressed: bool) {
+    // Voice mode has the microphone.
+    if crate::voice_mode::on() {
+        return;
+    }
     match Dictation::start(pressed, Instant::now()) {
         Ok(dictation) => *slot = Some(dictation),
         Err(note) => post(Some(note), &editor.text),

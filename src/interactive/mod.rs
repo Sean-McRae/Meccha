@@ -43,6 +43,7 @@ mod views;
 mod missions;
 pub(crate) mod allow;
 mod inbox;
+pub(crate) mod talk_ui;
 mod inbox_page;
 mod mission_page;
 pub(crate) mod overlay;
@@ -611,6 +612,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
         theme::open_session(saved);
     }
     crate::dictate::configure(saved);
+    crate::voice_mode::runs_here();
     crate::tools::browser::keep_logins(saved.browser.as_ref());
     crate::context::exclude_private_dir_from_git(&agent.runtime.cwd);
     let mut fox = if crate::live::on() {
@@ -665,6 +667,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
     agent.state.review.forget(&agent.session_id);
     // Leaving closes the microphone, whoever was speaking.
     crate::composer::lock(&crate::composer::session()).voice = None;
+    crate::voice_mode::stop();
     let end = agent
         .runtime
         .hooks
@@ -759,6 +762,10 @@ impl Repl {
                     if self.submit(&line, true).await {
                         return;
                     }
+                    continue;
+                }
+                Some(Asked::Said(words)) => {
+                    self.send(&words, false).await;
                     continue;
                 }
                 Some(Asked::ClearScreen) => {

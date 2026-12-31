@@ -16,6 +16,14 @@ All notable changes to Meccha, newest first.
 - **A tool server that does not run says why**, in the words of the program, in `/mcp`, `meccha mcp list` and to the agent.
 - **A skill file that comes with a download instructs nobody.** Only what you installed, what lies in a folder you trust from the start, or what Meccha wrote itself is used.
 
+### Voice mode
+- **Talk with Meccha and it talks back**, with the same session, model, tools, permissions, helpers and memory as in writing. In the app: Ctrl+Shift+J or the button with the sound lines, a calm view with the fox that listens, works and speaks. In the terminal: `/talk`. What was said and answered stands in the chat, and you can type at any moment, also in the middle of a turn.
+- **It speaks while the answer is still being written, and you can cut in.** It falls silent at once, knows how far you heard it, and goes on from what you said. A "mhm" does not stop it. "Stop" stops the work, "quiet" only the voice.
+- **Its questions are asked aloud and answered by voice.** What allows something is told aloud and answered on the screen; a "no" counts when it is said. With full autonomy nothing is asked.
+- **The microphone is open only while voice mode is on, and that is always to be seen**: in the app above the message box of every chat, in the terminal over the prompt. Speech becomes text on this computer; it speaks with the voices of your system.
+- Without a headset Meccha knows its own words by their text. When you speak at the same moment, a short word of yours can be lost.
+- `/talk` was another name of `/inbox` in the terminal. It is voice mode now; `/inbox` stays as it was.
+
 ### Reading aloud
 - **A speaker under every reply reads it to you**, and one appears beside text you mark in a chat. The sentence being read is marked; pause, speed and stop stand above the message box, and Space or Esc makes it silent. File names, addresses and commands are said as a person would say them, and long code or a long table is named and passed over, unless you marked it. The voices are those of your computer, chosen per language in the settings under Voice, and no text leaves it.
 

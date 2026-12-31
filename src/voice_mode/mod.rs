@@ -15,7 +15,7 @@ mod tests;
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
@@ -93,6 +93,13 @@ static REMARKS: AtomicBool = AtomicBool::new(false);
 /// What the agent is told with the next message: how far it was heard.
 static HEARD: Mutex<Option<String>> = Mutex::new(None);
 
+/// Where the talk runs: keys that begin one are read on a thread of their own.
+static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+
+pub(crate) fn runs_here() {
+    let _ = RUNTIME.set(tokio::runtime::Handle::current());
+}
+
 pub(crate) fn on() -> bool {
     lock(&MODE).is_some()
 }
@@ -105,6 +112,7 @@ fn send(news: News) {
 
 /// Switches it on. False when it is on already.
 pub(crate) fn start(id: Option<String>, hands: Hands, port: Box<dyn Port>) -> bool {
+    let Some(runtime) = tokio::runtime::Handle::try_current().ok().or_else(|| RUNTIME.get().cloned()) else { return false };
     let (tell, news) = unbounded_channel();
     {
         let mut mode = lock(&MODE);
@@ -113,7 +121,7 @@ pub(crate) fn start(id: Option<String>, hands: Hands, port: Box<dyn Port>) -> bo
         }
         *mode = Some(Mode { id, news: tell });
     }
-    tokio::spawn(run(hands, port, news));
+    runtime.spawn(run(hands, port, news));
     true
 }
 

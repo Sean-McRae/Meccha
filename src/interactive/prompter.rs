@@ -757,6 +757,11 @@ impl InteractivePrompter {
         // While the dialog waits it is something that needs the user (a
         // notification after 6 s when they are away).
         let _waiting = crate::attention::permission_waiting(&label, agent.unwrap_or(""));
+        // Said aloud in voice mode. A spoken no leaves it; a spoken yes does
+        // not do it.
+        let aloud = super::talk_ui::Aloud::ask(json!({"kind": "permission", "title": view.title}));
+        let refused = || aloud.as_ref().is_some_and(|aloud| aloud.answer().is_some_and(|line| line["choice"] == "deny"));
+        let left = || refused() || (while_there && !crate::presence::local().attended());
         let mut choices: Vec<Choice> = approvals.iter().map(|(_, label, _)| Choice::new(label.clone())).collect();
         let deny_index = choices.len();
         choices.push(Choice::new(view.no_label.clone()).editable(if view.no_goes_on { NOTE_GOES_ON } else { NOTE_PLACEHOLDER }));
@@ -782,13 +787,17 @@ impl InteractivePrompter {
         let reason_owned = reason.to_string();
         spec.body = Some(Box::new(move |width| permission_body(&tool_owned, &input_owned, &reason_owned, width, color)));
 
-        if while_there {
-            spec.give_up = Some(&|| !crate::presence::local().attended());
+        if while_there || aloud.is_some() {
+            spec.give_up = Some(&left);
         }
 
-        let outcome = dialog.select(&spec);
+        let mut outcome = dialog.select(&spec);
+        let refused = refused();
         if outcome == SelectOutcome::GaveUp {
-            return PermissionChoice::Away;
+            if !refused {
+                return PermissionChoice::Away;
+            }
+            outcome = SelectOutcome::Cancelled;
         }
         let muted = |s: &str| theme::paint_hex(theme::MUTED, s, color);
         // Approvals leave no trace: the header bullet turns green when the
@@ -805,6 +814,7 @@ impl InteractivePrompter {
                 PermissionChoice::DenyWithFeedback(text.trim().to_string())
             }
             SelectOutcome::Chosen { .. } if view.no_goes_on => PermissionChoice::Deny,
+            _ if refused => PermissionChoice::Deny,
             _ => PermissionChoice::Interrupt,
         };
         match &choice {
@@ -886,6 +896,15 @@ impl InteractivePrompter {
         };
         // While it is open it needs the user, like a permission dialog.
         let _waiting = crate::attention::question_waiting(&parsed[0].question);
+        // In voice mode it is asked aloud as well. What the agent wants to
+        // know may be answered so; what a command of theirs asks may not.
+        let mut said = json!({"kind": "question", "questions": questions});
+        if crate::input::turn_running() {
+            said["tool_use_id"] = json!("open");
+        }
+        let aloud = super::talk_ui::Aloud::ask(said);
+        let spoken = || aloud.as_ref().and_then(|aloud| aloud.answer());
+        let left = || spoken().is_some() || gone.is_some_and(|gone| gone());
         let total = parsed.len();
         let mut answers: Vec<(String, String, String)> = Vec::new();
         for (qi, q) in parsed.iter().enumerate() {
@@ -901,7 +920,7 @@ impl InteractivePrompter {
             spec.title_right = (total > 1).then(|| format!("{} of {total}", qi + 1));
             spec.question = Some(q.question.clone());
             spec.multi = q.multi;
-            spec.give_up = gone;
+            spec.give_up = if aloud.is_some() { Some(&left as &dyn Fn() -> bool) } else { gone };
             // Least important first: narrow screens drop from the front.
             spec.hints = if q.multi {
                 vec![("↑↓", "to navigate"), ("space", "to toggle"), ("enter", "to submit"), ("esc", "to cancel")]
@@ -922,6 +941,18 @@ impl InteractivePrompter {
                     .filter(|s| !s.trim().is_empty())
                     .collect::<Vec<_>>()
                     .join(", "),
+                // Answered by voice: the rest of them as well.
+                SelectOutcome::GaveUp if spoken().is_some() => {
+                    let line = spoken().unwrap_or_default();
+                    let answered = |n: usize| {
+                        let answer = &line["answers"][n];
+                        let label = answer["labels"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+                        if label.is_empty() { answer["other"].as_str().unwrap_or("(no answer)").to_string() } else { label }
+                    };
+                    let rest = parsed.iter().enumerate().skip(qi);
+                    answers.extend(rest.map(|(n, q)| (q.header.clone(), q.question.clone(), answered(n))));
+                    break;
+                }
                 // The work goes on; the answers so far are kept (`tools::ask`).
                 SelectOutcome::GaveUp => return Ok((format_answers(&answers), answers.len())),
                 SelectOutcome::Cancelled => {
