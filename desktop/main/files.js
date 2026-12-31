@@ -11,6 +11,7 @@ const { git, gitInfo, findRepo } = require('./git.js');
 const { parseRules, ignored } = require('./gitignore.js');
 const { otherShare } = require('./shares.js');
 const { best } = require('./fuzzy.js');
+const { configDir } = require('./paths.js');
 const { folders } = require('./store.js');
 const { getWindow, handle, text, errorText } = require('./ipc.js');
 
@@ -218,6 +219,20 @@ async function picture({ path: file }) {
   return read ? { ok: true, ...read } : { ok: false, error: 'This picture is no longer there.' };
 }
 
+/** The text Meccha got from a page: a file the program wrote for this window, and nothing else. */
+async function webPage({ path: file }) {
+  try {
+    if (typeof file !== 'string' || !/^web_[\w-]+\.json$/.test(path.basename(file))) throw new Error('no page');
+    const real = await fs.promises.realpath(file);
+    const inside = path.relative(await fs.promises.realpath(configDir()), real);
+    if (inside.startsWith('..') || path.isAbsolute(inside) || path.basename(path.dirname(real)) !== 'views') throw new Error('no page');
+    const page = JSON.parse(await fs.promises.readFile(real, 'utf8'));
+    return { ok: true, page: { parts: (Array.isArray(page.parts) ? page.parts : []).filter((p) => p && typeof p.text === 'string').map((p) => ({ text: p.text, taken: p.taken === true })) } };
+  } catch {
+    return { ok: false, error: 'The text of this page is no longer there.' };
+  }
+}
+
 async function copyPicture({ path: file }, board = clipboard) {
   const read = await readPicture(file).catch(() => null);
   const image = read && nativeImage.createFromBuffer(read.bytes);
@@ -315,6 +330,7 @@ function installFiles({ board = clipboard } = {}) {
   handle('files:search', searchFiles);
   handle('files:thumbnail', thumbnail);
   handle('files:picture', picture);
+  handle('files:webPage', webPage);
   handle('files:copyPicture', (payload) => copyPicture(payload, board));
   handle('files:open', openFile);
   handle('app:showItem', ({ value }) => {
@@ -324,4 +340,4 @@ function installFiles({ board = clipboard } = {}) {
   handle('git:info', gitInfo);
 }
 
-module.exports = { installFiles, searchFiles, thumbnail, picture, copyPicture, openFile, opensSafely, isBundle };
+module.exports = { installFiles, searchFiles, thumbnail, picture, webPage, copyPicture, openFile, opensSafely, isBundle };

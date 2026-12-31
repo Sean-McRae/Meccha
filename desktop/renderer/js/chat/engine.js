@@ -8,6 +8,7 @@ import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
 import { messagesFromCli } from './saved.js';
 import { afterAnswer, checkWords } from './working.js';
+import { webWith } from './web.js';
 import { megabytes } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
@@ -687,6 +688,17 @@ const LIVE_LINES = {
     if (tool) tool.views = [...(tool.views || []), view];
     const msg = chat.messages.findLast((m) => m.role === 'assistant') || null;
     emit('view', { chatId: chat.id, msg, toolId: tool ? tool.id : null, view });
+  },
+  web(chat, event) {
+    const own = toolOf(chat, event.tool_use_id);
+    const tool = own || toolOf(chat, event.in_call);
+    const msg = chat.messages.findLast((m) => m.role === 'assistant') || null;
+    // What Meccha looks up beside its steps belongs to the reply.
+    const holder = tool || msg;
+    if (!holder || !event.id) return;
+    const agent = !own && event.agent_id ? chat.live.agents.find((a) => a.id === event.agent_id) : null;
+    holder.web = webWith(holder.web || [], event, !own && event.agent_id ? { agentId: event.agent_id, helper: (agent && agent.description) || 'A helper' } : {});
+    emit('web', { chatId: chat.id, msg, toolId: tool ? tool.id : null });
   },
   draft(chat, event) {
     const text = String(event.text || '');

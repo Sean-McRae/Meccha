@@ -19,6 +19,10 @@ All notable changes to Meccha, newest first.
 ### Reading aloud
 - **A speaker under every reply reads it to you**, and one appears beside text you mark in a chat. The sentence being read is marked; pause, speed and stop stand above the message box, and Space or Esc makes it silent. File names, addresses and commands are said as a person would say them, and long code or a long table is named and passed over, unless you marked it. The voices are those of your computer, chosen per language in the settings under Voice, and no text leaves it.
 
+### Desktop
+- **A small picture beside every step that brought one.** Click it and it grows out of its place, large over the chat: wheel and drag for its real pixels, arrow keys for all pictures of the chat, copy, and open the file. Old chats have them too.
+- **You see Meccha on the web.** The activity panel shows each search as it is asked, the results as they come in, and the page it reads, with what it takes from it marked. Several go side by side when you make it large.
+
 ### Memory
 - **Long work gets a brain.** Meccha keeps ideas, experiments, results, dead ends and decisions of one piece of work as a web: what rests on what, what supports it, what speaks against it. It looks at that web before it chooses the next step. When something is refuted, everything that rests on it turns doubtful at once, through all steps, and Meccha is told which. A mission gets a brain without being asked, and you open it by its name in any later chat and any folder.
 - **Nobody has to ask for the brain.** Work that has grown long begins one by itself, a part that is over is put down, attempts that failed a check are kept in it, and a new chat that goes on from earlier work opens its brain first. Small tasks see nothing of it.

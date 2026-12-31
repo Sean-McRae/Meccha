@@ -366,6 +366,7 @@ contextBridge.exposeInMainWorld('meccha', {
     const svg = ((scene.answers && scene.answers.pictures) || {})[file];
     return svg === null ? { ok: false, error: 'This picture is no longer there.' } : { ok: true, type: 'image/png', bytes: await drawn(svg || shot(scene.answers && scene.answers.same ? 'the same' : file)) };
   },
+  webPage: async ({ path: file }) => { const parts = ((scene.answers || {}).pages || {})[file]; return parts ? { ok: true, page: { parts } } : { ok: false, error: 'The text of this page is no longer there.' }; },
   copyPicture: async ({ path: file }) => { told.push(`copy ${file}`); return { ok: true }; },
   told: () => told,
   openFile: async ({ path: file }) => { told.push(`open ${file}`); return answer('openFile', { ok: true })(); },
@@ -475,6 +476,7 @@ contextBridge.exposeInMainWorld('meccha', {
 
 contextBridge.exposeInMainWorld('mock', {
   fire: (name, payload) => fire(name, payload),
+  say: (chat, ...lines) => say(chat, ...lines),
   read: (file) => fs.readFileSync(path.resolve(file), 'utf8'),
   /** Answers too large to travel with the scene. */
   commands: (more) => { scene.commands = { ...scene.commands, ...more }; },

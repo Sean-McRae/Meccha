@@ -336,6 +336,18 @@ test('a picture comes as it is, and only a picture', async () => {
   assert.strictEqual((await files.copyPicture({ path: path.join(work, 'gone.png') }, {})).ok, false);
 });
 
+test('the text of a page comes only from the file the program wrote for it', async () => {
+  const views = path.join(process.env.MECCHA_CONFIG_DIR, 'projects', 'a', 's.files', 'views');
+  fs.mkdirSync(views, { recursive: true });
+  const write = (file, value) => { fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value)); return file; };
+  const page = { url: 'https://example.org', title: 'x', parts: [{ text: 'a', taken: true }, { text: 'b' }, { text: 7 }, null] };
+  assert.deepStrictEqual(await files.webPage({ path: write(path.join(views, 'web_1.json'), page) }), { ok: true, page: { parts: [{ text: 'a', taken: true }, { text: 'b', taken: false }] } });
+  fs.mkdirSync(path.join(work, 'views'), { recursive: true });
+  for (const wrong of [write(path.join(views, 'other.json'), page), write(path.join(work, 'views', 'web_2.json'), page), write(path.join(views, '..', 'web_3.json'), page), write(path.join(views, 'web_4.json'), 'no page'), path.join(views, 'web_9.json'), null]) {
+    assert.strictEqual((await files.webPage({ path: wrong })).ok, false, String(wrong));
+  }
+});
+
 test('of a saved session the pictures that are files are shown, and the rest stays here', () => {
   const { withoutPictures } = require('../main/sessions.js');
   const session = { messages: [{ content: [{ type: 'text', text: 'a' }, { type: 'image', data: 'AAAA', path: 'v.png', width: 2, height: 1, source: 'x' }, { type: 'image', data: 'BBBB' }] }, { content: 'text' }, null] };

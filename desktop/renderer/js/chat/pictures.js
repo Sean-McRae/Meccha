@@ -9,6 +9,7 @@ import { icon } from '../ui/icon.js';
 import { openLarge } from './large.js';
 import { describeStep } from './tools.js';
 import { markAt, viewWords } from './view.js';
+import { webPicture } from './web.js';
 
 const IMAGE = /\.(png|jpe?g|gif|webp|bmp|avif)$/i;
 const WHOLE = /^([a-z]:)?[\\/]/i;
@@ -40,6 +41,8 @@ export function picturesOf(block, root = '') {
     if (out.length && out[out.length - 1].path === view.path) out[out.length - 1] = picture;
     else out.push(picture);
   }
+  // A search in Meccha's own browser, as it looked there.
+  for (const it of block.web || []) if (it.picture) out.push(webPicture(it, block.id));
   if (!out.length && block.name === 'Read' && block.status === 'ok') {
     said();
     const file = fileOf(step, root);

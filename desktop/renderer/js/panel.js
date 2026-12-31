@@ -18,6 +18,8 @@ import { drawMessages } from './chat/transcript.js';
 import { viewEl, viewWords, showWindowButton } from './chat/view.js';
 import { followLarge, openLarge } from './chat/large.js';
 import { chatPictures } from './chat/pictures.js';
+import { webOf, webSignature } from './chat/web.js';
+import { openWeb, webView } from './chat/web-view.js';
 import { messagesFromCli } from './chat/saved.js';
 import { activityOf, activitySignature, pathInfo, duration, count, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
 import { diffView } from './chat/diff.js';
@@ -514,6 +516,23 @@ function openWatched(el) {
   if (last) openLarge(last, { pictures: all, from: el, follow: true });
 }
 
+function drawWeb(web) {
+  const section = ui.sections.web;
+  section.el.classList.toggle('hidden', !web);
+  if (!web) {
+    if (section.view) section.view.end();
+    section.view = null;
+    section.list.replaceChildren();
+    return;
+  }
+  section.side.textContent = web.live ? 'Now' : '';
+  if (!section.view) {
+    section.view = webView({ onlarge: (id) => openWeb(() => webOf(currentChat()), { front: web.live ? '' : id }) });
+    section.list.replaceChildren(section.view.el);
+  }
+  section.view.update(web);
+}
+
 function drawScreen(screen, control) {
   const section = ui.sections.screen;
   section.el.classList.toggle('hidden', !screen);
@@ -567,7 +586,8 @@ function draw(force = false) {
   const messages = (chat && chat.messages) || [];
   const other = drawnChat !== chat;
   const live = chat && chat.live;
-  const now = `${(chat && chat.id) || ''}${activitySignature(messages)}${liveSignature(live)}`;
+  const web = webOf(chat);
+  const now = `${(chat && chat.id) || ''}${activitySignature(messages)}${liveSignature(live)}${webSignature(web)}`;
   if (!force && !other && now === signature) return;
   signature = now;
 
@@ -578,6 +598,7 @@ function draw(force = false) {
     for (const s of Object.values(ui.sections)) {
       s.rows.clear();
       s.look = null;
+      if (s.view && s.view.end) s.view.end();
       s.view = null;
       s.list.replaceChildren();
     }
@@ -588,7 +609,7 @@ function draw(force = false) {
   const mission = missionOf(live);
   const screen = screenOf(chat);
   const plan = livePlan(live) || a.plan;
-  ui.empty.classList.toggle('hidden', !a.empty || !!(tasks.length || helpers.length || mission || screen || plan));
+  ui.empty.classList.toggle('hidden', !a.empty || !!(tasks.length || helpers.length || mission || screen || web || plan));
   const { files, commands, agents, sources, background } = ui.sections;
   ranked = !!(mission || plan) && [tasks, a.files, a.commands, helpers, a.sources].filter((l) => l.length).length > 1;
   background.failing = tasks.some((t) => t.status === 'error');
@@ -596,6 +617,7 @@ function draw(force = false) {
   commands.failing = a.commands.length > 0 && a.commands[a.commands.length - 1].status === 'error' && !a.working;
   drawMission(mission);
   drawScreen(screen, controlOf(chat));
+  drawWeb(web);
   drawPlan(plan, a.working);
   fill(background, tasks, () => 'task', 'commands');
   fill(files, a.files, () => 'file', 'files');
@@ -659,6 +681,7 @@ const NOTHING = {
   agents: 'No helpers have worked in this chat.',
   plan: 'Meccha keeps no list of steps in this chat.',
   screen: 'Meccha has not looked at the screen or a page in this chat.',
+  web: 'Meccha has not searched the web in this chat.',
 };
 
 function showFocus(focus) {
@@ -809,6 +832,7 @@ export function installPanel() {
   const sections = {
     mission: makeSection('mission', 'Mission', Infinity),
     screen: makeSection('screen', 'Screen', Infinity),
+    web: makeSection('web', 'On the web', Infinity),
     plan: makeSection('plan', 'Plan', Infinity),
     background: makeSection('background', 'In the background', 10),
     files: makeSection('files', 'Files', 40),
@@ -867,6 +891,7 @@ export function installPanel() {
 
   on('panel', apply);
   on('live', (chatId) => chatId === (currentChat() || {}).id && drawSoon());
+  on('web', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());
   on('chat', () => draw());
   on('message', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());
   on('finished', ({ chatId }) => chatId === (currentChat() || {}).id && draw());
