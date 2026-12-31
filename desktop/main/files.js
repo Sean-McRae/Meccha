@@ -5,49 +5,17 @@
 const { app, dialog, nativeImage, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { execFile } = require('node:child_process');
 
-const { onPath, isDir } = require('./cli.js');
+const { isDir } = require('./cli.js');
+const { git, gitInfo, findRepo } = require('./git.js');
+const { parseRules, ignored } = require('./gitignore.js');
+const { otherShare } = require('./shares.js');
 const { best } = require('./fuzzy.js');
 const { folders } = require('./store.js');
 const { getWindow, handle, text, errorText } = require('./ipc.js');
 
 const IMAGES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/bmp': 'bmp' };
 const MAX_IMAGE = 50 * 1024 * 1024;
-
-// ── git ────────────────────────────────────────────────────────────────────
-
-let gitPath;
-
-/** Run git in a folder nobody vouched for: nothing its settings name is started, and nothing waits for a person. */
-function git(cwd, args, timeout = 4000) {
-  if (gitPath === undefined) gitPath = onPath(process.platform === 'win32' ? 'git.exe' : 'git');
-  if (!gitPath) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    execFile(
-      gitPath,
-      ['-C', cwd, '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.quotepath=false', ...args],
-      { timeout, maxBuffer: 64 * 1024 * 1024, windowsHide: true, encoding: 'utf8', env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' } },
-      (err, stdout) => resolve(err ? null : stdout)
-    );
-  });
-}
-
-async function gitInfo({ cwd }) {
-  if (!isDir(cwd)) return { ok: true, repo: false, branch: '', changed: 0 };
-  const out = await git(cwd, ['status', '--porcelain=v2', '--branch', '--untracked-files=normal']);
-  if (out === null) return { ok: true, repo: false, branch: '', changed: 0 };
-  let branch = '';
-  let commit = '';
-  let changed = 0;
-  for (const line of out.split('\n')) {
-    if (line.startsWith('# branch.head ')) branch = line.slice(14);
-    else if (line.startsWith('# branch.oid ')) commit = line.slice(13, 20);
-    else if (/^[12u?] /.test(line)) changed += 1;
-  }
-  if (branch === '(detached)') branch = commit;
-  return { ok: true, repo: true, branch, changed };
-}
 
 // ── Finding files ──────────────────────────────────────────────────────────
 
@@ -56,28 +24,47 @@ const MAX_FILES = 60000;
 const WALK_MS = 1500;
 const FRESH_MS = 15000;
 
+function readRules(dir) {
+  try {
+    const file = path.join(dir, '.gitignore');
+    const stat = fs.lstatSync(file);
+    return stat.isFile() && stat.size < 1e6 ? parseRules(fs.readFileSync(file, 'utf8')) : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Without git: level by level, so what is near is found even where the time runs out. */
 async function walk(root) {
   const files = [];
   const end = Date.now() + WALK_MS;
-  let level = [''];
+  const repo = findRepo(root);
+  const top = repo ? repo.folder : root;
+  const above = path.relative(top, path.resolve(root)).split(path.sep).filter(Boolean);
+  const outer = above.map((_, depth) => ({ depth, rules: readRules(path.join(top, ...above.slice(0, depth))) })).filter((f) => f.rules.length);
+  let level = [{ rel: '', rules: outer }];
   while (level.length && files.length < MAX_FILES && Date.now() < end) {
     const next = [];
     for (let i = 0; i < level.length && Date.now() < end && files.length < MAX_FILES; i += 32) {
       const lists = await Promise.all(
-        level.slice(i, i + 32).map(async (rel) => {
+        level.slice(i, i + 32).map(async (folder) => {
           try {
-            return [rel, await fs.promises.readdir(path.join(root, rel), { withFileTypes: true })];
+            return [folder, await fs.promises.readdir(path.join(root, folder.rel), { withFileTypes: true })];
           } catch {
-            return [rel, []];
+            return [folder, []];
           }
         })
       );
-      for (const [rel, entries] of lists) {
+      for (const [{ rel, rules: inherited }, entries] of lists) {
+        const names = [...above, ...rel.split('/').filter(Boolean)];
+        const own = entries.some((e) => e.name === '.gitignore') ? readRules(path.join(root, rel)) : [];
+        const rules = own.length ? [...inherited, { depth: names.length, rules: own }] : inherited;
         for (const entry of entries) {
+          const folder = entry.isDirectory();
+          if ((!folder && !entry.isFile()) || (folder && SKIP.has(entry.name)) || (rules.length && ignored(rules, [...names, entry.name], folder))) continue;
           const at = rel ? `${rel}/${entry.name}` : entry.name;
-          if (entry.isFile()) files.push(at);
-          else if (entry.isDirectory() && !SKIP.has(entry.name)) next.push(at);
+          if (folder) next.push({ rel: at, rules });
+          else files.push(at);
         }
       }
     }
@@ -210,17 +197,23 @@ const DOCUMENTS = new Set(
 
 /** A network share asks its server for a sign-in as soon as it is touched: only those that belong to an open folder. */
 function blockedShare(file) {
-  const share = /^[\\/]{2}([^\\/]+)[\\/]/.exec(file);
-  if (process.platform !== 'win32' || !share) return false;
-  const host = share[1].toLowerCase();
-  if (host === 'wsl$' || host === 'wsl.localhost') return false;
-  return !folders().some((f) => (/^[\\/]{2}([^\\/]+)[\\/]/.exec(f) || [])[1]?.toLowerCase() === host);
+  return otherShare(file) && !folders().some((folder) => !otherShare(file, folder));
 }
 
 const opensSafely = (file) => DOCUMENTS.has(path.extname(file).slice(1).toLowerCase());
 
+/** On a Mac some folders are programs, installers or plug-ins, and opening them runs them. All have an ending. */
+const isBundle = (dir, platform = process.platform) => /\.app$/i.test(dir) || (platform === 'darwin' && /[^/]\.[^/.\s]+$/.test(dir));
+
+function whereIs(given, cwd) {
+  if (typeof given !== 'string' || !given) return '';
+  const home = app.getPath('home');
+  if (/^~(?=$|[\\/])/.test(given)) return path.join(home, given.slice(1));
+  return path.resolve(isDir(cwd) ? cwd : home, given);
+}
+
 async function openFile({ path: given, cwd }) {
-  const file = typeof given === 'string' && given ? path.resolve(isDir(cwd) ? cwd : app.getPath('home'), given) : '';
+  const file = whereIs(given, cwd);
   if (!file || blockedShare(file)) return { ok: false, error: 'This file cannot be opened from here.' };
   let stat;
   let real;
@@ -230,7 +223,7 @@ async function openFile({ path: given, cwd }) {
   } catch {
     return { ok: false, error: `${path.basename(file)} is no longer there. It may have been moved, renamed or deleted.` };
   }
-  if (stat.isDirectory() && !/\.app$/i.test(real)) {
+  if (stat.isDirectory() && !isBundle(real) && !isBundle(file)) {
     const failed = await shell.openPath(real);
     return failed ? { ok: false, error: failed } : { ok: true };
   }
@@ -284,4 +277,4 @@ function installFiles() {
   handle('git:info', gitInfo);
 }
 
-module.exports = { installFiles, gitInfo, searchFiles, openFile, opensSafely };
+module.exports = { installFiles, searchFiles, openFile, opensSafely, isBundle };
