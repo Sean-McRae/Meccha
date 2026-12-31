@@ -87,6 +87,23 @@ impl GroundTruth {
     pub fn is_empty(&self) -> bool {
         self.goal.is_empty() && self.diff_stat.is_empty() && self.recent_commits.is_empty()
     }
+
+    /// Without what the live state says right after it anyway: the facts,
+    /// what is open, the goal in full, and of many criteria those met. What
+    /// failed stands in the summary under a heading of its own.
+    pub fn beside_the_ledger(mut self) -> Self {
+        self.facts.clear();
+        self.untrusted.clear();
+        self.open.clear();
+        self.lessons.clear();
+        self.goal = clip(&self.goal, 300);
+        if self.ledger.len() > 12 {
+            let met = self.ledger.iter().filter(|line| line.contains(" [done · observed] ")).count();
+            self.ledger.retain(|line| !line.contains(" [done · observed] "));
+            self.ledger.push(format!("{met} more are done, with observed evidence"));
+        }
+        self
+    }
 }
 
 /// Start a shift: re-check the ledger's beliefs against the workspace

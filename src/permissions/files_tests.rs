@@ -156,6 +156,7 @@ const NOT_HERE: &[(&str, &str, &str)] = &[
     ("Grep", "type", "a kind of file"),
     ("AskUserQuestion", "questions.blast_radius", "a word on what is at stake"),
     ("GoalUpdate", "artifacts", "names kept in the ledger; nothing is read"),
+    ("GoalUpdate", "sends.recipient", "somebody, or the path of a web address"),
     ("Memory", "evidence", "names kept beside a note; nothing is read"),
     ("Memory", "sources", "names kept beside a note; nothing is read"),
     ("FieldNotes", "sources", "names kept beside a note; nothing is read"),

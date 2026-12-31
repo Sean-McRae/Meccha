@@ -401,6 +401,31 @@ impl Atspi {
         used
     }
 
+    /// What is chosen in a list that does not say it by itself.
+    fn chosen(&mut self, nodes: &mut [(Node, bool)], within: Duration) {
+        let silent = |n: &Node| n.role == "combo box" && n.value.as_deref().unwrap_or("").replace('\u{fffc}', "").trim().is_empty();
+        let who: Vec<(usize, Ref)> = nodes.iter().enumerate().filter(|(_, (n, _))| silent(n)).filter_map(|(i, (n, _))| Some((i, of(&n.id)?))).collect();
+        if who.is_empty() {
+            return;
+        }
+        // How many first: not all bear being asked for one where none is.
+        let asked: Vec<Call> = who.iter().map(|(_, r)| Call::property(&r.0, &r.1, SELECTION, "NSelectedChildren")).collect();
+        let told = self.bus.all(&asked, within);
+        let who: Vec<(usize, Ref)> = who.into_iter().zip(told).filter(|(_, t)| t.as_ref().ok().and_then(V::number).is_some_and(|n| n >= 1.0)).map(|(w, _)| w).collect();
+        let asked: Vec<Call> = who.iter().map(|(_, r)| Self::call(r, SELECTION, "GetSelectedChild").with("i", vec![V::I32(0)])).collect();
+        let told = self.bus.all(&asked, within);
+        let which: Vec<(usize, Ref)> = who.into_iter().zip(told).filter_map(|((i, _), t)| Some((i, refs(&V::List(vec![t.ok()?])).pop()?))).collect();
+        let asked: Vec<Call> = which.iter().map(|(_, r)| Call::property(&r.0, &r.1, ON, "Name")).collect();
+        let told = self.bus.all(&asked, within);
+        for ((i, _), name) in which.into_iter().zip(told) {
+            let name = name.map(|n| n.text().trim().to_string()).unwrap_or_default();
+            let n = &mut nodes[i].0;
+            if !name.is_empty() && name != n.name.trim() {
+                n.value = Some(name);
+            }
+        }
+    }
+
     /// Level by level, all questions of a level at once.
     pub fn tree(&mut self, root: &Ref, most: usize) -> Tree {
         struct Piece {
@@ -492,6 +517,7 @@ impl Atspi {
         }
         self.values(&mut nodes, left().max(Duration::from_millis(300)));
         let used = self.labels(&mut nodes, left().max(Duration::from_millis(300)));
+        self.chosen(&mut nodes, left().max(Duration::from_millis(300)));
         Tree { nodes: nodes.into_iter().map(|n| n.0).filter(|n| !(matches!(n.role.as_str(), "label" | "text") && used.contains(&n.id))).collect(), cut }
     }
 
@@ -518,8 +544,36 @@ impl Atspi {
         let mut one = [(node, text)];
         self.values(&mut one, Duration::from_millis(500));
         self.labels(&mut one, Duration::from_millis(500));
+        self.chosen(&mut one, Duration::from_millis(500));
         let [(node, _)] = one;
         Some(node)
+    }
+
+    /// What lies at a place of the screen in this frame now, the innermost
+    /// first, whatever covers it.
+    pub fn under(&mut self, frame: &Ref, x: i32, y: i32, until: &str) -> Option<Vec<Node>> {
+        let mut deep = frame.clone();
+        let mut seen: HashSet<Ref> = HashSet::from([deep.clone()]);
+        for _ in 0..40 {
+            let Ok(v) = self.bus.ask(Self::call(&deep, COMPONENT, "GetAccessibleAtPoint").with("iiu", vec![V::I32(x), V::I32(y), V::U32(0)])) else { break };
+            let Some(next) = refs(&V::List(vec![v])).pop().filter(|r| seen.insert(r.clone())) else { break };
+            deep = next;
+        }
+        if deep == *frame {
+            return None;
+        }
+        let mut out = Vec::new();
+        for _ in 0..24 {
+            let Some(n) = self.node(&id(&deep)) else { break };
+            out.push(n);
+            if deep == *frame || id(&deep) == until {
+                break;
+            }
+            let known = self.parents.get(&id(&deep)).cloned();
+            let Some(up) = known.or_else(|| refs(&V::List(vec![self.bus.ask(Call::property(&deep.0, &deep.1, ON, "Parent")).ok()?])).pop()) else { break };
+            deep = up;
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     pub fn act(&mut self, id: &str, act: &Act) -> Result<bool> {

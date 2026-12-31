@@ -7,7 +7,6 @@
 use super::*;
 use crate::permissions::acts::{self, sending::Sending};
 use crate::permissions::SessionGrant;
-use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,7 +193,12 @@ impl ToSend {
 fn goes(place: &str, to: &str) -> String {
     let place = crate::tools::browser::site_name(place);
     let at = if place.contains(['.', ':']) { "on" } else { "in" };
-    if to.is_empty() { format!("send or publish {at} {place}") } else { format!("send to {to} {at} {place}") }
+    match to {
+        "" => format!("send or publish {at} {place}"),
+        // A web hook: whose it is stands in its path.
+        path if path.starts_with('/') => format!("send to {place}{path}"),
+        _ => format!("send to {to} {at} {place}"),
+    }
 }
 
 fn same_place(a: &str, b: &str) -> bool {
@@ -205,10 +209,9 @@ fn same_place(a: &str, b: &str) -> bool {
     plain(a) == plain(b)
 }
 
-/// The same people in any order.
+/// The same people in any order; an address counts before the name beside it.
 fn same_people(a: &str, b: &str) -> bool {
-    let each = |t: &str| t.split([',', ';']).map(|one| one.trim().to_lowercase()).filter(|one| !one.is_empty()).collect::<BTreeSet<_>>();
-    a.is_empty() == b.is_empty() && each(a) == each(b)
+    acts::whom::covers(a, b) && acts::whom::covers(b, a)
 }
 
 /// Where the user said this mission may send, and to whom.
@@ -224,17 +227,18 @@ pub fn may_send(mission: &Mission, session_dir: &Path, one: &ToSend) -> bool {
 /// said it may. Who gets it is what the page or window itself shows: where
 /// that cannot be read, or not to its end, or the call does more than send,
 /// there is none.
-pub fn covers(mission: &Mission, session_dir: &Path, tool: &str, placed: &Value) -> Option<SessionGrant> {
-    covered(&sends(mission, session_dir), tool, placed)
-}
-
-/// [`covers`] for these places and people.
 pub fn covered(given: &[(String, String)], tool: &str, placed: &Value) -> Option<SessionGrant> {
     if !acts::may_last(tool, placed) {
         return None;
     }
+    all_given(given, acts::sending::of_call(tool, placed)).map(|to| SessionGrant::Sending { tool: tool.to_string(), to })
+}
+
+/// The places and people of `sends`, when there are some and every one is
+/// among those given.
+pub fn all_given(given: &[(String, String)], sends: Vec<Sending>) -> Option<Vec<(String, String)>> {
     let mut to: Vec<(String, String)> = Vec::new();
-    for one in acts::sending::of_call(tool, placed) {
+    for one in sends {
         let whom = one.whom();
         let known = !one.place.is_empty() && whom != "?" && !whom.contains('…');
         if !known || !given.iter().any(|(place, to)| same_place(place, &one.place) && same_people(to, &whom)) {
@@ -244,7 +248,7 @@ pub fn covered(given: &[(String, String)], tool: &str, placed: &Value) -> Option
             to.push((one.place, whom));
         }
     }
-    (!to.is_empty()).then(|| SessionGrant::Sending { tool: tool.to_string(), to })
+    (!to.is_empty()).then_some(to)
 }
 
 /// The same as facts for the program that leads the session: the place as a
@@ -319,10 +323,12 @@ mod tests {
             let sites: Vec<Value> = sends.as_array().unwrap().iter().map(|s| s["place"].clone()).collect();
             json!({"action": "click", "index": 3, (if tool == "Browser" { "@page" } else { "@desk" }): {"acts": acts, "sites": sites, "sends": sends, "alone": true}})
         };
-        let given = |m: &Mission, tool: &str, acts: &[&str], sends: Value| covers(m, dir.path(), tool, &press(tool, acts, sends)).is_some();
+        let sends_of = |m: &Mission| super::sends(m, dir.path());
+        let given = |m: &Mission, tool: &str, acts: &[&str], sends: Value| covered(&sends_of(m), tool, &press(tool, acts, sends)).is_some();
         let posts = [acts::POSTS];
         // As the page shows them, in any order.
         assert!(given(&m, "Browser", &posts, json!([{"place": "mail.example", "to": "Ben@example.com, Anna"}])));
+        assert!(given(&m, "Browser", &posts, json!([{"place": "mail.example", "to": "Anna, \"Smith, Ben\" <ben@example.com>"}])));
         assert!(given(&m, "Computer", &posts, json!([{"place": "Mail", "to": "Anna"}])));
         assert!(given(&m, "Browser", &posts, json!([{"place": "blog.example"}])));
         for (tool, acts, sends) in [

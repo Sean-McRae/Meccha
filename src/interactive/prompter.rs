@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::mission::grants;
+use crate::permissions::parts::{self, Parts};
 use crate::permissions::{session_grant, SessionGrant};
 use crate::select::{Choice, Dialog, SelectOutcome, SelectSpec};
 
@@ -169,7 +170,12 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
             view.aside.push(more);
             view.allow_always = !crate::tools::listen::asks_each_time(input);
         }
-        "Computer" => view.allow_always = crate::permissions::acts::may_last(tool, input),
+        "Computer" => {
+            view.allow_always = crate::permissions::acts::may_last(tool, input);
+            if crate::tools::computer::asks_for_the_mouse(input) {
+                view.title = "Use your mouse and keyboard for this?".into();
+            }
+        }
         "Agent" => view.title = "Start another agent".into(),
         "Skill" => view.title = format!("Use the skill {}", str_field(input, "skill")),
         "ExitPlanMode" => {
@@ -207,23 +213,39 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
 /// cannot be taken back or that leaves the project, then why Meccha asks
 /// when that is not simply that nobody allowed it yet.
 fn warnings(tool: &str, input: &Value, reason: &str) -> Vec<String> {
+    warned(tool, input, reason).into_iter().map(|(text, _)| text).collect()
+}
+
+/// The same, each with the parts of the command it speaks of. None where it
+/// speaks of the whole, or where they are not known.
+fn warned(tool: &str, input: &Value, reason: &str) -> Vec<(String, Parts)> {
     let cwd = cwd();
     let inside = |path: &Path| crate::config::normalize_path(path).starts_with(&cwd);
-    let sentence = |text: &str| {
-        let mut chars = text.chars();
-        chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
-    };
+    let whole = |text: String| (text, Parts::new());
     // What is sent is said with whom it goes to.
     use crate::permissions::acts::{sending, POSTS};
     let sends = sending::of_call(tool, input);
     let more = (!sends.is_empty() && !sending::alone(tool, input) && !sending::works(tool, input)).then(|| "A lasting yes is for working there: sending is asked for by itself".to_string());
-    let effects = crate::permissions::external_effects(tool, input, &cwd, &inside).into_iter().filter(|effect| sends.is_empty() || effect != POSTS).map(|effect| sentence(&effect));
+    let effects = parts::of_effects(tool, input, &cwd, &inside).into_iter().filter(|(effect, _)| sends.is_empty() || effect != POSTS).map(|(effect, parts)| (begun(&effect), parts));
     let beforehand = if tool == "GoalUpdate" { grants::to_send(input).unwrap_or_default() } else { Vec::new() };
-    let effects = beforehand.iter().map(|s| s.sentence()).chain(sends.iter().map(|s| s.sentence())).chain(effects).chain(more);
+    let effects = beforehand.iter().map(|s| s.sentence()).chain(sends.iter().map(|s| s.sentence())).map(whole).chain(effects).chain(more.map(whole));
     let unconfined = (tool == "Bash" && crate::tools::sandbox::leaves(input)).then(|| "Runs outside the sandbox: it can change any file and use the network".to_string());
     let stays = (tool == "Bash" && crate::tools::shell::stays(input)).then(|| "Goes on running after Meccha exits".to_string());
     let unread = (tool == "Computer" && crate::tools::computer::unread(input) || tool == "Browser" && crate::tools::browser::unread(input)).then(|| "Nothing there has a name: Meccha cannot tell you what a press does".to_string());
-    effects.chain(unread).chain(unconfined).chain(stays).chain(informative_reason(reason)).map(|text| theme::reveal_controls(&text)).collect()
+    let command = if tool == "Bash" { str_field(input, "command") } else { "" };
+    let asked = informative_reason(reason).map(|text| (text, parts::of_reason(reason, command, &cwd)));
+    let shown = |(text, parts): (String, Parts)| (theme::reveal_controls(&text), parts.iter().map(|part| theme::reveal_controls(part)).collect::<Parts>());
+    effects.chain(unread.into_iter().chain(unconfined).chain(stays).map(whole)).chain(asked).map(shown).collect()
+}
+
+/// `text` begun as a sentence. The name of a file stays as it is.
+fn begun(text: &str) -> String {
+    let named = |then: &str| text.split_once(then).is_some_and(|(name, _)| !name.contains("; "));
+    if text.ends_with("has not run before") && named(" came from ") || named(" is protected: ") || named(" is one of Meccha's own records") {
+        return text.to_string();
+    }
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
 }
 
 /// Reasons worth showing: the title already says "approval needed", so the
@@ -236,9 +258,7 @@ fn informative_reason(reason: &str) -> Option<String> {
     if let Some((rule, rest)) = reason.strip_prefix(ASK_RULE).and_then(|rest| rest.split_once('`')) {
         return Some(format!("Your rule {rule} asks every time{rest}"));
     }
-    let mut chars = reason.chars();
-    let first = chars.next()?.to_uppercase().collect::<String>();
-    Some(format!("{first}{}", chars.as_str()))
+    Some(begun(reason))
 }
 
 /// Content lines (without indent) laid out for `width` columns.
@@ -391,7 +411,12 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
         }
         // All of it stands above, as sentences.
         "GoalUpdate" => {}
-        "Computer" => lines.extend(crate::tools::computer::as_called(input).as_object().map(values).unwrap_or_default()),
+        "Computer" => {
+            if let Some(why) = crate::tools::computer::why_the_mouse(input) {
+                push_wrapped(&mut lines, &why, &text, usize::MAX);
+            }
+            lines.extend(crate::tools::computer::as_called(input).as_object().map(values).unwrap_or_default());
+        }
         _ => lines.extend(input.as_object().map(values).unwrap_or_default()),
     }
     while lines.last().is_some_and(String::is_empty) {
@@ -715,8 +740,9 @@ impl PermissionWords {
         &self.view.no_label
     }
 
-    pub(crate) fn warnings(&self, reason: &str) -> Vec<String> {
-        warnings(&self.tool, &self.input, reason)
+    /// Each warning with the parts of the command it speaks of.
+    pub(crate) fn warned(&self, reason: &str) -> Vec<(String, Parts)> {
+        warned(&self.tool, &self.input, reason)
     }
 }
 
@@ -1043,6 +1069,16 @@ mod tests {
     }
 
     #[test]
+    fn the_persons_mouse_is_asked_for_with_the_reason() {
+        let input = json!({"action": "click", "target": "Save", "by": "shared", "backend": "x11", "program": ["Chrome", meccha_desk::hands::MOUSE]});
+        assert_eq!(permission_view("Computer", &input).title, "Use your mouse and keyboard for this?");
+        let rows = permission_body("Computer", &input, "", 80, false);
+        assert_eq!(rows[0], "On this desktop Meccha cannot work beside you in Chrome.", "{rows:?}");
+        let own = json!({"action": "click", "target": "Save", "program": "Chrome"});
+        assert_eq!(permission_view("Computer", &own).title, "Computer");
+    }
+
+    #[test]
     fn nothing_in_a_command_can_draw_over_it() {
         let command = "rm -rf build\r echo ok\u{1b}[2K\u{202e} \u{200b}x";
         let rows = permission_body("Bash", &json!({"command": command}), "", 80, false).join("\n");
@@ -1072,6 +1108,11 @@ mod tests {
         assert_eq!(rows, vec!["⚠ Pushes to a remote repository", "", "git push origin main", "", "Meccha says: Save the work"]);
         let rows = permission_body("Bash", &json!({"command": "rm -rf /srv/other"}), "", 60, false);
         assert_eq!(rows[0], "⚠ Deletes files outside the project");
+        // The part a warning speaks of is letter for letter as it is shown.
+        let long = json!({"command": "ls\r\nrm -rf \"/srv/a\u{200b}b\"\r\nls", "run_in_background": false});
+        let said = warned("Bash", &long, "Bash requires approval");
+        assert_eq!(said, [("Deletes files outside the project".to_string(), vec!["rm -rf \"/srv/a⟨U+200B⟩b\"".to_string()])]);
+        assert!(theme::reveal_controls(long["command"].as_str().unwrap()).contains(&said[0].1[0]));
         assert_eq!(permission_body("Bash", &json!({"command": "touch a"}), "Bash requires approval", 60, false), vec!["touch a"]);
     }
 
@@ -1145,7 +1186,7 @@ mod tests {
         let words = PermissionWords::new(None, "GoalUpdate", &input, grants::SENDS_NOTE);
         assert_eq!((words.title().as_str(), words.no_label()), (grants::SENDS_QUESTION, grants::SENDS_NO));
         assert_eq!(words.approvals.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), ["Yes"]);
-        let said = words.warnings(grants::SENDS_NOTE);
+        let said = warnings(&words.tool, &words.input, grants::SENDS_NOTE);
         assert_eq!(said[..2], ["Sends to Anna on mail.example: “the weekly report”", "Sends or publishes something on blog.example"]);
         assert!(said[2].starts_with("Yes counts for every message there until this mission ends"), "{said:?}");
         assert!(words.view.no_goes_on);
@@ -1156,9 +1197,13 @@ mod tests {
     fn generic_reasons_are_hidden() {
         assert_eq!(informative_reason("Bash requires approval"), None);
         assert_eq!(
-            informative_reason("write outside the working directory: /tmp/x").as_deref(),
-            Some("Write outside the working directory: /tmp/x")
+            informative_reason("write outside the folder: /tmp/x").as_deref(),
+            Some("Write outside the folder: /tmp/x")
         );
+        // A file is called what it is called.
+        for reason in ["get.js came from https://x.example/get.js in this session and has not run before", "install is protected: it runs by itself"] {
+            assert_eq!(informative_reason(reason).as_deref(), Some(reason));
+        }
     }
 
     #[test]

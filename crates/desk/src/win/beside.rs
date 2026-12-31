@@ -130,12 +130,46 @@ fn yes() -> VARIANT {
 }
 
 impl Windows {
+    /// Where the window is covered, only controls that are windows themselves
+    /// can be told.
+    pub(super) fn lies_under(&mut self, top: HWND, x: i32, y: i32, until: &str) -> Option<Vec<Node>> {
+        let place = POINT { x, y };
+        let open = unsafe { GetAncestor(WindowFromPoint(place), GA_ROOT) } == top;
+        let mut el = if open {
+            unsafe { self.uia.ElementFromPointBuildCache(place, &self.one) }.ok()?
+        } else {
+            let h = aim(top, x, y);
+            unsafe { self.uia.ElementFromHandleBuildCache(h, &self.one) }.ok().filter(|_| h != top)?
+        };
+        let up = unsafe { self.uia.ControlViewWalker() }.ok()?;
+        let mut out = Vec::new();
+        for _ in 0..24 {
+            let id = runtime_id(&el)?;
+            let n = node(&el, id.clone(), 0);
+            if out.is_empty() && !open && (n.role == "document" || !crate::view::WORKS.contains(&n.role.as_str())) {
+                return None;
+            }
+            self.els.insert(id.clone(), el.clone());
+            out.push(n);
+            if id == until || unsafe { el.CachedNativeWindowHandle() }.is_ok_and(|h| h == top) {
+                break;
+            }
+            let Ok(next) = (unsafe { up.GetParentElementBuildCache(&el, &self.one) }) else { break };
+            el = next;
+        }
+        Some(out)
+    }
+
     pub(super) fn now(&self) -> Person {
         let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
         let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
         let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
         let front = front();
-        Person { window: front.0 as usize as u64, idle: known.then(|| unsafe { GetTickCount() }.wrapping_sub(last.dwTime) as u64), pressed: None, stop: down(0x1b) && down(0x11) && down(0x12) && down(0x10) }
+        // Not the mouse, the locks, what stands for a key on the left or the
+        // right, and what an input method or a program only reports.
+        let real = |vk: &u16| !matches!(vk, 0x10..=0x12 | 0x14..=0x1a | 0x1c..=0x1f | 0x90 | 0x91 | 0xe5 | 0xe7);
+        let key = self.mine.borrow_mut().other((0x08..0xff).filter(real), Duration::from_millis(100), |vk| down(vk as i32));
+        Person { window: front.0 as usize as u64, idle: known.then(|| unsafe { GetTickCount() }.wrapping_sub(last.dwTime) as u64), pressed: None, stop: down(0x1b) && down(0x11) && down(0x12) && down(0x10), key: Some(key), theirs: heard::theirs() }
     }
 
     /// The control keys go to, and what it makes of them.

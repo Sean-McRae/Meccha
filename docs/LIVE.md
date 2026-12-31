@@ -68,6 +68,25 @@ turn used; one that was stopped is no error. And:
 - `permission`: `choice` is `allow`, `always` (only when `always` is not null) or
   `deny`, each with an optional `note`; `stop` denies and ends the turn. The words
   are those of the terminal's dialog, from the same code.
+- `parts` `[{"warning":0,"text":"git push origin main"}]`: the parts of the command,
+  script or message a warning speaks of, by its place in `warnings`, letter for
+  letter as they stand in `input`; a warning may have several. A warning about the
+  whole has none, and without any `parts` is absent. Keep them in sight where a
+  long command is cut.
+- In `input` of a `Browser` call `@page` says what the page is known for, in that
+  of a `Computer` call `@desk`. Each of these is absent when it is not known:
+  - `of` `{"4":"Request 39"}`: what a control stands with, by the control's key,
+    only where other things there have the same name;
+  - `steps` `[{"at":2,"key":"4","acts":["…"]}]`, only for a batch: the steps that do
+    something that is asked about, `at` counted from 0 within the batch. One step may
+    stand there twice. `key` is how the step points at the thing (`4`, `Delete April`,
+    `380, 220`), and is absent where it points at nothing (a key press, a script). A
+    `key` that `names` does not have is a thing whose name is not known yet, because
+    an earlier step will have changed the page: claim none;
+  - `sends[].what`: the text that is sent, with its line breaks, up to 100,000
+    characters, and `cut` true where there is more. It is not all that may go out:
+    attached files, pictures and what is written in another frame than the button's
+    are not in it.
 - A `permission` with `tool` `GoalUpdate` is a mission's question at its start
   whether it may send without asking each time. `warnings` name every place and
   who gets it there; `always` is null, and `deny` ("No, ask me each time") lets

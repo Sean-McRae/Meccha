@@ -61,6 +61,9 @@ fn the_agent_aims_call_by_call() {
     }
     let g = Played::new("aim");
     let (mut looks, mut acts) = (Vec::new(), Vec::new());
+    // It does as the answer says: where nobody knows whether a click arrived,
+    // the next at that place is made with the real mouse.
+    let (mut by, mut shared) = (None::<(i32, i32)>, 0);
     let end = Instant::now() + Duration::from_secs(120);
     while g.result().is_none() && Instant::now() < end {
         let began = Instant::now();
@@ -68,8 +71,16 @@ fn the_agent_aims_call_by_call() {
         looks.push(began.elapsed().as_millis());
         let Some((x, y)) = r.shown.picture.as_ref().and_then(red) else { continue };
         let began = Instant::now();
-        let r = call(json!({"action": "click", "x": x, "y": y, "wait": false}));
+        let mut click = json!({"action": "click", "x": x, "y": y, "wait": false});
+        if by.take() == Some((x as i32, y as i32)) {
+            click["by"] = json!("shared");
+            shared += 1;
+        }
+        let r = call(click);
         acts.push(began.elapsed().as_millis());
+        if r.text.contains("not known whether it arrived") {
+            by = Some((x as i32, y as i32));
+        }
         if r.error || acts.len() <= 4 {
             println!("Red at {x}, {y}. {}", r.text);
         }
@@ -77,6 +88,7 @@ fn the_agent_aims_call_by_call() {
     (looks.sort_unstable(), acts.sort_unstable());
     let mid = |v: &[u128]| v.get(v.len() / 2).copied().unwrap_or(0);
     println!("\n{} looks of {} ms, {} acts of {} ms, at worst {:?}", looks.len(), mid(&looks), acts.len(), mid(&acts), acts.last());
+    println!("AGENT aim, {}: {shared} of {} clicks with the real mouse, because the other way did not say whether they arrived", std::env::consts::OS, acts.len());
     if g.result().is_none() {
         // What it says when it looks after the click, and what else is there.
         for input in [json!({"action": "state", "window": "Desk game"}), json!({"action": "screenshot", "window": "Desk game"}), json!({"action": "click", "x": 165, "y": 216}), json!({"action": "click", "x": 165, "y": 216, "by": "shared"})] {

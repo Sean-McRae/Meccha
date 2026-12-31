@@ -221,7 +221,7 @@ public static class Desk {
     static string Id(AutomationElement e) { var v = Got(e, AutomationElement.RuntimeIdProperty) as int[]; return v == null ? null : string.Join(".", v); }
 
     static string Words(AutomationElement e) {
-        try { return ((TextPattern)e.GetCurrentPattern(TextPattern.Pattern)).DocumentRange.GetText(20000); } catch { return null; }
+        try { return ((TextPattern)e.GetCurrentPattern(TextPattern.Pattern)).DocumentRange.GetText(100001); } catch { return null; }
     }
 
     static Json Node(AutomationElement e, string id, int depth) {
@@ -325,6 +325,23 @@ public static class Desk {
         try { return Node(e.GetUpdatedCache(one), id, 0); } catch { return null; }
     }
 
+    // What lies at a place of a window that nothing covers there.
+    static object Under(long window, int x, int y, string until) {
+        var p = new POINT(); p.X = x; p.Y = y;
+        if (GetAncestor(WindowFromPoint(p), 2).ToInt64() != window) return null;
+        try {
+            AutomationElement e; using (one.Activate()) e = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+            var all = new List<object>();
+            for (int i = 0; i < 24 && e != null; i++) {
+                var id = Id(e); if (id == null) break;
+                els[id] = e; all.Add(Node(e, id, 0));
+                if (id == until || (Got(e, AutomationElement.NativeWindowHandleProperty) as int?) == window) break;
+                e = TreeWalker.ControlViewWalker.GetParent(e, one);
+            }
+            return all;
+        } catch { return null; }
+    }
+
     static object Focus() {
         Json n = null;
         try { AutomationElement e; using (one.Activate()) e = AutomationElement.FocusedElement; if (e != null) { var id = Id(e) ?? "focus"; els[id] = e; n = Node(e, id, 0); } } catch { }
@@ -338,10 +355,36 @@ public static class Desk {
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] static extern IntPtr Ask(IntPtr w, uint m, IntPtr a, string b, uint how, uint ms, out IntPtr res);
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] static extern IntPtr Ask(IntPtr w, uint m, IntPtr a, IntPtr b, uint how, uint ms, out IntPtr res);
 
+    class Mine { public long at; public bool down, seen; }
+    static Dictionary<int, Mine> mine = new Dictionary<int, Mine>();
+    static Stopwatch clock = Stopwatch.StartNew();
+
+    // Which keys are Meccha's own from now on, the left one where a code stands for either.
+    static void Note(INPUT[] all) {
+        foreach (var i in all) {
+            if (i.type != 1 || i.u.ki.vk == 0) continue;
+            int vk = i.u.ki.vk; vk = vk == 0x10 ? 0xa0 : vk == 0x11 ? 0xa2 : vk == 0x12 ? 0xa4 : vk;
+            var down = (i.u.ki.flags & 2) == 0;
+            mine[vk] = new Mine { at = clock.ElapsedMilliseconds, down = down };
+            if (vk == 0xa5) mine[0xa2] = new Mine { at = clock.ElapsedMilliseconds, down = down };
+        }
+    }
+
+    // As keys.rs has it: a key is down that is not Meccha's, or one that it holds is up.
+    static bool Pressed() {
+        long now = clock.ElapsedMilliseconds; Mine k;
+        foreach (var m in mine) { if (!m.Value.down) continue; if (GetAsyncKeyState(m.Key) < 0) m.Value.seen = true; else if (m.Value.seen && now - m.Value.at >= 100) return true; }
+        for (int vk = 8; vk < 0xff; vk++) {
+            if (vk >= 0x10 && vk <= 0x12 || vk >= 0x14 && vk <= 0x1a || vk >= 0x1c && vk <= 0x1f || vk == 0x90 || vk == 0x91 || vk == 0xe5 || vk == 0xe7) continue;
+            if (GetAsyncKeyState(vk) < 0 && !(mine.TryGetValue(vk, out k) && (k.down || now - k.at < 100))) return true;
+        }
+        return false;
+    }
+
     static object Person() {
         var l = new LASTINPUT(); l.size = 8; Func<int, bool> on = k => GetAsyncKeyState(k) < 0;
         object idle = null; if (GetLastInputInfo(ref l)) idle = (long)unchecked((uint)Environment.TickCount - l.time);
-        return Of("window", GetForegroundWindow().ToInt64(), "idle", idle, "stop", on(0x1b) && on(0x11) && on(0x12) && on(0x10));
+        return Of("window", GetForegroundWindow().ToInt64(), "idle", idle, "stop", on(0x1b) && on(0x11) && on(0x12) && on(0x10), "key", Pressed());
     }
 
     // What an old list or combo box does not tell its program by itself.
@@ -465,6 +508,7 @@ public static class Desk {
     static INPUT Mouse(int x, int y, int data, uint flags) { var i = new INPUT(); i.u.mi.dx = x; i.u.mi.dy = y; i.u.mi.data = (uint)data; i.u.mi.flags = flags; return i; }
 
     static void Send(params INPUT[] all) {
+        Note(all);
         if (all.Length > 0 && SendInput((uint)all.Length, all, Marshal.SizeOf(typeof(INPUT))) != all.Length) throw new Refused("Windows did not let the input through: the window in front may run as administrator, or the screen is locked");
     }
 
@@ -630,6 +674,7 @@ public static class Desk {
             case "windows": return Windows();
             case "tree": return Tree(L(q["window"]), I(q["most"]));
             case "node": return One((string)q["id"]);
+            case "under": return Under(L(q["window"]), I(q["x"]), I(q["y"]), (string)q["until"]);
             case "focus": return Focus();
             case "act": return Act((string)q["id"], q["act"]);
             case "capture": return Png(Shot((Json)q["area"]));

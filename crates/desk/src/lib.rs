@@ -247,6 +247,15 @@ pub struct Person {
     pub pressed: Option<u64>,
     /// [`STOP`] is held down.
     pub stop: bool,
+    /// They press a key: one is down that [`Desk::input`] does not hold, or
+    /// one that it holds is up. None where the system does not tell.
+    #[serde(default)]
+    pub key: Option<bool>,
+    /// Milliseconds since they did anything with mouse or keyboard, judged by
+    /// where it came from, also while Meccha uses the same: never what it
+    /// was. None: nothing since it is listened for, or it cannot be told.
+    #[serde(default)]
+    pub theirs: Option<u64>,
 }
 
 /// Whether a window takes input that is handed to it alone.
@@ -344,6 +353,14 @@ pub trait Desk {
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree>;
     /// One control as it is now; `None` when it is gone.
     fn node(&mut self, id: &str) -> Result<Option<Node>>;
+    /// What lies at a place of a window at this moment, asked for that one
+    /// place and not looked up in what was read before: the innermost control,
+    /// then what it is in, as far as the one with the id `until`. None where
+    /// nobody can tell, for example as another window covers it.
+    fn under(&mut self, window: u64, x: i32, y: i32, until: &str) -> Result<Option<Vec<Node>>> {
+        let _ = (window, x, y, until);
+        Ok(None)
+    }
     fn focus(&mut self) -> Result<Focus>;
     /// Whether the control did it. `false`: it cannot, use the mouse.
     fn act(&mut self, id: &str, act: &Act) -> Result<bool>;
@@ -385,6 +402,12 @@ pub trait Desk {
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
         let _ = (window, node, step);
         Ok(Sent::No)
+    }
+    /// Whether Meccha has a mouse and keyboard of its own on this desktop,
+    /// beside the person's. `false`: it works there by the controls
+    /// themselves, else with the person's.
+    fn beside(&self) -> bool {
+        true
     }
     /// Whether what is handed to a window that takes it is known to get
     /// there. `false`: each press is judged by what comes of it.
@@ -434,6 +457,14 @@ pub enum Backend {
     MacOs,
     X11(String),
     Wayland,
+}
+
+impl Backend {
+    /// Whether Meccha has a mouse and keyboard of its own there: see
+    /// [`Desk::beside`], which knows it of a desktop that is open.
+    pub fn beside(&self) -> bool {
+        !matches!(self, Backend::X11(_) | Backend::Wayland)
+    }
 }
 
 /// Open a desktop.

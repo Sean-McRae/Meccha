@@ -40,8 +40,19 @@ pub(super) async fn none_for(state: &AppState, helpers: &[String], limit: Durati
     }
 }
 
-/// What whoever waits for them is told.
+/// Whether the silence of all of them was told, and none gave a sign since.
+/// An answer after that is the agent's decision to go without them.
+pub(super) fn told(state: &AppState, helpers: &[String]) -> bool {
+    let silent = state.silent.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    helpers.iter().all(|id| silent.get(id) == Some(&signs(state, std::slice::from_ref(id))))
+}
+
+/// What whoever waits for them is told, by whichever way; it is remembered.
 pub(super) fn text(state: &AppState, helpers: &[(String, String)], limit: Duration) -> String {
+    for (id, _) in helpers {
+        let last = signs(state, std::slice::from_ref(id));
+        state.silent.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone(), last);
+    }
     let records = state.subagents.lock().unwrap_or_else(|p| p.into_inner());
     let lines: Vec<String> = helpers
         .iter()
@@ -87,5 +98,9 @@ mod tests {
         busy.abort();
         let said = text(&state, &[("s-sub-1".into(), "look".into())], Duration::from_secs(600));
         assert!(said.contains("s-sub-1 (look): 0 steps so far") && said.contains("TaskStop"), "{said}");
+        // Told once, it is known until the helper gives a sign again.
+        assert!(told(&state, &mine) && !told(&state, &["s-sub-1".into(), "s-sub-10".into()]));
+        state.subagents.lock().unwrap()[1].tool_calls += 1;
+        assert!(!told(&state, &mine));
     }
 }

@@ -367,6 +367,8 @@ pub struct Mac {
     hidden: (Option<Instant>, Vec<Window>),
     down: Vec<(Button, u8)>,
     held: Vec<String>,
+    /// The keys among it, and those let go of last.
+    mine: crate::keys::Mine,
     /// Who lets go of it if Meccha is killed, once something was held.
     keeper: Option<Option<crate::keeper::Keeper>>,
     at: Point,
@@ -581,7 +583,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -949,7 +951,14 @@ impl Mac {
             if shifted {
                 CGEventSetFlags(e, self.held.iter().map(|k| flag(k)).fold(flag("shift"), |a, b| a | b));
             }
-            self.post(e, !shifted)
+            if down {
+                self.mine.down(at);
+            }
+            let done = self.post(e, !shifted);
+            if !down {
+                self.mine.up(at);
+            }
+            done
         }
     }
 
@@ -1202,6 +1211,31 @@ impl Desk for Mac {
         Ok(Some(n))
     }
 
+    fn under(&mut self, window: u64, x: i32, y: i32, until: &str) -> Result<Option<Vec<Node>>> {
+        let pid = self.there(window)?.pid;
+        let mut at = app(pid).and_then(|a| {
+            let mut out = std::ptr::null();
+            let r = unsafe { AXUIElementCopyElementAtPosition(a.0, x as f32, y as f32, &mut out) };
+            Cf::own(out).filter(|_| r == 0)
+        });
+        // Another window of that program may lie over it.
+        if at.as_ref().is_none_or(|e| attribute(e, "AXWindow").as_ref().and_then(number_of).is_none_or(|w| w != window)) {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for _ in 0..24 {
+            let Some(e) = at else { break };
+            let Some((n, _)) = self.read(&e, 0) else { break };
+            let last = n.id == until || n.role == "window";
+            out.push(n);
+            if last {
+                break;
+            }
+            at = attribute(&e, "AXParent");
+        }
+        Ok((!out.is_empty()).then_some(out))
+    }
+
     fn focus(&mut self) -> Result<Focus> {
         let window = self.windows()?.into_iter().find(|w| w.front).map_or(0, |w| w.id);
         let node = Cf::own(unsafe { AXUIElementCreateSystemWide() }).and_then(|a| attribute(&a, "AXFocusedUIElement")).and_then(|e| self.read(&e, 0)).map(|n| n.0);
@@ -1295,7 +1329,9 @@ impl Desk for Mac {
         }
         let [idle, pressed] = self.heard.map(|h| Some(h.map_or(86_400_000, |h| h.elapsed().as_millis() as u64)));
         let down = |key: u16| unsafe { CGEventSourceKeyState(1, key) };
-        Ok(Person { window, idle, pressed, stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
+        // Neither Caps Lock nor fn. What is posted is known a while later.
+        let key = Some(self.mine.other((0..127).filter(|k| !matches!(k, 57 | 63)), late, down));
+        Ok(Person { window, idle, pressed, key, theirs: None, stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
     }
 
     /// While a menu is open every key goes to it.
@@ -1484,6 +1520,8 @@ impl Desk for Mac {
                             self.post(e, false)?;
                         }
                     }
+                    // Signs go as if by the first key.
+                    self.mine.up(0);
                 }
             }
         }

@@ -366,6 +366,8 @@ pub struct AppState {
     pub making: std::sync::atomic::AtomicBool,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
+    /// Helpers whose silence was told, and their last sign then (`agent::quiet`).
+    pub silent: Mutex<HashMap<String, u64>>,
     /// The automatic review that runs beside the prompt (attended sessions).
     pub review: crate::agent::side_review::SideReview,
     /// What every tool call returned, for confirming evidence (see `evidence`).
@@ -417,6 +419,7 @@ impl Default for AppState {
             ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
+            silent: Mutex::new(HashMap::new()),
             review: Default::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
             memory: crate::memory::SessionMemory::default(),
@@ -1610,6 +1613,22 @@ pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
     capture_state(ctx).save(&ctx.session_dir)
 }
 
+/// Keep the facts of a GoalUpdate that never ran (`harness::keep_facts`).
+pub(crate) fn keep_facts(ctx: &ToolContext, input: &Value) -> usize {
+    let kept = {
+        let log = ctx.state.observations.lock().unwrap();
+        let outside = |path: &Path| !ctx.permissions.within_workspace(path);
+        let cache_root = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
+        let pages = |url: &str, quote: &str| crate::research::citations::quote_status(&ctx.session_id, url, quote, &cache_root);
+        let grounding = harness::Grounding { log: &log, harness_runs: &[], cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages };
+        harness::keep_facts(&mut ctx.state.mission.lock().unwrap(), input, &grounding)
+    };
+    if kept > 0 {
+        let _ = persist_state(ctx);
+    }
+    kept
+}
+
 /// Apply a GoalUpdate. Before a criterion is marked done, the harness runs
 /// its `check` command itself when the permission mode lets it run without
 /// asking; the result decides the criterion either way.
@@ -2303,12 +2322,12 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     },
                     "sends": {
                         "type": "array",
-                        "description": "Only when the goal needs something sent or published on a site or in a program: name it at the start of the mission. The person is asked once, and their yes lets you send there, to them, until the mission ends.",
+                        "description": "Only when the goal needs something sent or published on a site, in a program, by a command or a server's tool: name it at the start of the mission. The person is asked once, and their yes lets you send there, to them, until the mission ends.",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "place": {"type": "string", "description": "The site (mail.example.com) or the program (Mail)."},
-                                "recipient": {"type": "string", "description": "Who gets it, as it will stand there, with commas between several. Leave out for a post to everybody."},
+                                "place": {"type": "string", "description": "The site (mail.example.com), the program (Mail), the command (mail) or the MCP server (its name)."},
+                                "recipient": {"type": "string", "description": "Who gets it, as it will stand there, with commas between several; for a web hook the path of its address (/services/T1/B2). Leave out for a post to everybody."},
                                 "what": {"type": "string", "description": "What goes out, in a few words."}
                             },
                             "required": ["place"]

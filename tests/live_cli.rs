@@ -300,6 +300,23 @@ const LONG: &str = "Start-Sleep 30";
 
 // ── The tests ───────────────────────────────────────────────────────────
 
+/// A warning about a part of a long command says which.
+#[test]
+fn a_warning_says_which_part_of_the_command_it_is_about() {
+    let (url, _) = model(vec![tool("Bash", json!({"command": "echo one; git push origin main; echo two"})), tool("Bash", json!({"command": "git push origin main"})), text("Fine.")]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &[]);
+    live.user("m1", "begin");
+    let ask = live.of("ask");
+    assert_eq!((&ask["warnings"], &ask["parts"]), (&json!(["Pushes to a remote repository"]), &json!([{"warning": 0, "text": "git push origin main"}])), "{ask}");
+    live.send(json!({"type": "answer", "id": ask["id"], "choice": "deny", "note": "Alone"}));
+    let ask = live.of("ask");
+    assert!(ask["warnings"][0].is_string() && ask.get("parts").is_none(), "{ask}");
+    live.send(json!({"type": "answer", "id": ask["id"], "choice": "deny", "note": "No"}));
+    live.of("result");
+    live.close();
+}
+
 #[test]
 fn permissions_are_asked_and_only_an_answer_answers() {
     let (url, asked) = model(vec![
@@ -1104,13 +1121,21 @@ fn a_helper_that_gives_no_sign_does_not_hold_the_work_up() {
 /// has decided: its answer does not wait for the helper either.
 #[test]
 fn an_answer_does_not_wait_for_a_helper_it_goes_without() {
-    let url = model_for_each(|asked| {
+    // Told in the result of the call that started it, or while it waits.
+    for behind in [false, true] {
+        goes_without_a_silent_helper(behind);
+    }
+}
+
+fn goes_without_a_silent_helper(behind: bool) {
+    let url = model_for_each(move |asked| {
         if asked.contains("You are helper one.") && !asked.contains("Lead them") {
             std::thread::sleep(Duration::from_secs(300));
         }
-        match asked.contains("the helper you wait for:") {
-            true => text("I did its part myself."),
-            false => tool("Agent", json!({"description": "one", "prompt": "You are helper one.", "subagent_type": "general-purpose"})),
+        match (asked.contains("the helper you wait for:"), asked.contains("You are helper one.")) {
+            (true, _) => text("I did its part myself."),
+            (_, true) => text("It is at work."),
+            _ => tool("Agent", json!({"description": "one", "prompt": "You are helper one.", "subagent_type": "general-purpose", "run_in_background": behind})),
         }
     });
     let folders = folders(&url);
@@ -1118,9 +1143,13 @@ fn an_answer_does_not_wait_for_a_helper_it_goes_without() {
     let began = Instant::now();
     live.user("m1", "Lead them");
     let result = live.of("result");
-    assert_eq!(result["result"], "I did its part myself.", "{result}");
-    assert!(began.elapsed() < Duration::from_secs(40), "{:?}", began.elapsed());
-    live.close();
+    assert!(result["result"].as_str().unwrap().ends_with("I did its part myself."), "{result}");
+    assert!(began.elapsed() < Duration::from_secs(40), "behind {behind}: {:?}", began.elapsed());
+    // Told once: the answer did not wait for a second telling.
+    let said = live.close();
+    let told = said.iter().filter(|e| e["type"] == "user" && e.to_string().contains("the helper you wait for:")).count();
+    assert_eq!(told, 1, "behind {behind}");
+    assert!(said.iter().any(|e| e["message"].as_str().is_some_and(|m| m.starts_with("Answered without waiting"))), "behind {behind}");
 }
 
 /// A mission that is going to send asks for it once at its start, with place

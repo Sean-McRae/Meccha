@@ -2,6 +2,7 @@
 //! `Input.dispatchTouchEvent`s for touch-only canvases and overlays.
 
 use super::super::traits::{ActionCtx, ActionError, ActionResult};
+use super::heard::{after, listen, on_page};
 use super::mouse::TargetArgs;
 use super::num::PyNum;
 use super::reach::{pressed, reach};
@@ -59,7 +60,9 @@ pub async fn touch_tap(
 ) -> Result<ActionResult, ActionError> {
     let (cdp, sid) = cdp_for(ctx).await;
     let t = resolve_target_ctx(ctx, index, x, y, None, None).await?;
+    on_page(&cdp, &sid, t.cx.f(), t.cy.f()).await.map_err(ActionError::value)?;
     let to = TargetArgs { x, y, index, ..TargetArgs::default() };
+    let heard = listen(ctx, &cdp, &sid, &to, t.cx.f(), t.cy.f(), false).await;
     let (cx, cy, ear) = reach(ctx, &cdp, &sid, &to, t.cx, t.cy, 0, 0).await?;
     touch(
         &cdp,
@@ -68,6 +71,7 @@ pub async fn touch_tap(
     )
     .await?;
     touch(&cdp, &sid, json!({"type": "touchEnd", "touchPoints": []})).await?;
+    let after = after(heard).await.map_err(ActionError::value)?;
     pressed(&ear, cx, cy).await?;
-    Ok(ActionResult::content(format!("touch tap at ({cx},{cy})")))
+    Ok(ActionResult::content(format!("touch tap at ({cx},{cy}){after}")))
 }

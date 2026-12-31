@@ -6,7 +6,12 @@
 use super::*;
 use crate::{sprite, Person, Sent};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+
+/// Why there is none on the person's desktop: programs built on Chromium (Chrome,
+/// Electron) before the end of 2026 heed one keyboard only, the one made last.
+/// With a second one there the person could no longer write in them, and
+/// taking it away ends GTK programs.
+pub(super) const NONE: &str = "a second keyboard would take the person's from some programs";
 
 /// What they are called. They are never taken away again: programs of the
 /// person's ask about a pointer they have just seen, and GTK ends the whole
@@ -23,6 +28,74 @@ pub(super) struct Heard {
     /// The two devices of Meccha's own, which do not count.
     ours: Arc<AtomicU32>,
     works: Arc<AtomicBool>,
+    pub(super) sent: Arc<Ours>,
+}
+
+/// What Meccha does with the person's mouse and keyboard (XTEST), and when
+/// they did something themselves: that comes from another device, or while
+/// Meccha did nothing. Never what it was.
+pub(super) struct Ours {
+    base: Instant,
+    /// Milliseconds from `base` on; 0: never.
+    at: AtomicU64,
+    theirs: AtomicU64,
+    /// The keys it holds, which the server repeats.
+    down: [AtomicU64; 4],
+}
+
+impl Ours {
+    fn now(&self) -> u64 {
+        self.base.elapsed().as_millis() as u64 + 1
+    }
+
+    pub(super) fn sends(&self, kind: u8, detail: u8) {
+        self.at.store(self.now(), Ordering::Relaxed);
+        let (all, bit) = (&self.down[detail as usize / 64], 1 << (detail % 64));
+        match kind {
+            2 => all.fetch_or(bit, Ordering::Relaxed),
+            3 => all.fetch_and(!bit, Ordering::Relaxed),
+            _ => 0,
+        };
+    }
+
+    /// An event of this kind came: 13 and 14 keys, 15 and 16 buttons, 17 the
+    /// pointer; `xtest`: by the way that Meccha uses.
+    fn came(&self, kind: u16, detail: u8, xtest: bool) {
+        let at = self.at.load(Ordering::Relaxed);
+        let held = matches!(kind, 13 | 14) && self.down[detail as usize / 64].load(Ordering::Relaxed) >> (detail % 64) & 1 == 1;
+        if !(xtest && (held || at > 0 && self.now() < at + 100)) {
+            self.theirs.store(self.now(), Ordering::Relaxed);
+        }
+    }
+
+    fn theirs(&self) -> Option<u64> {
+        Some(self.theirs.load(Ordering::Relaxed)).filter(|t| *t > 0).map(|t| self.now().saturating_sub(t))
+    }
+}
+
+/// The devices what is sent by XTEST comes from.
+fn by_xtest(c: &mut Conn, xinput: u8) -> Result<Vec<u16>> {
+    let r = c.ask(xinput, 48, &[0])?;
+    let mut out = Vec::new();
+    let mut at = 32;
+    for _ in 0..le16(&r, 8) {
+        if at + 12 > r.len() {
+            break;
+        }
+        let (id, classes, name) = (le16(&r, at), le16(&r, at + 6), le16(&r, at + 8) as usize);
+        at += 12;
+        if String::from_utf8_lossy(r.get(at..at + name).unwrap_or_default()).contains("XTEST") {
+            out.push(id);
+        }
+        at += name + pad(name);
+        for _ in 0..classes {
+            if at + 4 > r.len() {
+                break;
+            }
+            at += (le16(&r, at + 2) as usize).max(1) * 4;
+        }
+    }
+    Ok(out)
 }
 
 pub(super) struct Second {
@@ -272,19 +345,21 @@ impl Heard {
     /// `idle`: for how many milliseconds nobody had touched them before.
     pub(super) fn listen(display: &str, idle: u64) -> Heard {
         let now = Instant::now();
-        let h = Heard { base: now.checked_sub(Duration::from_millis(idle)).unwrap_or(now), last: Arc::default(), pressed: Arc::default(), ours: Arc::default(), works: Arc::default() };
+        let h = Heard { base: now.checked_sub(Duration::from_millis(idle)).unwrap_or(now), last: Arc::default(), pressed: Arc::default(), ours: Arc::default(), works: Arc::default(), sent: Arc::new(Ours { base: now, at: AtomicU64::new(0), theirs: AtomicU64::new(0), down: Default::default() }) };
         let (base, last, pressed, ours, works, display) = (h.base, h.last.clone(), h.pressed.clone(), h.ours.clone(), h.works.clone(), display.to_string());
+        let sent = h.sent.clone();
         let _ = std::thread::Builder::new().name("desk-person".into()).spawn(move || {
-            let begin = || -> Result<Conn> {
+            let begin = || -> Result<(Conn, Vec<u16>)> {
                 let mut c = Conn::open(&display)?;
                 let x = c.extension("XInputExtension")?.ok_or("no XInput")?;
                 c.ask(x, 47, &[2])?;
+                let xtest = by_xtest(&mut c, x)?;
                 // Every key, button and movement of the masters, raw.
                 c.words(x, 46, &[c.root, 1, 1 | 1 << 16, 0b11_1110 << 12])?;
                 c.sync()?;
-                Ok(c)
+                Ok((c, xtest))
             };
-            let Ok(mut c) = begin() else { return };
+            let Ok((mut c, xtest)) = begin() else { return };
             works.store(true, Ordering::Relaxed);
             loop {
                 let mut e = [0u8; 32];
@@ -301,6 +376,7 @@ impl Heard {
                     if who != ours & 0xffff && who != ours >> 16 {
                         let now = base.elapsed().as_millis() as u64;
                         last.store(now, Ordering::Relaxed);
+                        sent.came(le16(&e, 8), e[16], xtest.contains(&le16(&e, 20)));
                         // Not the wheel, whose notches are buttons too.
                         if le16(&e, 8) == 15 && le32(&e, 16) <= 3 {
                             pressed.store(now, Ordering::Relaxed);
@@ -326,7 +402,9 @@ impl X11 {
             let saver = self.c.extension("MIT-SCREEN-SAVER")?;
             let root = self.c.root;
             let idle = saver.and_then(|op| self.c.ask(op, 1, &[root]).ok()).filter(|r| r.len() >= 16).map_or(0, |r| le32(&r, 12));
-            self.heard = Some(Heard::listen(&self.display, idle as u64));
+            let heard = Heard::listen(&self.display, idle as u64);
+            self.c.sent = Some(heard.sent.clone());
+            self.heard = Some(heard);
         }
         if self.second.as_ref().is_some_and(|s| !s.guests.is_empty() && s.since.elapsed() > LENT) {
             self.take_back()?;
@@ -338,11 +416,17 @@ impl X11 {
         let keys = self.c.ask(44, 0, &[])?;
         let down = |sym: u32| self.map.iter().any(|(c, s)| s.first() == Some(&sym) && keys[8 + *c as usize / 8] >> (c % 8) & 1 == 1);
         let either = |a: u32| down(a) || down(a + 1);
+        // Num, Scroll, Caps and Shift Lock are no keys that somebody holds.
+        let lock = |code: u8| self.map.iter().any(|(c, s)| *c == code && matches!(s.first(), Some(0xff7f | 0xff14 | 0xffe5 | 0xffe6)));
+        let key = (8..=255u8).any(|c| keys[8 + c as usize / 8] >> (c % 8) & 1 == 1 && !self.held.iter().any(|h| h.1.contains(&c)) && !lock(c));
         let still = self.heard.as_ref().and_then(Heard::idle);
-        Ok(Person { window, idle: still.map(|s| s.0), pressed: still.map(|s| s.1), stop: down(0xff1b) && either(0xffe3) && (either(0xffe9) || either(0xffe7)) && either(0xffe1) })
+        Ok(Person { window, idle: still.map(|s| s.0), pressed: still.map(|s| s.1), stop: down(0xff1b) && either(0xffe3) && (either(0xffe9) || either(0xffe7)) && either(0xffe1), key: Some(key), theirs: self.heard.as_ref().and_then(|h| h.sent.theirs()) })
     }
 
     fn second(&mut self) -> Result<&mut Second> {
+        if let Some(why) = &self.alone {
+            return Err(why.clone());
+        }
         if self.second.is_none() {
             let mut s = Second::open(&self.display).inspect_err(|e| self.alone = Some(e.clone()))?;
             // The layout the person writes with, not the server's first one.

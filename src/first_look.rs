@@ -634,7 +634,7 @@ async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, best: &Best<'_>)
     if found.is_error {
         return;
     }
-    best.meanwhile(clip(&results(&found.output, 6, 300), best.room()));
+    best.meanwhile(clip(&results(&found.output, 6, 300), best.room()), None);
     let wanted = format!("{wanted} {search}");
     let terms = crate::research::rank::content_terms(&wanted);
     // Those about the thing itself first, else in the order of the search: a
@@ -684,53 +684,193 @@ async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, best: &Best<'_>)
     }
 }
 
-/// Pictures for the agent to judge itself: every sheet a search brings, as it
-/// comes. In sight is the one where a single place shows the most of one kind,
-/// for whoever has the real ones has many; of two such, the one that names the
-/// thing more often.
+/// Enough to judge by: so many different ones that go by the name of what is
+/// looked for, from more than one place.
+const SEVERAL: usize = 8;
+/// While there are fewer, the next search is waited for, up to this long from
+/// the start of the look.
+const PICTURES: Duration = if cfg!(test) { Duration::from_secs(10) } else { Duration::from_secs(45) };
+/// Pictures on one sheet, and how many are compared to fill it.
+const ON_ONE: usize = 30;
+const COMPARED: usize = 40;
+
+/// Pictures for the agent to judge itself: the best of every search together
+/// on one sheet, each once. It is told when there are enough to judge by; what
+/// comes after that is on a sheet of its own, with nothing the agent has seen.
 async fn sheets(ctx: &ToolContext, look: &Look, nth: usize, best: Best<'_>) {
-    let terms = crate::research::rank::content_terms(&format!("{} {}", look.what, look.search));
-    let names = |f: &ToolOutcome| shown(&f.output).iter().filter(|s| { let about = s.about.to_lowercase(); terms.iter().any(|t| about.contains(t.as_str())) }).count();
-    let folder = |f: &ToolOutcome| shown(&f.output).first().and_then(|s| Some(meccha_sys::path::shown(&s.path.parent()?.join("sheet.png"))));
-    let tell = |found: &[(ToolOutcome, Vec<Shown>)]| {
-        let Some((lead, kin)) = found.iter().filter(|(f, _)| f.image.is_some()).max_by_key(|(f, kin)| (kin.len(), names(f))) else {
-            // No pictures yet, or anywhere: what the pages say is something.
-            if let Some((one, _)) = found.first() {
-                best.meanwhile(clip(&results(&one.output, 5, 300), best.room()));
-            }
-            return;
-        };
-        let many = |kin: &[Shown]| kin.first().map(|s| format!("{} of about one size from {}", kin.len(), s.page));
-        let more: Vec<String> = found.iter().filter(|(f, _)| f.image.is_some() && folder(f) != folder(lead)).filter_map(|(f, kin)| {
-            Some(format!("- {} ({} pictures{})", folder(f)?, shown(&f.output).len(), many(kin).map_or(String::new(), |m| format!(", {m}"))))
-        }).collect();
-        let more = if more.is_empty() { String::new() } else { format!("\nMore sheets, to Read:\n{}", more.join("\n")) };
-        let place = many(kin).map_or(String::new(), |m| {
-            let all = shown(&lead.output);
-            let at: Vec<String> = all.iter().enumerate().filter(|(_, s)| kin.contains(s)).map(|(i, _)| (i + 1).to_string()).collect();
-            format!("\n{m}: {}", at.join(", "))
-        });
-        let pages = found.iter().take(2).map(|(f, _)| results(&f.output, 2, 200)).collect::<Vec<_>>().join("\n");
-        best.set(format!("{}{place}{more}\n\n{pages}", clip(&sights(&lead.output), best.room() * 3 / 4)), "", lead.image.clone());
-    };
-    let with_kin = |f: ToolOutcome| async move {
-        let all = shown(&f.output);
-        (f, aside(move || family(&all)).await)
-    };
-    let mut found: Vec<(ToolOutcome, Vec<Shown>)> = Vec::new();
-    let (at, asked) = (ctx.clone(), look.search.clone());
-    if let Some(kept) = aside(move || originals::offer(&at, &asked, None)).await {
-        found.push(with_kin(kept).await);
-        tell(&found);
-    }
+    best.shows();
     let words: Vec<String> = std::iter::once(&look.search).chain(&look.originals).take(if nth == 0 { 4 } else { 2 }).cloned().collect();
-    let mut searching: FuturesUnordered<_> = words.into_iter().map(|w| call(ctx, "WebSearch", json!({"query": w, "pictures": true}))).collect();
-    while let Some(got) = searching.next().await {
-        if !got.is_error {
-            found.push(with_kin(got).await);
-            tell(&found);
+    let mut searching: FuturesUnordered<_> = words.into_iter().map(|w| async move { let got = call(ctx, "WebSearch", json!({"query": w, "pictures": true})).await; (w, got) }).collect();
+    let into = crate::tools::pictures::folder(ctx, &format!("all {}", look.search)).unwrap_or_else(|_| ctx.session_dir.clone());
+    let (at, asked) = (ctx.clone(), look.search.clone());
+    let mut found: Vec<Brought> = aside(move || originals::offer(&at, &asked, None)).await.iter().map(|kept| Brought::of(&look.search, kept)).collect();
+    let mut new = !found.is_empty();
+    // What the agent has seen, and what is ready for it.
+    let (mut seen, mut ready): (Vec<Shown>, Vec<Shown>) = (Vec::new(), Vec::new());
+    let mut waited = false;
+    loop {
+        if !std::mem::take(&mut new) {
+            tokio::select! {
+                got = searching.next() => match got {
+                    Some((_, got)) if got.is_error => continue,
+                    Some((words, got)) => found.push(Brought::of(&words, &got)),
+                    None => return,
+                },
+                _ = tokio::time::sleep_until(best.board.began + PICTURES), if !waited => {
+                    waited = true;
+                    if !ready.is_empty() {
+                        best.is_enough();
+                    }
+                    continue;
+                }
+            }
+        }
+        if best.was_told() {
+            seen.append(&mut ready);
+        }
+        let (all, had, search, to) = (found.clone(), seen.clone(), look.search.clone(), into.clone());
+        let Some(sheet) = aside(move || together(&all, &had, &search, &to)).await else {
+            // No pictures yet, or anywhere: what the pages say is something.
+            if let Some(one) = found.first().filter(|_| seen.is_empty()) {
+                best.meanwhile(clip(&results(&one.said, 5, 300), best.room()), None);
+            }
+            continue;
+        };
+        // It took what was there while this was put together: not twice.
+        if best.was_told() && !ready.is_empty() {
+            new = true;
+            continue;
+        }
+        ready = sheet.pictures;
+        let mut pages: Vec<String> = Vec::new();
+        for page in found.iter().flat_map(|f| entries(&f.said, 2, 200)) {
+            if pages.len() < 4 && !pages.iter().any(|p| p.lines().next() == page.lines().next()) {
+                pages.push(page);
+            }
+        }
+        let pages = pages.join("\n");
+        let text = format!("{}\n\n{pages}", clip(&sheet.text, best.room() * 3 / 4));
+        if waited || sheet.enough || !seen.is_empty() {
+            best.set(text, "", sheet.image);
+        } else {
+            best.meanwhile(text, sheet.image);
         }
     }
+}
+
+/// What one search for pictures brought.
+#[derive(Clone)]
+struct Brought {
+    search: String,
+    said: String,
+    pictures: Vec<Shown>,
+    /// The pages it named: title and address.
+    pages: Vec<(String, String)>,
+}
+
+impl Brought {
+    fn of(search: &str, found: &ToolOutcome) -> Brought {
+        Brought { search: search.to_string(), said: found.output.clone(), pictures: shown(&found.output), pages: pages(&found.output) }
+    }
+}
+
+struct Sheet {
+    pictures: Vec<Shown>,
+    text: String,
+    image: Option<Block>,
+    enough: bool,
+}
+
+/// The best of all that was found and was not seen yet, on one sheet. First
+/// those that go by the name of what is looked for, or stand on a page that
+/// does; and the more of one page are in, the better the next has to be.
+fn together(found: &[Brought], seen: &[Shown], search: &str, into: &Path) -> Option<Sheet> {
+    use crate::research::rank::{content_terms, coverage, plain};
+    // What speaks for a picture. IT: it goes by the name itself, or is one of
+    // a series that does, where this kind of thing is shown. LIKELY: only its
+    // page has the name. 1: the name without the kind, as other works of the
+    // same maker have it. 0: nothing.
+    const IT: u8 = 3;
+    const LIKELY: u8 = 2;
+    let names: Vec<String> = names_in(search).iter().map(|n| plain(n)).collect();
+    let terms = content_terms(&plain(search));
+    let kind: Vec<String> = terms.iter().filter(|t| !names.contains(t)).cloned().collect();
+    let says = |text: &str| (coverage(text, &names) + coverage(text, &terms)) / 2.0;
+    let by = if names.is_empty() { &terms } else { &names };
+    // Whether a text is about what a search asked for. A number in a name
+    // tells the one meant from its kin.
+    let about = |text: &str, by: &[String]| coverage(text, by) >= 0.5 && by.iter().filter(|n| n.chars().any(char::is_numeric)).all(|n| coverage(text, std::slice::from_ref(n)) > 0.0);
+    let mut all: Vec<(Shown, f64, u8)> = Vec::new();
+    for one in found {
+        let asked = content_terms(&plain(&one.search));
+        let itself: Vec<String> = one.pictures.iter().map(|s| plain(&format!("{} {}", s.about, s.path.file_stem().unwrap_or_default().to_string_lossy().replace(['-', '_'], " ")))).collect();
+        for (s, own) in one.pictures.iter().zip(&itself) {
+            if seen.contains(s) {
+                continue;
+            }
+            let title = one.pages.iter().find(|(_, url)| *url == s.page).map_or("", |(title, _)| title.as_str());
+            let page = plain(&format!("{title} {}", crate::research::backends::percent_decode(&s.page)));
+            let text = format!("{own} {page}");
+            // Those made alike for the same page: whoever collects a kind of
+            // thing shows several, and may name only some of them in full.
+            let near = |x: f64, y: f64| (x - y).abs() <= 0.02 * x;
+            let kin: Vec<&String> = one.pictures.iter().zip(&itself).filter(|(b, _)| b.page == s.page && (near(s.size.0, b.size.0) || near(s.size.1, b.size.1))).map(|(_, own)| own).collect();
+            let named = about(own, by) || kin.len() >= 4 && kin.iter().filter(|k| about(k, by)).count() >= 2;
+            let grade = match (coverage(&text, &kind) > 0.0, named) {
+                _ if !about(&text, by) && !about(&text, &asked) => 0,
+                (true, true) => IT,
+                (true, false) if coverage(own, &terms) > 0.0 || kin.len() >= 4 => LIKELY,
+                (false, true) => 1,
+                _ => 0,
+            };
+            all.push((s.clone(), f64::from(grade) + says(own) + says(&page) * 0.8, grade));
+        }
+    }
+    let mut picked: Vec<(Shown, u8)> = Vec::new();
+    let mut of_page: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    while picked.len() < COMPARED {
+        let worth = |a: &(Shown, f64, u8)| a.1 - of_page.get(&a.0.page).copied().unwrap_or(0) as f64 * 0.04;
+        // Of two worth the same the one found first.
+        let Some(at) = (0..all.len()).reduce(|a, b| if worth(&all[b]) > worth(&all[a]) { b } else { a }) else { break };
+        let (one, _, grade) = all.remove(at);
+        *of_page.entry(one.page.clone()).or_default() += 1;
+        picked.push((one, grade));
+    }
+    // Each once, also of what was seen: of one that was framed, cropped or
+    // made smaller, the copy that shows the most.
+    let stands = meccha_compare::originals(&seen.iter().chain(picked.iter().map(|p| &p.0)).map(|s| s.path.clone()).collect::<Vec<_>>());
+    let mut had: std::collections::HashSet<usize> = stands.iter().take(seen.len()).copied().collect();
+    let mut new: Vec<(Shown, u8)> = stands.iter().skip(seen.len()).filter(|at| had.insert(**at)).filter_map(|at| picked.get(at.checked_sub(seen.len())?).cloned()).collect();
+    let called = new.iter().filter(|p| p.1 == IT).count();
+    // With enough that may be it, none that nothing speaks for.
+    if new.iter().filter(|p| p.1 >= LIKELY).count() + seen.len() >= SEVERAL {
+        new.retain(|p| p.1 > 0);
+    }
+    new.sort_by_key(|p| std::cmp::Reverse(p.1));
+    new.truncate(ON_ONE);
+    let places: std::collections::HashSet<String> = new.iter().filter(|p| p.1 == IT).map(|p| crate::research::host_of(&p.0.page)).collect();
+    let enough = called >= SEVERAL && places.len() >= 2;
+    // One that cannot be opened again has no place on the sheet.
+    let (pictures, opened): (Vec<Shown>, Vec<image::RgbaImage>) = new.into_iter().filter_map(|(s, _)| { let img = image::load_from_memory(&std::fs::read(&s.path).ok()?).ok()?.to_rgba8(); Some((s, img)) }).unzip();
+    let png = crate::research::pictures::sheet(&opened)?;
+    let path = (1..).map(|n| into.join(format!("sheet-{n}.png"))).find(|p| !p.exists())?;
+    let dir = into.parent().unwrap_or(into);
+    let _ = std::fs::write(&path, &png);
+    let list: Vec<String> = pictures.iter().enumerate().map(|(i, s)| {
+        let file = s.path.strip_prefix(dir).unwrap_or(&s.path);
+        format!("{}. {} · {}×{}{}", i + 1, meccha_sys::path::shown(file), s.size.0, s.size.1, if s.about.is_empty() { String::new() } else { format!(" · {}", s.about.chars().take(60).collect::<String>()) })
+    }).collect();
+    let mut from: Vec<(&str, Vec<String>)> = Vec::new();
+    for (i, s) in pictures.iter().enumerate() {
+        match from.iter_mut().find(|(page, _)| *page == s.page) {
+            Some((_, at)) => at.push((i + 1).to_string()),
+            None => from.push((s.page.as_str(), vec![(i + 1).to_string()])),
+        }
+    }
+    let from: Vec<String> = from.iter().map(|(page, at)| format!("- {page}: {}", at.join(", "))).collect();
+    let text = format!("Pictures, numbered as on the sheet {}, in {}:\n{}\nThey are from:\n{}", meccha_sys::path::shown(&path), meccha_sys::path::shown(dir), list.join("\n"), from.join("\n"));
+    let image = crate::tools::paint::attach(png, meccha_sys::path::shown(&path));
+    Some(Sheet { pictures, text, image, enough })
 }
 
 /// Who tells the real ones from the rest, where nobody else is asked.
@@ -1233,6 +1373,9 @@ struct Part {
     /// The real thing itself is in it, if not yet sorted or measured.
     seen: bool,
     done: bool,
+    /// The agent asked to see it: every sheet of it is told with the next
+    /// step, and the work is not over before the last.
+    owed: bool,
 }
 
 /// How one method is done, kept until the work is at it.
@@ -1401,12 +1544,29 @@ impl Best<'_> {
     }
 
     /// What there is should nothing else come. It is not waited for.
-    fn meanwhile(&self, text: String) {
+    fn meanwhile(&self, text: String, image: Option<Block>) {
         self.board.change(|s| {
             let part = &mut s.parts[self.at];
-            part.now = Some((text, String::new(), None));
+            part.now = Some((text, String::new(), image));
             part.fresh = true;
         });
+    }
+
+    /// What there is has to do.
+    fn is_enough(&self) {
+        self.board.change(|s| s.parts[self.at].seen = true);
+    }
+
+    /// It brings pictures that the agent asked to see.
+    fn shows(&self) {
+        self.board.change(|s| s.parts[self.at].owed = true);
+    }
+
+    /// The agent has what was last put here.
+    fn was_told(&self) -> bool {
+        let state = self.board.state.lock().unwrap();
+        let part = &state.parts[self.at];
+        part.told && !part.fresh
     }
 
     /// Something to see at once, until there is better.
@@ -1803,16 +1963,17 @@ pub fn tool_run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, Too
             return ToolOutcome::err("Nothing can be looked up this way here: use WebSearch and WebFetch.");
         };
         let mut look = asked_for(ctx, &about, input.clone());
-        let opened = look.gather(|tail| {
+        let (opened, still) = look.gather(|tail| {
             if let Some(tx) = &ctx.event_tx {
                 let _ = tx.send(AgentEvent::ToolProgress { call: ctx.call.clone(), tail });
             }
         }).await;
         *ctx.state.look_up.lock().unwrap() = Some(look);
+        let still = if still.is_empty() { String::new() } else { format!(" Still being looked up: {}. What that brings comes with a later step.", still.join(", ")) };
         ToolOutcome::ok(match (looks(input).is_empty() && way(input).is_none(), opened.is_empty()) {
             (true, _) => "Noted.".to_string(),
-            (_, true) => "Looked. What came of it follows.".to_string(),
-            _ => format!("Opened: {}. What was found follows.", opened.join(", ")),
+            (_, true) => format!("Looked. What came of it follows.{still}"),
+            _ => format!("Opened: {}. What was found follows.{still}", opened.join(", ")),
         })
     })
 }
@@ -1900,8 +2061,8 @@ impl Looking {
 
     /// Until there is what the agent asked for, or the person has something to
     /// say. `show` gets the last things it is at, each time one is new; what
-    /// was opened comes back.
-    async fn gather(&mut self, show: impl Fn(Vec<String>)) -> Vec<String> {
+    /// was opened comes back, and which searches go on.
+    async fn gather(&mut self, show: impl Fn(Vec<String>)) -> (Vec<String>, Vec<String>) {
         let mut lines: Vec<(String, String)> = Vec::new();
         let board = self.board.clone();
         let ready = async {
@@ -1939,7 +2100,8 @@ impl Looking {
                 read.push(page.to_string());
             }
         }
-        read
+        let still = lines.iter().filter_map(|(_, line)| line.strip_prefix("Searching for ").map(str::to_string)).collect();
+        (read, still)
     }
 
     /// What to add to the message that starts the work: the first sight of
@@ -2028,6 +2190,20 @@ impl Looking {
         }
     }
 
+    /// Before the work is called done: until all pictures that the agent asked
+    /// to see are there.
+    pub async fn last(&self) {
+        let _ = tokio::time::timeout_at(self.board.began + HOLD, self.board.until(|s| s.over || !s.parts.iter().any(|p| p.owed && !p.done))).await;
+    }
+
+    /// Those of them that it has not seen.
+    pub fn owed(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Option<Message> {
+        if !self.board.state.lock().unwrap().parts.iter().any(|p| p.owed && p.fresh && p.now.as_ref().is_some_and(|n| n.2.is_some())) {
+            return None;
+        }
+        self.news(tx, "")
+    }
+
     pub fn over(&self) -> bool {
         let state = self.board.state.lock().unwrap();
         state.over && state.how.is_empty() && !state.parts.iter().any(|p| p.fresh)
@@ -2072,7 +2248,7 @@ impl Looking {
             return None;
         }
         let (first, most) = (!state.told, if state.told { ALL_SHEETS } else { MAX_SHEETS });
-        let mut order: Vec<usize> = (0..state.parts.len()).filter(|i| { let p = &state.parts[*i]; p.fresh && (first || p.done) }).collect();
+        let mut order: Vec<usize> = (0..state.parts.len()).filter(|i| { let p = &state.parts[*i]; p.fresh && (first || p.done || (p.owed && p.seen)) }).collect();
         order.sort_by_key(|i| state.parts[*i].rank);
         let (mut web, mut makers, mut images) = (Vec::new(), String::new(), Vec::new());
         for i in order {
@@ -2156,29 +2332,73 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_sheet_leads_where_one_place_has_the_most_of_a_kind() {
+    async fn pictures_wait_for_enough_and_what_comes_later_is_new() {
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path().join("found");
+        // The first search brings two, the second enough with it, the third
+        // one of the same and three more. Each comes when the one before was
+        // looked at.
+        let gates: Arc<[tokio::sync::Notify; 4]> = Default::default();
+        let open = gates.clone();
         set_web(dir.path(), Arc::new(move |name, input| {
             assert_eq!(name, "WebSearch");
-            let mixed = input["query"] == "lamps";
-            let at = at.join(if mixed { "mixed" } else { "archive" });
+            let (nth, seeds): (usize, &[u32]) = match input["query"].as_str().unwrap() {
+                "lamps" => (1, &[1, 2]),
+                "a lamp archive" => (2, &[3, 2, 4, 5, 6, 7, 8, 9]),
+                _ => (3, &[1, 10, 11, 12]),
+            };
+            let (at, gates) = (at.join(format!("s{nth}")), gates.clone());
             Some(Box::pin(async move {
-                if !mixed {
-                    return sheet_of(&at, &[11, 12, 13, 14, 15]);
+                if nth > 1 {
+                    gates[nth].notified().await;
                 }
-                // Each from somewhere else, and all named as what is looked for.
-                let mut sheet = sheet_of(&at, &[1, 2, 3, 4, 5, 6]);
-                sheet.output = sheet.output.lines().enumerate().map(|(i, l)| if l.contains("Piece") { l.replace("Piece", "Lamp").replace("a.example", &format!("a{i}.example")) } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+                let mut sheet = sheet_of(&at, seeds);
+                sheet.output = sheet.output.replace("Piece", "Lamp").replace("a.example", &format!("a{nth}.example"));
                 sheet
             }))
         }));
+        let ctx = ctx_at(dir.path(), "http://127.0.0.1:9");
         let board = Board::new("m", false, 200_000, Vec::new(), true);
-        let look = Look { what: "the lamp".into(), alone: String::new(), search: "lamps".into(), originals: vec!["a lamp archive".into()], pictures: true, kept: 0 };
-        sheets(&ctx_at(dir.path(), "http://127.0.0.1:9"), &look, 0, board.part(LOOKS, "", "")).await;
-        let (told, _, picture) = board.state.lock().unwrap().parts[0].now.clone().unwrap();
-        assert!(told.contains("5 of about one size from https://a.example/all: 1, 2, 3, 4, 5"), "{told}");
-        assert!(told.contains("mixed/sheet.png (6 pictures)") && told.starts_with("Pictures, numbered") && picture.is_some(), "{told}");
+        let look = Look { what: "the lamp".into(), alone: String::new(), search: "lamps".into(), originals: vec!["a lamp archive".into(), "lamp wiki".into()], pictures: true, kept: 0 };
+        let best = board.part(LOOKS, "", "");
+        let now = || { let s = board.state.lock().unwrap(); let p = &s.parts[0]; (p.now.clone().map(|n| (n.0, n.2.is_some())).unwrap_or_default(), p.seen) };
+        let told = async {
+            board.until(|s| s.parts[0].now.is_some()).await;
+            let ((few, picture), enough) = now();
+            assert!(few.contains("2. ") && !few.contains("3. ") && picture && !enough, "two are not enough: {few}");
+            open[2].notify_one();
+            board.until(|s| s.parts[0].seen).await;
+            let ((many, _), _) = now();
+            assert!(many.contains("\n9. ") && !many.contains("\n10. ") && many.contains("- https://a1.example/all: "), "each once: {many}");
+            board.change(|s| (s.parts[0].told, s.parts[0].fresh) = (true, false));
+            open[3].notify_one();
+            board.until(|s| s.parts[0].fresh).await;
+            let ((late, picture), _) = now();
+            assert!(late.contains("\n3. ") && !late.contains("\n4. ") && !late.contains("Lamp 1\n") && picture, "only what is new: {late}");
+        };
+        tokio::join!(sheets(&ctx, &look, 0, best), told);
+        assert!(board.state.lock().unwrap().parts[0].done);
+    }
+
+    #[test]
+    fn enough_is_counted_in_pictures_of_the_thing() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = |page: &str, name: &str, from: u32, count: u32| Brought {
+            search: "Pokemon Red Blue front sprites".into(),
+            said: String::new(),
+            pictures: (from..from + count).map(|n| put(&dir.path().join(from.to_string()), &format!("{name}{n}.png"), &scene(300, 200, n), page)).collect(),
+            pages: Vec::new(),
+        };
+        // What a wiki has besides, and two pages with the name that do not say
+        // of any picture what it is.
+        let mut found = vec![on("https://w.example/", "dp", 1, 9), on("https://b.example/pokemon-red-blue-sprites", "", 21, 4), on("https://c.example/Pok%C3%A9mon_Red_Sprites", "", 31, 4)];
+        let sheet = together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap();
+        assert!(!sheet.enough && sheet.pictures.len() == 8 && !sheet.text.contains("dp1"), "{}", sheet.text);
+        found.push(on("https://d.example/sprites", "pokemon-red-", 41, 9));
+        assert!(!together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap().enough, "from one place");
+        found.push(on("https://e.example/sprites", "pokemon-blue-", 61, 3));
+        let sheet = together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap();
+        assert!(sheet.enough && sheet.pictures.len() == 20 && sheet.pictures[..12].iter().all(|p| p.path.to_string_lossy().contains("pokemon-")), "{}", sheet.text);
     }
 
     #[test]

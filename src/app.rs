@@ -586,7 +586,7 @@ fn resolve_cwd(cli: &Cli) -> Result<PathBuf> {
     };
     let cwd = meccha_sys::path::canonicalize(&raw).unwrap_or(raw);
     if !cwd.is_dir() {
-        return Err(anyhow!("working directory does not exist: {}", cwd.display()));
+        return Err(anyhow!("the folder does not exist: {}", cwd.display()));
     }
     Ok(cwd)
 }

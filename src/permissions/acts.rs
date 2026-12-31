@@ -6,6 +6,7 @@
 use serde_json::Value;
 
 pub mod sending;
+pub mod whom;
 pub use sending::{sending, sends_nothing, Sending};
 
 pub const SPENDS: &str = "spends money or places an order";
