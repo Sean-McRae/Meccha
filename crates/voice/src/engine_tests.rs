@@ -299,3 +299,206 @@ async fn a_model_that_does_not_load_closes_the_microphone_first() {
     assert!(matches!(events.last(), Some(Event::Failed(f)) if f.error.kind == ErrorKind::ModelDamaged), "{events:?}");
     assert!(!fake.open.load(SeqCst));
 }
+
+// ── What this computer plays ────────────────────────────────────────────
+
+/// From when to when somebody or something sounds.
+type Times = Vec<(Instant, Instant)>;
+
+/// What the loudspeaker plays; [`Listen::played`] can carry nothing along.
+static PLAYED: Mutex<Times> = Mutex::new(Vec::new());
+
+fn sounds(times: &Times, at: Instant) -> bool {
+    times.iter().any(|(from, to)| *from <= at && at < *to)
+}
+
+/// The next samples up to `now`, each by the time it is of.
+fn samples(began: Instant, given: &mut u64, now: Instant, value: impl Fn(Instant) -> f32) -> Vec<f32> {
+    let end = (now.saturating_duration_since(began).as_secs_f64() * 16_000.0) as u64;
+    let sound = (*given..end.max(*given)).map(|n| value(began + Duration::from_secs_f64(n as f64 / 16_000.0))).collect();
+    *given = end.max(*given);
+    sound
+}
+
+/// The loudspeaker, for Meccha's own voice.
+struct Loud(Instant);
+
+impl play::Speaker for Loud {
+    fn play(&mut self, sound: &[f32]) -> Result<(), VoiceError> {
+        let now = Instant::now();
+        let from = self.0.max(now);
+        self.0 = from + Duration::from_secs_f64(sound.len() as f64 / 16_000.0);
+        PLAYED.lock().unwrap().push((from, self.0));
+        std::thread::sleep((self.0 - now).saturating_sub(Duration::from_millis(u64::from(play::AHEAD))));
+        Ok(())
+    }
+    fn silence(&mut self) {
+        self.0 = Instant::now();
+        PLAYED.lock().unwrap().iter_mut().for_each(|(_, to)| *to = self.0.min(*to));
+    }
+}
+
+/// Says everything in a second.
+struct Second;
+
+impl talk::mouth::Mouth for Second {
+    fn say(&mut self, _: &str, _: &str, emit: talk::mouth::Emit) -> Result<(), VoiceError> {
+        let _ = (0..50).all(|_| emit(16_000, &[0.3; 320]));
+        Ok(())
+    }
+}
+
+/// Hears what is played, a little late.
+fn hears_what_is_played() -> Result<Box<dyn FnMut() -> Result<Vec<f32>, String>>, String> {
+    let (began, mut given) = (Instant::now(), 0);
+    Ok(Box::new(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        let played = PLAYED.lock().unwrap().clone();
+        let known = Instant::now() - Duration::from_millis(20);
+        Ok(samples(began, &mut given, known, |at| if sounds(&played, at) { 0.3 } else { 0.0 }))
+    }))
+}
+
+/// What a Mac gives that was not told to let Meccha hear.
+fn hears_only_silence() -> Result<Box<dyn FnMut() -> Result<Vec<f32>, String>>, String> {
+    Ok(Box::new(|| {
+        std::thread::sleep(Duration::from_millis(10));
+        Ok(vec![0.0; 160])
+    }))
+}
+
+/// A room: what is played comes back to the microphone after `late`.
+#[derive(Clone)]
+struct Room {
+    late: Duration,
+    person: Arc<Mutex<Times>>,
+}
+
+struct InTheRoom {
+    room: Room,
+    began: Instant,
+    given: u64,
+}
+
+impl Source for InTheRoom {
+    fn rate(&self) -> u32 {
+        16_000
+    }
+    fn channels(&self) -> usize {
+        1
+    }
+    fn name(&self) -> &str {
+        "Room"
+    }
+    fn read(&mut self) -> Result<Heard, VoiceError> {
+        std::thread::sleep(Duration::from_millis(10));
+        let (played, person, late) = (PLAYED.lock().unwrap().clone(), self.room.person.lock().unwrap().clone(), self.room.late);
+        let value = |at: Instant| match () {
+            _ if at.checked_sub(late).is_some_and(|at| sounds(&played, at)) => 0.3,
+            _ if sounds(&person, at) => 0.5,
+            _ => 0.0,
+        };
+        Ok(Heard::Sound(samples(self.began, &mut self.given, Instant::now(), value)))
+    }
+}
+
+impl Parts for Room {
+    fn readiness(&self) -> Readiness {
+        Readiness::Ready
+    }
+    fn microphones(&self) -> Result<Vec<Microphone>, VoiceError> {
+        Ok(Vec::new())
+    }
+    fn open(&self, _: Option<&str>) -> Result<Box<dyn Source>, VoiceError> {
+        Ok(Box::new(InTheRoom { room: self.clone(), began: Instant::now(), given: 0 }))
+    }
+    fn detector(&self) -> Result<Detector, VoiceError> {
+        Fake::default().detector()
+    }
+    fn listener(&self, _: &Listen) -> Result<Box<dyn Listener>, VoiceError> {
+        Ok(Box::new(Values { panics: false, takes: Duration::ZERO }))
+    }
+    fn download(&self, _: &mut dyn FnMut(DownloadEvent) -> bool) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Plays {
+    /// Meccha's own answer, where it is not known what else is played.
+    Own,
+    /// The same where that is heard, and where the system gives only silence.
+    OwnHeard,
+    OwnNotHeard,
+    Film,
+    /// A film that begins while the person speaks.
+    FilmOverThem,
+}
+
+/// Something is played for a second. Then the person speaks, after it is
+/// over. What came of it.
+async fn beside(what: Plays, late: u64) -> Vec<Event> {
+    PLAYED.lock().unwrap().clear();
+    let room = Room { late: Duration::from_millis(late), person: Arc::default() };
+    let own = Arc::<talk::own_voice::OwnVoice>::default();
+    let (tell, _told) = tokio::sync::mpsc::unbounded_channel();
+    let says = talk::says::Says::new(Box::new(Second), Box::new(|_| Ok(Box::new(Loud(Instant::now())))), tell, own.clone());
+    let played: Option<capture::echo::Played> = match what {
+        Plays::Own => None,
+        Plays::OwnNotHeard => Some(hears_only_silence),
+        _ => Some(hears_what_is_played),
+    };
+    let mut session = Voice { backend: Arc::new(Engine(room.clone())) }.start(Listen { goes_on: Some(|_| Duration::from_millis(300)), played, own: Some(own), ..Listen::default() });
+    let speaks = |millis| room.person.lock().unwrap().push((Instant::now(), Instant::now() + Duration::from_millis(millis)));
+    let wait = |millis| tokio::time::sleep(Duration::from_millis(millis));
+    wait(500).await;
+    if what == Plays::FilmOverThem {
+        speaks(800);
+        wait(400).await;
+    }
+    match what {
+        Plays::Own | Plays::OwnHeard | Plays::OwnNotHeard => says.say(1, "It is done.", "en"),
+        _ => PLAYED.lock().unwrap().push((Instant::now(), Instant::now() + Duration::from_secs(1))),
+    }
+    wait(if what == Plays::FilmOverThem { 3000 } else { 2500 }).await;
+    speaks(400);
+    wait(1200).await;
+    session.stop();
+    rest(&mut session).await
+}
+
+/// Its own answer and a film come back through the microphone, soon or late:
+/// never does anything come of it, and then the person is heard.
+#[tokio::test]
+async fn what_this_computer_plays_is_never_taken_for_the_person() {
+    for (what, all) in [(Plays::Own, &[18, 93, 200][..]), (Plays::OwnHeard, &[93][..]), (Plays::OwnNotHeard, &[93][..]), (Plays::Film, &[18, 93, 200][..]), (Plays::FilmOverThem, &[93][..])] {
+        for &late in all {
+            let events = beside(what, late).await;
+            let of = |said: bool| events.iter().filter_map(move |event| match event {
+                Event::Said(words, _) | Event::Final(words) if said => Some(words.text.clone()),
+                Event::Text(words) if !said => Some(words.text()),
+                Event::SoFar(words) if !said => Some(words.clone()),
+                _ => None,
+            });
+            let words: Vec<String> = of(true).filter(|text| !text.is_empty()).collect();
+            // What they said while the film began is lost, not half heard.
+            assert_eq!(words, ["5"], "{what:?} after {late} ms: {events:?}");
+            let is_own = matches!(what, Plays::Own | Plays::OwnHeard | Plays::OwnNotHeard);
+            // Its own voice is known before it sounds, a film a moment later.
+            assert!(!is_own || !of(false).any(|text| text.contains('3')), "{what:?} after {late} ms: {events:?}");
+            let why = if is_own { talk::own_voice::Covered::OwnVoice } else { talk::own_voice::Covered::Loudspeaker };
+            // A yes counts only where it is known that nothing was played.
+            let beside = events.iter().find_map(|event| match event {
+                Event::Said(words, _) | Event::Final(words) if words.text == "5" => Some(words.beside),
+                _ => None,
+            });
+            let known = match what {
+                Plays::OwnHeard => Beside::Silent,
+                _ => Beside::Unknown,
+            };
+            assert_eq!(beside, Some(known), "{what:?} after {late} ms");
+            let told = events.iter().filter(|event| matches!(event, Event::Notice(Some(n)) if n.kind == NoticeKind::LoudspeakerUnknown)).count();
+            assert_eq!(told, usize::from(what == Plays::OwnNotHeard), "{what:?}");
+            let deaf: Vec<_> = events.iter().filter_map(|event| if let Event::Deaf(deaf) = event { Some(*deaf) } else { None }).collect();
+            assert_eq!(deaf, [Some(Deafened { why, cut: what == Plays::FilmOverThem }), None], "{what:?} after {late} ms");
+        }
+    }
+}

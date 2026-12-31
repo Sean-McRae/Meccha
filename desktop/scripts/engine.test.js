@@ -477,6 +477,21 @@ test('commands are entries of the chat, with what they print', async () => {
   assert.deepStrictEqual(chat.messages.slice(before).map((m) => m.role), ['assistant']);
 });
 
+test('how a background command ended stays with its step when the program is gone', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  const start = (id, command) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command, run_in_background: true } }] } });
+  const answer = (toolId, content) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: toolId, content }] } });
+  const task = (id, command, status) => ({ id, command, status, started_at: '2026-03-04T10:00:00Z', ended_at: status === 'running' ? null : '2026-03-04T10:00:05Z', tail: '' });
+  event(chat, { type: 'ready', protocol: 1, session_id: 's' }, start('a', 'one'), answer('a', 'Started in the background: bg_1'), start('b', 'two'), answer('b', 'Started in the background: bg_2'));
+  event(chat, { type: 'state', tasks: [task('bg_1', 'one', 'exited 2'), task('bg_2', 'two', 'running')] });
+  const jobs = () => chat.messages.at(-1).blocks.filter((b) => b.type === 'tool').map((b) => (b.job ? [b.job.status, b.job.exit, b.job.ms] : null));
+  assert.deepStrictEqual(jobs(), [['error', 2, 5000], null]);
+  closed(chat);
+  assert.deepStrictEqual(jobs(), [['error', 2, 5000], ['ended', null, null]]);
+});
+
 test('state: what the session says of itself, and what the person chose', async () => {
   const { store, engine } = await parts;
   store.setPermissionMode('default');
@@ -721,7 +736,7 @@ test('only helpers that still work are counted', async () => {
   const answer = (toolId, content) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: toolId, content }] } });
   event(chat, call('a', 'Agent'), state('s-sub-1', 'running'), state('s-sub-1-sub-7', 'running'), state('s-sub-2', 'queued'), state('s-sub-3', 'running'), state('s-sub-10', 'running'));
   assert.strictEqual(Object.keys(msg.agents).length, 5);
-  event(chat, answer('a', 'The report.\n\n[agent_id: s-sub-1]'));
+  event(chat, answer('a', 'The report.\n\n[agent_id: s-sub-1]\n[took 8 s]'));
   assert.deepStrictEqual(Object.keys(msg.agents), ['s-sub-2', 's-sub-3', 's-sub-10'], 'with its own helpers, and none that only looks alike');
   event(chat, call('b', 'Agent'), answer('b', 'Started background agent s-sub-2 (x). Its report will arrive as an <agent-report id="s-sub-2"> message.\n\n[agent_id: s-sub-2]'));
   assert.ok('s-sub-2' in msg.agents);
@@ -861,6 +876,19 @@ test('a look says where Meccha works; what a later line leaves out is as before'
   assert.deepStrictEqual(views.map((v) => [v.path, v.width, v.app, v.window, v.click, v.wait]), [['/p/1.png', 800, 'Calendar', 'w7', true, ''], ['/p/1.png', 800, 'Calendar', 'w7', false, 'window'], ['/p/1.png', 800, 'Calendar', 'w7', false, '']]);
   event(chat, { type: 'ask', id: 'a1', kind: 'permission', about: 'mouse', app: 'Calendar', reason: 'To drag it' });
   assert.deepStrictEqual([chat.asks[0].about, chat.asks[0].app, chat.asks[0].reason], ['mouse', 'Calendar', 'To drag it']);
+});
+
+test('a search that is told of before its step is there once, with its results', async () => {
+  const { store, engine } = await parts;
+  const { webOf } = await import('../renderer/js/chat/web.js');
+  answer = {};
+  const { chatId } = await engine.send('look it up');
+  const chat = store.state.chats[chatId];
+  const web = (state, fields = {}) => ({ type: 'web', id: 'w1', tool_use_id: 'look', kind: 'search', query: 'harbor hours', state, ...fields });
+  event(chat, web('asked'));
+  assert.deepStrictEqual(webOf(chat).items.map((it) => [it.id, it.live]), [['w1', true]], 'it is seen at once');
+  event(chat, use('look', 'WebSearch'), web('found', { place: 'A', results: [{ title: 'Hours', url: 'https://example.org/1', text: 'nine' }] }), web('done', { results: null }));
+  assert.deepStrictEqual(webOf(chat).items.map((it) => [it.id, it.state, it.results.length]), [['w1', 'done', 1]]);
 });
 
 test('what waits is counted once, although every session tells of all of it', async () => {

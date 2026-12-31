@@ -29,6 +29,7 @@ fn session_agent_on(dir: &Path, runtime: Arc<Runtime>) -> Agent {
         title: None,
         parent_id: None,
         summary: None,
+        version: String::new(),
     };
     let store = SessionStore { meta, path: path.clone(), resumed_mid_turn: false, not_logged: 0 };
     Agent::build(

@@ -50,8 +50,11 @@ globalThis.told = (n, title) => {
 // the last minute.
 async function front(title) {
   if (title === null) return undefined;
-  const window = (await chrome.windows.getAll({ populate: true })).find((w) => w.focused);
-  const tab = window?.tabs?.find((t) => t.active);
+  const windows = await chrome.windows.getAll({ populate: true });
+  const shows = (w) => w?.tabs?.find((t) => t.active);
+  // The system says it first: on a slow computer Chrome does not know yet that
+  // its window has the focus. The title says which one it is.
+  const tab = shows(windows.find((w) => w.focused) ?? windows.find((w) => named(title, shows(w)?.title)));
   if (!tab || (await chrome.idle.queryState(60)) !== "active") return undefined;
   visited.add(tab.id);
   return tab.id;

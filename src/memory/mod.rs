@@ -26,6 +26,7 @@
 //! checking doubtful notes against the log while the daemon is idle
 //! (`verify`).
 
+pub mod asked;
 pub mod codemap;
 pub mod codes;
 pub mod consolidate;
@@ -126,9 +127,13 @@ pub struct MemorySettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consolidate_at_compaction: Option<bool>,
     /// Draw together what was put down twice while nobody waits (default
-    /// true).
+    /// [`tidy::MERGES`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tidy: Option<bool>,
+    /// Keep by itself what goes on holding of what the person wrote (default
+    /// [`tidy::REMEMBERS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember: Option<bool>,
     /// Notes outside INDEX.md shown in the loaded view, by activation
     /// (default 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,7 +213,8 @@ impl MemorySettings {
             dormant_after_days,
             verify_when_idle,
             keep_methods,
-            tidy
+            tidy,
+            remember
         );
     }
 
@@ -381,7 +387,7 @@ pub struct NoteProbe;
 
 impl crate::evidence::Probe for NoteProbe {
     fn file_sha256(&mut self, path: &str) -> Option<String> {
-        std::fs::read(path).ok().map(|bytes| content_hash(&bytes))
+        crate::code::read(path).ok().map(|bytes| content_hash(&bytes))
     }
 }
 
@@ -581,6 +587,13 @@ impl SessionMemory {
 
     fn mark_acted(&self) {
         self.inner.lock().unwrap().acted = true;
+    }
+
+    /// Whether what the person writes now comes after an answer. Calls alone
+    /// do not tell: a chat may be taken up in a new process, and a look at
+    /// the folder comes before the first answer.
+    pub fn follows(&self, answered: bool) {
+        self.inner.lock().unwrap().acted = answered;
     }
 
     pub fn acted(&self) -> bool {

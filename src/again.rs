@@ -6,16 +6,21 @@
 //! without being told, a model mends the work against it for as long as its
 //! time lasts.
 //!
+//! What is still wrong after several changes ([`Stuck`]) is told with where
+//! they were made: whoever mends the same place again and again has taken for
+//! granted that the cause is there, and does not see it as a guess.
+//!
 //! The same for every other call ([`Calls`]): one that was made before and
 //! brings what it brought before is a circle. An agent cannot see it, least
 //! of all once the earlier calls have left its context. It is told, and
 //! decides by itself what to do differently.
 
 use crate::last_word::changed;
-use std::collections::{HashMap, HashSet};
+use regex::Regex;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 struct Ran {
@@ -26,6 +31,18 @@ struct Ran {
     ended: SystemTime,
     /// The acts that had changed something by then.
     acts: u64,
+}
+
+/// Remarks nobody has measured yet with a real model. They stay silent until
+/// a number says that they are worth their place.
+const UNMEASURED: &[&str] = &["reason", "stuck"];
+
+/// Whether a remark is left out, to measure what it is good for
+/// (`scripts/remarks.mjs`): `MECCHA_NO_REMARK=asked` takes one away,
+/// `MECCHA_TRY_REMARK=reason,stuck` brings one that is not measured yet.
+pub fn left_out(remark: &str) -> bool {
+    let names = |var: &str| std::env::var(var).is_ok_and(|all| all.split(',').any(|one| one.trim() == remark));
+    names("MECCHA_NO_REMARK") || (!cfg!(test) && UNMEASURED.contains(&remark) && !names("MECCHA_TRY_REMARK"))
 }
 
 #[derive(Default)]
@@ -177,8 +194,95 @@ struct Before {
     failed: bool,
 }
 
+/// What fails, and what was changed since without ridding it of anything.
+#[derive(Default)]
+struct Stuck {
+    faults: BTreeSet<String>,
+    /// How many times it was changed and all of it still failed.
+    outlasted: usize,
+    /// Where something was changed since the last run, and since it stands.
+    changed: Vec<String>,
+    places: BTreeSet<String>,
+    told: HashSet<String>,
+}
+
+/// So many changes that brought nothing are said.
+const OUTLASTED: usize = 3;
+
+/// The lines of an output that say what is wrong, as `(what is steady, the
+/// line)`: not the ones that only count, or say that something was wrong.
+fn faults(output: &str) -> Vec<(String, String)> {
+    static WRONG: OnceLock<Regex> = OnceLock::new();
+    static ONLY: OnceLock<Regex> = OnceLock::new();
+    static SIGNS: OnceLock<Regex> = OnceLock::new();
+    let wrong = WRONG.get_or_init(|| Regex::new(r"(?i)\w*(?:error|exception)\b|\bfail(?:s|ed|ure)?\b|\bpanicked\b|\bassert|\bexpected\b|\bmismatch|\bdiffers?\b|\bmissing\b|\bnot (?:found|equal|match|allowed|defined)|\bshould (?:be|have)\b|\binvalid\b|\bwrong\b|\bfehl(?:er|t)|^\s*(?:not ok|[✗✘✖×])").unwrap());
+    let only = ONLY.get_or_init(|| Regex::new(r"(?i)^\s*(?:npm (?:err|error)|make(?:\[\d+\])?:|exit code|[=\-\s]*\d+ (?:tests? |checks? |errors?|fail))|could not compile|previous errors?|aborting|see above|tests? result|exit(?:ed)? (?:with )?(?:code|status)").unwrap());
+    let signs = SIGNS.get_or_init(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap());
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in signs.replace_all(output, "").lines() {
+        if line.len() > 600 || !wrong.is_match(line) || only.is_match(line) {
+            continue;
+        }
+        let words: Vec<String> = line.to_lowercase().split(|c: char| !c.is_alphabetic() && c != '_').filter(|w| !w.is_empty()).map(str::to_string).collect();
+        // An `AssertionError` alone names nothing.
+        if words.iter().filter(|w| w.chars().count() > 2 && !wrong.is_match(w)).collect::<HashSet<_>>().len() < 2 {
+            continue;
+        }
+        let steady = words.join(" ");
+        if !out.iter().any(|(s, _)| *s == steady) {
+            out.push((steady, line.split_whitespace().collect::<Vec<_>>().join(" ")));
+        }
+    }
+    out
+}
+
+impl Stuck {
+    /// Something was changed, in `place`.
+    fn change(&mut self, place: String) {
+        if !self.faults.is_empty() {
+            self.changed.push(place);
+        }
+    }
+
+    /// A check came out with this.
+    fn checked(&mut self, output: &str, failed: bool) -> Option<String> {
+        let found = faults(output);
+        if found.is_empty() {
+            if !failed {
+                *self = Stuck { told: std::mem::take(&mut self.told), ..Stuck::default() };
+            }
+            return None;
+        }
+        let now: BTreeSet<String> = found.iter().map(|f| f.0.clone()).collect();
+        let changed = std::mem::take(&mut self.changed);
+        if self.faults.is_empty() || !self.faults.is_subset(&now) {
+            // Another thing, or something of it is gone: that is getting on.
+            *self = Stuck { faults: now, told: std::mem::take(&mut self.told), ..Stuck::default() };
+            return None;
+        }
+        if changed.is_empty() {
+            return None;
+        }
+        self.outlasted += 1;
+        self.places.extend(changed);
+        let (steady, line) = found.into_iter().find(|f| self.faults.contains(&f.0))?;
+        if self.outlasted < OUTLASTED || !self.told.insert(steady) || left_out("stuck") {
+            return None;
+        }
+        let line: String = line.chars().take(160).collect();
+        let places: Vec<&str> = self.places.iter().map(String::as_str).collect();
+        let places = match places[..] {
+            [one] => format!("all in {one}"),
+            _ if places.len() < 5 => format!("in {}", places.join(", ")),
+            _ => format!("in {} places", places.len()),
+        };
+        Some(format!("`{line}` has outlasted {} changes, {places}, and nothing else that failed went away with them. So what they all took for granted is not shown yet. Test that by itself, with the smallest thing that could prove it wrong, before the next change; if it holds, take another way.", self.outlasted))
+    }
+}
+
 #[derive(Default)]
 struct Agent {
+    stuck: Stuck,
     calls: HashMap<u64, Before>,
     failures: HashSet<u64>,
     /// How many of the latest calls in a row brought nothing new.
@@ -209,6 +313,23 @@ pub(crate) fn hash(of: impl Hash) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     of.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Where a call changed something of the work.
+fn place(call: &Call) -> Option<String> {
+    match call.name {
+        "Write" | "Edit" | "MultiEdit" | "SymbolEdit" | "NotebookEdit" => {
+            let path = ["file_path", "notebook_path", "path"].iter().find_map(|k| call.input[*k].as_str())?;
+            Some(path.rsplit(['/', '\\']).next().unwrap_or(path).to_string())
+        }
+        "Bash" => {
+            static IN_PLACE: OnceLock<Regex> = OnceLock::new();
+            let changes = IN_PLACE.get_or_init(|| Regex::new(r"\b(?:sed|perl)\s+(?:-\w+\s+)*-\w*i|\b(?:git (?:apply|checkout|restore|revert)|patch)\b").unwrap());
+            let command = call.input["command"].as_str()?;
+            changes.is_match(command).then(|| "a file changed by a command".to_string())
+        }
+        _ => None,
+    }
 }
 
 impl Calls {
@@ -250,7 +371,16 @@ impl Calls {
         let writes = matches!(call.name, "Write" | "Edit" | "MultiEdit" | "SymbolEdit" | "NotebookEdit");
         // What an act brought shows in a picture, a page of text, or a failure.
         let tells = call.failed || call.reads || writes || call.name == "Bash" || call.picture.is_some() || call.output.len() >= TELLS;
-        let (times, untouched, barren) = self.agent(session, |agent| {
+        let (times, untouched, barren, stuck) = self.agent(session, |agent| {
+            // A test whose output goes through `tail` ends well in any case.
+            let stuck = if call.name == "Bash" && (call.failed || call.input["command"].as_str().is_some_and(crate::evidence::is_test_command)) {
+                agent.stuck.checked(call.output, call.failed)
+            } else {
+                if let Some(place) = place(call).filter(|_| !call.failed) {
+                    agent.stuck.change(place);
+                }
+                None
+            };
             if agent.calls.len() >= KEPT_CALLS {
                 agent.calls.retain(|_, before| before.times > 1);
             }
@@ -267,14 +397,17 @@ impl Calls {
             } else {
                 agent.barren = 0;
             }
-            (times, untouched, agent.barren)
+            (times, untouched, agent.barren, stuck)
         });
         let mut said = String::new();
         if times >= TOLD_FROM && tells && (call.failed || call.took < A_WAIT) {
             // A check that goes well again after a change is as it should be.
             let good_again = call.name == "Bash" && !call.failed && !untouched;
             if call.failed && !untouched {
-                said = format!("It has failed {times} times now in the same way, and what was done in between made no difference to it: the cause was not there.");
+                // Once: what was heard and left was judged.
+                if times == TOLD_FROM {
+                    said = format!("It has failed {times} times now in the same way, and what was done in between made no difference to it: the cause was not there.");
+                }
             } else if writes && !call.failed {
                 said = format!("The same change, {times} times now: what it changes does not stay, or was there already. Decide which state is the right one, and why, before the next.");
             } else if !good_again && (call.reads || untouched) {
@@ -282,6 +415,9 @@ impl Calls {
             } else if !good_again {
                 said = format!("The same call, {times} times now, with the same result each time: it brings about nothing here.");
             }
+        }
+        if let Some(stuck) = stuck {
+            said = stuck;
         }
         if barren > 0 && barren % BARREN == 0 {
             if !said.is_empty() {
@@ -443,6 +579,63 @@ mod tests {
         // Something new, and it begins to count from there.
         assert_eq!(note("Grep", serde_json::json!({"pattern": "alpha"}), "a.txt:1", false, 12), None);
         assert_eq!(calls.barren("s"), 0);
+    }
+
+    /// What an agent hears while it runs a check and changes `file` in between.
+    fn mends(outputs: &[&str], files: &[&str]) -> Vec<Option<String>> {
+        let calls = Calls::default();
+        let mut acts = 0;
+        outputs.iter().enumerate().map(|(at, output)| {
+            if at > 0 {
+                let input = serde_json::json!({"file_path": format!("/w/{}", files[(at - 1) % files.len()]), "new_string": at});
+                calls.note("s", &Call { name: "Edit", input: &input, output: "Updated", picture: None, failed: false, reads: false, took: Duration::ZERO, acts: (acts, acts + 1) });
+                acts += 1;
+            }
+            let input = serde_json::json!({"command": "sh check.sh"});
+            calls.note("s", &Call { name: "Bash", input: &input, output, picture: None, failed: !output.is_empty(), reads: false, took: Duration::ZERO, acts: (acts, acts) })
+        }).collect()
+    }
+
+    #[test]
+    fn what_outlasts_several_changes_is_told_with_where_they_were() {
+        // The numbers differ each time, the fault is the same.
+        let wrong = ["FAILED test_cart.py::test_total - assert 41 == 45\n1 failed in 0.1s", "FAILED test_cart.py::test_total - assert 43 == 45\n1 failed in 0.2s", "FAILED test_cart.py::test_total - assert 47 == 45\n1 failed", "FAILED test_cart.py::test_total - assert 44 == 45\n1 failed", "FAILED test_cart.py::test_total - assert 40 == 45\n1 failed", "FAILED test_cart.py::test_total - assert 39 == 45\n1 failed"];
+        let heard = mends(&wrong, &["cart.py"]);
+        assert_eq!(heard[..3], [None, None, None]);
+        let said = heard[3].as_deref().unwrap();
+        assert!(said.contains("test_total - assert 44 == 45` has outlasted 3 changes, all in cart.py"), "{said}");
+        assert_eq!(heard[4..], [None, None], "once");
+        // Another field, another place each time, and another language.
+        let books = ["Fehler: Summe der Einnahmen 812,40 statt 902,40", "Fehler: Summe der Einnahmen 800,00 statt 902,40", "Fehler: Summe der Einnahmen 812,40 statt 902,40", "Fehler: Summe der Einnahmen 811,40 statt 902,40"];
+        assert!(mends(&books, &["mai.csv", "regeln.txt"])[3].as_deref().unwrap().contains("in mai.csv, regeln.txt"));
+    }
+
+    #[test]
+    fn a_test_behind_a_pipe_counts_as_well() {
+        let calls = Calls::default();
+        let mut heard = None;
+        for at in 0..4u64 {
+            let input = serde_json::json!({"command": "pytest -q 2>&1 | tail -5"});
+            let output = format!("FAILED test_tax.py::test_round - assert {at} == 9\n1 failed");
+            heard = calls.note("s", &Call { name: "Bash", input: &input, output: &output, picture: None, failed: false, reads: false, took: Duration::ZERO, acts: (at, at) });
+            let input = serde_json::json!({"file_path": "tax.py", "new_string": at});
+            calls.note("s", &Call { name: "Edit", input: &input, output: "Updated", picture: None, failed: false, reads: false, took: Duration::ZERO, acts: (at, at + 1) });
+        }
+        assert!(heard.unwrap().contains("has outlasted 3 changes, all in tax.py"));
+    }
+
+    #[test]
+    fn work_that_gets_on_hears_nothing() {
+        // One fault after the other goes; the last was there all the time.
+        let left = |n: usize| (n..8).map(|i| format!("FAILED test_{} - assert wrong_{}", ["a", "b", "c", "d", "e", "f", "g", "h"][i], ["a", "b", "c", "d", "e", "f", "g", "h"][i])).collect::<Vec<_>>().join("\n");
+        let outputs: Vec<String> = (0..9).map(left).collect();
+        assert!(mends(&outputs.iter().map(String::as_str).collect::<Vec<_>>(), &["a.py"]).iter().all(Option::is_none));
+        // A script gets further with every change.
+        let further = ["Error: no column price in sales.csv", "Error: no column day in sales.csv", "ValueError: cannot read the date of row nine", "TypeError: cannot add text and number in total", ""];
+        assert!(mends(&further, &["read.py"]).iter().all(Option::is_none));
+        // Only the lines that count and close are the same.
+        let closing = ["error[E0308]: mismatched types in shop\nerror: could not compile `shop` due to 1 previous error", "error[E0425]: cannot find value price in this scope\nerror: could not compile `shop` due to 1 previous error", "error[E0382]: borrow of moved value basket\nerror: could not compile `shop` due to 1 previous error", "error[E0599]: no method named sum found for basket\nerror: could not compile `shop` due to 1 previous error"];
+        assert!(mends(&closing, &["a.rs"]).iter().all(Option::is_none));
     }
 
     #[test]

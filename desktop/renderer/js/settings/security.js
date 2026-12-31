@@ -39,6 +39,12 @@ const FOLDER = { 'sending data': 'Sending data out', secrets: 'Secrets', '/rewin
 export const folderRows = (known) =>
   known.facts.filter((f) => FOLDER[f.name]).map((f) => ({ name: FOLDER[f.name], detail: String(f.value).split(' · /')[0].replace(/^./, (c) => c.toUpperCase()) }));
 
+/** What the program leaves out of the person's own settings, because they did not set it in Meccha, in words; '' when nothing is. */
+export const leftOut = (known) => {
+  const n = parseInt((known.facts.find((f) => f.name === 'your settings') || {}).value, 10);
+  return n > 0 ? `${n === 1 ? 'One entry' : `${n} entries`} in your own settings did not come in through Meccha.` : '';
+};
+
 /** The secrets by name; their values never come here. */
 export const secretRows = (known) => known.secrets.map((s) => ({ name: s.name, detail: [s.source, s.hosts.length ? `goes to ${s.hosts.join(', ')}` : 'you are asked for each host'].filter(Boolean).join(' · ') }));
 
@@ -88,18 +94,20 @@ export default {
         : { tone: 'ok', mark: 'shield-check', title: trust === 'trusted' ? 'Nothing of this folder is held back.' : 'What holds for this folder', text: '' };
       return [
         h('div.state-line', { class: look.tone }, icon(look.mark, 18), h('div.grow', h('strong', look.title), look.text ? h('p', look.text) : null),
-          trust === 'restricted' ? h('button.btn', { type: 'button', onclick: (ev) => trustHere(ev.currentTarget) }, 'See what it brings') : null),
+          trust === 'restricted' ? h('button.btn', { type: 'button', onclick: (ev) => decide(ev.currentTarget, '/security trust', 'The folder was not trusted.') }, 'See what it brings') : null),
         known && known.restricted.length ? h('ul.known-said', known.restricted.map((one) => h('li.selectable', one))) : null,
+        known && leftOut(known) ? h('div.state-line', icon('shield', 18), h('div.grow', h('strong', leftOut(known)), h('p', 'You may have changed the file yourself, or a program did. This does nothing until you take it.')),
+          h('button.btn', { type: 'button', onclick: (ev) => decide(ev.currentTarget, '/security settings', 'Your settings stay as they were.') }, 'See what it is')) : null,
         known ? factList(folderRows(known).map(factRow)) : words(res),
       ];
     } });
-    async function trustHere(button) {
+    async function decide(button, line, failed) {
       button.disabled = true;
-      // The program shows what the folder would do, and asks.
-      const res = await runLine('/security trust');
+      // The program shows what it would do, and asks.
+      const res = await runLine(line);
       if (!ctx.alive()) return;
       button.disabled = false;
-      clear(said).append(res.ok ? words(res) || '' : trouble(res, 'The folder was not trusted.'));
+      clear(said).append(res.ok ? words(res) || '' : trouble(res, failed));
       await chatsAnew(here());
       sessionAnew();
       now.read();

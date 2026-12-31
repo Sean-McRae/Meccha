@@ -19,7 +19,8 @@ pub struct Event {
     pub session: String,
     /// `user`, `steer`, `command`, `fail_to_pass`, `edit`, `agent_report`,
     /// `ledger`, `question`, `dead_end`, `decision`, `claim`, `conflict`,
-    /// `compaction`, `consolidation`, `learning`, `lesson`, `memory_check`.
+    /// `compaction`, `consolidation`, `learning`, `lesson`, `memory_check`,
+    /// `offer` (a skill offered for what is asked again and again).
     pub kind: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Value::is_null")]

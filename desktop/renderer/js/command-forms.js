@@ -179,6 +179,7 @@ export const FORMS = {
   'security trust': screen('security#trust', 'folder settings'),
   'security secrets': screen('security#secrets', 'keys passwords tokens'),
   'security audit': screen('security#audit', 'log events'),
+  'security settings': reply('new in your settings left out rules hooks by hand'),
   notify: screen('general#notifications', 'notifications alerts'),
   'notify test': screen('general#notifyTest', 'try a notification'),
   swarm: screen('work#agents-at-once', 'parallel how many helpers'),

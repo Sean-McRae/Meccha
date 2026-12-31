@@ -449,9 +449,9 @@ pub fn tool_def() -> ToolDef {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["find", "install", "list", "connect", "disconnect"]},
+                "action": {"type": "string", "enum": ["find", "install", "list", "update", "remove", "connect", "disconnect"]},
                 "query": {"type": "string", "description": "find: what is to be done, in a few words. Empty lists all."},
-                "name": {"type": "string", "description": "install: the name, owner/name, address or folder. connect, disconnect: the server's name."},
+                "name": {"type": "string", "description": "install: the name, owner/name, address or folder. update, remove: the name of one that is installed; update without a name takes all. connect, disconnect: the server's name."},
                 "command": {"type": "string", "description": "connect: the program that speaks MCP over its input and output, with its arguments, e.g. python3 tools/server.py"},
                 "args": {"type": "array", "items": {"type": "string"}, "description": "connect: the arguments, where they are not in command."},
                 "env": {"type": "object", "description": "connect: values the program needs; it sees no others of yours."},
@@ -522,7 +522,7 @@ fn others(config_dir: &Path, found: &[(String, String, String)]) -> Option<Strin
 
 pub fn access(input: &Value) -> crate::tools::registry::Access {
     match input["action"].as_str() {
-        Some("install") => crate::tools::registry::Access::Ask,
+        Some("install" | "update" | "remove") => crate::tools::registry::Access::Ask,
         Some("connect") => crate::abilities::access(input),
         _ => crate::tools::registry::Access::ReadOnly,
     }
@@ -546,20 +546,28 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
                 let yes = ctx.permissions.current_mode() == crate::config::PermissionMode::BypassPermissions;
                 Act::Add { what: text("name"), yes }
             }
-            "install" => return ToolOutcome::err("install takes a name."),
+            "update" => Act::Update { name: Some(text("name")).filter(|n| !n.is_empty()), yes: ctx.permissions.current_mode() == crate::config::PermissionMode::BypassPermissions },
+            "remove" if !text("name").is_empty() => Act::Remove { name: text("name") },
+            action @ ("install" | "remove") => return ToolOutcome::err(format!("{action} takes a name.")),
             "connect" => return crate::abilities::connect(ctx, input).await,
             "disconnect" => return crate::abilities::disconnect(ctx, &text("name")),
-            _ => return ToolOutcome::err("action is find, install, list, connect or disconnect."),
+            _ => return ToolOutcome::err("action is find, install, list, update, remove, connect or disconnect."),
         };
         let ask = |title: &str, runs: &[String]| {
             let question = format!("{title}:\n{}\nInstall it?", runs.join("\n"));
             let asked = json!([{"header": "Plugin", "question": question, "options": [{"label": "Install", "description": "It may start these."}, {"label": "Leave it", "description": "Nothing is installed.", "closes": true}]}]);
-            ctx.interactive && crate::tools::ask_person(ctx, &asked).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == "Install"))
+            ctx.interactive && !crate::security::daemon_guard::held_back() && crate::tools::ask_person(ctx, &asked).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == "Install"))
         };
         let install = matches!(what, Act::Add { .. });
         let finding = matches!(&what, Act::Search { words } if !words.is_empty());
+        // Where the person is asked, their yes to it is also a yes to what it
+        // starts. Where nothing is asked, that holds for this session.
+        let change = (install && !ctx.permissions.nothing_waits()).then(|| crate::security::agreed::Change::of_plugins(&ctx.config_dir));
         match act(&ctx.config_dir, &ctx.cwd, what, &ask).await {
             Ok(mut done) if install => {
+                if let Some(change) = change {
+                    change.done(&ctx.config_dir);
+                }
                 done.notes.extend(crate::abilities::settle(&ctx.runtime).await);
                 as_opened(&ctx.runtime, &mut done);
                 let open = if done.rows.is_empty() { "" } else { "\nLoad a skill with the Skill tool, by its name, before you use it." };

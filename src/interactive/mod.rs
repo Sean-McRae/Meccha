@@ -640,6 +640,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
         }
     }
     tell_unreachable(&agent, color);
+    agent.hear_what_was_left();
     if let Some(text) = cut_off_mission(&agent) {
         if crate::live::on() {
             crate::live::notice(text);
@@ -1163,6 +1164,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
         .current_dir(&ctx.cwd)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", &ctx.session_id)
+        .envs([crate::security::daemon_guard::rights(&ctx.session_id, ctx.permissions.current_mode())])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

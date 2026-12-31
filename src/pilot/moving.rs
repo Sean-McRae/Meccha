@@ -12,9 +12,9 @@ use std::time::Duration;
 const RUNNER: &str = "<h1>Press Space to start</h1><canvas id=c width=600 height=150></canvas><script>\
 let on=0,y=0,v=0,x=[],n=0,best=0,rounds=0,keys=0,last=0,clock=0,drew=0,slow=0,did=[];const g=c.getContext('2d');\
 const note=w=>did.push(clock.toFixed(2)+' s '+w+', picture '+drew+' at '+(performance.now()/1000).toFixed(2));\
-onkeydown=e=>{if(e.code!='Space')return;e.preventDefault();if(e.repeat)return;keys++;const next=x.find(a=>a+18>40);note('key'+(on?', the next in '+(((next??999)-70)/330).toFixed(2)+(y?', in the air':''):' begins'));\
+onkeydown=e=>{if(e.code!='Space')return;e.preventDefault();if(e.repeat)return;keys++;const next=x.find(a=>a+18>40);note('key'+(on?', the next in '+(((next??999)-70)/330).toFixed(2)+(y?', in the air':''):' begins')+' ('+Math.round(performance.now()-e.timeStamp)+' ms on its way)');\
 if(!on){on=1;rounds++;n=0;x=[620];y=v=0}else if(!y)v=560};\
-(function f(t){const d=Math.min(.05,(t-last)/1000||0);last=t;drew++;if(on){clock+=d;v-=2000*d;y=Math.max(0,y+v*d);if(!y)v=0;x=x.map(a=>a-330*d);if(x[0]<-20){x.shift();n++;note('one passed');best=Math.max(best,n)}\
+(function f(t){const d=Math.min(.05,(t-last)/1000||0);if(on&&t-last>100)note('no picture for '+Math.round(t-last)+' ms');last=t;drew++;if(on){clock+=d;v-=2000*d;y=Math.max(0,y+v*d);if(!y)v=0;x=x.map(a=>a-330*d);if(x[0]<-20){x.shift();n++;note('one passed');best=Math.max(best,n)}\
 if(!x.length||x[x.length-1]<250)x.push(620);if(x.some(a=>a<70&&a+18>40)&&y<34){on=0;note('hit')}}\
 g.fillStyle='#fff';g.fillRect(0,0,600,150);g.fillStyle='#535353';g.fillRect(0,130,600,2);g.fillRect(40,86-y,30,34);g.fillRect(on&&t%200<100?42:58,120-y,8,8);x.forEach(a=>g.fillRect(a,94,18,34));\
 slow?setTimeout(()=>requestAnimationFrame(f),slow):requestAnimationFrame(f)})(0)</script>";
@@ -32,7 +32,7 @@ async fn goes_on(a: &Agent, seconds: f64) -> String {
     while number(a, "on").await == 1.0 && number(a, "clock").await < until && from.elapsed() < Duration::from_secs(45) {
         told = a.call("play", json!({"look": 1})).await.output;
     }
-    println!("{}\nthe page: {}", told.lines().filter(|l| ["Seen", "Done", "Speed", "Rounds"].iter().any(|w| l.starts_with(w))).collect::<Vec<_>>().join("\n"), value(a, "did.join(' | ')").await);
+    println!("{}\nthe page: {}", told.lines().filter(|l| ["Seen", "Done", "Speed", "A picture was read", "The last acts", "Rounds"].iter().any(|w| l.starts_with(w))).collect::<Vec<_>>().join("\n"), value(a, "did.join(' | ')").await);
     told
 }
 
@@ -108,7 +108,7 @@ async fn an_order_runs_while_the_agent_thinks_and_ends_with_it() {
     let order = json!({"action": "play", "order": "jump over what comes", "start": "space", "see": {"rock*": "#535353"}, "region": [x + 74, y + 60, 526, 66], "keys": "space", "sudden": true, "seconds": 90,
         "code": format!("const me = {{x: {}, y: {}, w: 30, h: 40}}; const n = first(rock, me); if (due(n)) press('space')", x + 55, y + 107)});
     let told = send(&a, &order).await;
-    assert!(told.contains("runs,") && told.contains("Speed:"), "{told}");
+    assert!(told.contains("runs,") && told.contains("Speed:") && told.contains("after it was drawn, as the browser tells"), "{told}");
     // Nobody asks anything of it; the page is looked at meanwhile.
     waits(&a, 2.2).await;
     let before = value(&a, "n").await;
@@ -195,7 +195,17 @@ async fn an_order_presses_no_control() {
     let at = value(&a, "Math.round(b.getBoundingClientRect().x + 8) + ', ' + Math.round(b.getBoundingClientRect().y + 8)").await;
     let clicks = json!({"order": "click", "see": {"box": "#cc0000"}, "clicks": true, "code": format!("click({})", at), "look": 1});
     value(&a, "b.blur()").await;
-    let r = a.call("play", clicks).await;
+    // The ring around it goes with the next picture, on a busy machine late:
+    // the button changes under the click, and that is a reason of its own.
+    let mut r = a.call("play", clicks.clone()).await;
+    for _ in 0..20 {
+        assert_eq!(value(&a, "sent").await, "0");
+        if !r.output.contains("came up only now") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        r = a.call("play", clicks.clone()).await;
+    }
     assert!(r.output.contains("would have pressed") && r.output.contains("Send it"), "{}", r.output);
     // It takes the keyboard while an order runs.
     let r = a.call("play", json!({"order": "press", "see": {"box": "#cc0000"}, "keys": "space", "code": "if (t > 0.6) press('space')", "look": 0.1})).await;

@@ -392,6 +392,22 @@ pub fn due(wait: &Wait, now: i64) -> bool {
     }
 }
 
+/// Later than this a time was missed, not just reached.
+const LATE: i64 = 10 * 60;
+
+/// The time came. One that was missed, because the computer was off, is made
+/// up for once, and whoever reads the result hears that it is late.
+fn came(at: &str, now: DateTime<Utc>) -> String {
+    let late = DateTime::parse_from_rfc3339(at).map_or(0, |t| (now - t.with_timezone(&Utc)).num_seconds());
+    let mut out = format!("The time came ({})", local_short(at));
+    if late > LATE {
+        let (hours, minutes) = (late / 3600, late / 60 % 60);
+        let by = if hours >= 48 { format!("{} days", hours / 24) } else if hours > 0 { format!("{hours} h {minutes} min") } else { format!("{minutes} min") };
+        out.push_str(&format!(", {by} ago: Meccha did not run then. Do it now, once however often it was missed, and say in the result that it is late"));
+    }
+    out
+}
+
 /// Has the condition happened? `Some(what happened)` when it has. Command
 /// conditions update their baseline; cron conditions are one-shot (the
 /// agent registers the next one when it wants it).
@@ -402,11 +418,11 @@ pub fn check(wait: &mut Wait, env: &CheckEnv) -> Option<String> {
         Condition::Time { at, boot } => {
             let wall = DateTime::parse_from_rfc3339(at).map(|t| t.with_timezone(&Utc) <= now).unwrap_or(true);
             let due = wall || boot.as_ref().is_some_and(|b| b.passed(boot_clock().as_ref()));
-            due.then(|| format!("The time came ({})", local_short(at)))
+            due.then(|| came(at, now))
         }
         Condition::Cron { next: at, .. } | Condition::BudgetReset { at, .. } => {
             let due = DateTime::parse_from_rfc3339(at).map(|t| t.with_timezone(&Utc) <= now).unwrap_or(true);
-            due.then(|| format!("The time came ({})", local_short(at)))
+            due.then(|| came(at, now))
         }
         Condition::File { path, baseline } => {
             let stamp = file_stamp(Path::new(path));
@@ -709,6 +725,19 @@ mod tests {
 
     fn wait_on(condition: Condition) -> Wait {
         Wait { id: "w1".into(), condition, reason: String::new(), then: Then::Park, registered_at: String::new(), last_checked: 0 }
+    }
+
+    #[test]
+    fn a_time_that_was_missed_is_made_up_for_and_named_as_late() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let said = |ago: i64| {
+            let at = (now - chrono::Duration::minutes(ago)).to_rfc3339();
+            check(&mut wait_on(Condition::Cron { schedule: "0 7 * * 1".into(), next: at }), &env(dir.path(), now)).unwrap()
+        };
+        assert!(said(1).ends_with(')'), "{}", said(1));
+        assert!(said(200).contains(", 3 h 20 min ago: Meccha did not run then") && said(200).contains("say in the result that it is late"), "{}", said(200));
+        assert!(said(60 * 24 * 9).contains(", 9 days ago"));
     }
 
     #[test]

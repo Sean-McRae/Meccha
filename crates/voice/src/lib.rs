@@ -81,9 +81,21 @@ pub enum Event {
     /// With [`Listen::goes_on`]: one thing was said to its end, and when the
     /// person began with it. Listening goes on, and the live text begins anew.
     Said(Transcript, std::time::Instant),
+    /// From now on nothing that is heard counts, for something sounds here;
+    /// `None`: it counts again.
+    Deaf(Option<Deafened>),
     Final(Transcript),
     Cancelled,
     Failed(Failure),
+}
+
+/// Why nothing that is heard counts, with [`Listen::own`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deafened {
+    pub why: talk::own_voice::Covered,
+    /// The person was in the middle of something. It is thrown away: half a
+    /// request may be the opposite of it.
+    pub cut: bool,
 }
 
 /// Live text. Show `settled` followed by `changing`; spaces are included.
@@ -244,9 +256,11 @@ pub struct Listen {
     /// microphone stays open. Given the words so far, this says how long a
     /// silence means that they are finished ([`talk::turn::pause`]).
     pub goes_on: Option<fn(&str) -> Duration>,
-    /// Opens what this computer plays, to be taken out of what the
-    /// microphone hears.
+    /// Opens what this computer plays. While it plays, nothing the microphone
+    /// hears counts.
     pub played: Option<capture::echo::Played>,
+    /// Meccha's own voice, where it speaks while this listens: the same.
+    pub own: Option<Arc<talk::own_voice::OwnVoice>>,
 }
 
 /// What it takes to write down a sound that comes from no microphone (what

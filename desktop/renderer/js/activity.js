@@ -9,6 +9,9 @@ const str = (v) => (typeof v === 'string' ? v : '');
 const oneLine = (v) => str(v).replace(/\s+/g, ' ').trim();
 const firstLine = (v) => str(v).split('\n').map((l) => l.trim()).find(Boolean) || '';
 
+/** A result without what the program adds to a long step for the model, "[took 8 s]": the window has a clock of its own. */
+export const withoutCost = (text) => str(text).replace(/\n+\[took \d[^\]\n]*\](?=(?:\n\[[^\n]*\])*\s*$)/, '');
+
 /** Every tool call of a chat in order. A call made through ToolSearch counts as the tool it calls. */
 export function toolCalls(messages) {
   const calls = [];
@@ -22,7 +25,7 @@ export function toolCalls(messages) {
         id: block.id,
         name: through ? input.tool : str(block.name),
         input: through ? input.input : input,
-        result: str(block.result),
+        result: withoutCost(block.result),
         status: block.status,
         startedAt: block.startedAt || 0,
         endedAt: block.endedAt || 0,
@@ -40,7 +43,7 @@ export function activitySignature(messages) {
   for (const msg of messages || []) {
     if (msg.role !== 'assistant') continue;
     out += msg.done ? '|' : '~';
-    for (const b of msg.blocks || []) if (b.type === 'tool') out += `${b.id}${str(b.status)[0]}`;
+    for (const b of msg.blocks || []) if (b.type === 'tool') out += `${b.id}${str(b.status)[0]}${b.job ? b.job.status : ''}`;
     if (!msg.done && msg.agents) out += JSON.stringify(msg.agents);
   }
   return out;
@@ -444,6 +447,9 @@ export function commandsOf(calls) {
     if (bg && call.status === 'ok' && (input.run_in_background || /still running/i.test(result))) {
       cmd.status = 'background';
       cmd.job = bg;
+      cmd.over = !!call.msg.done;
+      // How it ended, as long as the program could still say so (engine.js).
+      if (call.block.job) Object.assign(cmd, call.block.job);
       background.set(bg, cmd);
     }
     commands.push(cmd);
@@ -454,7 +460,7 @@ export function commandsOf(calls) {
 // ── Agents ───────────────────────────────────────────────────────────────
 
 const agentId = (result) => (/\[agent_id: ([^\]\s]+)\]\s*$/.exec(result) || /\b(\S+-sub-[\w-]+)/.exec(result) || [])[1] || '';
-const reportText = (result) => result.replace(/\n*\[agent_id: [^\]]*\]\s*$/, '').trim();
+export const reportText = (result) => result.replace(/\n*\[agent_id: [^\]]*\]\s*$/, '').trim();
 
 /** Helpers: those still working first, then the latest. */
 export function agentsOf(calls) {
@@ -533,6 +539,7 @@ export function sourcesOf(calls) {
       host: hostOf(url),
       title: title || (known && known.title) || '',
       status: call.status,
+      note: failed(call) ? str(call.result) : '',
       at: (order += 1),
     });
   };
@@ -700,8 +707,34 @@ export function tasksOf(live) {
   return tasks.sort((a, b) => (b.status === 'running') - (a.status === 'running') || b.at - a.at);
 }
 
-/** The commands that do not stand among the background ones already. A later program gives the same ids anew, so the command counts too. */
-export const notInBackground = (commands, tasks) => commands.filter((c) => !tasks.some((t) => t.id === c.job && t.code.trim() === c.code));
+/** Whether a background command is the one a step started. A later program gives the same ids anew, so the command counts too. */
+const sameJob = (task, id, code) => task.id === id && task.code.trim() === code;
+
+/**
+ * The commands that do not stand among the background ones already. One that
+ * was started in a reply that is over, and that the program does not know any
+ * more, goes on no longer; unless the chat is at work `elsewhere`.
+ */
+export const notInBackground = (commands, tasks, elsewhere = false) =>
+  commands.filter((c) => !tasks.some((t) => sameJob(t, c.job, c.code))).map((c) => (c.status === 'background' && c.over && !elsewhere ? { ...c, status: 'ended' } : c));
+
+/** The step that started a background command, the latest that fits, or null. */
+export function jobStep(messages, task) {
+  for (const msg of [...(messages || [])].reverse()) {
+    for (const block of msg.role === 'assistant' ? msg.blocks || [] : []) {
+      if (block.type !== 'tool' || (/\bbg_\d+\b/.exec(str(block.result)) || [])[0] !== task.id) continue;
+      if (sameJob(task, task.id, str((block.input || {}).command || (block.input || {}).code).trim())) return block;
+    }
+  }
+  return null;
+}
+
+/** The sources that do not stand under "On the web" already, where more is said of them. `web` is what webOf gives. */
+export function notOnTheWeb(sources, web) {
+  const bare = (url) => str(url).replace(/#.*$/, '').replace(/\/$/, '');
+  const there = new Set(((web && web.items) || []).flatMap((it) => (it.kind === 'page' ? [`page:${bare(it.url)}`] : [`search:${oneLine(it.query)}`])));
+  return sources.filter((s) => !there.has(s.kind === 'page' ? `page:${bare(s.url)}` : `search:${oneLine(s.query)}`));
+}
 
 /** How many helpers and background commands are at work. */
 export const atWork = (live) => ({

@@ -140,6 +140,11 @@ jobs:
             cp target/release/meccha desktop/vendor/meccha
           fi
           ./desktop/vendor/meccha --version || ./desktop/vendor/meccha.exe --version
+      - name: Test what the app reads of the CLI's files
+        working-directory: desktop
+        env:
+          TEST_BUILT_CLI: "1"
+        run: node --test --test-name-pattern="trust is read" scripts/safety.test.js
       - name: Package
         working-directory: desktop
         shell: bash

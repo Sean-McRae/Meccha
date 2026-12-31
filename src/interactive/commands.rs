@@ -191,11 +191,12 @@ pub(crate) const TASKS_SUBCOMMANDS: &[(&str, &str)] = &[("stop <id>", "Stop a ba
 
 pub(crate) const SECURITY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("trust", "Trust this folder: its settings, hooks and MCP servers load next session"),
+    ("settings", "What came into your settings without you, to take or leave out"),
     ("secrets", "Secrets the agent can use as stand-ins (names only)"),
     ("audit", "Recent security events and whether the log is intact"),
 ];
 
-/// `/security [trust|secrets|audit]`: the session's security state.
+/// `/security [trust|settings|secrets|audit]`: the session's security state.
 fn security_subcommand(agent: &Agent, args: &str, color: bool) {
     use crate::security;
     let config = crate::config::config_dir();
@@ -234,6 +235,10 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
             let settings = security::settings();
             let rows: Vec<(&str, String)> = vec![
                 ("folder", folder),
+                ("your settings", match security::agreed::left_out(&config).len() {
+                    0 => "all of it is yours".to_string(),
+                    n => format!("{n} left out, not set by you in Meccha · /security settings"),
+                }),
                 ("this session", session),
                 ("sending data", if settings.egress_on() { "asks when something from the web could be behind it".to_string() } else { "does not ask".to_string() }),
                 ("sites allowed", if hosts.is_empty() { "none yet".to_string() } else { hosts.join(", ") }),
@@ -252,14 +257,42 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
                 if !agent.runtime.loaded.restricted.is_empty() {
                     actions.insert(0, page::action("Trust this folder", "/security trust"));
                 }
+                if !security::agreed::left_out(&config).is_empty() {
+                    actions.insert(0, page::action("What is new in your settings", "/security settings"));
+                }
                 let facts: Vec<Value> = rows.iter().map(|(name, value)| json!({"name": name, "value": value})).collect();
                 page::data("security", json!({"facts": facts, "sources": sources, "hosts": hosts, "secrets": secrets, "restricted": agent.runtime.loaded.restricted, "actions": actions}));
                 return;
             }
             out_note(&crate::cli_out::as_typed("Audit log: meccha audit · settings under security in your settings.json"), color);
         }
+        "settings" | "settings take" | "settings leave" => {
+            let parts = security::agreed::left_out(&config);
+            if parts.is_empty() {
+                return out_note("Everything in your settings is yours; nothing is left out", color);
+            }
+            let yes = match args.trim() {
+                "settings take" => Some(true),
+                "settings leave" => Some(false),
+                _ => security::agreed::ask(&config, &parts, color),
+            };
+            let Some(yes) = yes else {
+                out_heading("Left out of your settings", color);
+                let rows: Vec<(String, String, String)> = parts.iter().map(|p| (theme::paint_hex(theme::MUTED, theme::glyph::BULLET, color), format!("{} {}", p.does.verb, theme::reveal_controls(&p.does.what)), theme::reveal_controls(&p.does.note))).collect();
+                out_list(&rows, color);
+                return out_note("/security settings take puts it into force, /security settings leave keeps it out", color);
+            };
+            match security::agreed::answer(&config, &parts, yes) {
+                Ok(()) if yes => out_note("Taken · it counts from the next session", color),
+                Ok(()) => out_note("Left out · it stays in the file and does nothing", color),
+                Err(err) => out_err(&err, color),
+            }
+        }
         "trust" => {
             use security::trust::{ask, state, trust, TrustState};
+            if let Err(why) = security::daemon_guard::refuse_from_agent("trust a folder") {
+                return out_err(&why, color);
+            }
             let trusted = match state(&config, &cwd) {
                 TrustState::NotNeeded => return out_note("This folder has no Meccha files of its own, so there is nothing to trust", color),
                 TrustState::Trusted => return out_note("This folder is trusted already", color),
@@ -1742,8 +1775,10 @@ pub(crate) async fn handle_slash(
             if !listing {
                 out_note("Working…", color);
             }
+            let change = crate::security::agreed::Change::of_plugins(&crate::config::config_dir());
             match crate::plugins::act(&crate::config::config_dir(), &agent.runtime.cwd.clone(), act, &ask).await {
                 Ok(mut done) => {
+                    change.done(&crate::config::config_dir());
                     // The model hears of it with the next message.
                     done.notes.extend(crate::abilities::settle(&agent.runtime).await);
                     crate::plugins::as_opened(&agent.runtime, &mut done);
@@ -2506,8 +2541,11 @@ fn permissions_menu(agent: &Agent, color: bool) {
 /// what only the person's own settings may say, everywhere.
 fn allow_rule(agent: &Agent, rule: &str, color: bool) {
     let own = crate::config::config_dir();
+    if let Err(why) = crate::security::daemon_guard::refuse_from_agent("allow a rule") {
+        return out_err(&why, color);
+    }
     let saved = if crate::permissions::persons_rule(rule) {
-        crate::approvals::allow_for_the_person(&own, rule)
+        crate::security::agreed::by_the_person(&own, &[crate::security::agreed::rule(rule)], || crate::approvals::allow_for_the_person(&own, rule))
     } else {
         crate::security::trust::keeping(&own, &agent.runtime.cwd, ".meccha/settings.local.json", || crate::approvals::allow_in_project(&agent.runtime.cwd, rule))
     };

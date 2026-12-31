@@ -8,13 +8,15 @@ use crate::{pace, presence};
 use crate::voice::aloud::{markdown::Reading, Sentence};
 use crate::voice::talk::hears::{self, Heard};
 use crate::voice::talk::mouth::{Mouth, System};
+use crate::voice::talk::own_voice::{Covered, OwnVoice};
 use crate::voice::talk::says::{Opens, Says, Told};
 use crate::voice::{capture::echo::Played, features::RATE, sound::Resampler};
-use crate::voice::{play, talk, Beside, Event, Listen, Session, State, VoiceError};
+use crate::voice::{play, talk, Beside, Deafened, Event, Listen, Session, State, VoiceError};
 use crate::voice_cli::{error_json, not_ready};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::oneshot;
@@ -27,7 +29,7 @@ const LATE: Duration = Duration::from_millis(300);
 /// It is silent sooner than this once it was told to be.
 const SILENT: Duration = Duration::from_millis(200);
 
-/// What this computer plays, for taking it out of what the microphone hears.
+/// What this computer plays: meanwhile nothing the microphone hears counts.
 fn played() -> Result<Box<dyn FnMut() -> Result<Vec<f32>, String>>, String> {
     let mut ears = meccha_ears::open(&meccha_ears::Target::Everything)?;
     let mut slower = Resampler::between(meccha_ears::RATE, RATE as u32);
@@ -89,6 +91,11 @@ struct Talk<'a> {
     /// The microphone is opening.
     opening: bool,
     speech: bool,
+    /// Its own voice, for the microphone to know of.
+    own: Arc<OwnVoice>,
+    /// Nothing that is heard counts now, and whether something was lost by it.
+    deaf: Option<Covered>,
+    lost: bool,
     /// Whether this computer played something while the last words were said.
     beside: Beside,
     /// Since when something is heard, and what of it is the person's.
@@ -105,6 +112,8 @@ struct Talk<'a> {
     sounds: Option<u64>,
     /// How far the last one was heard that was cut off.
     cut: Option<f32>,
+    /// What of the reply they had heard when it was silenced, for the agent.
+    upto: Option<String>,
     /// The last sentence heard to its end.
     last: String,
     /// Silent while the person speaks; the line waits.
@@ -151,6 +160,7 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
     let _spare = crate::swarm::order::spare();
     let _unsaid = Unsaid;
     let (mouth, opens) = voice();
+    let own = Arc::<OwnVoice>::default();
     let mut talk = Talk {
         port,
         hands,
@@ -159,16 +169,20 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
         muted: false,
         opening: false,
         speech: false,
+        own: own.clone(),
+        deaf: None,
+        lost: false,
         beside: Beside::default(),
         since: None,
         live: String::new(),
         so_far: None,
-        says: Says::new(mouth, opens, tell),
+        says: Says::new(mouth, opens, tell, own),
         told,
         count: 0,
         line: VecDeque::new(),
         sounds: None,
         cut: None,
+        upto: None,
         last: String::new(),
         held: false,
         loud: 0.0,
@@ -240,13 +254,14 @@ impl Talk<'_> {
         // the person (`.github/workflows/talk.yml`).
         let alone = cfg!(debug_assertions) && std::env::var_os("MECCHA_VOICE_ALONE").is_some();
         let played: Option<Played> = (!alone).then_some(played);
-        self.session = Some(dictate::engine().start(Listen { goes_on, played, ..dictate::listen(&self.settings) }));
+        self.session = Some(dictate::engine().start(Listen { goes_on, played, own: Some(self.own.clone()), ..dictate::listen(&self.settings) }));
     }
 
     /// Dropping the session closes the microphone and forgets what was said.
     fn close(&mut self) {
         self.session = None;
         (self.opening, self.speech, self.since) = (false, false, None);
+        self.deafened(None);
         self.goes_on();
         self.shows(String::new());
     }
@@ -265,8 +280,15 @@ impl Talk<'_> {
                 if self.speech {
                     presence::types(true);
                     self.since.get_or_insert_with(Instant::now);
+                    // It cannot be cut in on by voice: they finish first.
+                    if self.sounds.is_none() {
+                        self.wait();
+                    }
                 }
             }
+            Some(Event::Deaf(why)) => self.deafened(why),
+            // Of what was thrown away.
+            Some(Event::Text(_)) if self.deaf.is_some() => {}
             Some(Event::Text(live)) => {
                 let text = live.text();
                 if self.so_far.as_deref() != Some(text.trim()) {
@@ -314,6 +336,37 @@ impl Talk<'_> {
             None => self.close(),
         }
         None
+    }
+
+    /// Whether what is heard counts, in words for the person.
+    fn deafened(&mut self, now: Option<Deafened>) {
+        let why = now.map(|now| now.why);
+        if why == self.deaf {
+            return;
+        }
+        self.deaf = why;
+        self.lost |= now.is_some_and(|now| now.cut);
+        if why.is_some() {
+            // What they had begun to say comes to nothing.
+            self.since = None;
+            presence::types(false);
+            self.goes_on();
+            self.shows(String::new());
+            if self.hands == Hands::Free {
+                self.go_on();
+            }
+        }
+        let mut say = match why {
+            Some(Covered::OwnVoice) => "I listen again when I have finished. Click or press Esc to interrupt.".to_string(),
+            Some(Covered::Loudspeaker) => "This computer is playing something. I listen again when it is silent.".to_string(),
+            None => String::new(),
+        };
+        if self.lost {
+            say = format!("Your last words were lost, please say them again. {say}").trim_end().to_string();
+        }
+        self.lost &= why.is_some();
+        let why = why.map(|why| if why == Covered::OwnVoice { "speaks" } else { "plays" });
+        self.port.tell(json!({"type": "deaf", "why": why, "message": say}));
     }
 
     fn shows(&mut self, live: String) {
@@ -382,17 +435,8 @@ impl Talk<'_> {
     }
 
     async fn message(&mut self, words: &str) {
-        let reply = self.line.front().is_some_and(|line| matches!(line.whose, Whose::Reply));
-        let front = self.line.front().map(|line| line.text.clone()).unwrap_or_default();
-        self.silent().await;
-        let part = hears::up_to(&front, self.cut.take().unwrap_or(0.0)).to_string();
-        *lock(&HEARD) = reply.then(|| {
-            let upto = [self.last.as_str(), part.as_str()].join(" ");
-            match upto.trim() {
-                "" => "They spoke before they heard anything of your last answer.".to_string(),
-                upto => format!("They cut in while you were speaking. The last they heard was \"{upto}\", and nothing after it."),
-            }
-        });
+        self.cut_off().await;
+        *lock(&HEARD) = self.upto.take();
         (self.quiet, self.broke) = (false, false);
         self.last.clear();
         self.messages += 1;
@@ -423,6 +467,7 @@ impl Talk<'_> {
             return;
         }
         for sentence in sentences {
+            self.upto = None;
             self.say(sentence.say, sentence.language, Whose::Reply);
         }
     }
@@ -460,6 +505,21 @@ impl Talk<'_> {
         self.line.clear();
         self.dropped = self.writes;
         self.reading = Reading::default();
+    }
+
+    /// The same by the person, who may not have heard all of a reply.
+    async fn cut_off(&mut self) {
+        let reply = self.line.front().is_some_and(|line| matches!(line.whose, Whose::Reply));
+        let front = self.line.front().map(|line| line.text.clone()).unwrap_or_default();
+        self.silent().await;
+        let part = hears::up_to(&front, self.cut.take().unwrap_or(0.0)).to_string();
+        if reply {
+            let upto = [self.last.as_str(), part.as_str()].join(" ");
+            self.upto = Some(match upto.trim() {
+                "" => "They spoke before they heard anything of your last answer.".to_string(),
+                upto => format!("They cut in while you were speaking. The last they heard was \"{upto}\", and nothing after it."),
+            });
+        }
     }
 
     fn place(&self, n: u64) -> Option<usize> {
@@ -605,7 +665,7 @@ impl Talk<'_> {
                     self.open();
                 }
             }
-            Do::Hush => self.silent().await,
+            Do::Hush => self.cut_off().await,
             Do::Press => {
                 if self.hands == Hands::Key && self.session.is_none() {
                     self.muted = false;

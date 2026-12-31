@@ -389,10 +389,10 @@ module.exports = [
   }),
   ...each('live-screen', withChat([]), async (s) => {
     await s.js('window.__meccha.engine.send("Enter the corrected bookings in the calendar app.")');
-    await s.waitFor('!document.querySelector(".control-line[role=group]").classList.contains("hidden")', 5000);
+    await s.waitFor('!document.querySelector(".control-line[aria-label^=What]").classList.contains("hidden")', 5000);
     // What the session says of the window it works in.
     const says = (fields) => s.js(`(() => { const m = window.__meccha; const c = m.currentChat(); const t = c.messages.at(-1).blocks.findLast((b) => b.views); t.views = [...t.views, { ...t.views.at(-1), ...${JSON.stringify(fields)} }]; m.emit('view', { chatId: c.id, msg: c.messages.at(-1), toolId: t.id, view: t.views.at(-1) }); })()`);
-    const line = (words, else_) => must(s, `document.querySelector('.control-line[role=group] strong').textContent === ${JSON.stringify(words)}`, else_);
+    const line = (words, else_) => must(s, `document.querySelector('.control-line[aria-label^=What] strong').textContent === ${JSON.stringify(words)}`, else_);
     await says({ app: 'Calendar', window: 'w7', click: true });
     await s.wait(300);
     await line('Working in Calendar', 'The line should name the app');
@@ -416,10 +416,10 @@ module.exports = [
     await s.shot('large');
     await s.key('Escape');
     await s.wait(120);
-    await must(s, 'document.querySelector(".control-line[role=group]") && !window.__meccha.currentChat().messages.at(-1).done', 'Esc closes the picture first');
+    await must(s, 'document.querySelector(".control-line[aria-label^=What]") && !window.__meccha.currentChat().messages.at(-1).done', 'Esc closes the picture first');
     await s.js('document.activeElement.blur()');
     await s.key('Escape');
-    await s.waitFor('document.querySelector(".control-line[role=group]").classList.contains("hidden") || document.querySelector(".control-line[role=group] strong").textContent === "Stopping"', 3000);
+    await s.waitFor('document.querySelector(".control-line[aria-label^=What]").classList.contains("hidden") || document.querySelector(".control-line[aria-label^=What] strong").textContent === "Stopping"', 3000);
   }, { answers: seen, script: [
     { text: 'I will put them in one by one.' },
     { lines: [{ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'see', name: 'Computer', input: { action: 'click', target: 'Save' } }] } }, { type: 'view', tool_use_id: 'see', ...view() }] },

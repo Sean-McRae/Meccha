@@ -5,6 +5,7 @@
 
 pub mod hears;
 pub mod mouth;
+pub mod own_voice;
 pub mod says;
 pub mod turn;
 

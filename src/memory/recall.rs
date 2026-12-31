@@ -166,7 +166,7 @@ pub fn recall_line(root: &Path, sig: &Signature, threshold: f64, of_brain: Vec<r
             return Some(format!(
                 "[Meccha: seen before: ep:{} failed the same way ({date}); it passed after ep:{passed}: $ {}]",
                 failure.id,
-                crate::tools::truncate_text(command, 200)
+                crate::tools::truncate_text(&super::codes::for_another_chat(command), 200)
             ));
         }
         let cite = format!("ep:{}", failure.id);
@@ -175,8 +175,8 @@ pub fn recall_line(root: &Path, sig: &Signature, threshold: f64, of_brain: Vec<r
                 "[Meccha: seen before: ep:{} failed the same way ({date}); dead end {} cites it: tried {}; failed because {}]",
                 failure.id,
                 dead.id,
-                crate::tools::truncate_text(&dead.tried, 160),
-                crate::tools::truncate_text(&dead.why, 200)
+                crate::tools::truncate_text(&super::codes::for_another_chat(&dead.tried), 160),
+                crate::tools::truncate_text(&super::codes::for_another_chat(&dead.why), 200)
             ));
         }
     }

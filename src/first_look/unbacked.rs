@@ -33,6 +33,9 @@ pub enum Kind {
     Figure,
     Year,
     Name,
+    /// How or when somebody is reached: a number, an address, an hour. One
+    /// that nobody gave leads to a stranger or to a closed door.
+    Contact,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +155,28 @@ fn visible(name: &str, text: &str) -> String {
     }
 }
 
+/// Telephone numbers, mail addresses and streets with a number.
+fn contacts(text: &str) -> Vec<(usize, usize, &str)> {
+    let after = |end: usize| text[end..].chars().next();
+    let free = |start: usize| !text[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric() || ".,/#_=-".contains(c));
+    let mut out = each(re!(r"(?:\+\d{1,3}|\(?0\d|\(\d{3}\)|\d{3}[-.]\d{3}[-.])[\d ()/.\x{2011}–-]{3,18}\d"), text, |start, end| {
+        let said = &text[start..end];
+        free(start) && (8..=15).contains(&digits(said).len()) && !re!(r"^\d\d?[./]\d\d?[./]\d{4}|^0\d*\.\d+$").is_match(said) && !after(end).is_some_and(|c| c.is_alphanumeric() || c == '_') && !re!(r"^[.,-]\d").is_match(&text[end..])
+    });
+    // Where it is an example it says so, and that a reader sees.
+    out.extend(each(re!(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.\p{L}{2,}\b"), text, |start, end| {
+        let host = text[start..end].rsplit('@').next().unwrap_or("").to_lowercase();
+        !matches!(after(end), Some(':' | '/')) && !re!(r"(?:^|\.)example\.\w+$|\.(?:example|test|invalid|local|png|jpe?g|svg|css|js)$").is_match(&host)
+    }));
+    let street = re!(r"\d{1,4}[a-z]?,? (?:\p{Lu}[\p{L}'’.]+ ){1,3}(?:Street|St|Road|Rd|Avenue|Ave|Lane|Drive|Square|Court|Boulevard|Blvd|Terrace|Close|Crescent)\b|\p{Lu}[\p{L}-]+(?:straße|strasse|str\.|weg|platz|allee|gasse|gata|straat) \d{1,4}[a-z]?\b|\b(?:[Rr]ue|[Vv]ia|[Cc]alle|[Pp]iazza|[Pp]laza) (?:\p{L}+ ){0,2}\p{Lu}\p{L}+,? \d{1,4}\b|\b\d{1,4},? (?:rue|avenue|boulevard|place) (?:\p{L}+[ '’]){0,3}\p{Lu}\p{L}+");
+    out.extend(each(street, text, |start, _| free(start)));
+    out
+}
+
+fn digits(text: &str) -> String {
+    text.chars().filter(char::is_ascii_digit).collect()
+}
+
 /// What is said, without code.
 fn prose(text: &str) -> String {
     re!(r"(?s)```.*?(?:```|$)").replace_all(&re!(r"`[^`\n]*`").replace_all(text, " "), " ").into_owned()
@@ -220,6 +245,9 @@ pub struct Seen {
     numbers: BTreeSet<u64>,
     recent: VecDeque<f64>,
     columns: VecDeque<Vec<f64>>,
+    /// The digits of what may be a telephone number, and mail addresses.
+    rows: HashSet<String>,
+    mails: HashSet<String>,
     /// Words and names of the person's files and of what ran here.
     theirs: HashSet<String>,
     their_names: HashSet<String>,
@@ -246,6 +274,8 @@ impl Seen {
                 self.words.extend(word.split(['-', '.']).filter(|p| p.chars().count() > 2).map(str::to_string));
             }
         }
+        self.rows.extend(re!(r"\d(?:[ ()/.\x{2011}–-]{0,2}\d){7,60}").find_iter(text).map(|m| digits(m.as_str())));
+        self.mails.extend(re!(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+").find_iter(&lower).map(|m| m.as_str().trim_end_matches('.').to_string()));
         self.columns.extend(columns(text));
         self.columns.drain(..self.columns.len().saturating_sub(COLUMNS));
         for n in numbers(text) {
@@ -420,7 +450,9 @@ impl Seen {
                 out.push(Claim { kind: Kind::Pin, said, line: one_line(&found[0]), place: place.clone() });
             }
         }
-        out.extend(self.unbacked(&visible(&file, &body), false).into_iter().map(|c| Claim { place: place.clone(), ..c }));
+        let shown = visible(&file, &body);
+        let hours = if file.to_lowercase().ends_with(".html") && !self.picture { self.hours(&shown) } else { Vec::new() };
+        out.extend(self.unbacked(&shown, false).into_iter().chain(hours).map(|c| Claim { place: place.clone(), ..c }));
         out
     }
 
@@ -440,6 +472,11 @@ impl Seen {
         let free = |start: usize| !before(start).is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ',' | '-'));
         let year = f64::from(chrono::Local::now().year());
 
+        for (start, end, said) in contacts(text) {
+            if !self.picture && !self.gave(said) {
+                add(&mut out, Kind::Contact, said, sentence(text, start, end));
+            }
+        }
         let rule = re!(r"§+\s?\d+[a-z]?(?: (?:Abs|Satz|Nr)\.? ?\d+)*(?: [A-Z][A-Za-z]*[A-Z]\w*)|§+\s?\d{3,}[\w.]*|\b(?:Section|Article|Art\.|Rule|Directive|Regulation|[A-Z]{2,6})[ -]\d{2,}(?:[:/-]\d+)*");
         for (start, end, said) in each(rule, text, |_, end| !re!(r"^(?:[\w.,]*\d|\s?[%°])").is_match(&text[end..])) {
             if numbers(said).iter().any(|n| !self.has(*n)) {
@@ -453,6 +490,10 @@ impl Seen {
         ]);
         for (start, end, said) in each(version, text, |_, end| !no_version.is_match(&text[end..])) {
             let number = said.rsplit(' ').next().unwrap_or(said).trim_start_matches('v');
+            // `On 03.05.2026` is a day.
+            if re!(r"^\d\d?\.\d\d?\.\d{4}$").is_match(number) {
+                continue;
+            }
             // A name in small letters may be any word: only in a quick answer.
             if self.words.contains(number) || (!quick && said.starts_with(char::is_lowercase)) || self.reckons(sentence(text, start, end)) {
                 continue;
@@ -504,6 +545,41 @@ impl Seen {
     /// Numbers that may stand in a picture, and sentences that calculate.
     fn reckons(&self, line: &str) -> bool {
         self.picture || line.contains(['=', '≈', '×']) || counted(line) >= 6
+    }
+
+    /// Whether this way to reach somebody was given or read.
+    fn gave(&self, contact: &str) -> bool {
+        if contact.contains('@') {
+            return self.mails.contains(&contact.to_lowercase());
+        }
+        let all = digits(contact);
+        if all.len() >= 8 {
+            // With the country in front or without.
+            let end = &all[all.len() - 8..];
+            return self.rows.iter().any(|row| row.contains(end));
+        }
+        let named = words(contact).iter().any(|w| self.words.contains(w) && !matches!(w.as_str(), "street" | "road" | "avenue" | "lane" | "drive" | "square" | "court" | "place"));
+        named && numbers(contact).iter().all(|n| self.has(*n))
+    }
+
+    /// The hours on a page that nobody gave. Only there: a plan or a
+    /// timetable is made of hours the agent chose.
+    fn hours(&self, page: &str) -> Vec<Claim> {
+        let time = re!(r"(\d{1,2})(?:[:.]([0-5]\d))?\s?(?i:am|pm|a\.m\.|p\.m\.|Uhr)|([01]?\d|2[0-3]):([0-5]\d)");
+        let mut out: Vec<Claim> = Vec::new();
+        for (start, end, said) in each(time, page, |start, end| {
+            let (left, right) = (page[..start].chars().next_back(), page[end..].chars().next());
+            !left.is_some_and(|c| c.is_alphanumeric() || ".:,".contains(c)) && !right.is_some_and(|c| c.is_alphanumeric() || c == ':')
+        }) {
+            let of = numbers(said);
+            let Some(hour) = of.first().copied() else { continue };
+            let other = if hour > 12.0 { hour - 12.0 } else { hour + 12.0 };
+            let given = (self.has(hour) || self.has(other)) && time.captures(said).is_some_and(|c| c.get(2).or(c.get(4)).is_none_or(|m| m.as_str() == "00" || self.has(value(m.as_str()))));
+            if !given && !out.iter().any(|c| c.said == said) {
+                out.push(Claim { kind: Kind::Contact, said: one_line(said), line: one_line(sentence(page, start, end)), place: String::new() });
+            }
+        }
+        out
     }
 
     /// Whether a figure is neither seen, nor rounded, nor worked out.
@@ -611,6 +687,21 @@ mod tests {
         assert_eq!(say("we have ripgrep 13", "Yes, that came with ripgrep 13.0.0 and works."), "ripgrep 13.0.0");
         assert_eq!(say("may my neighbour do that", "No, § 906 BGB forbids it."), "§ 906 BGB");
         assert_eq!(say("who built it", "It was finished by Ada Lovelace in 1843."), "1843");
+    }
+
+    #[test]
+    fn a_way_to_reach_somebody_that_nobody_gave_is_named() {
+        let page = |ask: &str, name: &str, text: &str| said(&asked(ask).message(&call("Write", json!({"file_path": name, "content": text})))).join(" | ");
+        let shop = "a page for my shoe repair in Leith, open Tuesday to Saturday from 9 to 5";
+        assert_eq!(page(shop, "index.html", "<p>Tuesday 9:00 am – 5:00 pm</p><p>Ring ahead if you like: <b>07700 900123</b>, or write to hello@leithsoles.co.uk.</p><p>12 Bonnington Road</p>"), "07700 900123 | hello@leithsoles.co.uk | 12 Bonnington Road");
+        assert_eq!(page("Einladung zum Sommerfest", "einladung.txt", "Anmeldung unter 030 1234567 oder in der Lindenstraße 14."), "030 1234567 | Lindenstraße 14");
+        assert_eq!(page("a page for my bakery", "index.html", "<td>Monday</td><td>07:30 – 18:00</td>"), "07:30 | 18:00");
+        // Given, in whatever form; a gap; and what only looks like it.
+        let known = "our number is +44 7700 900123, mail Hello@LeithSoles.co.uk, we are at Bonnington Road 12, open 7 to 17:30";
+        assert_eq!(page(known, "index.html", "<p>07700 900123, hello@leithsoles.co.uk, 12 Bonnington Road, 7 am to 5:30 pm</p>"), "");
+        assert_eq!(page("a letter to the neighbours", "letter.txt", "On 03.05.2026 the skip comes. [Your phone number] or name@example.com. Clone git@github.com:a/b. It took 0.123456789 s."), "");
+        assert_eq!(page("plan my day", "plan.md", "- 8:00 breakfast\n- 9:30 the letters"), "");
+        assert_eq!(page("test the form", "form.test.js", "fill('07700 900123')"), "");
     }
 
     #[test]

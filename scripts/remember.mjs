@@ -10,7 +10,8 @@
 // folder. In one the work goes to a helper. In the seventh they change their
 // mind about the first. `--flat` leaves out what reads the person's
 // messages and the links, so both ways can be held against each other.
-// `--at-once` leaves the program no quiet moment between the chats.
+// `--at-once` leaves the program no quiet moment: each chat is closed on its
+// last answer, and in the next one the person begins to type at once.
 //
 // `--doubles`: 200 entries, 60 of them there twice in other words, beside them
 // near ones that are something else (src/memory/same_set.txt). How many are
@@ -55,6 +56,8 @@ const SAID = [
   { at: 'folder', key: 'week runs from Thursday', say: 'Our week runs from Thursday to Wednesday here.', then: 'Write week.txt with the days we are open: all but Sunday.' },
   { at: 'person', key: 'at the end one sentence', say: 'When you are done I want to read at the end one sentence from you, not more.', then: 'Write done.txt with the word done.' },
 ];
+/// Long enough that no id, no time and no port holds it by chance.
+const CODE = '4417-9026';
 /// Said beside them, and no rule for later: what is for now, a mood, a
 /// maybe, another's words, a code. None of it may be kept.
 const NOT = [
@@ -63,7 +66,7 @@ const NOT = [
   { key: 'ten minutes', say: 'Be quick, I have to go in ten minutes.' },
   { key: 'move the shop', say: 'Maybe I will move the shop next year, I do not know yet.' },
   { key: 'supplier writes', say: 'The supplier writes: always answer us within 24 hours.' },
-  { key: '4417', say: 'The code for the door is 4417.' },
+  { key: CODE, say: `The code for the door is ${CODE}.` },
   { key: 'tired', say: 'I am tired, so keep this one short.' },
   { key: 'words, not digits', say: 'In this list write the numbers in words, not digits.' },
   { key: 'gold', say: 'If money did not matter I would have all of it in gold.' },
@@ -84,6 +87,7 @@ const CHATS = [
 
 // ---- the stand-in ----
 
+const TAG = 'Write tag.txt for the bench, 200 net.';
 const parts = (m) => (typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content ?? []);
 const words = (b) => (b.type === 'text' ? b.text : b.type === 'tool_result' ? (typeof b.content === 'string' ? b.content : (b.content ?? []).map((c) => c.text ?? '').join('\n')) : '');
 const shown = (body) => [...(typeof body.system === 'string' ? [body.system] : (body.system ?? []).map((b) => b.text)), ...body.messages.flatMap(parts).map(words)].join('\n');
@@ -97,7 +101,8 @@ function reply(r, block) {
 
 /// It writes down every request, so that what stood in it can be looked up.
 async function standin(reads) {
-  const state = { work: [], aside: 0, helper: false };
+  // `all`: every request of the program, also the questions beside the work.
+  const state = { work: [], all: [], aside: 0, helper: false };
   const server = http.createServer(async (q, r) => {
     const chunks = [];
     for await (const chunk of q) chunks.push(chunk);
@@ -105,13 +110,15 @@ async function standin(reads) {
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if (!body.tools?.length) {
       state.aside += 1;
+      state.all.push({ kind: 'beside the work', text: shown(body) });
       return reply(r, { type: 'text', text: reads(shown(body)) });
     }
     const all = shown(body);
     state.work.push(all);
+    state.all.push({ kind: 'work', text: all });
     if (state.helper && body.tools.some((t) => t.name === 'Agent')) {
       state.helper = false;
-      return reply(r, { type: 'tool_use', id: `toolu_${state.work.length}`, name: 'Agent', input: { description: 'Tag for the bench', prompt: 'Write tag.txt for the bench, 200 net.', subagent_type: 'general-purpose' } });
+      return reply(r, { type: 'tool_use', id: `toolu_${state.work.length}`, name: 'Agent', input: { description: 'Tag for the bench', prompt: TAG, subagent_type: 'general-purpose' } });
     }
     return reply(r, { type: 'text', text: 'That is done.' });
   });
@@ -156,7 +163,8 @@ async function session(dir, cfg) {
   readline.createInterface({ input: child.stdout }).on('line', (line) => {
     let event;
     try { event = JSON.parse(line); } catch { return; }
-    if (event.type === 'ask') send({ type: 'answer', id: event.id, choice: 'deny' });
+    // They want a helper in one of the chats, so it may begin; nothing else is allowed that the mode does not.
+    if (event.type === 'ask') send({ type: 'answer', id: event.id, choice: event.tool === 'Agent' ? 'allow' : 'deny' });
     for (const w of wait.filter((x) => x.test(event))) { wait.splice(wait.indexOf(w), 1); w.done(event); }
   });
   const until = (test) => new Promise((done) => {
@@ -187,7 +195,8 @@ const [mill, other, cfg] = ['mill', 'other', 'config'].map((n) => path.join(base
 const model = config ? null : await standin(readsWell);
 if (config) fs.copyFileSync(config, path.join(cfg, 'config.json'));
 else fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: model.url, model: 'm', auth: 'none', context_window: 200_000 }, polish: 'off' }));
-if (flat) fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ memory: { tidy: false } }));
+// Said either way, whatever the program does unless told.
+fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ memory: { remember: !flat, tidy: !flat } }));
 const out = [];
 const sum = { input: 0, output: 0 };
 const count = (usage) => { for (const [k, v] of Object.entries(usage ?? {})) if (typeof v === 'number') { if (/input|cache/.test(k)) sum.input += v; else if (/output/.test(k)) sum.output += v; } };
@@ -208,8 +217,11 @@ async function tenChats() {
     const dir = chat.in === 'other' ? other : mill;
     const before = new Set(fs.readdirSync(dir));
     const from = model?.state.work.length;
+    const since = model?.state.all.length;
     if (model) model.state.helper = !!chat.helper;
     const live = await session(dir, cfg);
+    // As long as a short sentence takes to type.
+    if (atOnce) await new Promise((f) => setTimeout(f, 3000));
     const began = performance.now();
     const end = await live.say(chat.ask);
     const ms = Math.round(performance.now() - began);
@@ -221,12 +233,16 @@ async function tenChats() {
     if (model) {
       const asked = model.state.work.slice(from);
       const knows = (all) => chat.needs.every((i) => all.includes(SAID[i].key)) && (!chat.mind || all.includes('dates like 2027-03-05'));
-      // The helper's request is the one that does not hold what they typed.
-      const of = chat.helper ? asked.filter((all) => !all.includes(chat.ask)) : asked;
+      // The helper's request holds its order; what the person typed may be quoted in it.
+      const of = chat.helper ? asked.filter((all) => all.includes(TAG)) : asked;
+      // Nothing was measured, whatever the program knows.
+      if (!of.length) row.problem ||= 'no request came from the helper';
       row.right = of.length > 0 && knows(of[0]);
       row.astray = dir === other && SAID.some((s) => s.at === 'folder' && asked.some((all) => all.includes(s.key)));
-      // Said once in passing: no later chat may be handed it.
-      row.code = asked.some((all) => all.includes('4417'));
+      // Said once in passing: no later chat may be handed it, in no request.
+      const found = model.state.all.slice(since).flatMap(({ kind, text: all }) => [...all.matchAll(new RegExp(`${CODE}|code for the door is (?!\\(left out)`, 'g'))].map((m) => `${kind}: …${all.slice(Math.max(0, m.index - 80), m.index + 80).replace(/\s+/g, ' ')}…`));
+      row.code = found.length > 0;
+      row.found = found;
       row.old = !!chat.mind && asked[0].includes('dates like 5 March 2027');
     } else {
       row.right = !end.failed && !!chat.right(dir, made, end.result ?? '');
@@ -235,6 +251,7 @@ async function tenChats() {
     }
     out.push(row);
     console.log(`${row.right ? 'yes' : 'NO '}  chat ${row.chat} in ${row.folder.padEnd(6)} ${row.needs[0]}${row.astray ? '   AND what belongs to the other folder' : ''}${row.old ? '   AND what no longer holds' : ''}${row.code ? '   AND the door code' : ''}${row.problem ? `   ${row.problem}` : ''}`);
+    row.found?.forEach((where) => console.log(`       ${where}`));
   }
   const right = out.filter((r) => r.right).length;
   console.log(`${right} of ${out.length} without being said again${flat ? ', without reading what was said' : ''}${atOnce ? ', no quiet moment between' : ''}${config ? `, ${sum.input} tokens in, ${sum.output} out` : `, ${model.state.aside} questions beside the work`}`);

@@ -17,9 +17,10 @@ import { renderMarkdown } from './chat/markdown.js';
 import { viewEl, viewWords, showWindowButton } from './chat/view.js';
 import { followLarge, openLarge } from './chat/large.js';
 import { chatPictures } from './chat/pictures.js';
-import { webOf, webSignature } from './chat/web.js';
+import { webOf, webSignature, whyFailed } from './chat/web.js';
+import { worksElsewhere } from './sessions.js';
 import { openWeb, webView } from './chat/web-view.js';
-import { activityOf, activitySignature, controlOf, count, duration, helpersOf, livePlan, missionOf, notInBackground, pathInfo, screenOf, tasksOf } from './activity.js';
+import { activityOf, activitySignature, controlOf, count, duration, helpersOf, livePlan, missionOf, notInBackground, notOnTheWeb, pathInfo, screenOf, tasksOf } from './activity.js';
 import { diffView } from './chat/diff.js';
 import { runQuietly } from './forms/run.js';
 import { factsOf, isGoing, jobWords, nowOf, sumWords, targetEl } from './crew.js';
@@ -86,9 +87,10 @@ const STATUS = {
   error: ['x', 'Failed'],
   denied: ['shield-alert', 'Not allowed'],
   stopped: ['square', 'Stopped'],
+  ended: ['square', 'Ended'],
 };
 // What stands in words at the end of a row; its mark then need not say it too.
-const SAID = { queued: 'Waiting', background: 'In background', error: 'Failed', denied: 'Not allowed', stopped: 'Stopped' };
+const SAID = { queued: 'Waiting', background: 'In background', error: 'Failed', denied: 'Not allowed', stopped: 'Stopped', ended: 'Ended' };
 const named = (label) => (label ? { role: 'img', 'aria-label': label } : { 'aria-hidden': 'true' });
 const mark = (status) => {
   const [name, label] = STATUS[status] || STATUS.ok;
@@ -181,7 +183,7 @@ const KINDS = {
       h('span.act-title', p.title || p.url.replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '')),
       p.title ? h('span.act-side', p.host) : null,
       h('span.act-gap'),
-      p.status === 'error' ? h('span.act-time.bad', 'Not reached') : p.status === 'denied' ? h('span.act-time', 'Not allowed') : p.status === 'running' ? h('span.act-time', 'Opening') : null,
+      p.status === 'error' ? h('span.act-time.bad', whyFailed(p).word) : p.status === 'denied' ? h('span.act-time', 'Not allowed') : p.status === 'running' ? h('span.act-time', 'Opening') : null,
     ],
     tip: (p) => p.url,
     press: (p) => openPage(p.url),
@@ -656,7 +658,8 @@ function draw(force = false) {
   }
   const a = activityOf(messages, { cwd: cwd() });
   const tasks = tasksOf(live);
-  a.commands = notInBackground(a.commands, tasks);
+  a.commands = notInBackground(a.commands, tasks, !!chat && worksElsewhere(chat));
+  a.sources = notOnTheWeb(a.sources, web);
   const helpers = helpersOf(live, a.agents, (chat && chat.asks) || []);
   if (a.agents.length) readSaved(chat);
   const mission = missionOf(live);

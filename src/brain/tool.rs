@@ -268,7 +268,7 @@ fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
             ids.push(Some(id));
             continue;
         }
-        let mut now = there.map(|i| draft.brain.entries[i].clone()).unwrap_or_else(|| Entry { trust: entry.trust, task: task.to_string(), unchecked: by_helper, ..Default::default() });
+        let mut now = there.map(|i| draft.brain.entries[i].clone()).unwrap_or_else(|| Entry { trust: entry.trust, task: crate::memory::codes::for_another_chat(task).into_owned(), unchecked: by_helper, ..Default::default() });
         let new = there.is_none();
         // Another than its finder says that it holds, or by proof of its own.
         if !new && now.by != draft.by && (proven || !by_helper && super::state(&entry.state).is_some_and(|s| matches!(s, "holds" | "refuted"))) {
@@ -654,6 +654,7 @@ pub fn reported(ctx: &ToolContext, id: &str, task: &str, report: &str) {
         return;
     }
     let Some(brain) = ctx.state.brain.brain() else { return };
+    let (task, report) = (&*crate::memory::codes::for_another_chat(task), &*crate::memory::codes::for_another_chat(report));
     let (by, name) = (format!("{HELPER}{id}"), format!("{id}:report"));
     let old = brain.entries.iter().find(|e| e.also.contains(&name)).cloned();
     let wrote = brain.history.iter().any(|(_, who, mark)| *who == by && matches!(mark, super::Mark::Entry(_, None)));
@@ -824,7 +825,7 @@ pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
         return if of_here.is_empty() { String::new() } else { format!("Brains of earlier work here, to open by name when this goes on from it (Memory action=brain): {}", of_here.join(", ")) };
     };
     let skip = told_elsewhere(&facts, &ctx.session_id);
-    let mut out = look::block(&brain, aside, &skip, goal == brain.about.goal);
+    let mut out = look::block(&brain, aside, &skip, crate::memory::codes::for_another_chat(&goal) == brain.about.goal);
     if ctx.depth > 0 {
         out.push_str("Others work with this brain while you do. What you find out, also what did not work, goes in as soon as you know it, with its proof; what stands there already you need not find again.\n");
     }

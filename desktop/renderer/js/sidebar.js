@@ -91,12 +91,13 @@ function drawMark(el, mark) {
 
 /** Who works for this chat stands where its time did: that is now. */
 function drawCrew(row) {
-  const { count, words, icon: name } = row.entry.kind === 'chat' ? crewOfChat(row.entry.id) : { count: 0, words: '' };
+  const { helpers, jobs, words } = row.entry.kind === 'chat' ? crewOfChat(row.entry.id) : { words: '' };
   if (row.crewed === words) return;
   row.crewed = words;
   row.crew.classList.toggle('hidden', !words);
   row.time.classList.toggle('hidden', !!words);
-  row.crew.replaceChildren(...(words ? [icon(name, 12), h('span', { 'aria-hidden': 'true' }, String(count)), h('span.sr-only', `${words} at work`)] : []));
+  const many = (name, n) => (n ? h('span.side-many', { 'aria-hidden': 'true' }, icon(name, 12), String(n)) : null);
+  row.crew.replaceChildren(...(words ? [many('users', helpers), many('square-terminal', jobs), h('span.sr-only', `${words} at work`)].filter(Boolean) : []));
   row.crew.title = words;
 }
 
