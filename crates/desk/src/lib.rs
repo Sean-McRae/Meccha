@@ -303,6 +303,9 @@ pub enum Act {
     Write(String),
     /// Scroll whatever holds it, in notches of the wheel.
     Scroll { down: i32, right: i32 },
+    /// Bring the entry of this name into view, of a list that has only those
+    /// in view; `false` where it has none, or several.
+    Bring(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

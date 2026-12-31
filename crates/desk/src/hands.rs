@@ -1542,6 +1542,13 @@ impl Hands {
         self.front(run, &w)?;
         for list in lists {
             let (name, began) = (self.brief(&list), Instant::now());
+            // Some lists find it by themselves.
+            if self.desk.act(&list.node, &Act::Bring(q.clone()))? {
+                self.pause(run, 60)?;
+                if let Picked::One(l) = self.look(&session, &w)?.pick(&q, want) {
+                    return Ok(Ok((w, l.clone())));
+                }
+            }
             let mut own = true;
             // Down to its end, then up to its beginning.
             for way in [1, -1] {
