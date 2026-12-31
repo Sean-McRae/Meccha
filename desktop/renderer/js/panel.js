@@ -17,7 +17,7 @@ import { renderMarkdown } from './chat/markdown.js';
 import { drawMessages } from './chat/transcript.js';
 import { viewEl, viewWords, followView, showWindowButton } from './chat/view.js';
 import { messagesFromCli } from './chat/saved.js';
-import { activityOf, activitySignature, pathInfo, duration, count, contextOf, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
+import { activityOf, activitySignature, pathInfo, duration, count, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
 import { diffView } from './chat/diff.js';
 import { runQuietly } from './forms/run.js';
 import { revealHidden } from './composer/ask-rules.js';
@@ -505,19 +505,6 @@ export function helperRows(helpers) {
   }));
 }
 
-function drawContext(context) {
-  // Under half there is nothing to think about.
-  ui.context.el.classList.toggle('hidden', !context || context.share < 0.5);
-  if (!context) return;
-  const percent = Math.round(context.share * 100);
-  const text = `Chat ${percent}% full`;
-  if (ui.context.text.textContent === text) return;
-  ui.context.text.textContent = text;
-  ui.context.bar.style.transform = `scaleX(${context.share})`;
-  ui.context.el.dataset.tip = `How much of this chat the model still has in view: ${tokens(context.used)} of ${tokens(context.window)} tokens. Before it is full, Meccha sums up the older part by itself and goes on.`;
-  ui.context.el.setAttribute('aria-label', `This chat fills ${percent} percent of what the model can keep in view. Before it is full, Meccha sums up the older part by itself.`);
-}
-
 function drawScreen(screen, control) {
   const section = ui.sections.screen;
   section.el.classList.toggle('hidden', !screen);
@@ -544,7 +531,7 @@ function drawScreen(screen, control) {
 }
 
 /** What draws the panel from the live session, in one string: another one is another drawing. */
-const liveSignature = (live) => (live ? JSON.stringify([live.context, live.todos, live.tasks, live.agents, live.mission]) : '');
+const liveSignature = (live) => (live ? JSON.stringify([live.todos, live.tasks, live.agents, live.mission]) : '');
 
 // ── Drawing ──────────────────────────────────────────────────────────────
 
@@ -599,7 +586,6 @@ function draw(force = false) {
   agents.failing = helpers.some((g) => g.status === 'error');
   commands.failing = a.commands.length > 0 && a.commands[a.commands.length - 1].status === 'error' && !a.working;
   drawMission(mission);
-  drawContext(contextOf(live));
   drawScreen(screen, controlOf(chat));
   drawPlan(plan, a.working);
   fill(background, tasks, () => 'task', 'commands');
@@ -828,19 +814,16 @@ export function installPanel() {
   const way = (section, id, words) => section.content.append(h('div.act-way', h('button.btn.sm.quiet', { type: 'button', onclick: () => runAction(id) }, words)));
   way(sections.files, 'changes.show', 'Review or commit');
   way(sections.agents, 'team.show', 'Write to one, see the team');
-  const context = { text: h('span.tnum'), bar: h('span') };
-  context.el = h('button.panel-context.hidden', { type: 'button', dataset: { tipSide: 'bottom' }, onclick: () => runAction('context.show') }, h('span.context-bar', context.bar), context.text);
   const close = () => emit('panel', { open: false });
   ui = {
     sections,
-    context,
     gap: h('span.act-gap'),
     close: h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Close', 'data-keys': 'mod+j', onclick: close }, icon('x')),
     handle: h('div.panel-handle', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': 'Width of the activity panel', 'aria-valuemin': MIN, 'aria-valuemax': MAX }),
     empty: h('div.panel-empty.hidden', icon('activity', 20), h('h3', 'Nothing here yet'), h('p', 'When Meccha works in this chat, you can follow its plan, the files it changes, the commands it runs and the pages it reads here.')),
   };
   ui.scroll = h('div.panel-scroll', ui.empty, Object.values(sections).map((s) => s.el));
-  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('h2', 'Activity'), ui.gap, context.el, ui.close), ui.scroll));
+  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('h2', 'Activity'), ui.gap, ui.close), ui.scroll));
   setWidth(clampWidth(prefs().panelWidth));
   installHandle();
 

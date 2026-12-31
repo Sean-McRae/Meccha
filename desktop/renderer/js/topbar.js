@@ -8,6 +8,7 @@ import { showMenu } from './ui/menu.js';
 import { icon } from './ui/icon.js';
 import { focusHome } from './ui/focus.js';
 import { $, h } from './ui/dom.js';
+import { autonomyChip } from './autonomy.js';
 
 let ui = null;
 let panelOpen = false;
@@ -96,6 +97,7 @@ function build() {
       title,
       context
     ),
+    h('div.topbar-autonomy', autonomyChip(focusHome, 'bottom').el),
     panel
   );
   ui = { title, text, folder, folderName: folderLabel, branch, branchName: branchLabel, context, panel };

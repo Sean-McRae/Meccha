@@ -28,6 +28,7 @@ const settings = [
   set('questions', 'Questions', 'Work', 'wait 15 minutes', 'How long a mission\'s question waits for you before advisers decide it', ['wait 5 minutes', 'wait 15 minutes', 'wait an hour', 'do not wait', 'wait a minute']),
   set('advisers', 'Advisers', 'Work', '3', 'How many independent advisers Meccha hears before it decides a question you did not answer in time', ['3', '4', '5'], { from: 'default' }),
   set('sandbox', 'Sandbox', 'Safety', 'off', 'Commands run as you would run them', ['off', 'write here only', 'read only'], { from: 'this folder' }),
+  set('autonomy', 'Autonomy', 'Computer', 'Ask me', 'Work in programs and in the browser without asking', ['Ask me', 'Full autonomy'], { from: 'default' }),
   set('own-cursor', 'Own cursor', 'Computer', 'on', 'Show where Meccha points and clicks', ['on', 'off'], { from: 'default' }),
   set('shared-mouse', 'Shared mouse', 'Computer', 'ask me', 'When a program only listens to the real mouse', ['ask me', 'when I am idle', 'never'], { from: 'default' }),
   set('prompt-polish', 'Prompt polish', 'Input', 'off', 'Turn what you type into a clear prompt before it is sent', ['on', 'ask me', 'off'], { from: 'default' }),

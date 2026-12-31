@@ -4,6 +4,7 @@ import { voice, startVoice, stopVoice, cancelVoice, chooseMicrophone, soundGoes,
 import { shortPath } from '../state.js';
 import { on } from '../bus.js';
 import { h, clear } from '../ui/dom.js';
+import { workingFox } from '../fox.js';
 import { icon } from '../ui/icon.js';
 import { showMenu, closeMenu } from '../ui/menu.js';
 import { toast } from '../ui/toast.js';
@@ -75,11 +76,12 @@ export function createMic(done) {
 
 export function createListening() {
   const wave = createWave();
+  const fox = workingFox(24);
   const time = h('span.tnum.voice-time');
   const label = h('span.voice-label', { role: 'status' });
   const finish = h('button.btn.primary.voice-finish', { type: 'button', onclick: () => stopVoice() });
   const cancel = h('button.icon-btn', { type: 'button', dataset: { tip: 'Cancel, and leave the text as it was', keys: 'escape', tipSide: 'top' }, onclick: () => cancelVoice() }, icon('x'));
-  const el = h('div.composer-voice.hidden', { role: 'group', 'aria-label': 'Voice input' }, cancel, wave.el, h('div.voice-state', label, time), finish);
+  const el = h('div.composer-voice.hidden', { role: 'group', 'aria-label': 'Voice input' }, cancel, h('span.voice-fox', fox.el), wave.el, h('div.voice-state', label, time), finish);
   let on_ = false;
   let phase = '';
   let length = 0;
@@ -92,6 +94,7 @@ export function createListening() {
   const draw = () => {
     if (voice.active !== on_) {
       on_ = voice.active;
+      if (on_) fox.does('listen');
       el.classList.toggle('hidden', !on_);
       clearInterval(timer);
       phase = '';

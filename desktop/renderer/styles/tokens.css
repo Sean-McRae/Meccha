@@ -63,6 +63,17 @@
   --code-comment: #555f5f;
   --code-attr: #0b7268;
 
+  /* What fills the model's window: the talk, memory, tools, skills, Meccha's own */
+  --part-talk: #0c7a6f;
+  --part-found: #3fa99c;
+  --part-picture: #90d1c8;
+  --part-memory: #c4861a;
+  --part-tool: #2f6fb8;
+  --part-server: #86b1de;
+  --part-skill: #8b5cb0;
+  --part-own: #6f7877;
+  --part-other: #b3b9b8;
+
   /* Elevation */
   --shadow-1: 0 1px 2px rgba(20, 26, 26, 0.05);
   --shadow-2: 0 1px 2px rgba(20, 26, 26, 0.04), 0 4px 16px rgba(20, 26, 26, 0.06);
@@ -177,6 +188,15 @@
   --code-comment: #a3abaa;
   --code-attr: #79cfc2;
 
+  --part-talk: #66d6ca;
+  --part-found: #35a095;
+  --part-picture: #23706a;
+  --part-memory: #e0a84a;
+  --part-tool: #72a9e8;
+  --part-server: #416fa5;
+  --part-skill: #b98fd9;
+  --part-own: #929a99;
+  --part-other: #5a6160;
 
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.2);
   --shadow-2: 0 1px 2px rgba(0, 0, 0, 0.2), 0 6px 20px rgba(0, 0, 0, 0.22);

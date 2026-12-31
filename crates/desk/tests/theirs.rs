@@ -70,6 +70,9 @@ impl Theirs {
             if let Some(w) = desk.windows().unwrap().into_iter().find(|w| w.title.contains(self.title)) {
                 return w;
             }
+            if Instant::now() > end && self.lines.is_some() {
+                stuck_by_name("Terminal");
+            }
             assert!(Instant::now() < end, "no window {}, only {:?}", self.title, desk.windows().unwrap().iter().map(|w| format!("{} {:?}", w.program, w.title)).collect::<Vec<_>>());
             std::thread::sleep(Duration::from_millis(200));
         }

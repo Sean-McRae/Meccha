@@ -81,6 +81,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `sessions` | | the CLI's saved sessions were read, of all folders at once, or could not be (`reading` in sessions.js) |
 | `joined` | `{ chatId, before }` | a chat got messages only the program had; `before` of them stand in front |
 | `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |
+| `autonomy` | | full autonomy went on or off, here or for every chat; `autonomy-refused`: the session said no; `autonomy-ends`: a mode that asks was chosen |
 | `prefs` | `{ key, value }` | a preference changed |
 | `theme` | dark? | light became dark or the reverse |
 | `voice` | voice | microphone state or its line of text changed |
@@ -93,10 +94,12 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 
 `state` is saved as `desktop-state.json` (see `defaults()` and
 `DEFAULT_PREFS` in `state.js`). `state.hiddenSessions` holds ids of CLI
-sessions whose chat was deleted here; `state.removedFolders` the folders taken
+sessions whose chat was taken off the list here ("Removed chats" in the search
+brings them back); `state.removedFolders` the folders taken
 off the list, `state.places` where each chat is scrolled to; `prefs.paletteUsed` counts chosen actions,
 `state.homeDrafts` keeps what was typed on each folder's home screen, and
-`prefs.fullAccessExplained` that full access was explained once.
+`prefs.fullAccessExplained` that full access was explained once,
+`prefs.autonomyExplained` that full autonomy was.
 `#home-below` is added by home.js after `#composer`. Files written by older versions load.
 
 There is one view, and no terminal: everything the program can do is in the chat.
@@ -219,6 +222,38 @@ wants and changes one with `put(one, label)`. The Computer page takes the
 settings `own-cursor` (on, off) and `shared-mouse` (ask me, when I am idle,
 never) of the section Computer, and says so when the program has neither.
 
+## The fox (`brand.js`, `fox.js`)
+
+`brand.js` draws it, `fox.js` moves it. A reply has one `workingFox()`: it goes
+from line to line, and `does('think' | 'use' | 'listen' | 'wait' | 'done')` changes
+the movement from wherever its parts are. `sittingFox()` is on New chat and the
+first screen. It moves transform and opacity only, and stops out of sight, with
+reduced motion, and while the window is hidden or minimised (`away` in
+`window:state`; the page itself is never throttled). `scripts/scenes/brand.js` has
+every state in frames, `scripts/scenes/fox.js` holds it to the rest.
+
+## How full the window is (`composer/context-ring.js`)
+
+The ring at the message box shows `state.context`: `used` and `window`, and with
+a newer program `parts` (`[{ name, tokens, count }]`, each token in one part),
+`compacts_at`, `answer` and `compacted` (`{ times, last }`). `contextFacts(chat)` in
+`activity.js` makes rows of it; what is missing is left out. The last one is kept
+as `chat.context`, for a chat that is opened again before its session runs.
+
+## Full autonomy (`autonomy.js`)
+
+Meccha asks nothing. While it is on, a chat works in Full access: `workingMode(chat)`
+in `state.js` is what its session is told and what the pickers show, and the mode
+that was chosen comes back when it is off. Choosing a mode that asks turns it off
+in that chat; Plan only and “Refuse, don’t ask” hold it back. The sign is in the
+top bar and at the message box. For every chat it is the setting `autonomy` of `/config` (kept as
+`computer.autonomy`, which `autonomyGet` reads before any session runs). For one
+chat it is `chat.settings.autonomy` (`full`, `ask` or null: as for every chat),
+sent as `{"type":"set","autonomy":…}`: the first line a new process reads, and at
+once to one that runs. What the window shows is what the session answers in
+`state.autonomy`, for it may refuse. `result.account` (`did`, `decided`, `left`)
+is listed under the reply (`chat/account.js`).
+
 ## The engine (`chat/engine.js`)
 
 | Call | What it does |
@@ -261,6 +296,7 @@ something that can happen in normal use.
 | `openFile({ path })` | opens in the usual program; programs and scripts are shown in their folder, never run |
 | `gitInfo({ cwd })` | `{ ok, repo, branch, changed }` |
 | `providerGet()` | `{ ok, configured, protocol, baseUrl, model, smallModel, auth, hasKey, keyEnv, configPath }`; never the key itself |
+| `autonomyGet()` | `{ ok, autonomy }`: `full` or `ask`, what the configuration says for every chat |
 | `providerSet({ protocol, baseUrl, model, smallModel, auth, apiKey, apiKeyEnv })` | given fields only |
 | `providerTest(draft?)`, `modelsList(draft?)` | an unsaved draft (same fields as `providerSet`) is tried without saving it |
 | → | `{ ok, model, ms, checks: [{ name, ok, detail }], error }` |

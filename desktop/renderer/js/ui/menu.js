@@ -26,7 +26,7 @@ export const menuIsOpen = () => !!open;
  *        or { separator: true } or { heading: 'Text' }.
  * options: align 'start' | 'end', side 'bottom' | 'top', width, search
  *          (placeholder: adds a filter field), label (its name for screen
- *          readers; else the anchor's), onClose.
+ *          readers; else the anchor's), tall (as high as the window lets it), onClose.
  * Opening it again from the same anchor closes it.
  */
 export function showMenu(anchor, items, options = {}) {
@@ -37,6 +37,7 @@ export function showMenu(anchor, items, options = {}) {
   closeMenu();
   const isElement = anchor instanceof Element;
   const el = h('div.menu', { role: 'menu', tabindex: '-1', 'aria-label': options.label || (isElement && nameOf(anchor)) || 'Actions' });
+  if (options.tall) el.classList.add('tall');
   if (options.width) Object.assign(el.style, { width: `${options.width}px`, maxWidth: 'none' });
   const list = h('div');
 

@@ -6,7 +6,7 @@ import { on } from './bus.js';
 import { action, runAction } from './actions.js';
 import { needsCount } from './activity.js';
 import { isRunning } from './chat/engine.js';
-import { reading, sessionFolders, sessionsIn, refreshSessions } from './sessions.js';
+import { allSessionsIn, reading, sessionFolders, sessionsIn, refreshSessions } from './sessions.js';
 import { update, advanceUpdate } from './updates.js';
 import { listModel, chatOrder, cutEntries, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
 import {
@@ -125,7 +125,7 @@ function makeFolder(ws) {
   );
   const group = h('div.side-group', { role: 'group' });
   const more = h('div.side-row.more-row', { role: 'treeitem', tabindex: '-1', 'aria-level': '2', dataset: { key: `more:${ws.path}` } }, h('span.side-mark'), h('span.side-title'), h('span.side-end', h('span.side-time.tnum')));
-  const empty = h('div.side-empty', 'No chats yet');
+  const empty = h('div.side-empty');
   const folder = { ws, row: { el, title, inside, mark }, group, more, empty, el: h('div.side-folder', { role: 'presentation' }, el, group), seen: {} };
   infoOf.set(el, { folder });
   infoOf.set(more, { more: folder });
@@ -163,7 +163,12 @@ function drawFolder(part, currentId, now) {
   if (open) {
     // Nothing is said to be missing before it was looked for.
     const list = shown.map((e) => rowFor(e, currentId, now));
-    if (!entries.length && reading.done) list.push(folder.empty);
+    if (!entries.length && reading.done) {
+      const gone = allSessionsIn(ws.path).some((s) => hiddenSessions().includes(s.id));
+      if (seen.gone !== gone || !folder.empty.hasChildNodes()) folder.empty.replaceChildren(gone ? h('button', { type: 'button', onclick: () => runAction('chat.removed') }, 'Show removed chats') : 'No chats yet');
+      folder.seen.gone = gone;
+      list.push(folder.empty);
+    }
     if (moreText) list.push(folder.more);
     arrange(folder.group, list);
   } else arrange(folder.group, []);
@@ -757,7 +762,7 @@ function installSidebarActions() {
     run: (id) => togglePin(here(id)),
   });
   action({ id: 'chat.export', title: 'Export chat as Markdown', group: 'Chat', icon: 'download', when: () => has() && currentChat().messages.length > 0, run: (id) => exportChat(here(id)) });
-  action({ id: 'chat.delete', title: 'Delete chat', group: 'Chat', icon: 'trash-2', when: has, run: (id) => deleteChat(here(id)) });
+  action({ id: 'chat.delete', title: 'Remove chat from the list', group: 'Chat', icon: 'x', when: has, run: (id) => deleteChat(here(id)) });
   action({ id: 'folder.open', title: 'Open folder', group: 'Folder', icon: 'folder-plus', keys: 'mod+o', run: () => openFolder() });
   action({ id: 'sidebar.toggle', title: 'Show or hide the sidebar', group: 'View', icon: 'panel-left', keys: 'mod+b', run: toggleSidebar });
 }

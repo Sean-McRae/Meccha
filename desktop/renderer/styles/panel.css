@@ -541,36 +541,6 @@
 
 /* ── The live session ─────────────────────────────────────────────────── */
 
-.panel-context {
-  display: flex;
-  height: 24px;
-  padding: 0 6px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: none;
-  align-items: center;
-  flex: none;
-  gap: 7px;
-  margin-right: 4px;
-  color: var(--text-3);
-  font-size: var(--fs-small);
-}
-
-.context-bar {
-  width: 34px;
-  height: 4px;
-  overflow: hidden;
-  border-radius: 99px;
-  background: var(--press);
-}
-
-.context-bar > span {
-  display: block;
-  height: 100%;
-  background: var(--text-3);
-  transform-origin: left;
-}
-
 .mission-goal {
   padding: 2px 10px 6px;
   font-weight: 500;
@@ -632,14 +602,6 @@
 .helper-talk {
   max-height: calc(100vh - 220px);
   overflow-y: auto;
-}
-
-.panel-context:hover {
-  background: var(--hover);
-}
-
-.panel-context:active {
-  background: var(--press);
 }
 
 .mission-foot {

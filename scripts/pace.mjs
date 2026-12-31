@@ -232,18 +232,34 @@ function start(place, model, options, stdin = 'ignore') {
     const known = { k: 8, tok_s: 400, samples: [[1, 50], [2, 100], [8, 400]], measured_at: '2026-01-01' };
     fs.writeFileSync(path.join(place.config, 'swarm.json'), JSON.stringify({ entries: { [`v2|${model.url}|m`]: known } }));
   }
+  if (place.home) env.HOME = place.home;
   const base = model.protocol === 'openai' ? `${model.url}/v1` : model.url;
   const server = ['--provider', model.protocol, '--base-url', base, '--api-key', 'none', '--model', 'm', '--dangerously-skip-permissions'];
   const began = now();
-  const child = spawn(exe, [...options, ...server], { cwd: place.folder, env, stdio: [stdin, 'pipe', 'pipe'], windowsHide: true });
+  // Every folder that is listed, by whichever process of it.
+  let [program, line] = [exe, [...options, ...server]];
+  if (place.terminal) {
+    const quoted = [program, ...line].map((word) => `'${word.replaceAll("'", "'\\''")}'`).join(' ');
+    [program, line] = ['script', ['-qefc', `stty cols 120 rows 40; exec ${quoted}`, '/dev/null']];
+    env.TERM = 'xterm-256color';
+  }
+  if (place.trace) [program, line] = ['strace', ['-f', '-qq', '-y', '-e', 'trace=getdents64', '-o', place.trace, program, ...line]];
+  const child = spawn(program, line, { cwd: place.folder, env, stdio: [stdin, 'pipe', 'pipe'], windowsHide: true, detached: !!place.trace });
   let out = '', err = '';
   const heard = new Set();
   child.stdout.on('data', (d) => { out += d; heard.forEach((f) => f()); });
   child.stderr.on('data', (d) => (err += d));
   const over = new Promise((r) => child.on('exit', (code) => r(code)));
-  const kill = setTimeout(() => child.kill(), 60_000);
+  // What watches a program does not end with one signal, nor end it.
+  const end = () => {
+    try {
+      if (place.trace) process.kill(-child.pid, 'SIGKILL');
+      else child.kill();
+    } catch { /* it ended by itself */ }
+  };
+  const kill = setTimeout(end, 60_000);
   over.then(() => clearTimeout(kill));
-  return { child, began, over, said: () => ({ out, err }), until: (test) => new Promise((r) => { const f = () => { if (test(out)) { heard.delete(f); r(); } }; heard.add(f); f(); over.then(r); }) };
+  return { child, began, over, end, said: () => ({ out, err }), until: (test) => new Promise((r) => { const f = () => { if (test(out)) { heard.delete(f); r(); } }; heard.add(f); f(); over.then(r); }) };
 }
 
 const readMarks = (place) => {
@@ -686,6 +702,98 @@ const parts = {
         seen.pictures.slice(-6).forEach(([i, png]) => fs.writeFileSync(path.join('pace-pictures', `${how}-${first}-answer-${i}.png`), png));
       }
       if (hits.length < n || wrong.length) notes.push(`What it was told last: ${seen.slice(-4).map((t) => t.replace(/\s+/g, ' ').slice(0, 500)).join(' ⏎ ')}`);
+    }
+  },
+
+  /// The person's home is the working folder, with 200,000 files below it.
+  /// Nothing before the first message, before the first request, around a
+  /// command or after the answer may grow with that.
+  async home() {
+    const windows = process.platform === 'win32';
+    // Windows takes the home from the account and not from a variable, so
+    // there it is the real one: only on a machine that is nobody's.
+    if (windows && !process.env.CI) return void notes.push('The home folder is measured on Windows only where `CI` is set.');
+    const place = workplace();
+    place.folder = windows ? os.homedir() : path.join(place.work, 'home');
+    if (!windows) place.home = place.folder;
+    fs.mkdirSync(place.folder, { recursive: true });
+    const many = path.join(place.folder, 'pace-many');
+
+    /// One session: until it is ready, from a message to the first request,
+    /// around a command, and the whole turn.
+    const session = async (options = ['live']) => {
+      const model = await new Model((step) => (step ? { text: 'It is open.' } : { calls: [['Bash', { command: "sh -c 'exit 0'" }]] })).open();
+      const run = start(place, model, options, 'pipe');
+      run.child.stdin.on('error', () => {});
+      run.child.on('error', () => {});
+      const out = {};
+      if (place.terminal) {
+        await wait(4000);
+        run.child.stdin.write('open a program');
+        await wait(500);
+        run.child.stdin.write('\r');
+        for (let i = 0; i < 100 && model.ended.length < 2; i++) await wait(100);
+        await wait(1500);
+        run.child.stdin.write('/exit');
+        await wait(500);
+        run.child.stdin.write('\r');
+        await Promise.race([run.over, wait(3000)]);
+        run.end();
+        await run.over;
+      } else {
+        await run.until((said) => said.includes('"type":"ready"'));
+        out.ready = now() - run.began;
+        const sent = now();
+        run.child.stdin.write(`${JSON.stringify({ type: 'user', id: 'm1', text: 'can you open a program?' })}\n`);
+        await run.until((said) => said.includes('"type":"result"'));
+        Object.assign(out, { turn: now() - sent, asked: model.asked[0] - sent, command: model.asked[1] - model.ended[0] });
+        // What would go on behind the answer has a moment to begin.
+        await wait(300);
+        run.child.stdin.end();
+        await run.over;
+      }
+      model.close();
+      return { ...out, requests: model.asked.length };
+    };
+    const several = async () => {
+      const all = [];
+      for (let i = 0; i < 6; i++) all.push(await session());
+      return all.slice(1);
+    };
+
+    try {
+      const small = await several();
+      const from = now();
+      for (let i = 0; i < 2000; i++) {
+        const dir = path.join(many, `d${i % 200}`, `e${i}`);
+        fs.mkdirSync(dir, { recursive: true });
+        for (let n = 0; n < 100; n++) fs.writeFileSync(path.join(dir, `file${n}.${['txt', 'js', 'html', 'png'][n % 4]}`), '');
+      }
+      notes.push(`200,000 files in the home folder, made in ${((now() - from) / 1000).toFixed(0)} s`);
+      const big = await several();
+      const of = (all, what) => all.map((one) => one[what]);
+      const names = { ready: ['Program started to ready for the first message', 2500], asked: ['Message to first request', 700], command: ['Around a command', 700], turn: ['The whole turn, a program opened', 2500] };
+      for (const [what, [name, limit]] of Object.entries(names)) {
+        row(`${name}, home folder`, of(small, what), limit);
+        row(`${name}, home folder of 200,000 files`, of(big, what), limit);
+        row(`${name}: what 200,000 files add`, [typical(of(big, what)) - typical(of(small, what))], 150);
+      }
+      // Exactly, where the system can tell: which folders are listed.
+      const has = (tool) => (process.env.PATH ?? '').split(path.delimiter).some((dir) => fs.existsSync(path.join(dir, tool)));
+      if (process.platform !== 'linux' || !has('strace')) return;
+      const ways = [['live', ['live']], ...(has('script') ? [['terminal', []]] : [])];
+      for (const [way, options] of ways) {
+        place.trace = path.join(place.work, `${way}.trace`);
+        place.terminal = way === 'terminal';
+        const { requests } = await session(options);
+        const folders = new Set([...fs.readFileSync(place.trace, 'utf8').matchAll(/getdents64\(\d+<([^>]*)>/g)].map((m) => m[1]));
+        const below = [...folders].filter((dir) => dir === place.folder || dir.startsWith(`${place.folder}/`)).map((dir) => path.relative(place.folder, dir) || 'its first level');
+        row(`Folders listed deep in the home folder, ${way}`, [below.filter((dir) => dir.startsWith('pace-many')).length], 0, 'count');
+        notes.push(`Listed in the home folder, ${way} (${requests} requests of the work): ${below.slice(0, 12).join(', ') || 'nothing'}; ${folders.size} folders in all`);
+      }
+    } finally {
+      fs.rmSync(many, { recursive: true, force: true, maxRetries: 5 });
+      sweep(place);
     }
   },
 

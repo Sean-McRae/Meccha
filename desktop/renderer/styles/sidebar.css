@@ -286,6 +286,18 @@
   line-height: 28px;
 }
 
+.side-empty > button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+.side-empty > button:hover {
+  color: var(--text);
+}
+
 .more-row {
   color: var(--text-3);
   font-size: var(--fs-small);

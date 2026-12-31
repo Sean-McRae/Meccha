@@ -26,8 +26,12 @@ All notable changes to Meccha, newest first.
 - **A picture right after a quick click shows what came of it.** On Windows it could still be the screen from before the click, and the agent clicked the same place again. When nothing has changed there, the answer says so.
 - **A look right after a click is quick again.** What the click changed was taken for something that moves and watched for up to 0.3 s. Now it is over as soon as the picture stays the same; what does move is still told with its speed.
 - **A program that hangs no longer slows Meccha down on macOS.** With one in front, every look at the desktop waited three seconds for it. The answer also no longer claims that such a program waits for an answer: it may only be busy.
+- **A picture that hangs no longer holds the hands up on macOS.** The system's service for pictures could keep one waiting for thirty seconds. After two Meccha takes it another way and says so.
+- **Looking at a program no longer opens its submenus on macOS.** Chrome could hang when its Share menu was read. A submenu is listed as closed now and read when the agent wants it: by a click, or by its way, as in "File > Share > Mail".
+- **A row that is there is pressed, also when the program was slow to name it.** Meccha compares what it shows with the picture the agent chose it from.
+- **Under full autonomy Meccha's own settings are not changed by way of an editor window either.** A protected file named by its path is left to you, as with the file tools, and named at the end.
 - **Full autonomy for work in programs and the browser.** Switched on by you in `/config`, in the app or with `--autonomy full`, Meccha works there to the end without one question, sending, deleting, sharing and buying included, and uses your mouse in a pause of yours where nothing else works. Commands and files keep the mode you chose. The answer ends with what was done, what is left for you and what it decided; the audit log has each act.
-- **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so.
+- **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so. Only what needs your own yes, such as installing a plugin, is still asked; under full autonomy it is left and named.
 - **Listening never holds up the reply.** Where the computer does not open its sound, for example while macOS waits for your answer to its question, the agent reads that after two seconds and goes on. Listening begins by itself once you say yes, and Stop ends the waiting at once.
 
 ### Speed
@@ -35,6 +39,7 @@ All notable changes to Meccha, newest first.
 - **A search that hangs no longer holds your message up.** It goes on in the background, and what it finds later is still marked as text from outside.
 - **On a server of your own, making a folder or moving a file no longer waits for a question beside the work.** Commands that cannot connect to anything are known as such.
 - **In your home folder a command starts at once.** Before a command Meccha copies what it may change, so that you can undo it. In a home folder that meant thousands of files that had nothing to do with it. Now it keeps what the command names, and says that the rest is not covered. Nothing Meccha looks up by itself goes through your home folder any more.
+- **A picture or page a command made is checked there too**, however deep it lies, if the command or the answer names it. What other programs write meanwhile is not taken for it.
 - **No folder holds a command up for longer than about a second**, however large it is or slow the disk. What could not be copied in time is named when you undo.
 
 ### Security
@@ -42,6 +47,7 @@ All notable changes to Meccha, newest first.
 - **A "yes" to an offer is held to it too.** If Meccha only answered such a request and offered to begin, your "yes" is judged together with that request and the offer, also some messages later or after a restart. What it then asks you names that request.
 - **Keys, passwords and browser profiles are never copied for undoing.** If a command deletes one, Meccha tells you that it cannot bring it back.
 - **Undoing a command in your home folder no longer touches what other programs changed meanwhile.**
+- **`/tidy` deletes old copies for undoing that nothing needs any more**, those of keys and browser data too. Earlier versions could leave thousands of them after commands in the home folder. Meccha mentions them once, says how much room they take, and deletes them only after your yes. Your chats and every other undo stay.
 
 ### Voice
 - **Windows: what you say is taken down in order.** On a busy machine a short piece of sound could come before an older one. Listing the microphones no longer opens one for a moment.

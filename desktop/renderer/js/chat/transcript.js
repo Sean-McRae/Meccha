@@ -8,13 +8,15 @@ import { $, h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
 import { focusHome, keepFocus } from '../ui/focus.js';
-import { foxWorking } from '../brand.js';
+import { workingFox } from '../fox.js';
 import { fillComposer, focusComposer } from '../composer.js';
 import * as engine from './engine.js';
 import { markdownView, plainText } from './markdown.js';
+import { accountOf } from './account.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
-import { workLine } from './working.js';
+import { worksElsewhere } from '../sessions.js';
+import { foxDoes, workLine } from './working.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
 import { commandText, commandView } from './command.js';
 
@@ -211,17 +213,18 @@ function summaryPart({ block }) {
   };
 }
 
-function workPart(first, root) {
+function workPart(first, root, fox) {
   const group = workGroup({
     root,
+    fox,
     open: openGroups.has(first),
     onToggle: (open) => (open ? openGroups.add(first) : openGroups.delete(first)),
   });
   return {
     type: 'work',
     el: group.el,
-    update(part, { live, agents }) {
-      group.update(part.blocks, { live, agents });
+    update(part, { live, waits, agents }) {
+      group.update(part.blocks, { live, waits, agents });
       return false;
     },
     tick: (now) => group.tick(now),
@@ -245,11 +248,14 @@ function replyView(msg, chat) {
   let footKey = '';
   let changedAt = Date.now();
   let changeKey = '';
+  // One fox for all of the reply: it runs from line to line, and nods at the end.
+  const fox = msg.done ? null : workingFox();
+  let foxAt = '';
 
-  const working = (fox, words, act = '') => {
-    const key = `w:${fox}:${act}:${words}`;
+  const working = (here, words, act = '') => {
+    const key = `w:${here}:${act}:${words}`;
     if (key === footKey) return;
-    const same = footKey.startsWith(`w:${fox}:${act}:`) && foot.querySelector('.work-words');
+    const same = footKey.startsWith(`w:${here}:${act}:`) && foot.querySelector('.work-words');
     footKey = key;
     // Only the words: the fox goes on as it was.
     if (same) {
@@ -257,7 +263,7 @@ function replyView(msg, chat) {
       return;
     }
     foot.className = 'reply-foot working tnum';
-    clear(foot).append(h('span.work-mark', fox ? foxWorking(18) : ''), h('span.work-words', words), ACTS[act] ? h('button.btn.sm', { type: 'button', dataset: { tip: ACTS[act].tip, tipSide: 'top' }, onclick: () => ACTS[act].run(chat.id) }, ACTS[act].label) : '');
+    clear(foot).append(h('span.work-mark', here ? fox.el : ''), h('span.work-words', words), ACTS[act] ? h('button.btn.sm', { type: 'button', dataset: { tip: ACTS[act].tip, tipSide: 'top' }, onclick: () => ACTS[act].run(chat.id) }, ACTS[act].label) : '');
   };
 
   return {
@@ -274,15 +280,22 @@ function replyView(msg, chat) {
       const live = !msg.done;
       const list = segments(msg.blocks, { thinking: prefs().showThinking });
       let more = false;
+      const end = list[list.length - 1];
+      const inLine = !!end && end.type === 'work';
+      const place = !live ? '' : inLine ? `line ${list.length}` : 'foot';
+      const waits = live && (chat.asks || []).length > 0;
+      const runs = live && !!foxAt && place !== foxAt;
+      if (runs) fox.leaves();
+      foxAt = place;
       list.forEach((part, i) => {
         const last = i === list.length - 1;
         if (parts[i] && (parts[i].type !== part.type || (['said', 'summary'].includes(part.type) && parts[i].block !== part.block))) for (const old of parts.splice(i)) old.el.remove();
         if (!parts[i]) {
-          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : part.type === 'summary' ? summaryPart(part) : workPart(part.blocks[0], chat.workspace);
+          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : part.type === 'summary' ? summaryPart(part) : workPart(part.blocks[0], chat.workspace, fox);
           body.append(parts[i].el);
         }
         if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last, dt }) || more;
-        else if (part.type === 'work') parts[i].update(part, { live: live && last, agents: msg.agents });
+        else if (part.type === 'work') parts[i].update(part, { live: live && last, waits, agents: msg.agents });
       });
       for (const old of parts.splice(list.length)) old.el.remove();
       el.classList.toggle('live', live);
@@ -294,26 +307,30 @@ function replyView(msg, chat) {
           changeKey = key;
           changedAt = Date.now();
         }
-        const inLine = !!last && last.type === 'work';
         const quiet = Date.now() - changedAt > 2500;
-        const { words, act } = workLine(msg, { empty: !last, inLine, quiet, waits: (chat.asks || []).length > 0, agents: chat.live.agents, time: clock });
-        working(!inLine, words, act);
+        const line = workLine(msg, { empty: !last, inLine, quiet, waits, agents: chat.live.agents, time: clock });
+        fox.does(foxDoes(line, { waits, thinks: inLine && last.blocks.at(-1).type === 'thinking' }));
+        working(!inLine, line.words, line.act);
+        if (runs) fox.arrives();
       } else if (!more) this.end();
       return more;
     },
     /** What stands under a finished reply. */
     end() {
       const last = isLast(msg);
-      const key = [last, msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, !!msg.meta].join('|');
+      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, !!msg.meta].join('|');
       if (key === endKey) return;
       endKey = key;
       footKey = '';
       const text = replyText(msg);
+      const nods = fox && last && !msg.stopped && !msg.error && !msg.failure;
+      if (nods) fox.does('done');
       keepFocus(el, () => {
         clear(extras).append(...[...endingEls(msg, chat, last)].filter(Boolean));
         foot.className = 'reply-foot msg-foot';
         foot.classList.toggle('last', last);
-        clear(foot).append(...[text ? copyButton(() => text, { tip: 'Copy reply' }) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
+        foot.classList.toggle('ended', !!nods);
+        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy reply' }) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
       });
     },
     tick(now) {
@@ -386,8 +403,11 @@ function* endingEls(msg, chat, last) {
   // What the person said no to themselves is not news to them.
   const answered = new Set(msg.blocks.filter((b) => b.decision).map((b) => b.id));
   const denials = (msg.denials || []).filter((d) => !answered.has(d.toolUseId));
+  const account = accountOf(msg.account);
+  if (account.length) yield accountEl(account);
   if (denials.length && last) yield denialsEl(denials, chat);
-  if (msg.stopped) {
+  // One that a terminal works on has not stopped: the line over the message box says so.
+  if (msg.stopped && !(last && worksElsewhere(chat))) {
     // What was asked is in the session, also when nothing of the answer is yet.
     const kept = msg.blocks.length || chat.sessionId;
     yield h(
@@ -449,6 +469,12 @@ function failureEl(failure, msg, chat, last) {
       : null
   );
 }
+
+const accountEl = (groups) =>
+  h('section.account', { 'aria-label': 'What Meccha did by itself' }, groups.map(({ title, rows }) => [
+    h('h4', title),
+    h('ul.selectable', rows.map((r) => h('li', icon(r.icon, 14), h('div', r.did ? h('span.account-did', `${r.did} `) : null, h('span', { dir: 'auto' }, r.what), r.more ? h('span.account-more', { dir: 'auto' }, r.more) : null)))),
+  ]));
 
 const REFUSED = { command: 'Run', edit: 'Edit', create: 'Write', read: 'Read', page: 'Open', web: 'Search the web for', search: 'Search for', find: 'Look for', agent: 'Start a helper:', skill: 'Use the skill' };
 
@@ -951,6 +977,8 @@ export function installTranscript() {
     else show(chat);
   });
   on('message', onMessage);
+  on('sessions', () => touch(views[views.length - 1])); // a terminal began to work on it, or is done
+  on('ask', (chatId) => shown && shown.id === chatId && views.length && touch(views[views.length - 1])); // the fox looks up
   // Messages came in front or behind: the person stays where they were reading.
   on('joined', ({ chatId, before }) => {
     if (!shown || shown.id !== chatId) return;
