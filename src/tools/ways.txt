@@ -26,6 +26,7 @@ rename | you | ContextStatus {"title":"…"} names this session. | name title se
 copy | person | /copy puts the last answer or one of its code blocks on the clipboard. | clipboard
 export | you | With Bash: meccha sessions export "$MECCHA_SESSION_ID" -o FILE.md writes this conversation as Markdown. | save conversation chat transcript to a file document download
 voice | person | /voice lets them speak instead of typing. | speak microphone talk dictate
+talk | person | /talk begins voice mode: they speak, you answer aloud, with everything you can do in writing. | voice mode conversation speak with you out loud hands free
 exit | person | /exit leaves Meccha. | quit close leave
 transcript | person | /transcript shows the whole session (ctrl+o). | read whole session scroll
 sessions | you | With Bash: meccha sessions list, and show ID. Search in them with History and MemorySearch. | earlier sessions chats past history yesterday
