@@ -416,6 +416,7 @@ impl Default for AppState {
             ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
+            silent: Mutex::new(HashMap::new()),
             review: Default::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
             memory: crate::memory::SessionMemory::default(),
