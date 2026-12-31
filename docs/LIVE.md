@@ -22,7 +22,7 @@ It never denies because "nobody can be asked": it asks.
 | --- | --- |
 | `{"type":"user","id":"m1","text":"…","files":["C:\\a.png"],"when":"now"}` | A message. Nothing runs: a turn begins. A turn runs: `now` (default) steers it as typing in the terminal does; `next` waits for its end. |
 | `{"type":"unqueue","id":"m1"}` | Take back a message or command that waits. Answered by `queue`. |
-| `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. |
+| `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. Without a running turn it ends listening to this computer, if that goes on. |
 | `{"type":"answer","id":"a1","choice":"allow"}` | The answer to an `ask`, see below. |
 | `{"type":"command","id":"c1","line":"/memory"}` | A slash command, `!shell command` or `#lesson`, as typed in the terminal. While a turn runs, one that only looks (`/status`, `/context`, `/tasks`, `/memory search …`, `/mission status`, `/help` and the like) is answered at once, beside it; one that changes something waits for the end of the turn, in the `queue`. |
 | `{"type":"dictate","id":"d1","do":"start"}` | The person wants to speak: the microphone opens, with the settings of `/voice`. `stop` finishes, `cancel` throws the words away. Answered by `dictation`. Send it only at the person's own act; nothing else opens the microphone. |
@@ -85,6 +85,9 @@ turn used; one that was stopped is no error. And:
 - What a command lets one choose is a `question` too, with what stands above the
   list as `text`. An option has `current` true when it is the one in use, and
   `input` `{placeholder, secret}` when it takes a text (`other`).
+- An option with `closes` true only leaves things as they are ("Leave it", "Open
+  without it", "Never mind"): closing the ask (`deny`) comes to the same, so a
+  window needs one way out, not two. A question of the model never has one.
 - `text` on any `ask` is Markdown: a plan as it was written, everything else so
   that it shows what is there.
 - `input`: something is to be typed, by `prompt`: a key a command needs, or a line

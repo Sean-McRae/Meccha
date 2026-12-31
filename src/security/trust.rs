@@ -414,7 +414,7 @@ pub fn ask(config_dir: &Path, cwd: &Path, state: &TrustState, color: bool) -> Op
     let mut dialog = Dialog::open(color)?;
     let mut spec = SelectSpec::new(
         vec![
-            Choice::new("Open without it").describe("Nothing above takes effect; /security trust turns it on later"),
+            Choice::new("Open without it").describe("Nothing above takes effect; /security trust turns it on later").closes(),
             Choice::new("Trust it").describe("Asks again when these files change"),
         ],
         color,

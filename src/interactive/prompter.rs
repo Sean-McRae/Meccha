@@ -916,6 +916,9 @@ pub(crate) struct Question {
     pub(crate) multi: bool,
     /// The answer is a key: never written on the screen again.
     pub(crate) secret: bool,
+    /// The option that leaves everything as it is. Only Meccha's own
+    /// questions name one.
+    pub(crate) closes: Option<String>,
 }
 
 impl Question {
@@ -936,6 +939,7 @@ impl Question {
                 .unwrap_or_default(),
             multi: item.get("multiSelect").and_then(|v| v.as_bool()).unwrap_or(false),
             secret: item.get("secret").and_then(|v| v.as_bool()).unwrap_or(false),
+            closes: item["options"].as_array().into_iter().flatten().find(|o| o["closes"] == true).map(|o| str_field(o, "label").to_string()),
         }
     }
 }

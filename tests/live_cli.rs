@@ -351,7 +351,7 @@ fn permissions_are_asked_and_only_an_answer_answers() {
 #[test]
 fn a_question_and_a_plan_wait_for_the_person() {
     let (url, asked) = model(vec![
-        tool("AskUserQuestion", json!({"questions": [{"header": "Colour", "question": "Which one?", "options": [{"label": "Blue", "description": "calm"}, {"label": "Red", "description": "loud"}]}, {"header": "Name", "question": "And its name?", "options": [{"label": "Ada", "description": ""}, {"label": "Bo", "description": ""}]}]})),
+        tool("AskUserQuestion", json!({"questions": [{"header": "Colour", "question": "Which one?", "options": [{"label": "Blue", "description": "calm"}, {"label": "Red", "description": "loud", "closes": true}]}, {"header": "Name", "question": "And its name?", "options": [{"label": "Ada", "description": ""}, {"label": "Bo", "description": ""}]}]})),
         tool("ExitPlanMode", json!({"plan": "1. Paint it"})),
         text("Painted."),
     ]);
@@ -360,6 +360,7 @@ fn a_question_and_a_plan_wait_for_the_person() {
     live.user("m1", "paint");
     let ask = live.of("ask");
     assert_eq!((ask["kind"].as_str(), ask["questions"][0]["options"][1]["label"].as_str()), (Some("question"), Some("Red")), "{ask}");
+    assert!(ask["questions"][0]["options"][1]["closes"].is_null(), "only Meccha's own questions say so: {ask}");
     live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": ["Green"]}]}));
     live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": ["Blue"]}, {"labels": [], "other": "Zoë 🎨"}]}));
     let ask = live.of("ask");
@@ -484,6 +485,9 @@ fn commands_print_ask_and_say_how_they_ended() {
     live.send(json!({"type": "command", "id": "c6a", "line": format!("/rewind {}", point["id"].as_str().unwrap())}));
     let ask = live.of("ask");
     assert_eq!(ask["kind"], "question", "{ask}");
+    // One of its answers only closes it.
+    let closes: Vec<&Value> = rows(&ask["questions"][0]["options"]).iter().filter(|o| o["closes"] == true).map(|o| &o["label"]).collect();
+    assert_eq!(closes, ["Never mind"], "{ask}");
     live.answer(&ask, "deny");
     live.output("c6a");
     live.send(json!({"type": "command", "id": "c6b", "line": line(&point, 0)}));

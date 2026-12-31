@@ -1637,7 +1637,7 @@ pub(crate) async fn handle_slash(
             let searching = matches!(act, crate::plugins::Act::Search { .. });
             let prompter = agent.prompter.clone();
             let ask = move |title: &str, runs: &[String]| {
-                let asked = serde_json::json!([{"header": "Plugin", "question": format!("{title}:\n{}\nInstall it?", runs.join("\n")), "options": [{"label": "Install", "description": "It may start these."}, {"label": "Leave it", "description": "Nothing is installed."}]}]);
+                let asked = serde_json::json!([{"header": "Plugin", "question": format!("{title}:\n{}\nInstall it?", runs.join("\n")), "options": [{"label": "Install", "description": "It may start these."}, {"label": "Leave it", "description": "Nothing is installed.", "closes": true}]}]);
                 prompter.ask_question(&asked).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == "Install"))
             };
             if !listing {
@@ -1913,7 +1913,7 @@ pub(crate) async fn handle_slash(
                 "all" => (true, !point.files.is_empty()),
                 "conversation" => (true, false),
                 "code" => (false, true),
-                _ => match pick_with("Rewind", Some(&question), &confirm, None, color) {
+                _ => match pick_or_leave("Rewind", &question, &confirm, color) {
                     Picked::Chosen(choice) => (options[choice].2, options[choice].3),
                     _ => (false, false),
                 },
@@ -2380,7 +2380,7 @@ fn permissions_menu(agent: &Agent, color: bool) {
                 ("Yes, allow it in this project".to_string(), "Saved to .meccha/settings.local.json".to_string()),
                 ("No".to_string(), String::new()),
             ];
-            if let Picked::Chosen(0) = pick_with("Allow rule", Some(&question), &options, None, color) {
+            if let Picked::Chosen(0) = pick_or_leave("Allow rule", &question, &options, color) {
                 allow_rule(agent, &habit.rule, color);
             }
         }
@@ -2394,7 +2394,7 @@ fn permissions_menu(agent: &Agent, color: bool) {
                 }),
                 ("No, keep it".to_string(), String::new()),
             ];
-            if let Picked::Chosen(0) = pick_with("Remove rule", Some(&question), &options, None, color) {
+            if let Picked::Chosen(0) = pick_or_leave("Remove rule", &question, &options, color) {
                 remove_permission_entry(agent, entry, color);
             }
         }

@@ -554,7 +554,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
         };
         let ask = |title: &str, runs: &[String]| {
             let question = format!("{title}:\n{}\nInstall it?", runs.join("\n"));
-            let asked = json!([{"header": "Plugin", "question": question, "options": [{"label": "Install", "description": "It may start these."}, {"label": "Leave it", "description": "Nothing is installed."}]}]);
+            let asked = json!([{"header": "Plugin", "question": question, "options": [{"label": "Install", "description": "It may start these."}, {"label": "Leave it", "description": "Nothing is installed.", "closes": true}]}]);
             ctx.interactive && crate::tools::ask_person(ctx, &asked).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == "Install"))
         };
         let install = matches!(what, Act::Add { .. });

@@ -392,7 +392,7 @@ async fn decisions_command(agent: &mut Agent, verbose: bool, color: bool) -> Res
             }
             let mut options: Vec<(String, String)> = d.options.iter().filter(|o| **o != d.decision).map(|o| (o.clone(), String::new())).collect();
             options.push(("Keep it".to_string(), format!("{} stays", d.decision)));
-            match pick_with(&format!("Overrule {}", d.id), Some(&format!("{} · rolls back to its checkpoint and redoes the work", d.question)), &options, None, color) {
+            match pick_or_leave(&format!("Overrule {}", d.id), &format!("{} · rolls back to its checkpoint and redoes the work", d.question), &options, color) {
                 Picked::Chosen(i) if i + 1 < options.len() => {
                     let answer = options[i].0.clone();
                     overrule_and_redo(agent, &d.id, &answer, verbose, color).await?;
@@ -460,7 +460,7 @@ async fn held_command(agent: &mut Agent, verbose: bool, color: bool) -> Result<(
             if !h.sources.is_empty() {
                 question.push_str(&format!("\n(held after reading {})", h.sources.join(", ")));
             }
-            match pick_with(&format!("{} {}", h.id, h.tool), Some(&question), &choices, None, color) {
+            match pick_or_leave(&format!("{} {}", h.id, h.tool), &question, &choices, color) {
                 Picked::Chosen(0) => resolve_held(agent, &h.id, true, verbose, color).await?,
                 Picked::Chosen(1) => resolve_held(agent, &h.id, false, verbose, color).await?,
                 _ => {}

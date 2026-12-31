@@ -29,6 +29,8 @@ pub struct Choice {
     /// Pre-styled sample shown after the label's first line when it fits
     /// (e.g. a theme's colors).
     pub sample: Option<String>,
+    /// Leaves everything as it is, as closing the dialog does.
+    pub closes: bool,
 }
 
 /// A label row with `` `code` `` spans (e.g. the rule in "don't ask again
@@ -81,6 +83,11 @@ impl Choice {
         if !description.trim().is_empty() {
             self.description = Some(description);
         }
+        self
+    }
+
+    pub fn closes(mut self) -> Self {
+        self.closes = true;
         self
     }
 
