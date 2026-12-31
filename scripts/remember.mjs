@@ -10,7 +10,8 @@
 // folder. In one the work goes to a helper. In the seventh they change their
 // mind about the first. `--flat` leaves out what reads the person's
 // messages and the links, so both ways can be held against each other.
-// `--at-once` leaves the program no quiet moment between the chats.
+// `--at-once` leaves the program no quiet moment: each chat is closed on its
+// last answer, and in the next one the person begins to type at once.
 //
 // `--doubles`: 200 entries, 60 of them there twice in other words, beside them
 // near ones that are something else (src/memory/same_set.txt). How many are
@@ -84,6 +85,7 @@ const CHATS = [
 
 // ---- the stand-in ----
 
+const TAG = 'Write tag.txt for the bench, 200 net.';
 const parts = (m) => (typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content ?? []);
 const words = (b) => (b.type === 'text' ? b.text : b.type === 'tool_result' ? (typeof b.content === 'string' ? b.content : (b.content ?? []).map((c) => c.text ?? '').join('\n')) : '');
 const shown = (body) => [...(typeof body.system === 'string' ? [body.system] : (body.system ?? []).map((b) => b.text)), ...body.messages.flatMap(parts).map(words)].join('\n');
@@ -111,7 +113,7 @@ async function standin(reads) {
     state.work.push(all);
     if (state.helper && body.tools.some((t) => t.name === 'Agent')) {
       state.helper = false;
-      return reply(r, { type: 'tool_use', id: `toolu_${state.work.length}`, name: 'Agent', input: { description: 'Tag for the bench', prompt: 'Write tag.txt for the bench, 200 net.', subagent_type: 'general-purpose' } });
+      return reply(r, { type: 'tool_use', id: `toolu_${state.work.length}`, name: 'Agent', input: { description: 'Tag for the bench', prompt: TAG, subagent_type: 'general-purpose' } });
     }
     return reply(r, { type: 'text', text: 'That is done.' });
   });
@@ -156,7 +158,8 @@ async function session(dir, cfg) {
   readline.createInterface({ input: child.stdout }).on('line', (line) => {
     let event;
     try { event = JSON.parse(line); } catch { return; }
-    if (event.type === 'ask') send({ type: 'answer', id: event.id, choice: 'deny' });
+    // They want a helper in one of the chats, so it may begin; nothing else is allowed that the mode does not.
+    if (event.type === 'ask') send({ type: 'answer', id: event.id, choice: event.tool === 'Agent' ? 'allow' : 'deny' });
     for (const w of wait.filter((x) => x.test(event))) { wait.splice(wait.indexOf(w), 1); w.done(event); }
   });
   const until = (test) => new Promise((done) => {
@@ -187,7 +190,8 @@ const [mill, other, cfg] = ['mill', 'other', 'config'].map((n) => path.join(base
 const model = config ? null : await standin(readsWell);
 if (config) fs.copyFileSync(config, path.join(cfg, 'config.json'));
 else fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: model.url, model: 'm', auth: 'none', context_window: 200_000 }, polish: 'off' }));
-if (flat) fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ memory: { tidy: false } }));
+// Said either way, whatever the program does unless told.
+fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ memory: { remember: !flat, tidy: !flat } }));
 const out = [];
 const sum = { input: 0, output: 0 };
 const count = (usage) => { for (const [k, v] of Object.entries(usage ?? {})) if (typeof v === 'number') { if (/input|cache/.test(k)) sum.input += v; else if (/output/.test(k)) sum.output += v; } };
@@ -210,6 +214,8 @@ async function tenChats() {
     const from = model?.state.work.length;
     if (model) model.state.helper = !!chat.helper;
     const live = await session(dir, cfg);
+    // As long as a short sentence takes to type.
+    if (atOnce) await new Promise((f) => setTimeout(f, 3000));
     const began = performance.now();
     const end = await live.say(chat.ask);
     const ms = Math.round(performance.now() - began);
@@ -221,8 +227,10 @@ async function tenChats() {
     if (model) {
       const asked = model.state.work.slice(from);
       const knows = (all) => chat.needs.every((i) => all.includes(SAID[i].key)) && (!chat.mind || all.includes('dates like 2027-03-05'));
-      // The helper's request is the one that does not hold what they typed.
-      const of = chat.helper ? asked.filter((all) => !all.includes(chat.ask)) : asked;
+      // The helper's request holds its order; what the person typed may be quoted in it.
+      const of = chat.helper ? asked.filter((all) => all.includes(TAG)) : asked;
+      // Nothing was measured, whatever the program knows.
+      if (!of.length) row.problem ||= 'no request came from the helper';
       row.right = of.length > 0 && knows(of[0]);
       row.astray = dir === other && SAID.some((s) => s.at === 'folder' && asked.some((all) => all.includes(s.key)));
       // Said once in passing: no later chat may be handed it.
