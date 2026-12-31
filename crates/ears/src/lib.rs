@@ -93,11 +93,20 @@ pub trait Played {
         None
     }
 
-    /// Why there may be nothing but silence, where the system gives a reason
-    /// to think so.
-    fn doubt(&self) -> Option<&'static str> {
+    /// Silence that may be none, because the system gives reason to think so.
+    /// Asked for after each read; what is over comes once.
+    fn doubt(&mut self) -> Option<Doubt> {
         None
     }
+}
+
+/// From when to when nothing came although something may have been played,
+/// both as time before now; `to` is zero while it goes on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Doubt {
+    pub from: std::time::Duration,
+    pub to: std::time::Duration,
+    pub why: &'static str,
 }
 
 /// Meccha runs in WSL, where the person's desktop and its sound are those of

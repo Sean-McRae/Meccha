@@ -3834,6 +3834,17 @@ stands in one place each.
 **One clock.** Streams come and go; `mix.rs` puts them where they were
 played and fills the rest with silence, so the samples are also the time.
 
+**Silence is said only where it is known.** macOS gives zeros where Meccha
+may not hear the system's sound, and a tap can stop. Where a program says
+that it plays and nothing comes, `Played::doubt` says so; that stretch is
+told first, as not known, with the reason, and is left out of the pauses. New
+taps are made after two seconds, then ever more seldom. Waiting for quiet does not end
+as quiet while there is doubt.
+
+**Hearing wakes, it does not act.** A sound, a word or quiet that was waited
+for ends the call and gives the agent what was heard. What to do about it is
+the agent's next decision.
+
 **An hour costs time, not memory.** Measures are kept by the minute in short,
 words as text. Sound that waits for the recogniser lies in the session's
 scratch folder once it is more than ten minutes, in a file that is gone when
