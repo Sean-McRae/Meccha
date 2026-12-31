@@ -4,9 +4,6 @@
 use crate::git::Place;
 use serde_json::Value;
 
-/// Where the list is in a repository; the first one found is read.
-pub const MARKETS: &[&str] = &[".meccha-plugin/marketplace.json", ".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"];
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
     /// A folder of the marketplace's own repository.

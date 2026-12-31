@@ -834,7 +834,7 @@
       }
     },
     {
-      "name": "claude",
+      "name": "anthropic_models",
       "match": [
         "claude-*",
         "anthropic.claude-*",

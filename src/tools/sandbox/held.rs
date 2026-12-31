@@ -33,7 +33,7 @@ const CONFIGURES: &[&str] = &["config", "init", "remote", "branch", "checkout", 
 
 /// Files that name a program for a tool to run and that nothing asks about
 /// first. Looked for where they did not exist.
-const NAMES_PROGRAMS: &[&str] = &[".npmrc", ".yarnrc", ".yarnrc.yml", ".cargo/config.toml", ".cargo/config", ".claude/settings.json", ".claude/settings.local.json", "MECCHA.md", "MECCHA.local.md", "AGENTS.md"];
+const NAMES_PROGRAMS: &[&str] = &[".npmrc", ".yarnrc", ".yarnrc.yml", ".cargo/config.toml", ".cargo/config", "MECCHA.md", "MECCHA.local.md", "AGENTS.md"];
 
 /// What one command may not write, though its folder is writable.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -296,7 +296,7 @@ impl Before {
         let approved = |path: &Path| held.named.iter().any(|n| approves(n, path, cwd));
         let mut missing: Vec<PathBuf> = Vec::new();
         if !held.checkout || held.shared {
-            missing.extend(NAMES_PROGRAMS.iter().map(|name| cwd.join(name)));
+            missing.extend(NAMES_PROGRAMS.iter().chain(meccha_plugins::formats::OTHER_SETTING_FILES).map(|name| cwd.join(name)));
         }
         missing.push(cwd.join(".git/hooks"));
         missing.extend(held.repos.iter().filter(|git| **git != cwd.join(".git")).map(|git| git.join("hooks")));

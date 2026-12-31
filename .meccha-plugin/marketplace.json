@@ -57,7 +57,7 @@
           "command": "uvx",
           "args": [
             "--from",
-            "${CLAUDE_PLUGIN_ROOT}/vendor/mcp_for_blender-2.7.0-py3-none-any.whl",
+            "${MECCHA_PLUGIN_ROOT}/vendor/mcp_for_blender-2.7.0-py3-none-any.whl",
             "mcp-for-blender"
           ],
           "env": {
@@ -620,7 +620,7 @@
           "command": "uvx",
           "args": [
             "--from",
-            "${CLAUDE_PLUGIN_ROOT}",
+            "${MECCHA_PLUGIN_ROOT}",
             "blender-mcp"
           ]
         }
@@ -788,7 +788,7 @@
           "args": [
             "-y",
             "--prefix",
-            "${CLAUDE_PLUGIN_DATA}",
+            "${MECCHA_PLUGIN_DATA}",
             "chrome-devtools-mcp@1.17.0",
             "--isolated",
             "--no-usage-statistics",

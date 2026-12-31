@@ -1,5 +1,5 @@
 //! A language-server client: JSON-RPC over stdio ([`crate::code::transport`]),
-//! document sync, diagnostics with the Crush-style wait (a publication
+//! document sync, diagnostics with a short wait (a publication
 //! after the change, then 300 ms of quiet; 1 s for a warm server, 3 s for a
 //! cold one), work-done progress (indexing), and the requests the `Lsp`
 //! tool and post-edit checks use. Positions are converted between the

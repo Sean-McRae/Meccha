@@ -637,7 +637,7 @@ Examples:
   meccha plugin add owner/name                   Install from any repository
   meccha plugin market add owner/name            Look in one more marketplace
 
-Plugins and marketplaces made for Claude Code work as they are.";
+Plugins and marketplaces in the public plugin format work as they are.";
 
 const DOCTOR_EXAMPLES: &str = "\
 Examples:

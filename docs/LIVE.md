@@ -45,7 +45,7 @@ turn used; one that was stopped is no error. And:
 | `{"type":"turn","id":"m1"}` | The turn for that message or command began (`id` null: Meccha began it itself, `why` says for what). Exactly one `result` ends it, with the `subtype` `interrupted` when it was stopped, or `not_sent` when the message never reached the model (a `draft` gives it back). |
 | `{"type":"steered","id":"m1"}` | The running turn took that message in. |
 | `{"type":"queue","ids":["m2"]}` | Messages and commands that wait. After an `interrupt` the messages stay until the person writes again. |
-| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `model`, `effort`, `context` `{used, window}`, `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers, and `sends`: what it may send without asking, as `[{"place":"Mail","recipient":"Anna"}]`, `recipient` `""` for nobody in particular) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `needs`, `title`, `trust`, `listening`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
+| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `model`, `effort`, `context` (see below), `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers, and `sends`: what it may send without asking, as `[{"place":"Mail","recipient":"Anna"}]`, `recipient` `""` for nobody in particular) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `needs`, `title`, `trust`, `listening`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
 | `{"type":"ask", …}` | Needs the person. The turn waits. |
 | `{"type":"ask_closed","id":"a1","why":"answered\|away\|stopped"}` | No longer needed. |
 | `{"type":"output","id":"c1","markdown":"…","data":{…},"done":false}` | What a command says, see below. |
@@ -55,6 +55,19 @@ turn used; one that was stopped is no error. And:
 | `{"type":"view","source":"computer\|browser","tool_use_id":"…","path":"…","width":0,"height":0,"pointer":[x,y],"click":{"x":0,"y":0},"what":"Click “Save”","app":"Mail","window":7,"wait":null}` | What Meccha sees of the screen or page, as a picture file of the session, with where it acts, in pixels of the picture. An act without a new picture has `path` null. `click` is there when it pressed a button at `pointer`. `app` and `window` are where it works; `window` is only handed back, in `show_window`. `wait` while it waits for the person: `pause`, until they pause, or `window`, until they have left this window. What is not known is null. |
 | `{"type":"dictation","id":"d1","event":{…}}` | What is heard, see below. |
 | `{"type":"draft","text":"…"}` | Put this in the message box (a rewound prompt). |
+
+### `context` in `state`
+
+```json
+{"used":38000,"window":200000,"compacts_at":160000,"answer":32000,"compacted":0,
+ "parts":[{"name":"messages","tokens":9000,"count":14},{"name":"own","tokens":6000}]}
+```
+
+All are tokens, estimated. Past `compacts_at` the older part of the conversation
+is summed up; `compacted` says how often it was. `answer` is kept free for the
+reply. The `parts` add up to `used`: `messages`, `tool_results`, `pictures`,
+`memory`, `tools`, `servers` (tools of connected servers), `skills` and `own` (how
+Meccha works), each with its `count` except `own`. An empty part is left out.
 
 ### `ask`
 

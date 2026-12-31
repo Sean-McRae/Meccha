@@ -1863,7 +1863,7 @@ impl Agent {
     /// The reply budget of the next request: after the server showed a
     /// smaller window than planned (or the model changed to a smaller one),
     /// it leaves the prompt room in it.
-    fn request_max_tokens(&self) -> u32 {
+    pub(crate) fn request_max_tokens(&self) -> u32 {
         if self.model != self.runtime.model || self.runtime.provider.models.learned_window(&self.model).is_some() {
             self.runtime.max_tokens.min((self.window() / 2).max(256) as u32)
         } else {
@@ -1951,6 +1951,14 @@ impl Agent {
         (estimate as f64 * provider.models.token_ratio(&self.model)) as usize
     }
 
+    /// Past this many tokens the older part of the history is summed up. The
+    /// reply budget keeps its room inside the window: a large one must not
+    /// push a full prompt past the server's limit.
+    pub(crate) fn compacts_at(&self) -> usize {
+        let window = self.window().max(8_000);
+        (window * 4 / 5).min(window.saturating_sub(self.request_max_tokens() as usize)).max(1_024)
+    }
+
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
         let mut context_window = self.window().max(8_000);
         self.mask_if_cache_cold(tx, context_window);
@@ -1962,10 +1970,7 @@ impl Agent {
             self.runtime.provider.refresh_window(&self.model).await;
             context_window = self.window().max(8_000);
         }
-        // Leave room for the reply budget inside the window: a large
-        // output budget must not push a full prompt past the server's limit.
-        let prompt_room = context_window.saturating_sub(self.request_max_tokens() as usize);
-        let threshold = (context_window * 4 / 5).min(prompt_room).max(1_024);
+        let threshold = self.compacts_at();
         // When the system prompt and tool schemas alone nearly fill the
         // window, compacting a short history frees nothing: only compact
         // once the history itself is a real share of the window.
