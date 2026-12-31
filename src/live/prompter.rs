@@ -31,7 +31,7 @@ fn choice(line: &Value) -> &str {
 const MOUSE: &str = "your own mouse and keyboard";
 
 /// Whether a call takes the person's own mouse, and the programs it is for.
-fn takes_the_mouse(tool: &str, input: &Value) -> Option<String> {
+pub(crate) fn takes_the_mouse(tool: &str, input: &Value) -> Option<String> {
     let programs: Vec<&str> = match &input["program"] {
         Value::String(one) => vec![one.as_str()],
         Value::Array(all) => all.iter().filter_map(Value::as_str).collect(),

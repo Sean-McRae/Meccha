@@ -9,7 +9,6 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::time::Duration;
 
 use super::super::error::{ErrorKind, VoiceError};
 use super::super::Microphone;
@@ -23,7 +22,6 @@ const CALLBACK_EVENT: u32 = 0x0005_0000;
 const WAVE_FORMAT_PCM: u16 = 1;
 const MMSYSERR_NOERROR: u32 = 0;
 const WHDR_DONE: u32 = 0x0000_0001;
-const WHDR_PREPARED: u32 = 0x0000_0002;
 /// Asks the mapper which device it stands for.
 const DRVM_MAPPER_PREFERRED_GET: u32 = 0x2015;
 const WAIT_TIMEOUT: u32 = 258;
@@ -404,6 +402,8 @@ impl Source for Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WHDR_PREPARED: u32 = 0x0000_0002;
 
     #[test]
     fn a_wave_format_is_sixteen_bit_pcm() {

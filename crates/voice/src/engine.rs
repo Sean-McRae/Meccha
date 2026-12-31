@@ -7,21 +7,24 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::capture::{self, Heard, Source};
+use super::capture::{self, echo::Echo, Heard, Source};
 use super::condition::Condition;
 use super::error::{ErrorKind, VoiceError};
 use super::features::RATE;
-use super::live::{Dictation, Listener};
+use super::live::{Dictation, Listener, Upto};
 use super::model::{Error, Request, SpeechModel};
 use super::recognizer::Recognizer;
 use super::settings::Settings;
 use super::sound::{level, OneChannel, Resampler, LEVEL};
 use super::vad::{Memory, SpeechDetector, FRAME};
-use super::{download, env, server, Backend, DownloadEvent, Event, Listen, Microphone, Output, Readiness, Scribe, State, Transcript};
+use super::{download, env, server, Backend, Beside, DownloadEvent, Event, Listen, Microphone, Notice, NoticeKind, Output, Readiness, Scribe, State, Transcript, Word};
 
 /// Recording goes on this long after stop: people press the key while the
 /// last syllable is still in the air.
 const TAIL: Duration = Duration::from_millis(250);
+/// Silence that may be the end: what was said so far is told
+/// ([`Event::SoFar`]). The last pass over the words begins then as well.
+const HALT: Duration = Duration::from_millis(250);
 /// Nobody has spoken for this long: the microphone does not stay open.
 const ABANDONED: Duration = Duration::from_secs(300);
 /// The model leaves memory after this long without use.
@@ -71,12 +74,60 @@ fn recognition(error: Error) -> VoiceError {
 struct Queue {
     sound: Vec<f32>,
     speech: Vec<bool>,
+    /// What was played beside it.
+    beside: Vec<Beside>,
+    /// When the last of it came.
+    at: Option<Instant>,
     /// The microphone is closed; nothing more will come.
     closed: bool,
     /// Why it closed, when nobody asked for that.
     error: Option<VoiceError>,
     /// The session has its final event.
     finished: bool,
+}
+
+/// When the person began and ended what they say now, by the frames of sound
+/// since the start: for listening that goes on.
+#[derive(Default)]
+struct Said {
+    frames: usize,
+    first: Option<usize>,
+    last: usize,
+    /// What was played from the first to the last, and since then.
+    beside: Option<Beside>,
+    since: Option<Beside>,
+}
+
+impl Said {
+    fn hear(&mut self, speech: &[bool], beside: &[Beside]) {
+        for (speech, beside) in speech.iter().zip(beside) {
+            if *speech && self.first.is_none() {
+                self.first = Some(self.frames);
+                (self.beside, self.since) = (None, None);
+            }
+            self.since = Some(self.since.map_or(*beside, |since| since.and(*beside)));
+            if *speech {
+                self.last = self.frames;
+                self.beside = self.beside.into_iter().chain(self.since.take()).reduce(Beside::and);
+            }
+            self.frames += 1;
+        }
+    }
+
+    fn time(frames: usize) -> Duration {
+        Duration::from_secs_f64((frames * FRAME) as f64 / RATE as f64)
+    }
+
+    /// How long nobody has spoken since they did.
+    fn quiet(&self) -> Option<Duration> {
+        self.first.map(|_| Said::time(self.frames - 1 - self.last))
+    }
+
+    /// It is said: from when to when, where the last frame came at `now`.
+    fn over(&mut self, now: Instant) -> Option<(Instant, Instant)> {
+        let ago = |frame: usize| now.checked_sub(Said::time(self.frames - frame)).unwrap_or(now);
+        self.first.take().map(|first| (ago(first), ago(self.last + 1)))
+    }
 }
 
 /// Ends the recording thread when recognizing is over, also by a panic.
@@ -170,6 +221,7 @@ impl<P: Parts> Engine<P> {
         let mut condition = Condition::new(source.name());
         let mut channel = OneChannel::default();
         let mut resampler = Resampler::new(source.rate());
+        let mut echo = options.played.map(Echo::new);
         let (mut levels, mut frames): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
         // Speech starts at once and ends after a moment without it, so the
         // state does not flicker between words.
@@ -180,7 +232,7 @@ impl<P: Parts> Engine<P> {
             if out.cancelled() {
                 return Ok(());
             }
-            if out.stopped() || quiet >= ABANDONED || (spoken && options.stop_after_silence.is_some_and(|limit| quiet >= limit)) {
+            if out.stopped() || (quiet >= ABANDONED && options.goes_on.is_none()) || (spoken && options.stop_after_silence.is_some_and(|limit| quiet >= limit)) {
                 let end = *ending.get_or_insert_with(|| Instant::now() + if out.stopped() { TAIL } else { Duration::ZERO });
                 if Instant::now() >= end {
                     break;
@@ -203,6 +255,16 @@ impl<P: Parts> Engine<P> {
                     rest
                 }
             };
+            let new = match &mut echo {
+                Some(echo) => {
+                    if let Some(why) = echo.unknown() {
+                        let message = format!("What this computer plays is heard as well, use a headset ({why})");
+                        out.send(Event::Notice(Some(Notice { kind: NoticeKind::LoudspeakerUnknown, message })));
+                    }
+                    echo.take(&new)
+                }
+                None => new,
+            };
             levels.extend_from_slice(&new);
             for part in levels.chunks_exact(LEVEL) {
                 let level = level(part, speaking);
@@ -216,6 +278,7 @@ impl<P: Parts> Engine<P> {
             frames.extend_from_slice(&new);
             let whole = frames.len() - frames.len() % FRAME;
             let mut speech = Vec::with_capacity(whole / FRAME);
+            let beside = echo.as_ref().map_or(Beside::Unknown, Echo::beside);
             for frame in frames[..whole].chunks_exact(FRAME) {
                 let probability = detector(frame);
                 speech.push(probability > super::live::SPEECH);
@@ -230,7 +293,9 @@ impl<P: Parts> Engine<P> {
             if whole > 0 {
                 let mut queue = locked(queue);
                 queue.sound.extend(frames.drain(..whole));
+                queue.beside.extend(speech.iter().map(|_| beside));
                 queue.speech.extend(speech);
+                queue.at = Some(Instant::now());
             }
         }
         drop(source);
@@ -240,6 +305,7 @@ impl<P: Parts> Engine<P> {
             let speech = frames.chunks_exact(FRAME).map(|f| detector(f) > super::live::SPEECH).collect::<Vec<_>>();
             let mut queue = locked(queue);
             queue.sound.extend(frames);
+            queue.beside.extend(speech.iter().map(|_| echo.as_ref().map_or(Beside::Unknown, Echo::beside)));
             queue.speech.extend(speech);
         }
         Ok(())
@@ -271,10 +337,13 @@ impl<P: Parts> Engine<P> {
             }
         };
         let mut samples = 0;
+        let mut said = Said::default();
+        // The last speech before the halt that was told.
+        let mut told = None;
         loop {
-            let (sound, speech, closed) = {
+            let (sound, speech, beside, closed, at) = {
                 let mut queue = locked(queue);
-                (std::mem::take(&mut queue.sound), std::mem::take(&mut queue.speech), queue.closed)
+                (std::mem::take(&mut queue.sound), std::mem::take(&mut queue.speech), std::mem::take(&mut queue.beside), queue.closed, queue.at)
             };
             if out.cancelled() {
                 return;
@@ -282,10 +351,28 @@ impl<P: Parts> Engine<P> {
             samples += sound.len();
             let idle = sound.is_empty();
             dictation.add(&sound, &speech);
+            said.hear(&speech, &beside);
             if closed {
                 break;
             }
-            match dictation.work() {
+            let mut worked = dictation.work();
+            let quiet = said.quiet();
+            if let (Some(pause), Some(quiet), Ok(new)) = (options.goes_on, quiet, &worked) {
+                if quiet >= pause(&dictation.shown().text()) {
+                    if *new {
+                        out.send(Event::Text(dictation.shown().clone()));
+                    }
+                    worked = dictation.take(Upto::End).map(|words| {
+                        let words: Vec<Word> = words.into_iter().map(|timed| timed.word).collect();
+                        if let Some((from, to)) = said.over(at.unwrap_or_else(Instant::now)) {
+                            let text: String = words.iter().map(|w| w.text.as_str()).collect();
+                            out.send(Event::Said(Transcript { text: text.trim().to_string(), words, recorded: to - from, beside: said.beside.unwrap_or_default() }, from));
+                        }
+                        false
+                    });
+                }
+            }
+            match worked {
                 Ok(true) => out.send(Event::Text(dictation.shown().clone())),
                 Ok(false) if idle => std::thread::sleep(Duration::from_millis(10)),
                 Ok(false) => {}
@@ -293,6 +380,10 @@ impl<P: Parts> Engine<P> {
                     close(out, queue);
                     return out.fail(recognition(error), dictation.shown().text());
                 }
+            }
+            if options.goes_on.is_some() && told != Some(said.last) && said.quiet().is_some_and(|quiet| quiet >= HALT) && dictation.heard_all() {
+                told = Some(said.last);
+                out.send(Event::SoFar(dictation.shown().text().trim().to_string()));
             }
         }
         out.send(Event::State(State::Finishing));
@@ -309,6 +400,7 @@ impl<P: Parts> Engine<P> {
                 text: words.iter().map(|w| w.text.as_str()).collect(),
                 words,
                 recorded: Duration::from_secs_f64(samples as f64 / RATE as f64),
+                beside: said.beside.unwrap_or_default(),
             })),
         }
     }

@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use super::{
-    Backend, DownloadEvent, Event, Level, Listen, LiveText, Microphone, ModelOffer, Notice, Output, Readiness, State,
+    Backend, Beside, DownloadEvent, Event, Level, Listen, LiveText, Microphone, ModelOffer, Notice, Output, Readiness, State,
     Transcript, VoiceError, Word, LEVELS_PER_SECOND,
 };
 
@@ -38,6 +38,12 @@ pub enum Step {
     Pause(Duration),
     Text(LiveText),
     Notice(Option<Notice>),
+    /// From now on the computer plays something, or nothing any more.
+    Plays(bool),
+    /// A halt after what was said since the last [`Step::Said`].
+    SoFar,
+    /// One thing is said to its end, where listening goes on.
+    Said(Transcript),
     /// The session breaks here.
     Fail(VoiceError),
 }
@@ -79,7 +85,7 @@ impl Script {
             opening: Duration::from_millis(120),
             steps,
             finishing: Duration::from_millis(500),
-            end: Ok(Transcript { text: words.iter().map(|w| w.text.as_str()).collect(), words, recorded: Duration::ZERO }),
+            end: Ok(Transcript { text: words.iter().map(|w| w.text.as_str()).collect(), words, recorded: Duration::ZERO, beside: Beside::Silent }),
             speed: 1.0,
         }
     }
@@ -146,18 +152,28 @@ impl Backend for Script {
         out.send(Event::State(State::Preparing));
         out.wait(self.scaled(self.opening));
         out.send(Event::State(State::Listening));
-        let mut stage = Stage { script: self, out, state: State::Listening, ticks: 0, quiet: Duration::ZERO, live: LiveText::default() };
+        let mut stage = Stage { script: self, out, state: State::Listening, ticks: 0, quiet: Duration::ZERO, live: LiveText::default(), began: None, beside: Beside::Silent };
         for step in &self.steps {
             if out.stopped() {
                 break;
             }
             match step {
-                Step::Talk(time) => stage.sound(*time, true, None),
+                Step::Talk(time) => {
+                    stage.began.get_or_insert_with(std::time::Instant::now);
+                    stage.sound(*time, true, None);
+                }
                 Step::Pause(time) => stage.sound(*time, false, options.stop_after_silence),
                 Step::Text(live) => {
                     stage.live = live.clone();
                     out.send(Event::Text(live.clone()));
                 }
+                Step::SoFar => out.send(Event::SoFar(stage.live.text().trim().to_string())),
+                Step::Said(said) => {
+                    stage.live = LiveText::default();
+                    let began = stage.began.take().unwrap_or_else(std::time::Instant::now);
+                    out.send(Event::Said(Transcript { beside: stage.beside, ..said.clone() }, began));
+                }
+                Step::Plays(sounds) => stage.beside = if *sounds { Beside::Sounds } else { Beside::Silent },
                 Step::Notice(notice) => out.send(Event::Notice(notice.clone())),
                 Step::Fail(error) => return out.fail(error.clone(), stage.live.text()),
             }
@@ -177,7 +193,7 @@ impl Backend for Script {
         }
         match &self.end {
             Ok(end) => {
-                out.send(Event::Final(Transcript { recorded: TICK * stage.ticks, ..end.clone() }));
+                out.send(Event::Final(Transcript { recorded: TICK * stage.ticks, beside: stage.beside, ..end.clone() }));
             }
             Err(error) => out.fail(error.clone(), stage.live.text()),
         }
@@ -193,6 +209,9 @@ struct Stage<'a> {
     /// Silence since the last speech.
     quiet: Duration,
     live: LiveText,
+    /// When the person began with what they say now.
+    began: Option<std::time::Instant>,
+    beside: Beside,
 }
 
 impl Stage<'_> {

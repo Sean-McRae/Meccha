@@ -48,12 +48,7 @@ impl Agent {
         if !self.with_person() || !swarm::is_local_endpoint(&config.base_url) || config.pricing.as_ref().is_some_and(|p| p.configured()) {
             return None;
         }
-        let mut own = self.hands(None, None);
-        own.messages = self.messages.clone();
-        own.live = self.live.clone();
-        own.system_prompt = self.system_prompt.clone();
-        own.output_schema = self.output_schema.clone();
-        own.opening = self.opening.clone();
+        let mut own = self.beside();
         let now = Arc::new(std::sync::Mutex::new(Now::default()));
         let shared = now.clone();
         let task = tokio::spawn(async move {
@@ -61,52 +56,59 @@ impl Agent {
                 opening.answered().await;
             }
             own.settle();
-            let provider = &own.runtime.provider;
-            if provider.at_once(&own.model) {
-                return;
-            }
-            let mut typed = false;
-            loop {
-                provider.reach.cold().await;
-                let read = async {
-                    if !provider.tells_of_others().await {
-                        if std::mem::replace(&mut typed, true) {
-                            std::future::pending::<()>().await;
-                        }
-                        crate::presence::typing().await;
-                    }
-                    loop {
-                        provider.left_alone().await;
-                        {
-                            let mut now = shared.lock().unwrap();
-                            if now.over {
-                                return;
-                            }
-                            now.reading = true;
-                        }
-                        let ahead = provider.reach.reads_ahead();
-                        let done = tokio::select! {
-                            _ = own.read_ahead() => true,
-                            _ = provider.others_wait() => false,
-                        };
-                        drop(ahead);
-                        let mut now = shared.lock().unwrap();
-                        now.reading = false;
-                        if done || now.over {
-                            return;
-                        }
-                    }
-                };
-                tokio::select! {
-                    _ = read => {}
-                    _ = provider.reach.needed() => return,
-                }
-                if shared.lock().unwrap().over {
-                    return;
-                }
-            }
+            let over = || shared.lock().unwrap().over;
+            tokio::join!(own.think_ahead(over), own.stay_read(&shared));
         });
         Some(Warming { task, now })
+    }
+
+    /// Has the server read what the next message begins with, for as long as
+    /// the prompt is open.
+    async fn stay_read(&self, shared: &std::sync::Mutex<Now>) {
+        let provider = &self.runtime.provider;
+        if provider.at_once(&self.model) {
+            return;
+        }
+        let mut typed = false;
+        loop {
+            provider.reach.cold().await;
+            let read = async {
+                if !provider.tells_of_others().await {
+                    if std::mem::replace(&mut typed, true) {
+                        std::future::pending::<()>().await;
+                    }
+                    crate::presence::typing().await;
+                }
+                loop {
+                    provider.left_alone().await;
+                    {
+                        let mut now = shared.lock().unwrap();
+                        if now.over {
+                            return;
+                        }
+                        now.reading = true;
+                    }
+                    let ahead = provider.reach.reads_ahead();
+                    let done = tokio::select! {
+                        _ = self.read_ahead() => true,
+                        _ = provider.others_wait() => false,
+                    };
+                    drop(ahead);
+                    let mut now = shared.lock().unwrap();
+                    now.reading = false;
+                    if done || now.over {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = read => {}
+                _ = provider.reach.needed() => return,
+            }
+            if shared.lock().unwrap().over {
+                return;
+            }
+        }
     }
 
     /// Have the next request read as far as it is known. It ends when that is

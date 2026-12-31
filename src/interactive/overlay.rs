@@ -24,7 +24,7 @@ pub(crate) fn open_live(message: &str) -> bool {
             }
             true
         }
-        ("/mission", ["held"]) | ("/inbox" | "/talk", []) => {
+        ("/mission", ["held"]) | ("/inbox", []) => {
             let mut page = InboxPage::new(true, color);
             if !page::show(&mut page, color) {
                 return false;
@@ -43,7 +43,7 @@ pub(crate) fn open_live(message: &str) -> bool {
             }
             true
         }
-        ("/inbox" | "/talk", ["history"]) => history(&cwd, color),
+        ("/inbox", ["history"]) => history(&cwd, color),
         ("/help" | "?", about) => {
             let width = crate::viewer::term::size().0.saturating_sub(1).max(20);
             let entries = super::complete::published();

@@ -1,4 +1,4 @@
-//! `/inbox` (alias `/talk`): everything waiting for you on Talk — mission
+//! `/inbox`: everything waiting for you on Talk — mission
 //! questions, decisions made without you, held actions, agents' asks —
 //! with the thread view and its cards, and the actions you can take.
 //! `/answer` and `/mission held|approve|deny|decisions` are thin aliases.

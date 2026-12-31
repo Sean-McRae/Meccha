@@ -635,7 +635,7 @@ pub async fn run(runtime: &crate::runtime::Runtime, checks: Vec<Check>, idle: &(
                 max_tokens: runtime.max_tokens.min(4096),
                 temperature: None,
             };
-            let response = runtime.provider.stream_with_options(&request, crate::models::side::separate_options(None), &|_| {}, &|_| {}).await?;
+            let response = runtime.provider.stream_with_options(&request, crate::models::side::separate_options(None).quiet(), &|_| {}, &|_| {}).await?;
             usage.lock().unwrap().add_assign(&response.usage);
             Ok(response.text())
         }

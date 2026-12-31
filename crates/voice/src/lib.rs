@@ -26,11 +26,13 @@ pub mod error;
 pub mod features;
 pub mod live;
 pub mod model;
+pub mod play;
 pub mod recognizer;
 pub mod script;
 mod server;
 pub mod settings;
 pub mod sound;
+pub mod talk;
 pub mod vad;
 pub mod vocabulary;
 
@@ -72,6 +74,13 @@ pub enum Event {
     /// The microphone's condition: something to tell the person, or `None`
     /// once it is over.
     Notice(Option<Notice>),
+    /// With [`Listen::goes_on`]: a halt, and these words are all that was said
+    /// before it. Whether it is the end is not known yet: [`Event::Said`]
+    /// follows, or more of the text.
+    SoFar(String),
+    /// With [`Listen::goes_on`]: one thing was said to its end, and when the
+    /// person began with it. Listening goes on, and the live text begins anew.
+    Said(Transcript, std::time::Instant),
     Final(Transcript),
     Cancelled,
     Failed(Failure),
@@ -102,6 +111,28 @@ pub struct Transcript {
     pub words: Vec<Word>,
     /// How much sound was recorded.
     pub recorded: Duration,
+    pub beside: Beside,
+}
+
+/// Whether this computer played something while the person spoke. Words that
+/// came from a loudspeaker of its own are known by that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Beside {
+    #[default]
+    Unknown,
+    Silent,
+    Sounds,
+}
+
+impl Beside {
+    /// Of two moments the one that says less for the person.
+    fn and(self, other: Beside) -> Beside {
+        match (self, other) {
+            (Beside::Sounds, _) | (_, Beside::Sounds) => Beside::Sounds,
+            (Beside::Silent, Beside::Silent) => Beside::Silent,
+            _ => Beside::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +169,8 @@ pub enum NoticeKind {
     MicrophoneChanged,
     /// Sound was lost between the microphone and Meccha.
     SoundLost,
+    /// What the computer plays is not known, and is heard as speech.
+    LoudspeakerUnknown,
 }
 
 /// One 20 ms slice of sound for the waveform.
@@ -207,6 +240,13 @@ pub struct Listen {
     /// Finish by itself after this much silence following speech. `None`
     /// listens until [`Session::stop`].
     pub stop_after_silence: Option<Duration>,
+    /// A conversation: after each thing said comes [`Event::Said`], and the
+    /// microphone stays open. Given the words so far, this says how long a
+    /// silence means that they are finished ([`talk::turn::pause`]).
+    pub goes_on: Option<fn(&str) -> Duration>,
+    /// Opens what this computer plays, to be taken out of what the
+    /// microphone hears.
+    pub played: Option<capture::echo::Played>,
 }
 
 /// What it takes to write down a sound that comes from no microphone (what
