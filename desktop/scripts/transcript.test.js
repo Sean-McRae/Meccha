@@ -19,6 +19,27 @@ const ROOT = 'C:\\code\\atlas';
 const tool = (name, input, result = '', extra = {}) => ({ type: 'tool', name, input, result, status: 'ok', ...extra });
 const show = (rows) => rows.map((r) => ({ add: '+', del: '-', same: ' ', gap: '@' })[r.type] + (r.text || '')).join('|');
 
+test('an answer that only repeats the one before, or says only OK, is not shown', () => {
+  const text = (words, live = false) => ({ type: 'text', text: words, live });
+  const seen = (blocks, how) => transcript.segments(blocks, how).filter((s) => s.type === 'text').map((s) => s.block.text);
+  const think = { type: 'thinking', text: 'Is it all there?' };
+  assert.deepEqual(seen([text('Done: 3 files.'), think, text('OK')]), ['Done: 3 files.']);
+  assert.deepEqual(seen([text('Done: 3 files.'), text('Done: 3 files.\n')]), ['Done: 3 files.']);
+  assert.deepEqual(seen([text('Done: 3 files.'), text('Done: 3', true)]), ['Done: 3 files.'], 'also while it is being written');
+  assert.deepEqual(seen([text('Done: 3 files.'), text('One is missing.')]), ['Done: 3 files.', 'One is missing.']);
+  assert.deepEqual(seen([text('OK')]), ['OK'], 'alone it is the answer');
+  assert.deepEqual(seen([text('Shall I?'), { type: 'user', text: 'Say OK' }, text('OK')]), ['Shall I?', 'OK'], 'asked anew it is answered anew');
+  assert.deepEqual(seen([text('OK'), { ...tool('Bash', { command: 'ls' }), id: 't' }, text('OK')]), ['OK', 'OK']);
+});
+
+test('thoughts stand behind a line, open, or not at all', () => {
+  const blocks = [{ type: 'thinking', text: 'Where is it?' }, { type: 'text', text: 'Here.' }];
+  const kinds = (how) => transcript.segments(blocks, how).map((s) => s.type);
+  assert.deepEqual(kinds({}), ['work', 'text']);
+  assert.deepEqual(kinds({ open: true }), ['thought', 'text']);
+  assert.deepEqual(kinds({ thinking: false, open: true }), ['text']);
+});
+
 test('line diffs', () => {
   assert.equal(show(diff.diffLines('a\nb\nc\n', 'a\nx\nc\nd\n')), ' a|-b|+x| c|+d');
   assert.equal(show(diff.diffLines('', 'a\nb')), '+a|+b');

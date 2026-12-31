@@ -70,6 +70,27 @@ const panel = (s) => s.js('window.__meccha.runAction("panel.show", "agents")').t
 const row = (id) => `[data-id="${id}"] .act-main`;
 
 module.exports = [
+  // What is there with thoughts shown open, in the chat and for a helper.
+  { ...scene('crew-thoughts', three, async (s) => {
+    await must(s, '!document.querySelector("#transcript .thought")', 'Thoughts are behind a line until one wants them');
+    await panel(s);
+    await s.js(`document.querySelector('${row('h-1')}').click()`);
+    await s.waitFor('document.querySelector("#transcript .msg.user .bubble-text")?.textContent.startsWith("Find every place in src")', 4000);
+    await s.js('document.querySelector("#look [aria-pressed]").click()');
+    await must(s, 'document.querySelector("#look [aria-pressed]").getAttribute("aria-pressed") === "true"', 'The switch is on');
+    await s.waitFor('document.querySelectorAll("#transcript .thought").length === 2', 4000);
+    await s.wait(500);
+    await s.shot();
+  }) },
+  scene('crew-fold', at$({ agents: MANY }, manyDo), async (s) => {
+    await panel(s);
+    const parent = '.act-item:has(.act-fold:not(.hidden))';
+    await s.js(`document.querySelector('${parent} .act-main').focus()`);
+    await s.key('Left');
+    await must(s, `document.querySelector('${parent} .act-fold').getAttribute('aria-expanded') === 'false'`, 'The left arrow folds a branch');
+    await must(s, 'document.querySelector(".act-section[aria-label=Helpers] .act-head-side").textContent.includes("failed")', 'The heading sums up');
+    await s.shot();
+  }),
   scene('crew-none', at$({}), async (s) => {
     await must(s, `document.querySelector(${JSON.stringify(COUNT)}).classList.contains('hidden')`, 'Nobody works: there is nothing to count');
     await s.shot();
@@ -105,7 +126,7 @@ module.exports = [
     await must(s, 'document.querySelector("#composer .composer-box").offsetParent === null && document.querySelector(".look-input").offsetParent !== null', 'The message box gives its place to the line to the helper');
     await s.js('document.querySelector(".look-input").focus()');
     await s.type('Look at the tests too');
-    await s.key('Enter');
+    await s.key('Return');
     await s.wait(250);
     await must(s, 'document.querySelector(".look-waiting-text").textContent === "Look at the tests too"', 'What waits to be read is shown');
     await s.waitFor('document.querySelector("#transcript .said .bubble-text")?.textContent === "Look at the tests too"', 4000);
@@ -114,12 +135,12 @@ module.exports = [
   }),
   scene('crew-keys', three, async (s) => {
     await s.js(`document.querySelector(${JSON.stringify(COUNT)}).focus()`);
-    await s.key('Enter');
+    await s.key('Space');
     await s.wait(400);
     await must(s, 'document.activeElement.textContent.includes("Helpers")', 'The count should lead to the helpers');
     await s.key('Tab');
     await must(s, `document.activeElement === document.querySelector('${row('h-1')}')`, 'The first row comes next');
-    await s.key('Enter');
+    await s.key('Space');
     await s.waitFor('document.querySelector(".look-title").textContent === "Find every place that reads a date"', 4000);
     await must(s, 'document.activeElement.closest("#panel")', 'The panel beside the page keeps the keyboard');
     await s.key('Down', ['alt']);
@@ -151,9 +172,11 @@ module.exports = [
     await s.shot();
     await s.js('document.querySelector(".look-tools .field").focus()');
     await s.type('row 12');
-    await s.waitFor('/of 1\\d\\d$/.test(document.querySelector(".look-total").textContent) && document.querySelector(".look-earlier").classList.contains("hidden")', 5000);
-    await s.key('Enter');
+    await s.waitFor('/of 99$/.test(document.querySelector(".look-total").textContent) && document.querySelector(".look-earlier").classList.contains("hidden")', 5000);
+    await must(s, 'document.querySelector(".look-total").textContent === "99 of 99"', 'The last lines are looked at first');
     await s.wait(300);
     await s.shot('found');
+    await s.key('Return');
+    await s.waitFor('document.querySelector(".look-total").textContent === "1 of 99"', 2000);
   }),
 ];

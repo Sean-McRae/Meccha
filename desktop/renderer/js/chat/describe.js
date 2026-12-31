@@ -22,3 +22,20 @@ export function describeTool(name, input) {
   text = String(text || '').replace(/\s+/g, ' ').trim();
   return text.length > 140 ? `${text.slice(0, 140)}…` : text;
 }
+
+/**
+ * A text that adds nothing to the one before it. Meccha has the model look
+ * back at its work once more, and it says only "OK", or the same again.
+ */
+export function isEcho(blocks, index) {
+  const { type, text, live } = blocks[index];
+  if (type !== 'text') return false;
+  let at = index - 1;
+  while (at >= 0 && blocks[at].type === 'thinking') at -= 1;
+  // What came of a step, or was asked in between, is answered anew.
+  if (at < 0 || blocks[at].type !== 'text') return false;
+  const said = text.trim();
+  const before = blocks[at].text.trim();
+  if (!said || !before) return false;
+  return said === before || /^\W*ok\W*$/i.test(said) || (!!live && (before.startsWith(said) || 'ok'.startsWith(said.toLowerCase())));
+}

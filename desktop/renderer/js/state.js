@@ -27,6 +27,7 @@ export const DEFAULT_PREFS = {
   sendKey: 'enter', // enter | mod+enter
   notifications: true, // tell me when a reply is ready and the window is not in front
   showThinking: true,
+  openThoughts: false, // each thought to be read without a click
   sidebarWidth: 272,
   sidebarCollapsed: false,
   panelWidth: 380,

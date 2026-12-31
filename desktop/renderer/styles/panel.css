@@ -633,10 +633,41 @@
 }
 
 .act-does {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+}
+
+.does-lead {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.does-lead:has(+ .does-target) {
+  flex: none;
+}
+
+.does-target {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.does-target.mono {
+  font-family: var(--mono);
+  font-size: var(--fs-micro);
+  font-variant-ligatures: none;
+}
+
+/* Cut at its start: the end says more. */
+.does-target.path {
+  direction: rtl;
 }
 
 .act-does.bad {
@@ -647,19 +678,50 @@
   color: var(--warn);
 }
 
-.act-does > .mono {
-  font-family: var(--mono);
-  font-size: var(--fs-micro);
-  font-variant-ligatures: none;
+/* The rest of what is known, only where the whole of it has room: else it
+   wraps below, out of sight. */
+.act-under {
+  flex-wrap: wrap;
+  height: 16px;
+  overflow: hidden;
 }
 
 .act-facts {
-  flex: 0 1000 auto;
-  min-width: 0;
-  overflow: hidden;
+  flex: none;
   color: var(--text-3);
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.act-fold {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  align-self: flex-start;
+  gap: 2px;
+  height: 30px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.act-fold:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.act-fold > svg {
+  transition: transform var(--t-fast) var(--ease);
+}
+
+.act-fold[aria-expanded='false'] > svg {
+  transform: rotate(-90deg);
+}
+
+:is(.act-fold, .act-head-side > span).bad {
+  color: var(--danger);
 }
 
 /* Finished ones stand below those that work, and are quieter. */

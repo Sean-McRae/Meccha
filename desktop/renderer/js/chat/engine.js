@@ -272,7 +272,7 @@ export async function readHelpers(chat) {
   const known = new Set(chat.live.agents.map((a) => a.id));
   const saved = res.data.filter((a) => a && a.id && !known.has(a.id)).map((a) => agentOf(ofSession(chat, a, chat.sessionId)));
   if (!saved.length) return;
-  chat.live.agents = [...saved.map((a) => ({ ...a, running: false })), ...chat.live.agents];
+  chat.live.agents = [...saved.map((a) => ({ ...a, running: false, old: true })), ...chat.live.agents];
   emit('live', chat.id);
 }
 
@@ -720,11 +720,12 @@ const toolOf = (chat, id) => {
 const ofSession = (chat, agent, session = lifeOf(chat.id).session) => (agent.parent_id && agent.parent_id === session ? { ...agent, parent_id: null } : agent);
 
 /** What a helper is at, by its last line: { doing, step }. A step is a tool and what it is used on. */
-function doingOf({ what, name, now }, before) {
+function doingOf({ what, name, now, doing }, before) {
   if (what === 'tool_start') return { doing: [name, now].filter(Boolean).join(' '), step: { name: name || '', target: now || '' } };
   if (what === 'writing') return { doing: 'Writing', step: null };
   if (what === 'notice' && now) return { doing: now, step: null };
   if (what) return { doing: 'Thinking', step: null };
+  if (doing !== undefined && doing !== null && doing !== before.doing) return { doing, step: null };
   return { doing: before.doing ?? '', step: before.step ?? null };
 }
 

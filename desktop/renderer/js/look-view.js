@@ -12,7 +12,8 @@ import * as engine from './chat/engine.js';
 import { cleanOutput } from './chat/tools.js';
 import { pattern, matchesIn } from './chat/find.js';
 import { focusHome } from './ui/focus.js';
-import { factsOf, isGoing, jobWords, nowOf, tookOf } from './crew.js';
+import { factsOf, isGoing, jobWords, nowOf, targetEl, tookOf } from './crew.js';
+import { prefs } from './state.js';
 import { look, lookAway, looking, neighbours, readBefore, sayTo, subject } from './look.js';
 
 let ui = null;
@@ -49,7 +50,7 @@ function drawBar() {
   const now = !one ? { lead: here.error || (here.reads ? 'Reading what it did' : ''), target: '' } : isJob ? { lead: jobWords(one), target: '' } : nowOf(one, here.parent.workspace);
   // What it answered stands in the session itself.
   const lead = !isJob && status === 'ok' ? 'Done' : now.lead;
-  const target = status === 'error' ? '' : now.target;
+  const target = status === 'error' ? null : targetEl(now);
   if (ui.markOf !== status) {
     ui.markOf = status;
     ui.mark.className = `look-mark is-${status}`;
@@ -58,18 +59,26 @@ function drawBar() {
   setText(ui.title, one ? one.title : (here.chat && here.chat.title) || (isJob ? 'Background command' : 'Helper'));
   ui.title.classList.toggle('code', isJob);
   ui.title.title = one && isJob ? one.code : '';
-  const words = `${lead}\n${target}\n${now.mono}`;
+  const words = `${lead}\n${target ? now.target : ''}`;
   if (ui.words !== words) {
     ui.words = words;
-    ui.now.replaceChildren(h('span.look-lead', lead), target ? h('span.look-target', { class: now.mono ? 'mono' : '', dir: now.mono ? 'ltr' : 'auto' }, target) : '');
+    ui.now.replaceChildren(h('span.look-lead', lead), target || '');
   }
   drawTime(one);
-  setText(ui.facts, one ? (isJob ? '' : [one.by && `started by “${one.by}”`, ...factsOf(one)].filter(Boolean).join(' · ')) : '');
+  const facts = one && !isJob ? factsOf(one) : [];
+  if (ui.factsOf !== facts.join()) {
+    ui.factsOf = facts.join();
+    ui.facts.replaceChildren(...facts.map((fact) => h('span', fact)));
+  }
+  ui.by.classList.toggle('hidden', !(one && one.by));
+  if (one && one.by) setText(ui.byWords, one.by);
   const { before, after, index, total } = neighbours(here);
   ui.steps.classList.toggle('hidden', total < 2);
   setText(ui.place, total > 1 && index >= 0 ? `${index + 1} of ${total}` : '');
   ui.before.disabled = !before;
   ui.after.disabled = !after;
+  ui.thoughts.classList.toggle('hidden', isJob);
+  ui.thoughts.setAttribute('aria-pressed', String(prefs().showThinking && prefs().openThoughts));
   ui.stop.classList.toggle('hidden', !one || !isGoing(one));
 }
 
@@ -332,15 +341,18 @@ export function installLookView() {
     title: h('h2.look-title', { dir: 'auto' }),
     now: h('span.look-now'),
     time: h('span.look-time.tnum'),
-    facts: h('span.look-facts.truncate'),
+    facts: h('span.look-facts.tnum'),
+    byWords: h('span.truncate', { dir: 'auto' }),
+    thoughts: h('button.btn.quiet.sm', { type: 'button', 'aria-pressed': 'false', 'aria-label': 'Show thoughts', dataset: { tip: 'What it thinks, to be read without a click' }, onclick: () => runAction('thoughts.toggle') }, icon('brain', 14), h('span', 'Show thoughts')),
     place: h('span.look-place.tnum'),
     back: h('button.btn.quiet.sm', { type: 'button', dataset: { tip: 'Back to the chat', keys: 'escape' }, onclick: lookAway }, icon('arrow-left', 14), 'Chat'),
     before: iconButton('chevron-up', 'The one before', () => go(neighbours().before), 'alt+up'),
     after: iconButton('chevron-down', 'The next one', () => go(neighbours().after), 'alt+down'),
     stop: h('button.btn.sm', { type: 'button', onclick: stop }, icon('square', 12), 'Stop'),
   };
+  ui.by = h('button.look-by.hidden', { type: 'button', dataset: { tip: 'Go to the one that started it' }, onclick: () => go((subject() || {}).parent) }, h('span', 'Started by'), ui.byWords);
   ui.steps = h('div.look-steps', ui.place, ui.before, ui.after);
-  const bar = h('header.look-bar', ui.back, h('div.look-who', h('div.look-name', ui.mark, ui.title), h('div.look-state', ui.now, ui.time, ui.facts)), ui.stop, ui.steps);
+  const bar = h('header.look-bar', ui.back, h('div.look-who', h('div.look-name', ui.mark, ui.title), h('div.look-state', ui.now, ui.time, ui.by, ui.facts)), ui.thoughts, ui.stop, ui.steps);
 
   // The output of a command.
   ui.field = h('input.field', { type: 'search', placeholder: 'Find in the output', 'aria-label': 'Find in the output', spellcheck: 'false' });
@@ -402,6 +414,7 @@ export function installLookView() {
   });
 
   on('look', change);
+  on('prefs', () => looking() && drawBar());
   on('look-output', grows);
 }
 

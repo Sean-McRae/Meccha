@@ -4,6 +4,7 @@
 #look {
   flex: none;
   min-width: 0;
+  container-type: inline-size;
 }
 
 .behind {
@@ -83,31 +84,67 @@
 }
 
 .look-now {
+  display: flex;
   flex: 0 1 auto;
+  gap: 5px;
   min-width: 0;
   overflow: hidden;
   color: var(--text-2);
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.look-target {
-  margin-left: 4px;
+.look-lead {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.look-target.mono {
-  font-family: var(--mono);
-  font-size: var(--fs-micro);
-  font-variant-ligatures: none;
+.look-lead:has(+ .does-target) {
+  flex: none;
 }
 
 .look-time {
   flex: none;
 }
 
+/* Each fact is there as a whole or not at all: what has no room wraps. */
 .look-facts {
-  flex: 0 1000 auto;
+  display: flex;
+  flex: 1 1000 0;
+  flex-wrap: wrap;
+  gap: 0 10px;
   min-width: 0;
+  height: 18px;
+  overflow: hidden;
+}
+
+.look-facts > span {
+  max-width: 100%;
+  white-space: nowrap;
+}
+
+.look-by {
+  display: flex;
+  flex: 0 2 auto;
+  gap: 4px;
+  min-width: 0;
+  max-width: 220px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-2);
+  font-size: inherit;
+  line-height: inherit;
+  white-space: nowrap;
+}
+
+.look-by > .truncate {
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 3px;
+}
+
+.look-by:hover {
+  color: var(--text);
 }
 
 .look-steps {
@@ -260,9 +297,21 @@
   color: var(--text-3);
 }
 
-@media (max-width: 760px) {
+#look .btn[aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--text);
+}
+
+@container (max-width: 760px) {
+  .look-bar .btn[aria-pressed] > span {
+    display: none;
+  }
+}
+
+@container (max-width: 560px) {
   .look-place,
-  .look-facts {
+  .look-facts,
+  .look-by {
     display: none;
   }
 }

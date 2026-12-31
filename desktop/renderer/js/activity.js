@@ -711,7 +711,8 @@ export const crewWords = ({ helpers, jobs }) => [helpers && count(helpers, 'help
 /**
  * Helpers as the session knows them, with what the messages tell of those it
  * no longer lists. Each stands under the one that started it (`depth`, `by`),
- * and what still works comes first. `asks`: what waits for the person.
+ * what failed comes first, and then what still works. `asks`: what waits for
+ * the person.
  */
 export function helpersOf(live, fromMessages, asks = []) {
   const waits = new Set(asks.map((a) => a.agent_id));
@@ -735,6 +736,7 @@ export function helpersOf(live, fromMessages, asks = []) {
     status: a.running ? (a.waits === 'queued' ? 'queued' : 'running') : a.ended || (a.ok === false ? 'error' : 'ok'),
     startedAt: a.startedAt || 0,
     ms: a.durationMs || null,
+    old: !!a.old,
   }));
   if (!now.length) return fromMessages;
   const byId = new Map(now.map((a) => [a.id, a]));
@@ -766,9 +768,19 @@ export function helpersOf(live, fromMessages, asks = []) {
     }
     return busy.get(a);
   };
+  // One that failed is not lost among many: it comes first, unless that was long ago.
+  const ranks = new Map();
+  const rank = (a) => {
+    if (!ranks.has(a)) {
+      ranks.set(a, 0); // for two that name each other
+      const own = under.get(a.id) || [];
+      ranks.set(a, a.status === 'error' && !a.old ? 3 : own.some((b) => rank(b) > 1) ? 2 : isBusy(a) ? 1 : 0);
+    }
+    return ranks.get(a);
+  };
   const out = [];
   const put = (list, depth) => {
-    for (const a of [...list].sort((x, y) => isBusy(y) - isBusy(x) || (isBusy(x) ? x.startedAt - y.startedAt : y.startedAt - x.startedAt))) {
+    for (const a of [...list].sort((x, y) => rank(y) - rank(x) || (rank(x) === 1 ? x.startedAt - y.startedAt : y.startedAt - x.startedAt))) {
       if (out.includes(a)) continue;
       out.push(Object.assign(a, { depth, busy: isBusy(a) }));
       put(under.get(a.id) || [], depth + 1);

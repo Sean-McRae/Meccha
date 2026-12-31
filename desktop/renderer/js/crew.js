@@ -15,16 +15,16 @@ export const isGoing = (one) => one.status === 'running' || one.status === 'queu
 
 const firstLine = (text) => plainText(String(text || '').slice(0, 600)).split('\n').map((l) => l.trim()).find(Boolean) || '';
 
-/** What a helper does this second, or how it ended: { lead, target, mono }. */
+/** What a helper does this second, or how it ended: { lead, target, mono, path }. */
 export function nowOf(helper, root = '') {
-  const say = (lead, target = '', mono = false) => ({ lead, target, mono });
+  const say = (lead, target = '', mono = false, path = false) => ({ lead, target, mono, path });
   if (helper.asks) return say('Waiting for you');
   if (helper.status === 'queued') return say('Waiting for its turn');
   if (helper.status === 'running') {
     if (helper.waits === 'waiting') return say('Waiting for its own helpers');
     if (!helper.step) return say(helper.doing || 'Thinking');
     const step = describeStep({ type: 'tool', name: helper.step.name, input: {}, summary: helper.step.target, status: 'running' }, root);
-    return say(step.live, step.target, step.mono);
+    return say(step.live, step.target, step.mono, ['read', 'edit', 'create'].includes(step.kind));
   }
   const said = firstLine(helper.report);
   if (helper.status === 'error') return say('Failed', said);
@@ -33,8 +33,18 @@ export function nowOf(helper, root = '') {
   return say(said || 'Done');
 }
 
+/** The target of `nowOf`. The end of a path says more than its beginning. */
+export const targetEl = ({ target, mono, path }) => (target ? h('span.does-target', { class: `${mono ? 'mono' : ''}${path ? ' path' : ''}` }, h('bdi', { dir: mono ? 'ltr' : 'auto' }, target)) : null);
+
+/** "38 running, 11 done, 1 failed" */
+export function sumWords(list) {
+  const of = (...states) => list.filter((one) => states.includes(one.status)).length;
+  const failed = of('error', 'denied');
+  return { words: [[of('running', 'queued'), 'running'], [of('ok'), 'done'], [of('stopped'), 'stopped']].filter(([n]) => n).map(([n, word]) => `${n} ${word}`).join(', '), failed: failed ? `${failed} failed` : '' };
+}
+
 /** What is known of a helper beside its work, as short words. */
-export const factsOf = (helper) => [helper.type && helper.type !== 'general-purpose' ? helper.type : '', helper.model, helper.tokens ? `${tokens(helper.tokens)} tokens` : '', helper.steps ? `${helper.steps} ${helper.steps === 1 ? 'step' : 'steps'}` : ''].filter(Boolean);
+export const factsOf = (helper) => [helper.tokens ? `${tokens(helper.tokens)} tokens` : '', helper.model, helper.type && helper.type !== 'general-purpose' ? helper.type : '', helper.steps ? `${helper.steps} ${helper.steps === 1 ? 'step' : 'steps'}` : ''].filter(Boolean);
 
 /** How long it has worked, or worked. */
 export const tookOf = (one, now = Date.now()) => (isGoing(one) ? (one.startedAt ? duration(Math.max(0, now - one.startedAt)) : '') : one.ms >= 100 ? duration(one.ms) : '');
@@ -55,7 +65,10 @@ export function crewButton(cls, { tipSide = 'top' } = {}) {
       now = atWork(live);
       const text = crewWords(now);
       el.classList.toggle('hidden', !text);
-      if (text && words.textContent !== text) words.textContent = text;
+      if (text && words.textContent !== text) {
+        words.textContent = text;
+        el.setAttribute('aria-label', `${text} at work`);
+      }
       return !!text;
     },
   };
@@ -71,5 +84,8 @@ export function crewChip(current) {
   return button;
 }
 
-/** How many work for a chat that may not be the one on screen, as words. */
-export const crewOfChat = (chatId) => crewWords(atWork((state.chats[chatId] || {}).live));
+/** How many work for a chat that may not be the one on screen: { count, words, icon }. */
+export function crewOfChat(chatId) {
+  const now = atWork((state.chats[chatId] || {}).live);
+  return { count: now.helpers + now.jobs, words: crewWords(now), icon: now.helpers ? 'users' : 'square-terminal' };
+}

@@ -10,7 +10,7 @@ import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { focusComposer } from '../composer.js';
 import { looking } from '../look.js';
-import { page, segments, SUMMED_UP } from './transcript.js';
+import { page, segments, SUMMED_UP, thoughts } from './transcript.js';
 import { changesOf, describeStep, numberedLines, plural, shellResult, summarize } from './tools.js';
 import { parse } from './markdown.js';
 
@@ -151,13 +151,14 @@ function readNodes(nodes, out) {
  * the other: { say } as it is, { read } as Markdown, { say, blocks } a line of
  * closed steps.
  */
-function piecesOf(msg, { root = '', thinking = true } = {}) {
+function piecesOf(msg, { root = '', thinking = true, open = false } = {}) {
   const said = ({ text, attachments, clearer }) => [...(attachments || []).map((file) => file.name || String(file.path || '').split(/[\\/]/).pop()), text, clearer && `Also sent in clearer words: ${clearer}`].filter(Boolean).map((say) => ({ say }));
   if (msg.role === 'user') return said(msg);
   const out = msg.why ? [{ say: msg.why }] : [];
-  for (const part of segments(msg.blocks, { thinking })) {
+  for (const part of segments(msg.blocks, { thinking, open })) {
     if (part.type === 'said') out.push(...said(part.block));
     else if (part.type === 'text') out.push({ read: part.block.text });
+    else if (part.type === 'thought') out.push({ say: part.block.text.trim() });
     else if (part.type === 'summary') out.push({ say: SUMMED_UP });
     else {
       const { lead, target, where } = summarize(part.blocks, root, { count: false });
@@ -235,7 +236,7 @@ function shutSteps(view) {
   if (view.msg.role !== 'assistant') return [];
   const out = [];
   const body = view.el.querySelector('.reply-body');
-  segments(view.msg.blocks, { thinking: prefs().showThinking }).forEach((part, i) => {
+  segments(view.msg.blocks, thoughts()).forEach((part, i) => {
     const work = body && body.children[i];
     const line = part.type === 'work' && work && work.querySelector(':scope > .work-line');
     if (!line) return;
@@ -284,7 +285,7 @@ function lookAt(view) {
 function tell(msg, whole = false) {
   let it = told.get(msg);
   if (!it) {
-    const pieces = piecesOf(msg, { root: (chat || {}).workspace || '', thinking: prefs().showThinking });
+    const pieces = piecesOf(msg, { root: (chat || {}).workspace || '', ...thoughts() });
     it = { raw: pieces.map(({ say, read }) => (read === undefined ? say : read)).join('\n').replace(MARKS, ''), text: null, pieces, shut: pieces.flatMap(({ say, blocks }) => (blocks || []).map((block) => ({ block, seen: say }))) };
     told.set(msg, it);
   }

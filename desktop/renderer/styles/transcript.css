@@ -670,6 +670,46 @@
   font-size: var(--fs-small);
 }
 
+/* ── A thought that is shown open ─────────────────────────────────────── */
+
+.thought {
+  margin: var(--s3) 0;
+  padding-left: var(--s3);
+  border-left: 2px solid var(--line);
+}
+
+.thought-label {
+  padding-bottom: 3px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.thought-words {
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* While it thinks its last lines stand here, after that the first. */
+.thought.thinks > .thought-words {
+  display: flex;
+  flex-direction: column-reverse;
+  max-height: calc(var(--fs-ui) * 1.6 * 9);
+  overflow: hidden;
+}
+
+.thought.folded > .thought-words {
+  max-height: calc(var(--fs-ui) * 1.6 * 9);
+  overflow: hidden;
+  mask-image: linear-gradient(#000 60%, transparent 97%);
+}
+
+.thought > .unfold {
+  padding-inline: 0;
+}
+
 .summed-up {
   display: flex;
   flex-wrap: wrap;

@@ -17,7 +17,7 @@ import { viewEl, viewWords, followView, showWindowButton } from './chat/view.js'
 import { activityOf, activitySignature, pathInfo, duration, count, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf } from './activity.js';
 import { diffView } from './chat/diff.js';
 import { runQuietly } from './forms/run.js';
-import { factsOf, isGoing, jobWords, nowOf } from './crew.js';
+import { factsOf, isGoing, jobWords, nowOf, sumWords, targetEl } from './crew.js';
 import { looking } from './look.js';
 import { openLook } from './look-view.js';
 import { revealHidden } from './composer/ask-rules.js';
@@ -43,7 +43,7 @@ const cwd = () => (currentChat() || {}).workspace || state.activeWorkspace || ''
 
 function remembered(chat = currentChat()) {
   const id = (chat && chat.id) || '';
-  if (!memory.has(id)) memory.set(id, { open: new Set(), all: new Set(), scroll: 0 });
+  if (!memory.has(id)) memory.set(id, { open: new Set(), all: new Set(), folded: new Set(), scroll: 0 });
   return memory.get(id);
 }
 
@@ -104,7 +104,7 @@ const twoLines = (item, title, now, facts = '') => [
   mark(item.status),
   h('span.act-two',
     h('span.act-line', title, h('span.act-gap'), item.status === 'running' || !SAID[item.status] ? timeOf(item) : item.ms >= 100 ? h('span.act-time.tnum', duration(item.ms)) : null),
-    h('span.act-line.act-under', h('span.act-does', { class: item.asks ? 'warn' : item.status === 'error' ? 'bad' : '' }, now.lead, now.target ? h('span', { class: now.mono ? 'mono' : '' }, ` ${now.target}`) : null), h('span.act-gap'), facts ? h('span.act-facts', facts) : null)),
+    h('span.act-line.act-under', h('span.act-does', { class: item.asks ? 'warn' : item.status === 'error' ? 'bad' : '' }, now.lead ? h('span.does-lead', now.lead) : null, targetEl(now)), facts ? h('span.act-facts', facts) : null)),
 ];
 
 const counts = (add, del) => (add || del ? h('span.act-counts.tnum', { 'aria-label': `${add} added, ${del} removed` }, add ? h('span.add', `+${add}`) : null, del ? h('span.del', `−${del}`) : null) : null);
@@ -158,8 +158,9 @@ const KINDS = {
   agent: {
     two: true,
     look: (a) => [a.status, a.ms, a.report.length, a.session, a.depth, factsOf(a), Object.values(nowOf(a, cwd()))].join(),
-    main: (a) => twoLines(a, h('span.act-title', { dir: 'auto' }, a.title), nowOf(a, cwd()), factsOf(a).slice(0, 3).join(' · ')),
-    tip: (a) => (a.by ? `${a.title}\nStarted by “${a.by}”` : a.title),
+    main: (a) => twoLines(a, h('span.act-title', { dir: 'auto' }, a.title), nowOf(a, cwd()), factsOf(a).join(' · ')),
+    tip: (a) => [a.title, [nowOf(a, cwd()).lead, nowOf(a, cwd()).target].filter(Boolean).join(' '), a.by && `Started by “${a.by}”`, factsOf(a).join(' · ')].filter(Boolean).join('\n'),
+    folds: true,
     // One the session does not know is only told of by the chat.
     press: (a) => (a.session ? openLook('agent', a.session) : false),
     opens: (a) => !a.session,
@@ -253,7 +254,22 @@ function makeRow(kind, item) {
   if (row.kind.tool) row.tool = toolButton(null, null, () => row.kind.tool(row.item)[2]());
   row.more = toolButton('ellipsis', 'More', () => showMenu(row.more, row.kind.menu(row.item), { align: 'end' }));
   row.tools = h('div.act-tools', row.tool, row.more);
-  row.head = h('div.act-row', row.button, row.tools);
+  if (row.kind.folds) {
+    const words = h('span');
+    const fold = () => {
+      const { folded } = remembered();
+      if (!folded.delete(row.item.id)) folded.add(row.item.id);
+      draw(true);
+    };
+    row.fold = h('button.act-fold.tnum.hidden', { type: 'button', onclick: fold }, words, icon('chevron-down', 14));
+    row.fold.words = words;
+    row.button.addEventListener('keydown', (ev) => {
+      if (!row.item.under || ev.key !== (row.item.folded ? 'ArrowRight' : 'ArrowLeft')) return;
+      ev.preventDefault();
+      fold();
+    });
+  }
+  row.head = h('div.act-row', row.button, row.fold, row.tools);
   row.el = h('div.act-item', { class: row.kind.two ? 'two' : '', dataset: { id: item.id }, oncontextmenu: (ev) => rowMenu(row, ev) }, row.head);
   return row;
 }
@@ -281,6 +297,17 @@ function updateRow(row, item) {
     else row.button.removeAttribute('aria-expanded');
   }
   if (row.kind.two) row.el.style.setProperty('--depth', String(Math.min(item.depth || 0, 5)));
+  if (row.fold) {
+    const { under, folded } = item;
+    row.fold.classList.toggle('hidden', !under);
+    if (under) {
+      const failed = folded && under.filter((a) => a.status === 'error').length;
+      row.fold.setAttribute('aria-expanded', String(!folded));
+      row.fold.setAttribute('aria-label', `${count(under.length, 'helper')} started by this one`);
+      row.fold.words.textContent = !folded ? '' : failed ? `${failed} failed` : `+${under.length}`;
+      row.fold.classList.toggle('bad', !!failed);
+    }
+  }
   const at = row.kind.two && looking();
   if (at && at.id === (item.session || item.id)) row.button.setAttribute('aria-current', 'true');
   else row.button.removeAttribute('aria-current');
@@ -386,7 +413,7 @@ function fill(section, items, kindOf, noun) {
   section.el.classList.toggle('hidden', !items.length);
   const all = remembered().all.has(section.id);
   // Who works is always there.
-  const limit = Math.max(section.limit, items.filter(isBusy).length);
+  const limit = Math.max(section.limit, items.findLastIndex(isBusy) + 1);
   const visible = all ? items : items.slice(0, limit);
   const keep = new Set(visible.map((i) => i.id));
   for (const [id, row] of section.rows) {
@@ -556,6 +583,21 @@ function anchor() {
   return ui.scroll.scrollTop > 0 ? first : null;
 }
 
+/** Without what stands under a helper that was folded. */
+function unfolded(helpers) {
+  const { folded } = remembered();
+  const out = [];
+  for (let i = 0; i < helpers.length; ) {
+    const helper = helpers[i];
+    const end = helpers.findIndex((a, n) => n > i && !(a.depth > helper.depth));
+    const under = helpers.slice(i + 1, end < 0 ? helpers.length : end);
+    const shut = under.length > 0 && folded.has(helper.id);
+    out.push(Object.assign(helper, { under: under.length ? under : null, folded: shut }));
+    i += shut ? under.length + 1 : 1;
+  }
+  return out;
+}
+
 function draw(force = false) {
   clearTimeout(timer);
   timer = null;
@@ -602,11 +644,13 @@ function draw(force = false) {
   clear(files.side);
   append(files.side, [counts(a.files.reduce((n, f) => n + f.add, 0), a.files.reduce((n, f) => n + f.del, 0))]);
   fill(commands, a.commands, () => 'command', 'commands');
-  fill(agents, helpers, () => 'agent', 'helpers');
+  fill(agents, unfolded(helpers), () => 'agent', 'helpers');
+  agents.count.textContent = helpers.length || '';
   fill(sources, a.sources, (s) => s.kind, 'sources');
   for (const [section, list] of [[background, tasks], [agents, helpers]]) {
-    const going = list.filter(isLive).length;
-    section.side.textContent = going ? (going === 1 && list.length === 1 ? 'Running' : `${going} running`) : '';
+    const { words, failed } = sumWords(list);
+    clear(section.side);
+    if (list.length > 1) append(section.side, [words, words && failed ? ', ' : '', failed ? h('span.bad', failed) : '']);
   }
   for (const section of Object.values(ui.sections)) foldSection(section);
 
