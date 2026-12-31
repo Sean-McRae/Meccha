@@ -105,6 +105,14 @@ impl Ahead {
         }
     }
 
+    /// The rest of the reply is not wanted any more: what runs comes to its
+    /// end, and nothing else begins.
+    pub async fn settle(&mut self) {
+        if self.done.is_none() {
+            self.done = Some((&mut self.work).await);
+        }
+    }
+
     fn show(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             event_tx(&self.tx, event);
@@ -321,7 +329,7 @@ impl Agent {
                 let looks = whole && !hooked && only_reads(name, input, &agent.runtime.cwd) && !waits_first(name, input);
                 // One before it could not be begun, so neither can this. A
                 // message of the person's is told once, for all that wait.
-                let waits = !looks && !(at == 0 && writes_a_file(name)) && agent.message_waits();
+                let waits = !looks && agent.message_waits();
                 if end != End::On || before != at || waits || STAY.contains(&name.as_str()) {
                     waiting.clear();
                     calls.close();
@@ -351,7 +359,7 @@ impl Agent {
                 waiting.pop_front();
                 agent.note_begun(reply);
                 alone = !looks;
-                running.push(async move { (at, agent.run_calls(tx, &call, at == 0, true).await) });
+                running.push(async move { (at, agent.run_calls(tx, &call, true).await) });
             }
             if running.is_empty() && !open {
                 break;

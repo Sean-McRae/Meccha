@@ -405,3 +405,133 @@ async fn steps_that_have_to_be_asked_for_wait_for_the_whole_list() {
     whole(&agent.messages);
     assert_eq!((asked.lock().unwrap().len(), log_of(dir.path())), (1, String::new()));
 }
+
+/// Answers with `first` and has the person write `words` once `ready`; what is
+/// asked after that is answered with "Done.". Every request of the work, and
+/// how long the words took to be on their way to the model.
+async fn told_meanwhile(agent: &mut Agent, server: &MockServer, first: Reply, words: &str, ready: impl Fn() -> bool) -> (TurnResult, Vec<Value>, Duration) {
+    type Seen = Vec<(std::time::Instant, Value)>;
+    let seen: Arc<std::sync::Mutex<Seen>> = Default::default();
+    let (asked, first) = (seen.clone(), std::sync::Mutex::new(Some(first)));
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        if body.get("tools").is_none() {
+            return Some(Reply::Text("{}".into()));
+        }
+        asked.lock().unwrap().push((std::time::Instant::now(), body.clone()));
+        Some(first.lock().unwrap().take().unwrap_or_else(|| Reply::Text("Done.".into())))
+    }));
+    let id = agent.session_id.clone();
+    let writes = async {
+        until(|| !seen.lock().unwrap().is_empty() && ready()).await;
+        let at = std::time::Instant::now();
+        crate::agent_control::steer(&id, words);
+        at
+    };
+    let (result, at) = tokio::time::timeout(LONG, async { tokio::join!(agent.run_turn("do it", &None), writes) }).await.expect("the reply never ends by itself");
+    let seen = seen.lock().unwrap();
+    let took = seen[1].0.duration_since(at);
+    println!("from the words to the request that has them: {took:?}");
+    (result, seen.iter().map(|(_, body)| body.clone()).collect(), took)
+}
+
+/// The words are in the second request, behind all that was in the first.
+fn goes_on(bodies: &[Value], words: &str) -> String {
+    let messages = |body: &Value| body["messages"].as_array().unwrap().clone();
+    let (first, second) = (messages(&bodies[0]), messages(&bodies[1]));
+    assert!(second.len() >= first.len(), "{second:?}");
+    let text = second[first.len() - 1..].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    assert!(text.contains(words), "{text}");
+    text
+}
+
+#[tokio::test]
+async fn words_end_a_thought_at_once_and_it_is_handed_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    save(&mut agent, dir.path());
+    let first = never_ends(vec![head(), thinks("The box is red. Now its lid")]);
+    let (result, bodies, took) = told_meanwhile(&mut agent, &server, first, "make it blue", || true).await;
+    let text = goes_on(&bodies, "make it blue");
+    // Either nothing had come of it yet, or what had is there.
+    assert!(text.contains("The box is red. Now its lid") || !text.contains(BROKEN_OFF_OPEN), "{text}");
+    assert!(result.result.contains("Done.") && took < Duration::from_secs(5), "{took:?} {result:?}");
+}
+
+#[tokio::test]
+async fn the_text_written_so_far_stays_and_the_work_goes_on_after_a_remark() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    save(&mut agent, dir.path());
+    let streamed = agent.streamed_reply.clone();
+    let (_, bodies, _) = told_meanwhile(&mut agent, &server, never_ends(vec![head(), says(0, "The first half")]), "nice", || !streamed.lock().unwrap().is_empty()).await;
+    let at = agent.messages.iter().position(|m| m.role == "assistant").unwrap();
+    assert_eq!(agent.messages[at].text(), "The first half");
+    assert!(agent.messages[at + 1].text().starts_with(BROKEN_OFF_OPEN) && agent.messages[at + 2].text().contains("nice"), "{:?}", agent.messages);
+    // A word in between is not the end of what was being done.
+    assert!(bodies.len() == 3 && bodies[2]["messages"].to_string().contains(GO_ON_OPEN), "{}", bodies.len());
+}
+
+#[tokio::test]
+async fn what_ran_is_not_done_again_and_a_half_written_file_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    save(&mut agent, dir.path());
+    let page = dir.path().join("page.html");
+    let content = "<p>A line of the page.</p>\n".repeat(200);
+    let raw = json!({"file_path": page, "content": content}).to_string();
+    let half = event(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "w", "name": "Write", "input": {}}}))
+        + &event(json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": raw[..raw.len() - 500]}}));
+    let first = never_ends(vec![head(), calls(0, "a", "Bash", notes("one")), half]);
+    let results = agent.finished_results.clone();
+    let (_, bodies, _) = told_meanwhile(&mut agent, &server, first, "a list instead", || !results.lock().unwrap().is_empty()).await;
+    let text = goes_on(&bodies, "a list instead");
+    whole(&agent.messages);
+    assert_eq!(log_of(dir.path()), "one\n", "it ran once");
+    assert!(result_of(&agent.messages, "a").contains("did-one") && !page.exists());
+    assert!(!text.contains("\"id\":\"w\"") && text.contains("Written, but not begun"), "{text}");
+    let kept: Vec<_> = walkdir(&agent.session_dir.join("not-begun")).into_iter().filter(|p| p.ends_with("page.html")).collect();
+    let kept = std::fs::read_to_string(kept.first().expect("the text is kept")).unwrap();
+    assert!(content.starts_with(&kept) && kept.lines().count() > 150, "{}", kept.len());
+}
+
+fn walkdir(dir: &Path) -> Vec<PathBuf> {
+    let inner = |p: PathBuf| if p.is_dir() { walkdir(&p) } else { vec![p] };
+    std::fs::read_dir(dir).into_iter().flatten().flatten().flat_map(|e| inner(e.path())).collect()
+}
+
+/// What a server with one place for a prompt has read stays read: the words
+/// go out behind it once it is through.
+#[tokio::test]
+async fn one_place_reads_to_its_end_before_the_words_go_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    save(&mut agent, dir.path());
+    agent.runtime.provider.reach.in_line.store(true, Ordering::SeqCst);
+    let reads = Duration::from_millis(700);
+    let first = Reply::Paced { open: Some(Duration::ZERO), pieces: vec![(reads, head() + &thinks("Well"))] };
+    let (_, bodies, took) = told_meanwhile(&mut agent, &server, first, "make it blue", || true).await;
+    let text = goes_on(&bodies, "make it blue");
+    assert!(text.contains("<thought>\\nWell") && took >= reads / 2, "{took:?} {text}");
+}
+
+#[tokio::test]
+async fn nobody_is_asked_about_a_step_planned_without_their_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 200_000);
+    save(&mut agent, dir.path());
+    agent.permissions.set_mode(PermissionMode::Default);
+    agent.interactive = true;
+    let asked: Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+    agent.prompter = Arc::new(Asked(asked.clone()));
+    let begun = agent.begun.clone();
+    let first = never_ends(vec![head(), says(0, "Now."), calls(1, "a", "Bash", notes("one"))]);
+    told_meanwhile(&mut agent, &server, first, "wait", || !begun.lock().unwrap().is_empty()).await;
+    whole(&agent.messages);
+    assert!(asked.lock().unwrap().is_empty() && log_of(dir.path()).is_empty());
+    assert!(result_of(&agent.messages, "a").starts_with(HELD_BACK));
+}

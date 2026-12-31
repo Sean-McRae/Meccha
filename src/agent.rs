@@ -520,6 +520,9 @@ pub fn cut_off_note(max_tokens: u32) -> String {
 /// Said to a model whose reply reached the output limit.
 pub const CUT_OFF_OPEN: &str = "<reply_cut_off>";
 
+/// Said of a reply that ended because the person wrote ([`broken_off`]).
+pub const BROKEN_OFF_OPEN: &str = "<reply_broken_off>";
+
 /// Said when a helper reports after the answer was given.
 pub const REPORT_OPEN: &str = "<report_after_answer>";
 
@@ -700,7 +703,7 @@ fn no_such_agent(agents: &std::collections::BTreeMap<String, crate::context::Age
 }
 
 /// The result of a call that a message of the person's came before.
-const HELD_BACK: &str = "Not run, nothing was changed by it: the person sent a message before this call began. It follows. Go on as it says, and make this call again only if it still fits.";
+pub(crate) const HELD_BACK: &str = "Not run, nothing was changed by it: the person sent a message before this call began. It follows. Go on as it says, and make this call again only if it still fits.";
 
 /// The questions beside the answer go first: a server that takes one call at
 /// a time does the answer after them. The answer follows as soon as they are
@@ -780,12 +783,28 @@ struct Standing {
     stuck: std::sync::atomic::AtomicBool,
     /// More than a thought has arrived.
     spoke: std::sync::atomic::AtomicBool,
+    /// Told when something arrives.
+    arrives: tokio::sync::Notify,
 }
 
 impl Standing {
     fn set(&self, begun: bool, stuck: bool) {
         self.begun.store(begun, std::sync::atomic::Ordering::SeqCst);
         self.stuck.store(stuck, std::sync::atomic::Ordering::SeqCst);
+        if begun {
+            self.arrives.notify_waiters();
+        }
+    }
+
+    /// Until something of the reply has arrived.
+    async fn begins(&self) {
+        loop {
+            let arrives = self.arrives.notified();
+            if self.begun.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            arrives.await;
+        }
     }
 
     /// Until the person typed a command worth dropping the call for: one that
@@ -927,10 +946,6 @@ fn waits_first(name: &str, input: &Value) -> bool {
         "BashOutput" => input.get("wait").and_then(Value::as_u64).unwrap_or(0) > 0,
         _ => false,
     }
-}
-
-fn writes_a_file(name: &str) -> bool {
-    matches!(name, "Write" | "Edit" | "MultiEdit" | "SymbolEdit")
 }
 
 /// How many of the calls at the front of `calls` run at once. Neighbours that
@@ -2885,7 +2900,16 @@ impl Agent {
                 // written waits until the reply can be read.
                 let straight = self.hands.as_ref().map(|hands| hands.tx.clone());
                 if let Some(hands) = &self.hands {
-                    hands.reply_is_shown().await;
+                    tokio::select! {
+                        biased;
+                        _ = hands.reply_is_shown() => {}
+                        _ = written_to(&self.session_id, self.depth == 0, || self.message_waits()) => {}
+                    }
+                    // Nobody is asked about a step that was planned without
+                    // what they have just said.
+                    if self.message_waits() {
+                        return call(Some(ToolOutcome::err(HELD_BACK)), input, pre_context);
+                    }
                 }
                 let tx = straight.as_ref().unwrap_or(tx);
                 let notification = self
@@ -3761,7 +3785,7 @@ impl Agent {
         match end {
             ahead::End::On if rest.is_empty() => {}
             ahead::End::On => {
-                let (more, ended) = self.run_calls(tx, &rest, done.ran.is_empty(), false).await;
+                let (more, ended) = self.run_calls(tx, &rest, false).await;
                 results.extend(more);
                 end = ended;
             }
@@ -3775,13 +3799,12 @@ impl Agent {
         (self.after_tool_batch(tx, results).await, false)
     }
 
-    /// Run these calls of a reply, `first` when none came before them. With
-    /// `log` every result goes to the log as it comes, else all but the last.
+    /// Run these calls of a reply. With `log` every result goes to the log as
+    /// it comes, else all but the last.
     async fn run_calls(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         tool_uses: &[(String, String, Value)],
-        first: bool,
         log: bool,
     ) -> (Vec<Block>, ahead::End) {
         let ctx = ToolContext { long_goes_on: true, steps: self.hands.as_ref().and_then(ahead::Hands::steps), ..self.tool_context() };
@@ -3791,14 +3814,12 @@ impl Agent {
             let (group, after) = rest.split_at(runs_together(rest, &self.runtime.cwd));
             // The person said something these calls were written without.
             // Looking goes on; what changes something waits until the model
-            // has read it. A file written first is the exception: dear to
-            // write again, and it can be taken back.
-            let written = first && rest.len() == tool_uses.len() && writes_a_file(&group[0].1);
+            // has read it. A long text it wrote for that is kept in a file.
             let looks = group.iter().all(|(_, name, input)| only_reads(name, input, &self.runtime.cwd));
-            if !written && !looks && self.message_waits() {
+            if !looks && self.message_waits() {
                 let (count, them) = (rest.len(), if rest.len() == 1 { "it was" } else { "they were" });
                 self.emit_tx(tx, AgentEvent::Notice(format!("Your message goes first: {} held back, {them} planned without it", crate::interactive::pluralize(count, "step"))));
-                result_blocks.extend(rest.iter().map(|(id, name, input)| Block::ToolResult { tool_use_id: id.clone(), content: self.not_run(HELD_BACK, name, input), is_error: true }));
+                result_blocks.extend(rest.iter().map(|(id, name, input)| Block::ToolResult { tool_use_id: id.clone(), content: self.held_back(name, input), is_error: true }));
                 break;
             }
             // One dialog at a time, then the calls they cover. The result of
@@ -4641,6 +4662,7 @@ impl Agent {
             let streamed = self.streamed_reply.clone();
             let kept = self.history_log().filter(|_| self.unsaved.is_none()).map(crate::sessions::ReplyLog::start);
             let kept_before = kept.clone();
+            let unsaid = Arc::new(std::sync::Mutex::new(broken_off::Unsaid::default()));
             let offered: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
             // After the last word there are no more steps.
             let (whole_call, calls_so_far) = unbounded_channel();
@@ -4648,6 +4670,7 @@ impl Agent {
             let announced = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
             let announce = announced.clone();
             let main = self.depth == 0;
+            let hears = unsaid.clone();
             let on_delta = move |delta: Delta| match delta {
                 Delta::Reading(read, of) if main => event_tx(&tx_for_delta, AgentEvent::Reading(Some((read, of)))),
                 Delta::Reading(..) => {}
@@ -4675,6 +4698,7 @@ impl Agent {
                     }
                 }
                 Delta::ToolInput(chars) => event_tx(&tx_for_delta, AgentEvent::ToolInputDelta(chars)),
+                Delta::Arguments(..) => {}
                 Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
             };
             let standing = Arc::new(Standing::default());
@@ -4688,6 +4712,7 @@ impl Agent {
                     if !matches!(delta, Delta::Thinking(_)) {
                         standing.spoke.store(true, Ordering::SeqCst);
                     }
+                    hears.lock().unwrap().hears(&delta);
                     on_delta(delta)
                 }
             };
@@ -4695,12 +4720,14 @@ impl Agent {
             let standing_now = standing.clone();
             let filter_for_retry = markup_filter.clone();
             let streamed_before = self.streamed_reply.clone();
+            let unsaid_before = unsaid.clone();
             let on_retry = move |retry: crate::provider::RetryStatus| {
                 standing_now.set(false, true);
                 crate::input::look_again();
                 if retry.discarded_partial {
                     filter_for_retry.lock().unwrap().reset();
                     streamed_before.lock().unwrap().clear();
+                    *unsaid_before.lock().unwrap() = Default::default();
                     if let Some(kept) = &kept_before {
                         kept.lock().unwrap().restart();
                     }
@@ -4711,9 +4738,6 @@ impl Agent {
             if turns == 0 && main {
                 event_tx(tx, AgentEvent::Reading(None));
             }
-            // Messages the user sends mid-turn never cut a response or a tool
-            // short: they wait (shown as queued) and reach the model before
-            // its next step.
             // Between two steps the next result says more than more thought.
             let after_a_result = self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
             let effort = if only_thought.0 > 0 { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
@@ -4726,10 +4750,11 @@ impl Agent {
                     None => self.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await,
                 }
             };
+            let mut they_wrote = false;
             let response = {
-                let (over, way) = (self.state.clock.work_over(), standing.makes_way(self.with_person()));
+                let (over, way, words) = (self.state.clock.work_over(), standing.makes_way(self.with_person()), self.words_come(&standing));
                 let sent = tokio::task::yield_now();
-                tokio::pin!(ask, over, way, sent);
+                tokio::pin!(ask, over, way, words, sent);
                 let mut measured = false;
                 loop {
                     tokio::select! {
@@ -4739,6 +4764,12 @@ impl Agent {
                         _ = &mut over, if !time_up => break None,
                         // Asked again when the command is done.
                         _ = &mut way => break None,
+                        // What the person says goes before what was planned
+                        // without it.
+                        _ = &mut words, if !time_up => {
+                            they_wrote = true;
+                            break None;
+                        }
                         // Once the request is on its way.
                         _ = &mut sent, if !measured => {
                             measured = true;
@@ -4764,6 +4795,18 @@ impl Agent {
             // No more calls come.
             drop(on_delta);
             let Some(response) = response.filter(|r| r.is_ok() || self.begun.lock().unwrap().is_empty()) else {
+                if they_wrote {
+                    if let Some(ahead) = ahead.as_mut() {
+                        ahead.settle().await;
+                    }
+                    let held = markup_filter.lock().unwrap().finish();
+                    let unsaid = std::mem::take(&mut *unsaid.lock().unwrap());
+                    // The answer to them is not the end of work that had begun.
+                    let (came, ran) = self.break_off(tx, ahead.take(), unsaid, &held);
+                    came_between |= came || turns > 0;
+                    turns += usize::from(ran);
+                    continue;
+                }
                 if self.keep_begun(tx, ahead.take(), "Not finished: the reply this call belongs to was cut off here.") {
                     turns += 1;
                 }
@@ -7780,6 +7823,7 @@ mod quiet;
 mod live_state;
 mod loaded_tools;
 mod ahead;
+mod broken_off;
 mod steer_reading;
 mod warming;
 #[cfg(test)]

@@ -175,8 +175,8 @@ pub fn look_after(ctx: &ToolContext, task: &BackgroundTask, reads: bool, began: 
     });
 }
 
-/// Do `work`, and once it takes long, let it go on in the background: its
-/// result then comes as a notice. `make` gets the place where it says how far
+/// Do `work`, and once it takes long, or the person writes meanwhile, let it
+/// go on in the background: its result then comes as a notice. `make` gets the place where it says how far
 /// it is. Only for a call of the model's own; others wait for the end.
 pub async fn unless_long<F>(ctx: &ToolContext, what: &str, make: impl FnOnce(Arc<Going>) -> F) -> ToolOutcome
 where
@@ -190,8 +190,11 @@ where
     let (began, since) = (Instant::now(), SystemTime::now());
     // Dropped (an interrupt), the work stops with the call.
     let mut work: std::pin::Pin<Box<F>> = Box::pin(work);
-    if let Ok(done) = tokio::time::timeout(patience(ctx, None), &mut work).await {
-        return done;
+    tokio::select! {
+        biased;
+        done = &mut work => return done,
+        _ = tokio::time::sleep(patience(ctx, None)) => {}
+        _ = crate::agent::person_wrote(ctx) => {}
     }
     let Ok((id, output_path)) = new_task(ctx) else { return work.await };
     let _ = std::fs::write(&output_path, "");

@@ -797,7 +797,17 @@ never a guess.
   as `Exact details from the original: …`.
 - Whatever is typed while an agent works (steers, queued messages, `/quick`
   requests, messages to a sleeping daemon mission) is delivered as typed,
-  at the next step, with no model call in between. A loosely worded steer is
+  with no model call in between. A steer is not kept for the next step
+  (`agent/broken_off.rs`): calls that change something hold, a running
+  command goes on in the background, and the reply that is being written ends
+  there. The next request has the same beginning, then the text the person saw,
+  the calls that ran with their results, and in `<reply_broken_off>` the
+  thought so far and what was written of a call; a long text of such a call
+  lies in a file under `not-begun/` of the session, to be copied and not
+  written again. No list of words decides what a message means and no second
+  call judges it: the model does, with everything it had. A thought is lost
+  where the server does not show it. A server that holds one prompt first
+  reads to the first word: what it has read then stays. A loosely worded steer is
   also put in precise terms (`agent/steer_reading.rs`), beside the work: the
   rewording starts when Enter is pressed, goes along if it is there at
   delivery, joins before a later model call of the turn if it comes later,
