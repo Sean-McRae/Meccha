@@ -10,7 +10,7 @@ const path = require('node:path');
 const ANSWERS = require('./mock-answers.js');
 
 const arg = (name) => (process.argv.find((a) => a.startsWith(`--${name}=`)) || '').slice(name.length + 3);
-const scene = JSON.parse(Buffer.from(arg('scene') || 'e30=', 'base64').toString('utf8'));
+const scene = arg('scene') ? JSON.parse(fs.readFileSync(arg('scene'), 'utf8')) : {};
 const platform = arg('mock-platform') || process.platform;
 const state = scene.state === undefined ? null : scene.state;
 
@@ -29,6 +29,29 @@ const on = (name) => (cb) => {
   return () => listeners[name].delete(cb);
 };
 const fire = (name, payload) => (listeners[name] || []).forEach((cb) => cb(payload));
+
+/** A made-up window for a path, another one for each. */
+function shot(file) {
+  const n = [...String(file)].reduce((sum, c) => (sum * 31 + c.charCodeAt(0)) % 9973, 7);
+  const tint = `hsl(${(n * 47) % 360} 32% 46%)`;
+  const rows = Array.from({ length: 9 }, (_, i) => `<rect x="430" y="${250 + i * 66}" width="${300 + ((n * (i + 3) * 37) % 620)}" height="20" rx="6" fill="#c3ccd3"/><rect x="1180" y="${250 + i * 66}" width="${60 + ((n * (i + 2) * 13) % 120)}" height="20" rx="6" fill="#d9dfe4"/>`).join('');
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900"><rect width="1440" height="900" fill="#fff"/><rect width="1440" height="64" fill="#eceff1"/><rect y="64" width="340" height="836" fill="#f5f6f7"/><rect x="24" y="18" width="190" height="28" rx="8" fill="${tint}"/>${[0, 1, 2, 3, 4].map((i) => `<rect x="36" y="${110 + i * 56}" width="${150 + ((n * (i + 1) * 29) % 120)}" height="18" rx="6" fill="${i === n % 5 ? tint : '#cfd6db'}"/>`).join('')}<text x="430" y="170" font-family="sans-serif" font-size="44" font-weight="600" fill="#2b3338">Bookings ${1200 + (n % 700)}</text>${rows}<rect x="1210" y="800" width="180" height="52" rx="10" fill="${tint}"/><text x="1300" y="834" font-family="sans-serif" font-size="24" fill="#fff" text-anchor="middle">Save</text></svg>`;
+}
+
+const pngs = new Map();
+async function drawn(svg) {
+  if (!pngs.has(svg)) {
+    const img = new Image();
+    img.src = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+    await img.decode();
+    const canvas = Object.assign(document.createElement('canvas'), { width: img.naturalWidth, height: img.naturalHeight });
+    canvas.getContext('2d').drawImage(img, 0, 0);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+    pngs.set(svg, new Uint8Array(await blob.arrayBuffer()));
+  }
+  return pngs.get(svg);
+}
+const told = []; // what was opened, copied and read, for the scenes that ask
 const later = (value, ms = 20) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
 const answer = (name, value) => async () => later(scene.answers && name in scene.answers ? scene.answers[name] : value);
 let provider = (scene.answers && scene.answers.providerGet) || { ok: true, configured: true, protocol: 'anthropic', baseUrl: 'https://models.example.com/v1', model: 'sonata-large', smallModel: 'sonata-mini', auth: 'x-api-key', hasKey: true, keyEnv: 'EXAMPLE_API_KEY', configPath: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\config.json' };
@@ -97,6 +120,7 @@ async function play(chat, message) {
   const denials = [];
   let error = null;
   let account = null;
+  let restsOn = null;
   let given = '';
   for (const step of script) {
     if (run.stopped) break;
@@ -140,6 +164,7 @@ async function play(chat, message) {
     if (step.stderr) fire('live:stderr', { chat, run: c.run, line: step.stderr });
     if (step.fail) error = step.fail;
     if (step.account) account = step.account;
+    if (step.rests_on) restsOn = step.rests_on;
     // What the person said meanwhile goes in between two steps.
     const steers = c.waiting.filter((m) => m.when !== 'next');
     if (steers.length && !run.stopped) {
@@ -150,7 +175,7 @@ async function play(chat, message) {
   }
   if (!chats.has(chat)) return; // closed meanwhile
   c.turn = null;
-  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials, ...(account ? { account } : {}) });
+  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials, ...(account ? { account } : {}), ...(restsOn ? { rests_on: restsOn } : {}) });
   const next = c.waiting.shift();
   if (next) {
     queue$(chat);
@@ -158,6 +183,7 @@ async function play(chat, message) {
   }
 }
 
+const watched = new Map(); // what somebody looks at
 const given = (name) => scene.answers && name in scene.answers;
 const COMMANDS = [
   { name: 'memory', description: 'What Meccha remembers here', kind: 'command' },
@@ -266,10 +292,44 @@ const live = {
     }
     return { ok: true };
   },
-  liveGet: async ({ chat, what }) => {
+  liveGet: async ({ chat, what, before }) => {
     if (given(`get:${what}`)) return later(scene.answers[`get:${what}`]);
-    const data = { commands: COMMANDS, models: [{ id: 'sonata-large' }, { id: 'sonata-mini' }], state: (chats.get(chat) || {}).state, agent: { prompt: 'Find every place that reads a date.', entries: [{ kind: 'tool', name: 'Grep', text: 'parseDate', input: { pattern: 'parseDate' } }, { kind: 'tool_result', name: 'Grep', text: 'src/dates.ts:12' }], report: 'Two places read dates.' } }[what];
+    if (what === 'output' && scene.earlier) return later({ ok: true, data: { text: scene.earlier.slice(0, before), from: 0, to: before, size: before } });
+    const data = { commands: COMMANDS, models: [{ id: 'sonata-large' }, { id: 'sonata-mini' }], state: (chats.get(chat) || {}).state }[what];
     return later(data ? { ok: true, data } : { ok: false, error: 'Nothing is running in this chat.' });
+  },
+  // A helper's session and a command's output, as the scene has them: all of
+  // it at first, and then what still comes.
+  liveWatch: async ({ chat, agent, task, on: wanted }) => {
+    const key = `${chat} ${agent || task}`;
+    watched.delete(key);
+    if (wanted === false) return { ok: true };
+    if (!chats.has(chat)) return { ok: false, error: 'Nothing is running in this chat.' };
+    const look = {};
+    watched.set(key, look);
+    const mine = () => watched.get(key) === look && chats.has(chat);
+    const { then = [], every = 400, ...first } = ((agent ? scene.helpers : scene.outputs) || {})[agent || task] || {};
+    (async () => {
+      await wait(60 / speed);
+      if (!mine()) return;
+      if (agent) say(chat, { type: 'helper', agent_id: agent, ...(first.messages ? { whole: first } : { whole: null, error: `there is no helper ${agent}` }) });
+      else {
+        const { text = '', from = 0, status = 'running' } = first;
+        say(chat, { type: 'job', task_id: task, text, from, to: from + text.length, size: from + text.length, status });
+      }
+      let to = (first.from || 0) + (first.text || '').length;
+      for (const next of then) {
+        await wait((next.wait ?? every) / speed);
+        if (!mine()) return;
+        if (agent) say(chat, { type: 'helper', agent_id: agent, event: next.event || next });
+        else say(chat, { type: 'job', task_id: task, text: next.text, from: to, to: (to += next.text.length), size: to, status: next.status || 'running' });
+      }
+    })();
+    return { ok: true };
+  },
+  liveTell: async ({ chat, agent, text }) => {
+    setTimeout(() => say(chat, { type: 'helper', agent_id: agent, event: { type: 'user', message: { role: 'user', content: [{ type: 'text', text }], said: text, steer: true } } }), (scene.reads || 900) / speed);
+    return { ok: true };
   },
   liveShowWindow: answer('liveShowWindow', { ok: true }),
   liveStopTask: async ({ chat, id }) => {
@@ -350,7 +410,16 @@ contextBridge.exposeInMainWorld('meccha', {
     return later({ ok: true, files: all.filter((f) => f.toLowerCase().includes(query.toLowerCase())).map((rel) => ({ rel, path: `C:\\code\\atlas\\${rel.replace(/\//g, '\\')}`, kind: 'file' })) });
   },
   thumbnail: answer('thumbnail', { ok: true, dataUrl: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="96" height="72"><rect width="96" height="72" fill="%23c9b8a0"/><path d="M0 72l30-34 20 20 14-12 32 26z" fill="%236f7f6a"/><circle cx="72" cy="20" r="8" fill="%23f3e6c8"/></svg>' }),
-  openFile: answer('openFile', { ok: true }),
+  // `answers.pictures`: SVG by path; what is not there is drawn from its name, null is gone.
+  picture: async ({ path: file }) => {
+    told.push(`read ${file}`);
+    const svg = ((scene.answers && scene.answers.pictures) || {})[file];
+    return svg === null ? { ok: false, error: 'This picture is no longer there.' } : { ok: true, type: 'image/png', bytes: await drawn(svg || shot(scene.answers && scene.answers.same ? 'the same' : file)) };
+  },
+  webPage: async ({ path: file }) => { const parts = ((scene.answers || {}).pages || {})[file]; return parts ? { ok: true, page: { parts } } : { ok: false, error: 'The text of this page is no longer there.' }; },
+  copyPicture: async ({ path: file }) => { told.push(`copy ${file}`); return { ok: true }; },
+  told: () => told,
+  openFile: async ({ path: file }) => { told.push(`open ${file}`); return answer('openFile', { ok: true })(); },
   showItem: answer('showItem', true),
   gitInfo: answer('gitInfo', { ok: true, repo: true, branch: 'fix/import-dates', changed: 3 }),
 
@@ -457,6 +526,7 @@ contextBridge.exposeInMainWorld('meccha', {
 
 contextBridge.exposeInMainWorld('mock', {
   fire: (name, payload) => fire(name, payload),
+  say: (chat, ...lines) => say(chat, ...lines),
   read: (file) => fs.readFileSync(path.resolve(file), 'utf8'),
   /** Answers too large to travel with the scene. */
   /** What happens in voice mode; { message, text } begins a turn with it as well. */

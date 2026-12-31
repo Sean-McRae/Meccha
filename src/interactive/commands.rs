@@ -331,7 +331,8 @@ async fn memory_subcommand(agent: &mut Agent, line: &str, args: &str, verbose: b
         "graph" => memory_entries::show(agent, rest, color),
         "brain" => memory_entries::brain_act(agent, rest, color),
         "sort" => memory_entries::sort(agent, color).await,
-        act @ ("add" | "read" | "forget" | "reach" | "move" | "change" | "link" | "unlink" | "join" | "keep" | "undo") => memory_entries::act(agent, act, rest, color),
+        "tidy" => memory_entries::tidy(agent, color).await,
+        act @ ("add" | "read" | "forget" | "reach" | "move" | "change" | "link" | "unlink" | "join" | "apart" | "keep" | "undo") => memory_entries::act(agent, act, rest, color),
         "index" | "view" => {
             let limits = agent.runtime.loaded.settings.memory.limits();
             let now = chrono::Utc::now();

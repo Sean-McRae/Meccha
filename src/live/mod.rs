@@ -23,6 +23,7 @@ pub(crate) mod state;
 mod talk;
 pub(crate) mod view;
 pub(crate) mod waiting;
+pub(crate) mod web;
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};

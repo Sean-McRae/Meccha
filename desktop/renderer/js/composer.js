@@ -3,12 +3,13 @@
 import * as engine from './chat/engine.js';
 import { afterAnswer } from './chat/working.js';
 import { state, currentChat, prefs, setPref, baseName } from './state.js';
-import { on } from './bus.js';
+import { on, emit } from './bus.js';
 import { action, runAction } from './actions.js';
 import { $, h } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { IS_MAC, keyParts } from './ui/keys.js';
 import { menuIsOpen } from './ui/menu.js';
+import { dialogIsOpen } from './ui/dialog.js';
 import { toast } from './ui/toast.js';
 import { voice, startVoice, stopVoice, cancelVoice, setVoiceBox } from './voice.js';
 import { draftKey, homeKey, moveDraft, readDraft, writeDraft } from './composer/drafts.js';
@@ -30,6 +31,8 @@ import { goToId } from './chat-actions.js';
 import { createContextRing } from './composer/context-ring.js';
 import { modeChip, modelChip, nextMode } from './composer/pickers.js';
 import { autonomyChip } from './autonomy.js';
+import { crewChip } from './crew.js';
+import { looking } from './look.js';
 import { openEarlier } from './composer/earlier.js';
 import { createListening, createMic, createVoiceCard } from './composer/voice-view.js';
 import { talkButton, talkSign } from './talk-view.js';
@@ -50,7 +53,8 @@ function toEnd() {
 }
 
 export function focusComposer() {
-  if (input) input.focus();
+  if (looking()) emit('look', 'focus'); // the box is not there: what is looked at has a line of its own
+  else if (input) input.focus();
 }
 
 /** Change a piece of the text the way typing does, so Ctrl+Z takes it back. */
@@ -328,7 +332,7 @@ export function installComposer() {
   const queue = createQueue({ edit: (text, attachments) => fillComposer(text, attachments.length || files.list().length ? attachments : null) });
   const buttons = sendButtons();
   const attach = h('button.icon-btn', { type: 'button', dataset: { tip: 'Attach files or pictures', tipSide: 'top' }, onclick: () => runAction('composer.attach') }, icon('paperclip'));
-  const tools = h('div.composer-tools', attach, mode.el, autonomy.el, h('span.grow'), editor.button, createContextRing().el, model.el, mic.el, talkButton(), ...buttons.nodes);
+  const tools = h('div.composer-tools', attach, mode.el, autonomy.el, crewChip(currentChat).el, h('span.grow'), editor.button, createContextRing().el, model.el, mic.el, talkButton(), ...buttons.nodes);
   // What the first sign makes of the line: a command, the shell, a lesson.
   const lineMark = h('span.line-mark');
   const lineText = h('span.line-text.truncate');
@@ -445,7 +449,7 @@ export function installComposer() {
     'keydown',
     (ev) => {
       if (ev.key !== 'Escape' || ev.isComposing || !voice.active) return;
-      if (menuIsOpen() || mention.isOpen() || document.querySelector('dialog[open]')) return;
+      if (menuIsOpen() || mention.isOpen() || dialogIsOpen()) return;
       ev.preventDefault();
       ev.stopPropagation();
       cancelVoice();
@@ -453,7 +457,7 @@ export function installComposer() {
     true
   );
   document.addEventListener('keydown', (ev) => {
-    if (ev.defaultPrevented || ev.isComposing || menuIsOpen() || document.querySelector('dialog[open]')) return;
+    if (ev.defaultPrevented || ev.isComposing || menuIsOpen() || dialogIsOpen()) return;
     // While it works on this computer, Esc anywhere in this window ends it.
     // Only what lies open above the page, or a field that is typed in, closes first.
     if (ev.key === 'Escape' && controlOf(currentChat()) && !document.documentElement.hasAttribute('data-sidebar-over') && !(ev.target instanceof Element && ev.target.closest('input, textarea'))) {
@@ -485,7 +489,7 @@ export function installComposer() {
   document.addEventListener('keydown', (ev) => (pasteAsIs = ev.shiftKey), true);
   document.addEventListener('pointerdown', () => (pasteAsIs = false), true);
   document.addEventListener('paste', (ev) => {
-    if (voice.active || document.querySelector('dialog[open]')) return;
+    if (voice.active || looking() || dialogIsOpen()) return;
     const target = ev.target instanceof Element ? ev.target : null;
     if (target && target !== input && target.closest('input, textarea, [contenteditable="true"]')) return;
     const data = ev.clipboardData;
@@ -514,6 +518,7 @@ export function installComposer() {
     }
   });
   installDrop($('chat-view'), (data) => {
+    if (looking()) return;
     files.addTransfer(data);
     focusComposer();
   });

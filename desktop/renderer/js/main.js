@@ -17,6 +17,8 @@ import { installHome } from './home.js';
 import { installAutonomy } from './autonomy.js';
 import { installComposer, focusComposer } from './composer.js';
 import { installPanel } from './panel.js';
+import { installLook } from './look.js';
+import { installLookView } from './look-view.js';
 import { installForms } from './forms/form.js';
 import { installSettings } from './settings.js';
 import { installMemory } from './memory.js';
@@ -59,6 +61,7 @@ async function init() {
   installClipboardShortcuts();
   installCoreActions();
   installEngine();
+  installLook();
   installVoice();
   installUpdates();
   installTopbar();
@@ -71,6 +74,7 @@ async function init() {
   installAloud();
   installTalk();
   installPanel();
+  installLookView();
   installForms();
   installSettings();
   installMemory();

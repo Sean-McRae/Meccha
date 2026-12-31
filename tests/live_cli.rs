@@ -1826,7 +1826,19 @@ fn a_helpers_whole_session_is_there_while_it_works_and_after() {
     assert_eq!((&all[0]["id"], &all[0]["parent_id"], &all[0]["status"]), (&json!(id), &json!(session), &json!("done")), "{all}");
     live.send(json!({"type": "watch", "agent_id": id}));
     let whole = live.of("helper")["whole"].clone();
-    assert_eq!(whole["messages"].as_array().unwrap().len(), 5, "{whole}");
+    // What somebody reads there: its order, its step, what was said to it, its
+    // answer. That Meccha had it look back at its work is a message with an
+    // empty `said`, and what it answers to that may be the same again.
+    let read: Vec<String> = whole["messages"].as_array().unwrap().iter().filter(|message| message["said"] != "").flat_map(|message| {
+        let blocks = message["content"].as_array().unwrap().iter();
+        blocks.map(|block| block["text"].as_str().or(block["name"].as_str()).unwrap_or("came of it").split('\n').next().unwrap().to_string()).collect::<Vec<_>>()
+    }).collect();
+    assert_eq!(read[..3], ["You are helper one.", "Bash", "came of it"], "{whole}");
+    assert!(read[3].contains("And the readme.") || whole["messages"][3]["said"] == "And the readme.", "{whole}");
+    assert!(read[4..].iter().all(|text| text == "Made it, and read the readme.") && read.len() > 4, "{whole}");
+    let facts = |of: &Value| (of["prompt"].clone(), of["report"].clone());
+    assert_eq!(facts(&whole), (json!("You are helper one."), json!("Made it, and read the readme.")), "{whole}");
+    assert!(whole["turns"].as_u64().unwrap() >= 2 && all[0]["summary"] == "Made it, and read the readme.", "{whole} {all}");
     live.close();
     let shown = Command::new(env!("CARGO_BIN_EXE_meccha"))
         .args(["sessions", "show", &session, "--json", "--helper", &id])

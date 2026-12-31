@@ -41,10 +41,10 @@ const TOPS = {
     return h('ul.entry-list', list.map(({ chat, ask }) => h('li.entry', h('div.entry-words', h('div.entry-name', h('span', ask.title || 'Meccha asks')), h('p.entry-more', chat.title)), h('div.entry-do', h('button.btn.sm.primary', { type: 'button', onclick: () => { close(); openChat(chat.id); } }, 'Answer')))));
   },
   mission: () => (missionNow() ? missionView(missionNow()) : null),
-  helpers() {
+  helpers(close) {
     const chat = currentChat();
-    const list = chat ? helpersOf(chat.live, activityOf(chat.messages, { cwd: chat.workspace }).agents) : [];
-    return list.length ? helperRows(list) : null;
+    const list = chat ? helpersOf(chat.live, activityOf(chat.messages, { cwd: chat.workspace }).agents, chat.asks || []) : [];
+    return list.length ? helperRows(list, close) : null;
   },
   context() {
     const c = contextOf((currentChat() || {}).live);

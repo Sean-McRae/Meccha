@@ -86,7 +86,7 @@ async function start() {
   installWindow();
   installMenu();
   installStore();
-  installFiles();
+  installFiles({ board: playtest ? playtest.clipboard : clipboard });
   installProvider({ changed: () => chat.refresh() });
   installSessions();
   installSecurity();

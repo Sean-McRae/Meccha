@@ -280,6 +280,21 @@ test('a live session: background commands, helpers, mission and how full it is',
   assert.deepEqual([950, 1000, 12400, 1250000].map(a.tokens), ['950', '1k', '12k', '1.3M']);
 });
 
+test('fifty helpers: a tree, what failed first, nobody lost', async () => {
+  const a = await load();
+  const agents = Array.from({ length: 50 }, (_, i) => ({ id: `h${i}`, description: `Part ${i}`, running: i !== 40 && i !== 41, ended: i === 40 ? 'error' : i === 41 ? 'ok' : null, parentId: i === 10 ? 'h2' : null, startedAt: 1000 + i }));
+  const helpers = a.helpersOf({ agents, tasks: [] }, []);
+  assert.equal(helpers.length, 50);
+  assert.equal(helpers[0].id, 'h40', 'the one that failed stands first');
+  assert.equal(helpers.at(-1).id, 'h41', 'what is done comes last');
+  const child = helpers.findIndex((x) => x.id === 'h10');
+  assert.deepEqual([helpers[child - 1].id, helpers[child].depth, helpers[child].by], ['h2', 1, 'Part 2']);
+  const deep = a.helpersOf({ agents: [...agents, { id: 'x', description: 'Under one that is done', ended: 'error', running: false, parentId: 'h41', startedAt: 9 }], tasks: [] }, []);
+  assert.deepEqual(deep.slice(0, 3).map((x) => x.id), ['h40', 'h41', 'x'], 'also one that stands under another');
+  const old = a.helpersOf({ agents: agents.map((x) => ({ ...x, old: true })), tasks: [] }, []);
+  assert.notEqual(old[0].id, 'h40', 'a failure of long ago does not push itself forward');
+});
+
 test('what Meccha hears is named by the session, and by the step that listens', async () => {
   const { listeningOf, controlOf } = await load();
   const step = (tail, status = 'running') => ({ type: 'tool', id: '1', name: 'Computer', input: { action: 'listen', program: 'Firefox' }, status, tail });

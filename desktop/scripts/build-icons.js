@@ -11,7 +11,7 @@ brain bug calendar camera check check-check chevron-down chevron-left chevron-ri
 circle-alert circle-check circle-dashed circle-dot circle-help circle-stop circle-user circle-x clipboard clipboard-paste clock cloud
 code columns-2 command copy corner-down-left cpu download ellipsis ellipsis-vertical external-link eye eye-off file
 file-code file-diff file-pen file-plus file-search file-text files filter folder folder-git-2 folder-open folder-plus folder-search folder-x gauge gem git-branch
-git-commit-horizontal globe hammer hand history house image info keyboard key-round layers layout-grid lightbulb link list list-checks list-filter list-todo
+git-commit-horizontal globe hammer hand history house image image-off info keyboard key-round layers layout-grid lightbulb link list list-checks list-filter list-todo
 loader-circle lock lock-open log-out maximize-2 message-square message-square-plus mic mic-off minimize-2 minus monitor moon
 network notebook-pen octagon-x package palette panel-left panel-left-close panel-left-open panel-right panel-right-close paperclip pause pen-line pencil pin pin-off
 play plug plus power puzzle refresh-cw replace rocket rotate-ccw rotate-cw save scan-search scroll-text search send server settings settings-2 share-2 shield

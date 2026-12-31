@@ -16,7 +16,7 @@ ask('Password: ', (word) => ask('Name: ', (name) => { console.log('for ' + name 
 `;
 
 /** What the model says to a message, for a session that works in `dir`. */
-const scriptFor = (dir) => ({ ask, results }) => {
+const scriptFor = (dir) => ({ ask, results, all = '' }) => {
   // The first one: what Meccha adds below may quote earlier messages.
   const said = (name) => ask.slice(ask.indexOf('PLAY: ')).startsWith(`PLAY: ${name}`);
   // `meccha doctor` tries whether the model uses tools at all.
@@ -51,6 +51,20 @@ const scriptFor = (dir) => ({ ask, results }) => {
   if (said('plan')) return results.length ? [{ text: 'PLAN-GOES' }] : [{ tool: 'ExitPlanMode', input: { plan: '# Paint the boats\n\n1. Sand\n2. Paint' } }];
   if (said('steered')) return [{ text: 'STEERED-OK' }];
   if (said('next one')) return [{ text: 'NEXT-OK' }];
+  // Three helpers, one with a helper of its own, and a command beside them.
+  if (said('crew boats')) {
+    const red = all.includes('Count the red ones too');
+    if (results.length < 12 && !(red && results.length > 3)) return [{ think: 'Boats are counted from the pier, one after the other.' }, { tool: 'Bash', input: { command: 'node pause.js', description: `Count boat ${results.length + 1}` } }];
+    return [{ text: `BOATS-3 ${red ? 'AND-RED' : 'NOBODY-SPOKE'}` }];
+  }
+  if (said('crew harbor')) return results.length ? [{ text: 'HARBOR-SEEN' }] : [{ tool: 'Agent', input: { description: 'Measure the pier', prompt: 'PLAY: crew pier', subagent_type: 'general-purpose' } }];
+  if (said('crew pier')) return results.length < 8 ? [{ tool: 'Bash', input: { command: 'node pause.js', description: 'Lay the rule down' } }] : [{ text: 'PIER-MEASURED' }];
+  if (said('crew tide')) return results.length ? [{ text: 'TIDE-OVER' }] : [{ tool: 'Bash', input: { command: BEAT, description: 'Watch the water' } }];
+  if (said('crew')) {
+    if (!results.length) return [{ tool: 'Bash', input: { command: 'node tide.js', description: 'Print the tide', run_in_background: true } }];
+    if (results.length > 1) return [{ text: 'CREW-BACK' }];
+    return [['Look at the harbor', 'harbor'], ['Count the boats', 'boats'], ['Watch the tide', 'tide']].map(([description, name]) => ({ tool: 'Agent', input: { description, prompt: `PLAY: crew ${name}`, subagent_type: 'general-purpose' } }));
+  }
   if (said('helper')) {
     if (!results.length) return [{ tool: 'Agent', input: { description: 'Count the boats', prompt: 'PLAY: slow HELP', subagent_type: 'general-purpose' } }];
     return [{ text: `HELPER-BACK ${'and so on '.repeat(20)}`, pace: 60 }];

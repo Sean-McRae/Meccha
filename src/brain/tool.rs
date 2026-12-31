@@ -5,6 +5,7 @@
 use super::{facts, look, Brain, Draft, Entry, Moved, AGAINST, RESTS, STATES};
 use crate::evidence::{self, Evidence, Trust};
 use crate::memory::registers::{list_of, Proposal};
+use crate::memory::same::Said;
 use crate::memory::search::Doc;
 use crate::tools::{ToolContext, ToolOutcome};
 use anyhow::{bail, Context, Result};
@@ -20,7 +21,7 @@ const HELPER: &str = "subagent ";
 const OPENED: usize = 8_000;
 /// Kinds that are open until something settles them, when nobody says how
 /// they stand.
-const ASKS: [&str; 6] = ["idea", "question", "theory", "hypothesis", "guess", "plan"];
+pub const ASKS: [&str; 6] = ["idea", "question", "theory", "hypothesis", "guess", "plan"];
 
 fn s(input: &Value, key: &str) -> String {
     input.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string()
@@ -45,19 +46,19 @@ pub fn fields() -> serde_json::Map<String, Value> {
         "why": {"type": "string"},
         "proof": {"type": "array", "items": {"type": "object"}, "description": "As in GoalUpdate: {call}, {command}, {file} or {url, quote}."}
     });
-    let mut looks = json!(["open", "beside", "rename", "merge", "close", "list", "ends", "since"]);
+    let mut looks = json!(["open", "beside", "rename", "merge", "close", "list", "same", "apart", "ends", "since"]);
     let mut out = json!({
         "goal": {"type": "string", "description": "brain: what a new one is for."},
-        "since": {"type": "string", "description": "brain, do=since: 2h, 3d or a date."}
+        "since": {"type": "string", "description": "brain, do=since: 2h, 3d or a date."},
+        "to": {"type": "string", "description": "brain, do=same or way: the other entry."}
     });
     if !super::flat() {
         entry["links"] = json!({"type": "array", "items": {"type": "string"}, "description": "\"rests on E3: why\", \"supports E3\", \"speaks against E3\", \"part of E3\", \"replaces E3\", or your own words (\"north of E3\"). \"no longer rests on E3\" ends one."});
-        looks = json!(["open", "beside", "rename", "merge", "close", "list", "around", "way", "rests", "against", "ends", "since"]);
+        looks = json!(["open", "beside", "rename", "merge", "close", "list", "same", "apart", "around", "way", "rests", "against", "ends", "since"]);
         out["links"] = json!({"type": "array", "items": {"type": "string"}, "description": "brain: links between entries there are: \"E4 supports E3: why\"."});
-        out["to"] = json!({"type": "string", "description": "brain, do=way: the other entry."});
         out["steps"] = json!({"type": "integer", "minimum": 1, "maximum": 3});
     }
-    let means = if super::flat() { "brain: ends is what is open or doubtful." } else { "brain: around id, way from id to another, rests (all that falls with id), against id, ends (open, untried, contested, unlinked), since." };
+    let means = if super::flat() { "brain: same: id and to say the same and become one (apart undoes it). ends is what is open or doubtful." } else { "brain: same: id and to say the same and become one (apart undoes it). around id, way from id to another, rests (all that falls with id), against id, ends (open, untried, contested, unlinked), since." };
     out["do"] = json!({"type": "string", "enum": looks, "description": means});
     out["entries"] = json!({"type": "array", "description": "brain: to put down, or to change by id.", "items": {"type": "object", "properties": entry}});
     match out {
@@ -242,8 +243,9 @@ fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
         // the entry there is.
         let own_name = !entry.text.is_empty() && entry.id.starts_with(char::is_lowercase);
         let known = draft.brain.find(&entry.id, session).filter(|_| !entry.id.is_empty() && !own_name);
-        let same = |i: &usize| !entry.text.is_empty() && draft.brain.entries[*i].text.eq_ignore_ascii_case(&entry.text);
-        let there = known.or_else(|| draft.brain.live().find(same));
+        // Said before, word for word: the entry there is gets what is new.
+        let there = known.or_else(|| said_before(&draft.brain, &entry.text));
+        let repeats = known.is_none() && there.is_some();
         if there.is_none() && entry.text.is_empty() {
             out.problems.push(format!("{} is not in this brain, and a new entry needs text", if entry.id.is_empty() { "an entry" } else { &entry.id }));
             ids.push(None);
@@ -255,7 +257,7 @@ fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
         let theirs = there.map(|i| &draft.brain.entries[i]).filter(|old| by_helper && old.by != draft.by);
         let (others, proven) = (theirs.is_some(), !entry.evidence.is_empty());
         let settles = |old: &Entry| matches!(super::state(&entry.state), Some(state @ ("holds" | "refuted")) if state != old.state) || matches!(entry.state.to_lowercase().as_str(), "struck" | "gone");
-        let anew = |old: &Entry| !entry.text.is_empty() && !old.text.eq_ignore_ascii_case(&entry.text);
+        let anew = |old: &Entry| !entry.text.is_empty() && !repeats && old.text != entry.text;
         if let Some(old) = theirs.filter(|old| anew(old) || settles(old) && (!proven || old.by == "you")) {
             let id = old.id.clone();
             let whose = if old.by == "you" { "is the person's word" } else if anew(old) { "is not yours to word anew" } else { "is not yours, and nothing you saw yourself is named as proof" };
@@ -272,7 +274,7 @@ fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
         if !new && now.by != draft.by && (proven || !by_helper && super::state(&entry.state).is_some_and(|s| matches!(s, "holds" | "refuted"))) {
             now.unchecked = false;
         }
-        if !entry.text.is_empty() && now.text != entry.text && !others {
+        if !entry.text.is_empty() && now.text != entry.text && !others && !repeats {
             now.text.clone_from(&entry.text);
             now.trust = entry.trust;
         }
@@ -349,6 +351,35 @@ fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
     out
 }
 
+/// The entry that has these words already, but for capitals and points.
+fn said_before(brain: &Brain, text: &str) -> Option<usize> {
+    if text.is_empty() {
+        return None;
+    }
+    let (said, long) = (Said::read(text), text.len());
+    let near = |i: &usize| brain.entries[*i].text.len().abs_diff(long) <= 16;
+    brain.live().filter(near).find(|i| { let there = &brain.entries[*i].text; there.eq_ignore_ascii_case(text) || said.is(&Said::read(there)) })
+}
+
+/// Two entries of `brain` that say the same become one. The one that says
+/// more, or is better founded, stays; the other stands in it with its source.
+fn make_same(ctx: &ToolContext, path: &Path, one: &str, two: &str) -> Result<String> {
+    let me = who(ctx);
+    let ((whole, part), _) = super::change(path, &me, |draft| {
+        let find = |id: &str| draft.brain.find(id, &ctx.session_id).with_context(|| format!("there is no {id} in “{}”", draft.brain.about.name));
+        let (a, b) = (find(one)?, find(two)?);
+        if a == b {
+            bail!("{one} and {two} are one entry already");
+        }
+        let part = &draft.brain.entries[draft.brain.stronger(a, b).1];
+        if ctx.depth > 0 && part.by != me {
+            bail!("{} is not yours to put away; name both in your report", part.id);
+        }
+        draft.make_one(a, b).map_err(|why| anyhow::anyhow!("{one} and {two} are not the same: {why}. Link them, or strike the one that is wrong"))
+    })?;
+    Ok(format!("One now: {part} stands in {whole}, with its source and its links. do=apart id={part} undoes it."))
+}
+
 fn resolve(brain: &Brain, names: &HashMap<String, String>, name: &str, session: &str) -> Option<String> {
     names.get(name).cloned().or_else(|| brain.find(name, session).map(|i| brain.entries[i].id.clone()))
 }
@@ -396,9 +427,18 @@ fn told(brain: &Brain, wrote: &Wrote, moved: &Moved) -> String {
         lines.push(format!("Linked: {}", wrote.links.iter().map(|(from, how, to)| format!("{from} {how} {to}")).collect::<Vec<_>>().join("; ")));
     }
     lines.extend(moved.lines(&|_| false));
-    for (id, _) in wrote.put.iter().filter(|(_, new)| *new) {
-        let Some(i) = brain.at(id).filter(|i| brain.out[*i].is_empty() && brain.into[*i].is_empty()) else { continue };
-        let close = look::close_to(brain, i);
+    let new: Vec<&String> = wrote.put.iter().filter(|(_, new)| *new).map(|(id, _)| id).collect();
+    let terms = if new.is_empty() { Vec::new() } else { look::terms(brain) };
+    for id in new {
+        let Some(i) = brain.at(id) else { continue };
+        if let Some(twin) = look::twin(brain, &terms, i) {
+            lines.push(format!("May be there already: {twin}. If {id} says no more than that, do=same makes them one"));
+            continue;
+        }
+        if !brain.out[i].is_empty() || !brain.into[i].is_empty() {
+            continue;
+        }
+        let close = look::close_to(brain, &terms, i);
         if !close.is_empty() && !super::flat() {
             lines.push(format!("{id} is linked with nothing; close to it in words: {close}"));
         }
@@ -472,6 +512,24 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
             ctx.state.brain.set(&ctx.session_dir, None, "");
             said.push("Closed. It is kept, and its name opens it again.".into());
         }
+        "same" => {
+            let path = to_write(ctx).context("no brain is open")?;
+            return make_same(ctx, &path, &s(input, "id"), &s(input, "to"));
+        }
+        "apart" => {
+            let path = to_write(ctx).context("no brain is open")?;
+            let id = s(input, "id").to_uppercase();
+            let (done, _) = super::change(&path, &who(ctx), |draft| {
+                // Of the whole one: all that stand in it.
+                let of = draft.brain.at(&id).map(|i| if draft.brain.entries[i].gone { vec![i] } else { draft.brain.holds[i].clone() }).unwrap_or_default();
+                let ids: Vec<String> = of.into_iter().map(|i| draft.brain.entries[i].id.clone()).collect();
+                Ok(ids.into_iter().filter(|id| draft.apart(id)).collect::<Vec<_>>())
+            })?;
+            if done.is_empty() {
+                bail!("{id} stands in no other entry, and none in it");
+            }
+            return Ok(format!("By themselves again: {}", done.join(", ")));
+        }
         "beside" => {
             let other = super::named(&root, &name).with_context(|| unknown(&root, &name))?;
             ctx.state.brain.read_beside(&ctx.session_dir, other.path.clone());
@@ -479,7 +537,7 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
         }
         "" | "open" | "begin" if !name.is_empty() && ctx.depth == 0 => said.push(open(ctx, &name, &goal, "main")?),
         "" | "open" | "begin" | "around" | "way" | "rests" | "against" | "ends" | "since" => {}
-        other => bail!("the brain has no “{other}”; do is one of open, beside, rename, merge, close, list, around, way, rests, against, ends, since"),
+        other => bail!("the brain has no “{other}”; do is one of open, beside, rename, merge, close, list, same, apart, around, way, rests, against, ends, since"),
     }
     let (mut ask, problems) = if looks && s(input, "text").is_empty() && s(input, "state").is_empty() { read(ctx, &json!({"entries": input["entries"], "links": input["links"]})) } else { read(ctx, input) };
     ask.entries.retain(|e| !(looks && e.text.is_empty() && e.state.is_empty()));

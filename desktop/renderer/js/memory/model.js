@@ -27,6 +27,7 @@ export const STANDINGS = [
 const KINDS = {
   asked: 'You asked for it', told: 'You said it', rule: 'You want it kept to', note: 'Note', learned: 'Learned from work', research: 'Research', to_self: 'Note to itself', summary: 'Summary of this chat',
   fact: 'Fact', chat_fact: 'Fact', decision: 'Decision', question: 'Open question', conflict: 'Two sources disagree', dead_end: 'Did not work', failed: 'Did not work', method: 'What worked', skill: 'Skill',
+  report: 'What a helper came back with', attempt: 'What was tried', sum: 'Several results in one',
   goal: 'What it is for', source: 'File or page', chat: 'Chat', folder: 'Folder',
 };
 /** What a link says from the entry it starts at, and from the other end. */
@@ -49,6 +50,9 @@ export function nameOf(node, most = 34) {
   const text = !isPlace(node) ? String(node.text || node.about || '').replace(/^#+\s*/, '').replace(/[`*_]/g, '').split('\n')[0] : node.kind === 'source' ? last(node.text) : node.kind === 'chat' ? 'A chat' : String(node.text || '');
   return text.length > most ? `${text.slice(0, most).trimEnd()}…` : text;
 }
+
+/** How many are one here: `merged from 3`, or nothing. */
+export const mergedFrom = (node) => (node.drawn && node.drawn.length ? `merged from ${node.drawn.length + 1}` : '');
 
 /** The groups of the legend for a part, with the group each node belongs to. */
 export const groupsOf = (scope) => (scope === 'brain' ? STANDINGS : FAMILIES.map((f) => ({ ...f, tone: f.id })));
@@ -96,7 +100,8 @@ function islands(answer, scope, nodes) {
 export function modelOf(answer) {
   const scope = answer.scope || 'folder';
   const goal = scope === 'brain' && answer.brain ? [{ id: 'goal', kind: 'goal', text: answer.brain.goal || answer.brain.name }] : [];
-  const nodes = [...goal, ...(answer.nodes || [])].map((node, at) => ({ ...node, at, group: groupOf(node, scope), links: [], can: node.can || [] }));
+  // What stands in another entry is told on that one's card.
+  const nodes = [...goal, ...(answer.nodes || []).filter((n) => !n.into)].map((node, at) => ({ ...node, kind: scope === 'brain' && node.kind === 'summary' ? 'sum' : node.kind, at, group: groupOf(node, scope), links: [], can: node.can || [] }));
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const links = [];
   for (const link of answer.links || []) {
@@ -112,7 +117,7 @@ export function modelOf(answer) {
     const firm = n.links.reduce((sum, l) => sum + (l.loose ? 0 : 1), 0);
     n.size = n.group === 'goal' ? 2.7 : isPlace(n) ? 1 + Math.min(1.6, Math.sqrt(firm) * 0.16) : 1 + Math.min(1.9, Math.sqrt(firm) * 0.28 + Math.sqrt(n.used || 0) * 0.13);
     n.tone = n.group === 'goal' ? 'goal' : undefined;
-    n.words = `${n.text || ''} ${n.about || ''} ${kindName(n.kind)}`.toLowerCase();
+    n.words = `${n.text || ''} ${(n.drawn || []).map((d) => d.text).join(' ')} ${n.about || ''} ${kindName(n.kind)}`.toLowerCase();
   }
   return { ...answer, scope, nodes, links, byId, ...islands(answer, scope, nodes), groups: groupsOf(scope).map((g) => ({ ...g, count: nodes.filter((n) => n.group === g.id).length })).filter((g) => g.count) };
 }

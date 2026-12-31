@@ -6,8 +6,8 @@ import { state, noLive, persist, persistSoon, createChat, currentChat, newId, se
 import { emit, on } from '../bus.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
-import { messagesFromCli } from './saved.js';
 import { afterAnswer, checkWords } from './working.js';
+import { webWith } from './web.js';
 import { megabytes } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
@@ -253,12 +253,28 @@ export const stopListening = (chatId) => (isRunning(chatId) ? stop(chatId) : cal
 
 export const stopTask = (chatId, taskId) => call('liveStopTask', { chat: chatId, id: taskId });
 
-/** What a session can tell: 'commands' (also without a chat, for a folder), 'state', 'models', 'agent'. */
-export async function get(chatId, what, { agent, cwd = state.activeWorkspace } = {}) {
+/** What a session can tell: 'commands' (also without a chat, for a folder), 'state', 'models', 'agent', 'output' of a background command. */
+export async function get(chatId, what, { agent, task, before, cwd = state.activeWorkspace } = {}) {
   const chat = state.chats[chatId];
-  const res = await call('liveGet', { chat: chat ? chatId : null, cwd: chat ? chat.workspace : cwd, what, agent });
-  if (res.ok && what === 'agent' && res.data && res.data.messages) res.messages = messagesFromCli(res.data);
+  const res = await call('liveGet', { chat: chat ? chatId : null, cwd: chat ? chat.workspace : cwd, what, agent, task, before });
   return res.ok ? res : { ok: false, error: res.error || 'Meccha gave no answer.' };
+}
+
+/** Everything a helper does from now on, or a background command prints: 'helper' and 'job' tell it. `on` false ends it. */
+export const watch = (chat, { agent, task, on = true }) => call('liveWatch', { chat: chat.id, session: chat.sessionId, cwd: chat.workspace, agent, task, on });
+
+/** Say something to a helper that works: it reads it before its next step. */
+export const tell = (chatId, agent, text) => call('liveTell', { chat: chatId, agent, text });
+
+/** Helpers of an earlier run of this chat, which the session that runs does not list. */
+export async function readHelpers(chat) {
+  const res = await call('liveGet', { chat: chat.id, session: chat.sessionId, cwd: chat.workspace, what: 'agents' });
+  if (!res.ok || !Array.isArray(res.data) || !state.chats[chat.id]) return;
+  const known = new Set(chat.live.agents.map((a) => a.id));
+  const saved = res.data.filter((a) => a && a.id && !known.has(a.id)).map((a) => agentOf(ofSession(chat, a, chat.sessionId)));
+  if (!saved.length) return;
+  chat.live.agents = [...saved.map((a) => ({ ...a, running: false, old: true })), ...chat.live.agents];
+  emit('live', chat.id);
 }
 
 /** A step does not listen to the stop: its process ends, with everything it started. The next message starts it again. */
@@ -435,18 +451,8 @@ function finish(chatId, { failed = false, stopped = false } = {}) {
   const chat = state.chats[chatId];
   const { msg } = ctx;
   if (ctx.skipping && msg.checking) msg.notes.push('The check was skipped.');
-  for (const name of ['slow', 'checking', 'answeredAt', 'heardAt']) delete msg[name];
-  msg.done = true;
-  msg.status = '';
-  msg.endedAt = Date.now();
+  closeReply(msg);
   msg.stopped = ctx.stopping && !ctx.skipping;
-  delete msg.agents; // what goes on is in chat.live.agents
-  for (const block of msg.blocks) {
-    endThought(block);
-    delete block.tail;
-    if (block.type === 'text' || block.type === 'thinking') block.live = false;
-    if (block.type === 'tool' && block.status === 'running') block.status = 'stopped';
-  }
   if (failed && !ctx.stopping) {
     msg.error = true;
     if (!msg.failure) msg.failure = explainFailure('');
@@ -679,20 +685,39 @@ const LIVE_LINES = {
     chat.live.agents = before ? chat.live.agents.map((a) => (a === before ? agent : a)) : [...chat.live.agents, agent];
     emit('live', chat.id);
   },
+  /** What a helper does that somebody looks at (look.js). */
+  helper: (chat, { agent_id: id, whole, error, event }) => emit('helper', { chat, id, whole, error, event }),
+  /** What a background command prints that somebody looks at. */
+  job: (chat, { type, ...said }) => emit('job', { chat, ...said }),
   view(chat, event) {
-    const tool = toolOf(chat, event.tool_use_id);
+    // What a helper sees stands at the step that sent the helper out.
+    const own = toolOf(chat, event.tool_use_id);
+    const tool = own || toolOf(chat, event.in_call);
+    const agent = !own && event.agent_id ? chat.live.agents.find((a) => a.id === event.agent_id) : null;
     // A line may say only what is new: the picture and the window are then those of before.
-    const before = ((tool && tool.views) || []).findLast((v) => v.source === event.source) || {};
+    const before = ((tool && tool.views) || []).findLast((v) => v.source === event.source && (v.agentId || null) === (own ? null : event.agent_id || null)) || {};
     const picture = event.path ? event : before;
     const view = {
       source: event.source, path: picture.path || null, width: picture.width, height: picture.height,
       pointer: Array.isArray(event.pointer) ? event.pointer : null, click: !!event.click, what: event.what || '',
       app: event.app ?? before.app ?? '', window: event.window ?? before.window ?? null,
       wait: ['pause', 'window'].includes(event.wait) ? event.wait : '', at: Date.now(),
+      ...(!own && event.agent_id ? { agentId: event.agent_id, helper: (agent && agent.description) || 'A helper' } : {}),
     };
     if (tool) tool.views = [...(tool.views || []), view];
     const msg = chat.messages.findLast((m) => m.role === 'assistant') || null;
     emit('view', { chatId: chat.id, msg, toolId: tool ? tool.id : null, view });
+  },
+  web(chat, event) {
+    const own = toolOf(chat, event.tool_use_id);
+    const tool = own || toolOf(chat, event.in_call);
+    const msg = chat.messages.findLast((m) => m.role === 'assistant') || null;
+    // What Meccha looks up beside its steps belongs to the reply.
+    const holder = tool || msg;
+    if (!holder || !event.id) return;
+    const agent = !own && event.agent_id ? chat.live.agents.find((a) => a.id === event.agent_id) : null;
+    holder.web = webWith(holder.web || [], event, !own && event.agent_id ? { agentId: event.agent_id, helper: (agent && agent.description) || 'A helper' } : {});
+    emit('web', { chatId: chat.id, msg, toolId: tool ? tool.id : null });
   },
   draft(chat, event) {
     const text = String(event.text || '');
@@ -718,13 +743,24 @@ const toolOf = (chat, id) => {
 };
 
 /** The helpers of the chat itself name its session as what they belong to. */
-const ofSession = (chat, agent) => (agent.parent_id && agent.parent_id === lifeOf(chat.id).session ? { ...agent, parent_id: null } : agent);
+const ofSession = (chat, agent, session = lifeOf(chat.id).session) => (agent.parent_id && agent.parent_id === session ? { ...agent, parent_id: null } : agent);
+
+/** What a helper is at, by its last line: { doing, step }. A step is a tool and what it is used on. */
+function doingOf({ what, name, now, doing }, before) {
+  if (what === 'tool_start') return { doing: [name, now].filter(Boolean).join(' '), step: { name: name || '', target: now || '' } };
+  if (what === 'writing') return { doing: 'Writing', step: null };
+  if (what === 'notice' && now) return { doing: now, step: null };
+  if (what) return { doing: 'Thinking', step: null };
+  if (doing !== undefined && doing !== null && doing !== before.doing) return { doing, step: null };
+  return { doing: before.doing ?? '', step: before.step ?? null };
+}
 
 /** A helper as the window keeps it. Lines about it may leave out what was said before. */
 function agentOf(from, before = {}) {
   const pick = (...names) => names.map((n) => from[n]).find((v) => v !== undefined && v !== null);
   const now = from.status || from.state || '';
   const over = from.running === undefined ? !!now && !/^(running|queued|pending|starting|waiting)$/i.test(now) : !from.running;
+  const how = over ? (/fail|error/i.test(now) ? 'error' : /stop|kill|cancel/i.test(now) ? 'stopped' : now ? 'ok' : before.ended || 'ok') : null;
   return {
     id: from.id,
     parentId: pick('parent_id', 'parentId') ?? before.parentId ?? null,
@@ -732,12 +768,17 @@ function agentOf(from, before = {}) {
     type: pick('agent_type', 'subagent_type') ?? (from.type === 'agent' ? undefined : from.type) ?? before.type ?? '',
     description: pick('description') ?? before.description ?? '',
     model: pick('model') ?? before.model ?? null,
-    doing: over ? '' : (from.now !== undefined ? [from.name, from.now].filter(Boolean).join(' ') || (from.what === 'thinking' ? 'Thinking' : '') : pick('doing', 'activity') ?? before.doing ?? ''),
+    ...(over ? { doing: '', step: null } : doingOf(from, before)),
+    // Waits for a turn, or for its own helpers.
+    waits: over || from.what ? '' : before.waits || '',
+    steps: pick('tool_calls') ?? (before.steps || 0) + (from.what === 'tool_start' ? 1 : 0),
+    ended: how,
     tokens: pick('tokens') ?? before.tokens ?? 0,
     summary: pick('summary') ?? before.summary ?? '',
     durationMs: pick('duration_ms', 'durationMs') ?? before.durationMs ?? null,
     running: !over,
-    startedAt: before.startedAt || Date.parse(from.started_at) || Date.now(),
+    // One that works once more begins anew.
+    startedAt: (from.kind === 'start' ? null : before.startedAt) || Date.parse(from.started_at) || (from.running || from.kind ? Date.now() : null),
   };
 }
 
@@ -808,8 +849,11 @@ function handleAll({ chat: chatId, run, events }) {
   let changed = null;
   for (const event of events || []) {
     if (!event || typeof event !== 'object') continue;
-    if (Object.hasOwn(LIVE_LINES, event.type)) LIVE_LINES[event.type](chat, event);
-    else if (!event.parent_tool_use_id) handle(chat, event); // what helpers write is their own
+    if (Object.hasOwn(LIVE_LINES, event.type)) {
+      LIVE_LINES[event.type](chat, event);
+      // What a helper sees is a part of its own session as well.
+      if (event.agent_id && !['helper', 'ask'].includes(event.type)) emit('helper', { chat, id: event.agent_id, event });
+    } else if (!event.parent_tool_use_id) handle(chat, event); // what helpers write is their own
     changed = turns.get(chatId) || changed;
   }
   if (!changed || changed.msg.done) return;
@@ -827,6 +871,12 @@ function handle(chat, event) {
     if (event.type !== 'assistant' && event.type !== 'stream_event') return;
     ctx = beginTurn(chat, null);
   }
+  if (event.type === 'result') endTurn(chat, ctx, event);
+  else write(ctx, chat, event);
+}
+
+/** A line of the model's work goes into the reply of `ctx`: { msg, subagents }. */
+export function write(ctx, chat, event) {
   const { msg } = ctx;
   if (event.type === 'assistant' && event.message && event.message.model) msg.model = event.message.model;
   if (['stream_event', 'assistant', 'user'].includes(event.type)) {
@@ -869,7 +919,25 @@ function handle(chat, event) {
       if (/^(Agent|Task|AgentWait)$/.test(tool.name)) dropAgents(ctx, endedAgents(tool.result));
       else if (tool.name === 'TaskStop' && tool.status === 'ok' && tool.input) dropAgents(ctx, [tool.input.task_id]);
     }
-  } else if (event.type === 'result') endTurn(chat, ctx, event);
+  }
+}
+
+/** One of the session's own lines, in another chat than its own: a helper's. */
+export const hear = (chat, event) => Object.hasOwn(LIVE_LINES, event.type) && LIVE_LINES[event.type](chat, event);
+
+/** Nothing is written into this reply any more. */
+export function closeReply(msg) {
+  for (const name of ['slow', 'checking', 'answeredAt', 'heardAt']) delete msg[name];
+  msg.done = true;
+  msg.status = '';
+  msg.endedAt = Date.now();
+  delete msg.agents; // what goes on is in chat.live.agents
+  for (const block of msg.blocks) {
+    endThought(block);
+    delete block.tail;
+    if (block.type === 'text' || block.type === 'thinking') block.live = false;
+    if (block.type === 'tool' && block.status === 'running') block.status = 'stopped';
+  }
 }
 
 function endTurn(chat, ctx, event) {
@@ -923,6 +991,7 @@ function takeResult(msg, event) {
     subtype: event.subtype,
   };
   if (event.account && typeof event.account === 'object') msg.account = event.account;
+  if (Array.isArray(event.rests_on) && event.rests_on.length) msg.restsOn = event.rests_on;
   msg.denials = (Array.isArray(event.permission_denials) ? event.permission_denials : []).map((d) => ({
     tool: d.tool_name,
     input: d.tool_input,
@@ -960,6 +1029,12 @@ function handleSystem(ctx, chat, msg, event) {
   } else if (event.subtype === 'subagent_state') {
     const raw = typeof event.state === 'string' ? event.state : event.state && typeof event.state === 'object' ? Object.keys(event.state)[0] : '';
     if (event.agent_id && raw) ctx.subagents[event.agent_id] = String(raw).toLowerCase();
+    const waits = /^(queued|waiting)$/i.test(raw) ? raw.toLowerCase() : '';
+    const at = chat.live.agents.findIndex((a) => a.id === event.agent_id && a.running);
+    if (at >= 0 && chat.live.agents[at].waits !== waits) {
+      chat.live.agents = chat.live.agents.with(at, { ...chat.live.agents[at], waits });
+      emit('live', chat.id);
+    }
     msg.agents = { ...ctx.subagents }; // agent id -> queued | running | waiting
   }
 }

@@ -117,6 +117,10 @@ pub struct Entry {
     /// Struck.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gone: bool,
+    /// It says the same as this one and stands in it: not shown by itself,
+    /// kept with all it had, and its links count as that one's.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub into: String,
     /// A helper found it, and nobody else has looked at it yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unchecked: bool,
@@ -194,6 +198,8 @@ pub struct Brain {
     /// Links that lead away from, and to, each entry.
     pub out: Vec<Vec<usize>>,
     pub into: Vec<Vec<usize>>,
+    /// The entries that say the same as each and stand in it.
+    pub holds: Vec<Vec<usize>>,
     /// Why an entry is doubtful, by its place.
     pub doubt: Vec<Option<String>>,
     /// The entry with text from outside that this one rests on.
@@ -285,10 +291,18 @@ impl Brain {
     fn settle(&mut self) {
         let n = self.entries.len();
         (self.out, self.into) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+        self.holds = vec![Vec::new(); n];
+        for i in (0..n).filter(|i| self.entries[*i].gone && !self.entries[*i].into.is_empty()) {
+            if let Some(whole) = self.place(&self.entries[i].id).filter(|whole| *whole != i) {
+                self.holds[whole].push(i);
+            }
+        }
+        let mut known: HashSet<(usize, &str, usize)> = HashSet::new();
         for (i, link) in self.links.iter().enumerate().filter(|(_, l)| !l.gone) {
-            if let (Some(from), Some(to)) = (self.index.get(&link.from), self.index.get(&link.to)) {
-                self.out[*from].push(i);
-                self.into[*to].push(i);
+            let Some((from, to)) = self.ends(link) else { continue };
+            if known.insert((from, &link.how, to)) {
+                self.out[from].push(i);
+                self.into[to].push(i);
             }
         }
         self.settle_doubt();
@@ -297,18 +311,18 @@ impl Brain {
 
     /// The entries at the other end of the links `how` that lead to `i`.
     pub fn from_which(&self, i: usize, how: &str) -> Vec<usize> {
-        self.into[i].iter().filter(|l| self.links[**l].how == how).map(|l| self.index[&self.links[*l].from]).collect()
+        self.into[i].iter().filter(|l| self.links[**l].how == how).filter_map(|l| self.place(&self.links[*l].from)).collect()
     }
 
     /// The entries that the links `how` of `i` lead to.
     pub fn to_which(&self, i: usize, how: &str) -> Vec<usize> {
-        self.out[i].iter().filter(|l| self.links[**l].how == how).map(|l| self.index[&self.links[*l].to]).collect()
+        self.out[i].iter().filter(|l| self.links[**l].how == how).filter_map(|l| self.place(&self.links[*l].to)).collect()
     }
 
     /// What fell or stood up again after `at`, and all that rests on it or
     /// was carried by it: news to whoever saw it before.
     pub fn turned_since(&self, at: &str) -> HashSet<usize> {
-        let stands = |e: &Entry| !e.gone && e.state != "refuted" && e.broken.is_empty();
+        let stands = |e: &Entry| (!e.gone || !e.into.is_empty()) && e.state != "refuted" && e.broken.is_empty();
         let mut next: Vec<usize> = self
             .history
             .iter()
@@ -317,7 +331,7 @@ impl Brain {
             .filter_map(|(_, _, mark)| match mark {
                 Mark::Entry(i, Some(old)) => (stands(old) != stands(&self.entries[*i])).then_some(*i),
                 Mark::Entry(_, None) => None,
-                Mark::Link(l) => Some(&self.links[*l]).filter(|l| l.how == REPLACES).and_then(|l| self.at(&l.to)),
+                Mark::Link(l) => Some(&self.links[*l]).filter(|l| l.how == REPLACES).and_then(|l| self.place(&l.to)),
             })
             .collect();
         let mut out: HashSet<usize> = next.iter().copied().collect();
@@ -339,6 +353,10 @@ impl Brain {
         let mut next = VecDeque::new();
         for (i, entry) in self.entries.iter().enumerate() {
             let newer = self.from_which(i, REPLACES).into_iter().map(|j| &self.entries[j]).find(|e| !e.gone && e.state != "refuted");
+            // What went into another falls with that one, not by itself.
+            if entry.gone && !entry.into.is_empty() {
+                continue;
+            }
             let why = if entry.gone {
                 "struck".to_string()
             } else if entry.state == "refuted" {
@@ -368,7 +386,7 @@ impl Brain {
             }
             for i in self.to_which(at, SUPPORTS) {
                 let left = self.from_which(i, SUPPORTS).into_iter().any(|j| fell[j].is_none());
-                if fell[i].is_none() && !left && self.entries[i].evidence.is_empty() {
+                if fell[i].is_none() && !left && !self.observed(i) {
                     let why = format!("nothing that still holds supports it ({id} was the last)");
                     doubt[i] = Some(why.clone());
                     fell[i] = Some((why, i));
@@ -407,7 +425,43 @@ impl Brain {
     pub fn find(&self, name: &str, session: &str) -> Option<usize> {
         let name = name.trim_matches(|c: char| !c.is_alphanumeric());
         let named = |name: &str| self.index.get(name).or_else(|| self.also.get(&format!("{session}:{name}"))).copied();
-        named(name).or_else(|| named(&name.to_uppercase()))
+        named(name).or_else(|| named(&name.to_uppercase())).and_then(|i| self.place(&self.entries[i].id))
+    }
+
+    /// Where `id` stands: its own place, or that of the entry it went into.
+    pub fn place(&self, id: &str) -> Option<usize> {
+        let mut at = self.at(id)?;
+        // Two that were drawn into each other at once end somewhere too.
+        for _ in 0..16 {
+            let entry = &self.entries[at];
+            match self.at(&entry.into) {
+                Some(next) if entry.gone && next != at => at = next,
+                _ => break,
+            }
+        }
+        Some(at)
+    }
+
+    /// The two ends of a link, as they stand now.
+    pub fn ends(&self, link: &Link) -> Option<(usize, usize)> {
+        self.place(&link.from).zip(self.place(&link.to)).filter(|(from, to)| from != to)
+    }
+
+    /// Of two that say the same: which the other goes into, and the other.
+    /// The ledger's fact, then the person's word, what was checked, what was
+    /// seen, what is no foreign text, and the one that says more.
+    pub fn stronger(&self, a: usize, b: usize) -> (usize, usize) {
+        let worth = |i: usize| {
+            let e = &self.entries[i];
+            (e.kind == facts::FACT, e.by == "you", !e.unchecked, self.observed(i), e.trust == Trust::Trusted, e.text.chars().count())
+        };
+        let (a, b) = (a.min(b), a.max(b));
+        if worth(b) > worth(a) { (b, a) } else { (a, b) }
+    }
+
+    /// Whether it was seen itself, or one that stands in it was.
+    pub fn observed(&self, i: usize) -> bool {
+        !self.entries[i].evidence.is_empty() || self.holds.get(i).is_some_and(|of| of.iter().any(|j| !self.entries[*j].evidence.is_empty()))
     }
 
     pub fn at(&self, id: &str) -> Option<usize> {
@@ -483,6 +537,47 @@ impl Draft {
         self.rows.push(row);
     }
 
+    /// The entry `id` stands in `whole` from now on. Nothing of it is lost:
+    /// [`Draft::apart`] has it back as it was. Its own row says who found it
+    /// and when, and that stays.
+    pub fn draw(&mut self, id: &str, whole: &str) -> bool {
+        let (Some(i), Some(to)) = (self.brain.at(id), self.brain.place(whole)) else { return false };
+        // A fact of the ledger is not a line of its own to put away.
+        if i == to || self.brain.entries[i].gone || self.brain.entries[i].kind == facts::FACT {
+            return false;
+        }
+        let into = self.brain.entries[to].id.clone();
+        self.row(Row { entry: Some(Entry { gone: true, into, ..self.brain.entries[i].clone() }), ..Default::default() });
+        true
+    }
+
+    /// Two entries that are said to be the same become one: the stronger
+    /// stays. Its id and the other's, or what forbids it, which is asked of
+    /// all that stand in either of them too.
+    pub fn make_one(&mut self, a: usize, b: usize) -> std::result::Result<(String, String), &'static str> {
+        use crate::memory::same::{apart, Said};
+        let brain = &self.brain;
+        let all = |i: usize| std::iter::once(i).chain(brain.holds[i].iter().copied()).map(|i| Said::read(&brain.entries[i].text)).collect::<Vec<_>>();
+        let (ones, others) = (all(a), all(b));
+        if let Some(why) = ones.iter().find_map(|x| others.iter().find_map(|y| apart(x, y))) {
+            return Err(why);
+        }
+        let (whole, part) = brain.stronger(a, b);
+        let (whole, part) = (brain.entries[whole].id.clone(), brain.entries[part].id.clone());
+        if !self.draw(&part, &whole) {
+            return Err("both are facts of the ledger");
+        }
+        self.brain.settle();
+        Ok((whole, part))
+    }
+
+    /// An entry that went into another stands by itself again.
+    pub fn apart(&mut self, id: &str) -> bool {
+        let Some(old) = self.brain.at(id).map(|i| self.brain.entries[i].clone()).filter(|e| e.gone && !e.into.is_empty()) else { return false };
+        self.row(Row { entry: Some(Entry { gone: false, into: String::new(), ..old }), ..Default::default() });
+        true
+    }
+
     pub fn free_id(&self, letter: char) -> String {
         format!("{letter}{}", self.brain.top + 1)
     }
@@ -514,16 +609,25 @@ impl Draft {
             return false;
         }
         let key = (from.to_string(), self::how(how), to.to_string());
+        if gone {
+            // Also the one that came with an entry that stands in one of them.
+            let ends = self.brain.place(from).zip(self.brain.place(to));
+            let all: Vec<Link> = self.brain.links.iter().filter(|l| !l.gone && l.how == key.1 && ends.is_some() && self.brain.ends(l) == ends).cloned().collect();
+            for link in &all {
+                self.row(Row { link: Some(Link { gone: true, by: self.by.clone(), at: self.at.clone(), ..link.clone() }), ..Default::default() });
+            }
+            return !all.is_empty();
+        }
         let known = self.brain.joined.get(&key).map(|i| &self.brain.links[*i]);
         let news = match known {
-            Some(link) => link.gone != gone || !gone && !why.is_empty() && link.why != why,
-            None => !gone,
+            Some(link) => link.gone || !why.is_empty() && link.why != why,
+            None => true,
         };
         if !news || from == to || key.1.is_empty() || self.brain.at(from).is_none() || self.brain.at(to).is_none() {
             return false;
         }
         let why = if why.is_empty() { known.map(|l| l.why.clone()).unwrap_or_default() } else { why.to_string() };
-        let link = Link { from: key.0, how: key.1, to: key.2, why, by: self.by.clone(), at: self.at.clone(), gone };
+        let link = Link { from: key.0, how: key.1, to: key.2, why, by: self.by.clone(), at: self.at.clone(), gone: false };
         self.row(Row { link: Some(link), ..Default::default() });
         true
     }
@@ -600,18 +704,25 @@ pub fn merge(path: &Path, other: &Path, by: &str) -> Result<usize> {
     let mut came = 0;
     let (into, _) = change(path, by, |draft| {
         let mut names: HashMap<String, String> = HashMap::new();
-        for entry in theirs.live().map(|i| &theirs.entries[i]) {
-            let same = draft.brain.live().find(|i| draft.brain.entries[*i].text == entry.text).map(|i| draft.brain.entries[i].id.clone());
+        // Those that stand in another come after it, and stay in it.
+        let drawn = (0..theirs.entries.len()).filter(|i| theirs.entries[*i].gone && !theirs.entries[*i].into.is_empty());
+        for entry in theirs.live().chain(drawn).map(|i| &theirs.entries[i]) {
+            let mut entry = entry.clone();
+            if entry.gone {
+                let Some(whole) = theirs.place(&entry.id).and_then(|i| names.get(&theirs.entries[i].id)) else { continue };
+                entry.into.clone_from(whole);
+            }
+            let same = draft.brain.live().find(|i| draft.brain.entries[*i].text == entry.text).filter(|_| !entry.gone).map(|i| draft.brain.entries[i].id.clone());
             let id = match same {
                 Some(id) => id,
                 None => {
                     let letter = entry.id.chars().next().filter(char::is_ascii_alphabetic).unwrap_or('E');
                     let id = if draft.brain.at(&entry.id).is_none() { entry.id.clone() } else { draft.free_id(letter) };
-                    came += 1;
+                    came += usize::from(!entry.gone);
                     draft.put(Entry { id, ..entry.clone() })
                 }
             };
-            names.insert(entry.id.clone(), id);
+            names.insert(entry.id, id);
         }
         for link in theirs.links.iter().filter(|l| !l.gone) {
             if let (Some(from), Some(to)) = (names.get(&link.from), names.get(&link.to)) {

@@ -98,14 +98,20 @@ async fn waited(beside: &[Need], ordered: bool) -> Duration {
     first
 }
 
+/// Into the log of the tests also when they pass.
+fn say(line: String) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_person_hears_the_first_word_as_soon_as_if_nothing_else_ran() {
     use Need::*;
     let idle = waited(&[], true).await;
-    println!("| beside the answer | first word before | now |\n|---|---|---|\n| nothing | {:?} | {idle:?} |", waited(&[], false).await);
+    say(format!("| beside the answer | first word before | now |\n|---|---|---|\n| nothing | {:?} | {idle:?} |", waited(&[], false).await));
     for (name, beside) in [("a helper", &[Helper][..]), ("two helpers", &[Helper, Helper]), ("a look and quiet work", &[Look, Quiet]), ("a helper, a look and quiet work", &[Helper, Look, Quiet])] {
         let (before, now) = (waited(beside, false).await, waited(beside, true).await);
-        println!("| {name} | {before:?} | {now:?} |");
+        say(format!("| {name} | {before:?} | {now:?} |"));
         assert!(now < idle + Duration::from_millis(300), "{name}: {now:?}, idle {idle:?}");
     }
 }

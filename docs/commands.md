@@ -216,7 +216,7 @@ meccha update [--source [DIR]]
 meccha version
 ```
 
-- `sessions show` and `sessions export` default to the latest non-empty session in the current directory. `show --json` gives what the model goes on with; with `--whole` it gives every message from the first on, also what summaries replaced, with `{"type":"summary"}` where one was made. `--helpers` lists the helpers the session had and theirs (`parent_id`), and `--helper` gives everything one of them did. Export writes Markdown; by default to `exports/<first-8-chars>-<title>.md` in the config directory.
+- `sessions show` and `sessions export` default to the latest non-empty session in the current directory. `show --json` gives what the model goes on with; with `--whole` it gives every message from the first on, also what summaries replaced, with `{"type":"summary"}` where one was made, and with each picture as a file (`path`). `--helpers` lists the helpers the session had and theirs (`parent_id`), and `--helper` gives everything one of them did. Export writes Markdown; by default to `exports/<first-8-chars>-<title>.md` in the config directory.
 - `evolve --lesson` keeps a [lesson](sessions.md#lessons) for this folder, at hand in every later session there.
 - `evolve` without `--lesson` asks the model to distill the chosen session into a `SKILL.md`. Without `--apply` it only previews the proposed skill. It learns only from verified outcomes (a failing command that later passed in the session, or a mission criterion that was checked) and says so when there is none.
 - `init` writes a starter `MECCHA.md` if none exists. Run `/init` in a session for a model-written guide.
