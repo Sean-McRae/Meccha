@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Desk form</title>
+<style>
+  body { font: 14px sans-serif; margin: 0; height: 100vh; overflow: hidden }
+  p { margin: 14px 20px }
+  #fruits { height: 110px; width: 200px; overflow: auto; margin: 0 20px; border: 1px solid #888; padding: 0; list-style: none }
+  canvas { position: fixed; bottom: 40px; left: 240px; border: 1px solid #888 }
+</style>
+<p><label>Name: <input id="name"></label> <button id="greet">Greet</button></p>
+<p><label><input type="checkbox" id="loud"> Loud</label></p>
+<p><label>Color: <select id="color"><option>Red<option>Green<option>Blue</select></label></p>
+<div id="fruits" role="listbox" aria-label="Fruits" tabindex="0"></div>
+<p id="said" role="status">Nothing yet</p>
+<canvas width="340" height="100"></canvas>
+<script>
+  const $ = id => document.getElementById(id), say = t => $("said").textContent = t
+  $("greet").onclick = () => say("Hello " + $("name").value)
+  $("loud").onchange = e => say(e.target.checked ? "Loud on" : "Loud off")
+  $("color").onchange = e => say("Color " + e.target.value)
+  for (let i = 1; i <= 40; i++) {
+    const d = document.createElement("div")
+    d.textContent = "Fruit " + i
+    d.setAttribute("role", "option")
+    d.onclick = () => say("Took Fruit " + i)
+    $("fruits").append(d)
+  }
+  $("fruits").onscroll = e => say("Rolled " + (e.target.scrollTop > 0))
+  const c = document.querySelector("canvas"), g = c.getContext("2d")
+  let from
+  c.onpointerdown = e => { from = [e.offsetX, e.offsetY]; g.beginPath(); g.moveTo(...from) }
+  c.onpointermove = e => { if (from) { g.lineTo(e.offsetX, e.offsetY); g.stroke() } }
+  c.onpointerup = e => { if (from) say(`Drew ${Math.round(e.offsetX - from[0])} across and ${Math.round(e.offsetY - from[1])} down`); from = null }
+</script>

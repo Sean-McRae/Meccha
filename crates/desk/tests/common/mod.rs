@@ -143,6 +143,52 @@ fn start(named: &str, or: &str, args: &[&str]) -> App {
     App(std::process::Command::new(parts.next().unwrap()).args(parts).args(args).spawn().unwrap_or_else(|e| panic!("{line}: {e}")))
 }
 
+/// What was tried, whether it worked, by which way and how long it took.
+pub struct Row {
+    pub what: &'static str,
+    pub ok: bool,
+    pub way: &'static str,
+    pub ms: u128,
+    pub said: String,
+}
+
+/// Try it; it worked when the window then says `text`.
+pub fn attempt(s: &mut Session, rows: &mut Vec<Row>, on: &str, what: &'static str, input: Value, text: &str) {
+    let began = Instant::now();
+    let r = s.call(input);
+    let ms = began.elapsed().as_millis();
+    let way = if r.text.contains("shared mouse") { "shared" } else if r.text.contains("only the real mouse") { "none" } else { "beside" };
+    let mut ok = !r.error && r.text.contains(text);
+    if !ok && !r.error {
+        // It may be told a moment later.
+        ok = !s.call(json!({"action": "wait", "window": on, "text": text, "seconds": 2})).error;
+    }
+    rows.push(Row { what, ok, way, ms, said: r.text.lines().next().unwrap_or("").chars().take(110).collect() });
+}
+
+pub fn table(rows: &[Row]) {
+    for r in rows {
+        println!("| {:<28} | {} | {:<6} | {:>5} ms | {}", r.what, if r.ok { "yes" } else { "NO " }, r.way, r.ms, r.said);
+    }
+}
+
+/// The window of this title, once it is there.
+pub fn window(desk: &mut dyn Desk, title: &str) -> Window {
+    let end = Instant::now() + std::time::Duration::from_secs(40);
+    loop {
+        if let Some(w) = desk.windows().unwrap().into_iter().find(|w| w.title.starts_with(title)) {
+            return w;
+        }
+        assert!(Instant::now() < end, "no window {title}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Any program.
+pub fn run(program: &str, args: &[String]) -> Option<App> {
+    std::process::Command::new(program).args(args).spawn().ok().map(App)
+}
+
 /// Whether this is a machine nobody else works on.
 pub fn asked() -> bool {
     let yes = std::env::var_os("MECCHA_DESK_TEST").is_some();
