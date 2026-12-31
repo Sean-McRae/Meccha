@@ -90,6 +90,8 @@ pub(crate) async fn permit(inst: &BrowserInstance, place: Option<&str>) -> Resul
 pub struct Met {
     pub here: bool,
     pub been: bool,
+    /// Nobody could say it just now: `here` is only to be on the safe side.
+    pub unsure: bool,
 }
 
 #[derive(Default)]
@@ -98,9 +100,12 @@ enum Worker {
     NotAsked,
     /// The session to it.
     There(String),
-    /// This Chrome loads none.
-    Never,
+    /// It did not start, so many times. After [`TRIES`] this Chrome loads
+    /// none; before that the computer may only have been slow.
+    Failed(u8),
 }
+
+const TRIES: u8 = 3;
 
 /// What a browser with a window has for this.
 pub struct Beside {
@@ -167,12 +172,17 @@ impl Beside {
         for _ in 0..2 {
             let session = {
                 let mut worker = self.worker.lock().await;
-                if matches!(*worker, Worker::NotAsked) {
+                let failed = match &*worker {
+                    Worker::NotAsked => Some(0),
+                    Worker::Failed(n) => Some(*n).filter(|n| *n < TRIES),
+                    Worker::There(_) => None,
+                };
+                if let Some(failed) = failed {
                     *worker = match self.load(inst).await {
                         Ok(session) => Worker::There(session),
                         Err(e) => {
                             log::warn!("browser: tabs cannot be picked behind other windows: {e}");
-                            Worker::Never
+                            Worker::Failed(failed + 1)
                         }
                     };
                 }
@@ -233,9 +243,34 @@ impl Beside {
             let told = inst.cdp().send("Target.getTargetInfo", json!({"targetId": target}), None).await.unwrap_or_default();
             name = told.pointer("/targetInfo/title").cloned().unwrap_or_default();
         }
-        let met = self.ask(inst, &format!("met({}, {seen}, {front}, {name})", json!(target))).await.unwrap_or_default();
-        Met { here: met["here"] == true, been: met["been"] == true }
+        let met = self.ask(inst, &format!("met({}, {seen}, {front}, {name})", json!(target))).await;
+        match met.filter(Value::is_object) {
+            Some(met) => Met { here: met["here"] == true, been: met["been"] == true, unsure: false },
+            None => self.unanswered(inst, target, &front).await,
+        }
     }
+
+    /// The extension does not say it: no answer is not a no.
+    async fn unanswered(&self, inst: &BrowserInstance, target: &str, front: &Value) -> Met {
+        let here = match front {
+            Value::Null => Some(false),
+            Value::String(window) => {
+                let told = inst.cdp().send("Target.getTargetInfo", json!({"targetId": target}), None).await.unwrap_or_default();
+                let of = |k: &str| told.pointer(&format!("/targetInfo/{k}")).and_then(Value::as_str).unwrap_or_default().to_string();
+                shows(window, &of("title"), &of("url"))
+            }
+            // Where neither the system nor an extension ever says it, the
+            // work goes on.
+            _ => matches!(&*self.worker.lock().await, Worker::Failed(n) if *n >= TRIES).then_some(false),
+        };
+        Met { here: here.unwrap_or(true), been: false, unsure: here.is_none() }
+    }
+}
+
+/// Whether the window with this title shows the tab, by the tab's title. None
+/// where that has none of its own: the window is called by the address then.
+fn shows(window: &str, title: &str, url: &str) -> Option<bool> {
+    (!title.is_empty() && !url.contains(title)).then(|| window.starts_with(title))
 }
 
 /// Windows puts a new window over the others, active or not; the window
@@ -300,7 +335,9 @@ pub async fn theirs(inst: &BrowserInstance, action: &str, params: &Value) -> Opt
         None => inst.focused_target()?,
     };
     let met = inst.met(&target, false).await?;
-    if met.here {
+    if met.unsure {
+        Some("it cannot be told just now whether the person is in this tab, so it is left alone; nothing done. Try again in a moment, or go on in another (navigate {url, new_tab: true})".into())
+    } else if met.here {
         Some("the person is in this tab now, so it is left to them; nothing done. Go on in another (navigate {url, new_tab: true}) or with other work, and look again later".into())
     } else if met.been {
         Some("the person was in this tab since you last looked; nothing done. See what it is now (state), then go on".into())

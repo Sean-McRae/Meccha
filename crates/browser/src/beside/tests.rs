@@ -313,6 +313,15 @@ async fn nothing_the_browser_does_disturbs_the_person() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+#[test]
+fn without_an_answer_the_title_of_the_window_says_which_tab_it_shows() {
+    let shows = |window, title| super::shows(window, title, "http://127.0.0.1:80/beside.html");
+    assert_eq!(shows("Beside - Google Chrome", "Beside"), Some(true));
+    assert_eq!(shows("Resting - Google Chrome", "Beside"), Some(false));
+    // Nothing to tell it by: that is no "nobody is there".
+    assert_eq!((shows("Beside - Google Chrome", ""), shows("127.0.0.1/beside.html - Chromium", "127.0.0.1:80/beside.html")), (None, None));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a screen and takes its focus"]
 async fn a_tab_the_person_is_in_is_theirs() {
