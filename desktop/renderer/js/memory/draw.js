@@ -2,8 +2,13 @@
 // with the plain canvas. Both take the same numbers, already in pixels.
 //   points: x, y, radius, r, g, b, a, hollow   (POINT numbers each)
 //   lines:  x, y, r, g, b, a, along            (LINE numbers for each end; `along` < 0: not dashed)
+// Links by the thousand stay on the card, which finds their ends and bends by
+// itself (`web`, WebGL2 only): a picture tells it where the nodes are, no more.
+//   web.links: from, to, r, g, b, a, by way of the core, dashed   (LINK numbers each)
+//   web.nodes: x, y, z, how much of it is to be seen
 export const POINT = 8;
 export const LINE = 7;
+export const LINK = 8;
 /** How strongly what is near looks larger. */
 export const FOCAL = 900;
 
@@ -72,6 +77,36 @@ void main() {
   hot = min(hot, 1.0);
   a = (a * (1.0 + hot * 1.6) + (kind < 0.5 ? hot * 0.10 : 0.0)) * color.a;
   o = vec4(mix(color.rgb, fire, hot * 0.7), 1.0) * min(a, 1.0);
+}`;
+
+const WEB_V = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 ends; in vec4 tint; in vec2 way;
+uniform sampler2D nodes; uniform vec4 turn; uniform vec3 mid; uniform vec4 lens; uniform vec4 frame; uniform vec4 more; uniform float low;
+out vec4 c; out float d;
+vec4 node(float i) { int k = int(i); return texelFetch(nodes, ivec2(k & 1023, k >> 10), 0); }
+vec3 seen(vec3 p) {
+  p -= mid;
+  if (lens.w > 0.5) return vec3(frame.zw + p.xy * lens.y, 0.0);
+  float x = p.x * turn.x + p.z * turn.y; float z = p.z * turn.x - p.x * turn.y;
+  p = vec3(x, p.y * turn.z - z * turn.w, z * turn.z + p.y * turn.w);
+  return vec3(frame.zw + p.xy * lens.y * ${FOCAL}.0 / max(200.0, ${FOCAL}.0 + p.z * lens.z), p.z);
+}
+void main() {
+  vec4 a = node(ends.x), b = node(ends.y);
+  vec3 pa = seen(a.xyz), pb = seen(b.xyz);
+  float t = float((gl_VertexID + 1) / 2) / more.x;
+  vec2 p = mix(pa.xy, pb.xy, t);
+  if (way.x > 0.5) {
+    vec2 m = seen((a.xyz + b.xyz) * 0.21 + vec3(0.0, low, 0.0)).xy;
+    p = mix(mix(pa.xy, m, t), mix(m, pb.xy, t), t);
+  }
+  float deep = lens.w > 0.5 ? 1.0 : 0.74 - 0.13 * (pa.z + pb.z) / more.y;
+  float s = min(a.w, b.w);
+  c = vec4(tint.rgb, tint.a * s * s * deep);
+  if (ends.x == more.z || ends.y == more.z || c.a < 0.008) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); c.a = 0.0; }
+  else gl_Position = vec4(p.x / frame.x * 2.0 - 1.0, 1.0 - p.y / frame.y * 2.0, 0.0, 1.0);
+  d = way.y > 0.5 ? t * distance(pa.xy, pb.xy) / more.w : -1.0;
 }`;
 
 function program(gl, vertex, fragment) {
@@ -162,6 +197,43 @@ function withGl(gl) {
     gl.depthMask(true);
     gl.disable(gl.DEPTH_TEST);
   };
+  const net = program(gl, WEB_V, LINES_F);
+  const its = Object.fromEntries(['turn', 'mid', 'lens', 'frame', 'more', 'low', 'nodes'].map((name) => [name, gl.getUniformLocation(net, name)]));
+  const [netArray, netBuffer, netPlaces] = [gl.createVertexArray(), gl.createBuffer(), gl.createTexture()];
+  gl.bindVertexArray(netArray);
+  gl.bindBuffer(gl.ARRAY_BUFFER, netBuffer);
+  for (const [name, n, offset] of [['ends', 2, 0], ['tint', 4, 2], ['way', 2, 6]]) {
+    const place = gl.getAttribLocation(net, name);
+    gl.enableVertexAttribArray(place);
+    gl.vertexAttribPointer(place, n, gl.FLOAT, false, LINK * 4, offset * 4);
+    gl.vertexAttribDivisor(place, 1);
+  }
+  gl.bindTexture(gl.TEXTURE_2D, netPlaces);
+  for (const [what, value] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, what, value);
+  let held = null; // the links that are on the card
+  let rows = 0;
+  const drawWeb = ({ web, width, height }) => {
+    if (!web.links.length) return;
+    gl.useProgram(net);
+    gl.bindVertexArray(netArray);
+    if (held !== web.links) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, netBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, web.links, gl.STATIC_DRAW);
+      held = web.links;
+    }
+    const high = web.nodes.length / 4096;
+    if (rows !== high) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 1024, high, 0, gl.RGBA, gl.FLOAT, web.nodes);
+    else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, high, gl.RGBA, gl.FLOAT, web.nodes);
+    rows = high;
+    gl.uniform1i(its.nodes, 0);
+    gl.uniform4f(its.turn, ...web.turn);
+    gl.uniform3f(its.mid, ...web.mid);
+    gl.uniform4f(its.lens, ...web.lens, web.level ? 1 : 0);
+    gl.uniform4f(its.frame, width, height, ...web.centre);
+    gl.uniform4f(its.more, web.bends, web.reach, web.skip, web.dpr);
+    gl.uniform1f(its.low, web.low);
+    gl.drawArraysInstanced(gl.LINES, 0, web.bends * 2, web.links.length / LINK);
+  };
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   return (frame) => {
@@ -170,6 +242,7 @@ function withGl(gl) {
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (frame.skin) drawSkin(frame);
+    if (frame.web) drawWeb(frame);
     lines(gl.LINES, l, lineCount * 2, width, height);
     points(gl.POINTS, p, pointCount, width, height);
   };
