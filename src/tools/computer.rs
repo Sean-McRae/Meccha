@@ -72,6 +72,7 @@ const SAID: &[(&str, &str, &str)] = &[
     ("enter", "boolean", ""),
     ("paste", "boolean", ""),
     ("button", "=left|right|middle", ""),
+    ("if", "=same", "click at x, y: only where it still looks as in the latest picture."),
     ("with", "string", "click: keys held meanwhile, e.g. \"ctrl\"."),
     ("by", "=mouse|shared", "Where the control did not react: aim at it with the mouse; shared: with the person's own mouse and keyboard, when they pause."),
     ("wait", "boolean", "false: do not wait to see what changed; the next call follows at once."),
@@ -106,6 +107,18 @@ fn schema() -> Value {
 
 pub fn only_looks(input: &Value) -> bool {
     hands::only_looks(input)
+}
+
+/// Whether a tool does a list of steps one by one, so that each can be done
+/// as soon as it is written.
+pub fn takes_steps(tool: &str) -> bool {
+    tool.eq_ignore_ascii_case(NAME)
+}
+
+/// What stands for a call that is still being written when it is asked
+/// whether it may act: its first step, or, where that only looks, any act.
+pub fn as_act(input: &Value) -> Option<Value> {
+    (hands::action(input) == "batch" && !hands::as_written(input).is_empty()).then(|| if only_looks(input) { json!({"action": "key", "keys": "shift"}) } else { input.clone() })
 }
 
 pub fn access(input: &Value) -> Access {
@@ -184,6 +197,9 @@ fn asked_for(session_id: &str, input: &Value) -> Vec<String> {
 /// approval box take it. Whatever a caller wrote there itself is dropped.
 pub fn placed(session_id: &str, input: &Value) -> Value {
     let mut out = input.clone();
+    if cfg!(test) && input["display"] == "test" {
+        return out;
+    }
     let Some(o) = out.as_object_mut() else { return out };
     if let Some(said) = o.shift_remove(PROGRAM) {
         // Another word for what to open.
@@ -342,13 +358,44 @@ fn shared(app: &crate::config::AppConfigFile) -> Shared {
 
 async fn once(ctx: &ToolContext, backend: &Backend, input: Value, asked: &[String]) -> Result<Reply, String> {
     let stop = Stop(Arc::new(AtomicBool::new(false)));
-    let ask = Ask { session: ctx.session_id.clone(), input, sees: ctx.runtime.provider.images_allowed(), pointer: own_cursor(&ctx.runtime.app_config), shared: shared(&ctx.runtime.app_config), stop: stop.0.clone() };
+    let ask = Ask { session: ctx.session_id.clone(), input, sees: ctx.runtime.provider.images_allowed(), pointer: own_cursor(&ctx.runtime.app_config), shared: shared(&ctx.runtime.app_config), stop: stop.0.clone(), more: ctx.steps.as_ref().and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).take()) };
     let watch = Box::new(Guard { ctx: ctx.clone(), asked: asked.to_vec() });
     let backend = backend.clone();
     tokio::task::spawn_blocking(move || worker::run(&backend, ask, watch)).await.unwrap_or_else(|e| Err(e.to_string()))
 }
 
+/// Notes each step in `log.txt` instead of doing it, `stop` ends the list.
+#[cfg(test)]
+async fn stand_in(ctx: ToolContext, input: Value) -> ToolOutcome {
+    use std::io::Write as _;
+    let mut more = ctx.steps.as_ref().and_then(|s| s.lock().unwrap().take());
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(ctx.cwd.join("log.txt")).unwrap();
+        let (mut steps, mut done): (VecDeque<Value>, usize) = (hands::as_written(&input).into(), 0);
+        loop {
+            while let Some(step) = steps.pop_front() {
+                if step == "stop" {
+                    return ToolOutcome::err(format!("{done} done, then something came up"));
+                }
+                writeln!(file, "{}", step.as_str().unwrap()).unwrap();
+                done += 1;
+            }
+            match more.as_mut().map(|m| m.recv()) {
+                Some(Ok(hands::Next::Step(step))) => steps.push_back(step),
+                Some(Ok(hands::Next::Not(why))) => return ToolOutcome::err(why),
+                _ => return ToolOutcome { output: format!("{done} done"), is_error: false, image: None },
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
 async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    #[cfg(test)]
+    if input["display"] == "test" {
+        return stand_in(ctx.clone(), input.clone()).await;
+    }
     let backend = match pick(input) {
         Ok(b) => b,
         Err(e) => return ToolOutcome::err(e),

@@ -10,11 +10,21 @@
 //! of the person waits until the reply is there to be read, and what happens
 //! is shown under the message it belongs to.
 //!
+//! A list of steps ([`crate::tools::computer`]) begins with its first whole
+//! step, when it may act without a question: each further one is handed on
+//! as soon as it is written. When it ends before the list does (a step
+//! failed, something came up that the model has not seen), what the model
+//! still writes is about a state that is gone: the reply is cut off there,
+//! and the model is shown what is new.
+//!
 //! What has begun is kept, whatever becomes of the reply: a broken line, an
 //! interrupt and a killed program leave the calls and their results behind,
 //! and none is made a second time.
 
 use super::*;
+use crate::tools::computer::{as_act, takes_steps};
+use crate::tools::Steps;
+use meccha_desk::hands::{as_written, Next};
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::watch;
@@ -31,9 +41,17 @@ pub(super) struct Hands {
     over: watch::Receiver<bool>,
     /// Straight to whoever shows it.
     pub tx: Option<UnboundedSender<AgentEvent>>,
+    /// For the call that is about to run: what follows of it, and at its end
+    /// the input it had by then.
+    steps: std::sync::Mutex<Option<Steps>>,
+    written: std::sync::Mutex<Option<Value>>,
 }
 
 impl Hands {
+    pub fn steps(&self) -> Option<Steps> {
+        self.steps.lock().unwrap().take()
+    }
+
     pub async fn reply_is_shown(&self) {
         // An end without one ends this too.
         let _ = self.over.clone().wait_for(|over| *over).await;
@@ -56,6 +74,8 @@ pub(super) enum End {
 
 /// What ran ahead.
 pub(super) struct Done {
+    /// The last call ended before it was written to its end.
+    cut: bool,
     pub ran: Vec<String>,
     pub results: Vec<Block>,
     pub end: End,
@@ -71,12 +91,15 @@ pub(super) struct Ahead {
 }
 
 impl Ahead {
-    /// Do what there is to do; never ends by itself.
+    /// Do what there is to do; ends only when the rest of the reply has
+    /// become pointless.
     pub async fn work(&mut self) {
         if self.done.is_none() {
             self.done = Some((&mut self.work).await);
         }
-        std::future::pending::<()>().await;
+        if !self.done.as_ref().is_some_and(|done| done.cut) {
+            std::future::pending::<()>().await;
+        }
     }
 
     fn show(&mut self) {
@@ -172,6 +195,21 @@ impl Mending {
     }
 }
 
+/// The call whose steps are done while it is written.
+struct Writing {
+    id: String,
+    to: std::sync::mpsc::Sender<Next>,
+    /// How many steps it has been given.
+    given: usize,
+}
+
+fn call_of(reply: &[Block]) -> Option<(&String, &String, &Value)> {
+    match reply.last() {
+        Some(Block::ToolUse { id, name, input }) => Some((id, name, input)),
+        _ => None,
+    }
+}
+
 impl Agent {
     /// How this agent's calls are put right; `offered` are the tools of the
     /// request.
@@ -192,7 +230,7 @@ impl Agent {
     }
 
     /// Be ready to run the calls of the next reply as they come in.
-    pub(super) fn begin_ahead(&self, tx: &Option<UnboundedSender<AgentEvent>>, offered: Vec<String>, calls: UnboundedReceiver<Vec<Block>>) -> Ahead {
+    pub(super) fn begin_ahead(&self, tx: &Option<UnboundedSender<AgentEvent>>, offered: Vec<String>, calls: UnboundedReceiver<Delta>) -> Ahead {
         self.finished_results.lock().unwrap().clear();
         self.begun.lock().unwrap().clear();
         self.shown.store(false, Ordering::SeqCst);
@@ -201,7 +239,7 @@ impl Agent {
         let (over, shown) = watch::channel(false);
         let held = tx.is_some().then_some(held);
         let log = self.history_log().filter(|_| self.unsaved.is_none());
-        let hands = self.hands(held.clone(), Hands { log, over: shown, tx: tx.clone() });
+        let hands = self.hands(held.clone(), Hands { log, over: shown, tx: tx.clone(), steps: Default::default(), written: Default::default() });
         let work: BoxFuture<'static, Done> = Box::pin(async move { hands.run_ahead(&held, &offered, calls).await });
         Ahead { work, done: None, events, over, tx: tx.clone() }
     }
@@ -256,22 +294,27 @@ impl Agent {
         }
     }
 
-    async fn run_ahead(self, tx: &Option<UnboundedSender<AgentEvent>>, offered: &[String], mut calls: UnboundedReceiver<Vec<Block>>) -> Done {
+    async fn run_ahead(self, tx: &Option<UnboundedSender<AgentEvent>>, offered: &[String], mut calls: UnboundedReceiver<Delta>) -> Done {
         let agent = &self;
         // A hook may make a call that looks into one that changes something.
         let hooked = agent.runtime.hooks.has("PreToolUse");
         let mut mending: Option<Mending> = None;
-        let mut waiting: std::collections::VecDeque<Vec<Block>> = Default::default();
+        // With whether it is whole.
+        let mut waiting: std::collections::VecDeque<(Vec<Block>, bool)> = Default::default();
+        let mut writing: Option<Writing> = None;
+        // Its steps would have to be asked for: that is done for all at once.
+        let mut asks = String::new();
         let mut running = FuturesUnordered::new();
         let mut begun: Vec<Block> = Vec::new();
         let mut results: BTreeMap<usize, Vec<Block>> = BTreeMap::new();
-        let (mut open, mut alone, mut end) = (true, false, End::On);
+        let (mut open, mut alone, mut end, mut cut) = (true, false, End::On, false);
         loop {
-            while let Some(so_far) = waiting.front() {
+            while let Some((so_far, whole)) = waiting.front() {
+                let whole = *whole;
                 let at = begun.len();
                 let before = so_far.iter().filter(|b| matches!(b, Block::ToolUse { .. })).count().saturating_sub(1);
                 let Some(Block::ToolUse { id, name, input }) = so_far.last() else { break };
-                let looks = !hooked && only_reads(name, input, &agent.runtime.cwd) && !waits_first(name, input);
+                let looks = whole && !hooked && only_reads(name, input, &agent.runtime.cwd) && !waits_first(name, input);
                 // One before it could not be begun, so neither can this. A
                 // message of the person's is told once, for all that wait.
                 let waits = !looks && !(at == 0 && writes_a_file(name)) && agent.message_waits();
@@ -283,6 +326,17 @@ impl Agent {
                 }
                 if !running.is_empty() && (alone || !looks) {
                     break;
+                }
+                if !whole {
+                    if !open || asks == *id || !agent.may_begin(name, input) {
+                        asks = id.clone();
+                        break;
+                    }
+                    let (to, more) = std::sync::mpsc::channel();
+                    writing = Some(Writing { id: id.clone(), to, given: as_written(input).len() });
+                    if let Some(hands) = &agent.hands {
+                        *hands.steps.lock().unwrap() = Some(Arc::new(std::sync::Mutex::new(Some(more))));
+                    }
                 }
                 let call = [(id.clone(), name.clone(), input.clone())];
                 begun.extend(so_far.last().cloned());
@@ -305,20 +359,81 @@ impl Agent {
                     if end == End::On {
                         end = ended;
                     }
+                    // Nobody takes the rest of it.
+                    if writing.take().is_some() {
+                        waiting.clear();
+                        calls.close();
+                        (open, cut) = (false, true);
+                    }
                 }
                 so_far = calls.recv(), if open => match so_far {
-                    Some(mut so_far) => {
+                    Some(delta) => {
+                        let whole = matches!(delta, Delta::Call(_));
+                        let (Delta::Call(mut so_far) | Delta::Writing(mut so_far)) = delta else { continue };
                         if let Some(block) = so_far.last_mut() {
                             mending.get_or_insert_with(|| agent.mending(offered)).mend(block);
                         }
-                        waiting.push_back(so_far);
+                        let Some((id, ..)) = call_of(&so_far) else { continue };
+                        if writing.as_ref().is_some_and(|w| w.id == *id) {
+                            agent.hand_on(&mut writing, so_far, whole, &mut begun).await;
+                        } else if let Some(same) = waiting.back_mut().filter(|(b, _)| call_of(b).is_some_and(|(known, ..)| known == id)) {
+                            *same = (so_far, whole);
+                        } else {
+                            waiting.push_back((so_far, whole));
+                        }
                     }
-                    None => open = false,
+                    // A call that never became whole ends with what it has.
+                    None => (open, writing) = (false, None),
                 },
             }
         }
         let ran = begun.iter().filter_map(|b| if let Block::ToolUse { id, .. } = b { Some(id.clone()) } else { None }).collect();
-        Done { ran, results: results.into_values().flatten().collect(), end }
+        Done { cut, ran, results: results.into_values().flatten().collect(), end }
+    }
+
+    /// Whether a call may begin with its first steps: nothing about it has to
+    /// be asked, and nobody wants to see it whole before.
+    fn may_begin(&self, name: &str, input: &Value) -> bool {
+        let hooks = &self.runtime.hooks;
+        if !takes_steps(name) || hooks.has("PreToolUse") {
+            return false;
+        }
+        let Some(act) = as_act(input) else { return false };
+        matches!(self.permissions.check(name, &crate::tools::browser::placed(&self.session_id, name, &act)), Decision::Allow)
+    }
+
+    /// Give the call that runs the steps that were written since.
+    async fn hand_on(&self, writing: &mut Option<Writing>, mut reply: Vec<Block>, whole: bool, begun: &mut [Block]) {
+        let (Some(to), Some(last)) = (writing.as_mut(), begun.last_mut()) else { return };
+        let Some((name, input)) = call_of(&reply).map(|(_, name, input)| (name.clone(), input.clone())) else { return };
+        *last = Block::ToolUse { id: to.id.clone(), name: name.clone(), input: input.clone() };
+        for (block, own) in reply.iter_mut().filter(|b| matches!(b, Block::ToolUse { .. })).zip(begun.iter()) {
+            *block = own.clone();
+        }
+        self.note_begun(reply);
+        if let Some(hands) = &self.hands {
+            *hands.written.lock().unwrap() = Some(input.clone());
+        }
+        let steps = as_written(&input);
+        for step in steps.iter().skip(to.given) {
+            to.given += 1;
+            let one = json!({"action": "batch", "steps": [step]});
+            let next = match crate::scope::gate(&self.tool_context(), &name, &one).await {
+                Some(refused) => Next::Not(refused),
+                None => Next::Step(step.clone()),
+            };
+            let _ = to.to.send(next);
+        }
+        if whole {
+            let _ = to.to.send(Next::Whole(input));
+            *writing = None;
+        }
+    }
+
+    /// The call as it was in the end, when it ran while it was written.
+    pub(super) fn as_written(&self, call: &PreparedCall) -> Option<PreparedCall> {
+        let input = self.hands.as_ref()?.written.lock().unwrap().take()?;
+        Some(PreparedCall { input, ..call.clone() })
     }
 
     /// Before a call of an unfinished reply runs, it is known what was
@@ -346,8 +461,17 @@ impl Agent {
         self.messages.push(message.clone());
         self.persist_message(&message);
         self.emit_tx(tx, AgentEvent::AssistantMessage(message));
-        drop(ahead);
-        self.repair_dangling_tool_uses(reason);
+        // With all of them done their results are there as they are.
+        let results = ahead.and_then(|mut ahead| ahead.done.take()).map(|done| done.results).unwrap_or_default();
+        if results.is_empty() {
+            self.repair_dangling_tool_uses(reason);
+        } else {
+            self.finished_results.lock().unwrap().clear();
+            let message = Message::user_blocks(results);
+            self.messages.push(message.clone());
+            self.persist_message(&message);
+            self.emit_tx(tx, AgentEvent::UserMessage(message));
+        }
         self.streamed_reply.lock().unwrap().clear();
         true
     }

@@ -733,7 +733,11 @@ pub struct ToolContext {
     /// The model itself made this call: one that takes long may go on in the
     /// background. A program or another tool that called needs the result.
     pub long_goes_on: bool,
+    /// What follows of a call that runs while it is written.
+    pub steps: Option<Steps>,
 }
+
+pub type Steps = Arc<Mutex<Option<std::sync::mpsc::Receiver<meccha_desk::hands::Next>>>>;
 
 impl ToolContext {
     /// A live mission nobody is attending.
@@ -2491,6 +2495,7 @@ pub(crate) mod tests {
             interactive: false,
             event_tx: None,
             long_goes_on: false,
+            steps: None,
         }
     }
 

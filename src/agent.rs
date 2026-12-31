@@ -631,7 +631,7 @@ fn incomplete_call_message(stop_reason: &str, max_tokens: u32, detail: &str) -> 
     }
 }
 
-/// Never ends by itself.
+/// Ends only when what the model still writes has become pointless.
 async fn work_ahead(ahead: &mut Option<ahead::Ahead>) {
     match ahead {
         Some(ahead) => ahead.work().await,
@@ -1730,6 +1730,7 @@ impl Agent {
             interactive: self.interactive && self.depth == 0,
             event_tx: self.event_tx.clone(),
             long_goes_on: false,
+            steps: None,
         }
     }
 
@@ -3516,7 +3517,7 @@ impl Agent {
         first: bool,
         log: bool,
     ) -> (Vec<Block>, ahead::End) {
-        let ctx = ToolContext { long_goes_on: true, ..self.tool_context() };
+        let ctx = ToolContext { long_goes_on: true, steps: self.hands.as_ref().and_then(ahead::Hands::steps), ..self.tool_context() };
         let mut result_blocks = Vec::with_capacity(tool_uses.len());
         let mut rest = tool_uses;
         while !rest.is_empty() {
@@ -3630,6 +3631,8 @@ impl Agent {
                 let outcome = outcomes.next().await.unwrap_or_else(|| ToolOutcome::err("Tool did not run."));
                 let moved = outcome.output.starts_with(crate::tools::behind::LONG);
                 let wrote = outcome.output.starts_with(crate::tools::shell::MOVED);
+                let written = self.as_written(call);
+                let call = written.as_ref().unwrap_or(call);
                 let mut outcome = self.finalize_tool_call(tx, call, outcome).await;
                 let beside = crate::look::after(&ctx, &call.name, &call.input, &mut outcome).await;
                 if let Some(cost) = costs.lock().unwrap().remove(&call.id) {
@@ -4284,11 +4287,11 @@ impl Agent {
             let announced = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
             let announce = announced.clone();
             let on_delta = move |delta: Delta| match delta {
-                Delta::Call(so_far) => {
+                Delta::Call(ref so_far) | Delta::Writing(ref so_far) => {
                     if let Some(Block::ToolUse { id, .. }) = so_far.last() {
                         announce.lock().unwrap().insert(id.clone());
                     }
-                    let _ = whole_call.send(so_far);
+                    let _ = whole_call.send(delta);
                 }
                 Delta::Text(text) => {
                     let shown = filter_for_delta.lock().unwrap().push(&text);
@@ -4372,7 +4375,7 @@ impl Agent {
                             }
                             self.room.store(self.room_for_results(), Ordering::SeqCst);
                         }
-                        _ = work_ahead(&mut ahead) => {}
+                        _ = work_ahead(&mut ahead) => break None,
                     }
                 }
             };

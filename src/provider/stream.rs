@@ -4,6 +4,7 @@
 //! same reply (split at any byte, one byte at a time, all at once) parses to
 //! the same result, and tests can drive them without a network.
 
+use super::steps::Written;
 use super::{
     http_status_is_transient, merge_anthropic_usage, merge_llama_timings, merge_openai_usage, parse_anthropic_message,
     parse_openai_completion_with, tool_arguments, whole_arguments, Block, Delta, DeltaCallback, LlmResponse, ProviderError, Reasoning,
@@ -417,18 +418,24 @@ pub struct AnthropicReply {
     terminal: bool,
     /// Repair arguments with the common slips (the profile's `calls.repair`).
     repair: bool,
+    writing: HashMap<usize, Written>,
 }
 
 impl AnthropicReply {
     pub fn new(model: &str, repair: bool) -> Self {
-        Self { blocks: BTreeMap::new(), usage: Usage::default(), stop_reason: String::new(), model: model.to_string(), terminal: false, repair }
+        Self { writing: HashMap::new(), blocks: BTreeMap::new(), usage: Usage::default(), stop_reason: String::new(), model: model.to_string(), terminal: false, repair }
     }
 
     /// The reply up to and with the call at `index`, when that one is whole.
     fn called(&self, index: usize) -> Option<Vec<Block>> {
         let Some(Partial::ToolUse { args, name, .. }) = self.blocks.get(&index) else { return None };
-        whole_arguments(args).filter(|_| !name.is_empty())?;
-        Some(
+        let input = whole_arguments(args).filter(|_| !name.is_empty())?;
+        Some(self.up_to(index, input))
+    }
+
+    /// The reply up to and with the call at `index`, which has this input.
+    fn up_to(&self, index: usize, input: Value) -> Vec<Block> {
+        let mut content: Vec<Block> =
             self.blocks
                 .range(..=index)
                 .filter_map(|(_, partial)| match partial {
@@ -437,8 +444,11 @@ impl AnthropicReply {
                     Partial::Thinking(thinking, signature) => Some(Block::Thinking { thinking: thinking.clone(), signature: signature.clone(), field: None, raw: None }),
                     Partial::ToolUse { id, name, initial, args } => Some(Block::ToolUse { id: id.clone(), name: name.clone(), input: whole_arguments(args).unwrap_or_else(|| initial.clone()) }),
                 })
-                .collect(),
-        )
+                .collect();
+        if let Some(Block::ToolUse { input: last, .. }) = content.last_mut() {
+            *last = input;
+        }
+        content
     }
 }
 
@@ -540,11 +550,16 @@ impl ReplyGrammar for AnthropicReply {
                     }
                     "input_json_delta" => {
                         let part = str_at(delta, "partial_json");
-                        if let Some(Partial::ToolUse { args, .. }) = self.blocks.get_mut(&index) {
+                        let mut more = None;
+                        if let Some(Partial::ToolUse { args, name, .. }) = self.blocks.get_mut(&index) {
                             args.push_str(part);
+                            more = self.writing.entry(index).or_default().more(name, args);
                         }
                         if !part.is_empty() {
                             on_delta(Delta::ToolInput(part.chars().count()));
+                        }
+                        if let Some(input) = more {
+                            on_delta(Delta::Writing(self.up_to(index, input)));
                         }
                     }
                     _ => {}
@@ -599,9 +614,9 @@ impl ReplyGrammar for AnthropicReply {
         self.into_response()
     }
 
-    fn into_response(self) -> LlmResponse {
+    fn into_response(mut self) -> LlmResponse {
         let mut content = Vec::new();
-        for (_, partial) in self.blocks {
+        for (index, partial) in self.blocks {
             match partial {
                 Partial::Text(text) if !text.is_empty() => content.push(Block::Text { text }),
                 Partial::Text(_) | Partial::Skipped => {}
@@ -609,6 +624,7 @@ impl ReplyGrammar for AnthropicReply {
                 Partial::ToolUse { id, name, initial, args } => {
                     let trimmed = args.trim();
                     let input = if trimmed.is_empty() { initial } else { tool_arguments(trimmed, self.stop_reason == "max_tokens", self.repair) };
+                    let input = self.writing.remove(&index).unwrap_or_default().or(input);
                     content.push(Block::ToolUse { id, name, input });
                 }
             }
@@ -675,6 +691,7 @@ pub struct OpenAiReply {
     /// The call a wire index currently stands for: servers that give every
     /// call index 0 (or none) start a new call with a new id.
     alias: HashMap<usize, usize>,
+    writing: HashMap<usize, Written>,
     usage: Usage,
     stop_reason: String,
     model: String,
@@ -690,6 +707,7 @@ impl OpenAiReply {
             repair,
             calls: BTreeMap::new(),
             alias: HashMap::new(),
+            writing: HashMap::new(),
             usage: Usage::default(),
             stop_reason: String::new(),
             model: model.to_string(),
@@ -758,6 +776,12 @@ impl OpenAiReply {
             entry.told = true;
             let so_far = self.called(key);
             on_delta(Delta::Call(so_far));
+        } else if let Some(input) = self.writing.entry(key).or_default().more(&entry.name, &entry.args) {
+            let mut so_far = self.called(key);
+            if let Some(Block::ToolUse { input: last, .. }) = so_far.last_mut() {
+                *last = input;
+            }
+            on_delta(Delta::Writing(so_far));
         }
     }
 
@@ -873,16 +897,18 @@ impl ReplyGrammar for OpenAiReply {
         // A piece with neither a name nor arguments is no call at all.
         let calls: Vec<(usize, CallPart)> =
             self.calls.into_iter().filter(|(_, c)| !c.name.is_empty() || !c.args.trim().is_empty()).collect();
+        let mut writing = self.writing;
         // Calls cut off by the output limit keep `max_tokens`, so the agent
         // knows the last one is incomplete.
         let cut_off = stop_reason == "max_tokens";
         if !calls.is_empty() && !cut_off {
             stop_reason = "tool_use".to_string();
         }
-        for (_, call) in calls {
+        for (key, call) in calls {
             let id = if call.id.is_empty() { crate::models::ids::mint() } else { call.id };
             let trimmed = call.args.trim();
             let input = if trimmed.is_empty() { json!({}) } else { tool_arguments(trimmed, cut_off, self.repair) };
+            let input = writing.remove(&key).unwrap_or_default().or(input);
             content.push(Block::ToolUse { id, name: call.name, input });
         }
         LlmResponse { content, stop_reason, usage: self.usage, model: self.model, timings: self.timings }

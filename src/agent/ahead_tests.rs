@@ -283,3 +283,77 @@ async fn a_question_about_a_call_comes_when_the_reply_can_be_read() {
     let wanted = ["reply", "start a", "result a", "start b", "result b", "start c", "result c", "reply"];
     assert_eq!(seen, wanted);
 }
+
+/// A list of steps as far as it is written; `end` closes the call.
+fn steps(index: usize, written: &str, end: bool) -> String {
+    let piece = |part: &str| event(json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": part}}));
+    let mut out = event(json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": "s", "name": "Computer", "input": {}}}));
+    out += &piece("{\"action\":\"batch\",\"display\":\"test\",\"steps\":[");
+    // Cut anywhere, as servers do.
+    out.extend(written.as_bytes().chunks(3).map(|p| piece(std::str::from_utf8(p).unwrap())));
+    if end {
+        out += &(piece("]}") + &event(json!({"type": "content_block_stop", "index": index})));
+    }
+    out
+}
+
+#[tokio::test]
+async fn steps_are_done_while_their_list_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![never_ends(vec![head(), says(0, "Now."), steps(1, "\"one\", \"two\", \"thr", false)])]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    let path = dir.path().to_path_buf();
+    run_until(&mut agent, || log_of(&path) == "one\ntwo\n").await;
+    agent.abort_interrupted_turn();
+    whole(&agent.messages);
+    let asked = &agent.messages[agent.messages.len() - 2];
+    assert!(asked.content.iter().any(|b| matches!(b, Block::ToolUse { input, .. } if input["steps"] == json!(["one", "two"]))), "{asked:?}");
+}
+
+#[tokio::test]
+async fn steps_are_done_once_however_their_reply_ends() {
+    for (what, pieces, ran, said) in [
+        ("whole", vec![steps(0, "\"one\", \"two\"", true), tail()], "one\ntwo\n", "2 done"),
+        ("broken off", vec![steps(0, "\"one\", \"two\", \"thr", false)], "one\ntwo\n", "2 done"),
+        ("a step fails", vec![steps(0, "\"one\", \"stop\", \"two\"", true), tail()], "one\n", "1 done, then"),
+        ("no step is whole", vec![steps(0, "\"on", false), says(1, "-"), tail()], "", ""),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = vec![head()];
+        first.extend(pieces);
+        let server = MockServer::start(vec![breaks_off(&first), Reply::Text("Done.".into())]).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("do it", &None).await;
+        assert!(!result.is_error && result.result.contains("Done."), "{what}: {result:?}");
+        assert_eq!(log_of(dir.path()), ran, "{what}");
+        whole(&agent.messages);
+        assert!(result_of(&agent.messages, "s").contains(said), "{what}: {:?}", agent.messages);
+    }
+}
+
+#[tokio::test]
+async fn what_is_still_written_after_a_surprise_is_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![never_ends(vec![head(), steps(0, "\"one\", \"stop\", \"two\", \"thr", false)]), Reply::Text("Done.".into())]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    let result = tokio::time::timeout(LONG, agent.run_turn("do it", &None)).await.expect("the reply never ends by itself");
+    assert!(result.result.contains("Done."), "{result:?}");
+    assert_eq!(log_of(dir.path()), "one\n");
+    whole(&agent.messages);
+    assert!(result_of(&agent.messages, "s").contains("something came up"), "{:?}", agent.messages);
+}
+
+#[tokio::test]
+async fn steps_that_have_to_be_asked_for_wait_for_the_whole_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![breaks_off(&[head(), steps(0, "\"one\", \"two\"", true), tail()]), Reply::Text("Done.".into())]).await;
+    *server.router.lock().unwrap() = Some(Box::new(|body: &Value| body.get("tools").is_none().then(|| Reply::Text("{}".into()))));
+    let mut agent = mock_agent(dir.path(), &server.url, 200_000);
+    agent.permissions.set_mode(PermissionMode::Default);
+    agent.interactive = true;
+    let asked: Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+    agent.prompter = Arc::new(Asked(asked.clone()));
+    agent.run_turn("do it", &None).await;
+    whole(&agent.messages);
+    assert_eq!((asked.lock().unwrap().len(), log_of(dir.path())), (1, String::new()));
+}

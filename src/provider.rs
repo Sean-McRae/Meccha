@@ -8,6 +8,7 @@ pub mod probe;
 pub mod reach;
 pub mod shape;
 pub mod silence;
+mod steps;
 pub mod think;
 mod upload;
 
@@ -750,6 +751,9 @@ pub enum Delta {
     /// it. Only for a caller that goes on from a broken reply
     /// ([`CallOptions::goes_on`]): once told, it is never asked for again.
     Call(Vec<Block>),
+    /// The same for a call that is still being written, with the steps of it
+    /// that are whole.
+    Writing(Vec<Block>),
 }
 
 /// The arguments of a call as far as they came, when they are whole beyond
@@ -1307,11 +1311,15 @@ impl ProviderClient {
             // A call was handed over: it may have run already.
             let called = AtomicBool::new(false);
             let wrapped = |delta: Delta| {
-                if let Delta::Call(so_far) = delta {
-                    if opts.goes_on {
-                        called.store(true, Ordering::SeqCst);
-                        on_delta(Delta::Call(if inline_on { think::split_inline(so_far, inline_tags) } else { so_far }));
-                    }
+                let delta = match delta {
+                    Delta::Call(_) | Delta::Writing(_) if !opts.goes_on => return,
+                    Delta::Call(so_far) if inline_on => Delta::Call(think::split_inline(so_far, inline_tags)),
+                    Delta::Writing(so_far) if inline_on => Delta::Writing(think::split_inline(so_far, inline_tags)),
+                    delta => delta,
+                };
+                if matches!(delta, Delta::Call(_) | Delta::Writing(_)) {
+                    called.store(true, Ordering::SeqCst);
+                    on_delta(delta);
                     return;
                 }
                 emitted.store(true, Ordering::SeqCst);
@@ -1863,6 +1871,10 @@ impl ProviderClient {
             Delta::Call(mut so_far) => {
                 note_what_it_followed(&mut so_far, before);
                 on_delta(Delta::Call(so_far))
+            }
+            Delta::Writing(mut so_far) => {
+                note_what_it_followed(&mut so_far, before);
+                on_delta(Delta::Writing(so_far))
             }
             other => on_delta(other),
         };

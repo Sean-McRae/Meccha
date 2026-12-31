@@ -17,6 +17,7 @@ use crate::{guard, keys, lines, Act, Button, Can, Desk, Focus, Node, Person, Poi
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -84,6 +85,17 @@ pub struct Ask {
     pub shared: Shared,
     /// Set when nobody waits for the answer any more.
     pub stop: Arc<AtomicBool>,
+    /// The call is still being written: what follows of it.
+    pub more: Option<Receiver<Next>>,
+}
+
+/// What follows of a list of steps that is done while it is written.
+pub enum Next {
+    Step(Value),
+    /// It ends here, for this reason.
+    Not(String),
+    /// The call as it is now that it is whole.
+    Whole(Value),
 }
 
 /// Who watches over a call.
@@ -364,9 +376,14 @@ fn steps_of(input: &Value) -> Vec<Value> {
         Ok(step) => step,
         Err(_) => Some(json!({"action": "line", "line": l})),
     };
+    as_written(input).iter().filter_map(|s| s.as_str().map_or_else(|| Some(s.clone()), line)).collect()
+}
+
+/// The steps of a batch as they stand there, lines as lines.
+pub fn as_written(input: &Value) -> Vec<Value> {
     match get(input, &["steps", "actions", "lines"]) {
-        Some(Value::Array(a)) => a.iter().filter_map(|s| s.as_str().map_or_else(|| Some(s.clone()), line)).collect(),
-        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s).unwrap_or_else(|_| s.lines().filter_map(line).collect()),
+        Some(Value::Array(a)) => a.clone(),
+        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s).unwrap_or_else(|_| s.lines().map(Value::from).collect()),
         _ => Vec::new(),
     }
 }
@@ -1018,6 +1035,7 @@ impl Hands {
             return Err(format!("{} runs with administrator rights and Meccha does not: the system lets no other program act in it. The person can do this part, or start Meccha as administrator", w.program));
         }
         self.foreseen(run, w, step)?;
+        self.still_so(run, w, step)?;
         let opened = run.opened.contains(&w.pid) && !guard::runs_commands(w);
         let program = if w.shell { DESKTOP } else { &w.program };
         may(run, program, step, opened)?;
@@ -1050,6 +1068,33 @@ impl Hands {
         run.surprised = true;
         let names: Vec<String> = new.iter().map(|o| self.label(&session, o)).collect();
         Err(format!("something came up that you had not seen: {}. So this step was not done: look at it below and decide. (A list of steps goes on in a window that it names, with wait or \"window\")", names.join(", ")))
+    }
+
+    /// `if same`: done only where it still looks as it did in the picture the
+    /// place was chosen in.
+    fn still_so(&mut self, run: &mut Run, w: &Window, step: &Value) -> Result<()> {
+        if word(step, "if").as_deref() != Some("same") {
+            return Ok(());
+        }
+        let (x, y) = num(step, "x").zip(num(step, "y")).ok_or("\"if same\" is about a place in the latest picture: x and y")?;
+        let session = run.ask.session.clone();
+        let s = self.session(&session);
+        let shot = s.shots.back().filter(|o| s.frame.as_ref().is_some_and(|f| (f.area, f.w, f.h) == (o.frame.area, o.frame.w, o.frame.h)));
+        let (number, was, area, of) = shot.map(|o| (o.number, o.picture.clone(), o.frame.area, o.frame.window)).ok_or("there is no picture yet to compare with: take one first")?;
+        let now = match of {
+            Some((id, _)) if id == w.id => {
+                let all = self.desk.windows()?;
+                self.window_picture(w, &all)?.0
+            }
+            _ => self.desk.capture(area)?,
+        };
+        let now = now.within(SIDE);
+        let here = Rect::new(x as i32 - 20, y as i32 - 20, 40, 40);
+        if (now.w, now.h) == (was.w, was.h) && now.changes(&was).iter().all(|r| r.meet(&here).empty()) {
+            return Ok(());
+        }
+        run.surprised = true;
+        Err(format!("at {x}, {y} it no longer looks as in picture {number}. So this step was not done: look and decide"))
     }
 
     /// The model knows how things stand now.
@@ -2768,8 +2813,31 @@ impl Hands {
         reply
     }
 
+    /// Wait for what follows of a call that is still being written; false when
+    /// it is whole.
+    fn next(&mut self, run: &mut Run, steps: &mut Vec<Value>, input: &mut Value) -> Result<bool> {
+        let ask = run.ask;
+        let Some(more) = &ask.more else { return Ok(false) };
+        let had = steps.len();
+        while steps.len() == had {
+            match more.recv_timeout(Duration::from_millis(15)) {
+                Ok(Next::Step(step)) => steps.extend(steps_of(&json!({"steps": [step]}))),
+                Ok(Next::Not(why)) => return Err(why),
+                Ok(Next::Whole(whole)) => {
+                    let elsewhere = ["backend", "display"].iter().find(|k| whole.get(**k) != input.get(**k));
+                    let elsewhere = elsewhere.map(|k| format!("\"{k}\" has to stand before the steps: they were done without it"));
+                    *input = whole;
+                    return elsewhere.map_or(Ok(false), Err);
+                }
+                Err(RecvTimeoutError::Timeout) => self.check(run)?,
+                Err(RecvTimeoutError::Disconnected) => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     fn answer(&mut self, run: &mut Run) -> Reply {
-        let input = run.ask.input.clone();
+        let mut input = run.ask.input.clone();
         let act = action(&input);
         let what = said(&input);
         let session = run.ask.session.clone();
@@ -2806,11 +2874,13 @@ impl Hands {
             _ => {}
         }
         // Everything else may change something: what was there before it.
-        let steps = if act == "batch" { steps_of(&input) } else { vec![input.clone()] };
+        let mut steps = if act == "batch" { steps_of(&input) } else { vec![input.clone()] };
+        // It is done while it is written: more may follow.
+        let going = run.ask.more.is_some();
         if steps.is_empty() {
             return bad("batch needs steps: [{\"action\":\"click\",\"target\":\"File\"},{\"action\":\"click\",\"target\":\"Save\"}]".into());
         }
-        let acts = !only_looks(&input);
+        let acts = going || !only_looks(&input);
         // Done and told at once: the next call follows before it matters.
         let brief = acts && get(&input, &["wait"]).is_some_and(|v| on_off(v) == Some(false));
         if acts {
@@ -2838,7 +2908,20 @@ impl Hands {
         let mut told = Vec::new();
         let mut picture = None;
         let mut failed = None;
-        for (i, step) in steps.iter().enumerate() {
+        let mut i = 0;
+        loop {
+            if i == steps.len() {
+                match self.next(run, &mut steps, &mut input) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        told.push(sentence(&e));
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            let step = &steps[i].clone();
             let name = action(step);
             let done = match name.as_str() {
                 "state" => self.state(run, step),
@@ -2856,31 +2939,34 @@ impl Hands {
                 }),
                 _ => self.step(run, step),
             };
-            let nth = if steps.len() > 1 { format!("{}. ", i + 1) } else { String::new() };
+            let nth = if going || steps.len() > 1 { format!("{}. ", i + 1) } else { String::new() };
             match done {
                 Ok(text) => {
                     told.push(format!("{nth}{}", with_notes(sentence(&text), &mut run.notes)));
-                    if steps.len() > 1 {
+                    if going || steps.len() > 1 {
                         run.watch.shown(&Shown { what: said(step), pointer: run.pointer, app: run.program.clone(), window: run.window, ..Shown::default() });
                     }
                 }
                 Err(e) => {
                     let left = steps.len() - i - 1;
-                    let rest = if left > 0 { format!(" The {left} steps after it were not done.") } else { String::new() };
+                    let rest = if going { " Nothing after it was done.".into() } else if left > 0 { format!(" The {left} steps after it were not done.") } else { String::new() };
                     told.push(format!("{nth}{}{rest}", with_notes(sentence(&e), &mut run.notes)));
                     failed = Some(e);
                     break;
                 }
             }
             // The next step finds what this one brought up.
-            if i + 1 < steps.len() && !only_looks(step) && !brief {
+            if (going || i + 1 < steps.len()) && !only_looks(step) && !brief {
                 let w = self.current(&session).ok();
                 if let Err(e) = self.settle(run, w.as_ref(), Duration::from_millis(150)) {
                     failed = Some(e);
                     break;
                 }
             }
+            i += 1;
         }
+        let what = if going { said(&json!({"action": "batch", "steps": steps})) } else { what.clone() };
+        let brief = brief || acts && get(&input, &["wait"]).is_some_and(|v| on_off(v) == Some(false));
         self.desk.release();
         let mut text = told.join("\n");
         text.push('\n');
@@ -3168,7 +3254,7 @@ mod tests {
     }
 
     fn call(h: &mut Hands, input: Value) -> Reply {
-        h.run(&Ask { session: "a".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default() }, &mut Only(&["Writer", "Paint"]))
+        h.run(&Ask { session: "a".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), more: None }, &mut Only(&["Writer", "Paint"]))
     }
 
     #[test]
@@ -3244,7 +3330,7 @@ mod tests {
     fn the_shared_mouse_is_asked_for_and_can_be_kept() {
         for (shared, says) in [(Shared::Ask, "the person is asked for theirs"), (Shared::Never, "keeps theirs to themselves")] {
             let (mut h, d) = desk();
-            let r = h.run(&Ask { session: "a".into(), input: json!({"action": "click", "target": "Save", "by": "mouse"}), sees: false, pointer: true, shared, stop: Arc::default() }, &mut Only(&["Writer"]));
+            let r = h.run(&Ask { session: "a".into(), input: json!({"action": "click", "target": "Save", "by": "mouse"}), sees: false, pointer: true, shared, stop: Arc::default(), more: None }, &mut Only(&["Writer"]));
             assert!(r.error && r.text.contains(says) && d.0.borrow().steps.is_empty(), "{}", r.text);
         }
     }
@@ -3267,6 +3353,30 @@ mod tests {
         d.0.borrow_mut().windows.insert(0, Window { title: "Sure?".into(), ..dialog(10) });
         let r = call(&mut h, json!({"action": "key", "window": "Sure?", "keys": "enter"}));
         assert!(!r.error, "{}", r.text);
+    }
+
+    #[test]
+    fn steps_are_done_while_more_of_them_are_written() {
+        let go = |h: &mut Hands, first: Value, then: Vec<Next>| {
+            let (to, more) = std::sync::mpsc::channel();
+            then.into_iter().for_each(|n| to.send(n).unwrap());
+            drop(to);
+            h.run(&Ask { session: "a".into(), input: json!({"action": "batch", "steps": [first]}), sees: false, pointer: true, shared: Shared::Idle, stop: Arc::default(), more: Some(more) }, &mut Only(&["Writer"]))
+        };
+        let step = |s: &str| Next::Step(json!(s));
+        let (mut h, d) = desk();
+        let r = go(&mut h, json!("click \"Save\""), vec![step("# and again"), step("click \"Save\""), Next::Whole(json!({"action": "batch", "steps": []}))]);
+        assert!(!r.error && r.text.contains("1. ") && r.text.contains("2. "), "{}", r.text);
+        assert_eq!(d.0.borrow().acts, ["s Press", "s Press"]);
+        // The reply broke off: what was whole is done.
+        assert!(!go(&mut h, json!("click \"Save\""), vec![]).error);
+        assert_eq!(d.0.borrow().acts.len(), 3);
+        for (then, why) in [(vec![Next::Not("not agreed".into()), step("click \"Save\"")], "ot agreed"), (vec![step("click \"Send\""), step("click \"Save\"")], "Nothing after it was done"), (vec![Next::Whole(json!({"display": ":9"}))], "before the steps")] {
+            let before = d.0.borrow().acts.len();
+            let r = go(&mut h, json!("click \"Save\""), then);
+            assert!(r.error && r.text.contains(why), "{}", r.text);
+            assert_eq!(d.0.borrow().acts.len(), before + 1, "{}", r.text);
+        }
     }
 
     #[test]
