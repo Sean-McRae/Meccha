@@ -26,6 +26,7 @@ import { installTestHooks } from './testhooks.js';
 
 function installCoreActions() {
   action({ id: 'chat.new', title: 'New chat', group: 'Chat', icon: 'square-pen', keys: 'mod+n', run: () => { startNewChat(); focusComposer(); } });
+  action({ id: 'window.close', title: 'Close the window', group: 'App', icon: 'log-out', run: () => window.close() });
   action({ id: 'chat.stop', title: 'Stop the reply', group: 'Chat', icon: 'square', when: () => isRunning((currentChat() || {}).id), run: () => stop() });
 }
 
