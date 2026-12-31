@@ -1,7 +1,6 @@
 // The conversation. Each message has a view that is told to update and only
-// touches what changed; a reply that streams is drawn once per frame. Long
-// chats open at the end: the messages in sight are built first, the rest while
-// the window is idle.
+// touches what changed; a reply that streams is drawn once per frame. Of a
+// long chat only the messages in sight and near it are built.
 import { state, currentChat, prefs, persist } from '../state.js';
 import { on, emit } from '../bus.js';
 import { action, getAction, runAction } from '../actions.js';
@@ -40,7 +39,11 @@ const isLast = (msg) => !!shown && shown.messages[shown.messages.length - 1] ===
 
 // ── Times ────────────────────────────────────────────────────────────────
 
-const clock = (at) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const written = (how) => { const as = new Intl.DateTimeFormat([], how); return (at) => as.format(at); };
+const clock = written({ hour: 'numeric', minute: '2-digit' });
+const dayOf = written({ day: 'numeric', month: 'short' });
+const dayAndYear = written({ day: 'numeric', month: 'short', year: 'numeric' });
+const inFull = written({ dateStyle: 'full', timeStyle: 'short' });
 
 /** 14:02 today, "Yesterday 14:02", "12 Mar 14:02" before. */
 export function timeText(at, now = Date.now()) {
@@ -50,10 +53,10 @@ export function timeText(at, now = Date.now()) {
   if (days === 0) return clock(at);
   if (days === 1) return `Yesterday ${clock(at)}`;
   const sameYear = new Date(at).getFullYear() === new Date(now).getFullYear();
-  return `${new Date(at).toLocaleDateString([], { day: 'numeric', month: 'short', ...(sameYear ? {} : { year: 'numeric' }) })} ${clock(at)}`;
+  return `${(sameYear ? dayOf : dayAndYear)(at)} ${clock(at)}`;
 }
 
-const timeEl = (at) => (at ? h('time.msg-time.tnum', { datetime: new Date(at).toISOString(), dataset: { tip: new Date(at).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' }) } }, timeText(at)) : null);
+const timeEl = (at) => (at ? h('time.msg-time.tnum', { datetime: new Date(at).toISOString(), dataset: { tip: inFull(at) } }, timeText(at)) : null);
 
 // ── What the person said ─────────────────────────────────────────────────
 
@@ -531,14 +534,7 @@ function rememberPlace() {
     return;
   }
   const top = scroller.getBoundingClientRect().top;
-  // The message at the top edge, found by halving.
-  let low = 0;
-  let high = views.length - 1;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (views[mid].el.getBoundingClientRect().bottom > top) high = mid;
-    else low = mid + 1;
-  }
+  const low = firstBelow(top);
   if (views[low]) places.set(shown.id, { index: low, offset: top - views[low].el.getBoundingClientRect().top });
 }
 
@@ -549,6 +545,7 @@ function onScroll() {
   if (top < lastTop - 1 && left > 4) following = false;
   if (left <= 4 || (top > lastTop && left < 32)) following = true;
   lastTop = top;
+  buildNear();
   drawJump();
   clearTimeout(placeTimer);
   placeTimer = setTimeout(rememberPlace, 200);
@@ -588,6 +585,10 @@ function frame(now) {
     }
     if (!view.update(dt)) dirty.delete(view);
   }
+  if (wanted) {
+    wanted = false;
+    buildNear();
+  }
   const moving = follow(dt);
   drawJump();
   if (dirty.size || moving) ask();
@@ -608,30 +609,108 @@ function guess(msg) {
   return 70 + segments(msg.blocks).reduce((sum, s) => sum + (s.type === 'text' ? lines(s.block.text) * 25 : 34), 0);
 }
 
-let waiting = []; // views still to be built, nearest to the end last
-let idle = 0;
-let watcher = null;
+// Only what is on the screen and near it is built, however long the chat. The
+// rest is room of the right height; what was opened by hand there is
+// remembered by its block (openGroups, openSteps), or stays built.
+
+const AHEAD = 1.5; // screens built beyond the edge
+const KEPT = 4; // screens after which a message is room again
+const MANY = 120; // so many are built at most while the page keeps moving
+
+const built = new Set();
+let whole = false; // find.js looks through all of them
+let tidyTimer = null;
 
 function fill(view) {
   if (view.filled) return;
-  if (watcher) watcher.unobserve(view.el);
   view.fill();
+  built.add(view);
 }
 
-function fillWhenIdle() {
-  idle = requestIdleCallback(
-    (deadline) => {
-      idle = 0;
-      do {
-        const view = waiting.pop();
-        if (!view) break;
-        fill(view);
-      } while (waiting.length && deadline.timeRemaining() > 6);
-      if (following) toEnd();
-      if (waiting.length) fillWhenIdle();
-    },
-    { timeout: 400 }
-  );
+/** Room for a message that is not built. */
+function leaveRoom(view, height) {
+  view.room = height;
+  view.el.style.height = `${height}px`;
+}
+
+/** The first message that ends below `y`, found by halving. */
+function firstBelow(y) {
+  let low = 0;
+  let high = views.length - 1;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (views[mid].el.getBoundingClientRect().bottom > y) high = mid;
+    else low = mid + 1;
+  }
+  return low;
+}
+
+/** Build what is in sight now, and what is near while there is time in this frame. */
+function buildNear() {
+  if (!shown || !views.length || !scroller.clientHeight) return;
+  const until = performance.now() + 5;
+  const { top, bottom, height } = scroller.getBoundingClientRect();
+  /** Builds those between the two heights that are not yet; false when there were none. */
+  const build = (from, to, late = () => false) => {
+    // First which, then build: every look at a height after a change is a layout.
+    const some = [];
+    for (let i = firstBelow(from); i < views.length; i += 1) {
+      if (views[i].el.getBoundingClientRect().top >= to) break;
+      if (!views[i].filled || views[i].el.classList.contains('far')) some.push(views[i]);
+    }
+    for (const view of some) {
+      if (late()) return true;
+      fill(view);
+      view.el.classList.remove('far');
+    }
+    return some.length > 0;
+  };
+  // Real heights differ from the guess: more may come into sight.
+  let changed = false;
+  while (build(top, bottom)) changed = true;
+  // One thing at a time: what is near waits for a frame that had nothing else to do.
+  if (changed || build(top - height * AHEAD, bottom + height * AHEAD, () => performance.now() > until)) {
+    wanted = true;
+    ask();
+  }
+  stay();
+  if (built.size > MANY) tidy();
+  else tidySoon();
+}
+let wanted = false; // more is to be built in the next frame
+
+/** Whoever is at the end stays there when heights change. */
+function stay() {
+  if (following && performance.now() >= holdUntil && !shown.messages.some((m) => m.done === false)) toEnd();
+}
+
+function tidySoon() {
+  clearTimeout(tidyTimer);
+  tidyTimer = setTimeout(tidy, 600);
+}
+
+/** What is far from the screen becomes room again, unless somebody is at it. */
+function tidy() {
+  clearTimeout(tidyTimer);
+  if (!shown || whole || !scroller.clientHeight) return;
+  const { top, bottom, height } = scroller.getBoundingClientRect();
+  const marked = getSelection();
+  const range = marked.rangeCount && !marked.isCollapsed ? marked.getRangeAt(0) : null;
+  const away = [];
+  for (const view of built) {
+    if (view.msg.done === false || view.kept || dirty.has(view) || view === views[views.length - 1]) continue;
+    const box = view.el.getBoundingClientRect();
+    if (box.bottom > top - height * KEPT && box.top < bottom + height * KEPT) continue;
+    if (view.el.contains(document.activeElement) || (range && range.intersectsNode(view.el))) continue;
+    away.push([view, box.height]);
+  }
+  for (const [view, tall] of away) {
+    const room = makeView(view.msg, shown);
+    leaveRoom(room, tall);
+    views[views.indexOf(view)] = room;
+    view.el.replaceWith(room.el);
+    built.delete(view);
+  }
 }
 
 const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg) : msg.role === 'command' ? commandView(msg, chat) : replyView(msg, chat));
@@ -646,12 +725,11 @@ export const drawMessages = (messages, chat) =>
 
 function show(chat) {
   if (shown) rememberPlace();
-  cancelIdleCallback(idle);
-  if (watcher) watcher.disconnect();
+  clearTimeout(tidyTimer);
+  built.clear();
   dirty.clear();
   shown = chat;
   views = [];
-  waiting = [];
   clear(column);
   $('transcript').classList.toggle('hidden', !chat);
   clear(trustBar);
@@ -675,15 +753,11 @@ function show(chat) {
     used += guess(chat.messages[i]);
   }
   views.forEach((view, i) => {
-    if (near.has(i)) view.fill();
+    if (near.has(i)) fill(view);
     else {
       // The same room before and after it is built: nothing moves until it is
       // close enough to be laid out, and then the browser keeps the place.
-      const height = guess(view.msg);
-      view.el.classList.add('far');
-      view.el.style.height = `${height}px`;
-      view.el.style.containIntrinsicHeight = `auto ${height}px`;
-      waiting.push(view);
+      leaveRoom(view, guess(view.msg));
     }
   });
   column.append(...views.map((v) => v.el));
@@ -693,13 +767,7 @@ function show(chat) {
     scroller.scrollTop = views[at].el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + place.offset;
     lastTop = scroller.scrollTop;
   }
-  if (waiting.length) {
-    watcher = new IntersectionObserver((entries) => {
-      for (const entry of entries) if (entry.isIntersecting) fill(views.find((v) => v.el === entry.target) || { filled: true });
-    }, { root: scroller, rootMargin: '1200px' });
-    for (const view of waiting) watcher.observe(view.el);
-    fillWhenIdle();
-  }
+  buildNear();
   drawJump();
 }
 
@@ -709,18 +777,20 @@ function sync() {
   const same = views.findIndex((v, i) => v.msg !== list[i]);
   if (same >= 0) for (const old of views.splice(same)) {
     dirty.delete(old);
+    built.delete(old);
     old.el.remove();
   }
   const before = views[views.length - 1];
   for (const msg of list.slice(views.length)) {
     const view = makeView(msg, shown);
-    view.fill();
+    fill(view);
     view.el.classList.add('new');
     views.push(view);
     column.append(view.el);
     touch(view);
   }
   if (before && before !== views[views.length - 1]) for (const v of views.slice(-4)) touch(v); // no longer the last
+  tidySoon();
 }
 
 function onMessage({ chatId, msg, added }) {
@@ -762,7 +832,18 @@ export const page = {
   chat: () => shown,
   views: () => views,
   scroller: () => scroller,
-  fill,
+  /** Built, but laid out only when it comes near: a search builds thousands. */
+  fill(view) {
+    if (view.filled) return;
+    fill(view);
+    view.el.classList.add('far');
+    view.el.style.containIntrinsicHeight = `auto ${view.room}px`;
+  },
+  /** All of them are looked through: none is put away until this is over. */
+  whole(on) {
+    whole = on;
+    if (!on) tidySoon();
+  },
   hold(on) {
     holdUntil = on ? Infinity : 0;
     if (on) following = false;
@@ -788,12 +869,21 @@ export function installTranscript() {
     drawJump();
     focusComposer();
   });
+  // What is copied has to be there, also what lies between the two ends far off the screen.
+  document.addEventListener('copy', () => {
+    const marked = getSelection();
+    if (!shown || !marked.rangeCount || marked.isCollapsed) return;
+    const range = marked.getRangeAt(0);
+    for (const view of views) if (!view.filled && range.intersectsNode(view.el)) fill(view);
+  }, true);
   column.addEventListener('open-file', (ev) => openPath(ev.detail.path, ev.detail.reveal));
   // Opening something is reading: the page must not run away from it.
   column.addEventListener(
     'click',
     (ev) => {
       if (!(ev.target instanceof Element) || !ev.target.closest('[aria-expanded], .unfold, .diff-fold')) return;
+      const view = views.find((v) => v.el.contains(ev.target));
+      if (view && ev.target.closest('.unfold, .diff-fold, .disclosure')) view.kept = true;
       holdUntil = performance.now() + 250;
       setTimeout(() => {
         following = distance() <= 4;
@@ -811,6 +901,7 @@ export function installTranscript() {
   }).observe(column);
   new ResizeObserver(() => {
     if (following) toEnd();
+    buildNear();
     drawJump();
   }).observe(scroller);
 
@@ -827,7 +918,6 @@ export function installTranscript() {
       toast('Reply copied', { tone: 'ok' });
     },
   });
-
 
   // Once every part has added its actions: what a failed reply offers depends on them.
   queueMicrotask(() => (shown && shown === currentChat() ? null : show(currentChat())));
