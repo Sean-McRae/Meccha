@@ -93,6 +93,7 @@ pub fn ask(provider: &ProviderClient, model: &str) -> Option<tokio::sync::watch:
     let (provider, model) = (provider.duplicate(), model.to_string());
     if !mode.eq_ignore_ascii_case("refresh") {
         if let Some(mut report) = provider.remembered(&model) {
+            provider.ask_again(&model, &report);
             report.server_kind = provider.models.kind_for(Some(&report));
             provider.models.set_probe(report);
             return None;

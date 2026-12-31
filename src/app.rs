@@ -155,6 +155,9 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     };
     crate::context::check_command_line(&mut options)?;
     options.trust = decide_trust(cli, &cwd, interactive && start_session);
+    if start_session && !cli.continue_session && cli.resume.is_none() {
+        crate::envsnap::begin(&cwd);
+    }
     crate::pace::mark("security");
     let mut loaded = load_context(&options);
     crate::pace::mark("context");

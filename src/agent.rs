@@ -3863,20 +3863,22 @@ impl Agent {
             user_message.content.push(Block::Text { text: crate::polish::reading_block(prompt) });
         }
         crate::pace::mark("prompt");
+        let mut workspace: Option<crate::envsnap::Snapshot> = None;
         // A session's first prompt carries the one-time workspace snapshot,
         // as its own block (the prompt text stays what was typed). Once in
         // the history it never changes, so it is cached like the rest.
         if self.depth == 0 && self.messages.is_empty() && crate::envsnap::enabled() {
             let (cwd, config) = (self.runtime.cwd.clone(), self.tool_context().config_dir);
             let look = move || {
-                let snapshot = crate::envsnap::snapshot(&cwd);
-                match crate::here::known(&config) {
-                    Some(known) => snapshot.replace(crate::envsnap::ENV_CLOSE, &format!("{known}\n{}", crate::envsnap::ENV_CLOSE)),
-                    None => snapshot,
+                let mut snapshot = crate::envsnap::snapshot(&cwd);
+                if let Some(known) = crate::here::known(&config) {
+                    snapshot.text = snapshot.text.replace(crate::envsnap::ENV_CLOSE, &format!("{known}\n{}", crate::envsnap::ENV_CLOSE));
                 }
+                snapshot
             };
             if let Ok(snapshot) = tokio::task::spawn_blocking(look).await {
-                user_message.content.push(Block::Text { text: snapshot });
+                user_message.content.push(Block::Text { text: snapshot.text.clone() });
+                workspace = Some(snapshot);
             }
         }
         crate::pace::mark("snapshot");
@@ -4128,6 +4130,9 @@ impl Agent {
                 }
             }
             self.meet_late_tools(tx);
+            if let Some(more) = workspace.as_mut().filter(|_| turns > 0).and_then(|w| w.late()) {
+                self.push_harness_message(tx, more);
+            }
             self.inject_talk(tx).await;
             // The human's mission controls and answers, and questions whose
             // deadline passed (decided by the collective), before the next

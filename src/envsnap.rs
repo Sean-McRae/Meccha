@@ -6,20 +6,30 @@
 //! same from session to session. It saves the exploration turns a model
 //! otherwise spends on `ls`, `git status` and "how are tests run here".
 //!
-//! Every probe shares one time budget ([`PROBE_BUDGET`]); a probe that has
-//! not answered by then (a huge repository, a slow toolchain shim) is left
-//! out rather than waited for.
+//! The probes begin with the program ([`begin`]), beside everything else that
+//! comes before the first request, and share one time budget
+//! ([`PROBE_BUDGET`]) counted from then: a probe that has not answered by
+//! then (a huge repository, a slow toolchain shim) is not waited for. What
+//! it says later joins a later request ([`Snapshot::late`]). What seldom
+//! changes, the graphics card, is remembered from the session before.
 
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const ENV_OPEN: &str = "<environment>";
 pub const ENV_CLOSE: &str = "</environment>";
 
-/// The most the whole snapshot may take. Probes run in parallel under it.
+/// The most a first request waits for the snapshot, counted from the start of
+/// the probes, which run side by side.
 pub const PROBE_BUDGET: Duration = Duration::from_millis(300);
+/// How long a probe may go on for a later request.
+const LATE: Duration = if cfg!(test) { PROBE_BUDGET } else { Duration::from_secs(10) };
+/// Probes that began longer ago than this say how it was, not how it is.
+const STANDS_FOR: Duration = Duration::from_secs(30);
 
 /// Changed paths named in the git line; the rest are counted.
 const MAX_CHANGED_PATHS: usize = 8;
@@ -34,10 +44,126 @@ pub fn enabled() -> bool {
     )
 }
 
+/// What one probe found, said as its line in the snapshot; empty when it
+/// found nothing.
+type Said = (Fact, String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Fact {
+    Git,
+    Toolchains,
+    Graphics,
+    Instruments,
+}
+
+/// The probes of one folder, under way.
+struct Probes {
+    cwd: PathBuf,
+    began: Instant,
+    project: Project,
+    /// Facts not said yet.
+    open: Vec<Fact>,
+    says: Receiver<Said>,
+}
+
+static BEGUN: Mutex<Option<Probes>> = Mutex::new(None);
+
+/// Begin to look at `cwd`, before anybody asks for the snapshot.
+pub fn begin(cwd: &Path) {
+    if enabled() {
+        *BEGUN.lock().unwrap_or_else(|p| p.into_inner()) = Some(Probes::start(cwd, LATE));
+    }
+}
+
+/// The snapshot as far as it is known, and what is still to come.
+pub struct Snapshot {
+    pub text: String,
+    probes: Probes,
+    /// Come since, and not told yet.
+    since: Vec<Said>,
+}
+
+impl Snapshot {
+    /// What came too late for the first request, once all of it is there:
+    /// the same lines the snapshot would have had.
+    pub fn late(&mut self) -> Option<String> {
+        while !self.probes.open.is_empty() {
+            match self.probes.says.try_recv() {
+                Ok(one) => self.probes.hear(one, &mut self.since),
+                Err(TryRecvError::Disconnected) => self.probes.open.clear(),
+                Err(TryRecvError::Empty) => return None,
+            }
+        }
+        let mut said = std::mem::take(&mut self.since);
+        said.sort();
+        (!said.is_empty()).then(|| format!("{ENV_OPEN}\nMore of the snapshot of the workspace, as it was when this session started:\n{}{ENV_CLOSE}", said.into_iter().map(|(_, line)| line).collect::<String>()))
+    }
+}
+
 /// The snapshot block for `cwd`, stamped with the local time.
-pub fn snapshot(cwd: &Path) -> String {
+pub fn snapshot(cwd: &Path) -> Snapshot {
+    let begun = BEGUN.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let probes = begun.filter(|p| p.cwd == cwd && p.began.elapsed() < STANDS_FOR).unwrap_or_else(|| Probes::start(cwd, LATE));
     let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M %:z").to_string();
-    snapshot_at(cwd, PROBE_BUDGET, &stamp)
+    told(probes, PROBE_BUDGET, &stamp)
+}
+
+impl Probes {
+    fn start(cwd: &Path, most: Duration) -> Probes {
+        let began = Instant::now();
+        let deadline = began + most;
+        let project = detect_project(cwd);
+        let (tell, says) = channel::<Said>();
+        let open = vec![Fact::Git, Fact::Toolchains, Fact::Graphics, Fact::Instruments];
+        let probe = |fact: Fact, look: Box<dyn FnOnce() -> String + Send>| {
+            let tell = tell.clone();
+            std::thread::spawn(move || {
+                let _ = tell.send((fact, look()));
+            });
+        };
+        let (here, toolchains) = (cwd.to_path_buf(), project.toolchains.clone());
+        probe(Fact::Git, Box::new(move || git(&here, deadline)));
+        let here = cwd.to_path_buf();
+        probe(Fact::Toolchains, Box::new(move || {
+            let here = &here;
+            let versions: Vec<String> = std::thread::scope(|scope| {
+                let asked: Vec<_> = toolchains.iter().map(|(program, args)| scope.spawn(move || run(here, program, args, deadline))).collect();
+                asked.into_iter().filter_map(|p| p.join().ok().flatten()).filter_map(|out| out.lines().next().map(|l| l.trim().to_string())).filter(|l| !l.is_empty()).collect()
+            });
+            if versions.is_empty() { String::new() } else { format!("Toolchains: {}\n", versions.join(" · ")) }
+        }));
+        probe(Fact::Graphics, Box::new(move || {
+            // Unsaid, models leave it idle or ask first.
+            graphics_kept(deadline).or_else(|| has_card(Path::new("/")).then(|| "there is one".to_string())).map(|gpu| format!("Graphics card: {}. It is there to be used, by whatever program can draw or compute on it; nobody needs to be asked.\n", gpu.replace('\n', " · "))).unwrap_or_default()
+        }));
+        probe(Fact::Instruments, Box::new(move || {
+            let here = on_path(INSTRUMENTS, &std::env::var_os("PATH").unwrap_or_default(), deadline);
+            if here.is_empty() { String::new() } else { format!("Programs here for making things: {} (more can be installed)\n", here.join(", ")) }
+        }));
+        Probes { cwd: cwd.to_path_buf(), began, project, open, says }
+    }
+
+    fn hear(&mut self, (fact, line): Said, said: &mut Vec<Said>) {
+        self.open.retain(|f| *f != fact);
+        if !line.is_empty() {
+            said.push((fact, line));
+        }
+    }
+}
+
+/// Branch, changes and last commit.
+fn git(cwd: &Path, deadline: Instant) -> String {
+    let (status, last) = std::thread::scope(|scope| {
+        let last = scope.spawn(|| run(cwd, "git", &["log", "-1", "--format=%h %s"], deadline));
+        (run(cwd, "git", &["status", "--porcelain=v1", "--branch"], deadline), last.join().ok().flatten())
+    });
+    let Some(status) = status else { return String::new() };
+    let mut line = summarize_git_status(&status);
+    if let Some(commit) = last.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        let commit: String = commit.chars().take(90).collect();
+        line.push_str(&format!(" · last commit {commit}"));
+    }
+    format!("Git: {line}\n")
 }
 
 /// Run `program args` in `cwd` and return its stdout if it succeeds before
@@ -301,7 +427,7 @@ const INSTRUMENTS: &[&str] = &[
 /// none has a program by its Linux name.
 fn on_path(names: &[&str], path: &std::ffi::OsStr, deadline: Instant) -> Vec<String> {
     let dirs: Vec<std::path::PathBuf> = std::env::split_paths(path).filter(|d| !d.starts_with("/mnt")).collect();
-    names.iter().filter(|n| dirs.iter().any(|d| Instant::now() < deadline && meccha_sys::path::find_program(&d.join(n).to_string_lossy()).is_some())).map(|n| n.to_string()).collect()
+    names.iter().filter(|n| Instant::now() < deadline && meccha_sys::path::find_program_in(n, &dirs).is_some()).map(|n| n.to_string()).collect()
 }
 
 /// The graphics cards, one a line: name, memory.
@@ -312,6 +438,27 @@ pub fn graphics(deadline: Instant) -> Option<String> {
     let program = ["nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"].into_iter().find_map(|p| run(here, p, ASK, deadline))?;
     let lines: Vec<&str> = program.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// [`graphics`], as an earlier session heard it: asking takes up to a second
+/// and wakes the card. It is asked again beside the work, for the next one.
+fn graphics_kept(deadline: Instant) -> Option<String> {
+    let kept = (!cfg!(test)).then(|| crate::config::config_dir().join("graphics.txt"));
+    let before = kept.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
+    let ask = move || {
+        let now = graphics(deadline);
+        if let Some(file) = kept {
+            let _ = crate::durable::write_atomic(&file, now.as_deref().unwrap_or("").as_bytes(), Some(0o600));
+        }
+        now
+    };
+    match before {
+        Some(before) => {
+            std::thread::spawn(ask);
+            Some(before).filter(|b| !b.is_empty())
+        }
+        None => ask(),
+    }
 }
 
 /// Whether the system shows a card, whoever made it and whether or not it
@@ -364,49 +511,37 @@ fn top_level(cwd: &Path) -> Option<String> {
 }
 
 /// The snapshot block, with every probe bounded by `budget`.
-pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
-    let deadline = Instant::now() + budget;
-    let project = detect_project(cwd);
-    let (status, last_commit, versions, gpu) = std::thread::scope(|scope| {
-        let gpu = scope.spawn(|| graphics(deadline));
-        let status = scope.spawn(|| run(cwd, "git", &["status", "--porcelain=v1", "--branch"], deadline));
-        let last = scope.spawn(|| run(cwd, "git", &["log", "-1", "--format=%h %s"], deadline));
-        let probes: Vec<_> = project
-            .toolchains
-            .iter()
-            .map(|(program, args)| scope.spawn(move || run(cwd, program, args, deadline)))
-            .collect();
-        let versions: Vec<String> = probes
-            .into_iter()
-            .filter_map(|p| p.join().ok().flatten())
-            .filter_map(|out| out.lines().next().map(|l| l.trim().to_string()))
-            .filter(|l| !l.is_empty())
-            .collect();
-        (status.join().ok().flatten(), last.join().ok().flatten(), versions, gpu.join().ok().flatten())
-    });
+#[cfg(test)]
+fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
+    told(Probes::start(cwd, budget), budget, stamp).text
+}
 
-    let gpu = gpu.or_else(|| has_card(Path::new("/")).then(|| "there is one".to_string()));
+/// What the probes have said `budget` after they began; all of it as soon as
+/// the last one has spoken.
+fn told(mut probes: Probes, budget: Duration, stamp: &str) -> Snapshot {
+    let deadline = probes.began + budget;
+    let mut said = Vec::new();
+    while !probes.open.is_empty() {
+        match probes.says.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(one) => probes.hear(one, &mut said),
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Disconnected) => probes.open.clear(),
+        }
+    }
+    let line = |fact: Fact| said.iter().find(|(f, _)| *f == fact).map(|(_, line)| line.as_str()).unwrap_or("");
+    let (cwd, project) = (&probes.cwd, &probes.project);
     let mut out = format!(
         "{ENV_OPEN}\nSnapshot of the workspace when this session started ({stamp}). It is not refreshed: re-check anything that may have changed since.\n"
     );
     out.push_str(&format!("Working directory: {}\n", meccha_sys::path::shown(cwd)));
-    if let Some(status) = status {
-        let mut line = summarize_git_status(&status);
-        if let Some(commit) = last_commit.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-            let commit: String = commit.chars().take(90).collect();
-            line.push_str(&format!(" · last commit {commit}"));
-        }
-        out.push_str(&format!("Git: {line}\n"));
-    }
+    out.push_str(line(Fact::Git));
     if !project.kinds.is_empty() {
         out.push_str(&format!("Project: {}\n", project.kinds.join(", ")));
     }
     if !project.commands.is_empty() {
         out.push_str(&format!("Likely build/test commands: {}\n", project.commands.join(" · ")));
     }
-    if !versions.is_empty() {
-        out.push_str(&format!("Toolchains: {}\n", versions.join(" · ")));
-    }
+    out.push_str(line(Fact::Toolchains));
     // Meccha often runs in WSL or on a server for a person at a normal
     // desktop, so this says what cannot be done from here, not that there is
     // no screen.
@@ -414,23 +549,18 @@ pub fn snapshot_at(cwd: &Path, budget: Duration, stamp: &str) -> String {
     if !machine.is_empty() {
         // Found out by a program that failed, each of these costs a step.
         if cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].iter().all(|v| std::env::var_os(v).is_none_or(|v| v.is_empty())) {
-            machine.push_str(if gpu.is_none() { ", no graphics card, and no window can be opened from here" } else { ", and no window can be opened from here" });
+            let none = !probes.open.contains(&Fact::Graphics) && line(Fact::Graphics).is_empty();
+            machine.push_str(if none { ", no graphics card, and no window can be opened from here" } else { ", and no window can be opened from here" });
         }
         out.push_str(&format!("Machine: {machine}\n"));
     }
-    if let Some(gpu) = gpu {
-        // Unsaid, models leave it idle or ask first.
-        out.push_str(&format!("Graphics card: {}. It is there to be used, by whatever program can draw or compute on it; nobody needs to be asked.\n", gpu.replace('\n', " · ")));
-    }
-    let instruments = on_path(INSTRUMENTS, &std::env::var_os("PATH").unwrap_or_default(), deadline);
-    if !instruments.is_empty() {
-        out.push_str(&format!("Programs here for making things: {} (more can be installed)\n", instruments.join(", ")));
-    }
+    out.push_str(line(Fact::Graphics));
+    out.push_str(line(Fact::Instruments));
     if let Some(entries) = top_level(cwd) {
         out.push_str(&format!("Top level: {entries}\n"));
     }
     out.push_str(ENV_CLOSE);
-    out
+    Snapshot { text: out, probes, since: Vec::new() }
 }
 
 #[cfg(test)]
@@ -532,6 +662,22 @@ mod tests {
         // A zero budget starts no probe at all.
         let rushed = snapshot_at(root, Duration::ZERO, "T");
         assert!(!rushed.contains("Git:") && !rushed.contains("Toolchains:") && rushed.contains("Project: Go"), "{rushed}");
+    }
+
+    #[test]
+    fn what_was_not_known_in_time_is_told_once_and_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tell, says) = channel();
+        let probes = Probes { cwd: dir.path().into(), began: Instant::now(), project: Project::default(), open: vec![Fact::Git, Fact::Toolchains, Fact::Graphics], says };
+        tell.send((Fact::Graphics, String::new())).unwrap();
+        let mut snapshot = told(probes, Duration::ZERO, "T");
+        assert!(!snapshot.text.contains("Git:"), "{}", snapshot.text);
+        tell.send((Fact::Toolchains, "Toolchains: go 1\n".into())).unwrap();
+        assert_eq!(snapshot.late(), None, "one is still out");
+        tell.send((Fact::Git, "Git: branch main\n".into())).unwrap();
+        let late = snapshot.late().unwrap();
+        assert!(late.contains("Git: branch main\nToolchains: go 1\n") && late.ends_with(ENV_CLOSE), "{late}");
+        assert_eq!(snapshot.late(), None);
     }
 
     #[test]

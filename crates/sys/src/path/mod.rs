@@ -34,7 +34,16 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
     if name.contains(is_separator) {
         return with_ending(Path::new(name));
     }
-    std::env::split_paths(&std::env::var_os("PATH")?).filter(|dir| !dir.as_os_str().is_empty()).find_map(|dir| with_ending(&dir.join(name)))
+    find_program_in(name, &std::env::split_paths(&std::env::var_os("PATH")?).collect::<Vec<_>>())
+}
+
+/// [`find_program`] in these folders instead of `PATH`.
+pub fn find_program_in(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    let files: Vec<String> = program_endings().iter().map(|ending| format!("{name}{ending}")).collect();
+    dirs.iter().filter(|dir| !dir.as_os_str().is_empty()).find_map(|dir| {
+        let held = Held::of(dir);
+        files.iter().filter(|file| held.may_hold(file)).map(|file| dir.join(file)).find(|p| is_program(p))
+    })
 }
 
 /// The name to start a program by. Windows starts `npm.cmd` only when that
