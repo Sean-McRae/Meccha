@@ -244,6 +244,7 @@ fn node(el: &IUIAutomationElement, id: String, depth: usize) -> Node {
         if matches!(n.role.as_str(), "slider" | "spinner") && !n.can.contains(&Can::Set) {
             n.can.push(Can::Set);
         }
+        n.number = Some(v).filter(|_| matches!(n.role.as_str(), "slider" | "spinner"));
     }
     if flag(el, UIA_IsInvokePatternAvailablePropertyId) == Some(true) {
         n.can.push(Can::Press);
@@ -1022,6 +1023,12 @@ impl Desk for Windows {
                 Act::Set(text) => {
                     if self.choose(&el, text) {
                         return Ok(true);
+                    }
+                    // A number goes to what holds it, not into its field.
+                    if let (Ok(p), Ok(n)) = (el.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId), text.trim().parse::<f64>()) {
+                        if done(p.SetValue(n)) && p.CurrentValue().is_ok_and(|now| (now - n).abs() < 1e-6) {
+                            return Ok(true);
+                        }
                     }
                     if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
                         if done(p.SetValue(&BSTR::from(text.as_str()))) {

@@ -85,6 +85,8 @@ const SEEN: Duration = Duration::from_secs(15);
 /// and keyboard reach this; the window has to be read again first.
 const SHARED: &str = "\u{1}shared";
 const AGAIN: &str = "\u{1}again";
+/// A value that was put in, and nobody can say whether it was taken.
+const UNREAD: &str = "it does not say what it holds now: look whether it took it";
 
 /// One call.
 pub struct Ask {
@@ -174,6 +176,10 @@ impl Frame {
         (px, py)
     }
 
+    fn holds(&self, x: f64, y: f64) -> bool {
+        x >= 0.0 && y >= 0.0 && x <= self.w as f64 && y <= self.h as f64
+    }
+
     fn back(&self, x: i32, y: i32) -> (i32, i32) {
         let (kx, ky) = (self.w as f64 / self.area.w.max(1) as f64, self.h as f64 / self.area.h.max(1) as f64);
         (((x - self.area.x) as f64 * kx) as i32, ((y - self.area.y) as f64 * ky) as i32)
@@ -258,6 +264,8 @@ struct Run<'a> {
     missed: bool,
     /// Nothing was done before this step.
     first: bool,
+    /// How often this step has clicked, whichever way it goes on.
+    clicked: u32,
     /// Something is there that the model has not seen: this ends the call.
     surprised: bool,
     /// Where the last step acted.
@@ -464,8 +472,9 @@ pub fn said(input: &Value) -> String {
     let at = target_of(input).map(|v| as_index(v).map_or_else(|| format!("\"{}\"", cap(&squash(&text_of(v)), 60)), |i| format!("[{i}]"))).or_else(|| Some(format!("at {}, {}", num(input, "x")?, num(input, "y")?))).unwrap_or_default();
     let text = |n: &str| word(input, n).map(|t| format!("\"{}\"", cap(&squash(&t), 60))).unwrap_or_default();
     let put = |s: String| squash(&s);
+    let often = num(input, "times").filter(|n| *n > 1.0).map(|n| format!(" {n} times")).unwrap_or_default();
     match act.as_str() {
-        "click" => put(format!("Click {at}")),
+        "click" => put(format!("Click {at}{often}")),
         "double" => put(format!("Double-click {at}")),
         "right" => put(format!("Right-click {at}")),
         "hover" => put(format!("Point {at}")),
@@ -476,7 +485,7 @@ pub fn said(input: &Value) -> String {
             Some(f) => format!("Fill in {}", f.keys().map(|k| cap(k, 30)).collect::<Vec<_>>().join(", ")),
             None => put(format!("Set {at} to {}", get(input, &["value", "text"]).map(|v| cap(&squash(&text_of(v)), 60)).unwrap_or_default())),
         },
-        "key" => format!("Press {}", keys_of(input).map(|k| k.iter().map(|k| keys::said(k)).collect::<Vec<_>>().join(" ")).unwrap_or_default()),
+        "key" => format!("Press {}", keys_of(input).map(|k| k.iter().map(|k| keys::said(k)).collect::<Vec<_>>().join(" ")).unwrap_or_default()) + &often,
         "hold" => put(format!("Hold {}", word(input, "keys").or_else(|| word(input, "key")).unwrap_or_else(|| "the mouse button".into()))),
         "open" => put(format!("Open {}", word(input, "name").or_else(|| word(input, "path")).or_else(|| word(input, "text")).unwrap_or_default())),
         "window" => put(format!("{} {}", { let d = doing(input); d[..1].to_uppercase() + &d[1..] }, word(input, "window").or_else(|| word(input, "name")).unwrap_or_else(|| "the window".into()))),
@@ -903,6 +912,7 @@ impl Hands {
         // Why it was the shared ones.
         let mut why = "";
         let mut tries = 0;
+        run.clicked = 0;
         while !only {
             (run.unsure, run.was, run.field) = (None, None, None);
             tries += 1;
@@ -1522,6 +1532,13 @@ impl Hands {
         let Some(frame) = self.session(session).frame.clone() else {
             return Err("take a screenshot first: x and y are pixels of the latest picture. Or name the control: {\"target\":\"Save\"}".into());
         };
+        if !frame.holds(x, y) {
+            let shots = &self.session(session).shots;
+            let size = |f: &Frame| format!("{}x{}", f.w, f.h);
+            let which = shots.back().map(|s| format!("picture {}, ", s.number)).unwrap_or_default();
+            let fits = shots.iter().rev().find(|s| s.frame.holds(x, y)).map(|s| format!(" The numbers would fit picture {} ({}).", s.number, size(&s.frame))).unwrap_or_default();
+            return Err(format!("{x}, {y} lies outside the latest picture ({which}{}), so nothing was done there.{fits} x and y are pixels of the latest one: take a new screenshot of the window, or name the control", size(&frame)));
+        }
         let now = match frame.window {
             Some((id, _)) => self.desk.windows()?.iter().find(|w| w.id == id).map(|w| w.rect),
             None => None,
@@ -1715,7 +1732,34 @@ impl Hands {
         }
     }
 
+    /// Once, or `times` one after another: each looks again at what it
+    /// presses, and what comes up in between ends it.
     fn click(&mut self, run: &mut Run, step: &Value, act: &str) -> Result<String> {
+        let many = num(step, "times").filter(|_| act == "click" && step.get("clicks").is_none()).unwrap_or(1.0).max(1.0) as u32;
+        if many == 1 {
+            return self.click_once(run, step, act);
+        }
+        let mut said = String::new();
+        let there: HashSet<u64> = self.desk.windows()?.iter().map(|w| w.id).collect();
+        while run.clicked < many {
+            let before = run.clicked;
+            said = self.click_once(run, step, act).map_err(|e| if before == 0 || matches!(e.as_str(), STOPPED | SHARED | AGAIN) { e } else { format!("{e}. Before that it was clicked {before} times") })?;
+            run.clicked += 1;
+            if before == 0 && !self.heeded(run)? {
+                run.clicked = 0;
+                return Err(SHARED.into());
+            }
+            self.pause(run, 25)?;
+            let new = self.desk.windows()?.into_iter().find(|w| !w.shell && w.pid != 0 && !there.contains(&w.id));
+            if let Some(w) = new.filter(|_| run.clicked < many) {
+                run.surprised = true;
+                return Err(format!("{said} {} of {many} times, then {} \"{}\" came up", run.clicked, w.program, cap(&w.title, 60)));
+            }
+        }
+        Ok(format!("{said} {many} times"))
+    }
+
+    fn click_once(&mut self, run: &mut Run, step: &Value, act: &str) -> Result<String> {
         let mut place = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)?.ok_or("click needs a target (an [index] or a description), or x and y")?;
         crate::mark("place");
         self.allowed(run, &place.window.clone(), step)?;
@@ -1728,7 +1772,7 @@ impl Hands {
             _ if raw == "middle_click" => Button::Middle,
             _ => Button::Left,
         };
-        let times = match num(step, "clicks").or_else(|| num(step, "times")) {
+        let times = match num(step, "clicks") {
             Some(n) => n.clamp(1.0, 3.0) as u8,
             None if raw == "triple_click" => 3,
             None if act == "double" || yes(step, "double") => 2,
@@ -1749,11 +1793,15 @@ impl Hands {
         };
         let Some(line) = place.line.clone() else {
             let (x, y) = self.reach(run, &mut place)?;
+            let (what, known) = self.lies_at(&run.ask.session, &place.window, x, y);
             if button == Button::Left {
-                self.pressing(run, &place.window, step, At::Point(x, y), true)?;
+                self.pressing_seen(run, &place.window, step, At::Point(x, y), true, known)?;
             }
             self.click_at(run, x, y, button, times, &with)?;
-            return Ok(format!("{how} in {}", place.window.program));
+            return Ok(match what {
+                Some(line) => format!("{how} {}", self.brief(&line)),
+                None => format!("{how} in {}, where no control has a name", place.window.program),
+            });
         };
         let what = format!("{how} {}", self.brief(&line));
         if line.disabled {
@@ -2265,6 +2313,13 @@ impl Hands {
             return Err(format!("{brief} does not stay {}", if want { "checked" } else { "unchecked" }));
         }
         let got = |hands: &mut Self| -> Result<Option<String>> { Ok(hands.desk.node(&line.node)?.and_then(|n| n.value)) };
+        // Whether the program holds it now, not only shows it; none where
+        // nobody can tell.
+        let held = |n: &Node| match (n.number.zip(amount(&text)), &n.value) {
+            (Some((now, want)), _) => Some((now - want).abs() < 1e-6),
+            (None, Some(v)) => Some(alike(v, &text)),
+            _ => None,
+        };
         let same = |v: &Option<String>| v.as_ref().is_some_and(|v| squash(v) == squash(&text) || v.trim().parse::<f64>().ok().zip(text.trim().parse::<f64>().ok()).is_some_and(|(a, b)| (a - b).abs() < 1e-6));
         // One of several.
         if node.role == "combo box" && (node.can(Can::Open) || !node.can(Can::Set)) {
@@ -2289,10 +2344,18 @@ impl Hands {
         if node.fixed {
             return Err(format!("{brief} is read-only: nothing was changed"));
         }
-        if node.can(Can::Set) && self.desk.act(&line.node, &Act::Set(text.clone()))? {
+        // Programs read numbers with a point.
+        let put = node.number.and(amount(&text)).map_or_else(|| text.clone(), |n| n.to_string());
+        if node.can(Can::Set) && self.desk.act(&line.node, &Act::Set(put))? {
             self.pause(run, 40)?;
-            let now = got(self)?;
-            if same(&now) || now.is_none() {
+            let now = self.desk.node(&line.node)?;
+            let took = now.as_ref().and_then(&held);
+            if took != Some(false) {
+                match now.filter(|n| took.is_some() && n.number.is_none() && !same(&n.value)) {
+                    Some(n) => run.notes.push(format!("{brief} now reads \"{}\"", cap(&squash(n.value.as_deref().unwrap_or_default()), 100))),
+                    None if took.is_none() => run.notes.push(UNREAD.into()),
+                    None => {}
+                }
                 return Ok(format!("Set {brief} to \"{}\"", cap(&squash(&text), 60)));
             }
         }
@@ -2310,9 +2373,26 @@ impl Hands {
             self.write(run, &place.window.clone(), &text)?;
         }
         self.pause(run, 60)?;
-        let now = got(self)?;
-        if now.is_some() && !same(&now) {
-            run.notes.push(format!("{brief} now reads \"{}\"", cap(&squash(&now.unwrap_or_default()), 100)));
+        let mut now = self.desk.node(&line.node)?;
+        // Some take a number over only when the field is left.
+        if now.as_ref().is_some_and(|n| n.number.is_some() && held(n) == Some(false)) {
+            self.press(run, &["tab".into()], 5)?;
+            self.pause(run, 60)?;
+            now = self.desk.node(&line.node)?;
+        }
+        match now.as_ref().map(|n| (held(n), n)) {
+            Some((Some(false), n)) if line.role != "document" => {
+                // It may take letters only from the real keyboard.
+                if !run.shared && !self.heeded(run)? {
+                    return Err(SHARED.into());
+                }
+                let holds = n.number.map_or_else(|| cap(&squash(n.value.as_deref().unwrap_or_default()), 100), |v| v.to_string());
+                let takes = n.range.filter(|(l, h)| h > l).map(|(l, h)| format!(" It takes {l} to {h}.")).unwrap_or_default();
+                return Err(format!("{brief} did not take over \"{}\": it still holds \"{holds}\".{takes}", cap(&squash(&text), 60)));
+            }
+            Some((Some(_), n)) if n.number.is_none() && !same(&n.value) => run.notes.push(format!("{brief} now reads \"{}\"", cap(&squash(n.value.as_deref().unwrap_or_default()), 100))),
+            Some((None, _)) => run.notes.push(UNREAD.into()),
+            _ => {}
         }
         Ok(format!("Typed \"{}\" into {brief}", cap(&squash(&text), 60)))
     }
@@ -2382,11 +2462,16 @@ impl Hands {
                         // take its name from the keyboard.
                         let end = Instant::now() + Duration::from_millis(250);
                         let mut now = shows(self)?.0;
-                        while !had.is_empty() && now == had && squash(&hit.name) != had && Instant::now() < end {
+                        while now == had && squash(&hit.name) != had && Instant::now() < end {
                             self.pause(run, 30)?;
                             now = shows(self)?.0;
                         }
-                        if had.is_empty() || now != had || squash(&hit.name) == had {
+                        let another = |now: &str| !now.is_empty() && now != squash(&hit.name) && options.iter().any(|o| squash(&o.name) == now);
+                        if now == squash(&hit.name) || self.desk.node(&hit.node)?.is_some_and(|n| n.selected == Some(true)) {
+                            return Ok(());
+                        }
+                        if (had.is_empty() || now != had) && !another(&now) {
+                            run.notes.push(UNREAD.into());
                             return Ok(());
                         }
                         run.field = Some(line.node.clone());
@@ -2395,10 +2480,11 @@ impl Hands {
                         self.send(run, &[Step::Text { text: hit.name.clone() }])?;
                         self.press(run, &["enter".into()], 5)?;
                         self.pause(run, 100)?;
-                        if shows(self)?.0 != had {
+                        let now = shows(self)?.0;
+                        if now == squash(&hit.name) || now != had && !another(&now) {
                             return Ok(());
                         }
-                        return Err(if run.shared { format!("{} keeps \"{had}\": nothing was chosen", self.brief(&line)) } else { SHARED.into() });
+                        return Err(if run.shared { format!("{} holds \"{now}\": \"{}\" was not chosen", self.brief(&line), cap(&hit.name, 60)) } else { SHARED.into() });
                     }
                     if close == 1 && !self.desk.act(&line.node, &Act::Open(false))? {
                         self.press(run, &["enter".into()], 5)?;
@@ -3245,7 +3331,7 @@ impl Hands {
     }
 
     pub fn run(&mut self, ask: &Ask, watch: &mut dyn Watch) -> Reply {
-        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None };
+        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, clicked: 0, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None };
         self.last = Some(Instant::now());
         // An order goes on only while it is looked at: hands cannot do two
         // things.
@@ -3449,7 +3535,7 @@ impl Hands {
         let brief = brief || acts && get(&input, &["wait"]).is_some_and(|v| on_off(v) == Some(false));
         self.desk.release();
         let click = steps.iter().take(told.len()).rev().find(|s| !only_looks(s)).is_some_and(clicks);
-        let mut text = told.join("\n");
+        let mut text = merged(&told).join("\n");
         text.push('\n');
         let waited = steps.get(i.min(steps.len() - 1)).is_some_and(|s| action(s) == "wait");
         // Stopped, taken over, or nothing was done: nothing to look for. Who
@@ -3568,6 +3654,59 @@ fn sentence(s: &str) -> String {
 /// `more` on lines of its own.
 fn and(text: String, more: &str) -> String {
     if more.is_empty() { text } else { format!("{}\n{more}", text.trim_end()) }
+}
+
+/// The number a text says, however it writes the point and whatever unit
+/// stands behind it; none where it says something else ("10:30").
+fn amount(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let end = t.char_indices().find(|(i, c)| !(c.is_ascii_digit() || matches!(c, '.' | ',') || *i == 0 && matches!(c, '-' | '+'))).map_or(t.len(), |(i, _)| i);
+    if t[end..].contains(|c: char| c.is_ascii_digit() || matches!(c, '%' | ':' | '/' | '-')) {
+        return None;
+    }
+    let n = &t[..end];
+    // A thousand and more, or one and a part: nobody can tell.
+    if n.rsplit_once(',').is_some_and(|(_, after)| after.len() == 3) {
+        return None;
+    }
+    if n.contains('.') { n.parse().ok() } else { n.replacen(',', ".", 1).parse().ok() }
+}
+
+/// Whether a field holds what was meant for it: fields write dates, numbers
+/// and cards their own way, and some go on by themselves.
+fn alike(now: &str, want: &str) -> bool {
+    let bare = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let (n, w) = (bare(now), bare(want));
+    if w.is_empty() || want.trim_start().starts_with('-') && !now.contains(['-', '\u{2212}']) {
+        return squash(now) == squash(want);
+    }
+    if n == w {
+        return true;
+    }
+    if w.contains(char::is_alphabetic) {
+        return n.starts_with(&w);
+    }
+    // 3.2.2027 and 03.02.2027, 14 and 14.00.
+    let groups = |s: &str| s.split(|c: char| !c.is_ascii_digit()).filter(|g| !g.is_empty()).map(|g| g.trim_start_matches('0').to_string()).collect::<Vec<_>>();
+    let (n, w) = (groups(now), groups(want));
+    n.len() >= w.len() && n[..w.len()] == w[..] && n[w.len()..].iter().all(String::is_empty)
+}
+
+/// Steps in a row that did the same are one line: `3 to 19. Clicked …`.
+fn merged(told: &[String]) -> Vec<String> {
+    let parts = |s: &str| s.split_once(". ").and_then(|(n, rest)| Some((n.parse::<usize>().ok()?, rest.to_string())));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < told.len() {
+        let one = parts(&told[i]);
+        let same = one.as_ref().map_or(1, |(_, rest)| told[i..].iter().take_while(|t| parts(t).is_some_and(|(_, r)| r == *rest)).count());
+        match one {
+            Some((n, rest)) if same > 2 => out.push(format!("{n} to {}. {rest}", n + same - 1)),
+            _ => out.extend(told[i..i + same.max(1)].iter().cloned()),
+        }
+        i += same.max(1);
+    }
+    out
 }
 
 fn with_notes(mut text: String, notes: &mut Vec<String>) -> String {
@@ -3814,6 +3953,44 @@ mod tests {
         assert!(!r.error && r.shown.picture.is_none(), "{}", r.text);
         assert!(d.0.borrow().steps.contains(&Step::Move { x: 60, y: 110 }) && r.text.contains("shared mouse"), "{}", r.text);
         assert_eq!(d.0.borrow().at, (0, 0), "the person's pointer is where it was");
+    }
+
+    #[test]
+    fn what_was_put_in_is_read_back_as_the_program_holds_it() {
+        assert_eq!([amount("9.5"), amount("9,5 m"), amount(" 14"), amount("-3")], [Some(9.5), Some(9.5), Some(14.0), Some(-3.0)]);
+        assert!(["10:30", "50 %", "03.02.2027", "1.234,5", "1,234", "", "x"].iter().all(|t| amount(t).is_none()));
+        for (now, want, is) in [("Ada", "Ada", true), ("03.02.2027", "3.2.2027", true), ("03.02.2027", "03022027", true), ("14.00", "14", true), ("10", "1", false), ("Hamburg", "Ham", true), ("", "Ada", false), ("Ada", "", false), ("", "", true), ("1.0", "9.5", false), ("5", "-5", false), ("", "*", false)] {
+            assert_eq!(alike(now, want), is, "{now} {want}");
+        }
+        let (mut h, d) = desk();
+        // Its field says 9.5 and the program still has 1.
+        d.0.borrow_mut().nodes.push(Node { id: "n".into(), depth: 1, role: "spinner".into(), name: "Length".into(), value: Some("1.0".into()), number: Some(1.0), range: Some((1.0, 60.0)), can: vec![Can::Set], rect: Rect::new(10, 160, 100, 20), ..Node::default() });
+        let r = call(&mut h, json!({"action": "set", "target": "Length", "value": 9.5}));
+        assert!(r.error && r.text.contains("did not take over \"9.5\": it still holds \"1\". It takes 1 to 60"), "{}", r.text);
+        assert!(d.0.borrow().steps.contains(&Step::Press { key: "tab".into() }), "left as a person leaves it");
+    }
+
+    #[test]
+    fn a_place_is_in_the_latest_picture_and_the_answer_names_what_lies_there() {
+        let (mut h, d) = desk();
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        call(&mut h, json!({"action": "screenshot", "region": [0, 90, 200, 40]}));
+        let done = d.0.borrow().steps.len();
+        let r = call(&mut h, json!({"action": "click", "x": 60, "y": 5_000}));
+        assert!(r.error && r.text.contains("outside the latest picture (picture 2") && d.0.borrow().steps.len() == done, "{}", r.text);
+        call(&mut h, json!({"action": "state"}));
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        let r = call(&mut h, json!({"action": "click", "x": 60, "y": 110}));
+        assert!(!r.error && r.text.contains("Clicked [3] button \"Save\""), "{}", r.text);
+        let r = call(&mut h, json!({"action": "click", "x": 700, "y": 500}));
+        assert!(r.text.contains("no control has a name"), "{}", r.text);
+        // The same again and again is one step and one line.
+        let downs = |d: &Fake| d.0.borrow().steps.iter().filter(|s| matches!(s, Step::Down { count: 1, .. })).count();
+        let had = downs(&d);
+        let r = call(&mut h, json!({"action": "click", "x": 60, "y": 110, "times": 5}));
+        assert!(!r.error && r.text.contains("button \"Save\" 5 times") && downs(&d) == had + 5, "{}", r.text);
+        let r = call(&mut h, json!({"action": "batch", "steps": vec!["click 60,110"; 4]}));
+        assert!(!r.error && r.text.contains("1 to 4. Clicked [3]") && !r.text.contains("2. Clicked"), "{}", r.text);
     }
 
     #[test]

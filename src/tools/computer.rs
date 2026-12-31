@@ -75,7 +75,7 @@ const SAID: &[(&str, &str, &str)] = &[
     ("change", "boolean", ""),
     ("still", "boolean", ""),
     ("seconds", "number", ""),
-    ("times", "integer", ""),
+    ("times", "integer", "click, key: how often."),
     ("clear", "boolean", ""),
     ("enter", "boolean", ""),
     ("paste", "boolean", ""),
@@ -860,7 +860,18 @@ mod tests {
         let by = |rule: &str, input: &Value| matches!(ruled(rule).check(NAME, input), Decision::Allow);
         assert!(by("Computer(Mail)", &work) && !by("Computer(Mail)", &anna));
         assert!(by("Computer(send:Mail)", &anna) && !by("Computer(send:Mail)", &work) && !by("Computer(send:Mail)", &to("a", "Chatter", &[])));
-        assert!(by("Computer", &anna));
+        assert!(by("Computer", &work) && !by("Computer", &anna) && by("Computer(send:*)", &anna));
+        // A row that went wrong is no reason to throw all of them away
+        // without a word: not even where the whole tool is allowed and edits
+        // are.
+        let wipe = json!({"action": "click", "target": 1, "program": "Python3", DESK: on_desk(&[Press { title: "Harbour bookings".into(), names: vec!["Delete all".into()], ..press("Delete all") }])});
+        for rule in ["Computer", "Computer(*)", "Computer(Python3)", "Computer(send:*)"] {
+            let engine = ruled(rule);
+            engine.set_mode(crate::config::PermissionMode::AcceptEdits);
+            assert!(!matches!(engine.check(NAME, &wipe), Decision::Allow), "{rule}: {wipe}");
+            engine.remember_session(NAME, &wipe);
+            assert!(!matches!(engine.check(NAME, &wipe), Decision::Allow), "{rule}, after a yes");
+        }
         engine.set_mode(crate::config::PermissionMode::BypassPermissions);
         assert!(allows(&to("bob@x.example", "Mail", &[])));
     }

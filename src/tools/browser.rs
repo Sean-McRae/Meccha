@@ -1961,7 +1961,7 @@ mod tests {
             assert!(!allows(&buy), "{each_time}");
         }
         let by = |rule: &str, v: &Value| matches!(engine(&[rule], &[]).check(TOOL_NAME, v), Decision::Allow);
-        assert!(!by("Browser(domain:forms.example)", &form("forms.example")) && by("Browser(send:forms.example)", &form("forms.example")) && by("Browser", &form("forms.example")));
+        assert!(!by("Browser(domain:forms.example)", &form("forms.example")) && by("Browser(send:forms.example)", &form("forms.example")) && by("Browser(send:*)", &form("forms.example")) && !by("Browser", &form("forms.example")) && by("Browser", &work("forms.example")));
         assert!(matches!(engine(&["Browser"], &["Browser(send:forms.example)"]).check(TOOL_NAME, &form("forms.example")), Decision::Deny(_)));
         assert!(!matches!(engine(&["Browser"], &["Browser(send:forms.example)"]).check(TOOL_NAME, &work("forms.example")), Decision::Deny(_)));
         // On a page of this machine nothing is sent.

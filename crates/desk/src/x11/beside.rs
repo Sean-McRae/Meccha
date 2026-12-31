@@ -194,6 +194,10 @@ impl Second {
 
     /// Meccha is done: the person's pointer is the only one again.
     pub(super) fn end(&mut self) {
+        // A picture that moves is timed by the server for this pointer: it
+        // comes to rest before the pointer goes.
+        // self.told.push(self.c.root);
+        // self.show(None);
         let mut req = vec![self.xinput, 43, 5, 0, 1, 0, 0, 0];
         req.extend([2, 0, 3, 0]);
         req.extend(self.pointer.to_le_bytes());

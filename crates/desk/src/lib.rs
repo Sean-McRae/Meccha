@@ -186,6 +186,8 @@ pub struct Node {
     pub can: Vec<Can>,
     /// Smallest and largest number it takes.
     pub range: Option<(f64, f64)>,
+    /// The number the program works with, whatever stands in its field.
+    pub number: Option<f64>,
 }
 
 impl Node {

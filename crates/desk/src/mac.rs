@@ -657,6 +657,7 @@ impl Mac {
             }
             "slider" | "spinner" | "progress bar" => {
                 n.value = number.map(|v| if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.3}") });
+                n.number = number.filter(|_| n.role != "progress bar");
                 n.range = get("AXMinValue").and_then(Cf::real).zip(get("AXMaxValue").and_then(Cf::real));
                 if n.role != "progress bar" {
                     n.can.push(Can::Set);

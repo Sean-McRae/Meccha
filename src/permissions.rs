@@ -124,22 +124,17 @@ impl Rule {
         self.matches(tool, input, cwd) && self.covers_sites(tool, input) && self.covers_acts(tool, input)
     }
 
-    /// A rule that names a site or a program is for working there: what a
-    /// call sends there is allowed by one that says so (`send:`, see
+    /// A rule for the browser or the desktop is for working there: what a
+    /// call sends is allowed by one that says so (`send:`, see
     /// [`PermissionEngine::may_send`]), and what is asked each time by none.
     fn covers_acts(&self, tool: &str, input: &Value) -> bool {
-        let names_a_place = match (tool, self.specifier.as_deref()) {
-            ("Browser", Some(spec)) => spec.starts_with("domain:"),
-            ("Computer", Some(spec)) => spec != "*",
-            _ => false,
-        };
-        !names_a_place || acts::of_call(tool, input).is_empty()
+        !matches!(tool, "Browser" | "Computer") || acts::of_call(tool, input).is_empty()
     }
 
     /// Whether this is a rule for sending from `place`.
     fn sends_from(&self, tool: &str, place: &str) -> bool {
         let Some(spec) = self.specifier.as_deref().and_then(|s| s.strip_prefix("send:")).filter(|_| wildcard_match(&self.tool_pattern, tool)) else { return false };
-        !place.is_empty() && if tool == "Browser" { site_matches(place, spec.trim()) } else { program_matches(spec.trim(), place) }
+        spec.trim() == "*" || !place.is_empty() && if tool == "Browser" { site_matches(place, spec.trim()) } else { program_matches(spec.trim(), place) }
     }
 
     /// Whether a rule on files names `path` (resolved, with links followed).

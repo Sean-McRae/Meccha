@@ -201,17 +201,22 @@ jobs:
           export MECCHA_DESK_GAME="python3|$GITHUB_WORKSPACE/crates/desk/tests/game.py"
           exec cargo test --locked -p meccha-desk --no-fail-fast "$@" --test-threads=1
           EOF
-          xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test press --test real_window --test beside --test games -- --nocapture
+          xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test press --test real_window --test bookings --test beside --test games -- --nocapture
+      - name: The desktop outlives Meccha
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test ends -- --nocapture
       - name: A form in a browser
         if: ${{ !cancelled() }}
         env:
           MECCHA_DESK_TEST: "1"
-        run: xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture browser
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture browser
       - name: A form in Qt
         if: ${{ !cancelled() }}
         env:
           MECCHA_DESK_TEST: "1"
-        run: xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture qt
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture qt
       - name: A form in Electron
         if: ${{ !cancelled() }}
         # On trial: what it finds is told, and does not decide the run yet.
@@ -221,13 +226,13 @@ jobs:
         run: |
           npm install --silent --prefix "$RUNNER_TEMP/electron" electron@38.2.0
           export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/electron"
-          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture electron
+          xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture electron
       - name: The own pointer
         if: ${{ !cancelled() }}
         env:
           MECCHA_DESK_TEST: "1"
           MECCHA_DESK_PICTURES: ${{ runner.temp }}/pointer
-        run: MECCHA_DESK_SCREEN="$RUNNER_TEMP/Xvfb_screen0" xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test looks -- --nocapture
+        run: MECCHA_DESK_SCREEN="$RUNNER_TEMP/Xvfb_screen0" xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test looks -- --nocapture
       - name: Keep the pictures of the pointer
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7.0.2
