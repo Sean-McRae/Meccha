@@ -25,7 +25,46 @@ const glance = async ({ shot, js, wait }) => {
   await shot();
 };
 
+// Clear memory: what the program counts, and what it says when it is done.
+const COUNTED = { kind: 'memory_clear', running: 0, left: [], chat: { short: 2 },
+  all: { folders: 6, entries: 214, notes: 41, brains: 3, skills: 2, chats: 4, short: 9 }, here: { folders: 1, entries: 60, notes: 12, brains: 1, skills: 0, chats: 2, short: 4 },
+  brains: [['odd-sums-1a2b', 'Sums of odd numbers', 17], ['lantern-3c4d', 'Lantern Isle', 21], ['harbour-5e6f', 'How the harbour silts up', 64]].map(([id, name, entries], i) => ({ id, name, entries, here: !i })),
+  stays: [{ text: 'Your chats stay, and Meccha can still look things up in them.' }, { text: 'Where short-term memory goes, you can still read the chat, but Meccha begins afresh.', what: 'short' }, { text: 'Your own files, settings and sign-ins stay too.' }] };
+const LEFT = [{ what: 'notes', name: 'notes/dates.md', why: 'another program has it open' }, { what: 'skills', name: 'release-notes', why: 'you changed this skill yourself' }];
+const cleared = (left) => ({ markdown: '', ms: 1500, data: { kind: 'memory_cleared', what: ['entries', 'notes', 'brains', 'skills', 'short'], here: false, said: '', gone: { entries: 214, notes: 40, brains: 3, skills: 1, chats: 4, short: 9 }, left, running: 0 } });
+const clearing = (name, { counted = {}, left = [], run, ...extra }) => ({ name, state: base({ activeChat: { 'C:\\code\\atlas': 'c1' } }), sessions, ...extra, async run(tools) {
+  const { js, wait, waitFor } = tools;
+  await wait(400);
+  await js(`window.mock.commands(${JSON.stringify({ '/memory clear now': cleared(left), '/memory clear': { markdown: '', data: { ...COUNTED, ...counted } } })}); window.__meccha.runAction('memory.clear'); 1`);
+  await waitFor(`document.querySelector('.clear-memory .clear-much')?.textContent`);
+  await wait(400);
+  const click = (el) => js(`${el}.click(); 1`);
+  await run({ ...tools, part: (words) => click(`[...document.querySelectorAll('.clear-memory [role=radio]')].find((el) => el.textContent === '${words}')`), tick: (words) => click(`[...document.querySelectorAll('.clear-memory label')].find((el) => el.textContent.startsWith('${words}')).querySelector('input')`), open: () => click(`document.querySelector('[aria-label="Choose single brains"]')`), yes: () => click(`document.querySelector('.clear-memory .danger')`) });
+} });
+const steps = async ({ shot, part, tick, open, wait }) => {
+  await shot('1-all');
+  await part('Choose'); await tick('Notes'); await tick('Skills'); await wait(150); await shot('2-two');
+  await tick('Notes'); await tick('Skills'); await open(); await tick('Lantern'); await wait(150); await shot('3-brain');
+  await part('Short-term'); await wait(150); await shot('4-short');
+};
+
 module.exports = [
+  clearing('memory-clear', { run: steps }),
+  clearing('memory-clear-small', { size: '720x520', counted: { running: 1, left: LEFT }, run: steps }),
+  clearing('memory-clear-left', { left: LEFT, async run({ shot, yes, wait }) { await yes(); await wait(400); await shot('1-works'); await wait(1900); await shot('2-left'); } }),
+  { name: 'memory-clear-found', state: base(), sessions, async run({ js, wait, type, shot }) {
+    for (const word of ['clear', 'purge', 'delete', 'forget', 'wipe', 'reset']) {
+      await js(`window.__meccha.runAction('palette.open'); 1`);
+      await wait(200);
+      await type(word);
+      await wait(250);
+      if (!await js(`[...document.querySelectorAll('dialog[open] [role=option]')].some((o) => o.textContent.includes('Clear memory'))`)) throw new Error(`"${word}" does not find it`);
+      if (word === 'purge') await shot();
+      await js(`document.querySelector('dialog[open]').close(); 1`);
+      await wait(200);
+    }
+  } },
+  clearing('memory-clear-nothing', { counted: { all: { folders: 0, entries: 0, notes: 0, skills: 0, brains: 0, chats: 0, short: 0 }, brains: [], chat: null }, run: async ({ shot }) => shot() }),
   scene('memory-none', 0, async ({ shot }) => shot()),
   scene('memory-five', 5, async ({ shot }) => shot()),
   scene('memory-new', 8, glance),
@@ -64,6 +103,10 @@ module.exports = [
     await js(`window.__memory.choose(window.__memory.model.byId.get('E7'), true)`);
     await wait(900);
     await shot('3-merged');
+    const from = async (id) => { await js(`window.__memory.choose(window.__memory.model.byId.get('${id}'), true)`); await wait(300); return js(`[...document.querySelectorAll('.mem-facts dt')].find((e) => e.textContent === 'From').nextElementSibling.textContent`); };
+    for (const [id, words] of [['E7', 'Meccha noted it\nRun: count.py ended with 0'], ['E11', 'You put it there\nNobody has tried it'], ['E12', 'Meccha noted it']]) if ((await from(id)) !== words) throw new Error(`By what ${id} is known should stand under where it is from`);
+    await from('E11');
+    await shot('4-untried');
   }, { open: { scope: 'brain' } }),
   scene('memory-places', 5, async ({ shot }) => shot(), { open: { scope: 'brain', brain: places().brain.id } }),
 ];

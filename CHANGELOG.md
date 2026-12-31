@@ -35,7 +35,7 @@ All notable changes to Meccha, newest first.
 
 ### Memory
 - **What long work learned is found from other folders.** What a brain learned (what has a source, what did not work, results and methods that hold) turns up in a search anywhere and is offered when your request is close to it. What the work was for and who it was about stay in its folder. Codes and passwords are shown only in the folder the brain was begun in, and "this stays in this folder" keeps all of it there.
-- **Clear the memory, all of it or only a part**: what you told Meccha and its log, its notes, the brains of long work, the skills it wrote, or what your chats have in mind, in every folder or only in this one. `/memory clear` shows how much there is of each and asks once; outside a chat it is `meccha memory clear`. There is no way back. Your chats stay to be read, and so does everything you wrote yourself. What could not be cleared is named, and work that is still running does not write the old back. Only you can do this, never Meccha by itself.
+- **Clear the memory, all of it or only a part**: what you told Meccha and its log, its notes, the brains of long work, the skills it wrote, or what your chats have in mind, in every folder or only in this one. `/memory clear` shows how much there is of each and asks once; outside a chat it is `meccha memory clear`. There is no way back. Your chats stay to be read, and so does everything you wrote yourself. What could not be cleared is named, and work that is still running does not write the old back. Only you can do this, never Meccha by itself. In the app: at the foot of the Memory page, in Settings under Memory, or Ctrl+K and "purge", "wipe" or "forget". One press clears everything; or tick the kinds, single brains, all chats or only this one. What could not be deleted is named.
 - **Skills Meccha wrote stand on the memory page**, also those that hold in every folder, with how checks went with them here.
 - **A code or a password is not written into the memory without a second thought.** When the model wants to keep one, it is asked once whether you wanted it remembered. It is also told not to keep what holds only for now, a maybe, or what somebody else wrote.
 
@@ -68,6 +68,10 @@ All notable changes to Meccha, newest first.
 
 ### Desktop app
 - **A background command that is over at once says so at its step right away.** Before, how it ended could stand there only later.
+
+### Desktop app
+- **You can follow what the helpers write to each other**, as one conversation: who, to whom, and what. It is one line under "Helpers" and one under the reply until you open it, and it can be narrowed to one of them. It is there again whenever you open the chat, also one from before, and in a helper's own session, in find and in the export each message says whom it is from or for.
+- **A memory says by what it is known**, under where it is from, when Meccha has noted it.
 
 ## v0.25.0 (2026-12-31)
 

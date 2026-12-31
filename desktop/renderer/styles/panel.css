@@ -196,6 +196,32 @@
   background: linear-gradient(var(--hover), var(--hover)) var(--bg);
 }
 
+/* What the helpers write to each other: one line over them. */
+.act-words {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: calc(100% - 8px);
+  min-height: 30px;
+  margin-left: 8px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  text-align: start;
+}
+
+.act-words:hover {
+  background: var(--hover);
+}
+
+.act-words[aria-current='true'] {
+  background: var(--selected);
+  color: var(--text);
+}
+
 /* The row of what is open stays while its content goes by. */
 .act-item.open > .act-row {
   position: sticky;

@@ -170,6 +170,7 @@ fn root_record(record: &MissionRecord) -> SubagentRecord {
         entries: Vec::new(),
         prompt: record.goal.clone(),
         session_dir: record.session_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default(),
+        called: String::new(),
     }
 }
 

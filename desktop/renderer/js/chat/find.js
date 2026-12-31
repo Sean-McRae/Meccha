@@ -13,6 +13,7 @@ import { looking } from '../look.js';
 import { page, segments, SUMMED_UP, thoughts } from './transcript.js';
 import { changesOf, describeStep, numberedLines, plural, shellResult, summarize } from './tools.js';
 import { parse } from './markdown.js';
+import { nameWords, wordLine } from './words.js';
 
 // ── Words ────────────────────────────────────────────────────────────────
 
@@ -60,6 +61,8 @@ function strings(value, out = []) {
 /** What a step shows once it is open: { given, came }, what it got and what came of it. */
 export function stepTexts(block) {
   if (block.type === 'thinking') return { given: [], came: [block.text || ''] };
+  const word = wordLine(block);
+  if (word) return { given: [], came: [word.who, word.text, word.note] };
   const { kind } = describeStep(block);
   const result = String(block.result || '');
   if (kind === 'edit' || kind === 'create') {
@@ -285,6 +288,7 @@ function lookAt(view) {
 function tell(msg, whole = false) {
   let it = told.get(msg);
   if (!it) {
+    if (chat) nameWords(chat, msg);
     const pieces = piecesOf(msg, { root: (chat || {}).workspace || '', ...thoughts() });
     it = { raw: pieces.map(({ say, read }) => (read === undefined ? say : read)).join('\n').replace(MARKS, ''), text: null, pieces, shut: pieces.flatMap(({ say, blocks }) => (blocks || []).map((block) => ({ block, seen: say }))) };
     told.set(msg, it);
@@ -679,7 +683,7 @@ export function installFind() {
     group: 'Chat',
     icon: 'search',
     keys: 'mod+f',
-    when: () => !!page.chat() && (page.chat().messages.length > 0 || !!(looking() || {}).out),
+    when: () => (looking() || {}).kind !== 'words' && !!page.chat() && (page.chat().messages.length > 0 || !!(looking() || {}).out),
     run: () => ((looking() || {}).out ? emit('look', 'find') : open()),
   });
   for (const name of ['chat', 'look']) on(name, () => bar && (page.chat() !== chat || (looking() || {}).out) && close(false));

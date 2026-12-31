@@ -410,6 +410,7 @@ mod tests {
                 entries: Vec::new(),
                 prompt: String::new(),
                 session_dir: String::new(),
+                called: String::new(),
             });
         }
         known(&ctx, "sleep 4; echo whole");

@@ -25,7 +25,7 @@ const { saved } = require('./playtest-saved.js');
 const { jump } = require('./playtest-jump.js');
 const { crew } = require('./playtest-crew.js');
 const { web } = require('./playtest-web.js');
-const { memory } = require('./playtest-memory.js');
+const { memory, clearing } = require('./playtest-memory.js');
 const { voice } = require('./playtest-voice.js');
 const { everly } = require('./playtest-everly.js');
 const { madeForMac } = require('./made-for-mac.js');
@@ -267,6 +267,7 @@ async function run(win) {
       await updateFlow(t);
     }
     if (!realModel && part('walk')) await walk({ ...t, standIn });
+    if (!realModel && !standIn && part('walk')) await clearing(t);
     if (!realModel && part('measure')) await measure(t);
     if (!realModel && part('long')) await long(t);
     if (!realModel && part('saved')) await saved(t);
