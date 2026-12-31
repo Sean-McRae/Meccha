@@ -24,7 +24,7 @@ function listen() {
       if (event.type === 'output') heard(event);
       else if (!mine) continue;
       else if (event.type === 'state') session.trust = event.trust;
-      else if (event.type === 'ask') answer(chat, run, event);
+      else if (event.type === 'ask') asked.has(event.id) || answer(chat, run, event); // said again: its dialog is there
       else if (event.type === 'ask_closed' && asked.has(event.id)) asked.get(event.id).close();
     }
   });
