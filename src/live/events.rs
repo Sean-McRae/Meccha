@@ -38,7 +38,7 @@ fn news(id: &str, thinks: bool) -> bool {
 /// it in the text.
 pub(crate) fn held_is_no_failure(content: &mut Value) {
     for block in content.as_array_mut().into_iter().flatten() {
-        if block["type"] == "tool_result" && block["content"].as_str().is_some_and(|said| said.starts_with(crate::agent::HELD_BACK)) {
+        if block["type"] == "tool_result" && block["content"].as_str().is_some_and(|said| said.starts_with(crate::agent::THEY_WROTE_FIRST)) {
             block["is_error"] = json!(false);
             block["not_run"] = json!(true);
         }
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn a_step_that_waited_did_not_fail_and_did_not_run() {
-        let held = format!("{} It said more.", crate::agent::HELD_BACK);
+        let held = format!("{}sent a message before this call began.", crate::agent::THEY_WROTE_FIRST);
         let mut content = json!([
             {"type": "tool_result", "tool_use_id": "a", "content": held, "is_error": true},
             {"type": "tool_result", "tool_use_id": "b", "content": "no such file", "is_error": true},

@@ -702,8 +702,11 @@ fn no_such_agent(agents: &std::collections::BTreeMap<String, crate::context::Age
     format!("unknown subagent type '{name}'. Available: {}", agents.keys().cloned().collect::<Vec<_>>().join(", "))
 }
 
+/// How the result of every call begins that never ran because the person wrote.
+pub(crate) const THEY_WROTE_FIRST: &str = "Not run, nothing was changed by it: the person ";
+
 /// The result of a call that a message of the person's came before.
-pub(crate) const HELD_BACK: &str = "Not run, nothing was changed by it: the person sent a message before this call began. It follows. Go on as it says, and make this call again only if it still fits.";
+const HELD_BACK: &str = "Not run, nothing was changed by it: the person sent a message before this call began. It follows. Go on as it says, and make this call again only if it still fits.";
 
 /// The questions beside the answer go first: a server that takes one call at
 /// a time does the answer after them. The answer follows as soon as they are
@@ -4011,7 +4014,7 @@ impl Agent {
     /// Results for the calls after one that was moved to the background.
     fn left_undone(&self, tx: &Option<UnboundedSender<AgentEvent>>, wrote: bool, started: &[PreparedCall], rest: &[(String, String, Value)]) -> Vec<Block> {
         let undone = if wrote {
-            "Not run: the person wrote to you while the call before this one was still running. Read their message first, then make this call again if it is still wanted."
+            "Not run, nothing was changed by it: the person wrote to you while the call before this one was still running. Read their message first, then make this call again if it is still wanted."
         } else {
             "Not run: the call before this one is still running in the background. If this one does not need its result, make it again now."
         };

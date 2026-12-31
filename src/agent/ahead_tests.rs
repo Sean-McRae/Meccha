@@ -533,5 +533,5 @@ async fn nobody_is_asked_about_a_step_planned_without_their_words() {
     told_meanwhile(&mut agent, &server, first, "wait", || !begun.lock().unwrap().is_empty()).await;
     whole(&agent.messages);
     assert!(asked.lock().unwrap().is_empty() && log_of(dir.path()).is_empty());
-    assert!(result_of(&agent.messages, "a").starts_with(HELD_BACK));
+    assert!(result_of(&agent.messages, "a").starts_with(HELD_BACK) && HELD_BACK.starts_with(THEY_WROTE_FIRST));
 }
