@@ -575,3 +575,98 @@
 .transcript-scroll.finding > .transcript-column {
   padding-top: 64px;
 }
+
+/* ── Commands of the person ───────────────────────────────────────────── */
+
+.msg.command {
+  padding-top: var(--s4);
+}
+
+.cmd-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  margin-bottom: 4px;
+  font-size: var(--fs-ui);
+}
+
+.cmd-mark {
+  display: flex;
+  color: var(--text-3);
+}
+
+.cmd-line {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-size: var(--fs-ui);
+}
+
+.cmd-state {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.cmd-state.bad {
+  color: var(--danger);
+}
+
+.cmd-state:empty {
+  display: none;
+}
+
+.cmd-tools {
+  margin-left: auto;
+  color: var(--text-3);
+  opacity: 0;
+}
+
+.msg.command:hover .cmd-tools,
+.msg.command:focus-within .cmd-tools {
+  opacity: 1;
+}
+
+.msg.command.silent .cmd-tools {
+  display: none;
+}
+
+.cmd-page {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+}
+
+.cmd-page[hidden] {
+  display: none;
+}
+
+.cmd-page > .grow {
+  flex: 1;
+}
+
+/* ── Said while Meccha worked ─────────────────────────────────────────── */
+
+.said {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  margin: var(--s3) 0;
+}
+
+.said-note,
+.reply-why {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.said-note {
+  padding: 4px 4px 0;
+}
+
+.reply-why {
+  padding: var(--s3) 0 2px;
+}

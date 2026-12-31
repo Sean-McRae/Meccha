@@ -1,11 +1,12 @@
-// "@" and "/" in the message box: the folder's files, or its skills, in a list
-// that follows what is typed. The box keeps the keyboard; the list only shows
+// "@" and "/" in the message box: the folder's files, or every command and
+// skill of the session, in a list that follows what is typed. The box keeps the keyboard; the list only shows
 // what Enter will take.
 import { state, currentChat } from '../state.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
-import { findSkills, isRtl, kindOf, mentionAt, mentionText, nameOf, skillText, slashAt, wantsMark } from './words.js';
-import { skillsOf } from './skills.js';
+import { isRtl, kindOf, mentionAt, mentionText, nameOf, wantsMark } from './words.js';
+import { commandAt, findCommands } from './lines.js';
+import { loadCommands } from './commands.js';
 
 const ICONS = { image: 'image', folder: 'folder', file: 'file' };
 const folderNow = () => (currentChat() || {}).workspace || state.activeWorkspace;
@@ -29,23 +30,27 @@ const FILES = {
   opens: (file) => file.kind === 'folder',
   text: (file, options) => mentionText(slashes(file.rel), { ...options, folder: file.kind === 'folder' }),
 };
-const SKILLS = {
-  label: 'Skills',
-  waiting: 'Reading the skills…',
-  failed: 'The skills of this folder could not be read.',
-  none: (query) => (query ? 'No skill has that name. It is sent as you typed it.' : 'No skills in this folder'),
+const COMMANDS = {
+  label: 'Commands and skills',
+  waiting: 'Reading the commands…',
+  failed: 'The commands could not be read.',
+  // Words after a command are its own business: no list, no note.
+  none: (query) => (query.includes(' ') ? '' : 'No command has that name. It is sent as you typed it.'),
   wide: true,
   async load(query) {
-    const res = await skillsOf(folderNow());
-    return { ...res, items: findSkills(res.items, query) };
+    const res = await loadCommands(folderNow());
+    return { ...res, items: findCommands(res.list, query) };
   },
-  row: (skill) => ({ icon: 'blocks', name: skill.name, detail: String(skill.description || '').replace(/\s+/g, ' ').trim() }),
-  opens: () => false,
-  text: (skill, options) => skillText(skill.name, options),
+  group: ({ command, sub }, query) => (query || sub ? '' : command.group),
+  row: ({ command, sub }) => ({ icon: command.skill ? 'blocks' : 'command', name: `/${command.name}${sub ? ` ${sub.name}` : ''}`, args: sub ? '' : command.args, detail: sub ? sub.what : command.what }),
+  opens: ({ command, sub }) => !sub && command.subs.length > 0,
+  text: ({ command, sub }) => `/${command.name}${sub ? ` ${sub.name.replace(/\s*[<[].*$/, '')}` : ''} `,
+  // Enter runs what needs nothing more; the rest waits for its words.
+  runs: ({ command, sub }, query) => !command.skill && !/</.test(sub ? sub.name : command.args) && (sub ? true : command.name.toLowerCase().startsWith(query.toLowerCase()) || command.aliases.some((a) => a.startsWith(query.toLowerCase()))),
 };
 
-/** createMention(input, box, replace) → { update, onKey, close, isOpen } */
-export function createMention(input, box, replace) {
+/** createMention(input, box, replace, run) → { update, onKey, close, isOpen }; run() sends what is in the box */
+export function createMention(input, box, replace, run) {
   let el = null;
   let hit = null; // what is being completed: { source, start, end, query }
   let items = [];
@@ -55,6 +60,7 @@ export function createMention(input, box, replace) {
   let shown = null; // the `hit` the list belongs to
   let waiting = ''; // Enter or Tab pressed before the list caught up
   let refused = -1; // Esc: not again for the sign at this position
+  let moved = false; // the person chose a row; before that it is a guess
 
   const close = () => {
     clearTimeout(timer);
@@ -80,11 +86,14 @@ export function createMention(input, box, replace) {
     el.style.bottom = up ? `${Math.round(window.innerHeight - r.top + 6)}px` : 'auto';
   };
 
-  const mark = () => {
+  const mark = (scroll = true) => {
     [...el.querySelectorAll('.menu-item')].forEach((row, i) => {
       row.classList.toggle('active', i === at);
       row.setAttribute('aria-selected', String(i === at));
-      if (i === at) row.scrollIntoView({ block: 'nearest' });
+      if (i === at && scroll) {
+        if (at === 0) el.scrollTop = 0;
+        else row.scrollIntoView({ block: 'nearest' });
+      }
     });
     if (items.length) input.setAttribute('aria-activedescendant', `mention-${at}`);
     else input.removeAttribute('aria-activedescendant');
@@ -99,24 +108,27 @@ export function createMention(input, box, replace) {
       input.setAttribute('aria-controls', 'mention-list');
     }
     el.setAttribute('aria-label', hit.source.label);
-    el.classList.toggle('skills', hit.source === SKILLS);
+    el.classList.toggle('commands', hit.source === COMMANDS);
     if (note) el.replaceChildren(h('div.empty-note', note));
     else {
       el.replaceChildren(
-        ...items.map((item, i) => {
-          const { icon: sign, name, detail } = hit.source.row(item);
+        ...items.flatMap((item, i) => {
+          const { icon: sign, name, args, detail } = hit.source.row(item);
+          const group = hit.source.group ? hit.source.group(item, hit.query) : '';
+          const head = group && (i === 0 || hit.source.group(items[i - 1], hit.query) !== group) ? h('div.menu-label', { role: 'presentation' }, group) : null;
           const row = h(
             'button.menu-item',
-            { type: 'button', role: 'option', id: `mention-${i}`, tabindex: '-1', onclick: () => take(i) },
+            { type: 'button', role: 'option', id: `mention-${i}`, tabindex: '-1', onclick: () => ((moved = true), take(i, false, true)) },
             icon(sign),
-            h('span.menu-text.truncate', h('span.mention-name', name), detail ? h('span.mention-dir', detail) : null)
+            h('span.menu-text.truncate', h('span.mention-name', name, args ? h('span.mention-args', ` ${args}`) : null), detail ? h('span.mention-dir', detail) : null)
           );
           row.addEventListener('pointermove', () => {
             if (at === i) return;
             at = i;
-            mark();
+            moved = true;
+            mark(false);
           });
-          return row;
+          return head ? [head, row] : [row];
         })
       );
       mark();
@@ -124,15 +136,22 @@ export function createMention(input, box, replace) {
     place();
   };
 
-  const take = (i, into = false) => {
+  const take = (i, into = false, enter = false) => {
     const item = items[i];
     if (!item || !hit) return;
-    const { source, start, end } = hit;
+    const { source, start, end, query } = hit;
+    if (enter && !moved && source.runs && /\s$/.test(query)) {
+      close(); // "/memory " and Enter: the command itself, not its first word
+      run();
+      return;
+    }
+    const runs = enter && source.runs && source.runs(item, moved ? '' : query);
     const further = into && source.opens(item);
     const text = source.text(item, { into: further, after: input.value.slice(end), rtl: isRtl(input.value, start), mark: wantsMark(input.value, start) });
     close();
     replace(start, end, text);
     if (further) update();
+    else if (runs) run();
   };
 
   const ask = async (wanted) => {
@@ -149,20 +168,25 @@ export function createMention(input, box, replace) {
     if (mine !== asked || !hit) return;
     items = (res.ok && res.items) || [];
     at = 0;
+    moved = false;
     shown = wanted;
     const key = waiting;
     waiting = '';
     if (items.length && key) {
-      take(0, key === 'Tab');
+      take(0, key === 'Tab', key === 'Enter');
       return;
     }
     if (items.length) draw();
-    else draw(res.ok ? source.none(query) : res.error || source.failed);
+    else {
+      const note = res.ok ? source.none(query) : res.error || source.failed;
+      if (note) draw(note);
+      else close();
+    }
   };
 
   const find = (value, caret) => {
-    const slash = slashAt(value, caret);
-    if (slash) return { source: SKILLS, ...slash };
+    const slash = commandAt(value, caret);
+    if (slash) return { source: COMMANDS, ...slash };
     const file = mentionAt(value, caret);
     return file && { source: FILES, ...file };
   };
@@ -205,11 +229,12 @@ export function createMention(input, box, replace) {
       if (!items.length || !el.querySelector('.menu-item')) return false;
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
         at = (at + (ev.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+        moved = true;
         mark();
         return true;
       }
       if (accepts) {
-        take(at, ev.key === 'Tab');
+        take(at, ev.key === 'Tab', ev.key === 'Enter');
         return true;
       }
       return false;

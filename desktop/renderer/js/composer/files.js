@@ -151,7 +151,7 @@ export function installDrop(host, onDrop) {
     else sheet.remove();
   };
   const carriesFiles = (ev) => !!ev.dataTransfer && [...ev.dataTransfer.types].includes('Files');
-  const here = () => state.view === 'chat' && !document.querySelector('dialog[open]');
+  const here = () => !document.querySelector('dialog[open]');
   window.addEventListener('dragover', (ev) => {
     if (!carriesFiles(ev) || ev.defaultPrevented) return;
     // Never let the window open a dropped file as a page.

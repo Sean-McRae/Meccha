@@ -1,0 +1,39 @@
+// What a yes would let through, uncut: the command, the change, the page, or
+// every value a tool is given.
+import { h } from '../ui/dom.js';
+import { icon } from '../ui/icon.js';
+import { renderMarkdown } from '../chat/markdown.js';
+import { highlightLines, tokenNodes } from '../chat/highlight.js';
+import { diffView } from '../chat/diff.js';
+import { changesOf, fields, listing, relPath, textBox } from '../chat/tools.js';
+import { revealHidden, revealIn } from './ask-rules.js';
+
+const ALL = 400; // lines drawn at once; a button brings the rest
+
+const place = (path, root) => {
+  const shown = relPath(path, root);
+  return /[\\/]/.test(shown) ? h('p.ask-place', { dir: 'ltr' }, shown) : null;
+};
+const block = (code, lang) => h('pre.ask-code.selectable', { dir: 'ltr' }, highlightLines(code, lang).flatMap((line, i) => [i ? '\n' : '', ...tokenNodes(line)]));
+
+/** The nodes for one ask, in the order they are read. */
+export function askBody(ask, root) {
+  if (ask.kind === 'plan') return [h('div.ask-plan.selectable', renderMarkdown(String(ask.text || (ask.input && ask.input.plan) || '')))];
+  const tool = ask.tool || '';
+  const input = revealIn(ask.input && typeof ask.input === 'object' ? ask.input : {});
+  const path = input.file_path || input.notebook_path || '';
+  if (typeof input.command === 'string' && !/^mcp__/.test(tool)) {
+    const rest = Object.fromEntries(Object.entries(input).filter(([k]) => !['command', 'description'].includes(k)));
+    return [block(input.command.replace(/^\n+|\s+$/g, ''), 'bash'), fields(rest)];
+  }
+  if (/^(Script|Repl)$/.test(tool) && input.code) return [block(input.code, input.language || ''), fields(input, ['code', 'description'])];
+  if (tool === 'Write' && typeof input.content === 'string') return [place(path, root), listing(input.content, path, 1, ALL)];
+  const rows = changesOf({ type: 'tool', name: tool, input, status: 'running', result: '' });
+  if (rows && rows.length) return [place(path, root), diffView(null, null, { path, rows, max: ALL, line: 0 }), input.replace_all ? h('p.ask-place', 'Everywhere in the file') : null];
+  if (tool === 'WebFetch' && input.url) return [block(input.url, ''), fields(input, ['url'])];
+  if (/^(Agent|Task)$/.test(tool) && input.prompt) return [input.description ? h('p.selectable', input.description) : null, textBox(input.prompt, { max: ALL, cls: 'wrap prose' }), fields(input, ['prompt', 'description'])];
+  if (tool === 'Read' && path) return [block(relPath(path, root), '')];
+  return [fields(input) || h('p.ask-place', 'Nothing more is given to it.')];
+}
+
+export const warningsEl = (warnings) => (warnings.length ? h('ul.ask-warnings.selectable', warnings.map((line) => h('li', icon('triangle-alert', 14, 2), h('span', revealHidden(line))))) : null);

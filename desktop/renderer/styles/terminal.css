@@ -1,8 +1,52 @@
-/* The terminal: the CLI fills the main area on the same surface as the chat,
-   under one quiet line that says how it runs. */
+/* The terminal of a chat: a drawer from below, on the same surface, under one
+   quiet line that says how it runs. */
 
-#terminal-view {
+.drawer-inner {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  border-top: 1px solid var(--line-strong);
   background: var(--term-bg);
+  animation: drawer-in var(--t-slow) var(--ease-out);
+}
+
+@keyframes drawer-in {
+  from {
+    transform: translateY(100%);
+  }
+}
+
+.drawer-handle {
+  position: absolute;
+  z-index: 3;
+  inset: -4px 0 auto;
+  height: 9px;
+  cursor: row-resize;
+  touch-action: none;
+}
+
+.drawer-handle::after {
+  content: '';
+  position: absolute;
+  inset: 3px 0 4px;
+  background: transparent;
+  transition: background var(--t-fast) var(--ease);
+}
+
+.drawer-handle.dragging::after,
+.drawer-handle:focus-visible::after {
+  background: var(--accent);
+}
+
+.drawer-handle:focus-visible {
+  outline: none;
+}
+
+.term-bar > h2 {
+  margin: 0 var(--s1) 0 8px;
+  font-size: var(--fs-ui);
+  font-weight: 600;
 }
 
 .term-bar {
@@ -24,24 +68,6 @@
 
 .term-gap {
   flex: 1;
-}
-
-.term-leave {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  margin-right: var(--s2);
-  color: var(--text-3);
-  font-size: var(--fs-small);
-  white-space: nowrap;
-}
-
-/* With the restart button there is no room for it in a small window. */
-@media (max-width: 760px) {
-  .term-bar:has(> .btn:not(.hidden)) > .term-leave {
-    display: none;
-  }
 }
 
 .term-stage {
@@ -143,7 +169,7 @@
 .terminal-error {
   flex: 1;
   overflow-y: auto;
-  padding: 13vh 32px 32px;
+  padding: var(--s6) var(--s8);
   font-size: var(--fs-body);
   line-height: 1.55;
   animation: fade-in var(--t-base) var(--ease);

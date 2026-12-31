@@ -30,7 +30,7 @@ const sessionItems = () => {
 
 const actionItems = () =>
   allActions()
-    .filter((a) => !a.hidden && !(a.id === 'view.chat' && state.view === 'chat') && !(a.id === 'view.terminal' && state.view === 'terminal'))
+    .filter((a) => !a.hidden)
     .map((a) => ({ kind: 'action', key: a.id, id: a.id, title: a.title, icon: a.icon || 'command', keys: a.keys, group: a.group }));
 
 const folderItems = () => state.workspaces.map((ws) => ({ kind: 'folder', key: `folder:${ws.path}`, title: ws.name || baseName(ws.path), path: ws.path }));

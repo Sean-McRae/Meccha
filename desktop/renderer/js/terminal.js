@@ -1,9 +1,12 @@
-// The Terminal view: the real interactive CLI in a real PTY, one per folder.
-// Each keeps running while another folder or the chat is on screen.
-import { state, appInfo, modeInfo, setView } from './state.js';
-import { on } from './bus.js';
+// The terminal of a chat, a drawer from below: the whole interactive Meccha in
+// a real PTY, on the same session. While it runs the session belongs to it;
+// when it closes the conversation goes on with all that was said there.
+import { state, appInfo, modeInfo, currentChat, prefs, setPref } from './state.js';
 import { action, runAction } from './actions.js';
+import { on, emit } from './bus.js';
+import { isRunning } from './chat/engine.js';
 import { $, h, append, clear } from './ui/dom.js';
+import { focusHome } from './ui/focus.js';
 import { icon } from './ui/icon.js';
 import { IS_MAC, keysEl } from './ui/keys.js';
 import { showMenu } from './ui/menu.js';
@@ -11,17 +14,20 @@ import { confirmDialog } from './ui/dialog.js';
 import { modeItems, MODE_MENU_WIDTH } from './composer/pickers.js';
 import { terminalTheme, findColours, MIN_CONTRAST } from './terminal-theme.js';
 
-// folder path -> { id, term, fit, search, webgl, el, ws, mode, phase, ... }
-// phase: '' (not started) | starting | running | exited | failed
+// key -> { key, chatId, ws, open, id, term, fit, search, webgl, el, mode, phase, ... }
+// key: the chat's id, or the folder on its home page
+// phase: '' (not started) | starting | running | exited | failed | busy (a reply is being written)
 const terms = new Map();
-const active = () => terms.get(state.activeWorkspace) || null;
+const keyNow = () => (currentChat() || {}).id || `home:${state.activeWorkspace}`;
+const active = () => terms.get(keyNow()) || null;
+const isOpen = () => !!(active() && active().open);
 const root = document.documentElement;
 const token = (name) => getComputedStyle(root).getPropertyValue(name).trim();
 const isDark = () => root.dataset.theme === 'dark';
 // The place Find is at is a selection to xterm, without the keyboard's focus.
 const theme = (entry) => ({
   ...terminalTheme(isDark(), token),
-  ...(ui.find && ui.findFor === entry.ws ? { selectionInactiveBackground: findColours(isDark()).activeMatchBackground } : {}),
+  ...(ui.find && ui.findFor === entry.key ? { selectionInactiveBackground: findColours(isDark()).activeMatchBackground } : {}),
 });
 // Rows a screen reader can walk through and hear cost time on every output, so
 // they are there when one is running, or as the person chose ('on' or 'off').
@@ -35,14 +41,15 @@ let windowsPty; // what xterm has to know about ConPTY to reflow lines right
 
 const openLink = (_event, uri) => window.meccha.openExternal(uri);
 
-function ensureTerminal(ws) {
-  if (!terms.has(ws)) build(ws);
-  return terms.get(ws).ready;
+function ensureTerminal() {
+  const key = keyNow();
+  if (!terms.has(key)) build(key, currentChat());
+  return terms.get(key).ready;
 }
 
-function build(ws) {
-  const entry = { id: null, ws, mode: null, phase: '', exitCode: 0, error: '', term: null, fit: null, search: null, webgl: null, el: null, lastOutput: 0, outputSince: 0, sent: '' };
-  terms.set(ws, entry);
+function build(key, chat) {
+  const entry = { key, chatId: chat ? chat.id : null, open: false, type: '', id: null, ws: chat ? chat.workspace : state.activeWorkspace, mode: null, phase: '', exitCode: 0, error: '', term: null, fit: null, search: null, webgl: null, el: null, lastOutput: 0, outputSince: 0, sent: '' };
+  terms.set(key, entry);
   entry.ready = open(entry);
 }
 
@@ -234,12 +241,12 @@ function fitSoon() {
 const early = new Map(); // output that came before we knew whose it is: id -> [data]
 let starting = 0;
 
-export async function startTerminal(ws, fresh) {
-  const entry = await ensureTerminal(ws);
+async function start(entry, { fresh = false, stop = false } = {}) {
+  await entry.ready;
   if (entry.id || entry.phase === 'starting') return entry;
   entry.phase = 'starting';
   entry.error = '';
-  if (active() === entry) showTerminalFor(ws);
+  if (active() === entry) showTerminalFor(entry.key);
   draw();
   await new Promise((resolve) => requestAnimationFrame(resolve));
   if (fresh) entry.term.reset();
@@ -247,8 +254,12 @@ export async function startTerminal(ws, fresh) {
   starting += 1;
   let res;
   try {
+    const chat = state.chats[entry.chatId];
     res = await window.meccha.termCreate({
-      cwd: ws,
+      chat: entry.chatId,
+      sessionId: (chat && chat.sessionId) || null,
+      cwd: entry.ws,
+      ...(stop ? { stop: true } : {}),
       cols: entry.term.cols || 100,
       rows: entry.term.rows || 30,
       permissionMode: state.permissionMode,
@@ -257,6 +268,11 @@ export async function startTerminal(ws, fresh) {
     res = { error: String((err && err.message) || err) };
   }
   starting -= 1;
+  if (res && res.busy) {
+    entry.phase = 'busy'; // it starts by itself when the reply is done
+    draw();
+    return entry;
+  }
   if (!res || res.error || !res.id) {
     entry.phase = 'failed';
     entry.error = String((res && res.error) || 'The program gave no reason.');
@@ -271,6 +287,11 @@ export async function startTerminal(ws, fresh) {
   entry.lastOutput = 0;
   for (const event of early.get(res.id) || []) event(entry);
   if (!starting) early.clear();
+  if (!entry.open) {
+    // Closed again while it started.
+    end(entry);
+    return entry;
+  }
   setTimeout(draw, 400); // says "Starting" only when it takes a moment
   draw();
   fit(entry); // the window may have changed meanwhile
@@ -293,6 +314,16 @@ function onOutput(entry, data) {
   entry.lastOutput = now;
   entry.term.write(data);
   if (first) draw();
+  if (entry.type) typeWhenReady(entry);
+}
+
+/** A command the person asked to see here: typed once the CLI has drawn itself. */
+function typeWhenReady(entry) {
+  clearTimeout(entry.typing);
+  entry.typing = setTimeout(() => {
+    if (entry.id && entry.type) window.meccha.termWrite(entry.id, `${entry.type}\r`);
+    entry.type = '';
+  }, 350);
 }
 
 function onExit(entry, exitCode) {
@@ -319,12 +350,13 @@ async function restart(entry) {
     window.meccha.termKill(old);
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
-  await startTerminal(entry.ws, true);
-  if (active() === entry && state.view === 'terminal') entry.term.focus();
+  await start(entry, { fresh: true });
+  if (active() === entry && entry.open) entry.term.focus();
 }
 
 export async function restartTerminal() {
-  const entry = active() || (await ensureTerminal(state.activeWorkspace));
+  const entry = active();
+  if (!entry) return;
   if (isWorking(entry)) {
     const yes = await confirmDialog({
       title: 'Restart while Meccha is working?',
@@ -336,47 +368,89 @@ export async function restartTerminal() {
   await restart(entry);
 }
 
-function showTerminalFor(ws) {
+function showTerminalFor(wanted) {
   for (const [key, entry] of terms) {
     if (!entry.el) continue;
-    const shown = key === ws;
+    const shown = key === wanted;
     entry.el.classList.toggle('hidden', !shown);
     useWebgl(entry, shown);
   }
 }
 
-export async function activateTerminal() {
-  const ws = state.activeWorkspace;
-  if (!ws) return;
-  if (ui.find && ui.findFor !== ws) closeFind(false);
-  const known = terms.get(ws);
-  // A terminal that ended or failed waits for the person, with its last words on screen.
-  const entry = known && (known.phase === 'exited' || known.phase === 'failed') ? known : await startTerminal(ws, false);
-  if (state.activeWorkspace !== ws) return;
+/** Open the drawer for the chat on screen; `line` is typed there when it is ready. */
+export async function activateTerminal(line = '') {
+  const entry = await ensureTerminal();
+  if (entry.key !== keyNow()) return;
+  if (ui.find && ui.findFor !== entry.key) closeFind(false);
+  entry.open = true;
+  entry.type = line;
+  place();
+  if (entry.id && line) typeWhenReady(entry);
+  // One that ended or failed waits for the person, with its last words on screen.
+  if (!entry.phase || entry.phase === 'busy' || line) await start(entry, { fresh: entry.phase === 'exited' });
+  if (entry.key !== keyNow() || !entry.open) return;
   if (entry.term) entry.term.options.screenReaderMode = forReader();
-  showTerminalFor(ws);
+  showTerminalFor(entry.key);
   draw();
   requestAnimationFrame(() => {
     fit(entry);
-    // Someone who walks the tabs with the keyboard stays there; a click goes in.
-    const onTab = !!document.querySelector('[role="tab"]:focus-visible');
-    if (state.view === 'terminal' && !onTab && !document.querySelector('dialog[open]')) focusTerminal(entry);
+    if (entry.open && !document.querySelector('dialog[open]')) focusTerminal(entry);
   });
+}
+
+/** The process ends, the session goes back to the conversation. */
+function end(entry) {
+  const { id } = entry;
+  Object.assign(entry, { id: null, mode: null, phase: '', type: '' });
+  if (id) window.meccha.termKill(id);
+}
+
+/**
+ * Close the drawer. What the CLI is in the middle of goes on out of sight, and
+ * the message box says where the chat is; `now` ends that too, after a question.
+ */
+async function close({ now = false } = {}) {
+  const entry = active();
+  if (!entry) return;
+  if (isWorking(entry) && now) {
+    const yes = await confirmDialog({ title: 'Stop the work in the terminal?', body: 'What it is doing now stops. All that was said so far stays in this chat.', confirm: 'Stop and go on here' });
+    if (!yes) return;
+  }
+  const had = $('terminal-drawer').contains(document.activeElement);
+  if (ui.find) closeFind(false);
+  if (now || !isWorking(entry)) end(entry);
+  entry.open = false;
+  place();
+  draw();
+  if (had || document.activeElement === document.body) focusHome();
+}
+
+/** The drawer is there for a chat that has it open, and the message box gives way to it. */
+function place() {
+  const entry = active();
+  const open = isOpen();
+  const drawer = $('terminal-drawer');
+  if (drawer.classList.contains('hidden') === open) {
+    drawer.classList.toggle('hidden', !open);
+    emit('drawer', open);
+  }
+  $('stage').classList.toggle('in-terminal', open && !!entry.chatId && ['starting', 'running'].includes(entry.phase));
 }
 
 function focusTerminal(entry) {
   if (entry.phase === 'failed') ui.failed.querySelector('button').focus();
+  else if (entry.phase === 'busy') ui.busy.querySelector('button').focus();
   else entry.term.focus();
 }
 
-/** A folder taken out of the list: its terminal ends too, unless it comes back (Undo). */
+/** A deleted chat, a folder taken out of the list: the terminal ends too, unless it comes back (Undo). */
 function tidy() {
-  for (const ws of terms.keys()) {
-    if (state.workspaces.some((w) => w.path === ws)) continue;
+  const kept = (entry) => (entry.chatId ? !!state.chats[entry.chatId] : state.workspaces.some((w) => w.path === entry.ws));
+  for (const [key, entry] of terms) {
+    if (kept(entry)) continue;
     setTimeout(() => {
-      const entry = terms.get(ws);
-      if (!entry || !entry.term || state.workspaces.some((w) => w.path === ws)) return;
-      terms.delete(ws);
+      if (terms.get(key) !== entry || !entry.term || kept(entry)) return;
+      terms.delete(key);
       if (entry.id) window.meccha.termKill(entry.id);
       entry.term.dispose();
       entry.el.remove();
@@ -417,6 +491,7 @@ export async function terminalVoice() {
 
 function draw() {
   if (!ui) return;
+  place();
   const entry = active();
   const phase = entry ? entry.phase : '';
   const running = phase === 'running';
@@ -441,7 +516,9 @@ function draw() {
   const failed = phase === 'failed';
   if (failed) drawFailure(entry);
   ui.failed.classList.toggle('hidden', !failed);
-  ui.host.classList.toggle('hidden', failed);
+  const busy = phase === 'busy';
+  ui.busy.classList.toggle('hidden', !busy);
+  ui.host.classList.toggle('hidden', failed || busy);
 }
 
 function drawFailure(entry) {
@@ -459,11 +536,11 @@ function drawFailure(entry) {
         : 'The Meccha program is there, but this system did not let it start.';
   append(clear(ui.failed), [
     h('h2', 'The terminal could not start'),
-    h('p.selectable', missing || moved ? why : `${why} Chat works without the terminal.`),
+    h('p.selectable', missing || moved ? why : `${why} The conversation works without it.`),
     h(
       'div.term-failed-actions',
       h('button.btn', { type: 'button', onclick: () => restart(entry) }, icon('rotate-cw'), 'Try again'),
-      h('button.btn.quiet', { type: 'button', onclick: () => setView('chat') }, 'Go to Chat')
+      h('button.btn.quiet', { type: 'button', onclick: () => close() }, 'Close')
     ),
     h(
       'details',
@@ -598,8 +675,57 @@ async function readWindowsVersion() {
   } catch {}
 }
 
+// ── Height ───────────────────────────────────────────────────────────────
+
+const MIN_HEIGHT = 150;
+const HEIGHT = 340;
+const KEYS = 'ctrl+backquote';
+/** Some of the conversation always stays in sight. */
+const clampHeight = (px) => Math.round(Math.max(MIN_HEIGHT, Math.min(Number(px) || HEIGHT, $('stage').clientHeight - 110)));
+
+function setHeight(px = prefs().drawerHeight) {
+  root.style.setProperty('--drawer', `${Number(px) || HEIGHT}px`);
+  ui.handle.setAttribute('aria-valuenow', String(clampHeight(px)));
+}
+
+function installHandle() {
+  const { handle } = ui;
+  let from = null;
+  let height = 0;
+  handle.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    from = { y: ev.clientY, height: $('terminal-drawer').offsetHeight };
+    height = from.height;
+    handle.setPointerCapture(ev.pointerId);
+    handle.classList.add('dragging');
+    ev.preventDefault();
+  });
+  handle.addEventListener('pointermove', (ev) => {
+    if (!from) return;
+    height = clampHeight(from.height + from.y - ev.clientY);
+    setHeight(height);
+  });
+  const done = () => {
+    if (!from) return;
+    from = null;
+    handle.classList.remove('dragging');
+    setPref('drawerHeight', height);
+  };
+  handle.addEventListener('pointerup', done);
+  handle.addEventListener('pointercancel', done);
+  handle.addEventListener('dblclick', () => setPref('drawerHeight', HEIGHT));
+  handle.addEventListener('keydown', (ev) => {
+    const step = { ArrowUp: 24, ArrowDown: -24 }[ev.key];
+    if (!step) return;
+    ev.preventDefault();
+    setPref('drawerHeight', clampHeight($('terminal-drawer').offsetHeight + step));
+  });
+  setHeight();
+}
+
 export function installTerminal() {
   readWindowsVersion();
+  const button = (label, run, kind = '') => h('button.btn', { type: 'button', class: kind, onclick: run }, label);
   const tool = (name, tip, run, keys) => h('button.icon-btn.sm', { type: 'button', 'data-tip': tip, 'data-keys': keys || null, onclick: run }, icon(name));
   ui = {
     mode: h('button.chip', { id: 'term-mode', type: 'button', 'aria-haspopup': 'menu', 'data-tip': 'What Meccha may do here', onclick: pickMode }),
@@ -611,38 +737,51 @@ export function installTerminal() {
     waiting: h('div.term-waiting.hidden', { role: 'status' }, 'Starting Meccha…'),
     endedText: h('span.grow'),
     failed: h('div.terminal-error.hidden', { id: 'terminal-error', role: 'alert' }),
+    busy: h(
+      'div.terminal-error.hidden',
+      { role: 'status' },
+      h('h2', 'Meccha is still writing here'),
+      h('p', 'The terminal takes over this chat with all that was said. It opens when the reply is done.'),
+      h('div.term-failed-actions', button('Stop the reply and open now', () => start(active(), { stop: true }).then(() => activateTerminal())), button('Close', () => close(), 'quiet'))
+    ),
     find: null,
   };
   ui.ended = h('div.term-ended.hidden', { role: 'status' }, h('div.notice', ui.endedText, h('button.btn.sm', { type: 'button', onclick: () => restart(active()) }, 'Start again', keysEl('enter'))));
-  ui.stage = h('div.term-stage', ui.host, ui.waiting, ui.failed);
-  // Tab and the other keys belong to the CLI, so how to get out is said in both ways.
-  const leave = h('span.term-leave', { 'aria-hidden': 'true' }, 'Back to Chat', keysEl('mod+1'));
-  const keys = h('p.sr-only', { id: 'term-keys' }, `Every key goes to Meccha, Tab too. ${IS_MAC ? 'Command' : 'Control'}+1 goes back to Chat.`);
-  $('terminal-view').append(h('div.term-bar', { role: 'toolbar', 'aria-label': 'Terminal' }, ui.mode, ui.stale, h('span.term-gap'), leave, ui.voice, ui.search, ui.restart), ui.stage, ui.ended, keys);
+  ui.stage = h('div.term-stage', ui.host, ui.waiting, ui.failed, ui.busy);
+  // Tab and the other keys belong to the CLI, so how to get out is said to those who cannot see it.
+  const keys = h('p.sr-only', { id: 'term-keys' }, `Every key goes to Meccha, Tab too. Control and the key left of 1 closes the terminal and goes back to the conversation.`);
+  ui.handle = h('div.drawer-handle', { role: 'separator', tabindex: '0', 'aria-orientation': 'horizontal', 'aria-label': 'Height of the terminal', 'aria-valuemin': MIN_HEIGHT });
+  const shut = h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Close and go on here', 'data-keys': KEYS, onclick: () => close() }, icon('x'));
+  $('terminal-drawer').append(
+    h('div.drawer-inner', ui.handle, h('div.term-bar', { role: 'toolbar', 'aria-label': 'Terminal' }, h('h2', 'Terminal'), ui.mode, ui.stale, h('span.term-gap'), ui.voice, ui.search, ui.restart, shut), ui.stage, ui.ended, keys)
+  );
+  installHandle();
 
   // The right button opens our menu; a CLI that follows the mouse need not hear of it.
   ui.host.addEventListener('mousedown', (ev) => ev.button === 2 && ev.stopPropagation(), true);
   ui.host.addEventListener('contextmenu', openMenu);
 
-  action({ id: 'terminal.find', title: 'Find in the terminal', group: 'Terminal', icon: 'search', keys: 'mod+f', inTerminal: true, when: () => state.view === 'terminal', run: openFind });
-  action({
-    id: 'terminal.restart',
-    title: 'Restart the terminal',
-    group: 'Terminal',
-    icon: 'rotate-cw',
-    when: () => state.view === 'terminal' || !!(active() && active().id),
-    run: () => {
-      setView('terminal');
-      return restartTerminal();
-    },
-  });
+  action({ id: 'terminal.toggle', title: 'Show or hide the terminal of this chat', group: 'View', icon: 'square-terminal', keys: KEYS, inTerminal: true, run: () => (isOpen() ? close() : activateTerminal()) });
+  action({ id: 'terminal.show', title: 'Show the terminal', group: 'Terminal', hidden: true, run: (line) => activateTerminal(typeof line === 'string' ? line : '') });
+  action({ id: 'terminal.close', title: 'Close the terminal', group: 'Terminal', hidden: true, when: () => !!active(), run: () => close({ now: true }) });
+  action({ id: 'terminal.find', title: 'Find in the terminal', group: 'Terminal', icon: 'search', keys: 'mod+f', inTerminal: true, when: () => isOpen() && $('terminal-drawer').contains(document.activeElement), run: openFind });
+  action({ id: 'terminal.restart', title: 'Restart the terminal', group: 'Terminal', icon: 'rotate-cw', when: isOpen, run: restartTerminal });
 
   window.meccha.onTermData(({ id, data }) => forTerminal(id, (entry) => onOutput(entry, data)));
   window.meccha.onTermExit(({ id, exitCode }) => forTerminal(id, (entry) => onExit(entry, exitCode)));
-  new ResizeObserver(() => state.view === 'terminal' && fitSoon()).observe(ui.host);
+  new ResizeObserver(() => isOpen() && fitSoon()).observe(ui.host);
 
-  on('view', (view) => view === 'terminal' && activateTerminal());
-  on('workspace', () => (state.view === 'terminal' ? activateTerminal() : draw()));
+  on('chat', () => {
+    if (ui.find && ui.findFor !== keyNow()) closeFind(false);
+    showTerminalFor(keyNow());
+    draw();
+    if (isOpen()) requestAnimationFrame(fitActiveTerminal);
+  });
+  // The reply is done: the terminal that waited for it opens.
+  on('busy', (chatId) => {
+    const entry = terms.get(chatId);
+    if (entry && entry.open && entry.phase === 'busy' && !isRunning(chatId)) start(entry).then(() => active() === entry && activateTerminal());
+  });
   on('chats', tidy);
   on('mode', draw);
   on('theme', () => {
@@ -653,7 +792,8 @@ export function installTerminal() {
     if (key === 'terminalFontSize') {
       for (const { term } of terms.values()) if (term) term.options.fontSize = value;
       fitActiveTerminal();
-    } else if (key === 'motion') {
+    } else if (key === 'drawerHeight') setHeight(value);
+    else if (key === 'motion') {
       for (const { term } of terms.values()) if (term) term.options.cursorBlink = blinks();
     } else if (key === 'terminalScreenReader') {
       for (const { term } of terms.values()) if (term) term.options.screenReaderMode = forReader();

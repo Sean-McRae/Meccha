@@ -1,0 +1,43 @@
+// The commands of the session on screen: every one the terminal knows, the
+// person's own and the skills. Asked of Meccha once per folder and again when
+// the list has grown old.
+import { state, currentChat } from '../state.js';
+import { emit } from '../bus.js';
+import * as engine from '../chat/engine.js';
+import { commandList } from './lines.js';
+
+const FRESH = 60e3;
+const known = new Map(); // folder → { list, at, loading }
+
+const folderNow = () => (currentChat() || {}).workspace || state.activeWorkspace;
+
+/** The list as far as it is known, or null. */
+export const knownCommands = (cwd = folderNow()) => (known.get(cwd) || {}).list || null;
+
+export function setCommands(data, cwd = folderNow()) {
+  known.set(cwd, { list: commandList(data), at: Date.now() });
+  emit('commands', cwd);
+}
+
+/** → { ok, list, error }. Gives what it has at once and reads again behind it. */
+export function loadCommands(cwd = folderNow()) {
+  const had = known.get(cwd) || {};
+  const have = () => Promise.resolve({ ok: true, list: had.list });
+  if (had.list && Date.now() - had.at < FRESH) return have();
+  if (!had.loading) {
+    had.loading = (async () => {
+      let res;
+      try {
+        res = await engine.get((currentChat() || {}).id || null, 'commands', { cwd });
+      } catch (err) {
+        res = { ok: false, error: String((err && err.message) || err) };
+      }
+      had.loading = null;
+      if (res && res.ok) setCommands(res.data, cwd);
+      const list = knownCommands(cwd);
+      return list ? { ok: true, list } : { ok: false, list: [], error: (res && res.error) || '' };
+    })();
+    known.set(cwd, had);
+  }
+  return had.list ? have() : had.loading;
+}

@@ -1,5 +1,5 @@
 // Starts the window: loads what was saved, then lets each part build itself.
-import { state, appInfo, fitModesTo, loadState, currentChat, baseName, startNewChat, setView } from './state.js';
+import { state, appInfo, fitModesTo, loadState, currentChat, baseName, startNewChat } from './state.js';
 import { on, emit } from './bus.js';
 import { action, installShortcuts, runAction } from './actions.js';
 import { h } from './ui/dom.js';
@@ -26,14 +26,7 @@ import { installTestHooks } from './testhooks.js';
 
 function installCoreActions() {
   action({ id: 'chat.new', title: 'New chat', group: 'Chat', icon: 'square-pen', keys: 'mod+n', inTerminal: true, run: () => { startNewChat(); focusComposer(); } });
-  action({ id: 'chat.stop', title: 'Stop the reply', group: 'Chat', icon: 'square', when: () => state.view === 'chat' && isRunning((currentChat() || {}).id), run: () => stop() });
-  action({ id: 'view.chat', title: 'Show Chat', group: 'View', icon: 'message-square', keys: 'mod+1', inTerminal: true, run: () => { setView('chat'); focusComposer(); } });
-  action({ id: 'view.terminal', title: 'Show Terminal', group: 'View', icon: 'square-terminal', keys: 'mod+2', inTerminal: true, run: () => setView('terminal') });
-}
-
-function showView() {
-  document.getElementById('chat-view').classList.toggle('hidden', state.view !== 'chat');
-  document.getElementById('terminal-view').classList.toggle('hidden', state.view !== 'terminal');
+  action({ id: 'chat.stop', title: 'Stop the reply', group: 'Chat', icon: 'square', when: () => isRunning((currentChat() || {}).id), run: () => stop() });
 }
 
 let lastTitle = '';
@@ -77,9 +70,7 @@ async function init() {
   installNotify();
   installTestHooks();
 
-  showView();
   windowTitle();
-  on('view', showView);
   for (const name of ['chat', 'chats', 'workspace']) on(name, windowTitle);
   on('workspace', (path) => refreshSessions(path));
   on('finished', ({ chatId }) => refreshSessionsSoon((state.chats[chatId] || {}).workspace));
@@ -96,8 +87,7 @@ async function init() {
     root.toggleAttribute('data-blurred', focused === false);
   });
 
-  if (state.view === 'terminal') emit('view', 'terminal');
-  else focusComposer();
+  focusComposer();
   refreshSessions();
   refreshMicrophones();
   setTimeout(checkForUpdates, 1500);

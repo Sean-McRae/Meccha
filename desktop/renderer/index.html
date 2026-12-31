@@ -32,12 +32,14 @@
       <main id="main">
         <header id="topbar" class="drag"></header>
         <div id="content">
-          <section id="chat-view" class="view" aria-label="Chat">
-            <div id="home" class="hidden"></div>
-            <div id="transcript" class="hidden"></div>
-            <div id="composer"></div>
-          </section>
-          <section id="terminal-view" class="view hidden" aria-label="Terminal"></section>
+          <div id="stage">
+            <section id="chat-view" class="view" aria-label="Chat">
+              <div id="home" class="hidden"></div>
+              <div id="transcript" class="hidden"></div>
+              <div id="composer"></div>
+            </section>
+            <section id="terminal-drawer" class="hidden" aria-label="Terminal"></section>
+          </div>
           <aside id="panel" class="hidden" aria-label="Activity"></aside>
         </div>
       </main>
