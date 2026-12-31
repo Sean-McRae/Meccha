@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('meccha', {
 
   // App and window
   info: call('app:info'),
+  drawn: call('app:drawn'),
   setTitle: call('app:setTitle'),
   windowTheme: call('window:theme'),
   onWindowState: on('window:state'),
