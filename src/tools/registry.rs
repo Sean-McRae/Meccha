@@ -767,7 +767,63 @@ fn first_sentence(text: &str) -> String {
 /// Messages for an agent from things running on its behalf (monitor
 /// events, a terminal program that exited), delivered before its next
 /// model call the way `<agent-report>` messages are.
-static NOTICES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static NOTICES: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
+
+struct Notice {
+    session: String,
+    says: Says,
+    /// When the newest of it was seen.
+    at: std::time::Instant,
+    /// The agent asked to be told of it even in the middle of a thought.
+    now: bool,
+}
+
+enum Says {
+    Text(String),
+    Lines(Lines),
+}
+
+/// What a source that is watched has said. What it says before the agent has
+/// read the last of it joins that: one event with everything up to now, not
+/// one after another that are long past.
+pub struct Lines {
+    pub id: String,
+    pub source: String,
+    pub lines: Vec<String>,
+    pub ended: Option<String>,
+    /// Where a text too long to show is put.
+    pub session_dir: std::path::PathBuf,
+}
+
+/// The most of one event that is shown at once; the whole is in a file then.
+const EVENT_CAP: usize = 4_000;
+
+/// How long ago, where that is long enough to matter.
+fn age(at: std::time::Instant) -> String {
+    let ago = at.elapsed().as_secs_f64();
+    if ago < 0.5 { String::new() } else { format!(" seen=\"{ago:.1}s ago\"") }
+}
+
+impl Notice {
+    fn text(self) -> String {
+        let age = age(self.at);
+        match self.says {
+            Says::Text(text) => match text.strip_prefix("<background-task ") {
+                Some(rest) => format!("<background-task{age} {rest}"),
+                None => text,
+            },
+            Says::Lines(said) => {
+                let ended = said.ended.map(|e| format!(" ended=\"{}\"", e.replace('"', "'"))).unwrap_or_default();
+                let head = format!("<monitor-event id=\"{}\" source=\"{}\"", said.id, said.source.replace('"', "'"));
+                let body = crate::compaction::kept_whole(&said.session_dir, "monitor", &said.lines.join("\n"), EVENT_CAP);
+                if body.is_empty() {
+                    return format!("{head}{age}{ended} />");
+                }
+                format!("{head} lines=\"{}\"{age}{ended}>\n{body}\n</monitor-event>", said.lines.len())
+            }
+        }
+    }
+}
 
 fn changed() -> &'static tokio::sync::watch::Sender<u64> {
     static TX: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
@@ -780,24 +836,70 @@ pub fn bump() {
 }
 
 pub fn post_notice(session: &str, text: String) {
-    NOTICES.lock().unwrap().push((session.to_string(), text));
+    NOTICES.lock().unwrap().push(Notice { session: session.to_string(), says: Says::Text(text), at: std::time::Instant::now(), now: false });
+    bump();
+}
+
+/// Tell `session` what a watched source says; `now`: see [`cuts_in`].
+pub fn post_lines(session: &str, said: Lines, now: bool) {
+    {
+        let mut waiting = NOTICES.lock().unwrap();
+        let at = std::time::Instant::now();
+        let same = waiting.iter_mut().find_map(|n| match &mut n.says {
+            Says::Lines(before) if n.session == session && before.id == said.id => Some((before, &mut n.at, &mut n.now)),
+            _ => None,
+        });
+        match same {
+            Some((before, seen, urgent)) => {
+                before.lines.extend(said.lines);
+                before.ended = said.ended.or(before.ended.take());
+                *seen = at;
+                *urgent |= now;
+            }
+            None => waiting.push(Notice { session: session.to_string(), says: Says::Lines(said), at, now }),
+        }
+    }
     bump();
 }
 
 pub fn has_notices(session: &str) -> bool {
-    NOTICES.lock().unwrap().iter().any(|(s, _)| s == session)
+    NOTICES.lock().unwrap().iter().any(|n| n.session == session)
 }
 
 pub fn take_notices(session: &str) -> Vec<String> {
-    let mut guard = NOTICES.lock().unwrap();
-    let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *guard).into_iter().partition(|(s, _)| s == session);
-    *guard = kept;
-    taken.into_iter().map(|(_, text)| text).collect()
+    let taken: Vec<Notice> = {
+        let mut guard = NOTICES.lock().unwrap();
+        let (taken, kept) = std::mem::take(&mut *guard).into_iter().partition(|n| n.session == session);
+        *guard = kept;
+        taken
+    };
+    taken.into_iter().map(Notice::text).collect()
 }
 
 /// Drop `session`'s undelivered notices that open with `start`.
 pub fn drop_notices(session: &str, start: &str) {
-    NOTICES.lock().unwrap().retain(|(s, text)| s != session || !text.starts_with(start));
+    NOTICES.lock().unwrap().retain(|n| n.session != session || !matches!(&n.says, Says::Text(text) if text.starts_with(start)));
+}
+
+/// Whether something waits that the agent wants to know at once.
+pub fn urgent(session: &str) -> bool {
+    NOTICES.lock().unwrap().iter().any(|n| n.now && n.session == session)
+}
+
+/// Resolves once [`urgent`]: what the agent is thinking was thought without it.
+pub async fn cuts_in(session: &str) {
+    let mut rx = changed().subscribe();
+    while !urgent(session) {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Until something may have changed ([`bump`]), at most `most`.
+pub async fn stir(most: std::time::Duration) {
+    let mut rx = changed().subscribe();
+    let _ = tokio::time::timeout(most, rx.changed()).await;
 }
 
 /// True while something the agent asked to hear back from is pending (a
@@ -1164,5 +1266,22 @@ mod tests {
         assert_eq!(take_notices("reg-a"), vec!["one".to_string()]);
         assert!(!has_notices("reg-a"));
         assert_eq!(take_notices("reg-b"), vec!["two".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn what_a_source_says_before_it_is_read_is_one_event_with_its_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |id: &str, line: &str, ended: Option<&str>| Lines { id: id.into(), source: "file a.log".into(), lines: vec![line.into()], ended: ended.map(String::from), session_dir: dir.path().into() };
+        post_lines("reg-one", said("mon_a", "10 percent", None), false);
+        post_lines("reg-one", said("mon_b", "other", None), false);
+        assert!(!urgent("reg-one"));
+        post_lines("reg-one", said("mon_a", "90 percent", Some("done")), true);
+        tokio::time::timeout(std::time::Duration::from_secs(20), cuts_in("reg-one")).await.expect("it cuts in");
+        assert!(!urgent("reg-other"));
+        NOTICES.lock().unwrap().iter_mut().filter(|n| n.session == "reg-one").for_each(|n| n.at -= std::time::Duration::from_secs(3));
+        let told = take_notices("reg-one");
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("lines=\"2\" seen=\"3.") && told[0].contains(" ended=\"done\">\n10 percent\n90 percent\n"), "{told:?}");
+        assert!(told[1].contains("mon_b") && !urgent("reg-one"), "{told:?}");
     }
 }

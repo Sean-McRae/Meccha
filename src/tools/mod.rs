@@ -1831,8 +1831,9 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         && task.status.lock().unwrap().as_str() == "running"
         // What the person writes goes before what is waited for.
         && !agent::person_waits(ctx)
+        && !registry::urgent(&ctx.session_id)
     {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        registry::stir(std::time::Duration::from_millis(50)).await;
     }
     let status = watched.end(&task);
     let total = size(&task.output_path);

@@ -768,6 +768,8 @@ struct Standing {
     begun: std::sync::atomic::AtomicBool,
     /// The server is in trouble and is tried again.
     stuck: std::sync::atomic::AtomicBool,
+    /// More than a thought has arrived.
+    spoke: std::sync::atomic::AtomicBool,
 }
 
 impl Standing {
@@ -4122,6 +4124,8 @@ impl Agent {
         // Replies in a row that were only thought, and whether the last went back.
         let mut only_thought = (0, false);
         let mut overflow_recoveries = 0usize;
+        // The last reply was cut off by an event.
+        let mut cut_in = false;
         let lane = if self.depth == 0 { crate::models::Lane::Main } else { crate::models::Lane::Agent };
 
         let mut stopped = false;
@@ -4318,6 +4322,9 @@ impl Agent {
                 let standing = standing.clone();
                 move |delta: Delta| {
                     standing.set(true, false);
+                    if !matches!(delta, Delta::Thinking(_)) {
+                        standing.spoke.store(true, Ordering::SeqCst);
+                    }
                     on_delta(delta)
                 }
             };
@@ -4376,6 +4383,14 @@ impl Agent {
                             self.room.store(self.room_for_results(), Ordering::SeqCst);
                         }
                         _ = work_ahead(&mut ahead) => break None,
+                        // Something it wanted to know at once: the next reply
+                        // is thought with it, and thought to its end.
+                        _ = crate::tools::registry::cuts_in(&self.session_id), if !cut_in => {
+                            cut_in = true;
+                            if !standing.spoke.load(Ordering::SeqCst) {
+                                break None;
+                            }
+                        }
                     }
                 }
             };
@@ -4387,6 +4402,7 @@ impl Agent {
                 }
                 continue;
             };
+            cut_in = false;
             api_ms += api_started.elapsed().as_millis() as u64;
             self.state.clock.note_step(api_started.elapsed());
             self.state.memory.note_request();

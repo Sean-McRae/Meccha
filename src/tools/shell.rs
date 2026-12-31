@@ -442,7 +442,7 @@ fn watch_task(
         let born = Instant::now();
         loop {
             // Closely while its start is watched, then now and then.
-            let pause = if born.elapsed() < BACKGROUND_SETTLE { BACKGROUND_POLL } else { Duration::from_millis(150) };
+            let pause = if born.elapsed() < BACKGROUND_SETTLE { BACKGROUND_POLL } else { Duration::from_millis(50) };
             tokio::time::sleep(pause).await;
             let ended = match slot.lock().unwrap().as_mut().map(|child| child.try_wait()) {
                 Some(Ok(None)) => None,
@@ -471,7 +471,9 @@ fn watch_task(
                 if status.as_str() != "stopped" {
                     *status = ended;
                 }
+                drop(status);
                 running.map(super::running::Running::over);
+                super::registry::bump();
                 return;
             }
         }

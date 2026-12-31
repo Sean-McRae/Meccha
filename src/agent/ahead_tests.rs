@@ -343,6 +343,54 @@ async fn what_is_still_written_after_a_surprise_is_cut_off() {
     assert!(result_of(&agent.messages, "s").contains("something came up"), "{:?}", agent.messages);
 }
 
+fn thinks(text: &str) -> String {
+    event(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}))
+        + &event(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": text}}))
+}
+
+#[tokio::test]
+async fn an_event_that_was_to_be_told_at_once_ends_the_thought_begun_without_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    let session = agent.session_id.clone();
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (asked, id) = (seen.clone(), session.clone());
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        let mut asked = asked.lock().unwrap();
+        asked.push(body.to_string());
+        // One more comes in the middle of the second: that one is thought to its end.
+        if asked.len() == 2 {
+            say(&id, "door shut", true);
+        }
+        Some(if asked.len() == 1 { never_ends(vec![head(), thinks("Let me see")]) } else { Reply::Text("Done.".into()) })
+    }));
+    let watched = async {
+        while seen.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // One that can wait does not.
+        say(&session, "a bird", false);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        say(&session, "door open", true);
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::select! {
+        result = tokio::time::timeout(LONG, agent.run_turn("watch the door", &None)) => result.expect("the thought never ends by itself"),
+        _ = watched => unreachable!(),
+    };
+    assert!(result.result.contains("Done."), "{result:?}");
+    let seen = seen.lock().unwrap();
+    assert!(seen[1].contains("a bird") && seen[1].contains("door open"), "{}", seen[1]);
+    assert!(seen.len() == 3 && seen[2].contains("door shut"), "{seen:?}");
+}
+
+fn say(session: &str, line: &str, now: bool) {
+    let said = crate::tools::registry::Lines { id: format!("{session}-{now}"), source: "file door.log".into(), lines: vec![line.into()], ended: None, session_dir: std::env::temp_dir() };
+    crate::tools::registry::post_lines(session, said, now);
+}
+
 #[tokio::test]
 async fn steps_that_have_to_be_asked_for_wait_for_the_whole_list() {
     let dir = tempfile::tempdir().unwrap();
