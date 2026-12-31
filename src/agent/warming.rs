@@ -37,7 +37,7 @@ impl Agent {
                 opening.answered().await;
             }
             own.settle();
-            let provider = own.runtime.provider.clone();
+            let provider = &own.runtime.provider;
             if provider.at_once(&own.model) {
                 return;
             }
