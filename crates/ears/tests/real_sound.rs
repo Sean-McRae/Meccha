@@ -43,6 +43,8 @@ fn play(file: &Path, name: &str) -> Player {
         let own = std::env::temp_dir().join(name);
         if !own.exists() {
             std::fs::copy("/usr/bin/afplay", &own).unwrap();
+            // macOS starts no copy of its own programs under Apple's name.
+            assert!(Command::new("codesign").args(["--force", "--sign", "-"]).arg(&own).status().unwrap().success());
         }
         let mut c = Command::new(own);
         c.arg(file);
@@ -177,6 +179,42 @@ fn the_delay_is_short() {
     delays.sort();
     println!("from the program's sound to being heard: {delays:?} ms");
     assert!(delays[4] < 400);
+}
+
+/// The same where no player takes sound piece by piece: from the moment a
+/// program says "play" until it is heard, what the player itself takes to
+/// begin included.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn the_delay_is_short() {
+    use std::io::BufRead;
+    if !wanted() {
+        return;
+    }
+    let file = tone(800.0, 0.3);
+    let file = file.display();
+    let script = if cfg!(windows) {
+        format!("$p = New-Object Media.SoundPlayer '{file}'; $p.Load(); 1..8 | % {{ Start-Sleep -m 900; [Console]::WriteLine([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); $p.Play() }}; Start-Sleep 2")
+    } else {
+        format!("ObjC.import('AppKit'); const out = $.NSFileHandle.fileHandleWithStandardOutput; delay(2); for (let i = 0; i < 8; i++) {{ const s = $.NSSound.alloc.initWithContentsOfFileByReference('{file}', false); delay(0.9); out.writeData($(Date.now() + '\\n').dataUsingEncoding(4)); s.play; delay(0.5) }}")
+    };
+    let mut c = Command::new(if cfg!(windows) { "powershell" } else { "osascript" });
+    c.args(if cfg!(windows) { ["-NoProfile", "-Command"].as_slice() } else { &["-l", "JavaScript", "-e"] }).arg(script);
+    let mut player = Player(c.stdout(Stdio::piped()).spawn().unwrap());
+    let options = Options { words: false, keep: None, scratch: std::env::temp_dir() };
+    let ears = Listening::start(Target::Own { name: "it".into(), pid: player.pid() }, options, Box::new(|| unreachable!())).unwrap();
+    let mut delays = Vec::new();
+    for line in std::io::BufReader::new(player.0.stdout.take().unwrap()).lines() {
+        let Ok(said) = line.unwrap().trim().parse::<u128>() else { continue };
+        let (before, began) = (ears.last_heard(), Instant::now());
+        while ears.last_heard() == before && began.elapsed() < Duration::from_millis(800) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        delays.push(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() - said);
+    }
+    delays.sort();
+    println!("from \"play\" to being heard: {delays:?} ms");
+    assert!(delays.len() == 8 && delays[4] < 500);
 }
 
 /// A made-up microphone that is the default and hears a tone: it never comes

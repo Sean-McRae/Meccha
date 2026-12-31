@@ -248,29 +248,32 @@ fn processes() -> Vec<Process> {
             let path = path_of(pid)?;
             let file = path.rsplit('/').next().unwrap_or_default().to_string();
             let names = app_of(&path).map(str::to_string).into_iter().chain([file]).collect();
-            // The person's programs are all started by launchd; who asked for
-            // a helper is the better parent.
-            let parent = responsible(pid).filter(|r| *r != pid).or_else(|| parent(pid)).unwrap_or(0);
+            // What launchd started for a program (a web page's sound for
+            // Safari) belongs to the one that is responsible for it.
+            let parent = parent(pid).filter(|p| *p > 1).or_else(|| responsible(pid).filter(|r| *r != pid)).unwrap_or(1);
             Some(Process { pid, parent, names })
         })
         .collect()
 }
 
-/// Processes as Core Audio knows them: its number, the process, plays now.
+/// Processes as Core Audio knows them, but for this one: its number, the
+/// process, plays now.
 fn players() -> Vec<(u32, u32, bool)> {
+    let own = std::process::id();
     let all = property(SYSTEM, b"prs#").unwrap_or_default();
     let object = |b: &[u8]| u32::from_ne_bytes(b.try_into().unwrap_or_default());
-    all.chunks_exact(4).map(object).filter_map(|o| Some((o, number(o, b"ppid")?, number(o, b"piro") == Some(1)))).collect()
+    all.chunks_exact(4).map(object).filter_map(|o| Some((o, number(o, b"ppid")?, number(o, b"piro") == Some(1)))).filter(|(_, pid, _)| *pid != own).collect()
 }
 
 pub fn running() -> Result<Vec<Running>> {
     let all = processes();
+    let find = |pid: u32| all.iter().find(|p| p.pid == pid);
+    // An app by its name; what the system runs for an app, by the app's.
+    let is_app = |p: &&Process| p.names.len() > 1;
     let named = |pid: u32| {
-        let mut p = all.iter().find(|p| p.pid == pid)?;
-        while let Some(up) = all.iter().find(|q| q.pid == p.parent && q.pid > 1) {
-            p = up;
-        }
-        p.names.first().cloned()
+        let p = find(pid)?;
+        let of = Some(p).filter(is_app).or_else(|| find(p.parent).filter(|_| parent(pid) == Some(1)).filter(is_app));
+        of.unwrap_or(p).names.first().cloned()
     };
     Ok(players().into_iter().filter_map(|(_, pid, playing)| Some(Running { name: named(pid)?, pid, playing })).collect())
 }
@@ -412,6 +415,8 @@ impl Mac {
         } else {
             ears.look()?;
         }
+        // The first time macOS asks the person, and all waits for that.
+        ears.began = Instant::now();
         Ok(ears)
     }
 

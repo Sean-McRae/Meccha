@@ -189,7 +189,7 @@ impl Tap {
 /// The programs with sound open on any loudspeaker: process and whether it
 /// plays now.
 fn sessions() -> Vec<(u32, bool)> {
-    let mut out = Vec::new();
+    let (mut out, own) = (Vec::new(), std::process::id());
     // SAFETY: calls on live COM objects.
     let mut read = || -> windows::core::Result<()> {
         unsafe {
@@ -199,7 +199,8 @@ fn sessions() -> Vec<(u32, bool)> {
                 for k in 0..sessions.GetCount()? {
                     let session = sessions.GetSession(k)?;
                     let playing = session.GetState()? == AudioSessionStateActive;
-                    if let Ok(pid) = session.cast::<IAudioSessionControl2>()?.GetProcessId() {
+                    // Hearing opens a session too: ours.
+                    if let Some(pid) = session.cast::<IAudioSessionControl2>()?.GetProcessId().ok().filter(|p| *p != own) {
                         out.push((pid, playing));
                     }
                 }
@@ -326,6 +327,7 @@ impl Windows {
         let now = Instant::now();
         let mut ears = Windows { target: target.clone(), mixer: Mixer::default(), began: now, looked: now, names: Names::default(), taps: HashMap::new(), speaker: String::new(), open: None };
         ears.look()?;
+        ears.began = Instant::now();
         Ok(ears)
     }
 

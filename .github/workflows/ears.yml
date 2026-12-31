@@ -141,7 +141,16 @@ jobs:
           echo "MECCHA_EARS_SPEECH=$RUNNER_TEMP/speech.wav" >> "$GITHUB_ENV"
           echo "MECCHA_EARS_CHROME=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV"
           system_profiler SPAudioDataType
-          sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "select service, client, auth_value from access" || true
+      # macOS asks a person whether a program may hear the system's sound.
+      # Nobody sits at GitHub's machine: its answer is written down.
+      - name: The answer to macOS's question
+        run: |
+          for db in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do
+            for who in /bin/bash /opt/hca/hosted-compute-agent /opt/hca/start_hca.sh /usr/local/opt/runner/provisioner/provisioner /usr/local/opt/runner/runprovisioner.sh; do
+              sudo sqlite3 "$db" "insert or replace into access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier_type, indirect_object_identifier, flags) values ('kTCCServiceAudioCapture', '$who', 1, 2, 4, 1, 0, 'UNUSED', 0)" || true
+            done
+          done
+          sudo killall tccd || true
       - name: Install Rust
         run: |
           if ! command -v rustup >/dev/null 2>&1; then

@@ -495,7 +495,13 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
         }
         let options = Options { words: wants_words, keep: kept.clone(), scratch: scratch(ctx) };
         let target = it.target.clone();
-        let started = tokio::task::spawn_blocking(move || Listening::start(target, options, Box::new(|| crate::dictate::engine().scribe(None)))).await;
+        let mut starts = tokio::task::spawn_blocking(move || Listening::start(target, options, Box::new(|| crate::dictate::engine().scribe(None))));
+        let started = loop {
+            tokio::select! {
+                started = &mut starts => break started,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => so_far::says(|| if cfg!(target_os = "macos") { "Waiting for macOS: it asks whether the system's sound may be recorded".into() } else { format!("Opening the sound of {}", it.name) }),
+            }
+        };
         let ears = Arc::new(started.map_err(|e| e.to_string())??);
         if stays {
             let mut all = going();
