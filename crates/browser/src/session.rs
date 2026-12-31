@@ -218,12 +218,15 @@ impl TargetRegistry {
     ) -> Option<TargetInfo> {
         let mut rx = self.version.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut known = false;
         loop {
             rx.borrow_and_update();
-            if let Some(t) = self.get(target_id) {
-                if pred(&t) {
-                    return Some(t);
-                }
+            match self.get(target_id) {
+                Some(t) if pred(&t) => return Some(t),
+                Some(_) => known = true,
+                // It closed: no session of it comes any more.
+                None if known => return None,
+                None => {}
             }
             if tokio::time::timeout_at(deadline, rx.changed()).await.is_err() {
                 return None;
@@ -1129,9 +1132,19 @@ impl BrowserInstance {
         self.page(&target_id).await
     }
 
+    /// An error where a target is closed. One the events have not told of may
+    /// be new: Chrome is asked.
+    async fn is_there(&self, target_id: &str) -> Result<()> {
+        if self.registry.get(target_id).is_some() || self.refresh_targets().await?.iter().any(|t| t.target_id == target_id) {
+            return Ok(());
+        }
+        Err(BrowserError::TargetGone { target_id: target_id.into(), reason: "no such target".into() })
+    }
+
     /// A [`Page`] for an existing page target, once attached and prepared.
     pub async fn page(self: &Arc<Self>, target_id: &str) -> Result<Page> {
         self.ensure_alive()?;
+        self.is_there(target_id).await?;
         let ready = self
             .registry
             .wait_for(target_id, ATTACH_WAIT, |t| t.ready && t.session_id.is_some())
@@ -1139,17 +1152,8 @@ impl BrowserInstance {
         let info = match ready {
             Some(t) => t,
             None => {
+                self.is_there(target_id).await?;
                 // Not auto-attached (or slow): attach explicitly.
-                let known = self.registry.get(target_id);
-                if known.is_none() {
-                    let all = self.refresh_targets().await?;
-                    if !all.iter().any(|t| t.target_id == target_id) {
-                        return Err(BrowserError::TargetGone {
-                            target_id: target_id.into(),
-                            reason: "no such target".into(),
-                        });
-                    }
-                }
                 self.attach(target_id).await?;
                 self.registry
                     .wait_for(target_id, ATTACH_WAIT, |t| t.ready && t.session_id.is_some())
@@ -1807,6 +1811,31 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, BrowserError::Js { ref text, .. } if text.starts_with("Error: boom")));
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_a_tab_that_closed() {
+        let registry = Arc::new(TargetRegistry::default());
+        let tab = TargetInfo::from_cdp(&json!({"targetId": "T", "type": "page"})).unwrap();
+        let wait = |registry: Arc<TargetRegistry>| async move {
+            let t0 = Instant::now();
+            (registry.wait_for("T", ATTACH_WAIT, |t| t.ready).await.is_some(), t0.elapsed() < ATTACH_WAIT / 3)
+        };
+        // Its session goes first, then the tab.
+        registry.update(|m| drop(m.insert("T".into(), tab.clone())));
+        let closes = registry.clone();
+        let (said, ()) = tokio::join!(wait(registry.clone()), async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            closes.update(|m| drop(m.remove("T")));
+        });
+        assert_eq!(said, (false, true));
+        // A new one is told of a little later.
+        let opens = registry.clone();
+        let (said, ()) = tokio::join!(wait(registry.clone()), async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            opens.update(|m| drop(m.insert("T".into(), TargetInfo { ready: true, ..tab })));
+        });
+        assert_eq!(said, (true, true));
     }
 
     #[test]
