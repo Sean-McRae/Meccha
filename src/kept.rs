@@ -545,7 +545,8 @@ mod tests {
             let from = std::time::Instant::now();
             keep(&chat, Source::Pixels(Picture { w, h, rgb }), shown("1"));
             settled();
-            println!("kept {w}x{h} in {} ms", from.elapsed().as_millis());
+            // Past the test's own capture: the figure stands in a green log too.
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("kept {w}x{h} in {} ms\n", from.elapsed().as_millis()));
             assert!(find(&chat, "1").unwrap().is_ok());
         }
     }
