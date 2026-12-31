@@ -10,10 +10,12 @@
 use super::super::daemon_state::DaemonState;
 use super::super::dispatch::{handler, Body, Handler, Request, Response};
 use super::super::pyfmt::{py_float, py_round};
+use super::super::session::BrowserInstance;
 use super::super::traits::ActionError;
 use super::act::dead_browser_note;
 use super::signals::log_latency;
 use super::{with_stealth, Wiring};
+use crate::input::dialogs;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
@@ -208,7 +210,29 @@ where
     let wiring = state.ext::<Wiring>();
     let t0 = Instant::now();
     let st = state.clone();
-    let (outcome, stealth_s) = with_stealth(&wiring, run_bounded(inner(st, req), bound(t))).await;
+    let blocked = |inst: &Arc<BrowserInstance>| dialogs::blocked_by(&state, inst).map(|why| Response::json(500, json!({"ok": false, "error": why})));
+    let inst = state.instance();
+    // Code cannot run on a page that waits for an answer.
+    if let Some(answer) = inst.as_ref().filter(|_| path == "/js").and_then(blocked) {
+        return answer;
+    }
+    // A page that asks something on the way stops here too, until the one
+    // who asked for this has answered it.
+    let asked = async {
+        match inst.as_ref().filter(|i| dialogs::pending_dialog(&state, i).is_none()) {
+            Some(inst) => {
+                dialogs::asked(&state, inst).await;
+                blocked(inst)
+            }
+            None => std::future::pending().await,
+        }
+    };
+    let run = with_stealth(&wiring, run_bounded(inner(st, req), bound(t)));
+    let (outcome, stealth_s) = tokio::select! {
+        biased;
+        done = run => done,
+        answer = asked => (Ok(answer.unwrap_or_else(|| Response::json(500, json!({"ok": false, "error": "a dialog came up on the page"})))), 0.0),
+    };
     let resp = match outcome {
         Ok(resp) => match raised_parts(&resp) {
             None => resp,

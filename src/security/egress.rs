@@ -174,8 +174,8 @@ fn browser_steps(input: &Value, depth: usize, out: &mut Vec<Sink>) {
             }
         }
         "upload_file" | "upload" => {
-            let path = text(&["path", "file_path", "file"]);
-            if !path.is_empty() {
+            let named = ["path", "file_path", "file", "paths", "files"].iter().filter_map(|k| params.get(*k));
+            for path in named.flat_map(crate::tools::compare::paths_in) {
                 out.push(Sink { host: "browser".into(), url: None, payload: path, kind: SinkKind::Upload });
             }
         }

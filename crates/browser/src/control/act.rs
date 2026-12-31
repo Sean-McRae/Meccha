@@ -18,7 +18,8 @@ use super::super::traits::{
 use super::bounded::{best_effort_stop_loading, bound, raised, run_bounded};
 use super::lock::lenient_json;
 use super::signals::{log_latency, record_history};
-use crate::input::secret;
+use crate::actions::builtin::upload::files_named;
+use crate::input::{dialogs, secret};
 use super::{with_stealth, ActionSource, ControlState, Wiring};
 use futures_util::future::BoxFuture;
 use indexmap::IndexMap;
@@ -42,6 +43,11 @@ pub const DEAD_BROWSER_SIGNS: &[&str] = &[
     "Client is stopping",
     "the browser is not running",
     "browser connection closed",
+];
+
+/// What can be done on a tab where a dialog waits for its answer.
+const PAST_A_DIALOG: &[&str] = &[
+    "resolve_dialog", "dialog_mode", "stop_loading", "switch", "close", "wait", "batch", "screenshot", "read_file", "write_file", "replace_file", "done",
 ];
 
 /// The 504 hint for a timed-out `navigate`.
@@ -442,24 +448,39 @@ pub fn available_file_paths(state: &DaemonState, name: &str, params: &Map<String
         glob_tree(&p, &mut allowed);
     }
     if name == "upload_file" {
-        if let Some(path) = params.get("path").filter(|p| truthy(p)) {
-            allowed.push(meccha_sys::path::spelled(&abspath(&expand_user(&meccha_sys::path::spelled(&py_str(path)))).to_string_lossy()));
+        for path in params.get("path").map(files_named).unwrap_or_default() {
+            allowed.push(meccha_sys::path::spelled(&abspath(&expand_user(&meccha_sys::path::spelled(&path))).to_string_lossy()));
         }
     }
     allowed
 }
 
-/// The file an `upload_file` names, by its whole path: one that is not whole
-/// is read from the working folder. If nothing is there it stays as written,
-/// for it may be a file of the browser's own.
+/// The files an `upload_file` names, by their whole paths: one that is not
+/// whole is read from the working folder. If nothing is there it stays as
+/// written, for it may be a file of the browser's own.
 fn whole_path(state: &DaemonState, params: &mut Map<String, Value>) {
-    let Some(asked) = params.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) else { return };
-    let path = expand_user(&meccha_sys::path::spelled(asked));
-    let folder = state.ext::<ControlState>().project_dir.lock().unwrap().clone();
-    let whole = abspath(&folder.unwrap_or_default().join(&path));
-    if path.is_absolute() || whole.is_file() {
-        let whole = meccha_sys::path::spelled(&whole.to_string_lossy());
-        params.insert("path".into(), json!(whole));
+    // Several files invite the plural.
+    for other in ["paths", "files", "file"] {
+        if let Some(named) = params.shift_remove(other) {
+            params.entry("path").or_insert(named);
+        }
+    }
+    let folder = state.ext::<ControlState>().project_dir.lock().unwrap().clone().unwrap_or_default();
+    let mut all: Vec<Value> = params
+        .get("path")
+        .map(files_named)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|asked| {
+            let path = expand_user(&meccha_sys::path::spelled(&asked));
+            let whole = abspath(&folder.join(&path));
+            json!(if path.is_absolute() || whole.is_file() { meccha_sys::path::spelled(&whole.to_string_lossy()) } else { asked })
+        })
+        .collect();
+    match all.len() {
+        0 => {}
+        1 => drop(params.insert("path".into(), all.remove(0))),
+        _ => drop(params.insert("path".into(), Value::Array(all))),
     }
 }
 
@@ -588,6 +609,12 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
             json!({"ok": false, "error": "AttributeError: 'NoneType' object has no attribute 'get_or_create_cdp_session'"}),
         );
     };
+    if let Some(why) = dialogs::blocked_by(&state, &inst).filter(|_| !PAST_A_DIALOG.contains(&name.as_str())) {
+        return (500, json!({"ok": false, "error": why}));
+    }
+    if let Some(why) = super::super::beside::theirs(&inst, &name, &params).await {
+        return (500, json!({"ok": false, "error": why}));
+    }
     let wiring = state.ext::<Wiring>();
     // ensure_foreground: best effort, not time-bounded.
     for h in wiring.before_dispatch() {
@@ -596,7 +623,19 @@ pub async fn dispatch_single(state: Arc<DaemonState>, name: String, params: Valu
     let keyed = params.as_object().and_then(|p| secret::keyed_text(&name, p)).map(str::to_string);
     let mut hush = keyed.is_some() && secret::focused(&state, &inst).await;
     let fut = dispatch_inner(state.clone(), inst.clone(), name.clone(), params.clone());
-    let mut outcome = run_bounded(fut, bound(timeout)).await;
+    let run = run_bounded(fut, bound(timeout));
+    // What a page asks on the way is answered by whoever sent the action:
+    // it ends there, and does nothing more once that is answered. (The steps
+    // of a batch end one by one.)
+    let mut outcome = if PAST_A_DIALOG.contains(&name.as_str()) {
+        run.await
+    } else {
+        tokio::select! {
+            biased;
+            done = run => done,
+            () = dialogs::asked(&state, &inst) => Ok(Ok(ActionResult::content(format!("{name}: a dialog came up and waits for an answer")))),
+        }
+    };
     if name == "evaluate" && !matches!(&outcome, Ok(Ok(r)) if r.error.is_none()) {
         super::super::capture::still::refused(&state);
     }
@@ -704,15 +743,11 @@ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeou
         out.insert("no_change_since_last_action".into(), json!(same));
         s.last_action_signal = current;
     }
-    let active = active_url(&state).await;
-    let wiring = state.ext::<Wiring>();
-    let last_url = state.session.lock().unwrap().last_url.clone();
-    if let Some(d) = wiring.dialog() {
-        let moved = active.starts_with("http") && last_url.as_deref() != Some(active.as_str());
-        if (d.pending)(&state) && (name == "navigate" || moved) {
-            (d.clear)(&state);
-        }
+    // A page that waits for an answer cannot say where it is.
+    if state.instance().is_some_and(|inst| dialogs::pending_dialog(&state, &inst).is_some()) {
+        return (200, Value::Object(out));
     }
+    let active = active_url(&state).await;
     if active.starts_with("http") || name == "navigate" {
         state.session.lock().unwrap().last_url = Some(active);
     } else if let Some(note) = crate::capture::shot::tab_lost_note(&state, &active) {

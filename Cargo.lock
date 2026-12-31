@@ -1237,6 +1237,7 @@ dependencies = [
  "meccha-browser",
  "meccha-compare",
  "meccha-desk",
+ "meccha-ears",
  "meccha-instrument",
  "meccha-office",
  "meccha-paint",
@@ -1328,6 +1329,20 @@ dependencies = [
  "serde",
  "serde_json",
  "windows",
+]
+
+[[package]]
+name = "meccha-ears"
+version = "0.23.0"
+dependencies = [
+ "libc",
+ "meccha-voice",
+ "meccha-watch",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

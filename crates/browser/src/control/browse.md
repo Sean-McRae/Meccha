@@ -28,7 +28,8 @@ Setup (idempotent):
    through a proxy the user has; also the `MECCHA_BROWSER_PROXY` /
    `MECCHA_BROWSER_PROFILE_DIR` environment; `"headless": false` to open a real, visible Chrome window on
    this machine — e.g. to watch the session live or hand off a manual step (login, CAPTCHA) —
-   instead of MECCHA_BROWSER_HEADLESS / `$DISPLAY`; only useful when a real display is attached. Its
+   instead of MECCHA_BROWSER_HEADLESS / `$DISPLAY`; only useful when a real display is attached. It
+   opens behind the person's windows and works there at full speed; `show_window` brings it to the front. Its
    response advertises the authoritative `actions` and `keys` lists — trust them over this prose.
    A repeat `start` from the client that owns the live session is a no-op that returns the same
    contract (`already_running: true`, current `url`) — safe to call again to re-read the docs;
@@ -165,7 +166,7 @@ result content.) The full action space:
   several `screenshot` steps back to back inside one `batch` call, e.g. to catch a fast transient
   like a spinner or flash, gets one distinct file per call, never a collision), save_as_pdf, done
   (agent-internal completion marker).
-- Indexed DOM (each `index` may be a `target` instead): click{index,force}, input{index,text,clear}, send_keys{keys: one key, a combination, or several apart by spaces}, upload_file{index,path},
+- Indexed DOM (each `index` may be a `target` instead): click{index,force}, input{index,text,clear}, send_keys{keys: one key, a combination, or several apart by spaces}, upload_file{index,path: a file or a list of them},
   dropdown_options{index}, select_dropdown{index,text}, find_text, find_elements,
   a click waits up to 2 s until its element is in view, still, enabled and not covered, and is an
   error with the reason when it is not: nothing was clicked. `force: true` clicks by script
@@ -259,14 +260,14 @@ result content.) The full action space:
   after being interrupted, and recovery can legitimately take real wall-clock time (minutes, in
   the worst case live on techcrunch.com) while that script activity runs its course — retry, but
   expect to possibly need to wait it out rather than treat one stop_loading as a guaranteed fix.
-- JS dialogs (alert/confirm/prompt/beforeunload): default behavior is unchanged — accepted/
-  dismissed instantly, same as always. dialog_mode{mode:"manual"} instead leaves the next dialog
-  OPEN, surfaced on every `state` as `pending_dialog: {type,message}` (and `last_dialog` for the
-  most recently resolved one, in either mode, for free on every poll) — `state` answers
-  immediately from cache while one is pending rather than blocking on a DOM build the paused
-  renderer can't finish. resolve_dialog{accept,text} then clicks OK/Allow (accept, default True)
-  or Cancel (False), with `text` as the typed value for a "prompt" dialog's input. Switch back
-  with dialog_mode{mode:"auto"}.
+- JS dialogs: one that asks something (confirm/prompt/beforeunload) stays OPEN until you answer it,
+  surfaced on every `state` as `pending_dialog: {type,message}`; the action that brought it up ends
+  there, and the page takes no other until resolve_dialog{accept,text} clicks OK (accept, default
+  True) or Cancel (False), with `text` as the value for a "prompt". An alert asks nothing: it is
+  closed and told (`last_dialog`). dialog_mode{mode:"accept"} answers everything OK in advance, for
+  steps you know will ask; {mode:"manual"} leaves alerts open too; {mode:"auto"} is the default.
+- A `batch` ends early when a dialog comes up, or when the page goes to another by itself and the
+  next step is meant for a point or the keyboard of the page before.
 
 Memory & history (yours to use; the browser layer stores, never interprets):
 - `memory` (GET /memory) `{key?}` / `memory` (POST /memory) `{key, value | append |

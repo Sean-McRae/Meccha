@@ -103,6 +103,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("stop_loading", ""),
     ("dialog_mode", "mode"),
     ("resolve_dialog", "accept,text"),
+    ("show_window", ""),
 ];
 
 /// Each endpoint in tool wording: (tool action, its params, what it does).
@@ -245,6 +246,15 @@ pub(crate) fn for_drawing() -> crate::browser::LaunchConfig {
 /// A browser that is open already, the helpers' first.
 pub(crate) fn one_open() -> Option<Arc<crate::browser::BrowserInstance>> {
     [ASIDE.get(), HUB.get()].into_iter().flatten().filter_map(|h| h.state().instance()).find(|i| i.is_alive())
+}
+
+/// The browser with this session's page: it, the page's address, its tab.
+pub(crate) fn at_hand(session_id: &str) -> Option<(Arc<crate::browser::BrowserInstance>, String, String)> {
+    let hub = open_hub(session_id)?;
+    let inst = hub.state().instance().filter(|i| i.is_alive())?;
+    let tab = hub.tab_of(&client_id_for(session_id))?;
+    let address = inst.registry().get(&tab)?.url.clone();
+    Some((inst, address, tab))
 }
 
 /// The hub this session's calls go to.
@@ -556,6 +566,17 @@ impl Hub {
                 return Reply::from_response(&r);
             }
         }
+        if let Some(inst) = self.state().instance() {
+            let asked = inner(&call).filter(|_| call.action == "act");
+            let asked = asked.as_ref().unwrap_or(&call);
+            if let Some(why) = meccha_browser::beside::theirs(&inst, &asked.action, &Value::Object(asked.params.clone())).await {
+                return Reply { is_error: true, ..Reply::text(json!({"ok": false, "error": why}).to_string()) };
+            }
+            // Shown to the agent as it is now, whoever was in it.
+            if let Some(tab) = inst.focused_target().filter(|_| matches!(call.action.as_str(), "state" | "shot" | "read")) {
+                inst.met(&tab, true).await;
+            }
+        }
         let stood = if leaves_asleep(&call) { None } else { meccha_browser::capture::rest::wake(self.state()).await };
         let mut reply = if reopened.is_some() && !starts_afresh(&call) {
             Reply { is_error: true, ..Reply::text(json!({"ok": false, "error": "the page this was for is gone; nothing done"}).to_string()) }
@@ -813,8 +834,8 @@ fn sites_of(call: &Call, here: Option<String>) -> Vec<String> {
     out
 }
 
-/// `input` with the sites it is for, as the permission engine and the
-/// approval box take it. Whatever a caller wrote there itself is dropped.
+/// `input` with the sites it is for and what it does there that cannot be
+/// taken back, as the permission engine and the approval box take it. Whatever a caller wrote there itself is dropped.
 pub fn placed(session_id: &str, tool: &str, input: &Value) -> Value {
     if tool == "Computer" {
         return super::computer::placed(session_id, input);
@@ -823,10 +844,14 @@ pub fn placed(session_id: &str, tool: &str, input: &Value) -> Value {
     let (true, Some(o)) = (tool == TOOL_NAME, out.as_object_mut()) else { return out };
     o.shift_remove(PAGE);
     if let Ok(call) = parse_call(input) {
-        let here = open_hub(session_id).and_then(|h| h.address(&client_id_for(session_id)));
+        let (hub, client) = (open_hub(session_id), client_id_for(session_id));
+        let here = hub.and_then(|h| h.address(&client));
         let sites = sites_of(&call, here.as_deref().and_then(site_of));
         if !sites.is_empty() {
-            o.insert(PAGE.into(), json!({"sites": sites}));
+            // A page that is being made here buys and sends nothing.
+            let away = sites.iter().any(|s| !crate::permissions::acts::own_machine(s));
+            let acts = if away { crate::pilot::hide::acts(hub.and_then(|h| Some((&**h.state(), h.tab_of(&client)?))), &call) } else { Vec::new() };
+            o.insert(PAGE.into(), if acts.is_empty() { json!({"sites": sites}) } else { json!({"sites": sites, "acts": acts}) });
         }
     }
     out

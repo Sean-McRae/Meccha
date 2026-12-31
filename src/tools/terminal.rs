@@ -125,6 +125,7 @@ pub fn access(input: &Value) -> Access {
         "start" => {
             let command = str_of(input, "command").trim();
             let command = if command.is_empty() { default_shell() } else { command };
+            let command = crate::code::started_in(input.get("cwd").and_then(Value::as_str), command.to_string());
             let mut probe = json!({ "command": command });
             if let Some(flag) = input.get("sandbox") {
                 probe["sandbox"] = flag.clone();
