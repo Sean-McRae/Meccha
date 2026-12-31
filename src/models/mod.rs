@@ -851,6 +851,11 @@ impl Registry {
         self.learned.lock().unwrap().calls.record(call);
     }
 
+    /// Where the time of the main conversation's last call went, told once.
+    pub fn last_step(&self) -> Option<String> {
+        self.learned.lock().unwrap().calls.take_last()
+    }
+
     pub fn call_totals(&self) -> calls::Totals {
         self.learned.lock().unwrap().calls.totals()
     }
