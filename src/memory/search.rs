@@ -144,6 +144,41 @@ fn terms_of(text: &str) -> Vec<String> {
     out
 }
 
+/// The words of a query that are written as one name with a sign in it
+/// (`R-13061`, `src/main.rs`): their parts are terms, and a text that has the
+/// whole name means it, where one that has a part of it may not.
+fn names_in(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = query
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|word| word.chars().any(|c| !c.is_alphanumeric()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Whether `text` has `name` as a word of its own.
+fn has_name(text: &str, name: &str) -> bool {
+    let text = text.to_lowercase();
+    let found = text.match_indices(name).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + name.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    });
+    found
+}
+
+/// The rarest part of a name, by how many texts have it; `None` when no text
+/// has all the parts.
+fn rarest(name: &str, count: impl Fn(&str) -> usize) -> Option<(String, usize)> {
+    let parts: Vec<(String, usize)> = tokenize(name).into_iter().map(|part| (count(&part), part)).map(|(n, part)| (part, n)).collect();
+    if parts.iter().any(|(_, n)| *n == 0) {
+        return None;
+    }
+    parts.into_iter().min_by_key(|(_, n)| *n)
+}
+
 /// Split long text into chunks on paragraph or line boundaries.
 fn chunks(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -696,6 +731,18 @@ pub fn rank_corpus(corpus: &Corpus, query: &str, options: &Options<'_>) -> (Vec<
             }
         }
     }
+    // A name found whole counts as much again as its rarest part can.
+    for name in names_in(query) {
+        let Some((part, d)) = rarest(&name, |part| df.get(part).copied().unwrap_or(0)) else { continue };
+        let bonus = ((n as f64 - d as f64 + 0.5) / (d as f64 + 0.5) + 1.0).ln() * (K1 + 1.0);
+        for (fi, file) in files.iter().enumerate() {
+            for (di, _) in file.postings.get(&part).into_iter().flatten() {
+                if let Some(score) = scores.get_mut(&(fi, *di)).filter(|_| has_name(&file.docs[*di as usize].text, &name)) {
+                    *score += bonus;
+                }
+            }
+        }
+    }
     let mut hits: Vec<(f64, &Doc)> = scores
         .into_iter()
         .map(|((fi, di), score)| {
@@ -791,6 +838,15 @@ fn rank_indexed(indexed: &Indexed, query: &str, limit: usize) -> Vec<Hit> {
             let len = indexed.docs[*di as usize].len as f64;
             let tf = *tf as f64;
             *scores.entry(*di).or_insert(0.0) += idf * tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * len / avg.max(1.0)));
+        }
+    }
+    for name in names_in(query) {
+        let Some((part, d)) = rarest(&name, |part| indexed.postings.get(part).map_or(0, Vec::len)) else { continue };
+        let bonus = ((n - d as f64 + 0.5) / (d as f64 + 0.5) + 1.0).ln() * (K1 + 1.0);
+        for (di, _) in indexed.postings.get(&part).into_iter().flatten() {
+            if let Some(score) = scores.get_mut(di).filter(|_| has_name(&indexed.docs[*di as usize].text, &name)) {
+                *score += bonus;
+            }
         }
     }
     let mut hits: Vec<Hit> = scores.into_iter().map(|(di, score)| Hit { doc: indexed.docs[di as usize].clone(), score, snippet: String::new(), similar: Vec::new() }).collect();
@@ -939,6 +995,20 @@ mod tests {
         long.push_str("quantization");
         let docs = vec![doc("long", &long), doc("short", "quantization notes")];
         assert_eq!(rank(&docs, "quantization", 2)[0].doc.id, "short");
+    }
+
+    /// The same number as an amount is not the invoice that is called so.
+    #[test]
+    fn a_whole_name_wins_over_a_part_of_it() {
+        let mut docs = vec![doc("a", "Invoice R-8589 is off by 13061."), doc("b", "Invoice R-13061 is off by 25789."), doc("c", "Invoice R-130617 is off by 13061.")];
+        docs.extend((0..40).map(|i| doc(&format!("z{i}"), &format!("Invoice R-{i} is off by {}.", 100 + i))));
+        for query in ["invoice R-13061", "What about \"r-13061\"?"] {
+            let hits = rank(&docs, query, 3);
+            assert_eq!(hits[0].doc.id, "b", "{query}: {hits:?}");
+            assert!(hits[0].score > hits[1].score * 1.5, "{hits:?}");
+        }
+        assert!(has_name("see src/main.rs, line 4", "src/main.rs") && !has_name("see xsrc/main.rs or src/main.rst", "src/main.rs"));
+        assert!(names_in("plain words only, really?").is_empty());
     }
 
     #[test]
