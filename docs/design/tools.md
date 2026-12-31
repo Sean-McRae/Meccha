@@ -504,7 +504,8 @@ its own.
 - `close` shows one place near for a chapter, at most three times as large and
   never less than 440 points across, together with what names it: the words to
   the left of a field or right above it. With `marks` that say something it is
-  as close as leaves room for them. `marks` are those of Mark, with letters that
+  as close as leaves room for them; less than 1.25 times is none, and all of the
+  picture stays. `marks` are those of Mark, with letters that
   fit the larger picture. One that lies over something new is not drawn as long
   as that is there: the result is to be seen. The agent names both; nothing is shown close by
   itself. Places are said in the newest whole picture it was shown of what is

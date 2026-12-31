@@ -280,10 +280,11 @@ fn chapter(film: &Recording, mut step: Step, say: Option<&str>, voices: &Mutex<V
         }
     }
     if close {
-        note += &format!(" It is shown {:.1} times as large.", begun.times);
-        if begun.times < 1.3 {
-            note += " The place takes nearly all of the picture: a smaller one can be shown closer.";
-        }
+        note += &if begun.times > 1.0 {
+            format!(" It is shown {:.1} times as large.", begun.times)
+        } else {
+            " It is not shown closer: the place, with its name and what is written beside it, takes nearly all of the picture.".into()
+        };
     }
     if let Some(why) = begun.uncaptioned {
         note += &format!(" No caption is shown: {why}.");

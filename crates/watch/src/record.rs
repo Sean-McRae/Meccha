@@ -65,6 +65,9 @@ const CLOSEST: f32 = 3.0;
 /// And so many points across are always shown: what is around a place tells
 /// where it is.
 const ACROSS: f32 = 440.0;
+/// Less than this is no going close, only a restless picture: then all of it
+/// stays to be seen.
+const CLOSE: f32 = 1.25;
 /// Pictures that wait to be written. The hands may be quicker for a moment.
 const WAITING: usize = 6;
 /// Around a picture that has another shape than the first.
@@ -801,11 +804,12 @@ fn views(at: &Place, size: (u32, u32)) -> Vec<Place> {
         let (mx, my) = (((w - at.w) / 2.0).min(w * 0.04), ((h - at.h) / 2.0).min(h * 0.04));
         for (x, y) in [(x, y), (at.x - mx, y), (at.x + at.w + mx - w, y), (x, at.y - my), (x, at.y + at.h + my - h)] {
             let view = Place::new(x.clamp(0.0, whole.w - w), y.clamp(0.0, whole.h - h), w, h);
-            if !out.contains(&view) {
+            if !out.contains(&view) && whole.w >= view.w * CLOSE {
                 out.push(view);
             }
         }
     }
+    out.push(whole);
     out
 }
 
@@ -1690,6 +1694,8 @@ mod tests {
         for dark in [false, true] {
             let form = Form::fields(dark).0;
             let film = making(&dir, &form);
+            // Hardly closer is not closer.
+            assert_eq!(views(&Place::new(20.0, 100.0, 600.0, 34.0), (760, 520)), [all((760, 520))]);
             let field = Place::new(146.0, 56.0, 304.0, 34.0);
             let label = |kind, at, text: &str| Mark { kind, at, text: text.into(), color: None, times: None, snug: false };
             let shows = film.fits(&Step { close: Some(field), marks: vec![label(meccha_pixels::mark::Kind::Label, field, "DD.MM.YYYY")], ..step("Arrival") });
@@ -1699,7 +1705,7 @@ mod tests {
                 shows => shows.unwrap(),
             };
             let times = 760.0 / shows.view.w;
-            assert!(shows.view.x <= 14.0 && shows.view.x + shows.view.w >= 450.0 && (1.15..2.0).contains(&times), "{dark} {:?}", shows.view);
+            assert!(shows.view.x <= 14.0 && shows.view.x + shows.view.w >= 450.0 && (CLOSE..2.0).contains(&times), "{dark} {:?}", shows.view);
             let laid = shows.marks.unwrap();
             let lies = laid.plan.lies()[0];
             println!("{dark}: {times:.2} times, {lies:?}");
