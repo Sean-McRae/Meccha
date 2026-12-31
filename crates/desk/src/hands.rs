@@ -48,6 +48,8 @@ const MOST: usize = 40_000;
 const AT_WORST: Duration = Duration::from_millis(280);
 const READ_ON: Duration = Duration::from_millis(25);
 const READ_ALL: Duration = Duration::from_millis(600);
+/// The same where without it the person's keyboard would be needed.
+const READ_SHUT: Duration = Duration::from_millis(2_000);
 const SEARCH: Duration = Duration::from_secs(6);
 /// Longest side of a picture that is given out, as models take them.
 const SIDE: u32 = 1_568;
@@ -853,6 +855,18 @@ impl Hands {
             }
         }
         false
+    }
+
+    /// The same as `look`, and with what is out of view: entries of a shut
+    /// list or menu are, and which list one belongs to is known only then.
+    fn look_far(&mut self, run: &Run, w: &Window, most: Duration) -> Result<View> {
+        let session = run.ask.session.clone();
+        let view = self.look(&session, w)?;
+        if view.rest == 0 {
+            return Ok(view);
+        }
+        self.finish(run, w, most);
+        self.look(&session, w)
     }
 
     /// Read a window: its controls, those of its open menus first.
@@ -2212,7 +2226,7 @@ impl Hands {
             let shut = folded || self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(false) || grabs && n.open.is_none());
             if shut {
                 let lead = format!("{} > ", line.name);
-                let view = self.look(&run.ask.session.clone(), &place.window)?;
+                let view = self.look_far(run, &place.window, if grabs { READ_SHUT } else { READ_ALL })?;
                 let inside = if grabs { self.inside(&place.window, &line.node) } else { HashSet::new() };
                 let below: Vec<String> = view.lines.iter().chain(&view.away).filter(|l| matches!(l.role.as_str(), "menu item" | "menu") && (l.away && l.name.starts_with(&lead) || inside.contains(&l.node))).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
                 if !below.is_empty() {
@@ -2835,8 +2849,10 @@ impl Hands {
         let (mut had, named) = shows(self)?;
         // Entries of other lists are none of this one's, whatever their name.
         let open = self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(true));
-        let before = if open { View::default() } else { self.look(&session, &place.window)? };
         let grabs = !run.shared && self.desk.grabs(&line.node)?;
+        let before = if open { View::default() } else { self.look_far(run, &place.window, if grabs { READ_SHUT } else { READ_ALL })? };
+        // One out of view may have been there all along, in another list.
+        let unread = before.rest > 0;
         // Where an open list would take the person's keys and its entries are
         // known while it is shut, it is chosen from without opening it.
         if grabs && !open {
@@ -2877,7 +2893,7 @@ impl Hands {
             self.pause(run, 80)?;
             let view = self.look(&session, &place.window)?;
             let inside = self.inside(&place.window, &line.node);
-            let came = |l: &Line| inside.contains(&l.node) || !seen.contains(&l.node) && !(l.away && hidden.contains(&l.node));
+            let came = |l: &Line| inside.contains(&l.node) || !seen.contains(&l.node) && !(l.away && (unread || hidden.contains(&l.node)));
             let options: Vec<&Line> = view.lines.iter().chain(&view.away).filter(|l| entry(l) && l.node != line.node && came(l)).collect();
             // A long list, not all of it read: one that fits better may come.
             if view.rest > 0 && !options.is_empty() && !options.iter().any(|o| squash(&o.name).to_lowercase() == want) && !std::mem::replace(&mut read, true) {
@@ -5353,6 +5369,43 @@ mod tests {
         let s = d.0.borrow();
         assert!(s.acts.contains(&"c2 Press".to_string()) && s.acts.contains(&"m1 Press".to_string()), "{:?}", s.acts);
         assert!(!s.acts.iter().any(|a| a.contains("Open") || a == "m Press"), "{:?}", s.acts);
+    }
+
+    /// What is out of view may not be read yet when it is needed.
+    #[test]
+    fn entries_that_were_not_read_yet_are_known_before_a_list_is_opened() {
+        let entry = |id: String, role: &str, name: &str, depth: usize, away: bool| Node { id, depth, role: role.into(), name: name.into(), away, can: vec![Can::Press], rect: if away { Rect::default() } else { Rect::new(10, 400, 80, 20) }, ..Node::default() };
+        let list = || Node { value: Some("Red".into()), can: vec![Can::Open], open: Some(false), ..entry("c".into(), "combo box", "Color", 1, false) };
+        let many = || (0..60).map(|i| entry(format!("s{i}"), "menu item", &format!("Shade {i}"), 2, true));
+
+        // It would take the person's keys, and they type all the while.
+        let (mut h, d) = desk();
+        {
+            let mut s = d.0.borrow_mut();
+            (s.greedy, s.idle) = (true, Some(0));
+            s.nodes.push(list());
+            s.unread = many().chain([entry("c2".into(), "menu item", "Blue", 2, true)]).collect();
+            let mut next: Vec<Node> = s.nodes.iter().chain(&s.unread).cloned().collect();
+            next.iter_mut().filter(|n| n.id == "c").for_each(|n| n.value = Some("Blue".into()));
+            s.next = Some(next);
+        }
+        call(&mut h, json!({"action": "state"}));
+        assert!(!d.0.borrow().unread.is_empty(), "a look does not wait for what is out of view");
+        d.0.borrow_mut().windows.iter_mut().for_each(|w| w.front = w.id == 2);
+        let r = call(&mut h, json!({"action": "set", "target": "Color", "value": "Blue"}));
+        assert!(!r.error && r.text.contains("Chose \"Blue\""), "{}", r.text);
+        assert!(!d.0.borrow().acts.iter().any(|a| a.contains("Open")), "{:?}", d.0.borrow().acts);
+
+        // Another list's entry that is read late is not one of this list.
+        let (mut h, d) = desk();
+        {
+            let mut s = d.0.borrow_mut();
+            s.nodes.push(list());
+            let other = entry("l2".into(), "list", "Others", 1, true);
+            s.unread = many().chain([other, entry("o1".into(), "list item", "Blue", 2, true)]).collect();
+        }
+        let r = call(&mut h, json!({"action": "set", "target": "Color", "value": "Blue"}));
+        assert!(r.error && !d.0.borrow().acts.iter().any(|a| a.starts_with("o1")), "{}: {:?}", r.text, d.0.borrow().acts);
     }
 
     #[test]
