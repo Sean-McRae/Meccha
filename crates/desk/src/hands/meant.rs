@@ -228,7 +228,7 @@ impl Hands {
                 if gone {
                     break;
                 }
-                self.look_again(&session, w)?;
+                self.look(&session, w)?;
             }
             let rows = if first { near.clone() } else { known(&*self) };
             if rows.is_empty() {

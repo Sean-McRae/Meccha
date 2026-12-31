@@ -72,6 +72,12 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## ptts and xn
+
+Meccha's own voice runs on [ptts](https://github.com/gradium-ai/xn-ptts) 0.10.2 and [xn](https://github.com/gradium-ai/xn) 0.2.17 by Gradium, licensed MIT or Apache-2.0; Meccha uses them under the Apache License, Version 2.0 (see [LICENSE](LICENSE)).
+
+The voice itself is not part of Meccha. It is downloaded when a person agrees to it: the model [phonon-31m-en](https://huggingface.co/gradium/phonon-31m-en) and 30 English voices of [phonon-voices](https://huggingface.co/gradium/phonon-voices) by Gradium, both published under the Apache License, Version 2.0. The pages do not say who the speakers are. The page of the model asks not to use it to impersonate a real person, to deceive listeners about who is speaking or to clone a voice without the speaker's consent, and to tell listeners when speech is synthetic where that matters.
+
 ## Desktop app
 
 `desktop/renderer/js/ui/icon-data.js` holds icons from [Lucide](https://lucide.dev):

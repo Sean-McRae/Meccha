@@ -3,6 +3,7 @@
 // microphone and the text; the composer draws `voice` when 'voice' is sent and
 // says where the words go (setVoiceBox), so nothing here touches the page.
 import { emit } from './bus.js';
+import { takeStatus } from './aloud/own.js';
 
 export const voice = {
   active: false, // the microphone is open (or opening)
@@ -57,6 +58,7 @@ const updateVoiceUi = () => emit('voice', voice);
 function setMicrophones(status) {
   voice.microphones = status && Array.isArray(status.microphones) ? status.microphones : [];
   voice.server = (status && status.server) || '';
+  takeStatus(status);
   voice.microphone = (status && typeof status.microphone === 'string' && status.microphone) || '';
   emit('voice', voice);
 }
@@ -357,7 +359,7 @@ export function installVoice() {
   });
 
   window.meccha.onVoiceProgress((ev) => {
-    if (!ev || (voice.model !== 'downloading' && voice.model !== 'checking')) return;
+    if (!ev || ev.what === 'voice' || (voice.model !== 'downloading' && voice.model !== 'checking')) return;
     if (ev.type === 'progress') {
       const done = Number(ev.done) || 0;
       const total = Number(ev.total) || 0;

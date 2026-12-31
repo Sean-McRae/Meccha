@@ -60,7 +60,7 @@ Ctrl+Shift+M, or the microphone in the message box. Words land at the cursor whi
 
 **What Meccha listens to, watches along or records** has a line of its own above the message box and in the large view of voice mode, for as long as it goes on, with a Stop. A recording has it in every chat, with the file and the chat it belongs to. Esc ends it too, also between replies, and leaves your draft; in the large view Esc shows the chat first.
 
-The speaker under a reply reads it aloud, and so does the one that appears beside marked text (Ctrl+Shift+L does either). The sentence being read is marked, Space or Esc stops, and pause and speed stand above the message box. Paths, addresses and commands are said as a person says them; long code and long tables are named and passed over, unless they are what you marked. The voices are those of your computer that work without the internet. Settings, Voice picks one for each language.
+The speaker under a reply reads it aloud, and so does the one that appears beside marked text (Ctrl+Shift+L does either). The sentence being read is marked, Space or Esc stops, and pause and speed stand above the message box. Paths, addresses and commands are said as a person says them; long code and long tables are named and passed over, unless they are what you marked. English is read by Meccha's own voice, Everly, which sounds like a person. It is the one that speaks in voice mode and in recordings too. Meccha asks once before it downloads it (72 MB, from huggingface.co) and it then works without the internet; until then, and in every other language, the voices of your computer read. Settings, Voice has 29 more voices, each to be heard first, the speed, and the voices of your computer for each language.
 
 ## Where things are kept
 

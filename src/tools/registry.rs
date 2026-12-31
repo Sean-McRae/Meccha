@@ -107,7 +107,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: "Watch",
-        summary: "see what happens in a video or animation and hear a sound: timed frames, movement, cuts, loudness, beat; or hold two against each other; or watch along live: the person's camera, a window, the screen, a film, a stream, and tell them at once what they wait for",
+        summary: "see what happens in a video or animation and hear a sound: timed frames, movement, cuts, loudness, beat; or hold two against each other; or watch along live: the person's camera, which it finds and opens itself, a window, the screen, a film, a stream, and tell them at once what they wait for",
         def: super::watch::tool_def,
         run: super::watch::run,
         access: super::watch::access,

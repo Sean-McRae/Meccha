@@ -4,6 +4,7 @@
 import { talk, talksHere, talkChat, startTalk, tellTalk, holdTalk, showLarge, installTalkEvents } from './talk.js';
 import { currentChat, openChat } from './state.js';
 import { on } from './bus.js';
+import { offerOnce } from './aloud/own.js';
 import { action } from './actions.js';
 import { isRunning, stop } from './chat/engine.js';
 import { liveWords } from './chat/tools.js';
@@ -26,6 +27,7 @@ const signWords = () => (talk.deaf && talk.state === 'speaking' ? 'Speaking, not
 const FOX = { preparing: 'listen', listening: 'listen', hearing: 'hear', thinking: 'think', speaking: 'speak', muted: 'muted' };
 
 async function begin() {
+  if (!talk.on) await offerOnce();
   const error = await startTalk();
   if (error) toast(error, { tone: 'error' });
 }

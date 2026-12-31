@@ -84,7 +84,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId, windowId }) => {
   if (before === tabId) return;
   const title = await inFront();
   const from = sources.get(tabId);
-  const opened = fresh.delete(tabId) && before !== undefined && (title === null || (from !== undefined && from !== before));
+  const opened = fresh.delete(tabId) && before !== undefined && globalThis.mecchaAsks && (title === null || (from !== undefined && from !== before));
   if (opened && (await chrome.tabs.update(before, { active: true }).catch(() => null))) return;
   shown.set(windowId, tabId);
   front(title);
@@ -137,11 +137,16 @@ chrome.runtime.onMessage.addListener((said, { tab }, answer) => {
     isFront(tab).then(answer);
     return true;
   }
-  // A link to a new tab (links.js): behind, unless it was the person's click.
-  if (said.opens) Promise.all([isFront(tab), targetOf(tab.id)]).then(([theirs, source]) => {
-    if (globalThis.mecchaAsks) mecchaAsks(JSON.stringify({ ...said, theirs, source }));
-    else chrome.tabs.create({ url: said.opens, active: theirs, openerTabId: tab.id });
-  });
+  // A link to a new tab (links.js): opened behind, unless it was the person's
+  // click or nobody hears of it. The answer says which.
+  if (said.opens) {
+    Promise.all([isFront(tab), targetOf(tab.id)]).then(([theirs, source]) => {
+      const ours = !theirs && !!globalThis.mecchaAsks;
+      if (ours) mecchaAsks(JSON.stringify({ ...said, source }));
+      answer(ours);
+    }).catch(() => answer(false));
+    return true;
+  }
 });
 
 // What was copied is kept where the scripts in the pages find it.

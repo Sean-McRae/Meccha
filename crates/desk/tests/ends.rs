@@ -92,10 +92,17 @@ fn left() -> Vec<String> {
 /// How far to the right the catcher is, of a thousand.
 #[cfg(not(target_os = "linux"))]
 fn catcher(s: &mut Session) -> i64 {
-    let p = s.ok(json!({"action": "screenshot", "window": "Desk game"})).shown.picture.unwrap();
-    let xs: Vec<i64> = p.rgb.chunks_exact(3).enumerate().filter(|(_, c)| c[0] < 100 && c[1] > 170 && c[2] < 120).map(|(i, _)| i as i64 % p.w as i64).collect();
-    assert!(xs.len() > 40, "the catcher is not in the picture");
-    xs.iter().sum::<i64>() / xs.len() as i64 * 1_000 / p.w as i64
+    // The game wipes its window before it draws, so a picture may be from
+    // between the two.
+    for _ in 0..8 {
+        let p = s.ok(json!({"action": "screenshot", "window": "Desk game"})).shown.picture.unwrap();
+        let xs: Vec<i64> = p.rgb.chunks_exact(3).enumerate().filter(|(_, c)| c[0] < 100 && c[1] > 170 && c[2] < 120).map(|(i, _)| i as i64 % p.w as i64).collect();
+        if xs.len() > 40 {
+            return xs.iter().sum::<i64>() / xs.len() as i64 * 1_000 / p.w as i64;
+        }
+        println!("A picture without the catcher: {} other colors in it", p.rgb.chunks_exact(3).collect::<std::collections::HashSet<_>>().len());
+    }
+    panic!("the catcher is in none of eight pictures")
 }
 
 /// A key handed to one window: a program that never hears it come up goes on

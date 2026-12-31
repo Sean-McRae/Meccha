@@ -4,6 +4,11 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Voice
+- **Meccha has a voice of its own, and it sounds like a person.** Her name is Everly. She speaks English in voice mode, when a reply is read to you, and in recordings. Before, the voice of your system spoke, which on Linux sounded like a machine.
+- **You are asked once before she is downloaded** (72 MB, from huggingface.co). Then she speaks on your computer, without the internet, and no text leaves it. Until then, and in every other language, your system's voice speaks as before.
+- **29 more voices to choose from**, each to be heard first, and how fast they speak: in the app under Settings, Voice, in the terminal with `/voice settings`. Your system's voice stays one of the choices.
+
 ### Watching along
 - **Meccha watches with you, as it happens**: your camera, a window, the screen, a film or a stream. "Open my webcam and greet me when I wave", "tell me when he scores", or "watch this with me and say what you think of it". It answers what you wait for within a few seconds, keeps quiet while nothing happens, and goes on with other work beside it. Say something else to look for and it does, without opening anything anew.
 - **The camera is new, and off until you switch it on**: in the app under Settings, Way of working, in the terminal with `/config`. In four runs of a drawn film with a model at home it noticed 15 of 16 moments. But it took a hand at the head for a wave once, and an empty room once. In the last run it read out its own instruction twice in place of a greeting, and made two remarks nobody had asked for, one of them no longer true. In the last two runs a greeting came 2.4 to 6 seconds after the wave. A hand that is held up or points can be taken for a wave as well: let nothing depend on it that must not happen by mistake.
@@ -28,6 +33,21 @@ All notable changes to Meccha, newest first.
 ### Memory
 - **What long work learned is found from other folders.** What a brain learned (what has a source, what did not work, results and methods that hold) turns up in a search anywhere and is offered when your request is close to it. What the work was for and who it was about stay in its folder. Codes and passwords are shown only in the folder the brain was begun in, and "this stays in this folder" keeps all of it there.
 - **A code or a password is not written into the memory without a second thought.** When the model wants to keep one, it is asked once whether you wanted it remembered. It is also told not to keep what holds only for now, a maybe, or what somebody else wrote.
+
+### Computer
+- **A window with thousands of controls is seen at once.** Meccha reads what is in view first and does not wait for the rest: that is read beside the work and remembered, and the answer says how much is still to come. `find`, and a click by name on something far below, still reach all of it. Before, a long list was read whole at every step, which took seconds and more with every row.
+- **What a look may lack, it says.** The answer tells when something in view may be missing, when the window was changing while it was read, when a page does not say yet what it holds, and how much is out of view.
+- **All texts of a page in view are told.** Of a web page the agent was told only the first twelve texts, and nothing of the others. Now each is a line of its own, and a paragraph is told whole. What is longer than a screen is cut with a word, and `find` tells all of it.
+- **A look no longer holds up the program it looks at.** One question of Meccha's made a Windows program with very many small windows stand still, for more than a minute in one with a thousand rows. Every question is now measured alone against such a window, and none may hold it up for longer than a quarter of a second.
+- **A program that is busy no longer keeps Meccha waiting.** A look ends after a fraction of a second, whatever the program does. What it did not say in time is shown as it was, or on Windows as the system itself knows it, and the answer says so.
+- **A list that is shut is chosen from without opening it, also when it is long.** Its entries are read first, so that your keyboard is not needed for it, and an entry of another list is not taken for one of this one.
+- **A program that hangs holds Meccha up for seconds, not for a minute, on macOS.** Each of its controls was asked once more, one after the other, and each time the answer was waited for. That has an end now, and who is in front is asked beside the work instead of waited for.
+- **What is scrolled out of view in a browser counts as that, on macOS.** Chrome tells of such controls as a line at the edge of the page. Meccha took them for ones in view: a look was longer and slower than it had to be, and a click could go to the edge instead of the control.
+- **A checkbox in a slow program is not turned back.** Meccha pressed it again after a tenth of a second when it did not look changed yet. Now it waits for up to two seconds and presses once.
+- **What you type does not go into a menu that Meccha opens.** Where the entries of a menu could not be read while it was shut, it was opened on macOS while you typed. Now it stays shut, and the agent hears why and what else it can do.
+- **What you type stays yours while Meccha holds a key, on Windows.** When Meccha was held up just while it held Ctrl, Shift or Alt in a window, and you went into that same window, your letters were lost. A held key now has a thread of its own that waits for nobody and lets go as soon as you come. Nor does Meccha share the input of the window you are in any more to bring another to the front.
+- **Keys for a program that hangs are not waited for, on Windows.** Meccha says within a second that it does not answer and that nothing was pressed. Before, that took up to 19 seconds.
+- **Known limits with very long lists**, to be mended next: finding something far below in a thousand rows can take about 20 to 40 s over several calls in Windows programs, and a look there takes up to about half a second. Where Meccha did not get to a control, it says so and has pressed nothing.
 
 ### Agent
 - **Agents talk to each other while they work.** The main agent, its helpers and theirs know who else is at work and on what, and can write to each other: a finding, a decision, a doubt. It is read before the next step, and an agent can wait for the answer while others use its place. If somebody ends without having read a word, whoever wrote it is told. On a question they share, each can write down its own view first; Meccha hands the views out only when all are there. You see every word in the chat. Agents that are to judge alone, such as the reviewer, hear nothing.
@@ -153,6 +173,9 @@ All notable changes to Meccha, newest first.
 - **On Windows, letters can be lost** if Meccha is held up just while it holds Shift, Ctrl or Alt in a window and you go into that same window and type. They may also act as shortcuts there.
 - **On macOS, in a browser, a click on something scrolled out of view may miss.** Scroll to it first. What a long page says it shows can also be wrong there after scrolling.
 - **In a slow program Meccha may switch a checkbox back**, because it presses again when the box does not look changed yet. Seen once, in Chrome on macOS. Look at the box afterwards.
+- **In a list that moves by itself, a click on a place in a picture can hit the neighbouring row**, when a new row comes in at that moment. Seen on Windows, 11 to 15 times in 460 tries. Meccha then names the row it clicked.
+- **On a Mac, choosing from a list can take a few letters** if you go on typing at that moment: they land in the field Meccha works in.
+- **When its browser has been open for a very long time, Meccha now and then cannot switch to a tab** and says so after 10 seconds. Asking again, or opening the page anew, helps.
 - **On macOS, a program that hangs can still hold up Meccha's answer about it**, in the worst case for about a minute. And a menu of a very slow program may open while you type.
 - **macOS** builds are tested by machines only, not by hand. Working with programs on a Mac is the least proven part. On **Linux with Wayland** working beside you is not proven, and with X11 Meccha's own pointer is not drawn on the desktop.
 - **The installers are not signed yet**, so Windows and macOS warn before the first start.
