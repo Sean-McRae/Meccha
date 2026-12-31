@@ -268,6 +268,7 @@ impl Agent {
             state: self.state.clone(),
             permissions: self.permissions.clone(),
             session: None,
+            open: None,
             session_id: self.session_id.clone(),
             session_dir: self.session_dir.clone(),
             messages: Vec::new(),
