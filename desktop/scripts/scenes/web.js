@@ -63,12 +63,13 @@ module.exports = [
       await must(s, `document.querySelectorAll('.web-trail .live').length === 3`, 'All three are on their way');
       await s.wait(200);
       await s.shot('3-opening');
-      await say(s, page('p3', HITS[2].url, 'failed', { note: 'The site asks whether a person is there, and is left alone.' }), page('p2', HITS[1].url, 'read', { title: 'OpeningHoursSpecification', at: HITS[1].url, page: `${FILES}\\web_p2.json` }), page('p2', HITS[1].url, 'done'));
+      await say(s, page('p3', HITS[2].url, 'failed', { note: 'WebFetch got HTTP 403 for https://blog.example.net. The site refuses programs.' }), page('p2', HITS[1].url, 'read', { title: 'OpeningHoursSpecification', at: HITS[1].url, page: `${FILES}\\web_p2.json` }), page('p2', HITS[1].url, 'done'));
       await say(s, page('p1', HITS[0].url, 'read', { title: HITS[0].title, at: HITS[0].url, page: `${FILES}\\web_p1.json` }));
       await s.waitFor(`!!document.querySelector('#panel .web-body mark')`, 5000);
       await s.wait(900);
       await must(s, `(() => { const b = document.querySelector('#panel .web-body').getBoundingClientRect(); const m = document.querySelector('#panel .web-body mark').getBoundingClientRect(); return m.top >= b.top && m.top < b.bottom; })()`, 'What was taken should be in sight');
       await s.shot('4-read');
+      await must(s, `document.querySelector('#panel .web-foot').offsetHeight > 0 && document.querySelector('#panel .web-foot').textContent.includes('Text only')`, 'It says that this is no picture');
       await must(s, `!document.querySelector('#panel .web-body').innerHTML.includes('](')`, 'No signs of Markdown');
       await s.js(`[...document.querySelectorAll('#panel .web-step')].pop().click()`);
       await s.waitFor(front(ASKED));
@@ -93,6 +94,25 @@ module.exports = [
       await must(s, `!document.querySelector('dialog') && !!document.querySelector('.work.live')`, 'Esc closes it, and the work goes on');
     },
   })),
+  {
+    // Helpers search at the same time, one of them in Meccha's own browser.
+    name: 'web-helpers', state: withChat([]), answers,
+    script: [{ lines: [{ type: 'assistant', message: { content: [1, 2].map((n) => ({ type: 'tool_use', id: `h${n}`, name: 'Agent', input: { description: ['Rules for holidays', 'What others do'][n - 1], prompt: 'Look.' } })) } }] }, { wait: 60000 }],
+    async run(s) {
+      await begin(s);
+      const of = (n, fields) => ({ ...fields, tool_use_id: `x${n}`, agent_id: `a${n}`, in_call: `h${n}` });
+      await say(s, ...[1, 2].map((n) => ({ type: 'agent', id: `a${n}`, kind: 'start', agent_type: 'general-purpose', description: ['Rules for holidays', 'What others do'][n - 1] })));
+      await say(s, of(1, search('s1', ASKED, 'asked')), of(2, search('s2', 'opening hours page examples', 'asked')), of(1, search('s1', ASKED, 'found', { place: 'Bing', results: HITS })), of(2, search('s2', 'opening hours page examples', 'found', { place: 'Bing', results: HITS.slice(1) })));
+      await say(s, of(2, search('s2', 'opening hours page examples', 'picture', { path: `${FILES}\\s2.jpg`, width: 1280, height: 800, place: 'Bing' })));
+      await s.waitFor(`!!document.querySelector('#panel .web-bar .pic:not([hidden]) img:not([hidden])')`, 5000);
+      await must(s, `[...document.querySelectorAll('.web-why')].map((e) => e.textContent).join() === 'What others do,Rules for holidays'`, 'Whose search it is');
+      await s.wait(300);
+      await s.shot();
+      await s.js(`document.querySelector('#panel .web-bar .icon-btn').click()`);
+      await s.wait(700);
+      await s.shot('large');
+    },
+  },
   {
     name: 'web-after', answers,
     state: withChat([user('How do I write a closed holiday?'), reply([

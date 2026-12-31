@@ -74,6 +74,25 @@ export const webPicture = (it, blockId = it.id) => ({ ...it.picture, file: it.pi
 
 const bare = (url) => text(url).replace(/#.*$/, '').replace(/\/$/, '');
 
+// The program explains a failure to the model. For people: a word, and a sentence.
+const WHY = [
+  [/\b(401|403|407|429|451)\b|robot|refused|turned .*away|blocked|person is there/i, 'Blocked', 'The site does not let Meccha read this page.'],
+  [/\b(404|410)\b|does not exist/i, 'Not there', 'The site has no page at this address.'],
+  [/timed out|too long|slow/i, 'Too slow', 'The site took too long to answer.'],
+  [/HTTP 5\d\d/i, 'Site is down', 'The site could not answer.'],
+];
+/** { word, sentence } for something that failed. */
+export function whyFailed(item) {
+  const known = item.kind === 'page' && WHY.find(([is]) => is.test(item.note || ''));
+  return known ? { word: known[1], sentence: known[2] } : { word: 'Failed', sentence: item.note || (item.kind === 'page' ? 'The page could not be read.' : 'The search failed.') };
+}
+
+/** What Meccha did after one failed: the next thing it began, or read, that went well. null when there is none. */
+export function wentOn(item, items) {
+  const after = items.slice(items.indexOf(item) + 1).filter((it) => it.state !== 'failed' && (it.agentId || '') === (item.agentId || ''));
+  return after[0] || items.find((it) => it !== item && it.kind === 'page' && it.page && it.changed >= item.changed && (it.agentId || '') === (item.agentId || '')) || null;
+}
+
 /** What the search that found a page said of it. */
 export const foundAs = (item, items) => items.flatMap((it) => it.results).find((r) => bare(r.url) === bare(item.url)) || null;
 

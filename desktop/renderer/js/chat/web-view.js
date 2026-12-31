@@ -10,7 +10,7 @@ import { openDialog } from '../ui/dialog.js';
 import { toast } from '../ui/toast.js';
 import { on } from '../bus.js';
 import { thumb } from './pictures.js';
-import { address, foundAs, inFront, openedOnes, pageBlocks, pageTitle, wasOpened, webPicture, webSignature } from './web.js';
+import { address, foundAs, inFront, openedOnes, pageBlocks, pageTitle, wasOpened, webPicture, webSignature, wentOn, whyFailed } from './web.js';
 
 const calm = () => document.documentElement.dataset.motion === 'reduced';
 const frame = () => new Promise((go) => { setTimeout(go, 60); requestAnimationFrame(go); });
@@ -28,10 +28,17 @@ const sites = (n) => count(n, 'place');
 const DOING = { asked: 'Searching', found: 'Searching', opening: 'Opening', read: 'Reading' };
 /** How it stands, in a word or two. */
 function stateOf(it) {
-  if (it.state === 'failed') return 'Failed';
+  if (it.state === 'failed') return whyFailed(it).word;
   if (it.live) return DOING[it.state] || '';
   if (it.kind === 'search') return it.state === 'done' || it.results.length ? (it.results.length ? count(it.results.length, 'result') : 'Nothing found') : 'Stopped';
   return it.page || it.state === 'done' ? '' : 'Stopped';
+}
+
+/** After a failure: what came instead. */
+function insteadOf(it, items) {
+  const next = it.state === 'failed' && wentOn(it, items);
+  if (!next) return '';
+  return next.kind === 'page' ? `went on with ${address(next.url).host}` : 'went on with another search';
 }
 
 // ── The text of a page ───────────────────────────────────────────────────
@@ -75,6 +82,16 @@ function card({ onlarge }) {
   // A click anywhere on it, as on a picture, but not where one marks words or opens a page.
   if (onlarge) body.addEventListener('click', (ev) => !ev.target.closest('button, a') && String(getSelection()) === '' && onlarge(item.id));
 
+  const failed = (items) => {
+    const instead = insteadOf(item, items);
+    return `${whyFailed(item).sentence}${instead ? ` Meccha ${instead}.` : ''}`;
+  };
+  /** The line below: first whose it is, where that is a helper's. */
+  const below = (first, last = null) => {
+    foot.replaceChildren(h('span', { dir: 'auto' }, [item.helper, first].filter(Boolean).join(' · ')), ...(last ? [h('span.web-gap'), last] : []));
+    foot.hidden = !foot.textContent;
+  };
+
   function drawResults(items) {
     const opened = openedOnes(items);
     const rows = item.results.map((r) => {
@@ -97,7 +114,7 @@ function card({ onlarge }) {
     // Only what changed is moved: those that stand there stay where they are.
     rows.forEach((row, i) => { if (list.el.children[i] !== row) list.el.insertBefore(row, list.el.children[i] || null); });
     while (list.el.children.length > rows.length) list.el.lastChild.remove();
-    const waits = !rows.length && (item.live ? null : item.state === 'failed' ? item.note || 'The search failed.' : item.state === 'done' ? 'Nothing was found.' : 'It was stopped before anything came in.');
+    const waits = !rows.length && (item.live ? null : item.state === 'failed' ? failed(items) : item.state === 'done' ? 'Nothing was found.' : 'It was stopped before anything came in.');
     list.none.textContent = waits || '';
   }
 
@@ -106,7 +123,7 @@ function card({ onlarge }) {
     const title = pageTitle(item, items);
     if (!item.page) {
       const found = foundAs(item, items);
-      const note = item.state === 'failed' ? item.note || 'The page could not be read.' : item.live ? (found ? found.text : '') : item.state === 'done' ? 'Its text was not kept.' : 'It was stopped before the page was there.';
+      const note = item.state === 'failed' ? failed(items) : item.live ? (found ? found.text : '') : item.state === 'done' ? 'Its text was not kept.' : 'It was stopped before the page was there.';
       body.replaceChildren(h('article', title ? h('h3.web-h.big', { dir: 'auto' }, title) : null, note ? h('p.web-note', { dir: 'auto' }, note) : null));
       return;
     }
@@ -119,7 +136,7 @@ function card({ onlarge }) {
       return;
     }
     const marks = page.some && !page.whole;
-    foot.replaceChildren(h('span', 'Text only'), h('span.web-gap'), page.whole ? 'Read in full' : marks ? h('span.web-legend', h('mark', 'Marked'), ' is what Meccha took from it') : '');
+    below('Text only', page.whole ? h('span', 'Read in full') : marks ? h('span.web-legend', h('mark', 'Marked'), ' is what Meccha took from it') : null);
     const same = page.blocks[0] && page.blocks[0].spans.map((s) => s.text).join('').trim() === title.trim();
     const article = h('article', title && !same ? h('h3.web-h.big', { dir: 'auto' }, title) : null);
     body.replaceChildren(article);
@@ -152,11 +169,10 @@ function card({ onlarge }) {
       if (other) {
         drawn += 1;
         shownPage = '';
-        foot.replaceChildren();
         el.classList.toggle('page', item.kind === 'page');
         const { host, path } = address(item.url);
         sign.replaceChildren(item.kind === 'page' ? letter(host) : icon('search', 14));
-        words.replaceChildren(...(item.kind === 'page' ? [h('bdi', host), h('bdi.web-path', path)] : [item.query]));
+        words.replaceChildren(...(item.kind === 'page' ? [h('button.web-open', { type: 'button', dataset: { tip: 'Open in your browser' }, 'aria-label': `Open ${host}${path} in your browser`, onclick: () => openPage(item.at || item.url) }, h('bdi', host), h('bdi.web-path', path))] : [item.query]));
         list = item.kind === 'search' ? { rows: new Map(), el: h('ol.web-results'), none: h('p.web-note', { dir: 'auto' }) } : null;
         body.replaceChildren(...(list ? [list.el, list.none] : []));
         body.scrollTop = 0;
@@ -164,13 +180,14 @@ function card({ onlarge }) {
       }
       el.classList.toggle('live', item.live);
       state.textContent = stateOf(item);
-      state.classList.toggle('bad', item.state === 'failed');
       small.update(item.picture ? [webPicture(item)] : []);
       if (list) {
         drawResults(items);
-        foot.replaceChildren(...[item.places.length ? h('span', `From ${item.places.length < 4 ? item.places.join(', ') : sites(item.places.length)}`) : null].filter(Boolean));
-      } else drawPage(items);
-      if (!foot.childElementCount && (item.wanted || item.helper)) foot.replaceChildren(h('span', { dir: 'auto' }, item.wanted ? `Looking for: ${item.wanted}` : `For ${item.helper}`));
+        below(item.places.length ? `From ${item.places.length < 4 ? item.places.join(', ') : sites(item.places.length)}` : '');
+      } else {
+        if (!item.page) below(item.wanted ? `Looking for: ${item.wanted}` : '');
+        drawPage(items);
+      }
     },
   };
 }
@@ -197,16 +214,19 @@ function trail({ choose, all: every = false }) {
         }
         const title = it.kind === 'page' ? pageTitle(it, items) : it.query;
         const { host, path } = address(it.url);
-        const look = [it.said, it.live, title].join();
+        const instead = insteadOf(it, items);
+        // Whose it is, and why it failed and what came instead.
+        const under = [it.helper, it.state === 'failed' ? [whyFailed(it).word, instead].filter(Boolean).join(', ') : ''].filter(Boolean).join(' · ');
+        const look = [it.said, it.live, title, instead].join();
         if (row.dataset.look !== look) {
           row.dataset.look = look;
           row.classList.toggle('live', it.live);
           if (it.kind === 'page') row.dataset.tip = `${host}${path}`;
           row.replaceChildren(
             h('span.web-sign', it.kind === 'page' ? letter(host) : icon('search', 13)),
-            h('span.web-words', { dir: 'auto' }, title || `${host}${path}`),
+            h('span.web-words', { dir: 'auto' }, title || `${host}${path}`, under ? h('span.web-why', under) : null),
             h('span.act-gap'),
-            h('span.web-state', { class: it.state === 'failed' ? 'bad' : '' }, stateOf(it)));
+            it.state === 'failed' ? '' : h('span.web-state', stateOf(it)));
         }
         if (front.includes(it.id)) row.setAttribute('aria-current', 'true');
         else row.removeAttribute('aria-current');
@@ -269,7 +289,7 @@ export function openWeb(get, { front: first = '' } = {}) {
   const table = h('div.web-cards');
   const way = trail({ choose: (id) => held.choose(id), all: true });
   const columns = () => Math.max(1, Math.floor(table.clientWidth / 320));
-  const shut = h('button.icon-btn', { type: 'button', 'aria-label': 'Close', dataset: { tip: 'Close' }, autofocus: true, onclick: () => dialog.closeWith() }, icon('x'));
+  const shut = h('button.icon-btn', { type: 'button', 'aria-label': 'Close', dataset: { tip: 'Close', tipSide: 'top' }, autofocus: true, onclick: () => dialog.closeWith() }, icon('x'));
   const held = front((web, ids) => {
     for (const [id, one] of cards) if (!ids.includes(id)) { one.el.remove(); cards.delete(id); }
     ids.forEach((id, i) => {
