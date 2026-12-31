@@ -289,8 +289,10 @@ concluded: not the index, notes, open items or decisions in the system
 prompt, no memory hits, no notes of earlier runs of their kind, no pointers
 to notes on touched files, no facts of the mission and no brain.
 MemorySearch shows them only what the person said, and History nothing.
-Their file tools are not narrowed: one that opens the memory folder itself
-can read it.
+Two limits, on purpose, for its eyes are not narrowed and it is only not
+handed anything: one that opens the memory folder itself can read it, and
+one that a mission gave a task of its own has a name on Talk, where it hands
+in what it found, and can open the other threads there.
 
 Idle upkeep (daemon housekeeping, only while no mission agent runs, once
 a day per mission project, no model calls, proposals only): notes whose
