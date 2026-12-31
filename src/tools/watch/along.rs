@@ -1029,7 +1029,7 @@ async fn begin(ctx: &ToolContext, input: &Value, source: Source, wish: Wish) -> 
 }
 
 /// Watches what `opens` gives. Returns with its first picture.
-pub(super) async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: Option<Place>, opens: Opens, wish: Wish) -> Result<Arc<Along>, String> {
+async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: Option<Place>, opens: Opens, wish: Wish) -> Result<Arc<Along>, String> {
     let url = &ctx.runtime.provider.config.base_url;
     let to = (!crate::swarm::is_local_endpoint(url)).then(|| crate::research::host_of(url));
     // Two of the same name are told apart.
