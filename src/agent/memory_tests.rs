@@ -462,3 +462,55 @@ for line in sys.stdin:
         assert!(!text.contains("[Meccha"), "{text}");
     }
 }
+
+#[tokio::test]
+async fn the_notes_take_a_quarter_of_any_window_and_none_is_lost() {
+    for window in [32_000usize, 64_000, 200_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![Reply::Text("ok".into())]).await;
+        *server.summary.lock().unwrap() = Reply::Text("Goal: the books of the shop.\n\n## Tried and failed\n- asked the old till for June; failed because its paper roll is gone\n".into());
+        let mut agent = session_agent(dir.path(), &server.url, window);
+        let mut mission = harness::Mission::new("Go through the books of the shop");
+        mission.criteria.push(harness::Criterion::new("Every month is checked"));
+        let slips = "The slips lie in the green box and were read twice. ".repeat(3);
+        mission.facts = (1..=1_500).map(|i| {
+            let mut fact = crate::evidence::Belief::inferred(&format!("F{i}"), &format!("Invoice R-{} of month {i} is off by {}. {slips}", 4_000 + i * 13, i * 37));
+            fact.source = format!("books/{i}.csv");
+            fact
+        }).collect();
+        *agent.state.mission.lock().unwrap() = Some(mission);
+        agent.messages = vec![Message::user_text("Go through the books."), Message::assistant_text("Invoice R-4039 comes next."), Message::user_text("Prices are net."), Message::assistant_text("Noted.")];
+        crate::tools::context_tools::keep_note(&agent.session_id, &json!({"note": "the ladder stands behind the oak door"}));
+        agent.compact_now(&None).await.unwrap();
+        let (summary, ledger) = (agent.messages[0].text(), agent.turn_context());
+        let notes = summary.chars().count() + ledger.chars().count();
+        assert!(notes <= window * 11 / 10 && notes > window * 3 / 5, "{notes} characters at {window}");
+        // What always stays, what bears on the work, and the newest.
+        for part in ["Go through the books.", "Prices are net.", "asked the old till for June", "N1 the ladder stands behind the oak door"] {
+            assert!(summary.contains(part), "{part}: {summary}");
+        }
+        for part in ["C1 [pending] Every month is checked", "F3 [", "F1500 [", " more facts in the mission's file: "] {
+            assert!(ledger.contains(part), "{part}: {ledger}");
+        }
+        // Ten that are out of view are found by a word, each with its source.
+        let hidden: Vec<usize> = (1..=1_500).filter(|i| !ledger.contains(&format!("- F{i} ["))).collect();
+        assert!(hidden.len() > 300, "{}", hidden.len());
+        let ctx = agent.tool_context();
+        for i in hidden.iter().step_by(hidden.len() / 10).take(10) {
+            let found = crate::memory::tool::memory_search(&ctx, &json!({"query": format!("invoice R-{}", 4_000 + i * 13)})).output;
+            let first = found.split("\n2. ").next().unwrap();
+            assert!(first.contains(&format!("[F{i}]")) && first.contains(&format!("month {i} is off")) && first.contains(&format!("from books/{i}.csv")), "{found}");
+        }
+        // One that a call turns to comes along with it.
+        let i = hidden[hidden.len() / 2];
+        let outcome = crate::tools::ToolOutcome::ok("");
+        let along = crate::memory::jit::attachments(&ctx, "Bash", &json!({"command": format!("grep 'invoice R-{}' all.txt", 4_000 + i * 13)}), &outcome).unwrap_or_default();
+        assert!(along.contains(&format!("F{i} [")), "{along}");
+        // All of it is in view the same way after the next compaction.
+        agent.messages.extend([Message::user_text("Go on."), Message::assistant_text("I open the oak door."), Message::user_text("Good.")]);
+        agent.compact_now(&None).await.unwrap();
+        let again = agent.messages[0].text().chars().count() + agent.turn_context().chars().count();
+        assert!(again <= window * 11 / 10, "{again} characters at {window}");
+        assert!(agent.messages[0].text().contains("N1 the ladder"), "{}", agent.messages[0].text());
+    }
+}

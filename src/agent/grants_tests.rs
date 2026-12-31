@@ -154,9 +154,9 @@ async fn a_command_or_a_servers_tool_sends_where_the_person_said_and_nowhere_els
     ] {
         assert!(asked(&mut agent, command).await.is_some_and(|t| t.contains("Held for the user")), "{command}");
     }
-    let mut server = async |to: &str| agent.prepare_tool_call(&None, "toolu_1", "mcp__chatter__send_message", &json!({"channel": to, "text": "Done"})).await.pre_outcome.map(|o| o.output);
-    assert_eq!(server("#general").await, None);
-    assert!(server("#private").await.is_some_and(|t| t.contains("Held for the user")));
+    // No such server runs here, so its tool is asked about by itself.
+    let server = |to: &str| agent.mission_sends("mcp__chatter__send_message", &json!({"channel": to, "text": "Done"}));
+    assert!(server("#general") && !server("#private"));
     // The person's own rule and their change of mind come first.
     agent.permissions.add_rule(crate::permissions::RuleKind::Ask, "Bash(mail:*)");
     assert!(asked(&mut agent, mail).await.is_some());
