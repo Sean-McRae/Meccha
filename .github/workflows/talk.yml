@@ -70,6 +70,8 @@ jobs:
           cache-on-failure: true
       - run: cargo test --locked -p meccha --test live_cli --no-run
       - run: cargo test --locked -p meccha-voice --test whole_way --no-run
+      # The machines differ, and the speech model with them by more than half.
+      - run: grep -m1 "model name" /proc/cpuinfo; grep -m1 -o "avx512[a-z_]*" /proc/cpuinfo || echo "no avx512"
       - name: Question and answer
         env:
           MECCHA_VOICE_TEST: speaker_booth
@@ -175,6 +177,8 @@ jobs:
           cache-directories: ~/AppData/Local/meccha/voice
           cache-on-failure: true
       - run: cargo test --locked -p meccha --test live_cli --no-run
+      - run: (Get-CimInstance Win32_Processor).Name
+        shell: pwsh
       - run: cargo test --locked -p meccha-voice --test whole_way -- --nocapture
       - name: The whole app
         if: ${{ !cancelled() }}
