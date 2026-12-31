@@ -287,6 +287,11 @@ impl Hands {
         let session = run.ask.session.clone();
         let does = word(step, "does").unwrap_or_default();
         let found = self.press_of(&session, w, at, &mut known)?;
+        if let At::Keys(combo, Some(field)) = at {
+            if combo.last().is_some_and(|k| k == "enter") {
+                self.lands(run, w, field, &mut known)?;
+            }
+        }
         if found.is_none() && does.is_empty() {
             return Ok(());
         }
@@ -298,6 +303,25 @@ impl Hands {
         }
         if press.unnamed && press.does.is_empty() && self.session(&session).unnamed.insert(program.clone()) {
             run.notes.push(format!("{program} names no control at that place. Where a press there sends, buys, deletes, publishes or gives access, say so in the call, for example \"does\":\"sends the message\""));
+        }
+        Ok(())
+    }
+
+    /// Enter in a field presses, in many programs, the button that has the
+    /// keyboard in their window: that must not be another than was meant.
+    fn lands(&mut self, run: &mut Run, w: &Window, field: &str, known: &mut Option<Seen>) -> Result<()> {
+        for again in [false, true] {
+            if again {
+                self.pause(run, 60)?;
+                *known = None;
+            }
+            let seen = self.seen_in(w, known)?;
+            let has = |id: &str| seen.nodes.iter().any(|n| n.id == id && n.focused);
+            let other = seen.view.lines.iter().find(|l| l.index.is_some() && l.node != field && !l.field && !QUIET.contains(&l.role.as_str()) && has(&l.node));
+            let Some(other) = other.filter(|_| !has(field)) else { return Ok(()) };
+            if again {
+                return Err(if run.shared { format!("the keyboard is on {} \"{}\" there and not in the field, so Enter was not pressed. Click the button that is meant", other.role, other.name) } else { SHARED.into() });
+            }
         }
         Ok(())
     }

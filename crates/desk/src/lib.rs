@@ -382,6 +382,13 @@ pub trait Desk {
         let _ = (window, node, step);
         Ok(Sent::No)
     }
+    /// Have a window take this control for the one it works in, as far as that
+    /// goes beside the person: many press the button that was used last when
+    /// Enter comes to a field.
+    fn ready(&mut self, window: u64, node: &str) -> Result<()> {
+        let _ = (window, node);
+        Ok(())
+    }
     /// Hand steps to one window alone, also where it lies behind others: the
     /// person's pointer, keyboard and windows stay as they are.
     fn deliver(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Result<()> {

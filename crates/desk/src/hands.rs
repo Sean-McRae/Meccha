@@ -2139,6 +2139,8 @@ impl Hands {
             let (x, y) = rect.center();
             self.click_at(run, x, y, Button::Left, 1, &[])?;
             self.pause(run, 40)?;
+        } else {
+            let _ = self.desk.ready(run.window, &id);
         }
         Ok(())
     }
@@ -4195,6 +4197,20 @@ mod tests {
             }
         }
         fn shown(&mut self, _: &Shown) {}
+    }
+
+    #[test]
+    fn enter_in_a_field_does_not_press_the_button_that_was_used_last() {
+        let (mut h, d) = desk();
+        d.0.borrow_mut().takes = Some(Sent::Yes);
+        d.0.borrow_mut().nodes[4].disabled = false;
+        d.0.borrow_mut().nodes.iter_mut().for_each(|n| n.focused = n.id == "d");
+        let r = call(&mut h, json!({"action": "key", "target": "Title", "keys": "enter"}));
+        assert!(!r.error && r.text.contains("shared mouse and keyboard"), "{}", r.text);
+        let s = d.0.borrow();
+        let enter = Step::Press { key: "enter".into() };
+        assert!(!s.handed.contains(&enter) && s.steps.contains(&enter), "{:?} {:?}", s.handed, s.steps);
+        assert!(s.nodes.iter().all(|n| n.focused == (n.name == "Title")), "it went to the field");
     }
 
     #[test]

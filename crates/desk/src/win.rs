@@ -1142,6 +1142,11 @@ impl Desk for Windows {
         self.would_take(window, node, step)
     }
 
+    fn ready(&mut self, window: u64, node: &str) -> Result<()> {
+        self.settle(hwnd(window), node);
+        Ok(())
+    }
+
     fn deliver(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Result<()> {
         self.hand(window, node, steps)
     }

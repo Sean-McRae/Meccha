@@ -4798,6 +4798,13 @@ command to run; never ask for secrets in chat.
   picture: a teal arrow with a white rim, and a small fox beside it that goes
   after a second without movement, so that it covers no text; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
   stops it from anywhere. Held keys are always let go.
+- Killed in the middle of something, Meccha leaves nothing held down: a small
+  process that outlives it knows what is owed, told before each act, and pays
+  it (`keeper.rs`; on X11 `x11/keeper.rs`). On X11 the second pointer itself
+  stays, unseen and in the last corner, and the next Meccha takes it up: a
+  program that has just seen a pointer asks the server about it, and GTK ends
+  the program when it is gone. Its pictures stand still, since X servers fall
+  over the timer of a moving one.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.
 - `play` is an order the model gives its hands about what it has just seen,

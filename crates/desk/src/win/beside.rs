@@ -6,7 +6,7 @@ use super::*;
 use crate::{Person, Sent};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
 
 windows::core::link!("kernel32.dll" "system" fn GetTickCount() -> u32);
 
@@ -154,6 +154,35 @@ impl Windows {
         }
         let h = focused(top);
         (h, kind(h))
+    }
+
+    /// Give a control the keyboard within its own window. Not where the
+    /// person is in another window of that program: it would take it from there.
+    pub(super) fn settle(&mut self, top: HWND, node: &str) {
+        let (w, takes) = self.keys_go(top, Some(node));
+        let thread = unsafe { GetWindowThreadProcessId(w, None) };
+        let theirs = unsafe { GetWindowThreadProcessId(GetForegroundWindow(), None) };
+        if takes == Sent::No || w == top || w == focused(top) || thread == 0 || thread == theirs && front() != top || self.handed.joined.is_some() {
+            return;
+        }
+        // A field that gets the keyboard may mark all it holds, and the next
+        // letter would write over it.
+        let (mut from, mut to) = (0u32, 0u32);
+        let marks = class(w).to_lowercase().contains("edit") && ask(w, EM_GETSEL, &mut from as *mut u32 as usize, &mut to as *mut u32 as isize).is_some();
+        // Leaving a field may bring up a question, and that would hold us.
+        let (done, heard) = std::sync::mpsc::channel();
+        let to_it = w.0 as usize;
+        std::thread::spawn(move || unsafe {
+            let me = GetCurrentThreadId();
+            if AttachThreadInput(me, thread, true).as_bool() {
+                let _ = SetFocus(Some(HWND(to_it as *mut c_void)));
+                let _ = AttachThreadInput(me, thread, false);
+            }
+            let _ = done.send(());
+        });
+        if heard.recv_timeout(Duration::from_millis(400)).is_ok() && marks {
+            ask(w, EM_SETSEL, from as usize, to as i32 as isize);
+        }
     }
 
     fn has_secrets(&mut self, top: HWND) -> bool {
