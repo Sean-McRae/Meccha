@@ -42,7 +42,7 @@ fn lesson_row(lesson: &Lesson) -> String {
     if day.is_empty() { format!("- {text}\n") } else { format!("- {text} ({day})\n") }
 }
 
-fn parse_row(line: &str) -> Option<Lesson> {
+pub(crate) fn parse_row(line: &str) -> Option<Lesson> {
     let row = line.trim().strip_prefix("- ")?.trim();
     if row.is_empty() {
         return None;

@@ -48,7 +48,7 @@ const PLAIN: &[&str] = &[
 ];
 
 /// What a text can be found by.
-fn terms(text: &str) -> HashSet<String> {
+pub(crate) fn terms(text: &str) -> HashSet<String> {
     let words: Vec<String> = tokenize(text).into_iter().filter(|w| (w.chars().count() > 2 || !w.is_ascii()) && !PLAIN.contains(&w.as_str())).collect();
     let stems: Vec<String> = words.iter().filter_map(|w| stem(w)).collect();
     words.into_iter().chain(stems).collect()
@@ -57,10 +57,20 @@ fn terms(text: &str) -> HashSet<String> {
 /// Which of `items`, oldest first, are in view when `room` characters hold
 /// them: in turn the one that bears most on `work`, and the newest.
 pub fn choose(items: &[&str], work: &str, room: usize) -> Vec<bool> {
-    let size = |item: &str| item.chars().count() + 8;
-    if items.iter().map(|item| size(item)).sum::<usize>() <= room {
+    let sizes: Vec<usize> = items.iter().map(|item| item.chars().count() + 8).collect();
+    if sizes.iter().sum::<usize>() <= room {
         return vec![true; items.len()];
     }
+    let of: Vec<usize> = (0..items.len()).collect();
+    let mut shown = vec![false; items.len()];
+    pick(&bearing(items, work, &[]), &sizes, &of, room).into_iter().for_each(|i| shown[i] = true);
+    shown
+}
+
+/// How much each of `items` bears on `work`: by its words, and, where `near`
+/// says which of them hang together, through its neighbours: half as much for
+/// each step, two steps far.
+pub fn bearing(items: &[&str], work: &str, near: &[Vec<usize>]) -> Vec<f64> {
     let words: Vec<HashSet<String>> = items.iter().map(|item| terms(item)).collect();
     let mut count: HashMap<&str, usize> = HashMap::new();
     for word in words.iter().flatten() {
@@ -69,20 +79,33 @@ pub fn choose(items: &[&str], work: &str, room: usize) -> Vec<bool> {
     let asked = terms(work);
     // A word that few of them have says most.
     let weight = |word: &String| (items.len() as f64 / count[word.as_str()] as f64).ln();
-    let mut bears: Vec<(f64, usize)> = words.iter().enumerate().map(|(i, w)| (w.intersection(&asked).map(weight).sum::<f64>(), i)).filter(|(score, _)| *score > 0.0).collect();
-    bears.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-    let mut bears = bears.into_iter().map(|(_, i)| i);
-    let mut newest = (0..items.len()).rev();
-    let mut shown = vec![false; items.len()];
+    let mut out: Vec<f64> = words.iter().map(|w| w.intersection(&asked).map(weight).sum::<f64>()).collect();
+    for _ in 0..if near.is_empty() { 0 } else { 2 } {
+        let before = out.clone();
+        for (score, near) in out.iter_mut().zip(near) {
+            *score = near.iter().map(|j| before[*j] / 2.0).fold(*score, f64::max);
+        }
+    }
+    out
+}
+
+/// Those `of` the items, oldest first, that fit into `room`: in turn the one
+/// that bears most on the work, and the newest.
+pub fn pick(bears: &[f64], sizes: &[usize], of: &[usize], room: usize) -> Vec<usize> {
+    let mut most: Vec<usize> = of.iter().copied().filter(|i| bears[*i] > 0.0).collect();
+    most.sort_by(|a, b| bears[*b].total_cmp(&bears[*a]).then(b.cmp(a)));
+    let mut most = most.into_iter();
+    let mut newest = of.iter().rev().copied();
+    let mut shown: Vec<usize> = Vec::new();
     let mut left = room;
     let mut by_work = true;
     loop {
-        let next = if by_work { bears.next().or_else(|| newest.next()) } else { newest.next().or_else(|| bears.next()) };
+        let next = if by_work { most.next().or_else(|| newest.next()) } else { newest.next().or_else(|| most.next()) };
         by_work = !by_work;
         let Some(next) = next else { break };
-        if !shown[next] && size(items[next]) <= left {
-            left -= size(items[next]);
-            shown[next] = true;
+        if sizes[next] <= left && !shown.contains(&next) {
+            left -= sizes[next];
+            shown.push(next);
         }
     }
     shown
@@ -166,6 +189,8 @@ struct Aside {
     /// The mission its fact ids belong to.
     goal: String,
     facts: HashSet<String>,
+    /// When it was settled.
+    at: String,
     lines: Vec<Line>,
     /// Word → the lines that have it.
     words: HashMap<String, Vec<usize>>,
@@ -181,8 +206,15 @@ static ASIDE: Mutex<Option<HashMap<String, Aside>>> = Mutex::new(None);
 
 /// The ids of the facts `session` does not see, once that is settled for
 /// this mission.
-pub fn aside_for(session: &str, goal: &str) -> Option<HashSet<String>> {
-    ASIDE.lock().unwrap().as_ref()?.get(session).filter(|aside| aside.goal == goal).map(|aside| aside.facts.clone())
+pub fn aside_for(session: &str, goal: &str) -> Option<Settled> {
+    ASIDE.lock().unwrap().as_ref()?.get(session).filter(|aside| aside.goal == goal).map(|aside| Settled { ids: aside.facts.clone(), at: aside.at.clone() })
+}
+
+/// What was settled to be out of view, and when.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settled {
+    pub ids: HashSet<String>,
+    pub at: String,
 }
 
 /// Settle it: these facts, and these other lines, are not in view. Without
@@ -202,7 +234,7 @@ pub fn set_aside(session: &str, goal: &str, facts: &[Belief], hidden: HashSet<St
             words.entry(word).or_default().push(i);
         }
     }
-    all.insert(session.to_string(), Aside { goal: goal.to_string(), facts: hidden, lines, words });
+    all.insert(session.to_string(), Aside { goal: goal.to_string(), facts: hidden, at: crate::evidence::now_iso(), lines, words });
 }
 
 /// At most this many lines come along with one result.
@@ -282,7 +314,7 @@ mod tests {
         let session = "in-view-test";
         assert_eq!(aside_for(session, "g"), None);
         set_aside(session, "g", &facts, aside.clone(), Some(vec!["N4 the ladder is behind the oak door".into()]));
-        assert_eq!((aside_for(session, "g"), aside_for(session, "another")), (Some(aside), None));
+        assert_eq!((aside_for(session, "g").map(|a| a.ids), aside_for(session, "another")), (Some(aside), None));
         let line = touched(session, "grep 'invoice R-4039' books/*.csv").unwrap();
         assert!(line.contains("F3 [inferred] Month 3:") && line.lines().count() == 2, "{line}");
         assert_eq!(touched(session, "grep 'invoice R-4039' books/*.csv"), None, "once");

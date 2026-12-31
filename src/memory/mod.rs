@@ -29,6 +29,7 @@
 pub mod codemap;
 pub mod consolidate;
 pub mod credit;
+pub mod entries;
 pub mod episodes;
 pub mod history;
 pub mod jit;

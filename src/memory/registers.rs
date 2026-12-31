@@ -744,6 +744,15 @@ pub fn merge_chosen(root: &Path, chosen: &dyn Fn(&Path) -> bool) -> MergeReport 
     report
 }
 
+/// A proposal was taken: it goes to `inbox/merged/`. Its file's name.
+pub fn taken(root: &Path, proposal: &Path) -> Result<String> {
+    let done = inbox_dir(root).join("merged");
+    std::fs::create_dir_all(&done)?;
+    let name = proposal.file_name().unwrap_or_default();
+    std::fs::rename(proposal, done.join(name))?;
+    Ok(name.to_string_lossy().to_string())
+}
+
 /// Set a proposal aside, unmerged: it goes to `inbox/left/`.
 pub fn leave(root: &Path, proposal: &Path) -> Result<()> {
     let left = inbox_dir(root).join("left");
@@ -768,7 +777,9 @@ pub fn waiting(root: &Path) -> Vec<String> {
                 line.push_str(&format!(" · contradicts what is kept now: \"{}\" ({})", now.value, now.by));
             }
         }
-        let evidence: Vec<String> = ["evidence", "sources"].iter().flat_map(|key| list_of(&p.input, key)).collect();
+        let mut evidence: Vec<String> = ["evidence", "sources"].iter().flat_map(|key| list_of(&p.input, key)).collect();
+        let entries = p.input["ask"]["entries"].as_array().into_iter().flatten();
+        evidence.extend(entries.flat_map(|e| e["evidence"].as_array().cloned().unwrap_or_default()).filter_map(|e| serde_json::from_value::<crate::evidence::Evidence>(e).ok()).map(|e| e.label()));
         line.push_str(&if evidence.is_empty() { " · no evidence named".to_string() } else { format!(" · evidence {}", evidence.join(", ")) });
         if p.trust == Trust::Untrusted {
             line.push_str(" · from something not trusted");

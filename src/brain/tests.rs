@@ -1,0 +1,521 @@
+use super::*;
+use crate::harness::Mission;
+use crate::tools::ToolContext;
+use serde_json::{json, Value};
+use std::cell::Cell;
+
+thread_local! {
+    /// Stands for `MECCHA_BRAIN=flat` in one test's thread.
+    pub static FLAT: Cell<bool> = const { Cell::new(false) };
+}
+
+fn new(dir: &Path) -> PathBuf {
+    begin(&root(dir), "Bridge  loads", "How much the old bridge carries", "main", dir).unwrap()
+}
+
+/// Entries by text, state; then links by id.
+fn filled(dir: &Path, entries: &[(&str, &str)], links: &[(&str, &str, &str)]) -> PathBuf {
+    let path = new(dir);
+    change(&path, "main", |draft| {
+        for (text, state) in entries {
+            draft.put(Entry { text: text.to_string(), kind: "idea".into(), state: state.to_string(), ..Default::default() });
+        }
+        for (from, how, to) in links {
+            assert!(draft.link(from, how, to, "", false), "{from} {how} {to}");
+        }
+        Ok(())
+    })
+    .unwrap();
+    path
+}
+
+fn stand(path: &Path, id: &str, state: &str) -> Moved {
+    change(path, "main", |draft| {
+        let i = draft.brain.at(id).unwrap();
+        let entry = Entry { state: state.into(), ..draft.brain.entries[i].clone() };
+        draft.put(entry);
+        Ok(())
+    })
+    .unwrap()
+    .1
+}
+
+fn doubtful(path: &Path) -> Vec<String> {
+    let brain = load(path).unwrap();
+    brain.live().filter(|i| brain.doubt[*i].is_some()).map(|i| brain.entries[i].id.clone()).collect()
+}
+
+fn ids(of: &[(String, String)]) -> Vec<&str> {
+    of.iter().map(|(id, _)| id.as_str()).collect()
+}
+
+fn use_brain(ctx: &ToolContext, mut input: Value) -> String {
+    input["action"] = json!("brain");
+    let out = crate::memory::tool::memory_tool(ctx, &input);
+    assert!(!out.is_error, "{}", out.output);
+    out.output
+}
+
+fn refused(ctx: &ToolContext, mut input: Value) -> String {
+    input["action"] = json!("brain");
+    let out = crate::memory::tool::memory_tool(ctx, &input);
+    assert!(out.is_error, "{}", out.output);
+    out.output
+}
+
+fn context(dir: &Path) -> ToolContext {
+    let ctx = crate::tools::tests::test_context(dir);
+    std::fs::create_dir_all(&ctx.session_dir).unwrap();
+    ctx
+}
+
+#[test]
+fn a_brain_is_read_back_as_it_was_written_and_a_torn_line_costs_only_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = filled(dir.path(), &[("The arch carries", "open"), ("The deck is rotten", "holds")], &[("E1", "depends on", "E2")]);
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("{\"at\":\"2026-12-3");
+    std::fs::write(&path, text).unwrap();
+    change(&path, "you", |draft| Ok(draft.put(Entry { text: "Measured at noon".into(), ..Default::default() }))).unwrap();
+    let brain = load(&path).unwrap();
+    assert_eq!((brain.about.name.as_str(), brain.entries.len(), brain.links.len()), ("Bridge loads", 3, 1));
+    assert_eq!((brain.links[0].how.as_str(), brain.entries[2].id.as_str(), brain.entries[2].by.as_str()), (RESTS, "E3", "you"));
+    assert!(named(&root(dir.path()), "bridge loads").is_some() && named(&root(dir.path()), "tunnel").is_none());
+    // The same again writes nothing.
+    let rows = brain.rows;
+    change(&path, "main", |draft| Ok(draft.put(brain.entries[0].clone()))).unwrap();
+    assert_eq!(load(&path).unwrap().rows, rows);
+}
+
+#[test]
+fn what_rests_on_something_refuted_is_doubtful_through_all_steps_until_it_holds_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = filled(
+        dir.path(),
+        &[("ground", "holds"), ("first", "holds"), ("second", "holds"), ("third", "open"), ("beside", "holds")],
+        &[("E2", RESTS, "E1"), ("E3", RESTS, "E2"), ("E4", RESTS, "E3"), ("E5", "leads to", "E1")],
+    );
+    let moved = stand(&path, "E1", "refuted");
+    assert_eq!(ids(&moved.doubtful), ["E2", "E3", "E4"]);
+    assert_eq!(moved.doubtful[1].1, "rests on E2, and that on E1, refuted");
+    assert_eq!(doubtful(&path), ["E2", "E3", "E4"]);
+    let moved = stand(&path, "E1", "holds");
+    assert_eq!((moved.clear.len(), doubtful(&path).len()), (3, 0));
+    // A link that is taken away carries no doubt.
+    stand(&path, "E1", "refuted");
+    change(&path, "main", |draft| Ok(draft.link("E3", "rests on", "E2", "", true))).unwrap();
+    assert_eq!(doubtful(&path), ["E2"]);
+}
+
+#[test]
+fn a_ring_of_grounds_ends_and_a_replaced_entry_no_longer_carries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = filled(
+        dir.path(),
+        &[("a", "holds"), ("b", "holds"), ("c", "holds"), ("old value", "holds"), ("new value", "holds"), ("used the old value", "holds")],
+        &[("E1", RESTS, "E2"), ("E2", RESTS, "E3"), ("E3", RESTS, "E1"), ("E5", REPLACES, "E4"), ("E6", RESTS, "E4")],
+    );
+    assert_eq!(doubtful(&path), ["E4", "E6"]);
+    stand(&path, "E2", "refuted");
+    assert_eq!(doubtful(&path), ["E1", "E3", "E4", "E6"]);
+    // The newer one was wrong: the old value stands again.
+    stand(&path, "E5", "refuted");
+    assert_eq!(doubtful(&path), ["E1", "E3"]);
+}
+
+#[test]
+fn support_carries_until_the_last_of_it_falls_and_a_refutation_needs_its_ground() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = filled(
+        dir.path(),
+        &[("theory", "holds"), ("run one", "holds"), ("run two", "holds"), ("rival", "refuted"), ("counterexample", "holds")],
+        &[("E2", SUPPORTS, "E1"), ("E3", SUPPORTS, "E1"), ("E5", AGAINST, "E4")],
+    );
+    assert!(doubtful(&path).is_empty());
+    stand(&path, "E2", "refuted");
+    assert!(doubtful(&path).is_empty(), "one support is left");
+    let moved = stand(&path, "E3", "refuted");
+    assert_eq!(ids(&moved.doubtful), ["E1"]);
+    let moved = stand(&path, "E5", "refuted");
+    assert_eq!(ids(&moved.doubtful), ["E4"], "{moved:?}");
+    assert!(moved.doubtful[0].1.contains("no longer holds: E5"));
+}
+
+#[test]
+fn text_from_outside_is_marked_through_every_link_that_carries_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = filled(dir.path(), &[("a page says so", "holds"), ("so this", "holds"), ("and this", "holds"), ("not this", "holds")], &[("E2", RESTS, "E1"), ("E2", SUPPORTS, "E3"), ("E4", "near", "E1")]);
+    change(&path, "main", |draft| {
+        let entry = Entry { trust: Trust::Untrusted, ..draft.brain.entries[0].clone() };
+        Ok(draft.put(entry))
+    })
+    .unwrap();
+    let brain = load(&path).unwrap();
+    assert_eq!(brain.outside, [None, Some("E1".into()), Some("E1".into()), None]);
+    assert!(look::line(&brain, 0, 400).contains("\"a page says so\""), "quoted: {}", look::line(&brain, 0, 400));
+    assert!(look::line(&brain, 2, 400).contains("rests on text from outside, E1"));
+}
+
+#[test]
+fn every_way_to_look_answers_from_the_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = filled(
+        dir.path(),
+        &[("The gate opens at night", "holds"), ("The guard sleeps", "holds"), ("Go in at two", "open"), ("The guard was seen awake", "holds"), ("An unrelated well", "")],
+        &[("E3", RESTS, "E1"), ("E1", RESTS, "E2"), ("E4", AGAINST, "E2"), ("E3", "north of", "E4")],
+    );
+    let brain = load(&path).unwrap();
+    let near = look::around(&brain, 0, 1);
+    assert!(near.contains("E1 —rests on→ E2") && near.contains("E1 ←rests on— E3") && !near.contains("E4 —"), "{near}");
+    assert!(look::around(&brain, 0, 2).contains("E4"));
+    let way = look::way(&brain, 2, 1);
+    assert!(way.starts_with("2 steps from E3 to E2"), "{way}");
+    assert!(look::way(&brain, 0, 4).starts_with("No way leads from E1 to E5"));
+    let rests = look::rests(&brain, 1);
+    assert!(rests.starts_with("If E2 falls, these 2 do too") && rests.contains("E3"), "{rests}");
+    assert!(look::rests(&brain, 2).starts_with("Nothing rests on E3"));
+    let against = look::against(&brain, 2);
+    assert!(against.contains("against E2, which it rests on: E4"), "{against}");
+    let ends = look::ends(&brain);
+    for part in ["one speaks against the other (1)", "nothing was tried at it yet (1)", "Linked with nothing (1)"] {
+        assert!(ends.contains(part), "{part}: {ends}");
+    }
+}
+
+#[test]
+fn since_tells_what_became_of_what_was_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = filled(dir.path(), &[("one", "open"), ("two", "open")], &[]);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let at = crate::evidence::now_iso();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    stand(&path, "E1", "refuted");
+    change(&path, "you", |draft| {
+        draft.put(Entry { text: "three".into(), ..Default::default() });
+        Ok(draft.link("E2", "leads to", "E3", "", false))
+    })
+    .unwrap();
+    let told = look::since(&load(&path).unwrap(), &at);
+    assert!(told.contains("- open → refuted, by main: E1") && told.contains("- new, by you: E3") && told.contains("- linked: E2 leads to E3") && !told.contains("two"), "{told}");
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-31T12:00:00Z").unwrap().with_timezone(&chrono::Utc);
+    assert_eq!(look::moment("2h", now).unwrap(), "2026-12-31T10:00:00.000Z");
+    assert_eq!((look::moment("2026-12-30", now).unwrap().as_str(), look::moment("soon", now)), ("2026-12-30", None));
+}
+
+#[test]
+fn what_is_in_view_follows_the_links_from_the_words_of_the_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new(dir.path());
+    change(&path, "main", |draft| {
+        for n in 0..200 {
+            draft.put(Entry { text: format!("Filler number {n} speaks of nothing in particular and is quite long, long enough to take its room"), kind: "note".into(), ..Default::default() });
+        }
+        draft.put(Entry { id: "E900".into(), text: "The turbine whistles at dawn".into(), kind: "result".into(), state: "holds".into(), ..Default::default() });
+        draft.put(Entry { id: "E901".into(), text: "Bearing seven was greased with the wrong oil".into(), kind: "result".into(), state: "holds".into(), ..Default::default() });
+        draft.link("E900", RESTS, "E901", "", false);
+        for n in 0..60 {
+            draft.put(Entry { text: format!("Later filler {n}, which says as little as the ones before it and takes just as much room"), kind: "note".into(), ..Default::default() });
+        }
+        draft.put(Entry { text: "Why is it louder in winter?".into(), kind: "question".into(), state: "open".into(), ..Default::default() });
+        Ok(())
+    })
+    .unwrap();
+    let brain = load(&path).unwrap();
+    let aside = look::aside(&brain, "find out why the turbine whistles", 3_000, &|_| false);
+    assert!(!aside.contains("E900") && !aside.contains("E901"), "the neighbour comes along");
+    let open = brain.entries.iter().find(|e| e.is_open()).unwrap();
+    assert!(!aside.contains(&open.id) && aside.len() > 200);
+    let block = look::block(&brain, &aside, &|_| false, false);
+    assert!(block.chars().count() < 4_000 && block.contains("more entries") && block.contains("What it is for"), "{block}");
+    assert!(look::aside(&brain, "x", 1_000_000, &|_| false).is_empty());
+}
+
+#[test]
+fn two_brains_become_one_and_no_number_means_two_things() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = filled(dir.path(), &[("shared", "holds"), ("mine", "holds")], &[]);
+    let two = filled(dir.path(), &[("shared", "holds"), ("theirs", "holds")], &[("E2", RESTS, "E1")]);
+    assert_eq!(merge(&one, &two, "main").unwrap(), 1);
+    let brain = load(&one).unwrap();
+    assert_eq!(brain.entries.iter().map(|e| (e.id.as_str(), e.text.as_str())).collect::<Vec<_>>(), [("E1", "shared"), ("E2", "mine"), ("E3", "theirs")]);
+    assert_eq!((brain.links[0].from.as_str(), brain.links[0].to.as_str()), ("E3", "E1"));
+    let gone = load(&two).unwrap();
+    assert!(gone.about.closed && gone.about.into == brain.about.id);
+    assert!(merge(&one, &one, "main").is_err());
+}
+
+#[test]
+fn one_call_puts_down_entries_with_their_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    assert!(refused(&ctx, json!({"text": "lost"})).contains("no brain is open"));
+    assert!(refused(&ctx, json!({"name": "Sums"})).contains("Give a goal too"));
+    let told = use_brain(&ctx, json!({"name": "Sums", "goal": "Which sums are prime", "entries": [
+        {"id": "a", "text": "Every such sum is odd", "kind": "theory"},
+        {"id": "b", "text": "Checked up to a thousand", "kind": "experiment", "state": "holds", "links": ["supports a: it held each time"]},
+        {"text": "So it is never two", "kind": "result", "state": "holds", "links": ["rests on a because odd", "no such thing"]}
+    ]}));
+    assert!(told.contains("E1 [open], E2 [holds], E3 [holds]") && told.contains("E2 supports E1; E3 rests on E1") && told.contains("! “no such thing” names no entry"), "{told}");
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.links[0].why.as_str(), brain.links[1].why.as_str()), ("it held each time", "odd"));
+    // Refuting it tells what falls, and that nothing says why.
+    let told = use_brain(&ctx, json!({"id": "E1", "state": "refuted"}));
+    assert!(told.contains("E1 changed [refuted]") && told.contains("Now doubtful: E3 (rests on E1, refuted)") && told.contains("nothing says by what"), "{told}");
+    let told = use_brain(&ctx, json!({"entries": [{"text": "1 + 1 is even", "state": "holds", "links": ["speaks against E1"]}], "links": ["E4 leads to E3"]}));
+    assert!(told.contains("E4 speaks against E1; E4 leads to E3") && !told.contains("nothing says by what"), "{told}");
+    assert!(use_brain(&ctx, json!({"do": "ends"})).contains("Doubtful now (1)"));
+    assert!(use_brain(&ctx, json!({"do": "way", "id": "E2", "to": "E3"})).starts_with("2 steps"));
+    assert!(refused(&ctx, json!({"do": "around", "id": "E77"})).contains("there is no E77"));
+    // A small name is the call's own, never an entry there is.
+    use_brain(&ctx, json!({"entries": [{"id": "e1", "text": "Another matter"}]}));
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.entries[0].text.as_str(), brain.entries.len()), ("Every such sum is odd", 5));
+    use_brain(&ctx, json!({"id": "E5", "state": "struck"}));
+    assert_eq!(facts::seen(&ctx).unwrap().live().count(), 4);
+}
+
+#[test]
+fn a_brain_is_opened_again_elsewhere_and_another_read_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    use_brain(&ctx, json!({"name": "First", "goal": "one thing", "text": "The first knows this", "state": "holds"}));
+    use_brain(&ctx, json!({"name": "Second", "goal": "another", "text": "The second knows that", "state": "holds"}));
+    // A later chat in another folder.
+    let mut later = context(dir.path());
+    later.cwd = dir.path().join("elsewhere");
+    later.session_dir = dir.path().join("later");
+    later.session_id = "later".into();
+    std::fs::create_dir_all(&later.session_dir).unwrap();
+    assert!(use_brain(&later, json!({"name": "first"})).contains("The first knows this"));
+    use_brain(&later, json!({"do": "beside", "name": "Second"}));
+    assert!(use_brain(&later, json!({"do": "ends", "name": "Second"})).contains("The second knows that"));
+    let found = crate::memory::tool::memory_search(&later, &json!({"query": "second knows"})).output;
+    assert!(found.contains("Second/E1"), "{found}");
+    // After a restart it is open still.
+    let mut again = context(dir.path());
+    again.session_dir = later.session_dir.clone();
+    again.state.brain.restore(&again.session_dir);
+    assert_eq!(facts::seen(&again).unwrap().about.name, "First");
+    assert_eq!(again.state.brain.beside().len(), 1);
+    use_brain(&again, json!({"do": "rename", "name": "The first"}));
+    use_brain(&again, json!({"do": "merge", "name": "Second"}));
+    let list = use_brain(&again, json!({"do": "list"}));
+    assert!(list.contains("“The first” (open now)") && !list.contains("Second"), "{list}");
+    use_brain(&again, json!({"do": "close"}));
+    assert!(facts::seen(&again).is_none() && named(&root(&again.config_dir), "The first").unwrap().about.closed);
+}
+
+fn fact(id: &str, text: &str, from: &[&str]) -> Belief {
+    Belief { id: id.into(), text: text.into(), kind: "fact".into(), created_at: crate::evidence::now_iso(), derived_from: from.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+}
+
+fn on_mission(ctx: &ToolContext, goal: &str, facts: Vec<Belief>) {
+    let next_id = facts.len() as u64;
+    *ctx.state.mission.lock().unwrap() = Some(Mission { facts, next_id, ..Mission::new(goal) });
+}
+
+fn status(ctx: &ToolContext, id: &str) -> crate::evidence::BeliefStatus {
+    ctx.state.mission.lock().unwrap().as_ref().unwrap().facts.iter().find(|f| f.id == id).unwrap().status
+}
+
+#[test]
+fn a_mission_gets_a_brain_by_itself_and_its_facts_are_entries() {
+    use crate::evidence::BeliefStatus::*;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    on_mission(&ctx, "Repair the turbine", vec![fact("F1", "Oil is wrong", &[]), fact("F2", "So the bearing wears", &["F1"])]);
+    facts::keep(&ctx);
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.about.goal.as_str(), brain.entries.len(), brain.links.len()), ("Repair the turbine", 2, 1));
+    // An idea rests on a fact; the fact is retracted in the ledger.
+    use_brain(&ctx, json!({"text": "Change the bearing", "kind": "idea", "links": ["rests on F2"]}));
+    ctx.state.mission.lock().unwrap().as_mut().unwrap().facts[0].supersede("the label was read wrong");
+    let told = facts::keep(&ctx);
+    assert!(told.iter().any(|l| l.contains("F2 (rests on F1, refuted)") && l.contains("E3")), "{told:?}");
+    assert_eq!((status(&ctx, "F1"), status(&ctx, "F2")), (Superseded, Suspect));
+    // It holds after all, said in the brain: the ledger follows.
+    use_brain(&ctx, json!({"id": "F1", "state": "holds"}));
+    assert_eq!((status(&ctx, "F1"), status(&ctx, "F2")), (Current, Current));
+    // Struck by the person while nobody looked.
+    let path = ctx.state.brain.path().unwrap();
+    change(&path, "you", |draft| {
+        let entry = Entry { gone: true, ..draft.brain.entries[0].clone() };
+        Ok(draft.put(entry))
+    })
+    .unwrap();
+    facts::keep(&ctx);
+    assert_eq!((status(&ctx, "F1"), status(&ctx, "F2")), (Superseded, Suspect));
+    assert_eq!(facts::taken(&ctx), 3, "the next fact is F4");
+    // Another goal: another brain, and the old one can still be read.
+    on_mission(&ctx, "Paint the hall", vec![fact("F1", "It is green", &[])]);
+    facts::keep(&ctx);
+    assert_eq!((facts::seen(&ctx).unwrap().entries.len(), ctx.state.brain.beside().len()), (1, 1));
+}
+
+#[test]
+fn two_missions_in_one_brain_never_share_a_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    use_brain(&ctx, json!({"name": "Both", "goal": "one thing in two missions"}));
+    on_mission(&ctx, "Part one", vec![fact("F1", "One found this", &[])]);
+    facts::keep(&ctx);
+    let mut other = context(dir.path());
+    other.session_dir = dir.path().join("other");
+    std::fs::create_dir_all(&other.session_dir).unwrap();
+    use_brain(&other, json!({"name": "Both"}));
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    on_mission(&other, "Part two", vec![fact("F1", "Two found that", &[]), fact("F2", "And this follows", &["F1"])]);
+    facts::keep(&other);
+    let brain = facts::seen(&other).unwrap();
+    assert_eq!(brain.entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["One found this", "Two found that", "And this follows"]);
+    let mission = other.state.mission.lock().unwrap().clone().unwrap();
+    assert_eq!(mission.facts[1].derived_from, [mission.facts[0].id.clone()]);
+    assert_ne!(mission.facts[0].id, "F1");
+    assert_eq!(brain.links.len(), 1);
+}
+
+#[test]
+fn questions_dead_ends_and_decisions_are_entries_while_a_brain_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let memory = |input: Value| {
+        let out = crate::memory::tool::memory_tool(&ctx, &input);
+        assert!(!out.is_error, "{}", out.output);
+        out.output
+    };
+    assert!(memory(json!({"action": "question", "text": "Asked before there was a brain"})).contains("q1"));
+    use_brain(&ctx, json!({"name": "Work", "goal": "something"}));
+    memory(json!({"action": "question", "text": "Does it scale?"}));
+    memory(json!({"action": "dead_end", "tried": "Caching all of it", "why": "memory ran out", "evidence": ["ep:abc"]}));
+    memory(json!({"action": "decide", "title": "Read in parts", "context": "c", "decision": "d", "consequences": "e"}));
+    memory(json!({"action": "question", "id": "q1", "state": "dormant"}));
+    let brain = facts::seen(&ctx).unwrap();
+    let stands: Vec<(&str, &str)> = brain.entries.iter().map(|e| (e.kind.as_str(), e.state.as_str())).collect();
+    assert_eq!(stands, [("question", "open"), ("dead end", "refuted"), ("decision", "holds")]);
+    assert_eq!((brain.entries[1].cites[0].as_str(), brain.entries[2].cites[0].as_str()), ("ep:abc", "adr:0001"));
+    let registers = crate::memory::project_root(dir.path());
+    assert!(crate::memory::registers::dead_ends(&registers).is_empty());
+    assert_eq!(tool::dead_ends(&ctx)[0].why, "memory ran out");
+}
+
+#[test]
+fn a_helper_proposes_and_what_was_taken_can_be_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    use_brain(&ctx, json!({"name": "Work", "goal": "something", "text": "A guess", "kind": "guess"}));
+    let mut helper = context(dir.path());
+    (helper.depth, helper.session_id, helper.state) = (1, "helper-1".into(), ctx.state.clone());
+    assert!(use_brain(&helper, json!({"do": "around", "id": "E1"})).contains("A guess"));
+    assert!(refused(&helper, json!({"do": "close"})).contains("only the main agent"));
+    use_brain(&helper, json!({"text": "Seen it happen", "state": "holds", "links": ["supports E1"]}));
+    assert_eq!(facts::seen(&ctx).unwrap().entries.len(), 1, "not without the main agent");
+    let said = crate::memory::tool::accept(&ctx, &|_| true);
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.entries.len(), brain.links.len(), brain.entries[1].by.as_str()), (2, 1, "subagent helper-1"), "{said}");
+    let event = crate::memory::episodes::read_all(&crate::memory::project_root(dir.path())).into_iter().rev().find(|e| !e.data["outputs"].is_null()).unwrap();
+    let out = crate::memory::tool::memory_tool(&ctx, &json!({"action": "unmerge", "id": format!("ep:{}", event.id)}));
+    assert!(!out.is_error, "{}", out.output);
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.live().count(), brain.links[0].gone), (1, true));
+}
+
+#[test]
+fn a_proposal_in_the_folder_reaches_no_file_but_a_brain() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let victim = dir.path().join("victim.txt");
+    std::fs::write(&victim, "mine\n").unwrap();
+    let input = json!({"brain": victim, "ask": {"entries": [{"text": "x"}]}, "text": "x"});
+    let proposal = crate::memory::registers::Proposal { by: "subagent x".into(), ts: String::new(), action: "brain".into(), input, trust: Trust::Trusted };
+    assert!(tool::accept(&ctx, &proposal).is_err());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine\n");
+}
+
+#[test]
+fn a_file_that_changed_makes_its_entry_doubtful_and_one_put_back_ends_that() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let file = dir.path().join("table.csv");
+    std::fs::write(&file, "1,2\n").unwrap();
+    use_brain(&ctx, json!({"name": "Table", "goal": "sums", "entries": [
+        {"id": "a", "text": "The sum is three", "kind": "result", "proof": [{"file": "table.csv"}]},
+        {"text": "So it is odd", "state": "holds", "links": ["rests on a"]}
+    ]}));
+    let path = ctx.state.brain.path().unwrap();
+    assert_eq!(load(&path).unwrap().entries[0].state, "holds", "it has proof");
+    assert!(recheck(&path, dir.path()).is_empty());
+    std::fs::write(&file, "1,3\n").unwrap();
+    let told = recheck(&path, dir.path());
+    assert!(told.len() == 2 && told[1].contains("E2 (rests on E1"), "{told:?}");
+    assert_eq!(doubtful(&path), ["E1", "E2"]);
+    std::fs::write(&file, "1,2\n").unwrap();
+    assert!(recheck(&path, dir.path()).iter().any(|l| l.contains("No longer doubtful: E2")));
+    assert!(doubtful(&path).is_empty());
+}
+
+#[test]
+fn a_new_chat_begins_from_the_goal_what_holds_what_is_refuted_and_what_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    use_brain(&ctx, json!({"name": "Work", "goal": "prove the bound", "entries": [
+        {"text": "It holds for even n", "state": "holds"},
+        {"text": "Induction fails at seven", "state": "refuted", "why": "seven is a counterexample"},
+        {"text": "Odd n above seven", "kind": "question"}
+    ]}));
+    let mut kept = crate::in_view::Kept::default();
+    kept.notes.push((1, "look at the table again".into()));
+    facts::take_notes(&ctx, &kept);
+    let mut later = context(dir.path());
+    later.session_dir = dir.path().join("later");
+    later.session_id = "later".into();
+    std::fs::create_dir_all(&later.session_dir).unwrap();
+    assert!(tool::state_lines(&later, &HashSet::new()).contains("“Work”"), "offered by name in its folder");
+    use_brain(&later, json!({"name": "Work"}));
+    let lines = tool::state_lines(&later, &HashSet::new());
+    for part in ["What it is for: prove the bound", "In the brain, open:\n- E3", "In the brain, holds:\n- E1", "In the brain, refuted:\n- E2", "seven is a counterexample", "look at the table again"] {
+        assert!(lines.contains(part), "{part}\n{lines}");
+    }
+    // The chat that wrote the note has it in its own list.
+    assert!(!tool::state_lines(&ctx, &HashSet::new()).contains("look at the table again"));
+    let near = facts::seen(&ctx).unwrap();
+    assert_eq!((near.find("N1", "test-session"), near.find("N1", "later")), (Some(3), None));
+}
+
+#[test]
+fn without_links_the_entries_stay_and_nothing_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    FLAT.with(|flat| flat.set(true));
+    assert!(tool::fields().get("links").is_none() && !tool::fields()["do"]["enum"].as_array().unwrap().contains(&json!("way")));
+    use_brain(&ctx, json!({"name": "Flat", "goal": "to compare", "entries": [{"id": "a", "text": "one", "state": "refuted", "why": "no"}, {"text": "two", "state": "holds", "links": ["rests on a"]}]}));
+    let brain = facts::seen(&ctx).unwrap();
+    FLAT.with(|flat| flat.set(false));
+    assert!(brain.links.is_empty() && brain.entries.len() == 2 && brain.doubt.iter().all(Option::is_none));
+    assert!(tool::fields().get("links").is_some());
+}
+
+#[test]
+fn five_thousand_entries_are_quick_to_read_and_to_look_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = new(dir.path());
+    change(&path, "main", |draft| {
+        for n in 1..=5_000 {
+            draft.put(Entry { text: format!("Result {n} of series {} at {} degrees", n % 40, n % 7), kind: "result".into(), state: "holds".into(), ..Default::default() });
+            if n > 1 {
+                draft.link(&format!("E{n}"), RESTS, &format!("E{}", n / 2), "", false);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let start = std::time::Instant::now();
+    let brain = Brain::fold(&path, &text);
+    let read = start.elapsed();
+    let aside = look::aside(&brain, "series 12 at 3 degrees", 6_000, &|_| false);
+    let chosen = start.elapsed() - read;
+    let moved = stand(&path, "E2", "refuted");
+    println!("5000 entries: read in {read:?}, chosen in {chosen:?}, all in {:?}", start.elapsed());
+    assert!(moved.doubtful.len() > 2_000 && aside.len() > 4_800);
+    assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
