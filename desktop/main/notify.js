@@ -11,9 +11,10 @@ const { focusWindow } = require('./window.js');
 const shown = new Map(); // chat id -> Notification; also keeps them from being collected
 const told = []; // what the playtest would have shown
 
-function notify({ title, body, chatId }) {
+/** `test`: the person asked to see one, so also while the window is in front. */
+function notify({ title, body, chatId, test }) {
   const win = getWindow();
-  if (!win || win.isFocused()) return { ok: true, shown: false };
+  if (!win || (win.isFocused() && test !== true)) return { ok: true, shown: false };
   const content = { title: text(title, 200) || 'Meccha', body: text(body, 400) };
   if (playtestDir) {
     told.push({ ...content, chatId });

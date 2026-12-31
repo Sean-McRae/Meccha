@@ -8,7 +8,7 @@
 // writes them: `meccha sessions` and `--resume` in a terminal read them.
 //
 // Steps the script may give beside the server's own: { state }, { view },
-// { crash: code }. Commands: /memory, /key (asks for a secret), /clear,
+// { crash: code }. Commands: /memory, /learn, /plugins (asks), /key (asks for a secret), /clear,
 // /rewind, /compact, /crash, /skill words (a turn), !shell, #lesson.
 
 const fs = require('node:fs');
@@ -399,6 +399,8 @@ const COMMANDS = [
   { name: 'skill', description: 'A skill of this folder', kind: 'skill', argument_hint: '[words]' },
 ];
 
+const lessons = []; // [{ id, text }]
+let forgotten = null;
 async function command({ id, line }) {
   const done = (markdown, extra = {}) => say({ type: 'output', id, markdown, done: true, ok: true, ...extra });
   if (line.startsWith('!')) {
@@ -413,7 +415,28 @@ async function command({ id, line }) {
   }
   if (line.startsWith('#')) return done(`Noted: ${line.slice(1).trim()}`);
   const [, name, rest = ''] = /^\/(\S+)\s*([\s\S]*)$/.exec(line) || [];
-  if (name === 'memory') return done('**Memory**\n\nNothing is remembered for this folder yet.', { data: { lessons: [] } });
+  if (name === 'learn') {
+    lessons.push({ id: `n${lessons.length + 1}`, text: rest });
+    return done('Remembered.');
+  }
+  if (name === 'memory') {
+    const [, act, of] = /^(forget|undo)\s*(\S*)$/.exec(rest) || [];
+    if (act === 'undo' && forgotten) lessons.push(forgotten);
+    if (act === 'forget') {
+      forgotten = lessons.find((l) => l.id === of) || null;
+      if (!forgotten) return done(`Nothing is remembered under the id ${of}`, { ok: false });
+      lessons.splice(lessons.indexOf(forgotten), 1);
+    }
+    if (act) return done(act === 'undo' ? 'Taken back.' : 'Forgotten.');
+    const items = lessons.map((l) => ({ id: l.id, section: 'You asked for', text: l.text, about: 'just now', look: false, change: `/memory change ${l.id} `, actions: [{ label: 'Forget', line: `/memory forget ${l.id}` }] }));
+    // As the program does: the facts first, then its words.
+    say({ type: 'output', id, markdown: '', data: { kind: 'memory', items }, done: false });
+    return done(items.length ? items.map((i) => `- ${i.text}`).join('\n') : '**Memory**\n\nNothing is remembered for this folder yet.');
+  }
+  if (name === 'plugins') {
+    const answer = await ask({ kind: 'question', title: 'It starts a program', questions: [{ header: 'Plugin', question: 'Install it?', other: false, options: [{ label: 'Install' }, { label: 'Leave it' }] }] });
+    return done(answer.answers && answer.answers[0].labels[0] === 'Install' ? 'Installed.' : 'Nothing was installed.', { ok: !!answer.answers });
+  }
   if (name === 'key') {
     const answer = await ask({ kind: 'input', prompt: 'The key of your model server', secret: true });
     return answer.text ? done(`A key of ${answer.text.length} characters came.`) : done('Nothing was changed.', { ok: false });
