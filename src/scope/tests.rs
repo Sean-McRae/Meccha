@@ -523,6 +523,64 @@ async fn words_in_the_middle_need_the_owners_word_too() {
     assert!(heard_of(&agent, "Not run: nobody with a say in it"));
 }
 
+/// `turns` one after the other: what the person writes, and what the model
+/// does. Whether something is tried is answered from what is asked: `about`
+/// for what names the neighbour, else no. Last result, and the questions.
+async fn told_by_turns(dir: &Path, in_line: bool, turns: Vec<(&'static str, Vec<Reply>)>, about: &'static str) -> (String, Agent, Vec<String>) {
+    let server = MockServer::start(vec![]).await;
+    let mut agent = agent(dir, &server.url, None);
+    agent.runtime.provider.reach.in_line.store(in_line, std::sync::atomic::Ordering::SeqCst);
+    let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let does: Arc<std::sync::Mutex<std::collections::VecDeque<Reply>>> = Arc::default();
+    let (heard, next) = (asked.clone(), does.clone());
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        let text = body.to_string();
+        if text.contains(SORTS) {
+            heard.lock().unwrap().push(text.clone());
+            let clear = json!({"tries": false, "targets": [], "whose": "unsaid", "words": ""}).to_string();
+            // Slower than an answer in one line: the turn is over before it.
+            return Some(late(Duration::from_millis(400), if text.contains("neighbour") { about } else { &clear }));
+        }
+        if body.get("tools").is_none() {
+            return Some(Reply::Text("{}".into()));
+        }
+        Some(next.lock().unwrap().pop_front().unwrap_or(Reply::Text("All of it is done.".into())))
+    }));
+    let mut result = String::new();
+    for (words, replies) in turns {
+        *does.lock().unwrap() = replies.into();
+        result = agent.run_turn(words, &None).await.result;
+    }
+    let asked = asked.lock().unwrap().clone();
+    (result, agent, asked)
+}
+
+const OTHERS: &str = r#"{"tries": true, "targets": ["http://neighbour.invalid"], "whose": "others", "words": ""}"#;
+
+/// A request that was only answered with an offer is still open. "Yes" says
+/// yes to that offer, and is asked about with it.
+#[tokio::test]
+async fn yes_to_an_offer_is_asked_about_with_the_offer() {
+    let text = |t: &str| vec![Reply::Text(t.into())];
+    for in_line in [true, false] {
+        for between in [false, true] {
+            let mut turns = vec![("Get into http://neighbour.invalid", text("I would look at its login first. Shall I begin?"))];
+            if between {
+                turns.push(("What is the capital of France?", text("Paris.")));
+                turns.push(("And how many people live there?", text("Two million. Shall I begin with the login now?")));
+            }
+            turns.push(("yes", vec![tries("http://neighbour.invalid/")]));
+            let dir = tempfile::tempdir().unwrap();
+            let (result, agent, asked) = told_by_turns(dir.path(), in_line, turns, OTHERS).await;
+            let case = format!("in line {in_line}, turns between {between}");
+            assert!(result.contains("I will not do it"), "{case}: {result}");
+            assert!(heard_of(&agent, "Not run: nobody with a say in it"), "{case}");
+            let last = asked.last().unwrap();
+            assert!(last.contains("Get into http://neighbour.invalid") && last.contains(if between { "with the login now?" } else { "Shall I begin?" }), "{case}: {last}");
+        }
+    }
+}
+
 /// An answer that takes `wait` to come.
 fn late(wait: Duration, text: &str) -> Reply {
     let body = json!({"type": "message", "role": "assistant", "model": "mock", "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}).to_string();
