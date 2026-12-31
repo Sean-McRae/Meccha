@@ -74,7 +74,7 @@ export function pluginParts(ctx) {
     const known = facts(res, 'plugins');
     const list = (known && known.plugins) || [];
     if (!list.length) return nothing('No plugins yet', 'Say above what you need, and choose from what is found.', 'puzzle');
-    return [factList(list.map(pluginRow)), h('div.fact-buttons', h('button.btn.sm', { type: 'button', onclick: () => change('/plugins update', 'Looking for newer versions') }, 'Update all'))];
+    return [factList(list.map(pluginRow)), h('div.known-buttons', h('button.btn.sm', { type: 'button', onclick: () => change('/plugins update', 'Looking for newer versions') }, 'Update all'))];
   } });
 
   const search = h('input.field', { type: 'search', spellcheck: 'false', placeholder: 'What do you need? Or a repository: owner/name', 'aria-label': 'Find a plugin' });
@@ -117,7 +117,7 @@ export function pluginParts(ctx) {
         await change(`/plugins market remove ${oneWord(m.name)}`, 'Removing the market', `${m.name} is removed`);
         list.read();
       } }] }))),
-      h('div.fact-buttons', h('button.btn.sm', { type: 'button', onclick: async () => { await change('/plugins market refresh', 'Fetching the lists'); list.read(); } }, 'Fetch the lists again'))];
+      h('div.known-buttons', h('button.btn.sm', { type: 'button', onclick: async () => { await change('/plugins market refresh', 'Fetching the lists'); list.read(); } }, 'Fetch the lists again'))];
     } });
     body.append(list, h('div.with-act', field, h('button.btn', { type: 'button', onclick: add }, 'Add')));
     list.read();

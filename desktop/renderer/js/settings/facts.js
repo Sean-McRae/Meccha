@@ -25,17 +25,17 @@ export function factRow({ id, name, detail, state, tone = '', mark, actions = []
     ? h('button.icon-btn.sm', { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false', 'aria-label': `More for ${name}`, onclick: () => showMenu(more, others.map((a) => ({ label: a.label, icon: a.icon, danger: a.danger, run: () => press(more, a) })), { align: 'end' }) }, icon('ellipsis'))
     : null;
   const button = first ? h('button.btn.sm', { type: 'button', 'aria-label': `${first.label}: ${name}`, onclick: () => press(button, first) }, first.label) : null;
-  return h('div.fact', { class: tone, dataset: id ? { fact: id } : {} },
+  return h('div.known', { class: tone, dataset: id ? { known: id } : {} },
     mark ? icon(mark, 16) : null,
-    h('div.fact-words', h('div.fact-name.selectable', { dir: 'auto' }, name), detail ? h('div.fact-detail.selectable', { dir: 'auto' }, detail) : null),
-    state ? h('span.fact-state.tnum', state) : null,
-    button || more ? h('div.fact-acts', button, more) : null);
+    h('div.known-words', h('div.known-name.selectable', { dir: 'auto' }, name), detail ? h('div.known-detail.selectable', { dir: 'auto' }, detail) : null),
+    state ? h('span.known-state.tnum', state) : null,
+    button || more ? h('div.known-acts', button, more) : null);
 }
 
-export const factList = (rows) => h('div.facts', rows);
+export const factList = (rows) => h('div.knowns', rows);
 
 /** What the program said, as it said it. */
-export const words = (res) => (res.markdown ? h('div.fact-said', renderMarkdown(res.markdown)) : null);
+export const words = (res) => (res.markdown ? h('div.known-said', renderMarkdown(res.markdown)) : null);
 
 /** Why something could not be read or done, and what can be done about it. */
 export function trouble(res, title, again) {
@@ -45,14 +45,14 @@ export function trouble(res, title, again) {
     connect ? h('button.btn.sm', { type: 'button', onclick: () => runAction('settings.open', 'model') }, 'Connect a model') : again ? h('button.btn.sm', { type: 'button', onclick: again }, 'Try again') : null);
 }
 
-export const nothing = (title, text, name = 'circle-dashed') => h('div.cap-empty.fact-none', icon(name, 20), h('strong', title), text ? h('p', text) : null);
+export const nothing = (title, text, name = 'circle-dashed') => h('div.cap-empty.known-none', icon(name, 20), h('strong', title), text ? h('p', text) : null);
 
 /** New rows for old ones. Whoever worked here with the keyboard stays at the same place in the list. */
 function put(el, nodes) {
-  const at = el.contains(document.activeElement) ? [...el.querySelectorAll('.fact')].indexOf(document.activeElement.closest('.fact')) : null;
+  const at = el.contains(document.activeElement) ? [...el.querySelectorAll('.known')].indexOf(document.activeElement.closest('.known')) : null;
   clear(el).append(...nodes);
   if (at === null) return;
-  const rows = [...el.querySelectorAll('.fact')].filter((row) => row.querySelector('button'));
+  const rows = [...el.querySelectorAll('.known')].filter((row) => row.querySelector('button'));
   const next = (rows[Math.min(Math.max(at, 0), rows.length - 1)] || el).querySelector('button');
   if (next) next.focus({ preventScroll: true });
   else {

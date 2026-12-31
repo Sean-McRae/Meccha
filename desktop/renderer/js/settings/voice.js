@@ -2,10 +2,11 @@ import { voice, refreshMicrophones, chooseMicrophone, soundGoes, downloadVoiceMo
 import { shortPath } from '../state.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
+import { showMenu } from '../ui/menu.js';
 import { keysEl } from '../ui/keys.js';
 import { getAction } from '../actions.js';
 import { section, row, select, notice, waiting, errorText } from './kit.js';
-import { runLine } from './session.js';
+import { runLine, facts } from './session.js';
 import { trouble, words } from './facts.js';
 
 const megabytes = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.ceil(bytes / 1e6)} MB`);
@@ -115,13 +116,27 @@ export default {
         check();
       }
     });
-    // The program asks which one, step by step.
+    // The program names the languages; an older one asks which, step by step.
     const said = h('div', { role: 'status' });
-    const language = h('button.btn', { type: 'button', onclick: async () => {
+    const speak = async (line) => {
       language.disabled = true;
-      const res = await runLine('/voice settings');
+      const res = await runLine(line);
       language.disabled = false;
-      if (ctx.alive()) clear(said).append(res.ok ? words(res) || '' : trouble(res, 'The language could not be chosen.'));
+      if (ctx.alive()) clear(said);
+      return ctx.alive() ? res : null;
+    };
+    const setLanguage = async (one) => {
+      const res = await speak(one.actions[0].line);
+      if (res && res.ok) language.textContent = one.name;
+      else if (res) said.append(trouble(res, 'The language was not changed.'));
+      if (res) language.focus();
+    };
+    const language = h('button.btn', { type: 'button', 'aria-label': 'Choose the spoken language', onclick: async () => {
+      const res = await speak('/voice settings');
+      if (!res) return;
+      const known = res.ok && facts(res, 'voice');
+      if (known) showMenu(language, known.languages.map((one) => ({ label: one.name, checked: !!one.current, run: () => setLanguage(one) })), { align: 'end', width: 260 });
+      else said.append(res.ok ? words(res) || '' : trouble(res, 'The language could not be chosen.'));
     } }, 'Choose');
     drawMicrophones();
     refreshMicrophones();

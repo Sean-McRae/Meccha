@@ -4,7 +4,7 @@ import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
 import { confirmDialog } from '../ui/dialog.js';
 import { section, errorText } from './kit.js';
-import { runLine, folderTrust, sessionAnew, chatsAnew } from './session.js';
+import { runLine, facts, folderTrust, sessionAnew, chatsAnew } from './session.js';
 import { factRow, factList, place, trouble, words, nothing } from './facts.js';
 
 // The program's names for what it writes down, in words.
@@ -32,6 +32,16 @@ const EVENTS = {
   'daemon-freeze': ['All missions were paused', 'pause'],
   'daemon-shutdown': ['The background service was ended', 'server'],
 };
+// What the program says of a folder. What a chat has read and may reach is the chat's own.
+const FOLDER = { 'sending data': 'Sending data out', secrets: 'Secrets', '/rewind': 'Going back' };
+
+/** The facts of a folder as rows: { name, detail }. */
+export const folderRows = (known) =>
+  known.facts.filter((f) => FOLDER[f.name]).map((f) => ({ name: FOLDER[f.name], detail: String(f.value).split(' · /')[0].replace(/^./, (c) => c.toUpperCase()) }));
+
+/** The secrets by name; their values never come here. */
+export const secretRows = (known) => known.secrets.map((s) => ({ name: s.name, detail: [s.source, s.hosts.length ? `goes to ${s.hosts.join(', ')}` : 'you are asked for each host'].filter(Boolean).join(' · ') }));
+
 const LOUD = new Set(['canary', 'mcp-pin-changed', 'bypass-on', 'bypass-mission']);
 
 /** One line of the log: { name, detail, mark, tone, when }. */
@@ -72,13 +82,15 @@ export default {
     const said = h('div', { role: 'status' });
     const now = place({ ctx, label: 'Looking at this folder', load: () => runLine('/security'), title: 'The state of this folder could not be read.', draw: (res) => {
       const trust = folderTrust();
+      const known = facts(res, 'security');
       const look = trust === 'restricted'
         ? { tone: '', mark: 'shield', title: 'This folder’s own settings are off.', text: 'It brings settings of its own, such as commands that run by themselves. They count only once you trust the folder.' }
         : { tone: 'ok', mark: 'shield-check', title: trust === 'trusted' ? 'Nothing of this folder is held back.' : 'What holds for this folder', text: '' };
       return [
         h('div.state-line', { class: look.tone }, icon(look.mark, 18), h('div.grow', h('strong', look.title), look.text ? h('p', look.text) : null),
           trust === 'restricted' ? h('button.btn', { type: 'button', onclick: (ev) => trustHere(ev.currentTarget) }, 'See what it brings') : null),
-        words(res),
+        known && known.restricted.length ? h('ul.known-said', known.restricted.map((one) => h('li.selectable', one))) : null,
+        known ? factList(folderRows(known).map(factRow)) : words(res),
       ];
     } });
     async function trustHere(button) {
@@ -107,11 +119,18 @@ export default {
       } }] })));
     } });
 
-    const secrets = place({ ctx, label: 'Looking for secrets', load: () => runLine('/security secrets'), title: 'The names of the secrets could not be read.', draw: (res) => words(res) });
+    const secrets = place({ ctx, label: 'Looking for secrets', load: () => runLine('/security secrets'), title: 'The names of the secrets could not be read.', draw: (res) => {
+      const known = facts(res, 'secrets');
+      return known ? factList(secretRows(known).map(factRow)) : words(res);
+    } });
 
     // ── Sign-ins of the browser ──
     const signSaid = h('div', { role: 'status' });
-    const signIns = place({ ctx, label: 'Asking the browser', load: () => runLine('/browser'), title: 'This could not be read.', draw: (res) => words(res) });
+    const signIns = place({ ctx, label: 'Asking the browser', load: () => runLine('/browser'), title: 'This could not be read.', draw: (res) => {
+      const known = facts(res, 'browser');
+      if (!known) return words(res);
+      return h('p.set-text.selectable', known.keeps_logins ? `Meccha’s browser stays signed in from one chat to the next. The sign-ins are kept in ${known.folder}, which only you can read.` : 'Meccha’s browser forgets its sign-ins when it closes.');
+    } });
     const forChat = (line, done) => async (ev) => {
       const button = ev.currentTarget;
       button.disabled = true;
@@ -164,7 +183,7 @@ export default {
       h('div', { dataset: { setting: 'secrets' } }, section('Secrets', h('p.set-text', 'Only their names stand here. The model gets a stand-in for each, and the tools that need one get the real value.'), secrets)),
       h('div', { dataset: { setting: 'browser' } }, section('Browser sign-ins',
         signIns,
-        h('div.fact-buttons',
+        h('div.known-buttons',
           h('button.btn', { type: 'button', disabled: !chat, onclick: forChat('/browser private', 'This chat’s browser keeps nothing now') }, 'Keep nothing in this chat'),
           h('button.btn', { type: 'button', disabled: !chat, onclick: forChat('/browser keep', 'This chat’s browser keeps sign-ins again') }, 'Keep sign-ins again'),
           h('button.btn.danger', { type: 'button', onclick: forget }, 'Delete all sign-ins')),
