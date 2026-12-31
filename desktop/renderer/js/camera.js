@@ -6,6 +6,7 @@ import { on } from './bus.js';
 import { setCamera } from './chat/engine.js';
 import { h } from './ui/dom.js';
 import { icon } from './ui/icon.js';
+import { watchingOf } from './activity.js';
 import { toast } from './ui/toast.js';
 
 const cameraOf = (chat) => (chat && chat.live && chat.live.camera) || null;
@@ -57,9 +58,8 @@ export function createCameraLine() {
     if (!chat) return;
     drawButton();
     const { on: open } = cameraOf(chat);
-    const seen = open ? chat.live.watching.find((w) => w.camera) || {} : {};
     const says = open ? 'Your camera is open' : 'Meccha may look once you open the camera';
-    const more = !open ? '' : [seen.unseen, seen.to && `Small pictures go to ${seen.to}`, chat !== currentChat() && chat.title].filter(Boolean).join(' · ');
+    const more = !open ? '' : [(watchingOf(chat, true) || {}).what, chat !== currentChat() && chat.title].filter(Boolean).join(' · ');
     if (title.textContent !== says) title.textContent = says;
     if (what.textContent !== more) what.textContent = more;
   };

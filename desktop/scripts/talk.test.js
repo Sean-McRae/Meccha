@@ -105,6 +105,10 @@ test('the camera opens at a click only, and an open one is known in every chat',
   await setCamera(chat.id, true);
   assert.deepStrictEqual(clicks(), [[chat.id, true]]);
   tells(chat, { type: 'state', camera: { on: true, allowed: true, asked: false }, watching: [{ name: 'the camera', camera: true, to: 'api.example.com' }] });
+  const { watchingOf } = await import('../renderer/js/activity.js');
+  tells(chat, { type: 'state', watching: [{ name: 'the camera', camera: true, to: 'api.example.com' }, { name: 'a film', unseen: 'its window is minimized', tokens_a_minute: 9000 }] });
+  assert.deepStrictEqual(watchingOf(chat, true), { names: ['the camera'], what: 'Small pictures go to api.example.com' });
+  assert.deepStrictEqual(watchingOf(chat), { names: ['a film'], what: 'its window is minimized · about 9,000 tokens a minute' });
   store.createChat();
   assert.strictEqual(cameraChat(), chat, 'also while another chat is on the screen');
   listeners.closed({ chat: chat.id, run: 1, why: 'crash', code: 1, signal: null, error: null });

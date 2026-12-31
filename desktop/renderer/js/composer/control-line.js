@@ -9,7 +9,7 @@ import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
 import { worksElsewhere } from '../sessions.js';
-import { controlOf, controlWords, isMouseAsk, listeningOf } from '../activity.js';
+import { controlOf, controlWords, isMouseAsk, listeningOf, watchingOf } from '../activity.js';
 
 export function createControlLine() {
   const where = h('strong');
@@ -58,24 +58,29 @@ export function createElsewhereLine() {
 
 const list = new Intl.ListFormat('en');
 
-/** The line that says whose sound Meccha hears, for as long as it does. */
-export function createListenLine() {
+/** A line that names what goes on beside the work in this chat, for as long as it does, with a Stop. `of` says what: { names, what } or null. */
+function createBesideLine({ label, sign, says, ends, of }) {
   const whose = h('strong', { role: 'status' });
   const what = h('span.control-what.truncate.tnum', { dir: 'auto' });
   const end = h('button.btn.quiet.sm', { type: 'button', onclick: () => stopListening(currentChat().id) }, 'Stop');
-  const el = h('div.control-line.hidden', { role: 'group', 'aria-label': 'What Meccha listens to' }, h('span.control-mark', icon('volume-2', 16)), h('span.grow', whose, what), end);
+  const el = h('div.control-line.hidden', { role: 'group', 'aria-label': label }, h('span.control-mark', icon(sign, 16)), h('span.grow', whose, what), end);
   const draw = () => {
     const chat = currentChat();
-    const now = listeningOf(chat);
+    const now = of(chat);
     el.classList.toggle('hidden', !now);
     if (!now) return;
-    const words = `Listening to ${list.format(now.names)}`;
+    const words = `${says} ${list.format(now.names)}`;
     if (whose.textContent !== words) whose.textContent = words;
     if (what.textContent !== now.what) what.textContent = now.what;
-    end.dataset.tip = isRunning(chat.id) ? 'Stop listening, and this reply' : 'Stop listening';
+    end.dataset.tip = isRunning(chat.id) ? `${ends}, and this reply` : ends;
   };
   for (const name of ['message', 'busy', 'live', 'progress']) on(name, (it) => (it && it.chatId ? it.chatId : it) === (currentChat() || {}).id && draw());
   on('chat', draw);
   draw();
   return { el };
 }
+
+/** Whose sound Meccha hears. */
+export const createListenLine = () => createBesideLine({ label: 'What Meccha listens to', sign: 'volume-2', says: 'Listening to', ends: 'Stop listening and watching', of: listeningOf });
+/** What it watches along. */
+export const createWatchLine = () => createBesideLine({ label: 'What Meccha watches', sign: 'eye', says: 'Watching', ends: 'Stop watching and listening', of: (chat) => watchingOf(chat) });

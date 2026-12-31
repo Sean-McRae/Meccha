@@ -16,7 +16,7 @@ import { draftKey, homeKey, moveDraft, readDraft, writeDraft } from './composer/
 import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
 import { createAsks } from './composer/ask-view.js';
-import { createControlLine, createElsewhereLine, createListenLine } from './composer/control-line.js';
+import { createControlLine, createElsewhereLine, createListenLine, createWatchLine } from './composer/control-line.js';
 import { controlOf } from './activity.js';
 import { countUse, knownCommands, loadCommands } from './composer/commands.js';
 import { installHelp } from './composer/help.js';
@@ -342,7 +342,7 @@ export function installComposer() {
   const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), here, h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
   const box = h('div.composer-box', line, editor.el, files.el, input, tools, listening.el);
   const hint = h('div.composer-hint', { role: 'status' });
-  $('composer').append(h('div.composer-above', talkSign(), createCameraLine().el, card.el, elsewhere.el, control.el, listen.el, asks.el, queue.el), box, hint);
+  $('composer').append(h('div.composer-above', talkSign(), createCameraLine().el, card.el, elsewhere.el, control.el, listen.el, createWatchLine().el, asks.el, queue.el), box, hint);
 
   installHelp((text) => fillComposer(text));
 
