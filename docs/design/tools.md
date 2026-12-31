@@ -442,9 +442,11 @@ the answer waits for that; the same picture is one file. An agent and its
 helpers share one row of numbers, so a number in a helper's report means the
 same picture to whoever reads it.
 
-- `keep` with `screenshot` and `shot` saves one under a name at once. `Mark`
-  does the same later, by number, and marks: `box`, `circle`, `arrow`,
-  `highlight`, `number`, `label`, `inset`, `cover`.
+- `keep` with `screenshot` and `shot` saves one under a name at once: the one
+  that was asked for, not the small desktop that goes along when something else
+  moved, and the answer names what it is of. `Mark` does the same later, by
+  number, and marks: `box`, `circle`, `arrow`, `highlight`, `number`, `label`,
+  `inset`, `cover`.
 - A place is said in the pixels of the picture **as the agent saw it**. The
   store knows that size, so it holds for a window that was made smaller, a part
   that was shown larger and a screen of any scaling. In a picture of our own the
@@ -457,6 +459,10 @@ same picture to whoever reads it.
   nothing stands. This is seen from the edges in the picture, so it holds on
   light ground and on dark, in a program and on a page. Where there is no such
   room a line joins the words and their place.
+- The line around a thing keeps off what stands beside it: between rows that are
+  close it is thinner, down to two points, and lies nearer.
+- The answer says of each mark which words it hides, or where something stands
+  under it when no words are known.
 - A control named by its words is marked as far as it is seen: a box to tick is
   often as wide as its row, and the ring goes round the box and its words.
 - Letters come from a font of the system. One that no font has is named, and

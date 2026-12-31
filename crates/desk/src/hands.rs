@@ -174,6 +174,13 @@ pub struct Reply {
     pub kept: Vec<Kept>,
 }
 
+impl Reply {
+    /// The picture the call was for, and not the desktop beside it.
+    pub fn asked(&self) -> Option<&Kept> {
+        self.kept.iter().rev().find(|k| !k.aside)
+    }
+}
+
 /// A picture as it was given out, every pixel of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kept {
@@ -185,6 +192,8 @@ pub struct Kept {
     pub of: String,
     /// What was read there then, and where it is in the seen picture.
     pub words: Vec<(String, Rect)>,
+    /// Nobody asked for it: the desktop beside the picture that was.
+    pub aside: bool,
 }
 
 /// The pixel of a picture that a step names: {"to":[10,20]},
@@ -3509,7 +3518,7 @@ impl Hands {
                 (l.name.clone(), Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1))
             });
             let words = words.collect();
-            s.kept.push(Kept { number: s.count, picture: whole.clone().unwrap_or_else(|| small.clone()), seen: (small.w, small.h), of, words });
+            s.kept.push(Kept { number: s.count, picture: whole.clone().unwrap_or_else(|| small.clone()), seen: (small.w, small.h), of, words, aside: false });
         }
         s.shots.push_back(Shot { number: s.count, picture: small.clone(), whole, frame: frame.clone(), at: Instant::now() });
         // Whoever looks often still means one of half a minute ago.
@@ -6200,6 +6209,23 @@ mod tests {
         // And it can be asked for later.
         let r = call(&mut h, json!({"action": "watch", "since": 20}));
         assert!(!r.error && r.text.contains("Mail") && r.shown.picture.is_some(), "{}", r.text);
+    }
+
+    // Something else moved meanwhile, and the desktop goes along: who saves
+    // the picture of a window does not get that one.
+    #[test]
+    fn the_desktop_beside_a_window_is_not_the_picture_that_was_asked_for() {
+        let (mut h, d) = watched();
+        d.0.borrow_mut().windows.retain(|w| w.program != "1Password");
+        call(&mut h, json!({"action": "state"}));
+        think(&mut h, 1_200);
+        d.0.borrow_mut().paint.push((Rect::new(1_420, 40, 80, 30), [255, 200, 0]));
+        think(&mut h, 2_500);
+        let r = call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        assert_eq!((r.beside.len(), r.kept.len()), (1, 2), "{}", r.text);
+        let k = r.asked().unwrap();
+        assert_eq!((k.of.as_str(), k.picture.w, k.picture.h), ("Writer \"Letter\"", 800, 600));
+        assert!(r.text.contains(&format!("Picture {} of w1", k.number)), "{}", r.text);
     }
 
     #[test]

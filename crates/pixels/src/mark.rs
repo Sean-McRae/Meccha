@@ -7,6 +7,8 @@
 //!   How thick they are, and how large the letters, goes by the picture.
 //! - What is written keeps clear of the places that are marked, and goes where
 //!   the picture is empty. Is that not right beside its place, a line joins them.
+//! - Where rows stand close together the line around one of them is thinner,
+//!   and lies between them.
 //! - Letters come from the fonts of the system. A letter that none has is
 //!   said, never drawn as an empty box.
 
@@ -159,6 +161,8 @@ impl Ground<'_> {
 
 struct Laid {
     mark: Mark,
+    /// How thick its line is.
+    pen: f32,
     color: [u8; 3],
     lies: Place,
     how: How,
@@ -210,10 +214,11 @@ impl Plan {
             }
             mark.at = ground.on(&mark.at);
             let usual = if m.kind == Kind::Highlight { YELLOW } else { RED };
-            Laid { color: m.color.unwrap_or(usual), lies: mark.at.within(&canvas), mark, how: How::Plain, words: None }
+            Laid { pen, color: m.color.unwrap_or(usual), lies: mark.at.within(&canvas), mark, how: How::Plain, words: None }
         }).collect();
         // What is written or shown larger keeps clear of every place that is meant.
         let mut taken: Vec<Place> = laid.iter().map(|l| l.lies).collect();
+        let places = taken.clone();
         for l in laid.iter_mut().filter(|l| l.mark.kind == Kind::Inset) {
             let (w, h, by) = enlarged_to(picture, &ground.of(&l.lies), l.mark.times, long, ground.times().0);
             let edge = pen * 0.8;
@@ -226,12 +231,23 @@ impl Plan {
             let mut near = l.lies;
             match l.mark.kind {
                 // The line lies around the thing, and in the picture.
-                Kind::Box => l.lies = at.grown(pen * 1.6).within(&canvas.grown(-pen)).grown(pen / 2.0),
+                Kind::Box => {
+                    let line;
+                    (line, l.pen) = round_it(&at, pen, &places, &ground);
+                    l.lies = line.within(&canvas.grown(-l.pen / 2.0)).grown(l.pen / 2.0);
+                }
                 Kind::Circle => {
-                    let r = ((at.w * 0.71 + pen).max(pen * 4.0), (at.h * 0.71 + pen).max(pen * 4.0));
                     let middle = at.middle();
-                    l.how = How::Circle { middle, r };
-                    l.lies = Place::new(middle.0 - r.0, middle.1 - r.1, 2.0 * r.0, 2.0 * r.1).grown(pen / 2.0);
+                    let r = |pen: f32| ((at.w * 0.71 + pen).max(pen * 4.0), (at.h * 0.71 + pen).max(pen * 4.0));
+                    // What it goes over, seen at points along it.
+                    let over = |pen: f32| (0..48).map(|n| {
+                        let (turn, r) = (n as f32 * std::f32::consts::TAU / 48.0, r(pen));
+                        ground.share(&Place::new(middle.0 + r.0 * turn.cos(), middle.1 + r.1 * turn.sin(), 0.0, 0.0).grown(whole_line(pen) / 2.0))
+                    }).sum::<f32>();
+                    let (_, thin) = THINNER.iter().map(|(share, cost)| (over((pen * share).max(THIN)) + cost, (pen * share).max(THIN))).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((0.0, pen));
+                    let r = r(thin);
+                    (l.how, l.pen) = (How::Circle { middle, r }, thin);
+                    l.lies = Place::new(middle.0 - r.0, middle.1 - r.1, 2.0 * r.0, 2.0 * r.1).grown(thin / 2.0);
                 }
                 Kind::Arrow => {
                     let (tail, tip) = arrow(&at, pen, &taken, &ground);
@@ -276,6 +292,15 @@ impl Plan {
         self.laid.iter().map(|l| l.lies).collect()
     }
 
+    /// The points of a picture that each one is drawn on.
+    pub fn over(&self, bare: &RgbImage) -> Vec<Vec<u32>> {
+        (0..self.laid.len()).map(|n| {
+            let mut with = bare.clone();
+            self.paint(&mut with, |m| m == n);
+            bare.as_raw().chunks_exact(3).zip(with.as_raw().chunks_exact(3)).enumerate().filter(|(_, (a, b))| a != b).map(|(at, _)| at as u32).collect()
+        }).collect()
+    }
+
     /// Draws those that are wanted, by their number. The picture has the size
     /// of the one they were laid out for.
     pub fn paint(&self, picture: &mut RgbImage, wanted: impl Fn(usize) -> bool) {
@@ -302,7 +327,7 @@ impl Plan {
         }
         for l in &some {
             match l.how {
-                How::Circle { middle: (cx, cy), r: (rx, ry) } => edged(picture, &l.lies.grown(pen / 2.0), pen, l.color, |x, y| ellipse(x - cx, y - cy, rx, ry).abs() - pen / 2.0),
+                How::Circle { middle: (cx, cy), r: (rx, ry) } => edged(picture, &l.lies.grown(l.pen / 2.0), l.pen, l.color, |x, y| ellipse(x - cx, y - cy, rx, ry).abs() - l.pen / 2.0),
                 How::Arrow { tail, tip } => edged(picture, &l.lies, pen, l.color, |x, y| pointer(x, y, tail, tip, pen * 1.2)),
                 How::Number { size } => {
                     let ((cx, cy), r) = (l.lies.middle(), l.lies.w / 2.0);
@@ -310,7 +335,7 @@ impl Plan {
                     let wide = self.letters.width(&l.mark.text, size);
                     self.letters.write(picture, &l.mark.text, cx - wide / 2.0, cy - size * 0.5, size, light_or_dark(l.color));
                 }
-                How::Plain if l.mark.kind == Kind::Box => outline(picture, &l.lies.grown(-pen / 2.0), pen, l.color),
+                How::Plain if l.mark.kind == Kind::Box => outline(picture, &l.lies.grown(-l.pen / 2.0), l.pen, l.color),
                 How::Plain | How::Inset { .. } => {}
             }
             let Some(words) = &l.words else { continue };
@@ -363,11 +388,66 @@ fn light_or_dark(ground: [u8; 3]) -> [u8; 3] {
     if brightness(ground) > 150.0 { DARK } else { WHITE }
 }
 
+/// A line that would cover what stands beside its place may be so thin: the
+/// share of the usual pen, and what that costs.
+const THINNER: [(f32, f32); 4] = [(1.0, 0.0), (0.75, 0.1), (0.55, 0.2), (0.4, 0.3)];
+/// No line is thinner than this.
+const THIN: f32 = 2.0;
+
+/// The light and the dark edge of a line.
+fn edges(pen: f32) -> (f32, f32) {
+    ((pen * 0.45).max(1.2), (pen * 0.2).max(0.8))
+}
+
+/// How thick a line is with both of its edges on both sides.
+fn whole_line(pen: f32) -> f32 {
+    let (light, dark) = edges(pen);
+    pen + 2.0 * (light + dark)
+}
+
+/// The line around a place, and how thick it is: a little outside of it, or
+/// nearer where something else stands there, but never over what is in it.
+fn round_it(at: &Place, pen: f32, places: &[Place], ground: &Ground) -> (Place, f32) {
+    let others: Vec<&Place> = places.iter().filter(|p| p.within(at).area() <= 0.0).collect();
+    // How far out one side lies, and what that costs.
+    let side = |pen: f32, long: f32, strip: &dyn Fn(f32) -> Place| {
+        let (usual, half) = (pen * 1.6, whole_line(pen) / 2.0);
+        let (mut best, mut out) = ((f32::MAX, usual), usual);
+        while out >= -long / 4.0 {
+            let strip = strip(out);
+            let on = ground.share(&strip) + others.iter().map(|p| p.within(&strip).area()).sum::<f32>() / strip.area().max(1.0);
+            let cost = on * 100.0 + (usual - out) / pen * 0.02;
+            if cost < best.0 - 1e-6 {
+                best = (cost, out);
+            }
+            // Here begins what is meant.
+            if out + half <= 0.0 && on > 0.003 {
+                break;
+            }
+            out -= 0.5;
+        }
+        best
+    };
+    let mut best = (f32::MAX, *at, pen);
+    for (share, cost) in THINNER {
+        let pen = (pen * share).max(THIN);
+        let (thick, half) = (whole_line(pen), whole_line(pen) / 2.0);
+        let top = side(pen, at.h, &|out| Place::new(at.x, at.y - out - half, at.w, thick));
+        let bottom = side(pen, at.h, &|out| Place::new(at.x, at.bottom() + out - half, at.w, thick));
+        let left = side(pen, at.w, &|out| Place::new(at.x - out - half, at.y, thick, at.h));
+        let right = side(pen, at.w, &|out| Place::new(at.right() + out - half, at.y, thick, at.h));
+        let cost = cost + top.0 + bottom.0 + left.0 + right.0;
+        if cost < best.0 - 1e-6 {
+            best = (cost, Place::new(at.x - left.1, at.y - top.1, at.w + left.1 + right.1, at.h + top.1 + bottom.1), pen);
+        }
+    }
+    (best.1, best.2)
+}
+
 /// A shape with its two edges. `far` tells how far a point is from it,
 /// negative inside.
 fn edged(picture: &mut RgbImage, around: &Place, pen: f32, color: [u8; 3], far: impl Fn(f32, f32) -> f32) {
-    let light = (pen * 0.45).max(1.2);
-    let dark = (pen * 0.2).max(0.8);
+    let (light, dark) = edges(pen);
     let (x0, y0, x1, y1) = pixels_of(&around.grown(pen + light + dark + 1.0), picture);
     for y in y0..y1 {
         for x in x0..x1 {
@@ -481,7 +561,7 @@ struct Spot {
 fn spot(w: f32, h: f32, near: &Place, taken: &[Place], ground: &Ground, gap: f32) -> Spot {
     let canvas = &ground.canvas;
     let mut all = Vec::new();
-    for gap in [gap, gap + h / 2.0, gap + h, gap + 2.0 * h] {
+    for gap in [gap, gap + h / 4.0, gap + h / 2.0, gap + h, gap + 2.0 * h] {
         for x in [near.x, near.middle().0 - w / 2.0, near.right() - w] {
             all.extend([(x, near.y - h - gap), (x, near.bottom() + gap)]);
         }
@@ -489,17 +569,18 @@ fn spot(w: f32, h: f32, near: &Place, taken: &[Place], ground: &Ground, gap: f32
             all.extend([(near.right() + gap, y), (near.x - w - gap, y)]);
         }
     }
+    let beside = all.len();
     for i in 0..=12 {
         for j in 0..=12 {
             all.push(((canvas.w - w) * i as f32 / 12.0, (canvas.h - h) * j as f32 / 12.0));
         }
     }
     let mut best = Spot { at: Place::default(), cost: f32::MAX, free: false };
-    for (x, y) in all {
+    for (n, (x, y)) in all.into_iter().enumerate() {
         let at = Place::new(x.min(canvas.w - w).max(0.0), y.min(canvas.h - h).max(0.0), w, h);
         let over: f32 = taken.iter().map(|t| t.within(&at).area() / t.area().min(at.area()).max(1.0)).sum();
         let on = ground.share(&at.grown(3.0));
-        let cost = over * 100.0 + on * 40.0 + near.away(&at) / canvas.w.max(canvas.h) * 3.0;
+        let cost = over * 100.0 + on * 40.0 + near.away(&at) / canvas.w.max(canvas.h) * 3.0 + if n < beside { 0.0 } else { 0.1 };
         // Of two that are as good the first one.
         if cost >= best.cost - 1e-4 {
             continue;
@@ -914,6 +995,29 @@ mod tests {
             plan.paint(&mut p, |_| true);
             let (x, y) = lies[0].middle();
             assert!(one != before && one != p && one.get_pixel(x as u32, y as u32) == p.get_pixel(x as u32, y as u32));
+        }
+    }
+
+    // A list of requests: what is around one row leaves the rows above and
+    // below to be read, also where two that are close are marked.
+    #[test]
+    fn a_line_around_a_row_lies_between_the_rows() {
+        for light in [true, false] {
+            let mut p = ground(1_000, 620, light);
+            let ink = if light { [40; 3] } else { [210; 3] };
+            for row in 0..12 {
+                for x in (9..280).step_by(7) {
+                    solid(&mut p, &Place::new(x as f32, (5 + row * 21) as f32, 2.0, 12.0), ink);
+                }
+            }
+            let before = p.clone();
+            let marks = [mark(Kind::Box, [0.0, 84.0, 290.0, 24.0], "The first"), mark(Kind::Box, [0.0, 126.0, 290.0, 24.0], "And this")];
+            draw(&mut p, &marks).unwrap();
+            for row in 0..12 {
+                let stands = (5 + row * 21..17 + row * 21).flat_map(|y| (9..280).step_by(7).map(move |x| (x as u32, y as u32)));
+                assert!(stands.into_iter().all(|(x, y)| p.get_pixel(x, y) == before.get_pixel(x, y)), "{light}: row {row}");
+            }
+            assert!(p.pixels().filter(|c| c.0 == RED).count() > 500, "{light}");
         }
     }
 

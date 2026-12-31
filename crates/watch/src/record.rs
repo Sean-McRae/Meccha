@@ -830,11 +830,7 @@ struct Laid {
 
 impl Laid {
     fn new(plan: Plan, bare: RgbImage) -> Laid {
-        let over = (0..plan.lies().len()).map(|n| {
-            let mut with = bare.clone();
-            plan.paint(&mut with, |m| m == n);
-            bare.as_raw().chunks_exact(3).zip(with.as_raw().chunks_exact(3)).enumerate().filter(|(_, (a, b))| a != b).map(|(at, _)| at as u32).collect()
-        }).collect();
+        let over = plan.over(&bare);
         Laid { plan, bare, over }
     }
 

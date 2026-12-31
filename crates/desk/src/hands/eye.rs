@@ -820,7 +820,7 @@ impl Hands {
         let s: &mut Session = self.session(session);
         s.count = super::next_number(session, s.count);
         if !private {
-            s.kept.push(super::Kept { number: s.count, picture: p, seen: (small.w, small.h), of: "the desktop, a while before".into(), words: Vec::new() });
+            s.kept.push(super::Kept { number: s.count, picture: p, seen: (small.w, small.h), of: "the desktop, a while before".into(), words: Vec::new(), aside: true });
         }
         let at = s.frames.len().saturating_sub(1);
         s.frames.insert(at, (s.count, frame.clone()));

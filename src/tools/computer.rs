@@ -867,8 +867,8 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     let mut out = ToolOutcome { output: reply.text.trim_end().to_string(), is_error: reply.error, image: None };
     let after = crate::kept::after(&ctx.session_id, (!hands::only_looks(&input)).then(|| hands::said(&input)));
-    let number = reply.kept.last().map(|k| k.number.to_string());
-    let last = number.is_some();
+    let number = reply.asked().map(|k| k.number.to_string());
+    let last = !reply.kept.is_empty();
     for k in reply.kept {
         let shown = crate::kept::Shown {
             name: k.number.to_string(),

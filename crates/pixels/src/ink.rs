@@ -43,6 +43,12 @@ impl Ink {
         at(right, bottom) + at(left, top) - at(left, bottom) - at(right, top)
     }
 
+    /// Whether something is at this point.
+    pub fn at(&self, x: u32, y: u32) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        self.count(x, y, x + 1, y + 1) > 0
+    }
+
     /// How much of a place has something on it: 0 is empty.
     pub fn share(&self, at: &Place) -> f32 {
         let (x, y, right, bottom) = whole(at);
