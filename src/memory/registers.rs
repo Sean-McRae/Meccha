@@ -779,12 +779,12 @@ pub fn merge_chosen(root: &Path, chosen: &dyn Fn(&Path) -> bool) -> MergeReport 
                         line
                     }
                     ClaimOutcome::Corroborated => {
-                        output = serde_json::json!({"kind": "claim", "key": key.trim(), "previous": previous});
+                        output = serde_json::json!({"kind": "claim", "key": key.trim(), "previous": previous, "again": true});
                         format!("claim {} corroborated", str_of(input, "key"))
                     }
                     ClaimOutcome::Repeated => format!("claim {}: already kept, and nothing new was seen", str_of(input, "key")),
                     _ => {
-                        output = serde_json::json!({"kind": "claim", "key": key.trim(), "previous": previous});
+                        output = serde_json::json!({"kind": "claim", "key": key.trim(), "ts": p.ts, "previous": previous});
                         format!("claim {}: {}", str_of(input, "key"), str_of(input, "value"))
                     }
                 })
@@ -804,7 +804,7 @@ pub fn merge_chosen(root: &Path, chosen: &dyn Fn(&Path) -> bool) -> MergeReport 
                     let _ = std::fs::rename(&path, done.join(name));
                     report.inputs.push(name.to_string_lossy().to_string());
                 }
-                report.outputs.push(output);
+                report.outputs.push(super::works::from(output, &p.by, &joined(&list_of(input, "evidence"), &list_of(input, "sources"))));
             }
             Err(err) => report.failed.push(format!("{}: {err:#}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())),
         }

@@ -360,6 +360,8 @@ pub struct OrgHooks {
     shift: AtomicBool,
     /// A caller's conversation at the moment it called Consult.
     forks: Mutex<HashMap<String, consult::Fork>>,
+    /// Agents that judge what others made.
+    alone: Mutex<std::collections::HashSet<String>>,
 }
 
 impl OrgHooks {
@@ -375,6 +377,15 @@ impl OrgHooks {
     }
     pub fn is_blind(&self, session: &str) -> bool {
         self.assignments.lock().unwrap().get(session).is_some_and(|a| a.blind)
+    }
+    /// `session` judges: it gets the claim, the place and the material, the
+    /// person's rules and words, and nothing that anybody concluded.
+    pub fn judge_alone(&self, session: &str) {
+        self.alone.lock().unwrap().insert(session.to_string());
+    }
+    /// Whether it does, or is blind anyway.
+    pub fn judges_alone(&self, session: &str) -> bool {
+        self.is_blind(session) || self.alone.lock().unwrap().contains(session)
     }
     pub fn set_scope(&self, session: &str, scope: Scope) {
         self.scopes.lock().unwrap().insert(session.to_string(), scope);

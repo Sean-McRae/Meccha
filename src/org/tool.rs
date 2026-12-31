@@ -240,6 +240,8 @@ pub fn promote_proposal(ctx: &ToolContext, org: &OrgState, proposal: &ledger::Pr
     let root = crate::memory::project_root(&super::worktree::main_root(&ctx.cwd).unwrap_or_else(|| ctx.cwd.clone()));
     let trust = entry.belief.trust;
     let ev: Vec<String> = entry.belief.evidence.iter().map(|e| e.label()).collect();
+    let refs = crate::memory::works::refs(&entry.belief.evidence);
+    let put = |kind: &str, what: Value| crate::memory::works::put(ctx, kind, entry.belief.text.clone(), &refs, trust, what);
     entry.mirror = match entry.kind.as_str() {
         "fact" => {
             let mut guard = ctx.state.mission.lock().unwrap();
@@ -261,11 +263,23 @@ pub fn promote_proposal(ctx: &ToolContext, org: &OrgState, proposal: &ledger::Pr
             if let Some(id) = as_entry {
                 id
             } else {
-                crate::memory::registers::question(&root, None, &entry.belief.text, state, &ev, &format!("org {} {}", org.id, entry.id), "steward", trust).map(|q| q.id).unwrap_or_default()
+                crate::memory::registers::question(&root, None, &entry.belief.text, state, &ev, &format!("org {} {}", org.id, entry.id), "steward", trust)
+                    .map(|q| {
+                        put("question", json!({"kind": "question", "id": q.id}));
+                        q.id
+                    })
+                    .unwrap_or_default()
             }
         }
         "rejected" => crate::brain::tool::note(ctx, "dead end", &entry.belief.text, "refuted", &s(input, "reason"), entry.belief.evidence.clone(), trust)
-            .unwrap_or_else(|| crate::memory::registers::dead_end(&root, &entry.belief.text, &s(input, "reason"), &ev, "steward", trust).map(|d| d.id).unwrap_or_default()),
+            .unwrap_or_else(|| {
+                let dead = crate::memory::registers::dead_end(&root, &entry.belief.text, &s(input, "reason"), &ev, "steward", trust);
+                dead.map(|d| {
+                    put("dead_end", json!({"kind": "dead_end", "id": d.id}));
+                    d.id
+                })
+                .unwrap_or_default()
+            }),
         "decision" => crate::memory::registers::decide(
             &root,
             crate::memory::registers::NewDecision {
@@ -283,6 +297,7 @@ pub fn promote_proposal(ctx: &ToolContext, org: &OrgState, proposal: &ledger::Pr
             },
         )
         .map(|d| {
+            put("decision", json!({"kind": "decision", "number": d.number}));
             crate::brain::tool::decided(ctx, d.number, &d.title, None, trust);
             d.rel
         })

@@ -4,6 +4,11 @@
 //! code map around them (about 1k tokens). The harness writes them, not the
 //! parent, so the parent's brief stays its own and the child starts from
 //! what the project already knows instead of rediscovering it.
+//!
+//! Two things are left out of the memory hits, for a claim heard twice from
+//! one mouth is taken for two: what this very work put down, for every
+//! helper (`works`), and all of them for one that judges, which gets the
+//! person's rules and words, the thing itself, and nothing concluded.
 
 use super::codemap;
 use super::search::{self, Corpus, Options};
@@ -63,10 +68,12 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 /// What memory holds that matches `text`, a line each, the best first.
-fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, limit: usize, wanted: impl Fn(&search::Doc) -> bool) -> Vec<String> {
+/// Nothing that is `own` stands for another entry that says the same.
+fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, limit: usize, own: &dyn Fn(&search::Doc) -> bool, wanted: impl Fn(&search::Doc) -> bool) -> Vec<String> {
     let corpus = Corpus::for_project(cwd, config_dir);
-    let (hits, _) = search::rank_corpus(&corpus, text, &Options { kinds: None, limit: limit * 4, window: Default::default() });
-    let best = hits.first().map(|h| h.score).unwrap_or(0.0);
+    let options = |limit: usize| Options { kinds: None, limit, window: Default::default() };
+    let best = search::rank_corpus(&corpus, text, &options(1)).0.first().map(|h| h.score).unwrap_or(0.0);
+    let (hits, _) = search::rank_where(&corpus, text, &options(limit * 4), &|doc| !own(doc), &|_| false);
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0;
     for hit in hits.iter().filter(|h| h.doc.trust == Trust::Trusted && h.score >= best * RELATIVE_FLOOR && wanted(&h.doc)).take(limit) {
@@ -87,7 +94,7 @@ fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, lim
 /// What loads anyway (`told`) is left out, and so is what no longer holds.
 fn earlier(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str) -> Vec<String> {
     let told: std::collections::HashSet<String> = super::view::told_shown(&super::own::written(cwd)[0]).1.into_iter().map(|key| format!("claim:{key}")).collect();
-    matching(cwd, config_dir, text, MEMORY_HITS, |doc| {
+    matching(cwd, config_dir, text, MEMORY_HITS, &|_| false, |doc| {
         let kept = doc.kind != "episode" || ["user ", "steer ", "decision ", "learning ", "lesson "].iter().any(|k| doc.text.starts_with(k));
         kept && !doc.superseded && !being_worked_on(doc, text) && !told.contains(&doc.id)
     })
@@ -115,7 +122,8 @@ pub fn for_side(cwd: &std::path::Path, config_dir: &std::path::Path, prompt: &st
 /// The pointer block for `brief`, or `None` when nothing relevant is known.
 /// Memory comes from the parent's project (`ctx`); the code map from the
 /// child's working directory (`code_cwd`, a worktree for isolated agents).
-pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> Option<String> {
+/// `alone`: the child judges, and is told nothing that others concluded.
+pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str, alone: bool) -> Option<String> {
     let mut sections: Vec<String> = Vec::new();
     let theirs = ctx.state.security.user_text();
     sections.extend(ctx.state.rules.for_helper());
@@ -132,12 +140,18 @@ pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> 
     let loaded = &ctx.runtime.loaded.memory;
     let mut told: Vec<String> = Vec::new();
     for root in [super::own::written(&ctx.cwd)[0].clone(), super::global_root(&ctx.config_dir)] {
-        told.extend(super::view::told_lines(&root).into_iter().filter(|line| !loaded.contains(line.trim_start_matches("- "))));
+        let lines = if alone { super::view::their_words(&root) } else { super::view::told_lines(&root) };
+        told.extend(lines.into_iter().filter(|line| !loaded.contains(line.trim_start_matches("- "))));
     }
     if !told.is_empty() {
         sections.push(format!("What the person asked to be remembered (keep to it where it bears on your task):\n{}", told.join("\n")));
     }
-    let lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, |doc| !being_worked_on(doc, &theirs) && !told.iter().any(|line| line.contains(doc.text.trim())));
+    let mut lines = Vec::new();
+    if !alone {
+        let work = super::works::of(ctx);
+        // What a helper proposed and nobody took is no memory yet.
+        lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, &|doc| doc.kind == "inbox" || work.own(doc), |doc| !being_worked_on(doc, &theirs) && !told.iter().any(|line| line.contains(doc.text.trim())));
+    }
     if !lines.is_empty() {
         sections.push(format!("Memory that matches the brief (MemorySearch for more; cite the ids):\n{}", lines.join("\n")));
     }
@@ -156,8 +170,8 @@ pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> 
 }
 
 /// The brief a fresh subagent receives: the parent's text, then pointers.
-pub fn brief_with_pointers(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> String {
-    match for_brief(ctx, code_cwd, brief) {
+pub fn brief_with_pointers(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str, alone: bool) -> String {
+    match for_brief(ctx, code_cwd, brief, alone) {
         Some(block) => format!("{brief}\n\n{block}"),
         None => brief.to_string(),
     }
@@ -178,32 +192,134 @@ mod tests {
         super::super::registers::dead_end(&root, "raising the pool size to 64", "postgres max_connections is 50 on staging", &[], "main", Trust::Trusted).unwrap();
         let ctx = crate::tools::tests::test_context(cwd);
         let brief = "Find why ConnectionPool runs out of connections under load; the pool size seems wrong.";
-        let block = for_brief(&ctx, cwd, brief).expect("pointers");
+        let block = for_brief(&ctx, cwd, brief, false).expect("pointers");
         assert!(block.starts_with(HEADING), "{block}");
         assert!(block.contains("[d1] dead end") && block.contains("max_connections"), "{block}");
         assert!(block.contains("src/pool.rs") && block.contains("ConnectionPool"), "{block}");
         assert!(block.len() < (MEMORY_CHARS + MAP_TOKENS * 4) + 400);
         // Nothing known about it: no block at all.
-        assert!(for_brief(&ctx, cwd, "Write a haiku about autumn").is_none());
+        assert!(for_brief(&ctx, cwd, "Write a haiku about autumn", false).is_none());
         // Of what the person asks right now a helper hears what touches its
         // part, as background, and not the whole request as a memory.
         let ask = "Please get the garden party ready with five helpers.\nAn invitation names the pond in the garden as the place to meet.\nThe cake recipe needs a shopping list.\nTell me when all is done.";
         ctx.state.security.note_user(ask);
         super::super::episodes::append(&ctx, super::super::episodes::Event::new("user", ask));
-        let block = for_brief(&ctx, cwd, "Write the invitations for the garden party into invite.txt").expect("pointers");
+        let block = for_brief(&ctx, cwd, "Write the invitations for the garden party into invite.txt", false).expect("pointers");
         assert!(block.contains("> An invitation names the pond in the garden as the place to meet.") && block.contains("background only"), "{block}");
         assert!(!block.contains("cake recipe") && !block.contains("Tell me when"), "{block}");
-        assert_eq!(brief_with_pointers(&ctx, cwd, "Write a haiku about autumn"), "Write a haiku about autumn");
+        assert_eq!(brief_with_pointers(&ctx, cwd, "Write a haiku about autumn", false), "Write a haiku about autumn");
         // What the person wants kept to, every helper hears, whatever its part.
         let wish = "Everything is written in French.";
         ctx.state.rules.hear(wish);
         ctx.state.rules.take(&crate::rules::Named { quotes: vec![wish.into()], answered: true, ..Default::default() }, 1, &[]);
-        assert!(for_brief(&ctx, cwd, "Bake a cake").unwrap().contains("> Everything is written in French."));
+        assert!(for_brief(&ctx, cwd, "Bake a cake", false).unwrap().contains("> Everything is written in French."));
         // So does what they had remembered since the chat began, in whatever
         // words the brief is.
         ctx.state.security.note_user("Remember that I always want metric units.");
         let claim = serde_json::json!({"action": "claim", "key": "units", "value": "always metric units", "from_user": true, "about": "person"});
         assert!(!crate::memory::tool::memory_tool(&ctx, &claim).is_error);
-        assert!(for_brief(&ctx, cwd, "Bake a cake").unwrap().contains("units: always metric units"));
+        assert!(for_brief(&ctx, cwd, "Bake a cake", false).unwrap().contains("units: always metric units"));
+    }
+
+    fn claim(ctx: &ToolContext, key: &str, value: &str, sources: &[&str]) {
+        let done = crate::memory::tool::memory_tool(ctx, &serde_json::json!({"action": "claim", "key": key, "value": value, "sources": sources}));
+        assert!(!done.is_error, "{}", done.output);
+    }
+
+    fn found(ctx: &ToolContext, query: &str) -> String {
+        crate::memory::tool::memory_search(ctx, &serde_json::json!({ "query": query })).output
+    }
+
+    fn helper(ctx: &ToolContext, id: &str) -> ToolContext {
+        let mut helper = ctx.clone();
+        (helper.depth, helper.session_id) = (1, id.into());
+        helper
+    }
+
+    #[test]
+    fn what_this_work_put_down_is_no_memory_for_its_helpers_and_is_found_as_what_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let root = super::super::project_root(cwd);
+        // An earlier work left this.
+        let old = super::super::registers::Claim { key: "pool.limit".into(), value: "a connection pool of 64 is safe under load".into(), by: "main".into(), ..Default::default() };
+        super::super::registers::claim(&root, old, false).unwrap();
+        // This one puts the same down in its own words, with a look behind
+        // it, and something else with none.
+        let ctx = crate::tools::tests::test_context(cwd);
+        ctx.state.memory.leads(&ctx.session_id);
+        let mut ran = super::super::episodes::Event::new("command", "$ cargo test pool\n1 failed");
+        ran.data = serde_json::json!({"exit": 101});
+        let ran = format!("ep:{}", super::super::episodes::append(&ctx, ran).unwrap());
+        claim(&ctx, "pool.size", "a connection pool of 64 is safe under load", &[&ran]);
+        claim(&ctx, "pool.timeout", "a connection pool timeout of 5 s is enough under load", &["it is obvious"]);
+        // And one of its helpers proposed something, which was taken.
+        let one = helper(&ctx, "test-session-sub-1");
+        claim(&one, "pool.driver", "the connection pool driver retries under load", &[]);
+        let waits = super::super::registers::proposal_id(&super::super::registers::pending(&root)[0].0);
+        let brief = "Find out whether the connection pool is safe under load.";
+        assert!(!for_brief(&ctx, cwd, brief, false).unwrap().contains("pool.driver"), "nobody took it yet");
+        let taken = crate::memory::tool::memory_tool(&ctx, &serde_json::json!({"action": "merge_inbox", "ids": [waits]}));
+        assert!(taken.output.contains("Merged 1"), "{}", taken.output);
+
+        // Nothing of it is handed to a helper as memory, and it hides nothing
+        // that was there before.
+        let block = for_brief(&ctx, cwd, brief, false).expect("the earlier entry");
+        assert!(block.contains("[claim:pool.limit]"), "{block}");
+        for own in ["pool.size", "pool.timeout", "pool.driver", "cargo test pool"] {
+            assert!(!block.contains(own), "{own}: {block}");
+        }
+        // Who searches finds it, with whose it is and what was run for it.
+        let two = helper(&ctx, "test-session-sub-2");
+        let seen = found(&two, "connection pool under load");
+        for part in [
+            "(put down in this work by the main agent; behind it: `cargo test pool` (exit 101) [".to_string() + &ran + "])",
+            "(put down in this work by the main agent; it names nothing that was run or looked at)".to_string(),
+            "(put down in this work by helper test-session-sub-1; it names nothing that was run or looked at)".to_string(),
+        ] {
+            assert!(seen.contains(&part), "{part}: {seen}");
+        }
+        let limit = seen.lines().find(|l| l.contains("[claim:pool.limit]")).unwrap_or_else(|| panic!("{seen}"));
+        assert!(!limit.contains("in this work"), "{limit}");
+        assert!(found(&one, "connection pool driver").contains("put down in this work by you"));
+        // For the next work it is memory like any other.
+        let mut later = crate::tools::tests::test_context(cwd);
+        later.session_id = "later".into();
+        let (block, seen) = (for_brief(&later, cwd, brief, false).unwrap(), found(&later, "connection pool under load"));
+        assert!(block.contains("[claim:pool.timeout]") && seen.contains("[claim:pool.timeout]") && !seen.contains("in this work"), "{block}\n{seen}");
+    }
+
+    #[tokio::test]
+    async fn who_judges_hears_the_person_and_nothing_that_was_concluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let root = super::super::project_root(cwd);
+        std::fs::write(cwd.join("pool.rs"), "pub struct ConnectionPool;\n").unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        let note = super::super::notes::stamp("---\nsources: [pool.rs]\n---\n# The connection pool is safe\n", None, cwd, Trust::Trusted, chrono::Utc::now());
+        std::fs::write(root.join("notes/pool.md"), note).unwrap();
+        super::super::registers::dead_end(&root, "a smaller connection pool", "it was slower under load", &[], "main", Trust::Trusted).unwrap();
+        let ctx = crate::tools::tests::test_context(cwd);
+        let wish = "The connection pool must never hold more than 50 connections.";
+        ctx.state.security.note_user(wish);
+        super::super::episodes::append(&ctx, super::super::episodes::Event::new("user", wish));
+        claim(&ctx, "pool.size", "a connection pool of 64 is safe under load", &[]);
+        let brief = "Is the ConnectionPool in pool.rs right for the connection load it must hold? The connection pool is claimed to be safe.";
+        let block = for_brief(&ctx, cwd, brief, true).expect("the person's word and the code");
+        assert!(block.contains(wish) && block.contains("pool.rs"), "{block}");
+        for concluded in ["Memory that matches", "pool.size", "slower under load", "notes/pool.md"] {
+            assert!(!block.contains(concluded), "{concluded}: {block}");
+        }
+        let judge = helper(&ctx, "test-session-sub-1");
+        ctx.state.org.judge_alone(&judge.session_id);
+        let seen = found(&judge, "connection pool");
+        assert!(seen.contains("never hold more than 50"), "{seen}");
+        assert!(!seen.contains("64 is safe") && !seen.contains("slower") && !seen.contains("is safe"), "{seen}");
+        let list = crate::memory::tool::memory_tool(&judge, &serde_json::json!({"action": "list"})).output;
+        let past = crate::memory::history::history_tool(&judge, &serde_json::json!({"action": "sessions"})).output;
+        assert!(list.contains("judge this for yourself") && past.contains("judge this for yourself"), "{list} {past}");
+        let read = |who: ToolContext| async move { crate::tools::execute_tool(&who, "Read", &serde_json::json!({"file_path": "pool.rs"})).await.output };
+        assert!(!read(judge).await.contains("notes/pool.md"));
+        assert!(read(helper(&ctx, "test-session-sub-2")).await.contains("notes/pool.md"), "a helper that works is told of the note");
     }
 }

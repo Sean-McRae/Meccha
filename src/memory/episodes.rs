@@ -194,6 +194,14 @@ pub fn session_clean(root: &Path, session: &str) -> bool {
     read_all(root).iter().rev().find(|e| e.session == session && e.kind == "command").is_some_and(|e| e.clean)
 }
 
+/// What `session` itself logged in the store at `root`, oldest first.
+pub fn of_session(root: &Path, session: &str) -> Vec<Event> {
+    let file = format!("{}.jsonl", safe_file_name(session));
+    let mut months: Vec<PathBuf> = episodes_dirs(root).iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flat_map(|dir| dir.flatten().map(|month| month.path())).collect();
+    months.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    months.iter().filter_map(|month| std::fs::read_to_string(month.join(&file)).ok()).flat_map(|text| text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect::<Vec<Event>>()).collect()
+}
+
 /// Every event in a store, oldest month first, in file order.
 pub fn read_all(root: &Path) -> Vec<Event> {
     let mut files: Vec<PathBuf> = episodes_dirs(root)

@@ -797,6 +797,10 @@ impl ToolContext {
         let mission = self.state.mission.lock().unwrap_or_else(|p| p.into_inner());
         mission.as_ref().filter(|m| m.is_live()).is_some_and(|m| self.runtime.unattended || m.ext.unattended)
     }
+    /// A helper that judges, and is told nothing that others concluded.
+    pub fn judges_alone(&self) -> bool {
+        self.depth > 0 && self.state.org.judges_alone(&self.session_id)
+    }
 }
 
 /// Bring a tool call's arguments in line with the tool's JSON Schema where
@@ -2662,6 +2666,7 @@ pub(crate) mod tests {
         let loaded = LoadedContext {
             settings: Default::default(),
             memory: String::new(),
+            theirs: String::new(),
             memory_files: vec![],
             skills: BTreeMap::new(),
             commands: BTreeMap::new(),

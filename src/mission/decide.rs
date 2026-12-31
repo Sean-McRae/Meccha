@@ -274,6 +274,8 @@ fn register(ctx: &ToolContext, q: &PendingQuestion, record: &DecisionRecord) -> 
         },
     )
     .map(|reg| {
+        let ran: Vec<String> = record.readout.iter().map(|row| format!("cmd:{row}")).collect();
+        crate::memory::works::put(ctx, "decision", format!("decision {:04}: {}", reg.number, record.decision), &ran, crate::evidence::Trust::Trusted, serde_json::json!({"kind": "decision", "number": reg.number}));
         crate::brain::tool::decided(ctx, reg.number, &format!("{} {}", record.question, record.decision), None, crate::evidence::Trust::Trusted);
         reg.rel
     })

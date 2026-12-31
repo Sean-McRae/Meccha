@@ -502,7 +502,7 @@ fn write(ctx: &ToolContext, path: &Path, ask: &Ask, by: &str, task: &str, proble
 // ── The action ──────────────────────────────────────────────────────────
 
 pub fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
-    if ctx.depth > 0 && ctx.state.org.is_blind(&ctx.session_id) {
+    if ctx.judges_alone() {
         return ToolOutcome::err("You judge without what the others found: no brain is shown to you.");
     }
     match act(ctx, input) {
@@ -1003,8 +1003,7 @@ pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
         let mission = ctx.state.mission.lock().unwrap();
         mission.as_ref().map(|m| (m.goal.clone(), m.facts.clone(), m.is_live())).unwrap_or_default()
     };
-    let blind = ctx.depth > 0 && ctx.state.org.is_blind(&ctx.session_id);
-    if blind {
+    if ctx.judges_alone() {
         return String::new();
     }
     let Some(brain) = facts::seen(ctx) else {

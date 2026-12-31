@@ -693,6 +693,13 @@ fn activation_of(doc: &Doc, now: chrono::DateTime<chrono::Utc>, usage: &mut Hash
 
 /// Rank the corpus for `query`.
 pub fn rank_corpus(corpus: &Corpus, query: &str, options: &Options<'_>) -> (Vec<Hit>, usize) {
+    rank_where(corpus, query, options, &|_| true, &|_| false)
+}
+
+/// [`rank_corpus`] over the documents that `keep` names: the others are not
+/// there, so that none of them stands for one that is. Nor do two that say
+/// the same where only one of them is `own`: they come from two places.
+pub fn rank_where(corpus: &Corpus, query: &str, options: &Options<'_>, keep: &dyn Fn(&Doc) -> bool, own: &dyn Fn(&Doc) -> bool) -> (Vec<Hit>, usize) {
     let mut files = indexed(corpus);
     if !corpus.mission.is_empty() {
         let mut own = Indexed::default();
@@ -714,7 +721,7 @@ pub fn rank_corpus(corpus: &Corpus, query: &str, options: &Options<'_>) -> (Vec<
     };
     // Looking back in time: superseded values are what is asked for.
     let lookback = !window.is_empty();
-    let eligible = |doc: &Doc| options.kinds.map(|k| k.contains(&doc.kind)).unwrap_or(true) && window.admits(doc);
+    let eligible = |doc: &Doc| options.kinds.map(|k| k.contains(&doc.kind)).unwrap_or(true) && window.admits(doc) && keep(doc);
     let (mut n, mut total_len) = (0usize, 0usize);
     for file in &files {
         for doc in &file.docs {
@@ -811,7 +818,7 @@ pub fn rank_corpus(corpus: &Corpus, query: &str, options: &Options<'_>) -> (Vec<
         // superseded record stays visible beside the one that replaced it.
         let duplicate = shingles.iter().zip(out.iter()).position(|(other, hit)| {
             let union = other.union(&mine).count();
-            hit.doc.kind == doc.kind && hit.doc.superseded == doc.superseded && union > 0 && other.intersection(&mine).count() as f64 / union as f64 >= DUPLICATE_SIMILARITY
+            hit.doc.kind == doc.kind && hit.doc.superseded == doc.superseded && union > 0 && other.intersection(&mine).count() as f64 / union as f64 >= DUPLICATE_SIMILARITY && own(&hit.doc) == own(doc)
         });
         match duplicate {
             Some(at) => out[at].similar.push(doc.id.clone()),
@@ -935,7 +942,13 @@ pub fn search(corpus: &Corpus, query: &str, kinds: Option<&[&str]>, limit: usize
 
 /// [`search`] with a time window.
 pub fn search_with(corpus: &Corpus, query: &str, options: &Options<'_>) -> String {
-    let (hits, total) = rank_corpus(corpus, query, options);
+    search_where(corpus, query, options, &|_| true, &|_| None)
+}
+
+/// [`search_with`] over the documents that `keep` names; `mark` says beside
+/// a result what the reader should know of where it comes from.
+pub fn search_where(corpus: &Corpus, query: &str, options: &Options<'_>, keep: &dyn Fn(&Doc) -> bool, mark: &dyn Fn(&Doc) -> Option<String>) -> String {
+    let (hits, total) = rank_where(corpus, query, options, keep, &|doc| mark(doc).is_some());
     if hits.is_empty() {
         return format!("No memory matches \"{}\" ({total} entries searched). Try other words, or a broader scope.", query.trim());
     }
@@ -957,7 +970,8 @@ pub fn search_with(corpus: &Corpus, query: &str, options: &Options<'_>) -> Strin
     let mut out = format!("{} {noun} for \"{}\" ({total} entries searched{window}; cite ids as evidence)\n", hits.len(), query.trim());
     for (i, hit) in hits.iter().enumerate() {
         let date = hit.doc.ts.get(..10).map(|d| format!(" {d}")).unwrap_or_default();
-        let flags = if hit.doc.flags.is_empty() { String::new() } else { format!(" {}", hit.doc.flags) };
+        let mut flags = if hit.doc.flags.is_empty() { String::new() } else { format!(" {}", hit.doc.flags) };
+        flags.extend(mark(&hit.doc).map(|mark| format!(" {mark}")));
         let similar = if hit.similar.is_empty() { String::new() } else { format!(" (+{} similar: {})", hit.similar.len(), hit.similar.join(", ")) };
         out.push_str(&format!("\n{}. [{}] {}{date}{flags} · score {:.2}{similar}\n", i + 1, hit.doc.id, hit.doc.kind.replace('_', " "), hit.score));
         if hit.doc.trust == Trust::Untrusted {

@@ -19,6 +19,12 @@ All notable changes to Meccha, newest first.
 - **See what the pictures take, and delete them**: in the app under Settings, Computer, in the terminal with `meccha sessions pictures`. The app says it once when they take more than 2 GB or your disk is nearly full.
 - **Delete a chat for good**, with its pictures: in its menu in the app, or with `meccha sessions delete`. You are told beforehand how much goes. A chat that is open anywhere, in the app or a terminal, is never deleted, also when nothing happens in it. Only you can do this: a command that Meccha itself runs is refused.
 
+### Agents that check each other
+- **Who checks is not told what the others think.** The agents that review a change, judge a result or audit a mission get your request, your rules and the thing itself, but no longer what Meccha had noted about it before. They find out for themselves.
+- **Agreement decides nothing any more.** When nobody answers a question and Meccha hears several advisers, it is no longer the answer most of them gave that leads. The same model makes the same mistake several times over. What was run or looked up decides; where nothing was, Meccha sees the different answers with their reasons and what they differ in.
+- **What Meccha noted a minute ago does not come back as knowledge.** A helper is no longer handed the notes of the very work it helps with as if they were older experience. When it searches it finds them, with who wrote them and what was run for them.
+- **Saying something twice makes it no surer.** The same note again counts only when something new was seen.
+
 ### Memory
 - **What long work learned is found from other folders.** What a brain learned (what has a source, what did not work, results and methods that hold) turns up in a search anywhere and is offered when your request is close to it. What the work was for and who it was about stay in its folder. Codes and passwords are shown only in the folder the brain was begun in, and "this stays in this folder" keeps all of it there.
 - **A code or a password is not written into the memory without a second thought.** When the model wants to keep one, it is asked once whether you wanted it remembered. It is also told not to keep what holds only for now, a maybe, or what somebody else wrote.
