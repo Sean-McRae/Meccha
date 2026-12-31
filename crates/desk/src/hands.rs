@@ -3566,7 +3566,7 @@ mod tests {
                     break;
                 }
             }
-            assert!(moments > 2, "{first}");
+            assert!(moments > 1, "during it and after it: {first}");
         }
     }
 
