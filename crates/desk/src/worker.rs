@@ -120,6 +120,20 @@ pub fn come_forward(backend: &Backend, session: &str, window: &Value) -> Result<
     rx.recv().map_err(|_| "the window could not be brought forward".to_string())?
 }
 
+/// The open windows; none when the desktop does not answer at once.
+pub fn windows(backend: &Backend) -> Vec<crate::Window> {
+    let (tx, rx) = sync_channel(1);
+    let sent = worker(backend).map(|w| {
+        w.send(Box::new(move |hands| {
+            let _ = tx.send(hands.desk().windows().unwrap_or_default());
+        }))
+    });
+    match sent {
+        Ok(Ok(())) => rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// Let go of everything and close every desktop: Meccha ends.
 pub fn close() {
     let all = OPEN.lock().unwrap_or_else(|p| p.into_inner()).take();

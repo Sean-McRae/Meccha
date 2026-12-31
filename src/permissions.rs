@@ -1287,6 +1287,10 @@ impl PermissionEngine {
     }
 
     fn session_allows(&self, tool: &str, input: &Value) -> bool {
+        // Others are heard in a call: no earlier yes counts for them.
+        if tool == "Computer" && crate::tools::listen::asks_each_time(input) {
+            return false;
+        }
         let grants = self.session_allowed.lock().unwrap();
         if grants.is_empty() {
             return false;
@@ -1844,6 +1848,9 @@ impl SessionGrant {
             // Meccha's own mouse and keyboard, in these programs; the person's
             // own are asked for by themselves.
             SessionGrant::Programs(programs) => {
+                if let Some(listening) = programs.first().and_then(|p| crate::tools::listen::grant(p)) {
+                    return format!("{listening} in this session");
+                }
                 let (own, there): (Vec<String>, Vec<String>) = programs.iter().cloned().partition(|p| p == meccha_desk::hands::MOUSE);
                 let there = (!there.is_empty()).then(|| format!("mouse and keyboard in {}", listed(&there)));
                 let own = (!own.is_empty()).then(|| format!("{} when you pause", meccha_desk::hands::MOUSE));
