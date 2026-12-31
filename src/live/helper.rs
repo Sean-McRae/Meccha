@@ -194,6 +194,11 @@ pub(crate) fn session(record: &SubagentRecord) -> (Value, Vec<u64>) {
     if let Some(facts) = value.as_object_mut() {
         facts.remove("session_dir");
         if !said.is_empty() {
+            // One that works once more was asked something before.
+            let (asked, ..) = crate::sessions::whole::asked_and_answered(&said);
+            if !asked.is_empty() {
+                facts.insert("prompt".into(), json!(asked));
+            }
             // The same once more, and shorter.
             facts.remove("entries");
             facts.remove("thinking");

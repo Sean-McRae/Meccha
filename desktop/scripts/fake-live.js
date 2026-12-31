@@ -192,6 +192,17 @@ function web(id, about) {
   return (state, fields = {}) => say({ ...line, state, ...fields });
 }
 
+const watched = new Set(); // helpers and background commands somebody looks at
+
+/** What a background command printed, whole lines, from `from` on. */
+function printed(task, from = task.told || 0) {
+  const all = task.out || '';
+  const end = task.status === 'running' ? all.lastIndexOf('\n') + 1 : all.length;
+  if (end <= from && task.status === 'running' && from) return;
+  say({ type: 'job', task_id: task.id, text: all.slice(from, end), from, to: end, size: end, status: task.status });
+  Object.defineProperty(task, 'told', { value: end, writable: true, configurable: true });
+}
+
 let allowed = Promise.resolve(); // the last helper to ask whether it may start
 const TOOLS = {
   async Read({ file_path: name }) {
@@ -243,50 +254,73 @@ const TOOLS = {
     if (no) throw new Error(no);
     if (input.run_in_background) {
       const task = { id: `bg_${tasks.size + 1}`, command: input.command, description: input.description || '', status: 'running', started_at: new Date().toISOString(), tail: [] };
-      const run = shell(input.command, { onLine: (out) => { task.tail = lastLines(out); state(); } });
+      const run = shell(input.command, { onLine: (out) => { task.tail = lastLines(out); task.out = out; if (watched.has(task.id)) printed(task); state(); } });
       Object.defineProperty(task, 'kill', { value: run.kill });
+      Object.defineProperty(task, 'out', { value: '', writable: true });
       tasks.set(task.id, task);
       state();
       run.done.then(({ code }) => {
         if (task.status === 'running') task.status = code === 0 ? 'completed' : 'failed';
+        if (watched.has(task.id)) printed(task);
         state();
       });
       return `Command started in the background.\nTask ID: ${task.id}`;
     }
     const run = shell(input.command, { onLine: (out) => say({ type: 'progress', tool_use_id: id, tail: lastLines(out) }) });
     turn.onStop(run.kill);
+    if (who && who.onStop) who.onStop(run.kill);
     const { code, out } = await run.done;
     const said = `${out.trim() || '(no output)'}\n\nExit code: ${code}`;
     if (code !== 0) throw new Error(said);
     return said;
   },
-  async Agent(input, id) {
+  async Agent(input, id, who) {
     // One question at a time: an "always" to the first is one to the next.
     allowed = allowed.then(() => mayI('Agent', input, id));
     const no = await allowed;
     if (no) throw new Error(no);
-    const agent = { id: `${session}-sub-${agents.size + 1}-${randomUUID().slice(0, 6)}`, parent_id: session, agent_type: input.subagent_type || 'general-purpose', description: input.description, model: options.model, status: 'running', started_at: new Date().toISOString() };
+    const agent = { id: `${session}-sub-${agents.size + 1}-${randomUUID().slice(0, 6)}`, parent_id: (who && who.agent_id) || session, agent_type: input.subagent_type || 'general-purpose', description: input.description, model: options.model, status: 'running', started_at: new Date().toISOString() };
     agents.set(agent.id, agent);
-    const tell = (kind, fields = {}) => say({ type: 'agent', id: agent.id, parent_id: session, kind, ...fields });
+    // Its own conversation, and what was said to it since its last step.
+    const talk = { messages: [{ role: 'user', content: [{ type: 'text', text: input.prompt }], said: input.prompt }], heard: [] };
+    Object.defineProperty(agent, 'talk', { value: talk });
+    const own = (role, content, more = {}) => {
+      const message = { role, content, ...more };
+      talk.messages.push(message);
+      if (watched.has(agent.id)) say({ type: 'helper', agent_id: agent.id, event: { type: role, message } });
+    };
+    const tell = (kind, fields = {}) => say({ type: 'agent', id: agent.id, parent_id: agent.parent_id, kind, ...fields });
     const doing = (what, fields = {}) => tell('activity', { agent_type: agent.agent_type, what, name: null, now: '', is_error: false, ...fields });
     const started = Date.now();
     tell('start', { agent_type: agent.agent_type, description: agent.description, model: agent.model });
     say({ type: 'system', subtype: 'subagent_state', agent_id: agent.id, session_id: session, state: 'running' });
     const results = [];
-    let steps = await model({ ask: input.prompt, results });
-    for (let use = steps.find((s) => s.tool); use && !turn.stopped; use = steps.find((s) => s.tool)) {
+    const kills = [];
+    let stopped = false;
+    Object.defineProperty(agent, 'stop', { value: () => { stopped = true; for (const kill of kills) kill(); } });
+    const over = () => stopped || turn.stopped;
+    const next = () => model({ ask: input.prompt, results, all: JSON.stringify(talk.messages) });
+    const blocks = () => steps.flatMap((s) => (s.think ? [{ type: 'thinking', thinking: s.think }] : s.text ? [{ type: 'text', text: s.text }] : []));
+    let steps = await next();
+    for (let use = steps.find((s) => s.tool); use && !over(); use = steps.find((s) => s.tool)) {
       doing('tool_start', { name: use.tool, now: use.input.description || '' });
-      results.push(await TOOLS[use.tool](use.input, `toolu_${randomUUID().slice(0, 8)}`, { agent: agent.agent_type, agent_id: agent.id }).catch((err) => err.message));
+      const step = `toolu_${randomUUID().slice(0, 8)}`;
+      own('assistant', [...blocks(), { type: 'tool_use', id: step, name: use.tool, input: use.input }]);
+      results.push(await TOOLS[use.tool](use.input, step, { agent: agent.agent_type, agent_id: agent.id, onStop: (kill) => kills.push(kill) }).catch((err) => err.message));
+      own('user', [{ type: 'tool_result', tool_use_id: step, content: results.at(-1) }], { said: '' });
+      for (const words of talk.heard.splice(0)) own('user', [{ type: 'text', text: words }], { said: words, steer: true });
       doing('tool_result', { name: use.tool, now: results.at(-1) });
-      steps = await model({ ask: input.prompt, results });
+      steps = over() ? [] : await next();
     }
     tell('activity', { tokens: 21 });
     doing('writing');
     const text = steps.map((s) => s.text || '').join('');
-    for (let i = 0; i < 10 && !turn.stopped; i += 1) await wait(60);
-    Object.assign(agent, { status: 'done', duration_ms: Date.now() - started, turns: 1, tool_calls: results.length, thinking: '', report: text, entries: [{ kind: 'text', text }] });
-    tell('end', { agent_type: agent.agent_type, description: agent.description, status: 'done', summary: text, duration_ms: agent.duration_ms, turns: 1, tool_calls: results.length });
+    if (steps.length) own('assistant', blocks());
+    for (let i = 0; i < 10 && !over(); i += 1) await wait(60);
+    Object.assign(agent, { status: stopped ? 'stopped' : 'done', duration_ms: Date.now() - started, turns: 1, tool_calls: results.length, thinking: '', report: text, entries: [{ kind: 'text', text }] });
+    tell('end', { agent_type: agent.agent_type, description: agent.description, status: agent.status, summary: text, duration_ms: agent.duration_ms, turns: 1, tool_calls: results.length });
     state();
+    if (stopped) throw new Error('The user stopped this helper.');
     return `${text}\n\n[agent_id: ${agent.id}]`;
   },
   async AskUserQuestion({ questions }, id) {
@@ -795,12 +829,31 @@ function hear(line) {
       state: () => stateNow(),
       models: () => [{ id: 'play-large' }, { id: 'play-small' }],
       agent: () => agents.get(msg.agent_id),
+      agents: () => [...agents.values()],
+      output: () => tasks.has(msg.task_id) && { text: tasks.get(msg.task_id).out.slice(0, msg.before), from: 0 },
     }[msg.what];
     say({ type: 'got', id: msg.id, what: msg.what, ...(value && value() ? { value: value() } : { error: `there is no helper ${msg.agent_id || ''}` }) });
+  } else if (msg.type === 'watch') {
+    const id = msg.agent_id || msg.task_id;
+    if (msg.on === false) return void watched.delete(id);
+    const agent = agents.get(msg.agent_id);
+    const task = tasks.get(msg.task_id);
+    if (agent || task) watched.add(id);
+    if (task) printed(task, 0);
+    else if (msg.task_id) say({ type: 'job', task_id: id, error: `there is no background command ${id}` });
+    else if (agent) say({ type: 'helper', agent_id: id, whole: { ...agent, prompt: agent.talk.messages[0].said, messages: agent.talk.messages } });
+    else say({ type: 'helper', agent_id: id, whole: null, error: `there is no helper ${id}` });
+  } else if (msg.type === 'tell') {
+    const agent = agents.get(msg.agent_id);
+    const works = agent && agent.status === 'running';
+    if (works) agent.talk.heard.push(msg.text);
+    say({ type: 'got', id: msg.id, what: 'tell', ...(works ? { value: true } : { error: 'This helper is done' }) });
   } else if (msg.type === 'show_window') {
     say({ type: 'got', id: msg.id, what: 'show_window', ...(msg.window === 7 ? { value: true } : { error: 'Meccha has not worked in this window' }) });
   } else if (msg.type === 'stop') {
     const task = tasks.get(msg.task_id);
+    const agent = agents.get(msg.task_id);
+    if (agent && agent.stop) agent.stop();
     if (task) {
       task.status = 'stopped';
       task.kill();

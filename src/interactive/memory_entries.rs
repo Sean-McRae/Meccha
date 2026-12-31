@@ -15,6 +15,8 @@ use anyhow::{bail, ensure, Context as _};
 pub(super) enum Back {
     Page(memory_page::Undo),
     Entries(Vec<Did>),
+    /// What was drawn together in the quiet.
+    Tidy(crate::memory::tidy::Done),
     Brain { path: PathBuf, entries: Vec<(Option<brain::Entry>, brain::Entry)>, links: Vec<brain::Link>, about: Option<brain::About> },
 }
 
@@ -76,6 +78,12 @@ fn into_prompt(agent: &mut Agent, old: Option<Lesson>, new: Option<Lesson>) {
 pub(super) fn remember(agent: &mut Agent, words: &str, everywhere: Option<bool>) -> Result<()> {
     let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
     ensure!(!words.is_empty(), "There is nothing to remember in that");
+    if let Some(known) = crate::memory::tidy::known(&agent.runtime.config_dir, &agent.runtime.cwd, &words) {
+        ensure!(everywhere == Some(true) && !known.everywhere, "That is remembered already: “{}”", short(&known.whole, 200));
+        let did = edit::run(&Place::of(&agent.runtime.config_dir, &agent.runtime.cwd), &known, &Act::Reach(true))?;
+        last(&agent.session_dir, Back::Entries(vec![did]));
+        return Ok(());
+    }
     let path = match everywhere {
         Some(true) => crate::memory::global_root(&agent.runtime.config_dir).join("notes/feedback.md"),
         _ => evolve::feedback_path(&agent.runtime.cwd),
@@ -207,6 +215,7 @@ fn changed(agent: &mut Agent, act: &str, rest: &str) -> Result<Said> {
     match act {
         "forget" if !tokens.is_empty() && tokens.iter().all(|t| is_id(t)) => each(tokens.iter().map(|id| with_id(&all, id)).collect::<Result<_>>()?, &|_| Act::Forget)?,
         "forget" => each(vec![with_words(&all, rest)?], &|_| Act::Forget)?,
+        "apart" => each(vec![with_id(&all, tokens.first().copied().unwrap_or(""))?], &|_| Act::Apart)?,
         "reach" | "move" => {
             let to = match tokens.last() {
                 Some(&"everywhere") => Some(true),
@@ -276,6 +285,7 @@ fn undo(agent: &mut Agent, color: bool) {
                 many => format!("Taken back: {} changes", many.len()),
             }
         }),
+        Back::Tidy(done) => done.entries.iter().rev().try_for_each(Did::back).and_then(|()| done.web.iter().try_for_each(|web| web.back())).map(|()| format!("Taken back: {}", done.said().unwrap_or_default())),
         Back::Brain { path, entries, links, about } => brain_back(&path, entries, links, about),
     };
     answer(done.map(|text| Said { text, ids: Vec::new(), back: false }), color);
@@ -310,6 +320,7 @@ fn read(agent: &mut Agent, rest: &str, color: bool) {
             "file": entry.file, "sources": entry.sources, "created": entry.created, "updated": entry.updated, "doubtful": entry.doubtful,
             "learned": entry.learned.as_ref().map(|l| json!({"session": l.session, "at": l.at, "event": l.event})),
             "before": entry.before.iter().map(|(text, at)| json!({"text": text, "at": at})).collect::<Vec<_>>(),
+            "drawn": entry.drawn.iter().map(|row| json!({"text": row.text, "at": row.created, "how": row.how, "sources": row.sources})).collect::<Vec<_>>(),
         }),
     );
 }
@@ -414,6 +425,33 @@ pub(super) async fn sort(agent: &mut Agent, color: bool) {
     page::data("memory_sort", json!({"ids": ids, "actions": [page::action("Let them hold everywhere", line)]}));
 }
 
+/// Go through what was put down twice now, without waiting for a quiet
+/// moment.
+pub(super) async fn tidy(agent: &mut Agent, color: bool) {
+    agent.state.review.pause().await;
+    agent.state.tidy.pause();
+    let (ctx, model) = (agent.tool_context(), agent.model.clone());
+    let Some(done) = with_live_row("Comparing what is remembered", crate::memory::tidy::now(&ctx, &model)).await else {
+        return out_note("Stopped · what was done so far stays", color);
+    };
+    let facts = json!({"same": done.same, "against": done.against, "rows": done.rows, "compared": done.compared});
+    match done.said() {
+        Some(said) => {
+            out_ok_hint(&said, BACK, color);
+            tidied(&ctx, done);
+        }
+        None => out_note("Nothing is there twice", color),
+    }
+    page::data("memory_tidy", facts);
+}
+
+/// `/memory undo` takes it back.
+pub(crate) fn tidied(ctx: &ToolContext, done: crate::memory::tidy::Done) {
+    if done.said().is_some() {
+        last(&ctx.session_dir, Back::Tidy(done));
+    }
+}
+
 // ── Brains, by hand ─────────────────────────────────────────────────────
 
 /// `/memory brain [<id> [act …]]`.
@@ -501,9 +539,13 @@ fn brain_changed(ctx: &ToolContext, known: &Brain, is_open: bool, act: &str, res
         let (a, b) = (known.entries[from].id.clone(), known.entries[to].id.clone());
         let (how, why) = three.split_once(':').map(|(h, w)| (h.trim(), w.trim())).unwrap_or((three, ""));
         let gone = act == "unlink";
-        let hows: Vec<String> = if gone && how.is_empty() { known.links.iter().filter(|l| !l.gone && l.from == a && l.to == b).map(|l| l.how.clone()).collect() } else { vec![brain::how(how)] };
+        let hows: Vec<String> = if gone && how.is_empty() { known.links.iter().filter(|l| !l.gone && known.ends(l) == Some((from, to))).map(|l| l.how.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect() } else { vec![brain::how(how)] };
         ensure!(gone || !how.is_empty(), "Say how they hang together, such as: rests on, supports, speaks against");
-        let before: Vec<brain::Link> = hows.iter().map(|how| known.links.iter().find(|l| l.from == a && l.to == b && l.how == *how).cloned().unwrap_or(brain::Link { from: a.clone(), how: how.clone(), to: b.clone(), gone: true, ..Default::default() })).collect();
+        let mut before: Vec<brain::Link> = hows.iter().map(|how| known.links.iter().find(|l| l.from == a && l.to == b && l.how == *how).cloned().unwrap_or(brain::Link { from: a.clone(), how: how.clone(), to: b.clone(), gone: true, ..Default::default() })).collect();
+        if gone {
+            // Also those that came with an entry that stands in one of them.
+            before.extend(known.links.iter().filter(|l| !l.gone && known.ends(l) == Some((from, to)) && !(l.from == a && l.to == b) && hows.contains(&l.how)).cloned());
+        }
         let why = if why.is_empty() && !gone { "linked by the person" } else { why };
         let (news, moved) = brain::change(&path, "you", |draft| Ok(hows.iter().filter(|how| draft.link(&a, how, &b, why, gone)).count()))?;
         ensure!(news > 0, if gone { "They are not linked like that" } else { "They are linked like that already" });
@@ -511,11 +553,34 @@ fn brain_changed(ctx: &ToolContext, known: &Brain, is_open: bool, act: &str, res
         let text = if gone { format!("{} and {} are no longer linked", quoted(from), quoted(to)) } else { format!("Linked: {} {} {}", quoted(from), brain::how(how), quoted(to)) };
         return Ok(Said::new(with_moved(text, &moved), vec![a, b]));
     }
+    if matches!(act, "same" | "apart") {
+        let known = &known;
+        let (ids, moved) = brain::change(&path, "you", |draft| {
+            if act == "same" {
+                let (a, b) = (place(one)?, place(two)?);
+                ensure!(a != b, "They are one entry already");
+                let (whole, part) = draft.make_one(a, b).map_err(|why| anyhow::anyhow!("They are not the same: {why}"))?;
+                return Ok(vec![part, whole]);
+            }
+            let i = known.at(&one.to_uppercase()).with_context(|| format!("There is no {one} in “{}”", known.about.name))?;
+            let of = if known.entries[i].gone { vec![i] } else { known.holds[i].clone() };
+            Ok(of.into_iter().map(|i| known.entries[i].id.clone()).filter(|id| draft.apart(id)).collect())
+        })?;
+        ensure!(!ids.is_empty(), "Nothing stands in it");
+        let before = |id: &String| known.at(id).map(|i| known.entries[i].clone());
+        let now = brain::load(&path).context("the brain is gone")?;
+        let part = if act == "same" { &ids[..1] } else { &ids[..] };
+        let entries = part.iter().filter_map(|id| Some((before(id), now.entries[now.at(id)?].clone()))).collect();
+        last(&ctx.session_dir, Back::Brain { path, entries, links: Vec::new(), about: None });
+        let text = if act == "same" { format!("One now: {} stands in {}", ids[0], ids[1]) } else { format!("By themselves again: {}", ids.join(", ")) };
+        return Ok(Said::new(with_moved(text, &moved), ids));
+    }
     let (new, text) = if act == "add" {
         ensure!(!rest.is_empty(), "It needs words");
         (brain::Entry { text: rest.to_string(), trust: crate::evidence::Trust::Trusted, ..Default::default() }, format!("Put down: “{}”", short(rest, 200)))
     } else {
-        let i = place(one)?;
+        // What stands in another is brought back by its own name.
+        let i = known.at(&one.to_uppercase()).filter(|_| act == "restore").map_or_else(|| place(one), Ok)?;
         let old = known.entries[i].clone();
         let words = rest.split_once(char::is_whitespace).map(|(_, w)| w.trim()).unwrap_or("");
         match act {
@@ -529,8 +594,8 @@ fn brain_changed(ctx: &ToolContext, known: &Brain, is_open: bool, act: &str, res
                 (brain::Entry { state: state.to_string(), why: why.to_string(), ..old }, format!("{} is {state} now", quoted(i)))
             }
             "strike" => (brain::Entry { gone: true, ..old }, format!("Struck {}", quoted(i))),
-            "restore" => (brain::Entry { gone: false, ..old }, format!("Brought back {}", quoted(i))),
-            _ => bail!("A brain knows: open, close, rename, add, read, change, state, strike, restore, link, unlink"),
+            "restore" => (brain::Entry { gone: false, into: String::new(), ..old }, format!("Brought back {}", quoted(i))),
+            _ => bail!("A brain knows: open, close, rename, add, read, change, state, strike, restore, link, unlink, same, apart"),
         }
     };
     let ((id, before, after), moved) = brain::change(&path, "you", |draft| {

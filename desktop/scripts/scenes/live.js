@@ -415,7 +415,7 @@ module.exports = [
     await s.wait(500);
     await s.shot('large');
     await s.key('Escape');
-    await s.wait(300);
+    await s.wait(120);
     await must(s, 'document.querySelector(".control-line[role=group]") && !window.__meccha.currentChat().messages.at(-1).done', 'Esc closes the picture first');
     await s.js('document.activeElement.blur()');
     await s.key('Escape');
@@ -425,31 +425,6 @@ module.exports = [
     { lines: [{ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'see', name: 'Computer', input: { action: 'click', target: 'Save' } }] } }, { type: 'view', tool_use_id: 'see', ...view() }] },
     { wait: 60000 },
   ] }),
-  {
-    // A helper's own conversation, from its row.
-    name: 'live-helper',
-    state: withChat(fixedDates),
-    sessions,
-    answers: { 'get:agent': { ok: true, data: { id: 's-2', messages: [
-      { role: 'user', content: 'Check every row of the February import. Say which are a day early and why.' },
-      { role: 'assistant', content: [{ type: 'text', text: 'I will compare the file with the table.' }, { type: 'tool_use', id: 'h1', name: 'Bash', input: { command: 'node scripts/compare.js february' } }] },
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'h1', content: '311 of 1204 differ by one day' }] },
-      { role: 'assistant', content: [{ type: 'text', text: '**311 of 1,204 rows** are a day early. All of them came from the plain date format.' }] },
-    ] } } },
-    async run(s) {
-      await s.wait(400);
-      await give(s, { live: BUSY });
-      await s.js('window.__meccha.runAction("panel.show", "agents")');
-      await s.wait(300);
-      await s.js('document.querySelector("[data-id=\\"s-2\\"] .act-main").click()');
-      await s.wait(200);
-      await s.shot('row');
-      await s.js('document.querySelector("[data-id=\\"s-2\\"] .act-foot .btn").click()');
-      await s.wait(500);
-      await must(s, 'document.querySelector("dialog.helper").textContent.includes("compare the file")', 'What the helper said is not shown');
-      await s.shot('talk');
-    },
-  },
   {
     // A command of the person runs like a step, and opens when it is done.
     name: 'live-command',

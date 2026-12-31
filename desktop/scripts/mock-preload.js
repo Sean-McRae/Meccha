@@ -10,7 +10,7 @@ const path = require('node:path');
 const ANSWERS = require('./mock-answers.js');
 
 const arg = (name) => (process.argv.find((a) => a.startsWith(`--${name}=`)) || '').slice(name.length + 3);
-const scene = JSON.parse(Buffer.from(arg('scene') || 'e30=', 'base64').toString('utf8'));
+const scene = arg('scene') ? JSON.parse(fs.readFileSync(arg('scene'), 'utf8')) : {};
 const platform = arg('mock-platform') || process.platform;
 const state = scene.state === undefined ? null : scene.state;
 
@@ -119,6 +119,7 @@ async function play(chat, message) {
   const denials = [];
   let error = null;
   let account = null;
+  let restsOn = null;
   let given = '';
   for (const step of script) {
     if (run.stopped) break;
@@ -162,6 +163,7 @@ async function play(chat, message) {
     if (step.stderr) fire('live:stderr', { chat, run: c.run, line: step.stderr });
     if (step.fail) error = step.fail;
     if (step.account) account = step.account;
+    if (step.rests_on) restsOn = step.rests_on;
     // What the person said meanwhile goes in between two steps.
     const steers = c.waiting.filter((m) => m.when !== 'next');
     if (steers.length && !run.stopped) {
@@ -172,7 +174,7 @@ async function play(chat, message) {
   }
   if (!chats.has(chat)) return; // closed meanwhile
   c.turn = null;
-  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials, ...(account ? { account } : {}) });
+  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials, ...(account ? { account } : {}), ...(restsOn ? { rests_on: restsOn } : {}) });
   const next = c.waiting.shift();
   if (next) {
     queue$(chat);
@@ -180,6 +182,7 @@ async function play(chat, message) {
   }
 }
 
+const watched = new Map(); // what somebody looks at
 const given = (name) => scene.answers && name in scene.answers;
 const COMMANDS = [
   { name: 'memory', description: 'What Meccha remembers here', kind: 'command' },
@@ -276,10 +279,44 @@ const live = {
     }
     return { ok: true };
   },
-  liveGet: async ({ chat, what }) => {
+  liveGet: async ({ chat, what, before }) => {
     if (given(`get:${what}`)) return later(scene.answers[`get:${what}`]);
-    const data = { commands: COMMANDS, models: [{ id: 'sonata-large' }, { id: 'sonata-mini' }], state: (chats.get(chat) || {}).state, agent: { prompt: 'Find every place that reads a date.', entries: [{ kind: 'tool', name: 'Grep', text: 'parseDate', input: { pattern: 'parseDate' } }, { kind: 'tool_result', name: 'Grep', text: 'src/dates.ts:12' }], report: 'Two places read dates.' } }[what];
+    if (what === 'output' && scene.earlier) return later({ ok: true, data: { text: scene.earlier.slice(0, before), from: 0, to: before, size: before } });
+    const data = { commands: COMMANDS, models: [{ id: 'sonata-large' }, { id: 'sonata-mini' }], state: (chats.get(chat) || {}).state }[what];
     return later(data ? { ok: true, data } : { ok: false, error: 'Nothing is running in this chat.' });
+  },
+  // A helper's session and a command's output, as the scene has them: all of
+  // it at first, and then what still comes.
+  liveWatch: async ({ chat, agent, task, on: wanted }) => {
+    const key = `${chat} ${agent || task}`;
+    watched.delete(key);
+    if (wanted === false) return { ok: true };
+    if (!chats.has(chat)) return { ok: false, error: 'Nothing is running in this chat.' };
+    const look = {};
+    watched.set(key, look);
+    const mine = () => watched.get(key) === look && chats.has(chat);
+    const { then = [], every = 400, ...first } = ((agent ? scene.helpers : scene.outputs) || {})[agent || task] || {};
+    (async () => {
+      await wait(60 / speed);
+      if (!mine()) return;
+      if (agent) say(chat, { type: 'helper', agent_id: agent, ...(first.messages ? { whole: first } : { whole: null, error: `there is no helper ${agent}` }) });
+      else {
+        const { text = '', from = 0, status = 'running' } = first;
+        say(chat, { type: 'job', task_id: task, text, from, to: from + text.length, size: from + text.length, status });
+      }
+      let to = (first.from || 0) + (first.text || '').length;
+      for (const next of then) {
+        await wait((next.wait ?? every) / speed);
+        if (!mine()) return;
+        if (agent) say(chat, { type: 'helper', agent_id: agent, event: next.event || next });
+        else say(chat, { type: 'job', task_id: task, text: next.text, from: to, to: (to += next.text.length), size: to, status: next.status || 'running' });
+      }
+    })();
+    return { ok: true };
+  },
+  liveTell: async ({ chat, agent, text }) => {
+    setTimeout(() => say(chat, { type: 'helper', agent_id: agent, event: { type: 'user', message: { role: 'user', content: [{ type: 'text', text }], said: text, steer: true } } }), (scene.reads || 900) / speed);
+    return { ok: true };
   },
   liveShowWindow: answer('liveShowWindow', { ok: true }),
   liveStopTask: async ({ chat, id }) => {

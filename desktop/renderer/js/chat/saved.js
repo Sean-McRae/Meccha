@@ -42,10 +42,11 @@ function wordsOf(raw, content) {
  * Messages of the window from a session, or a helper's record, of the CLI.
  * The program keeps one message for each model call; one reply here is all of
  * them up to the next thing the person said. One that did not end is
- * `stopped`, also when nothing of it was written yet.
+ * `stopped`, also when nothing of it was written yet. `runs`: it goes on, and
+ * a step without its result is still at it.
  */
-export function messagesFromCli(detail) {
-  if (detail && Array.isArray(detail.entries)) return messagesOfHelper(detail);
+export function messagesFromCli(detail, { runs = false } = {}) {
+  if (detail && !detail.messages && Array.isArray(detail.entries)) return messagesOfHelper(detail);
   const out = [];
   const model = (detail && detail.meta && detail.meta.model) || null;
   const tools = new Map();
@@ -101,7 +102,7 @@ export function messagesFromCli(detail) {
           if (text) blocks.push({ type: 'text', text });
         } else if (c.type === 'thinking' && c.thinking) blocks.push({ type: 'thinking', text: c.thinking });
         else if (c.type === 'tool_use') {
-          const tool = { ...toolBlock(c, 'ok'), startedAt: null };
+          const tool = { ...toolBlock(c, runs ? 'running' : 'ok'), startedAt: null };
           tools.set(tool.id, tool);
           blocks.push(tool);
         }
@@ -110,11 +111,17 @@ export function messagesFromCli(detail) {
       const msg = reply(at);
       msg.blocks.push(...blocks);
       msg.stopped = cut;
+      if (Array.isArray(raw.rests_on) && raw.rests_on.length) msg.restsOn = raw.rests_on;
       if (at) msg.endedAt = at;
       open = cut;
     }
   }
-  if (open) reply().stopped = true;
+  if (!runs) {
+    if (open) reply().stopped = true;
+    return out;
+  }
+  const last = out[out.length - 1];
+  for (const tool of tools.values()) if (tool.status === 'running' && !(last.blocks || []).includes(tool)) tool.status = 'stopped';
   return out;
 }
 

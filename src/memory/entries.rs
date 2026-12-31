@@ -8,6 +8,7 @@
 
 use super::{content_hash, credit, episodes, kind_of_rel, methods, notes, own, registers, usage, Kind, Scope, Status, Trust};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -63,6 +64,43 @@ pub struct Entry {
     pub sources: Vec<String>,
     /// It came with its folder, so it is not this person's to move about.
     pub carried: bool,
+    /// What was said in other words, or earlier, and stands in it now.
+    pub drawn: Vec<Drawn>,
+}
+
+/// Kept in this file of the store (one JSON object a line).
+pub const DRAWN: &str = "drawn.jsonl";
+
+/// An entry that went into another: all that is needed to have it back.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Drawn {
+    pub at: String,
+    /// `same`: said in other words. `earlier`: the person said it otherwise
+    /// since. `against`: it still stands, and the two disagree.
+    pub how: String,
+    /// The name of the one it went into.
+    pub into: String,
+    pub kind: String,
+    pub name: String,
+    pub text: String,
+    #[serde(default)]
+    pub about: String,
+    #[serde(default)]
+    pub created: String,
+    #[serde(default)]
+    pub trust: String,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// The file it stood in, and how it stood there.
+    #[serde(default)]
+    pub file: PathBuf,
+    #[serde(default)]
+    pub raw: String,
+}
+
+pub fn drawn(store: &Path) -> Vec<Drawn> {
+    let text = std::fs::read_to_string(own::books(store).join(DRAWN)).unwrap_or_default();
+    text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
 }
 
 impl Entry {
@@ -738,6 +776,11 @@ pub fn collect(config_dir: &Path, folders: &[Folder]) -> Vec<Entry> {
                 }
             }
             suspicion(&mut entries);
+            for row in drawn(root) {
+                if let Some(entry) = entries.iter_mut().find(|e| e.name == row.into) {
+                    entry.drawn.push(row);
+                }
+            }
             out.append(&mut entries);
         }
         if let Some(path) = &folder.path {
@@ -745,6 +788,7 @@ pub fn collect(config_dir: &Path, folders: &[Folder]) -> Vec<Entry> {
         }
     }
     said_twice(&mut out);
+    disagree(&mut out);
     out
 }
 
@@ -844,6 +888,26 @@ fn said_twice(entries: &mut [Entry]) {
         if entries[old].doubtful.is_empty() {
             entries[old].doubtful = format!("said differently since: “{}”", short(&entries[new].text, 80));
         }
+    }
+}
+
+/// Two that stand and cannot both be true say so of each other.
+fn disagree(entries: &mut [Entry]) {
+    let mut pairs = Vec::new();
+    for i in 0..entries.len() {
+        let (rows, kept): (Vec<Drawn>, Vec<Drawn>) = std::mem::take(&mut entries[i].drawn).into_iter().partition(|row| row.how == "against");
+        entries[i].drawn = kept;
+        // Forgotten or said anew since: then nothing is left to settle.
+        pairs.extend(rows.iter().filter_map(|row| entries.iter().position(|e| e.name == row.name && e.whole == row.text)).map(|j| (i, j)));
+    }
+    for (a, b) in pairs {
+        for (one, other) in [(a, b), (b, a)] {
+            if entries[one].doubtful.is_empty() {
+                entries[one].doubtful = format!("it disagrees with “{}”", short(&entries[other].text, 80));
+            }
+        }
+        let id = format!("#{}", entries[b].id);
+        entries[a].refs.push(("contradicts", id));
     }
 }
 
