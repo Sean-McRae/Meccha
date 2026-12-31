@@ -349,7 +349,7 @@ export function stage({ onpick, onhover, label }) {
   /** The camera, as the card takes it. */
   const lensNow = () => ({ turn: [Math.cos(cam.yaw), Math.sin(cam.yaw), Math.cos(cam.pitch), Math.sin(cam.pitch)], mid: [cam.x, cam.y, cam.z], lens: [sizeFor(model.nodes.length), cam.zoom * dpr, Math.min(1.6, cam.zoom + 0.35)], centre: [width / 2, (height - FOOT * dpr) / 2] });
   let groupIndex = new Uint8Array(0);
-  const homes = new Map(); // where each lobe's name stood
+  const homes = new Map(); // where each lobe's name stood, at a zoom of 1
   let grain = 1; // of many, each is drawn smaller
   let heavy = []; // the weightiest first, for the names
 
@@ -384,14 +384,21 @@ export function stage({ onpick, onhover, label }) {
       const k = n.at * 4, r = screen[k + 2] * 0.85;
       mark(screen[k] - r, screen[k + 1] - r, screen[k] + r, screen[k + 1] + r, 1);
     }
+    // Half as wide as the brain stands there at this height: about an oval, seen from this side.
+    const reach = sizeFor(model.nodes.length) * cam.zoom * dpr;
+    const [middleX, middleY] = [width / 2 - cam.x * cam.zoom * dpr, (height - FOOT * dpr) / 2];
+    const inBrain = (x, y, w) => {
+      const half = reach * Math.hypot(1.14 * Math.cos(cam.yaw), 0.86 * Math.sin(cam.yaw)) * Math.sqrt(Math.max(0, 1 - ((y - middleY) / (reach * 0.95)) ** 2));
+      return x >= middleX - half && x + w <= middleX + half;
+    };
     /** Put `words` at the first of `tries` that is free, or with `must` at the least covered. */
-    const put = (words, font, size, color, alpha, tries, must) => {
+    const put = (words, font, size, color, alpha, tries, must, within) => {
       text.font = font;
       const w = text.measureText(words).width;
       const [px, py] = [5 * dpr, size * 0.75];
       let best = null;
       for (const [x, y] of tries(w)) {
-        if (x < px || x + w > width - px || y < py || y > height - py) continue;
+        if (x < px || x + w > width - px || y < py || y > height - py || within && !inBrain(x, y, w)) continue;
         const on = covered(x - px, y - py, x + w + px, y + py);
         if (on < (must ? 1000 : 1) && (!best || on < best.on)) best = { x, y, on };
         if (best && !best.on) break;
@@ -415,14 +422,18 @@ export function stage({ onpick, onhover, label }) {
       const out = [];
       for (const more of [0, 14 * dpr, 30 * dpr]) {
         const r = screen[k + 2] + far + more;
-        out.push([x + r, y], [x - r - w, y], [x - w / 2, y + r + small * 0.6], [x - w / 2, y - r - small * 0.6], [x + r * 0.7, y + r * 0.8], [x + r * 0.7, y - r * 0.8], [x - r * 0.7 - w, y + r * 0.8], [x - r * 0.7 - w, y - r * 0.8]);
+        const at = [];
+        at.push([x + r, y], [x - r - w, y], [x - w / 2, y + r + small * 0.6], [x - w / 2, y - r - small * 0.6], [x + r * 0.7, y + r * 0.8], [x + r * 0.7, y - r * 0.8], [x - r * 0.7 - w, y + r * 0.8], [x - r * 0.7 - w, y - r * 0.8]);
+        // In the brain toward the middle first, so that no name covers its edge.
+        if (kind === 'brain' && !model.rings) at.sort((a, b) => Math.abs(a[0] + w / 2 - width / 2) - Math.abs(b[0] + w / 2 - width / 2));
+        out.push(...at);
       }
       return out;
     };
     const name = (n, most, must = false) => {
       const strong = n === chosen || n === hover || n.group === 'goal';
       const words = [nameOf(n, most), mergedFrom(n)].filter(Boolean).join(', ');
-      return !!words && put(words, `${strong ? 600 : 450} ${small}px ${theme.font}`, small, strong ? theme.text : theme.quiet, Math.min(1, vis[n.at] + 0.1), beside(n, (n === chosen ? 13 : 8) * dpr), must);
+      return !!words && put(words, `${strong ? 600 : 450} ${small}px ${theme.font}`, small, strong ? theme.text : theme.quiet, Math.min(1, vis[n.at] + 0.1), beside(n, (n === chosen ? 13 : 8) * dpr), must, !must && few && kind === 'brain' && !model.rings);
     };
     // The goal in full, over the middle of everything.
     const goal = model.rings && model.byId.get('goal');
@@ -469,23 +480,29 @@ export function stage({ onpick, onhover, label }) {
           if (kind === 'brain') {
             // From the middle of its lobe to the nearest free place, outward rather than inward.
             const [gx, gy] = [middle, b[6] / b[4]];
-            const home = homes.get(g.label);
             // Where it stood in the last picture, as long as that is free: a name must not jump about.
-            if (home) out.push([gx + home[0], gy + home[1]]);
+            // Only a place that is much nearer is better.
+            let home = homes.get(g.label);
+            const far = home ? Math.hypot((home[0] + w / 2 / cam.zoom) * cam.zoom, home[1] * cam.zoom) : 0;
+            const stay = () => { out.push([gx + home[0] * cam.zoom, gy + home[1] * cam.zoom]); home = null; };
             center = [gx, gy];
+            // Of a few stones the name may stand on the inner side too, rather than far off.
+            const sides = b[4] <= 3 ? [0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.7, -1.7, 2.4, -2.4, 3.1] : [0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.7, -1.7];
             const out0 = Math.atan2(gy - (height - FOOT * dpr) / 2, gx - width / 2);
-            for (let more = 10; more < 460; more += 12) for (const side of [0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.7, -1.7]) {
+            for (let more = 10; more < 460; more += 12) for (const side of sides) {
+              if (home && (more + 60) * dpr > far) stay();
               const [ux, uy] = [Math.cos(out0 + side), Math.sin(out0 + side)];
               const reach = more * (1 - Math.abs(side) * 0.12) * dpr;
               out.push([gx + ux * reach - w * (0.5 - ux * 0.5), gy + uy * reach]);
             }
+            if (home) stay();
             return out;
           }
           for (const more of [16, 30, 2, -14, -40, -80]) for (const side of [0, -0.3, 0.3]) out.push([middle - w / 2 + side * w, b[1] - more * dpr], [middle - w / 2 + side * w, b[3] + more * dpr]);
           out.push([middle - w / 2, (b[1] + b[3]) / 2]);
           return out;
         }, true);
-        if (center && stands) homes.set(g.label, [stands.x - center[0], stands.y - center[1]]);
+        if (center && stands) homes.set(g.label, [(stands.x - center[0]) / cam.zoom, (stands.y - center[1]) / cam.zoom]);
       });
     }
     const byWeight = (list) => list.filter((n) => n !== goal && n !== chosen && n !== hover && want[n.at] > 0.3 && inside(n)).sort((a, b) => screen[b.at * 4 + 2] - screen[a.at * 4 + 2]);

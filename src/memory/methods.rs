@@ -250,7 +250,7 @@ pub fn find(root: &Path, request: &str) -> Option<Method> {
 
 /// The block a request carries.
 pub fn block(method: &Method) -> String {
-    let mut out = format!("Similar work was done here before, and a real check proved it. Reuse what fits this request, leave what does not, and check your own result all the same.\nThe request then: {}\n", method.request);
+    let mut out = format!("Similar work was done here before, and a real check proved it. Reuse what fits this request, leave what does not, and check your own result all the same.\nThe request then: {}\n", super::codes::without(&method.request));
     for (i, step) in method.steps.iter().enumerate() {
         out.push_str(&format!("{}. {step}\n", i + 1));
     }

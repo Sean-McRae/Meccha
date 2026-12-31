@@ -3,6 +3,7 @@ import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
 import { openDialog, confirmDialog } from '../ui/dialog.js';
+import { runAction } from '../actions.js';
 import { section, uid } from './kit.js';
 import { runLine, facts } from './session.js';
 import { factRow, factList, fold, nothing, place, trouble, words } from './facts.js';
@@ -120,8 +121,8 @@ export default {
       const list = offered.map((a) => {
         if (a.label === 'Read') return { label: 'Read', icon: ICONS.Read, run: () => read(item) };
         if (/^\/memory adopt /.test(a.line)) return { label: 'Take it up', icon: 'check', run: () => takeUp(item, a.line) };
-        const done = a.label === 'Forget' ? `Forgot “${short(item.text)}”` : /\/memory move /.test(a.line) ? (a.label === 'Everywhere' ? 'Now it holds in every folder' : 'Now it holds in this folder only') : '';
-        const move = /\/memory move /.test(a.line);
+        const done = a.label === 'Forget' ? `Forgot “${short(item.text)}”` : /\/memory (move|reach) /.test(a.line) ? (a.label === 'Everywhere' ? 'Now it holds in every folder' : 'Now it holds in this folder only') : '';
+        const move = /\/memory (move|reach) /.test(a.line);
         return { label: move ? (a.label === 'Everywhere' ? 'Use in every folder' : 'Use in this folder only') : a.label, icon: ICONS[a.label] || (move ? ICONS.move : undefined), danger: a.label === 'Forget', run: () => act(a.line, done) };
       });
       if (item.change) list.splice(1, 0, { label: 'Change', icon: 'pencil', run: () => change(item) });
@@ -200,7 +201,7 @@ export default {
     list.read();
     return [
       h('p.set-lead', 'What Meccha keeps from one chat to the next: what you asked it to remember, and what it learned while working. It stays on this computer.'),
-      h('div.cap-folder', icon('folder', 14), folder),
+      h('div.cap-folder', icon('folder', 14), folder, h('button.btn.sm', { type: 'button', onclick: () => { ctx.close(); runAction('memory.open', {}); } }, icon('brain', 14), 'See it as a picture')),
       h('div.with-act', { dataset: { setting: 'add' } }, lesson, keep),
       h('div.search-box.known-search', { dataset: { setting: 'search' } }, icon('search', 14), search),
       more,

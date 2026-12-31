@@ -94,7 +94,7 @@ fn node(entry: &Entry) -> Value {
         put(&mut out, "learned", json!({"session": learned.session, "at": learned.at, "event": learned.event}));
     }
     put(&mut out, "before", entry.before.iter().map(|(text, at)| json!({"text": entries::short(text, 200), "at": at})).collect::<Vec<_>>());
-    put(&mut out, "drawn", entry.drawn.iter().map(|row| json!({"text": entries::short(&row.text, 320), "at": row.created, "how": row.how, "seen_in": row.sources})).collect::<Vec<_>>());
+    put(&mut out, "drawn", entry.drawn.iter().map(|row| json!({"text": entries::short(&row.text, 320), "at": row.created, "how": row.how, "on": row.at, "seen_in": row.sources})).collect::<Vec<_>>());
     let mut can = Vec::new();
     if !entry.drawn.is_empty() {
         can.push("apart");

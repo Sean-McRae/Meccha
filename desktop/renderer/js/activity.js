@@ -443,6 +443,7 @@ export function commandsOf(calls) {
     const bg = (/\bbg_\d+\b/.exec(result) || [])[0];
     if (bg && call.status === 'ok' && (input.run_in_background || /still running/i.test(result))) {
       cmd.status = 'background';
+      cmd.job = bg;
       background.set(bg, cmd);
     }
     commands.push(cmd);
@@ -698,6 +699,9 @@ export function tasksOf(live) {
   });
   return tasks.sort((a, b) => (b.status === 'running') - (a.status === 'running') || b.at - a.at);
 }
+
+/** The commands that do not stand among the background ones already. A later program gives the same ids anew, so the command counts too. */
+export const notInBackground = (commands, tasks) => commands.filter((c) => !tasks.some((t) => t.id === c.job && t.code.trim() === c.code));
 
 /** How many helpers and background commands are at work. */
 export const atWork = (live) => ({

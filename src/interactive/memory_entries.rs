@@ -332,7 +332,7 @@ fn out_memory(text: &str, color: bool) {
 // ── This chat's memory ──────────────────────────────────────────────────
 
 /// What only this chat knows: kind, id, text, when.
-fn chat_items(agent: &Agent) -> Vec<(&'static str, String, String, String)> {
+pub(super) fn chat_items(agent: &Agent) -> Vec<(&'static str, String, String, String)> {
     let mut out: Vec<(&'static str, String, String)> = agent.state.rules.all().into_iter().map(|r| ("rule", r.text, r.since)).collect();
     if let Some(mission) = agent.state.mission.lock().unwrap().as_ref() {
         let holds = |f: &&crate::evidence::Belief| f.status != crate::evidence::BeliefStatus::Superseded;
@@ -434,7 +434,7 @@ pub(super) async fn tidy(agent: &mut Agent, color: bool) {
     let Some(done) = with_live_row("Comparing what is remembered", crate::memory::tidy::now(&ctx, &model)).await else {
         return out_note("Stopped · what was done so far stays", color);
     };
-    let facts = json!({"same": done.same, "against": done.against, "rows": done.rows, "compared": done.compared});
+    let facts = json!({"kept": done.kept, "same": done.same, "against": done.against, "rows": done.rows, "compared": done.compared});
     match done.said() {
         Some(said) => {
             out_ok_hint(&said, BACK, color);

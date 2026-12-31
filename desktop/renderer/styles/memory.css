@@ -556,6 +556,32 @@
   background: var(--hover);
 }
 
+.mem-fresh-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mem-fresh {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+
+.mem-fresh-text {
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.mem-fresh-part {
+  margin-top: 4px;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.mem-fresh > .mem-acts {
+  margin-top: 8px;
+}
+
 .mem-form {
   display: flex;
   flex-direction: column;
@@ -593,6 +619,13 @@
     box-shadow: var(--shadow-3);
   }
 
+  /* A list to go through takes the picture's place. */
+  .mem-card.glance {
+    left: 212px;
+    width: auto;
+    box-shadow: none;
+  }
+
   .mem-row-reach {
     display: none;
   }
@@ -601,6 +634,10 @@
 @media (max-width: 819px) {
   .mem-side {
     width: 172px;
+  }
+
+  .mem-card.glance {
+    left: 172px;
   }
 
   .mem-row-kind {
