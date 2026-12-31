@@ -2,9 +2,9 @@
 // scripts, from this app. The CLI is the source of truth; the lists show
 // those that no chat here continues yet, and opening one loads all of it.
 import { state, createChat, currentChat, openChat, openWorkspace, persist } from './state.js';
-import { emit } from './bus.js';
+import { emit, on } from './bus.js';
 import { idMeant } from './chat-id.js';
-import { folderKey, sessionTitle } from './chat-list.js';
+import { folderKey, nameFolders, sessionTitle } from './chat-list.js';
 import { isRunning, runningChats } from './chat/engine.js';
 import { isOwn, joinWhole, messagesFromCli } from './chat/saved.js';
 
@@ -64,10 +64,15 @@ function take(list, ours) {
   }
 }
 
+const ourFolders = () => [...new Set([...state.workspaces.map((w) => w.path), ...Object.values(state.chats).map((c) => c.workspace)])].filter(Boolean);
 const working = () => runningChats().map((id) => (state.chats[id] || {}).sessionId);
 
 let now = null; // the reading that runs
 let again = false;
+const named = new Set(); // folders whose real names were asked for
+
+// One opened under a name nobody has seen: whether it has chats is known with its real one.
+on('workspace', (path) => { if ((reading.done || now) && !named.has(path)) refreshSessions(); });
 
 /** Read them all. One reading at a time: what is asked meanwhile gets the next one. */
 export function refreshSessions() {
@@ -78,10 +83,14 @@ export function refreshSessions() {
   now = (async () => {
     do {
       again = false;
+      ourFolders().forEach((path) => named.add(path));
       const ours = new Set(working());
-      const res = await window.meccha.sessionsList().catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
+      const res = await window.meccha.sessionsList({ folders: ourFolders() }).catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
       const ok = !!(res && res.ok);
-      if (ok) take(res.sessions, new Set([...ours, ...working()]));
+      if (ok) {
+        nameFolders(res.names);
+        take(res.sessions, new Set([...ours, ...working()]));
+      }
       Object.assign(reading, { done: reading.done || ok, error: ok ? '' : (res && res.error) || 'The program did not answer.' });
       emit('sessions');
     } while (again);
