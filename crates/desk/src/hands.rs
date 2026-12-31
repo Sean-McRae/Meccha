@@ -338,6 +338,10 @@ struct Run<'a> {
     clicked: u32,
     /// Something is there that the model has not seen: this ends the call.
     surprised: bool,
+    /// The answer itself says how to go on: the window is not read for it.
+    knows: bool,
+    /// It was read right before nothing was done.
+    just_read: bool,
     /// Where the last step acted.
     pointer: Option<(i32, i32)>,
     /// The program an `open` of this very call brought up.
@@ -404,6 +408,8 @@ pub struct Hands {
     paces: HashMap<u64, same::Pace>,
     /// When Meccha last did something: what comes then may come of it.
     did: Option<Instant>,
+    /// An act whose outcome was not waited for: its window, its place, when.
+    quick: Option<(u64, Option<(i32, i32)>, Instant)>,
     /// How long the last presses took from the last look on: those handed to
     /// the control itself, and those with the mouse.
     needed: [VecDeque<Duration>; 2],
@@ -675,7 +681,7 @@ fn is_document(name: &str) -> bool {
 
 impl Hands {
     pub fn new(desk: Box<dyn Desk>) -> Hands {
-        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, hung: None, later: Vec::new(), acted: false, own: (0, 0), drawn: None, moved: false, halted: false, last: None, began: Instant::now(), sight: eye::Sight::default(), wrote: None, lively: HashSet::new(), went: false, odd: HashSet::new(), paces: HashMap::new(), did: None, needed: Default::default(), playing: None }
+        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, hung: None, later: Vec::new(), acted: false, own: (0, 0), drawn: None, moved: false, halted: false, last: None, began: Instant::now(), sight: eye::Sight::default(), wrote: None, lively: HashSet::new(), went: false, odd: HashSet::new(), paces: HashMap::new(), did: None, quick: None, needed: Default::default(), playing: None }
     }
 
     pub fn desk(&mut self) -> &mut dyn Desk {
@@ -2085,7 +2091,11 @@ impl Hands {
                 spot = Some(s);
             }
             if button == Button::Left {
-                self.pressing_seen(run, &place.window, step, At::Point(x, y), true, known)?;
+                let at = match &what {
+                    Some(l) if known.is_none() => At::Line(l),
+                    _ => At::Point(x, y),
+                };
+                self.pressing_seen(run, &place.window, step, at, true, known)?;
             }
             self.glide(run, x, y, 6, 2)?;
             self.pause(run, if run.shared { 8 } else { 0 })?;
@@ -3474,6 +3484,7 @@ impl Hands {
         let region = if target_of(step).is_none() { self.part(&session, step, window.as_ref())? } else { None };
         let (mut area, mut what) = (whole, String::from("the whole desktop"));
         let mut portrait = None;
+        let late = self.drawn_since(run, window.as_ref())?;
         if let Some(v) = target_of(step) {
             let (w, line) = self.meant(run, step, v, Want::Any)?;
             let r = line.rect;
@@ -3543,7 +3554,7 @@ impl Hands {
         let times = if long < 500 { (1_000 / long).clamp(1, 4) } else { 1 };
         // A second look tells whether anything moves, and then what. While an
         // order runs its hands need the time, and it tells that itself.
-        let mut facts = String::new();
+        let mut facts = late.unwrap_or_default();
         if region.is_none() && target_of(step).is_none() && !yes(step, "marks") && !self.playing_on() && get(step, &["wait"]).is_none_or(|v| on_off(v) != Some(false)) {
             let mut again = |h: &mut Self| -> Result<Picture> {
                 let Some(w) = &window else { return h.desk.capture(area) };
@@ -3554,9 +3565,10 @@ impl Hands {
             self.desk.next(Duration::from_millis(35));
             if again(self)? != pic {
                 let (last, moves) = self.motion(run, (taken, pic), |p| if times > 1 { p.larger(times) } else { p.within(SIDE) }, &mut again)?;
-                (pic, facts) = (last, moves.said());
-                if !facts.is_empty() {
-                    facts.insert(0, '\n');
+                pic = last;
+                let moves = moves.said();
+                if !moves.is_empty() {
+                    facts.push_str(&format!("\n{moves}"));
                     self.session(&session).moved = Some(Instant::now());
                 }
             }
@@ -3719,11 +3731,20 @@ impl Hands {
             out.push_str(&format!("In front now: {why}\n"));
             return Ok((out, None));
         }
+        // What was read on the way is told the next time.
+        if run.knows {
+            if let Some(v) = &before.view {
+                self.session(&session).view = Some(v.clone());
+            }
+            return Ok((out, Some(now)));
+        }
         // Who asks for what is new in the picture works by picture.
         if run.ask.sees && get(input, &["since"]).is_some_and(|v| v.as_bool() != Some(false)) {
             return Ok((out, Some(now)));
         }
-        let view = match self.look(&session, &now) {
+        // It was read a moment ago, and nothing was done since.
+        let known = if run.just_read { self.session(&session).view.clone().filter(|v| v.window == now.id) } else { None };
+        let view = match known.map_or_else(|| self.look(&session, &now), Ok) {
             Ok(v) => v,
             Err(e) => {
                 out.push_str(&format!("{e}\n"));
@@ -3830,7 +3851,7 @@ impl Hands {
         self.began = Instant::now();
         self.sight.wake();
         self.session(&ask.session).sees = ask.sees;
-        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, rule: false, dragging: false, tail: None, nearly: false, within: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, clicked: 0, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None, beside: Vec::new() };
+        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, rule: false, dragging: false, tail: None, nearly: false, within: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, clicked: 0, surprised: false, knows: false, just_read: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None, beside: Vec::new() };
         self.last = Some(Instant::now());
         // An order goes on only while it is looked at: hands cannot do two
         // things.
@@ -4102,6 +4123,7 @@ impl Hands {
             return Reply { error: true, ..fine(text) };
         }
         if brief && !run.surprised {
+            self.quick = failed.is_none().then(|| (run.window, run.pointer, Instant::now()));
             // Nothing is looked for, but what came up by itself is said.
             if self.stirs(&session, None) {
                 let (before, now) = self.heard(run, None);
@@ -4121,7 +4143,7 @@ impl Hands {
         if acts || waited {
             let w = self.current(&session).ok();
             // A list that ends with a wait is over when that is.
-            if acts && !waited {
+            if acts && !waited && !run.knows {
                 match self.settle(run, w.as_ref(), PATIENCE) {
                     Ok(still) => moving = still,
                     // All was done; it only was not waited for what comes of it.
@@ -4388,6 +4410,10 @@ mod tests {
         paint: Vec<(Rect, [u8; 3])>,
         /// How bright a window is by itself.
         portraits: HashMap<u64, u8>,
+        /// One more, from that moment on.
+        drawn: Option<(Instant, (Rect, [u8; 3]))>,
+        /// How often a window was read.
+        reads: u32,
     }
 
     impl State {
@@ -4426,6 +4452,7 @@ mod tests {
         }
         fn tree(&mut self, window: u64, _: usize) -> Result<Tree> {
             self.goes_on();
+            self.0.borrow_mut().reads += 1;
             let slow = self.0.borrow().crowd;
             if let Some(ms) = slow.filter(|_| window == 1) {
                 // What comes meanwhile is not in it.
@@ -4523,7 +4550,7 @@ mod tests {
             let clicks = |all: &[Step]| all.iter().filter(|s| matches!(s, Step::Up { .. })).count();
             let n = clicks(&s.steps) + if s.heeds { clicks(&s.handed) } else { 0 };
             p.rgb.iter_mut().take(n * 300).for_each(|b| *b = 255);
-            for (r, c) in &s.paint {
+            for (r, c) in s.paint.iter().chain(s.drawn.iter().filter(|d| d.0 <= Instant::now()).map(|d| &d.1)) {
                 let r = Rect::new(r.x - area.x, r.y - area.y, r.w, r.h).meet(&Rect::new(0, 0, area.w, area.h));
                 for y in r.y..r.y + r.h {
                     for x in r.x..r.x + r.w {
@@ -4985,6 +5012,56 @@ mod tests {
             let r = call(&mut h, json!({"action": "click", "x": 440, "y": 69, "picture": 1}));
             assert!(r.error && r.text.contains("not in view any more") && !r.beside.is_empty() && d.0.borrow().rows.len() == 2, "{}", r.text);
         }
+    }
+
+    /// A list that was read before is not read again for a press by place,
+    /// and not for the answer that what was meant is gone.
+    #[test]
+    fn a_place_in_a_long_list_needs_no_reading_of_it() {
+        let (mut h, d) = desk();
+        crowd(&d, 140);
+        {
+            let mut s = d.0.borrow_mut();
+            (s.crowd, s.tells, s.beat) = (Some(0), true, Some((Instant::now(), 3_600_000, 0)));
+        }
+        call(&mut h, json!({"action": "state", "window": "Letter"}));
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        crowd(&d, 143);
+        d.0.borrow_mut().reads = 0;
+        let r = call(&mut h, json!({"action": "click", "x": 440, "y": 69, "wait": false}));
+        assert!(!r.error && r.text.contains("(Request 139)") && d.0.borrow().rows == ["Request 139"], "{}", r.text);
+        // Only for what stands around it, which the rules judge a press by.
+        assert!(d.0.borrow().reads <= 1, "read {} times", d.0.borrow().reads);
+        d.0.borrow_mut().reads = 0;
+        let r = call(&mut h, json!({"action": "click", "x": 440, "y": 75, "picture": 1, "wait": false}));
+        assert!(!r.error && r.text.contains("(Request 138)") && d.0.borrow().reads <= 1, "read {} times: {}", d.0.borrow().reads, r.text);
+        call(&mut h, json!({"action": "state", "window": "Letter"}));
+        crowd(&d, 400);
+        d.0.borrow_mut().reads = 0;
+        let r = call(&mut h, json!({"action": "click", "x": 440, "y": 69, "picture": 1}));
+        assert!(r.error && r.text.contains("not in view any more") && r.shown.picture.is_some(), "{}", r.text);
+        // Once at most, as it was at rest until then.
+        assert!(d.0.borrow().reads <= 1 && d.0.borrow().rows.len() == 2, "read {} times", d.0.borrow().reads);
+    }
+
+    /// The agent that looks right after a quick click is not shown the screen
+    /// from before it, or it would click there again.
+    #[test]
+    fn a_picture_right_after_a_quick_click_shows_what_came_of_it() {
+        let (mut h, d) = desk();
+        let quick = json!({"action": "click", "x": 700, "y": 300, "wait": false});
+        let shot = json!({"action": "screenshot", "window": "Letter"});
+        call(&mut h, shot.clone());
+        call(&mut h, quick.clone());
+        d.0.borrow_mut().drawn = Some((Instant::now() + Duration::from_millis(60), (Rect::new(690, 290, 20, 20), [255, 0, 0])));
+        let r = call(&mut h, shot.clone());
+        let red = |r: &Reply| r.shown.picture.as_ref().is_some_and(|p| p.rgb[(300 * p.w as usize + 700) * 3..][..3] == [255, 0, 0]);
+        assert!(red(&r) && !r.text.contains("Nothing is new"), "{}", r.text);
+        // Nothing comes of it: that is said, and not waited for long.
+        call(&mut h, quick);
+        let began = Instant::now();
+        let r = call(&mut h, shot);
+        assert!(r.text.contains("Nothing is new at the place of your last act") && began.elapsed() < Duration::from_secs(1), "{}", r.text);
     }
 
     /// The same where the program names nothing, by the look of the lines.
