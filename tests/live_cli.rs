@@ -1136,6 +1136,108 @@ impl Talks {
     }
 }
 
+// ── The terminal ────────────────────────────────────────────────────────
+
+/// The program in a terminal, as a person has it.
+struct Window {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    keys: Arc<Mutex<Box<dyn std::io::Write + Send>>>,
+    screen: Arc<Mutex<vt100::Parser>>,
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Window {
+    fn open(folders: &Folders, env: &[(&str, &str)]) -> Window {
+        let size = |n: u16| std::num::NonZeroU16::new(n).unwrap();
+        let pair = portable_pty::native_pty_system().openpty(portable_pty::PtySize { rows: 40, cols: 110, pixel_width: 0, pixel_height: 0 }).unwrap();
+        let mut command = portable_pty::CommandBuilder::new(env!("CARGO_BIN_EXE_meccha"));
+        command.cwd(folders.work.path());
+        command.env("TERM", "xterm-256color");
+        command.env("MECCHA_CONFIG_DIR", folders.config.path());
+        env.iter().for_each(|(name, value)| command.env(name, value));
+        let child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(size(40), size(110), 0)));
+        let keys = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+        let (mut from, to, answers) = (pair.master.try_clone_reader().unwrap(), screen.clone(), keys.clone());
+        std::thread::spawn(move || {
+            let mut part = [0; 8192];
+            while let Ok(n @ 1..) = from.read(&mut part) {
+                let at = {
+                    let mut screen = to.lock().unwrap();
+                    screen.process(&part[..n]);
+                    screen.screen().cursor_position()
+                };
+                // What a real terminal answers when it is asked.
+                for (asked, answer) in [("\x1b[6n", format!("\x1b[{};{}R", at.0 + 1, at.1 + 1)), ("\x1b[c", "\x1b[?1;2c".into())] {
+                    if part[..n].windows(asked.len()).any(|w| w == asked.as_bytes()) {
+                        let _ = answers.lock().unwrap().write_all(answer.as_bytes());
+                    }
+                }
+            }
+        });
+        Window { child, keys, screen, _master: pair.master }
+    }
+
+    fn shows(&self) -> String {
+        self.screen.lock().unwrap().screen().contents()
+    }
+
+    fn until(&self, what: &str, is: impl Fn(&str) -> bool) {
+        let end = Instant::now() + PATIENCE;
+        while !is(&self.shows()) {
+            assert!(Instant::now() < end, "never seen: {what}. The screen:\n{}", self.shows());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Nothing changes any more.
+    fn settles(&self) {
+        let (mut before, mut since) = (self.shows(), Instant::now());
+        while since.elapsed() < Duration::from_millis(700) || before.trim().is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+            let now = self.shows();
+            if now != before {
+                (before, since) = (now, Instant::now());
+            }
+        }
+    }
+
+    /// Typed by hand, and then Enter.
+    fn enter(&self, line: &str) {
+        for key in line.chars().map(String::from).chain(["\r".to_string()]) {
+            self.keys.lock().unwrap().write_all(key.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+
+/// `/talk` in a terminal: what is said becomes a message, the answer stands
+/// there as ever, and one can type again at any moment.
+#[test]
+fn the_terminal_talks_as_well() {
+    let (url, asked) = model(vec![text("There are three files in the folder."), text("Typed as ever.")]);
+    let folders = folders(&url);
+    let window = Window::open(&folders, &[("MECCHA_VOICE_SCRIPT", "What is in the folder? [said] [pause:60]")]);
+    window.settles();
+    window.enter("/talk");
+    window.until("the row over the prompt", |s| s.contains("/talk to end"));
+    window.until("the answer", |s| s.contains("There are three files in the folder."));
+    assert!(last(&asked).contains("What is in the folder?"), "{}", last(&asked));
+    window.enter("/talk");
+    window.until("the end of it", |s| !s.contains("/talk to end"));
+    window.enter("and now by hand");
+    window.until("the answer to what was typed", |s| s.contains("Typed as ever."));
+    assert!(last(&asked).contains("and now by hand"));
+}
+
 // ── Real sound ──────────────────────────────────────────────────────────
 
 /// What the made-up loudspeaker plays from now on, and when: milliseconds
