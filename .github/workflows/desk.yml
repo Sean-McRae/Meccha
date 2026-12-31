@@ -39,12 +39,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo test --locked -p meccha-desk --no-run
       - run: cargo test --locked -p meccha-desk --lib
-      - run: cargo build --locked -p meccha-desk --example test_window
+      - run: cargo build --locked -p meccha-desk --example test_window --example test_game
       - name: A real window
         shell: bash
         env:
           MECCHA_DESK_TEST: "1"
-        run: cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside -- --nocapture --test-threads=1
+        run: cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside --test games -- --nocapture --test-threads=1
       # What reaches Windows from inside WSL without Meccha for Windows.
       - name: A real window through the PowerShell helper
         if: ${{ !cancelled() }}
@@ -79,7 +79,11 @@ jobs:
           MECCHA_DESK_TEST: "1"
         run: |
           swiftc -O -o "$RUNNER_TEMP/DeskTest" crates/desk/tests/window.swift
-          MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside -- --nocapture --test-threads=1
+          swiftc -O -o "$RUNNER_TEMP/DeskGame" crates/desk/tests/game.swift
+          export MECCHA_DESK_GAME="$RUNNER_TEMP/DeskGame"
+          cargo build --locked -p meccha-desk --example pointer
+          export MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
+          MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside --test games -- --nocapture --test-threads=1
 
   probe:
     name: Probe macOS
@@ -105,7 +109,7 @@ jobs:
       - name: A desktop
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends xvfb openbox xclip dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 fonts-dejavu-core
+          sudo apt-get install -yq --no-install-recommends xvfb openbox xclip dbus-x11 at-spi2-core python3-gi python3-gi-cairo gir1.2-gtk-3.0 fonts-dejavu-core
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -122,6 +126,7 @@ jobs:
           openbox &
           sleep 1
           export MECCHA_DESK_APP="python3|$GITHUB_WORKSPACE/crates/desk/tests/window.py"
-          exec cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside -- --nocapture --test-threads=1
+          export MECCHA_DESK_GAME="python3|$GITHUB_WORKSPACE/crates/desk/tests/game.py"
+          exec cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside --test games -- --nocapture --test-threads=1
           EOF
           xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh"

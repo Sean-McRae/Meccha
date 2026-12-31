@@ -202,6 +202,7 @@ impl Desk for Wayland {
         for s in steps {
             match s {
                 Step::Move { x, y } => self.tool(&words(&["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()]))?,
+                Step::MoveBy { x, y } => self.tool(&words(&["mousemove", "-x", &x.to_string(), "-y", &y.to_string()]))?,
                 Step::Down { button, .. } | Step::Up { button, .. } => {
                     let down = matches!(s, Step::Down { .. });
                     let b = match button {

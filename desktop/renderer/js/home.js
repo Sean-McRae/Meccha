@@ -85,7 +85,7 @@ export function installHome() {
     const now = points.map((p) => p.label).join('|');
     if (now === drawnStarts) return;
     drawnStarts = now;
-    starts.replaceChildren(...points.map((p) => h('button.btn.sm', { type: 'button', onclick: () => fillComposer(p.text) }, icon(p.icon, 14), p.label)));
+    starts.replaceChildren(...points.map((p) => h('button.btn.sm', { type: 'button', onclick: () => (p.action ? runAction(p.action) : fillComposer(p.text)) }, icon(p.icon, 14), p.label)));
   };
 
   let drawnRecent = '';

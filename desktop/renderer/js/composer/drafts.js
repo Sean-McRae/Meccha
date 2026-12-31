@@ -21,7 +21,7 @@ export function readDraft(key) {
 
 export function writeDraft(key, { text, files }) {
   const now = readDraft(key);
-  const next = { text: text === undefined ? now.text : text, files: (files === undefined ? now.files : files).filter((f) => f.path) };
+  const next = { text: text === undefined ? now.text : text, files: (files === undefined ? now.files : files).filter((f) => f.path || f.text) };
   if (key.startsWith('chat:')) {
     const chat = state.chats[key.slice(5)];
     if (!chat) return;

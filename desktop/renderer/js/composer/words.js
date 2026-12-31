@@ -111,6 +111,12 @@ export function mergeFiles(have, more, max = MAX_FILES) {
   return { files, added, left };
 }
 
+/** Text this long would push what one writes out of sight: it is pasted as a chip. */
+export const isLongPaste = (text) => text.length > 4000 || text.split('\n').length > 30;
+
+/** What is written, with the pasted texts under it as they were. */
+export const withPastes = (words, files) => [words.trim(), ...files.filter((f) => f.text).map((f) => f.text.trim())].filter(Boolean).join('\n\n');
+
 /** A first name to greet, or '' when the account name is not one ("dev01", "admin"). */
 export function firstName(userName) {
   const first = String(userName || '').trim().split(/\s+/)[0] || '';
@@ -133,9 +139,10 @@ export function greeting(date, name = '') {
   return lines[day % lines.length];
 }
 
+const GOAL = { icon: 'rocket', label: 'Reach a goal', action: 'mission.show' };
 const DOCUMENTS = /^(documents|desktop|downloads|pictures|dokumente|schreibtisch|bilder|onedrive)$/i;
 
-/** Starting points that fit the folder: { icon, label, text }. */
+/** Starting points that fit the folder: { icon, label, text } to finish and send, or { icon, label, action }. The last is for work of hours. */
 export function startingPoints({ path = '', home = '', git = null } = {}) {
   const same = (a, b) => a.replace(/[\\/]+$/, '').toLowerCase() === b.replace(/[\\/]+$/, '').toLowerCase();
   if (git && git.repo) {
@@ -145,7 +152,7 @@ export function startingPoints({ path = '', home = '', git = null } = {}) {
         ? { icon: 'file-diff', label: 'Review my changes', text: 'Review my changes that are not committed yet. Look for bugs, missed cases and anything unclear.' }
         : { icon: 'history', label: 'Catch me up', text: 'Tell me what changed in this repository in the last two weeks, and why.' },
       { icon: 'bug', label: 'Find and fix a bug', text: 'Find a real bug in this project, prove it with a test, then fix it.' },
-      { icon: 'list-checks', label: 'Write missing tests', text: 'Find the most important behaviour in this project that no test covers, and write the tests for it.' },
+      GOAL,
     ];
   }
   if ((home && same(path, home)) || DOCUMENTS.test(nameOf(path))) {
@@ -153,14 +160,14 @@ export function startingPoints({ path = '', home = '', git = null } = {}) {
       { icon: 'folder-search', label: 'Tidy this folder', text: 'Look at what is in this folder and suggest a tidy order. Show me the plan before you move anything.' },
       { icon: 'file-text', label: 'Sum up a document', text: 'Sum up this document and list what needs something from me: @' },
       { icon: 'globe', label: 'Research a question', text: 'Research this thoroughly, compare the sources, and write up what you find: ' },
-      { icon: 'wand-sparkles', label: 'Build something small', text: 'Build a small game that runs in the browser, and play it yourself until it feels good.' },
+      GOAL,
     ];
   }
   return [
     { icon: 'folder-search', label: 'What is in here?', text: 'Look through this folder and tell me what is in it and what it is for.' },
     { icon: 'globe', label: 'Research a question', text: 'Research this thoroughly, compare the sources, and write up what you find: ' },
     { icon: 'wand-sparkles', label: 'Build something new', text: 'Build this in this folder, and try it out yourself until it works well: ' },
-    { icon: 'file-text', label: 'Write a document', text: 'Write a clear document about this, and save it in this folder: ' },
+    GOAL,
   ];
 }
 

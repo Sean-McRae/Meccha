@@ -1,6 +1,7 @@
 //! A second pointer and keyboard of Meccha's own (XInput 2), beside those of
 //! the person: a real one that every program takes, with a focus of its own.
-//! Where the window is covered it cannot reach, and events are made up.
+//! Where the window is covered, whatever lies over it lets this one pointer
+//! through at that one spot for that one moment.
 
 use super::*;
 use crate::{sprite, Person, Sent};
@@ -34,10 +35,16 @@ pub(super) struct Second {
     /// Its picture and an empty one, and the windows that were told.
     looks: Option<(u32, u32)>,
     told: Vec<u32>,
-    /// The covered window a button was pressed in by a made-up event.
-    grip: Option<u32>,
-    mask: u16,
+    /// Where it last clicked, and in which window.
+    clicked: Option<(u32, i32, i32)>,
+    /// The window manager while it takes this pointer for the person's, with
+    /// theirs, and since when.
+    manager: Option<(u32, u16, Instant)>,
 }
+
+/// How long the window manager's doings are kept from the person's keyboard:
+/// a dialog that an act brings up would take it.
+const LENT: Duration = Duration::from_millis(300);
 
 /// Every master pointer and keyboard, with its name.
 fn masters(c: &mut Conn, xinput: u8) -> Result<Vec<(u16, bool, String)>> {
@@ -122,7 +129,7 @@ impl Second {
         c.sync()?;
         c.events.clear();
         let looks = looks(&mut c).ok();
-        Ok(Second { c, xinput, pointer, keyboard, held: Vec::new(), down: Vec::new(), lent: Vec::new(), at: (0, 0), focus: 0, looks, told: Vec::new(), grip: None, mask: 0 })
+        Ok(Second { c, xinput, pointer, keyboard, held: Vec::new(), down: Vec::new(), lent: Vec::new(), at: (0, 0), focus: 0, looks, told: Vec::new(), clicked: None, manager: None })
     }
 
     /// Show it, or not, wherever it has been and over this window.
@@ -203,6 +210,9 @@ impl X11 {
         if self.heard.is_none() {
             self.heard = Some(Heard::listen(&self.display));
         }
+        if self.second.as_ref().and_then(|s| s.manager).is_some_and(|m| m.2.elapsed() > LENT) {
+            self.return_manager()?;
+        }
         let window = self.active() as u64;
         let keys = self.c.ask(44, 0, &[])?;
         let down = |sym: u32| self.map.iter().any(|(c, s)| s.first() == Some(&sym) && keys[8 + *c as usize / 8] >> (c % 8) & 1 == 1);
@@ -261,11 +271,12 @@ impl X11 {
         if self.alone.is_some() || self.second().is_err() {
             return Ok(Sent::No);
         }
-        let (at, busy, grip) = self.second.as_ref().map(|s| (s.at, !s.held.is_empty(), s.grip)).unwrap_or_default();
+        let (at, busy, clicked) = self.second.as_ref().map(|s| (s.at, !s.held.is_empty(), s.clicked)).unwrap_or_default();
         Ok(match step {
+            Step::MoveBy { .. } => Sent::No,
             Step::Move { .. } | Step::Down { .. } | Step::Up { .. } | Step::Wheel { .. } => {
                 let (x, y) = if let Step::Move { x, y } = step { (*x, *y) } else { at };
-                if grip.is_some() || self.covered(window, x, y) { Sent::Perhaps } else { Sent::Yes }
+                if self.shape.is_some() || !self.covered(window, x, y) { Sent::Yes } else { Sent::No }
             }
             Step::Text { .. } | Step::Press { .. } | Step::Let { .. } => {
                 let letters = match step {
@@ -275,7 +286,12 @@ impl X11 {
                 if letters && node.is_none() && self.tree(window, 2_000).is_ok_and(|t| t.nodes.iter().any(|n| n.focused && n.secret)) {
                     return Err("the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on".into());
                 }
-                Sent::Yes
+                // Keys go to a window, and there to what has them: a click first.
+                let there = |n: &Node| n.focused || clicked.is_some_and(|(w, x, y)| w as u64 == window && n.rect.holds(x, y));
+                match node.map(|id| self.node(id)).transpose()?.flatten() {
+                    Some(n) if !busy && !there(&n) => Sent::No,
+                    _ => Sent::Yes,
+                }
             }
         })
     }
@@ -290,14 +306,26 @@ impl X11 {
                     if let Step::Move { x, y } = step {
                         s.at = (*x, *y);
                     }
-                    let ((x, y), grip, held) = (s.at, s.grip, s.down.is_empty());
-                    // What began on one way ends on it.
-                    if grip.is_some() || held && self.covered(window, x, y) {
-                        self.make_up(w, step)?;
-                    } else {
-                        self.with_own(w, step)?;
+                    if let Step::Down { .. } = step {
+                        s.clicked = Some((w, s.at.0, s.at.1));
                     }
+                    let ((x, y), free) = (s.at, s.down.is_empty());
+                    // A button that is down holds the window until it is let go.
+                    if !free || !self.covered(window, x, y) {
+                        self.with_own(w, step)?;
+                        continue;
+                    }
+                    if let Step::Move { .. } = step {
+                        continue;
+                    }
+                    let mut holes = Vec::new();
+                    let done = self.pierce(window, x, y, &mut holes).and_then(|()| self.as_second(&Step::Move { x, y })).and_then(|()| self.with_own(w, step));
+                    for h in holes {
+                        self.mend(h)?;
+                    }
+                    done?;
                 }
+                Step::MoveBy { .. } => return Err("a turn of the view needs the real mouse".into()),
                 _ => {
                     if let Some(s) = self.second.as_mut().filter(|s| s.held.is_empty()) {
                         // Its keyboard goes there; the person's stays.
@@ -315,6 +343,75 @@ impl X11 {
         Ok(())
     }
 
+    /// Let clicks through whatever lies over a place of a window: a hole of
+    /// three pixels in what takes the mouse there, which nobody sees.
+    fn pierce(&mut self, window: u64, x: i32, y: i32, holes: &mut Vec<(u32, Option<Vec<u32>>)>) -> Result<()> {
+        let shape = self.shape.ok_or("the X server has no SHAPE extension")?;
+        for _ in 0..40 {
+            if !self.covered(window, x, y) {
+                return Ok(());
+            }
+            let root = self.c.root;
+            let over = le32(&self.c.ask(40, 0, &[root, root, x as u16 as u32 | (y as u16 as u32) << 16])?, 8);
+            let Some(place) = self.c.place(over).filter(|_| over != 0) else { break };
+            let r = self.c.ask(shape, 8, &[over, 2])?;
+            let all: Vec<u32> = r[32..].chunks_exact(4).take(le32(&r, 8) as usize * 2).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            // The whole window is what it is when nobody said otherwise.
+            let whole = all.len() == 2 && (all[0] as u16 as i16) <= 0 && ((all[0] >> 16) as u16 as i16) <= 0 && (all[1] & 0xffff) as i32 >= place.w && (all[1] >> 16) as i32 >= place.h;
+            holes.push((over, (!whole).then_some(all)));
+            let (hx, hy) = (x - place.x - 1, y - place.y - 1);
+            self.c.words(shape, 1, &[3 | 2 << 8, over, 0, hx as u16 as u32 | (hy as u16 as u32) << 16, 3 | 3 << 16])?;
+            self.c.sync()?;
+        }
+        Err("something lies over this place that lets nothing through".into())
+    }
+
+    fn mend(&mut self, (window, was): (u32, Option<Vec<u32>>)) -> Result<()> {
+        let Some(shape) = self.shape else { return Ok(()) };
+        match was {
+            None => {
+                self.c.words(shape, 2, &[2 << 8, window, 0, 0])?;
+            }
+            Some(all) => {
+                self.c.words(shape, 1, &[&[2 << 8, window, 0][..], &all].concat())?;
+            }
+        }
+        self.c.sync()
+    }
+
+    /// From now on, and for a moment, the window manager takes the second
+    /// pointer for the person's: whatever it gives the keyboard to does not
+    /// get theirs.
+    pub(super) fn lend_manager(&mut self) -> Result<()> {
+        self.second()?;
+        let root = self.c.root;
+        let manager = self.c.numbers(root, "_NET_SUPPORTING_WM_CHECK").first().copied();
+        let (Some(m), Some(s)) = (manager, &mut self.second) else { return Ok(()) };
+        let theirs = match s.manager {
+            Some((had, theirs, _)) if had == m => theirs,
+            _ => le16(&s.c.ask(s.xinput, 45, &[m])?, 10),
+        };
+        s.c.words(s.xinput, 44, &[m, s.pointer as u32])?;
+        s.c.sync()?;
+        s.manager = Some((m, theirs, Instant::now()));
+        Ok(())
+    }
+
+    /// The window manager serves the person again, and shows their window as
+    /// the one in use.
+    fn return_manager(&mut self) -> Result<()> {
+        let Some(s) = &mut self.second else { return Ok(()) };
+        let Some((m, theirs, _)) = s.manager.take() else { return Ok(()) };
+        s.c.words(s.xinput, 44, &[m, theirs as u32])?;
+        s.c.sync()?;
+        let (root, theirs) = (self.c.root, self.active());
+        if theirs != 0 && self.c.numbers(root, "_NET_ACTIVE_WINDOW").first().is_some_and(|w| *w != theirs) {
+            self.c.message(theirs, "_NET_ACTIVE_WINDOW", [2, 0, theirs, 0, 0])?;
+            self.c.sync()?;
+        }
+        Ok(())
+    }
+
     fn as_second(&mut self, step: &Step) -> Result<()> {
         self.swap();
         let done = self.input(std::slice::from_ref(step));
@@ -322,41 +419,27 @@ impl X11 {
         done
     }
 
-    /// The second pointer does it. A window manager that gives the clicked
-    /// window keyboard and front must mean the second keyboard with that, and
-    /// the window stays where it lay.
+    /// The second pointer does it. The window manager may bring a clicked
+    /// window up: it goes back to where it lay.
     fn with_own(&mut self, w: u32, step: &Step) -> Result<()> {
         if !matches!(step, Step::Down { .. }) {
             return self.as_second(step);
         }
         let root = self.c.root;
-        let manager = self.c.numbers(root, "_NET_SUPPORTING_WM_CHECK").first().copied();
         let before = self.c.numbers(root, "_NET_CLIENT_LIST_STACKING");
-        let person = match (manager, &mut self.second) {
-            (Some(m), Some(s)) => {
-                let theirs = le16(&s.c.ask(s.xinput, 45, &[m])?, 10);
-                s.c.words(s.xinput, 44, &[m, s.pointer as u32])?;
-                s.c.sync()?;
-                Some((m, theirs))
-            }
-            _ => None,
-        };
-        let done = self.as_second(step);
-        if let Some((m, theirs)) = person {
-            // It hears of the click before the window does.
-            std::thread::sleep(Duration::from_millis(12));
-            if let Some(s) = &mut self.second {
-                s.c.words(s.xinput, 44, &[m, theirs as u32])?;
-                s.c.sync()?;
-                s.focus = w;
-            }
-            let above = |all: &[u32]| all.iter().position(|o| *o == w).and_then(|i| all.get(i + 1)).copied();
-            let after = self.c.numbers(root, "_NET_CLIENT_LIST_STACKING");
-            if let Some(over) = above(&before).filter(|o| above(&after) != Some(*o) && after.contains(o)) {
-                self.window(w as u64, WindowDo::Behind { id: over as u64 })?;
-            }
+        self.lend_manager()?;
+        self.as_second(step)?;
+        // It hears of the click before the window does.
+        std::thread::sleep(Duration::from_millis(12));
+        if let Some(s) = &mut self.second {
+            s.focus = w;
         }
-        done
+        let above = |all: &[u32]| all.iter().position(|o| *o == w).and_then(|i| all.get(i + 1)).copied();
+        let after = self.c.numbers(root, "_NET_CLIENT_LIST_STACKING");
+        if let Some(over) = above(&before).filter(|o| above(&after) != Some(*o) && after.contains(o)) {
+            self.window(w as u64, WindowDo::Behind { id: over as u64 })?;
+        }
+        Ok(())
     }
 
     /// The innermost window at a place inside this one, and where in it.
@@ -372,78 +455,6 @@ impl X11 {
             }
         }
         Ok((w, at.0, at.1))
-    }
-
-    /// Tell a covered window of a click by an event that no mouse made. Some
-    /// programs do not believe those.
-    fn make_up(&mut self, top: u32, step: &Step) -> Result<()> {
-        let Some(s) = &self.second else { return Ok(()) };
-        let ((x, y), grip, mask) = (s.at, s.grip, s.mask);
-        let (w, ix, iy) = match grip {
-            Some(g) => {
-                let r = self.c.ask(40, 0, &[self.c.root, g, x as u16 as u32 | (y as u16 as u32) << 16])?;
-                (g, le16(&r, 12) as i16 as i32, le16(&r, 14) as i16 as i32)
-            }
-            None => self.inner(top, x, y)?,
-        };
-        let number = |b: &Button| match b {
-            Button::Left => 1u8,
-            Button::Middle => 2,
-            Button::Right => 3,
-        };
-        let mut all: Vec<(u8, u8)> = Vec::new();
-        match step {
-            Step::Move { .. } => all.push((6, 0)),
-            Step::Down { button, .. } => all.push((4, number(button))),
-            Step::Up { button, .. } => all.push((5, number(button))),
-            Step::Wheel { down, right } => {
-                for (n, back, on) in [(*down, 4, 5), (*right, 6, 7)] {
-                    for _ in 0..n.unsigned_abs() {
-                        let b = if n < 0 { back } else { on };
-                        all.extend([(4, b), (5, b)]);
-                    }
-                }
-            }
-            _ => {}
-        }
-        let time = self.clock();
-        for (kind, detail) in all {
-            let bit = if (1..=3).contains(&detail) { 0x80u16 << detail } else { 0 };
-            let mut req = vec![25, 0, 11, 0];
-            req.extend(w.to_le_bytes());
-            req.extend(0u32.to_le_bytes());
-            req.extend([kind, detail, 0, 0]);
-            for n in [time, self.c.root, w, 0] {
-                req.extend(n.to_le_bytes());
-            }
-            for n in [x, y, ix, iy] {
-                req.extend((n as i16).to_le_bytes());
-            }
-            let held = self.second.as_ref().map_or(mask, |s| s.mask);
-            req.extend(held.to_le_bytes());
-            req.extend([1, 0]);
-            self.c.send(&req)?;
-            if let (Some(s), true) = (&mut self.second, bit != 0) {
-                s.mask = if kind == 4 { held | bit } else { held & !bit };
-                s.grip = (s.mask != 0).then_some(w);
-            }
-        }
-        self.c.sync()
-    }
-
-    /// About the server's own time: milliseconds of the system's clock.
-    fn clock(&self) -> u32 {
-        std::fs::read_to_string("/proc/uptime").ok().and_then(|t| t.split(' ').next()?.parse::<f64>().ok()).map_or(0, |s| (s * 1000.0) as u64 as u32)
-    }
-
-    pub(super) fn let_go(&mut self) {
-        if let Some(w) = self.second.as_ref().and_then(|s| s.grip) {
-            for (bit, button) in [(0x100, Button::Left), (0x200, Button::Middle), (0x400, Button::Right)] {
-                if self.second.as_ref().is_some_and(|s| s.mask & bit != 0) {
-                    let _ = self.make_up(w, &Step::Up { button, count: 1 });
-                }
-            }
-        }
     }
 
     pub(super) fn draw(&mut self, at: Option<(i32, i32)>, window: u64) {

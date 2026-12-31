@@ -4,23 +4,33 @@
 
 use super::*;
 use crate::sprite;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use windows::Win32::Foundation::{COLORREF, LRESULT, SIZE};
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, AC_SRC_ALPHA, BLENDFUNCTION, MONITOR_DEFAULTTONEAREST};
 
-pub(super) struct Cursor(Sender<Option<(i32, i32, u64)>>);
+pub(super) struct Cursor(Sender<Option<(i32, i32, u64)>>, Arc<AtomicU32>);
 
 const GLIDE: Duration = Duration::from_millis(220);
 
 impl Cursor {
     pub(super) fn start() -> Cursor {
         let (tx, rx) = channel();
-        let _ = std::thread::Builder::new().name("desk-pointer".into()).spawn(move || draw(rx));
-        Cursor(tx)
+        let id = Arc::new(AtomicU32::new(0));
+        let told = id.clone();
+        let _ = std::thread::Builder::new().name("desk-pointer".into()).spawn(move || {
+            told.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+            draw(rx)
+        });
+        Cursor(tx, id)
     }
 
     pub(super) fn go(&self, at: Option<(i32, i32)>, window: u64) {
         let _ = self.0.send(at.map(|(x, y)| (x, y, window)));
+        // It waits for messages, so that whoever asks its window something is
+        // answered at once.
+        let _ = unsafe { PostThreadMessageW(self.1.load(Ordering::Relaxed), WM_NULL, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -59,13 +69,14 @@ fn draw(rx: Receiver<Option<(i32, i32, u64)>>) {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&msg);
             }
-            let next = rx.recv_timeout(if way.is_some() { Duration::from_millis(12) } else { Duration::from_millis(200) });
-            match next {
-                Err(RecvTimeoutError::Disconnected) => {
+            match rx.try_recv() {
+                Err(TryRecvError::Disconnected) => {
                     let _ = DestroyWindow(w);
                     return;
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(TryRecvError::Empty) => {
+                    MsgWaitForMultipleObjects(None, false, if way.is_some() { 12 } else { 200 }, QS_ALLINPUT);
+                }
                 Ok(None) => {
                     (at, way) = (None, None);
                     let _ = ShowWindow(w, SW_HIDE);

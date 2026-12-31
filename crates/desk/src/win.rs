@@ -3,6 +3,8 @@
 
 mod beside;
 mod cursor;
+mod eyes;
+mod menus;
 
 use crate::view::squash;
 use crate::{Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
@@ -62,6 +64,11 @@ pub struct Windows {
     cursor: Option<cursor::Cursor>,
     /// Browser windows that have been asked for their page before.
     woken: Vec<u64>,
+    /// The entries of menus handed out: what leads there, by id.
+    entries: HashMap<String, String>,
+    /// The copies of the screens, and when they could not be had.
+    eyes: Option<eyes::Eyes>,
+    blind: Option<Instant>,
 }
 
 fn bad(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
@@ -334,7 +341,7 @@ impl Windows {
             };
             let whole = request(TreeScope_Subtree).map_err(bad("UI Automation"))?;
             let one = request(TreeScope_Element).map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), handed: beside::Handed::new(), cursor: None, woken: Vec::new() })
+            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
         }
     }
 
@@ -893,13 +900,13 @@ impl Desk for Windows {
             if rect.empty() && !minimised || matches!(class.as_str(), "tooltips_class32" | "IME" | "MSCTFIME UI" | "SysShadow") {
                 continue;
             }
-            let mut title = title(w);
             let more = WINDOW_EX_STYLE(unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32);
             let blocked = WINDOW_STYLE(unsafe { GetWindowLongW(w, GWL_STYLE) } as u32).contains(WS_DISABLED);
             // Clicks go through it: a mere overlay.
             if more.contains(WS_EX_TRANSPARENT) && !shell && class != "#32768" {
                 continue;
             }
+            let mut title = title(w);
             let listed = more.contains(WS_EX_APPWINDOW) || !more.contains(WS_EX_TOOLWINDOW) && !more.contains(WS_EX_NOACTIVATE);
             let popup = !shell && w != front && (class == "#32768" || class == "ComboLBox" || title.is_empty() && !listed) || class == "#32768";
             if title.is_empty() && !listed && !popup && !shell && w != front {
@@ -941,6 +948,7 @@ impl Desk for Windows {
                 if browser {
                     self.woken.push(window);
                 }
+                self.menus(w, &mut out);
                 return Ok(out);
             }
             std::thread::sleep(Duration::from_millis(180));
@@ -948,6 +956,9 @@ impl Desk for Windows {
     }
 
     fn node(&mut self, id: &str) -> Result<Option<Node>> {
+        if id.starts_with(menus::MARK) {
+            return Ok(self.entry(id));
+        }
         let Some(el) = self.els.get(id) else { return Ok(None) };
         match unsafe { el.BuildUpdatedCache(&self.one) } {
             Ok(new) => {
@@ -980,6 +991,9 @@ impl Desk for Windows {
     }
 
     fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
+        if id.starts_with(menus::MARK) {
+            return if *act == Act::Press { menus::take(id) } else { Ok(false) };
+        }
         let Some(el) = self.els.get(id).cloned() else { return Ok(false) };
         // A program that opens a dialog answers only when that is closed: it
         // has done it all the same.
@@ -989,11 +1003,12 @@ impl Desk for Windows {
         };
         unsafe {
             Ok(match act {
+                Act::Press if beside::pushed(&el) => true,
                 Act::Press => el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok_and(|p| done(p.Invoke())),
                 Act::Toggle => el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_ok_and(|p| done(p.Toggle())),
                 Act::Select => {
                     let ok = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok_and(|p| done(p.Select()));
-                    if ok && el.CurrentFrameworkId().is_ok_and(|f| matches!(f.to_string().as_str(), "Win32" | "WinForm")) {
+                    if ok {
                         self.chosen(&el);
                     }
                     ok
@@ -1024,12 +1039,39 @@ impl Desk for Windows {
         if area.empty() {
             return Ok(Picture::default());
         }
+        if self.eyes.is_none() && self.blind.is_none_or(|b| b.elapsed() > Duration::from_secs(20)) {
+            match eyes::Eyes::open() {
+                Ok(e) => self.eyes = Some(e),
+                Err(e) => {
+                    self.blind = Some(Instant::now());
+                    if std::env::var_os("MECCHA_DESK_TEST").is_some() {
+                        eprintln!("pictures the old way: {e}");
+                    }
+                }
+            }
+        }
+        if let Some(eyes) = &mut self.eyes {
+            match eyes.see(area) {
+                Ok(p) => return Ok(p),
+                Err(_) => self.eyes = None,
+            }
+        }
         unsafe {
             let screen = GetDC(None);
             let shot = Canvas::new(screen, area.w, area.h).and_then(|c| BitBlt(c.dc, 0, 0, area.w, area.h, Some(screen), area.x, area.y, SRCCOPY).map_err(bad("the screen cannot be read (it may be locked)")).map(|_| c.picture()));
             ReleaseDC(None, screen);
             shot
         }
+    }
+
+    fn next(&mut self, most: Duration) {
+        if !self.eyes.as_mut().is_some_and(|e| e.next(most)) {
+            std::thread::sleep(most);
+        }
+    }
+
+    fn rest(&mut self) {
+        self.eyes = None;
     }
 
     fn portrait(&mut self, window: u64) -> Result<Option<Picture>> {
@@ -1095,6 +1137,7 @@ impl Desk for Windows {
                         let _ = unsafe { SetCursorPos(*x, *y) };
                     }
                 }
+                Step::MoveBy { x, y } => self.send(&[self.mouse(*x, *y, 0, MOUSEEVENTF_MOVE)])?,
                 Step::Down { button, .. } | Step::Up { button, .. } => {
                     // For a left hand the buttons are the other way round.
                     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
@@ -1321,5 +1364,19 @@ mod tests {
         }
         assert_eq!(virtual_key("f5"), Some((0x74, false)));
         assert_eq!(virtual_key("a"), None);
+    }
+}
+
+/// What a window is, for the tests: its class, title and program.
+#[doc(hidden)]
+pub fn describe(id: u64) -> String {
+    let w = hwnd(id);
+    let mut title = [0u16; 128];
+    let mut pid = 0;
+    unsafe {
+        GetWindowTextW(w, &mut title);
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        let root = GetAncestor(w, GA_ROOTOWNER);
+        format!("{} {:?} of process {pid}, visible {}, belongs to {}", class(w), wide(&title), IsWindowVisible(w).as_bool(), root.0 as usize)
     }
 }

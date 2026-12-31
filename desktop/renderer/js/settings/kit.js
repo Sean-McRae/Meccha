@@ -28,9 +28,13 @@ export function row({ id, label, detail, control, stack = false, labelFor }) {
   );
 }
 
-export function switchRow({ id, label, detail, checked, onchange }) {
-  const control = h('input.switch', { type: 'checkbox', role: 'switch', checked: !!checked, onchange: () => onchange(control.checked) });
-  return row({ id, label, detail, control });
+export const switchRow = ({ id, label, detail, checked, onchange }) => row({ id, label, detail, control: onOff({ checked, onchange }) });
+
+/** On or off, for a row that names it. `set(on)` puts it back without a change being told. */
+export function onOff({ label, checked, onchange }) {
+  const control = h('input.switch', { type: 'checkbox', role: 'switch', 'aria-label': label, checked: !!checked, onchange: () => onchange(control.checked) });
+  control.set = (on) => { control.checked = !!on; };
+  return control;
 }
 
 /** A segmented control that behaves like radio buttons. */

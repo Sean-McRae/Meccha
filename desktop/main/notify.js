@@ -11,9 +11,10 @@ const { focusWindow } = require('./window.js');
 const shown = new Map(); // chat id -> Notification; also keeps them from being collected
 const told = []; // what the playtest would have shown
 
-function notify({ title, body, chatId }) {
+/** `test`: the person asked to see one, so also while the window is in front. */
+function notify({ title, body, chatId, test }) {
   const win = getWindow();
-  if (!win || win.isFocused()) return { ok: true, shown: false };
+  if (!win || (win.isFocused() && test !== true)) return { ok: true, shown: false };
   const content = { title: text(title, 200) || 'Meccha', body: text(body, 400) };
   if (playtestDir) {
     told.push({ ...content, chatId });
@@ -42,8 +43,13 @@ function notify({ title, body, chatId }) {
 function setBusy({ running }) {
   const win = getWindow();
   const count = Math.max(0, Math.floor(Number(running)) || 0);
-  if (win) win.setProgressBar(count ? 2 : -1, { mode: count ? 'indeterminate' : 'none' });
-  if (process.platform === 'darwin' && app.dock) app.dock.setBadge(count ? String(count) : '');
+  if (process.platform === 'darwin') {
+    // The number alone: to draw a bar, macOS first asks its icon service for
+    // our icon, and the whole app stands still until that answers.
+    if (app.dock) app.dock.setBadge(count ? String(count) : '');
+  } else if (win) {
+    win.setProgressBar(count ? 2 : -1, { mode: count ? 'indeterminate' : 'none' });
+  }
   return { ok: true };
 }
 
@@ -52,4 +58,4 @@ function installNotifications() {
   handle('app:setBusy', setBusy);
 }
 
-module.exports = { installNotifications, told };
+module.exports = { installNotifications, setBusy, told };

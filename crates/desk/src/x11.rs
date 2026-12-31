@@ -484,6 +484,7 @@ pub struct X11 {
     alone: Option<String>,
     heard: Option<beside::Heard>,
     composite: Option<u8>,
+    shape: Option<u8>,
     /// Windows whose picture the server keeps apart.
     apart: Vec<u32>,
 }
@@ -577,13 +578,14 @@ impl X11 {
         if let Some(op) = composite {
             let _ = c.ask(op, 0, &[0, 4]);
         }
+        let shape = c.extension("SHAPE")?;
         let map = c.keymap()?;
         let mut own = nix::own();
         // The terminal tells its own window.
         if let Some(w) = std::env::var("WINDOWID").ok().and_then(|w| w.parse::<u32>().ok()) {
             own.extend(c.numbers(w, "_NET_WM_PID"));
         }
-        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: None, heard: None, composite, apart: Vec::new() })
+        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: None, heard: None, composite, shape, apart: Vec::new() })
     }
 
     fn let_all_go(&mut self) {
@@ -672,18 +674,16 @@ impl X11 {
         let root = self.c.root;
         // With a second keyboard about, the hint may mean that one: what the
         // person's own keyboard goes to is asked of the server.
-        if self.second.is_some() {
-            let mut w = self.c.ask(43, 0, &[]).map(|r| le32(&r, 8)).unwrap_or(0);
-            let all = self.c.numbers(root, "_NET_CLIENT_LIST");
-            for _ in 0..32 {
-                if w <= 1 || w == root {
-                    break;
-                }
-                if all.contains(&w) || all.is_empty() {
-                    return w;
-                }
-                w = self.c.family(w).map_or(0, |f| f.0);
+        let mut w = self.c.ask(43, 0, &[]).map(|r| le32(&r, 8)).unwrap_or(0);
+        let all = self.c.numbers(root, "_NET_CLIENT_LIST");
+        for _ in 0..32 {
+            if w <= 1 || w == root || all.is_empty() {
+                break;
             }
+            if all.contains(&w) {
+                return w;
+            }
+            w = self.c.family(w).map_or(0, |f| f.0);
         }
         let by_hint = self.c.numbers(root, "_NET_ACTIVE_WINDOW").first().copied().unwrap_or(0);
         if by_hint != 0 {
@@ -896,6 +896,10 @@ impl Desk for X11 {
     }
 
     fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
+        // What it brings up must not take the person's keyboard.
+        if !matches!(act, Act::Focus | Act::Show) && self.alone.is_none() {
+            let _ = self.lend_manager();
+        }
         match self.at() {
             Ok(a) => a.act(id, act),
             Err(_) => Ok(false),
@@ -956,6 +960,7 @@ impl Desk for X11 {
                     let (x, y) = ((*x).clamp(0, self.c.width as i32 - 1), (*y).clamp(0, self.c.height as i32 - 1));
                     self.c.fake(op, 6, 0, x as i16, y as i16)?;
                 }
+                Step::MoveBy { x, y } => self.c.fake(op, 6, 1, *x as i16, *y as i16)?,
                 Step::Down { button, .. } | Step::Up { button, .. } => {
                     let b = self.button(match button {
                         Button::Left => 1,
@@ -1108,7 +1113,6 @@ impl Desk for X11 {
     }
 
     fn release(&mut self) {
-        self.let_go();
         self.let_all_go();
         if self.second.is_some() {
             self.swap();

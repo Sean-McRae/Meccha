@@ -1696,6 +1696,7 @@ impl Agent {
     /// any dangling tool calls so the next prompt starts from valid history.
     pub fn abort_interrupted_turn(&mut self) {
         self.event_tx = None;
+        crate::tools::computer::let_go(&self.session_id);
         // A command cut short still printed something: the model sees it.
         let reason = match crate::tools::shell::take_partial_output() {
             Some(partial) => format!(

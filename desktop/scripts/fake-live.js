@@ -8,7 +8,7 @@
 // writes them: `meccha sessions` and `--resume` in a terminal read them.
 //
 // Steps the script may give beside the server's own: { state }, { view },
-// { crash: code }. Commands: /memory, /key (asks for a secret), /clear,
+// { crash: code }. Commands: /memory, /learn, /plugins (asks), /key (asks for a secret), /clear,
 // /rewind, /compact, /crash, /skill words (a turn), !shell, #lesson.
 
 const fs = require('node:fs');
@@ -271,6 +271,19 @@ const waiting = []; // { id, text, files, when, why? }
 const tellQueue = () => say({ type: 'queue', ids: waiting.map((m) => m.id) });
 const words = (m) => [m.text, ...(m.files || []).map((f) => `@${f}`)].filter(Boolean).join('\n');
 
+/** As with "ask me" in the settings: the clearer prompt is shown before anything goes to the model. false: not sent. */
+async function polished(message) {
+  const clear = 'PLAY: polished words';
+  const answer = await ask({ kind: 'question', title: 'Polished prompt', text: clear, questions: [{ header: '', question: 'Send the polished prompt?', other: false, options: [{ label: 'Send polished' }, { label: 'Edit polished' }, { label: 'Send as typed' }] }] });
+  const choice = answer.answers ? answer.answers[0].labels[0] : '';
+  if (!choice || choice === 'Edit polished') {
+    say({ type: 'draft', text: choice ? clear : message.text });
+    return false;
+  }
+  if (choice === 'Send polished') message.text = clear;
+  return true;
+}
+
 async function run(message) {
   const stops = [];
   const now = { id: message.id, stopped: false, onStop: (fn) => stops.push(fn) };
@@ -283,6 +296,11 @@ async function run(message) {
   const started = Date.now();
   say({ type: 'turn', id: message.id, ...(message.why ? { why: message.why } : {}) });
   say({ type: 'system', subtype: 'init', session_id: session, model: options.model, cwd: options.cwd, tools: Object.keys(TOOLS), mcp_servers: [], permissionMode: options.mode, meccha_version: '0.0.0-fake' });
+  if (/^PLAY: polish/.test(message.text) && !(await polished(message))) {
+    turn = null;
+    say({ type: 'result', subtype: 'not_sent', is_error: false, duration_ms: 1, num_turns: 0, result: '', session_id: session, permission_denials: [] });
+    return state();
+  }
   if (message.text) {
     remember({ role: 'user', content: [{ type: 'text', text: words(message) }], said: words(message) });
     say({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: words(message) }] }, session_id: session, parent_tool_use_id: null });
@@ -399,6 +417,8 @@ const COMMANDS = [
   { name: 'skill', description: 'A skill of this folder', kind: 'skill', argument_hint: '[words]' },
 ];
 
+const lessons = []; // [{ id, text }]
+let forgotten = null;
 async function command({ id, line }) {
   const done = (markdown, extra = {}) => say({ type: 'output', id, markdown, done: true, ok: true, ...extra });
   if (line.startsWith('!')) {
@@ -413,7 +433,28 @@ async function command({ id, line }) {
   }
   if (line.startsWith('#')) return done(`Noted: ${line.slice(1).trim()}`);
   const [, name, rest = ''] = /^\/(\S+)\s*([\s\S]*)$/.exec(line) || [];
-  if (name === 'memory') return done('**Memory**\n\nNothing is remembered for this folder yet.', { data: { lessons: [] } });
+  if (name === 'learn') {
+    lessons.push({ id: `n${lessons.length + 1}`, text: rest });
+    return done('Remembered.');
+  }
+  if (name === 'memory') {
+    const [, act, of] = /^(forget|undo)\s*(\S*)$/.exec(rest) || [];
+    if (act === 'undo' && forgotten) lessons.push(forgotten);
+    if (act === 'forget') {
+      forgotten = lessons.find((l) => l.id === of) || null;
+      if (!forgotten) return done(`Nothing is remembered under the id ${of}`, { ok: false });
+      lessons.splice(lessons.indexOf(forgotten), 1);
+    }
+    if (act) return done(act === 'undo' ? 'Taken back.' : 'Forgotten.');
+    const items = lessons.map((l) => ({ id: l.id, section: 'You asked for', text: l.text, about: 'just now', look: false, change: `/memory change ${l.id} `, actions: [{ label: 'Forget', line: `/memory forget ${l.id}` }] }));
+    // As the program does: the facts first, then its words.
+    say({ type: 'output', id, markdown: '', data: { kind: 'memory', items }, done: false });
+    return done(items.length ? items.map((i) => `- ${i.text}`).join('\n') : '**Memory**\n\nNothing is remembered for this folder yet.');
+  }
+  if (name === 'plugins') {
+    const answer = await ask({ kind: 'question', title: 'It starts a program', questions: [{ header: 'Plugin', question: 'Install it?', other: false, options: [{ label: 'Install' }, { label: 'Leave it' }] }] });
+    return done(answer.answers && answer.answers[0].labels[0] === 'Install' ? 'Installed.' : 'Nothing was installed.', { ok: !!answer.answers });
+  }
   if (name === 'key') {
     const answer = await ask({ kind: 'input', prompt: 'The key of your model server', secret: true });
     return answer.text ? done(`A key of ${answer.text.length} characters came.`) : done('Nothing was changed.', { ok: false });
@@ -476,6 +517,8 @@ function hear(line) {
       agent: () => agents.get(msg.agent_id),
     }[msg.what];
     say({ type: 'got', id: msg.id, what: msg.what, ...(value && value() ? { value: value() } : { error: `there is no ${msg.what} ${msg.agent_id || ''}`.trim() }) });
+  } else if (msg.type === 'show_window') {
+    say({ type: 'got', id: msg.id, what: 'show_window', ...(msg.window === 'w7' ? { value: true } : { error: 'This window is no longer there.' }) });
   } else if (msg.type === 'stop') {
     const task = tasks.get(msg.task_id);
     if (task) {

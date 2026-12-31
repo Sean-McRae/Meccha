@@ -6,6 +6,7 @@ use super::*;
 use crate::{Person, Sent};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::Controls::EM_SETSEL;
 
 windows::core::link!("kernel32.dll" "system" fn GetTickCount() -> u32);
 
@@ -167,6 +168,7 @@ impl Windows {
             return Err("that window is closed".into());
         }
         Ok(match step {
+            Step::MoveBy { .. } => Sent::No,
             Step::Move { .. } | Step::Down { .. } | Step::Up { .. } | Step::Wheel { .. } => {
                 let (x, y) = if let Step::Move { x, y } = step { (*x, *y) } else { self.handed.at };
                 let w = self.handed.grip.unwrap_or_else(|| aim(top, x, y));
@@ -216,6 +218,7 @@ impl Windows {
                     let w = self.handed.grip.unwrap_or_else(|| aim(top, *x, *y));
                     post(w, WM_MOUSEMOVE, self.mask(), inner(w, *x, *y))?;
                 }
+                Step::MoveBy { .. } => return Err("a turn of the view needs the real mouse".into()),
                 Step::Down { button, count } => {
                     let w = aim(top, x, y);
                     self.handed.grip = Some(w);
@@ -264,6 +267,12 @@ impl Windows {
                 }
                 Step::Press { key } => {
                     let (w, _) = self.keys_go(top, node);
+                    let held = |vk: u16| self.handed.keys.iter().any(|k| general(k.1) == Some(vk));
+                    if key == "a" && held(0x11) && !held(0x10) && !held(0x12) && class(w).to_lowercase().contains("edit") {
+                        // Some of them know "select all" only as this.
+                        post(w, EM_SETSEL, 0, -1)?;
+                        continue;
+                    }
                     self.key_down(w, key)?;
                 }
                 Step::Let { key } => {
@@ -390,7 +399,7 @@ impl Windows {
             let mut at = el.clone();
             for _ in 0..4 {
                 at = up.GetParentElement(&at).ok()?;
-                let w = at.CurrentNativeWindowHandle().ok()?;
+                let w = at.CurrentNativeWindowHandle().unwrap_or_default();
                 if !w.is_invalid() {
                     let class = class(w).to_lowercase();
                     return (class.contains("listbox") || class.contains("lbox") || class.contains("combobox")).then_some(w);
@@ -451,6 +460,21 @@ impl Windows {
             }
         }
         false
+    }
+}
+
+/// Press a button of a dialog that is not in front: by itself it takes a press
+/// only in the active one. Its dialog is told, as the press would have done.
+pub(super) fn pushed(el: &IUIAutomationElement) -> bool {
+    unsafe {
+        let Some(w) = el.CurrentNativeWindowHandle().ok().filter(|w| !w.is_invalid() && class(*w) == "Button") else { return false };
+        let style = GetWindowLongW(w, GWL_STYLE);
+        let Ok(parent) = GetParent(w) else { return false };
+        // Push buttons of every look; ticks and choices are no such thing.
+        if !matches!(style & 0xf, 0 | 1 | 0xb..=0xf) || WINDOW_STYLE(style as u32).contains(WS_DISABLED) || class(parent) != "#32770" || GetAncestor(w, GA_ROOT) == GetForegroundWindow() {
+            return false;
+        }
+        post(parent, WM_COMMAND, GetDlgCtrlID(w) as u16 as usize, w.0 as isize).is_ok()
     }
 }
 

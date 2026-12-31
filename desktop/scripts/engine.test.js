@@ -557,3 +557,47 @@ test('what belongs to a process is not saved, and an unfinished command is over 
   assert.deepStrictEqual([again.prefs.theme, 'terminalFontSize' in again.prefs], ['dark', false]);
   assert.deepStrictEqual(again.chats[chat.id].queue, [{ when: 'next', id: 'q', text: 'x', sent: false }]);
 });
+
+test('a look says where Meccha works; what a later line leaves out is as before', async () => {
+  const { store, engine } = await parts;
+  answer = {};
+  const { chatId } = await engine.send('book it');
+  const chat = store.state.chats[chatId];
+  const see = (fields) => ({ type: 'view', source: 'computer', tool_use_id: 'see', ...fields });
+  event(chat, use('see', 'Computer'), see({ path: '/p/1.png', width: 800, height: 600, app: 'Calendar', window: 'w7', click: true, pointer: [4, 5] }), see({ path: null, wait: 'window' }), see({ path: null, wait: 'what is this' }));
+  const views = chat.messages.at(-1).blocks.find((b) => b.id === 'see').views;
+  assert.deepStrictEqual(views.map((v) => [v.path, v.width, v.app, v.window, v.click, v.wait]), [['/p/1.png', 800, 'Calendar', 'w7', true, ''], ['/p/1.png', 800, 'Calendar', 'w7', false, 'window'], ['/p/1.png', 800, 'Calendar', 'w7', false, '']]);
+  event(chat, { type: 'ask', id: 'a1', kind: 'permission', about: 'mouse', app: 'Calendar', reason: 'To drag it' });
+  assert.deepStrictEqual([chat.asks[0].about, chat.asks[0].app, chat.asks[0].reason], ['mouse', 'Calendar', 'To drag it']);
+});
+
+test('what waits is counted once, although every session tells of all of it', async () => {
+  const { store, engine } = await parts;
+  const { needsCount } = await import('../renderer/js/activity.js');
+  const one = store.state.chats[(await engine.send('a', { chatId: store.createChat().id })).chatId];
+  const two = store.state.chats[(await engine.send('b', { chatId: store.createChat().id })).chatId];
+  event(one, { type: 'state', needs: 3 });
+  event(two, { type: 'state', needs: 3 }, { type: 'ask', id: 'a1', kind: 'question' });
+  assert.strictEqual(needsCount([one, two]), 3);
+  closed(one);
+  closed(two);
+  assert.strictEqual(needsCount([one, two]), 0);
+  assert.strictEqual(needsCount([]), 0);
+});
+
+test('a message that never reached the model is a draft again, and no part of the chat', async () => {
+  const { store, engine, bus } = await parts;
+  const drafts = [];
+  const off = bus.on('draft', (d) => drafts.push(d.text));
+  for (const lines of [[{ type: 'draft', text: 'clearer words' }], []]) {
+    const { chatId } = await engine.send('some words');
+    const chat = store.state.chats[chatId];
+    event(chat, { type: 'turn', id: chat.messages[0].id }, ...lines, result({ subtype: 'not_sent', result: '' }));
+    assert.deepStrictEqual(chat.messages, []);
+    assert.ok(!engine.isRunning(chatId));
+    delete store.state.chats[chatId];
+    store.state.activeChat = {};
+  }
+  off();
+  assert.deepStrictEqual(drafts, ['clearer words', 'some words']);
+});

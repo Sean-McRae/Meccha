@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(test)]
 mod everyday;
 #[cfg(test)]
+mod allowed;
+#[cfg(test)]
 mod mixtures;
 mod fetched;
 mod project;
@@ -101,6 +103,34 @@ impl Rule {
             Some(spec) => wildcard_match(spec, text),
             None => true,
         }
+    }
+
+    /// Whether this rule allows the call. [`Rule::matches`] asks whether a
+    /// rule has to do with a call, by any of its words, which is right for
+    /// deny and ask; what allows must cover what the call really does.
+    fn allows(&self, tool: &str, input: &Value, cwd: &Path) -> bool {
+        if self.specifier.as_deref().is_some_and(|spec| spec != "*") && matches!(tool, "Read" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "Glob" | "Grep") {
+            let path = match tool {
+                "Glob" | "Grep" => Some(input.get("path").and_then(Value::as_str).unwrap_or(".")),
+                _ => file_named(tool, input),
+            };
+            return wildcard_match(&self.tool_pattern, tool) && path.is_some_and(|raw| self.allows_file(&resolve_user_path(raw, cwd), cwd));
+        }
+        self.matches(tool, input, cwd) && self.covers_sites(tool, input)
+    }
+
+    /// Whether a rule on files names `path` (resolved, with links followed).
+    /// A relative rule names files in the project.
+    fn allows_file(&self, path: &Path, cwd: &Path) -> bool {
+        let plain = |text: &str| {
+            let text = if cfg!(windows) { text.replace('\\', "/") } else { text.to_string() };
+            if meccha_sys::path::ANY_CASE { text.to_lowercase() } else { text }
+        };
+        let path = plain(&path.to_string_lossy());
+        self.path_patterns(cwd).iter().map(|pattern| plain(pattern)).any(|pattern| {
+            // `**/x` names an `x` right in the folder too.
+            wildcard_match(&pattern, &path) || wildcard_match(&pattern.replace("/**/", "/"), &path)
+        })
     }
 
     /// A rule that allows a site allows a browser call only when it covers
@@ -260,6 +290,13 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 
 fn is_edit_tool(tool: &str) -> bool {
     matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+}
+
+/// The file a file tool works on: the one field the tool itself goes by.
+/// Whatever else a call says about files changes nothing.
+fn file_named<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
+    let key = if tool == "NotebookEdit" { "notebook_path" } else { "file_path" };
+    input.get(key).and_then(Value::as_str).filter(|raw| !raw.trim().is_empty())
 }
 
 fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
@@ -1236,6 +1273,9 @@ impl PermissionEngine {
             SessionGrant::BashPrefixes(prefixes) => prefixes.into_iter().map(SessionGrant::BashPrefix).collect(),
             SessionGrant::Sites(sites) => sites.into_iter().map(|s| SessionGrant::Sites(vec![s])).collect(),
             SessionGrant::Programs(programs) => programs.into_iter().map(|p| SessionGrant::Programs(vec![p])).collect(),
+            // The answer was about a host; the call it came up in was seen
+            // too, and is covered as it stands.
+            grant @ SessionGrant::Domain(_) if tool != "WebFetch" => vec![grant, as_shown(tool, input, &self.cwd)],
             grant => vec![grant],
         };
         let mut grants = self.session_allowed.lock().unwrap();
@@ -1252,6 +1292,14 @@ impl PermissionEngine {
             return false;
         }
         match session_grant_with(tool, input, &self.cwd, self.scratch()) {
+            // Letting a host be reached is no answer to what the call does.
+            SessionGrant::Domain(_) if tool != "WebFetch" => {
+                grants.contains(&as_shown(tool, input, &self.cwd))
+                    || match usual_grant(tool, input, &self.cwd, self.scratch()) {
+                        SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
+                        grant => grants.contains(&grant),
+                    }
+            }
             SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
             SessionGrant::Programs(programs) => programs.into_iter().all(|p| grants.contains(&SessionGrant::Programs(vec![p]))),
             grant => grants.contains(&grant),
@@ -1287,7 +1335,8 @@ impl PermissionEngine {
             if !segment.assignments.is_empty() {
                 return grants.iter().any(|grant| grant.covers(segment, &self.cwd));
             }
-            allow.iter().any(|rule| rule.matches_bash_text(&segment.raw) || rule.matches_bash_text(&segment.normalized()))
+            // Only rules on Bash: `Read` or `Read(*)` says nothing of commands.
+            allow.iter().filter(|rule| wildcard_match(&rule.tool_pattern, "Bash")).any(|rule| rule.matches_bash_text(&segment.raw) || rule.matches_bash_text(&segment.normalized()))
                 || grants.iter().any(|grant| grant.covers(segment, &self.cwd))
         })
     }
@@ -1426,8 +1475,7 @@ impl PermissionEngine {
     /// allowed it by a rule naming it or a grant for that file.
     fn protected_edit(&self, tool: &str, input: &Value) -> Option<String> {
         if is_edit_tool(tool) {
-            let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str()).filter(|r| !r.is_empty())?;
-            return self.protected_path(tool, input, raw);
+            return self.protected_path(tool, file_named(tool, input)?);
         }
         // Code tools that write files known up front (SymbolEdit,
         // ApplyPatch, `apply_patch` in Bash, AstGrep's path): each file as
@@ -1435,18 +1483,18 @@ impl PermissionEngine {
         let targets = crate::code::edit_targets(tool, input, &self.cwd)?;
         targets.iter().find_map(|path| {
             let raw = path.display().to_string();
-            self.protected_path("Edit", &serde_json::json!({"file_path": raw}), &raw)
+            self.protected_path("Edit", &raw)
         })
     }
 
-    fn protected_path(&self, tool: &str, input: &Value, raw: &str) -> Option<String> {
+    fn protected_path(&self, tool: &str, raw: &str) -> Option<String> {
         let lexical = crate::config::normalize_path(&if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { self.cwd.join(raw) });
         let real = resolve_user_path(raw, &self.cwd);
         let reason = crate::security::protected::reason(&real, &self.cwd).or_else(|| crate::security::protected::reason(&lexical, &self.cwd))?;
         // A rule for any edit tool that names the path (`Edit(.envrc)`
         // covers a Write of it too), or a per-file grant.
         let named = self.allow.read().unwrap().iter().any(|r| {
-            crate::security::protected::rule_names_path(r) && (r.matches(tool, input, &self.cwd) || is_edit_tool(&r.tool_pattern) && r.matches(&r.tool_pattern, input, &self.cwd))
+            crate::security::protected::rule_names_path(r) && (wildcard_match(&r.tool_pattern, tool) || is_edit_tool(&r.tool_pattern)) && r.allows_file(&real, &self.cwd)
         });
         let granted = self.session_allowed.lock().unwrap().iter().any(|g| {
             matches!(g, SessionGrant::Exact { tool: t, target } if is_edit_tool(t) && (Path::new(target) == real || Path::new(target) == lexical))
@@ -1466,7 +1514,7 @@ impl PermissionEngine {
             return None;
         }
         let raw = path.display().to_string();
-        self.protected_path("Edit", &serde_json::json!({"file_path": raw}), &raw)
+        self.protected_path("Edit", &raw)
     }
 
     fn protected_reason(&self, path: &Path) -> String {
@@ -1593,8 +1641,7 @@ impl PermissionEngine {
         // `npm test && rm -rf x` through its `*`: those rules apply per
         // segment below. Bare `Bash` and exact-text rules match whole.
         let whole_allowed = self.allow.read().unwrap().iter().any(|r| {
-            r.matches(tool, input, &self.cwd)
-                && r.covers_sites(tool, input)
+            r.allows(tool, input, &self.cwd)
                 && (tool != "Bash" || r.specifier.as_deref().is_none_or(|spec| !spec.contains(['*', '?'])))
         });
         if whole_allowed {
@@ -1610,8 +1657,7 @@ impl PermissionEngine {
             }
         }
         if is_edit_tool(tool) {
-            let raw = input.get("file_path").or_else(|| input.get("notebook_path")).and_then(|v| v.as_str());
-            if raw.is_some_and(|raw| !raw.is_empty() && self.in_scratch(&resolve_user_path(raw, &self.cwd))) {
+            if file_named(tool, input).is_some_and(|raw| self.in_scratch(&resolve_user_path(raw, &self.cwd))) {
                 return Decision::Allow;
             }
         }
@@ -1638,11 +1684,7 @@ impl PermissionEngine {
         }
         match mode {
             PermissionMode::AcceptEdits | PermissionMode::Sandbox if is_edit_tool(tool) => {
-                let path_raw = input
-                    .get("file_path")
-                    .or_else(|| input.get("notebook_path"))
-                    .and_then(|v| v.as_str());
-                if let Some(raw) = path_raw {
+                if let Some(raw) = file_named(tool, input) {
                     let path = resolve_user_path(raw, &self.cwd);
                     if self.within_workspace(&path) {
                         return Decision::Allow;
@@ -2058,6 +2100,21 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
     if let Some(grant) = crate::security::egress::grant_hint(tool, input) {
         return grant;
     }
+    usual_grant(tool, input, cwd, scratch)
+}
+
+/// This call and no other.
+fn as_shown(tool: &str, input: &Value, cwd: &Path) -> SessionGrant {
+    let target = match tool {
+        "Bash" => crate::shell::strip_cd_cwd(input["command"].as_str().unwrap_or("").trim(), cwd).trim().to_string(),
+        "Browser" => crate::tools::browser::unplaced(input).to_string(),
+        _ => input.to_string(),
+    };
+    SessionGrant::Exact { tool: tool.to_string(), target }
+}
+
+/// The scope an answer has by the tool alone.
+fn usual_grant(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) -> SessionGrant {
     let str_field = |key: &str| input.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match tool {
         "Bash" => {
@@ -2108,11 +2165,7 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
             SessionGrant::Exact { tool: tool.to_string(), target: stripped }
         }
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
-            let raw = input
-                .get("file_path")
-                .or_else(|| input.get("notebook_path"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let raw = file_named(tool, input).unwrap_or("");
             let path = crate::config::normalize_path(&resolve_user_path(raw, cwd));
             // A protected file is granted on its own, never with the
             // workspace's other edits (U6).
@@ -2168,7 +2221,22 @@ fn session_grant_with(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Pa
             tool: tool.to_string(),
             target: str_field("skill"),
         },
-        _ => SessionGrant::Tool(tool.to_string()),
+        // What it brings runs here: each one is asked about.
+        "Plugins" => SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() },
+        _ => {
+            let edits = crate::code::edit_targets(tool, input, cwd).unwrap_or_default();
+            let made = input.get("to").and_then(Value::as_str).filter(|to| tool == "Generate" && !to.trim().is_empty()).map(|to| resolve_user_path(to, cwd));
+            let inside = |path: &PathBuf| in_dir(path, scratch) || path.starts_with(cwd) && crate::security::protected::reason(path, cwd).is_none();
+            // Files are changed under the same answer whichever tool does
+            // it, and one outside the project only as it was shown.
+            if !edits.iter().chain(&made).all(inside) {
+                SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() }
+            } else if edits.is_empty() {
+                SessionGrant::Tool(tool.to_string())
+            } else {
+                SessionGrant::WorkspaceEdits
+            }
+        }
     }
 }
 
@@ -2496,6 +2564,23 @@ mod tests {
         for other in ["time python3 x.py", "timeout 60 bash -c blender", "nice blender-tool"] {
             assert!(matches!(e.check("Bash", &json!({"command": other})), Decision::Ask(_)), "{other}");
         }
+    }
+
+    #[test]
+    fn a_rule_on_another_tool_allows_no_command() {
+        let decide = |rules: &[&str], command: &str| {
+            let settings = PermissionsSettings { allow: rules.iter().map(|r| r.to_string()).collect(), ..Default::default() };
+            let e = PermissionEngine::new(PathBuf::from("/work/project"), vec![], PermissionMode::Default, true, &settings, &[], &[]);
+            matches!(e.check("Bash", &json!({"command": command})), Decision::Allow)
+        };
+        for rule in ["Read", "Read(*)", "Agent", "Glob", "Edit(**)", "WebFetch", "mcp__files__read", "mcp__*"] {
+            for command in ["git init", "rm -rf build", "ls && touch made", "npm test | tee log"] {
+                assert!(!decide(&[rule], command), "{rule} let `{command}` run");
+            }
+        }
+        assert!(decide(&["Bash"], "git init"));
+        assert!(decide(&["Read", "Bash(git *)"], "ls && git init"));
+        assert!(!decide(&["Read", "Bash(git *)"], "git init && rm -rf build"));
     }
 
     #[test]

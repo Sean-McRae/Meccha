@@ -113,41 +113,49 @@ func state(_ what: String, _ ok: Bool, _ note: String = "") {
     let f = front()
     print("| \(what.padding(toLength: 34, withPad: " ", startingAt: 0)) | \(ok ? "yes" : "NO ") | front \(f == "\(me.pid)" ? "kept" : "LOST") | \(note)")
 }
-for how in How.allCases {
-    AXUIElementSetAttributeValue(name, "AXValue" as CFString, how.rawValue as CFString)
-    click(how, greet)
-    state("\(how) button", says() == "Hello " + how.rawValue, says())
-    let was = attr(loud, "AXValue") as? Int
-    click(how, loud)
-    state("\(how) checkbox", (attr(loud, "AXValue") as? Int) != was, says())
-    // The board: 240, 420 in the content, under the title bar.
-    let p = CGPoint(x: w.frame.minX + 280, y: w.frame.minY + 28 + 460)
-    if how == .active || how == .both { record(0x0d, 1) }
-    mouse(how, .leftMouseDown, p)
-    for i in 1...5 { mouse(how, .leftMouseDragged, CGPoint(x: p.x + CGFloat(i * 20), y: p.y + CGFloat(i * 4))) }
-    mouse(how, .leftMouseUp, CGPoint(x: p.x + 100, y: p.y + 20))
-    usleep(250000)
-    state("\(how) board", says() == "Drew 100 across and 20 down", says())
-    // Keys, after a click into the field.
-    AXUIElementSetAttributeValue(name, "AXValue" as CFString, "" as CFString)
-    click(how, name)
-    for c in "ab" {
-        for down in [true, false] {
-            let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)!
-            var u = Array(String(c).utf16)
-            e.keyboardSetUnicodeString(stringLength: 1, unicodeString: &u)
-            if how.rawValue == "plain" || how == .ns || how == .nsLoc { e.postToPid(w.pid) } else { slPost?(w.pid, e) }
-            usleep(5000)
-        }
-    }
-    usleep(200000)
-    state("\(how) letters after a click", (attr(name, "AXValue") as? String) == "ab", (attr(name, "AXValue") as? String) ?? "-")
-    let mine = AXUIElementCreateApplication(me.pid)
-    let f = attr(mine, "AXFocusedWindow")
-    print("  person still has a focused window: \(f != nil), main: \(f.map { attr($0 as! AXUIElement, "AXMain") as? Bool ?? false } ?? false)")
+// What takes the keyboard from the person's program.
+func after(_ what: String, _ note: String = "") {
+    usleep(300000)
+    state(what, front() == "\(me.pid)", note)
+    AXUIElementSetAttributeValue(AXUIElementCreateApplication(me.pid), "AXFrontmost" as CFString, true as CFTypeRef)
+    usleep(300000)
 }
+let window0 = (attr(app, "AXWindows") as! [AXUIElement])[0]
+let notes = tree.first { (attr($0, "AXRole") as? String) == "AXTextArea" }!
+AXUIElementSetAttributeValue(notes, "AXFocused" as CFString, true as CFTypeRef); after("set AXFocused")
+AXUIElementSetAttributeValue(window0, "AXMain" as CFString, true as CFTypeRef); after("set AXMain")
+AXUIElementSetAttributeValue(app, "AXFocusedWindow" as CFString, window0); after("set AXFocusedWindow")
+AXUIElementSetAttributeValue(notes, "AXSelectedTextRange" as CFString, AXValueCreate(.cfRange, [CFRange(location: 0, length: 0)])!); after("set AXSelectedTextRange")
+// Shortcuts after a click.
+AXUIElementSetAttributeValue(name, "AXValue" as CFString, "abc" as CFString)
+click(.nsLoc, name)
+func key(_ code: CGKeyCode, _ flags: CGEventFlags = []) {
+    for down in [true, false] {
+        let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+        e.flags = flags
+        e.postToPid(w.pid)
+        usleep(8000)
+    }
+    usleep(150000)
+}
+key(0, .maskCommand)
+key(51)
+after("cmd+a, backspace after a click", "\(attr(name, "AXValue") as? String ?? "-")")
+// An entry of a menu that stays closed.
+let bar = attr(app, "AXMenuBar") as! AXUIElement
+let entry = all(bar).first { (attr($0, "AXTitle") as? String) == "Wipe board" }
+print("entry found: \(entry != nil)")
+if let entry { print("press \(AXUIElementPerformAction(entry, "AXPress" as CFString).rawValue)"); after("press an entry of a closed menu", says()) }
+// A question of its own: who answers while it is open?
+let askMe = find("AXButton", "Ask me")!
+click(.nsLoc, askMe)
+after("click Ask me", "windows \((attr(app, "AXWindows") as? [AXUIElement])?.count ?? -1)")
+for (i, x) in ((attr(app, "AXWindows") as? [AXUIElement]) ?? []).enumerated() { print("  window \(i) \(attr(x, "AXRole") ?? "" as CFString) \(attr(x, "AXSubrole") ?? "" as CFString) \(attr(x, "AXTitle") ?? "" as CFString) \(place(x)) kids \(kids(x).map { "\(attr($0, "AXRole") ?? "" as CFString) \(attr($0, "AXTitle") ?? "" as CFString)" })") }
+print("focused window \(attr(app, "AXFocusedWindow").map { place($0 as! AXUIElement) } ?? .zero)")
+for d in (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], 0) as? [[String: Any]]) ?? [] where (d["kCGWindowOwnerPID"] as? pid_t) == w.pid { print("  cg \(d["kCGWindowNumber"]!) layer \(d["kCGWindowLayer"]!) \(d["kCGWindowBounds"]!) \(d["kCGWindowName"] ?? "")") }
 // A window of its own on another space or display.
 print("displays:", NSScreen.screens.map { $0.frame })
 if let c = NSClassFromString("CGVirtualDisplay") { print("virtual display class: \(c)") }
 work.terminate()
 person.terminate()
+work.terminate(); person.terminate()
