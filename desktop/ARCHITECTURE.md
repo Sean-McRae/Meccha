@@ -250,7 +250,8 @@ it; Plan only and “Refuse, don’t ask” hold it back. A session that ends it
 itself says so (`autonomy-ended`), and it does not come back with the next start.
 Switching it on settles what is open, as `ask.autonomy` says (`runs`, `left`,
 `decided`). `agreeToAutonomy` names these each time, also when it was explained
-before, and keeps the lines true while they are read. An ask without the field, or
+before, and keeps the lines true while they are read. When a mode changes it, the
+same ask comes again under its `id`; its place and what was typed into it stay. An ask without the field, or
 with `waits`, stays open and is not named. The sign is in the
 top bar and at the message box. For every chat it is the setting `autonomy` of `/config` (kept as
 `computer.autonomy`, which `autonomyGet` reads before any session runs). For one
