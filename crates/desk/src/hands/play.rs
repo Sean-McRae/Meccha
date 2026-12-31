@@ -427,6 +427,7 @@ impl Hands {
 
     fn hand_out(&mut self, p: &mut Playing, steps: &[Step]) -> Result<()> {
         if p.shared {
+            self.unmixed(steps)?;
             self.ours = Some(Instant::now());
             let done = self.desk.input(steps);
             self.ours = Some(Instant::now());

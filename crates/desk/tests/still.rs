@@ -161,3 +161,42 @@ fn what_is_down_after_the_person_let_go() {
         println!("KEYS all let go: {:?}, told {:?}", down(), mine.person().unwrap().key);
     }
 }
+
+/// Whether the system keeps what a program sends apart from what the hardware
+/// does: by where it is put in, and by what it says it comes from.
+#[test]
+fn which_state_a_sent_key_is_in() {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceCreate(state: i32) -> *const std::ffi::c_void;
+        fn CGEventCreateKeyboardEvent(source: *const std::ffi::c_void, key: u16, down: bool) -> *const std::ffi::c_void;
+        fn CGEventPost(tap: u32, event: *const std::ffi::c_void);
+    }
+    if !asked() {
+        return;
+    }
+    let (_game, out) = target("states");
+    let mut desk = meccha_desk::open(&backend()).unwrap();
+    let w = window(desk.as_mut(), "Desk game");
+    desk.window(w.id, WindowDo::Focus).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let post = |source: Option<i32>, tap: u32, down: bool| unsafe {
+        let from = source.map_or(std::ptr::null(), |s| CGEventSourceCreate(s));
+        CGEventPost(tap, CGEventCreateKeyboardEvent(from, 11, down));
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    let states = || [0, 1].map(|s| unsafe { CGEventSourceKeyState(s, 11) });
+    for (name, source) in [("no source", None), ("private", Some(-1)), ("session", Some(0)), ("hardware", Some(1))] {
+        for tap in [0, 1] {
+            let from = events(&out).len();
+            post(source, tap, true);
+            let down = states();
+            // The person, as far as a program can be one, holds the same.
+            post(Some(1), 0, true);
+            post(source, tap, false);
+            let after = states();
+            post(Some(1), 0, false);
+            println!("STATES {name}, put in at {tap}: down [session, hardware] {down:?}; let go while the other holds it {after:?}; at the end {:?}; the program got {:?}", states(), events(&out).split_off(from));
+        }
+    }
+}

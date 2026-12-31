@@ -479,6 +479,8 @@ pub struct X11 {
     /// that need it get a key of their own.
     flat: bool,
     held: Vec<(String, Vec<u8>)>,
+    /// Keys that the person held as well when Meccha let go of them.
+    later: Vec<u8>,
     down: Vec<u8>,
     own: Vec<u32>,
     lock: (Option<Instant>, bool),
@@ -623,16 +625,38 @@ impl X11 {
         if let Some(w) = std::env::var("WINDOWID").ok().and_then(|w| w.parse::<u32>().ok()) {
             own.extend(c.numbers(w, "_NET_WM_PID"));
         }
-        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: Some(beside::NONE.into()), heard: None, composite, shape, apart: Vec::new(), news: None, named: HashSet::new(), hints: Vec::new(), turned: false, keeper: None })
+        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), later: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: Some(beside::NONE.into()), heard: None, composite, shape, apart: Vec::new(), news: None, named: HashSet::new(), hints: Vec::new(), turned: false, keeper: None })
+    }
+
+    /// Let go of a key, unless the person holds it too: the server has one
+    /// state for both, and it would come up under their finger.
+    fn let_one(&mut self, code: u8) -> Result<()> {
+        if self.c.sent.as_ref().is_some_and(|s| s.keys.lets(code)) {
+            self.later.push(code);
+            return Ok(());
+        }
+        self.c.fake(self.xtest, 3, code, 0, 0)
+    }
+
+    /// What was left to the person, once they have let go: the device that
+    /// Meccha uses still has it down, and would not press it again.
+    fn let_later(&mut self) {
+        let Some(sent) = self.c.sent.clone() else { return };
+        let (over, still) = std::mem::take(&mut self.later).into_iter().partition(|c| !sent.keys.is_theirs(*c));
+        self.later = still;
+        for c in over {
+            let _ = self.c.fake(self.xtest, 3, c, 0, 0);
+        }
     }
 
     fn let_all_go(&mut self) {
         let op = self.xtest;
         for (_, codes) in std::mem::take(&mut self.held).into_iter().rev() {
             for c in codes.iter().rev() {
-                let _ = self.c.fake(op, 3, *c, 0, 0);
+                let _ = self.let_one(*c);
             }
         }
+        self.let_later();
         for b in std::mem::take(&mut self.down) {
             let _ = self.c.fake(op, 5, b, 0, 0);
         }
@@ -1103,6 +1127,7 @@ impl Desk for X11 {
                 }
                 Step::Press { key } => {
                     let codes = self.codes(key)?;
+                    self.let_later();
                     self.held.push((key.clone(), codes.clone()));
                     self.owe();
                     for c in &codes {
@@ -1112,7 +1137,7 @@ impl Desk for X11 {
                 Step::Let { key } => {
                     if let Some(i) = self.held.iter().position(|(k, _)| k == key) {
                         for c in self.held.remove(i).1.iter().rev() {
-                            self.c.fake(op, 3, *c, 0, 0)?;
+                            self.let_one(*c)?;
                         }
                     }
                 }

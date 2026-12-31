@@ -504,15 +504,25 @@ impl Windows {
         if inputs.is_empty() {
             return Ok(());
         }
-        self.note(inputs);
+        let kept = self.note(inputs);
+        let inputs = kept.as_slice();
+        if inputs.is_empty() {
+            return Ok(());
+        }
         let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if n as usize == inputs.len() { Ok(()) } else { Err("Windows did not let the input through: the window in front may run as administrator, or the screen is locked".into()) }
     }
 
-    /// Which keys are Meccha's own from now on.
-    fn note(&self, inputs: &[INPUT]) {
+    /// Which keys are Meccha's own from now on. Without those that would let
+    /// go of a key which the person holds too: it comes up when they let go.
+    fn note(&self, inputs: &[INPUT]) -> Vec<INPUT> {
         let mut mine = self.mine.borrow_mut();
-        for i in inputs.iter().filter(|i| i.r#type == INPUT_KEYBOARD) {
+        let mut kept = Vec::with_capacity(inputs.len());
+        for i in inputs {
+            kept.push(*i);
+            if i.r#type != INPUT_KEYBOARD {
+                continue;
+            }
             // SAFETY: it is one of a keyboard.
             let k = unsafe { i.Anonymous.ki };
             // The left one where a code stands for either.
@@ -523,11 +533,22 @@ impl Windows {
                 0x12 => 0xa4,
                 code => code,
             };
+            let mut theirs = false;
             // AltGr brings Ctrl along, on some layouts.
             for code in [Some(code), (code == 0xa5).then_some(0xa2)].into_iter().flatten() {
-                if k.dwFlags.contains(KEYEVENTF_KEYUP) { mine.up(code) } else { mine.down(code) }
+                if !k.dwFlags.contains(KEYEVENTF_KEYUP) {
+                    mine.down(code);
+                    heard::BOTH.holds(code as u8);
+                    continue;
+                }
+                mine.up(code);
+                theirs |= heard::BOTH.lets(code as u8);
+            }
+            if theirs {
+                kept.pop();
             }
         }
+        kept
     }
 
     fn mouse(&self, x: i32, y: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {

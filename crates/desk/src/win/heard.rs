@@ -1,13 +1,16 @@
 //! When the person last did something with mouse or keyboard themselves: what
 //! Meccha sends carries its mark, and all the rest is theirs, also what comes
 //! from afar or from a touchpad. Only that it was, and when, is kept; which
-//! key or place is not looked at. Nobody asks any more: it no longer listens.
+//! key it was only while Meccha holds the same one, so as not to take it out
+//! of their hand. Nobody asks any more: it no longer listens.
 
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD};
 
+/// Keys that Meccha holds, and whether the person does too.
+pub(super) static BOTH: LazyLock<crate::keys::Both> = LazyLock::new(Default::default);
 static LISTENS: AtomicBool = AtomicBool::new(false);
 /// When it was asked for and when they did something last; 0: never.
 static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -48,8 +51,8 @@ fn listen() -> windows::core::Result<()> {
         SetTimer(Some(w), 1, 10_000, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if msg.message == WM_INPUT && !marked(HRAWINPUT(msg.lParam.0 as *mut c_void)) {
-                LAST.store(now(), Ordering::Relaxed);
+            if msg.message == WM_INPUT {
+                came(HRAWINPUT(msg.lParam.0 as *mut c_void));
             }
             if msg.message == WM_TIMER && now().saturating_sub(ASKED.load(Ordering::Relaxed)) > 60_000 {
                 break;
@@ -62,14 +65,37 @@ fn listen() -> windows::core::Result<()> {
     Ok(())
 }
 
-/// Whether Meccha sent it. What cannot be told is the person's.
-fn marked(input: HRAWINPUT) -> bool {
+/// Something was done, by the person unless it carries Meccha's mark. What
+/// cannot be told is theirs.
+fn came(input: HRAWINPUT) {
     let mut raw = RAWINPUT::default();
     let mut size = std::mem::size_of::<RAWINPUT>() as u32;
     // SAFETY: `raw` has room for one event of a mouse or a keyboard, and its
     // kind says which of the two it is.
     unsafe {
         let got = GetRawInputData(input, RID_INPUT, Some(&mut raw as *mut _ as *mut c_void), &mut size, std::mem::size_of::<RAWINPUTHEADER>() as u32);
-        got != 0 && got != u32::MAX && MARK as u32 == if raw.header.dwType == RIM_TYPEKEYBOARD.0 { raw.data.keyboard.ExtraInformation } else { raw.data.mouse.ulExtraInformation }
+        let known = got != 0 && got != u32::MAX;
+        if !known || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+            if !known || raw.data.mouse.ulExtraInformation != MARK as u32 {
+                LAST.store(now(), Ordering::Relaxed);
+            }
+            return;
+        }
+        let k = raw.data.keyboard;
+        if k.ExtraInformation == MARK as u32 {
+            return;
+        }
+        LAST.store(now(), Ordering::Relaxed);
+        // Bit 0: it comes up; bit 1: the one on the right, but for Shift.
+        let right = k.Flags & 2 != 0;
+        let code = match k.VKey {
+            0x10 => 0xa0 + (k.MakeCode == 0x36) as u16,
+            0x11 => 0xa2 + right as u16,
+            0x12 => 0xa4 + right as u16,
+            code => code,
+        };
+        if code < 0xff {
+            BOTH.came(code as u8, k.Flags & 1 == 0);
+        }
     }
 }
