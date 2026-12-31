@@ -658,7 +658,7 @@ function stepRow(root) {
       const step = describeStep(block, root);
       const running = block.type === 'thinking' ? !!block.live : block.status === 'running';
       const tried = block.type === 'tool' && !succeeded(block);
-      el.className = `step ${block.type === 'tool' ? block.status : ''}`;
+      el.className = `work-step ${block.type === 'tool' ? block.status : ''}`;
       mark.replaceChildren(icon(running ? 'circle-dashed' : step.icon, 14));
       const target = block.type === 'thinking' ? cut(flat(block.text).replace(/[*_`#]/g, ''), 160) : step.target;
       words.replaceChildren(h('span.verb', running ? step.live : tried ? triedWords(step, block.status) : step.done), target ? h('span.target', { class: step.mono ? 'mono' : '', dir: step.mono ? 'ltr' : 'auto' }, cut(target, 240)) : '', step.where ? h('span.where', `in ${step.where}`) : '');
