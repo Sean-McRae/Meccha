@@ -1,0 +1,104 @@
+# Which voice reads aloud: the candidates say the same sentences on an
+# ordinary processor, and Meccha's own ears write down what they hear. The
+# table is in the summary of the run, the sound beside it.
+name: Voices
+
+on:
+  push:
+    branches: ["try/**"]
+    paths:
+      - "scripts/voices/**"
+      - ".github/workflows/voices.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voices-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_OPT_LEVEL: "3"
+  PYTHONUTF8: "1"
+
+jobs:
+  voices:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-24.04, engines: "pokka-mini pokka phonon supertonic-2 supertonic-5 kokoro pocket" }
+          - { name: Windows, os: windows-latest, engines: "pokka-mini pokka phonon supertonic-5" }
+          - { name: macOS, os: macos-latest, engines: "pokka-mini pokka phonon supertonic-5" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: voices
+          cache-on-failure: true
+      - run: cargo build --locked -p meccha-voice --example hear
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      # Each in a room of its own: they want different versions of the same
+      # things. One that does not start is a line in the table, not the end.
+      - name: They speak
+        run: |
+          for engine in ${{ matrix.engines }}; do
+            echo "::group::$engine"
+            case $engine in
+              pokka*) needs='pokka-tts[cjk]==1.2.0' ;;
+              phonon) needs='ptts==0.10.2' ;;
+              supertonic*) needs='supertonic==1.3.1' ;;
+              kokoro) needs='kokoro-onnx==0.7.0' ;;
+              pocket) needs='pocket-tts==4.0.1 torch --extra-index-url https://download.pytorch.org/whl/cpu' ;;
+            esac
+            python -m venv "$RUNNER_TEMP/$engine"
+            there="$RUNNER_TEMP/$engine/bin"; [ -d "$there" ] || there="$RUNNER_TEMP/$engine/Scripts"
+            "$there/python" -m pip install -q psutil numpy $needs || true
+            if [ $engine = kokoro ]; then
+              for file in kokoro-v1.0.int8.onnx voices-v1.0.bin; do
+                curl -sSfLO "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/$file"
+              done
+            fi
+            mkdir -p "voices/$engine"
+            "$there/python" scripts/voices/say.py $engine "voices/$engine" || echo "::warning::$engine did not speak"
+            echo "::endgroup::"
+          done
+      - name: We hear
+        run: |
+          exe=target/debug/examples/hear; [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
+          for folder in voices/*/; do
+            ls "$folder"*.wav > /dev/null 2>&1 || continue
+            "$exe" --download "$folder"*.wav > "${folder}heard.tsv"
+          done
+      - name: How natural
+        if: ${{ runner.os == 'Linux' }}
+        continue-on-error: true
+        run: |
+          python -m venv "$RUNNER_TEMP/natural"
+          "$RUNNER_TEMP/natural/bin/python" -m pip install -q torch torchaudio soundfile --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+          "$RUNNER_TEMP/natural/bin/python" scripts/voices/natural.py voices/*/
+      - name: The table
+        if: ${{ !cancelled() }}
+        run: python scripts/voices/count.py voices/*/ | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: voices-${{ matrix.name }}
+          path: voices
