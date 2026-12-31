@@ -448,6 +448,35 @@ impl CdpClient {
         self.begin(method, params, session_id)?.answer(method, timeout).await
     }
 
+    /// Press a button and let it go `held` later, however long the page takes
+    /// to answer the press: on a busy one it could draw something else under
+    /// the pointer meanwhile, and the click would be lost. Nobody waits longer
+    /// than `patience`; a page that a dialog stops answers neither.
+    pub(crate) async fn press_and_release(&self, down: Value, up: Value, held: Duration, session_id: &str, patience: Duration) -> Result<(), CdpError> {
+        const MOUSE: &str = "Input.dispatchMouseEvent";
+        let sid = Some(session_id);
+        let mut sent = Vec::new();
+        let mut covered = Vec::new();
+        for event in [down, up] {
+            if !sent.is_empty() {
+                tokio::time::sleep(held).await;
+            }
+            self.inner.gates.before(self, MOUSE, &event, sid).await.map_err(CdpError::Refused)?;
+            if let Some(c) = self.cursor() {
+                covered.push(c.before(MOUSE, &event, sid).await);
+            }
+            sent.push(self.begin(MOUSE, event, sid)?);
+        }
+        let until = tokio::time::Instant::now() + patience;
+        for s in sent {
+            match s.answer(MOUSE, until.saturating_duration_since(tokio::time::Instant::now())).await {
+                Err(e) if !e.is_timeout() => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Write a command now; its answer is awaited apart. Commands reach a
     /// session in the order they were begun. The cursor is not told.
     pub(crate) fn begin(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Sent, CdpError> {

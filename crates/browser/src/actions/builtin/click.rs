@@ -652,30 +652,9 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
     }
     let result: BuResult<Option<Map<String, Value>>> = async {
-        match s
-            .send_timeout(
-                "Input.dispatchMouseEvent",
-                json!({"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1}),
-                3.0,
-            )
-            .await
-        {
-            Ok(_) => sleep(FRAME).await,
-            Err(e) if e.is_timeout() => {}
-            Err(e) => return Err(e.into()),
-        }
-        match s
-            .send_timeout(
-                "Input.dispatchMouseEvent",
-                json!({"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1}),
-                5.0,
-            )
-            .await
-        {
-            Ok(_) => {}
-            Err(e) if e.is_timeout() => {}
-            Err(e) => return Err(e.into()),
-        }
+        let event = |kind: &str| json!({"type": kind, "x": cx, "y": cy, "button": "left", "clickCount": 1});
+        let held = Duration::from_secs_f64(FRAME);
+        s.cdp.press_and_release(event("mousePressed"), event("mouseReleased"), held, &s.session_id, Duration::from_secs(5)).await?;
         if let (true, Some(pre), Some(oid)) = (is_toggle, pre_checked.as_ref().filter(|v| !v.is_null()), checkbox_oid.as_deref()) {
             let verify: BuResult<Value> = async {
                 // One that takes a moment is waited for, never clicked again:
