@@ -1,1 +1,656 @@
-/* tools */
+/* Work Meccha did: the quiet line, its steps, what each step was, diffs. */
+
+.work-line {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  max-width: 100%;
+  height: 28px;
+  margin-left: -6px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  text-align: start;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.work-line:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.work-mark {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  color: var(--text-3);
+  flex: none;
+}
+
+.work-words {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.work-words .lead {
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.target.mono {
+  font-size: var(--fs-small);
+}
+
+.work-flags {
+  display: flex;
+  gap: var(--s2);
+  flex: none;
+}
+
+.work-flags:empty,
+.work-time:empty,
+.work-step-side:empty,
+.work-step-time:empty {
+  display: none;
+}
+
+.work-time,
+.work-step-time {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  flex: none;
+}
+
+.work-chevron,
+.work-step-chevron {
+  color: var(--text-3);
+  flex: none;
+  transition: transform var(--t-base) var(--ease);
+}
+
+[aria-expanded='true'] > .work-chevron,
+[aria-expanded='true'] > .work-step-chevron {
+  transform: rotate(90deg);
+}
+
+.flag {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.flag.error {
+  color: var(--danger);
+}
+
+.flag.denied {
+  color: var(--warn);
+}
+
+.changes {
+  display: inline-flex;
+  gap: 5px;
+  font-size: var(--fs-small);
+}
+
+.plus {
+  color: var(--ok);
+}
+
+.minus {
+  color: var(--danger);
+}
+
+.crew {
+  margin: 0;
+  padding: 0 0 4px 26px;
+  list-style: none;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 1.7;
+}
+
+.crew li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Steps ────────────────────────────────────────────────────────────── */
+
+.work-body {
+  margin: 2px 0 var(--s2) 8px;
+  padding-left: 11px;
+  border-left: 1px solid var(--line);
+  animation: fade-in var(--t-base) var(--ease);
+}
+
+.work-body.lone {
+  padding-block: 4px;
+}
+
+.work-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.work-step-main {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  height: 28px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  text-align: start;
+}
+
+.work-step-main:hover {
+  background: var(--hover);
+}
+
+.work-step-mark {
+  color: var(--text-3);
+  flex: none;
+}
+
+.work-step-words {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.work-step-words .verb {
+  color: var(--text-3);
+  flex: none;
+}
+
+.where {
+  color: var(--text-3);
+  flex: none;
+}
+
+.work-step-side {
+  display: flex;
+  flex: none;
+  gap: var(--s2);
+}
+
+.work-step-side .fact {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.work-step-main > .work-step-chevron {
+  margin-left: auto;
+  opacity: 0;
+}
+
+.work-step-main:hover > .work-step-chevron,
+.work-step-main:focus-visible > .work-step-chevron,
+.work-step-main[aria-expanded='true'] > .work-step-chevron {
+  opacity: 1;
+}
+
+.work-step-body {
+  padding: 4px 6px 12px 28px;
+}
+
+.work-step-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.work-body.lone .work-step-detail {
+  padding: 0 0 0 6px;
+}
+
+.work-step-note,
+.work-step-label {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.work-step-label {
+  margin-top: 4px;
+}
+
+.work-step-note.bad {
+  color: var(--danger);
+}
+
+.work-step-file {
+  display: flex;
+  align-items: center;
+  min-height: 26px;
+  min-width: 0;
+  font-size: var(--fs-small);
+}
+
+.work-step-file > .file-link {
+  margin-right: 4px;
+}
+
+.work-step-file .icon-btn {
+  color: var(--text-3);
+}
+
+.file-link {
+  min-width: 0;
+  padding: 1px 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: var(--fs-small);
+  text-align: start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.dir {
+  color: var(--text-3);
+}
+
+.thought.md {
+  max-width: 100%;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  line-height: 1.6;
+}
+
+.work-body.lone .thought {
+  padding: 2px 0 2px 6px;
+}
+
+.report {
+  padding: 10px 14px;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+}
+
+.report .md {
+  font-size: var(--fs-ui);
+  line-height: 1.6;
+}
+
+.work-step-picture {
+  max-width: min(100%, 420px);
+  max-height: 300px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+}
+
+/* ── Boxes of lines ───────────────────────────────────────────────────── */
+
+.box,
+.shell,
+.diff {
+  min-width: 0;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+.box-body {
+  margin: 0;
+  padding: 8px 12px;
+  overflow-x: auto;
+  color: var(--code-text);
+  font-size: var(--fs-small);
+  line-height: 1.6;
+  tab-size: 4;
+}
+
+.box.wrap .box-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.box.prose .box-body {
+  font-family: var(--sans);
+  font-size: var(--fs-ui);
+}
+
+.box.bad .box-body {
+  color: var(--danger);
+}
+
+.box.tall .box-body {
+  max-height: 460px;
+  overflow-y: auto;
+}
+
+.unfold {
+  display: block;
+  width: 100%;
+  height: 28px;
+  padding: 0 12px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--sans);
+  font-size: var(--fs-small);
+  text-align: start;
+}
+
+.unfold:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.unfold:focus-visible,
+.diff-fold:focus-visible {
+  outline-offset: -2px;
+}
+
+.numbered .line {
+  display: block;
+}
+
+.line-no {
+  display: inline-block;
+  width: calc(var(--digits, 2) * 1ch);
+  margin-right: 14px;
+  color: var(--text-3);
+  text-align: right;
+  user-select: none;
+}
+
+.shell-command {
+  display: flex;
+  gap: 9px;
+  padding: 5px 5px 5px 12px;
+  font-family: var(--mono);
+  font-size: var(--fs-small);
+  line-height: 1.6;
+}
+
+.shell-command .prompt {
+  padding-top: 3px;
+  color: var(--text-3);
+}
+
+.shell-command code {
+  flex: 1;
+  min-width: 0;
+  max-height: 260px;
+  padding: 3px 0;
+  overflow-y: auto;
+  color: var(--code-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.shell-command .icon-btn {
+  color: var(--text-3);
+}
+
+.shell > .box {
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+
+.shell > .work-step-label {
+  margin: 0;
+  padding: 7px 12px 0;
+  border-top: 1px solid var(--line);
+}
+
+.shell > .work-step-label + .box {
+  border-top: none;
+}
+
+.shell-empty {
+  padding: 6px 12px 8px;
+  border-top: 1px solid var(--line);
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.hits,
+.web-hits,
+.plan-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-small);
+}
+
+.hits {
+  gap: 3px;
+}
+
+.hits li {
+  min-width: 0;
+}
+
+.search-file {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s2);
+}
+
+.search-hit {
+  display: flex;
+  line-height: 1.65;
+}
+
+.search-hit .line-no {
+  width: 4ch;
+  margin-right: 10px;
+  font-family: var(--mono);
+  flex: none;
+}
+
+.search-hit code {
+  min-width: 0;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.web-hits {
+  gap: 9px;
+}
+
+.web-hits a,
+.work-step-file > a {
+  color: var(--text);
+  font-size: var(--fs-ui);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.web-hits a:hover,
+.work-step-file > a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.web-hits p {
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.plan-list {
+  gap: 5px;
+  font-size: var(--fs-ui);
+}
+
+.plan-list li {
+  display: flex;
+  gap: var(--s2);
+  line-height: 1.45;
+}
+
+.plan-mark {
+  margin-top: 2px;
+  color: var(--text-3);
+}
+
+.plan-list .completed {
+  color: var(--text-3);
+}
+
+.plan-list .in_progress {
+  font-weight: 500;
+}
+
+.plan-list .in_progress .plan-mark {
+  color: var(--text);
+}
+
+.question p {
+  font-weight: 500;
+}
+
+.question ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--text-2);
+}
+
+.fields {
+  display: grid;
+  grid-template-columns: minmax(70px, max-content) minmax(0, 1fr);
+  gap: 4px 14px;
+  font-size: var(--fs-small);
+  line-height: 1.55;
+}
+
+.fields dt {
+  color: var(--text-3);
+}
+
+.fields dd {
+  overflow-wrap: anywhere;
+}
+
+/* ── Diffs ────────────────────────────────────────────────────────────── */
+
+.diff-scroll {
+  overflow-x: auto;
+}
+
+.diff-body {
+  width: max-content;
+  min-width: 100%;
+  padding: 6px 0;
+  color: var(--code-text);
+  font-family: var(--mono);
+  font-size: var(--fs-small);
+  line-height: 1.6;
+}
+
+.diff-row {
+  display: flex;
+  white-space: pre;
+  tab-size: 4;
+}
+
+.diff-no {
+  width: calc(var(--digits, 2) * 1ch + 20px);
+  padding-right: 8px;
+  color: var(--text-3);
+  text-align: right;
+  user-select: none;
+  flex: none;
+}
+
+.diff-sign {
+  width: 2ch;
+  color: var(--text-3);
+  user-select: none;
+  flex: none;
+}
+
+.diff-text {
+  padding-right: 14px;
+}
+
+.diff-row.add {
+  background: var(--diff-add);
+}
+
+.diff-row.add .diff-sign {
+  color: var(--ok);
+}
+
+.diff-row.del {
+  background: var(--diff-del);
+}
+
+.diff-row.del .diff-sign {
+  color: var(--danger);
+}
+
+.diff mark {
+  border-radius: 2px;
+  background: var(--diff-add-word);
+  color: inherit;
+}
+
+.diff-row.del mark {
+  background: var(--diff-del-word);
+}
+
+.diff-fold {
+  display: block;
+  width: 100%;
+  height: 24px;
+  padding: 0 0 0 calc(var(--digits, 2) * 1ch + 20px + 2ch);
+  border: none;
+  background: var(--hover);
+  color: var(--text-3);
+  font-family: var(--sans);
+  font-size: var(--fs-small);
+  text-align: start;
+}
+
+.diff-fold:hover {
+  background: var(--press);
+  color: var(--text);
+}
+
+.diff-gap {
+  height: 10px;
+  margin: 4px 0;
+  background: var(--hover);
+}
