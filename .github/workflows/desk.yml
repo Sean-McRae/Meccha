@@ -47,7 +47,7 @@ jobs:
         shell: bash
         env:
           MECCHA_DESK_TEST: "1"
-        run: cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside --test games -- --nocapture --test-threads=1
+        run: cargo test --locked -p meccha-desk --no-fail-fast --test press --test real_window --test beside --test games -- --nocapture --test-threads=1
       - name: A form in a browser
         if: ${{ !cancelled() }}
         shell: bash
@@ -201,7 +201,7 @@ jobs:
           export MECCHA_DESK_GAME="python3|$GITHUB_WORKSPACE/crates/desk/tests/game.py"
           exec cargo test --locked -p meccha-desk --no-fail-fast "$@" --test-threads=1
           EOF
-          xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test real_window --test beside --test games -- --nocapture
+          xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test press --test real_window --test beside --test games -- --nocapture
       - name: A form in a browser
         if: ${{ !cancelled() }}
         env:

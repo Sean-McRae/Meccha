@@ -9,7 +9,8 @@ use super::registry::Access;
 use super::{ToolContext, ToolOutcome};
 use crate::provider::{Block, ToolDef};
 use futures_util::future::BoxFuture;
-use meccha_desk::hands::{self, Ask, Reply, Shared, Watch};
+use crate::permissions::acts::{sending, Sending, POSTS};
+use meccha_desk::hands::{self, Ask, Press, Reply, Shared, Watch};
 use meccha_desk::{guard, worker, Backend};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -20,6 +21,10 @@ use std::time::{Duration, Instant};
 const NAME: &str = "Computer";
 /// Where a placed call says which programs it acts in.
 const PROGRAM: &str = "program";
+/// Where a placed call says what it does there that cannot be taken back
+/// (`acts`), what the controls it presses are called (`names`, by how the call
+/// points at them), and that one has no name (`unnamed`).
+const DESK: &str = "@desk";
 
 pub fn tool_def() -> ToolDef {
     ToolDef::new(
@@ -76,6 +81,7 @@ const SAID: &[(&str, &str, &str)] = &[
     ("paste", "boolean", ""),
     ("button", "=left|right|middle", ""),
     ("if", "=same", "click at x, y: only where it still looks as in the latest picture."),
+    ("does", "string", "click, key: what it does there, where the control has no name, e.g. \"sends the message\"."),
     ("with", "string", "click: keys held meanwhile, e.g. \"ctrl\"."),
     ("by", "=mouse|shared", "Where the control did not react: aim at it with the mouse; shared: with the person's own mouse and keyboard, when they pause."),
     ("order", "string", "play: what the hands are to do, in words."),
@@ -147,6 +153,9 @@ pub fn call_label(input: &Value) -> String {
         (Some(x), Some(y)) if action != "window" => format!("{action} · {x}, {y}"),
         _ => hands::said(input),
     };
+    // What is pressed goes by its name, also where the call has a number.
+    let names: Vec<String> = names(input).into_iter().filter(|n| !line.contains(n.as_str())).take(3).map(|n| format!("\"{}\"", meccha_desk::view::cap(&n, 60))).collect();
+    let line = if names.is_empty() { line } else { format!("{line} {}", names.join(", ")) };
     match input.get(PROGRAM).and_then(Value::as_str).filter(|p| !line.contains(p)) {
         Some(p) if action != "open" => format!("{line} · {p}"),
         _ => line,
@@ -187,62 +196,185 @@ fn pick(input: &Value) -> Result<Backend, String> {
 
 // ── Who may do what ─────────────────────────────────────────────────────
 
-/// The latest calls of each session with the programs they were asked for
-/// under: several may be asked for before the first of them is done.
-static PLACED: Mutex<Option<HashMap<String, VecDeque<(String, Vec<String>)>>>> = Mutex::new(None);
+/// What a call was asked for under.
+#[derive(Clone, Default)]
+struct Placed {
+    programs: Vec<String>,
+    presses: Vec<Press>,
+    at: Option<Instant>,
+}
+
+/// The latest calls of each session: several may be asked for before the
+/// first of them is done.
+static PLACED: Mutex<Option<HashMap<String, VecDeque<(String, Placed)>>>> = Mutex::new(None);
+
+/// One question looks at the screen once, however many parts of it want to
+/// know.
+const AT_ONCE: Duration = Duration::from_millis(150);
 
 /// A call as it is known in [`PLACED`].
 fn known_as(input: &Value) -> String {
     let mut input = input.clone();
     if let Some(o) = input.as_object_mut() {
         o.shift_remove(PROGRAM);
+        o.shift_remove(DESK);
     }
     input.to_string()
 }
 
 /// What the person was asked about for this call.
-fn asked_for(session_id: &str, input: &Value) -> Vec<String> {
+fn asked_for(session_id: &str, input: &Value) -> Placed {
     let placed = PLACED.lock().unwrap_or_else(|p| p.into_inner());
     let call = known_as(input);
-    placed.as_ref().and_then(|p| p.get(session_id)?.iter().find(|(c, _)| *c == call)).map(|(_, programs)| programs.clone()).unwrap_or_default()
+    placed.as_ref().and_then(|p| p.get(session_id)?.iter().find(|(c, _)| *c == call)).map(|(_, placed)| placed.clone()).unwrap_or_default()
 }
 
-/// `input` with the programs it acts in, as the permission engine and the
-/// approval box take it. Whatever a caller wrote there itself is dropped.
+/// What a press does that is asked about: one judge with the browser's pages.
+fn effects(p: &Press) -> Vec<&'static str> {
+    judged(p, true)
+}
+
+/// `looked`: what stands around it is known too.
+fn judged(p: &Press, looked: bool) -> Vec<&'static str> {
+    use crate::permissions::acts::{agreed, agrees, entered, pressed, said, sends_nothing, DELETES, POSTS};
+    let of = |name: &str| pressed(name, &p.title).filter(|e| !looked || *e != POSTS || !sends_nothing(name, &near(p), &p.fields)).or_else(|| agrees(name).then(|| agreed(&p.says)).flatten());
+    let after = || p.after.iter().map(|(role, name)| (role.as_str(), name.as_str()));
+    let mut all: Vec<&'static str> = p.names.iter().filter_map(|n| of(n)).collect();
+    if let Some(field) = &p.field {
+        let answers = || after().filter(|(role, _)| role.contains("button")).take(12).find_map(|(_, name)| of(name));
+        all.extend(entered(field, after(), &p.title).or_else(|| if field.is_empty() { answers() } else { None }));
+    }
+    if p.sends {
+        all.push(entered("", after(), &p.title).unwrap_or(POSTS));
+    }
+    if p.deletes {
+        all.push(DELETES);
+    }
+    all.extend(said(&p.does).filter(|_| !p.does.is_empty()));
+    let mut out: Vec<&'static str> = Vec::new();
+    all.into_iter().for_each(|e| if !out.contains(&e) { out.push(e) });
+    out
+}
+
+fn near(p: &Press) -> Vec<(&str, &str)> {
+    p.near.iter().map(|(role, name)| (role.as_str(), name.as_str())).collect()
+}
+
+/// What a press sends, to whom and where.
+fn sends(p: &Press) -> Option<Sending> {
+    let name = if name_of(p).is_empty() { p.does.as_str() } else { name_of(p) };
+    effects(p).contains(&POSTS).then(|| sending(name, &p.program, &p.title, &near(p), &p.fields))
+}
+
+/// What the control is called; for Enter, the one it may press that counts.
+fn name_of(p: &Press) -> &str {
+    let answers = || p.after.iter().map(|(_, name)| name.as_str()).find(|name| crate::permissions::acts::pressed(name, &p.title).is_some());
+    p.names.first().map(String::as_str).or_else(answers).unwrap_or("")
+}
+
+/// What the presses of a call come to, as [`DESK`] says it.
+fn on_desk(presses: &[Press]) -> Option<Value> {
+    let mut acts: Vec<&str> = Vec::new();
+    presses.iter().flat_map(effects).for_each(|e| if !acts.contains(&e) { acts.push(e) });
+    let names: serde_json::Map<String, Value> = presses.iter().filter(|p| !name_of(p).is_empty() && !p.guess).map(|p| (p.at.clone(), json!(name_of(p)))).collect();
+    let mut out = serde_json::Map::new();
+    if !acts.is_empty() {
+        out.insert("acts".into(), json!(acts));
+    }
+    if !names.is_empty() {
+        out.insert("names".into(), Value::Object(names));
+    }
+    let mut sent: Vec<Sending> = Vec::new();
+    presses.iter().filter_map(sends).for_each(|s| if !sent.contains(&s) { sent.push(s) });
+    if !sent.is_empty() {
+        out.insert("sends".into(), json!(sent));
+        // Nothing beside writing it and sending it.
+        if presses.iter().all(|p| p.alone && effects(p) == [POSTS]) {
+            out.insert("alone".into(), json!(true));
+        }
+    }
+    if presses.iter().any(|p| p.unnamed) {
+        out.insert("unnamed".into(), json!(true));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// The names of the controls a placed call presses.
+fn names(input: &Value) -> Vec<String> {
+    input.get(DESK).and_then(|d| d.get("names")).and_then(Value::as_object).into_iter().flat_map(|o| o.values()).filter_map(|n| n.as_str().map(str::to_string)).collect()
+}
+
+/// Whether a placed call presses something that has no name.
+pub fn unread(input: &Value) -> bool {
+    input.get(DESK).is_some_and(|d| d.get("unnamed") == Some(&json!(true)))
+}
+
+/// A placed call without what was looked up on the screen.
+pub fn as_called(input: &Value) -> Value {
+    let mut input = input.clone();
+    if let Some(o) = input.as_object_mut() {
+        o.shift_remove(DESK);
+    }
+    input
+}
+
+/// The program a placed call acts in and what it points at there is called,
+/// for whoever compares it with the same call later.
+pub fn acts_on(placed: &Value) -> Value {
+    let Some(program) = placed.get(PROGRAM) else { return Value::Null };
+    let mut out = json!({"program": program});
+    if let Some(names) = placed.get(DESK).and_then(|d| d.get("names")) {
+        out["names"] = names.clone();
+    }
+    out
+}
+
+/// `input` with the programs it acts in and what it does there, as the
+/// permission engine and the approval box take it. Whatever a caller wrote
+/// there itself is dropped.
 pub fn placed(session_id: &str, input: &Value) -> Value {
     if super::listen::is(input) {
-        return super::listen::placed(session_id, input, &desktop(session_id, input));
+        return super::listen::placed(session_id, &as_called(input), &desktop(session_id, input));
     }
     let mut out = input.clone();
     if cfg!(test) && input["display"] == "test" {
         return out;
     }
     let Some(o) = out.as_object_mut() else { return out };
+    o.shift_remove(DESK);
     if let Some(said) = o.shift_remove(PROGRAM) {
         // Another word for what to open.
         if hands::action(input) == "open" && !o.contains_key("name") {
             o.insert("name".into(), said);
         }
     }
-    let mut programs = Vec::new();
-    if !only_looks(&out) {
+    let just = asked_for(session_id, input);
+    let fresh = just.at.is_some_and(|at| at.elapsed() < AT_ONCE);
+    let (mut programs, mut presses) = if fresh { (just.programs, just.presses) } else { (Vec::new(), Vec::new()) };
+    if !fresh && !only_looks(&out) {
         if let Ok(backend) = pick(&out) {
-            let all = worker::programs(&backend, session_id, &out, *SHARED.lock().unwrap_or_else(|p| p.into_inner()));
+            let shared = *SHARED.lock().unwrap_or_else(|p| p.into_inner());
+            hands::judged_by(|p| !judged(p, false).is_empty());
+            let (all, pressed) = worker::placed(&backend, session_id, &out, shared);
+            presses = pressed;
             // One that is not known leaves the call to be asked for as it is.
             if all.iter().all(Option::is_some) {
                 programs = all.into_iter().flatten().collect();
             }
         }
     }
-    {
+    if !fresh {
         let mut placed = PLACED.lock().unwrap_or_else(|p| p.into_inner());
         let calls = placed.get_or_insert_with(HashMap::new).entry(session_id.to_string()).or_default();
         let call = known_as(input);
         calls.retain(|(c, _)| *c != call);
-        calls.push_back((call, programs.clone()));
+        calls.push_back((call, Placed { programs: programs.clone(), presses: presses.clone(), at: Some(Instant::now()) }));
         if calls.len() > 200 {
             calls.pop_front();
         }
+    }
+    if let (Some(desk), Some(o)) = (on_desk(&presses), out.as_object_mut()) {
+        o.insert(DESK.into(), desk);
     }
     let named = match programs.len() {
         0 => return out,
@@ -260,7 +392,7 @@ fn desktop(session_id: &str, input: &Value) -> super::listen::Desktop {
     let Ok(backend) = pick(input) else { return Default::default() };
     let named = input.get("window").filter(|w| !w.is_null()).map(|w| json!({"action": "window", "window": w, "do": "focus"}));
     super::listen::Desktop {
-        program: named.and_then(|w| worker::programs(&backend, session_id, &w, Shared::Never).into_iter().flatten().next()),
+        program: named.and_then(|w| worker::placed(&backend, session_id, &w, Shared::Never).0.into_iter().flatten().next()),
         windows: worker::windows(&backend).into_iter().filter(|w| !w.shell && !w.popup).map(|w| (w.program, w.title)).collect(),
     }
 }
@@ -278,7 +410,13 @@ pub fn programs(input: &Value) -> Vec<String> {
 /// acts in, which may be another than the one that was asked for.
 struct Guard {
     ctx: ToolContext,
-    asked: Vec<String>,
+    asked: Placed,
+}
+
+/// Words by which a control is known, without what counts up in them.
+fn known_by(name: &str) -> String {
+    let kept: String = name.chars().map(|c| if c.is_alphabetic() { c } else { ' ' }).collect();
+    kept.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Watch for Guard {
@@ -314,9 +452,52 @@ impl Watch for Guard {
         match self.ctx.permissions.check(NAME, &one) {
             Decision::Allow => Ok(()),
             Decision::Deny(why) => Err(crate::ui::rule_denial_message(&why)),
-            Decision::Ask(_) if opened || self.asked.iter().any(|p| p == program) => Ok(()),
+            Decision::Ask(_) if opened || self.asked.programs.iter().any(|p| p == program) => Ok(()),
             Decision::Ask(_) => Err(format!("this would act in {program}, which the person was not asked about. Make this step a call of its own, or make it again: then they are asked")),
         }
+    }
+
+    fn press(&mut self, press: &Press) -> Result<(), String> {
+        use crate::permissions::Decision;
+        let (now, effects) = (name_of(press), effects(press));
+        let look = "Nothing was pressed: look at it as it is now and decide";
+        // The one that was looked at when the call was made. What a later step
+        // finds was not there yet, and counts for what it does.
+        if let Some(was) = self.asked.presses.iter().find(|p| press.first && p.first && !p.guess && !p.names.is_empty()) {
+            let had = name_of(was);
+            if known_by(had) != known_by(now) || !effects.is_empty() && had != now {
+                let is = if now.is_empty() { "something without a name".to_string() } else { format!("\"{now}\"") };
+                return Err(format!("what is there now is {is}, not \"{had}\" as when this was allowed. {look}"));
+            }
+        }
+        // The same button, and somebody else gets it.
+        let bare = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        let goes = |p: &Press| sends(p).map(|s| (bare(&s.to), known_by(&s.title), s));
+        if let Some((to, title, sent)) = goes(press) {
+            let other = |p: &Press| goes(p).filter(|(had, was, _)| if had.is_empty() || to.is_empty() { press.first && had.is_empty() && to.is_empty() && *was != title } else { !had.contains(&to) && !to.contains(had.as_str()) });
+            if let Some((.., had)) = self.asked.presses.iter().filter(|p| name_of(p) == now).find_map(other) {
+                return Err(format!("it goes to {} now, not to {} as when this was allowed. {look}", sent.whom(), had.whom()));
+            }
+        }
+        // Words that were all there was to go by, and are in its name.
+        let same = |p: &Press| if p.guess { known_by(now).contains(&known_by(name_of(p))) } else { name_of(p) == now };
+        let new: Vec<&str> = effects.into_iter().filter(|e| !self.asked.presses.iter().any(|p| same(p) && self::effects(p).contains(e))).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        // Nobody was asked about this one. Where they would not have been it
+        // goes on, unless a mission holds such acts for them.
+        let mut one = json!({"action": "click", PROGRAM: press.program, DESK: {"acts": new, "names": {"": now}}});
+        if let Some(sent) = sends(press).filter(|_| new.contains(&POSTS)) {
+            // Working there was allowed when the step was.
+            (one[DESK]["sends"], one[DESK]["alone"]) = (json!([sent]), json!(true));
+        }
+        let held = self.ctx.state.mission.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|m| m.is_live());
+        if !held && matches!(self.ctx.permissions.check(NAME, &one), Decision::Allow) {
+            return Ok(());
+        }
+        let what = if now.is_empty() { "this".to_string() } else { format!("\"{now}\"") };
+        Err(format!("{what} {}, and the person was not asked about that. {look}; if it is right, make it a call of its own: then they are asked", new.join(" and ")))
     }
 
     fn shown(&mut self, shown: &hands::Shown) {
@@ -387,10 +568,10 @@ fn shared(app: &crate::config::AppConfigFile) -> Shared {
     now
 }
 
-async fn once(ctx: &ToolContext, backend: &Backend, input: Value, asked: &[String]) -> Result<Reply, String> {
+async fn once(ctx: &ToolContext, backend: &Backend, input: Value, asked: &Placed) -> Result<Reply, String> {
     let stop = Stop(Arc::new(AtomicBool::new(false)));
     let ask = Ask { session: ctx.session_id.clone(), input, sees: ctx.runtime.provider.images_allowed(), pointer: own_cursor(&ctx.runtime.app_config), shared: shared(&ctx.runtime.app_config), stop: stop.0.clone(), more: ctx.steps.as_ref().and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).take()) };
-    let watch = Box::new(Guard { ctx: ctx.clone(), asked: asked.to_vec() });
+    let watch = Box::new(Guard { ctx: ctx.clone(), asked: asked.clone() });
     let backend = backend.clone();
     tokio::task::spawn_blocking(move || worker::run(&backend, ask, watch)).await.unwrap_or_else(|e| Err(e.to_string()))
 }
@@ -438,7 +619,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let _ = meccha_desk::MARK.set(crate::pace::mark);
     crate::pace::mark("call begun");
     let asked = asked_for(&ctx.session_id, input);
-    let mut input = input.clone();
+    let mut input = as_called(input);
     if hands::action(&input) != "open" {
         if let Some(o) = input.as_object_mut() {
             o.shift_remove(PROGRAM);
@@ -480,7 +661,7 @@ async fn wait(ctx: &ToolContext, backend: &Backend, input: &Value) -> Result<Rep
         let mut piece = input.clone();
         piece["seconds"] = json!(left.clamp(0.0, PIECE));
         piece["more"] = json!(left > PIECE);
-        let mut reply = once(ctx, backend, piece, &[]).await?;
+        let mut reply = once(ctx, backend, piece, &Placed::default()).await?;
         if !reply.error || left <= PIECE {
             if reply.error {
                 reply.text = reply.text.replacen(&format!("after {} s", left.clamp(0.0, PIECE)), &format!("after {total} s"), 1);
@@ -570,6 +751,164 @@ mod tests {
         engine.remember_session(NAME, &call(json!(["Notepad", "Paint"])));
         assert!(allows(json!("Notepad")) && allows(json!(["Paint", "Notepad"])));
         assert!(!allows(json!("Calculator")) && !allows(json!(["Notepad", "Calculator"])));
+    }
+
+    fn press(name: &str) -> Press {
+        Press { program: "Mail".into(), title: "Letter".into(), at: name.into(), names: vec![name.into()], first: true, ..Press::default() }
+    }
+
+    #[test]
+    fn what_a_press_does_is_told_from_the_control() {
+        use crate::permissions::acts::{ADMITS, DELETES, SPENDS};
+        let next = |field: &str, buttons: &[&str]| Press { field: Some(field.into()), after: buttons.iter().map(|b| ("button".to_string(), b.to_string())).collect(), ..Press::default() };
+        for (p, does) in [
+            (press("Send"), vec![POSTS]),
+            (press("Delete all"), vec![DELETES]),
+            (press("Next"), vec![]),
+            (Press { names: vec!["Item".into(), "Buy now".into()], ..Press::default() }, vec![SPENDS]),
+            (Press { title: "Delete File".into(), ..press("Yes") }, vec![DELETES]),
+            (Press { says: "Allow access to your files? Allow access".into(), ..press("OK") }, vec![ADMITS]),
+            (Press { says: "Delete 3 files for good?".into(), ..press("No") }, vec![]),
+            (next("Message", &["Next", "Send"]), vec![POSTS]),
+            (next("Name", &["Next", "Back"]), vec![]),
+            (next("Search", &["Send"]), vec![]),
+            (Press { near: vec![("text box".into(), "Search the files".into())], ..press("Submit") }, vec![]),
+            (Press { near: vec![("text box".into(), "Your name".into())], ..press("Submit") }, vec![POSTS]),
+            (Press { says: "Really delete them?".into(), ..next("", &["Yes", "No"]) }, vec![DELETES]),
+            (Press { sends: true, ..Press::default() }, vec![POSTS]),
+            (Press { sends: true, ..next("", &["Pay now"]) }, vec![SPENDS]),
+            (Press { deletes: true, ..Press::default() }, vec![DELETES]),
+            (Press { unnamed: true, ..Press::default() }, vec![]),
+            (Press { unnamed: true, does: "deletes the draft".into(), ..Press::default() }, vec![DELETES]),
+        ] {
+            assert_eq!(effects(&p), does, "{p:?}");
+        }
+        let desk = on_desk(&[Press { at: "12".into(), ..press("Next") }, Press { at: "3, 4".into(), first: false, ..press("Delete all") }]).unwrap();
+        assert_eq!(desk, json!({"acts": [DELETES], "names": {"12": "Next", "3, 4": "Delete all"}}));
+        assert_eq!(on_desk(&[]), None);
+        assert!(unread(&json!({DESK: on_desk(&[Press { unnamed: true, ..Press::default() }]).unwrap()})));
+        let placed = json!({"action": "click", "target": 12, "program": "Mail", DESK: desk});
+        assert_eq!(call_label(&placed), "Click [12] \"Next\", \"Delete all\" · Mail");
+        assert_eq!(acts_on(&placed), json!({"program": "Mail", "names": {"12": "Next", "3, 4": "Delete all"}}));
+        assert_eq!(as_called(&placed), json!({"action": "click", "target": 12, "program": "Mail"}));
+    }
+
+    #[test]
+    fn a_yes_to_a_program_is_none_to_deleting_in_it() {
+        use crate::permissions::{acts::{DELETES, SPENDS}, Decision};
+        let cwd = std::env::temp_dir();
+        let engine = crate::tools::tests::test_context(&cwd).permissions;
+        engine.set_mode(crate::config::PermissionMode::Default);
+        let call = |acts: Value, name: &str| json!({"action": "click", "x": 3, "y": 4, "program": "Mail", DESK: {"acts": acts, "names": {"3, 4": name}}});
+        let allows = |input: &Value| matches!(engine.check(NAME, input), Decision::Allow);
+        engine.remember_session(NAME, &json!({"action": "click", "target": "Next", "program": "Mail"}));
+        assert!(allows(&json!({"action": "click", "x": 3, "y": 4, "program": "Mail"})));
+        // No answer to these lasts, whoever says so.
+        for act in [DELETES, SPENDS] {
+            let once = call(json!([act]), "Delete all");
+            assert!(!allows(&once), "{act}");
+            engine.remember_session(NAME, &once);
+            assert!(!allows(&once), "{act}");
+        }
+    }
+
+    /// Working in a program is one yes, sending there another, and somebody
+    /// else to send to one more.
+    #[test]
+    fn sending_is_asked_for_by_itself_once_a_place() {
+        use crate::permissions::{acts::DELETES, session_grant, Decision};
+        let cwd = std::env::temp_dir();
+        let engine = crate::tools::tests::test_context(&cwd).permissions;
+        engine.set_mode(crate::config::PermissionMode::Default);
+        // As `placed` puts it on a call.
+        let to = |to: &str, program: &str, more: &[Press]| {
+            let send = Press { program: program.into(), title: program.into(), alone: true, fields: vec![("To".into(), to.into()), ("Body".into(), "hello".into())], ..press("Send") };
+            let presses: Vec<Press> = more.iter().cloned().chain([send]).collect();
+            json!({"action": "click", "target": "Send", "program": program, DESK: on_desk(&presses).unwrap()})
+        };
+        let allows = |input: &Value| matches!(engine.check(NAME, input), Decision::Allow);
+        let work = json!({"action": "click", "target": "Next", "program": "Mail"});
+        engine.remember_session(NAME, &work);
+        let anna = to("anna@x.example", "Mail", &[]);
+        assert!(allows(&work) && !allows(&anna), "a yes to working is none to sending");
+        assert_eq!(anna[DESK]["sends"][0], json!({"place": "Mail", "to": "anna@x.example", "what": "hello"}));
+        assert_eq!(session_grant(NAME, &anna, &cwd).option_label(), "Yes, and send to anna@x.example in Mail without asking for this session");
+        engine.remember_session(NAME, &anna);
+        assert!(allows(&anna) && allows(&work));
+        assert!(!allows(&to("bob@x.example", "Mail", &[])), "somebody else");
+        assert!(!allows(&to("anna@x.example", "Chatter", &[])), "another program");
+        // It is for sending only.
+        engine.remember_session(NAME, &to("anna@x.example", "Chatter", &[]));
+        assert!(allows(&to("anna@x.example", "Chatter", &[])) && !allows(&json!({"action": "click", "target": "Next", "program": "Chatter"})));
+        let both = to("anna@x.example", "Chatter", &[press("Next")]);
+        assert!(!allows(&both), "what comes with it is work there");
+        assert_eq!(session_grant(NAME, &both, &cwd), crate::permissions::SessionGrant::Programs(vec!["Chatter".into()]));
+        engine.remember_session(NAME, &both);
+        assert!(allows(&both));
+        assert!(!allows(&to("anna@x.example", "Mail", &[press("Delete all")])));
+        assert!(to("a", "Mail", &[press("Delete all")])[DESK]["acts"].as_array().unwrap().contains(&json!(DELETES)));
+        // Where the program is not known nothing lasts.
+        let mut nowhere = to("anna@x.example", "", &[]);
+        nowhere.as_object_mut().unwrap().shift_remove("program");
+        engine.remember_session(NAME, &nowhere);
+        assert!(!allows(&nowhere));
+        // The person's own rules: one for the program is for working there.
+        let ruled = |rule: &str| {
+            let rules = crate::context::PermissionsSettings { allow: vec![rule.into()], ..Default::default() };
+            crate::permissions::PermissionEngine::new(cwd.clone(), vec![], crate::config::PermissionMode::Default, true, &rules, &[], &[])
+        };
+        let by = |rule: &str, input: &Value| matches!(ruled(rule).check(NAME, input), Decision::Allow);
+        assert!(by("Computer(Mail)", &work) && !by("Computer(Mail)", &anna));
+        assert!(by("Computer(send:Mail)", &anna) && !by("Computer(send:Mail)", &work) && !by("Computer(send:Mail)", &to("a", "Chatter", &[])));
+        assert!(by("Computer", &anna));
+        engine.set_mode(crate::config::PermissionMode::BypassPermissions);
+        assert!(allows(&to("bob@x.example", "Mail", &[])));
+    }
+
+    #[test]
+    fn it_is_looked_at_again_right_before_it_happens() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        ctx.permissions.set_mode(crate::config::PermissionMode::Default);
+        ctx.permissions.remember_session(NAME, &json!({"action": "click", "target": "Next", "program": "Mail"}));
+        let guard = |asked: Vec<Press>| Guard { ctx: ctx.clone(), asked: Placed { programs: vec!["Mail".into()], presses: asked, at: None } };
+        assert!(guard(vec![press("Delete all")]).press(&press("Delete all")).is_ok());
+        assert!(guard(vec![press("Page 3")]).press(&press("Page 4")).is_ok(), "it only counts on");
+        // Another control stands there now.
+        for (was, now) in [("Next", "Delete all"), ("Next", "Back"), ("Delete 3 files", "Delete 300 files"), ("Send", "")] {
+            let now = Press { names: Some(now.to_string()).filter(|n| !n.is_empty()).into_iter().collect(), ..press("") };
+            let why = guard(vec![press(was)]).press(&now).unwrap_err();
+            assert!(why.contains(was) && why.contains("Nothing was pressed"), "{why}");
+        }
+        // A later step is judged by what it finds.
+        let later = |name: &str| Press { first: false, ..press(name) };
+        assert!(guard(vec![press("Next"), later("Next")]).press(&later("Back")).is_ok());
+        let why = guard(vec![press("Next"), later("Next")]).press(&later("Delete all")).unwrap_err();
+        assert!(why.contains("deletes something for good") && why.contains("a call of its own"), "{why}");
+        // The call's own words, where the control was not there yet.
+        let words = Press { guess: true, ..later("Delete all") };
+        assert!(guard(vec![press("Next"), words.clone()]).press(&later("Delete all…")).is_ok());
+        assert!(guard(vec![press("Next"), words]).press(&later("Delete account")).is_err());
+        // The same button, and it goes to somebody else by now.
+        let to = |to: &str| Press { program: "Mail".into(), fields: vec![("To".into(), to.into())], ..press("Send") };
+        assert!(guard(vec![to("anna@x.example")]).press(&to("Anna Smith <anna@x.example>")).is_ok());
+        let why = guard(vec![to("anna@x.example")]).press(&to("bob@y.example")).unwrap_err();
+        assert!(why.contains("bob@y.example now, not to anna@x.example"), "{why}");
+        let chat = |title: &str| Press { title: title.into(), ..press("Send") };
+        assert!(guard(vec![chat("Anna - Mail")]).press(&chat("(1) Anna - Mail")).is_ok());
+        assert!(guard(vec![chat("Anna - Mail")]).press(&chat("Bob - Mail")).is_err());
+        // Whoever is never asked is not held up here either.
+        ctx.permissions.set_mode(crate::config::PermissionMode::BypassPermissions);
+        assert!(guard(vec![press("Next")]).press(&later("Delete all")).is_ok());
+        assert!(guard(vec![press("Next")]).press(&press("Delete all")).is_err(), "it changed in between");
+    }
+
+    #[test]
+    fn what_a_caller_writes_of_the_screen_does_not_count() {
+        let forged = json!({"action": "click", "target": "Delete all", "backend": "x11", "display": ":nowhere", DESK: {"acts": [], "names": {"x": "Next"}}});
+        let placed = placed("computer-forged", &forged);
+        assert!(names(&placed).iter().all(|n| n != "Next"), "{placed}");
+        assert_eq!(crate::permissions::external_effect(NAME, &placed, std::path::Path::new("/"), &|_| true).as_deref(), Some(crate::permissions::acts::DELETES));
     }
 
     /// Hearing a program is asked by itself, once; a call each time.

@@ -121,7 +121,25 @@ impl Rule {
             };
             return wildcard_match(&self.tool_pattern, tool) && path.is_some_and(|raw| self.allows_file(&resolve_user_path(raw, cwd), cwd));
         }
-        self.matches(tool, input, cwd) && self.covers_sites(tool, input)
+        self.matches(tool, input, cwd) && self.covers_sites(tool, input) && self.covers_acts(tool, input)
+    }
+
+    /// A rule that names a site or a program is for working there: what a
+    /// call sends there is allowed by one that says so (`send:`, see
+    /// [`PermissionEngine::may_send`]), and what is asked each time by none.
+    fn covers_acts(&self, tool: &str, input: &Value) -> bool {
+        let names_a_place = match (tool, self.specifier.as_deref()) {
+            ("Browser", Some(spec)) => spec.starts_with("domain:"),
+            ("Computer", Some(spec)) => spec != "*",
+            _ => false,
+        };
+        !names_a_place || acts::of_call(tool, input).is_empty()
+    }
+
+    /// Whether this is a rule for sending from `place`.
+    fn sends_from(&self, tool: &str, place: &str) -> bool {
+        let Some(spec) = self.specifier.as_deref().and_then(|s| s.strip_prefix("send:")).filter(|_| wildcard_match(&self.tool_pattern, tool)) else { return false };
+        !place.is_empty() && if tool == "Browser" { site_matches(place, spec.trim()) } else { program_matches(spec.trim(), place) }
     }
 
     /// Whether a rule on files names `path` (resolved, with links followed).
@@ -143,6 +161,8 @@ impl Rule {
     fn covers_sites(&self, tool: &str, input: &Value) -> bool {
         match self.specifier.as_deref().and_then(|s| s.strip_prefix("domain:")) {
             Some(domain) if tool == "Browser" => crate::tools::browser::sites(input).iter().all(|s| site_matches(s, domain)),
+            // Sending is looked at by itself.
+            None if self.specifier.as_deref().is_some_and(|s| s.starts_with("send:")) && matches!(tool, "Browser" | "Computer") => false,
             None if tool == "Computer" => self.specifier.as_deref().is_none_or(|spec| {
                 let programs = crate::tools::computer::programs(input);
                 !programs.is_empty() && programs.iter().all(|p| program_matches(spec, p))
@@ -158,6 +178,9 @@ impl Rule {
         let Some(spec) = self.specifier.as_deref() else {
             return true;
         };
+        if matches!(tool, "Browser" | "Computer") && spec.starts_with("send:") {
+            return acts::sending::of_call(tool, input).iter().any(|s| self.sends_from(tool, &s.place));
+        }
         match tool {
             "Bash" => {
                 let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1280,7 +1303,11 @@ impl PermissionEngine {
             return self.remember_session(&tool, &input);
         }
         let grant = session_grant_with(tool, input, &self.cwd, self.scratch());
+        if !acts::may_last(tool, input) && !matches!(grant, SessionGrant::Domain(_)) {
+            return;
+        }
         let each = match grant {
+            SessionGrant::Sending { tool, to } => to.into_iter().map(|one| SessionGrant::Sending { tool: tool.clone(), to: vec![one] }).collect(),
             SessionGrant::BashPrefixes(prefixes) => prefixes.into_iter().map(SessionGrant::BashPrefix).collect(),
             SessionGrant::Sites(sites) => sites.into_iter().map(|s| SessionGrant::Sites(vec![s])).collect(),
             SessionGrant::Programs(programs) => programs.into_iter().map(|p| SessionGrant::Programs(vec![p])).collect(),
@@ -1298,6 +1325,9 @@ impl PermissionEngine {
     }
 
     fn session_allows(&self, tool: &str, input: &Value) -> bool {
+        if !acts::of_call(tool, input).is_empty() {
+            return self.may_send(tool, input);
+        }
         // Others are heard in a call: no earlier yes counts for them.
         if tool == "Computer" && crate::tools::listen::asks_each_time(input) {
             return false;
@@ -1319,6 +1349,37 @@ impl PermissionEngine {
             SessionGrant::Programs(programs) => programs.into_iter().all(|p| grants.contains(&SessionGrant::Programs(vec![p]))),
             grant => grants.contains(&grant),
         }
+    }
+
+    /// Whether the person lets this be sent, where that is all it does that
+    /// leaves the page or the program: a yes for this place and to these, or
+    /// their own rule. What comes with it is work there and needs its own.
+    fn may_send(&self, tool: &str, input: &Value) -> bool {
+        let sends = acts::sending::of_call(tool, input);
+        let given = |s: &acts::Sending| {
+            let grant = SessionGrant::Sending { tool: tool.to_string(), to: vec![(s.place.clone(), s.whom())] };
+            self.allow.read().unwrap().iter().any(|r| r.sends_from(tool, &s.place)) || self.session_allowed.lock().unwrap().contains(&grant)
+        };
+        acts::may_last(tool, input) && !sends.is_empty() && sends.iter().all(given) && (acts::sending::alone(tool, input) || self.may_work(tool, input))
+    }
+
+    /// Whether every site or program of this call is one Meccha may work in.
+    fn may_work(&self, tool: &str, input: &Value) -> bool {
+        let places = if tool == "Browser" { crate::tools::browser::sites(input) } else { crate::tools::computer::programs(input) };
+        let given = |place: &String| {
+            let one = if tool == "Browser" { serde_json::json!({"action": "click", "@page": {"sites": [place]}}) } else { serde_json::json!({"action": "click", "program": place}) };
+            self.allow.read().unwrap().iter().any(|r| r.allows(tool, &one, &self.cwd)) || self.session_allows(tool, &one)
+        };
+        !places.is_empty() && places.iter().all(|p| !p.is_empty() && given(p))
+    }
+
+    /// The call as the person is asked about it: noted on it whether working
+    /// there is allowed already, so that a lasting yes is for sending.
+    pub fn as_asked(&self, tool: &str, mut shown: Value) -> Value {
+        if !acts::sending::of_call(tool, &shown).is_empty() && self.may_work(tool, &shown) {
+            shown[if tool == "Browser" { "@page" } else { "@desk" }]["works"] = Value::Bool(true);
+        }
+        shown
     }
 
     /// A Bash command whose every segment is read-only, allowed by a rule,
@@ -1431,7 +1492,8 @@ impl PermissionEngine {
                 || self.matching_rule(RuleKind::Deny, &name, &given).is_some()
                 || self.matching_rule(RuleKind::Ask, &name, &given).is_some()
         });
-        if final_say || matches!(self.current_mode(), PermissionMode::Plan | PermissionMode::BypassPermissions) {
+        let each_time = name == "Computer" && !acts::may_last(&name, &given);
+        if final_say || each_time || matches!(self.current_mode(), PermissionMode::Plan | PermissionMode::BypassPermissions) {
             return None;
         }
         Some(match session_grant(tool, input, &self.cwd) {
@@ -1760,6 +1822,9 @@ pub enum SessionGrant {
     Sites(Vec<String>),
     /// Mouse and keyboard in these programs of the desktop, one by one.
     Programs(Vec<String>),
+    /// Sending from these sites or programs (`tool` says which): each with
+    /// whom it goes to, as [`acts::Sending::whom`] tells it.
+    Sending { tool: String, to: Vec<(String, String)> },
     /// Every call to this tool.
     Tool(String),
     /// Spawning subagents of this type.
@@ -1798,6 +1863,10 @@ impl SessionGrant {
     pub fn option_label(&self) -> String {
         match self {
             SessionGrant::WorkspaceEdits => "Yes, allow all edits this session".to_string(),
+            SessionGrant::Sending { to, .. } => format!("Yes, and {} without asking for this session", crate::theme::reveal_controls(&match to.as_slice() {
+                [(place, who)] if !matches!(who.as_str(), "" | "?") => format!("send to {who} {}", sent_from(place)),
+                _ => "send here".to_string(),
+            })),
             SessionGrant::Sites(sites) => format!("Yes, and let Meccha use {} this session", crate::theme::reveal_controls(&listed(&named(sites)))),
             other => format!("Yes, and don't ask again for {}", crate::theme::reveal_controls(&other.scope())),
         }
@@ -1824,6 +1893,7 @@ impl SessionGrant {
             SessionGrant::Domain(host) => format!("WebFetch(domain:{host})"),
             SessionGrant::Sites(sites) => sites.iter().map(|s| format!("Browser(domain:{s})")).collect::<Vec<_>>().join(", "),
             SessionGrant::Programs(programs) => programs.iter().map(|p| format!("Computer({p})")).collect::<Vec<_>>().join(", "),
+            SessionGrant::Sending { tool, to } => to.iter().map(|(place, _)| format!("{tool}(send:{place})")).collect::<Vec<_>>().join(", "),
             SessionGrant::Tool(tool) => tool.clone(),
             SessionGrant::Subagent(kind) => format!("Agent({kind})"),
         }
@@ -1864,6 +1934,10 @@ impl SessionGrant {
                 None => format!("requests to {host}, also ones that send data"),
             },
             SessionGrant::Sites(sites) => format!("the browser on {}", listed(&named(sites))),
+            SessionGrant::Sending { to, .. } => {
+                let each = |(place, who): &(String, String)| if matches!(who.as_str(), "" | "?") { format!("sending {}", sent_from(place)) } else { format!("sending to {who} {}", sent_from(place)) };
+                format!("{} in this session", listed(&to.iter().map(each).collect::<Vec<_>>()))
+            }
             // Meccha's own mouse and keyboard, in these programs; the person's
             // own are asked for by themselves.
             SessionGrant::Programs(programs) => {
@@ -1885,6 +1959,12 @@ impl SessionGrant {
             SessionGrant::Subagent(kind) => format!("{kind} subagents"),
         }
     }
+}
+
+/// "in Mail", "on shop.example".
+fn sent_from(place: &str) -> String {
+    let site = place.contains(['.', ':']);
+    format!("{} {}", if site { "on" } else { "in" }, crate::tools::browser::site_name(place))
 }
 
 fn named(sites: &[String]) -> Vec<String> {
@@ -2191,16 +2271,23 @@ fn usual_grant(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) ->
                 SessionGrant::Domain(host)
             }
         }
+        // Sending is its own yes; what comes with it is asked for before.
+        "Browser" | "Computer" if acts::may_last(tool, input) && !acts::of_call(tool, input).is_empty() && (acts::sending::alone(tool, input) || acts::sending::works(tool, input)) => {
+            let mut to: Vec<(String, String)> = Vec::new();
+            acts::sending::of_call(tool, input).iter().map(|s| (s.place.clone(), s.whom())).for_each(|one| if !to.contains(&one) { to.push(one) });
+            SessionGrant::Sending { tool: tool.to_string(), to }
+        }
         "Browser" => {
             let sites = crate::tools::browser::sites(input);
-            if sites.is_empty() || sites.iter().any(String::is_empty) || acts::asks_each_time(tool, input) {
+            if sites.is_empty() || sites.iter().any(String::is_empty) || !acts::may_last(tool, input) {
                 SessionGrant::Exact { tool: tool.to_string(), target: crate::tools::browser::unplaced(input).to_string() }
             } else {
                 SessionGrant::Sites(sites)
             }
         }
         "Computer" => match crate::tools::computer::programs(input) {
-            programs if programs.is_empty() => SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() },
+            // With the names of what it presses: another control is another act.
+            programs if programs.is_empty() || !acts::may_last(tool, input) => SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() },
             programs => SessionGrant::Programs(programs),
         },
         "Agent" => {

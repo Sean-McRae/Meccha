@@ -2782,7 +2782,7 @@ impl Agent {
                     self.emit_tx(tx, AgentEvent::Notice(message.clone()));
                 }
                 // As the user may see it, and as their answer is remembered.
-                let shown = crate::tools::browser::shown(&self.session_id, name, &input).await;
+                let shown = self.permissions.as_asked(name, crate::tools::browser::shown(&self.session_id, name, &input).await);
                 // Show the tool header above the dialog so its outcome line
                 // lands under the call it decides. (A subagent's events feed
                 // its live tree instead; its dialog is labeled with its type.)

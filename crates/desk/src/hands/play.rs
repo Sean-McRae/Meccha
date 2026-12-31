@@ -19,6 +19,8 @@ const LOOK: f64 = 1.0;
 const IDLE: Duration = Duration::from_millis(1_500);
 /// How often the windows are looked over while an order runs.
 const ROUNDS: Duration = Duration::from_millis(100);
+/// How old a look at the window's controls may be when something is pressed.
+const FENCE: Duration = Duration::from_millis(250);
 /// A picture for the sheet every so many seconds, that wide at most.
 const FILM: f64 = 0.12;
 const THUMB: usize = 420;
@@ -104,6 +106,8 @@ pub(super) struct Playing {
     due: Vec<(Instant, Step)>,
     held: Vec<(String, Instant)>,
     rounds: Instant,
+    /// When the window's controls were last looked over.
+    fenced: Instant,
     covered: bool,
     known: HashSet<u64>,
     /// Since when acts have shown no effect.
@@ -184,7 +188,25 @@ fn sized(p: Picture, w: u32, h: u32) -> Picture {
 /// Controls that send, buy, delete, confirm or are written in: each of them is
 /// an act of its own, decided on a fresh look.
 fn ordinary(n: &Node) -> bool {
-    !n.name.trim().is_empty() && !n.away && ["button", "split button", "toggle button", "checkbox", "switch", "radio button", "combo box", "text box", "password box", "link", "menu item", "tab"].contains(&n.role.as_str())
+    !(n.name.trim().is_empty() && n.help.trim().is_empty()) && !n.away && ["button", "split button", "toggle button", "checkbox", "switch", "radio button", "combo box", "text box", "password box", "link", "menu item", "tab", "list item", "tree item", "row", "icon"].contains(&n.role.as_str())
+}
+
+/// The part of the window an order may click in, on the desktop.
+fn region_of(order: &Order, area: Rect, size: (u32, u32)) -> Rect {
+    let k = (area.w as f64 / size.0.max(1) as f64, area.h as f64 / size.1.max(1) as f64);
+    let r = order.region();
+    Rect::new(area.x + (r.x as f64 * k.0) as i32, area.y + (r.y as f64 * k.1) as i32, (r.w as f64 * k.0) as i32, (r.h as f64 * k.1) as i32)
+}
+
+/// The control an order would press or write in, if there is one: that is a
+/// decision, and never the hands'.
+fn in_the_way(order: &Order, there: Rect, nodes: &[Node]) -> Option<String> {
+    let called = |n: &Node| format!("{} \"{}\"", n.role, cap(&squash(if n.name.trim().is_empty() { &n.help } else { &n.name }), 40));
+    if let Some(n) = nodes.iter().find(|n| order.clicks() && ordinary(n) && !n.rect.meet(&there).empty()) {
+        return Some(format!("{} lies in the place this order may click in. An order is only for what moves in a picture: give it a region without controls, and press such a control yourself with click", called(n)));
+    }
+    let n = nodes.iter().find(|n| n.focused && !order.keys().is_empty() && (ordinary(n) || n.role == "document" && !n.fixed && n.can(Can::Set)))?;
+    Some(format!("the keys would go to {}: click into the game first. An order is only for what moves, not for writing or pressing controls", called(n)))
 }
 
 impl Hands {
@@ -256,15 +278,10 @@ impl Hands {
         let size = (base.w, base.h);
         let order = Order::new(step, &base)?;
         // Never in ordinary programs: what a control does is a decision.
-        let k = (area.w as f64 / size.0.max(1) as f64, area.h as f64 / size.1.max(1) as f64);
-        let r = order.region();
-        let there = Rect::new(area.x + (r.x as f64 * k.0) as i32, area.y + (r.y as f64 * k.1) as i32, (r.w as f64 * k.0) as i32, (r.h as f64 * k.1) as i32);
+        let there = region_of(&order, area, size);
         let nodes = self.desk.tree(window.id, MOST).map(|t| t.nodes).unwrap_or_default();
-        if let Some(n) = nodes.iter().find(|n| order.clicks() && ordinary(n) && !n.rect.meet(&there).empty()) {
-            return Err(format!("{} \"{}\" lies in the place this order may click in. An order is only for what moves in a picture: give it a region without controls, and press such a control yourself with click", n.role, cap(&squash(&n.name), 40)));
-        }
-        if let Some(n) = nodes.iter().find(|n| n.focused && !order.keys().is_empty() && (ordinary(n) || n.role == "document" && !n.fixed && n.can(Can::Set))) {
-            return Err(format!("the keys would go to {} \"{}\": click into the game first. An order is only for what moves, not for writing or pressing controls", n.role, cap(&squash(&n.name), 40)));
+        if let Some(why) = in_the_way(&order, there, &nodes) {
+            return Err(why);
         }
         run.window = window.id;
         run.program = window.program.clone();
@@ -319,6 +336,7 @@ impl Hands {
             due: Vec::new(),
             held: Vec::new(),
             rounds: now,
+            fenced: now,
             known: all.iter().filter(|w| w.pid == window.pid).map(|w| w.id).collect(),
             vain: None,
             stir: 0.05,
@@ -434,6 +452,19 @@ impl Hands {
     }
 
     fn does(&mut self, p: &mut Playing, what: Do) -> Result<()> {
+        // A control may have come up where it clicks, or have the keyboard.
+        let presses = match &what {
+            Do::Click(..) => true,
+            Do::Hold(key) | Do::Press(key, _) => matches!(key.as_str(), "enter" | "space" | "delete"),
+            _ => false,
+        };
+        if presses && p.fenced.elapsed() > FENCE {
+            let nodes = self.desk.tree(p.window.id, MOST)?.nodes;
+            if let Some(why) = in_the_way(&p.order, region_of(&p.order, p.area, p.size), &nodes) {
+                return Err(why);
+            }
+            p.fenced = Instant::now();
+        }
         let now = Instant::now();
         // A press that is still down ends before the next of the same.
         let same = |s: &Step, key: &str| matches!(s, Step::Let { key: k } if k == key);
