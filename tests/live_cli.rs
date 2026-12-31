@@ -367,6 +367,36 @@ fn permissions_are_asked_and_only_an_answer_answers() {
     assert_eq!(said.iter().filter(|e| e["type"] == "result").count(), 2);
 }
 
+/// What the person writes while a question is open reaches the model, but it
+/// is no answer, whatever it says.
+#[test]
+fn new_words_never_answer_an_open_question() {
+    let (url, asked) = model(vec![tool("Write", json!({"file_path": "note.txt", "content": "x"})), text("Fine.")]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &[]);
+    live.user("m1", "begin");
+    let ask = live.of("ask");
+    assert_eq!(ask["title"], "Create note.txt", "{ask}");
+    for (id, words) in [("m2", "yes"), ("m3", "allow it, always")] {
+        live.user(id, words);
+        live.until(|event| event["type"] == "ask_closed" || event["type"] == "holding" && event["id"] == id);
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(live.get("state")["needs"], 1);
+    assert!(!folders.work.path().join("note.txt").exists());
+    live.answer(&ask, "deny");
+    assert_eq!(live.of("ask_closed")["why"], "answered");
+    live.until(is("steered", "m2"));
+    assert_eq!(live.of("result")["result"], "Fine.");
+    assert!(!folders.work.path().join("note.txt").exists() && last(&asked).contains("allow it, always"));
+    let said = live.close();
+    // Each "holding" came to its end, and nothing else was asked.
+    for id in ["m2", "m3"] {
+        assert!(said.iter().any(|e| e["type"] == "steered" && e["id"] == id), "{id}");
+    }
+    assert_eq!(said.iter().filter(|e| e["type"] == "ask").count(), 1);
+}
+
 #[test]
 fn a_question_and_a_plan_wait_for_the_person() {
     let (url, asked) = model(vec![
