@@ -77,7 +77,11 @@ fn the_own_pointer_is_seen_on_light_and_dark() {
                 std::thread::sleep(Duration::from_millis(30));
                 p = screen(&mut *desk, area);
             }
-            std::thread::sleep(Duration::from_millis(2_000));
+            // As between two calls: it is asked how the person is.
+            for _ in 0..25 {
+                std::thread::sleep(Duration::from_millis(80));
+                desk.person().unwrap();
+            }
             let still = screen(&mut *desk, area);
             println!("POINTER {} {shade} {scale}00 %: {} pixels of its color, {} when still, {} without it", std::env::consts::OS, teal(&p), teal(&still), teal(&bare));
             if teal(&p) < teal(&bare) + 40 {

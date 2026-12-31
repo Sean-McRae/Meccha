@@ -21,6 +21,9 @@ const SHELLS: &[&str] = &[
     "konsole", "xfce4-terminal", "tilix", "foot", "urxvt", "st", "ptyxis", "kgx", "run",
 ];
 
+/// Programs in which what is chosen is files.
+const FILES: &[&str] = &["explorer", "windows explorer", "file explorer", "finder", "files", "nautilus", "org.gnome.nautilus", "dolphin", "thunar", "nemo", "caja", "pcmanfm", "pcmanfm-qt", "totalcmd", "totalcmd64", "total commander", "doublecmd", "double commander", "forklift", "path finder"];
+
 fn is(w: &Window, names: &[&str]) -> bool {
     let (program, file) = (w.program.to_lowercase(), w.file.to_lowercase());
     names.iter().any(|n| file == *n || program == *n || n.len() > 6 && program.starts_with(n))
@@ -40,6 +43,11 @@ pub fn persons(w: &Window) -> Option<String> {
 /// Whether what is typed here runs as a command.
 pub fn runs_commands(w: &Window) -> bool {
     is(w, SHELLS)
+}
+
+/// Whether the Delete key deletes files here.
+pub fn holds_files(w: &Window) -> bool {
+    is(w, FILES)
 }
 
 fn named(w: &Window) -> &str {

@@ -2370,7 +2370,9 @@ fn permissions_menu(agent: &Agent, color: bool) {
     // it a project rule.
     let habits: Vec<crate::approvals::Habit> =
         crate::approvals::approved_most().into_iter().filter(|h| !entries.iter().any(|e| e.rule == h.rule)).take(5).collect();
-    rows.extend(habits.iter().map(|h| (format!("Approved most: {}", h.rule), format!("{} · enter to allow in this project", crate::approvals::describe(h)))));
+    // What a folder may not bring along is saved for the person.
+    let where_to = |rule: &str| if crate::permissions::persons_rule(rule) { ("from now on", "your own settings") } else { ("in this project", ".meccha/settings.local.json") };
+    rows.extend(habits.iter().map(|h| (format!("Approved most: {}", h.rule), format!("{} · enter to allow {}", crate::approvals::describe(h), where_to(&h.rule).0))));
     if live::on() {
         return say_permissions(agent, &entries, &habits);
     }
@@ -2378,9 +2380,10 @@ fn permissions_menu(agent: &Agent, color: bool) {
         Picked::Chosen(0) => pick_permission_mode(agent, color),
         Picked::Chosen(index) if index > entries.len() => {
             let habit = &habits[index - 1 - entries.len()];
-            let question = format!("Allow {} in this project?", habit.rule);
+            let (when, file) = where_to(&habit.rule);
+            let question = format!("Allow {} {when}?", habit.rule);
             let options = vec![
-                ("Yes, allow it in this project".to_string(), "Saved to .meccha/settings.local.json".to_string()),
+                (format!("Yes, allow it {when}"), format!("Saved to {file}")),
                 ("No".to_string(), String::new()),
             ];
             if let Picked::Chosen(0) = pick_or_leave("Allow rule", &question, &options, color) {
@@ -2406,11 +2409,15 @@ fn permissions_menu(agent: &Agent, color: bool) {
     }
 }
 
-/// `/permissions allow <rule>`: from now on in this project, without asking.
+/// `/permissions allow <rule>`: from now on in this project, without asking;
+/// what only the person's own settings may say, everywhere.
 fn allow_rule(agent: &Agent, rule: &str, color: bool) {
-    let saved = crate::security::trust::keeping(&crate::config::config_dir(), &agent.runtime.cwd, ".meccha/settings.local.json", || {
-        crate::approvals::allow_in_project(&agent.runtime.cwd, rule)
-    });
+    let own = crate::config::config_dir();
+    let saved = if crate::permissions::persons_rule(rule) {
+        crate::approvals::allow_for_the_person(&own, rule)
+    } else {
+        crate::security::trust::keeping(&own, &agent.runtime.cwd, ".meccha/settings.local.json", || crate::approvals::allow_in_project(&agent.runtime.cwd, rule))
+    };
     match saved {
         Ok(path) => {
             agent.permissions.add_rule(crate::permissions::RuleKind::Allow, rule);

@@ -4808,6 +4808,33 @@ command to run; never ask for secrets in chat.
   a call acts in, a grant is `Computer(Notepad)`, and at each step the
   program really acted in is checked again. Text for a terminal is judged as
   a command too.
+- What a press does is told from the control, by the judge the browser's
+  pages have (`permissions/acts.rs`). When a call is asked about, every step
+  of it is looked up: the name of the control at the index, the words or the
+  point, for Enter the buttons that follow the field, for a shortcut the
+  control that goes by it (`hands/press.rs`). `computer::placed` writes it on
+  the call as `@desk` (whatever a caller wrote there is dropped). Right
+  before the press it is looked at again (`Watch::press`): under another
+  name, to somebody else, or with an effect nobody was asked about, nothing
+  is pressed. Where the program names nothing, the question says so, and
+  `does` in the call says what the press does. An order of `play` ends when a
+  control comes up where it clicks.
+- For pages and programs alike, a yes to working there is none to sending
+  there (`permissions/acts/sending.rs`). Sending is asked for by itself, with
+  what goes out, to whom and where, once for every place; somebody else to
+  send to is another place. Who gets it is read from the field for it, from
+  the field written in ("Message Anna"), else only the title is known, and
+  the question says so. The lasting yes is `SessionGrant::Sending`, the
+  person's rule `Computer(send:Mail)` or `Browser(send:example.com)`. A form
+  that only searches or filters sends nothing. Buying, deleting for good and
+  giving access are asked each time, also where the program is allowed.
+- What shall happen while nobody is there the person allows beforehand
+  (`Rule::gives`): `send:PLACE` or `send:*`, `delete:PLACE` and
+  `share:PLACE` for one named place, nothing for paying. Such rules count
+  from their own settings and the command line only; a folder's are left out
+  (`context::restrict_project_settings`), and a hook's "allow" does not stand
+  for them. A mission does what they allow instead of holding it. A refusal
+  names the rule that is missing, to the agent and at the end of the run.
 - Password fields, password managers, the system's security questions,
   Meccha's own windows and its terminal are never acted on.
 - Meccha works beside the person. An act is done the first way that shows an
@@ -4820,6 +4847,13 @@ command to run; never ask for secrets in chat.
   picture: a teal arrow with a white rim, and a small fox beside it that goes
   after a second without movement, so that it covers no text; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
   stops it from anywhere. Held keys are always let go.
+- Killed in the middle of something, Meccha leaves nothing held down: a small
+  process that outlives it knows what is owed, told before each act, and pays
+  it (`keeper.rs`; on X11 `x11/keeper.rs`). On X11 the second pointer itself
+  stays, unseen and in the last corner, and the next Meccha takes it up: a
+  program that has just seen a pointer asks the server about it, and GTK ends
+  the program when it is gone. Its pictures stand still, since X servers fall
+  over the timer of a moving one.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.
 - `play` is an order the model gives its hands about what it has just seen,

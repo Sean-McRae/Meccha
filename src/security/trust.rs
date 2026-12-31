@@ -294,8 +294,10 @@ fn settings_do(settings: &crate::context::Settings, out: &mut Vec<Does>) {
         does(found.verb, found.what, &found.note, false);
     }
     let permissions = &settings.permissions;
-    if !permissions.allow.is_empty() {
-        does("allows", permissions.allow.join(", "), "without asking", true);
+    // Rules only the person writes do nothing here (`context`).
+    let allow: Vec<&str> = permissions.allow.iter().map(String::as_str).filter(|r| !crate::permissions::persons_rule(r)).collect();
+    if !allow.is_empty() {
+        does("allows", allow.join(", "), "without asking", true);
     }
     if !permissions.additional_directories.is_empty() {
         does("opens", permissions.additional_directories.join(", "), "as part of the project", true);

@@ -51,9 +51,18 @@ pub fn describe(habit: &Habit) -> String {
 /// Add `rule` to `permissions.allow` in the project's
 /// `.meccha/settings.local.json` (created when missing; other keys kept).
 pub fn allow_in_project(cwd: &Path, rule: &str) -> anyhow::Result<PathBuf> {
-    let dir = cwd.join(".meccha");
+    allow_in(cwd.join(".meccha"), "settings.local.json", rule)
+}
+
+/// The same in the person's own settings: where a rule counts that no folder
+/// may bring along (`permissions::persons_rule`).
+pub fn allow_for_the_person(config_dir: &Path, rule: &str) -> anyhow::Result<PathBuf> {
+    allow_in(config_dir.to_path_buf(), "settings.json", rule)
+}
+
+fn allow_in(dir: PathBuf, file: &str, rule: &str) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join("settings.local.json");
+    let path = dir.join(file);
     let mut value: serde_json::Value = match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", path.display()))?,
         Err(_) => serde_json::json!({}),
@@ -90,5 +99,7 @@ mod tests {
         assert_eq!(saved["permissions"]["allow"], serde_json::json!(["Bash(cargo bench:*)"]));
         assert_eq!(saved["permissions"]["deny"], serde_json::json!(["Bash(rm:*)"]));
         assert_eq!(saved["model"], "x");
+        let own = allow_for_the_person(dir.path(), "Computer(delete:Mail)").unwrap();
+        assert!(own.ends_with("settings.json") && std::fs::read_to_string(own).unwrap().contains("Computer(delete:Mail)"));
     }
 }

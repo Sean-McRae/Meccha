@@ -33,8 +33,7 @@ impl Drop for Cursor {
 
 impl Cursor {
     pub(super) fn start() -> Option<Cursor> {
-        // Another program that carries this crate has no such mode.
-        let program = std::env::var_os("MECCHA_DESK_POINTER").map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("meccha") && !n.to_string_lossy().contains('-'))))?;
+        let program = crate::keeper::meccha("MECCHA_DESK_POINTER")?;
         let mut child = Command::new(program).arg(FLAG).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
         let to = child.stdin.take()?;
         Some(Cursor { child, to })

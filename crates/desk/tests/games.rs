@@ -69,8 +69,8 @@ fn the_agent_aims_call_by_call() {
         let began = Instant::now();
         let r = call(json!({"action": "click", "x": x, "y": y, "wait": false}));
         acts.push(began.elapsed().as_millis());
-        if r.error {
-            println!("{}", r.text);
+        if r.error || acts.len() <= 4 {
+            println!("Red at {x}, {y}. {}", r.text);
         }
     }
     (looks.sort_unstable(), acts.sort_unstable());
