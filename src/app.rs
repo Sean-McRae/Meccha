@@ -735,9 +735,17 @@ fn latest_or(cwd: &Path, id: Option<String>) -> Result<(SessionStore, Vec<Messag
 fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
     match action {
         SessionsAction::List { json, all } => print_session_list(cwd, all, json, color),
-        SessionsAction::Show { id, json, whole } => {
+        SessionsAction::Show { id, json, whole, helpers, helper } => {
             let (store, messages) = latest_or(cwd, id)?;
-            if json {
+            if helpers || helper.is_some() {
+                let all = crate::agent::saved_helpers(&store.files_dir(), store.id());
+                let Some(wanted) = helper else {
+                    print_json(&json!(all.iter().map(crate::live::state::about).collect::<Vec<_>>()));
+                    return Ok(());
+                };
+                let record = all.iter().find(|record| record.id == wanted).ok_or_else(|| anyhow!("session {} had no helper {wanted}", short_id(store.id())))?;
+                print_json(&crate::live::helper::session(record).0);
+            } else if json {
                 let messages = if whole {
                     let said = crate::sessions::whole::whole(&store.path)?;
                     json!(said.iter().map(crate::sessions::whole::Said::to_json).collect::<Vec<_>>())
