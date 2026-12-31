@@ -271,6 +271,19 @@ const waiting = []; // { id, text, files, when, why? }
 const tellQueue = () => say({ type: 'queue', ids: waiting.map((m) => m.id) });
 const words = (m) => [m.text, ...(m.files || []).map((f) => `@${f}`)].filter(Boolean).join('\n');
 
+/** As with "ask me" in the settings: the clearer prompt is shown before anything goes to the model. false: not sent. */
+async function polished(message) {
+  const clear = 'PLAY: polished words';
+  const answer = await ask({ kind: 'question', title: 'Polished prompt', text: clear, questions: [{ header: '', question: 'Send the polished prompt?', other: false, options: [{ label: 'Send polished' }, { label: 'Edit polished' }, { label: 'Send as typed' }] }] });
+  const choice = answer.answers ? answer.answers[0].labels[0] : '';
+  if (!choice || choice === 'Edit polished') {
+    say({ type: 'draft', text: choice ? clear : message.text });
+    return false;
+  }
+  if (choice === 'Send polished') message.text = clear;
+  return true;
+}
+
 async function run(message) {
   const stops = [];
   const now = { id: message.id, stopped: false, onStop: (fn) => stops.push(fn) };
@@ -283,18 +296,10 @@ async function run(message) {
   const started = Date.now();
   say({ type: 'turn', id: message.id, ...(message.why ? { why: message.why } : {}) });
   say({ type: 'system', subtype: 'init', session_id: session, model: options.model, cwd: options.cwd, tools: Object.keys(TOOLS), mcp_servers: [], permissionMode: options.mode, meccha_version: '0.0.0-fake' });
-  if (/^PLAY: polish/.test(message.text)) {
-    // As with "ask me" in the settings: the clearer prompt is shown before anything goes to the model.
-    const clear = 'PLAY: polished words';
-    const answer = await ask({ kind: 'question', title: 'Polished prompt', text: clear, questions: [{ header: '', question: 'Send the polished prompt?', other: false, options: [{ label: 'Send polished' }, { label: 'Edit polished' }, { label: 'Send as typed' }] }] });
-    const choice = answer.answers ? answer.answers[0].labels[0] : '';
-    if (!choice || choice === 'Edit polished') {
-      say({ type: 'draft', text: choice ? clear : message.text });
-      turn = null;
-      say({ type: 'result', subtype: 'not_sent', is_error: false, duration_ms: 1, num_turns: 0, result: '', session_id: session, permission_denials: [] });
-      return state();
-    }
-    if (choice === 'Send polished') message.text = clear;
+  if (/^PLAY: polish/.test(message.text) && !(await polished(message))) {
+    turn = null;
+    say({ type: 'result', subtype: 'not_sent', is_error: false, duration_ms: 1, num_turns: 0, result: '', session_id: session, permission_denials: [] });
+    return state();
   }
   if (message.text) {
     remember({ role: 'user', content: [{ type: 'text', text: words(message) }], said: words(message) });
