@@ -105,6 +105,8 @@ pub struct Shown {
     /// Where it acted, in the picture's pixels, or the desktop's where there
     /// is no picture.
     pub pointer: Option<(i32, i32)>,
+    /// It pressed a button there.
+    pub click: bool,
     pub picture: Option<Picture>,
     /// The program and the window worked in.
     pub app: String,
@@ -443,6 +445,11 @@ pub fn said(input: &Value) -> String {
         "play" => word(input, "order").map_or_else(|| "Look how the order goes".into(), |o| format!("Play: {}", cap(&squash(&o), 100))),
         other => other.into(),
     }
+}
+
+/// Whether a step presses a mouse button at its place.
+fn clicks(step: &Value) -> bool {
+    matches!(action(step).as_str(), "click" | "double" | "right")
 }
 
 /// What `window` does.
@@ -2806,13 +2813,12 @@ impl Hands {
     // ── The call ───────────────────────────────────────────────────────
 
     /// Bring a window to the front because the person clicked on it in
-    /// Meccha; nothing that is done by itself comes here. `window`: its
-    /// number as in [`Shown`], or its name as in the answers (`"w3"`).
-    pub fn come_forward(&mut self, session: &str, window: &Value) -> Result<()> {
-        let id = match window.as_u64() {
-            Some(id) => self.desk.windows()?.iter().find(|w| w.id == id).map(|w| w.id).ok_or("this window is no longer there")?,
-            None => self.named(session, window)?.id,
-        };
+    /// Meccha; nothing that is done by itself comes here. `id`: its number as
+    /// in [`Shown`].
+    pub fn come_forward(&mut self, id: u64) -> Result<()> {
+        if !self.desk.windows()?.iter().any(|w| w.id == id) {
+            return Err("This window is no longer there.".into());
+        }
         let done = self.desk.window(id, WindowDo::Focus);
         self.ours = Some(Instant::now());
         done
@@ -2947,7 +2953,7 @@ impl Hands {
                 Ok(text) => {
                     told.push(format!("{nth}{}", with_notes(sentence(&text), &mut run.notes)));
                     if steps.len() > 1 {
-                        run.watch.shown(&Shown { what: said(step), pointer: run.pointer, app: run.program.clone(), window: run.window, ..Shown::default() });
+                        run.watch.shown(&Shown { what: said(step), pointer: run.pointer, click: clicks(step), app: run.program.clone(), window: run.window, ..Shown::default() });
                     }
                 }
                 Err(e) => {
@@ -2968,6 +2974,7 @@ impl Hands {
             }
         }
         self.desk.release();
+        let click = steps.iter().take(told.len()).rev().find(|s| !only_looks(s)).is_some_and(clicks);
         let mut text = told.join("\n");
         text.push('\n');
         // Stopped, taken over, or nothing was done: nothing to look for.
@@ -2975,7 +2982,7 @@ impl Hands {
             return Reply { error: true, ..fine(text) };
         }
         if brief && !run.surprised {
-            let shown = Shown { what, pointer: run.pointer, picture, app: run.program.clone(), window: run.window, wait: None };
+            let shown = Shown { what, pointer: run.pointer, click, picture, app: run.program.clone(), window: run.window, wait: None };
             run.watch.shown(&shown);
             return Reply { text, error: failed.is_some(), shown, quotes: true };
         }
@@ -2983,7 +2990,7 @@ impl Hands {
         if act == "wait" && failed.is_some() && yes(&input, "more") {
             return Reply { error: true, ..fine(text) };
         }
-        let mut shown = Shown { what: what.clone(), pointer: run.pointer, app: run.program.clone(), window: run.window, ..Shown::default() };
+        let mut shown = Shown { what: what.clone(), pointer: run.pointer, click, app: run.program.clone(), window: run.window, ..Shown::default() };
         if acts || act == "wait" {
             let w = self.current(&session).ok();
             if acts {
@@ -3299,7 +3306,7 @@ mod tests {
         assert!(!r.error && r.text.contains("Clicked [3] button \"Save\"") && r.text.contains("+ Saved it"), "{}", r.text);
         assert_eq!(d.0.borrow().acts, ["s Press"]);
         assert!(d.0.borrow().steps.is_empty(), "no mouse was needed");
-        assert!(r.shown.picture.is_some() && r.shown.pointer == Some((60, 110)));
+        assert!(r.shown.picture.is_some() && r.shown.pointer == Some((60, 110)) && r.shown.click);
         let r = call(&mut h, json!({"action": "click", "target": 3, "by": "mouse", "screenshot_after": false}));
         assert!(!r.error && r.shown.picture.is_none(), "{}", r.text);
         assert!(d.0.borrow().steps.contains(&Step::Move { x: 60, y: 110 }) && r.text.contains("shared mouse"), "{}", r.text);

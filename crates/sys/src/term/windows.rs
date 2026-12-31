@@ -4,11 +4,11 @@ use std::io::{self, IsTerminal as _};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{SetHandleInformation, ERROR_BROKEN_PIPE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
 use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
 use windows_sys::Win32::System::Console::{
-    FlushConsoleInputBuffer, GetConsoleMode, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents, GetStdHandle, ReadConsoleInputW, SetConsoleMode, CONSOLE_SCREEN_BUFFER_INFO,
+    FlushConsoleInputBuffer, GetConsoleMode, GetConsoleScreenBufferInfo, GetNumberOfConsoleInputEvents, GetStdHandle, ReadConsoleInputW, SetConsoleMode, SetStdHandle, CONSOLE_SCREEN_BUFFER_INFO,
     ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, INPUT_RECORD, KEY_EVENT,
     STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -371,6 +371,32 @@ pub fn when_reader_leaves(gone: fn()) {
             None => return,
         }
     });
+}
+
+/// Standard input and output for a program that is led over them, taken out
+/// of everybody else's reach: whatever else reads finds nothing, whatever
+/// else prints (a library, a command that was started) goes to standard error.
+pub fn take_streams() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::windows::io::{FromRawHandle as _, IntoRawHandle as _};
+    let own = |stream| {
+        let handle = std_handle(stream);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::other("there is no standard input or output"));
+        }
+        // SAFETY: a handle of this process, which commands it starts no
+        // longer get and which nobody else uses once it is replaced below.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            Ok(std::fs::File::from_raw_handle(handle))
+        }
+    };
+    let (input, output) = (own(Stream::In)?, own(Stream::Out)?);
+    let nothing = || std::fs::OpenOptions::new().read(true).write(true).open("NUL").map(|file| file.into_raw_handle());
+    let errors = std_handle(Stream::Err);
+    let elsewhere = if errors.is_null() || errors == INVALID_HANDLE_VALUE { nothing()? } else { errors };
+    // SAFETY: handles that stay open until the end.
+    let set = unsafe { SetStdHandle(STD_INPUT_HANDLE, nothing()?) != 0 && SetStdHandle(STD_OUTPUT_HANDLE, elsewhere) != 0 };
+    if set { Ok((input, output)) } else { Err(io::Error::last_os_error()) }
 }
 
 /// Text a program printed: UTF-8, or line by line the code page that

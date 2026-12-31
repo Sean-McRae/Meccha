@@ -522,14 +522,14 @@ mod tests {
     fn running_tools_and_the_bash_tail_are_live() {
         let mut s = screen();
         s.feed(AgentEvent::ToolStart { id: "1".into(), name: "Bash".into(), input: json!({"command": "make test"}) });
-        s.feed(AgentEvent::ToolProgress { tail: vec!["step 1".into()] });
-        s.feed(AgentEvent::ToolProgress { tail: vec!["step 1".into(), "step 2".into()] });
+        s.feed(AgentEvent::ToolProgress { call: String::new(), tail: vec!["step 1".into()] });
+        s.feed(AgentEvent::ToolProgress { call: String::new(), tail: vec!["step 1".into(), "step 2".into()] });
         let live = s.live(80, 40).join("\n");
         assert!(live.contains("● Bash(make test)") && live.contains("step 2"), "{live}");
         assert_eq!(s.events.iter().filter(|(_, e)| matches!(e, AgentEvent::ToolProgress { .. })).count(), 1);
         let mut s = screen();
         s.feed(AgentEvent::ToolStart { id: "1".into(), name: "Browser".into(), input: json!({"action": "play", "params": {"seconds": 60}}) });
-        s.feed(AgentEvent::ToolProgress { tail: vec!["played 12.4 s of about 60 s".into()] });
+        s.feed(AgentEvent::ToolProgress { call: String::new(), tail: vec!["played 12.4 s of about 60 s".into()] });
         let live = s.live(80, 40).join("\n");
         assert!(live.contains("played 12.4 s of about 60 s"), "{live}");
     }

@@ -12,7 +12,7 @@ const MOTIONS: [Motion; 3] = [Motion::Full, Motion::Subtle, Motion::Off];
 pub(crate) fn look_command(agent: &Agent, args: &str, line: &str, color: bool) -> Result<()> {
     let words: Vec<String> = args.to_ascii_lowercase().replace("screen reader", "screen-reader").split_whitespace().map(str::to_string).collect();
     match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] if picker_available() => pick_look(agent, line, color),
+        [] if picker_available() && !live::on() => pick_look(agent, line, color),
         [] | ["list"] => {
             print_looks(color);
             Ok(())
@@ -74,9 +74,23 @@ fn print_looks(color: bool) {
     out_list(&CHARACTERS.iter().map(|c| row(c.name, c.about)).collect::<Vec<_>>(), color);
     write_out("\n");
     let canvases = CANVASES.iter().map(|(name, about, _)| row(name, about));
-    out_list(&[row("light", "Always light"), row("dark", "Always dark"), row("auto", "As the terminal is")].into_iter().chain(canvases).collect::<Vec<_>>(), color);
+    out_list(&[row("light", "Always light"), row("dark", "Always dark"), row("auto", if live::on() { "As the system is" } else { "As the terminal is" })].into_iter().chain(canvases).collect::<Vec<_>>(), color);
     write_out("\n");
     out_note("/appearance <name> to switch · #102a3a for a background of your own · motion full, subtle or off", color);
+    if live::on() {
+        let now = theme::choice();
+        let canvas = now.canvas.name();
+        let act = |name: &str| [page::action("Use", format!("/appearance {name}"))];
+        let themes = CHARACTERS.iter().map(|c| json!({"name": c.name, "about": c.about, "current": c.name == now.theme.name, "actions": act(c.name)}));
+        let modes = MODES.iter().map(|m| json!({"name": m.name(), "current": *m == now.mode, "actions": act(m.name())}));
+        let canvases = CANVASES.iter().map(|(name, about, _)| json!({"name": name, "about": about, "current": *name == canvas, "actions": act(name)}));
+        let motions = MOTIONS.iter().map(|m| json!({"name": m.name(), "current": *m == motion::level(), "actions": act(&format!("motion {}", m.name()))}));
+        let reader = |to: &str| page::action(&format!("Screen reader {to}"), format!("/appearance screen-reader {to}"));
+        page::data("appearance", json!({
+            "themes": themes.collect::<Vec<_>>(), "modes": modes.collect::<Vec<_>>(), "backgrounds": canvases.collect::<Vec<_>>(), "motion": motions.collect::<Vec<_>>(),
+            "background": canvas, "screen_reader": motion::screen_reader(), "actions": [reader(if motion::screen_reader() { "off" } else { "on" })],
+        }));
+    }
 }
 
 /// `/appearance WORDS`: a theme, `light`, `dark` or `auto`, a canvas, a

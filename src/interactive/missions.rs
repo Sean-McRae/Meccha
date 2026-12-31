@@ -6,6 +6,9 @@ use super::*;
 use crate::mission::{self as m, Control};
 
 fn dot_row(text: &str, color: bool) {
+    if live::on() {
+        return page::items(&[(String::new(), String::new(), text.to_string())]);
+    }
     let width = out_width().saturating_sub(8);
     for (index, part) in theme::wrap_plain(text, width).iter().enumerate() {
         let bullet = if index == 0 { theme::paint_hex(theme::MUTED, theme::glyph::DOT, color) } else { " ".to_string() };
@@ -23,6 +26,15 @@ fn print_background(agent: &Agent, color: bool) {
     let now = chrono::Utc::now();
     let items = crate::attention::items();
     out_heading_with("Missions", "in the background", color);
+    if live::on() {
+        let waits = |face: &crate::trail::Face| items.iter().filter(|i| i.needs_you() && i.mission == face.mission).count();
+        page::table(
+            &["Mission", "Goals", "Time", "State", "Needs you"],
+            &here.iter().map(|f| vec![f.goal.clone(), f.count().unwrap_or_default(), f.time(now), f.stage.word().to_string(), waits(f).to_string()]).collect::<Vec<_>>(),
+        );
+        page::note("/inbox shows what waits for you.");
+        return page::data("missions", json!({"missions": here.iter().map(|f| json!({"id": f.mission, "goal": f.goal, "state": f.stage, "started_at": f.started_at, "needs_you": waits(f)})).collect::<Vec<_>>()}));
+    }
     for face in &here {
         let waiting = items.iter().filter(|i| i.needs_you() && i.mission == face.mission).count();
         let mut facts: Vec<String> = [face.count(), Some(face.time(now))].into_iter().flatten().collect();
@@ -59,18 +71,25 @@ async fn show_mission(agent: &mut Agent, verbose: bool, color: bool) -> Result<(
 
 /// `/mission status`: the page's lines, in the transcript.
 pub(crate) fn print_mission(agent: &Agent, color: bool) {
-    use super::mission_page as page;
+    use super::mission_page as shows;
     let state = agent.harness_state();
     let Some(mission) = &state.mission else {
         print_background(agent, color);
         return;
     };
     crate::attention::set_session_dir(&agent.session_dir);
-    let shown = page::Shown { mission, face: crate::trail::Face::of(mission, "", &agent.runtime.cwd.display().to_string()).at_rest(true), items: page::own_items(), now: None, at: chrono::Utc::now() };
+    let shown = shows::Shown { mission, face: crate::trail::Face::of(mission, "", &agent.runtime.cwd.display().to_string()).at_rest(true), items: shows::own_items(), now: None, at: chrono::Utc::now() };
+    if live::on() {
+        shows::say(&shown);
+        let mut facts = mission_facts(mission);
+        facts["phase"] = json!(shown.face.stage);
+        facts["held"] = json!(crate::daemon::held::pending(&agent.session_dir).iter().map(held_facts).collect::<Vec<_>>());
+        return page::data("mission", facts);
+    }
     let width = out_width();
-    let mut lines = page::head(&shown, None, width, color);
+    let mut lines = shows::head(&shown, None, width, color);
     lines.push(String::new());
-    lines.extend(page::body(&shown, width, color));
+    lines.extend(shows::body(&shown, width, color));
     for line in lines {
         write_out(&format!("{line}\n"));
     }
@@ -82,6 +101,49 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
     } else {
         out_note("/mission <goal> starts a new one · /mission clear removes this one", color);
     }
+}
+
+/// A mission, with what can be done about it now.
+fn mission_facts(mission: &crate::harness::Mission) -> Value {
+    let mut actions = Vec::new();
+    if mission.is_live() {
+        actions.extend([page::action("Pause", "/mission pause"), page::action("Tighten", "/mission tighten")]);
+    }
+    if mission.status == "paused" {
+        actions.push(page::action("Resume", "/mission resume"));
+    }
+    if mission.is_live() || mission.status == "paused" {
+        actions.push(page::action("Stop", "/mission stop"));
+    } else {
+        actions.push(page::action("Clear", "/mission clear"));
+    }
+    if !mission.base_commit.is_empty() {
+        actions.push(page::action("Changes", "/diff mission"));
+    }
+    json!({
+        "goal": mission.goal, "status": mission.status, "started_at": mission.created_at, "criteria": mission.criteria,
+        "next": mission.next_steps, "blockers": mission.blockers, "outcome": mission.outcome, "charter": mission.ext.charter,
+        "decisions": mission.ext.decisions.iter().map(decision_facts).collect::<Vec<_>>(),
+        "questions": mission.ext.pending_questions(),
+        "actions": actions,
+    })
+}
+
+fn held_facts(h: &crate::daemon::held::HeldAction) -> Value {
+    let mut actions = vec![page::action("Approve", format!("/mission approve {}", h.id))];
+    if !h.reach.is_once() {
+        actions.push(page::action("Approve calls like it for this mission", format!("/mission always {}", h.id)));
+    }
+    actions.push(page::action("Deny", format!("/mission deny {}", h.id)));
+    json!({"id": h.id, "tool": h.tool, "target": theme::reveal_controls(&h.whole_target()), "reason": h.reason, "at": h.at, "sources": h.sources, "actions": actions})
+}
+
+fn decision_facts(d: &m::DecisionRecord) -> Value {
+    let others = d.options.iter().filter(|o| d.overruled.is_empty() && **o != d.decision);
+    let actions: Vec<Value> = others.map(|o| page::action(&format!("Overrule: {o}"), format!("/mission overrule {} {o}", d.id))).collect();
+    let mut facts = serde_json::to_value(d).unwrap_or_default();
+    facts["actions"] = json!(actions);
+    facts
 }
 
 /// `/mission` subcommands (name and arguments, description): the usage line
@@ -154,8 +216,12 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
             Some(report) => {
                 out_ok("Mission stopped", color);
                 write_out("\n");
-                for line in report.lines() {
-                    write_out(&format!("  {}\n", theme::paint_hex(theme::TEXT, line, color)));
+                if live::on() {
+                    page::prose(&report, false);
+                } else {
+                    for line in report.lines() {
+                        write_out(&format!("  {}\n", theme::paint_hex(theme::TEXT, line, color)));
+                    }
                 }
             }
             None => out_note("The mission is not running", color),
@@ -190,7 +256,7 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
                 overrule_and_redo(agent, id, answer, verbose, color).await?;
             }
         }
-        "held" => held_command(agent, color).await?,
+        "held" => held_command(agent, verbose, color).await?,
         "approve" | "deny" | m::ALWAYS => {
             if head.eq_ignore_ascii_case(m::ALWAYS) {
                 agent.allow_like_held(rest);
@@ -198,7 +264,7 @@ pub(crate) async fn mission_command(agent: &mut Agent, args: &str, verbose: bool
             if rest.is_empty() {
                 out_usage("/mission approve <id> · /mission deny <id>", color);
             } else {
-                resolve_held(agent, rest, !head.eq_ignore_ascii_case("deny"), color).await?;
+                resolve_held(agent, rest, !head.eq_ignore_ascii_case("deny"), verbose, color).await?;
             }
         }
         "seal" if rest.is_empty() => out_usage("/mission seal <command> · a check Meccha runs itself at the audit, hidden from agents", color),
@@ -255,7 +321,7 @@ fn edit_command(agent: &mut Agent, rest: &str, color: bool) -> Result<()> {
         let mission = guard.as_mut().expect("checked above");
         let change = m::edit_charter(mission, field, value)?;
         if let Some(notice) = crate::org::ensure(mission, &agent.runtime.cwd, &agent.runtime.loaded.settings.org) {
-            write_out(&theme::status_note(&notice, color));
+            out_note(&notice, color);
         }
         change
     };
@@ -284,6 +350,12 @@ fn print_mission_settings(agent: &Agent, color: bool) {
     );
     write_out("\n");
     out_note("settings.json \"missions\": questionDeadlineSecs, unattendedDeadlineSecs, awayAfterSecs, collectiveSize (3–5), collectiveModels", color);
+    page::data("mission_settings", json!({
+        "questions_wait_secs": attended, "unattended_wait_secs": unattended, "away_after_secs": s.away_after(), "advisers": s.collective(),
+        "models": if s.collective_models.is_empty() { vec![agent.model.clone()] } else { s.collective_models.clone() },
+        "unattended": agent.runtime.unattended,
+        "actions": [page::action("Change how long questions wait", "/config questions"), page::action("Change the advisers", "/config advisers")],
+    }));
 }
 
 /// The settings row `/config` shows.
@@ -311,7 +383,7 @@ async fn decisions_command(agent: &mut Agent, verbose: bool, color: bool) -> Res
         })
         .collect();
     let open: Vec<&m::DecisionRecord> = decisions.iter().rev().collect();
-    match pick_with("Decided without you", Some("Overrule one?"), &rows, None, color) {
+    match browse("Decided without you", Some("Overrule one?"), &rows, None, color) {
         Picked::Chosen(index) => {
             let d = open[index].clone();
             if !d.overruled.is_empty() {
@@ -351,6 +423,7 @@ async fn decisions_command(agent: &mut Agent, verbose: bool, color: bool) -> Res
             }
             write_out("\n");
             out_note("/mission overrule <D1> <answer> rolls back to its checkpoint and redoes the work", color);
+            page::data("decisions", json!({"decisions": decisions.iter().map(decision_facts).collect::<Vec<_>>()}));
         }
     }
     Ok(())
@@ -364,7 +437,7 @@ async fn overrule_and_redo(agent: &mut Agent, id: &str, answer: &str, verbose: b
     Ok(())
 }
 
-async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
+async fn held_command(agent: &mut Agent, verbose: bool, color: bool) -> Result<()> {
     let pending = crate::daemon::held::pending(&agent.session_dir);
     if pending.is_empty() {
         out_note("No actions are held for you", color);
@@ -374,10 +447,10 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
         .iter()
         .map(|h| (format!("{} {}", h.id, if h.target.is_empty() { h.tool.clone() } else { h.target.clone() }), format!("{} · {}", h.reason, m::clock(&h.at))))
         .collect();
-    match pick_with("Held for you", Some("Which action?"), &rows, None, color) {
+    match browse("Held for you", Some("Which action?"), &rows, None, color) {
         Picked::Chosen(index) => {
             let h = pending[index].clone();
-            let choices = vec![("Approve and run it now".to_string(), String::new()), ("Deny".to_string(), String::new()), ("Decide later".to_string(), String::new())];
+            let choices = vec![("Approve".to_string(), "Meccha looks again and does it".to_string()), ("Deny".to_string(), String::new()), ("Decide later".to_string(), String::new())];
             // The whole command, not the list's shortened line (V10), and
             // what the session had read when it was held.
             let mut question = h.whole_target();
@@ -385,48 +458,58 @@ async fn held_command(agent: &mut Agent, color: bool) -> Result<()> {
                 question.push_str(&format!("\n(held after reading {})", h.sources.join(", ")));
             }
             match pick_with(&format!("{} {}", h.id, h.tool), Some(&question), &choices, None, color) {
-                Picked::Chosen(0) => resolve_held(agent, &h.id, true, color).await?,
-                Picked::Chosen(1) => resolve_held(agent, &h.id, false, color).await?,
+                Picked::Chosen(0) => resolve_held(agent, &h.id, true, verbose, color).await?,
+                Picked::Chosen(1) => resolve_held(agent, &h.id, false, verbose, color).await?,
                 _ => {}
             }
         }
         Picked::Cancelled => {}
+        Picked::Unavailable if live::on() => {
+            page::heading("Held for you", &pluralize(pending.len(), "action"));
+            for h in &pending {
+                page::say(&format!("### {} · {}\n\n{}\n\n{}", page::line(&h.id), page::line(&h.tool), page::code("", &theme::reveal_controls(&h.whole_target())), page::line(&h.reason)));
+                if !h.sources.is_empty() {
+                    page::note(&format!("Held after reading {}", h.sources.join(", ")));
+                }
+            }
+            page::note("/mission approve <id> lets Meccha do it · /mission deny <id> drops it");
+            page::data("held", json!({"held": pending.iter().map(held_facts).collect::<Vec<_>>()}));
+        }
         Picked::Unavailable => {
             out_heading("Held for you", color);
             for h in &pending {
                 dot_row(&format!("{} {}({}) · {}", h.id, h.tool, h.target, h.reason), color);
             }
             write_out("\n");
-            out_note("/mission approve <id> runs it · /mission deny <id> drops it", color);
+            out_note("/mission approve <id> lets Meccha do it · /mission deny <id> drops it", color);
         }
     }
     Ok(())
 }
 
-/// Approve (run it now, as the user) or deny a held action; the agent is
-/// told either way. The same as pressing it in `/inbox`.
-async fn resolve_held(agent: &mut Agent, id: &str, approve: bool, color: bool) -> Result<()> {
+/// Approve or deny a held action; the agent is told either way, and after a
+/// yes looks again and does it. The same as pressing it in `/inbox`.
+async fn resolve_held(agent: &mut Agent, id: &str, approve: bool, verbose: bool, color: bool) -> Result<()> {
     // Named by what it does; its id is for the shell.
     let what = agent.state.mission.lock().unwrap().as_ref().and_then(|mi| mi.ext.held.iter().find(|h| h.id.starts_with(id)).map(|h| h.summary.trim_matches('`').to_string()));
     let what = theme::truncate_visible(&what.unwrap_or_else(|| id.to_string()), out_width().saturating_sub(24).max(20));
-    let Some((note, result, ok)) = agent.resolve_held_action(id, approve).await else {
+    let Some(answered) = agent.resolve_held_action(id, approve) else {
         out_note(&format!("No held action {id} · /inbox lists them"), color);
         return Ok(());
     };
-    agent.add_context_message(note);
-    if let Some(refused) = result.strip_prefix("Not run: ").filter(|_| approve && !ok) {
-        out_err(&format!("Not run · {what} · {refused}"), color);
-    } else if approve {
-        if ok {
-            out_ok(&format!("Allowed · ran {what}"), color);
-        } else {
-            out_err(&format!("Allowed, but it failed · {what}"), color);
+    match (answered.refused, approve) {
+        (Some(refused), _) => {
+            agent.add_context_message(answered.note);
+            out_err(&format!("Not run · {what} · {refused}"), color);
         }
-        for line in crate::tools::truncate_text(&result, 800).lines().take(12) {
-            write_out(&format!("    {}\n", theme::paint_hex(theme::MUTED, line, color)));
+        (None, true) => {
+            out_ok_hint(&format!("Approved · {what}"), "Meccha looks again and does it", color);
+            run_command_turn(agent, "", &answered.note, verbose, color).await;
         }
-    } else {
-        out_ok(&format!("Denied · {what}"), color);
+        (None, false) => {
+            agent.add_context_message(answered.note);
+            out_ok(&format!("Denied · {what}"), color);
+        }
     }
     Ok(())
 }

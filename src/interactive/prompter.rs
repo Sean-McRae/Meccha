@@ -638,34 +638,67 @@ fn fallback_permission(tool: &str, input: &Value, reason: &str, view: &Permissio
     PermissionChoice::DenyWithFeedback(answer)
 }
 
-impl InteractivePrompter {
-    fn permission_dialog(&self, agent: Option<&str>, tool: &str, input: &Value, reason: &str, while_there: bool) -> PermissionChoice {
+/// What is said about one call that needs the person's word, wherever they are
+/// asked: the terminal's dialog, or a program that draws its own.
+pub(crate) struct PermissionWords {
+    /// The call as it is checked and granted.
+    pub(crate) tool: String,
+    pub(crate) input: Value,
+    view: PermissionView,
+    pub(crate) grant: SessionGrant,
+    /// The answers that approve: letter, label, meaning.
+    pub(crate) approvals: Vec<(char, String, PermissionChoice)>,
+    /// `Bash(cargo bench)`, for the list of what needs the person.
+    pub(crate) label: String,
+}
+
+impl PermissionWords {
+    pub(crate) fn new(agent: Option<&str>, tool: &str, input: &Value, reason: &str) -> Self {
         // A call checked as another (a terminal or REPL running a command is
         // checked as Bash) is shown as that call: the user approves exactly
         // what runs, and "don't ask again" names what it grants.
         let aliased = crate::tools::registry::permission_alias(tool, input);
         let shown_as = aliased.as_ref().map(|_| crate::tools::registry::label(tool, input).map(|l| l.0).unwrap_or_else(|| tool.to_string()));
-        let (tool, input) = match &aliased {
-            Some((alias, value)) => (alias.as_str(), value),
-            None => (tool, input),
-        };
-        let color = self.color;
-        let mut view = permission_view(tool, input);
+        let (tool, input) = aliased.unwrap_or_else(|| (tool.to_string(), input.clone()));
+        let mut view = permission_view(&tool, &input);
         if let Some(shown_as) = shown_as {
             view.aside.insert(0, format!("in {shown_as}"));
         }
         if let Some(agent) = agent {
             view.aside.push(format!("asked by the {agent} agent"));
         }
-        let grant = session_grant(tool, input, &cwd());
+        let grant = session_grant(&tool, &input, &cwd());
+        let approvals = view.approvals(&tool, &grant, reason);
+        let target = crate::permissions::permission_target(&tool, &input);
+        let label = if target.is_empty() { tool.clone() } else { format!("{tool}({target})") };
+        Self { tool, input, view, grant, approvals, label }
+    }
+
+    /// What will happen, with how much and where.
+    pub(crate) fn title(&self) -> String {
+        let asides = self.view.aside.iter().filter(|aside| !aside.starts_with("asked by the "));
+        std::iter::once(&self.view.title).chain(asides).cloned().collect::<Vec<_>>().join(" · ")
+    }
+
+    pub(crate) fn no_label(&self) -> &str {
+        &self.view.no_label
+    }
+
+    pub(crate) fn warnings(&self, reason: &str) -> Vec<String> {
+        warnings(&self.tool, &self.input, reason)
+    }
+}
+
+impl InteractivePrompter {
+    fn permission_dialog(&self, agent: Option<&str>, tool: &str, input: &Value, reason: &str, while_there: bool) -> PermissionChoice {
+        let color = self.color;
+        let PermissionWords { tool, input, view, grant, approvals, label } = PermissionWords::new(agent, tool, input, reason);
+        let (tool, input) = (tool.as_str(), &input);
         let Some(mut dialog) = Dialog::open(color) else {
             return fallback_permission(tool, input, reason, &view, &grant, color);
         };
-        let approvals = view.approvals(tool, &grant, reason);
         // While the dialog waits it is something that needs the user (a
         // notification after 6 s when they are away).
-        let target = crate::permissions::permission_target(tool, input);
-        let label = if target.is_empty() { tool.to_string() } else { format!("{tool}({target})") };
         let _waiting = crate::attention::permission_waiting(&label, agent.unwrap_or(""));
         let mut choices: Vec<Choice> = approvals.iter().map(|(_, label, _)| Choice::new(label.clone())).collect();
         let deny_index = choices.len();
@@ -839,7 +872,7 @@ impl InteractivePrompter {
                     if crate::input::turn_running() {
                         dialog.print(&outcome_line(&theme::paint_hex(theme::MUTED, "Dismissed", color), color));
                     }
-                    return Err("The user dismissed the question without answering. Proceed with your best judgment, or ask in plain text.".to_string());
+                    return Err(DISMISSED.to_string());
                 }
                 SelectOutcome::Interrupted => {
                     dialog.print(&outcome_line(&theme::paint_hex(theme::ERROR, "Interrupted", color), color));
@@ -867,17 +900,20 @@ impl InteractivePrompter {
     }
 }
 
-struct Question {
-    header: String,
-    question: String,
-    options: Vec<(String, String)>,
-    multi: bool,
+/// What the agent hears of a question that was closed without an answer.
+pub(crate) const DISMISSED: &str = "The user dismissed the question without answering. Proceed with your best judgment, or ask in plain text.";
+
+pub(crate) struct Question {
+    pub(crate) header: String,
+    pub(crate) question: String,
+    pub(crate) options: Vec<(String, String)>,
+    pub(crate) multi: bool,
     /// The answer is a key: never written on the screen again.
-    secret: bool,
+    pub(crate) secret: bool,
 }
 
 impl Question {
-    fn parse(item: &Value) -> Self {
+    pub(crate) fn parse(item: &Value) -> Self {
         let header = str_field(item, "header");
         Self {
             header: if header.trim().is_empty() { "Question".to_string() } else { header.trim().to_string() },
@@ -898,7 +934,7 @@ impl Question {
     }
 }
 
-fn format_answers(answers: &[(String, String, String)]) -> String {
+pub(crate) fn format_answers(answers: &[(String, String, String)]) -> String {
     answers
         .iter()
         .map(|(header, question, answer)| {

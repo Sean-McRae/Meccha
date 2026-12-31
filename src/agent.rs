@@ -3,6 +3,7 @@
 
 use crate::config::PermissionMode;
 use crate::context::encode_project_dir;
+use crate::daemon::held::again::{self, Yes};
 use crate::harness::{self, AuditVerdict, SessionState};
 use crate::hooks::tool_payload;
 use crate::mission::Reach;
@@ -123,8 +124,13 @@ pub enum AgentEvent {
     /// The last lines a running foreground command printed, or how far a
     /// long call is (main agent only), shown live under its header.
     ToolProgress {
+        /// The id of the call.
+        call: String,
         tail: Vec<String>,
     },
+    /// What a tool sees of a screen or a page, and where it acts (see
+    /// `ToolContext::look`). Sent only where somebody draws it.
+    View(Box<crate::live::view::View>),
     /// Tokens a subagent streamed so far (cumulative), for the agent panel.
     SubagentTokens {
         id: String,
@@ -1704,6 +1710,7 @@ impl Agent {
             interactive: self.interactive && self.depth == 0,
             event_tx: self.event_tx.clone(),
             long_goes_on: false,
+            call: String::new(),
         }
     }
 
@@ -2512,13 +2519,28 @@ impl Agent {
             }
             _ => {}
         }
-        // The human approved this exact call from another terminal (`ctrl+g`,
-        // a peek, `meccha approve`): the same re-check as any approval of a
-        // held action, then it runs once without asking or holding again.
+        // The human said yes to this act while it was held: once the agent
+        // has looked again (`held::again`) it does it, checked as ever, and
+        // without being asked or held a second time.
         let mut allowed_once = false;
-        let supervised = self.state.daemon.in_daemon() || self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+        let supervised = self.state.daemon.in_daemon() || self.state.mission.lock().unwrap().is_some();
         if supervised {
-            if let Some((dir, action)) = self.allowance(name, &input) {
+            let yes = self.allowance(name, &input);
+            if let Some((_, Yes::LookFirst(text))) = yes {
+                if !matches!(decision, Decision::Deny(_)) {
+                    return PreparedCall {
+                        id: id.to_string(),
+                        name: name.to_string(),
+                        input,
+                        pre_outcome: Some(ToolOutcome::err(text)),
+                        context: pre_context,
+                        announced: false,
+                        stops_turn: false,
+                    };
+                }
+            } else if let Some((dir, Yes::Go(action))) = yes {
+                // What is checked is what is done now.
+                let action = crate::daemon::held::HeldAction { input: input.clone(), full_target: String::new(), ..action };
                 let refused = crate::daemon::held::recheck(&self.permissions, &self.runtime.hooks, &self.session_id, &action).await.err();
                 crate::daemon::held::resolve(&dir, &action.id, if refused.is_none() { "approved" } else { "rejected" });
                 if let Some(reason) = refused {
@@ -2672,7 +2694,7 @@ impl Agent {
                     let text = self.hold_for_user(name, &input, &reason, reach).unwrap_or_else(|| {
                         let mission = self.state.daemon.mission_id.lock().unwrap().clone();
                         let sources = self.state.security.sources();
-                        crate::daemon::held::hold_with_sources(&self.root_session_dir(), &self.session_id, mission.as_deref(), name, &input, &reason, &sources, reach)
+                        crate::daemon::held::hold_with_sources(&self.root_session_dir(), &self.session_id, mission.as_deref(), name, &input, &reason, &sources, reach, again::stood(&self.session_id, name, &input, &self.runtime.cwd))
                     });
                     return call(Some(ToolOutcome::err(text)), input, pre_context);
                 }
@@ -2732,14 +2754,9 @@ impl Agent {
                 let subagent = self.agent_label.as_deref().filter(|_| self.depth > 0);
                 // During a mission a question nobody answers does not stop
                 // the work: past the away limit it moves to the held queue.
-                let choice = if name != "ExitPlanMode" && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
-                    self.prompter.ask_permission_while_there(subagent, name, &shown, &reason)
-                } else {
-                    match subagent {
-                        Some(agent) => self.prompter.ask_subagent_permission(agent, name, &shown, &reason),
-                        None => self.prompter.ask_permission(name, &shown, &reason),
-                    }
-                };
+                let while_there = name != "ExitPlanMode" && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+                let asker = crate::ui::Asker { call: id, helper: subagent.map(|kind| (kind, self.session_id.as_str())) };
+                let choice = self.prompter.permission(crate::ui::PermissionAsk { asker, tool: name, input: &shown, reason: &reason, while_there }).await;
                 event_tx(tx, AgentEvent::PromptActive(false));
                 if choice == PermissionChoice::Away {
                     let outcome = if mission_allows(self) {
@@ -2938,13 +2955,20 @@ impl Agent {
         verdict.release
     }
 
-    /// An allowance the human gave this exact call from another terminal,
-    /// in this session's held queue or the root session's.
-    fn allowance(&self, name: &str, input: &Value) -> Option<(PathBuf, crate::daemon::held::HeldAction)> {
-        let root = self.root_session_dir();
-        [self.session_dir.clone(), root]
-            .into_iter()
-            .find_map(|dir| crate::daemon::held::find_allowed(&dir, name, input).map(|a| (dir, a)))
+    /// What a yes of the human to a held act says to this call, from this
+    /// session's held queue or the root session's.
+    fn allowance(&self, name: &str, input: &Value) -> Option<(PathBuf, Yes)> {
+        let mut now: Option<again::Stood> = None;
+        let mut stood = || now.get_or_insert_with(|| again::stood(&self.session_id, name, input, &self.runtime.cwd)).clone();
+        let mut look = None;
+        for dir in [self.session_dir.clone(), self.root_session_dir()] {
+            match again::yes_to(&dir, name, input, &mut stood, &self.messages) {
+                Some(Yes::Go(held)) => return Some((dir, Yes::Go(held))),
+                Some(first) => look = Some((dir, first)),
+                None => {}
+            }
+        }
+        look
     }
 
     /// Queue a call for the user during a live mission (the held-actions
@@ -2968,7 +2992,7 @@ impl Agent {
                 let mission_id = self.state.daemon.mission_id.lock().unwrap().clone();
                 let before: Vec<String> = crate::daemon::held::pending(&root).into_iter().map(|h| h.id).collect();
                 let sources = self.state.security.sources();
-                let _ = crate::daemon::held::hold_with_sources(&root, &self.session_id, mission_id.as_deref(), name, input, &reason, &sources, reach);
+                let _ = crate::daemon::held::hold_with_sources(&root, &self.session_id, mission_id.as_deref(), name, input, &reason, &sources, reach, again::stood(&self.session_id, name, input, &self.runtime.cwd));
                 crate::daemon::held::pending(&root).into_iter().map(|h| h.id).find(|id| !before.contains(id)).unwrap_or_else(|| "held".to_string())
             }
         };
@@ -3485,8 +3509,8 @@ impl Agent {
             let costs: std::sync::Mutex<std::collections::HashMap<String, String>> = Default::default();
             let costs = &costs;
             let run = |call: &PreparedCall| {
-                let mut ctx = ctx.clone();
-                if commands > 1 && call.name == "Bash" {
+                let mut ctx = ToolContext { call: call.id.clone(), ..ctx.clone() };
+                if commands > 1 && call.name == "Bash" && !crate::live::on() {
                     ctx.event_tx = None;
                 }
                 let (id, name, input, known) = (call.id.clone(), call.name.clone(), call.input.clone(), call.pre_outcome.clone());
@@ -3496,6 +3520,7 @@ impl Agent {
                         None => {
                             let (began, at) = (Instant::now(), std::time::SystemTime::now());
                             let outcome = crate::daemon::journal::run_journaled(&ctx, &id, &name, &input).await;
+                            crate::live::view::after(&ctx, &name, &input, &outcome);
                             // What it cost, for the choice of the next step.
                             if name != "AskUserQuestion" && !outcome.output.starts_with(crate::tools::behind::LONG) {
                                 let reads = only_reads(&name, &input, &ctx.cwd);
@@ -4068,6 +4093,12 @@ impl Agent {
                 came_between |= mid_work;
                 // What comes next is said to the person.
                 heard = None;
+            }
+            if crate::live::on() && self.with_person() {
+                if crate::live::state::apply(self).await {
+                    swarm::prepare(&self.runtime.provider.config, &self.model);
+                }
+                crate::live::state::watch(self);
             }
             // `/provider`, `/model` and the like, typed meanwhile.
             while let Some(line) = self.with_person().then(crate::input::take_setup_command).flatten() {
@@ -6763,7 +6794,7 @@ async fn run_subagent_inner(
             match event {
                 // Scheduling and token counts of nested subagents go up to
                 // the agent panel unchanged (they carry their own ids).
-                event @ (AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. }) => {
+                event @ (AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. } | AgentEvent::View(_)) => {
                     emit_optional(&parent_tx_forward, event);
                 }
                 // So do its own subagents' lives, so every agent of the tree

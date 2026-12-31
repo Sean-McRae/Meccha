@@ -16,6 +16,8 @@ pub enum Tone {
     Accent,
     Warning,
     Success,
+    /// Exactly what would run.
+    Code,
 }
 
 pub type Line = (Tone, String);
@@ -497,7 +499,7 @@ fn card(f: &Folded, m: &Message, reader: &str, live_questions: &[crate::mission:
             let whole = crate::permissions::permission_target_full(&action.tool, &action.input);
             if !whole.is_empty() && whole != action.summary {
                 for (i, line) in whole.lines().enumerate() {
-                    out.push((Tone::Text, format!("{ind}{} {line}", if i == 0 { "runs:" } else { "     " })));
+                    out.push((Tone::Code, format!("{ind}{} {line}", if i == 0 { "runs:" } else { "     " })));
                 }
             }
             out.push((Tone::Muted, format!("{ind}held because {}", action.reason)));
@@ -573,7 +575,7 @@ pub fn paint(lines: &[Line], width: usize, color: bool) -> String {
             let pad = " ".repeat(if i == 0 { indent } else if hang { indent + 2 } else { indent });
             let painted = match tone {
                 Tone::Heading => theme::paint_bold(theme::BRAND, part, color),
-                Tone::Text => theme::paint_hex(theme::TEXT, part, color),
+                Tone::Text | Tone::Code => theme::paint_hex(theme::TEXT, part, color),
                 Tone::Muted => theme::paint_hex(theme::MUTED, part, color),
                 Tone::Accent => theme::paint_hex(theme::LAVENDER, part, color),
                 Tone::Warning => theme::paint_hex(theme::WARNING, part, color),
