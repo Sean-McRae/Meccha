@@ -1012,6 +1012,9 @@ fn runs_without_the_model(name: &str) -> bool {
         || name.starts_with("mcp__")
 }
 
+/// Behind the first summary a request lives through.
+const OUTGROWN: &str = "\n\nThis one request has outgrown the context, and no mission holds it together: what was found out and what is done stand only in this summary, and the next one shortens it again. If much is still to do, begin one now with GoalUpdate: the goal, what must hold at the end and the check for each, and what is known so far as facts. That stays whole. If it is nearly done, finish it.";
+
 /// What a message of the model says and does, as text.
 fn step_text(message: &Message) -> String {
     message.content.iter().filter_map(|b| match b {
@@ -2277,6 +2280,17 @@ impl Agent {
         let tail: Vec<Message> = self.messages[split..].to_vec();
 
         let number = cmp::next_compaction_number(&prefix);
+        // One request that is longer than the context, and nothing that holds
+        // it together: said where it is read next, when the request itself
+        // goes into a summary. So once, and not for a long chat of short ones.
+        let outgrown = self.depth == 0
+            && trigger == "auto"
+            && self.messages.last().is_some_and(|m| m.role == "user")
+            && prefix.iter().rposition(|m| m.person_said().is_some()).is_some_and(|at| json_len(&prefix[at..]) * 2 > json_len(&prefix))
+            && !tail.iter().any(|m| m.person_said().is_some())
+            && self.may_use("GoalUpdate")
+            && !self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live())
+            && !crate::again::left_out("mission");
         // What the summarized part is in the session log, which keeps every
         // message verbatim: the summary and the episode cite it by id.
         let log = self.history_log();
@@ -2434,6 +2448,9 @@ impl Agent {
             if let Some(Block::Text { text }) = summary_message.content.first_mut() {
                 text.push_str(&format!("\n\n{note}."));
             }
+        }
+        if let Some(Block::Text { text }) = summary_message.content.first_mut().filter(|_| outgrown) {
+            text.push_str(OUTGROWN);
         }
         let mut new_messages = vec![summary_message];
         if tail.is_empty() {
@@ -8576,6 +8593,32 @@ pub(crate) mod tests {
         assert!(!has(&small), "the list the server has read stays as it is");
         small.history_rewritten();
         assert!(has(&small));
+    }
+
+    /// Said where a request has outgrown the context and no mission holds it;
+    /// not again, and not to work that has one.
+    #[tokio::test]
+    async fn work_longer_than_the_context_hears_once_that_a_mission_holds_it_together() {
+        let run = |mission: bool| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut script: Vec<Reply> = (0..60).map(big_output_call).collect();
+            script.push(Reply::Text("done".into()));
+            let server = MockServer::start(script).await;
+            let mut agent = mock_agent(dir.path(), &server.url, 8_000);
+            if mission {
+                let ctx = agent.tool_context();
+                crate::tools::execute_tool(&ctx, "GoalUpdate", &json!({"goal": "migrate", "criteria": [{"text": "60 steps"}]})).await;
+            }
+            agent.messages.push(Message::user_text("earlier"));
+            agent.messages.push(Message::assistant_text("answered"));
+            agent.run_turn("Run the 60-step migration.", &None).await;
+            let bodies = server.bodies.lock().unwrap();
+            let heard = bodies.iter().map(|b| b.to_string().matches("no mission holds it together").count()).max().unwrap_or(0);
+            (server.summaries.load(std::sync::atomic::Ordering::SeqCst), heard)
+        };
+        let (summaries, heard) = run(false).await;
+        assert!(summaries >= 1 && heard == 1, "{summaries} {heard}");
+        assert_eq!(run(true).await.1, 0);
     }
 
     #[tokio::test]
