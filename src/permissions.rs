@@ -1046,7 +1046,9 @@ impl PermissionEngine {
     /// asks still does, and so do files that later run by themselves.
     pub fn runs_as_test(&self, input: &Value) -> bool {
         let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-        let free = self.asks_about_commands()
+        // Without a test nothing is started to find out.
+        let free = self.tests_unasked()
+            && self.asks_about_commands()
             && crate::tools::sandbox::wants_sandbox(input)
             && crate::scope::fence::holds(command)
             && crate::shell::with_cwd(&self.cwd, || {

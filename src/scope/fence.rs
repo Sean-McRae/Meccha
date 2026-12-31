@@ -139,6 +139,11 @@ pub enum How {
 /// `None` when they cannot be. Tried once, with a real program: a kernel
 /// that knows the calls may still refuse them here.
 pub fn how() -> Option<How> {
+    // The program is the test harness then, which would run every test with
+    // "how" in its name while all that ask here wait for it.
+    if cfg!(test) {
+        return None;
+    }
     static HOW: std::sync::OnceLock<Option<How>> = std::sync::OnceLock::new();
     *HOW.get_or_init(|| tried(&crate::tools::sandbox::helper_exe()))
 }
