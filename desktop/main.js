@@ -18,6 +18,9 @@ const playtest = playtestDir ? require('./main/playtest.js') : null;
 // Before anything asks where files go.
 if (playtest) playtest.prepare();
 
+// Linux: the voices of the system are asked for only with this.
+if (process.platform === 'linux') app.commandLine.appendSwitch('enable-speech-dispatcher');
+
 const cli = require('./main/cli.js');
 const chat = require('./main/chat.js');
 const voice = require('./main/voice.js');

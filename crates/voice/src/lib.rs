@@ -16,6 +16,7 @@
 //! [`Voice::scripted`] gives the same types with no microphone and no model.
 
 mod alignment;
+pub mod aloud;
 pub mod capture;
 mod condition;
 mod download;
