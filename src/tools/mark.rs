@@ -35,7 +35,7 @@ pub fn tool_def() -> ToolDef {
         json!({
             "type": "object",
             "properties": {
-                "picture": {"type": ["string", "integer"], "description": "The number of a picture Computer gave you, the path of one from Browser, or any picture file."},
+                "picture": {"type": ["string", "integer"], "description": "The number of a picture Computer gave you or a helper, the path of one from Browser, or any picture file."},
                 "marks": {
                     "type": "array",
                     "items": {

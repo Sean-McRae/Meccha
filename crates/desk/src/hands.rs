@@ -246,13 +246,27 @@ pub fn has_read(session: &str, at: &str) {
     READ.lock().unwrap_or_else(|p| p.into_inner()).insert(session.into(), at.into());
 }
 
-/// The highest number a picture of this session has from before this program
-/// began: a chat is taken up again, and its pictures are still there.
-static BEFORE: std::sync::Mutex<BTreeMap<String, u32>> = std::sync::Mutex::new(BTreeMap::new());
+/// The pictures of all agents of a chat are counted as one row: a number that
+/// a helper names in its report means the same picture for whoever reads it.
+/// Which chat a session belongs to, and the last number of each chat.
+static ROWS: std::sync::Mutex<(BTreeMap<String, String>, BTreeMap<String, u32>)> = std::sync::Mutex::new((BTreeMap::new(), BTreeMap::new()));
 
-/// The next pictures of this session have numbers above this one.
-pub fn counted(session: &str, pictures: u32) {
-    BEFORE.lock().unwrap_or_else(|p| p.into_inner()).insert(session.into(), pictures);
+/// This session belongs to this chat, whose pictures have numbers up to
+/// `last` from before: a chat is taken up again, and they are still there.
+pub fn counted(session: &str, chat: &str, last: u32) {
+    let mut rows = ROWS.lock().unwrap_or_else(|p| p.into_inner());
+    rows.0.insert(session.into(), chat.into());
+    let row = rows.1.entry(chat.into()).or_default();
+    *row = last.max(*row);
+}
+
+/// The number of a new picture of this session, whose last one had `had`.
+fn next_number(session: &str, had: u32) -> u32 {
+    let mut rows = ROWS.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(chat) = rows.0.get(session).cloned() else { return had + 1 };
+    let row = rows.1.entry(chat).or_default();
+    *row = had.max(*row) + 1;
+    *row
 }
 
 /// What a session knows of the desktop.
@@ -3455,18 +3469,21 @@ impl Hands {
         Ok(w.rect.join(&popups).meet(&whole))
     }
 
+    /// On this part of the desktop a window lies that is only the person's.
+    fn private(&mut self, area: &Rect) -> bool {
+        self.desk.windows().map_or(true, |all| all.iter().any(|w| !w.minimised && !w.rect.meet(area).empty() && guard::persons(w).is_some()))
+    }
+
     /// Give a picture out: from now on places are said in its pixels. Its
     /// number is the session's `count`.
     fn give(&mut self, session: &str, picture: Picture, area: Rect, window: Option<&Window>) -> Picture {
         let whole = (picture.w.max(picture.h) > SIDE).then(|| picture.clone());
         let small = picture.within(SIDE);
         let frame = Frame { area, w: small.w, h: small.h, window: window.map(|w| (w.id, w.rect)) };
-        // On the whole desktop a window may lie that is only the person's.
-        let private = window.is_none() && self.desk.windows().map_or(true, |all| all.iter().any(|w| !w.minimised && !w.rect.meet(&area).empty() && guard::persons(w).is_some()));
+        let private = window.is_none() && self.private(&area);
         let of = window.map_or(String::new(), |w| if w.title.is_empty() { w.program.clone() } else { format!("{} \"{}\"", w.program, cap(&w.title, 80)) });
-        let before = BEFORE.lock().unwrap_or_else(|p| p.into_inner()).get(session).copied().unwrap_or(0);
         let s = self.session(session);
-        s.count = s.count.max(before) + 1;
+        s.count = next_number(session, s.count);
         if !private {
             let there = s.view.iter().filter(|v| window.is_some_and(|w| w.id == v.window)).flat_map(|v| &v.lines);
             let words = there.filter(|l| !l.name.trim().is_empty() && !l.away && !l.rect.meet(&area).empty()).map(|l| {
@@ -4925,10 +4942,15 @@ mod tests {
         assert!(r.kept.is_empty(), "{:?}", r.kept.iter().map(|k| k.number).collect::<Vec<_>>());
         d.0.borrow_mut().windows.retain(|w| w.program != "1Password");
         // A chat that is taken up again goes on counting.
-        counted("taken up", 40);
-        let ask = Ask { session: "taken up".into(), input: json!({"action": "screenshot"}), sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), hold: Arc::default(), more: None };
-        let r = h.run(&ask, &mut Only(&["Writer"]));
-        assert_eq!(r.kept.iter().map(|k| k.number).collect::<Vec<_>>(), [41], "{}", r.text);
+        counted("taken up", "a chat", 40);
+        // A helper of the same chat goes on in the same row.
+        counted("its helper", "a chat", 0);
+        for (session, number) in [("taken up", 41), ("its helper", 42), ("taken up", 43)] {
+            let ask = Ask { session: session.into(), input: json!({"action": "screenshot"}), sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), hold: Arc::default(), more: None };
+            let r = h.run(&ask, &mut Only(&["Writer"]));
+            assert_eq!(r.kept.iter().map(|k| k.number).collect::<Vec<_>>(), [number], "{}", r.text);
+            assert!(r.text.contains(&format!("Picture {number}")), "{}", r.text);
+        }
     }
 
     #[test]

@@ -1557,6 +1557,7 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             ..Default::default()
         };
         crate::kept::keep(&ctx.session_dir, crate::kept::Source::File(path.clone()), shown);
+        crate::kept::written().await;
         if let Some(to) = keep.filter(|_| !failed) {
             out.output = format!("{}\n{}", out.output, crate::kept::save_as(ctx, &to, &path.display().to_string()).await);
         }

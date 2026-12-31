@@ -437,8 +437,10 @@ Evidence has to be there before anybody knows that it is needed: when a report
 is written, the state it speaks of is gone. So nobody has to think of it. Every
 picture `Computer` and `Browser` give the agent is kept with its number or
 path, every pixel, the program or page, what was done just before, and the
-words in it with their places. A thread beside the work writes them; the same
-picture is one file.
+words in it with their places. They are written while the answer is packed, and
+the answer waits for that; the same picture is one file. An agent and its
+helpers share one row of numbers, so a number in a helper's report means the
+same picture to whoever reads it.
 
 - `keep` with `screenshot` and `shot` saves one under a name at once. `Mark`
   does the same later, by number, and marks: `box`, `circle`, `arrow`,

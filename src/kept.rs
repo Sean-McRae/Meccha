@@ -12,7 +12,10 @@
 //!   whoever asks for one of those is told. All of them go some time after the
 //!   chat was last used ([`days`], in the settings). What was saved by name is
 //!   the person's file and stays.
-//! - Writing them takes the agent no time: it is done beside the work.
+//! - They are written beside the work, while the answer is packed, and the
+//!   answer waits for them: what it shows is kept when it goes out.
+//! - A chat and its helpers have one row of numbers, and each finds the
+//!   pictures of the others: a helper is often the one who looks.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -49,7 +52,8 @@ pub struct Shown {
 
 /// What is written beside the work.
 enum Work {
-    Keep { dir: PathBuf, picture: Source, shown: Box<Shown>, most: u64 },
+    /// In the folder of this session.
+    Keep { session_dir: PathBuf, picture: Source, shown: Box<Shown>, most: u64 },
     /// Those of chats that were not used for so many days go.
     Tidy { root: PathBuf, days: u64 },
     /// All before it is done.
@@ -80,10 +84,10 @@ fn writer() -> &'static Mutex<Sender<Work>> {
             let mut takes: HashMap<PathBuf, u64> = HashMap::new();
             for one in work {
                 match one {
-                    Work::Keep { dir, picture, shown, most } => {
+                    Work::Keep { session_dir, picture, shown, most } => {
                         // One that could not be written is not in the list,
                         // and whoever asks for it hears that.
-                        let _ = write(&dir, &picture, *shown, most, &mut takes);
+                        let _ = write(&session_dir, &picture, *shown, most, &mut takes);
                     }
                     Work::Tidy { root, days } => {
                         tidy(&root, std::time::Duration::from_secs(days.saturating_mul(86_400)));
@@ -107,6 +111,39 @@ pub fn settled() {
     let (tell, done) = channel();
     give(Work::Done(tell));
     let _ = done.recv_timeout(std::time::Duration::from_secs(20));
+}
+
+/// The same before an answer goes out. A disk that hangs does not hold up the
+/// work: it is written when it can be.
+pub async fn written() {
+    let (tell, done) = channel();
+    give(Work::Done(tell));
+    let _ = tokio::task::spawn_blocking(move || done.recv_timeout(std::time::Duration::from_secs(2))).await;
+    crate::pace::mark("kept");
+}
+
+/// The folder of the chat a session belongs to: that of a helper lies in it.
+fn chat_of(session_dir: &Path) -> PathBuf {
+    let mut dir = session_dir;
+    while let Some(up) = dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "subagents")).and_then(Path::parent) {
+        dir = up;
+    }
+    dir.to_path_buf()
+}
+
+fn folders_in(d: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(d).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect()
+}
+
+/// The folders with the pictures of a chat and all of its helpers.
+fn row(chat: &Path) -> Vec<PathBuf> {
+    let (mut out, mut open) = (Vec::new(), vec![chat.to_path_buf()]);
+    while let Some(d) = open.pop() {
+        out.push(dir(&d));
+        open.extend(folders_in(&d.join("subagents")));
+    }
+    out.retain(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()));
+    out
 }
 
 /// The days they are kept after the chat was last used, as the person chose
@@ -145,7 +182,8 @@ pub fn begin(ctx: &crate::tools::ToolContext) {
         }
     }
     begun.push(ctx.session_id.clone());
-    meccha_desk::hands::counted(&ctx.session_id, last_number(&ctx.session_dir));
+    let chat = chat_of(&ctx.session_dir);
+    meccha_desk::hands::counted(&ctx.session_id, &chat.to_string_lossy(), last_number(&chat));
 }
 
 /// Save the picture this answer shows under the name the agent gave, and say
@@ -194,19 +232,13 @@ pub fn in_a_step(input: &serde_json::Value) -> Option<&'static str> {
 
 /// The pictures of every chat, with when each chat was last used.
 fn all_of(root: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
-    let within = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()).collect::<Vec<_>>();
-    let mut out = Vec::new();
-    for chat in within(root).iter().flat_map(|project| within(project)).filter(|d| d.extension().is_some_and(|e| e == "files")) {
-        let used = std::fs::metadata(chat.with_extension("jsonl")).and_then(|m| m.modified()).ok();
-        // The chat's own and those of its helpers, and of theirs.
-        let mut open = vec![chat];
-        while let Some(d) = open.pop() {
-            out.push((dir(&d), used));
-            open.extend(within(&d.join("subagents")));
-        }
-    }
-    out.retain(|(d, _)| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()));
-    out
+    let chats = folders_in(root).into_iter().flat_map(|project| folders_in(&project)).filter(|d| d.extension().is_some_and(|e| e == "files"));
+    chats
+        .flat_map(|chat| {
+            let used = std::fs::metadata(chat.with_extension("jsonl")).and_then(|m| m.modified()).ok();
+            row(&chat).into_iter().map(move |d| (d, used))
+        })
+        .collect()
 }
 
 fn tidy(root: &Path, age: std::time::Duration) -> usize {
@@ -237,12 +269,13 @@ pub fn keep(session_dir: &Path, picture: Source, mut shown: Shown) {
         clean(&mut shown.of);
         clean(&mut shown.after);
         shown.words.iter_mut().for_each(|w| clean(&mut w.0));
-        give(Work::Keep { dir: dir(session_dir), picture, shown: Box::new(shown), most: MOST });
+        give(Work::Keep { session_dir: session_dir.to_path_buf(), picture, shown: Box::new(shown), most: MOST });
     }
 }
 
-fn write(dir: &Path, picture: &Source, mut shown: Shown, most: u64, takes: &mut HashMap<PathBuf, u64>) -> Result<(), String> {
+fn write(session_dir: &Path, picture: &Source, mut shown: Shown, most: u64, takes: &mut HashMap<PathBuf, u64>) -> Result<(), String> {
     use std::hash::{Hash as _, Hasher as _};
+    let (dir, chat) = (&dir(session_dir), chat_of(session_dir));
     let said = |e: std::io::Error| e.to_string();
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     let bytes = match picture {
@@ -264,7 +297,8 @@ fn write(dir: &Path, picture: &Source, mut shown: Shown, most: u64, takes: &mut 
     let path = dir.join(&shown.file);
     if !dir.is_dir() {
         std::fs::create_dir_all(dir).map_err(said)?;
-        takes.remove(dir);
+        // The person may have deleted them all.
+        takes.remove(&chat);
         meccha_sys::fs::make_private(dir);
     }
     // The same picture is one file, however often it was seen.
@@ -278,10 +312,11 @@ fn write(dir: &Path, picture: &Source, mut shown: Shown, most: u64, takes: &mut 
         let part = path.with_extension("part");
         std::fs::write(&part, &bytes).map_err(said)?;
         std::fs::rename(&part, &path).map_err(said)?;
-        let sum = takes.entry(dir.to_path_buf()).or_insert_with(|| size_of(dir).saturating_sub(bytes.len() as u64));
-        *sum += bytes.len() as u64;
+        let new = bytes.len() as u64;
+        let sum = takes.entry(chat.clone()).or_insert_with(|| row(&chat).iter().map(|d| size_of(d)).sum::<u64>().saturating_sub(new));
+        *sum += new;
         if *sum > most {
-            *sum = make_room(dir, most, &shown.file);
+            *sum = make_room(&row(&chat), most, &path);
         }
     }
     let line = serde_json::to_string(&shown).map_err(|e| e.to_string())?;
@@ -298,18 +333,23 @@ fn size_of(dir: &Path) -> u64 {
 }
 
 /// The oldest go until a tenth is free. What is left takes so many bytes.
-fn make_room(dir: &Path, most: u64, but: &str) -> u64 {
-    let list = list(dir);
-    // One that was seen again later counts from then.
-    let last = |path: &Path| list.iter().rposition(|s| Some(s.file.as_ref()) == path.file_name()).unwrap_or(0);
-    let mut files: Vec<_> = files_of(dir).map(|(path, size)| (last(&path), path, size)).collect();
+fn make_room(row: &[PathBuf], most: u64, but: &Path) -> u64 {
+    let mut files = Vec::new();
+    for dir in row {
+        let list = list(dir);
+        for (path, size) in files_of(dir) {
+            // One that was seen again later counts from then.
+            let last = list.iter().enumerate().rev().find(|(_, s)| path.file_name() == Some(s.file.as_ref()));
+            files.push((last.map(|(i, s)| (s.at.clone(), i)), path, size));
+        }
+    }
     files.sort();
     let mut left: u64 = files.iter().map(|f| f.2).sum();
     for (_, path, size) in files {
         if left <= most / 10 * 9 {
             break;
         }
-        if path.file_name() != Some(but.as_ref()) && std::fs::remove_file(&path).is_ok() {
+        if path != but && std::fs::remove_file(&path).is_ok() {
             left -= size;
         }
     }
@@ -322,31 +362,39 @@ fn list(dir: &Path) -> Vec<Shown> {
 }
 
 /// The highest number a picture of the desktop has in this chat.
-pub fn last_number(session_dir: &Path) -> u32 {
-    list(&dir(session_dir)).iter().filter_map(|s| s.name.parse().ok()).max().unwrap_or(0)
+fn last_number(chat: &Path) -> u32 {
+    row(chat).iter().flat_map(|d| list(d)).filter_map(|s| s.name.parse().ok()).max().unwrap_or(0)
 }
 
-/// The picture asked for by its number or its path, with its file. `None`:
-/// no picture of this chat has this name. An error: it had, and is gone.
+/// The picture asked for by its number or its path, with its file: the
+/// agent's own, or one of another agent of this chat. `None`: no picture of
+/// the chat has this name. An error: it had, and is gone.
 pub fn find(session_dir: &Path, name: &str) -> Option<Result<(Shown, PathBuf), String>> {
-    let dir = dir(session_dir);
-    let name = name.trim();
-    let list = list(&dir);
-    let named = |s: &&Shown| s.name == name || !name.is_empty() && Path::new(&s.name).file_name() == Some(name.as_ref());
-    let shown = list.iter().rev().find(named)?.clone();
+    let (own, name) = (dir(session_dir), name.trim());
+    let others = row(&chat_of(session_dir)).into_iter().filter(|d| *d != own);
+    // Two browsers have files of the same name: of another agent's the whole
+    // path is needed.
+    let file = |s: &Shown| !name.is_empty() && Path::new(&s.name).file_name() == Some(name.as_ref());
+    let (dir, shown) = list(&own)
+        .into_iter()
+        .rev()
+        .find(|s| s.name == name || file(s))
+        .map(|s| (own.clone(), s))
+        .or_else(|| others.into_iter().find_map(|d| list(&d).into_iter().rev().find(|s| s.name == name).map(|s| (d, s))))?;
     let path = dir.join(&shown.file);
     if !path.is_file() {
-        let first = list.iter().filter(|s| dir.join(&s.file).is_file()).map(|s| s.name.as_str()).next();
-        return Some(Err(format!("picture {name} is no longer there: the pictures of one chat take at most {} MB, and the oldest went{}", MOST / 1_000_000, first.map_or(String::new(), |f| format!(". The oldest there is: {f}")))));
+        let first = list(&dir).into_iter().find(|s| dir.join(&s.file).is_file()).map(|s| format!(". The oldest there is: {}", s.name));
+        return Some(Err(format!("picture {name} is no longer there: the pictures of one chat take at most {} MB, and the oldest went{}", MOST / 1_000_000, first.unwrap_or_default())));
     }
     Some(Ok((shown, path)))
 }
 
-/// The last ones, for whoever asks for one that is not there.
+/// The last ones of the chat, for whoever asks for one that is not there.
 pub fn latest(session_dir: &Path, count: usize) -> String {
-    let list = list(&dir(session_dir));
-    let one = |s: &Shown| format!("{}{}{}", s.name, if s.of.is_empty() { String::new() } else { format!(" ({})", s.of) }, if s.after.is_empty() { String::new() } else { format!(", after: {}", s.after) });
-    list.iter().rev().take(count).map(one).collect::<Vec<_>>().join("; ")
+    let mut all: Vec<(usize, Shown)> = row(&chat_of(session_dir)).iter().flat_map(|d| list(d).into_iter().enumerate()).collect();
+    all.sort_by(|a, b| (&a.1.at, a.0).cmp(&(&b.1.at, b.0)));
+    let one = |(_, s): &(usize, Shown)| format!("{}{}{}", s.name, if s.of.is_empty() { String::new() } else { format!(" ({})", s.of) }, if s.after.is_empty() { String::new() } else { format!(", after: {}", s.after) });
+    all.iter().rev().take(count).map(one).collect::<Vec<_>>().join("; ")
 }
 
 #[cfg(test)]
@@ -385,6 +433,41 @@ mod tests {
         assert!(find(&chat, "9").is_none() && latest(&chat, 2).starts_with("4 (Notes"));
     }
 
+    // The helper looked, and its report names what it saw.
+    #[test]
+    fn an_agent_finds_the_pictures_of_its_helpers_by_number() {
+        let root = tempfile::tempdir().unwrap();
+        let chat = chat(root.path());
+        let helper = chat.join("subagents/a1");
+        let theirs = root.path().join("screenshot-1.png").display().to_string();
+        keep(&chat, Source::Pixels(picture(1)), shown("1"));
+        keep(&helper, Source::Pixels(picture(2)), shown("2"));
+        keep(&helper, Source::Pixels(picture(3)), shown(&theirs));
+        settled();
+        let pixels = |from: &Path, name: &str| Picture::read(&std::fs::read(find(from, name).unwrap().unwrap().1).unwrap()).unwrap();
+        assert!(pixels(&chat, "2") == picture(2) && pixels(&chat, &theirs) == picture(3));
+        assert!(pixels(&helper, "1") == picture(1) && find(&chat, "screenshot-1.png").is_none());
+        assert_eq!((chat_of(&helper), last_number(&chat)), (chat.clone(), 2));
+        assert_eq!(latest(&chat, 9).matches("Notes").count(), 3);
+    }
+
+    // As long as this the answer waits at most, where nothing goes on beside.
+    #[test]
+    fn what_keeping_takes_is_said() {
+        for (w, h) in [(1_280, 800), (3_840, 2_160)] {
+            let root = tempfile::tempdir().unwrap();
+            let chat = chat(root.path());
+            // Even ground with rows of small marks, as programs look.
+            let ink = |x: u32, y: u32| y % 24 < 12 && (x * 7 + y / 24 * 13) % 11 < 4;
+            let rgb = (0..w * h).flat_map(|i| [if ink(i % w, i / w) { 40 } else { 245 }; 3]).collect();
+            let from = std::time::Instant::now();
+            keep(&chat, Source::Pixels(Picture { w, h, rgb }), shown("1"));
+            settled();
+            println!("kept {w}x{h} in {} ms", from.elapsed().as_millis());
+            assert!(find(&chat, "1").unwrap().is_ok());
+        }
+    }
+
     #[test]
     fn a_file_of_the_browser_is_there_after_the_browser_took_it_away() {
         let root = tempfile::tempdir().unwrap();
@@ -412,14 +495,13 @@ mod tests {
     #[test]
     fn the_oldest_go_first_and_that_is_said() {
         let root = tempfile::tempdir().unwrap();
-        let dir = dir(&chat(root.path()));
+        let chat = chat(root.path());
         let one = picture(0).png().unwrap().len() as u64;
         let mut takes = HashMap::new();
         for n in 1..=8u8 {
-            write(&dir, &Source::Pixels(picture(n)), shown(&n.to_string()), one * 5, &mut takes).unwrap();
+            write(&chat, &Source::Pixels(picture(n)), shown(&n.to_string()), one * 5, &mut takes).unwrap();
         }
-        assert!(size_of(&dir) <= one * 5 + 200, "{}", size_of(&dir));
-        let chat = root.path().join("one.files");
+        assert!(size_of(&dir(&chat)) <= one * 5 + 200, "{}", size_of(&dir(&chat)));
         assert!(find(&chat, "8").unwrap().is_ok());
         let e = find(&chat, "1").unwrap().unwrap_err();
         assert!(e.contains("no longer there") && e.contains("The oldest there is: "), "{e}");
