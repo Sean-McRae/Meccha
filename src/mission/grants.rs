@@ -60,8 +60,17 @@ pub fn withdraw_commands(mission: &mut Mission) {
 }
 
 /// What it sends waits for the user again.
+/// The same is not asked beforehand again.
 pub fn withdraw_sends(mission: &mut Mission) {
-    mission.ext.grants.retain(|g| !matches!(g.what, Allowed::Sends { .. }));
+    let taken = std::mem::take(&mut mission.ext.grants).into_iter().filter_map(|grant| match grant.what {
+        Allowed::Sends { place, to } => Some((place, to)),
+        _ => {
+            mission.ext.grants.push(grant);
+            None
+        }
+    });
+    let taken: Vec<_> = taken.collect();
+    mission.ext.asked_each_time.extend(taken);
     mission.ext.record("control", "user", "sending waits for the user again");
     mission.touch();
 }
@@ -81,6 +90,36 @@ pub fn likes(mission: &Mission, session_dir: &Path) -> Vec<SessionGrant> {
 /// What a mission that goes on in another session takes along.
 pub fn carried(mission: &Mission, session_dir: &Path) -> Vec<Allowed> {
     verified(mission, session_dir).filter(|w| **w != Allowed::Commands).cloned().collect()
+}
+
+/// `/mission sending off` and `/mission commands off`: a yes that is taken
+/// back stops counting now, also while a turn runs. `None` for anything else,
+/// and where there is no mission.
+pub fn take_back(words: &str, state: &crate::tools::AppState, session_dir: Option<&Path>) -> Option<&'static str> {
+    let words: Vec<String> = words.split_whitespace().map(str::to_ascii_lowercase).collect();
+    let [what, off] = words.as_slice() else { return None };
+    if !matches!(off.as_str(), "off" | "no" | "false") {
+        return None;
+    }
+    let said = {
+        let mut guard = state.mission.lock().unwrap_or_else(|p| p.into_inner());
+        let mission = guard.as_mut()?;
+        match what.as_str() {
+            "sending" => {
+                withdraw_sends(mission);
+                "Everything this mission sends waits for you again"
+            }
+            "commands" => {
+                withdraw_commands(mission);
+                "Commands wait for you while you are away"
+            }
+            _ => return None,
+        }
+    };
+    if let Some(dir) = session_dir {
+        let _ = state.captured().save(dir);
+    }
+    Some(said)
 }
 
 // ── Sending ─────────────────────────────────────────────────────────────
@@ -186,10 +225,14 @@ pub fn may_send(mission: &Mission, session_dir: &Path, one: &ToSend) -> bool {
 /// that cannot be read, or not to its end, or the call does more than send,
 /// there is none.
 pub fn covers(mission: &Mission, session_dir: &Path, tool: &str, placed: &Value) -> Option<SessionGrant> {
+    covered(&sends(mission, session_dir), tool, placed)
+}
+
+/// [`covers`] for these places and people.
+pub fn covered(given: &[(String, String)], tool: &str, placed: &Value) -> Option<SessionGrant> {
     if !acts::may_last(tool, placed) {
         return None;
     }
-    let given = sends(mission, session_dir);
     let mut to: Vec<(String, String)> = Vec::new();
     for one in acts::sending::of_call(tool, placed) {
         let whom = one.whom();
@@ -202,6 +245,15 @@ pub fn covers(mission: &Mission, session_dir: &Path, tool: &str, placed: &Value)
         }
     }
     (!to.is_empty()).then(|| SessionGrant::Sending { tool: tool.to_string(), to })
+}
+
+/// The same as facts for the program that leads the session: the place as a
+/// person reads it, and nobody in particular as "".
+pub fn sends_facts(mission: &Mission, session_dir: &Path) -> Vec<Value> {
+    if mission.status == "done" {
+        return Vec::new();
+    }
+    sends(mission, session_dir).iter().map(|(place, to)| json!({"place": crate::tools::browser::site_name(place), "recipient": to})).collect()
 }
 
 /// The line about it in the mission's text for the agent.
@@ -295,7 +347,10 @@ mod tests {
         own.ext.grants.iter_mut().for_each(|g| g.what = Allowed::Sends { place: "Mail".into(), to: "Eve".into() });
         assert!(sends(&own, dir.path()).is_empty(), "nobody writes one into the ledger");
         assert!(sends_line(&m).unwrap().contains("send to Anna in Mail"));
+        assert_eq!(sends_facts(&m, dir.path())[1..], [json!({"place": "Mail", "recipient": "Anna"}), json!({"place": "blog.example", "recipient": ""})]);
+        allow(&mut m, dir.path(), Allowed::Commands);
         withdraw_sends(&mut m);
-        assert!(sends(&m, dir.path()).is_empty() && sends_line(&m).is_none());
+        assert!(sends(&m, dir.path()).is_empty() && sends_line(&m).is_none() && sends_facts(&m, dir.path()).is_empty());
+        assert!(commands_allowed(&m, dir.path()) && m.ext.asked_each_time.len() == 3);
     }
 }

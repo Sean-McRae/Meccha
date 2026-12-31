@@ -1709,6 +1709,8 @@ pub enum Control {
     Tighten,
     /// `/answer` with no arguments: open the question dialog.
     OpenQuestions,
+    /// Something was changed at once; this says so in the turn's text.
+    Said(&'static str),
 }
 
 #[derive(Default)]
@@ -1834,13 +1836,27 @@ pub fn has_input(keys: &[&str]) -> bool {
 }
 
 /// A message typed mid-turn: is it a mission command to apply at once?
-/// `/mission pause|resume|stop|tighten` (or `/goal …`), `/answer [Q1 x]`.
+/// `/mission pause|resume|stop|tighten|sending off|commands off` (or
+/// `/goal …`), `/answer [Q1 x]`.
 pub fn live_command(message: &str) -> Option<Result<(), String>> {
     let trimmed = message.trim();
     let mut words = trimmed.split_whitespace();
     let head = words.next()?;
     match head {
         "/mission" | "/goal" => {
+            // What is taken back does not wait for the turn's next step.
+            let taken = crate::attention::session_state().and_then(|state| {
+                let rest = trimmed[head.len()..].trim();
+                grants::take_back(rest, &state, crate::attention::session_dir().as_deref())
+            });
+            if let Some(said) = taken {
+                if crate::live::on() {
+                    crate::live::notice(said);
+                } else {
+                    control_main(Control::Said(said));
+                }
+                return Some(Ok(()));
+            }
             let control = match words.next()?.to_ascii_lowercase().as_str() {
                 "pause" => Control::Pause,
                 "resume" => Control::Resume,

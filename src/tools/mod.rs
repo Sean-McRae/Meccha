@@ -427,6 +427,16 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// What of it is saved with the session.
+    pub fn captured(&self) -> SessionState {
+        SessionState {
+            mission: self.mission.lock().unwrap().clone(),
+            todos: self.todos.lock().unwrap().clone(),
+            tasks: self.tasks.lock().unwrap().clone(),
+            next_task_id: self.next_task_id.load(Ordering::SeqCst),
+        }
+    }
+
     pub fn mark_edited(&self, path: &PathBuf) {
         self.edited_files.lock().unwrap().insert(path.clone());
         self.edited_this_turn.lock().unwrap().insert(path.clone());
@@ -1590,12 +1600,7 @@ fn handle_task_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 }
 
 pub fn capture_state(ctx: &ToolContext) -> SessionState {
-    SessionState {
-        mission: ctx.state.mission.lock().unwrap().clone(),
-        todos: ctx.state.todos.lock().unwrap().clone(),
-        tasks: ctx.state.tasks.lock().unwrap().clone(),
-        next_task_id: ctx.state.next_task_id.load(Ordering::SeqCst),
-    }
+    ctx.state.captured()
 }
 
 pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {

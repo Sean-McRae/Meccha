@@ -44,7 +44,7 @@ turn used; one that was stopped is no error. And:
 | `{"type":"turn","id":"m1"}` | The turn for that message or command began (`id` null: Meccha began it itself, `why` says for what). Exactly one `result` ends it, with the `subtype` `interrupted` when it was stopped, or `not_sent` when the message never reached the model (a `draft` gives it back). |
 | `{"type":"steered","id":"m1"}` | The running turn took that message in. |
 | `{"type":"queue","ids":["m2"]}` | Messages and commands that wait. After an `interrupt` the messages stay until the person writes again. |
-| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `model`, `effort`, `context` `{used, window}`, `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `needs`, `title`, `trust`, `listening`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
+| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `model`, `effort`, `context` `{used, window}`, `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers, and `sends`: what it may send without asking, as `[{"place":"Mail","recipient":"Anna"}]`, `recipient` `""` for nobody in particular) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `needs`, `title`, `trust`, `listening`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
 | `{"type":"ask", …}` | Needs the person. The turn waits. |
 | `{"type":"ask_closed","id":"a1","why":"answered\|away\|stopped"}` | No longer needed. |
 | `{"type":"output","id":"c1","markdown":"…","data":{…},"done":false}` | What a command says, see below. |
@@ -69,7 +69,8 @@ turn used; one that was stopped is no error. And:
 - A `permission` with `tool` `GoalUpdate` is a mission's question at its start
   whether it may send without asking each time. `warnings` name every place and
   who gets it there; `always` is null, and `deny` ("No, ask me each time") lets
-  the work go on. `/mission sending off` takes a yes back.
+  the work go on. `/mission sending off` takes a yes back, at
+  once also while a turn runs; so does `/mission commands off` for commands.
 - `plan`: the same with the plan as `text` (`ExitPlanMode`).
 - Both also carry `agent_id` (the helper that asks), and `allow` and `deny`, the
   words of those two answers. In `input` characters that would not be seen are
@@ -171,7 +172,7 @@ The microphone closes with `stop`, `cancel` and the end of the session.
 | `doctor` | `/doctor` | `checks`: name, said, ok; `warnings` |
 | `tasks`, `todos` | `/tasks`, `/todos` | `background`, `tasks`; `todos` |
 | `subagents`, `subagent` | `/subagents [id]` | `subagents`; the one |
-| `mission`, `missions` | `/mission status`, `/mission` with only background ones | goal, status, phase, criteria with their proof, next, blockers, decisions, questions, held, charter; `missions` |
+| `mission`, `missions` | `/mission status`, `/mission` with only background ones | goal, status, phase, criteria with their proof, next, blockers, decisions, questions, held, charter, `sends` as in `state`; `missions` |
 | `decisions`, `held` | `/mission decisions`, `/mission held` | `decisions`; `held` |
 | `mission_settings` | `/mission config` | how long questions wait, how many advisers, their models |
 | `org`, `journal` | `/org`, `/org journal` | `org`, `tasks`, `lines`; `path`, `text` |

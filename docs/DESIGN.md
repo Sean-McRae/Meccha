@@ -2597,6 +2597,8 @@ mission. A press counts as covered (`grants::covers`) when all it does is
 send, and the place and the people read from the page or window itself are the
 ones named, in any order; where they cannot be read, or not to the end, it is
 asked or held as ever. After a no the same is not asked beforehand again.
+`/mission sending off` counts at once (`grants::take_back`), beside a running
+turn too, and for a call that was allowed and has not begun.
 
 **The trail and the ribbon (`trail`).** A mission's goal, trail and time
 are one row above the composer while it runs, and the same marks head
