@@ -1840,19 +1840,24 @@ impl Hands {
         let step_said = json!({"action": "type", "text": text});
         self.allowed(run, &window, &step_said)?;
         let clear = yes(step, "clear") || yes(step, "replace");
-        let mut into = String::new();
+        let (mut into, mut over) = (String::new(), false);
         if let Some(mut p) = place {
             self.enter(run, &mut p)?;
             into = p.line.as_ref().map(|l| format!(" into {}", self.brief(l))).unwrap_or_default();
         } else if !self.front(run, &window)? {
             return Err(format!("{} could not be brought to the front: nothing was typed", self.label(&session, &window)));
-        } else {
-            run.field = self.left_off(run, &window)?;
+        } else if let Some(id) = self.left_off(run, &window)? {
+            // Only over what is marked: where else the letters belong, the
+            // field alone knows.
+            over = !clear && self.desk.act(&id, &Act::Write(text.clone()))?;
+            if over || clear {
+                run.field = Some(id);
+            }
         }
         if run.shared {
             self.keyboard()?;
         }
-        if !self.filled(run, &text, clear)? {
+        if !over && !self.filled(run, &text, clear)? {
             self.aimed(run)?;
             if clear {
                 let field = if run.shared { self.desk.focus()?.node.map(|n| n.id) } else { run.field.clone() };
@@ -2166,7 +2171,8 @@ impl Hands {
             if let Some(hit) = hit {
                 let can = self.desk.node(&hit.node)?;
                 let mut done = false;
-                if can.as_ref().is_some_and(|n| n.can(Can::Select)) {
+                // Some that can do neither by their word can be chosen all the same.
+                if can.as_ref().is_none_or(|n| n.can(Can::Select) || !n.can(Can::Press)) {
                     done = self.desk.act(&hit.node, &Act::Select)?;
                 }
                 if !done && can.as_ref().is_some_and(|n| n.can(Can::Press)) {
