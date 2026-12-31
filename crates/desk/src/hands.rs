@@ -3251,8 +3251,10 @@ impl Hands {
         let frame = Frame { area, w: small.w, h: small.h, window: window.map(|w| (w.id, w.rect)) };
         s.count += 1;
         s.shots.push_back(Shot { number: s.count, picture: small.clone(), frame: frame.clone(), at: Instant::now() });
-        if s.shots.len() > 6 {
-            s.shots.pop_front();
+        // Whoever looks often still means one of half a minute ago.
+        let mut size: usize = s.shots.iter().map(|o| o.picture.rgb.len()).sum();
+        while s.shots.len() > 6 && (size > 160_000_000 || s.shots[0].at.elapsed() > Duration::from_secs(30)) {
+            size -= s.shots.pop_front().map_or(0, |o| o.picture.rgb.len());
         }
         s.frames.push_back((s.count, frame));
         if s.frames.len() > 200 {
