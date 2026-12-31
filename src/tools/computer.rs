@@ -6,7 +6,7 @@
 
 use super::registry::Access;
 use super::{ToolContext, ToolOutcome};
-use crate::provider::ToolDef;
+use crate::provider::{Block, ToolDef};
 use futures_util::future::BoxFuture;
 use meccha_desk::hands::{self, Ask, Reply, Watch};
 use meccha_desk::{guard, worker, Backend};
@@ -273,15 +273,19 @@ impl Watch for Guard {
     }
 
     fn shown(&mut self, shown: &hands::Shown) {
-        show(&self.ctx, shown);
+        // With a picture it is shown at the end, as the model gets it.
+        if shown.picture.is_none() {
+            show(&self.ctx, None, shown.pointer, &shown.what);
+        }
     }
 }
 
-/// What was just done on the desktop, for whoever follows along: `what` in
-/// words, `pointer` in the picture's pixels, and the `picture` itself. Called
-/// after every step, and at the end with the picture.
-fn show(ctx: &ToolContext, shown: &hands::Shown) {
-    let _ = (ctx, &shown.what, shown.pointer, &shown.picture);
+/// What was just done on the desktop, for whoever follows along: the
+/// `picture` as the model gets it, the `pointer` in its pixels (on the
+/// desktop where there is none) and `what` in words. Called after every step
+/// of a batch, and at the end.
+fn show(ctx: &ToolContext, picture: Option<&Block>, pointer: Option<(i32, i32)>, what: &str) {
+    let _ = (ctx, picture, pointer, what);
 }
 
 // ── The call ────────────────────────────────────────────────────────────
@@ -335,6 +339,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             Ok(data) => {
                 out.output = format!("{} {}", out.output, super::fs_tools::IMAGE_ATTACHED);
                 out.image = Some(super::picture::block(&data, "image/png", "screen".into(), p.w, p.h));
+                show(ctx, out.image.as_ref(), reply.shown.pointer, &reply.shown.what);
             }
             Err(e) => out.output = format!("{}\n({e})", out.output),
         }
