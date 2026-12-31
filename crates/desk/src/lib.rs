@@ -382,6 +382,11 @@ pub trait Desk {
         let _ = (window, node, step);
         Ok(Sent::No)
     }
+    /// Whether what is handed to a window that takes it is known to get
+    /// there. `false`: each press is judged by what comes of it.
+    fn sure(&self) -> bool {
+        true
+    }
     /// Have a window take this control for the one it works in, as far as that
     /// goes beside the person: many press the button that was used last when
     /// Enter comes to a field.

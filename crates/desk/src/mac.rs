@@ -1304,6 +1304,12 @@ impl Desk for Mac {
         Ok(matches!(kind.as_deref(), Some("AXPopUpButton" | "AXMenuButton")))
     }
 
+    /// An event posted to a program is lost without a word when it does not
+    /// like it.
+    fn sure(&self) -> bool {
+        false
+    }
+
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
         if let Step::MoveBy { .. } = step {
             return Ok(Sent::No);

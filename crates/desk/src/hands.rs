@@ -265,6 +265,9 @@ struct Run<'a> {
     /// the window looked before.
     unsure: Option<&'static str>,
     was: Option<(Picture, String, Vec<Rect>)>,
+    /// This window takes such input as a rule: when nothing comes of it, that
+    /// is said, and the shared mouse is not used unasked.
+    rule: bool,
     /// A button is held down.
     dragging: bool,
     /// The window the person works in, as far as they chose it.
@@ -871,37 +874,50 @@ impl Hands {
         if takes == Sent::No {
             return if kind.is_some() { Err(SHARED.into()) } else { Ok(()) };
         }
-        if let Some(kind) = kind.filter(|_| known.is_none() && run.was.is_none()) {
-            if takes == Sent::Perhaps {
-                // What moves by itself, a caret or a ring that fades, says nothing.
-                let mut first = self.trace(run.window);
-                let mut restless: Vec<Rect> = Vec::new();
-                for _ in 0..2 {
-                    std::thread::sleep(Duration::from_millis(30));
-                    let next = self.trace(run.window);
-                    if let (Some(a), Some(b)) = (&first, &next) {
-                        restless.extend(b.0.changes(&a.0));
-                    }
-                    first = next;
-                }
-                let all = first.as_ref().map_or(0, |f| f.0.w as i64 * f.0.h as i64);
-                if restless.iter().map(Rect::area).sum::<i64>() * 3 > all {
-                    run.notes.push("the window moves by itself, so look whether it took this; if not, \"by\":\"shared\" uses the real mouse and keyboard".into());
-                } else {
-                    (run.was, run.unsure) = (first.map(|(p, l)| (p, l, restless)), Some(kind));
-                }
+        if let Some(kind) = kind.filter(|_| run.unsure.is_none()) {
+            let rule = known == Some(true) || takes == Sent::Yes;
+            let pressed = matches!(kind, "mouse" | "wheel");
+            if known.is_none() && takes == Sent::Perhaps || rule && pressed && !self.desk.sure() {
+                self.before(run, kind, rule);
             }
         }
         self.desk.deliver(run.window, field.as_deref(), steps)
     }
 
-    /// How a window looks, to tell later whether it did something.
-    fn trace(&mut self, id: u64) -> Option<(Picture, String)> {
+    /// Remember how the window looks before it is handed something, for
+    /// `heeded` to tell whether that did anything.
+    fn before(&mut self, run: &mut Run, kind: &'static str, rule: bool) {
+        (run.unsure, run.rule) = (Some(kind), rule);
+        // What moves by itself, a caret or a ring that fades, says nothing.
+        let mut first = self.trace(run.window, !rule);
+        let mut restless: Vec<Rect> = Vec::new();
+        for _ in 0..if rule { 1 } else { 2 } {
+            std::thread::sleep(Duration::from_millis(30));
+            let next = self.trace(run.window, !rule);
+            if let (Some(a), Some(b)) = (&first, &next) {
+                restless.extend(b.0.changes(&a.0));
+            }
+            first = next;
+        }
+        let all = first.as_ref().map_or(0, |f| f.0.w as i64 * f.0.h as i64);
+        if restless.iter().map(Rect::area).sum::<i64>() * 3 > all {
+            run.notes.push("the window moves by itself, so it is not known whether this arrived: look; if not, \"by\":\"shared\" uses the real mouse and keyboard".into());
+        } else if first.is_none() && !self.desk.sure() {
+            run.notes.push("this window shows no picture of itself, so it is not known whether this arrived: look; if not, \"by\":\"shared\" uses the real mouse and keyboard".into());
+        } else {
+            run.was = first.map(|(p, l)| (p, l, restless));
+        }
+    }
+
+    /// How a window looks, to tell later whether it did something. `deep`:
+    /// also what it says of its controls.
+    fn trace(&mut self, id: u64, deep: bool) -> Option<(Picture, String)> {
         let all = self.desk.windows().ok()?;
         let w = all.iter().find(|w| w.id == id)?.clone();
         let mut list: String = all.iter().map(|w| format!("{} {}\n", w.id, w.title)).collect();
         // What it says of itself is surer than its picture.
-        for n in self.desk.tree(id, MOST).map(|t| t.nodes).unwrap_or_default() {
+        let nodes = if deep { self.desk.tree(id, MOST).map(|t| t.nodes).unwrap_or_default() } else { Vec::new() };
+        for n in nodes {
             list.push_str(&format!("{} {:?} {:?} {:?} {:?} {}\n", n.name, n.value, n.checked, n.selected, n.open, n.focused));
         }
         Some((self.window_picture(&w, &all).ok()?.0, list))
@@ -913,7 +929,7 @@ impl Hands {
         let end = Instant::now() + Duration::from_millis(450);
         loop {
             // A window that is gone did something too.
-            let changed = match self.trace(run.window) {
+            let changed = match self.trace(run.window, !run.rule) {
                 Some(now) => now.1 != was.1 || now.0.changes(&was.0).iter().any(|r| !was.2.iter().any(|m| !Rect::new(m.x - 4, m.y - 4, m.w + 8, m.h + 8).meet(r).empty())),
                 None => true,
             };
@@ -922,7 +938,10 @@ impl Hands {
                 return Ok(true);
             }
             if Instant::now() > end {
-                return Ok(false);
+                if run.rule {
+                    run.notes.push("nothing changed there, so it is not known whether it arrived; if something should have, \"by\":\"shared\" does it with the real mouse".into());
+                }
+                return Ok(run.rule);
             }
             self.pause(run, 40)?;
         }
@@ -953,7 +972,7 @@ impl Hands {
             }
         }
         (run.unsure, run.was, run.field) = (None, None, None);
-        let before = self.trace(run.window);
+        let before = self.trace(run.window, true);
         self.by_turns(run, step)?;
         run.shared = true;
         let began = Instant::now();
@@ -968,7 +987,7 @@ impl Hands {
                 run.notes.push(format!("with the shared mouse and keyboard{long}{why}"));
                 std::thread::sleep(Duration::from_millis(60));
                 // Only this way did something happen: the next time at once.
-                if let (Some(a), Some(b)) = (before, self.trace(run.window)) {
+                if let (Some(a), Some(b)) = (before, self.trace(run.window, true)) {
                     if a.1 != b.1 || a.0.differs(&b.0) {
                         for kind in ["mouse", "wheel", "keys", "text"].into_iter().filter(|k| uses(step, k)) {
                             self.heeds.entry((run.program.clone(), kind)).or_insert(false);
@@ -1908,7 +1927,13 @@ impl Hands {
                     None
                 };
                 self.pressing(run, &place.window, step, At::Line(&line), true)?;
-                if self.desk.act(&line.node, &act)? {
+                if act == Act::Press && !run.shared && !self.desk.sure() {
+                    self.before(run, "press", true);
+                }
+                let done = self.desk.act(&line.node, &act)?;
+                if !done {
+                    (run.unsure, run.was) = (None, None);
+                } else {
                     if !n.rect.empty() {
                         let (x, y) = n.rect.center();
                         self.point(run, x, y);
@@ -3393,7 +3418,7 @@ impl Hands {
     }
 
     pub fn run(&mut self, ask: &Ask, watch: &mut dyn Watch) -> Reply {
-        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, clicked: 0, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None };
+        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, rule: false, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, clicked: 0, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None };
         self.last = Some(Instant::now());
         // An order goes on only while it is looked at: hands cannot do two
         // things.
@@ -3811,6 +3836,8 @@ mod tests {
         stop: bool,
         /// A click handed to a window is heeded.
         heeds: bool,
+        /// Nobody tells whether what was handed over got there.
+        vague: bool,
         /// Where a ball is, and a paddle that goes by the arrow keys.
         game: Option<(i32, i32)>,
         /// How far the list is rolled down that holds only what it shows.
@@ -3899,6 +3926,9 @@ mod tests {
         }
         fn takes(&mut self, _: u64, _: Option<&str>, _: &Step) -> Result<Sent> {
             Ok(self.0.borrow().takes.unwrap_or(Sent::No))
+        }
+        fn sure(&self) -> bool {
+            !self.0.borrow().vague
         }
         fn deliver(&mut self, _: u64, _: Option<&str>, steps: &[Step]) -> Result<()> {
             self.0.borrow_mut().handed.extend(steps.iter().cloned());
@@ -4071,6 +4101,20 @@ mod tests {
         let handed = d.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count();
         call(&mut h, click);
         assert_eq!(d.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count(), handed);
+    }
+
+    #[test]
+    fn a_click_that_rests_on_nothing_says_so() {
+        for heeds in [true, false] {
+            let (mut h, d) = desk();
+            (d.0.borrow_mut().takes, d.0.borrow_mut().heeds, d.0.borrow_mut().vague) = (Some(Sent::Yes), heeds, true);
+            for _ in 0..2 {
+                let r = call(&mut h, json!({"action": "click", "target": "Save", "by": "mouse", "wait": false}));
+                assert!(!r.error && r.text.contains("not known whether it arrived") != heeds, "{}", r.text);
+            }
+            // The person's mouse is not used for it unasked.
+            assert!(d.0.borrow().steps.is_empty());
+        }
     }
 
     #[test]
