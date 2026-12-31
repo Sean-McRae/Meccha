@@ -62,8 +62,8 @@ function graph(count) {
 const WAYS = ['rests on', 'supports', 'speaks against', 'replaces', 'leads to', 'part of'];
 
 /** A brain from rows: id, words, kind, how it stands, then why or what doubt there is. */
-function web({ id, name, goal, rows, links }) {
-  const nodes = rows.map(([key, text, kind, state, why, doubt], i) => ({ id: key, text, kind, state: ['gone', ''].includes(state) ? undefined : state, gone: state === 'gone' || undefined, why: why || undefined, doubtful: doubt || undefined, reach: 'brain', trust: 'own', by: i % 5 ? 'main' : 'you', created: new Date(START - (60 - i) * 3600e3).toISOString(), updated: new Date(START - (50 - i) * 3600e3).toISOString(), can: state === 'gone' ? ['restore'] : ['change', 'state', 'forget', 'link'] }));
+function web({ id, name, goal, rows, links, drawn = {} }) {
+  const nodes = rows.map(([key, text, kind, state, why, doubt], i) => ({ id: key, text, kind, state: ['gone', ''].includes(state) ? undefined : state, gone: state === 'gone' || undefined, why: why || undefined, doubtful: doubt || undefined, reach: 'brain', trust: 'own', by: i % 5 ? 'main' : 'you', created: new Date(START - (60 - i) * 3600e3).toISOString(), updated: new Date(START - (50 - i) * 3600e3).toISOString(), drawn: drawn[key], can: state === 'gone' ? ['restore'] : ['change', 'state', 'forget', 'link', ...(drawn[key] ? ['apart'] : [])] }));
   const act = Object.fromEntries(Object.entries({ read: 'read {id}', change: 'change {id} {words}', state: 'state {id} {words}', forget: 'strike {id}', restore: 'restore {id}', link: 'link {id} {to} {words}', unlink: 'unlink {id} {to} {words}', same: 'same {id} {to}', apart: 'apart {id}', add: 'add {words}', rename: 'rename {words}', close: 'close', open: 'open' }).map(([k, v]) => [k, `/memory brain ${id} ${v}`]));
   return { kind: 'memory_graph', scope: 'brain', brain: { id, name, goal, open: true, rev: 41 }, nodes, links: links.map(([from, kind, to, why = '']) => ({ from, kind, to, why, by: 'main' })), states: ['open', 'under test', 'holds', 'refuted', 'dormant'], ways: WAYS, do: { ...act, undo: '/memory undo' }, ms: 1 };
 }
@@ -90,6 +90,7 @@ const brain = () => web({
     ['E16', '15 has two runs', 'result', 'holds'],
     ['E17', 'Use generating functions', 'idea', 'gone'],
   ],
+  drawn: { E7: [{ id: 'E18', text: 'Up to 10,000 the program finds a run for every number but 4j + 2', at: '2026-12-30T10:00:00Z', by: 'count', seen_in: ['count.py ended with 0'] }, { id: 'E21', text: 'Counting to 10,000 leaves out 4j + 2 and nothing else', at: '2026-12-30T12:00:00Z', by: 'check', seen_in: ['a helper’s report'] }] },
   links: [['E2', 'rests on', 'E1'], ['E3', 'supports', 'E2'], ['E4', 'rests on', 'E3'], ['E5', 'rests on', 'E4'], ['E6', 'rests on', 'E2'], ['E7', 'supports', 'E5'], ['E7', 'supports', 'E6'], ['E16', 'speaks against', 'E8'], ['E9', 'rests on', 'E8'], ['E10', 'rests on', 'E9'], ['E11', 'rests on', 'E4'], ['E12', 'leads to', 'E11'], ['E13', 'leads to', 'E14'], ['E1', 'leads to', 'E13'], ['E16', 'supports', 'E11']],
 });
 

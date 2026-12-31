@@ -54,6 +54,9 @@ module.exports = [
     await js(`window.__memory.choose(window.__memory.model.byId.get('E9'), true)`);
     await wait(900);
     await shot('2-doubtful');
+    await js(`window.__memory.choose(window.__memory.model.byId.get('E7'), true)`);
+    await wait(900);
+    await shot('3-merged');
   }, { open: { scope: 'brain' } }),
   scene('memory-places', 5, async ({ shot }) => shot(), { open: { scope: 'brain', brain: places().brain.id } }),
 ];
