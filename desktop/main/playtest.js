@@ -404,7 +404,9 @@ async function withScriptedModel(t) {
   check('a program asks for a password', (await until('chat.asks.length === 1 && chat.asks[0].kind === "input"', 30000)) && (await get(` chat.asks[0].secret === true && chat.asks[0].prompt`)) === 'Password:', await get('chat.asks'));
   await shot('05-password');
   await answerIt({ text: 'very-secret-0815' });
-  check('and then for a name, which may be seen', (await until(`chat.asks.length === 1 && chat.asks[0].prompt === 'Name:'`)) && (await get('chat.asks[0].secret')) === false, await get('chat.asks'));
+  check('and then for a name', await until(`chat.asks.length === 1 && chat.asks[0].prompt === 'Name:'`), await get('chat.asks'));
+  // On Windows the program cannot tell whether what is typed is shown.
+  check('which can be seen while it is typed', (await until(`document.querySelector('.ask-line')`, 3000)) && (await js(`(() => { const reveal = document.querySelector('.ask-foot .icon-btn'); if (reveal) reveal.click(); return document.querySelector('.ask-line').type === 'text'; })()`)), await get('chat.asks'));
   await answerIt({ text: 'Robin' });
   check('it goes on with both', await until(`last.done && m.replyText().includes('SIGNED-IN: Robin: 16 letters')`), await get('last'));
   check('and the password is nowhere', !(await get('JSON.stringify(m.state)')).includes('very-secret') && !model.requests.some((r) => r.whole.includes('very-secret')) && !filesWith('very-secret').length, filesWith('very-secret'));

@@ -951,7 +951,8 @@
 }
 
 .ask-no > .field,
-.ask-foot > .field {
+.ask-foot > .field,
+.ask-foot > .with-button {
   flex: 1;
   min-width: 0;
   height: var(--control);

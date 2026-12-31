@@ -8,6 +8,7 @@ import { action } from '../actions.js';
 import * as engine from '../chat/engine.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
+import { revealButton } from '../ui/reveal.js';
 import { keysEl } from '../ui/keys.js';
 import { focusHome } from '../ui/focus.js';
 import { menuIsOpen } from '../ui/menu.js';
@@ -110,11 +111,13 @@ export function createAsks({ input, type }) {
     if (!line || line.id !== ask.id) {
       line = {
         id: ask.id,
-        el: h('input.field.ask-line', { type: ask.secret ? 'password' : 'text', dir: 'auto', autocomplete: 'off', spellcheck: 'false', placeholder: ask.secret ? 'Password or key' : 'Your answer', 'aria-labelledby': 'ask-title ask-prompt' }),
+        el: h('input.field.ask-line', { type: ask.secret ? 'password' : 'text', dir: 'auto', autocomplete: 'off', spellcheck: 'false', placeholder: 'Your answer', 'aria-labelledby': 'ask-title ask-prompt' }),
       };
+      // Dots also where the program cannot tell whether it is a secret: a name can be seen while it is typed.
+      line.box = ask.secret ? h('div.with-button', line.el, revealButton(line.el, 'what you type')) : line.el;
     }
     return [
-      h('div.ask-foot', line.el, h('button.btn.primary', { type: 'button', onclick: () => send({ text: line.el.value }) }, 'Send')),
+      h('div.ask-foot', line.box, h('button.btn.primary', { type: 'button', onclick: () => send({ text: line.el.value }) }, 'Send')),
       ask.secret ? h('p.ask-by.ask-kept', icon('lock', 12), 'Goes straight to the program. It is not kept here.') : null,
     ];
   }

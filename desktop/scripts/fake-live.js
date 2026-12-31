@@ -470,7 +470,7 @@ async function run(message) {
     }
     if (now.stopped) {
       if (!byAnswer) rounds = 0;
-      outcome = resultOf('interrupted', byAnswer ? last : '', byAnswer);
+      outcome = resultOf('interrupted', byAnswer ? last : '');
       break;
     }
     steers.forEach(steerBy);

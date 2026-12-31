@@ -6,6 +6,7 @@ import { state, setModel } from './state.js';
 import { emit } from './bus.js';
 import { h, clear } from './ui/dom.js';
 import { icon } from './ui/icon.js';
+import { revealButton } from './ui/reveal.js';
 import { showMenu, closeMenu } from './ui/menu.js';
 import { uid, segmented, details, errorText } from './settings/kit.js';
 import { PRESETS, readAddress, hostOf, originOf, isThisComputer, keyIsExposed, requestUrl, presetOf, shownModel, formFrom, formErrors, formChange, savedAfter, explainProblem, seconds } from './settings/connection.js';
@@ -89,12 +90,7 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
   const model = input('model', { placeholder: 'Name of the model', role: 'combobox', 'aria-expanded': 'false', 'aria-haspopup': 'menu' });
   const small = input('small', { placeholder: 'Same as the model' });
 
-  const showKey = h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Show the key', onclick: () => {
-    const hidden = key.type === 'password';
-    key.type = hidden ? 'text' : 'password';
-    showKey.replaceChildren(icon(hidden ? 'eye-off' : 'eye'));
-    showKey.dataset.tip = hidden ? 'Hide the key' : 'Show the key';
-  } }, icon('eye'));
+  const showKey = revealButton(key, 'the key');
   const listButton = (target) => {
     const button = h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Choose from the server’s list', onclick: () => pickModel(target, button) }, icon('chevrons-up-down'));
     return button;

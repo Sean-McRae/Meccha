@@ -208,6 +208,8 @@ module.exports = [
     await s.wait(200);
     await must(s, 'document.querySelector(".ask-line").value === "not a real one" && !JSON.stringify(window.__meccha.state).includes("not a real one")', 'What is typed should stay in the field alone');
     await s.shot('2-secret');
+    await s.js(`document.querySelector('.ask-foot .icon-btn').click()`);
+    await must(s, 'document.querySelector(".ask-line").type === "text" && document.querySelector(".ask-line").value === "not a real one"', 'What is typed can be seen');
   }),
   {
     name: 'live-choose',
