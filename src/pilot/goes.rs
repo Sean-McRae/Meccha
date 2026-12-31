@@ -13,8 +13,10 @@ use crate::browser::stream::{screencast::ConsumerGuard, stream_state};
 use meccha_desk::moves::{self, Mover, Moves};
 use meccha_desk::{Picture, Rect};
 
-/// Something in motion shows itself within this time.
+/// Something in motion shows itself within this time, and in so many pictures
+/// where a page draws slowly: it is waited for them once one has come.
 const GLANCE: Duration = Duration::from_millis(260);
+const ENOUGH: usize = 5;
 const FIRST: Duration = Duration::from_secs(1);
 /// Slower than this, in pixels a second, nobody needs quick hands for it.
 const QUICK: f64 = 30.0;
@@ -96,9 +98,12 @@ fn first_order(m: &Moves, (w, h): (i32, i32), keys: &[&str], start: Option<&str>
     }
     let [r, g, b] = one.color;
     let color = format!("#{r:02x}{g:02x}{b:02x}");
-    // Half as fast as seen is still coming; what stands or goes back is not.
-    let comes = if across { ("vx", vx) } else { ("vy", vy) };
-    let comes = format!("it.filter(i => i.{} {} {:.0})", comes.0, if comes.1 < 0.0 { "<" } else { ">" }, comes.1 / 2.0);
+    // Whatever goes that way comes, also far slower than it was seen: many
+    // games slow down with the machine. What stands or goes back does not,
+    // nor do the bits of the ground that go along with it.
+    let comes = if across { ("vx", vx, "h") } else { ("vy", vy, "w") };
+    let small = quick.iter().filter(|b| like(one, b)).map(|b| if across { b.rect.h } else { b.rect.w }).min().unwrap_or(0) / 2;
+    let comes = format!("it.filter(i => i.{} {} {:.0} && i.{} > {small})", comes.0, if comes.1 < 0.0 { "<" } else { ">" }, comes.1 / 10.0, comes.2);
     let mut order = if across {
         let key = ["space", "up", "enter"].into_iter().find(|k| keys.contains(k)).or(start).unwrap_or("space");
         // Only what is still to come to it, and nothing of itself.
@@ -108,7 +113,7 @@ fn first_order(m: &Moves, (w, h): (i32, i32), keys: &[&str], start: Option<&str>
             return None;
         }
         json!({"action": "play", "order": format!("press {key} once for each that comes, just before it is here"), "see": {"it*": color}, "region": [to.x, to.y, to.w, to.h], "keys": key,
-            "code": format!("const me = {{x:{}, y:{}, w:{}, h:{}}}; const n = first({comes}, me); if (n && n.in < 0.2 && state.did !== n.id) {{ state.did = n.id; press(\"{key}\") }}", me.center().0, me.center().1, me.w, me.h)})
+            "code": format!("const me = {{x:{}, y:{}, w:{}, h:{}}}; const n = first({comes}, me); if (due(n) && state.did !== n.id) {{ state.did = n.id; press(\"{key}\") }}", me.center().0, me.center().1, me.w, me.h)})
     } else {
         json!({"action": "play", "order": "be where the next one comes", "see": {"me?": [me.x, me.y, me.w, me.h], "it*": color}, "keys": "left right",
             "code": format!("follow(me, first({comes}, me), \"left\", \"right\")")})
@@ -146,15 +151,17 @@ impl Drive<'_> {
         let mut seen = store.frame().map_or(0, |f| f.id);
         let guard = ConsumerGuard::new(self.state).await;
         let mut out = Frames::new();
+        // One picture alone may be the first of many, or the only one.
+        let most = |n: usize| match n { 0 => GLANCE, 1 => GLANCE * 2, n if n < ENOUGH => FIRST, _ => GLANCE };
         if guard.acquire().await.is_ok() {
             store.wait_frame_after(seen, FIRST).await;
             let from = Instant::now();
-            while from.elapsed() < GLANCE {
+            while from.elapsed() < most(out.len()) {
                 if let Some(f) = store.frame().filter(|f| f.id > seen) {
                     seen = f.id;
                     out.push((f.ts, f.data));
                 }
-                store.wait_frame_after(seen, GLANCE.saturating_sub(from.elapsed())).await;
+                store.wait_frame_after(seen, most(out.len()).saturating_sub(from.elapsed())).await;
             }
         }
         guard.release().await;
@@ -215,7 +222,7 @@ mod tests {
         assert_eq!((&o["action"], &o["see"], &o["keys"], &o["start"]), (&json!("play"), &json!({"it*": "#535353"}), &json!("space"), &json!("space")));
         assert_eq!(o["region"], json!([74, 88, 726, 64]), "right of all of it: {o}");
         let code = o["code"].as_str().unwrap();
-        assert!(speed >= 350.0 && code.contains("const me = {x:55, y:111, w:30, h:42}") && code.contains("i.vx < -1"), "{o}");
+        assert!(speed >= 350.0 && code.contains("const me = {x:55, y:111, w:30, h:42}") && code.contains("i.vx < -3"), "{o}");
         // Things fall, and something stands below.
         let falls = Moves { movers: vec![mover(200, 40, 16, 16, (0.0, 170.0))], still: vec![mover(300, 390, 80, 12, (0.0, 0.0))], ..Moves::default() };
         let (_, o) = first_order(&falls, (600, 420), &["left", "right"], None).unwrap();

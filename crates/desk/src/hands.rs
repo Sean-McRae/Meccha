@@ -28,7 +28,7 @@ mod play;
 mod press;
 mod same;
 pub use eye::{Opener, WATCHING};
-pub use play::{events, heard, listens, sounds, Event};
+pub use play::{heard, listens, on_events, sounds, Event};
 pub use press::{judged_by, Press};
 use hung::HELD;
 use meant::Meant;
@@ -563,7 +563,7 @@ pub fn only_looks(input: &Value) -> bool {
     match action(input).as_str() {
         "state" | "find" | "screenshot" | "wait" | "cursor" | "watch" => true,
         // Looking at an order that runs, or ending it.
-        "play" => get(input, &["code", "state"]).is_none(),
+        "play" => get(input, &["code", "state", "start"]).is_none(),
         "clipboard" => get(input, &["text", "value"]).is_none(),
         "batch" => {
             let steps = steps_of(input);
@@ -3923,7 +3923,7 @@ impl Hands {
         run.nearly = only_looks(&ask.input) && !matches!(act.as_str(), "wait" | "batch");
         if self.playing_on() && !(matches!(act.as_str(), "play" | "state" | "find" | "screenshot" | "cursor") || act == "clipboard" && only_looks(&ask.input)) {
             let own = self.playing.as_ref().is_some_and(|p| p.session == ask.session);
-            self.over(false, if own { "you went on to something else" } else { "another session needed the hands" });
+            if own { self.over(false, "you went on to something else") } else { self.ends(false, "another session needed the hands") }
         }
         // While a drag stands still one may look, and say what becomes of it.
         let onward = |s: &Value| action(s) == "drag" && get(s, &["do"]).is_some();
@@ -5789,6 +5789,68 @@ mod tests {
         assert_eq!((count(&press), count(&lets)), (1, 0));
         call(&mut h, hold("", "left"));
         assert_eq!((count(&press), count(&lets)), (1, 1), "what it may not use it lets go");
+    }
+
+    /// Three rounds of a game that stops: the first two are told, each once and
+    /// at once, and the next begins with one word; the third begins by itself,
+    /// as the order said.
+    #[test]
+    fn the_end_of_a_round_is_told_and_the_next_begins() {
+        static TOLD: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+        super::on_events(|e| if e.order == "rounds" { TOLD.lock().unwrap().push((e.what.clone(), e.over)) });
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().takes = Some(Sent::Yes);
+        fake.0.borrow_mut().game = Some((100, 300));
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        let space = || fake.0.borrow().handed.iter().filter(|s| **s == Step::Press { key: "space".into() }).count();
+        let round = |h: &mut Hands| {
+            for x in 0..12 {
+                fake.0.borrow_mut().game = Some((100 + x * 20, 300));
+                let until = Instant::now() + Duration::from_millis(60);
+                while Instant::now() < until {
+                    h.tick();
+                }
+            }
+        };
+        let still = |h: &mut Hands| {
+            let until = Instant::now() + Duration::from_millis(1_000);
+            while Instant::now() < until {
+                h.tick();
+            }
+        };
+        let given = json!({"order": "rounds", "start": "space", "see": {"ball": "red"}, "keys": "space", "code": "", "look": 0.05});
+        let given = |more: Value| {
+            let mut v = order(given.clone());
+            v["code"] = json!("log");
+            more.as_object().unwrap().iter().for_each(|(k, x)| v[k.as_str()] = x.clone());
+            v
+        };
+        let r = call(&mut h, given(json!({})));
+        assert!(!r.error && space() == 1, "{}", r.text);
+        round(&mut h);
+        still(&mut h);
+        assert!(h.playing_on());
+        let told = TOLD.lock().unwrap().clone();
+        assert!(matches!(told.as_slice(), [(what, false)] if what.contains("stands still since") && what.contains(r#"{"action":"play","start":"space"}"#)), "{told:?}");
+        let r = call(&mut h, json!({"action": "play", "look": 0.05}));
+        assert!(r.text.contains("Rounds that are over: 1; the last went on for ") && r.text.contains("last moments of the round") && r.shown.picture.is_some(), "{}", r.text);
+        assert_eq!(space(), 1, "nothing begins by itself");
+        // The next, by one word.
+        assert!(!only_looks(&json!({"action": "play", "start": "space"})));
+        let r = call(&mut h, json!({"action": "play", "start": "space", "look": 0.05}));
+        assert!(!r.error && space() == 2, "{}", r.text);
+        // By itself, as the order says now.
+        let r = call(&mut h, given(json!({"again": true})));
+        assert!(!r.error && space() == 3, "{}", r.text);
+        round(&mut h);
+        still(&mut h);
+        assert_eq!(space(), 4);
+        let r = call(&mut h, json!({"action": "play", "look": 0.05}));
+        assert!(r.text.contains("Rounds that are over: 2;") && r.text.contains("it began again"), "{}", r.text);
+        assert_eq!(TOLD.lock().unwrap().iter().filter(|t| t.0.contains("stands still")).count(), 1);
+        call(&mut h, json!({"action": "play", "stop": true}));
+        assert!(call(&mut h, json!({"action": "play", "start": "space"})).error);
+        assert!(TOLD.lock().unwrap().iter().all(|t| !t.1 || !t.0.contains("you ended it")), "it knows what it did itself");
     }
 
     #[test]

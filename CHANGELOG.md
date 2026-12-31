@@ -60,6 +60,8 @@ All notable changes to Meccha, newest first.
 ### Browser
 - **A page that moves by itself says so at the first look.** The answer names what moves, how fast and where, and gives one call that begins to do something about it: for a game an order with its key, for a live chart a few pictures over time. Before, the agent was told only that there is a canvas, and went on to read the page's code.
 - **Orders work in the browser too.** `play` takes the same short order there as it does for programs: the hands follow it at every new picture while the agent thinks, a better one takes over without a gap, and the last moments are shown when a round is over. It presses no button and writes in no field, and it ends when the agent does something else there.
+- **The end of a round reaches the agent at once.** When all that moved stands still, it is told, with how long the round went on and pictures of its last moments, also while it thinks about something else. One word begins the next round with the same order, and an order may be told beforehand to do that by itself. Before, what an order told was heard only at the next look.
+- **Hands keep time on a slow computer.** An order can act "when it is due" by the pace at which pictures really come, where a fixed number of tenths of a second was too late with seven pictures a second.
 
 ### Agent
 - **It tries first and studies later.** What can be tried without harm is tried at once, and each result shapes the next try.

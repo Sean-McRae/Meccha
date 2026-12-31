@@ -30,6 +30,9 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Condvar, Weak};
 use tokio::runtime::Handle;
 
+/// What an order says it runs in, where that is a page.
+pub const PAGE: &str = "the page";
+
 type Job = Box<dyn FnOnce(&mut Hands) + Send>;
 type Done<T> = meccha_desk::Result<T>;
 
@@ -211,7 +214,7 @@ impl Desk for Tab {
         let now = self.cast.live.now();
         let tab = self.inst.registry().get(&self.target).filter(|t| t.is_page() && !now.over && self.inst.is_alive());
         // One that went elsewhere is another one.
-        let window = |title: String| Window { id: now.went + 1, title, program: "the page".into(), file: "page".into(), pid: now.went as u32 + 1, rect: Rect::new(0, 0, now.size.0, now.size.1), front: true, ..Window::default() };
+        let window = |title: String| Window { id: now.went + 1, title, program: PAGE.into(), file: "page".into(), pid: now.went as u32 + 1, rect: Rect::new(0, 0, now.size.0, now.size.1), front: true, ..Window::default() };
         Ok(tab.map(|t| window(t.title.clone())).into_iter().collect())
     }
 
@@ -497,11 +500,16 @@ pub(super) async fn other(state: &DaemonState, inst: &Arc<BrowserInstance>, who:
 pub(super) async fn ended(state: &DaemonState, who: &str) -> Option<String> {
     let player = state.ext::<Players>().0.lock().unwrap().clone()?;
     let session = session_of(who);
-    player.does(move |h| h.ended(&session)).await.flatten()
+    let said = player.does(move |h| h.ended(&session)).await.flatten();
+    if said.is_some() {
+        crate::tools::order_news::was_read(&session_of(who), true, true);
+    }
+    said
 }
 
 /// Give an order, look at the one that runs, change or end it.
 pub(super) async fn play(state: &Arc<DaemonState>, inst: &Arc<BrowserInstance>, page: &Page, who: &str, params: &Map<String, Value>) -> Result<Told, String> {
+    crate::tools::order_news::follow();
     let player = Player::of(state, inst, page).await?;
     let session = session_of(who);
     let mut input = Value::Object(params.clone());
@@ -517,7 +525,7 @@ pub(super) async fn play(state: &Arc<DaemonState>, inst: &Arc<BrowserInstance>, 
             // Its places are pixels of the page, whichever picture of it the
             // agent has: the one of an order that runs, else how it is now.
             if !hands.playing_on() {
-                let first = hands.run(&ask(json!({"action": "screenshot", "window": "the page"})), &mut Settled);
+                let first = hands.run(&ask(json!({"action": "screenshot", "window": PAGE})), &mut Settled);
                 if first.error {
                     return Err(first.text);
                 }
@@ -532,7 +540,9 @@ pub(super) async fn play(state: &Arc<DaemonState>, inst: &Arc<BrowserInstance>, 
         told.text.push_str(&small.unwrap_or_default());
         Ok(told)
     });
-    told.await.unwrap_or_else(|| Err("something went wrong inside while playing; every key was let go".into()))
+    let told = told.await;
+    crate::tools::order_news::was_read(&session_of(who), true, false);
+    told.unwrap_or_else(|| Err("something went wrong inside while playing; every key was let go".into()))
 }
 
 impl Drive<'_> {
