@@ -12,9 +12,9 @@ use std::time::Duration;
 const RUNNER: &str = "<h1>Press Space to start</h1><canvas id=c width=600 height=150></canvas><script>\
 let on=0,y=0,v=0,x=[],n=0,best=0,rounds=0,keys=0,last=0,clock=0,drew=0,slow=0,did=[];const g=c.getContext('2d');\
 const note=w=>did.push(clock.toFixed(2)+' s '+w+', picture '+drew+' at '+(performance.now()/1000).toFixed(2));\
-onkeydown=e=>{if(e.code!='Space')return;e.preventDefault();if(e.repeat)return;keys++;const next=x.find(a=>a+18>40);note('key'+(on?', the next in '+(((next??999)-70)/330).toFixed(2)+(y?', in the air':''):' begins'));\
+onkeydown=e=>{if(e.code!='Space')return;e.preventDefault();if(e.repeat)return;keys++;const next=x.find(a=>a+18>40);note('key'+(on?', the next in '+(((next??999)-70)/330).toFixed(2)+(y?', in the air':''):' begins')+' ('+Math.round(performance.now()-e.timeStamp)+' ms on its way)');\
 if(!on){on=1;rounds++;n=0;x=[620];y=v=0}else if(!y)v=560};\
-(function f(t){const d=Math.min(.05,(t-last)/1000||0);last=t;drew++;if(on){clock+=d;v-=2000*d;y=Math.max(0,y+v*d);if(!y)v=0;x=x.map(a=>a-330*d);if(x[0]<-20){x.shift();n++;note('one passed');best=Math.max(best,n)}\
+(function f(t){const d=Math.min(.05,(t-last)/1000||0);if(on&&t-last>100)note('no picture for '+Math.round(t-last)+' ms');last=t;drew++;if(on){clock+=d;v-=2000*d;y=Math.max(0,y+v*d);if(!y)v=0;x=x.map(a=>a-330*d);if(x[0]<-20){x.shift();n++;note('one passed');best=Math.max(best,n)}\
 if(!x.length||x[x.length-1]<250)x.push(620);if(x.some(a=>a<70&&a+18>40)&&y<34){on=0;note('hit')}}\
 g.fillStyle='#fff';g.fillRect(0,0,600,150);g.fillStyle='#535353';g.fillRect(0,130,600,2);g.fillRect(40,86-y,30,34);g.fillRect(on&&t%200<100?42:58,120-y,8,8);x.forEach(a=>g.fillRect(a,94,18,34));\
 slow?setTimeout(()=>requestAnimationFrame(f),slow):requestAnimationFrame(f)})(0)</script>";
