@@ -11,7 +11,7 @@ use crate::{Picture, Rect, Result};
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -34,10 +34,21 @@ pub enum Do {
     MoveBy(f64, f64),
 }
 
+/// Something that was heard since the picture before.
+#[derive(Clone, Debug)]
+pub struct Sound {
+    /// "beep", "start", "stop" and so on, as `listen` names them.
+    pub what: String,
+    pub hz: Option<f64>,
+    pub at: Instant,
+}
+
 /// How a thing is known.
 #[derive(Clone, Debug)]
 enum Look {
     Color(Range),
+    /// What people call by a word for a color.
+    Word(fn(&[u8]) -> bool),
     /// Cut out of the picture the model had.
     Piece(Picture),
 }
@@ -45,22 +56,115 @@ enum Look {
 struct Named {
     name: String,
     look: Look,
-    /// Its absence ends the order.
+    /// Its absence ends the order, once it was there.
     must: bool,
+    /// All of its kind, not one.
+    many: bool,
+    all: Vec<Item>,
+    count: Count,
     at: Option<Found>,
     seen: Option<f64>,
+    /// The color it was found in, to name it by.
+    color: Option<[u8; 3]>,
     /// When and where its middle was.
     track: VecDeque<(f64, f64, f64)>,
 }
 
-impl Named {
-    fn speed(&self) -> (f64, f64) {
-        match (self.track.front(), self.track.back()) {
-            (Some(a), Some(b)) if b.0 - a.0 > 0.015 => ((b.1 - a.1) / (b.0 - a.0), (b.2 - a.2) / (b.0 - a.0)),
-            _ => (0.0, 0.0),
-        }
+type Track = VecDeque<(f64, f64, f64)>;
+
+/// One of a kind of which there are several.
+struct Item {
+    at: Found,
+    seen: f64,
+    track: Track,
+    /// Where it was first, and whether it has moved since.
+    from: (f64, f64),
+    moved: bool,
+}
+
+/// What became of the things of one kind that moved.
+#[derive(Clone, Debug, Default)]
+struct Count {
+    came: u32,
+    /// Gone where the thing of this name was.
+    met: BTreeMap<String, u32>,
+    /// Gone anywhere else, and where the last of them was.
+    lost: u32,
+    last: (i32, i32),
+}
+
+fn speed_of(track: &Track) -> (f64, f64) {
+    match (track.front(), track.back()) {
+        (Some(a), Some(b)) if b.0 - a.0 > 0.015 => ((b.1 - a.1) / (b.0 - a.0), (b.2 - a.2) / (b.0 - a.0)),
+        _ => (0.0, 0.0),
     }
 }
+
+/// Its middle.
+fn middle(r: &Rect) -> (f64, f64) {
+    (r.x as f64 + r.w as f64 / 2.0, r.y as f64 + r.h as f64 / 2.0)
+}
+
+fn on_track(track: &mut Track, t: f64, r: &Rect) {
+    let (x, y) = middle(r);
+    track.push_back((t, x, y));
+    while track.len() > 2 && t - track[1].0 > 0.1 {
+        track.pop_front();
+    }
+}
+
+impl Named {
+    fn speed(&self) -> (f64, f64) {
+        speed_of(&self.track)
+    }
+
+    /// Follow each of its kind from the picture before to this one. Gives
+    /// back those that are gone.
+    fn follow(&mut self, found: Vec<Found>, t: f64) -> Vec<Item> {
+        let mut free: Vec<Option<Found>> = found.into_iter().take(100).map(Some).collect();
+        // The nearest pairs first, so that two side by side stay two.
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for (i, item) in self.all.iter().enumerate() {
+            let ((x, y), (vx, vy), dt) = (middle(&item.at.rect), speed_of(&item.track), t - item.seen);
+            let reach = 24.0 + item.at.rect.w.max(item.at.rect.h) as f64 + vx.hypot(vy) * dt * 0.5 + 900.0 * dt.min(0.05);
+            for (j, f) in free.iter().enumerate() {
+                let Some(f) = f else { continue };
+                let (a, b) = middle(&f.rect);
+                let off = (a - x - vx * dt).hypot(b - y - vy * dt);
+                if off <= reach && f.n * 4 >= item.at.n && item.at.n * 4 >= f.n {
+                    pairs.push((off, i, j));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, i, j) in pairs {
+            let item = &mut self.all[i];
+            if item.seen < t {
+                if let Some(f) = free[j].take() {
+                    (item.at, item.seen) = (f, t);
+                    on_track(&mut item.track, t, &f.rect);
+                    let (x, y) = middle(&f.rect);
+                    if !item.moved && (x - item.from.0).hypot(y - item.from.1) > 8.0 {
+                        item.moved = true;
+                        self.count.came += 1;
+                    }
+                }
+            }
+        }
+        for f in free.into_iter().flatten() {
+            let mut track = Track::new();
+            on_track(&mut track, t, &f.rect);
+            self.all.push(Item { at: f, seen: t, track, from: middle(&f.rect), moved: false });
+        }
+        // One may flicker for a picture or two.
+        let (stay, gone) = std::mem::take(&mut self.all).into_iter().partition(|i| t - i.seen < FLICKER);
+        self.all = stay;
+        gone
+    }
+}
+
+/// So long one of several may be out of sight and still be the same.
+const FLICKER: f64 = 0.1;
 
 struct World {
     now: Picture,
@@ -77,6 +181,8 @@ struct World {
     log: Vec<String>,
     news: Vec<(f64, String)>,
     end: Option<(bool, String)>,
+    /// What was heard since the picture before; none: nobody listens.
+    sounds: Option<Vec<Sound>>,
 }
 
 /// An order the hands can follow.
@@ -123,6 +229,7 @@ const PRELUDE: &str = r#"
   G.click = (x, y) => ask("click", ...spot(x, y));
   G.move = (x, y) => ask("move", ...spot(x, y));
   G.moveBy = (x, y) => ask("moveBy", x, y);
+  G.heard = (what) => ask("heard", what === undefined ? null : what);
   G.log = (...a) => ask("log", a.map(show).join(" "));
   G.console = { log: G.log };
   G.tell = (...a) => ask("tell", a.map(show).join(" "));
@@ -151,7 +258,64 @@ const PRELUDE: &str = r#"
     if (d < 0) { release(more); hold(less); } else { release(less); hold(more); }
     return false;
   };
-  G.__make = (names, code) => { const f = new Function("t", ...names, code); G.__step = (t, things) => { f(t, ...JSON.parse(things)); }; };
+  // Which of several things come to where `me` is, and when: from the time
+  // they touch its line until they have left it.
+  let quick = 0, every = 0.03, before = null;
+  G.gather = (me, good, bad, less, more) => {
+    if (!me) { release(less); release(more); return null; }
+    const up = upright(less) || upright(more);
+    const [x, y, vx, vy, w, h] = up ? ["y", "x", "vy", "vx", "h", "w"] : ["x", "y", "vx", "vy", "w", "h"];
+    quick = Math.max(quick, Math.min(Math.abs(me[vx]), 3000));
+    const pace = quick > 60 ? quick : 300;
+    const list = (v) => [].concat(v || []).filter(Boolean);
+    const all = [...list(good), ...list(bad)];
+    const known = all.map((i) => i[vy]).filter((v) => Math.abs(v) > 15);
+    const usual = known.length ? known.reduce((a, b) => a + b) / known.length : 0;
+    const coming = (v) => list(v).map((it) => {
+      // One that came just now goes like the others.
+      const s = it.age !== undefined && it.age < 0.05 ? usual : it[vy];
+      if (Math.abs(s) < 15) return null;
+      const d = me[y] - it[y], half = Math.sign(s) * (me[h] + it[h]) / 2;
+      const from = (d - half) / s, to = (d + half) / s;
+      return { it, from: Math.max(0, from), to, at: it[x] + it[vx] * Math.max(0, from), reach: (me[w] + it[w]) / 2 };
+    }).filter((c) => c && c.to > 0).sort((a, b) => a.from - b.from);
+    const wanted = coming(good), shun = coming(bad);
+    // Where it is by the time a key takes effect.
+    const now = me[x] + me[vx] * (0.03 + every / 2);
+    const time = (a, b) => Math.abs(a - b) / pace;
+    const free = (c, p) => Math.abs(p - c.at) > c.reach + 5;
+    let goal = null, target = null, then = 0;
+    for (const g of wanted) {
+      const need = Math.max(0, Math.abs(g.at - now) - g.reach * 0.7) / pace;
+      if (need > g.to) continue;
+      // Something bad comes to the same place before it, and there is no time
+      // to step aside and back: the next one, then.
+      const b = shun.find((b) => b.from < g.to && !free(b, g.at));
+      if (b && b.to > g.from && Math.abs(g.at - b.at) < b.reach * 0.6) continue;
+      goal = g.at; target = g.it; then = g.to; break;
+    }
+    if (goal === null) goal = now;
+    for (const b of shun) {
+      const inside = !free(b, now), across = (now - b.at) * (goal - b.at) < 0;
+      if (free(b, goal) && !inside && !across) continue;
+      const leave = b.reach + 6 + pace * every, side = goal >= b.at ? 1 : -1;
+      // Through before it is there, or wait on this side until it is past.
+      const beyond = b.at + side * leave;
+      // What is wanted is there first, and there is time to leave after it.
+      if (target && !across && then + time(goal, beyond) + 0.08 < b.from) continue;
+      if (time(now, beyond) + 0.08 < b.from) {
+        if (free(b, goal) || b.from > 1.2) continue;
+        goal = beyond; break;
+      }
+      const here = now >= b.at ? 1 : -1;
+      goal = b.at + here * leave; break;
+    }
+    const slack = Math.max(3, me[w] / 16, pace * every / 2);
+    within(now, goal - slack, goal + slack, less, more);
+    return target;
+  };
+  G.__kept = () => JSON.stringify(G.state);
+  G.__make = (names, code) => { const f = new Function("t", ...names, code); G.__step = (t, things) => { if (before !== null) every = every * 0.8 + Math.min(0.1, Math.max(0.005, t - before)) * 0.2; before = t; f(t, ...JSON.parse(things)); }; };
   G.__set = (o) => { Object.assign(G.state, JSON.parse(o)); };
 })();
 "#;
@@ -172,7 +336,7 @@ pub fn place(v: &Value) -> Option<Rect> {
 
 /// A name the lines can use, and no word they already have.
 fn is_name(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !s.starts_with(|c: char| c.is_ascii_digit()) && !["t", "state", "find", "color", "hold", "press", "click", "move", "stop", "done", "log", "tell", "follow", "away", "within", "ahead"].contains(&s)
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !s.starts_with(|c: char| c.is_ascii_digit()) && !["t", "state", "find", "color", "hold", "press", "click", "move", "stop", "done", "log", "tell", "follow", "away", "within", "ahead", "gather", "heard"].contains(&s)
 }
 
 fn look(v: &Value, base: &Picture, near: u8) -> Result<Look> {
@@ -184,7 +348,10 @@ fn look(v: &Value, base: &Picture, near: u8) -> Result<Look> {
         return Ok(Look::Piece(part));
     }
     let text = v.as_str().unwrap_or("");
-    let c = eyes::color(text).ok_or_else(|| format!("{v} is no color like \"#ff8000\" and no place [x,y,w,h] in the picture"))?;
+    if let Some(word) = eyes::named(text) {
+        return Ok(Look::Word(word));
+    }
+    let c = eyes::color(text).ok_or_else(|| format!("{v} is no color like \"orange\" or \"#ff8000\" and no place [x,y,w,h] in the picture"))?;
     Ok(Look::Color(Range::near(c, near)))
 }
 
@@ -192,8 +359,21 @@ fn look(v: &Value, base: &Picture, near: u8) -> Result<Look> {
 fn search(p: &Picture, look: &Look, area: Rect, least: usize, gap: i32) -> Vec<Found> {
     match look {
         Look::Color(c) => eyes::find(p, *c, area, gap, least),
+        Look::Word(is) => eyes::find_by(p, *is, area, gap, least),
         Look::Piece(t) => eyes::alike(p, t, area, 0.9).into_iter().map(|(rect, _)| Found { rect, n: rect.area() as usize }).collect(),
     }
+}
+
+/// The color in the middle of what was found by its color.
+fn middle_color(p: &Picture, look: &Look, f: &Found) -> Option<[u8; 3]> {
+    let (x, y) = f.rect.center();
+    let fits = |c: &[u8]| match look {
+        Look::Color(r) => r.holds(c),
+        Look::Word(is) => is(c),
+        Look::Piece(_) => false,
+    };
+    let at = (y as usize * p.w as usize + x as usize) * 3;
+    p.rgb.get(at..at + 3).filter(|c| fits(c)).map(|c| [c[0], c[1], c[2]])
 }
 
 fn tenth(v: f64) -> f64 {
@@ -209,7 +389,17 @@ impl World {
     /// Find every named thing in a new picture: near where it was, else
     /// anywhere.
     fn see(&mut self) {
-        for n in &mut self.named {
+        let mut gone: Vec<(usize, Item)> = Vec::new();
+        for (i, n) in self.named.iter_mut().enumerate() {
+            if n.many {
+                let found = search(&self.now, &n.look, self.region, 12, 2);
+                if let Some(f) = found.first() {
+                    n.seen = Some(self.t);
+                    n.color = n.color.or_else(|| middle_color(&self.now, &n.look, f));
+                }
+                gone.extend(n.follow(found, self.t).into_iter().map(|g| (i, g)));
+                continue;
+            }
             let near = n.at.as_ref().and_then(|f| {
                 let (dx, dy) = ((f.rect.w * 2).max(48), (f.rect.h * 2).max(48));
                 let area = Rect::new(f.rect.x - dx, f.rect.y - dy, f.rect.w + dx * 2, f.rect.h + dy * 2).meet(&self.region);
@@ -228,13 +418,27 @@ impl World {
                 if n.track.back().is_some_and(|b| (b.1 - at.1).abs().max((b.2 - at.2).abs()) > 0.4 * self.region.w.max(self.region.h) as f64) {
                     n.track.clear();
                 }
-                n.track.push_back(at);
-                while n.track.len() > 2 && at.0 - n.track[1].0 > 0.1 {
-                    n.track.pop_front();
-                }
+                on_track(&mut n.track, self.t, &f.rect);
                 n.seen = Some(self.t);
+                n.color = n.color.or_else(|| middle_color(&self.now, &n.look, f));
             } else {
                 n.track.clear();
+            }
+        }
+        // Gone where one of the others is, or anywhere else: what that means
+        // is the model's to say.
+        for (i, g) in gone {
+            let (vx, vy) = speed_of(&g.track);
+            // As far as it came while it was not seen.
+            let dt = (self.t - g.seen).min(0.06);
+            let r = g.at.rect;
+            let went = r.join(&Rect::new(r.x + (vx * dt) as i32, r.y + (vy * dt) as i32, r.w, r.h));
+            let with = self.named.iter().filter(|n| !n.many).find(|n| n.at.is_some_and(|f| !Rect::new(f.rect.x - 2, f.rect.y - 2, f.rect.w + 4, f.rect.h + 4).meet(&went).empty())).map(|n| n.name.clone());
+            let count = &mut self.named[i].count;
+            match with.filter(|_| g.moved) {
+                Some(name) => *count.met.entry(name).or_default() += 1,
+                None if g.moved => (count.lost, count.last) = (count.lost + 1, r.center()),
+                None => {}
             }
         }
     }
@@ -313,6 +517,16 @@ impl World {
                 self.wants.push(Do::MoveBy(num(0)?, num(1)?));
                 nil
             }
+            "heard" => {
+                let Some(sounds) = &self.sounds else {
+                    return Err("nothing is listened to: send listen with \"on\":true and the program first, then heard(\"beep\") tells of it".into());
+                };
+                let want = arg(0).as_str().unwrap_or("").trim().trim_end_matches('s').to_lowercase();
+                match sounds.iter().find(|s| want.is_empty() || want == "sound" || s.what == want) {
+                    Some(s) => json!({"what": s.what, "hz": s.hz, "ago": s.at.elapsed().as_secs_f64()}),
+                    None => nil,
+                }
+            }
             "log" | "tell" => {
                 let line = crate::view::cap(arg(0).as_str().unwrap_or(""), 300);
                 if name == "tell" {
@@ -335,17 +549,18 @@ impl World {
 }
 
 impl Order {
-    /// Read an order given on what the model saw in `base`.
-    pub fn new(v: &Value, base: &Picture) -> Result<Order> {
+    /// Read an order given on what the model saw in `base`, for the place of
+    /// it where the window is.
+    pub fn new(v: &Value, base: &Picture, window: Rect) -> Result<Order> {
         let code = v.get("code").and_then(Value::as_str).filter(|c| !c.trim().is_empty()).ok_or("an order needs code: a few lines that run for every new picture, for example follow(paddle, ball, \"left\", \"right\")")?;
-        let things = v.get("see").and_then(Value::as_object).filter(|o| !o.is_empty()).ok_or("an order names what it acts on: \"see\":{\"ball\":\"#ff0000\",\"paddle\":[300,380,80,12]}, each by its color or by its place in the picture you have. \"name?\" may be missing at times")?;
+        let things = v.get("see").and_then(Value::as_object).filter(|o| !o.is_empty()).ok_or("an order names what it acts on: \"see\":{\"ball\":\"red\",\"paddle\":[300,380,80,12]}, each by its color or by its place in the picture you have. \"name?\" may be missing at times, \"name*\" is a list of all of that kind")?;
         let mut named = Vec::new();
         for (name, how) in things {
-            let bare = name.trim_end_matches('?');
+            let bare = name.trim_end_matches(['?', '*']);
             if !is_name(bare) {
                 return Err(format!("\"{name}\" cannot be a name here: use one plain word that is not used already"));
             }
-            named.push(Named { name: bare.into(), look: look(how, base, 28)?, must: bare == name, at: None, seen: None, track: VecDeque::new() });
+            named.push(Named { name: bare.into(), look: look(how, base, 28)?, must: bare == name, many: name.ends_with('*'), all: Vec::new(), count: Count::default(), at: None, seen: None, color: None, track: VecDeque::new() });
         }
         let keys = match v.get("keys") {
             Some(Value::Array(a)) => a.iter().map(|k| crate::keys::key(k.as_str().unwrap_or(""))).collect::<Result<Vec<_>>>()?,
@@ -357,8 +572,8 @@ impl Order {
             return Err("an order names what it may use: \"keys\":[\"left\",\"right\"], or \"clicks\":true, or both".into());
         }
         let region = match v.get("region").filter(|r| !r.is_null()) {
-            Some(r) => place(r).map(|r| r.meet(&whole(base))).filter(|r| !r.empty()).ok_or("region is [x,y,w,h] in the picture you have")?,
-            None => whole(base),
+            Some(r) => place(r).map(|r| r.meet(&window)).filter(|r| !r.empty()).ok_or("region is [x,y,w,h] in the picture you have")?,
+            None => window,
         };
         let names: Vec<String> = named.iter().map(|n| n.name.clone()).collect();
         let world = Rc::new(RefCell::new(World {
@@ -375,6 +590,7 @@ impl Order {
             log: Vec::new(),
             news: Vec::new(),
             end: None,
+            sounds: None,
         }));
         let bad = |e: rquickjs::Error| format!("could not start the order: {e}");
         let runtime = Runtime::new().map_err(bad)?;
@@ -414,6 +630,39 @@ impl Order {
         })
     }
 
+    /// Take over from the order before, while it runs: the keys in `held` are
+    /// down already, and what the lines kept stays. If both speak of the `same`
+    /// pixels, what has the same name goes on as it was, with its count.
+    pub fn takes_over(&self, old: &Order, held: &[String], same: bool) -> Result<()> {
+        let kept = old.context.with(|ctx| -> Result<String> {
+            let kept: Function = ctx.globals().get("__kept").map_err(|e| e.to_string())?;
+            kept.call::<_, String>(()).catch(&ctx).map_err(|e| e.to_string())
+        });
+        if let Some(kept) = kept.ok().and_then(|k| serde_json::from_str::<Value>(&k).ok()).filter(Value::is_object) {
+            self.set(&kept)?;
+        }
+        let (mut new, mut old) = (self.world.borrow_mut(), old.world.borrow_mut());
+        new.held = held.to_vec();
+        for n in new.named.iter_mut().filter(|_| same) {
+            if let Some(o) = old.named.iter_mut().find(|o| o.name == n.name && o.many == n.many) {
+                (n.all, n.count, n.track) = (std::mem::take(&mut o.all), std::mem::take(&mut o.count), std::mem::take(&mut o.track));
+                (n.at, n.seen, n.color) = (o.at, o.seen, o.color);
+            }
+        }
+        Ok(())
+    }
+
+    /// It still waits for something to come up that it needs, or for all of it.
+    pub fn awaits(&self) -> bool {
+        let w = self.world.borrow();
+        w.named.iter().any(|n| n.must && n.seen.is_none()) || w.named.iter().all(|n| n.seen.is_none())
+    }
+
+    /// What was heard since the last picture; none: nobody listens.
+    pub fn hears(&self, sounds: Option<Vec<Sound>>) {
+        self.world.borrow_mut().sounds = sounds;
+    }
+
     /// Look at a new picture, `t` seconds after the beginning, and say what to
     /// do now.
     pub fn step(&self, picture: Picture, t: f64) -> Came {
@@ -424,12 +673,18 @@ impl Order {
             w.t = t;
             w.was = std::mem::replace(&mut w.now, picture);
             w.see();
-            let gone = w.named.iter().find(|n| n.must && n.at.is_none() && t - n.seen.unwrap_or(0.0) > GONE).map(|n| format!("{} is not to be seen{}", n.name, n.seen.map_or(String::new(), |s| format!(" since {s:.1} s"))));
+            let gone = w.named.iter().find(|n| n.must && !n.many && n.at.is_none() && n.seen.is_some_and(|s| t - s > GONE)).map(|n| format!("{} is not to be seen since {:.1} s", n.name, n.seen.unwrap_or(0.0)));
             if let Some(gone) = gone {
                 came.end = Some((false, gone));
                 return came;
             }
-            Value::Array(w.named.iter().map(|n| n.at.as_ref().map_or(Value::Null, |f| thing(f, n.speed()))).collect()).to_string()
+            let one = |n: &Named| n.at.as_ref().map_or(Value::Null, |f| thing(f, n.speed()));
+            let each = |i: &Item| {
+                let mut v = thing(&i.at, speed_of(&i.track));
+                v["age"] = json!(i.track.front().zip(i.track.back()).map_or(0.0, |(a, b)| b.0 - a.0));
+                v
+            };
+            Value::Array(w.named.iter().map(|n| if n.many { n.all.iter().filter(|i| i.seen == t).map(each).collect() } else { one(n) }).collect()).to_string()
         };
         came.saw = began.elapsed().as_secs_f64() * 1_000.0;
         let began = Instant::now();
@@ -461,20 +716,43 @@ impl Order {
         self.world.borrow().keys.clone()
     }
 
-    /// What the named things are doing, in words.
+    /// What the named things are doing, in words, and what became of them.
     pub fn seen(&self) -> String {
         let w = self.world.borrow();
+        let way = |v: f64, less: &str, more: &str| if v.abs() < 8.0 { String::new() } else { format!(" {} {:.0}/s", if v < 0.0 { less } else { more }, v.abs()) };
+        let place = |f: &Found, (vx, vy): (f64, f64)| {
+            let (x, y) = f.rect.center();
+            format!("at {x}, {y} ({}x{}){}{}", f.rect.w, f.rect.h, way(vx, "left", "right"), way(vy, "up", "down"))
+        };
+        let called = |n: &Named| n.color.map_or(n.name.clone(), |[r, g, b]| format!("{} (#{r:02x}{g:02x}{b:02x})", n.name));
+        let many = |n: &Named| {
+            let c = &n.count;
+            let mut out = format!("{}: ", called(n));
+            let here: Vec<String> = n.all.iter().filter(|i| i.moved).take(4).map(|i| place(&i.at, speed_of(&i.track))).collect();
+            if !here.is_empty() {
+                out.push_str(&here.join(" and "));
+            } else if n.all.is_empty() {
+                out.push_str("none in sight");
+            } else {
+                out.push_str(&format!("{} in sight, none that moves", n.all.len()));
+            }
+            if c.came > 0 {
+                let met: String = c.met.iter().map(|(name, k)| format!(", {k} went at {name}")).collect();
+                let lost = if c.lost > 0 { format!(", {} elsewhere (the last at {}, {})", c.lost, c.last.0, c.last.1) } else { String::new() };
+                out.push_str(&format!("; so far {} came{met}{lost}", c.came));
+            } else if n.seen.is_none() {
+                out.push_str(" so far: if some are there, their color is another");
+            }
+            out
+        };
         let all: Vec<String> = w
             .named
             .iter()
             .map(|n| match &n.at {
+                _ if n.many => many(n),
+                None if n.seen.is_none() => format!("{} not in sight so far", n.name),
                 None => format!("{} not in sight", n.name),
-                Some(f) => {
-                    let (x, y) = f.rect.center();
-                    let (vx, vy) = n.speed();
-                    let way = |v: f64, less: &str, more: &str| if v.abs() < 8.0 { String::new() } else { format!(" {} {:.0}/s", if v < 0.0 { less } else { more }, v.abs()) };
-                    format!("{} at {x}, {y} ({}x{}){}{}", n.name, f.rect.w, f.rect.h, way(vx, "left", "right"), way(vy, "up", "down"))
-                }
+                Some(f) => format!("{} {}", called(n), place(f, n.speed())),
             })
             .collect();
         all.join("; ")
@@ -482,7 +760,7 @@ impl Order {
 
     /// Where the named things are, to be marked in a picture.
     pub fn places(&self) -> Vec<Rect> {
-        self.world.borrow().named.iter().filter_map(|n| n.at.as_ref().map(|f| f.rect)).collect()
+        self.world.borrow().named.iter().flat_map(|n| n.at.iter().map(|f| f.rect).chain(n.all.iter().filter(|i| i.moved).map(|i| i.at.rect))).collect()
     }
 
     /// The lines logged since the last time.
@@ -530,7 +808,7 @@ mod tests {
         for (k, x) in extra.as_object().unwrap() {
             v[k.as_str()] = x.clone();
         }
-        Order::new(&v, &game(300, 100))
+        Order::new(&v, &game(300, 100), Rect::new(0, 0, 400, 300))
     }
 
     #[test]
@@ -540,7 +818,7 @@ mod tests {
         assert_eq!((c.wants, c.end), (vec![Do::Hold("right".into())], None));
         // Nothing new to do while it is on its way.
         assert!(o.step(game(302, 180), 0.1).wants.is_empty());
-        assert!(o.seen().contains("ball at 307, 105") && o.seen().contains("paddle at 210, 284") && o.seen().contains("right 800/s"), "{}", o.seen());
+        assert!(o.seen().contains("ball (#ff0000) at 307, 105") && o.seen().contains("paddle at 210, 284") && o.seen().contains("right 800/s"), "{}", o.seen());
         assert_eq!(o.step(game(300, 275), 0.2).wants, [Do::Let("right".into())]);
         assert_eq!(o.step(game(100, 275), 0.3).wants, [Do::Hold("left".into())]);
     }
@@ -572,9 +850,81 @@ mod tests {
         fails(json!({"code": "click(ball)", "clicks": true, "region": [0, 200, 400, 100], "see": {"ball?": "#ff0000"}}), "needs numbers");
         fails(json!({"code": "click(5, 5)", "clicks": true, "region": [0, 200, 400, 100], "see": {"ball?": "#ff0000"}}), "outside the place");
         fails(json!({"code": "for (;;) {}"}), "took more than");
-        for (extra, says) in [(json!({"code": "if ("}), "cannot be read"), (json!({"see": {}}), "names what it acts on"), (json!({"keys": []}), "names what it may use"), (json!({"see": {"ball": "red"}}), "no color"), (json!({"see": {"a b": "#fff"}}), "cannot be a name")] {
+        for (extra, says) in [(json!({"code": "if ("}), "cannot be read"), (json!({"see": {}}), "names what it acts on"), (json!({"keys": []}), "names what it may use"), (json!({"see": {"ball": "nice"}}), "no color"), (json!({"see": {"a b": "#fff"}}), "cannot be a name")] {
             assert!(order(extra).err().is_some_and(|e| e.contains(says)), "{says}");
         }
+    }
+
+    /// Fish of one color, stones of another, a basket below.
+    fn falls(fish: &[(i32, i32)], stones: &[(i32, i32)], basket: i32) -> Picture {
+        let mut p = Picture::new(400, 300);
+        fish.iter().for_each(|f| paint(&mut p, Rect::new(f.0, f.1, 10, 10), [255, 140, 26]));
+        stones.iter().for_each(|f| paint(&mut p, Rect::new(f.0, f.1, 10, 10), [136, 136, 153]));
+        paint(&mut p, Rect::new(basket, 280, 60, 8), [0, 200, 0]);
+        p
+    }
+
+    fn catches(code: &str) -> Order {
+        order(json!({"see": {"basket": "green", "fish*": "orange", "stone*": "grey"}, "code": code})).unwrap()
+    }
+
+    #[test]
+    fn several_of_a_kind_are_followed_and_counted() {
+        let o = catches("log(fish.length, stone.length)");
+        assert!(o.awaits() && o.step(falls(&[], &[], 170), 0.0).end.is_none() && !o.awaits());
+        assert!(o.seen().contains("fish: none in sight so far"), "{}", o.seen());
+        for i in 1..30 {
+            let y = 100 + i * 10;
+            // One ends in the basket, one below it, side by side.
+            let fish: Vec<(i32, i32)> = [(195, 270), (20, 290)].into_iter().filter(|f| y <= f.1).map(|f| (f.0, y)).collect();
+            let c = o.step(falls(&fish, &[], 170), i as f64 * 0.05);
+            assert!(c.end.is_none(), "{c:?}");
+            if i == 8 {
+                assert!(o.seen().contains("fish (#ff8c1a): at 200, 185 (10x10) down 200/s and at 25, 185") || o.seen().contains("fish (#ff8c1a): at 25, 185 (10x10) down 200/s and at 200, 185"), "{}", o.seen());
+            }
+        }
+        let said = o.seen();
+        assert!(said.contains("so far 2 came, 1 went at basket, 1 elsewhere (the last at 25, ") && said.contains("stone: none in sight so far"), "{said}");
+    }
+
+    #[test]
+    fn the_good_is_met_and_the_bad_is_not() {
+        let wants = |fish: &[(i32, i32)], stones: &[(i32, i32)]| {
+            let o = catches("gather(basket, fish, stone, 'left', 'right')");
+            let falling = |all: &[(i32, i32)], i: i32| all.iter().map(|f| (f.0, f.1 + i * 8)).collect::<Vec<_>>();
+            (0..4).flat_map(|i| o.step(falls(&falling(fish, i), &falling(stones, i), 100), i as f64 * 0.04).wants).collect::<Vec<_>>()
+        };
+        let hold = |k: &str| Do::Hold(k.into());
+        assert_eq!(wants(&[(300, 100)], &[]), [hold("right")]);
+        assert_eq!(wants(&[(5, 150), (300, 40)], &[]), [hold("left")], "the one that is there first");
+        assert!(wants(&[(125, 150)], &[]).is_empty(), "it comes by itself");
+        assert_eq!(wants(&[], &[(140, 200)]), [hold("left")], "out of its way");
+        assert!(wants(&[], &[(300, 150)]).is_empty());
+    }
+
+    #[test]
+    fn the_next_order_goes_on_where_the_last_one_was() {
+        let old = catches("hold('right'); state.n = (state.n || 0) + 1");
+        for i in 0..5 {
+            old.step(falls(&[(200, 100 + i * 10)], &[], 170), i as f64 * 0.05);
+        }
+        let new = catches("hold('right'); log('n', state.n)");
+        new.takes_over(&old, &["right".into()], true).unwrap();
+        let c = new.step(falls(&[(200, 150)], &[], 170), 0.25);
+        assert!(c.wants.is_empty() && c.end.is_none(), "{c:?}");
+        assert!(new.log()[0].ends_with("n 5"));
+        assert!(new.seen().contains("so far 1 came") && new.seen().contains("down 200/s"), "it is not counted twice: {}", new.seen());
+    }
+
+    #[test]
+    fn a_sound_is_heard_once() {
+        let o = order(json!({"code": "const b = heard('beep'); if (b) done(b.what + ' ' + b.hz)"})).unwrap();
+        o.hears(Some(Vec::new()));
+        assert!(o.step(game(300, 100), 0.0).end.is_none());
+        o.hears(Some(vec![Sound { what: "start".into(), hz: None, at: Instant::now() }, Sound { what: "beep".into(), hz: Some(880.0), at: Instant::now() }]));
+        assert_eq!(o.step(game(300, 100), 0.1).end, Some((true, "beep 880".into())));
+        let o = order(json!({"code": "heard('beep')"})).unwrap();
+        assert!(o.step(game(300, 100), 0.0).end.is_some_and(|(m, why)| !m && why.contains("nothing is listened to")));
     }
 
     #[test]

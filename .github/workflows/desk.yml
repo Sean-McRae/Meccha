@@ -103,6 +103,14 @@ jobs:
         with:
           name: pointer-windows
           path: ${{ runner.temp }}/pointer
+      - name: A game that does not wait
+        if: ${{ !cancelled() }}
+        # On trial: what it finds is told, and does not decide the run yet.
+        continue-on-error: true
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: cargo test --locked -p meccha-desk --test catch -- --nocapture --test-threads=1
       # What reaches Windows from inside WSL without Meccha for Windows.
       - name: A real window through the PowerShell helper
         if: ${{ !cancelled() }}
@@ -254,3 +262,8 @@ jobs:
         with:
           name: pointer-linux
           path: ${{ runner.temp }}/pointer
+      - name: A game that does not wait
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test catch -- --nocapture

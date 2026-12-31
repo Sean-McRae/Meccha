@@ -4876,8 +4876,19 @@ command to run; never ask for secrets in chat.
   never a player of its own: it names its things, keys and place, runs a few
   lines of script in QuickJS for every new picture (`order.rs`, no files, no
   network), and ends when a thing is gone, another screen comes up, its acts
-  have no effect or the model has not looked for a few seconds. `watch` shows
+  have no effect or the model has not looked for `seconds` (30). `watch` shows
   a stretch of time as one sheet of pictures.
+- A game does not wait for a model that thinks, so the way to an order is
+  short. An act or a look after which something moves is answered with what
+  moves (`moves.rs`: a few pictures over some 200 ms; color, size, place and
+  speed of each thing, and what stands still), and the answer after that says
+  how much time went by. `start` begins the game once the order stands, and
+  what is named may come up later. The next order takes over while the hands
+  go on: keys both may hold stay held, `state`, time and counts go on. The
+  answer says what came of each kind of thing (`fish: 12 came, 11 went at
+  basket`), never what that is worth. `gather` meets what the model calls good
+  and keeps clear of what it calls bad. While `listen` is on, `heard("beep")`
+  is known to an order at the next picture.
 - What the screen says marks the session as a web page does.
 
 ### ContextStatus and Handoff (`src/tools/context_tools.rs`)

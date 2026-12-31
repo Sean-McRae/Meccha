@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><title>Desk catch</title>
+<style>body{margin:0;overflow:hidden;background:#0d2030;color:#fff;font:16px sans-serif;text-align:center}p{margin:4px}canvas{background:#123;display:block;margin:8px auto}</style>
+<p>Catch the orange fish with the basket. Left and right arrow keys move it. Do not catch the grey stones.</p>
+<button id="go">Start</button> <b id="said">0 caught, 0 missed, 0 stones</b><canvas id="c" width="600" height="420"></canvas>
+<script>
+// Drawn by itself: nothing in it has a name for others. The title says how it
+// ended, for the test alone.
+let x = 300, v = 0, all = [], began = 0, last = 0, n = 0, seed = 7;
+const r = { caught: 0, missed: 0, stones: 0 };
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const c = document.getElementById("c").getContext("2d"), go = document.getElementById("go"), said = document.getElementById("said");
+onkeydown = (e) => { if (e.key === "ArrowLeft") v = -1; if (e.key === "ArrowRight") v = 1; };
+onkeyup = (e) => { if (e.key === (v < 0 ? "ArrowLeft" : "ArrowRight")) v = 0; };
+go.onclick = () => { go.disabled = true; began = last = performance.now(); loop(began); };
+function draw() {
+  c.clearRect(0, 0, 600, 420);
+  for (const f of all) { c.fillStyle = f.stone ? "#889" : "#ff8c1a"; c.beginPath(); c.arc(f.x, f.y, 12, 0, 7); c.fill(); }
+  c.fillStyle = "#19c8b0"; c.fillRect(x - 40, 392, 80, 14);
+}
+function loop(t) {
+  const d = Math.min(50, Math.max(0, t - last)) / 1000;
+  last = t;
+  x = Math.max(40, Math.min(560, x + v * 420 * d));
+  if (t - began > n * 1500 && n < 40) { all.push({ x: 40 + rnd() * 520, y: -10, stone: rnd() < 0.25 }); n++; }
+  all = all.filter((f) => {
+    f.y += 170 * d;
+    if (f.y > 385 && f.y < 405 && Math.abs(f.x - x) < 46) { r[f.stone ? "stones" : "caught"]++; return false; }
+    if (f.y > 420) { if (!f.stone) r.missed++; return false; }
+    return true;
+  });
+  draw();
+  said.textContent = `${r.caught} caught, ${r.missed} missed, ${r.stones} stones`;
+  if (n >= 40 && !all.length) { document.title = `Desk catch over ${r.caught} ${r.missed} ${r.stones}`; said.textContent += " - The game is over"; return; }
+  requestAnimationFrame(loop);
+}
+draw();
+</script>
