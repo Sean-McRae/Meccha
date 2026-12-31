@@ -2163,12 +2163,14 @@ mod tests {
         mission.facts[79].source = "https://books.test/list".into();
         mission.next_steps = (1..=20).map(|i| format!("step {i}")).collect();
         let todos = (0..40).map(|i| json!({"content": format!("todo {i}."), "status": if i >= 37 { "pending" } else { "completed" }})).collect();
+        // Next steps stand there only where no todo is open.
+        let steps = SessionState { mission: Some(mission.clone()), ..Default::default() }.prompt_block();
+        assert!(steps.contains("- step 16\n") && steps.contains("+4 more in the saved ledger"), "{steps}");
         let block = SessionState { mission: Some(mission), todos, ..Default::default() }.prompt_block();
         assert!(block.chars().count() <= 16_500, "{}", block.len());
         assert!(block.contains("F80 [inferred") && block.contains("from https://books.test/list") && !block.contains("Month 1 is"), "{block}");
         let facts = block.matches("- F").count();
         assert!(facts >= 20 && block.contains(&format!("{} earlier facts are not shown here", 80 - facts)), "{facts}: {block}");
-        assert!(block.contains("+4 more in the saved ledger"), "{block}");
         assert!((37..40).all(|i| block.contains(&format!("todo {i}."))) && block.contains("16 more not shown here: 0 open, 16 done"), "{block}");
     }
 

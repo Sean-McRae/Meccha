@@ -227,7 +227,7 @@ mod tests {
         assert!(text.contains("- W1 `Bash(command=\"make fast\")` failed: cc: error: no such option -O9 · call:t1"), "{text}");
         assert_eq!(text.matches("not one of them").count(), 1);
         // Said again in other words, it is still one.
-        message = compact(Some(&message), Vec::new(), "**Tried and failed:**\n1. Tried caching the table of the parser; failed because the grammar changes at run time", 10_000);
+        message = compact(Some(&message), Vec::new(), "Goal: faster.\n\n**Tried and failed:**\n1. Tried caching the table of the parser; failed because the grammar changes at run time", 10_000);
         assert_eq!(message.text().matches("grammar changes").count(), 1);
         // One was seen to work, the other is said to.
         message = compact(Some(&message), call("t3", "make fast", None), "Done.\n## Tried and failed\n- works after all: W2", 10_000);
