@@ -429,7 +429,7 @@ async fn choose_voice(color: bool) -> Result<()> {
     let mut rows: Vec<(String, String)> = natural::VOICES.iter().map(|v| (v.name.to_string(), format!("{}, {}", if v.woman { "woman" } else { "man" }, v.accent))).collect();
     rows.push(("This computer's own voice".to_string(), "Needs nothing, and speaks every other language in any case".to_string()));
     let at = natural::VOICES.iter().position(|v| Some(v.name) == current).unwrap_or(rows.len() - 1);
-    let Picked::Chosen(index) = pick_with("Voice", Some("Who speaks English for Meccha?"), &rows, Some(at), color) else { return Ok(()) };
+    let Picked::Chosen(index) = pick_with("Voice", Some("Who speaks English for Meccha? A voice of Meccha's own takes about 300 MB of memory while it is in use"), &rows, Some(at), color) else { return Ok(()) };
     let name = natural::VOICES.get(index).map_or(SYSTEM, |v| v.name);
     if name == SYSTEM || fetch_voice(color).await {
         dictate::save("speaks_as", json!(name))?;

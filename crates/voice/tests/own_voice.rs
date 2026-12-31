@@ -192,10 +192,33 @@ fn listen(voice: &Voice, folder: &Path) -> ((usize, usize), f64) {
     let heard = hear(&mut ears, said.rate, &said.sound);
     println!("1.4 times as fast: {:?} wrong | {heard}", wrong(TEXTS[2].2[0], &heard));
 
+    // Is a letter swallowed, or not heard?
+    for text in ["It costs $29.99.", "It costs twenty dollars.", "It costs nine dollars.", "That costs a lot.", "He costs us time.", "It lasts two days, and she lists ten names."] {
+        for name in ["Everly", "Maeve", "Zoey"] {
+            let said = say(&mut Chosen::of(name, 1.0), text);
+            println!("{name} says {text:?} | {}", hear(&mut ears, said.rate, &said.sound));
+        }
+    }
+
     // The recognizer writes down a long text over and over meanwhile.
     let long = say(&mut own, TEXTS[9].1);
     let speaks = std::thread::spawn(move || {
         let (mut first, mut slowest) = (Vec::new(), f64::MAX);
+        // Somebody listens to the long one from its first sound on: how long
+        // is it silent where it should go on?
+        for _ in 0..3 {
+            let (mut began, mut given, mut gap) = (None::<Instant>, 0.0, 0f64);
+            for sentence in aloud::sentences(&aloud::markdown::blocks(TEXTS[9].1), Some("en"), false) {
+                own.say(&sentence.say, "en", &mut |rate, sound| {
+                    let late = began.get_or_insert_with(Instant::now).elapsed().as_secs_f64() - given;
+                    gap = gap.max(late);
+                    given += sound.len() as f64 / f64::from(rate) + late.max(0.0);
+                    true
+                })
+                .unwrap();
+            }
+            println!("| a paragraph of {given:.0} s beside the recognizer | longest gap {:.0} ms |", gap * 1000.0);
+        }
         for (_, text, _) in TEXTS.iter().chain(TEXTS) {
             let said = say(&mut own, text);
             first.extend(said.first);

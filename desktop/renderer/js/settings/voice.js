@@ -69,7 +69,7 @@ function ownVoice(ctx) {
     if (!ctx.alive() || !own.known) return;
     if (!who.isConnected) {
       clear(box).append(
-        row({ id: 'speaker', label: 'Voice', detail: 'It speaks English in voice mode, when it reads to you and in recordings. Every other language is spoken by this computer’s own voice.', control: h('div.set-group', who, sample) }),
+        row({ id: 'speaker', label: 'Voice', detail: 'It speaks English in voice mode, when it reads to you and in recordings. Every other language is spoken by this computer’s own voice. While it is in use it takes about 300 MB of memory, and gives it back when nothing was said for a while.', control: h('div.set-group', who, sample) }),
         state, problem,
         row({ label: 'Speed', control: speed })
       );

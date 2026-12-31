@@ -115,6 +115,9 @@ pub fn download() -> Download {
 
 /// The memory (some 270 MB) is given back when nothing was said for so long.
 const KEEP: Duration = Duration::from_secs(5 * 60);
+/// The same where the computer has little memory left for everything else.
+const KEEP_SHORT: Duration = Duration::from_secs(60);
+const LITTLE: u64 = 1_500_000_000;
 
 struct Loaded {
     synth: Synth,
@@ -187,9 +190,11 @@ fn session(speaker: &'static Speaker, folder: &Path) -> Result<Session, VoiceErr
 /// Goes when nothing was said for a while, and the model with it.
 fn unload() {
     loop {
-        std::thread::sleep(KEEP / 5);
+        std::thread::sleep(KEEP_SHORT / 2);
+        let little = meccha_sys::machine::memory().is_some_and(|memory| memory.free < LITTLE);
+        let keep = if little { KEEP_SHORT } else { KEEP };
         let mut all = loaded();
-        if all.as_ref().is_none_or(|now| now.used.elapsed() >= KEEP) {
+        if all.as_ref().is_none_or(|now| now.used.elapsed() >= keep) {
             *all = None;
             give_to_system();
             return;

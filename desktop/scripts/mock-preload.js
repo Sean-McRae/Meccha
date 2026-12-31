@@ -76,7 +76,7 @@ let downloading = false; // the speech model, or the voice
 const speaks = {
   voice: 'Everly', speed: 1, language: 'en', downloaded: true, asked: true,
   offer: { name: 'Phonon, with 30 English voices', credit: 'Gradium · Apache 2.0', bytes: 72e6, done: 0, host: 'models.example.com', folder: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\speaker' },
-  voices: [['Everly', 'American', true], ['Maeve', 'Irish', true], ['Rowan', 'British', false]].map(([name, accent, woman]) => ({ name, accent, woman })),
+  voices: [['Everly', 'American', true], ['Maeve', 'British', true], ['Teddy', 'British', false]].map(([name, accent, woman]) => ({ name, accent, woman })),
   ...(scene.speaks || {}),
 };
 let talking = null; // voice mode: { chat, id }
