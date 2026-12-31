@@ -2,6 +2,12 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Computer
+- **A key that you and Meccha hold at the same time stays yours.** Where Meccha uses your own keyboard, letting go of Shift or a letter took it out of your hand too. Now it stays down until you let go, and nothing is pressed while you hold a key yourself.
+- **Nothing stays pressed in a program when Meccha is killed.** A key or a drag handed to one window alone comes up as well now, on Windows and macOS.
+
 ## v0.24.0 (2026-12-31)
 
 ### Desktop
