@@ -95,29 +95,23 @@ fn masked(text: String, secrets: &[String]) -> String {
     secrets.iter().fold(text, |text, secret| text.replace(secret.as_str(), "••••"))
 }
 
-/// What came of a question: whether they stopped the command, and the secret
-/// that was typed.
-struct Answered {
-    stopped: bool,
-    secret: Option<String>,
-}
+/// What is to be typed, and whether it is a secret. `None`: they stop the
+/// command.
+type Answer = Option<(String, Option<String>)>;
 
-/// Put `prompt` to the person and type what they answer.
-async fn ask(ctx: ToolContext, keys: Arc<keyboard::Keyboard>, prompt: String, screen: String, echo: Echo) -> io::Result<Answered> {
-    let stopped = Ok(Answered { stopped: true, secret: None });
+/// Put `prompt` to the person.
+async fn ask(ctx: ToolContext, prompt: String, screen: String, echo: Echo) -> Answer {
     let secret = hidden(echo, &prompt);
-    let (typed, kept) = match type_in(&ctx, "Your command", &prompt, &screen, secret).await {
-        Typed::Stopped | Typed::Closed => return stopped,
-        Typed::Keys(named) if named.iter().any(|key| key == "ctrl+c") => return stopped,
+    Some(match type_in(&ctx, "Your command", &prompt, &screen, secret).await {
+        Typed::Stopped | Typed::Closed => return None,
+        Typed::Keys(named) if named.iter().any(|key| key == "ctrl+c") => return None,
         Typed::Keys(named) => (named.iter().filter_map(|key| encode_key(key, false)).flatten().map(char::from).collect::<String>(), None),
         Typed::Text(text) => {
             let text = text.trim_end_matches(['\r', '\n']).to_string();
             let kept = (secret && keep_secret(&text, echo, &prompt)).then(|| text.clone());
             (format!("{}\r", text.replace("\r\n", "\r").replace('\n', "\r")), kept)
         }
-    };
-    tokio::task::spawn_blocking(move || keys.press(&typed)).await??;
-    Ok(Answered { stopped: false, secret: kept })
+    })
 }
 
 /// Run `command` as they typed it. `None`: they stopped it at a question.
@@ -134,7 +128,7 @@ pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<R
     let mut secrets: Vec<String> = Vec::new();
     // The terminal when something was last typed, and when it last asked.
     let (mut looked, mut at_ask) = (None, 0);
-    let mut open: Option<Pin<Box<dyn Future<Output = io::Result<Answered>> + Send>>> = None;
+    let mut open: Option<Pin<Box<dyn Future<Output = Answer> + Send>>> = None;
     let (mut pause, mut next) = (QUIET, Instant::now() + QUIET);
     // What is still to be told, from which stream, and when.
     let (mut told, mut tell): (Instant, Option<(bool, Instant)>) = (Instant::now(), None);
@@ -152,13 +146,14 @@ pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<R
             // First, so that no answer is lost to output that comes with it.
             answered = async { match open.as_mut() { Some(open) => open.await, None => std::future::pending().await } }, if open.is_some() => {
                 open = None;
-                let answered = answered?;
-                if answered.stopped {
-                    return Ok(None);
-                }
-                secrets.extend(answered.secret);
+                let Some((typed, secret)) = answered else { return Ok(None) };
+                secrets.extend(secret);
                 looked = Some(at_ask);
                 (out.before, err.before) = (out.bytes.len(), err.bytes.len());
+                // Aside: the program may answer before it is all typed. It
+                // fails when the program has ended.
+                let keys = keys.clone();
+                tokio::task::spawn_blocking(move || keys.press(&typed));
                 true
             }
             got = from_out.read_buf(&mut out.bytes), if out.open => {
@@ -188,7 +183,7 @@ pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<R
                 at_ask = look.at;
                 let prompt = if prompt.is_empty() { command.to_string() } else { masked(prompt, &secrets) };
                 let screen = masked(shown(&out, &err), &secrets);
-                open = Some(Box::pin(ask(ctx.clone(), keys.clone(), prompt, screen, look.echo)));
+                open = Some(Box::pin(ask(ctx.clone(), prompt, screen, look.echo)));
             }
             None => {
                 pause = (pause * 2).min(SELDOM);
