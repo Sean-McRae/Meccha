@@ -107,7 +107,7 @@ fn around(a: &[i32; 4], b: &[i32; 4]) -> [i32; 4] {
 /// Where the words are in the picture as it was seen.
 fn by_words(words: &str, shown: Option<&Shown>) -> Result<[f32; 4], String> {
     let Some(shown) = shown.filter(|s| !s.words.is_empty()) else {
-        return Err(format!("what stands where in this picture is not known, so \"{words}\" cannot be found by its words: say its place as [x, y, width, height]"));
+        return Err(format!("what stands where in this picture is not known, so \"{words}\" cannot be found by its words: say its place as [x, y, width, height]. Of a program the words are known once its controls were listed (Computer, action state) before the picture was taken"));
     };
     let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let want = plain(words);
