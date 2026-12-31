@@ -251,7 +251,8 @@ not beside a `dictate`: there is one microphone.
   - What has a warning (it deletes, sends, publishes, leaves the project) needs the
     words that Meccha names: "To allow it, say: push it."
   - It is known that the computer played nothing while they were said. Where it is not (a
-    Mac without the permission to hear what it plays), the screen answers.
+    Mac without the permission to hear what it plays, which gives silence), the
+    screen answers. Known means: the question itself was heard in what it plays.
   A "no" or "stop" that is heard counts from anybody. What cannot be told apart:
   another person in the room, and a loudspeaker of another device. Somebody who
   cannot rule that out answers on the screen.

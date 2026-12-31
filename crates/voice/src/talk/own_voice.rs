@@ -13,40 +13,48 @@ pub const ECHO: Duration = Duration::from_millis(500);
 /// What is played this soon after its own voice is the end of that voice.
 const SAME: Duration = Duration::from_secs(1);
 
-/// Meccha's own voice, as the loudspeaker is given it.
+/// Meccha's own voice, as the loudspeaker is given it: since when, and until
+/// when it may be heard.
 #[derive(Debug, Default)]
-pub struct OwnVoice(Mutex<Option<Instant>>);
+pub struct OwnVoice(Mutex<Option<(Instant, Instant)>>);
 
 impl OwnVoice {
     /// A piece of it goes to the loudspeaker now.
     pub fn sounds(&self) {
-        self.set(Instant::now() + Duration::from_millis(u64::from(AHEAD)) + ECHO);
+        let now = Instant::now();
+        let from = self.last().filter(|(_, until)| now < *until).map_or(now, |(from, _)| from);
+        self.set(from, now + Duration::from_millis(u64::from(AHEAD)) + ECHO);
     }
 
     /// It was silenced: what waited in the system is gone.
     pub fn is_silenced(&self) {
         let soon = Instant::now() + ECHO;
-        if self.until().is_some_and(|until| until > soon) {
-            self.set(soon);
+        if let Some((from, _)) = self.last().filter(|(_, until)| *until > soon) {
+            self.set(from, soon);
         }
     }
 
-    fn set(&self, until: Instant) {
-        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(until);
+    fn set(&self, from: Instant, until: Instant) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some((from, until));
     }
 
-    fn until(&self) -> Option<Instant> {
+    fn last(&self) -> Option<(Instant, Instant)> {
         *self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Whether the microphone may hear it now.
     pub fn is_heard(&self) -> bool {
-        self.until().is_some_and(|until| Instant::now() < until)
+        self.last().is_some_and(|(_, until)| Instant::now() < until)
     }
 
     /// Whether what this computer plays now may be this voice.
     pub(crate) fn is_near(&self) -> bool {
-        self.until().is_some_and(|until| Instant::now() < until + SAME)
+        self.last().is_some_and(|(_, until)| Instant::now() < until + SAME)
+    }
+
+    /// When it began to speak the last time.
+    pub(crate) fn began(&self) -> Option<Instant> {
+        self.last().map(|(from, _)| from)
     }
 }
 

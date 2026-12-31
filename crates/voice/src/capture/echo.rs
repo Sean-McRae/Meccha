@@ -273,6 +273,12 @@ impl Echo {
         }
     }
 
+    /// Whether anything was heard of what is played since then. A system may
+    /// give silence instead of saying that it does not let Meccha hear.
+    pub fn heard_since(&self, then: Instant) -> bool {
+        lock(&self.shared.loud).is_some_and(|loud| loud >= then)
+    }
+
     /// Told once: why what is played stays in.
     pub fn unknown(&self) -> Option<String> {
         lock(&self.shared.unknown).take()

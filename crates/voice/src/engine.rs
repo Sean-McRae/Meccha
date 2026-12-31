@@ -16,7 +16,7 @@ use super::model::{Error, Request, SpeechModel};
 use super::recognizer::Recognizer;
 use super::settings::Settings;
 use super::sound::{level, OneChannel, Resampler, LEVEL};
-use super::talk::own_voice::{Covered, Deaf};
+use super::talk::own_voice::{Covered, Deaf, OwnVoice};
 use super::vad::{Memory, SpeechDetector, FRAME};
 use super::{download, env, server, Backend, Beside, Deafened, DownloadEvent, Event, Listen, Microphone, Notice, NoticeKind, Output, Readiness, Scribe, State, Transcript, Word};
 
@@ -234,6 +234,7 @@ impl<P: Parts> Engine<P> {
         let mut channel = OneChannel::default();
         let mut resampler = Resampler::new(source.rate());
         let mut echo = options.played.map(Echo::new);
+        let mut unknown = false;
         let mut deaf = Deaf::default();
         // Half of it is thrown away, and with a key held it is one thing.
         let mut spoilt = false;
@@ -272,15 +273,23 @@ impl<P: Parts> Engine<P> {
             };
             let new = match &mut echo {
                 Some(echo) => {
-                    if let Some(why) = echo.unknown() {
-                        let message = format!("A film or a call on this computer is heard as well, use a headset ({why})");
+                    // Nothing came of its own voice, long after it.
+                    let silent = |own: &Arc<OwnVoice>| !own.is_near() && own.began().is_some_and(|began| !echo.heard_since(began));
+                    let why = echo.unknown().or_else(|| options.own.as_ref().is_some_and(silent).then(|| "the system gives only silence; on a Mac, allow Meccha to hear the sound under Privacy & Security".into()));
+                    if let Some(why) = why.filter(|_| !std::mem::replace(&mut unknown, true)) {
+                        let message = format!("I cannot tell what this computer plays, and a film could speak for you: allow things with a click, and use a headset ({why})");
                         out.send(Event::Notice(Some(Notice { kind: NoticeKind::LoudspeakerUnknown, message })));
                     }
                     echo.take(new)
                 }
                 None => new,
             };
-            let beside = echo.as_ref().map_or(Beside::Unknown, Echo::beside);
+            // It is known to be silent only where its own voice was heard.
+            let hears = |echo: &Echo| options.own.as_ref().is_some_and(|own| own.began().is_some_and(|began| echo.heard_since(began)));
+            let beside = match &echo {
+                Some(echo) if echo.beside() != Beside::Silent || hears(echo) => echo.beside(),
+                _ => Beside::Unknown,
+            };
             let covered = options.own.as_ref().and_then(|own| match (own.is_heard(), beside) {
                 (true, _) => Some(Covered::OwnVoice),
                 (false, Beside::Sounds) if own.is_near() => Some(Covered::OwnVoice),
@@ -351,7 +360,7 @@ impl<P: Parts> Engine<P> {
             let speech = frames.chunks_exact(FRAME).map(|f| detector(f) > super::live::SPEECH).collect::<Vec<_>>();
             let mut queue = locked(queue);
             queue.sound.extend(frames);
-            queue.beside.extend(speech.iter().map(|_| echo.as_ref().map_or(Beside::Unknown, Echo::beside)));
+            queue.beside.extend(speech.iter().map(|_| Beside::Unknown));
             queue.speech.extend(speech);
         }
         Ok(())
