@@ -35,6 +35,10 @@ All notable changes to Meccha, newest first.
 - **Voice mode is new.** Shown so far, with recorded speech: on Windows Meccha hears a question over a virtual cable and answers it aloud. Not shown yet: the whole way in the desktop app, a real microphone in a real room, and a Mac. Taking a film or a call out of what the microphone hears was tried in a computed room only; there, words of yours were lost when the film was as loud as you, so use a headset for that. If you stop to think in the middle of a sentence for about a second, it can take that for the end and begin to answer; go on speaking and it listens again. Its own short phrases and its questions about permission are in English.
 - `/talk` was another name of `/inbox` in the terminal. It is voice mode now; `/inbox` stays as it was.
 
+### Permissions
+- **Your settings hold what you agreed to.** Allow rules, hooks, tool servers, the mode a session begins in and full autonomy count when you set them in Meccha or say yes to them. If something else wrote them there, an agent or a script, they are left out and named, and the next session at your terminal asks you once. What you have today stays as it is. `/security settings` shows what is left out.
+- **A Meccha that an agent starts in its shell may do no more than that agent.**
+
 ### Reading aloud
 - **A speaker under every reply reads it to you**, and one appears beside text you mark in a chat. The sentence being read is marked; pause, speed and stop stand above the message box, and Space or Esc makes it silent. File names, addresses and commands are said as a person would say them, and long code or a long table is named and passed over, unless you marked it. The voices are those of your computer, chosen per language in the settings under Voice, and no text leaves it.
 
@@ -43,6 +47,9 @@ All notable changes to Meccha, newest first.
 - **You see Meccha on the web.** The activity panel shows each search as it is asked, the results as they come in, and the page it reads, with what it takes from it marked. Several go side by side when you make it large.
 - **The window no longer waits for the program behind it.** After an update Windows checks that program before it runs, and the window stood still meanwhile. Now it is there first and can be written in.
 - **A folder shows its saved chats under every name it has**: opened through a link, or by the short name Windows gives long ones. Before, they were missing there. Open under several names, it stands in the list once.
+- **Helpers and background jobs are counted the same everywhere**: in the message box, in the running reply and in the sidebar, helpers and jobs apart, and the helpers of helpers too.
+- **A command in the background says how it ended**, also when the chat is opened again later. Before, it said "In background" for good.
+- A command that took longer than five seconds shows its exit code again, and a helper's report no longer ends with a long number.
 
 ### Memory
 - **Meccha can keep what you say in passing.** Switch on "Remember by itself" in the settings, and a wish, a correction, a name or a fact about you is kept in your own words for later chats, even when you did not ask for it, and helpers have it too. A new chat that begins right after has your last messages. When you change your mind, the newest word counts. It is off until you switch it on.

@@ -176,9 +176,15 @@
 .side-crew {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   color: var(--text-2);
   font-size: var(--fs-micro);
+}
+
+.side-many {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
 }
 
 /* The buttons take the place of the time while the row is pointed at. */

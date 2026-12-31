@@ -278,7 +278,7 @@ pub(super) fn set(said: &Value) {
         ("", false) => {}
         ("full", _) => autonomy(true, "in the app, for this session"),
         ("ask", _) => autonomy(false, "in the app, for this session"),
-        ("", true) => autonomy(crate::config::load_app_config().is_ok_and(|app| crate::tools::computer::full_autonomy(&app)), "in their settings"),
+        ("", true) => autonomy(crate::security::agreed::app_config().is_ok_and(|app| crate::tools::computer::full_autonomy(&app)), "in their settings"),
         (other, _) => super::notice(&format!("Full autonomy is unchanged: '{other}' is none of ask, full")),
     }
     let level = if default("effort") { Some(None) } else { Effort::parse(effort).map(Some) };

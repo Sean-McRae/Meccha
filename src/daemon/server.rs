@@ -1501,7 +1501,7 @@ async fn serve_lock(socket: &Path) -> Result<std::fs::File> {
 pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonConfig) -> Result<Arc<Runtime>> {
     use crate::context::{build_system_prompt, load_context, LoadOptions, PromptContext, SettingSources};
     let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
-    let app = crate::config::load_app_config().unwrap_or_default();
+    let app = crate::security::agreed::app_config().unwrap_or_default();
     let mut loaded = load_context(&LoadOptions {
         cwd: cwd.to_path_buf(),
         add_dirs: Vec::new(),
@@ -1517,6 +1517,11 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
     if !loaded.restricted.is_empty() {
         log::warn!("{} is not trusted: its {} are ignored (meccha trust {})", cwd.display(), loaded.restricted.join(", "), cwd.display());
         crate::security::audit::record("restricted", "daemon", &cwd.display().to_string(), &loaded.restricted.join(", "));
+    }
+    // Nobody to ask here: it stays out, and the log and the mission say so.
+    if let Some(line) = crate::security::agreed::line(&crate::security::agreed::strangers(&crate::config::config_dir()), "start meccha in a terminal to decide") {
+        log::warn!("{line}");
+        loaded.warnings.push(line);
     }
     let mcp = Arc::new(crate::mcp::McpManager::connect_all(&loaded.mcp_servers, cwd).await);
     loaded.warnings.extend(mcp.warnings());
@@ -1608,8 +1613,9 @@ pub async fn serve() -> Result<i32> {
     std::fs::create_dir_all(&state_dir)?;
     // Only this user can reach the socket and the missions' records (U13).
     crate::security::paths::make_private(&state_dir);
+    crate::security::daemon_guard::serves_missions();
     crate::security::init(&crate::config::config_dir());
-    let app = crate::config::load_app_config().unwrap_or_default();
+    let app = crate::security::agreed::app_config().unwrap_or_default();
     let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
     crate::swarm::prepare(&resolved.config, &resolved.config.model);
     let config = DaemonConfig::from_app(&app, &resolved.config);

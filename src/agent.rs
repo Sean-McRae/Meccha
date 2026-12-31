@@ -3105,7 +3105,9 @@ impl Agent {
                     });
                     return call(Some(ToolOutcome::err(text)), input, pre_context);
                 }
-                if !self.interactive {
+                // Where an agent's shell started this session, who would answer
+                // is that agent, not the person.
+                if !self.interactive || crate::security::daemon_guard::held_back() {
                     // Nobody can approve: deny with a message that keeps the
                     // model from retrying (the user sees it in the transcript).
                     let reason = self.permissions.waits_for_the_person(name, &placed).unwrap_or(reason);
