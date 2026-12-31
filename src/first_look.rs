@@ -551,12 +551,16 @@ fn telling_words(name: &str) -> Vec<String> {
 /// The first results of a search, without what a search engine says about
 /// itself: title and address, and up to `most` characters of each text.
 fn results(output: &str, count: usize, most: usize) -> String {
+    entries(output, count, most).join("\n")
+}
+
+fn entries(output: &str, count: usize, most: usize) -> Vec<String> {
     let lines: Vec<&str> = output.lines().collect();
     pages(output).into_iter().take(count).map(|(title, url)| {
         let at = lines.iter().position(|l| l.trim() == url).unwrap_or(0);
         let text = lines.get(at + 1).map(|l| l.trim()).filter(|l| most > 0 && !l.is_empty() && !l.starts_with("via ")).map(|l| format!("\n  {}", clip(l, most).replace('\n', " "))).unwrap_or_default();
         format!("- {title}: {url}{text}")
-    }).collect::<Vec<_>>().join("\n")
+    }).collect()
 }
 
 /// What a page says, without its address book and table of contents.
@@ -614,17 +618,33 @@ fn passages(text: &str, wanted: &str, room: usize) -> String {
 const OPENED: usize = 5;
 const READ: usize = 3;
 
+/// The words of a search that name something: written with a capital, a digit
+/// or a point within. A page without them is about something else, however
+/// many of the common words it has.
+fn names_in(search: &str) -> Vec<String> {
+    let names = |word: &&str| word.chars().any(|c| c.is_uppercase() || c.is_numeric()) || word.trim_matches('.').contains('.');
+    crate::research::rank::content_terms(&search.split_whitespace().filter(names).collect::<Vec<_>>().join(" "))
+}
+
 /// Search, open the best pages, and tell what they say; what was found and
 /// not opened is named, for the work to open when it needs it.
 async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, best: &Best<'_>) {
+    use crate::research::rank::coverage;
     let found = call(ctx, "WebSearch", json!({"query": search})).await;
     if found.is_error {
         return;
     }
-    best.set(clip(&results(&found.output, 6, 300), best.room()), "", None);
-    let named = pages(&found.output);
+    best.meanwhile(clip(&results(&found.output, 6, 300), best.room()));
     let wanted = format!("{wanted} {search}");
     let terms = crate::research::rank::content_terms(&wanted);
+    // Those about the thing itself first, else in the order of the search: a
+    // poor one is full of pages that share only the common words.
+    let names = names_in(search);
+    let about: Vec<f64> = entries(&found.output, usize::MAX, 300).iter().map(|e| coverage(&e.to_lowercase(), &names)).collect();
+    let most = about.iter().copied().fold(0.0, f64::max);
+    let mut named: Vec<_> = pages(&found.output).into_iter().zip(about).collect();
+    named.sort_by_key(|(_, about)| *about < most * 0.5);
+    let named: Vec<_> = named.into_iter().map(|(page, _)| page).collect();
     let cache = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
     let mut opening: FuturesUnordered<_> = named.iter().take(OPENED).enumerate().map(|(at, (_, url))| {
         let (wanted, cache) = (&wanted, &cache);
@@ -636,24 +656,25 @@ async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, best: &Best<'_>)
             // The page as a whole, where it was kept: what was shown of it is
             // a choice already.
             let whole = crate::research::citations::fetched_page(&ctx.session_id, url, cache).map(|entry| entry.text).filter(|text| !text.trim().is_empty());
-            (at, whole.unwrap_or_else(|| said_there(&page.output)))
+            (at, crate::tools::web::without_programs(&whole.unwrap_or_else(|| said_there(&page.output))).to_string())
         }
     }).collect();
-    let mut read: Vec<(usize, f64, String)> = Vec::new();
+    let mut read: Vec<(usize, [f64; 2], String)> = Vec::new();
     // Each page is told as it comes: nobody waits for the slowest.
     while let Some((at, text)) = opening.next().await {
         if text.trim().is_empty() {
             continue;
         }
-        let says = crate::research::rank::coverage(&passages(&text, &wanted, 3_000).to_lowercase(), &terms);
+        let says = passages(&text, &wanted, 3_000).to_lowercase();
+        let says = [coverage(&says, &names), coverage(&says, &terms)];
         read.push((at, says, text));
         read.sort_by_key(|r| r.0);
-        let most = read.iter().map(|r| r.1).fold(0.0, f64::max);
+        let most = [0, 1].map(|n| read.iter().map(|r| r.1[n]).fold(0.0, f64::max));
         // One of each place first, and none that is about something else.
         let host = |at: usize| crate::research::host_of(&named[at].1);
-        let mut good: Vec<&(usize, f64, String)> = Vec::new();
+        let mut good: Vec<&(usize, [f64; 2], String)> = Vec::new();
         for again in [false, true] {
-            for page in read.iter().filter(|r| r.1 >= most * 0.6) {
+            for page in read.iter().filter(|r| r.1[0] >= most[0] * 0.5 && r.1[1] >= most[1] * 0.6) {
                 if good.len() < READ && !good.iter().any(|g| g.0 == page.0) && (again || !good.iter().any(|g| host(g.0) == host(page.0))) {
                     good.push(page);
                 }
@@ -676,9 +697,9 @@ async fn sheets(ctx: &ToolContext, look: &Look, nth: usize, best: Best<'_>) {
     let folder = |f: &ToolOutcome| shown(&f.output).first().and_then(|s| Some(meccha_sys::path::shown(&s.path.parent()?.join("sheet.png"))));
     let tell = |found: &[ToolOutcome]| {
         let Some(lead) = found.iter().filter(|f| f.image.is_some()).max_by_key(|f| names(f)) else {
-            // No pictures anywhere: what the pages say is still something.
+            // No pictures yet, or anywhere: what the pages say is something.
             if let Some(one) = found.first() {
-                best.set(clip(&results(&one.output, 5, 300), best.room()), "", None);
+                best.meanwhile(clip(&results(&one.output, 5, 300), best.room()));
             }
             return;
         };
@@ -1363,6 +1384,15 @@ impl Best<'_> {
             let part = &mut s.parts[self.at];
             part.now = Some((text, said, image));
             (part.fresh, part.seen) = (true, true);
+        });
+    }
+
+    /// What there is should nothing else come. It is not waited for.
+    fn meanwhile(&self, text: String) {
+        self.board.change(|s| {
+            let part = &mut s.parts[self.at];
+            part.now = Some((text, String::new(), None));
+            part.fresh = true;
         });
     }
 
@@ -2086,6 +2116,37 @@ pub(crate) mod tests {
         assert_eq!(lines[1].1, "Opening a.example/lamps");
         assert!(doing(&end("1", false), &mut lines) && doing(&end("2", false), &mut lines) && doing(&end("3", true), &mut lines) && !doing(&end("4", false), &mut lines));
         assert_eq!(lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["Searched for paper lamps", "Read a.example/lamps", "Could not open b.example"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_a_poor_search_the_page_about_the_thing_is_told_and_no_code_of_a_page() {
+        let dir = tempfile::tempdir().unwrap();
+        set_web(dir.path(), Arc::new(|name, input| {
+            let url = input["url"].as_str().unwrap_or("").to_string();
+            let output = match name {
+                "WebSearch" => {
+                    let list = (1..=7).map(|n| format!("{n}. Release version {n}.2 of tool{n}\n   https://t{n}.example/latest\n   the latest release, its changelog\n   via x\n\n")).collect::<String>();
+                    format!("Search results for: x\n\n{list}8. Quernstone, what is new\n   https://q.example/new\n   Quernstone 9.4\n   via x\n")
+                }
+                "WebFetch" if url.contains("q.example") => format!("URL: {url}\n\nQuernstone 9.4 is the latest release. It grinds finer.\n\nPrograms written into the page:\n\n```js\nlatest.release()\n```"),
+                "WebFetch" => format!("URL: {url}\n\nThis is the latest release version of a tool with its changelog."),
+                _ => return None,
+            };
+            Some(Box::pin(async move { ToolOutcome::ok(output) }))
+        }));
+        let ctx = ctx_at(dir.path(), "http://127.0.0.1:9");
+        let board = Board::new("m", false, 200_000, Vec::new(), true);
+        let at = board.part(LOOKS, "", "");
+        read_up(&ctx, "Quernstone latest release version changelog", "the newest version of Quernstone", &at).await;
+        let told = board.state.lock().unwrap().parts[0].now.clone().unwrap().0;
+        assert!(told.contains("It grinds finer") && !told.contains("latest.release()") && !told.contains("version of a tool"), "{told}");
+    }
+
+    #[test]
+    fn what_a_search_names_is_told_from_its_common_words() {
+        assert_eq!(names_in("Node.js latest release version changelog"), ["node.js"]);
+        assert_eq!(names_in("why does bread go stale"), [""; 0]);
+        assert_eq!(names_in("the EU and AI Act chatbot rules"), ["eu", "ai", "act"]);
     }
 
     #[test]

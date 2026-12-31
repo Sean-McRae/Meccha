@@ -1110,6 +1110,16 @@ pub fn present_page(text: &str, prompt: &str, offset: Option<usize>, limit: Opti
     out
 }
 
+/// What a page says to people: its text without what [`own_scripts`] and the
+/// note on scripts added.
+pub(crate) fn without_programs(text: &str) -> &str {
+    let ends = [WRITTEN, LOADED, SCRIPTED_NOTE.trim()].iter().filter_map(|mark| text.match_indices(mark).map(|(at, _)| at).find(|at| *at == 0 || text[..*at].ends_with('\n'))).min();
+    text[..ends.unwrap_or(text.len())].trim_end()
+}
+
+const WRITTEN: &str = "Programs written into the page:";
+const LOADED: &str = "Programs the page loads: ";
+
 /// The programs written into a page itself, and the addresses of those it
 /// loads: on a page with hardly any text they are what there is to read.
 fn own_scripts(html: &str, base: Option<&reqwest::Url>) -> String {
@@ -1129,10 +1139,10 @@ fn own_scripts(html: &str, base: Option<&reqwest::Url>) -> String {
         }
     }
     if !written.is_empty() {
-        written.insert_str(0, "\n\nPrograms written into the page:");
+        written.insert_str(0, &format!("\n\n{WRITTEN}"));
     }
     if !loaded.is_empty() {
-        written.push_str(&format!("\n\nPrograms the page loads: {}", loaded.join(" ")));
+        written.push_str(&format!("\n\n{LOADED}{}", loaded.join(" ")));
     }
     written
 }
