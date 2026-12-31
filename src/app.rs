@@ -805,6 +805,7 @@ fn run_pictures(id: Option<String>, delete: bool, yes: bool, json_out: bool, cwd
         if let Some(store) = &store {
             said["id"] = json!(store.id());
             said["session_bytes"] = json!(store.size());
+            said["open"] = json!(store.stands().0);
         }
         print_json(&said);
         return Ok(());
@@ -819,6 +820,9 @@ fn run_pictures(id: Option<String>, delete: bool, yes: bool, json_out: bool, cwd
     if sum.working > 0 {
         line.push_str(&format!(" · {} left out: Meccha works there now", theme::format_number(sum.working)));
     }
+    if sum.shown > 0 && !delete {
+        line.push_str(&format!(" · {} more are copies the desktop app shows in its chats: they go with their session", crate::tools::human_bytes(sum.shown)));
+    }
     cli_out::put(&theme::status_ok(&line, color));
     Ok(())
 }
@@ -830,16 +834,18 @@ fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
     }
     match action {
         SessionsAction::Pictures { id, delete, yes, json } => run_pictures(id, delete, yes, json, cwd, color),
-        SessionsAction::Delete { id, yes, json } => {
+        SessionsAction::Delete { id, yes, closed, json } => {
             let (store, _) = open_session(cwd, &id)?;
             let (id, bytes, pictures) = (store.id().to_string(), store.size(), crate::kept::takes(Some(&store.files_dir())));
             let title = store.meta.title.as_deref().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
             let shows = if pictures.in_use > 0 { format!(" A report in it shows {} of the pictures.", pictures.in_use) } else { String::new() };
             let question = format!("Delete session {}{} ({}, with {})?{shows}", short_id(&id), if title.is_empty() { title } else { format!(" \"{}\"", crate::render::sanitize(&title)) }, crate::tools::human_bytes(bytes), pictures_said(&pictures));
-            if !said_yes(&question, yes)? {
+            let untold = store.stands().1.filter(|_| !closed && !yes);
+            let ask = untold.map_or(question.clone(), |why| format!("{question} It cannot be told whether another window has it open: {why}. Close it there first."));
+            if !said_yes(&ask, yes)? {
                 return Ok(());
             }
-            store.delete()?;
+            store.delete(closed || untold.is_some())?;
             if json {
                 print_json(&json!({"id": id, "bytes": bytes, "pictures": pictures.pictures}));
             } else {

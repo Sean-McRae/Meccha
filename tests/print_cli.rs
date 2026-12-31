@@ -401,7 +401,11 @@ fn only_the_person_deletes_a_session_or_its_pictures() {
     assert_eq!((&gone["pictures"], &gone["bytes"], &gone["in_use"]), (&json!(1), &json!(1000), &json!(1)));
     assert!(files.join("pictures/00000000000000aa.png").is_file(), "the report still shows it");
 
-    let (done, said, why) = sessions(&["delete", "abcdef12", "--yes", "--json"], false);
+    // It was made by hand, as an earlier version left them.
+    assert_eq!(one["open"], "unknown");
+    let (done, _, why) = sessions(&["delete", "abcdef12", "--yes", "--json"], false);
+    assert!(!done && why.contains("cannot be told") && log.is_file(), "{why}");
+    let (done, said, why) = sessions(&["delete", "abcdef12", "--yes", "--closed", "--json"], false);
     assert!(done && of(&said)["id"] == "abcdef12-3456", "{said}{why}");
     assert_eq!(std::fs::read_dir(&project).unwrap().count(), 0, "all of it is gone");
 }

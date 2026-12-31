@@ -333,6 +333,9 @@ pub struct Sum {
     pub in_use: usize,
     /// Chats left out because Meccha works in them now.
     pub working: usize,
+    /// Bytes of the copies that the desktop app shows in its chats. They are a
+    /// part of the chat and go only with it.
+    pub shown: u64,
 }
 
 /// One chat, or all that have pictures.
@@ -352,7 +355,12 @@ pub fn takes(chat: Option<&Path>) -> Sum {
 }
 
 fn takes_in(root: &Path, chat: Option<&Path>) -> Sum {
-    let mut sum = Sum::default();
+    let of_app = |chat: &Path| crate::daemon::janitor::copies::with_helpers(chat).iter().map(|dir| size_of(&dir.join("views"))).sum::<u64>();
+    let shown = match chat {
+        Some(one) => of_app(one),
+        None => folders_in(root).iter().flat_map(|project| folders_in(project)).map(|chat| of_app(&chat)).sum(),
+    };
+    let mut sum = Sum { shown, ..Sum::default() };
     for one in chats(root, chat) {
         let used = chat.map(|_| in_use(&one));
         for (path, size) in row(&one).iter().flat_map(|d| files_of(d)) {

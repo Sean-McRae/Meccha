@@ -73,7 +73,7 @@ const chats = new Map(); // chat id -> { run, turn, waiting, asks }
 const speed = Number(scene.speed || 1);
 let downloading = false; // the speech model
 let talking = null; // voice mode: { chat, id }
-let kept = { pictures: 4312, bytes: 2.6e9, in_use: 0, working: 0 };
+let kept = { pictures: 4312, bytes: 2.6e9, in_use: 0, working: 0, shown: 3.1e8 };
 let everywhere = (scene.answers && scene.answers.autonomyGet && scene.answers.autonomyGet.autonomy) || 'ask';
 let runs = 0;
 let steps = 0;
@@ -468,7 +468,7 @@ contextBridge.exposeInMainWorld('meccha', {
   keptPictures: async ({ id } = {}) => later((scene.answers && scene.answers.keptPictures) || (id ? { ok: true, pictures: 132, bytes: 41e6, in_use: 3, working: 0, id, session_bytes: 48e6 } : { ok: true, ...kept })),
   keptClear: async () => {
     const gone = { pictures: kept.pictures - 12, bytes: kept.bytes - 9e6, in_use: 12, working: 1 };
-    kept = { pictures: 12, bytes: 9e6, in_use: 0, working: 0 };
+    kept = { pictures: 12, bytes: 9e6, in_use: 0, working: 0, shown: 3.1e8 };
     return later({ ok: true, ...gone });
   },
   keptDeleteChat: answer('keptDeleteChat', { ok: true }),

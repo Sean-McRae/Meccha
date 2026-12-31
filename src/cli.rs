@@ -549,6 +549,9 @@ pub enum SessionsAction {
         /// Do not ask
         #[arg(long)]
         yes: bool,
+        /// No other window has it open, where Meccha cannot tell that itself
+        #[arg(long)]
+        closed: bool,
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,

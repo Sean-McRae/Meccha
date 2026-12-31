@@ -866,6 +866,7 @@ impl SessionStore {
             _ => true,
         };
         if !text.lines().filter(|line| !line.trim().is_empty()).any(used) && fs::remove_file(&self.path).is_ok() {
+            held::forget(&self.path);
             // It stays when something is in it.
             let _ = fs::remove_dir(self.files_dir());
         }
@@ -881,10 +882,49 @@ impl SessionStore {
         in_it.map(|m| m.len()).sum::<u64>() + fs::metadata(&self.path).map_or(0, |m| m.len())
     }
 
+    /// Why it cannot be deleted now, if something goes on in it that has no
+    /// window: a mission that will wake up in it, or a command it started.
+    fn goes_on(&self) -> Option<String> {
+        let files = self.files_dir();
+        let missions = crate::daemon::mission::load_all(&crate::daemon::state_dir());
+        if let Some(mission) = missions.iter().find(|m| !m.status.is_finished() && (m.session_id.as_deref() == Some(self.id()) || m.session_dir.as_deref() == Some(files.as_path()))) {
+            return Some(format!("a mission goes on in this session. Stop it first: meccha daemon cancel {}", mission.short_id()));
+        }
+        let job = self.commands().into_iter().find(|job| job.start_time.is_some())?;
+        Some(format!("a command this session started still runs (process {}): {}", job.pid, crate::render::sanitize(job.command.lines().next().unwrap_or(""))))
+    }
+
+    /// The commands it or a helper started that run on without it.
+    fn commands(&self) -> Vec<crate::daemon::jobs::JobRecord> {
+        use crate::daemon::jobs;
+        let folders = crate::daemon::janitor::copies::with_helpers(&self.files_dir());
+        folders.iter().flat_map(|dir| jobs::all(dir)).filter(|job| jobs::state(job) == jobs::JobState::Running).collect()
+    }
+
+    /// Why nobody can say whether something has it open, where that is so.
+    fn untold(&self, stands: &held::Stands) -> Option<&'static str> {
+        match stands {
+            held::Stands::Open => None,
+            held::Stands::Untold(why) => Some(*why),
+            held::Stands::Closed(_) => self.commands().iter().any(|job| job.start_time.is_none()).then_some("an earlier version of Meccha started a command in it that may still run"),
+        }
+    }
+
+    /// `open`, `closed`, or `unknown` with why nobody can say.
+    pub fn stands(&self) -> (&'static str, Option<&'static str>) {
+        let stands = held::stands(&self.path);
+        match (self.untold(&stands), stands) {
+            (Some(why), _) => ("unknown", Some(why)),
+            (None, held::Stands::Open) => ("open", None),
+            (None, _) => ("closed", None),
+        }
+    }
+
     /// Delete the session for good: what was said, its pictures, its helpers'
-    /// work and what undoing needs. Nothing goes while Meccha works in it or
-    /// has it open. What it noted in its memory and what was exported stays.
-    pub fn delete(self) -> Result<()> {
+    /// work and what undoing needs. Nothing goes while something works in it or
+    /// has it open. `closed`: the person said it is not, for where nobody else
+    /// can say. What it noted in its memory and what was exported stays.
+    pub fn delete(self, closed: bool) -> Result<()> {
         // A link would lead out of Meccha's own folder.
         let linked = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
         let files = self.files_dir();
@@ -894,8 +934,15 @@ impl SessionStore {
         let Some(_working) = held::Working::begin(&self.path) else {
             return Err(anyhow!("nothing was deleted: Meccha works in this session now. Stop it first"));
         };
-        if crate::daemon::janitor::copies::held(&files) {
-            return Err(anyhow!("nothing was deleted: this session is open in another program. Close it there first"));
+        let stands = held::stands(&self.path);
+        if matches!(stands, held::Stands::Open) || crate::daemon::janitor::copies::held(&files) {
+            return Err(anyhow!("nothing was deleted: this session is open in another window. Close it there first"));
+        }
+        if let Some(why) = self.goes_on() {
+            return Err(anyhow!("nothing was deleted: {why}"));
+        }
+        if let Some(why) = self.untold(&stands).filter(|_| !closed) {
+            return Err(anyhow!("nothing was deleted: it cannot be told whether this session is open in another window: {why}. When none has it open, add --closed"));
         }
         // The folder first, in one step: where a file in it is in use, Windows
         // refuses this, and the session is still whole.
@@ -910,6 +957,7 @@ impl SessionStore {
             }
             return Err(err).with_context(|| format!("nothing was deleted: {}", self.path.display()));
         }
+        held::forget(&self.path);
         if had {
             fs::remove_dir_all(&gone).with_context(|| format!("the session is deleted, but not all of its files: {}", gone.display()))?;
         }
@@ -1347,11 +1395,11 @@ mod tests {
         let (store, other) = (make("delete-this"), make("delete-not"));
         let (log, files) = (store.path.clone(), store.files_dir());
         assert_eq!(store.size(), 2000 + fs::metadata(&log).unwrap().len());
-        store.delete().unwrap();
+        store.delete(true).unwrap();
         let left = |name: &str| fs::read_dir(log.parent().unwrap()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(name)).count();
         assert!(!log.exists() && !files.exists() && SessionStore::open(dir.path(), "delete-this").is_err());
         assert_eq!((left("delete-this"), left("delete-not")), (0, 2), "nothing of it is left, and the other is whole");
-        other.delete().unwrap();
+        other.delete(true).unwrap();
     }
 
     #[test]
@@ -1365,12 +1413,99 @@ mod tests {
             // As the other program holds it: by a handle of its own.
             let theirs = fs::File::create(&mark).unwrap();
             meccha_sys::fs::try_lock(&theirs).unwrap();
-            let why = store.delete().unwrap_err().to_string();
+            let why = store.delete(true).unwrap_err().to_string();
             assert!(why.starts_with("nothing was deleted"), "{why}");
             assert!(log.is_file() && log.with_extension("files").is_dir());
             drop(theirs);
-            SessionStore::open(dir.path(), id).unwrap().0.delete().unwrap();
+            SessionStore::open(dir.path(), id).unwrap().0.delete(true).unwrap();
         }
+    }
+
+    /// A session with something in it.
+    fn talked(dir: &Path, id: &str) -> SessionStore {
+        let mut store = SessionStore::create(dir, "m", Some(id.into()), None, None).unwrap();
+        store.append_message(&Message::user_text("one")).unwrap();
+        store
+    }
+
+    #[test]
+    fn a_session_that_only_stands_open_is_not_deleted() {
+        let dir = tempdir().unwrap();
+        let store = talked(dir.path(), "delete-idle");
+        let (log, mark) = (store.path.clone(), store.path.with_extension("open"));
+        // Two windows have it open, and nothing is asked in either.
+        let (one, two) = (held::open(&log).unwrap(), held::open(&log).unwrap());
+        assert_eq!(store.stands().0, "open");
+        drop(one);
+        // Their word that it is closed does not count against what is known.
+        let why = store.clone().delete(true).unwrap_err().to_string();
+        assert!(why.contains("nothing was deleted") && why.contains("open in another window"), "{why}");
+        assert!(log.is_file());
+        drop(two);
+        // What a process that is gone left there, and the number in it is that
+        // of a program which runs, says nothing.
+        assert!(mark.is_file());
+        fs::write(&mark, std::process::id().to_string()).unwrap();
+        assert_eq!(store.stands(), ("closed", None));
+        store.delete(false).unwrap();
+        assert!(!log.exists() && !mark.exists());
+    }
+
+    #[test]
+    fn where_nobody_can_say_whether_it_is_open_the_person_is_told() {
+        let dir = tempdir().unwrap();
+        let store = talked(dir.path(), "delete-untold");
+        let (open, why) = store.stands();
+        assert!(open == "unknown" && why.unwrap().contains("earlier version"), "{why:?}");
+        let why = store.clone().delete(false).unwrap_err().to_string();
+        assert!(why.contains("nothing was deleted") && why.contains("cannot be told") && why.contains("--closed"), "{why}");
+        assert!(store.path.is_file());
+        store.delete(true).unwrap();
+    }
+
+    #[test]
+    fn a_session_in_which_something_runs_on_is_not_deleted() {
+        use crate::daemon::{jobs, mission, process_start_time, state_dir};
+        let dir = tempdir().unwrap();
+        let store = talked(dir.path(), "delete-runs-on");
+        drop(held::open(&store.path));
+        let me = std::process::id() as i32;
+        let mut job = jobs::JobRecord {
+            id: "b1".into(),
+            command: "npm run dev".into(),
+            description: String::new(),
+            pid: me,
+            pgid: me,
+            start_time: process_start_time(me),
+            started_at: now_iso(),
+            log: dir.path().join("log"),
+            exit_file: dir.path().join("exit"),
+            cwd: dir.path().into(),
+        };
+        let helper = store.files_dir().join("subagents/a1");
+        fs::create_dir_all(jobs::jobs_dir(&helper)).unwrap();
+        jobs::save(&helper, &job).unwrap();
+        let why = store.clone().delete(true).unwrap_err().to_string();
+        assert!(why.contains("still runs") && why.contains("npm run dev"), "{why}");
+        // The number is that of another program now.
+        job.start_time = job.start_time.map(|t| t.wrapping_sub(1));
+        jobs::save(&helper, &job).unwrap();
+        assert_eq!(store.stands(), ("closed", None));
+        // Of one that was noted without its start nobody can say.
+        job.start_time = None;
+        jobs::save(&helper, &job).unwrap();
+        assert_eq!(store.stands().0, "unknown");
+        assert!(store.clone().delete(false).is_err());
+
+        let mut record = mission::MissionRecord::new(&mission::MissionSpec { goal: "Go on".into(), cwd: dir.path().into(), ..Default::default() });
+        record.session_id = Some("delete-runs-on".into());
+        record.status = mission::Status::Parked;
+        fs::create_dir_all(mission::missions_dir(&state_dir())).unwrap();
+        mission::save(&state_dir(), &record).unwrap();
+        let why = store.clone().delete(true).unwrap_err().to_string();
+        assert!(why.contains("a mission goes on") && why.contains(record.short_id()), "{why}");
+        fs::remove_file(mission::missions_dir(&state_dir()).join(format!("{}.json", record.id))).unwrap();
+        store.delete(true).unwrap();
     }
 
     #[cfg(unix)]
@@ -1383,7 +1518,7 @@ mod tests {
         let (log, files) = (store.path.clone(), store.files_dir());
         let _ = fs::remove_dir_all(&files);
         std::os::unix::fs::symlink(away.path(), &files).unwrap();
-        assert!(store.delete().is_err());
+        assert!(store.delete(true).is_err());
         assert!(log.is_file() && away.path().join("theirs.txt").is_file());
         fs::remove_file(files).unwrap();
         fs::remove_file(log).unwrap();

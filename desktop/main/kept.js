@@ -38,11 +38,15 @@ function pastedHere(list) {
   return (Array.isArray(list) ? list : []).filter((file) => typeof file === 'string' && path.dirname(path.resolve(file)) === path.resolve(dir));
 }
 
-/** Delete a chat for good. `chat`: its id in this window, where a program may have it open. */
-async function deleteChat({ id, cwd, chat, pasted }) {
+/**
+ * Delete a chat for good. `chat`: its id in this window, where a program may
+ * have it open. `told`: they were told that nobody can say whether another
+ * window has it open, and want it all the same.
+ */
+async function deleteChat({ id, cwd, chat, pasted, told }) {
   if (!isId(id)) return NO_ID;
   if (typeof chat === 'string') await closed(chat);
-  const done = outcome(await cli.cliJson(['sessions', 'delete', id, '--yes', '--json', ...inFolder(cwd)], DELETE));
+  const done = outcome(await cli.cliJson(['sessions', 'delete', id, '--yes', ...(told === true ? ['--closed'] : []), '--json', ...inFolder(cwd)], DELETE));
   if (done.ok) for (const file of pastedHere(pasted)) await fs.promises.rm(file, { force: true }).catch(() => {});
   return done;
 }

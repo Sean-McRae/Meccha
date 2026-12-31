@@ -71,6 +71,10 @@ test('a deleted chat takes the pictures along that were pasted into it, and no o
   assert.equal((await kept.deleteChat({ id: 'abc-1', cwd: work, pasted })).ok, true);
   assert.deepEqual(asked[0], ['sessions', 'delete', 'abc-1', '--yes', '--json', '--cwd', work]);
   assert.deepEqual([mine, other, outside].map((f) => fs.existsSync(f)), [false, true, true]);
+  // Only who was told that nobody can say whether it is open says that it is not.
+  await kept.deleteChat({ id: 'abc-1', cwd: work, told: true });
+  await kept.deleteChat({ id: 'abc-1', cwd: work, told: 'yes' });
+  assert.deepEqual(asked.slice(1).map((args) => args.includes('--closed')), [true, false]);
 });
 
 test('the disk is asked for its room beside what the pictures take', async () => {
@@ -108,6 +112,10 @@ test('how much goes and what stays is said in words', () => {
   assert.equal(goneText({ pictures: 0, bytes: 0, in_use: 3, working: 0 }), 'Nothing was deleted. 3 stay because a report shows them.');
   const all = chatGoes('The report', { pictures: 132, bytes: 40 * 2 ** 20, in_use: 3, session_bytes: 48 * 2 ** 20 }, 0).join(' ');
   assert.match(all, /The report.*132 pictures.*48 MB.*cannot be undone/);
+  assert.doesNotMatch(all, /another window/);
+  const untold = { pictures: 0, bytes: 0, in_use: 0, session_bytes: 9000 };
+  assert.match(chatGoes('Plan', { ...untold, open: 'unknown' }, 0).join(' '), /cannot tell whether this chat is open in another window/);
+  assert.doesNotMatch(chatGoes('Plan', { ...untold, open: 'open' }, 0).join(' '), /another window/, 'this window may be the one');
   assert.match(all, /report in it shows 3 of the pictures/);
   assert.doesNotMatch(chatGoes('x', { pictures: 0, bytes: 0, in_use: 0, session_bytes: 2000 }, 0).join(' '), /0 pictures|report in it/);
   assert.match(chatGoes('x', { pictures: 0, bytes: 0, in_use: 0, session_bytes: 2000 }, 2).join(' '), /2 pictures you pasted/);

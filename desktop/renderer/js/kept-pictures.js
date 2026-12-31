@@ -31,11 +31,12 @@ export function goneText({ pictures, bytes, in_use: used = 0, working = 0 }) {
 }
 
 /** Before a chat is deleted for good: the sentences that say what goes with it, and what stays. */
-export function chatGoes(title, { pictures, in_use: used, session_bytes: bytes }, pasted) {
+export function chatGoes(title, { pictures, in_use: used, session_bytes: bytes, open }, pasted) {
   const more = [pictures && `${countText(pictures)} Meccha kept of programs and pages`, pasted && `${countText(pasted)} you pasted`].filter(Boolean);
   return [
     `“\u2068${title}\u2069” is deleted from this computer, with all that was said in it${more.length ? ` and ${more.join(' and ')}` : ''}. That is ${sizeText(bytes)} in all, and it cannot be undone.`,
     used ? `A report in it shows ${used} of the pictures. They go too.` : '',
+    open === 'unknown' ? 'Meccha cannot tell whether this chat is open in another window, in a terminal for example. Close it there first.' : '',
     'Files in your folders stay, and so does what Meccha noted in its memory.',
   ].filter(Boolean);
 }

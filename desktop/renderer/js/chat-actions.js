@@ -201,7 +201,7 @@ export async function deleteForGood({ id, title, cwd, chat = null }) {
     });
     if (!yes) return;
     if (chat && isRunning(chat.id)) await stopped(chat.id);
-    const res = await window.meccha.keptDeleteChat({ id, cwd, chat: chat ? chat.id : null, pasted }).catch(error);
+    const res = await window.meccha.keptDeleteChat({ id, cwd, chat: chat ? chat.id : null, pasted, told: sum.open === 'unknown' }).catch(error);
     if (!res.ok) return failed(res);
     if (chat && state.chats[chat.id] === chat) removeChat(chat.id);
     unhideSession(id);

@@ -27,6 +27,11 @@ export function computerSettings(settings) {
 }
 
 /** What the kept pictures take, and the way to delete them all. */
+const keptText = ({ pictures, bytes, shown }) => [
+  pictures ? `${countText(pictures)} in all chats, ${sizeText(bytes)}.` : 'No pictures.',
+  shown && `The copies you see in your chats take ${sizeText(shown)} more. They are part of a chat and go when you delete it.`,
+].filter(Boolean).join(' ');
+
 function keptRow(ctx) {
   const said = h('div', { role: 'status' });
   const draw = (sum) => {
@@ -46,7 +51,7 @@ function keptRow(ctx) {
       said.replaceChildren(h('p.set-text', res.ok ? goneText(res) : res.error || 'The pictures could not be deleted.'));
       list.read();
     } }, 'Delete all');
-    return row({ id: 'kept-pictures', label: 'Kept now', detail: sum.pictures ? `${countText(sum.pictures)} in all chats, ${sizeText(sum.bytes)}.` : 'No pictures.', control: button });
+    return row({ id: 'kept-pictures', label: 'Kept now', detail: keptText(sum), control: button });
   };
   const list = place({ ctx, label: 'Counting the pictures', title: 'The pictures could not be counted.', load: () => window.meccha.keptPictures({}).catch((err) => ({ ok: false, error: errorText(err) })), draw });
   list.read();
