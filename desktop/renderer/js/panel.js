@@ -457,12 +457,16 @@ const STEP_LABEL = { pending: 'To do', in_progress: 'In progress', completed: 'D
 
 /** One quiet line over the helpers: how much they wrote to each other, and the way to it. */
 function drawWords(section, words) {
+  if (!words.length) {
+    if (section.words) section.words.remove();
+    section.words = null;
+    return;
+  }
   if (!section.words) {
     section.wordsCount = h('span.act-time.tnum');
     section.words = h('button.act-words', { type: 'button', onclick: () => openLook('words', 'words') }, h('span.act-mark', icon('message-square', 14)), h('span.act-title', 'What they write to each other'), h('span.act-gap'), section.wordsCount);
     section.list.before(section.words);
   }
-  section.words.classList.toggle('hidden', !words.length);
   section.wordsCount.textContent = words.length;
   section.words.setAttribute('aria-current', String((looking() || {}).kind === 'words'));
 }
