@@ -298,6 +298,14 @@ pub fn asks_for_the_mouse(input: &Value) -> bool {
     programs(input).iter().any(|p| p == hands::MOUSE)
 }
 
+/// Bring a window forward that Meccha works in: the `window` of a `view`, by
+/// its number or its name (`"w3"`). Only for a click of the person.
+pub async fn show_window(session_id: &str, window: &Value) -> Result<(), String> {
+    let backend = pick(&json!({}))?;
+    let (session, window) = (session_id.to_string(), window.clone());
+    tokio::task::spawn_blocking(move || worker::come_forward(&backend, &session, &window)).await.unwrap_or_else(|e| Err(e.to_string()))
+}
+
 // ── The call ────────────────────────────────────────────────────────────
 
 pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {

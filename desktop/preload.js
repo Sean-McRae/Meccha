@@ -45,6 +45,10 @@ contextBridge.exposeInMainWorld('meccha', {
   openFile: call('files:open'),
   showItem: call('app:showItem'),
   gitInfo: call('git:info'),
+  draftEdit: call('draft:edit'),
+  draftDone: call('draft:done'),
+  onDraftSaved: on('draft:saved'),
+  terminalOpen: call('terminal:open'),
 
   // Saved state
   storeLoad: call('store:load'),
@@ -65,6 +69,10 @@ contextBridge.exposeInMainWorld('meccha', {
   // Sessions and trust
   sessionsList: (cwd) => ipcRenderer.invoke('sessions:list', { cwd }),
   sessionsShow: (id, cwd) => ipcRenderer.invoke('sessions:show', { id, cwd }),
+  folderTrusted: call('security:trusted'),
+  folderRevoke: (dir) => ipcRenderer.invoke('security:revoke', { dir }),
+  auditLog: call('security:audit'),
+  checkUp: call('checkup:run'),
   folderTrust: (cwd) => ipcRenderer.invoke('folder:trust', { cwd }),
 
   // Chats: one live session each
@@ -77,7 +85,9 @@ contextBridge.exposeInMainWorld('meccha', {
   liveSet: call('live:set'),
   liveGet: call('live:get'),
   liveStopTask: call('live:stopTask'),
+  liveShowWindow: call('live:showWindow'),
   liveClose: call('live:close'),
+  liveRefresh: call('live:refresh'),
   onLiveEvent: on('live:event'),
   onLiveStderr: on('live:stderr'),
   onLiveClosed: on('live:closed'),

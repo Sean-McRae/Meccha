@@ -4,6 +4,7 @@
 import { state, prefs, appInfo, currentChat, setPref, persist } from './state.js';
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
+import { needsCount } from './activity.js';
 import { isRunning } from './chat/engine.js';
 import { sessionsIn, refreshSessions } from './sessions.js';
 import { update, advanceUpdate } from './updates.js';
@@ -194,6 +195,10 @@ function draw() {
   const currentId = chat ? chat.id : null;
   model = listModel({ workspaces: state.workspaces, chats: state.chats, sessionsIn, hidden: hiddenSessions(), limits, currentId: chat && chat.id });
 
+  const waits = needsCount(Object.values(state.chats));
+  ui.needs.classList.toggle('hidden', !waits);
+  ui.needs.lastChild.textContent = waits;
+  ui.needs.setAttribute('aria-label', `Needs you: ${waits} ${waits === 1 ? 'thing' : 'things'}`);
   ui.pinned.classList.toggle('hidden', !model.pinned.length);
   arrange(ui.pinnedRows, model.pinned.map((e) => rowFor(e, currentId, now)));
   arrange(ui.folders, model.folders.map((part) => drawFolder(part, currentId, now)));
@@ -642,6 +647,7 @@ function setConnection(next) {
 function build() {
   const side = $('sidebar');
   const topRow = (id, glyph, text, keys) => h('button.side-row.top-row', { type: 'button', onclick: () => { closeOverlay(); runAction(id); } }, h('span.side-mark', icon(glyph)), h('span.side-title', text), h('span.side-keys', keysEl(keys)));
+  const needs = h('button.side-row.top-row.needs-row.hidden', { type: 'button', onclick: () => { closeOverlay(); runAction('needs.show'); } }, h('span.side-mark', icon('bell')), h('span.side-title', 'Needs you'), h('span.badge.tnum'));
   const pinnedRows = h('div.side-group', { role: 'group', 'aria-label': 'Pinned' });
   const pinned = h('div.side-section.hidden', { role: 'presentation' }, h('div.side-label', 'Pinned'), pinnedRows);
   const folderHost = h('div.side-folders', { role: 'presentation' });
@@ -660,14 +666,14 @@ function build() {
   const edge = h('div.side-edge', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': 'Sidebar width', 'aria-valuemin': MIN, 'aria-valuemax': MAX });
   side.append(
     h('div.side-top.drag', h('span.side-brand', foxMark(20), h('span', 'Meccha')), hide),
-    h('nav.side-head', { 'aria-label': 'Start' }, topRow('chat.new', 'square-pen', 'New chat', 'mod+n'), topRow('chat.search', 'search', 'Search', 'mod+k')),
+    h('nav.side-head', { 'aria-label': 'Start' }, topRow('chat.new', 'square-pen', 'New chat', 'mod+n'), topRow('chat.search', 'search', 'Search', 'mod+k'), needs),
     list,
     h('div.side-foot', h('div.side-status', statusRow, statusBar, statusLive), settings),
     edge
   );
   const scrim = h('div', { id: 'sidebar-scrim', onclick: closeOverlay });
   $('app').append(scrim);
-  ui = { side, list, pinned, pinnedRows, folders: folderHost, dropHost, status: { row: statusRow, bar: statusBar, live: statusLive }, hide, settings, edge };
+  ui = { side, list, needs, pinned, pinnedRows, folders: folderHost, dropHost, status: { row: statusRow, bar: statusBar, live: statusLive }, hide, settings, edge };
 
   list.addEventListener('click', (ev) => {
     const el = ev.target.closest('[role="treeitem"]');

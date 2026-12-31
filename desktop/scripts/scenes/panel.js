@@ -28,6 +28,8 @@ const work = [
 ];
 
 const openPanel = (s, focus) => s.js(`window.__meccha.emit('panel', { open: true${focus ? `, focus: ${JSON.stringify(focus)}` : ''} })`);
+/** Under a plan the rest is one line each: all of it is opened here. */
+const unfold = (s) => s.js(`document.querySelectorAll('.act-section:not(.hidden) .act-head[aria-expanded="false"]').forEach((b) => b.click())`);
 const quiet = async (s) => { await s.wait(350); };
 const row = (i, section = 'Files') => `.act-section[aria-label="${section}"] .act-item:nth-child(${i}) .act-main`;
 
@@ -59,6 +61,7 @@ module.exports = [
     sessions,
     async run(s) {
       await openPanel(s);
+      await unfold(s);
       await quiet(s);
       const all = await heard(s);
       const is = (start, whole, expanded) => {
@@ -84,6 +87,7 @@ module.exports = [
       const change = (name, input) => s.js(`(() => { const m = window.__meccha, chat = m.currentChat(); chat.messages[1].blocks.push({ type: 'tool', id: 'n' + Math.random(), name: ${JSON.stringify(name)}, status: 'ok', startedAt: 1, endedAt: 2, result: '', input: ${JSON.stringify(input)} }); m.emit('finished', { chatId: chat.id, msg: chat.messages[1] }); })()`);
       const mine = `[...document.querySelectorAll('.act-item')].find((e) => e.querySelector('.act-title').textContent === 'dates.ts')`;
       await openPanel(s);
+      await unfold(s);
       for (const button of ['.act-tools > :first-child', '.act-tools > :last-child']) {
         await s.js(`${mine}.querySelector('.act-main').focus()`);
         await s.js(`(window.kept = ${mine}.querySelector('${button}')).focus()`);
@@ -220,6 +224,7 @@ module.exports = [
       s.js(`window.__meccha.engine.send('Why is the nightly import so slow?')`);
       await s.waitFor(`document.querySelectorAll('.act-section[aria-label="Commands"] .act-item').length === 1`);
       await s.wait(1200);
+      await unfold(s);
       await s.click(row(1));
       await s.js(`window.keptBody = document.querySelector('.act-body')`);
       await s.shot('1-command-runs');
@@ -264,6 +269,7 @@ module.exports = [
       const first = `(() => { const t = document.querySelector('.transcript-scroll'); const top = t.getBoundingClientRect().top; const e = [...t.querySelectorAll('p, li, pre')].find((x) => x.getBoundingClientRect().bottom > top + 1); return Math.round(e.getBoundingClientRect().top - top) + ' ' + e.textContent.slice(0, 40); })()`;
       const before = await s.js(first);
       await openPanel(s);
+      await unfold(s);
       await quiet(s);
       const after = await s.js(first);
       if (before !== after) throw new Error(`The reading place moved: ${before} became ${after}`);

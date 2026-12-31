@@ -15,8 +15,9 @@ import { say } from '../ui/say.js';
 import { renderMarkdown } from '../chat/markdown.js';
 import { toast } from '../ui/toast.js';
 import { voice } from '../voice.js';
+import { isMouseAsk } from '../activity.js';
 import { askBody, warningsEl } from './ask-body.js';
-import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, loneLetter, openAsks, pick, revealHidden, takesWords } from './ask-rules.js';
+import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, isRisky, loneLetter, openAsks, pick, revealHidden, takesWords } from './ask-rules.js';
 
 const given = new Map(); // ask id → what is filled in so far: { note, noteOpen, at, picked }
 const fill = (ask) => {
@@ -29,7 +30,7 @@ const fill = (ask) => {
  * input: the message box; type(text): put this at its cursor and go there.
  */
 export function createAsks({ input, type }) {
-  const el = h('section.ask.hidden', { role: 'group' });
+  const el = h('section.ask.hidden', { role: 'group', tabindex: '-1' });
   let shown = null; // the ask on screen
   let since = 0; // when it came on screen
   let keys = null;
@@ -38,7 +39,9 @@ export function createAsks({ input, type }) {
   let line = null; // { id, el }: the field for one line of text; only it knows what is typed
 
   const chat = () => currentChat();
-  const list = () => openAsks((chat() || {}).asks);
+  // The one for the mouse stands in the line of what Meccha does (control-line.js).
+  const list = () => openAsks((chat() || {}).asks).filter((a) => !isMouseAsk(a));
+  const mouse = () => document.querySelector('.control-line:not(.hidden) .control-allow:not(.hidden)');
   const early = () => performance.now() - since < SEEN_MS;
 
   async function send(answer) {
@@ -90,14 +93,14 @@ export function createAsks({ input, type }) {
 
   function yesNo(ask) {
     const mine = fill(ask);
-    return choicesOf(ask).map(({ choice, key, label }) => {
+    return choicesOf(ask).map(({ choice, key, label, quiet }) => {
       if (choice === 'deny' && mine.noteOpen) {
         const note = h('input.field.ask-note', { type: 'text', dir: 'auto', autocomplete: 'off', placeholder: 'What should Meccha do instead? You can leave this empty.', 'aria-label': `${label}. What should Meccha do instead? You can leave this empty.` });
         note.value = mine.note;
         note.addEventListener('input', () => (mine.note = note.value));
         return h('div.ask-no', note, h('button.btn', { type: 'button', onclick: deny }, 'Send no'), h('button.btn.quiet', { type: 'button', onclick: () => openNote(false) }, 'Back'));
       }
-      return h('button.ask-choice', { type: 'button', dataset: { choice }, class: choice === 'allow' || (choice === 'always' && ask.kind === 'plan') ? 'yes' : '', onclick: () => choose(choice) }, h('span', label), keysEl(key));
+      return h('button.ask-choice', { type: 'button', dataset: { choice }, class: quiet ? 'quiet' : '', onclick: () => choose(choice) }, h('span', label), isRisky(ask) ? h('span.ask-enter', keysEl('enter')) : null, keysEl(key));
     });
   }
 
@@ -234,7 +237,11 @@ export function createAsks({ input, type }) {
   }
 
   const first = () => el.querySelector('.ask-choice, .ask-option, .ask-own, .ask-note, .ask-line');
-  const focus = () => first() && first().focus({ preventScroll: true });
+  /** With a warning the card itself has the keyboard: Enter, meant for something else, does nothing. */
+  const focus = () => {
+    const to = shown && isRisky(shown) && !el.querySelector('.ask-note') ? el : first();
+    if (to) to.focus({ preventScroll: true });
+  };
 
   /** Whether the question may take the keyboard: nobody is in the middle of something. */
   const free = () => {
@@ -300,7 +307,8 @@ export function createAsks({ input, type }) {
       ev.preventDefault();
       const rows = [...el.querySelectorAll('.ask-choice, .ask-option, .ask-own:not(.hidden), .ask-note, .ask-line')];
       const at = rows.indexOf(ev.target);
-      rows[(at + (ev.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length].focus();
+      if (at < 0) rows[ev.key === 'ArrowDown' ? 0 : rows.length - 1].focus();
+      else rows[(at + (ev.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length].focus();
       return;
     }
     if (inField) return;
@@ -337,7 +345,10 @@ export function createAsks({ input, type }) {
     const row = el.querySelector(`[data-choice="${choice.choice}"]`);
     if (row) row.focus();
     const asked = shown;
-    timer = setTimeout(() => shown === asked && keys.settle(performance.now()) && choose(choice.choice), LONE_MS + 10);
+    timer = setTimeout(() => {
+      // With a warning a letter only chooses the row; Enter says it.
+      if (shown === asked && keys.settle(performance.now()) && !isRisky(asked)) choose(choice.choice);
+    }, LONE_MS + 10);
   });
   // The keyboard went elsewhere: the letter was no answer.
   el.addEventListener('focusout', (ev) => {
@@ -351,7 +362,7 @@ export function createAsks({ input, type }) {
     shown = null;
     draw();
   });
-  action({ id: 'ask.focus', title: 'Go to Meccha’s question', group: 'Chat', icon: 'circle-help', keys: 'mod+shift+a', when: () => !!shown, run: focus });
+  action({ id: 'ask.focus', title: 'Go to Meccha’s question', group: 'Chat', icon: 'circle-help', keys: 'mod+shift+a', when: () => !!shown || !!mouse(), run: () => (shown ? focus() : mouse().focus()) });
   draw();
   return { el, waiting: () => !!shown, focus };
 }

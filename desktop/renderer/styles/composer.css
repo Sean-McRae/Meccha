@@ -656,17 +656,26 @@
 
 /* ── "/" ──────────────────────────────────────────────────────────────── */
 
+/* Names in one column, what they do in the other, as in the list of all of them. */
+.mention.commands .menu-text {
+  display: grid;
+  grid-template-columns: minmax(130px, 38%) 1fr;
+  gap: 12px;
+}
+
 .mention.commands .mention-name {
-  flex: none;
-  max-width: 62%;
+  font-weight: 500;
 }
 
 .mention-args {
   color: var(--text-3);
+  font-weight: 400;
 }
 
-.mention .menu-label:not(:first-child) {
-  margin-top: 6px;
+.mention-more {
+  padding: 7px 8px 5px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
 }
 
 /* ── Meccha uses the computer ─────────────────────────────────────────── */
@@ -685,6 +694,7 @@
 
 .control-line > .grow {
   display: flex;
+  flex-wrap: wrap;
   flex: 1;
   align-items: baseline;
   gap: 8px;
@@ -692,7 +702,8 @@
 }
 
 .control-line strong {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   font-weight: 500;
 }
 
@@ -724,6 +735,12 @@
   border-radius: var(--r-lg);
   background: var(--raised);
   box-shadow: var(--shadow-2);
+}
+
+/* With a warning no answer is chosen: the card itself has the keyboard. */
+.ask:focus-visible {
+  outline: none;
+  border-color: var(--accent);
 }
 
 .ask.new {
@@ -896,6 +913,20 @@
   overflow-wrap: anywhere;
 }
 
+/* Beside a thing that cannot be undone. */
+.ask-choice.quiet {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.ask-enter {
+  opacity: 0;
+}
+
+.ask-choice:focus > .ask-enter {
+  opacity: 1;
+}
+
 .ask-choice:hover,
 .ask-option:hover {
   background: var(--hover);
@@ -992,4 +1023,21 @@
 
 .ask .kbd {
   flex: none;
+}
+
+/* ── A pasted text ────────────────────────────────────────────────────── */
+
+.dialog.paste {
+  width: min(720px, calc(100vw - 48px));
+  max-width: none;
+}
+
+textarea.paste-text {
+  height: min(56vh, 460px);
+  margin-top: 8px;
+  padding: 10px 12px;
+  font-family: var(--mono);
+  font-size: var(--code-size);
+  line-height: 1.6;
+  resize: none;
 }

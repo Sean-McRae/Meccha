@@ -2773,6 +2773,19 @@ impl Hands {
 
     // ── The call ───────────────────────────────────────────────────────
 
+    /// Bring a window to the front because the person clicked on it in
+    /// Meccha; nothing that is done by itself comes here. `window`: its
+    /// number as in [`Shown`], or its name as in the answers (`"w3"`).
+    pub fn come_forward(&mut self, session: &str, window: &Value) -> Result<()> {
+        let id = match window.as_u64() {
+            Some(id) => self.desk.windows()?.iter().find(|w| w.id == id).map(|w| w.id).ok_or("this window is no longer there")?,
+            None => self.named(session, window)?.id,
+        };
+        let done = self.desk.window(id, WindowDo::Focus);
+        self.ours = Some(Instant::now());
+        done
+    }
+
     pub fn run(&mut self, ask: &Ask, watch: &mut dyn Watch) -> Reply {
         let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), surprised: false, pointer: None, opened: Vec::new() };
         self.last = Some(Instant::now());

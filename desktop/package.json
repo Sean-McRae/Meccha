@@ -41,6 +41,7 @@
       "preload.js",
       "updater.js",
       "renderer/**/*",
+      "!renderer/vendor/!(highlight.js|fonts|fonts.css|LICENSES.txt)",
       "package.json"
     ],
     "extraResources": [

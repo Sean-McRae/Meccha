@@ -197,8 +197,8 @@ test('commands answer, run in the shell, and ask for a key', async () => {
   assert.ok((await type('k-0815')).ok);
   await until(() => events('commands', 'output').filter((e) => e.done).length === 3);
   const of = (id) => events('commands', 'output').filter((e) => e.id === id);
-  assert.match(of('c1')[0].markdown, /\*\*Memory/);
-  assert.ok(of('c1')[0].data);
+  assert.match(of('c1').map((e) => e.markdown).join(''), /\*\*Memory/);
+  assert.ok(of('c1').some((e) => e.data));
   assert.match(of('c2').map((e) => e.markdown).join(''), /^```[^]*from the shell[^]*```$/);
   assert.match(of('c3')[0].markdown, /6 characters/);
   assert.ok(!JSON.stringify(sent).includes('k-0815'), 'the key went to the process only');
@@ -256,6 +256,27 @@ test('after the folder is trusted a session starts anew, when it has nothing to 
   assert.strictEqual(closed('trust').length, 0, 'not in the middle of a turn');
   await ask('live:answer', { chat: 'trust', run, id, choice: 'deny' });
   assert.strictEqual((await until(() => closed('trust')[0])).why, 'idle');
+});
+
+test('a window is brought forward by the session that works in it', async () => {
+  assert.strictEqual((await ask('live:showWindow', { chat: 'nobody', window: 'w7' })).ok, false);
+  await ask('live:open', { chat: 'windows', cwd: dir });
+  assert.deepStrictEqual(await ask('live:showWindow', { chat: 'windows', window: 'w7' }), { ok: true });
+  assert.match((await ask('live:showWindow', { chat: 'windows', window: 'w8' })).error, /no longer there/);
+  assert.ok((await ask('live:showWindow', { chat: 'windows', window: '' })).error);
+  await ask('live:close', { chat: 'windows' });
+});
+
+test('changed settings begin the chats anew, but not the session that changed them', async () => {
+  for (const chat of ['settings-1', 'open-1']) await ask('live:command', { chat, cwd: dir, id: `c-${chat}`, line: '/learn Short sentences' });
+  await until(() => ['settings-1', 'open-1'].every((chat) => events(chat, 'output').some((e) => e.done)));
+  await ask('live:refresh', { cwd: null, except: 'settings-1' });
+  await until(() => closed('open-1').length);
+  assert.strictEqual(closed('settings-1').length, 0);
+  const folder = fs.readdirSync(path.join(config, 'projects'), { recursive: true }).length;
+  await ask('live:close', { chat: 'settings-1' });
+  await until(() => closed('settings-1').length);
+  assert.strictEqual(fs.readdirSync(path.join(config, 'projects'), { recursive: true }).length, folder, 'asking leaves no chat behind');
 });
 
 test('a connection changed by hand: the next message goes to the new one', async () => {

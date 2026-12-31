@@ -725,17 +725,67 @@
   font-size: var(--fs-small);
 }
 
-/* Seen on any picture: the accent between two rings of light and dark. */
+/* Meccha's own cursor: the tip of the pointer is the place, the fox beside it. */
 .view-mark {
   position: absolute;
-  width: 22px;
-  height: 22px;
-  margin: -11px 0 0 -11px;
-  border: 3px solid var(--accent);
-  border-radius: 50%;
-  outline: 1.5px solid #fff;
-  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.45), inset 0 0 0 1.5px #fff;
+  width: 0;
+  height: 0;
   transition: left var(--t-slow) var(--ease), top var(--t-slow) var(--ease);
+}
+
+.view-pointer {
+  position: absolute;
+  top: -1px;
+  left: -1px;
+  width: 17px;
+  overflow: visible;
+  fill: #0c7a6f; /* the same on any picture, in both themes */
+  stroke: #ffffff;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.35));
+}
+
+.view-fox {
+  position: absolute;
+  top: 14px;
+  left: 15px;
+  display: grid;
+  padding: 2px;
+  border-radius: 50%;
+  background: var(--raised);
+  box-shadow: var(--shadow-1);
+}
+
+.view-mark.left > .view-fox {
+  right: 6px;
+  left: auto;
+}
+
+.view-click {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  border: 2px solid #0c7a6f;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9), inset 0 0 0 1px rgba(255, 255, 255, 0.9);
+  animation: view-click 700ms var(--ease-out) forwards;
+}
+
+@keyframes view-click {
+  from {
+    transform: scale(0.35);
+  }
+
+  60% {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(1);
+  }
 }
 
 .view-mark[hidden] {
@@ -775,10 +825,16 @@
   overflow-wrap: anywhere;
 }
 
-/* Large enough here to stand around what it acts on. */
-.view-large .view-mark {
-  width: 44px;
-  height: 44px;
-  margin: -22px 0 0 -22px;
-  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.35);
+.view-large .view-pointer {
+  width: 24px;
+}
+
+.view-large .view-fox {
+  top: 20px;
+  left: 22px;
+}
+
+.view-large .view-mark.left > .view-fox {
+  right: 8px;
+  left: auto;
 }

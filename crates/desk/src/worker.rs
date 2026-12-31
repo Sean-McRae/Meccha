@@ -92,6 +92,19 @@ pub fn programs(backend: &Backend, session: &str, input: &Value, shared: Shared)
     }
 }
 
+/// Bring a window forward for a click of the person (see
+/// [`Hands::come_forward`]); blocks until it is done.
+pub fn come_forward(backend: &Backend, session: &str, window: &Value) -> Result<()> {
+    let (tx, rx) = sync_channel(1);
+    let (session, window) = (session.to_string(), window.clone());
+    worker(backend)?
+        .send(Box::new(move |hands| {
+            let _ = tx.send(hands.come_forward(&session, &window));
+        }))
+        .map_err(|_| "the desktop is gone".to_string())?;
+    rx.recv().map_err(|_| "the window could not be brought forward".to_string())?
+}
+
 /// Let go of everything and close every desktop: Meccha ends.
 pub fn close() {
     let all = OPEN.lock().unwrap_or_else(|p| p.into_inner()).take();
