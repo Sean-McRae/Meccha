@@ -238,6 +238,8 @@ input[type='search']::-webkit-search-cancel-button {
 
 .segmented {
   display: inline-flex;
+  max-width: 100%;
+  flex-wrap: wrap;
   padding: 2px;
   gap: 2px;
   border-radius: var(--r-sm);
@@ -325,8 +327,10 @@ kbd,
 
 .notice {
   display: flex;
+  /* Its button goes under the words where there is no room beside them. */
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px 10px;
   padding: 9px 12px;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
@@ -336,7 +340,7 @@ kbd,
 }
 
 .notice > .grow {
-  flex: 1;
+  flex: 1 1 min(180px, calc(100% - 32px));
   min-width: 0;
 }
 
@@ -520,6 +524,40 @@ dialog.dialog::backdrop {
   justify-content: flex-end;
   gap: 8px;
   padding: 16px 22px 20px;
+}
+
+.dialog-more {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 20px;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.more > .dialog-more {
+  display: flex;
+}
+
+/* Its room stays: the buttons must not move under the pointer. */
+.end > .dialog-more {
+  visibility: hidden;
+}
+
+@media (max-height: 360px) {
+  dialog.dialog {
+    max-height: calc(100vh - 16px);
+  }
+
+  .dialog-head {
+    padding-top: 14px;
+  }
+
+  .dialog-foot {
+    padding: 8px 22px 12px;
+  }
 }
 
 /* ── Toast ────────────────────────────────────────────────────────────── */

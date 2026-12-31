@@ -1,5 +1,6 @@
 import { state, appInfo } from '../state.js';
 import { update, advanceUpdate, checkForUpdates } from '../updates.js';
+import { shortTime } from '../chat-list.js';
 import { foxMark } from '../brand.js';
 import { readProvider } from '../provider-form.js';
 import { h, clear } from '../ui/dom.js';
@@ -11,10 +12,8 @@ import { diagnostics } from './diagnostics.js';
 export const RELEASES = 'https://github.com/Sean-McRae/Meccha/releases';
 
 const when = (at) => {
-  const minutes = Math.round((Date.now() - at) / 60e3);
-  if (minutes < 1) return 'just now';
-  if (minutes < 60) return `${minutes} min ago`;
-  return `at ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  const time = shortTime(at);
+  return time === 'now' ? 'just now' : / (min|h)$/.test(time) ? `${time} ago` : time === 'Yesterday' ? 'yesterday' : `on ${time}`;
 };
 
 /** What the update line says and which button goes with it. */

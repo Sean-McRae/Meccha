@@ -7,7 +7,7 @@
 //   empty     [title, words] for when that is nothing
 //   top       name of a part made of what the window itself knows (form.js)
 //   fields    a small form: { names: [{ name, label, placeholder, long? }], send, line(values) }
-//   more      behind the dots: { label, line, ask?: { title, placeholder, confirm? } }
+//   more      behind the dots: { label, line, ask?: { title, placeholder, confirm? } }, or { label, more: [...] } for a list of its own
 //   buttons   in the foot: { label, line, kind?, turn?, when?, some? }; `some`: only when there is something
 // `turn`: it goes on in the conversation, so the form closes and shows it.
 
@@ -42,10 +42,13 @@ export const PAGES = {
         id: 'waiting', label: 'Waiting', line: '/inbox', top: 'asks',
         empty: ['Nothing waits for you', 'A question from Meccha, or something that needs your yes, stands here until you answer.'],
         more: [
-          ask('Give undelivered messages again', '/inbox redeliver ', 'Whose messages?', 'The helper’s name', 'Give again'),
-          ask('Close a thread', '/inbox close ', 'Which thread?', 't12', 'Close it'),
-          ask('Open a thread again', '/inbox reopen ', 'Which thread?', 't12', 'Open it'),
           { label: 'Accept messages from another computer', line: '/inbox adopt', turn: true },
+          ask('Send a helper its messages again', '/inbox redeliver ', 'Which helper did not get its messages?', 'Its name', 'Send again'),
+          { separator: true },
+          { label: 'Details', more: [
+            ask('Close a thread by its number', '/inbox close ', 'Which thread?', 't12', 'Close it'),
+            ask('Open a thread again by its number', '/inbox reopen ', 'Which thread?', 't12', 'Open it'),
+          ] },
         ],
         buttons: [{ label: 'Answer the mission’s questions', line: '/answer', when: 'mission' }],
       },

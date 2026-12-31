@@ -161,4 +161,40 @@ module.exports = [
     sessions,
     async run(s) { await s.wait(600); await must(s, 'document.querySelectorAll(".msg.command .entry").length === 2', 'Rows with buttons should stand as rows'); await s.shot(); },
   },
+  ...['full', 'reduced'].map((motion) => ({
+    // The top and the tabs stay; the height goes with what a tab holds, once and quickly, and at once with reduced motion.
+    name: `form-height-${motion}`,
+    state: withChat(fixedDates),
+    prefs: { motion },
+    sessions,
+    live: LIVE,
+    commands: COMMANDS,
+    async run(s) {
+      await s.wait(500);
+      await open(s, 'mission.show');
+      await s.wait(500);
+      const went = await s.js(`(async () => {
+        const el = document.querySelector('dialog.place');
+        const out = [];
+        for (const id of ['held', 'now', 'decisions', 'settings']) {
+          document.querySelector('[data-tab="' + id + '"]').click();
+          const seen = [];
+          const end = performance.now() + 700;
+          while (performance.now() < end) { await new Promise(requestAnimationFrame); const r = el.getBoundingClientRect(); seen.push([Math.round(r.height), Math.round(r.top), Math.round(el.querySelector('.place-tabs').getBoundingClientRect().top)].join()); }
+          out.push({ id, steps: [...new Set(seen)], room: el.querySelector('.place-scroll').clientHeight - [...el.querySelectorAll('.place-scroll > *')].reduce((h, e) => h + e.offsetHeight, 0) });
+        }
+        return out;
+      })()`);
+      for (const { id, steps, room } of went) {
+        const at = steps.map((x) => x.split(',').map(Number));
+        if (new Set(at.map(([, top, tabs]) => `${top} ${tabs}`)).size !== 1) throw new Error(`${id}: the top or the tabs moved: ${steps}`);
+        const turns = at.slice(2).filter(([h], i) => Math.sign(h - at[i + 1][0]) !== Math.sign(at[1][0] - at[0][0])).length;
+        if (turns) throw new Error(`${id}: the height went to and fro: ${steps}`);
+        if (motion === 'reduced' && steps.length > 2) throw new Error(`${id}: it moved: ${steps}`);
+        if (room > 90) throw new Error(`${id}: ${room} px of room kept under it`);
+      }
+      if (motion === 'full' && !went.some(({ steps }) => steps.length > 3)) throw new Error(`Nothing moved: ${JSON.stringify(went)}`);
+      await s.shot();
+    },
+  })),
 ];

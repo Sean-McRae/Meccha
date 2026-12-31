@@ -173,21 +173,6 @@ export function startingPoints({ path = '', home = '', git = null } = {}) {
   ];
 }
 
-/** "just now", "3 min", "5 h", "Yesterday", "12 Mar"; nothing when it is not known */
-export function ago(time, now = Date.now()) {
-  if (!isKnownTime(time)) return '';
-  const s = Math.max(0, (now - time) / 1000);
-  if (s < 60) return 'just now';
-  if (s < 3600) return `${Math.floor(s / 60)} min`;
-  const then = new Date(time);
-  const midnight = new Date(now).setHours(0, 0, 0, 0);
-  if (time >= midnight) return `${Math.floor(s / 3600)} h`;
-  if (time >= midnight - 864e5) return 'Yesterday';
-  if (time >= midnight - 6 * 864e5) return then.toLocaleDateString(undefined, { weekday: 'long' });
-  const sameYear = then.getFullYear() === new Date(now).getFullYear();
-  return then.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(sameYear ? {} : { year: 'numeric' }) });
-}
-
 /** 0:07, 12:40, 1:02:03 */
 export function clock(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));

@@ -42,6 +42,7 @@ export function loneLetter({ letters, since }) {
   };
 }
 
+const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 const flat = (text) => String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
 
 const ICONS = [
@@ -73,11 +74,12 @@ export function askWords(ask) {
   const reason = flat(ask.reason);
   const known = (line) => (ask.warnings || []).map(flat).some((w) => w.toLowerCase().includes(line.toLowerCase()));
   // "Bash requires approval" says nothing the question itself does not say.
-  const why = !reason || /requires approval$/i.test(reason) || /^approve the plan/i.test(reason) || known(reason) || (/^ask rule `[^`]*`$/i.test(reason) && notes.length) ? '' : reason[0].toUpperCase() + reason.slice(1);
+  const why = !reason || /requires approval$/i.test(reason) || /^approve the plan/i.test(reason) || known(reason) || (/^ask rule `[^`]*`$/i.test(reason) && notes.length) ? '' : upper(reason);
   const icon = ask.kind === 'plan' ? 'list-checks' : ask.kind === 'question' ? 'circle-help' : ask.kind === 'input' ? (ask.secret ? 'key-round' : 'keyboard') : (ICONS.find(([is]) => is.test(ask.tool || '')) || [0, 'hand'])[1];
   const agent = ask.agent && typeof ask.agent === 'object' ? ask.agent.description || ask.agent.type || ask.agent.name : ask.agent;
   const asked = ask.kind !== 'question' && ask.kind !== 'input';
-  const title = flat(ask.title) || (asked && ask.kind !== 'plan' ? flat(ask.tool) : '');
+  // "Click [4] “Send”": the number is for the program.
+  const title = flat(ask.title).replace(/ \[\d+\](?= ["“])/g, '') || (asked && ask.kind !== 'plan' ? flat(ask.tool) : '');
   return { icon, title: (asked && title ? asQuestion(title) : title) || (ask.kind === 'plan' ? 'Start on this plan?' : ask.kind === 'question' ? 'Meccha asks' : ask.kind === 'input' ? 'A running command waits for you' : 'Allow this?'), by: agent ? `Asked by the helper “${flat(agent)}”` : '', warnings, why: [...notes, why].filter(Boolean).join('. '), said: flat(ask.said) };
 }
 
@@ -86,7 +88,8 @@ export const isRisky = (ask) => (ask.warnings || []).some((w) => flat(w));
 
 const ACTS = [
   [/^spends\b/i, 'Buy'],
-  [/^(sends|pushes)\b/i, 'Send'],
+  [/^sends\b/i, 'Send'],
+  [/^pushes\b/i, 'Yes'], // an act, and no message
   [/^publishes\b/i, 'Publish'],
   [/^deletes\b/i, 'Delete'],
 ];
@@ -101,11 +104,65 @@ export function yesWord(effects) {
   return acts.size === 1 ? [...acts][0] : 'Yes';
 }
 
+/** The yes to a command is a yes: what it does is not one act with a name of its own. */
+export const isCommand = (tool) => /^(Bash|Shell|PowerShell|Terminal)$/.test(tool || '');
+
+/** A message with who gets it: that is what will happen, not only what is dangerous about it. */
+export const isMessage = (line) => /^sends\b/i.test(flat(line));
+
 /** A mission asks at its start what it may send without asking each time. A no lets it go on. */
 export const isBeforehand = (ask) => ask.kind === 'permission' && ask.tool === 'GoalUpdate';
 
 /** A title that is answered with yes or no is a question. */
 export const asQuestion = (title) => (/[?!.:…]$/.test(title) ? title : `${title}?`);
+
+// What a hand does, by the names the Browser and the Computer tool have for it.
+const HANDS = {
+  click: 'Click', mouse_click: 'Click', touch_tap: 'Click', double: 'Double-click', right: 'Right-click', hover: 'Point at', mouse_move: 'Point at', drag: 'Drag', mouse_drag: 'Drag', drag_native: 'Drag',
+  input: 'Type', type: 'Type', type_paced: 'Type', set: 'Set', fill: 'Fill in', select_dropdown: 'Choose', key: 'Press', key_press: 'Press', send_keys: 'Press', hold: 'Hold', key_hold: 'Hold',
+  navigate: 'Open', open: 'Open', upload_file: 'Upload', js: 'Run', evaluate: 'Run',
+};
+const INTO = { Type: 'into' };
+const SAID = { Type: ['text', 'value'], Choose: ['text', 'value'], Set: ['value', 'text'], Press: ['keys', 'key', 'text'], Hold: ['keys', 'key'], Open: ['url', 'name', 'path'], Upload: ['path'], Drag: ['to'], Run: ['code'] };
+const quoted = (text) => `“${text}”`;
+const call = (step) => (step && typeof step === 'object' ? { ...step, ...(step.params && typeof step.params === 'object' ? step.params : {}) } : {});
+
+/**
+ * What a call of the Browser or the Computer does, in words, or null for
+ * another tool: [{ line, rest }], one for each step. `rest` is what else it is
+ * given that a person can read; numbers and switches are not in it.
+ */
+export function stepsOf({ tool, title, input }) {
+  if (!/^(Browser|Computer)$/.test(tool || '')) return null;
+  const whole = call(input);
+  // The names of what it points at, as the page or the window has them.
+  const names = Object.assign({}, ...['@page', '@desk'].map((k) => (whole[k] && whole[k].names) || {}));
+  const steps = Array.isArray(whole.steps) && whole.steps.length ? whole.steps.map(call) : [whole];
+  return steps.map((step) => {
+    const used = ['action', 'params', 'steps', '@page', '@desk', 'target', 'index', 'x', 'y', 'times'];
+    const action = String(step.action || '');
+    const verb = HANDS[action] || upper(action.replace(/_/g, ' '));
+    const key = (SAID[verb] || []).find((k) => ['string', 'number', 'boolean'].includes(typeof step[k]) && step[k] !== '');
+    if (key) used.push(key);
+    const value = key ? (/^(Press|Hold|Open|Run)$/.test(verb) ? String(step[key]) : quoted(step[key])) : '';
+    const own = typeof step.target === 'string' ? step.target : '';
+    const at = [step.target, step.index, step.x == null ? null : `${step.x}, ${step.y}`].find((k) => k != null && k !== '');
+    const name = (at != null && Object.hasOwn(names, at) && names[at]) || own;
+    // Words that say more than the name tell which of several it is.
+    const on = name ? quoted(name) + (own.length > name.length && own.includes(name) ? ` (${own})` : '') : at == null ? '' : 'something that has no name';
+    const order = /^(Set|Drag)$/.test(verb) ? [on, value && 'to', value] : [value, value && on && (INTO[verb] || 'in'), on];
+    const line = [verb, ...order, step.times > 1 && `${step.times} times`].filter(Boolean).join(' ');
+    const read = ([k, v]) => !used.includes(k) && (typeof v === 'string' ? !!v.trim() && !(k === 'program' && String(title).includes(v)) : (!!v && typeof v === 'object') || (k === 'submit' && v === true));
+    return { line, rest: Object.fromEntries(Object.entries(step).filter(read)) };
+  });
+}
+
+/** What is given to a tool of Meccha's own beside what it does: names in sight, numbers and switches behind "Details". */
+export function plainAndTechnical(input) {
+  const entries = Object.entries(input || {}).filter(([k, v]) => !k.startsWith('@') && v != null && v !== '');
+  const technical = ([, v]) => typeof v === 'number' || typeof v === 'boolean';
+  return { plain: Object.fromEntries(entries.filter((e) => !technical(e))), technical: Object.fromEntries(entries.filter(technical)) };
+}
 
 /** The ways to answer, in order: [{ choice, key, label, detail?, quiet? }]. */
 export function choicesOf(ask) {
@@ -124,7 +181,7 @@ function waysOf(ask) {
   }
   // This yes sends nothing yet: it is for all that is sent there.
   if (isBeforehand(ask)) return [{ choice: 'allow', key: 'y', label: 'Yes' }, { choice: 'deny', key: 'n', label: flat(ask.deny) || 'No, ask me each time' }];
-  const [yes, more, no] = [{ choice: 'allow', key: 'y', label: yesWord(ask.warnings) }, always && { choice: 'always', key: 'a', label: always }, { choice: 'deny', key: 'n', label: 'No' }];
+  const [yes, more, no] = [{ choice: 'allow', key: 'y', label: isCommand(ask.tool) ? 'Yes' : yesWord(ask.warnings) }, always && { choice: 'always', key: 'a', label: always }, { choice: 'deny', key: 'n', label: 'No' }];
   // Not asking again about what cannot be taken back is no equal of the other two.
   return (isRisky(ask) ? [yes, no, more && { ...more, quiet: true }] : [yes, more, no]).filter(Boolean);
 }

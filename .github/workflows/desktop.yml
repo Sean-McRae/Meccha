@@ -152,6 +152,16 @@ jobs:
           else
             npm run dist:mac
           fi
+      # The words macOS shows when it asks the person: in a trial and in a release,
+      # before anything is uploaded.
+      - name: Check what the app says to macOS
+        if: runner.os == 'macOS'
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          apps=(dist/mac*/Meccha.app)
+          for app in "${apps[@]}"; do node main/made-for-mac.js "$app"; done
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: meccha-desktop-${{ matrix.name }}

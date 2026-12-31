@@ -10,6 +10,7 @@ import { icon } from '../ui/icon.js';
 import { showMenu } from '../ui/menu.js';
 import { openDialog, promptDialog, confirmDialog } from '../ui/dialog.js';
 import { toast } from '../ui/toast.js';
+import { isCalm } from '../theme.js';
 import * as engine from '../chat/engine.js';
 import { markdownView } from '../chat/markdown.js';
 import { contextOf, helpersOf, missionOf, tokens, activityOf } from '../activity.js';
@@ -172,12 +173,21 @@ export function openForm(pageId, tabId) {
     // What is there at once is drawn once; only what takes its time is shown as it comes.
     const began = performance.now();
     const res = await runQuietly(line, { tell: (part) => now === round && performance.now() - began > 400 && show({ ...part, ok: true }, false) });
-    if (now === round && mine === opened) show(res, true);
+    if (now !== round || mine !== opened) return;
+    show(res, true);
+    hold(false);
   }
 
+  let held = 0;
+  const hold = (on) => {
+    clearTimeout(held);
+    if (on) held = setTimeout(() => hold(false), 400);
+    dialog.style.minHeight = on ? `${dialog.offsetHeight}px` : '';
+  };
+
   function go(id, focus = false) {
-    // As tall as what it holds, and while one goes from tab to tab never less than it was.
-    if (tab) dialog.style.setProperty('--held', `${dialog.offsetHeight}px`);
+    // Most is read at once: until then it stays as tall as it is, not small for a blink.
+    hold(!!tab);
     tab = page.tabs.find((t) => t.id === id) || page.tabs[0];
     round += 1;
     drawn = '';
@@ -202,7 +212,8 @@ export function openForm(pageId, tabId) {
         lacking ? null : listed,
       ].filter(Boolean)
     );
-    const more = !lacking && tab.more && h('button.btn.sm.quiet', { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => showMenu(more, tab.more.map((m) => (m.separator ? m : { label: m.label, danger: m.danger, run: () => press(m, more) }))) }, 'More', icon('chevron-down', 12));
+    const menu = (list) => showMenu(more, list.map((m) => (m.separator ? m : { label: m.label, danger: m.danger, run: () => (m.more ? menu(m.more) : press(m, more)) })));
+    const more = !lacking && tab.more && h('button.btn.sm.quiet', { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => menu(tab.more) }, 'More', icon('chevron-down', 12));
     clear(foot).append(
       ...[
         more,
@@ -213,6 +224,7 @@ export function openForm(pageId, tabId) {
     offer(!!top);
     body.scrollTop = 0;
     if (!lacking && tab.line) read();
+    else hold(false);
   }
 
   strip.append(...page.tabs.map((t) => h('button.place-tab', { type: 'button', role: 'tab', dataset: { tab: t.id }, 'aria-controls': 'place-body', onclick: () => go(t.id) }, t.label)));
@@ -243,6 +255,24 @@ export function openForm(pageId, tabId) {
       if (opened === mine) opened = null;
     },
   });
+  // As tall as what it holds. Another height comes in a short movement, from the lower edge.
+  let tall = 0;
+  let moving = null;
+  const settle = () => {
+    if (moving || !dialog.open) return;
+    const now = dialog.offsetHeight;
+    if (tall && now !== tall && !isCalm()) {
+      moving = dialog.animate([{ height: `${tall}px` }, { height: `${now}px` }], { duration: 160, easing: 'cubic-bezier(0.2, 0, 0, 1)' });
+      moving.onfinish = moving.oncancel = () => { moving = null; settle(); };
+    }
+    tall = now;
+  };
+  // Another window is no movement.
+  const fresh = () => { tall = 0; settle(); };
+  window.addEventListener('resize', fresh);
+  off.push(() => window.removeEventListener('resize', fresh));
+  new MutationObserver(settle).observe(dialog, { childList: true, subtree: true, attributes: true, characterData: true });
+  tall = dialog.offsetHeight;
   opened = Object.assign(mine, { go, close });
   go(tabId || page.tabs[0].id, true);
 }

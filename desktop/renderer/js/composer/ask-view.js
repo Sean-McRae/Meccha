@@ -1,6 +1,5 @@
 // Where Meccha asks: above the message box, one question at a time. What will
-// happen comes first, what cannot be taken back before that, then the whole of
-// it, then the answers with their letters. Only an answer given here answers:
+// happen is always in sight before the answers with their letters (ask-fit.js). Only an answer given here answers:
 // a message never does, nor time passing. The rules are in ask-rules.js.
 import { state, currentChat } from '../state.js';
 import { on } from '../bus.js';
@@ -13,11 +12,11 @@ import { keysEl } from '../ui/keys.js';
 import { focusHome } from '../ui/focus.js';
 import { menuIsOpen } from '../ui/menu.js';
 import { say } from '../ui/say.js';
-import { renderMarkdown } from '../chat/markdown.js';
 import { toast } from '../ui/toast.js';
 import { voice } from '../voice.js';
 import { isMouseAsk } from '../activity.js';
-import { askBody, warningsEl, withCode } from './ask-body.js';
+import { layer, withCode } from './ask-body.js';
+import { fit } from './ask-fit.js';
 import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, isBeforehand, isRisky, loneLetter, openAsks, optionsOf, pick, revealHidden, takesWords } from './ask-rules.js';
 
 const given = new Map(); // ask id → what is filled in so far: { note, noteOpen, at, picked }
@@ -37,12 +36,17 @@ export function createAsks({ input, type }) {
   let keys = null;
   let timer = null;
   let sending = '';
+  let shape = ''; // how it is laid out just now (ask-fit.js)
+  let relay = () => {}; // lay it out again, for another room
+  let writing = false; // the keyboard is in the message box
   let line = null; // { id, el }: the field for one line of text; only it knows what is typed
 
   const chat = () => currentChat();
   // The one for the mouse stands in the line of what Meccha does (control-line.js).
   const list = () => openAsks((chat() || {}).asks).filter((a) => !isMouseAsk(a));
   const mouse = () => document.querySelector('.control-line:not(.hidden) .control-allow:not(.hidden)');
+  // Enter, meant for something else, does nothing; nor does a letter for an answer that is out of sight.
+  const careful = (ask) => isRisky(ask) || shape === 'flow';
   const early = () => performance.now() - since < SEEN_MS;
 
   async function send(answer) {
@@ -79,6 +83,7 @@ export function createAsks({ input, type }) {
   function openNote(on) {
     fill(shown).noteOpen = on;
     drawAnswers();
+    relay();
     (on ? el.querySelector('.ask-note') : el.querySelector('[data-choice="deny"]')).focus({ preventScroll: true });
   }
 
@@ -101,7 +106,7 @@ export function createAsks({ input, type }) {
         note.addEventListener('input', () => (mine.note = note.value));
         return h('div.ask-no', note, h('button.btn', { type: 'button', onclick: deny }, 'Send no'), h('button.btn.quiet', { type: 'button', onclick: () => openNote(false) }, 'Back'));
       }
-      return h('button.ask-choice', { type: 'button', dataset: { choice }, class: quiet ? 'quiet' : '', onclick: () => choose(choice) }, h('span', withCode(revealHidden(label)), detail ? h('span.ask-option-detail', revealHidden(detail)) : null), isRisky(ask) ? h('span.ask-enter', keysEl('enter')) : null, keysEl(key));
+      return h('button.ask-choice', { type: 'button', dataset: { choice }, class: quiet ? 'quiet' : '', onclick: () => choose(choice) }, h('span', withCode(revealHidden(label)), detail ? h('span.ask-option-detail', revealHidden(detail)) : null), h('span.ask-enter', keysEl('enter')), keysEl(key));
     });
   }
 
@@ -176,7 +181,6 @@ export function createAsks({ input, type }) {
     });
     mark();
     const body = [
-      ask.text && at === 0 ? h('div.ask-plan.selectable', renderMarkdown(String(ask.text))) : null,
       q.header && all.length > 1 ? h('p.ask-by', q.header) : null,
       h('p.ask-question.selectable', { id: 'ask-question', dir: 'auto' }, revealHidden(q.question)),
     ];
@@ -184,7 +188,7 @@ export function createAsks({ input, type }) {
       rows.length ? h('div.ask-options', { role: q.multi ? 'group' : 'radiogroup', 'aria-labelledby': 'ask-question' }, rows) : null,
       h('div.ask-foot', own, at ? h('button.btn.quiet', { type: 'button', onclick: () => step(at - 1) }, 'Back') : null, next),
     ];
-    return { body, choices, take, aside: all.length > 1 ? `Question ${at + 1} of ${all.length}` : q.multi ? 'Choose any number' : '' };
+    return { body, text: at === 0 ? ask.text : null, choices, take, aside: all.length > 1 ? `Question ${at + 1} of ${all.length}` : q.multi ? 'Choose any number' : '' };
   }
 
   // ── Drawing ──
@@ -203,22 +207,24 @@ export function createAsks({ input, type }) {
     const waiting = list();
     const q = ask.kind === 'question' ? question(ask) : null;
     takeOption = q && q.take;
-    const folder = (chat() || {}).workspace || state.activeWorkspace;
+    const root = (chat() || {}).workspace || state.activeWorkspace;
     const text = ask.kind === 'input';
-    const body = text
-      ? [words.by ? h('p.ask-by', words.by) : null, ask.text ? h('div.ask-plan.selectable', renderMarkdown(String(ask.text))) : null, h('p.ask-question.selectable', { id: 'ask-prompt', dir: 'auto' }, revealHidden(ask.prompt || (ask.secret ? 'It asks for a password.' : 'It asks for a line of text.')))]
-      : q
-      ? [words.by ? h('p.ask-by', words.by) : null, ...q.body]
-      : [
-          words.by ? h('p.ask-by', words.by) : null,
-          warningsEl(words.warnings),
-          ...askBody(ask, folder),
-          words.said ? h('p.ask-said.selectable', h('span', 'Meccha says: '), revealHidden(words.said)) : null,
-          words.why ? h('p.ask-by', withCode(revealHidden(words.why))) : null,
-        ];
-    const scroll = h('div.ask-body', { id: 'ask-body', class: ask.kind }, body.filter(Boolean));
-    const toEnd = () => scroll.classList.toggle('end', scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 2);
-    scroll.addEventListener('scroll', toEnd, { passive: true });
+    const parts = layer({
+      ask,
+      words,
+      root,
+      what: text ? [h('p.ask-question.selectable', { id: 'ask-prompt', dir: 'auto' }, revealHidden(ask.prompt || (ask.secret ? 'It asks for a password.' : 'It asks for a line of text.')))] : q ? q.body : null,
+      text: text ? ask.text : q ? q.text : null,
+      onfold: () => {
+        fill(ask).unfolded = true;
+        relay();
+        el.focus({ preventScroll: true });
+      },
+    });
+    const scroll = h('div.ask-body', { id: 'ask-body', class: ask.kind });
+    const more = h('div.ask-more', { 'aria-hidden': 'true' }, icon('chevron-down', 12), 'More below');
+    const dangers = h('div.ask-dangers', { id: 'ask-dangers' });
+    const answers = h('div.ask-answers', { class: ask.kind }, (text ? typed(ask) : q ? q.choices : yesNo(ask)).filter(Boolean));
     clear(el).append(
       h(
         'header.ask-head',
@@ -226,28 +232,58 @@ export function createAsks({ input, type }) {
         h('h2', { id: 'ask-title', dir: 'auto' }, q && !ask.title ? 'Meccha asks' : revealHidden(words.title)),
         q && q.aside ? h('span.ask-aside', q.aside) : null,
         h('span.grow'),
+        // The message box stepped aside: the way back to it.
+        h('button.icon-btn.sm.ask-write', { type: 'button', 'data-tip': 'Write to Meccha', dataset: { tipSide: 'top' }, onclick: () => input.focus() }, icon('pencil', 14)),
         waiting.length > 1 ? h('span.badge.tnum', { 'aria-label': `The first of ${waiting.length} that wait` }, `1 of ${waiting.length}`) : null,
         // While a reply is written Stop is in the message box, once. A helper in the background may ask when none is.
         canClose(ask) || !engine.isRunning(chat().id) ? h('button.btn.quiet.sm', { type: 'button', dataset: { tip: canClose(ask) ? 'Close without an answer' : 'Say no and stop', keys: 'escape', tipSide: 'top' }, onclick: halt }, canClose(ask) ? 'Close' : 'Stop') : null
       ),
       scroll,
-      h('div.ask-more', { 'aria-hidden': 'true' }, icon('chevron-down', 12), 'More below'),
-      h('div.ask-answers', { class: ask.kind }, (text ? typed(ask) : q ? q.choices : yesNo(ask)).filter(Boolean))
+      more,
+      dangers,
+      answers
     );
     el.setAttribute('aria-labelledby', 'ask-title');
-    el.setAttribute('aria-describedby', 'ask-body');
+    el.setAttribute('aria-describedby', 'ask-body ask-dangers');
     el.classList.toggle('answering', !!ask.answering || sending === ask.id);
-    // Only what scrolls needs the keyboard to get to it.
-    if (scroll.scrollHeight > scroll.clientHeight + 1) Object.assign(scroll, { tabIndex: 0 });
-    scroll.classList.toggle('more', scroll.scrollHeight > scroll.clientHeight + 1);
-    toEnd();
+    const composer = () => el.closest('#composer');
+    const scroller = () => (shape === 'flow' ? el : scroll);
+    const toEnd = () => {
+      const at = scroller();
+      el.classList.toggle('more', at.scrollHeight > at.clientHeight + 2);
+      el.classList.toggle('end', at.scrollTop + at.clientHeight >= at.scrollHeight - 2);
+    };
+    scroll.onscroll = el.onscroll = toEnd;
+    const lay = (to) => {
+      const now = parts.lay(to, !fill(ask).unfolded);
+      shape = to;
+      for (const name of ['tight', 'whole', 'flow']) el.classList.toggle(name, name === to);
+      if (composer()) composer().classList.toggle('stepped-aside', !writing && (to === 'whole' || to === 'flow'));
+      scroll.replaceChildren(...now.body);
+      dangers.replaceChildren(...[now.dangers].filter(Boolean));
+    };
+    relay = () => {
+      if (!el.isConnected) return lay('');
+      const read = [scroll.scrollTop, el.scrollTop, shape];
+      const at = document.activeElement;
+      fit({ root: el, shapes: ['', 'tight', ...(writing ? [] : ['whole']), 'flow'], lay, first: parts.first, whole: () => [answers, ...dangers.querySelectorAll('li:first-child')] });
+      if (shape === read[2]) [scroll.scrollTop, el.scrollTop] = read;
+      else el.scrollTop = 0;
+      // Only what scrolls needs the keyboard to get to it.
+      if (scroll.scrollHeight > scroll.clientHeight + 1) scroll.tabIndex = 0;
+      else scroll.removeAttribute('tabindex');
+      el.classList.toggle('careful', careful(ask));
+      toEnd();
+      if (at !== document.activeElement && at.isConnected) at.focus({ preventScroll: true });
+    };
+    relay();
     if (had) focus();
   }
 
   const first = () => el.querySelector('.ask-choice, .ask-option, .ask-own, .ask-note, .ask-line');
   /** With a warning the card itself has the keyboard: Enter, meant for something else, does nothing. */
   const focus = () => {
-    const to = shown && isRisky(shown) && !el.querySelector('.ask-note') ? el : first();
+    const to = shown && careful(shown) && !el.querySelector('.ask-note') ? el : first();
     if (to) to.focus({ preventScroll: true });
   };
 
@@ -278,10 +314,14 @@ export function createAsks({ input, type }) {
     el.classList.toggle('hidden', !next);
     if (!next) {
       clear(el);
+      relay = () => {};
+      const composer = el.closest('#composer');
+      if (composer) composer.classList.remove('stepped-aside');
       if (had) focusHome();
       return;
     }
     const take = had || free();
+    if (take) writing = false;
     since = performance.now();
     keys = loneLetter({ letters: next.kind === 'question' || next.kind === 'input' ? '' : choicesOf(next).map((c) => c.key).join(''), since });
     redraw();
@@ -355,7 +395,7 @@ export function createAsks({ input, type }) {
     const asked = shown;
     timer = setTimeout(() => {
       // With a warning a letter only chooses the row; Enter says it.
-      if (shown === asked && keys.settle(performance.now()) && !isRisky(asked)) choose(choice.choice);
+      if (shown === asked && keys.settle(performance.now()) && !careful(asked)) choose(choice.choice);
     }, LONE_MS + 10);
   });
   // The keyboard went elsewhere: the letter was no answer.
@@ -364,6 +404,16 @@ export function createAsks({ input, type }) {
     keys.drop();
     clearTimeout(timer);
   });
+
+  // Whoever goes to the message box has it: what is asked makes room for it.
+  const write = (on) => {
+    if (writing === on) return;
+    writing = on;
+    relay();
+  };
+  input.addEventListener('focus', () => write(true));
+  input.addEventListener('blur', () => setTimeout(() => write(document.activeElement === input)));
+  window.addEventListener('resize', () => relay());
 
   on('ask', (chatId) => chat() && chatId === chat().id && draw());
   on('chat', () => {

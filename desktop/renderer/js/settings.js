@@ -33,6 +33,9 @@ const GROUPS = [
 const PAGES = GROUPS.flatMap(([, pages]) => pages);
 const pageOf = (id) => PAGES.find((p) => p.id === id);
 
+// One column, as in settings.css: then the list of pages is a page of its own.
+const oneColumn = matchMedia('(max-width: 640px)');
+
 let opened = null; // { go } while the dialog is open
 let lastPage = 'general';
 
@@ -51,7 +54,14 @@ export function openSettings(pageId, setting = '') {
   const column = h('div.settings-column');
   const scroller = h('div.settings-scroll', column);
   scroller.addEventListener('scroll', () => scroller.parentElement.classList.toggle('scrolled', scroller.scrollTop > 0), { passive: true });
+  const listButton = h('button.icon-btn.settings-list', { type: 'button', 'data-tip': 'All settings', onclick: () => list(true) }, icon('arrow-left'));
   const closeButton = h('button.icon-btn.settings-close', { type: 'button', 'data-tip': 'Close', onclick: () => dialog.close() }, icon('x'));
+
+  /** Only seen with one column: the list of pages in the place of the page. */
+  function list(on) {
+    frame.classList.toggle('listing', on);
+    if (oneColumn.matches) (on ? current() : title).focus();
+  }
 
   function leave() {
     if (!page) return;
@@ -103,14 +113,14 @@ export function openSettings(pageId, setting = '') {
     if (search.value.trim()) {
       if (!hits.length) nav.append(h('div.empty-note', 'No setting matches'));
       for (const hit of hits) {
-        nav.append(h('button.nav-item.hit', { type: 'button', tabindex: hit === hits[0] ? '0' : '-1', onclick: () => go(hit.page, hit.id) }, icon(pageOf(hit.page).icon), h('span.nav-words', h('span.truncate', hit.label), hit.id ? h('span.nav-page.truncate', hit.pageTitle) : null)));
+        nav.append(h('button.nav-item.hit', { type: 'button', tabindex: hit === hits[0] ? '0' : '-1', onclick: () => { list(false); go(hit.page, hit.id); } }, icon(pageOf(hit.page).icon), h('span.nav-words', h('span.truncate', hit.label), hit.id ? h('span.nav-page.truncate', hit.pageTitle) : null)));
       }
       return;
     }
     const entry = (p) => {
       const here = !!page && p.id === page.id;
       const news = p.id === 'about' && ['available', 'ready'].includes(update.status);
-      return h('button.nav-item', { type: 'button', 'aria-current': here ? 'page' : null, tabindex: here ? '0' : '-1', dataset: { page: p.id }, onclick: () => { go(p.id); current().focus(); } }, icon(p.icon), h('span.truncate', p.title), news ? h('span.nav-dot', { 'aria-label': 'An update is waiting' }) : null);
+      return h('button.nav-item', { type: 'button', 'aria-current': here ? 'page' : null, tabindex: here ? '0' : '-1', dataset: { page: p.id }, onclick: () => { go(p.id); current().focus(); list(false); } }, icon(p.icon), h('span.truncate', p.title), news ? h('span.nav-dot', { 'aria-label': 'An update is waiting' }) : null);
     };
     nav.append(...GROUPS.map(([name, pages], i) => h('div.nav-group', { role: 'group', 'aria-labelledby': `nav-group-${i}` }, h('h3', { id: `nav-group-${i}` }, name), pages.map(entry))));
   }
@@ -139,15 +149,17 @@ export function openSettings(pageId, setting = '') {
     else if (items[next]) {
       items[next].focus();
       // As in a list of tabs, the page follows the arrow keys.
-      if (!search.value.trim()) go(items[next].dataset.page), current().focus();
+      if (!search.value.trim() && !oneColumn.matches) go(items[next].dataset.page), current().focus();
     }
   });
 
   const offUpdate = on('update', () => !search.value.trim() && !nav.contains(document.activeElement) && drawNav());
+  const side = h('div.settings-side', h('div.settings-side-head', h('h2', 'Settings'), h('button.icon-btn', { type: 'button', 'data-tip': 'Close', onclick: () => dialog.close() }, icon('x'))), h('div.search-box', icon('search', 14), search), nav);
+  const frame = h('div.settings-frame', side, h('div.settings-main', h('header.settings-head', listButton, title, closeButton), scroller));
   const dialog = openDialog({
     label: 'Settings',
     className: 'settings',
-    body: h('div.settings-frame', h('div.settings-side', h('div.search-box', icon('search', 14), search), nav), h('div.settings-main', h('header.settings-head', title, closeButton), scroller)),
+    body: frame,
     onClose: () => {
       leave();
       offUpdate();
@@ -157,7 +169,7 @@ export function openSettings(pageId, setting = '') {
   });
   opened = { go };
   go(wanted || lastPage, wanted ? setting : '');
-  if (!setting) current().focus();
+  if (!setting) (oneColumn.matches ? title : current()).focus();
 }
 
 const STEPS = { available: () => `Download version ${update.latest}`, ready: () => 'Restart to update' };

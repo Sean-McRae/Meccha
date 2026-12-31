@@ -88,6 +88,31 @@ test('what is bought, sent or deleted is named on the button', async () => {
   assert.equal(askWords({ kind: 'question', title: 'Connect a provider' }).title, 'Connect a provider');
 });
 
+test('the yes to a command is Yes; Send belongs to a message', async () => {
+  const { choicesOf, yesWord } = await load();
+  const yes = (fields) => choicesOf({ kind: 'permission', ...fields })[0].label;
+  assert.equal(yes({ tool: 'Bash', warnings: ['Pushes to a remote repository'] }), 'Yes');
+  assert.equal(yes({ tool: 'Bash', warnings: ['Sends email'] }), 'Yes');
+  assert.equal(yes({ tool: 'Browser', warnings: ['Sends to Anna on mail.example: “At one?”'] }), 'Send');
+  assert.equal(yesWord(['pushes to a remote']), 'Yes');
+});
+
+test('what the browser and the computer do is said in words, with the names of the page', async () => {
+  const { stepsOf } = await load();
+  const lines = (tool, input, title = '') => stepsOf({ tool, input, title }).map((s) => s.line);
+  assert.deepEqual(lines('Browser', { action: 'click', index: 4, '@page': { names: { 4: 'Send' } } }), ['Click “Send”']);
+  assert.deepEqual(lines('Browser', { action: 'click', params: { index: 4 } }), ['Click something that has no name']);
+  assert.deepEqual(lines('Browser', { action: 'click', target: 'Delete Invoice 47', '@page': { names: { 'Delete Invoice 47': 'Delete' } } }), ['Click “Delete” (Delete Invoice 47)']);
+  assert.deepEqual(lines('Computer', { action: 'type', target: 3, text: 'At one?', '@desk': { names: { 3: 'Message Anna' } } }), ['Type “At one?” into “Message Anna”']);
+  assert.deepEqual(lines('Computer', { action: 'click', x: 1, y: 2, '@desk': { names: { '1, 2': 'Delete all' } } }), ['Click “Delete all”']);
+  assert.deepEqual(lines('Computer', { action: 'set', target: 'Volume', value: 0 }), ['Set “Volume” to “0”']);
+  assert.deepEqual(lines('Browser', { action: 'batch', steps: [{ action: 'key_press', key: 'Enter' }, { action: 'navigate', url: 'https://a.example' }] }), ['Press Enter', 'Open https://a.example']);
+  // What cannot be said in the line stands beside it, never only behind "Details".
+  assert.deepEqual(stepsOf({ tool: 'Browser', title: '', input: { action: 'fill', fields: { Card: '••••' }, submit: 'Book', timeout: 5 } }), [{ line: 'Fill in', rest: { fields: { Card: '••••' }, submit: 'Book' } }]);
+  assert.deepEqual(stepsOf({ tool: 'Browser', title: '', input: { action: 'some_new_act', note: 'x' } }), [{ line: 'Some new act', rest: { note: 'x' } }]);
+  assert.equal(stepsOf({ tool: 'mcp__mail__send', input: { to: 'Anna' } }), null);
+});
+
 test('an option that only closes the question is no second way out', async () => {
   const { optionsOf } = await load();
   const q = { options: [{ label: 'Install' }, { label: 'Leave it', closes: true }] };
