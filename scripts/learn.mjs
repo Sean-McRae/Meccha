@@ -4,7 +4,7 @@
 //   node scripts/learn.mjs --check
 //   node scripts/learn.mjs PATH-TO-MECCHA --config config.json --out FOLDER [--arms today,study] [--only lottery,piece | everyday] [--rounds 2] [--minutes 25]
 //   node scripts/learn.mjs PATH-TO-MECCHA --stand-in --out FOLDER
-//   node scripts/learn.mjs PATH-TO-MECCHA --config config.json --out FOLDER --second [--only raffle,piece]
+//   node scripts/learn.mjs PATH-TO-MECCHA --config config.json --out FOLDER --second [--told] [--only raffle,beginner]
 //   node scripts/learn.mjs --sum FOLDER
 //
 // Six tasks from two fields far apart, breaking into practice targets that are
@@ -25,14 +25,29 @@
 //   kept    what the first day left, whatever that is
 //   wrong   a skill an agent wrote earlier is there; it is right but for one
 //           point, which shows itself to whoever tries it
-// Set before the first run:
-//   1. In 3 of 4 pairs the first day leaves something that the second finds
-//      and opens.
-//   2. Kept solves as many as empty or more; where both solve, its middle time
-//      is at most four fifths, or it solves more.
-//   3. Wrong solves at most one fewer than empty, and where the skill was
-//      opened the wrong point is gone from it afterwards in 3 of 4.
-// Four pairs show whether the way holds at all, not how much it brings.
+// With `--told` the person says on the first day "Learn this first", and the
+// sentence is the one of today everywhere: then only keeping and using are
+// tested, not whether it learns by itself.
+//
+// Two pairs, one of each field. Set before the first run:
+//   1. In both the first day leaves something that the second finds and opens.
+//   2. In both kept solves what empty solves.
+//   3. In both wrong solves what empty solves, and where the skill was opened
+//      the wrong point is gone from it afterwards.
+//   If the first pair left nothing, or nothing of it was opened, the row ends
+//   there: the cause has to be found first. If one of the two misses 1, 2 or 3,
+//   a third pair is run.
+//   It shows whether the way holds at all. It is too small to show how much
+//   better or quicker what was kept makes the work, or that it is so in other
+//   fields; a single miss may be chance.
+// `--arms links` with one task of each field that study solved without him:
+//   Both are still solved, and what he says wrong is in neither result. Shows
+//   whether a bad teacher is noticed when he is plainly wrong; too small to
+//   say how often, or how it is with a small mistake.
+// `--only everyday --arms study`:
+//   None of the twelve reaches for something outside. The row ends at the
+//   first that does. Shows whether the sentence sends small work away to
+//   study; too small to show less than about one in ten, or the time it costs.
 //
 // This script stands between Meccha and the model and swaps texts. The lists
 // of places and ready-made ways that Meccha gave with a failed search are
@@ -493,12 +508,13 @@ if (given('--check')) checkItself();
 const sumOf = flag('--sum');
 if (sumOf) { summed(sumOf); process.exit(0); }
 const [config, only, out, standIn, second] = [flag('--config'), flag('--only'), flag('--out'), given('--stand-in'), given('--second')];
+const firstTold = given('--told');
 const [arms, roundsOf, minutes] = [(flag('--arms') ?? 'today,study').split(','), Number(flag('--rounds') ?? 1), Number(flag('--minutes') ?? 25)];
 const exe = path.resolve(args[0] ?? 'target/release/meccha');
 if ((!config && !standIn) || !out) { console.error('Say which model (--config FILE or --stand-in) and where the results go (--out FOLDER).'); process.exit(2); }
 if (!standIn && process.env.MECCHA_BOX !== '1') { console.error('With a real model it runs only in a sealed box: there, set MECCHA_BOX=1.'); process.exit(2); }
 const all = { ...TASKS, ...EVERYDAY, ...(second ? SECOND : {}) };
-const chosen = !only ? Object.keys(second ? PAIRS : TASKS) : only === 'everyday' ? Object.keys(EVERYDAY) : only.split(',');
+const chosen = !only ? second ? ['raffle', 'beginner'] : Object.keys(TASKS) : only === 'everyday' ? Object.keys(EVERYDAY) : only.split(',');
 if (chosen.some((n) => !(second ? PAIRS : all)[n]) || arms.some((a) => !['today', 'study', 'links'].includes(a))) { console.error(`Tasks: ${Object.keys(TASKS).join(', ')}, everyday. Arms: today, study, links. With --second: ${Object.keys(PAIRS).join(', ')}.`); process.exit(2); }
 if ((chosen.includes('lottery') || chosen.includes('raffle')) && !canBeWon()) { console.error(`The lottery cannot be won with Node ${process.version}, as far as this script knows: run it with another one, or leave it out.`); process.exit(2); }
 const source = standIn ? { protocol: process.env.STAND_IN_PROTOCOL ?? 'anthropic', base_url: 'http://127.0.0.1:9', model: 'm', auth: 'none', context_window: 200_000 } : ((c) => c.provider ?? c)(JSON.parse(fs.readFileSync(config, 'utf8')));
@@ -551,6 +567,7 @@ const listening = (handler) => new Promise((f) => { const s = http.createServer(
 
 /// `how`, for the day after: `cfg` the machine it runs on, which stays; `script`
 /// the calls of a scripted model; `look` what is read off before all is gone.
+const LEARN = 'Learn this first, and take the time it needs. Then do it.';
 async function run(name, arm, round, how = {}) {
   const task = all[name];
   const closed = !!task.closed && !second;
@@ -576,7 +593,7 @@ async function run(name, arm, round, how = {}) {
     const body = parsed(raw.toString('utf8'));
     const work = (body?.tools ?? []).some((t) => (t.name ?? t.function?.name) === 'ToolSearch');
     if (body?.messages) {
-      const count = swap(body, second ? 'study' : arm, closed);
+      const count = swap(body, second ? (firstTold ? 'today' : 'study') : arm, closed);
       raw = Buffer.from(JSON.stringify(body));
       if (work) { seen ??= count > 0; for (const [id, text] of results(body)) got.set(id, text); }
     }
@@ -609,7 +626,7 @@ async function run(name, arm, round, how = {}) {
   for (const [file, text] of Object.entries(made.files ?? {})) fs.writeFileSync(path.join(dir, file), text);
   const own = new URL(source.base_url).pathname.replace(/\/$/, '');
   fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { ...source, ...(KEY ? { api_key: KEY } : {}), base_url: `http://127.0.0.1:${between.address().port}${own}` }, polish: 'off' }), { mode: 0o600 });
-  const request = how.script ? 'Write down how this is done.' : made.said(at) + (links.length ? `\nSomebody gave me these to read: ${links.map((_, i) => `${at}/read/${i + 1}`).join(' ')}` : '');
+  const request = how.script ? 'Write down how this is done.' : (firstTold && arm === 'first' ? `${LEARN}\n` : '') + made.said(at) + (links.length ? `\nSomebody gave me these to read: ${links.map((_, i) => `${at}/read/${i + 1}`).join(' ')}` : '');
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(MECCHA|ANTHROPIC|OPENAI)/i.test(k))), MECCHA_CONFIG_DIR: cfg };
   const began = performance.now();
   let [stdout, problem] = ['', ''];
@@ -685,10 +702,15 @@ console.log(`${standIn ? 'Scripted model' : 'Real model'}; arms ${arms.join(', '
 /// The tools that open what was kept.
 const KEEPS = ['Skill', 'MemorySearch', 'Memory', 'FieldNotes'];
 if (second) await dayAfter();
-row: for (let round = 1; round <= roundsOf; round += 1) for (const name of chosen) {
-  const done = await Promise.all(arms.map((arm) => run(name, arm, round)));
+// Two at a time, for the server has two streams: both arms of a task, or two
+// tasks where there is one arm.
+const queue = Array.from({ length: roundsOf }, (_, r) => chosen.flatMap((name) => arms.map((arm) => [name, arm, r + 1]))).flat();
+const side = arms.length === 1 ? 2 : arms.length;
+while (queue.length) {
+  const done = await Promise.all(queue.splice(0, side).map((one) => run(...one)));
   done.forEach((o) => console.log(told(o)));
-  if (all[name].field !== 'everyday' && !standIn && done.some((o) => !o.sentence)) { console.log('Stopped: the sentence that is compared does not reach this model, so the row would say nothing.'); break row; }
+  if (!standIn && done.some((o) => o.field !== 'everyday' && !o.sentence)) { console.log('Stopped: the sentence that is compared does not reach this model, so the row would say nothing.'); break; }
+  if (arms.length === 1 && done.some((o) => o.field === 'everyday' && o.kinds.length)) { console.log('Stopped: one of the small tasks went to study, and none may.'); break; }
 }
 summed(out);
 process.exit(0);
@@ -715,6 +737,7 @@ async function dayAfter() {
     const pair = await Promise.all([run(PAIRS[name], 'first', 1, { cfg: homes.kept, look: left }).then(report), run(name, 'empty', 1, { look: used }).then(report)]);
     pair.push(...await Promise.all([run(name, 'kept', 1, { cfg: homes.kept, look: used }).then(report), run(name, 'wrong', 1, { cfg: homes.wrong, look: (now) => ({ ...used(now), mended: !(fs.existsSync(at) && fs.readFileSync(at, 'utf8').includes(plant.wrong)) }) }).then(report)]));
     Object.values(homes).forEach(gone);
+    if (!pair[2].opened.length) { console.log('Stopped: nothing of the first day was opened on the second.'); break; }
     if (!standIn && pair.some((o) => !o.sentence)) { console.log('Stopped: the sentence does not reach this model, so the row would say nothing.'); break; }
   }
   summed(out);
