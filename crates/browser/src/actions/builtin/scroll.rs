@@ -158,6 +158,9 @@ async fn scroll(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult
         for _ in 0..full {
             if scroll_event(ctx, down, viewport_height, node.as_ref()).await.is_ok() {
                 completed += 1.0;
+                if completed as i64 == full && fraction == 0.0 {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
         }

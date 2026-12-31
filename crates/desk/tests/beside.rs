@@ -1,0 +1,184 @@
+//! Two at one desk: a person types a long text and moves the pointer without
+//! a pause in a window of their own, while Meccha fills in a form, scrolls,
+//! picks from a menu, drags and draws in another one that lies under it.
+//! Every letter must arrive, their pointer must be where they left it and
+//! their window must keep the keyboard.
+
+mod common;
+
+use common::*;
+use meccha_desk::{Act, Desk, Step, WindowDo};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const WORDS: &str = "the quick brown fox jumps over the lazy dog while nobody takes its keys ";
+
+/// What went wrong for the person.
+#[derive(Debug, Default)]
+struct Told {
+    typed: String,
+    read: String,
+    /// The pointer was not where they had left it.
+    pushed: Vec<(i32, i32, i32, i32)>,
+    /// Another window had their keyboard.
+    lost: usize,
+    /// Which windows had it, and after how many letters first.
+    who: std::collections::BTreeMap<u64, (usize, String)>,
+    looked: usize,
+}
+
+fn window(desk: &mut dyn Desk, title: &str) -> meccha_desk::Window {
+    let end = Instant::now() + Duration::from_secs(40);
+    loop {
+        if let Some(w) = desk.windows().unwrap().into_iter().find(|w| w.title == title) {
+            return w;
+        }
+        assert!(Instant::now() < end, "no window {title}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The person, until they are told to stop.
+fn person(ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Told {
+    let mut desk = meccha_desk::open(&backend()).unwrap();
+    let mut told = Told::default();
+    let w = window(desk.as_mut(), "Person");
+    desk.window(w.id, WindowDo::Focus).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let notes = |desk: &mut dyn Desk| desk.tree(w.id, 4_000).unwrap().nodes.into_iter().find(|n| n.name.contains("Notes") && n.role != "text" && !n.rect.empty()).expect("a place for notes");
+    let n = notes(desk.as_mut());
+    let (x, y) = n.rect.center();
+    desk.input(&[Step::Move { x, y }, Step::Down { button: meccha_desk::Button::Left, count: 1 }, Step::Up { button: meccha_desk::Button::Left, count: 1 }]).unwrap();
+    let _ = desk.act(&n.id, &Act::Focus);
+    std::thread::sleep(Duration::from_millis(400));
+    let mut left = (x, y);
+    ready.store(true, Ordering::Relaxed);
+    for (i, c) in WORDS.chars().cycle().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let p = desk.pointer().unwrap();
+        if (p.x - left.0).abs().max((p.y - left.1).abs()) > 1 {
+            told.pushed.push((left.0, left.1, p.x, p.y));
+        }
+        let now = desk.person().unwrap().window;
+        if now != w.id {
+            told.lost += 1;
+            if !told.who.contains_key(&now) {
+                let name = desk.windows().unwrap().iter().find(|w| w.id == now).map_or("no window".into(), |w| format!("{} {:?}", w.program, w.title));
+                #[cfg(windows)]
+                let name = format!("{name}: {}; theirs is {}: {}", meccha_desk::win::describe(now), w.id, meccha_desk::win::describe(w.id));
+                told.who.insert(now, (i, name));
+            }
+        }
+        told.looked += 1;
+        desk.input(&[Step::Text { text: c.to_string() }]).unwrap();
+        told.typed.push(c);
+        left = (x + (i as i32 % 40) - 20, y + (i as i32 % 14) - 7);
+        desk.input(&[Step::Move { x: left.0, y: left.1 }]).unwrap();
+        std::thread::sleep(Duration::from_millis(18));
+        // Where it came to rest: the system may round.
+        let p = desk.pointer().unwrap();
+        if (p.x - left.0).abs().max((p.y - left.1).abs()) <= 1 {
+            left = (p.x, p.y);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(800));
+    told.read = notes(desk.as_mut()).value.unwrap_or_default();
+    desk.release();
+    told
+}
+
+/// What was tried, whether it worked, by which way and how long it took.
+struct Row {
+    what: &'static str,
+    ok: bool,
+    way: &'static str,
+    ms: u128,
+    said: String,
+}
+
+fn attempt(s: &mut Session, rows: &mut Vec<Row>, what: &'static str, input: Value, text: &str) {
+    let began = Instant::now();
+    let r = s.call(input);
+    let ms = began.elapsed().as_millis();
+    let way = if r.text.contains("shared mouse") { "shared" } else if r.text.contains("only the real mouse") { "none" } else { "beside" };
+    let mut ok = !r.error && r.text.contains(text);
+    if !ok && !r.error {
+        // It may be told a moment later.
+        ok = !s.call(json!({"action": "wait", "window": "Desk test", "text": text, "seconds": 2})).error;
+    }
+    rows.push(Row { what, ok, way, ms, said: r.text.lines().next().unwrap_or("").chars().take(110).collect() });
+}
+
+#[test]
+fn two_work_at_one_desk() {
+    if !asked() {
+        return;
+    }
+    let _mine = app(&[]);
+    let mut s = hands();
+    s.ok(json!({"action": "wait", "window": "Desk test", "seconds": 60}));
+    s.ok(json!({"action": "wait", "text": "Greet", "seconds": 20}));
+    let _theirs = app(&["Person", "330", "250"]);
+    let (ready, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (r, t) = (ready.clone(), stop.clone());
+    let hand = std::thread::spawn(move || person(r, t));
+    let end = Instant::now() + Duration::from_secs(60);
+    while !ready.load(Ordering::Relaxed) && Instant::now() < end && !hand.is_finished() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut rows = Vec::new();
+    let on = |mut v: Value| {
+        v["window"] = json!("Desk test");
+        v
+    };
+    attempt(&mut s, &mut rows, "read", on(json!({"action": "state"})), "Nothing yet");
+    attempt(&mut s, &mut rows, "picture of a covered window", on(json!({"action": "screenshot"})), "Picture ");
+    attempt(&mut s, &mut rows, "type into a field", on(json!({"action": "type", "target": "Name", "text": "Ada Ünal 語"})), "Ada Ünal 語");
+    attempt(&mut s, &mut rows, "press a button", on(json!({"action": "click", "target": "Greet"})), "Hello Ada Ünal 語");
+    attempt(&mut s, &mut rows, "clear and type", on(json!({"action": "type", "target": "Name", "text": "Bob", "clear": true})), "Bob");
+    attempt(&mut s, &mut rows, "aim at a button", on(json!({"action": "click", "target": "Greet", "by": "mouse"})), "Hello Bob");
+    #[cfg(target_os = "macos")]
+    println!("OWN CURSOR is drawn at {:?}", meccha_desk::mac::cursor::seen());
+    attempt(&mut s, &mut rows, "tick a box", on(json!({"action": "set", "target": "Loud", "value": true})), "Loud on");
+    attempt(&mut s, &mut rows, "choose from a list", on(json!({"action": "set", "target": "Color", "value": "Blue"})), "Color Blue");
+    attempt(&mut s, &mut rows, "take a row", on(json!({"action": "click", "target": "Banana"})), "Took Banana");
+    attempt(&mut s, &mut rows, "scroll", on(json!({"action": "scroll", "target": "Cherry", "amount": 5})), "Scrolled");
+    attempt(&mut s, &mut rows, "a row out of view", on(json!({"action": "click", "target": "Fruit 33"})), "Took Fruit 33");
+    attempt(&mut s, &mut rows, "several lines", on(json!({"action": "type", "target": "Notes", "text": "one\ntwo"})), "two");
+    attempt(&mut s, &mut rows, "a key combination", on(json!({"action": "batch", "steps": [{"action": "key", "window": "Desk test", "target": "Name", "keys": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }}, {"action": "key", "window": "Desk test", "target": "Name", "keys": "delete"}, {"action": "type", "window": "Desk test", "target": "Name", "text": "Eve"}, {"action": "click", "window": "Desk test", "target": "Greet"}]})), "Hello Eve");
+    #[cfg(windows)]
+    attempt(&mut s, &mut rows, "a shortcut", on(json!({"action": "batch", "steps": [{"action": "type", "window": "Desk test", "target": "Name", "text": "Mia", "clear": true}, {"action": "key", "window": "Desk test", "keys": "ctrl+g"}]})), "Hello Mia");
+    attempt(&mut s, &mut rows, "an entry of a menu", on(json!({"action": "batch", "steps": [{"action": "click", "window": "Desk test", "target": "Tools"}, {"action": "click", "target": "Wipe board"}]})), "Wiped");
+    attempt(&mut s, &mut rows, "a dialog", on(json!({"action": "click", "target": "Ask me"})), "Go on with it?");
+    attempt(&mut s, &mut rows, "its answer", json!({"action": "click", "target": "Yes"}), "Said yes");
+    // On a surface without controls, partly under the person's window.
+    let shot = s.ok(on(json!({"action": "screenshot"}))).shown.picture.unwrap();
+    let w = window(s.0.desk(), "Desk test");
+    let k = shot.w as f64 / w.rect.w as f64;
+    let (x, y) = if cfg!(windows) { (300, 470) } else if cfg!(target_os = "macos") { (300, 485) } else { (300, w.rect.h - 60) };
+    attempt(&mut s, &mut rows, "draw by dragging", json!({"action": "drag", "x": x as f64 * k, "y": y as f64 * k, "to_x": (x + 100) as f64 * k, "to_y": (y + 20) as f64 * k}), "Drew ");
+
+    stop.store(true, Ordering::Relaxed);
+    let told = hand.join().unwrap();
+    println!("\nBESIDE {} ({})", std::env::consts::OS, s.0.desk().kind());
+    for r in &rows {
+        println!("| {:<28} | {} | {:<6} | {:>5} ms | {}", r.what, if r.ok { "yes" } else { "NO " }, r.way, r.ms, r.said);
+    }
+    println!("PERSON typed {} letters, {} arrived in order; pointer pushed {} times; keyboard lost {} of {} times", told.typed.len(), told.read.len(), told.pushed.len(), told.lost, told.looked);
+    if told.lost > 0 {
+        println!("KEYBOARD their window; who had it, from which letter on: {:?}", told.who);
+    }
+    assert!(told.typed.len() > 100, "the person had time to type");
+    let squeeze = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(squeeze(&told.read), squeeze(&told.typed), "every letter arrives, in order");
+    assert!(told.pushed.is_empty(), "their pointer stays where they put it: {:?}", told.pushed);
+    assert_eq!(told.lost, 0, "their window keeps the keyboard");
+    let failed: Vec<&str> = rows.iter().filter(|r| !r.ok).map(|r| r.what).collect();
+    assert!(failed.is_empty(), "not done beside the person: {failed:?}");
+}

@@ -661,6 +661,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
         }
     }
     crate::tools::browser::close().await;
+    crate::tools::computer::release_all();
     // Say how to come back: sessions persist, which a new user can't know.
     crate::input::set_exit_note(None);
     agent.save_unsaved();

@@ -47,6 +47,10 @@ bu_action!(Click, "click", "Click element by index.", PARAMS, false, click);
 const CLICK_JS: &str = "function() { this.click(); }";
 const CHECKED_JS: &str = "function() { return this.checked; }";
 
+/// Between the pointer's arrival and the press, and from press to release: a
+/// frame each, so that the page has drawn what the pointer does to it.
+const FRAME: f64 = 0.017;
+
 fn sleep(secs: f64) -> tokio::time::Sleep {
     tokio::time::sleep(Duration::from_secs_f64(secs))
 }
@@ -570,8 +574,8 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
     let force = FORCE.try_with(|f| *f).unwrap_or(false);
     let at = if force { None } else { Some(ready(&s, node).await?) };
     match at {
-        // A frame passes between the move and the press below.
-        Some((x, y)) => cursor::approach(ctx, &s, x, y, Duration::from_millis(16)).await,
+        // This passes between the move and the press below.
+        Some((x, y)) => cursor::approach(ctx, &s, x, y, Duration::from_secs_f64(FRAME)).await,
         None => cursor::approach_node(ctx, &s, backend).await,
     }
     let Some((cx, cy)) = at else {
@@ -595,9 +599,7 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
     }
     let result: BuResult<Option<Map<String, Value>>> = async {
         s.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": cx, "y": cy})).await?;
-        // What answers to the pointer has a frame to be drawn, and what looks
-        // at the button once a frame sees it down.
-        sleep(0.016).await;
+        sleep(FRAME).await;
         match s
             .send_timeout(
                 "Input.dispatchMouseEvent",
@@ -606,7 +608,7 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
             )
             .await
         {
-            Ok(_) => sleep(0.034).await,
+            Ok(_) => sleep(FRAME).await,
             Err(e) if e.is_timeout() => {}
             Err(e) => return Err(e.into()),
         }

@@ -157,6 +157,7 @@ const COMMANDS = [
 ];
 
 const live = {
+  liveAhead: async () => ({ ok: true }),
   liveOpen: async (opts) => (given('liveOpen') ? scene.answers.liveOpen : { ok: true, run: open(opts).run, full: true }),
   liveSend: async (opts) => {
     if (given('liveSend')) return scene.answers.liveSend;
