@@ -282,6 +282,12 @@ fn status(session: &Session) -> String {
     }
 }
 
+/// Whether the program is at its end. Its output need not say so: Windows
+/// keeps a console open after its program, and so does a job it left behind.
+fn over(session: &Session) -> bool {
+    session.eof.load(Ordering::SeqCst) || (status(session) != "running" && session.last_output.lock().unwrap().elapsed() >= Duration::from_millis(200))
+}
+
 async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let open = SESSIONS.lock().unwrap().iter().filter(|s| s.owner == ctx.session_id).count();
     if let Err(why) = super::room_for_one_more(open) {
@@ -510,7 +516,7 @@ fn send(session: &Session, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 async fn write(ctx: &ToolContext, session: &Arc<Session>, input: &Value, paste: bool) -> ToolOutcome {
-    if session.eof.load(Ordering::SeqCst) {
+    if over(session) {
         return ToolOutcome::err(format!("{}\nThe program has exited; start a new session.", view(session, None, true)));
     }
     let text = str_of(input, "text");
@@ -599,7 +605,7 @@ async fn wait_until(ctx: &ToolContext, session: &Arc<Session>, input: &Value, si
                 return Some(format!("wait_for matched /{pattern}/"));
             }
         }
-        if session.eof.load(Ordering::SeqCst) {
+        if over(session) {
             return Some("the program exited".to_string());
         }
         let gen = session.generation.load(Ordering::SeqCst);
@@ -784,7 +790,7 @@ async fn type_for_them(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome 
     let ended = || format!("The program exited during the handover ({}).", status(&session));
     let mut answers = 0;
     let how = loop {
-        if session.eof.load(Ordering::SeqCst) {
+        if over(&session) {
             break ended();
         }
         let line = asked_in(&session);
@@ -822,7 +828,7 @@ async fn type_for_them(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome 
             break "The user typed for the program, and it works on it.".to_string();
         }
         // It asks for more, and not for the next command.
-        if !session.eof.load(Ordering::SeqCst) && !asked_in(&session).ends_with([':', '?', ']', ')']) {
+        if !over(&session) && !asked_in(&session).ends_with([':', '?', ']', ')']) {
             break "The user typed for the program.".to_string();
         }
     };
@@ -838,7 +844,7 @@ async fn type_for_them(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome 
 /// Whether the program answered what was typed, once it is quiet again.
 async fn came_to_rest(session: &Session, before: u64) -> bool {
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(10) && !session.eof.load(Ordering::SeqCst) {
+    while started.elapsed() < Duration::from_secs(10) && !over(session) {
         let answered = session.generation.load(Ordering::SeqCst) != before;
         if answered && session.last_output.lock().unwrap().elapsed() >= Duration::from_millis(400) {
             return true;
@@ -848,7 +854,7 @@ async fn came_to_rest(session: &Session, before: u64) -> bool {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    session.eof.load(Ordering::SeqCst)
+    over(session)
 }
 
 fn terminal_size() -> (u16, u16) {
@@ -963,7 +969,7 @@ fn handover_ui(session: &Arc<Session>, color: bool) -> Result<String, String> {
             out(&s);
             prev = screen.clone();
         }
-        if session.eof.load(Ordering::SeqCst) {
+        if over(session) {
             std::thread::sleep(Duration::from_millis(300));
             break format!("The program exited during the handover ({}).", status(session));
         }
@@ -982,6 +988,30 @@ mod tests {
         let mut ctx = crate::tools::tests::test_context(dir);
         ctx.session_id = session.to_string();
         ctx
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ended_is_over_though_its_console_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), "over");
+        // The job left behind keeps the terminal open.
+        let command = if cfg!(windows) { "echo done" } else { "setsid sleep 4 & echo done" };
+        let out = run(&ctx, &json!({"action": "start", "command": command, "wait_seconds": 2})).await;
+        assert!(!out.is_error && out.output.contains("done"), "{}", out.output);
+        let session = SESSIONS.lock().unwrap().iter().find(|s| s.owner == "over").cloned().unwrap();
+        for _ in 0..200 {
+            if over(&session) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(over(&session), "{}", status(&session));
+        // So nobody is asked to type for it.
+        let handed = type_for_them(&ctx, session.clone()).await;
+        assert!(handed.output.contains("exited during the handover"), "{}", handed.output);
+        let typed = run(&ctx, &json!({"action": "write", "id": session.id, "text": "x"})).await;
+        assert!(typed.is_error && typed.output.contains("has exited"), "{}", typed.output);
+        run(&ctx, &json!({"action": "kill", "id": session.id})).await;
     }
 
     #[test]
