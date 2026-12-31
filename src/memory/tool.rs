@@ -21,7 +21,7 @@ fn memory_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "MemorySearch",
-            "Search durable memory with BM25 ranking: notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims (old values too) and conflicts, and the research cache; scope history: the session logs. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1, h:…). Dates in the query (since 2026-12-01, as of 2026-11) filter by time. Search before redoing work, retrying an approach, or researching again.",
+            "Search durable memory with BM25 ranking: this mission's facts, your notes and what failed (F12, N3, W2; also those not shown to you), notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims (old values too) and conflicts, and the research cache; scope history: the session logs. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1, h:…). Dates in the query (since 2026-12-01, as of 2026-11) filter by time. Search before redoing work, retrying an approach, or researching again.",
             json!({
                 "type": "object",
                 "properties": {
@@ -76,7 +76,7 @@ pub fn memory_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 30) as usize;
     let scope = s(input, "scope");
     let kinds: Option<&[&str]> = match scope.as_str() {
-        "notes" => Some(&["note", "decision", "fieldnote"]),
+        "notes" => Some(&["note", "decision", "fieldnote", "fact", "note_to_self", "did_not_work"]),
         "episodes" => Some(&["episode"]),
         "registers" => Some(&["question", "dead_end", "decision", "claim", "conflict", "inbox"]),
         "research" => Some(&["research"]),
@@ -86,6 +86,11 @@ pub fn memory_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut corpus = Corpus::for_project(&ctx.cwd, &ctx.config_dir);
     if scope == "history" {
         corpus = corpus.with_history(&super::history::project_logs(&ctx.session_dir, &ctx.session_id));
+    }
+    // Blind agents see none of the mission's findings.
+    if ctx.depth == 0 || !ctx.state.org.is_blind(&ctx.session_id) {
+        let mission = ctx.state.mission.lock().unwrap();
+        corpus.mission = crate::in_view::documents(mission.as_ref().map(|m| m.facts.as_slice()).unwrap_or_default(), &crate::in_view::Kept::load(&ctx.session_dir));
     }
     let window = search::window_from(&s(input, "since"), &s(input, "until"), &s(input, "as_of"));
     ToolOutcome::ok(search::search_with(&corpus, &query, &search::Options { kinds, limit, window }))

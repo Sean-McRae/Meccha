@@ -1418,8 +1418,8 @@ byte cap, with a count of older ones), then `### Notes not in the index
 feedback are not listed). Falling out of the view never deletes anything.
 
 Tools: `MemorySearch` (read-only, parallel-safe, given to the read-only
-built-in agents) runs BM25 (k1 1.2, b 0.75) over episodes, notes,
-registers, inbox and the research cache, plus the project's session logs
+built-in agents) runs BM25 (k1 1.2, b 0.75) over the mission's
+own facts, notes to self and failed ways, episodes, notes, registers, inbox and the research cache, plus the project's session logs
 with `scope: history`. Each file's documents and postings are cached by
 size and mtime (session logs are extended incrementally) and scoring walks
 the postings without copying the corpus. Long events and notes are indexed
@@ -1703,18 +1703,35 @@ tool result tells the model exactly how to get more.
   re-read now with a content hash, 20k characters each), the skills it
   invoked, instructions loaded on demand and a small code map are attached
   once in `<rehydrated_context>`, within a tenth of the window.
-- **Half the window stays for the work.** What a summary carries on (the
-  person's words, notes, what failed, the ledger) comes first; the messages
-  kept verbatim (a fifth of the window at most, a sixteenth at least) and the
-  files put back, which can be read again, take what is left of the first
-  half. Each list has its room, and what is settled makes room before
-  anything is dropped: a request that stands whole under "Still holds" is not
-  said twice (`Said::settle`), calls that failed alike but for a number
-  become one line with their count (`Tried::merge_alike`), all but the last 8
-  history lines become one, facts that a later fact sums up (`derivedFrom`)
-  leave the list first (`facts_block`), and the summarizer names notes that
-  are settled (`notes settled: N1, N4 -> one line`). The ledger takes a tenth
-  of the window, 14,000 characters at least.
+- **Half the window stays for the work, and a quarter holds the notes.**
+  What is carried on (the person's words, notes, what failed, the ledger)
+  takes about a quarter of the window together, whatever its size and
+  however long the work goes on (`compaction::notes_room`), so the steps
+  between two compactions do not become fewer. The messages kept verbatim (a
+  fifth of the window at most, a sixteenth at least) and the files put back,
+  which can be read again, take what is left of the first half. In view in
+  any case are the person's wishes, the goal, the open criteria, open todos
+  and steps, and blockers. What is settled takes a line each: a request that
+  stands whole under "Still holds" is not said twice (`Said::settle`), calls
+  that failed alike but for a number are one line with their count
+  (`Tried::merge_alike`), of many criteria a met one is a short line and only
+  the last twelve stand there, of many todos the last five that are done, all
+  but the last 8 history lines are one, folders with many edited files are a
+  count, and the summarizer names notes that are settled (`notes settled: N1,
+  N4 -> one line`).
+- **Nothing noted is thrown away; what is out of view comes back.** Facts
+  (`state.json`), notes to self and what failed (`kept.json`) stay whole in
+  the session's files. When not all fit, `in_view::choose` shows in turn the
+  one that bears most on what is open and was done last (rare shared words),
+  and the newest; facts a later one sums up (`derivedFrom`) go first. One
+  line says what is not shown: `… 81 more facts in the mission's file:
+  prices, hosts, … MemorySearch(query="a word of it") shows them`, and
+  MemorySearch finds them with their ids and sources. The choice is made at a
+  compaction and stands until the next, so nothing the server has read
+  changes. When a call's words meet something out of view (two of its words,
+  one of them rare), it comes along with that call's result, once
+  (`in_view::touched`, at most three; a test keeps its delay). A list that
+  grows is told by its new lines only (`live_state::news_of`).
 - **Truncation footers.** Cut-off output always ends with what was shown
   and the exact next call: `[Meccha: showing lines 1–400 of 2,310; use offset=401
   to continue]` (Read), `[Meccha: showing matching lines 1–200 of 3,140; use

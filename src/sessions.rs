@@ -741,6 +741,7 @@ impl SessionStore {
             fs::create_dir_all(&target_dir)?;
             let _ = fs::copy(&source_state, target_dir.join(crate::harness::STATE_FILE));
         }
+        crate::in_view::Kept::load(&self.files_dir()).save(&store.files_dir());
         Ok(store)
     }
 

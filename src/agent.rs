@@ -1174,15 +1174,8 @@ impl Agent {
         if self.depth == 0 {
             body.push_str(&crate::context::places(&self.runtime.cwd));
         }
-        let mut state = self.harness_state();
-        // Blind agents (brainstorm generators, investigators, the control
-        // arm) see the charter, never the lines, hypotheses or organization.
-        if self.depth > 0 && self.state.org.is_blind(&self.session_id) {
-            if let Some(mission) = state.mission.as_mut() {
-                crate::org::blind_view(mission);
-            }
-        }
-        let block = state.prompt_block_within(harness::ledger_room(self.window()));
+        let state = self.seen_state();
+        let block = state.prompt_block_without(&self.facts_aside(&state));
         if !block.trim().is_empty() {
             body.push_str("\n\n");
             body.push_str(block.trim());
@@ -1213,6 +1206,62 @@ impl Agent {
             body.push_str(&talk);
         }
         body
+    }
+
+    /// The mission and the lists as this agent may see them.
+    fn seen_state(&self) -> SessionState {
+        let mut state = self.harness_state();
+        let Some(mission) = state.mission.as_mut() else { return state };
+        // Blind agents (brainstorm generators, investigators, the control
+        // arm) see the charter, never the lines, hypotheses or organization.
+        if self.depth > 0 && self.state.org.is_blind(&self.session_id) {
+            crate::org::blind_view(mission);
+        }
+        // What the person said on the way stands in the conversation of the
+        // agent they said it to; the others learn it here.
+        if self.depth == 0 && mission.ext.log.iter().any(|entry| entry.kind == "steer") {
+            let mut said = crate::compaction::user_requests(&self.messages).join("\n");
+            said.extend(self.messages.iter().filter(|m| crate::compaction::is_summary(m)).map(Message::text));
+            mission.ext.log.retain(|entry| entry.kind != "steer" || !said.contains(entry.text.trim()));
+        }
+        state
+    }
+
+    /// The ids of the facts this agent does not see. That is settled at a
+    /// compaction and stays until the next, so that nothing the server has
+    /// read changes; here for an agent that had none yet.
+    fn facts_aside(&self, state: &SessionState) -> std::collections::HashSet<String> {
+        let Some(mission) = &state.mission else { return Default::default() };
+        if let Some(aside) = crate::in_view::aside_for(&self.session_id, &mission.goal) {
+            return aside;
+        }
+        let room = crate::compaction::notes_room(self.window().max(8_000), self.runtime.provider.models.token_ratio(&self.model));
+        let summary = self.messages.iter().find(|m| crate::compaction::is_summary(m)).map_or(0, |m| crate::compaction::carried_chars(&m.text()));
+        let left = room.saturating_sub(summary + Self::ledger_chars(state)).max(room / 5);
+        let hidden = crate::in_view::facts_aside(&mission.facts, &self.words_of_work(state), left);
+        crate::in_view::set_aside(&self.session_id, &mission.goal, &mission.facts, hidden.clone(), None);
+        hidden
+    }
+
+    /// The characters of the ledger beside its facts.
+    fn ledger_chars(state: &SessionState) -> usize {
+        let facts = state.mission.iter().flat_map(|m| &m.facts).map(|f| f.id.clone()).collect();
+        state.prompt_block_without(&facts).chars().count()
+    }
+
+    /// What the work is at: what is open, and the last that was said and
+    /// done.
+    fn words_of_work(&self, state: &SessionState) -> String {
+        let mut out = state.open_work_lines().join("\n");
+        let last = self.messages.len().saturating_sub(12);
+        for block in self.messages[last..].iter().filter(|m| !crate::compaction::is_summary(m)).flat_map(|m| &m.content) {
+            match block {
+                Block::Text { text } => out.push_str(&format!("\n{}", crate::tools::truncate_text(text, 2_000))),
+                Block::ToolUse { input, .. } => out.push_str(&format!("\n{}", crate::tools::truncate_text(&input.to_string(), 2_000))),
+                _ => {}
+            }
+        }
+        out
     }
 
     /// The whole live state as the block the model gets it in.
@@ -2142,8 +2191,13 @@ impl Agent {
                 crate::memory::episodes::record_compaction(&self.state, &self.runtime.cwd, &self.session_id, self.depth, number, &transcript);
             }
         }
-        let state_block = self.harness_state().prompt_block_within(harness::ledger_room(context_window));
-        let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4);
+        // All that is carried along shares a quarter of the window.
+        let notes_room = cmp::notes_room(context_window, ratio);
+        let state = self.seen_state();
+        let state_block = state.prompt_block_without(&self.facts_aside(&state));
+        let work = self.words_of_work(&state);
+        let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4).min(notes_room / 4);
+        let mut kept = crate::in_view::Kept::load(&self.session_dir);
         // What the person said stays as they said it, as far as it fits, and
         // what still holds of it does in any case: the model names that.
         let mut said = cmp::Said::in_messages(&prefix);
@@ -2164,7 +2218,9 @@ impl Agent {
             self.emit_tx(tx, AgentEvent::Notice("What of your messages still holds could not be picked out; their longest parts are only in the session log now".into()));
         }
         said.settle(&register.all().into_iter().map(|rule| rule.text).collect::<Vec<_>>());
-        said.fit(cmp::said_budget(context_window));
+        // What still holds of it stands right below, in the same room.
+        let rules = register.section();
+        said.fit(cmp::said_budget(context_window).saturating_sub(rules.len()).max(3_000));
         let (summary, fell_back) = match summary {
             Ok(text) => (text, false),
             Err(reason) if auto => {
@@ -2182,11 +2238,11 @@ impl Agent {
 
         // What did not work is no part of a text that is written anew each
         // time: it goes along as it is.
-        let mut tried = crate::tried::Tried::in_messages(&prefix);
+        let mut tried = crate::tried::Tried::gather(&prefix, &kept.failed);
         let (summary, settled) = cmp::settled_notes(&summary);
         let (summary, named) = crate::tried::split(&summary);
         tried.take(&named);
-        tried.fit((context_window / 5).max(2_000));
+        tried.merge_alike();
 
         let mut files: Vec<String> = self
             .state
@@ -2197,11 +2253,12 @@ impl Agent {
             .map(|p| crate::theme::display_path(&p.to_string_lossy(), &self.runtime.cwd))
             .collect();
         files.sort();
+        let listed = cmp::folded_files(&files, notes_room / 16);
         let mut history = cmp::history_lines(&prefix);
         if let Some(c) = &coverage {
             history.push(cmp::history_line(number, &session8, (c.from, c.to), &c.failures, &c.user));
         }
-        let mut summary_message = cmp::summary_message_with(number, &said, &self.state.rules.section(), &files, &history, &summary);
+        let mut summary_message = cmp::summary_message_with(number, &said, &rules, &listed, &history, &summary);
         // A compaction is a shift: the new context starts from ground truth,
         // and the handoff just written is read after it, mismatches listed.
         if let Some(ground) = self.begin_shift(&summary) {
@@ -2212,30 +2269,39 @@ impl Agent {
         // What the harness saw the compacted part do (extracted mechanically,
         // no model), and the notes the model wrote for itself: both are
         // carried in the summary and survive every later compaction.
-        let notes = {
-            let mut notes = cmp::settle_notes(cmp::notes_in(&prefix), &settled);
-            for note in crate::tools::context_tools::take_notes(&self.session_id) {
-                if !notes.contains(&note) {
-                    notes.push(note);
-                }
-            }
-            cmp::fit_notes(&mut notes, (context_window / 3).max(4_000));
-            notes
-        };
+        let last = cmp::notes_in(&prefix, &kept.notes).iter().map(|(n, _)| *n).max().unwrap_or(0);
+        let mut notes = cmp::settle_notes(cmp::notes_in(&prefix, &kept.notes), &settled);
+        for note in crate::tools::context_tools::take_notes(&self.session_id) {
+            cmp::add_note(&mut notes, last, &note);
+        }
+        // All of what failed, of the notes and of the facts is kept in the
+        // session's files. In view is what bears on the work now, and the
+        // newest, in the room that what always stays leaves.
+        let state = self.seen_state();
+        let facts = state.mission.as_ref().map(|m| m.facts.as_slice()).unwrap_or_default();
+        let done = cmp::work_done(&prefix, 16);
+        let always_there = summary_message.text().chars().count() + done.as_ref().map_or(0, |block| block.chars().count()) + Self::ledger_chars(&state);
+        let mut left = notes_room.saturating_sub(always_there).max(notes_room / 5);
+        let failed_shown = tried.in_view(&work, left / 2);
+        let failed = tried.section(&failed_shown);
+        left = left.saturating_sub(failed.as_ref().map_or(0, |block| block.chars().count()));
+        let shown = crate::in_view::choose(&notes.iter().map(|(_, note)| note.as_str()).collect::<Vec<_>>(), &work, left / 2);
+        let (seen, unseen): (Vec<_>, Vec<_>) = notes.iter().zip(shown).partition(|(_, shown)| *shown);
+        let seen: Vec<&(usize, String)> = seen.into_iter().map(|(note, _)| note).collect();
+        let more = crate::in_view::more("note", "notes", &unseen.iter().map(|(note, _)| note.1.as_str()).collect::<Vec<_>>());
+        let noted = cmp::notes_section(&seen, more);
+        left = left.saturating_sub(noted.as_ref().map_or(0, |block| block.chars().count()));
+        let hidden = crate::in_view::facts_aside(facts, &work, left);
+        let others = unseen.iter().map(|((n, note), _)| format!("N{n} {note}")).chain(tried.lines.iter().filter(|(n, _)| !failed_shown.contains(n)).map(|(n, line)| format!("W{n} {line}"))).collect();
+        crate::in_view::set_aside(&self.session_id, state.mission.as_ref().map_or("", |m| m.goal.as_str()), facts, hidden, Some(others));
         if let Some(Block::Text { text }) = summary_message.content.first_mut() {
-            if let Some(block) = cmp::work_done(&prefix, 16) {
+            for block in [done, failed, noted].into_iter().flatten() {
                 text.push_str("\n\n");
-                text.push_str(&block);
-            }
-            if let Some(block) = tried.section() {
-                text.push_str("\n\n");
-                text.push_str(&block);
-            }
-            if let Some(block) = cmp::notes_section(&notes) {
-                text.push_str("\n");
-                text.push_str(&block);
+                text.push_str(block.trim_end());
             }
         }
+        (kept.notes, kept.failed) = (notes, tried.lines);
+        kept.save(&self.session_dir);
         // Put back, once, what the summarized part was working with: the
         // files it read or edited, skills it invoked, instructions loaded on
         // demand, and a small code map of them.
@@ -2481,9 +2547,9 @@ impl Agent {
         }
         let mut state = self.harness_state();
         let mut ground = crate::shift::begin(&mut state, &self.runtime.cwd);
-        // The ledger goes out whole with the next message, facts and all.
-        ground.facts.clear();
-        ground.untrusted.clear();
+        // The ledger goes out with the next message, and what failed stands
+        // in the summary.
+        ground = ground.beside_the_ledger();
         if ground.is_empty() {
             return None;
         }

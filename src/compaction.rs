@@ -288,6 +288,14 @@ impl Said {
     }
 }
 
+/// The characters all that is carried along may take, in the summary and in
+/// the ledger behind it: a quarter of the window. It is the same after a
+/// thousand steps as after ten, and so is the room left for the work.
+/// `ratio` is what the server counts for a token as Meccha estimates it.
+pub fn notes_room(context_window: usize, ratio: f64) -> usize {
+    (context_window as f64 / ratio.max(0.5)) as usize
+}
+
 /// The bytes of a summary that may be the person's own words: a tenth of
 /// the window.
 pub fn said_budget(context_window: usize) -> usize {
@@ -562,18 +570,17 @@ pub fn work_done(messages: &[Message], limit: usize) -> Option<String> {
     Some(out)
 }
 
-/// The notes a model wrote for itself during the work, as they go into the
-/// summary. `None` when there are none.
-pub fn notes_section(notes: &[String]) -> Option<String> {
-    let notes: Vec<&String> = notes.iter().filter(|n| !n.trim().is_empty()).collect();
-    if notes.is_empty() {
+/// The notes a model wrote for itself during the work, with their numbers,
+/// as they go into the summary; `more` says what is not shown of them.
+/// `None` when there are none.
+pub fn notes_section(notes: &[&(usize, String)], more: Option<String>) -> Option<String> {
+    if notes.is_empty() && more.is_none() {
         return None;
     }
     let mut out = String::from(NOTES_HEADING);
     out.push('\n');
-    for (i, note) in notes.into_iter().enumerate() {
-        out.push_str(&if note.starts_with("… ") { item(note) } else { item(&format!("N{} {note}", i + 1)) });
-    }
+    out.extend(more.map(|more| item(&more)));
+    out.extend(notes.iter().map(|(n, note)| item(&format!("N{n} {note}"))));
     out.push('\n');
     Some(out)
 }
@@ -597,23 +604,41 @@ pub fn settled_notes(summary: &str) -> (String, Vec<(Vec<usize>, String)>) {
     (rest.join("\n").trim().to_string(), settled)
 }
 
-/// `notes`, as an earlier summary numbers them, without those settled since.
-pub fn settle_notes(notes: Vec<String>, settled: &[(Vec<usize>, String)]) -> Vec<String> {
-    let gone = |n: usize| settled.iter().any(|(which, _)| which.contains(&n));
-    let count = notes.len();
-    let mut out: Vec<String> = notes.into_iter().enumerate().filter(|(i, note)| note.starts_with("… ") || !gone(i + 1)).map(|(_, note)| note).collect();
+/// `notes` without those settled since.
+pub fn settle_notes(mut notes: Vec<(usize, String)>, settled: &[(Vec<usize>, String)]) -> Vec<(usize, String)> {
     for (which, instead) in settled {
-        if !instead.is_empty() && which.iter().any(|n| (1..=count).contains(n)) && !out.contains(instead) {
-            out.push(instead.clone());
+        let before = notes.len();
+        notes.retain(|(n, _)| !which.contains(n));
+        if !instead.is_empty() && notes.len() < before {
+            add_note(&mut notes, which.iter().copied().max().unwrap_or(0), instead);
+        }
+    }
+    notes
+}
+
+/// Add a note under the next number, which is above `last` too.
+pub fn add_note(notes: &mut Vec<(usize, String)>, last: usize, note: &str) {
+    if !notes.iter().any(|(_, known)| known == note) {
+        let n = notes.iter().map(|(n, _)| *n).max().unwrap_or(0).max(last) + 1;
+        notes.push((n, note.to_string()));
+    }
+}
+
+/// All notes, oldest first: those `kept` on disk, and what the earlier
+/// summary in `messages` holds that is not among them. Without a summary the
+/// conversation is a new one, and what was kept is not its own.
+pub fn notes_in(messages: &[Message], kept: &[(usize, String)]) -> Vec<(usize, String)> {
+    let Some(summary) = messages.iter().find(|m| is_summary(m)) else { return Vec::new() };
+    let mut out = kept.to_vec();
+    for note in carried(&summary.text(), NOTES_HEADING).into_iter().filter(|note| !note.starts_with("… ")) {
+        let numbered = note.strip_prefix('N').and_then(|note| note.split_once(' ')).and_then(|(n, text)| Some((n.parse::<usize>().ok()?, text)));
+        match numbered {
+            Some((n, _)) if out.iter().any(|(known, _)| *known == n) => {}
+            Some((n, text)) => out.push((n, text.to_string())),
+            None => add_note(&mut out, 0, &note),
         }
     }
     out
-}
-
-/// Notes carried by the earlier summary in `messages`, oldest first.
-pub fn notes_in(messages: &[Message]) -> Vec<String> {
-    let Some(summary) = messages.iter().find(|m| is_summary(m)) else { return Vec::new() };
-    carried(&summary.text(), NOTES_HEADING).into_iter().enumerate().map(|(i, note)| note.strip_prefix(&format!("N{} ", i + 1)).map(str::to_string).unwrap_or(note)).collect()
 }
 
 /// The characters of a summary that the next one carries on: all but the
@@ -622,21 +647,25 @@ pub fn carried_chars(text: &str) -> usize {
     text.find(&format!("\n{REHYDRATED_OPEN}")).unwrap_or(text.len())
 }
 
-/// Keep the newest notes that `budget` characters hold, and say how many
-/// earlier ones there are. The summary has to leave room for the work: one
-/// that fills the window is written anew after every step, for ever.
-pub fn fit_notes(notes: &mut Vec<String>, budget: usize) {
-    let mut left_out = 0;
-    if let Some(before) = notes.first().and_then(|n| n.strip_prefix("… ")).and_then(|n| n.split(' ').next()?.parse::<usize>().ok()) {
-        left_out = before;
-        notes.remove(0);
+/// The files of a long session in `room` characters: folders with many
+/// become one line with their count.
+pub fn folded_files(files: &[String], room: usize) -> Vec<String> {
+    if files.iter().map(|f| f.chars().count() + 3).sum::<usize>() <= room {
+        return files.to_vec();
     }
-    let (kept, earlier) = crate::harness::newest(notes, budget, |note| note.clone());
-    *notes = kept;
-    left_out += earlier;
-    if left_out > 0 {
-        notes.insert(0, format!("… {left_out} earlier notes are not shown here; {}", crate::harness::FIND_THEM));
+    let folder = |file: &str| file.rfind('/').map_or(String::new(), |at| file[..=at].to_string());
+    let mut out: Vec<String> = Vec::new();
+    let mut done = std::collections::HashSet::new();
+    for file in files {
+        let here = folder(file);
+        let count = files.iter().filter(|other| folder(other) == here).count();
+        if count <= 3 || here.is_empty() {
+            out.push(file.clone());
+        } else if done.insert(here.clone()) {
+            out.push(format!("{here} · {count} files"));
+        }
     }
+    out
 }
 
 /// A path the output says the full text was saved to, if any.
@@ -1250,30 +1279,31 @@ mod work_tests {
 
     #[test]
     fn notes_are_carried_through_compaction() {
-        let notes = vec!["parser state machine is in parse.rs:40".to_string(), "do not touch generated tables".to_string()];
-        let block = notes_section(&notes).unwrap();
-        assert!(block.contains(NOTES_HEADING) && block.contains("- N1 parser state machine is in parse.rs:40"), "{block}");
-        let summary = Message::from_meccha(format!("{SUMMARY_OPEN}\n{}\n{SUMMARY_CLOSE}", notes_section(&notes).unwrap()));
-        assert_eq!(notes_in(&[summary]), notes);
+        let notes = vec![(1, "parser state machine is in parse.rs:40".to_string()), (4, "do not touch generated tables".to_string())];
+        let shown: Vec<_> = notes.iter().collect();
+        let block = notes_section(&shown, Some("… 2 more notes".into())).unwrap();
+        assert!(block.contains(NOTES_HEADING) && block.contains("- … 2 more notes\n- N1 parser state machine is in parse.rs:40"), "{block}");
+        let summary = Message::from_meccha(format!("{SUMMARY_OPEN}\n{block}\n{SUMMARY_CLOSE}"));
+        assert_eq!(notes_in(&[summary.clone()], &[]), notes);
         // Files put back behind them are none.
-        let summary = Message::from_meccha(format!("{SUMMARY_OPEN}\n{SUMMARY_CLOSE}\n\n{}\n\n{REHYDRATED_OPEN}\n- a line of a file\n{REHYDRATED_CLOSE}", notes_section(&notes).unwrap()));
-        assert_eq!(notes_in(&[summary]), notes);
-        assert!(notes_section(&[]).is_none());
+        let with_files = Message::from_meccha(format!("{SUMMARY_OPEN}\n{SUMMARY_CLOSE}\n\n{block}\n\n{REHYDRATED_OPEN}\n- a line of a file\n{REHYDRATED_CLOSE}"));
+        assert_eq!(notes_in(&[with_files], &[]), notes);
+        assert!(notes_section(&[], None).is_none());
+        // What is not in view stands on disk; a conversation begun anew has
+        // none of it.
+        let kept = vec![(1, "parser state machine is in parse.rs:40".to_string()), (2, "out of view".to_string())];
+        assert_eq!(notes_in(&[summary], &kept).iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2, 4]);
+        assert!(notes_in(&[Message::user_text("hi")], &kept).is_empty());
         // The model says which are settled, and what stays of them.
-        let (summary, settled) = settled_notes("## Goal\nShip it.\n- `notes settled: N2, N9`\n- Notes settled: N1 -> parse.rs holds  the parser\n\n## Next steps\n- Go on.");
+        let (summary, settled) = settled_notes("## Goal\nShip it.\n- `notes settled: N4, N9`\n- Notes settled: N1 -> parse.rs holds  the parser\n\n## Next steps\n- Go on.");
         assert_eq!(summary, "## Goal\nShip it.\n\n## Next steps\n- Go on.");
-        let three = [notes.clone(), vec!["the third".to_string()]].concat();
-        assert_eq!(settle_notes(three.clone(), &settled), ["the third", "parse.rs holds the parser"]);
+        let three = [notes, vec![(5, "the third".to_string())]].concat();
+        assert_eq!(settle_notes(three.clone(), &settled), [(5, "the third".to_string()), (6, "parse.rs holds the parser".to_string())]);
         assert_eq!(settle_notes(three.clone(), &[(vec![7], "nobody's".into())]), three);
-        // Over many compactions they stay within their room, counted.
-        let mut notes = Vec::new();
-        for i in 0..200 {
-            notes.push(format!("note {i} {}", "x".repeat(90)));
-            fit_notes(&mut notes, 1_000);
-            notes = notes_in(&[Message::from_meccha(format!("{SUMMARY_OPEN}\n{}\n{SUMMARY_CLOSE}", notes_section(&notes).unwrap()))]);
-        }
-        assert_eq!(notes.len(), 11, "{notes:?}");
-        assert!(notes[0].starts_with("… 190 earlier notes") && notes[10].starts_with("note 199"), "{notes:?}");
+        // Many files of one folder are one line.
+        let files: Vec<String> = (0..90).map(|i| format!("notes/{i}.md")).chain(["src/a.rs".into(), "b.md".into()]).collect();
+        assert_eq!(folded_files(&files, 200), ["notes/ · 90 files", "src/a.rs", "b.md"]);
+        assert_eq!(folded_files(&files, 2_000), files);
     }
 }
 

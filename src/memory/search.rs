@@ -432,6 +432,8 @@ pub struct Corpus {
     pub stores: Vec<(PathBuf, Scope)>,
     pub research: Vec<PathBuf>,
     pub history: Vec<(PathBuf, String)>,
+    /// What the running mission holds itself (`in_view::documents`).
+    pub mission: Vec<Doc>,
 }
 
 impl Corpus {
@@ -441,6 +443,7 @@ impl Corpus {
             stores: std::iter::once((super::global_root(config_dir), Scope::Global)).chain(super::roots(cwd)).collect(),
             research: vec![super::own::dir(cwd).join("research"), cwd.join(".meccha/research")],
             history: Vec::new(),
+            mission: Vec::new(),
         }
     }
 
@@ -637,7 +640,14 @@ fn activation_of(doc: &Doc, now: chrono::DateTime<chrono::Utc>, usage: &mut Hash
 
 /// Rank the corpus for `query`.
 pub fn rank_corpus(corpus: &Corpus, query: &str, options: &Options<'_>) -> (Vec<Hit>, usize) {
-    let files = indexed(corpus);
+    let mut files = indexed(corpus);
+    if !corpus.mission.is_empty() {
+        let mut own = Indexed::default();
+        for doc in &corpus.mission {
+            own.push(doc.clone(), &doc.id, "");
+        }
+        files.push(Arc::new(own));
+    }
     let mut terms = terms_of(query);
     terms.sort();
     terms.dedup();

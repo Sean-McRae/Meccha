@@ -22,8 +22,7 @@ const MORE_ALIKE: &str = " · failed alike, differing only in a number: ";
 pub struct Tried {
     /// `W<n> <what>`, oldest first. What Meccha saw fail itself begins with
     /// the call in backticks.
-    lines: Vec<(usize, String)>,
-    left_out: usize,
+    pub lines: Vec<(usize, String)>,
 }
 
 /// A slip of the hand in one of these says nothing about the way.
@@ -84,11 +83,20 @@ pub fn split(summary: &str) -> (String, Vec<String>) {
     (rest, named)
 }
 
+/// A line without its count of others like it, and that count.
+fn bare(line: &str) -> &str {
+    line.rsplit_once(MORE_ALIKE).map_or(line, |(bare, _)| bare)
+}
+
+fn more_of(line: &str) -> usize {
+    line.rsplit_once(MORE_ALIKE).and_then(|(_, n)| n.split(' ').next()?.parse().ok()).unwrap_or(0)
+}
+
 /// What a call that failed has in common with others: its line without the
 /// numbers in it. `None` for what somebody put in words.
 fn kind_of(line: &str) -> Option<String> {
     let line = line.starts_with('`').then_some(line)?;
-    let line = line.rsplit_once(MORE_ALIKE).map_or(line, |(bare, _)| bare);
+    let line = bare(line);
     let line = line.rsplit_once(" · call:").map_or(line, |(bare, _)| bare);
     let mut out = String::new();
     for c in line.chars() {
@@ -102,18 +110,16 @@ fn kind_of(line: &str) -> Option<String> {
 }
 
 impl Tried {
-    /// What earlier summaries in `messages` carry, and what the calls after
-    /// them add and take away.
-    pub fn in_messages(messages: &[Message]) -> Self {
+    /// All that failed: what is `kept` on disk or in an earlier summary, and
+    /// what the calls after that add and take away. Without a summary the
+    /// conversation is a new one, and what was kept is not its own.
+    pub fn gather(messages: &[Message], kept: &[(usize, String)]) -> Self {
         let mut tried = Tried::default();
         if let Some(summary) = messages.iter().find(|m| is_summary(m)) {
+            tried.lines = kept.to_vec();
             for line in carried(&summary.text(), HEADING) {
-                if let Some(rest) = line.strip_prefix("… ") {
-                    tried.left_out = rest.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
-                    continue;
-                }
                 let numbered = line.strip_prefix('W').and_then(|l| l.split_once(' ')).and_then(|(n, what)| Some((n.parse().ok()?, what.to_string())));
-                if let Some(numbered) = numbered {
+                if let Some(numbered) = numbered.filter(|(n, _)| tried.lines.iter().all(|(known, _)| known != n)) {
                     tried.lines.push(numbered);
                 }
             }
@@ -148,7 +154,7 @@ impl Tried {
     }
 
     fn next(&self) -> usize {
-        self.lines.iter().map(|(n, _)| *n).max().unwrap_or(0).max(self.left_out) + 1
+        self.lines.iter().map(|(n, _)| *n).max().unwrap_or(0) + 1
     }
 
     /// What a model named: new ways that failed, and kept ones that work
@@ -172,59 +178,58 @@ impl Tried {
         }
     }
 
-    /// Keep what `budget` characters hold. Calls that failed alike become one
-    /// line first. Then calls go, the oldest first: what somebody put in words
-    /// says more.
-    pub fn fit(&mut self, budget: usize) {
-        let size = |lines: &[(usize, String)]| lines.iter().map(|(_, line)| line.chars().count() + 8).sum::<usize>();
-        if size(&self.lines) > budget {
-            self.merge_alike();
-        }
-        let mut used = size(&self.lines);
-        for calls in [true, false] {
-            while used > budget {
-                let Some(at) = self.lines.iter().position(|(_, line)| !calls || line.starts_with('`')) else { break };
-                used -= self.lines.remove(at).1.chars().count() + 8;
-                self.left_out += 1;
+    /// Many calls that differ only in a number, and failed for the same
+    /// reason, are one way that failed: the newest stands for them all.
+    pub fn merge_alike(&mut self) {
+        let mut many: HashMap<String, usize> = HashMap::new();
+        for (_, line) in &self.lines {
+            if let Some(kind) = kind_of(line) {
+                *many.entry(kind).or_default() += 1 + more_of(line);
             }
         }
-    }
-
-    /// The newest of the calls that differ only in a number, and failed for
-    /// the same reason, stands for them all.
-    fn merge_alike(&mut self) {
         let mut newest: HashMap<String, usize> = HashMap::new();
         let mut out: Vec<Option<(usize, String)>> = Vec::new();
         for (number, line) in std::mem::take(&mut self.lines) {
-            let Some(kind) = kind_of(&line) else {
-                out.push(Some((number, line)));
-                continue;
-            };
-            let before = newest.insert(kind, out.len()).and_then(|at| out[at].take());
-            let Some((first, old)) = before else {
-                out.push(Some((number, line)));
-                continue;
-            };
-            let count = |line: &str| line.rsplit_once(MORE_ALIKE).and_then(|(_, n)| n.split(' ').next()?.parse::<usize>().ok()).unwrap_or(0);
-            let more = count(&old) + count(&line) + 1;
-            let bare = line.rsplit_once(MORE_ALIKE).map_or(line.as_str(), |(bare, _)| bare);
-            out.push(Some((first, format!("{bare}{MORE_ALIKE}{more} more"))));
+            let kind = kind_of(&line).filter(|kind| many[kind] > 3);
+            let at = out.len();
+            let before = kind.and_then(|kind| newest.insert(kind, at)).and_then(|at| out[at].take());
+            out.push(Some(match before {
+                Some((first, old)) => (first, format!("{}{MORE_ALIKE}{} more", bare(&line), more_of(&old) + more_of(&line) + 1)),
+                None => (number, line),
+            }));
         }
         self.lines = out.into_iter().flatten().collect();
     }
 
-    /// As it goes into the summary; `None` when nothing failed.
-    pub fn section(&self) -> Option<String> {
-        if self.lines.is_empty() && self.left_out == 0 {
+    /// The numbers of those in view when `room` characters hold them: what
+    /// somebody put in words says more than a call, so it comes first; of
+    /// each, what bears on `work` and the newest.
+    pub fn in_view(&self, work: &str, room: usize) -> HashSet<usize> {
+        let mut left = room;
+        let mut out = HashSet::new();
+        for calls in [false, true] {
+            let these: Vec<&(usize, String)> = self.lines.iter().filter(|(_, line)| line.starts_with('`') == calls).collect();
+            let texts: Vec<&str> = these.iter().map(|(_, line)| line.as_str()).collect();
+            for ((number, line), shown) in these.iter().zip(crate::in_view::choose(&texts, work, left)) {
+                if shown {
+                    left = left.saturating_sub(line.chars().count() + 8);
+                    out.insert(*number);
+                }
+            }
+        }
+        out
+    }
+
+    /// Those `shown` as they go into the summary, and a line on the others;
+    /// `None` when nothing failed.
+    pub fn section(&self, shown: &HashSet<usize>) -> Option<String> {
+        if self.lines.is_empty() {
             return None;
         }
+        let hidden: Vec<&str> = self.lines.iter().filter(|(n, _)| !shown.contains(n)).map(|(_, line)| line.as_str()).collect();
         let mut out = format!("{HEADING}\n");
-        if self.left_out > 0 {
-            out.push_str(&format!("- … {} more left out here; History(action=\"grep\", pattern=a word of it) finds them\n", self.left_out));
-        }
-        for (number, line) in &self.lines {
-            out.push_str(&format!("- W{number} {line}\n"));
-        }
+        out.extend(crate::in_view::more("way that failed", "ways that failed", &hidden).map(|more| format!("- {more}\n")));
+        out.extend(self.lines.iter().filter(|(n, _)| shown.contains(n)).map(|(number, line)| format!("- W{number} {line}\n")));
         Some(out)
     }
 }
@@ -242,22 +247,25 @@ mod tests {
     }
 
     /// One compaction: what the model wrote, and what was done before it.
-    fn compact(before: Option<&Message>, done: Vec<Message>, summary: &str, budget: usize) -> Message {
+    fn compact(kept: &mut Vec<(usize, String)>, before: Option<&Message>, done: Vec<Message>, summary: &str, room: usize) -> Message {
         let prefix: Vec<Message> = before.cloned().into_iter().chain(done).collect();
-        let mut tried = Tried::in_messages(&prefix);
+        let mut tried = Tried::gather(&prefix, kept);
         let (body, named) = split(summary);
         tried.take(&named);
-        tried.fit(budget);
+        tried.merge_alike();
+        *kept = tried.lines.clone();
         let mut message = crate::compaction::summary_message(1, &["Do it".into()], &[], &body);
         if let Some(Block::Text { text }) = message.content.first_mut() {
-            text.push_str(&format!("\n\n{}\n\n<rehydrated_context>\n- not one of them\n</rehydrated_context>", tried.section().unwrap_or_default()));
+            text.push_str(&format!("\n\n{}\n\n<rehydrated_context>\n- not one of them\n</rehydrated_context>", tried.section(&tried.in_view("", room)).unwrap_or_default()));
         }
         message
     }
 
     #[test]
     fn what_failed_stays_word_for_word_through_many_compactions() {
+        let mut kept = Vec::new();
         let first = compact(
+            &mut kept,
             None,
             [call("t1", "make fast", Some("cc: error: no such option -O9")), call("t2", "make slow", None)].concat(),
             "### Goal\nFaster.\n\n### Tried and failed\n- tried caching the parser's table; failed because the grammar changes at run time, shown by parser.rs:88\n- None\n\n### Next steps\n- Try the pool.",
@@ -266,47 +274,51 @@ mod tests {
         assert!(first.text().contains("### Next steps\n- Try the pool.") && !first.text().contains("### Tried and failed"), "{}", first.text());
         let mut message = first;
         for i in 0..25 {
-            message = compact(Some(&message), call(&format!("u{i}"), &format!("ls {i}"), None), "Goal: faster. Nothing new.", 10_000);
+            message = compact(&mut kept, Some(&message), call(&format!("u{i}"), &format!("ls {i}"), None), "Goal: faster. Nothing new.", 10_000);
         }
         let text = message.text();
         assert_eq!(text.matches("tried caching the parser's table; failed because the grammar changes at run time, shown by parser.rs:88").count(), 1, "{text}");
         assert!(text.contains("- W1 `Bash(command=\"make fast\")` failed: cc: error: no such option -O9 · call:t1"), "{text}");
         assert_eq!(text.matches("not one of them").count(), 1);
         // Said again in other words, it is still one.
-        message = compact(Some(&message), Vec::new(), "Goal: faster.\n\n**Tried and failed:**\n1. Tried caching the table of the parser; failed because the grammar changes at run time", 10_000);
+        message = compact(&mut kept, Some(&message), Vec::new(), "Goal: faster.\n\n**Tried and failed:**\n1. Tried caching the table of the parser; failed because the grammar changes at run time", 10_000);
         assert_eq!(message.text().matches("grammar changes").count(), 1);
         // One was seen to work, the other is said to.
-        message = compact(Some(&message), call("t3", "make fast", None), "Done.\n## Tried and failed\n- works after all: W2", 10_000);
+        message = compact(&mut kept, Some(&message), call("t3", "make fast", None), "Done.\n## Tried and failed\n- works after all: W2", 10_000);
         assert!(!message.text().contains(HEADING), "{}", message.text());
     }
 
     #[test]
-    fn what_no_longer_fits_is_counted() {
-        let mut message = compact(None, Vec::new(), "x", 1);
+    fn what_is_out_of_view_is_kept_and_counted() {
+        let mut kept = Vec::new();
+        let mut message = compact(&mut kept, None, Vec::new(), "x", 1);
         for i in 0..30 {
             let named = format!("Work.\n## Tried and failed\n- way number{i} with colour{i} and size{i} broke at step{i}");
             let command = format!("run {}{}", char::from(b'a' + (i % 26) as u8), if i < 26 { "" } else { "a" });
-            message = compact(Some(&message), call(&format!("t{i}"), &command, Some("error: no")), &named, 900);
+            message = compact(&mut kept, Some(&message), call(&format!("t{i}"), &command, Some("error: no")), &named, 900);
         }
         let text = message.text();
-        // What was put in words stays the longest.
+        // What was put in words comes first, and nothing is thrown away.
         assert!(text.contains("way number29") && text.contains("way number20") && !text.contains("way number0 "), "{text}");
-        let left: usize = text.split("- … ").nth(1).and_then(|t| t.split(' ').next()).unwrap().parse().unwrap();
-        assert_eq!(left + text.matches("\n- W").count(), 60, "{text}");
+        let hidden: usize = text.split("- … ").nth(1).and_then(|t| t.split(' ').next()).unwrap().parse().unwrap();
+        assert_eq!((hidden + text.matches("\n- W").count(), kept.len()), (60, 60), "{text}");
+        assert!(text.contains(" more ways that failed in the mission's file: "), "{text}");
+        // What the work turns to again is in view again.
+        let tried = Tried { lines: kept };
+        assert!(tried.in_view("next: colour0 and size0", 900).contains(&2), "{tried:?}");
     }
 
     #[test]
-    fn calls_that_failed_alike_make_room_as_one_line() {
-        let mut message = compact(None, call("first", "make book", Some("error: no such font")), "x", 700);
+    fn calls_that_failed_alike_become_one_line() {
+        let mut kept = Vec::new();
+        let mut message = compact(&mut kept, None, call("first", "make book", Some("error: no such font")), "x", 700);
         for i in 0..60 {
-            message = compact(Some(&message), call(&format!("t{i}"), &format!("python import_{i}.py --box {}", i * 13), Some("error: no box")), "Work.", 700);
+            message = compact(&mut kept, Some(&message), call(&format!("t{i}"), &format!("python import_{i}.py --box {}", i * 13), Some("error: no box")), "Work.", 700);
+            assert!(i != 2 || kept.len() == 4, "a few stay as they are: {kept:?}");
         }
         let text = message.text();
         assert!(text.contains("- W1 `Bash(command=\"make book\")` failed: error: no such font · call:first"), "{text}");
-        assert!(text.contains("import_59.py --box 767\")` failed: error: no box · call:t59") && !text.contains("left out here"), "{text}");
-        let alike: usize = text.split(MORE_ALIKE).skip(1).filter_map(|t| t.split(' ').next()?.parse::<usize>().ok()).sum();
-        assert_eq!(alike + text.matches("import_").count(), 60, "{text}");
-        // One that then works is lifted, and what is said in words is none of them.
+        assert!(text.contains(&format!("import_59.py --box 767\")` failed: error: no box · call:t59{MORE_ALIKE}59 more")) && kept.len() == 2, "{text}");
         assert_eq!(kind_of("tried it 5 times"), None);
     }
 
@@ -315,7 +327,7 @@ mod tests {
         let mut done = call("t1", "deploy", Some("Not run: the call before this one failed."));
         done.push(Message::assistant_blocks(vec![Block::ToolUse { id: "e".into(), name: "Edit".into(), input: json!({"file_path": "a"}) }]));
         done.push(Message::user_blocks(vec![Block::ToolResult { tool_use_id: "e".into(), content: "old_string was not found".into(), is_error: true }]));
-        assert_eq!(Tried::in_messages(&done).section(), None);
+        assert!(Tried::gather(&done, &[]).lines.is_empty());
         assert_eq!(split("Only text, no such section.\n# Goal\nx"), ("Only text, no such section.\n# Goal\nx".to_string(), Vec::new()));
     }
 }
