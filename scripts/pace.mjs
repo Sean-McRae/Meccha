@@ -377,10 +377,16 @@ const parts = {
     }
     await parts.talk('live, 55 more folders on PATH', programs);
     fs.rmSync(work, { recursive: true, force: true });
+    await parts.talk('live, a project of 1,200 files', [], 1200);
   },
 
-  async talk(how, programs) {
+  async talk(how, programs, files = 0) {
     const place = { ...workplace(), programs };
+    for (let i = 0; i < files; i++) {
+      const dir = path.join(place.folder, `part${i % 30}`, `piece${i % 60}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, `file${i}.${['js', 'md', 'css'][i % 3]}`), 'words\n');
+    }
     const model = await new Model(() => null).open();
     const run = start(place, model, ['live'], 'pipe');
     run.child.stdin.on('error', () => {});
@@ -389,7 +395,7 @@ const parts = {
       model.close();
       return sweep(place);
     }
-    const [all, words] = [[], []];
+    const [all, words, legs] = [[], [], new Map()];
     for (let i = 0; i < 8; i++) {
       const [asked, results] = [model.asked.length, i + 1];
       const from = run.said().out.length;
@@ -399,12 +405,22 @@ const parts = {
       await run.until((out) => out.includes('"text_delta"', from) || over(out));
       if (i > 0) words.push(now() - sent);
       await run.until(over);
-      if (i > 0 && model.asked[asked]) all.push(model.asked[asked] - sent);
+      if (i > 0 && model.asked[asked]) {
+        all.push(model.asked[asked] - sent);
+        let last = sent;
+        for (const m of readMarks(place).filter((m) => m.at > sent && m.at < model.asked[asked])) {
+          legs.set(m.what, [...(legs.get(m.what) ?? []), m.at - last]);
+          last = m.at;
+        }
+      }
+      // A person takes longer to write the next one.
+      await wait(150);
     }
     run.child.stdin.end();
     await run.over;
     model.close();
     sweep(place);
+    notes.push(`Message to first request (${how}), typical leg in ms: ${[...legs].map(([what, each]) => `${what} ${typical(each).toFixed(1)}`).join(' · ')}`);
     row(`Message to first request, session open (${how})`, all, 150);
     row(`Message to first word, session open (${how})`, words, 200);
   },

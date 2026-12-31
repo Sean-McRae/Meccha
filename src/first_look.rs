@@ -119,7 +119,8 @@ const SAMPLE: &[&str] = &["the search", "what to see or learn, in a few words"];
 fn files(cwd: &std::path::Path) -> String {
     let mut names: Vec<String> = std::fs::read_dir(cwd).into_iter().flatten().flatten().filter_map(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
-        (!name.starts_with('.')).then(|| if e.path().is_dir() { format!("{name}/") } else { name })
+        let folder = || e.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink() && e.path().is_dir());
+        (!name.starts_with('.')).then(|| if folder() { format!("{name}/") } else { name })
     }).take(400).collect();
     names.sort();
     let more = names.len().saturating_sub(40);
@@ -147,8 +148,11 @@ fn given(ctx: &ToolContext, prompt: &str) -> String {
     let mut out = String::new();
     for path in all {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let small = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() as usize <= GIVEN);
-        if !small || !(few || prompt.contains(&name)) || crate::security::secrets::secret_name(&name) {
+        // By its name first: a file nobody means is not even looked at.
+        if !(few || prompt.contains(&name)) || crate::security::secrets::secret_name(&name) {
+            continue;
+        }
+        if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() as usize <= GIVEN) {
             continue;
         }
         if !matches!(ctx.permissions.check("Read", &json!({"file_path": path.display().to_string()})), crate::permissions::Decision::Allow) {
@@ -179,6 +183,9 @@ pub(crate) async fn handed(ctx: &ToolContext, prompt: &str) -> Option<String> {
     let mut out = String::new();
     for path in all {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if !(few || prompt.contains(&name)) {
+            continue;
+        }
         let size = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map_or(0, |m| m.len() as usize);
         if size == 0 || size > room || crate::security::secrets::secret_name(&name) {
             continue;
@@ -559,26 +566,57 @@ fn sights(output: &str) -> String {
 
 /// The request as both questions are asked about it.
 pub(crate) fn question(ctx: &ToolContext, model: &str, system: &str, prompt: &str, recent: &[Message]) -> ChatRequest {
+    asking(model, system, prompt, &Around::of(ctx, prompt, recent))
+}
+
+/// What a request stands in, gathered once for all that is asked about it.
+struct Around {
+    /// The folder, and what is given in it.
+    folder: String,
+    /// What earlier sessions know of the person.
+    known: String,
+    /// The project and the conversation.
+    talk: String,
+}
+
+impl Around {
+    fn of(ctx: &ToolContext, prompt: &str, recent: &[Message]) -> Around {
+        Around {
+            folder: files(&ctx.cwd) + &given(ctx, prompt),
+            known: crate::memory::pointers::for_side(&ctx.cwd, &ctx.config_dir, prompt, !recent.is_empty()),
+            talk: crate::polish::context_from(&ctx.cwd, recent),
+        }
+    }
+}
+
+fn asking(model: &str, system: &str, prompt: &str, around: &Around) -> ChatRequest {
     let clipped: String = prompt.chars().take(6_000).collect();
-    let user = format!("<context>\nToday is {}.\n{}{}</context>\n<request>\n{clipped}\n</request>", chrono::Local::now().format("%Y-%m-%d"), files(&ctx.cwd) + &given(ctx, prompt) + &crate::memory::pointers::for_side(&ctx.cwd, &ctx.config_dir, prompt, !recent.is_empty()), crate::polish::context_from(&ctx.cwd, recent));
+    let user = format!("<context>\nToday is {}.\n{}{}{}</context>\n<request>\n{clipped}\n</request>", chrono::Local::now().format("%Y-%m-%d"), around.folder, around.known, around.talk);
     // Room to think and still finish: an answer cut off costs a second one.
     ChatRequest::new(model, system, vec![Message::user_text(user)], Vec::new(), 16_000)
 }
 
 /// What the side questions are shown and no search may repeat: the person's
 /// words, and all else as what stands in their files.
-fn own(ctx: &ToolContext, prompt: &str, recent: &[Message]) -> crate::discreet::Own {
+fn own(prompt: &str, recent: &[Message], around: &Around) -> crate::discreet::Own {
     let said = recent.iter().filter(|m| m.role == "user").flat_map(|m| &m.content).filter_map(|b| match b {
         // What stands in angle brackets was put there by Meccha.
         Block::Text { text } if !text.trim_start().starts_with('<') => Some(text.as_str()),
         _ => None,
     });
     let words = said.chain([prompt]).collect::<Vec<_>>().join("\n");
-    crate::discreet::Own::new(&words, &(files(&ctx.cwd) + &given(ctx, prompt) + &crate::polish::context_from(&ctx.cwd, recent)))
+    crate::discreet::Own::new(&words, &format!("{}{}", around.folder, around.talk))
 }
 
 /// What sets the best apart, and what they take ready.
-async fn expert(ctx: &ToolContext, request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
+async fn expert(ctx: &ToolContext, mut request: ChatRequest, board: &Board, [apart, taken]: [Best<'_>; 2]) {
+    // Which of them this computer has the programs for takes a while to see:
+    // it is done for who asks, not for every message.
+    let dir = ctx.config_dir.clone();
+    let offer = tokio::task::spawn_blocking(move || crate::plugins::on_offer(&dir)).await.unwrap_or_default();
+    if let Some(Block::Text { text: all }) = request.messages.last_mut().and_then(|m| m.content.last_mut()).filter(|_| !offer.is_empty()) {
+        all.insert_str(0, &format!("<ready>\nWays of working that others wrote down and that can be had here, by name. Where one of them holds the craft for a part of this very request, put its name into \"ready\" in your reply, the best one or two for a part. For most requests none does: \"ready\": [].\n{offer}</ready>\n"));
+    }
     let Some(reply) = answered(ctx, request.clone(), None).await else { return };
     let (methods, supplies) = (methods(&reply), supplies(&reply));
     let ready: Vec<String> = object(&reply).unwrap_or_default()["ready"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
@@ -1403,12 +1441,10 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
     }
     // Where a search would have to ask, the model asks when it needs one.
     let web = matches!(ctx.permissions.check("WebSearch", &json!({"query": "x"})), crate::permissions::Decision::Allow);
-    *ctx.state.own.lock().unwrap() = Some(own(ctx, prompt, recent));
-    let (mut what, mut method) = (question(ctx, model, SYSTEM, prompt, recent), question(ctx, model, CRAFT, prompt, recent));
-    let offer = crate::plugins::on_offer(&ctx.config_dir);
-    if let Some(Block::Text { text: all }) = method.messages.last_mut().and_then(|m| m.content.last_mut()).filter(|_| !offer.is_empty()) {
-        all.insert_str(0, &format!("<ready>\nWays of working that others wrote down and that can be had here, by name. Where one of them holds the craft for a part of this very request, put its name into \"ready\" in your reply, the best one or two for a part. For most requests none does: \"ready\": [].\n{offer}</ready>\n"));
-    }
+    let around = Around::of(ctx, prompt, recent);
+    *ctx.state.own.lock().unwrap() = Some(own(prompt, recent, &around));
+    let (mut what, method) = (asking(model, SYSTEM, prompt, &around), asking(model, CRAFT, prompt, &around));
+    crate::pace::mark("around");
     let (kept, names): (Vec<PathBuf>, Vec<String>) = originals::kept(&ctx.config_dir).into_iter().unzip();
     if !kept.is_empty() {
         let list: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{}. {n}", i + 1)).collect();
@@ -1421,6 +1457,7 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
     // it: whoever is at work does not stop to fetch one. The list stands at
     // the end of what is the same every time.
     let installed = crate::skill_list::installed(&ctx.runtime.loaded, &ctx.cwd, window);
+    crate::pace::mark("skills");
     if let Some(list) = &installed {
         what.system = format!("{}\n\n{PAIR}{list}", if web { SYSTEM } else { PAIR_ONLY }.replacen("\"hard\": false", PAIRS, 1));
     }
