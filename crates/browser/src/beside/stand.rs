@@ -508,9 +508,9 @@ struct Files([u8; 512]);
 
 /// More of the stream, at the end of `held`.
 fn receive(from: &UnixStream, held: &mut Vec<u8>, files: &mut Vec<OwnedFd>) -> Result<()> {
-    let before = held.len();
-    held.resize(before + CHUNK, 0);
-    let mut part = libc::iovec { iov_base: held[before..].as_mut_ptr().cast(), iov_len: CHUNK };
+    // Room that is not written over first: this runs for every message.
+    held.reserve(CHUNK);
+    let mut part = libc::iovec { iov_base: held.spare_capacity_mut().as_mut_ptr().cast(), iov_len: CHUNK };
     let mut room = Files([0; 512]);
     let got = loop {
         // SAFETY: all zeros is a value of it; the pointers set are to what
@@ -527,7 +527,6 @@ fn receive(from: &UnixStream, held: &mut Vec<u8>, files: &mut Vec<OwnedFd>) -> R
             if e.kind() == ErrorKind::Interrupted {
                 continue;
             }
-            held.truncate(before);
             return Err(e);
         }
         // SAFETY: walked as the system wrote it, within what it says.
@@ -544,7 +543,8 @@ fn receive(from: &UnixStream, held: &mut Vec<u8>, files: &mut Vec<OwnedFd>) -> R
         }
         break got as usize;
     };
-    held.truncate(before + got);
+    // SAFETY: that many bytes were written behind what it held.
+    unsafe { held.set_len(held.len() + got) };
     if got == 0 { Err(ErrorKind::UnexpectedEof.into()) } else { Ok(()) }
 }
 

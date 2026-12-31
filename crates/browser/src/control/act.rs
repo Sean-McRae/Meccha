@@ -748,8 +748,10 @@ async fn act_locked(state: Arc<DaemonState>, name: String, params: Value, timeou
         return (200, Value::Object(out));
     }
     let mut active = active_url(&state).await;
-    if active.is_empty() {
-        // The tab may just have closed itself; the work is in the one before.
+    // The tab may be closing itself; the work is in the one before then.
+    let t0 = std::time::Instant::now();
+    while active.is_empty() && t0.elapsed() < std::time::Duration::from_millis(300) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         active = active_url(&state).await;
     }
     if active.starts_with("http") || name == "navigate" {
