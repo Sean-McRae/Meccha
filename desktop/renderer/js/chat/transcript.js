@@ -96,8 +96,12 @@ function saidEls({ text = '', attachments = [] }) {
   return [...out, bubble];
 }
 
+/** What was sent beside the person's own words, when Meccha made them clearer (/polish). */
+const clearerEl = ({ clearer }) => (clearer ? h('p.said-clearer.selectable', { dir: 'auto' }, h('span', 'Also sent in clearer words: '), clearer) : null);
+
 function userView(msg) {
   const el = h('article.msg.user', { 'aria-label': 'You' });
+  const clearer = h('div');
   return {
     el,
     msg,
@@ -107,7 +111,8 @@ function userView(msg) {
       el.style.removeProperty('height');
       const text = msg.text || '';
       const files = msg.attachments || [];
-      el.append(...saidEls({ text, attachments: files }));
+      el.append(...saidEls({ text, attachments: files }), clearer);
+      this.update();
       el.append(
         h(
           'div.msg-foot',
@@ -118,6 +123,7 @@ function userView(msg) {
       );
     },
     update() {
+      if (msg.clearer && !clearer.firstChild) clearer.append(clearerEl(msg));
       return false;
     },
     tick() {},
@@ -175,11 +181,15 @@ function textPart(fresh) {
 
 /** A message that went into the running work: said there, not as a new turn. */
 function saidPart({ block }) {
+  const clearer = h('div');
   return {
     type: 'said',
     block,
-    el: h('div.said', { role: 'group', 'aria-label': 'You, while Meccha worked' }, saidEls(block), h('span.said-note', 'Added while Meccha worked')),
-    update: () => false,
+    el: h('div.said', { role: 'group', 'aria-label': 'You, while Meccha worked' }, saidEls(block), clearer, h('span.said-note', 'Added while Meccha worked')),
+    update() {
+      if (block.clearer && !clearer.firstChild) clearer.append(clearerEl(block));
+      return false;
+    },
     tick() {},
   };
 }

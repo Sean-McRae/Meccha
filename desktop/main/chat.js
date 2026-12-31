@@ -503,16 +503,13 @@ function set({ chat, mode, model, effort }) {
   const line = { type: 'set' };
   if (cli.MODES.has(mode)) line.mode = mode;
   if (typeof model === 'string' && model.trim()) line.model = model.trim();
-  if (model === null) line.model = provider.resolve().model || 'default';
-  if (cli.EFFORTS.has(effort)) line.effort = effort;
-  // The default is what it starts with: anew, once it has nothing to do.
-  if (effort === null && s.full && s.opts.effort) s.stale = true;
+  if (model === null) line.model = null;
+  if (effort === null || cli.EFFORTS.has(effort)) line.effort = effort;
   // For the next start too.
   if (line.mode) s.opts.mode = line.mode;
   if (model === null || line.model) s.opts.model = model;
   if (effort === null || line.effort) s.opts.effort = effort;
   if (Object.keys(line).length > 1 && s.full) write(s, line);
-  if (s.stale && !working(s) && !s.asks.size) close(s, 'idle');
   return { ok: true };
 }
 
@@ -631,6 +628,8 @@ module.exports = {
   /** How many chats have something to do. */
   working: () => [...sessions.values()].filter((s) => !s.closing && !s.quiet && working(s)).length,
   running: () => sessions.size,
+  /** For the playtest: the process of a chat is gone from one moment to the next. */
+  breakDown: (chat) => { killTree(sessions.get(chat).proc); },
   /** Nothing is started any more: the app ends. */
   end: () => { ending = true; },
   useStandIn: (program) => { standIn = program; },
