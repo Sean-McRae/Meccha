@@ -1021,6 +1021,11 @@ pub(crate) fn take_setup_command() -> Option<String> {
     Some(commands.remove(at))
 }
 
+/// Such a line waits.
+pub(crate) fn setup_waits() -> bool {
+    QUEUED_COMMANDS.lock().unwrap().iter().any(|c| crate::interactive::sets_up(c))
+}
+
 /// What a waiting line may do has changed: see [`command_waits`].
 pub(crate) fn look_again() {
     COMMAND_QUEUED.notify_waiters();
