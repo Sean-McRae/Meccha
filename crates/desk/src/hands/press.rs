@@ -206,7 +206,7 @@ impl Hands {
             }
             At::Keys(combo, field) => {
                 // What is typed into a terminal is judged as a command.
-                if w.id == 0 || !may_press(combo, w) || guard::runs_commands(w) {
+                if w.id == 0 || !may_press(combo, w) {
                     return Ok(None);
                 }
                 let wrote = self.wrote.clone().filter(|(at, _)| *at == w.id).map(|(_, id)| id);
@@ -216,6 +216,10 @@ impl Hands {
                 let id = field.map(str::to_string).or_else(focused).or(wrote);
                 let place = id.and_then(|id| lines.iter().position(|l| l.node == id));
                 let on = place.map(|i| &lines[i]);
+                // But some programs of a shell are windows with fields.
+                if guard::runs_commands(w) && on.is_none_or(|l| l.role != "text box") {
+                    return Ok(None);
+                }
                 let writes = on.is_some_and(|l| matches!(l.role.as_str(), "text box" | "password box" | "combo box" | "document" | "spinner"));
                 let from = |i: usize| -> Vec<(String, String)> { lines[i..].iter().filter(|l| l.index.is_some() && !l.field).map(|l| (l.role.clone(), words_on(l).into_iter().next().unwrap_or_default())).collect() };
                 let (last, with) = combo.split_last().unwrap();
@@ -267,9 +271,27 @@ impl Hands {
     /// Right before something is pressed: whether it still is what was
     /// allowed. If not, nothing is done, and the model sees how it is now.
     pub(super) fn pressing(&mut self, run: &mut Run, w: &Window, step: &Value, at: At, first: bool) -> Result<()> {
+        self.pressing_seen(run, w, step, at, first, None)
+    }
+
+    /// The control at a place of a window, and the look that told it.
+    pub(super) fn lies_at(&mut self, session: &str, w: &Window, x: i32, y: i32) -> (Option<Line>, Option<Seen>) {
+        let Some(seen) = (w.id != 0).then(|| self.seen(w).ok()).flatten() else { return (None, None) };
+        let numbers = &self.session(session).numbers;
+        let line = seen.view.lines.iter().rev().filter(|l| l.index.is_some() && l.rect.holds(x, y)).min_by_key(|l| l.rect.area()).map(|l| Line { index: numbers.get(&l.node).copied(), ..l.clone() });
+        (line, Some(seen))
+    }
+
+    /// The same after a look that was just taken.
+    pub(super) fn pressing_seen(&mut self, run: &mut Run, w: &Window, step: &Value, at: At, first: bool, mut known: Option<Seen>) -> Result<()> {
         let session = run.ask.session.clone();
         let does = word(step, "does").unwrap_or_default();
-        let found = self.press_of(&session, w, at, &mut None)?;
+        let found = self.press_of(&session, w, at, &mut known)?;
+        if let At::Keys(combo, Some(field)) = at {
+            if combo.last().is_some_and(|k| k == "enter") {
+                self.lands(run, w, field, &mut known)?;
+            }
+        }
         if found.is_none() && does.is_empty() {
             return Ok(());
         }
@@ -281,6 +303,25 @@ impl Hands {
         }
         if press.unnamed && press.does.is_empty() && self.session(&session).unnamed.insert(program.clone()) {
             run.notes.push(format!("{program} names no control at that place. Where a press there sends, buys, deletes, publishes or gives access, say so in the call, for example \"does\":\"sends the message\""));
+        }
+        Ok(())
+    }
+
+    /// Enter in a field presses, in many programs, the button that has the
+    /// keyboard in their window: that must not be another than was meant.
+    fn lands(&mut self, run: &mut Run, w: &Window, field: &str, known: &mut Option<Seen>) -> Result<()> {
+        for again in [false, true] {
+            if again {
+                self.pause(run, 60)?;
+                *known = None;
+            }
+            let seen = self.seen_in(w, known)?;
+            let has = |id: &str| seen.nodes.iter().any(|n| n.id == id && n.focused);
+            let other = seen.view.lines.iter().find(|l| l.index.is_some() && l.node != field && !l.field && !QUIET.contains(&l.role.as_str()) && has(&l.node));
+            let Some(other) = other.filter(|_| !has(field)) else { return Ok(()) };
+            if again {
+                return Err(if run.shared { format!("the keyboard is on {} \"{}\" there and not in the field, so Enter was not pressed. Click the button that is meant", other.role, other.name) } else { SHARED.into() });
+            }
         }
         Ok(())
     }

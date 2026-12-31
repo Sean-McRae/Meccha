@@ -75,7 +75,7 @@ const SAID: &[(&str, &str, &str)] = &[
     ("change", "boolean", ""),
     ("still", "boolean", ""),
     ("seconds", "number", ""),
-    ("times", "integer", ""),
+    ("times", "integer", "click, key: how often."),
     ("clear", "boolean", ""),
     ("enter", "boolean", ""),
     ("paste", "boolean", ""),
@@ -703,6 +703,7 @@ pub fn release_all() {
 #[cfg(windows)]
 pub fn maybe_run_helper() {
     let mut args = std::env::args().skip(1);
+    keep_for_another();
     if args.next().as_deref() == Some(meccha_desk::remote::FLAG) {
         if args.next().as_deref() == Some("wsl") {
             std::env::set_var("MECCHA_DESK_FOR_WSL", "1");
@@ -711,9 +712,20 @@ pub fn maybe_run_helper() {
     }
 }
 
+/// `meccha --desk-keeper` lets go of what another Meccha held down when that
+/// one is killed.
+#[cfg(any(windows, target_os = "macos"))]
+fn keep_for_another() {
+    if std::env::args().nth(1).as_deref() == Some(meccha_desk::keeper::FLAG) {
+        meccha_desk::keeper::run();
+        std::process::exit(0);
+    }
+}
+
 /// `meccha --desk-pointer` is Meccha's own pointer on macOS.
 #[cfg(target_os = "macos")]
 pub fn maybe_run_helper() {
+    keep_for_another();
     if std::env::args().nth(1).as_deref() == Some(meccha_desk::mac::cursor::FLAG) {
         meccha_desk::mac::cursor::run();
         std::process::exit(0);
@@ -860,7 +872,41 @@ mod tests {
         let by = |rule: &str, input: &Value| matches!(ruled(rule).check(NAME, input), Decision::Allow);
         assert!(by("Computer(Mail)", &work) && !by("Computer(Mail)", &anna));
         assert!(by("Computer(send:Mail)", &anna) && !by("Computer(send:Mail)", &work) && !by("Computer(send:Mail)", &to("a", "Chatter", &[])));
-        assert!(by("Computer", &anna));
+        assert!(by("Computer", &work) && !by("Computer", &anna) && by("Computer(send:*)", &anna));
+        // A row that went wrong is no reason to throw all of them away
+        // without a word: not even where the whole tool is allowed and edits
+        // are.
+        let wipe = json!({"action": "click", "target": 1, "program": "Python3", DESK: on_desk(&[Press { title: "Harbour bookings".into(), names: vec!["Delete all".into()], ..press("Delete all") }])});
+        for rule in ["Computer", "Computer(*)", "Computer(Python3)", "Computer(send:*)", "Computer(delete:*)", "Computer(delete:Pyth*)", "Computer(delete:)", "Computer(delete:Mail)", "Computer(share:Python3)", "Computer(delete:Python3)"] {
+            let engine = ruled(rule);
+            engine.set_mode(crate::config::PermissionMode::AcceptEdits);
+            assert!(!matches!(engine.check(NAME, &wipe), Decision::Allow), "{rule}: {wipe}");
+            engine.remember_session(NAME, &wipe);
+            assert!(!matches!(engine.check(NAME, &wipe), Decision::Allow), "{rule}, after a yes");
+        }
+        // Allowed on purpose: working there, and deleting there.
+        let many = |rules: &[&str], deny: &[&str]| {
+            let list = |all: &[&str]| all.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+            let rules = crate::context::PermissionsSettings { allow: list(rules), deny: list(deny), ..Default::default() };
+            crate::permissions::PermissionEngine::new(cwd.clone(), vec![], crate::config::PermissionMode::Default, false, &rules, &[], &[])
+        };
+        let both = many(&["Computer", "Computer(delete:python3)"], &[]);
+        assert!(both.check(NAME, &wipe) == Decision::Allow && both.given_beforehand(NAME, &wipe) && both.rule_to_allow(NAME, &wipe).is_none());
+        assert!(matches!(many(&["Computer", "Computer(delete:python3)"], &["Computer(delete:*)"]).check(NAME, &wipe), Decision::Deny(_)));
+        assert!(!matches!(many(&["Computer"], &["Computer(delete:*)"]).check(NAME, &work), Decision::Deny(_)));
+        // Whoever is refused hears which rule it takes.
+        let bare = many(&[], &[]);
+        assert_eq!(bare.rule_to_allow(NAME, &wipe).as_deref(), Some("Computer(delete:Python3),Computer(Python3)"));
+        assert_eq!(many(&["Computer"], &[]).rule_to_allow(NAME, &wipe).as_deref(), Some("Computer(delete:Python3)"));
+        let why = many(&["Computer"], &[]).waits_for_the_person(NAME, &wipe).unwrap();
+        assert!(why.starts_with("it deletes something for good in Python3; ") && why.contains("`Computer(delete:Python3)`"), "{why}");
+        assert_eq!(bare.waits_for_the_person(NAME, &work), None);
+        // Paying is never allowed beforehand.
+        let pay = json!({"action": "click", "target": 1, "program": "Shop", DESK: on_desk(&[press("Buy now")])});
+        for rule in ["Computer(buy:Shop)", "Computer(pay:Shop)", "Computer(send:*)", "Computer(delete:Shop)", "Computer(share:Shop)"] {
+            assert!(!matches!(many(&["Computer", rule], &[]).check(NAME, &pay), Decision::Allow), "{rule}");
+        }
+        assert!(bare.rule_to_allow(NAME, &pay).is_none() && bare.waits_for_the_person(NAME, &pay).unwrap().contains("each time"));
         engine.set_mode(crate::config::PermissionMode::BypassPermissions);
         assert!(allows(&to("bob@x.example", "Mail", &[])));
     }

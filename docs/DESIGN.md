@@ -4787,6 +4787,13 @@ command to run; never ask for secrets in chat.
   person's rule `Computer(send:Mail)` or `Browser(send:example.com)`. A form
   that only searches or filters sends nothing. Buying, deleting for good and
   giving access are asked each time, also where the program is allowed.
+- What shall happen while nobody is there the person allows beforehand
+  (`Rule::gives`): `send:PLACE` or `send:*`, `delete:PLACE` and
+  `share:PLACE` for one named place, nothing for paying. Such rules count
+  from their own settings and the command line only; a folder's are left out
+  (`context::restrict_project_settings`), and a hook's "allow" does not stand
+  for them. A mission does what they allow instead of holding it. A refusal
+  names the rule that is missing, to the agent and at the end of the run.
 - Password fields, password managers, the system's security questions,
   Meccha's own windows and its terminal are never acted on.
 - Meccha works beside the person. An act is done the first way that shows an
@@ -4799,6 +4806,13 @@ command to run; never ask for secrets in chat.
   picture: a teal arrow with a white rim, and a small fox beside it that goes
   after a second without movement, so that it covers no text; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
   stops it from anywhere. Held keys are always let go.
+- Killed in the middle of something, Meccha leaves nothing held down: a small
+  process that outlives it knows what is owed, told before each act, and pays
+  it (`keeper.rs`; on X11 `x11/keeper.rs`). On X11 the second pointer itself
+  stays, unseen and in the last corner, and the next Meccha takes it up: a
+  program that has just seen a pointer asks the server about it, and GTK ends
+  the program when it is gone. Its pictures stand still, since X servers fall
+  over the timer of a moving one.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.
 - `play` is an order the model gives its hands about what it has just seen,

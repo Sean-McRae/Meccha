@@ -38,6 +38,7 @@ enum Ask {
     Pointer,
     Person,
     Takes { window: u64, node: Option<String>, step: Step },
+    Ready { window: u64, node: String },
     Deliver { window: u64, node: Option<String>, steps: Vec<Step> },
     Cursor { at: Option<(i32, i32)>, window: u64 },
     Input { steps: Vec<Step> },
@@ -69,6 +70,7 @@ fn answer(desk: &mut dyn Desk, ask: Ask) -> Result<Value> {
         Ask::Pointer => value(desk.pointer()?),
         Ask::Person => value(desk.person()?),
         Ask::Takes { window, node, step } => value(desk.takes(window, node.as_deref(), &step)?),
+        Ask::Ready { window, node } => value(desk.ready(window, &node)?),
         Ask::Deliver { window, node, steps } => value(desk.deliver(window, node.as_deref(), &steps)?),
         Ask::Cursor { at, window } => {
             desk.cursor(at, window);
@@ -258,6 +260,9 @@ impl Desk for Remote {
     }
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
         self.ask(&Ask::Takes { window, node: node.map(Into::into), step: step.clone() })
+    }
+    fn ready(&mut self, window: u64, node: &str) -> Result<()> {
+        self.ask(&Ask::Ready { window, node: node.into() })
     }
     fn deliver(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Result<()> {
         self.ask(&Ask::Deliver { window, node: node.map(Into::into), steps: steps.to_vec() })

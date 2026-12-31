@@ -78,6 +78,11 @@ pub fn step(line: &str) -> Result<Option<Value>> {
                 put("with", json!(r.0[at + 6..].trim()));
                 r.0 = r.0[..at].trim();
             }
+            // `click "+" x17`, `click 40,20 x3`: so often.
+            if let Some((at, n)) = r.0.rsplit_once(" x").and_then(|(at, n)| Some((at.trim(), n.parse::<u32>().ok()?))).filter(|(at, _)| verb == "click" && at.ends_with(|c: char| c == '"' || c == ']' || c.is_ascii_digit())) {
+                put("times", json!(n));
+                r.0 = at;
+            }
             match r.whole().ok_or_else(|| needs("a place: x,y or \"words\" or an index"))? {
                 Place::At(x, y) => {
                     put("x", x);
@@ -307,6 +312,9 @@ mod tests {
         same("click \"Save\" with ctrl", json!({"action": "click", "target": "Save", "with": "ctrl"}));
         same("double [12]", json!({"action": "double", "target": 12}));
         same("click 511,413 with ctrl if same", json!({"action": "click", "if": "same", "with": "ctrl", "x": 511.0, "y": 413.0}));
+        same("click \"+\" x17", json!({"action": "click", "target": "+", "times": 17}));
+        same("click 40,20 x3", json!({"action": "click", "x": 40.0, "y": 20.0, "times": 3}));
+        same("click Sony x100", json!({"action": "click", "target": "Sony x100"}));
         same("click Save as copy", json!({"action": "click", "target": "Save as copy"}));
         same("type hello, \"you\"  there", json!({"action": "type", "text": "hello, \"you\"  there"}));
         same("type \"a\\nb\"", json!({"action": "type", "text": "a\nb"}));
