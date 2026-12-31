@@ -1052,6 +1052,7 @@ impl Desk for X11 {
             WindowDo::Focus if managed => {
                 // What the window manager does is for the person's keyboard.
                 self.take_back()?;
+                self.leave()?;
                 let front = self.active();
                 let hinted = |x: &mut Self| x.c.numbers(root, "_NET_ACTIVE_WINDOW").first().copied();
                 if front == w {
