@@ -21,7 +21,7 @@ impl Range {
         Range(c.map(|v| v.saturating_sub(by)), c.map(|v| v.saturating_add(by)))
     }
 
-    fn holds(&self, p: &[u8]) -> bool {
+    pub fn holds(&self, p: &[u8]) -> bool {
         p[0] >= self.0[0] && p[0] <= self.1[0] && p[1] >= self.0[1] && p[1] <= self.1[1] && p[2] >= self.0[2] && p[2] <= self.1[2]
     }
 }
@@ -38,6 +38,42 @@ pub fn color(text: &str) -> Option<[u8; 3]> {
         6 => Some([part(&hex[..2])?, part(&hex[2..4])?, part(&hex[4..])?]),
         _ => None,
     }
+}
+
+/// Whether a pixel is what people call by this word, however light or dark it
+/// is drawn: enough for a first order, before the exact color is known. None:
+/// no such word is known.
+pub fn named(word: &str) -> Option<fn(&[u8]) -> bool> {
+    /// The angle of its hue, how colorful and how light it is.
+    fn parts(p: &[u8]) -> (f32, f32, f32) {
+        let [r, g, b] = [p[0] as f32, p[1] as f32, p[2] as f32];
+        let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+        let d = (most - least).max(0.001);
+        let hue = if most == r { ((g - b) / d).rem_euclid(6.0) } else if most == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+        (hue * 60.0, d / most.max(1.0), most / 255.0)
+    }
+    fn hue(p: &[u8], from: f32, to: f32) -> bool {
+        let (h, s, v) = parts(p);
+        s > 0.35 && v > 0.3 && if from < to { h >= from && h < to } else { h >= from || h < to }
+    }
+    fn dull(p: &[u8]) -> bool {
+        p.iter().max().zip(p.iter().min()).is_some_and(|(a, b)| a - b < 36)
+    }
+    Some(match word.trim().to_lowercase().as_str() {
+        "red" => |p| hue(p, 345.0, 14.0),
+        "orange" => |p| hue(p, 14.0, 44.0) && parts(p).2 >= 0.65,
+        "brown" => |p| hue(p, 10.0, 46.0) && parts(p).2 < 0.65,
+        "yellow" | "gold" => |p| hue(p, 44.0, 68.0),
+        "green" | "lime" => |p| hue(p, 68.0, 165.0),
+        "teal" | "cyan" | "turquoise" => |p| hue(p, 155.0, 200.0),
+        "blue" => |p| hue(p, 195.0, 255.0),
+        "purple" | "violet" => |p| hue(p, 250.0, 300.0),
+        "pink" | "magenta" => |p| hue(p, 290.0, 350.0),
+        "black" => |p| p.iter().all(|c| *c < 50),
+        "white" => |p| p.iter().all(|c| *c > 215),
+        "grey" | "gray" => |p| dull(p) && p[1] >= 60 && p[1] <= 215,
+        _ => return None,
+    })
 }
 
 fn whole(p: &Picture) -> Rect {
@@ -119,11 +155,16 @@ fn places(area: Rect, gap: i32, fits: impl Fn(i32, i32) -> bool) -> Vec<Found> {
 
 /// Where a color is.
 pub fn find(p: &Picture, want: Range, area: Rect, gap: i32, least: usize) -> Vec<Found> {
+    find_by(p, |c| want.holds(c), area, gap, least)
+}
+
+/// Where pixels are that pass.
+pub fn find_by(p: &Picture, passes: impl Fn(&[u8]) -> bool, area: Rect, gap: i32, least: usize) -> Vec<Found> {
     let area = area.meet(&whole(p));
     let w = p.w as usize;
     let mut out = places(area, gap, |x, y| {
         let at = (y as usize * w + x as usize) * 3;
-        want.holds(&p.rgb[at..at + 3])
+        passes(&p.rgb[at..at + 3])
     });
     out.retain(|f| f.n >= least);
     out
@@ -306,6 +347,18 @@ mod tests {
         assert_eq!(find(&p, Range::near([245, 5, 15], 20), Rect::new(90, 40, 50, 50), 0, 1).len(), 1);
         assert_eq!(find(&p, Range::near([245, 5, 15], 20), whole(&p), 0, 100).len(), 1);
         assert_eq!((color("#0af"), color("ff8000"), color("#12"), color("#äöü")), (Some([0, 170, 255]), Some([255, 128, 0]), None, None));
+    }
+
+    #[test]
+    fn a_word_is_enough_for_a_color() {
+        let is = |word: &str, c: &str| named(word).unwrap()(&color(c).unwrap());
+        for (word, c) in [("orange", "#ff8c1a"), ("orange", "#ffa500"), ("grey", "#888899"), ("gray", "#c0c0c0"), ("teal", "#19c7b0"), ("red", "#ff3030"), ("green", "#30c850"), ("blue", "#2040c0"), ("yellow", "#ffe000"), ("white", "#ffffff"), ("brown", "#8b4513")] {
+            assert!(is(word, c), "{c} is {word}");
+        }
+        for (word, c) in [("orange", "#888899"), ("grey", "#ff8c1a"), ("grey", "#0d2130"), ("orange", "#0d2130"), ("red", "#ff8c1a"), ("orange", "#ffe000")] {
+            assert!(!is(word, c), "{c} is not {word}");
+        }
+        assert!(named("nice").is_none());
     }
 
     #[test]

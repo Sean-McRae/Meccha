@@ -199,7 +199,12 @@ export async function answer(chatId, askId, given) {
   const { choice, note, answers, text } = given || {};
   if (choice) ask.given = { choice, ...(note ? { note } : {}) };
   const res = await call('liveAnswer', { chat: chatId, run: ask.run, id: askId, choice, note, answers, text });
-  if (!res.error) return { ok: true };
+  if (!res.error) {
+    // The first of the three ways sends the clearer words beside the person's own.
+    const [first] = ((ask.questions[0] || {}).options) || [];
+    if (ask.about === 'polish' && ask.polished && first && answers && answers[0].labels.includes(first.label)) reworded(chat, ask.polished);
+    return { ok: true };
+  }
   ask.answering = false;
   delete ask.given;
   emit('ask', chatId);
@@ -892,6 +897,7 @@ function note({ chat: chatId, line: raw }) {
 function addNote(chat, text) {
   const line = String(text || '').trim();
   if (/^Steer [▸·] /.test(line)) return; // it stands in the reply, where it was taken in
+  if (line === 'Sent polished') return; // the words stand under the message
   const [, clearer] = /^Polished [▸·] ([\s\S]+)$/.exec(line) || [];
   if (clearer) return reworded(chat, clearer);
   const msg = chat.messages.findLast((m) => m.role === 'assistant');

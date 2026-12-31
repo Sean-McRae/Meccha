@@ -58,4 +58,5 @@ test('a point to go back to has what the program and the window know of it', asy
 test('a mission is started with all that was filled in', async () => {
   const { missionLine } = await import('../renderer/js/forms/start-mission.js');
   assert.equal(missionLine({ goal: 'Read dates\n the same way ', done: 'the tests pass', time: '3 hours', not: '' }), '/mission Read dates the same way. It is done when: the tests pass. Time for it: 3 hours.');
+  assert.equal(missionLine({ goal: 'Look at the orders', sends: 'a report to Anna in Mail' }), '/mission Look at the orders. It is to send: a report to Anna in Mail.');
 });
