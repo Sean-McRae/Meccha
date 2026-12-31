@@ -167,6 +167,7 @@ impl Windows {
             return Err("that window is closed".into());
         }
         Ok(match step {
+            Step::MoveBy { .. } => Sent::No,
             Step::Move { .. } | Step::Down { .. } | Step::Up { .. } | Step::Wheel { .. } => {
                 let (x, y) = if let Step::Move { x, y } = step { (*x, *y) } else { self.handed.at };
                 let w = self.handed.grip.unwrap_or_else(|| aim(top, x, y));
@@ -216,6 +217,7 @@ impl Windows {
                     let w = self.handed.grip.unwrap_or_else(|| aim(top, *x, *y));
                     post(w, WM_MOUSEMOVE, self.mask(), inner(w, *x, *y))?;
                 }
+                Step::MoveBy { .. } => return Err("a turn of the view needs the real mouse".into()),
                 Step::Down { button, count } => {
                     let w = aim(top, x, y);
                     self.handed.grip = Some(w);
@@ -451,6 +453,21 @@ impl Windows {
             }
         }
         false
+    }
+}
+
+/// Press a button of a dialog that is not in front: by itself it takes a press
+/// only in the active one. Its dialog is told, as the press would have done.
+pub(super) fn pushed(el: &IUIAutomationElement) -> bool {
+    unsafe {
+        let Some(w) = el.CurrentNativeWindowHandle().ok().filter(|w| !w.is_invalid() && class(*w) == "Button") else { return false };
+        let style = GetWindowLongW(w, GWL_STYLE);
+        let Ok(parent) = GetParent(w) else { return false };
+        // Push buttons of every look; ticks and choices are no such thing.
+        if !matches!(style & 0xf, 0 | 1 | 0xb..=0xf) || WINDOW_STYLE(style as u32).contains(WS_DISABLED) || class(parent) != "#32770" || GetAncestor(w, GA_ROOT) == GetForegroundWindow() {
+            return false;
+        }
+        post(parent, WM_COMMAND, GetDlgCtrlID(w) as u16 as usize, w.0 as isize).is_ok()
     }
 }
 

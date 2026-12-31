@@ -263,6 +263,8 @@ pub enum Button {
 #[serde(rename_all = "lowercase")]
 pub enum Step {
     Move { x: i32, y: i32 },
+    /// The mouse itself, by so much: what turns the view of a game.
+    MoveBy { x: i32, y: i32 },
     /// `count`: the second press of a double click is 2.
     Down { button: Button, count: u8 },
     Up { button: Button, count: u8 },

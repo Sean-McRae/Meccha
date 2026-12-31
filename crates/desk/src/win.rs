@@ -3,6 +3,7 @@
 
 mod beside;
 mod cursor;
+mod menus;
 
 use crate::view::squash;
 use crate::{Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
@@ -62,6 +63,8 @@ pub struct Windows {
     cursor: Option<cursor::Cursor>,
     /// Browser windows that have been asked for their page before.
     woken: Vec<u64>,
+    /// The entries of menus handed out: what leads there, by id.
+    entries: HashMap<String, String>,
 }
 
 fn bad(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
@@ -334,7 +337,7 @@ impl Windows {
             };
             let whole = request(TreeScope_Subtree).map_err(bad("UI Automation"))?;
             let one = request(TreeScope_Element).map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), handed: beside::Handed::new(), cursor: None, woken: Vec::new() })
+            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new() })
         }
     }
 
@@ -893,13 +896,13 @@ impl Desk for Windows {
             if rect.empty() && !minimised || matches!(class.as_str(), "tooltips_class32" | "IME" | "MSCTFIME UI" | "SysShadow") {
                 continue;
             }
-            let mut title = title(w);
             let more = WINDOW_EX_STYLE(unsafe { GetWindowLongW(w, GWL_EXSTYLE) } as u32);
             let blocked = WINDOW_STYLE(unsafe { GetWindowLongW(w, GWL_STYLE) } as u32).contains(WS_DISABLED);
             // Clicks go through it: a mere overlay.
             if more.contains(WS_EX_TRANSPARENT) && !shell && class != "#32768" {
                 continue;
             }
+            let mut title = title(w);
             let listed = more.contains(WS_EX_APPWINDOW) || !more.contains(WS_EX_TOOLWINDOW) && !more.contains(WS_EX_NOACTIVATE);
             let popup = !shell && w != front && (class == "#32768" || class == "ComboLBox" || title.is_empty() && !listed) || class == "#32768";
             if title.is_empty() && !listed && !popup && !shell && w != front {
@@ -941,6 +944,7 @@ impl Desk for Windows {
                 if browser {
                     self.woken.push(window);
                 }
+                self.menus(w, &mut out);
                 return Ok(out);
             }
             std::thread::sleep(Duration::from_millis(180));
@@ -948,6 +952,9 @@ impl Desk for Windows {
     }
 
     fn node(&mut self, id: &str) -> Result<Option<Node>> {
+        if id.starts_with(menus::MARK) {
+            return Ok(self.entry(id));
+        }
         let Some(el) = self.els.get(id) else { return Ok(None) };
         match unsafe { el.BuildUpdatedCache(&self.one) } {
             Ok(new) => {
@@ -980,6 +987,9 @@ impl Desk for Windows {
     }
 
     fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
+        if id.starts_with(menus::MARK) {
+            return if *act == Act::Press { menus::take(id) } else { Ok(false) };
+        }
         let Some(el) = self.els.get(id).cloned() else { return Ok(false) };
         // A program that opens a dialog answers only when that is closed: it
         // has done it all the same.
@@ -989,6 +999,7 @@ impl Desk for Windows {
         };
         unsafe {
             Ok(match act {
+                Act::Press if beside::pushed(&el) => true,
                 Act::Press => el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok_and(|p| done(p.Invoke())),
                 Act::Toggle => el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_ok_and(|p| done(p.Toggle())),
                 Act::Select => {
@@ -1095,6 +1106,7 @@ impl Desk for Windows {
                         let _ = unsafe { SetCursorPos(*x, *y) };
                     }
                 }
+                Step::MoveBy { x, y } => self.send(&[self.mouse(*x, *y, 0, MOUSEEVENTF_MOVE)])?,
                 Step::Down { button, .. } | Step::Up { button, .. } => {
                     // For a left hand the buttons are the other way round.
                     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;

@@ -676,6 +676,11 @@ impl Hands {
         let pid = |id: u64| all.iter().find(|w| w.id == id).map(|w| w.pid);
         let there = pid(run.theirs).is_some();
         let front = all.iter().find(|w| w.id == now.window);
+        // Their own window opened a dialog: that is where they go on.
+        if all.iter().any(|w| w.id == run.theirs && (w.blocked || front.is_some_and(|f| f.pid == w.pid))) {
+            run.theirs = now.window;
+            return Ok(());
+        }
         let ours = front.is_some_and(|f| Some(f.pid) == pid(run.window) || run.opened.contains(&f.pid) || run.known.as_ref().is_some_and(|k| !k.contains(&f.id)));
         let p = self.desk.pointer()?;
         let clicked = front.is_some_and(|f| f.rect.holds(p.x, p.y)) && self.person()?.1.is_some_and(|i| i < 400);
@@ -697,7 +702,7 @@ impl Hands {
             let (person, idle) = self.person()?;
             let theirs = person.window != 0 && (person.window == w.id || self.desk.windows()?.iter().any(|o| o.id == person.window && o.pid == w.pid && !o.shell));
             if !theirs || idle.is_none_or(|i| i >= LEFT) {
-                return if began.elapsed() < Duration::from_millis(50) {
+                return if !told {
                     Ok(())
                 } else {
                     run.notes.push(format!("the person was working in {}, so this waited {:.0} s", w.program, began.elapsed().as_secs_f64()));
@@ -727,7 +732,7 @@ impl Hands {
         }
         let kind = steps.iter().find_map(|s| match s {
             Step::Move { .. } => None,
-            Step::Down { .. } | Step::Up { .. } => Some("mouse"),
+            Step::MoveBy { .. } | Step::Down { .. } | Step::Up { .. } => Some("mouse"),
             Step::Wheel { .. } => Some("wheel"),
             Step::Press { .. } | Step::Let { .. } => Some("keys"),
             Step::Text { .. } => Some("text"),
@@ -818,6 +823,7 @@ impl Hands {
             run.dragging = false;
             match done {
                 Err(e) if e == AGAIN && tries < 4 => {}
+                Err(e) if e == AGAIN => return Err(format!("the person keeps going back to {}, so nothing was done there. Go on elsewhere and try again later", run.program)),
                 Err(e) if e == SHARED => only = true,
                 Ok(text) if self.heeded(run)? => return Ok(text),
                 Ok(_) => only = true,
@@ -1500,6 +1506,16 @@ impl Hands {
         let what = format!("{how} {}", self.brief(&line));
         if line.disabled {
             return Err(format!("{} is disabled: nothing was clicked", self.brief(&line)));
+        }
+        // A menu need not open for its entries to be known, and an open one
+        // would take the person's keyboard.
+        if button == Button::Left && !run.shared && line.role == "menu item" && !line.away && self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(false)) {
+            let lead = format!("{} > ", line.name);
+            let view = self.look(&run.ask.session.clone(), &place.window)?;
+            let below: Vec<String> = view.away.iter().filter(|l| l.role == "menu item" && l.name.starts_with(&lead)).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
+            if !below.is_empty() {
+                return Ok(format!("{} holds these entries; click one of them, the menu need not open:\n{}\n", self.brief(&line), below.join("\n")));
+            }
         }
         // The control does it by itself where it can: no aim, nothing in the way.
         if button == Button::Left && times == 1 && with.is_empty() && word(step, "by").is_none() {

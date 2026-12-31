@@ -24,6 +24,8 @@ struct Told {
     pushed: Vec<(i32, i32, i32, i32)>,
     /// Another window had their keyboard.
     lost: usize,
+    /// Which windows had it, and after how many letters first.
+    who: std::collections::BTreeMap<u64, (usize, String)>,
     looked: usize,
 }
 
@@ -61,8 +63,13 @@ fn person(ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Told {
         if (p.x - left.0).abs().max((p.y - left.1).abs()) > 1 {
             told.pushed.push((left.0, left.1, p.x, p.y));
         }
-        if desk.person().unwrap().window != w.id {
+        let now = desk.person().unwrap().window;
+        if now != w.id {
             told.lost += 1;
+            if !told.who.contains_key(&now) {
+                let name = desk.windows().unwrap().iter().find(|w| w.id == now).map_or("no window".into(), |w| format!("{} {:?}", w.program, w.title));
+                told.who.insert(now, (i, name));
+            }
         }
         told.looked += 1;
         desk.input(&[Step::Text { text: c.to_string() }]).unwrap();
@@ -158,6 +165,9 @@ fn two_work_at_one_desk() {
         println!("| {:<28} | {} | {:<6} | {:>5} ms | {}", r.what, if r.ok { "yes" } else { "NO " }, r.way, r.ms, r.said);
     }
     println!("PERSON typed {} letters, {} arrived in order; pointer pushed {} times; keyboard lost {} of {} times", told.typed.len(), told.read.len(), told.pushed.len(), told.lost, told.looked);
+    if told.lost > 0 {
+        println!("KEYBOARD their window; who had it, from which letter on: {:?}", told.who);
+    }
     assert!(told.typed.len() > 100, "the person had time to type");
     let squeeze = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(squeeze(&told.read), squeeze(&told.typed), "every letter arrives, in order");
