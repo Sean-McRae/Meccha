@@ -66,7 +66,9 @@ terminal, `watching` and `camera` in `state` of the [live protocol](../LIVE.md).
 **The camera itself.** On Windows it is read with the system's own Media
 Foundation (`camera_win.rs`), looked for only when a camera is wanted, since
 some editions of Windows come without it; on Linux from the system itself
-(`camera_linux.rs`). On macOS ffmpeg reads it for now. Tests read a film in its
-place, or a made-up camera; none opens a real one.
+(`camera_linux.rs`), on macOS with AVFoundation (`camera_mac.rs`). macOS asks
+the person itself the first time, and ends a process that asks where the
+program around it does not say what for: so a process of its own asks. Tests
+read a film or a made-up camera, or hand a picture over; none opens a real one.
 
 A debug build takes the film in `MECCHA_CAMERA_FILM` for the camera.

@@ -2239,6 +2239,12 @@ pub fn main() {
     // pointer on macOS.
     #[cfg(any(windows, target_os = "macos"))]
     crate::tools::computer::maybe_run_helper();
+    // macOS ends a process that asks for the camera from a program that does
+    // not say what for: that must not be the session.
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some(meccha_watch::camera::ASKS) {
+        std::process::exit(i32::from(!meccha_watch::camera::ask()));
+    }
     meccha_sys::term::prepare_output();
     crate::pace::mark("program");
     // Before any project settings change this process's environment.

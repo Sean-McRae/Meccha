@@ -12,9 +12,23 @@ use std::time::{Duration, Instant};
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[path = "camera_linux.rs"]
 mod linux;
+#[cfg(target_os = "macos")]
+#[path = "camera_mac.rs"]
+mod mac;
 #[cfg(windows)]
 #[path = "camera_win.rs"]
 mod win;
+
+/// With this alone a program that opens cameras has to call [`ask`] and end.
+pub const ASKS: &str = "--ask-for-camera";
+
+/// The system's own question to the person, where it has one. True: yes.
+pub fn ask() -> bool {
+    #[cfg(target_os = "macos")]
+    return mac::asks();
+    #[cfg(not(target_os = "macos"))]
+    return true;
+}
 
 /// The first camera of this computer.
 pub fn open() -> Result<Box<dyn Views>, String> {
@@ -22,7 +36,9 @@ pub fn open() -> Result<Box<dyn Views>, String> {
     return Ok(Box::new(win::Camera::open()?));
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     return Ok(Box::new(linux::open()?));
-    #[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
+    #[cfg(target_os = "macos")]
+    return Ok(Box::new(mac::open()?));
+    #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", target_pointer_width = "64"))))]
     return crate::stream::Film::open(&crate::stream::Place::Camera).map(|f| Box::new(f) as Box<dyn Views>);
 }
 

@@ -100,13 +100,14 @@ jobs:
         run: $TESTS
 
   # The way from a system's camera to the pictures. These machines have none:
-  # on Linux a made-up one, on Windows a film in its place.
+  # on Linux a made-up one, on Windows a film in its place, on macOS a picture
+  # handed over as the system does it.
   camera:
     name: camera (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest]
+        os: [ubuntu-24.04, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
