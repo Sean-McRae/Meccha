@@ -709,6 +709,31 @@ fn parse_frontmatter(text: &str) -> (HashMap<String, String>, String) {
     (map, body)
 }
 
+/// What stands in quotes on one line, with the signs in it as they are meant.
+fn unquoted(value: &str) -> Option<String> {
+    if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return Some(inner.replace("''", "'"));
+    }
+    let inner = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(sign @ ('"' | '\\' | '/')) => out.push(sign),
+                // A path somebody wrote with single strokes.
+                Some(other) => out.extend(['\\', other]),
+                None => out.push('\\'),
+            },
+            '"' => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
 /// The header's fields, the text below it, and whether it ends as it should.
 fn read_header(text: &str) -> (HashMap<String, String>, String, bool) {
     let mut map = HashMap::new();
@@ -765,13 +790,7 @@ fn read_header(text: &str) -> (HashMap<String, String>, String, bool) {
                 map.insert(key, collected.join(","));
             }
         } else {
-            let cleaned = value
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_string();
+            let cleaned = unquoted(&value).unwrap_or_else(|| value.trim().trim_matches('"').trim_matches('\'').trim_start_matches('[').trim_end_matches(']').to_string());
             // Scalar continuation lines.
             let mut extra = Vec::new();
             while i < lines.len() && lines[i].starts_with(char::is_whitespace) && !lines[i].trim().is_empty() {
@@ -800,7 +819,7 @@ fn opening(body: &str) -> String {
 fn split_list(value: &str) -> Vec<String> {
     value
         .split(',')
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -2154,6 +2173,18 @@ mod tests {
         assert_eq!(meta.get("description").unwrap(), "line one line two");
         assert_eq!(meta.get("tools").unwrap(), "Read, Grep");
         assert_eq!(body, "Body here");
+    }
+
+    #[test]
+    fn a_field_in_quotes_reads_as_it_is_meant() {
+        let text = "---\nname: \"how\"\ndescription: \"Use for \\\"how does X work\\\", or a \\\\ stroke\"\nnote: 'it''s [here]'\ntools: [\"Read\", 'Grep']\n---\nBody";
+        let (meta, _) = parse_frontmatter(text);
+        assert_eq!(meta["name"], "how");
+        assert_eq!(meta["description"], "Use for \"how does X work\", or a \\ stroke");
+        assert_eq!(meta["note"], "it's [here]");
+        assert_eq!(split_list(&meta["tools"]), ["Read", "Grep"]);
+        let (meta, _) = parse_frontmatter("---\ndescription: \"a\" and \"b\"\n---\n");
+        assert_eq!(meta["description"], "a\" and \"b");
     }
 
     #[test]
