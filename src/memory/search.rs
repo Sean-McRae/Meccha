@@ -691,6 +691,12 @@ fn activation_of(doc: &Doc, now: chrono::DateTime<chrono::Utc>, usage: &mut Hash
     }
 }
 
+/// The line in the log that an entry was put down: the entry is found
+/// itself, and beside it this would be the same voice a second time.
+pub fn only_logs(doc: &Doc) -> bool {
+    doc.kind == "episode" && ["claim ", "merge ", "question ", "dead_end ", "decision ", "conflict "].iter().any(|kind| doc.text.starts_with(kind))
+}
+
 /// Rank the corpus for `query`.
 pub fn rank_corpus(corpus: &Corpus, query: &str, options: &Options<'_>) -> (Vec<Hit>, usize) {
     rank_where(corpus, query, options, &|_| true, &|_| false)
@@ -804,6 +810,9 @@ pub fn rank_where(corpus: &Corpus, query: &str, options: &Options<'_>, keep: &dy
         .collect();
     fused.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.2.id.cmp(&b.2.id)));
     fused.extend(hits[band..].iter().map(|(bm25, doc)| (0.0, *bm25, *doc)));
+    // An entry goes before the log's line about it, which else takes the
+    // place of another entry.
+    fused.sort_by_key(|(_, _, doc)| only_logs(doc));
     // Fold near-duplicates into the better hit.
     let raw_terms: Vec<String> = tokenize(query);
     let mut out: Vec<Hit> = Vec::new();
