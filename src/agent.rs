@@ -1713,7 +1713,23 @@ impl Agent {
     /// With a person at the prompt, what they say is gone through in the
     /// quiet for what goes on holding.
     fn keeps_what_is_said(&self) -> bool {
-        self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon() && self.runtime.loaded.settings.memory.tidy != Some(false)
+        self.may_tidy().remember
+    }
+
+    /// What it may do with the memory by itself: only with a person there.
+    fn may_tidy(&self) -> crate::memory::tidy::May {
+        let person = self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon();
+        if person { crate::memory::tidy::May::by(&self.runtime.loaded.settings.memory) } else { crate::memory::tidy::May { remember: false, merge: false } }
+    }
+
+    /// The chat opens: what an earlier one was closed on is read now.
+    pub(crate) fn hear_what_was_left(&self) {
+        if self.keeps_what_is_said() {
+            let mut ctx = self.tool_context();
+            (ctx.event_tx, ctx.interactive) = (None, false);
+            crate::memory::heard::opens(&ctx.state, &ctx.config_dir, &ctx.cwd);
+            crate::memory::tidy::when_opened(ctx, self.model.clone());
+        }
     }
 
     fn hear_for_good(&self, said: &str) {
@@ -4621,6 +4637,10 @@ impl Agent {
                     user_message.content.extend(crate::memory::heard::waiting(&self.runtime.cwd, &self.session_id).map(|text| Block::Text { text }));
                 }
             }
+            if self.keeps_what_is_said() {
+                let since = crate::memory::heard::since(&self.state, &self.runtime.config_dir, &self.runtime.cwd, &self.session_id, &self.runtime.loaded.memory);
+                user_message.content.extend(since.map(|text| Block::Text { text }));
+            }
             // How similar work went well before, once.
             if self.runtime.loaded.settings.memory.limits().keep_methods {
                 if let Some(method) = crate::memory::methods::find(&crate::memory::methods::root(&self.runtime.config_dir), prompt) {
@@ -5928,10 +5948,11 @@ impl Agent {
             crate::polish::look_around(&self.runtime.cwd);
             // With a person at the prompt: what was put down twice is drawn
             // together once they are quiet.
-            if self.keeps_what_is_said() {
+            let may = self.may_tidy();
+            if may.remember || may.merge {
                 let mut ctx = self.tool_context();
                 (ctx.event_tx, ctx.interactive) = (None, false);
-                crate::memory::tidy::when_quiet(ctx, self.model.clone());
+                crate::memory::tidy::when_quiet(ctx, self.model.clone(), may);
             }
             // What this session observed about the model, for the next one.
             self.runtime.provider.models.flush_ledger();

@@ -28,7 +28,8 @@ export default {
     { id: 'advisers', label: 'Advisers', words: 'mission decide' },
     { id: 'prompt-polish', label: 'Prompt polish', words: 'clearer rewrite improve' },
     { id: 'keep-what-worked', label: 'Keep what worked', words: 'memory methods steps' },
-    { id: 'remember-by-itself', label: 'Remember by itself', words: 'memory twice merge tidy' },
+    { id: 'remember-by-itself', label: 'Remember by itself', words: 'memory keep what i said' },
+    { id: 'merge-what-is-twice', label: 'Merge what is twice', words: 'memory duplicates double tidy' },
     { id: 'recheck-notes', label: 'Recheck notes', words: 'memory verify idle' },
   ],
   build(ctx) {

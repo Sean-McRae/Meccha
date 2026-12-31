@@ -640,6 +640,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
         }
     }
     tell_unreachable(&agent, color);
+    agent.hear_what_was_left();
     if let Some(text) = cut_off_mission(&agent) {
         if crate::live::on() {
             crate::live::notice(text);

@@ -212,6 +212,12 @@ holding. A sentence is kept only when it stands in a message word for word, as
 a claim with `from_user`; a key that is taken is not overwritten unless the
 model says which kept sentence it replaces. Until then the first message of a
 new chat carries the waiting messages as they are, 1,600 characters at most.
+What a chat was closed on before the quiet is read when the next one opens,
+also when it was said in another folder: what is about the person then holds
+everywhere, what is about that folder goes to its own store. The open chat is
+told once what was kept since it began (`heard::since`). Codes and passwords
+said in a sentence are left out of all that is handed on unasked
+(`codes.rs`); the log of the chat keeps them, for whoever asks.
 
 Twice is once (`same.rs`, `tidy.rs`): pairs that share rare words are looked at
 (cosine over word weights, 0.27). Word for word the same is certain. The rest a
