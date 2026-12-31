@@ -27,6 +27,22 @@ pub struct SessionMeta {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
+    /// The Meccha that began it. Those that kept no record of what the person
+    /// agreed to (`security::agreed`) did not say.
+    #[serde(default)]
+    pub version: String,
+}
+
+/// Whether a session in this config folder says which Meccha began it.
+pub(crate) fn any_with_a_version(config_dir: &Path) -> bool {
+    use std::io::BufRead as _;
+    let folders = fs::read_dir(config_dir.join("projects")).into_iter().flatten().flatten();
+    let logs = folders.filter_map(|f| fs::read_dir(f.path()).ok()).flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl"));
+    logs.into_iter().any(|log| {
+        let mut first = String::new();
+        let read = fs::File::open(log).and_then(|f| std::io::BufReader::new(f).read_line(&mut first));
+        read.is_ok() && matches!(serde_json::from_str(&first), Ok(SessionRecord::Meta { meta }) if !meta.version.is_empty())
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -705,6 +721,7 @@ impl SessionStore {
             title,
             parent_id,
             summary: None,
+            version: crate::config::VERSION.to_string(),
         };
         let path = session_file(cwd, &id);
         append_log_record(&path, &SessionRecord::Meta { meta: meta.clone() })
@@ -1445,6 +1462,7 @@ mod tests {
             title: Some("Fix the parser".into()),
             parent_id: None,
             summary: None,
+            version: String::new(),
         };
         let messages = vec![
             Message::user_text("fix it"),

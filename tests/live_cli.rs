@@ -555,6 +555,32 @@ fn full_autonomy_is_the_persons_to_switch_and_told_in_the_state_and_the_result()
     live.close();
 }
 
+/// A rule they wrote into the file by hand: named, and in force once they
+/// take it.
+#[test]
+fn a_rule_written_by_hand_counts_once_the_person_takes_it() {
+    let (url, _) = model(vec![tool("Bash", json!({"command": "git init one", "description": "Make it"})), text("Made.")]);
+    let folders = folders(&url);
+    Live::start(&folders, &[]).close();
+    std::fs::write(folders.config.path().join("settings.json"), json!({"permissions": {"allow": ["Bash(git init:*)"]}}).to_string()).unwrap();
+    let mut live = Live::start(&folders, &[]);
+    live.until(|e| e["status"] == "notice" && e["message"].as_str().unwrap().contains("left out: allows Bash(git init:*)"));
+    live.send(json!({"type": "command", "id": "c1", "line": "/security settings"}));
+    let ask = live.of("ask");
+    assert!(ask["text"].as_str().unwrap().contains("allows Bash(git init:") && ask["questions"][0]["options"][1]["label"] == "Take them", "{ask}");
+    live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": ["Take them"]}]}));
+    let (said, _) = live.output("c1");
+    assert!(said.contains("Taken"), "{said}");
+    live.close();
+    let mut live = Live::start(&folders, &["--permission-mode", "default"]);
+    let (said, _) = live.command("c3", "/security settings");
+    assert!(said.contains("nothing is left out"), "{said}");
+    live.user("m1", "make it");
+    live.of("result");
+    assert!(folders.work.path().join("one").exists());
+    live.close();
+}
+
 /// A command somebody is asked about when they switch it on: it runs, and
 /// what they had chosen before comes back.
 #[test]
