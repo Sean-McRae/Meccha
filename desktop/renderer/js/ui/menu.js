@@ -22,7 +22,7 @@ export const menuIsOpen = () => !!open;
 /**
  * showMenu(anchor, items, options)
  * anchor: an element, or { x, y } for a right-click.
- * items: { label, detail, icon, keys, checked, danger, disabled, run, node }
+ * items: { label, detail, words (found by the search, not shown), icon, keys, checked, danger, disabled, run, node }
  *        or { separator: true } or { heading: 'Text' }.
  * options: align 'start' | 'end', side 'bottom' | 'top', width, search
  *          (placeholder: adds a filter field), label (its name for screen
@@ -54,7 +54,7 @@ export function showMenu(anchor, items, options = {}) {
         if (!q) list.append(h('div.menu-label', item.heading));
         continue;
       }
-      if (q && !`${item.label} ${item.detail || ''}`.toLowerCase().includes(q)) continue;
+      if (q && !`${item.label} ${item.detail || ''} ${item.words || ''}`.toLowerCase().includes(q)) continue;
       shown += 1;
       const row = h(
         'button.menu-item',

@@ -21,7 +21,7 @@ fn memory_defs() -> Vec<ToolDef> {
     vec![
         ToolDef::new(
             "MemorySearch",
-            "Search durable memory with BM25 ranking: notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims (old values too) and conflicts, and the research cache; scope history: the session logs. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1, h:…). Dates in the query (since 2026-12-01, as of 2026-11) filter by time. Search before redoing work, retrying an approach, or researching again.",
+            "Search durable memory with BM25 ranking: this mission's facts, your notes and what failed (F12, N3, W2; also those not shown to you), notes, the episode log of past sessions (commands and results, edits, user messages, compactions), open questions, dead ends, decisions, claims (old values too) and conflicts, and the research cache; scope history: the session logs. Returns ranked snippets with ids you can cite as evidence (ep:…, note:…, q3, d2, adr:0004, c1, h:…). Dates in the query (since 2026-12-01, as of 2026-11) filter by time. Search before redoing work, retrying an approach, or researching again.",
             json!({
                 "type": "object",
                 "properties": {
@@ -34,7 +34,7 @@ fn memory_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Memory",
-            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; what the user asks you to remember or tells you about themselves or their work is a claim with from_user, and is at hand in every later session; a different value from a subagent becomes a CONFLICT entry), forget (key), resolve (id of a conflict, value, evidence), merge_inbox (merge subagent proposals), unmerge (id=ep:…), adopt_skill (name), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
+            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; what the user asks you to remember or tells you about themselves or their work is a claim with from_user, and is at hand in every later session; a different value from a subagent becomes a CONFLICT entry), forget (key), resolve (id of a conflict, value, evidence), merge_inbox (what subagents proposed: without ids it lists them; ids takes those, leave with why turns those down), unmerge (id=ep:…), adopt_skill (name), list. Subagents' writes go to the inbox as proposals; propose (text, sources) suggests a note.",
             json!({
                 "type": "object",
                 "properties": {
@@ -44,7 +44,9 @@ fn memory_defs() -> Vec<ToolDef> {
                     "state": {"type": "string", "enum": ["open", "under_test", "supported", "refuted", "dormant"]},
                     "evidence": {"type": "array", "items": {"type": "string"}, "description": "Evidence ids: ep:<event>, file:<path>, cmd:<command>#<exit>, a URL, or a register id."},
                     "tried": {"type": "string"},
-                    "why": {"type": "string", "description": "Why it failed."},
+                    "why": {"type": "string", "description": "Why it failed, or why proposals are turned down."},
+                    "ids": {"type": "array", "items": {"type": "string"}, "description": "merge_inbox: proposals to keep."},
+                    "leave": {"type": "array", "items": {"type": "string"}, "description": "merge_inbox: proposals to turn down."},
                     "title": {"type": "string"},
                     "context": {"type": "string"},
                     "decision": {"type": "string"},
@@ -74,7 +76,7 @@ pub fn memory_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 30) as usize;
     let scope = s(input, "scope");
     let kinds: Option<&[&str]> = match scope.as_str() {
-        "notes" => Some(&["note", "decision", "fieldnote"]),
+        "notes" => Some(&["note", "decision", "fieldnote", "fact", "note_to_self", "did_not_work"]),
         "episodes" => Some(&["episode"]),
         "registers" => Some(&["question", "dead_end", "decision", "claim", "conflict", "inbox"]),
         "research" => Some(&["research"]),
@@ -84,6 +86,11 @@ pub fn memory_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut corpus = Corpus::for_project(&ctx.cwd, &ctx.config_dir);
     if scope == "history" {
         corpus = corpus.with_history(&super::history::project_logs(&ctx.session_dir, &ctx.session_id));
+    }
+    // Blind agents see none of the mission's findings.
+    if ctx.depth == 0 || !ctx.state.org.is_blind(&ctx.session_id) {
+        let mission = ctx.state.mission.lock().unwrap();
+        corpus.mission = crate::in_view::documents(mission.as_ref().map(|m| m.facts.as_slice()).unwrap_or_default(), &crate::in_view::Kept::load(&ctx.session_dir));
     }
     let window = search::window_from(&s(input, "since"), &s(input, "until"), &s(input, "as_of"));
     ToolOutcome::ok(search::search_with(&corpus, &query, &search::Options { kinds, limit, window }))
@@ -116,14 +123,14 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 let proposal = Proposal { by, ts: chrono::Utc::now().to_rfc3339(), action: action.clone(), input: input.clone(), trust };
                 match registers::propose(&root, &proposal) {
                     Ok(path) => ToolOutcome::ok(format!(
-                        "Proposed to the main agent ({}); it merges inbox proposals into shared memory. Mention the finding in your report too.",
+                        "Proposed to the main agent ({}); it decides what is kept in shared memory. Mention the finding in your report too.",
                         crate::tools::fs_tools::rel_display(&ctx.cwd, &path)
                     )),
                     Err(err) => ToolOutcome::err(format!("Could not save the proposal: {err:#}")),
                 }
             }
             "list" => ToolOutcome::ok(list(&root)),
-            _ => ToolOutcome::err(format!("Subagents cannot {action}; only the main agent merges and resolves shared memory. Report it instead.")),
+            _ => ToolOutcome::err(format!("Subagents cannot {action}; only the main agent decides about and resolves shared memory. Report it instead.")),
         };
     }
     let result: anyhow::Result<String> = (|| match action.as_str() {
@@ -209,7 +216,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             log(ctx, "conflict", text.clone(), &evidence, trust);
             Ok(text)
         }
-        "merge_inbox" => Ok(merge(ctx)),
+        "merge_inbox" => decide(ctx, &list_of(input, "ids"), &list_of(input, "leave"), &s(input, "why")),
         "unmerge" => unmerge(ctx, &s(input, "id")),
         "adopt_skill" => {
             let path = super::skills::adopt(&ctx.cwd, &s(input, "name"), false)?;
@@ -263,11 +270,46 @@ fn persons_words(theirs: &str, value: &str) -> Option<String> {
     Some(crate::tools::truncate_text(&picked.iter().map(|(_, s)| *s).collect::<Vec<_>>().join(" "), 400))
 }
 
-/// Merge the inbox and log what happened. Shared with `/memory inbox` and
-/// consolidation.
-pub fn merge(ctx: &ToolContext) -> String {
+/// The agent decides about the inbox: it sees what waits, takes what it
+/// names and turns down what it names. The rest goes on waiting.
+fn decide(ctx: &ToolContext, take: &[String], leave: &[String], why: &str) -> anyhow::Result<String> {
     let root = project_root(&ctx.cwd);
-    let report = registers::merge_inbox(&root);
+    let waiting = registers::pending(&root);
+    let file = |id: &String| waiting.iter().find(|(path, _)| registers::proposal_id(path) == id.trim()).ok_or_else(|| anyhow::anyhow!("no proposal {id} waits; nothing was changed. merge_inbox without ids lists them"));
+    let taken = take.iter().map(file).collect::<anyhow::Result<Vec<_>>>()?;
+    let left = leave.iter().map(file).collect::<anyhow::Result<Vec<_>>>()?;
+    if take.iter().any(|id| leave.contains(id)) {
+        anyhow::bail!("a proposal is both in ids and in leave; nothing was changed");
+    }
+    if !left.is_empty() && why.is_empty() {
+        anyhow::bail!("say in why what speaks against them; nothing was changed");
+    }
+    let mut said: Vec<String> = Vec::new();
+    if !taken.is_empty() {
+        said.push(accept(ctx, &|path| taken.iter().any(|(chosen, _)| chosen == path)));
+    }
+    for (path, proposal) in &left {
+        registers::leave(&root, path)?;
+        let text = format!("turned down, from {}: {} · because {why}", proposal.by, registers::proposed(proposal));
+        log(ctx, "proposal_left", text.clone(), &[], proposal.trust);
+        said.push(format!("{}{}", text[..1].to_uppercase(), &text[1..]));
+    }
+    let rest = registers::waiting(&root);
+    if !rest.is_empty() {
+        let how = "keep one only when its evidence holds or you checked it: ids=[…] takes them, leave=[…] with why turns them down";
+        said.push(if said.is_empty() { format!("Proposed for project memory, {how}:\n- {}", rest.join("\n- ")) } else { format!("{} more wait.", rest.len()) });
+    }
+    let skills = super::skills::pending_lines(&ctx.cwd);
+    if !skills.is_empty() {
+        said.push(format!("Learned-skill proposals (Memory action=adopt_skill name=…, or /memory adopt <name>):\n{}", skills.join("\n")));
+    }
+    Ok(if said.is_empty() { "The inbox is empty.".to_string() } else { said.join("\n\n") })
+}
+
+/// Merge the proposals whose files are `chosen`.
+pub fn accept(ctx: &ToolContext, chosen: &dyn Fn(&std::path::Path) -> bool) -> String {
+    let root = project_root(&ctx.cwd);
+    let report = registers::merge_chosen(&root, chosen);
     for line in &report.conflicts {
         log(ctx, "conflict", line.clone(), &[], Trust::Trusted);
     }
@@ -275,13 +317,6 @@ pub fn merge(ctx: &ToolContext) -> String {
     let mut text = format_merge(&report);
     if let Some(id) = id {
         text.push_str(&format!("\nLogged as ep:{id}; Memory action=unmerge id=ep:{id} reverses it."));
-    }
-    let skills = super::skills::pending_lines(&ctx.cwd);
-    if !skills.is_empty() {
-        if text.starts_with("The inbox is empty") {
-            text = String::from("No memory proposals to merge.");
-        }
-        text.push_str(&format!("\n\nLearned-skill proposals (Memory action=adopt_skill name=…, or /memory adopt <name>):\n{}", skills.join("\n")));
     }
     text
 }
@@ -366,9 +401,8 @@ pub fn list(root: &std::path::Path) -> String {
     if !claims.is_empty() {
         out.push(format!("Claims: {} keys (MemorySearch claim:<key>)", claims.len()));
     }
-    let inbox = registers::pending(root).len();
-    if inbox > 0 {
-        out.push(format!("Inbox: {inbox} proposals to merge (Memory action=merge_inbox)"));
+    if let Some(note) = registers::waiting_note(root) {
+        out.push(format!("Inbox: {note}"));
     }
     if out.is_empty() {
         "No questions, dead ends, decisions or claims recorded yet.".to_string()
@@ -418,7 +452,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subagent_memory_writes_become_inbox_proposals_the_root_merges() {
+    async fn what_a_subagent_proposes_is_kept_only_when_the_agent_names_it() {
         let dir = tempfile::tempdir().unwrap();
         let mut sub = crate::tools::tests::test_context(dir.path());
         sub.depth = 1;
@@ -430,7 +464,28 @@ mod tests {
         let root_ctx = crate::tools::tests::test_context(dir.path());
         let own = execute_tool(&root_ctx, "Memory", &json!({"action": "claim", "key": "ci.os", "value": "ubuntu"})).await;
         assert!(own.output.contains("Recorded claim"), "{}", own.output);
-        let merged = execute_tool(&root_ctx, "Memory", &json!({"action": "merge_inbox"})).await;
+        execute_tool(&sub, "Memory", &json!({"action": "dead_end", "tried": "musl", "why": "no openssl", "evidence": ["ep:x-1"]})).await;
+        execute_tool(&sub, "Memory", &json!({"action": "propose", "text": "Everyone here likes tabs"})).await;
+        let root = project_root(dir.path());
+        let ids: Vec<String> = registers::pending(&root).iter().map(|(path, _)| registers::proposal_id(path)).collect();
+        // A consolidation, as every compaction runs it, takes nothing.
+        crate::memory::consolidate::run_with(&root_ctx, |_, _| async { Ok("NONE".to_string()) }).await.unwrap();
+        // Looking takes nothing either, and shows what there is to weigh.
+        let seen = execute_tool(&root_ctx, "Memory", &json!({"action": "merge_inbox"})).await.output;
+        assert!(seen.contains(&format!("{} · claim by subagent sub-7: ci.os: debian · contradicts what is kept now: \"ubuntu\" (main) · no evidence named", ids[0])), "{seen}");
+        assert!(seen.contains("evidence ep:x-1"), "{seen}");
+        for wrong in [json!({"action": "merge_inbox", "ids": ["zzz"]}), json!({"action": "merge_inbox", "leave": [ids[2]]}), json!({"action": "merge_inbox", "ids": [ids[1]], "leave": [ids[1]], "why": "both"})] {
+            assert!(execute_tool(&root_ctx, "Memory", &wrong).await.is_error, "{wrong}");
+        }
+        assert!(registers::pending(&root).len() == 3 && registers::conflicts(&root).is_empty() && registers::dead_ends(&root).is_empty());
+        assert_eq!(registers::claims(&root)["ci.os"].value, "ubuntu");
+        let done = execute_tool(&root_ctx, "Memory", &json!({"action": "merge_inbox", "ids": [ids[1]], "leave": [ids[2]], "why": "nobody said so"})).await.output;
+        assert!(done.contains("Merged 1 proposals") && done.contains("likes tabs · because nobody said so") && done.contains("1 more wait"), "{done}");
+        assert!(registers::dead_ends(&root).len() == 1 && registers::conflicts(&root).is_empty());
+        // One that was turned down is not shown again.
+        let seen = execute_tool(&root_ctx, "Memory", &json!({"action": "merge_inbox"})).await.output;
+        assert!(seen.contains("ci.os") && !seen.contains("tabs"), "{seen}");
+        let merged = execute_tool(&root_ctx, "Memory", &json!({"action": "merge_inbox", "ids": [ids[0]]})).await;
         assert!(merged.output.contains("CONFLICT c1 (ci.os)"), "{}", merged.output);
         let listed = execute_tool(&root_ctx, "Memory", &json!({"action": "list"})).await;
         assert!(listed.output.contains("Open conflicts:"), "{}", listed.output);

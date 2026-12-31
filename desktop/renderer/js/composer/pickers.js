@@ -7,6 +7,7 @@ import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { showMenu, closeMenu } from '../ui/menu.js';
 import { openDialog } from '../ui/dialog.js';
+import { say as sayAloud } from '../ui/say.js';
 import { shownModel } from '../settings/connection.js';
 
 const EFFORTS = [
@@ -47,7 +48,15 @@ export function choosePermissionMode(mode) {
   });
 }
 
-/** The modes as menu rows, here and in the terminal's bar. */
+/** Shift+Tab in the message box: the next of the everyday modes. The others are chosen by name. */
+export function nextMode() {
+  const round = ['default', 'acceptEdits', 'plan'];
+  const mode = round[(round.indexOf(state.permissionMode) + 1) % round.length];
+  setPermissionMode(mode);
+  sayAloud(`${modeInfo(mode).label}. ${modeInfo(mode).detail}`);
+}
+
+/** The modes as menu rows. */
 export const MODE_MENU_WIDTH = 380;
 export const modeItems = (done = () => {}) =>
   PERMISSION_MODES.map((m) => ({

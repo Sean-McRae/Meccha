@@ -1,14 +1,16 @@
 // What the connection form knows about addresses, keys and answers. No DOM
 // here, so scripts/connection.test.js can check it.
 
-// Presets only fill in fields. `key` says what the server usually wants.
+// Presets only fill in fields. `key` says what the server usually wants,
+// `about` tells somebody who knows none of them apart, and `getPage` and
+// `ready` are for whoever does not have the program yet.
 export const PRESETS = [
-  { id: 'ollama', name: 'Ollama', local: true, protocol: 'openai', address: 'http://localhost:11434/v1', key: 'none' },
-  { id: 'lmstudio', name: 'LM Studio', local: true, protocol: 'openai', address: 'http://localhost:1234/v1', key: 'none' },
-  { id: 'llamacpp', name: 'llama.cpp', local: true, protocol: 'openai', address: 'http://localhost:8080/v1', key: 'none' },
-  { id: 'anthropic', name: 'Anthropic', protocol: 'anthropic', address: 'https://api.anthropic.com', key: 'paste', env: 'ANTHROPIC_API_KEY', keyPage: 'https://console.anthropic.com/settings/keys' },
-  { id: 'openai', name: 'OpenAI', protocol: 'openai', address: 'https://api.openai.com/v1', key: 'paste', env: 'OPENAI_API_KEY', keyPage: 'https://platform.openai.com/api-keys' },
-  { id: 'openrouter', name: 'OpenRouter', protocol: 'openai', address: 'https://openrouter.ai/api/v1', key: 'paste', env: 'OPENROUTER_API_KEY', keyPage: 'https://openrouter.ai/settings/keys' },
+  { id: 'ollama', name: 'Ollama', local: true, protocol: 'openai', about: 'Free, quick to set up', address: 'http://localhost:11434/v1', key: 'none', getPage: 'https://ollama.com/download', ready: 'installed and running, with a model downloaded in it' },
+  { id: 'lmstudio', name: 'LM Studio', local: true, protocol: 'openai', about: 'Free, models to browse', address: 'http://localhost:1234/v1', key: 'none', getPage: 'https://lmstudio.ai/download', ready: 'installed, with a model loaded and its server switched on' },
+  { id: 'llamacpp', name: 'llama.cpp', local: true, protocol: 'openai', about: 'Free, for experts', address: 'http://localhost:8080/v1', key: 'none', getPage: 'https://github.com/ggml-org/llama.cpp', ready: 'installed, and its server started with a model' },
+  { id: 'anthropic', name: 'Anthropic', about: 'The Claude models', protocol: 'anthropic', address: 'https://api.anthropic.com', key: 'paste', env: 'ANTHROPIC_API_KEY', keyPage: 'https://console.anthropic.com/settings/keys' },
+  { id: 'openai', name: 'OpenAI', about: 'The GPT models', protocol: 'openai', address: 'https://api.openai.com/v1', key: 'paste', env: 'OPENAI_API_KEY', keyPage: 'https://platform.openai.com/api-keys' },
+  { id: 'openrouter', name: 'OpenRouter', about: 'Models of many makers', protocol: 'openai', address: 'https://openrouter.ai/api/v1', key: 'paste', env: 'OPENROUTER_API_KEY', keyPage: 'https://openrouter.ai/settings/keys' },
 ];
 
 const LOOPBACK = /^(localhost|127(\.\d+){3}|\[::1\]|0\.0\.0\.0|.+\.localhost)$/i;
@@ -96,14 +98,14 @@ export function formErrors(form, saved) {
   const { url, error } = readAddress(form.address);
   if (error) errors.address = error;
   if (form.keyMode === 'paste') {
-    if (!form.key.trim()) errors.key = 'Paste the key, or choose “No key”.';
+    if (!form.key.trim()) errors.key = 'Paste the key first.';
     else if (/\s/.test(form.key.trim())) errors.key = 'A key has no spaces or line breaks in it.';
   }
   if (form.keyMode === 'keep' && url && saved && originOf(url) !== originOf(saved.baseUrl)) errors.key = `The saved key belongs to ${hostOf(url) === hostOf(saved.baseUrl) ? originOf(saved.baseUrl) : hostOf(saved.baseUrl)}. Add the key for this server.`;
   if (form.keyMode === 'env') {
     const name = form.env.trim().replace(/^\$/, '');
     if (!name) errors.env = 'Enter the name of the variable.';
-    else if (/^sk-/.test(name) || (name.length > 40 && /\d/.test(name) && /[a-z]/.test(name))) errors.env = 'This looks like a key itself. Choose “Paste a key” for it.';
+    else if (/^sk-/.test(name) || (name.length > 40 && /\d/.test(name) && /[a-z]/.test(name))) errors.env = 'This looks like a key itself. Paste it into the field for the key.';
     else if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) errors.env = 'A variable name has only letters, digits and underscores.';
   }
   return errors;
@@ -162,7 +164,7 @@ export function explainProblem(text, { address = '', model = '', env = '' } = {}
   const status = (code) => new RegExp(`\\b${code}\\b`).test(t);
   if (/(key|variable)\b.{0,60}(not set|is missing|no value|is empty)|no api key|needs a key|given no key/.test(t) || (env && t.includes(env.toLowerCase()) && /not set|missing|empty/.test(t))) {
     return env
-      ? { title: `The variable ${env} has no value here.`, hint: 'Set it for your account, not only in a terminal, then restart Meccha.', field: 'env' }
+      ? { title: `The variable ${env} has no value here.`, hint: 'Set it for your whole account, then restart Meccha.', field: 'env' }
       : { title: `${host} wants a key.`, hint: 'Add the key above, then try again.', field: 'key' };
   }
   if (/refused access|key works, but not/.test(t)) return { title: `${host} does not let this key use ${model || 'this model'}.`, hint: 'Choose another model, or ask whoever runs the server.', field: 'model' };
@@ -181,7 +183,7 @@ export function explainProblem(text, { address = '', model = '', env = '' } = {}
   }
   if (status(402) || /quota|billing|credit|insufficient/.test(t)) return { title: `${host} refused: the account has no credit left.`, hint: 'Check the account on the website of the server.' };
   if (status(429) || /rate.?limit|server is busy/.test(t)) return { title: `${host} is receiving too many requests.`, hint: 'The connection works. Wait a minute, then try again.' };
-  if (status(404) || status(405) || /not found|address does not fit|not as a model server/.test(t)) return { title: `${host} answers, but not at this address.`, hint: 'Many addresses end in /v1. If yours already does, try the other API style.', field: 'address' };
+  if (status(404) || status(405) || /not found|address does not fit|not as a model server/.test(t)) return { title: `${host} answers, but not at this address.`, hint: 'Many addresses end in /v1. If yours already does, try the other API style.', field: 'address', style: true };
   if (/\b5\d\d\b|overloaded|internal server|has a problem/.test(t)) return { title: `${host} has a problem of its own.`, hint: 'The connection is right. Try again in a moment.' };
   // Anything else that reads like words for a person is said as it is.
   const words = /^([A-Z][^{}<>]{8,160}?[.])\s+([A-Z][^{}<>]{4,300})$/s.exec(raw.trim());

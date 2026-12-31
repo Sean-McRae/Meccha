@@ -84,4 +84,4 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-The desktop packages also carry [xterm.js](https://xtermjs.org) (MIT), [highlight.js](https://highlightjs.org) (BSD 3-Clause), and the typefaces [Geist](https://github.com/vercel/geist-font) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) (SIL Open Font License 1.1). Their full licences are in `renderer/vendor/LICENSES.txt` inside the app, written by `desktop/scripts/copy-vendor.js`.
+The desktop packages also carry [highlight.js](https://highlightjs.org) (BSD 3-Clause), and the typefaces [Geist](https://github.com/vercel/geist-font) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) (SIL Open Font License 1.1). Their full licences are in `renderer/vendor/LICENSES.txt` inside the app, written by `desktop/scripts/copy-vendor.js`.

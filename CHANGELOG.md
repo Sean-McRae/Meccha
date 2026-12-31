@@ -2,6 +2,96 @@
 
 All notable changes to Meccha, newest first.
 
+## v0.24.0 (2026-12-31)
+
+### Desktop
+- **One view that can do everything.** Chat and terminal are one now, in the look of the chat. Every command of the program has its place there, with a form or a page of its own, and answers like a reply. The terminal view is gone.
+- **Each open chat is one live session.** What you write while Meccha works reaches it at its next step, questions stand above the message box with the act by its name, and missions, helpers, the plan and what it sees are there while it works.
+- **Meccha works beside you.** It has its own pointer in your windows, the app shows in which program it is at work, and it asks when it needs your mouse.
+- **Every question shows what will happen before its answers**: to whom something goes, what is deleted, what it costs, and the whole text that is sent.
+- **Settings** for memory, rules, security, plugins, hooks, the way of working and a check-up, each with its own page.
+- **The first start** says what each choice is and where to get a missing program.
+- **Voice** uses the chat's own session, shows how loud you are and marks the words it was unsure of.
+- **Long chats stay quick**: only what is near the screen is built.
+
+### Speed
+- **On a server of your own the answer comes first.** A model on one graphics card does one thing at a time, and Meccha's own questions beside your message stood before the answer. Now your message goes out first and alone: the model decides itself whether something has to be looked up, and what Meccha still has to ask waits until nothing of yours needs the model.
+- **Your server reads ahead while you type.** What every request begins with is the same in every session and folder now, so it is read once.
+- **What is looked up there comes in seconds and names its sources as they are opened.** Meccha picks the passages that answer without asking the model, and the model judges for itself which pictures are the real thing.
+- **Pictures to work from are of the thing, not of the shop around it.** Logos, buttons and banners of a page stay out, the best of all searches come together on one sheet, and work begins when there are enough to judge by. What a slower search brings is looked at before the work is called done.
+- **You see from the first second what it is at.** "Reading your question", or how far your server has read ("The server is reading (12,000 of 15,600)") where it tells that, and while things are looked up every search and page as it comes.
+- **Passages say what was asked for.** They leave out the addresses of links and begin with what the page is, so a long list of links no longer takes the place of the answer.
+- **A search with a number, a version or a name like Node.js in it starts at once.** Such words were taken for addresses, and Meccha first asked the model whose system that was.
+
+### Agent
+- **A warning says which part of a command it is about.** The app keeps that part in sight, also in a long command it shows shortened.
+- **An agent hears when it goes in circles.** The same search, edit, command or click with the same result is said to it as a fact, and it decides on another way. A mission that brings nothing new begins another attempt.
+- **What failed is not tried again after days.** Ways that did not work, facts with their source and what is still open go through every shortening of a long conversation; what no longer fits is counted, not dropped in silence. On a small context window, files put back after a shortening were kept as the agent's own notes and grew until every step shortened the conversation again and lost its own result; that is mended.
+- **A mission gives up less easily.** A request the model's server refuses, a helper that never answers and an audit without a verdict no longer end it or hold it up, and gaps found in the last audit are worked on. After a crash, Meccha says that the mission is not finished and that `/mission resume` goes on with it.
+- **Runs without you are checked like the ones you watch.** `-p` runs and the daemon no longer stop after two audits: they go on for as long as each finds fewer gaps, then try another way, and otherwise end with "not confirmed" and what is still missing.
+- **Long work keeps its room.** On a small context window the lists an agent carries along grew until it could do only five steps before the next shortening. Now those lists take about a quarter of the window, after a thousand steps as after ten. Your wishes, the goal and what is open are always in view.
+- **No fact is lost on long work.** Facts, notes and failed ways that are not in view stay in the mission's file. The agent sees how many there are and what they are about, finds each by a word, and gets one by itself when its work turns to it again.
+- **A finding is not lost when your message comes in between.** Facts and notes the agent was about to write down are kept as they stood and marked so, also when it never comes back to them.
+- **A mission that will send something asks once, at its start.** It names the place and who gets it, such as "send to Anna on mail.example". That holds for mail by a command, a web hook and a server's "send" tool too, where the call itself shows for certain where it goes. Your yes counts for that mission, that place and those people, also while you are away. Everything else it sends is asked or waits for you as before, and `/mission sending off` takes the yes back, at once also in the middle of its work (`/mission commands off` too).
+- **A Stop hook is heard as long as it has something new to say.** Where Meccha finishes over its objection, you see that and why it objected. Before, it was passed over in silence after two.
+- **An answer that misses its JSON Schema is no longer lost.** It comes with the error, and tries go on while each is wrong in another way.
+- **Nothing is decided by itself any more.** A mission's question nobody answered in time is decided by the agent, which hears its advisers, says what it chose and how to undo it. What only you may decide keeps waiting while the rest goes on.
+- **What helpers propose to remember is no longer merged into project memory by itself.** The agent sees each proposal with its evidence and keeps the ones it names, or you do with `/memory accept`. The others wait.
+- **A command after `!` can ask you in the app** for a line or a password, and shows what it prints while it runs. A password stays between you and the program.
+
+### Computer
+- **Games that do not wait.** The agent hears at once what moves on the screen, in which color, where and how fast. It can give its hands an order before a game starts, let the order start it, and replace it with a better one while the hands go on. The answer says what came of it: how many were caught, lost or never seen.
+- **Hands that hear.** While the agent listens to a program, an order can act on a beep at once, and knows whether it came from the left or the right. A game that is only heard can be played too.
+- **What comes nearer is told as such.** The answer says what grows and how fast, and an order knows which thing is there first and in how many seconds. While things touch or cover each other it says that this is not known, instead of a wrong number.
+- **An order clicks only what it aims at.** Right before each click Meccha looks once more: at the controls, and at the place itself. If a dialog, a link or an ad came up there in that moment, nothing is pressed and the agent hears of it.
+- **A window whose title is a number, like "2048", is found by it.**
+- **Places in one reply are all of the picture seen before it.** Several calls in one reply no longer read their numbers in each other's new pictures; `"picture": 5` names another one.
+- **The right row, also in a list that moves.** Where several buttons or fields have the same name, Meccha tells them by their row: it looks once more right before it presses or types, follows the row when a new one came in above it, and names it in the answer: Clicked "Accept" (Request 39). When the row is gone, nothing is pressed. In a list that gets new rows by itself it presses right after one came in, when the next is furthest away, and looks at the row again afterwards; a place in an older picture is pressed only when the same row still lies there; where the rows come too quickly to be sure, it presses nothing and says so.
+- **Linux with X11: what works beside you, and what needs your mouse.** Beside you: reading, pictures, buttons, ticks, lists, menus, dialogs, rows, and writing into fields of GTK and Qt programs. After asking you: writing in Chrome and Electron programs, key combinations, scrolling, aiming and drawing. The question says why.
+- **A list is chosen from its own entries only**, not from those of another list in the window.
+- **Enter in a field no longer presses the button used last** in classic Windows programs.
+
+### Permissions
+- **Allowing a tool no longer allows what it sends, deletes or shares.** Up to 0.23.0 a rule for the whole tool (`Browser`, `Computer`, in your settings or after `--allowed-tools`) or for a site or program also covered pressing "Send", "Delete all" or "Invite" there. Now such a rule is for working there. **What you will notice:** runs without you leave these steps undone and name the rule that is missing. Allow on purpose what you want: `Browser(send:example.com)`, `Computer(send:Mail)` or `send:*` for sending, `Computer(delete:Mail)` for deleting for good and `Browser(share:example.com)` for giving access, each for one named place. These count only from your own settings or the command line, never from a folder's. Paying is asked each time.
+
+### Browser
+- **It works behind your windows.** A visible browser opens in the background, takes neither your keyboard nor your pointer, keeps what it copies out of your clipboard, shows no notifications of sites, and runs at full speed there. It comes to the front when you ask to see it. While you are in one of its tabs, Meccha leaves that tab alone and looks at it again before it goes on there.
+- **What a page opens stays behind too**: sign-in windows, new tabs and "Copy" buttons work without coming over your windows or touching your clipboard, also in tabs with separate logins. A sign-in window that closes itself leads back to the page it came from.
+- **A click on a link to a new tab is answered several times faster**, and the work goes on in the new tab however the click was aimed.
+- **Why a form was not accepted is told.** What the browser itself has against a field ("Please fill out this field") stood only in a bubble that is no part of the page.
+- **A page that draws itself anew under the hand** no longer gets a press meant for another row: just before it presses, Meccha looks whether the element is still there, and finds the same row again if not.
+- **Typing without naming a field** goes where the keyboard is, as editors that are only drawn need it.
+- **Controls in frames of another site** are found by `find` too.
+- **Lists that load while they are scrolled** are gone through in one step: `scroll` with `until` goes on until the words are there, or says that this is the end.
+- **One way to drag.** Whether a page follows the mouse or uses the browser's own drag and drop no longer has to be known beforehand.
+- **What a page asks is no longer answered by itself.** Questions such as "Delete all?" or "Leave this page?" wait for the agent, and saying OK to one that deletes, buys or sends is asked about like pressing such a button.
+- **Every press is judged by what lies there.** A click by coordinates, a tap, a drop, Enter or Space on a focused button and a script that clicks are asked about like a click on that button by its name. Just before the press Meccha looks again: is something else there by then, nothing is pressed and the agent is told. Where a page names nothing, as in a drawing or a game, the agent says what a press does, and the question says that the name is not known.
+- **"Clicked" means that the page took it.** On a page that draws a button anew while it is pressed, a click could be lost and was still called done. Now the page is listened to, and what it did not take is told.
+- **Whoever is added to the recipients after your yes is asked about.** To, Cc and Bcc are compared whole at the press, by name and address: "Anna, Eve", "Annabel" or another address behind "Anna" is a new question, fewer recipients is not.
+- **You are shown all that is sent**, not its first 200 characters, and which of several things with the same name is meant. A yes you give later is for those words, that row and those recipients; if one of them has changed, you are asked anew.
+- **A press or a text never lands on the neighbour.** When a page pushes in a new row at the last moment, another "Accept" lies under the pointer. Meccha compares the button and its row at the press itself; if it is another, the page gets nothing and the agent is told. The answer names the row: Clicked "Accept" (Request 39). The same for text that would go into another field.
+- **A script that sends by itself is asked about like the button**: requests that change something, forms it sends off, and functions of the page such as `buyNow()`, by where it sends to.
+- **Several steps in one call stop at a surprise**, such as a page that went somewhere else by itself.
+- **Cookie banners are the agent's to answer.** The extension that answers cookie banners by itself is off; `"cookie_banners": true` under `browser` turns it on.
+
+### Security
+- **Rules on files hold for every name a tool takes them under**, and for a folder that is opened on the desktop. A field a tool does not know is left out of the call, and the model is told.
+
+### Long missions
+- **What you said early still counts late.** After 300 entries in a mission's log the oldest were dropped, your own directions among them, and the audit at the end no longer went by them. Yours are kept now. "What happened since" shows new entries beyond the 300th too.
+- **No attempt is forgotten.** After 40 attempts the oldest were dropped and new ones shared one name.
+
+### Known limits
+- **A page that redraws itself several times a second** can win against the browser: a text may not go in, or a press is not made. It never went to another row in the tests; look at the field after typing.
+- **Lists on the desktop that change all the time:** by name the right row was pressed in every test; a place in a picture some seconds old is nearly always held back, and in lists that change ten times a second a press often is too. Pausing or filtering the list first helps.
+- **Real games in the browser are still played badly.** Practice games that do not wait are played well; Chrome's dinosaur and Clumsy Bird are not. That is being worked on.
+- **In a game, a button that looks just like the target** and comes up in the moment of a click can still be pressed.
+- **If Meccha itself is killed while it holds a key** in one window on macOS or Windows, that key can stay down there until it is pressed once.
+- **On the shared keyboard** a key that you and Meccha hold at the same moment is let go for both.
+- **Linux with X11:** Meccha's own pointer is not drawn there for now. It hung on a second mouse, which kept people from typing in Chrome. The app still shows in which program it is at work.
+- **macOS, listening to a program:** on the test machine listening never began, its Stop did not end it, and what came after was slow. The cause is not known yet; one that is likely is the system's question whether Meccha may record sound, left unanswered. If it hangs, look for that question, or start Meccha again.
+- **macOS** builds are tested by machines only, not by hand, and not every test passes there: the app passed 139 of 143 checks in one run and ended early in another, and one test of working in a real window failed. Working with programs on a Mac is new and the least proven part. On **Linux with Wayland** working beside you is not proven.
+
 ## v0.23.0 (2026-12-30)
 
 ### Security

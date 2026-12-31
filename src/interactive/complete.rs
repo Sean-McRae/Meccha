@@ -157,6 +157,7 @@ pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
         "/inbox" => super::inbox::SUBCOMMANDS,
         "/polish" => super::polish_ui::SUBCOMMANDS,
         "/voice" => super::voice_ui::SUBCOMMANDS,
+        "/config" => super::config_page::SUBCOMMANDS,
         "/browser" => super::browser_ui::SUBCOMMANDS,
         "/memory" => super::commands::MEMORY_SUBCOMMANDS,
         "/tasks" => super::commands::TASKS_SUBCOMMANDS,
@@ -691,6 +692,9 @@ pub(crate) fn real_cols() -> usize {
 /// with the next one when the terminal reflows it after a resize, which
 /// strands blank rows and stale frames.
 pub(crate) fn composer_width() -> usize {
+    if crate::live::on() {
+        return crate::live::COLUMNS;
+    }
     real_cols().saturating_sub(1).clamp(1, theme::MAX_CONTENT_WIDTH)
 }
 
@@ -1112,7 +1116,7 @@ pub(crate) struct BackgroundWatch {
 impl BackgroundWatch {
     pub(crate) fn start(state: Arc<crate::tools::AppState>, watched: Vec<String>, color: bool) -> Self {
         let (stop, stopped) = std::sync::mpsc::channel();
-        let handle = ((!watched.is_empty() || state.review.is_running()) && std::io::stdout().is_terminal()).then(|| {
+        let handle = ((!watched.is_empty() || state.review.is_running()) && (crate::live::on() || std::io::stdout().is_terminal())).then(|| {
             std::thread::spawn(move || {
                 let mut told: Vec<String> = Vec::new();
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(std::time::Duration::from_millis(200)) {
@@ -1327,7 +1331,7 @@ mod tests {
     fn subcommand_tables_match_usage_and_signatures() {
         assert_eq!(
             subcommand_usage("/memory", super::super::commands::MEMORY_SUBCOMMANDS),
-            "/memory [index|open|search <words>|consolidate|inbox|credit|adopt <skill>]"
+            "/memory [index|open|search <words>|consolidate|inbox|accept <id|all>|leave <id|all>|read <id>|change <id> <words>|move <id>|forget <id>|undo|credit|adopt <skill>]"
         );
         // Every literal in a registry signature's `a|b|c` list has a row in
         // the dispatcher's table, so the two cannot drift apart.

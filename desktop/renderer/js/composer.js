@@ -1,7 +1,7 @@
 // The message box. One element for the home screen and for a chat: it keeps a
 // draft for each of them, and everything that can go with a message.
-import { send, stop, isRunning } from './chat/engine.js';
-import { state, currentChat, prefs } from './state.js';
+import * as engine from './chat/engine.js';
+import { state, currentChat, prefs, setPref, baseName } from './state.js';
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
 import { $, h } from './ui/dom.js';
@@ -13,15 +13,24 @@ import { voice, startVoice, stopVoice, cancelVoice, setVoiceBox } from './voice.
 import { draftKey, homeKey, moveDraft, readDraft, writeDraft } from './composer/drafts.js';
 import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
-import { withSkill } from './composer/skills.js';
+import { createAsks } from './composer/ask-view.js';
+import { createControlLine, createListenLine } from './composer/control-line.js';
+import { controlOf } from './activity.js';
+import { countUse, knownCommands, loadCommands } from './composer/commands.js';
+import { installHelp } from './composer/help.js';
+import { lineKind, lineWords, placeOf } from './composer/lines.js';
+import { createEditor } from './composer/editor.js';
 import { createQueue } from './composer/queue.js';
-import { filesGiven, missingMarks, withMarks, withoutMarks } from './composer/words.js';
-import { modeChip, modelChip } from './composer/pickers.js';
+import { filesGiven, isLongPaste, missingMarks, withMarks, withoutMarks, withPastes } from './composer/words.js';
+import { openInTerminal } from './chat/own-terminal.js';
+import { modeChip, modelChip, nextMode } from './composer/pickers.js';
+import { openEarlier } from './composer/earlier.js';
 import { createListening, createMic, createVoiceCard } from './composer/voice-view.js';
 
 let key = ''; // the draft on screen
 let input = null;
 let files = null;
+let editor = null;
 let redraw = () => {};
 
 /** The cursor at the end of the text, and the end in sight. */
@@ -112,31 +121,56 @@ function show() {
   files.set(draft.files);
   toEnd();
   redraw();
+  if (hasContent()) engine.startAhead(); // another one was started for another draft
 }
 
 const hasContent = () => !!input.value.trim() || files.list().length > 0;
-const runningHere = () => isRunning((currentChat() || {}).id);
+const begun = new Set(); // the drafts whose beginning was told
+const runningHere = () => engine.isRunning((currentChat() || {}).id);
+/** A reply is being written; not only a command that runs. */
+const replying = () => runningHere() && ((currentChat() || {}).messages || []).some((m) => m.role === 'assistant' && !m.done);
+const stop = () => engine.stop();
 
-async function submit() {
+let runHere = false; // the person said: here, although it wants a terminal
+let asWritten = false; // the person said: this is a message, whatever its first sign
+/** What Enter will make of what is written. With files it is always a message. */
+const lineNow = () => (asWritten || files.list().length ? { kind: 'message' } : lineKind(withoutMarks(input.value), knownCommands()));
+
+/** when: 'now' goes into the work that is running, 'next' waits for its end. */
+async function submit(when = 'now') {
   if (voice.active) {
     stopVoice();
     return;
   }
   const at = key;
+  await editor.done(key); // what was saved in the person's editor last goes along
   await files.saved(); // a pasted picture may still be on its way to the disk
   if (key !== at || !hasContent()) return;
-  const typed = input.value;
-  const text = await withSkill(withoutMarks(typed), (currentChat() || {}).workspace || state.activeWorkspace);
-  // Sent already by a second Enter, or changed or left meanwhile: not this one.
-  if (key !== at || input.value !== typed || !hasContent()) return;
-  const attachments = files.list().map(({ path, name, kind }) => ({ path, name, kind }));
+  const text = withoutMarks(input.value);
+  const line = lineNow();
+  if (line.kind === 'shell' && line.terminal && !runHere) {
+    if (await openInTerminal(line.args, (currentChat() || {}).workspace || state.activeWorkspace) && key === at) replaceText(0, input.value.length, '');
+    return;
+  }
+  runHere = false;
+  const place = placeOf(line);
+  const attachments = files.list().filter((f) => f.path).map(({ path, name, kind }) => ({ path, name, kind }));
+  const whole = withPastes(text, files.list());
   const box = $('composer').querySelector('.composer-box');
   const from = currentChat() ? null : box.getBoundingClientRect();
   input.value = '';
   files.set([]);
+  asWritten = false;
   writeDraft(key, { text: '', files: [] });
   redraw();
-  send(text, { attachments });
+  if (line.kind === 'message' && replying()) setPref('hintsSeen', { ...prefs().hintsSeen, steer: ((prefs().hintsSeen || {}).steer || 0) + 1 });
+  if (line.kind === 'command' && line.command) countUse(line.name);
+  if (place) {
+    runAction(place.action, ...place.args);
+    return;
+  }
+  if (line.kind === 'lesson') engine.command(text.trim());
+  else engine.send(whole, { attachments, when, plain: line.kind === 'message' || line.known === false });
   if (from) glide(box, from);
   focusComposer();
 }
@@ -155,36 +189,39 @@ function glide(box, from) {
 function sendButtons() {
   const main = h('button.btn.primary.send', { type: 'button', dataset: { tipSide: 'top' } });
   const halt = h('button.icon-btn.halt', { type: 'button', dataset: { tip: 'Stop the reply', keys: 'escape', tipSide: 'top' }, onclick: () => stop() }, icon('square', 13, 0));
+  const after = h('button.btn.quiet.after', { type: 'button', dataset: { tip: 'Send when this reply is done', keys: 'alt+enter', tipSide: 'top' }, onclick: () => submit('next') }, icon('clock', 14), h('span', 'Send after this'));
   main.addEventListener('click', () => (runningHere() && !hasContent() ? stop() : submit()));
   let drawn = '';
   const draw = () => {
     const running = runningHere();
     const full = hasContent();
-    const now = running ? (full ? 'next' : 'stop') : full ? 'send' : 'empty';
+    const now = full ? (replying() ? 'now' : 'send') : running ? 'stop' : 'empty';
+    halt.classList.toggle('hidden', !(running && full));
+    after.classList.toggle('hidden', now !== 'now' || lineNow().kind !== 'message'); // a command runs at once
     if (now === drawn) return;
     drawn = now;
     main.className = `btn send ${now === 'stop' ? 'stop' : now === 'empty' ? 'empty' : 'primary'}`;
     main.replaceChildren(now === 'stop' ? icon('square', 13, 0) : icon('arrow-up', 17, 2.25));
     main.setAttribute('aria-disabled', String(now === 'empty'));
-    main.dataset.tip = { next: 'Send when this reply is done', stop: 'Stop the reply', send: 'Send', empty: 'Write something to send' }[now];
+    main.dataset.tip = { now: 'Send into the running work', stop: 'Stop the reply', send: 'Send', empty: 'Write something to send' }[now];
     main.setAttribute('aria-label', main.dataset.tip);
     if (now === 'stop') main.dataset.keys = 'escape';
     else if (now === 'empty') delete main.dataset.keys;
     else main.dataset.keys = prefs().sendKey;
-    halt.classList.toggle('hidden', now !== 'next');
   };
   on('prefs', ({ key: changed }) => {
     if (changed !== 'sendKey') return;
     drawn = '';
     draw();
   });
-  return { nodes: [halt, main], draw };
+  return { nodes: [after, halt, main], draw };
 }
 
 function placeholder() {
   if (voice.active) return voice.phase === 'preparing' ? 'One moment' : 'Speak. Your words appear here.';
-  if (!currentChat()) return 'Describe a task. Type @ for files, / for skills.';
-  return runningHere() ? 'Write the next message' : 'Reply to Meccha';
+  if (!currentChat()) return 'Describe a task. Type @ for files, / for commands.';
+  if ((currentChat().asks || []).length) return 'Answer above, or write to Meccha';
+  return replying() ? 'Add something while Meccha works' : 'Reply to Meccha';
 }
 
 function hintText() {
@@ -192,7 +229,7 @@ function hintText() {
   const full = hasContent();
   const sendKeys = keyParts(prefs().sendKey).join(IS_MAC ? '' : '+');
   if (voice.tone === 'info' && full) return `${voice.text}. ${sendKeys} sends.`;
-  if (full && runningHere()) return 'Goes out when this reply is done';
+  if (full && replying() && lineNow().kind === 'message' && ((prefs().hintsSeen || {}).steer || 0) < 4) return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
   if (input.value.trim() && prefs().sendKey === 'mod+enter') return `${sendKeys} sends`;
   return '';
 }
@@ -241,29 +278,79 @@ export function installComposer() {
   });
   files = createFiles({
     say,
+    intoMessage: (text) => (focusComposer(), replaceText(input.selectionStart, input.selectionEnd, text)),
     changed: () => {
       writeDraft(key, { files: files.list() });
       redraw();
     },
+  });
+  editor = createEditor({
+    read: (where) => withoutMarks(where === key ? input.value : readDraft(where).text),
+    write: (where, text, before) => {
+      if (where !== key) writeDraft(where, { text });
+      else if (withoutMarks(input.value).replace(/\n+$/, '') === before) replaceText(0, input.value.length, withMarks(text));
+      else fillComposer(text); // written in both places: this one can be had back
+    },
+    focus: focusComposer,
+    changed: () => redraw(),
   });
   const mode = modeChip(focusComposer);
   const model = modelChip(focusComposer);
   const mic = createMic(focusComposer);
   const listening = createListening();
   const card = createVoiceCard((what) => (what === 'microphone' ? mic.open() : focusComposer()));
+  const asks = createAsks({ input, type: (text) => replaceText(input.selectionStart, input.selectionEnd, text) });
+  const control = createControlLine();
+  const listen = createListenLine();
   const queue = createQueue({ edit: (text, attachments) => fillComposer(text, attachments.length || files.list().length ? attachments : null) });
   const buttons = sendButtons();
   const attach = h('button.icon-btn', { type: 'button', dataset: { tip: 'Attach files or pictures', tipSide: 'top' }, onclick: () => runAction('composer.attach') }, icon('paperclip'));
-  const tools = h('div.composer-tools', attach, mode.el, h('span.grow'), model.el, mic.el, ...buttons.nodes);
-  const box = h('div.composer-box', files.el, input, tools, listening.el);
+  const tools = h('div.composer-tools', attach, mode.el, h('span.grow'), editor.button, model.el, mic.el, ...buttons.nodes);
+  // What the first sign makes of the line: a command, the shell, a lesson.
+  const lineMark = h('span.line-mark');
+  const lineText = h('span.line-text.truncate');
+  const lineUsage = h('span.line-usage');
+  const here = h('button.btn.quiet.sm.hidden', { type: 'button', onclick: () => { runHere = true; submit(); } }, 'Run it here');
+  const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), here, h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
+  const box = h('div.composer-box', line, editor.el, files.el, input, tools, listening.el);
   const hint = h('div.composer-hint', { role: 'status' });
-  $('composer').append(h('div.composer-above', card.el, queue.el), box, hint);
+  $('composer').append(h('div.composer-above', card.el, control.el, listen.el, asks.el, queue.el), box, hint);
 
-  const mention = createMention(input, box, replaceText);
+  installHelp((text) => fillComposer(text));
+
+  const mention = createMention(input, box, replaceText, () => submit());
   const recall = createRecall();
 
+  let drawnLine = '';
+  const drawLine = () => {
+    if (!input.value.trim()) asWritten = false;
+    const now = lineNow();
+    // Its list is read when the first "/" is there, wherever that came from.
+    if (now.kind === 'command' && now.known === null) loadCommands();
+    const words = lineWords(now, baseName((currentChat() || {}).workspace || state.activeWorkspace));
+    const show = !!words && !voice.active;
+    const next = show ? JSON.stringify([words, now.kind]) : '';
+    if (next === drawnLine) return;
+    drawnLine = next;
+    line.classList.toggle('hidden', !show);
+    box.dataset.line = show ? now.kind : '';
+    here.classList.toggle('hidden', !now.terminal);
+    if (!show) return;
+    lineMark.replaceChildren(icon(words.icon, 14));
+    lineText.textContent = words.text;
+    lineUsage.textContent = words.usage || '';
+  };
+
   redraw = () => {
+    // Everything that fills or empties the box ends here, whoever wrote.
+    if (!hasContent()) begun.delete(key);
+    else if (!begun.has(key)) {
+      begun.add(key);
+      engine.startAhead(true);
+    }
     buttons.draw();
+    drawLine();
+    editor.draw(key, { quiet: voice.active });
     const home = !currentChat();
     $('composer').classList.toggle('at-home', home);
     box.classList.toggle('listening', voice.active);
@@ -290,6 +377,7 @@ export function installComposer() {
       marking = false;
     }
     writeDraft(key, { text: input.value });
+    if (input.value.trim() && begun.has(key)) engine.startAhead(); // the beginning is told below
     if (voice.tone === 'info') voice.tone = ''; // the hint has done its work
     redraw();
     if (!voice.active) mention.update();
@@ -305,23 +393,28 @@ export function installComposer() {
       ev.stopPropagation();
       return;
     }
+    if (ev.key === 'Tab' && ev.shiftKey && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+      ev.preventDefault();
+      nextMode();
+      return;
+    }
     if (ev.key === 'Escape' && runningHere()) {
       ev.preventDefault();
       stop();
       return;
     }
-    if (ev.key !== 'Enter' || ev.shiftKey || ev.altKey) return;
+    if (ev.key !== 'Enter' || ev.shiftKey) return;
     const mod = IS_MAC ? ev.metaKey : ev.ctrlKey;
-    if (prefs().sendKey === 'mod+enter' && !mod) return;
+    if (prefs().sendKey === 'mod+enter' && !mod && !ev.altKey) return;
     ev.preventDefault();
-    submit();
+    submit(ev.altKey ? 'next' : 'now');
   });
   // Esc closes the microphone wherever the keyboard is, before anything else
   // on the page takes the key. Only a menu or a dialog comes first.
   document.addEventListener(
     'keydown',
     (ev) => {
-      if (ev.key !== 'Escape' || ev.isComposing || !(voice.active || voice.busy)) return;
+      if (ev.key !== 'Escape' || ev.isComposing || !voice.active) return;
       if (menuIsOpen() || mention.isOpen() || document.querySelector('dialog[open]')) return;
       ev.preventDefault();
       ev.stopPropagation();
@@ -330,10 +423,17 @@ export function installComposer() {
     true
   );
   document.addEventListener('keydown', (ev) => {
-    if (ev.defaultPrevented || ev.isComposing || state.view !== 'chat' || menuIsOpen() || document.querySelector('dialog[open]')) return;
+    if (ev.defaultPrevented || ev.isComposing || menuIsOpen() || document.querySelector('dialog[open]')) return;
+    // While it works on this computer, Esc anywhere in this window ends it.
+    // Only what lies open above the page, or a field that is typed in, closes first.
+    if (ev.key === 'Escape' && controlOf(currentChat()) && !document.documentElement.hasAttribute('data-sidebar-over') && !(ev.target instanceof Element && ev.target.closest('input, textarea'))) {
+      ev.preventDefault();
+      stop();
+      return;
+    }
     const free = document.activeElement === document.body;
-    if (voice.active || voice.busy) {
-      if (!voice.active || ev.key !== 'Enter' || ev.shiftKey || document.activeElement.tagName === 'BUTTON') return;
+    if (voice.active) {
+      if (ev.key !== 'Enter' || ev.shiftKey || document.activeElement.tagName === 'BUTTON') return;
       if (!free && !$('composer').contains(document.activeElement)) return;
       stopVoice();
       ev.preventDefault();
@@ -350,10 +450,14 @@ export function installComposer() {
   });
 
   // ── Files ──
+  // Shift with the keys for pasting puts a long text into the line itself.
+  let pasteAsIs = false;
+  document.addEventListener('keydown', (ev) => (pasteAsIs = ev.shiftKey), true);
+  document.addEventListener('pointerdown', () => (pasteAsIs = false), true);
   document.addEventListener('paste', (ev) => {
-    if (state.view !== 'chat' || voice.active || document.querySelector('dialog[open]')) return;
+    if (voice.active || document.querySelector('dialog[open]')) return;
     const target = ev.target instanceof Element ? ev.target : null;
-    if (target && target !== input && target.closest('input, textarea, [contenteditable="true"], .xterm')) return;
+    if (target && target !== input && target.closest('input, textarea, [contenteditable="true"]')) return;
     const data = ev.clipboardData;
     if (!data) return;
     const text = data.getData('text/plain');
@@ -366,7 +470,11 @@ export function installComposer() {
     });
     // A table from a spreadsheet comes as text and as a picture of itself:
     // the text is what was meant.
-    if (data.files.length && (real || !text.trim())) {
+    if (!data.files.length && isLongPaste(text) && !pasteAsIs) {
+      ev.preventDefault();
+      files.addText(text);
+      focusComposer();
+    } else if (data.files.length && (real || !text.trim())) {
       ev.preventDefault();
       files.addTransfer(data);
       focusComposer();
@@ -382,7 +490,7 @@ export function installComposer() {
 
   // ── Voice ──
   setVoiceBox({
-    read: () => ({ key, value: input.value, start: input.selectionStart, end: input.selectionEnd }),
+    read: () => ({ key, value: input.value, start: input.selectionStart, end: input.selectionEnd, session: engine.sessionHere() }),
     write(where, value, start, end) {
       writeDraft(where, { text: value });
       if (where !== key) return;
@@ -391,7 +499,9 @@ export function installComposer() {
       if (value.length - end < 80) input.scrollTop = input.scrollHeight;
       redraw();
     },
-    focus: (where) => where === key && state.view === 'chat' && focusComposer(),
+    focus: (where) => where === key && focusComposer(),
+    // Only what the person sees goes out, and never a command.
+    send: (where) => where === key && lineNow().kind === 'message' && submit(),
     discarded: ({ key: where, value, end }) =>
       toast('Your spoken words were removed', {
         action: {
@@ -420,32 +530,32 @@ export function installComposer() {
     key = next;
     mention.close();
     show();
-    if (document.activeElement === document.body && state.view === 'chat') focusComposer();
+    if (document.activeElement === document.body) (asks.waiting() ? asks.focus : focusComposer)();
   });
-  on('view', (view) => {
-    if (view === 'chat') focusComposer();
-    else stopVoice(); // the microphone never stays open out of sight
+  for (const name of ['busy', 'ask', 'live', 'commands']) on(name, redraw);
+  on('draft', ({ chatId, text }) => {
+    if (chatId === (currentChat() || {}).id) fillComposer(text);
+    else writeDraft(`chat:${chatId}`, { text });
   });
-  on('busy', redraw);
   on('voice', redraw);
   on('prefs', redraw);
 
-  const inChat = () => state.view === 'chat';
-  action({ id: 'composer.focus', title: 'Write a message', group: 'Chat', icon: 'pencil', when: inChat, run: focusComposer });
+  action({ id: 'composer.focus', title: 'Write a message', group: 'Chat', icon: 'pencil', run: focusComposer });
   action({
     id: 'composer.attach',
     title: 'Attach files or pictures',
     group: 'Chat',
     icon: 'paperclip',
-    when: inChat,
     run: async () => {
       files.addPaths(await window.meccha.pickFiles().catch(() => []));
       focusComposer();
     },
   });
-  action({ id: 'composer.voice', title: 'Speak a message', group: 'Chat', icon: 'mic', keys: 'mod+shift+m', when: inChat, run: () => startVoice() });
-  action({ id: 'mode.pick', title: 'Choose what Meccha may do', group: 'Chat', icon: 'hand', when: () => inChat() && !voice.active, run: () => mode.open() });
-  action({ id: 'model.pick', title: 'Choose the model', group: 'Chat', icon: 'cpu', when: () => inChat() && !voice.active, run: () => model.open() });
+  action({ id: 'composer.editor', title: 'Write in your editor', group: 'Chat', icon: 'external-link', keys: 'mod+shift+e', when: () => !voice.active, run: () => editor.open(key) });
+  action({ id: 'composer.earlier', title: 'Search what you wrote before', group: 'Chat', icon: 'history', keys: 'mod+r', when: () => !voice.active, run: () => openEarlier(box, (text) => fillComposer(text)) });
+  action({ id: 'composer.voice', title: 'Speak a message', group: 'Chat', icon: 'mic', keys: 'mod+shift+m', run: () => startVoice() });
+  action({ id: 'mode.pick', title: 'Choose what Meccha may do', group: 'Chat', icon: 'hand', when: () => !voice.active, run: () => mode.open() });
+  action({ id: 'model.pick', title: 'Choose the model', group: 'Chat', icon: 'cpu', when: () => !voice.active, run: () => model.open() });
 
   show();
 }

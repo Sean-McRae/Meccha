@@ -487,6 +487,9 @@ fn denial_notice(denials: &[crate::permissions::Denial], mode: crate::config::Pe
             None => {}
         }
     }
+    // What only the person allows is left undone for that reason.
+    let mut whys: Vec<String> = Vec::new();
+    denials.iter().filter_map(|d| d.why()).map(crate::render::sanitize).for_each(|w| if !whys.contains(&w) { whys.push(w) });
     let count = labels.len();
     if count == 0 {
         return None;
@@ -495,7 +498,10 @@ fn denial_notice(denials: &[crate::permissions::Denial], mode: crate::config::Pe
     if count > NAMED_DENIALS {
         named.push(format!("and {} more", count - NAMED_DENIALS));
     }
-    let what = format!("{count} action{} not allowed: {}", if count == 1 { " was" } else { "s were" }, named.join(", "));
+    let mut what = format!("{count} action{} not allowed: {}", if count == 1 { " was" } else { "s were" }, named.join(", "));
+    if !whys.is_empty() {
+        what.push_str(&format!(" · left for you, since it {}", whys.join(", and it ")));
+    }
     let edits = denials.iter().any(|d| d.rule.is_some() && d.is_edit());
     let others = denials.iter().any(|d| d.rule.is_some() && !d.is_edit());
     let them = if count == 1 { "it" } else { "them" };
@@ -514,6 +520,8 @@ fn denial_notice(denials: &[crate::permissions::Denial], mode: crate::config::Pe
         }
     } else if unnamed {
         next = format!("Allow {them} with a rule in your settings");
+    } else if !whys.is_empty() {
+        next = "You are asked about that each time: go on with `--continue` and answer there".into();
     }
     Some((what, next))
 }
@@ -650,6 +658,13 @@ mod tests {
         let odd = denial("Bash", json!({"command": "echo 'a'"}), Some("Bash(echo 'a')"));
         assert_eq!(denial_notice(&[odd], Default).unwrap().1, "Allow it with a rule in your settings");
         assert!(denial_notice(&[], Default).is_none());
+        // What waits for the person says why.
+        let wipe = json!({"action": "click", "target": "Delete all"});
+        let left = |reason: &str, rule: Option<&str>| denial_notice(&[Denial { reason: reason.into(), ..denial("Computer", wipe.clone(), rule) }], Default).unwrap();
+        let (what, next) = left("it deletes something for good in Mail; only the person allows that", Some("Computer(delete:Mail)"));
+        assert!(what.ends_with("left for you, since it deletes something for good in Mail") && next.contains("Computer(delete:Mail)"), "{what} {next}");
+        let (what, next) = left("it spends money or places an order in Shop; the person is asked about that each time", None);
+        assert!(what.contains("spends money") && next.contains("asked about that each time"), "{what} {next}");
     }
 
     #[test]

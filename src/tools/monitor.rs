@@ -3,8 +3,10 @@
 //! messages instead of the agent polling for them.
 //!
 //! The call returns at once with a monitor id. Matching lines are batched
-//! (`coalesce_ms`) and delivered before the agent's next model call, the
-//! way `<agent-report>` messages are. With `until`, the watch ends on the
+//! until a burst is over (or for `coalesce_ms`) and delivered before the
+//! agent's next model call, the way `<agent-report>` messages are; what comes
+//! until then joins them. With `cut_in` they end a thought that was begun
+//! without them: the agent decides anew, knowing them. With `until`, the watch ends on the
 //! first matching line and the agent's turn stays open until then (or the
 //! timeout), so "start the server, tell me when it listens" takes no
 //! polling turns at all.
@@ -21,8 +23,12 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-/// The most of one event that is shown at once; the whole is in a file then.
-const EVENT_CAP: usize = 4_000;
+/// Lines closer together than this are one burst, which is told as a whole,
+/// but not held back longer than `BURST`.
+const PAUSE: Duration = Duration::from_millis(20);
+const BURST: Duration = Duration::from_millis(500);
+/// How often what tells nobody of its changes is looked at.
+const LOOK: Duration = Duration::from_millis(25);
 
 struct Monitor {
     id: String,
@@ -52,7 +58,8 @@ pub fn tool_def() -> ToolDef {
                 "until": {"type": "string", "description": "Regex: stop at the first matching line (delivered) and keep the turn open until then."},
                 "timeout_ms": {"type": "integer", "minimum": 1000, "description": "Deadline for the watch (default 300000 = 5 min; as long as you need)."},
                 "max_events": {"type": "integer", "minimum": 1, "description": "Stop after this many lines are delivered (default 50)."},
-                "coalesce_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "description": "Batch lines arriving within this long into one message (default 500)."},
+                "coalesce_ms": {"type": "integer", "minimum": 0, "maximum": 60000, "description": "Batch lines arriving within this long into one message (default: until a burst is over)."},
+                "cut_in": {"type": "boolean", "description": "Tell me at once, even in the middle of a thought, which is then begun anew."},
                 "description": {"type": "string", "description": "What the watch is for."}
             }
         }),
@@ -117,7 +124,8 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let timeout = Duration::from_millis(input.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(300_000).clamp(1_000, super::LONGEST_WAIT * 1_000));
     let max_events = input.get("max_events").and_then(|v| v.as_u64()).unwrap_or(50).max(1) as usize;
-    let coalesce = Duration::from_millis(input.get("coalesce_ms").and_then(|v| v.as_u64()).unwrap_or(500).min(60_000));
+    let coalesce = input.get("coalesce_ms").and_then(|v| v.as_u64()).map(|ms| Duration::from_millis(ms.min(60_000)));
+    let cut_in = input.get("cut_in").and_then(|v| v.as_bool()).unwrap_or(false);
     let field = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let sources: Vec<(&str, String)> = ["command", "file", "watch", "socket", "task_id"].iter().filter_map(|k| field(k).map(|v| (*k, v))).collect();
     let (kind, value) = match sources.as_slice() {
@@ -225,27 +233,21 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let deadline = Instant::now() + timeout;
         let mut delivered = 0usize;
         let mut batch: Vec<String> = Vec::new();
-        let mut batch_started: Option<Instant> = None;
+        // When the first and the last line of the batch came.
+        let mut batch_started: Option<(Instant, Instant)> = None;
         let post = |lines: &mut Vec<String>, end: Option<&str>| {
             if lines.is_empty() && end.is_none() {
                 return;
             }
-            let body = crate::compaction::kept_whole(&session_dir, "monitor", &lines.join("\n"), EVENT_CAP);
-            let end_attr = end.map(|e| format!(" ended=\"{}\"", e.replace('"', "'"))).unwrap_or_default();
-            let text = if body.is_empty() {
-                format!("<monitor-event id=\"{id}\" source=\"{}\"{end_attr} />", source.replace('"', "'"))
-            } else {
-                format!("<monitor-event id=\"{id}\" source=\"{}\" lines=\"{}\"{end_attr}>\n{body}\n</monitor-event>", source.replace('"', "'"), lines.len())
-            };
-            lines.clear();
-            registry::post_notice(&owner, text);
+            let said = registry::Lines { id: id.clone(), source: source.clone(), lines: std::mem::take(lines), ended: end.map(str::to_string), session_dir: session_dir.clone() };
+            registry::post_lines(&owner, said, cut_in);
         };
         let end_reason = loop {
             let now = Instant::now();
             if now >= deadline {
                 break format!("timeout after {}s", timeout.as_secs());
             }
-            let flush_at = batch_started.map(|t| t + coalesce);
+            let flush_at = batch_started.map(|(first, last)| coalesce.map_or((last + PAUSE).min(first + BURST), |hold| first + hold));
             let wake = flush_at.map(|f| f.min(deadline)).unwrap_or(deadline);
             let item = tokio::select! {
                 item = rx.recv() => item,
@@ -271,10 +273,10 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     if delivered >= max_events {
                         break format!("max_events ({max_events}) reached");
                     }
-                    if coalesce.is_zero() {
+                    if coalesce.is_some_and(|hold| hold.is_zero()) {
                         post(&mut batch, None);
-                    } else if batch_started.is_none() {
-                        batch_started = Some(Instant::now());
+                    } else {
+                        batch_started = Some((batch_started.map_or_else(Instant::now, |(first, _)| first), Instant::now()));
                     }
                 }
                 Some(Item::End(reason)) => break reason,
@@ -294,11 +296,10 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         ""
     };
     ToolOutcome::ok(format!(
-        "Monitor {} watching {}. Matching lines arrive as <monitor-event id=\"{}\"> messages before your next step (batched every {} ms; deadline {}s).{until_note} TaskStop(task_id=\"{}\") cancels.",
+        "Monitor {} watching {}. Matching lines arrive as <monitor-event id=\"{}\"> messages before your next step (deadline {}s).{until_note} TaskStop(task_id=\"{}\") cancels.",
         monitor.id,
         monitor.source,
         monitor.id,
-        coalesce.as_millis(),
         timeout.as_secs(),
         monitor.id
     ))
@@ -353,7 +354,7 @@ async fn tail_file(path: std::path::PathBuf, from: Option<u64>, tx: &UnboundedSe
                 return;
             }
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(LOOK).await;
     }
 }
 
@@ -394,9 +395,12 @@ async fn watch_paths(cwd: std::path::PathBuf, spec: String, tx: &UnboundedSender
         out
     }
     let snapshot = |base: std::path::PathBuf, matcher: Arc<Option<globset::GlobMatcher>>| async move { tokio::task::spawn_blocking(move || scan(&base, &matcher)).await.unwrap_or_default() };
+    let mut looked = Instant::now();
     let mut known = snapshot(base.clone(), matcher.clone()).await;
     loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // As often as it can be without keeping the machine busy with it.
+        tokio::time::sleep((looked.elapsed() * 9).clamp(LOOK, Duration::from_millis(500))).await;
+        looked = Instant::now();
         let now = snapshot(base.clone(), matcher.clone()).await;
         let show = |p: &std::path::Path| crate::theme::display_path(&p.to_string_lossy(), &cwd);
         let mut changes: Vec<String> = Vec::new();

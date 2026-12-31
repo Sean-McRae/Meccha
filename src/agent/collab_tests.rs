@@ -143,7 +143,7 @@ fn store_question(worktrees: Vec<(String, String)>) -> crate::mission::PendingQu
 }
 
 #[tokio::test]
-async fn prepared_options_are_decided_by_the_charters_checks_before_any_adviser_is_asked() {
+async fn the_charters_checks_weigh_prepared_options_before_any_adviser_is_asked() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = (dir.path().join("opt-1"), dir.path().join("opt-2"));
     repo_at(&a, &[("ok.txt", "ready\n")]);
@@ -151,12 +151,12 @@ async fn prepared_options_are_decided_by_the_charters_checks_before_any_adviser_
     let server = MockServer::start(vec![text("CHOICE: SQLite\nWHY: never asked")]).await;
     let ctx = ctx_with_mission(dir.path(), &server.url, &["test -e ok.txt"]);
     let q = store_question(vec![("Postgres".into(), a.to_string_lossy().to_string()), ("SQLite".into(), b.to_string_lossy().to_string())]);
-    let record = crate::mission::collective::decide(&ctx, &q, &crate::mission::collective::FreshAuditor).await;
-    assert_eq!((record.method.as_str(), record.decision.as_str()), ("evidence", "Postgres"), "{}", record.judge);
+    let record = crate::mission::collective::weigh(&ctx, &q, &crate::mission::collective::FreshAuditor).await;
+    assert_eq!((record.pick.as_str(), record.decision.as_str()), ("Postgres", ""), "advice, no decision: {}", record.advice);
     assert!(record.votes.is_empty(), "no adviser ran");
     assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 0, "no model call at all");
     assert_eq!(record.readout, vec!["oracle `test -e ok.txt`: Postgres pass · SQLite FAIL".to_string()]);
-    assert!(record.judge.contains("Postgres beat SQLite"), "{}", record.judge);
+    assert!(record.advice.contains("Postgres beat SQLite"), "{}", record.advice);
 }
 
 #[tokio::test]
@@ -177,8 +177,8 @@ async fn when_the_checks_tie_blind_distinguishers_propose_a_command_meccha_runs_
     // Only plain read-only commands may run without asking.
     ctx.permissions.set_mode(crate::config::PermissionMode::Default);
     let q = store_question(vec![("Postgres".into(), a.to_string_lossy().to_string()), ("SQLite".into(), b.to_string_lossy().to_string())]);
-    let record = crate::mission::collective::decide(&ctx, &q, &crate::mission::collective::FreshAuditor).await;
-    assert_eq!((record.method.as_str(), record.decision.as_str()), ("evidence", "SQLite"), "{} {:?}", record.judge, record.readout);
+    let record = crate::mission::collective::weigh(&ctx, &q, &crate::mission::collective::FreshAuditor).await;
+    assert_eq!(record.pick, "SQLite", "{} {:?}", record.advice, record.readout);
     assert!(record.readout.iter().any(|r| r.contains("(same everywhere: dropped)")), "the oracle could not split them: {:?}", record.readout);
     assert!(record.readout.iter().any(|r| r.starts_with("distinguishing command `grep -c fast impl.txt`")), "{:?}", record.readout);
     assert!(!record.readout.iter().any(|r| r.contains("rm -rf")), "an unsafe proposal is never run");
@@ -602,6 +602,67 @@ async fn a_hook_never_takes_the_place_of_the_answer() {
         assert!(bodies_for(&seen, STEWARD).last().unwrap().contains("<stop_hook_feedback>"));
         // Nobody is asked which of the two it is.
         assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+}
+
+fn stop_hook(rt: &mut Runtime, dir: &std::path::Path, script: &str) {
+    let file = dir.join("stop.sh");
+    std::fs::write(&file, script).unwrap();
+    let hooks = serde_json::from_value(json!({"Stop": [{"hooks": [{"type": "command", "command": format!("sh {}", meccha_sys::path::shown(&file))}]}]})).unwrap();
+    rt.hooks = Arc::new(crate::hooks::HookEngine::new(hooks, dir.to_path_buf(), false));
+}
+
+/// A hook may object as often as it has something new to say. The same again,
+/// with nothing done in between, is the agent's to decide, and the person
+/// reads that it finished over it.
+#[tokio::test]
+async fn an_objection_is_heard_while_it_is_new_and_never_passed_over_in_silence() {
+    let dir = repo(&[]);
+    let server = MockServer::start(vec![]).await;
+    let seen = route(&server, vec![(STEWARD, (1..=5).map(|n| text(&format!("Done, try {n}."))).collect())]);
+    let mut agent = steward_with(dir.path(), &server.url, |rt| {
+        stop_hook(rt, dir.path(), "n=$(cat n 2>/dev/null || echo 0); n=$((n+1)); echo $n > n; test $n -gt 4 && exit 0; echo $((5-n)) checks are red >&2; exit 2");
+    });
+    let turn = agent.run_turn("Make the checks green.", &None).await;
+    assert_eq!((turn.subtype.as_str(), bodies_for(&seen, STEWARD).len()), ("success", 5));
+    assert!(turn.result.contains("Done, try 5.") && !turn.result.contains("objection"), "{}", turn.result);
+
+    let dir = repo(&[]);
+    let server = MockServer::start(vec![]).await;
+    let seen = route(&server, vec![(STEWARD, vec![text("Done."), text("Really done."), text("They need a card this machine does not have.")])]);
+    let mut agent = steward_with(dir.path(), &server.url, |rt| stop_hook(rt, dir.path(), "echo checks are red >&2; exit 2"));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let turn = agent.run_turn("Make the checks green.", &Some(tx)).await;
+    let asked = bodies_for(&seen, STEWARD);
+    assert_eq!((turn.subtype.as_str(), asked.len()), ("success", 3));
+    assert!(!asked[1].contains("It said the same before") && asked[2].contains("It said the same before, and nothing was changed since. Decide"));
+    let note = "Finished over an objection of a Stop hook: checks are red";
+    assert!(turn.result.contains("They need a card") && turn.result.ends_with(note), "{}", turn.result);
+    let mut told = 0;
+    while let Ok(event) = rx.try_recv() {
+        told += usize::from(matches!(&event, AgentEvent::Notice(text) if text == note));
+    }
+    assert_eq!(told, 1, "the person sees it once");
+}
+
+/// The form of an answer is asked for while each try is wrong in another way
+/// than the ones before; an answer that never gets there is still handed out.
+#[tokio::test]
+async fn an_answer_in_the_wrong_form_is_mended_or_handed_out_as_it_is() {
+    let schema = json!({"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}, "c": {"type": "integer"}, "d": {"type": "integer"}}, "required": ["a", "b", "c", "d"]});
+    for (replies, subtype) in [
+        (vec!["{}", r#"{"a":1}"#, r#"{"a":1,"b":2}"#, r#"{"a":1,"b":2,"c":3}"#, r#"{"a":1,"b":2,"c":3,"d":4}"#], "success"),
+        (vec!["It is 42, by the second table.", "It is 42, by the second table.", "It is 42, by the second table."], "error_invalid_output"),
+    ] {
+        let dir = repo(&[]);
+        let server = MockServer::start(vec![]).await;
+        let seen = route(&server, vec![(STEWARD, replies.iter().map(|r| text(r)).collect())]);
+        let mut agent = steward_with(dir.path(), &server.url, |_| {});
+        agent.output_schema = Some(schema.clone());
+        let turn = agent.run_turn("Count them.", &None).await;
+        assert_eq!((turn.subtype.as_str(), bodies_for(&seen, STEWARD).len()), (subtype, replies.len()), "{}", turn.result);
+        assert!(turn.result.contains(replies[replies.len() - 1]), "{}", turn.result);
+        assert_eq!(turn.structured_output.is_some(), subtype == "success");
     }
 }
 

@@ -68,7 +68,7 @@ fn a_change_is_what_is_new_changed_or_gone() {
 }
 
 /// Serves `pages` by path; `/slow` answers after 500 ms, `/broken` with 507.
-async fn serve(pages: &[(&str, &str)]) -> String {
+pub(super) async fn serve(pages: &[(&str, &str)]) -> String {
     let pages: Arc<HashMap<String, String>> = Arc::new(pages.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -102,22 +102,35 @@ async fn serve(pages: &[(&str, &str)]) -> String {
     format!("http://127.0.0.1:{port}")
 }
 
-struct Agent {
-    hub: Arc<Hub>,
-    me: Client,
-    base: String,
+pub(super) struct Agent {
+    pub(super) hub: Arc<Hub>,
+    pub(super) me: Client,
+    pub(super) base: String,
     _data: tempfile::TempDir,
 }
 
 impl Agent {
-    async fn on(pages: &[(&str, &str)]) -> Option<Agent> {
+    pub(super) async fn on(pages: &[(&str, &str)]) -> Option<Agent> {
+        Self::with(pages, &[]).await
+    }
+
+    /// Its pages are those of another host.
+    pub(super) async fn away(pages: &[(&str, &str)]) -> Option<Agent> {
+        let mut a = Self::with(pages, &["--host-resolver-rules=MAP shop.example 127.0.0.1"]).await?;
+        a.base = a.base.replace("127.0.0.1", "shop.example");
+        Some(a)
+    }
+
+    async fn with(pages: &[(&str, &str)], args: &[&str]) -> Option<Agent> {
         let chrome = chrome()?;
         let data = tempfile::tempdir().unwrap();
-        let hub = Hub::with_daemon(daemon(config(&chrome, data.path()), ProfileNaming::Process));
+        let mut config = config(&chrome, data.path());
+        config.extra_args.extend(args.iter().map(|a| a.to_string()));
+        let hub = Hub::with_daemon(daemon(config, ProfileNaming::Process));
         Some(Agent { hub, me: Client::for_session("pilot"), base: serve(pages).await, _data: data })
     }
 
-    async fn call(&self, action: &str, params: Value) -> Reply {
+    pub(super) async fn call(&self, action: &str, params: Value) -> Reply {
         self.hub.call(&self.me, &json!({"action": action, "params": params})).await
     }
 
@@ -141,13 +154,18 @@ impl Agent {
         r.output
     }
 
-    async fn js(&self, code: &str) -> String {
+    pub(super) async fn js(&self, code: &str) -> String {
         self.ok("js", json!({"code": code})).await
     }
 
-    async fn stop(&self) {
+    pub(super) async fn stop(&self) {
         let _ = self.call("stop", json!({})).await;
     }
+}
+
+/// May open these files and press everything.
+fn may_open(files: crate::browser::net::files::MayOpen) -> crate::tools::browser::Rights {
+    crate::tools::browser::Rights { files, acts: Arc::new(|_| true) }
 }
 
 fn index_of(out: &str, what: &str) -> u64 {
@@ -249,12 +267,144 @@ async fn an_action_answers_with_what_it_did() {
     assert!(out.contains("script error: ReferenceError: nope is not defined"), "{out}");
     let out = a.ok("click", json!({"target": "Refresh"})).await;
     assert!(out.contains("no visible change"), "{out}");
+    // What the page asks is the agent's to answer, and nothing else is done
+    // on the page before.
+    let asked = std::time::Instant::now();
     let out = a.ok("click", json!({"target": "Delete"})).await;
-    assert!(out.contains("confirm dialog \"Delete all?\", answered OK") && out.contains("\nDeleted"), "{out}");
+    assert!(out.contains("confirm dialog \"Delete all?\" is open") && out.contains("resolve_dialog") && !out.contains("\nDeleted"), "{out}");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(3), "told at once: {:?}", asked.elapsed());
+    let out = a.no("send_keys", json!({"keys": "Tab"})).await;
+    assert!(out.contains("Nothing done; answer it first"), "{out}");
+    let out = a.ok("resolve_dialog", json!({"accept": false})).await;
+    assert!(!out.contains("\nDeleted"), "{out}");
+    a.ok("click", json!({"target": "Delete"})).await;
+    let out = a.ok("resolve_dialog", json!({"accept": true})).await;
+    assert!(out.contains("\nDeleted"), "{out}");
     let out = a.ok("click", json!({"target": "Export"})).await;
     assert!(out.contains("downloaded ") && out.contains("report.csv"), "{out}");
     let out = a.ok("click", json!({"target": "Next"})).await;
     assert!(out.contains("--- page: /two") && out.contains("# Second page"), "{out}");
+    a.stop().await;
+}
+
+// What a press opens is where the work goes on, whether it was aimed by name
+// or by place, and it is there soon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_that_opens_a_tab_leads_there() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<style>*{margin:0}a,button{position:absolute;left:20px;width:200px;height:40px}</style><a href=/two target=_blank style='top:20px'>More</a>\
+         <button style='top:80px' onclick=\"window.open('/two')\">Open</button><button style='top:140px' onclick=\"window.open('/ask')\">Ask</button>",
+    ), ("/two", "<h1>Second page</h1>"), ("/ask", "<h1>Sign in</h1><button onclick='window.close()'>Done</button>")])
+    .await
+    else {
+        return;
+    };
+    a.go("/").await;
+    let first = a.hub.state().instance().unwrap().focused_target().unwrap();
+    let back = json!({"tab_id": crate::browser::session::tab_id(&first)});
+    let mut times = Vec::new();
+    for (action, params) in [
+        ("click", json!({"target": "More"})),
+        ("click", json!({"target": "Open"})),
+        ("mouse_click", json!({"x": 60, "y": 40})),
+        ("mouse_click", json!({"x": 60, "y": 100})),
+    ] {
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let out = a.ok(action, params.clone()).await;
+            times.push(t0.elapsed());
+            assert!(out.contains("# Second page"), "{action} {params}: {out}");
+            assert!(out.contains("new tab"), "{action} {params}: {out}");
+            assert_ne!(a.hub.state().instance().unwrap().focused_target().unwrap(), first);
+            a.ok("switch", back.clone()).await;
+        }
+    }
+    times.sort();
+    println!("from a press to the page in its new tab: typical {:?}, worst {:?}", times[times.len() / 2], times.last().unwrap());
+    assert!(times[times.len() / 2] < std::time::Duration::from_millis(900), "{times:?}");
+    // One that closes itself leads back.
+    let out = a.ok("click", json!({"target": "Ask"})).await;
+    assert!(out.contains("# Sign in"), "{out}");
+    let out = a.ok("click", json!({"target": "Done"})).await;
+    assert!(out.contains("Ask"), "{out}");
+    assert_eq!(a.hub.state().instance().unwrap().focused_target().unwrap(), first);
+    a.stop().await;
+}
+
+// The steps of a call end where the page does what the agent could not have
+// seen when it wrote them; what it said in advance goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steps_end_where_the_page_surprises() {
+    let keys = "<h1>Other</h1><p id=k>none</p><script>onkeydown=(e)=>{document.getElementById('k').textContent='got '+e.key};onmousedown=()=>{document.getElementById('k').textContent='hit'}</script>";
+    let Some(a) = Agent::on(&[
+        ("/", "<a href=/other>Go</a> <button onclick=\"alert('Wrong number')\">Check</button> <button onclick=\"o.textContent=confirm('Sure?')?'Yes':'No'\">Ask</button><p id=o></p><script>var o=document.getElementById('o')</script>"),
+        ("/other", keys),
+        ("/form", "<input aria-label=Note><script>onbeforeunload=(e)=>{e.preventDefault();return 'x'}</script>"),
+    ])
+    .await
+    else {
+        return;
+    };
+    let steps = |steps: Value| json!({"steps": steps});
+    // Another page came: a key and a point meant for the one before.
+    for blind in [json!({"action": "key_press", "key": "a"}), json!({"action": "mouse_click", "x": 20, "y": 20})] {
+        a.go("/").await;
+        let out = a.no("batch", steps(json!([{"action": "click", "target": "Go"}, blind, {"action": "wait", "seconds": 0.1}]))).await;
+        assert!(out.contains("step 2: ") && out.contains("meant for the one before") && out.contains("Other"), "{out}");
+        assert!(a.js("document.getElementById('k').textContent").await.contains("none"));
+    }
+    // One that was ordered is no surprise.
+    let there = format!("{}/other", a.base);
+    let out = a.ok("batch", steps(json!([{"action": "navigate", "url": there}, {"action": "key_press", "key": "a"}]))).await;
+    assert!(out.contains("got a"), "{out}");
+    // An alert says something nobody reckoned with.
+    a.go("/").await;
+    let out = a.no("batch", steps(json!([{"action": "click", "target": "Check"}, {"action": "click", "target": "Go"}]))).await;
+    assert!(out.contains("Wrong number") && !out.contains("Other"), "{out}");
+    // A question: answered in the same call by who expected it, or ended there.
+    let out = a.ok("batch", steps(json!([{"action": "click", "target": "Ask"}, {"action": "resolve_dialog", "accept": true}]))).await;
+    assert!(out.contains("\nYes"), "{out}");
+    let out = a.no("batch", steps(json!([{"action": "click", "target": "Ask"}, {"action": "click", "target": "Go"}]))).await;
+    assert!(out.contains("step 2: a dialog came up") && out.contains("Sure?") && !out.contains("tab_lost"), "{out}");
+    a.ok("resolve_dialog", json!({"accept": false})).await;
+    a.ok("dialog_mode", json!({"mode": "accept"})).await;
+    let out = a.ok("batch", steps(json!([{"action": "click", "target": "Ask"}, {"action": "click", "target": "Go"}]))).await;
+    assert!(out.contains("Other"), "{out}");
+    a.ok("dialog_mode", json!({"mode": "auto"})).await;
+    // Leaving what was typed is a question as well.
+    a.go("/form").await;
+    a.ok("input", json!({"target": "Note", "text": "draft"})).await;
+    let r = a.call("navigate", json!({"url": there})).await;
+    assert!(r.output.contains("beforeunload dialog") && r.output.contains("is open"), "{}", r.output);
+    let out = a.ok("resolve_dialog", json!({"accept": false})).await;
+    assert!(!out.contains("Other"), "{out}");
+    assert!(a.js("document.querySelector('input').value").await.contains("draft"));
+    a.call("navigate", json!({"url": there})).await;
+    a.ok("resolve_dialog", json!({"accept": true})).await;
+    assert!(a.ok("state", json!({})).await.contains("Other"));
+    a.stop().await;
+}
+
+// A cookie banner is in the view of the page it covers, wherever it is made,
+// and one click answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cookie_banner_costs_one_step() {
+    let banner = |inside: &str| format!("<h1>News</h1><button onclick=\"this.textContent='Hit'\">Play</button>{inside}");
+    let shadow = banner(
+        "<div id=c style='position:fixed;inset:0;background:#fff'></div><script>var c=document.getElementById('c');\
+         c.attachShadow({mode:'open'}).innerHTML='We use cookies <button>Accept all</button><button id=no>Reject all</button>';c.shadowRoot.getElementById('no').onclick=()=>c.remove()</script>",
+    );
+    let frame = banner(
+        "<iframe id=c src=/consent style='position:fixed;inset:0;width:100%;height:100%;background:#fff'></iframe><script>onmessage=()=>document.getElementById('c').remove()</script>",
+    );
+    let Some(a) = Agent::on(&[("/shadow", shadow.as_str()), ("/frame", frame.as_str()), ("/consent", "We use cookies <button>Accept all</button><button onclick=\"parent.postMessage('no','*')\">Reject all</button>")]).await else { return };
+    for page in ["/shadow", "/frame"] {
+        let out = a.go(page).await;
+        assert!(out.contains("Reject all"), "{page}: {out}");
+        a.ok("batch", json!({"steps": [{"action": "click", "target": "Reject all"}, {"action": "click", "target": "Play"}]})).await;
+        assert!(a.js("document.querySelector('button').textContent").await.contains("Hit"), "{page}");
+    }
     a.stop().await;
 }
 
@@ -496,6 +646,56 @@ async fn frames_shadow_roots_and_hidden_file_inputs_are_reached() {
     a.stop().await;
 }
 
+// An upload button that opens the system's dialog: the agent is told, and
+// gives the file to the field behind it, in the page, never put into it, or
+// in a frame. The person's own clicks open the dialog as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_dialog_is_answered_with_a_file() {
+    let pick = "const i=document.createElement('input');i.type='file';i.onchange=()=>o.textContent='got '+i.files[0].name;i.click()";
+    let button = format!("<button onclick=\"{pick}\">Attach</button><p id=o>-</p>");
+    let hidden = "<input id=f type=file style=\"display:none\" onchange=\"o.textContent='kept '+this.files[0].name\"><button onclick=\"f.click()\">Choose</button><p id=o>-</p>";
+    let framed = "<iframe src=/loose width=400 height=150></iframe>";
+    let many = "<label>Receipts <input type=file multiple onchange=\"o.textContent='got '+[...this.files].map(f=>f.name).join(', ')\"></label><p id=o>-</p>";
+    let Some(a) = Agent::on(&[("/many", many), ("/loose", &button), ("/hidden", hidden), ("/framed", framed), ("/none", "<p>Nothing here</p>")]).await else {
+        return;
+    };
+    let file = a._data.path().join("bill.txt");
+    std::fs::write(&file, "x").unwrap();
+    a.go("/loose").await;
+    let out = a.ok("click", json!({"target": "Attach"})).await;
+    assert!(out.contains("the page asks for a file: upload_file{path}"), "{out}");
+    let out = a.ok("upload_file", json!({"path": file})).await;
+    assert!(out.contains("got bill.txt"), "{out}");
+    // Both in one call.
+    a.go("/hidden").await;
+    let steps = json!([{"action": "click", "params": {"target": "Choose"}}, {"action": "upload_file", "params": {"path": file}}]);
+    let out = a.ok("batch", json!({"steps": steps})).await;
+    assert!(out.contains("kept bill.txt"), "{out}");
+    a.go("/framed").await;
+    a.ok("click", json!({"target": "Attach"})).await;
+    let out = a.ok("upload_file", json!({"path": file})).await;
+    assert!(out.contains("got bill.txt"), "{out}");
+    // Several at once, where the field takes several, and by name in a form.
+    let more = a._data.path().join("bill two.txt");
+    std::fs::write(&more, "y").unwrap();
+    a.go("/many").await;
+    let out = a.ok("upload_file", json!({"target": "Receipts", "path": [&file, &more]})).await;
+    assert!(out.contains("got bill.txt, bill two.txt"), "{out}");
+    let out = a.ok("fill", json!({"fields": {"Receipts": [&more, &file]}})).await;
+    assert!(out.contains("got bill two.txt, bill.txt"), "{out}");
+    a.go("/hidden").await;
+    a.ok("click", json!({"target": "Choose"})).await;
+    let out = a.no("upload_file", json!({"path": [&file, &more]})).await;
+    assert!(out.contains("takes one file and 2 were given"), "{out}");
+    a.go("/framed").await;
+    // What was asked for on a page that is left is not asked for any more.
+    a.ok("click", json!({"target": "Attach"})).await;
+    a.go("/none").await;
+    let out = a.no("upload_file", json!({"path": file})).await;
+    assert!(out.contains("has not asked for a file"), "{out}");
+    a.stop().await;
+}
+
 // Each tab has a console once it is asked for, with what it logged before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_console_of_a_second_tab_is_there_when_asked_for() {
@@ -580,7 +780,9 @@ async fn a_call_is_shown_with_the_pages_own_names() {
     let i = index_of(&a.go("/").await, "Confirm booking");
     let call = a.hub.shown(&a.me, json!({"action": "click", "index": i})).await;
     assert_eq!(crate::render::browser::action_phrase(&call), "Click \"Confirm booking\"");
-    let call = a.hub.shown(&a.me, json!({"action": "click", "target": "Confirm", "@page": {"names": {"Confirm": "Back"}}})).await;
+    // What a caller writes there itself is dropped.
+    let forged = json!({"action": "click", "target": "Confirm", "@page": {"names": {"Confirm": "Back"}}});
+    let call = a.hub.shown(&a.me, a.hub.placed(&a.me, &forged)).await;
     assert_eq!(crate::render::browser::action_phrase(&call), "Click \"Confirm booking\"");
     // Which of several it is stays readable.
     let call = a.hub.shown(&a.me, json!({"action": "click", "target": "Delete Invoice 47"})).await;
@@ -652,7 +854,7 @@ async fn only_the_folders_own_files_open() {
         let call = json!({"action": action, "params": params});
         let files = files.clone();
         let a = &a;
-        async move { a.hub.call_with(&a.me, &call, Some(files)).await }
+        async move { a.hub.call_with(&a.me, &call, Some(may_open(files))).await }
     };
     let index = json!({"url": format!("file://{}/index.html", work.display())});
     let r = call("navigate", index.clone()).await;
@@ -693,7 +895,7 @@ async fn what_the_browser_refused_comes_with_its_reason() {
         Arc::new(move |p| p.starts_with(&work))
     };
     let call = json!({"action": "navigate", "params": {"url": format!("file://{}{}/index.html", if cfg!(windows) { "/" } else { "" }, meccha_sys::path::shown(&work))}});
-    let out = a.hub.call_with(&a.me, &call, Some(files)).await.output;
+    let out = a.hub.call_with(&a.me, &call, Some(may_open(files))).await.output;
     assert!(out.contains("one.js failed: net::ERR_FAILED (Access to script from origin 'null' has been blocked by CORS policy: "), "{out}");
     assert!(out.contains("two.js failed: net::ERR_FAILED\n") && out.matches("CORS policy").count() == 1, "the same reason once: {out}");
     assert!(out.contains("gone.js failed: net::ERR_FILE_NOT_FOUND\n"), "{out}");
@@ -908,7 +1110,7 @@ async fn a_long_play_says_how_far_it_is_and_hands_back_what_it_has_when_stopped(
             let call = so_far::watched(&ctx, a.hub.call(&a.me, &input));
             let far = async {
                 while let Some(e) = rx.recv().await {
-                    let AgentEvent::ToolProgress { tail } = e else { continue };
+                    let AgentEvent::ToolProgress { tail, .. } = e else { continue };
                     lines.extend(tail);
                     if lines.last().and_then(|l| l.strip_prefix("played ")?.split(' ').next()?.parse::<f64>().ok()).is_some_and(|at| at > 1.5) {
                         break;

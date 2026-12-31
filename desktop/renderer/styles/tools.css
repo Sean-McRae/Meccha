@@ -665,3 +665,180 @@
   margin: 4px 0;
   background: var(--hover);
 }
+
+/* ── The last lines of what runs ──────────────────────────────────────── */
+
+.work-tail {
+  margin: 1px 0 4px 8px;
+  padding: 1px 0 1px 17px;
+  border-left: 1px solid var(--line);
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 1.6;
+  overflow: hidden;
+}
+
+.work-tail.in-words {
+  font-family: inherit;
+}
+
+.work-tail[hidden] {
+  display: none;
+}
+
+/* ── What Meccha sees ─────────────────────────────────────────────────── */
+
+.view-small {
+  display: block;
+  width: 100%;
+  max-width: 460px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+.view-small:hover {
+  border-color: var(--line-strong);
+}
+
+.view-picture {
+  position: relative;
+  aspect-ratio: 16 / 10;
+}
+
+.view-picture > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.view-picture > img:not([src]),
+.view-picture.gone > img {
+  visibility: hidden;
+}
+
+.view-picture.gone::after {
+  content: 'The picture is no longer there';
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+/* Meccha's own cursor: the tip of the pointer is the place, the fox beside it. */
+.view-mark {
+  position: absolute;
+  width: 0;
+  height: 0;
+  transition: left var(--t-slow) var(--ease), top var(--t-slow) var(--ease);
+}
+
+.view-pointer {
+  position: absolute;
+  top: -1px;
+  left: -1px;
+  width: 17px;
+  overflow: visible;
+  fill: #0c7a6f; /* the same on any picture, in both themes */
+  stroke: #ffffff;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.35));
+}
+
+.view-fox {
+  position: absolute;
+  top: 14px;
+  left: 15px;
+  display: grid;
+  padding: 2px;
+  border-radius: 50%;
+  background: var(--raised);
+  box-shadow: var(--shadow-1);
+}
+
+.view-mark.left > .view-fox {
+  right: 6px;
+  left: auto;
+}
+
+.view-click {
+  position: absolute;
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  border: 2px solid #0c7a6f;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9), inset 0 0 0 1px rgba(255, 255, 255, 0.9);
+  animation: view-click 700ms var(--ease-out) forwards;
+}
+
+@keyframes view-click {
+  from {
+    transform: scale(0.35);
+  }
+
+  60% {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+.view-mark[hidden] {
+  display: none;
+}
+
+.dialog.view-large {
+  width: min(1280px, calc(100vw - 48px));
+  max-width: none;
+}
+
+.view-large .dialog-body {
+  padding: 12px 12px 0;
+}
+
+.view-large .view-picture {
+  max-width: 100%;
+  max-height: calc(100vh - 150px);
+  margin: 0 auto;
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+
+.view-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 4px 12px 6px;
+}
+
+.view-foot > .grow {
+  flex: 1;
+}
+
+.view-words {
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.view-large .view-pointer {
+  width: 24px;
+}
+
+.view-large .view-fox {
+  top: 20px;
+  left: 22px;
+}
+
+.view-large .view-mark.left > .view-fox {
+  right: 8px;
+  left: auto;
+}

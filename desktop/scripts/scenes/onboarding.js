@@ -13,6 +13,7 @@ async function walk({ js, wait, waitFor, shot, click }) {
   await js(press('Get started'));
   await wait(350);
   await shot('2-connect');
+  if (await js(`document.querySelectorAll('.preset[aria-pressed="true"]').length`)) throw new Error('nothing is chosen yet, and one looks chosen');
   await click('.preset[data-preset="ollama"]');
   await wait(300);
   await shot('3-ollama');
@@ -41,6 +42,20 @@ async function walk({ js, wait, waitFor, shot, click }) {
   await shot('home');
 }
 
+/** Somebody without a model yet: the program is there but empty, or is not there at all. */
+const without = (name, answers, words) => first(name, { answers: { ...none, ...answers }, async run({ js, wait, waitFor, shot, click }) {
+  await wait(300);
+  await js(press('Get started'));
+  await wait(200);
+  await click('.preset[data-preset="ollama"]');
+  await wait(200);
+  if (!(await js(`[...document.querySelectorAll('.get-it .link')].some((b) => b.offsetParent && b.textContent === 'Get Ollama')`))) throw new Error('nowhere to get the program from');
+  await js(press('Connect'));
+  await waitFor(`document.querySelector('.provider-form').textContent.includes(${JSON.stringify(words)})`);
+  await wait(200);
+  await shot();
+} });
+
 module.exports = [
   first('run', { run: walk }),
   first('run-900', { size: '900x700', run: walk }),
@@ -65,6 +80,8 @@ module.exports = [
     await wait(150);
     await shot('saved-anyway');
   } }),
+  without('local-empty', { modelsList: { ok: true, models: [] } }, 'has no model yet'),
+  without('local-off', { modelsList: { ok: false, error: "Can't reach localhost:11434 (connection refused)" } }, 'Start Ollama'),
   first('connected', { answers: {}, async run({ js, wait, shot }) { await wait(600); await shot(); await js(press('Get started')); await wait(350); await shot('folder'); } }),
   first('later', { async run({ wait, key, shot }) { await wait(300); await key('Escape'); await wait(400); await shot(); } }),
   { name: 'first-missing', state: base(), answers: { info: { appVersion: '0.23.0', cliVersion: null, platform: 'win32', arch: 'x64', binary: 'C:\\Program Files\\Meccha\\resources\\bin\\meccha.exe', binaryFound: false, home: HOME, cwd: HOME, pty: true, ptyError: null, isPackaged: true, userName: 'Robin' } }, async run({ js, wait, shot }) { await wait(600); await shot(); await js(press('Look again')); await wait(200); await shot('still'); } },

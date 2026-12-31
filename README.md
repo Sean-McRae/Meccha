@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.23.0-a78bfa?style=for-the-badge" alt="Version 0.23.0" />
+  <img src="https://img.shields.io/badge/version-v0.24.0-a78bfa?style=for-the-badge" alt="Version 0.24.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -94,13 +94,29 @@ ln -s ~/.cargo/bin/meccha ~/.cargo/bin/mech
   <img src="assets/desktop-light.png" alt="Meccha Desktop: a chat with its work, and the activity panel beside it" />
 </picture>
 
-The same Meccha in a window of its own, on Windows, macOS and Linux. Download `Meccha-<version>-win-x64.exe` (or `.zip`), `Meccha-<version>-mac-x64.dmg` (or `.zip`) or `Meccha-<version>-linux-x86_64.AppImage` (or `linux-x64.tar.gz`) from the latest release. It uses the same configuration, permissions, skills and saved chats as the terminal.
+The same Meccha in a window of its own, on Windows, macOS and Linux. It uses the same configuration, permissions, skills and saved chats as the terminal.
 
 - **Chat**: replies written live, work as one quiet line that opens into commands, diffs and searches, several chats at once, files and pictures by `@`, paste or drop, skills by `/`, voice.
-- **Terminal**: the full interactive interface, one per folder.
+- **Commands**: everything the terminal interface can do, in the chat: `/` lists it, `!` runs a line in the shell, `#` notes a lesson.
 - **Activity**: the plan, changed files, commands, helpers and sources of the chat on screen.
 - **Permissions**: from Ask first to Full access. What was refused is shown whole and can be allowed for one reply.
 - **Search** over all chats, **settings** with a guided first start and a tested model connection, light and dark, and updates from inside the app.
+
+To install it, download the file for your computer from the [latest release](https://github.com/Sean-McRae/Meccha/releases/latest):
+
+- **Windows**: `Meccha-<version>-win-x64.exe`. Open it; it installs and starts by itself. Windows may say that it does not know the publisher, because the installer is not signed: **More info**, then **Run anyway**.
+- **macOS**: `Meccha-<version>-mac-x64.dmg`. Open it and drag Meccha into Applications. The first start is refused for the same reason: allow it in System Settings under **Privacy & Security**.
+- **Linux**: `Meccha-<version>-linux-x86_64.AppImage`. Make it executable, then open it.
+
+Do this only with a file from the page above. There is a `.zip` or `.tar.gz` of each as well.
+
+The first start asks three things:
+
+1. **Which model thinks for Meccha.** On this computer: a free program such as Ollama or LM Studio with a model downloaded in it. Online: a service such as Anthropic, OpenAI or OpenRouter, with a key from its website. Meccha tries the connection before it saves it.
+2. **Which folder to work in.** A project, a report, a pile of files to sort.
+3. **How much it may do on its own.** With the recommended choice it changes files in that folder and asks before a command that changes something.
+
+Then write what you want in your own words. When Meccha needs a yes, it shows the whole command or change above the message box and waits for you.
 
 To build it from source, see [`desktop/README.md`](desktop/README.md): put a built `meccha` in `desktop/vendor/`, then `npm ci && npm start` (or `npm run dist`). Set `MECCHA_BIN` to use another binary. CI builds installers for all three platforms in `.github/workflows/desktop.yml` on every `v*` tag.
 
@@ -128,8 +144,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), x86_64 and aarch64 macOS, and x86_64 Windows, then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.23.0 && cargo build --release
-scripts/upload-release-asset.sh v0.23.0    # needs gh, logged in; the release must exist
+git checkout v0.24.0 && cargo build --release
+scripts/upload-release-asset.sh v0.24.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -290,6 +306,15 @@ Shared options are global: they work before or after a subcommand.
 When stdin and stdout are both a terminal and `-p` is absent, Meccha opens an interactive session; a prompt argument becomes its first turn. Otherwise it runs once and exits (print mode): with `-p`, when stdin is piped, or when stdout is redirected.
 
 In print mode the prompt comes from the arguments, stdin, or both. Piped stdin alone is the prompt. Next to a prompt argument it is added after it (`git diff | meccha -p "review this"`); if stdin stays open but sends nothing for 3 seconds, Meccha notes that on stderr and runs without it. With `--input-format stream-json`, it reads one JSON user message per line; consecutive messages share one session.
+
+For a program that wants the whole session and not only answers there is `meccha live`: an interactive session with one JSON object per line both ways, for as long as its input stays open. It sends the events of stream-json with partial messages, and asks for permission, puts questions, can be steered, stopped and switched to another mode or model in the middle of a turn, and runs every slash command, with the result as Markdown and as facts to lay out. The desktop app is built on it; [docs/LIVE.md](docs/LIVE.md) has every line.
+
+```bash
+meccha live --cwd ~/project --resume 1a2b3c4d
+> {"type":"user","id":"m1","text":"fix the failing test"}
+< {"type":"ask","id":"a1","kind":"permission","title":"Run a command","input":{"command":"cargo test"}, …}
+> {"type":"answer","id":"a1","choice":"allow"}
+```
 
 Text output writes only the final answer to stdout. Errors, warnings, `--verbose` activity, and (when stderr is a terminal) a self-erasing `● Editing app.py · 12s` line go to stderr, so `meccha -p … > answer.md` captures just the answer, byte for byte. When stdout is a terminal, the answer's Markdown is rendered, and one line under it says what changed, how long it took and how to continue. When the reader of the output goes away (`meccha -p … | head`), the run stops with exit code `141`.
 
@@ -578,14 +603,14 @@ Long runs fail through their state, not their stamina: false beliefs written int
 
 - **Missions size themselves.** Before big work the agent estimates the job; hours or more and it promotes the request to a mission with a charter (goal, acceptance criteria, non-goals, budget) and says so in one line. `/mission <goal>` starts one yourself (`/goal` is an alias); `/mission edit|pause|resume|tighten|stop` steer it, and anything you type mid-mission steers it at once. `/quick` runs a side request ahead of the mission.
 - **Done means evidence.** A criterion counts as met only with observed evidence: a recorded tool result, a file hash, a command and its exit code, or a fetched URL with a verbatim quote. Meccha keeps its own measured record beside the agent's claims, can hold sealed checks the agent cannot read (`/goal seal`), and a fresh auditor re-runs the checks: met, not met (with gaps), or impossible (with the reason). When it is genuinely done it stops and says what more effort would buy.
-- **Never blocked on you, never idle.** Questions have a deadline (5 minutes attended, immediate unattended). After it, independent advisers answer without seeing each other, a fresh judge decides, and a split goes to the most reversible option; each decision is logged with a rollback point you can overrule (`/mission decisions`, `overrule`). Only reversible in-project choices are decided this way: pushes, deploys, messages, spending and deletions outside the project wait for you in `/inbox`, unless you chose bypass mode yourself. Meccha asks once at the start whether commands inside the project may run while you are away (`--allow-commands` for `meccha mission`, `/mission commands on|off` later); a permission prompt nobody answers moves to the inbox and the mission goes on with other work.
+- **Never blocked on you, never idle.** Questions have a deadline (5 minutes attended, immediate unattended). After it, independent advisers say what they think without seeing each other, and the agent decides, says why and how it is undone; nothing takes effect by itself, and each decision is logged with a rollback point you can overrule (`/mission decisions`, `overrule`). Only reversible in-project choices are decided this way: pushes, deploys, messages, spending and deletions outside the project wait for you in `/inbox`, unless you chose bypass mode yourself. Meccha asks once at the start whether commands inside the project may run while you are away (`--allow-commands` for `meccha mission`, `/mission commands on|off` later), and once whether a mission that has to send something may send it there and to those people (`/mission sending off` takes it back); a permission prompt nobody answers moves to the inbox and the mission goes on with other work.
 - **See it work.** While a mission runs, one line above the prompt shows its goal, a trail that fills only as goals are proven, and the time. `/mission` opens it full screen at any time: what it does now, what needs you, the goals with what proved them, and a ribbon of how the work went. While the goal is unmet the agent always works on something: when everything left waits on you, it prepares each option of a pending decision in its own worktree.
 - **Shifts.** Every compaction, milestone and wake-up rebuilds the context from ground truth (charter, ledger evidence, git state, measured record), then checks the previous handoff against it.
 - **Memory that loses nothing.** An append-only episode log, notes stamped with their sources and flagged when stale, registers of questions, dead ends and decisions, a small capped index, and `MemorySearch` (BM25) over all of it, per project and globally for your machine and preferences (`/memory`). Web-derived memory is marked untrusted and never treated as instructions.
 - **Memory that is checked.** Meccha records which lessons, skills and notes were in use when checks passed or failed, compares with work done without them, and suggests removing one only when the difference is clear (`/memory credit`). While the daemon runs and nothing else needs the model, notes whose sources changed or that were in use when checks failed are checked against the session history: confirmed, corrected in place with the evidence, or marked suspect. The digest lists every change. `"memory": {"verifyWhenIdle": false}` in `settings.json` turns the checking off.
 - **Research.** A keyless search chain that detects blocking and ranks first-party sources, package-registry answers, readable page extraction with a cache, and citation checks on every answer against the pages actually fetched.
 - **The daemon.** `meccha mission "<goal>"` runs a mission in the background (`meccha daemon status`), surviving the terminal closing. Waiting agents hold no model slot and wake on a job exit, a file change, a time, or the provider coming back; tool calls are journaled for crash recovery; budgets are paced; a daily `/digest` reports claimed against observed. Opening `meccha` attaches to its missions.
-- **Collaboration that picks by evidence.** Wherever the swarm chooses between candidates (options, lines of work, investigations), Meccha runs the checks first and stops as soon as one wins. A blind writer turns the charter into checkable assertions before planning; a fresh reviewer reads each merge and its findings block only when they reproduce. Collective decisions go evidence first, advisers read through different lenses, a fresh auditor checks only disputed claims, and votes are weighted by each model's measured track record. Competing hypotheses get one bounded falsification round decided by re-running the cited checks.
+- **Collaboration that picks by evidence.** Wherever the swarm chooses between candidates (options, lines of work, investigations), Meccha runs the checks first and stops as soon as one wins. A blind writer turns the charter into checkable assertions before planning; a fresh reviewer reads each merge and its findings block only when they reproduce. Advice on open questions goes evidence first, advisers read through different lenses, a fresh auditor checks only disputed claims, and votes are weighted by each model's measured track record. Competing hypotheses get one bounded falsification round decided by re-running the cited checks.
 - **Verification that is hard to fake.** A failing check after a done-claim closes the attempt with a summary the next attempt starts from (small parallel teams in worktrees only where the model server has headroom). Passing checks are re-run on the pre-mission code to tell fail-to-pass from pass-to-pass. The auditor works from expectations written before anyone looked, a hidden repo-grounded rubric for criteria no command can check, and the user's verbatim requests to catch what every account left out; it can run on another model (`"autonomy": {"auditModels": […]}`). Milestones that break later reopen, known-good oracles are validated by running them, time is reserved for the audit, and the agent sees its measured estimate and done-claim track record. `meccha bench` measures all of it.
 - **Organization and discovery.** Big missions can run as an organization (`/org`): a steward plans cycles on a board with leases, workers write in their own worktrees behind check-gated merges, and specialists keep their own memory. Discovery mode opens each line of work with a prediction and a kill condition, buries dead lines in a graveyard that blocks re-proposals, and keeps a plain control arm to prove the elaborate loop is earning its budget.
 
@@ -648,7 +673,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `Repl` (deferred) | Persistent Python and Node sessions |
 | `Worktree`, `BestOf` (deferred) | Isolated git worktrees for subagents, with diff and checked merge; run N attempts and keep the one that passes |
 | `ContextStatus`, `Handoff` (deferred) | How full the context is; hand off to a fresh context with a written summary |
-| `Computer` (opt-in) | Desktop screenshots, mouse and keyboard (X11, Wayland, WSL/Windows, macOS) |
+| `Computer` (deferred; where there is a desktop) | Works any program on the desktop: screenshots, mouse and keyboard (X11, WSL/Windows, macOS; on Wayland controls by name only, the rest with the person's own mouse) |
 
 Safety behavior:
 
@@ -705,6 +730,10 @@ Rule syntax (`allow`, `deny`, `ask`, `--allowed-tools`, `--disallowed-tools`):
   - `"Bash(git status)"`, `"Bash(git *)"`, legacy `"Bash(cargo test:*)"` (equivalent to `cargo test *`)
   - `"Read(src/**)"`, `"Write(src/*)"` (matched against raw, resolved, and cwd-relative paths)
   - `"Browser(domain:example.com)"` (acting on a site in the browser; an allow rule holds only when it covers every site a call acts on)
+  - `"Computer(Notepad)"` (acting in a program of the desktop)
+  - `"Browser(send:example.com)"`, `"Computer(send:Mail)"` (sending or publishing there; `send:*` for everywhere)
+  - `"Computer(delete:Mail)"`, `"Browser(delete:example.com)"` (deleting for good there) and `"Browser(share:example.com)"` (giving somebody access there), each for one named program or site
+  - A rule or a yes for a site, a program or the whole tool is for working there. It does not cover sending, deleting for good or giving access: that takes the rules above, which count only from your own settings or `--allowed-tools`, never from a folder's. Paying is asked each time and no rule allows it
   - `"WebFetch(domain:example.com)"` or `"WebFetch(https://example.com/*)"`
   - `"Agent(Explore)"`, `"Skill(my-skill)"`, `"mcp__server__tool"`
 - A rule about a file holds for every tool that gets to it: `Read(./private/**)` also for searches and for commands that read it, `Edit` and `Write` rules for each other and for commands that write. A rule about a command holds however its program is called (`/bin/rm`, `git -C . push`). Where Meccha cannot tell whether a deny rule is meant, it asks. A program you let run can still open files by itself; for that, limit it from outside.
@@ -1050,7 +1079,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - How many tools load up front depends on the context window: `meccha doctor --model` shows the chosen tier. The rest are listed in `ToolSearch` and load in one step.
 - A plugin installed in a running session gives its skills at once; its tool servers, hooks, commands, agents and language servers are there from the next start. Plugins that come as an npm package or an archive are not fetched yet, and output styles, workflows, themes, channels and monitors of a plugin are not used, nor hooks that are a prompt or an agent, or for events Meccha does not have. What is left out is named when you install. A skill's `allowed-tools` does not spare you a question here, and `context: fork`, `paths` and hooks written into a skill are not followed.
 - Fallback model switching happens once per turn after the primary model's retries fail. SDK-style programmatic custom tool callbacks are not exposed.
-- On Windows there is no sandbox yet: `sandbox` mode is not offered, and commands ask as in the other modes. Voice input does not work there yet either. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
+- On Windows there is no sandbox yet: `sandbox` mode is not offered, and commands ask as in the other modes. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
 - Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.
 
 ## Testing and changes

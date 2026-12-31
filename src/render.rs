@@ -156,6 +156,9 @@ fn activity_rows(text: &str, is_error: bool, color: bool) -> String {
 }
 
 fn emit_stream_json(value: &serde_json::Value) {
+    if crate::live::on() {
+        return crate::live::emit_ref(value);
+    }
     if let Ok(line) = serde_json::to_string(value) {
         plain_stdout_write(&format!("{line}\n"));
     }
@@ -459,7 +462,10 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
         render_interactive_events(rx, opts).await;
         return;
     }
-    let mut session_id = String::new();
+    // A live session says its id once and has many turns.
+    let live = crate::live::on();
+    let mut told = false;
+    let mut session_id = crate::live::session();
     let mut cwd_path = std::path::PathBuf::new();
     // Model, stop reason and usage of the model call whose message is next.
     let mut message_meta: Option<(String, String, crate::provider::Usage)> = None;
@@ -468,6 +474,9 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
     let verbose_text = opts.format == OutputFormat::Text && opts.verbose;
 
     while let Some(event) = rx.recv().await {
+        if live {
+            crate::live::events::also(&event);
+        }
         match event {
             AgentEvent::Init {
                 session_id: id,
@@ -695,7 +704,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
                 _ => {}
             },
-            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) => {}
+            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) | AgentEvent::Reading(_) | AgentEvent::View(_) => {}
             AgentEvent::Retrying { attempt, max_retries, delay_ms, reason, error, status, discarded_partial } => {
                 match opts.format {
                     // Always shown: otherwise a print run waiting out an
@@ -747,6 +756,8 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         stderr_write(&format!("{}\n", muted(&format!("· {message}"))));
                     }
                 }
+                // Its `steered` said it.
+                OutputFormat::StreamJson if crate::live::waiting::steered(&message) => {}
                 OutputFormat::StreamJson => {
                     emit_stream_json(&serde_json::json!({
                         "type": "system",
@@ -798,7 +809,17 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         }
                     }
                     OutputFormat::StreamJson => {
-                        emit_stream_json(&serde_json::to_value(&result).unwrap_or(serde_json::Value::Null));
+                        // One for each turn: a stopped turn may have ended by
+                        // itself in the same moment.
+                        if live && (std::mem::replace(&mut told, true) || !crate::live::turn_open()) {
+                            continue;
+                        }
+                        let result = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
+                        if live {
+                            crate::live::say_result(&result);
+                        } else {
+                            emit_stream_json(&result);
+                        }
                     }
                 }
             }
@@ -943,6 +964,16 @@ fn compacted_text(summarized: usize) -> String {
         "Conversation compacted · {} summarized (ctrl+o for history)",
         plural(summarized, "earlier message", "earlier messages")
     )
+}
+
+/// What is said until the model does (see `AgentEvent::Reading`).
+fn reading_words(far: Option<(u64, u64)>) -> String {
+    let count = |n: u64| crate::tools::thousands(n as usize);
+    match far {
+        None => "Reading your question".to_string(),
+        Some((read, of)) if read < of => format!("The server is reading ({} of {})", count(read), count(of)),
+        _ => "Thinking".to_string(),
+    }
 }
 
 /// `54s`, `4m 12s`, `2h 05m`, `3d 4h`: two units at most, so the times of
@@ -1456,7 +1487,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
 }
 
 /// A mission's questions, asked without waiting: each one with what
-/// becomes of it (`Q1 Which store? · default SQLite in 5m`).
+/// becomes of it (`Q1 Which store? · likely SQLite in 5m`).
 fn question_rows(ctx: &ResultCtx, out: &str) -> Vec<String> {
     let asked = ctx.input.get("questions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     asked
@@ -2184,6 +2215,11 @@ fn goal_rows(ctx: &ResultCtx) -> Vec<String> {
         if criteria.len() > max {
             rows.push(ctx.muted(&format!("… +{} more criteria (ctrl+o to expand)", criteria.len() - max)));
         }
+    }
+    // Questions nobody answered, decided or left for the user.
+    for item in input.get("decide").and_then(|v| v.as_array()).into_iter().flatten() {
+        let end = if item["leave"] == true { "waits for you".to_string() } else { format!("{} · {}", flat(input_str(item, "answer")), flat(input_str(item, "why"))) };
+        rows.push(theme::paint_hex(theme::TEXT, &clip(&format!("{} → {end}", input_str(item, "question")), ctx.width), color));
     }
     let list_len = |key: &str| input.get(key).and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
     match input_str(input, "status") {
@@ -3670,6 +3706,9 @@ struct InteractiveUi {
     trail: crate::trail::Watch,
     /// What Meccha is at while it checks a finished goal.
     checking: Option<String>,
+    /// The model has said nothing yet to what it was sent (see
+    /// `AgentEvent::Reading`).
+    reading: Option<Option<(u64, u64)>>,
 }
 
 /// A laid-out preview and exactly what it was laid out from.
@@ -3740,6 +3779,7 @@ impl InteractiveUi {
             preview_cache: None,
             trail: Default::default(),
             checking: None,
+            reading: None,
         }
     }
 
@@ -4645,6 +4685,7 @@ impl InteractiveUi {
             [] if agents == 1 => "Working with 1 agent".to_string(),
             [] if agents > 1 => format!("Working with {agents} agents"),
             [] if self.md.is_some() => "Writing".to_string(),
+            [] if self.reading.is_some() => reading_words(self.reading.flatten()),
             [] => "Thinking".to_string(),
             [verb] => verb.clone(),
             _ => format!("Running {running} tools"),
@@ -4977,6 +5018,7 @@ impl InteractiveUi {
                 | AgentEvent::SubagentEnd { .. }
         ) {
             self.last_activity = self.now();
+            self.reading = None;
         }
         if self.stream_started.is_none()
             && matches!(event, AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::ToolInputDelta(_))
@@ -5033,7 +5075,7 @@ impl InteractiveUi {
             }
             AgentEvent::ToolResult { tool_use_id, name, output, is_error } => {
                 let input = self.tools.iter().find(|t| t.id == tool_use_id).map(|t| &t.input);
-                let hands = |input: &serde_json::Value| name == "Computer" || (name == "Browser" && !crate::tools::browser::is_read_only(input)) || (crate::look::works(&name) && !crate::agent::only_reads(&name, input, &self.cwd()));
+                let hands = |input: &serde_json::Value| (name == "Computer" && !crate::tools::computer::only_looks(input)) || (name == "Browser" && !crate::tools::browser::is_read_only(input)) || (crate::look::works(&name) && !crate::agent::only_reads(&name, input, &self.cwd()));
                 let acts = !is_error && input.is_none_or(hands);
                 self.acted |= acts;
                 self.tool_result(&tool_use_id, &name, &output, is_error)
@@ -5064,10 +5106,18 @@ impl InteractiveUi {
                 self.subagent_activity(&id, &kind, name, &text, is_error)
             }
             AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
-            AgentEvent::ToolProgress { tail } => {
-                // Such calls run one at a time: the newest running one owns
-                // the tail.
-                if let Some(tool) = self.tools.iter_mut().rev().find(|t| matches!(t.name.as_str(), "Bash" | "Browser")) {
+            // Drawn by a program that leads the session, not here.
+            AgentEvent::View(_) => {}
+            AgentEvent::Reading(far) => {
+                self.last_activity = self.now();
+                self.reading = Some(far);
+            }
+            AgentEvent::ToolProgress { call, tail } => {
+                // By its call; what names none belongs to the newest of those
+                // that run one at a time.
+                let of_it = self.tools.iter().rposition(|t| !call.is_empty() && t.id == call && t.name == crate::first_look::TOOL);
+                let at = of_it.or_else(|| self.tools.iter().rposition(|t| matches!(t.name.as_str(), "Bash" | "Browser")));
+                if let Some(tool) = at.map(|at| &mut self.tools[at]) {
                     tool.tail = tail;
                 }
             }
@@ -5819,12 +5869,12 @@ mod tests {
     #[test]
     fn mission_questions_and_held_calls_read_as_what_they_are_for_the_user() {
         let mut mission = crate::harness::Mission::new("Cache");
-        let input = serde_json::json!({"questions": [{"question": "Which store should the cache use?", "header": "Store", "options": [{"label": "SQLite"}, {"label": "Postgres"}]}]});
+        let input = serde_json::json!({"questions": [{"question": "Which store should the cache use?", "header": "Store", "default": "SQLite", "options": [{"label": "SQLite"}, {"label": "Postgres"}]}]});
         let asked = crate::mission::ask(&mut mission, crate::mission::parse_questions(&input).unwrap(), 300, false);
         let rows = finished_tool_block("AskUserQuestion", &input, &asked, false, false, Path::new("/w"), 80, false);
-        assert_eq!(rows, ["● Question", "  ⎿  Q1 Which store should the cache use? · default SQLite in 5m"]);
+        assert_eq!(rows, ["● Question", "  ⎿  Q1 Which store should the cache use? · likely SQLite in 5m"]);
         let narrow = tool_result_block_rows("AskUserQuestion", &input, &asked, false, Path::new("/w"), 50, false, false);
-        assert!(narrow[0].contains("default SQLite in 5m"), "the subject is cut, not the time: {narrow:?}");
+        assert!(narrow[0].contains("likely SQLite in 5m"), "the subject is cut, not the time: {narrow:?}");
         let push = serde_json::json!({"command": "git push"});
         let held = crate::mission::hold(&mut mission, "h1a2", "Bash", &push, "pushes to a remote", Default::default());
         let rows = finished_tool_block("Bash", &push, &held, true, false, Path::new("/w"), 80, false);
@@ -5864,6 +5914,22 @@ mod tests {
         ui.last_todos = Some(serde_json::json!([{"status": "completed"}, {"status": "in_progress"}, {"status": "pending"}, {"status": "pending"}]));
         assert!(says(&ui, 160).contains("1 of 4 done"));
         assert!(matches!(ui.working().1, line::State::Filled { to, .. } if to == 0.25));
+    }
+
+    #[test]
+    fn before_the_first_word_the_status_says_how_far_the_server_has_read() {
+        let mut ui = test_ui();
+        ui.sink = Sink::Buffer { rows: Vec::new(), seq: 0, width: 80 };
+        for (event, what) in [
+            (AgentEvent::Reading(None), "Reading your question"),
+            (AgentEvent::Reading(Some((12_000, 15_600))), "The server is reading (12,000 of 15,600)"),
+            (AgentEvent::Reading(Some((15_600, 15_600))), "Thinking"),
+            (AgentEvent::Reading(Some((900, 1_600))), "The server is reading (900 of 1,600)"),
+            (AgentEvent::ThinkingDelta("So".into()), "Thinking"),
+        ] {
+            ui.handle_event(event);
+            assert_eq!(ui.working().0.label, what);
+        }
     }
 
     #[test]

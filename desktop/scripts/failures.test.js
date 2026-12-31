@@ -20,6 +20,7 @@ test('each failure says what it is and what to do', async () => {
     ['gave up after 600s of retries: HTTP 429: {"error":{"message":"slow down"}}', 'The model server is busy', undefined],
     ['gave up after 600s of retries: HTTP 500: {}', 'The model server has a problem', undefined],
     ["✗ Session 'abc' was not found", 'Meccha no longer remembers this chat', undefined],
+    ['the folder does not exist: C:\\code\\gone', 'This folder is no longer there', 'folder.open'],
     ['Working directory does not exist: C:\\code\\gone', 'This folder is no longer there', 'folder.open'],
     ['✗ Parsing config C:\\x\\config.json (expected JSON)', "Meccha's configuration file is damaged", 'settings.open'],
   ];

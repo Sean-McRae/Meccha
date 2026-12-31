@@ -10,11 +10,14 @@ pub mod computer;
 pub mod context_tools;
 pub mod fs_tools;
 pub mod generate;
+pub mod listen;
 pub mod monitor;
+pub mod names;
 mod office;
 pub mod pages;
 pub mod picture;
 pub mod readers;
+pub mod ready;
 pub mod registry;
 pub mod repl;
 pub mod running;
@@ -341,6 +344,10 @@ pub struct AppState {
     pub held: Mutex<Option<crate::judge::Held>>,
     /// What a search the person did not ask for must not say.
     pub own: Mutex<Option<crate::discreet::Own>>,
+    /// What the agent asked to have looked up, to be told before its next step.
+    pub look_up: Mutex<Option<crate::first_look::Looking>>,
+    /// The request it would look things up for.
+    pub look_about: Mutex<Option<Arc<crate::first_look::About>>>,
     /// Installed skills that wait for their part of the work.
     pub skills_due: Mutex<Vec<crate::skill_due::Due>>,
     /// How the work looked the last time each part of it was looked at.
@@ -351,10 +358,16 @@ pub struct AppState {
     pub clock: crate::clock::Clock,
     /// How earlier runs of a command went.
     pub runs: crate::again::Runs,
+    /// Every agent's calls, to tell it when it goes in circles.
+    pub calls: crate::again::Calls,
+    /// Shells that wait for the next command.
+    pub ready: Mutex<Vec<ready::Ready>>,
     /// Something is to be made: what works on this machine is worth telling.
     pub making: std::sync::atomic::AtomicBool,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
+    /// Helpers whose silence was told, and their last sign then (`agent::quiet`).
+    pub silent: Mutex<HashMap<String, u64>>,
     /// The automatic review that runs beside the prompt (attended sessions).
     pub review: crate::agent::side_review::SideReview,
     /// What every tool call returned, for confirming evidence (see `evidence`).
@@ -395,13 +408,18 @@ impl Default for AppState {
             loaded_tools: Mutex::new(HashSet::new()),
             held: Mutex::new(None),
             own: Mutex::new(None),
+            look_up: Mutex::new(None),
+            look_about: Mutex::new(None),
             skills_due: Mutex::default(),
             looks: Default::default(),
             so_far: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
+            calls: Default::default(),
+            ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
+            silent: Mutex::new(HashMap::new()),
             review: Default::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
             memory: crate::memory::SessionMemory::default(),
@@ -415,6 +433,16 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// What of it is saved with the session.
+    pub fn captured(&self) -> SessionState {
+        SessionState {
+            mission: self.mission.lock().unwrap().clone(),
+            todos: self.todos.lock().unwrap().clone(),
+            tasks: self.tasks.lock().unwrap().clone(),
+            next_task_id: self.next_task_id.load(Ordering::SeqCst),
+        }
+    }
+
     pub fn mark_edited(&self, path: &PathBuf) {
         self.edited_files.lock().unwrap().insert(path.clone());
         self.edited_this_turn.lock().unwrap().insert(path.clone());
@@ -729,7 +757,13 @@ pub struct ToolContext {
     /// The model itself made this call: one that takes long may go on in the
     /// background. A program or another tool that called needs the result.
     pub long_goes_on: bool,
+    /// What follows of a call that runs while it is written.
+    pub steps: Option<Steps>,
+    /// The id of the model's call that runs; empty outside one.
+    pub call: String,
 }
+
+pub type Steps = Arc<Mutex<Option<std::sync::mpsc::Receiver<meccha_desk::hands::Next>>>>;
 
 impl ToolContext {
     /// A live mission nobody is attending.
@@ -1188,11 +1222,12 @@ pub fn execute_tool<'a>(ctx: &'a ToolContext, name: &'a str, input: &'a Value) -
 }
 
 async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
-    let value = if input.is_object() {
+    let mut value = if input.is_object() {
         input.clone()
     } else {
         json!({})
     };
+    let unknown = names::leave_out_unknown(name, &mut value);
     // The security layer (src/security): a snapshot before a shell command
     // that may change files (rewind covers it), stand-ins swapped back for
     // real values in tools that act, and secrets in the output replaced by
@@ -1205,6 +1240,9 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
         crate::security::rewind::after_bash(ctx);
     }
     crate::security::after_tool(&mut outcome);
+    if !unknown.is_empty() {
+        outcome.output.push_str(&format!("\n({name} takes no `{}`: left out of this call.)", unknown.join("`, `")));
+    }
     // Instructions, note pointers and error recall the call made relevant
     // (worked out before the call is recorded, so recall never cites it).
     let attached = crate::memory::jit::attachments(ctx, name, &value, &outcome);
@@ -1433,7 +1471,9 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut found = registry::search(registry::catalog(ctx), &query, usize::MAX);
     let further: Vec<String> = found.split_off(found.len().min(max_results)).into_iter().map(|def| def.name).collect();
     if found.is_empty() {
-        return ToolOutcome::ok(format!("No tools matched '{query}'."));
+        let (of_servers, own): (Vec<String>, Vec<String>) = registry::catalog(ctx).into_iter().map(|def| def.name).partition(|name| name.starts_with("mcp__"));
+        let servers = if of_servers.is_empty() { String::new() } else { format!(", and {} of MCP servers", of_servers.len()) };
+        return ToolOutcome::ok(format!("No tools matched '{query}'. There are: {}{servers}. Load one with select:Name; for what none of them does, use a program with Bash.", own.join(", ")));
     }
     let mut loaded = ctx.state.loaded_tools.lock().unwrap();
     let mut out = String::new();
@@ -1566,16 +1606,27 @@ fn handle_task_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 }
 
 pub fn capture_state(ctx: &ToolContext) -> SessionState {
-    SessionState {
-        mission: ctx.state.mission.lock().unwrap().clone(),
-        todos: ctx.state.todos.lock().unwrap().clone(),
-        tasks: ctx.state.tasks.lock().unwrap().clone(),
-        next_task_id: ctx.state.next_task_id.load(Ordering::SeqCst),
-    }
+    ctx.state.captured()
 }
 
 pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
     capture_state(ctx).save(&ctx.session_dir)
+}
+
+/// Keep the facts of a GoalUpdate that never ran (`harness::keep_facts`).
+pub(crate) fn keep_facts(ctx: &ToolContext, input: &Value) -> usize {
+    let kept = {
+        let log = ctx.state.observations.lock().unwrap();
+        let outside = |path: &Path| !ctx.permissions.within_workspace(path);
+        let cache_root = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
+        let pages = |url: &str, quote: &str| crate::research::citations::quote_status(&ctx.session_id, url, quote, &cache_root);
+        let grounding = harness::Grounding { log: &log, harness_runs: &[], cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages };
+        harness::keep_facts(&mut ctx.state.mission.lock().unwrap(), input, &grounding)
+    };
+    if kept > 0 {
+        let _ = persist_state(ctx);
+    }
+    kept
 }
 
 /// Apply a GoalUpdate. Before a criterion is marked done, the harness runs
@@ -1607,6 +1658,20 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     let input = &input;
+    // Questions nobody answered that the agent decides here: checked before
+    // anything of this update is applied.
+    let verdicts = {
+        let mission = ctx.state.mission.lock().unwrap();
+        crate::mission::decide::read(mission.as_ref(), input, ctx.depth)
+    };
+    let verdicts = match verdicts {
+        Ok(verdicts) => verdicts,
+        Err(err) => return ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
+    };
+    let sends = match crate::mission::grants::to_send(input) {
+        Ok(sends) => sends,
+        Err(err) => return ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
+    };
     let wanted = {
         let mission = ctx.state.mission.lock().unwrap();
         harness::checks_to_run(&mission, input)
@@ -1673,6 +1738,12 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
         result
     };
+    let result = result.map(|mut report| {
+        for line in crate::mission::decide::apply(ctx, verdicts) {
+            report.push_str(&format!("\n{line}"));
+        }
+        report
+    });
     // The agent promoted the request to a mission itself: one line, once.
     let announcement = ctx.state.mission.lock().unwrap().as_mut().and_then(crate::mission::take_announcement);
     if let (Some(line), Some(tx)) = (announcement, &ctx.event_tx) {
@@ -1692,12 +1763,17 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     match result {
-        Ok(report) => match persist_state(ctx) {
-            Ok(()) => ToolOutcome::ok(report),
-            Err(err) => ToolOutcome::err(format!(
-                "Mission updated in memory but could not be saved: {err:#}"
-            )),
-        },
+        Ok(mut report) => {
+            let mut saved = persist_state(ctx);
+            if saved.is_ok() && !sends.is_empty() {
+                report.push_str(&format!("\n{}", ask::may_send(ctx, &sends).await));
+                saved = persist_state(ctx);
+            }
+            match saved {
+                Ok(()) => ToolOutcome::ok(report),
+                Err(err) => ToolOutcome::err(format!("Mission updated in memory but could not be saved: {err:#}")),
+            }
+        }
         Err(err) => {
             let _ = persist_state(ctx);
             ToolOutcome::err(format!("GoalUpdate failed: {err:#}"))
@@ -1821,8 +1897,9 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         && task.status.lock().unwrap().as_str() == "running"
         // What the person writes goes before what is waited for.
         && !agent::person_waits(ctx)
+        && !registry::urgent(&ctx.session_id)
     {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        registry::stir(std::time::Duration::from_millis(50)).await;
     }
     let status = watched.end(&task);
     let total = size(&task.output_path);
@@ -2243,8 +2320,36 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "metricGoal": {"type": "string", "enum": ["max", "min"]}
                         }
                     },
+                    "sends": {
+                        "type": "array",
+                        "description": "Only when the goal needs something sent or published on a site, in a program, by a command or a server's tool: name it at the start of the mission. The person is asked once, and their yes lets you send there, to them, until the mission ends.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "place": {"type": "string", "description": "The site (mail.example.com), the program (Mail), the command (mail) or the MCP server (its name)."},
+                                "recipient": {"type": "string", "description": "Who gets it, as it will stand there, with commas between several; for a web hook the path of its address (/services/T1/B2). Leave out for a post to everybody."},
+                                "what": {"type": "string", "description": "What goes out, in a few words."}
+                            },
+                            "required": ["place"]
+                        }
+                    },
                     "lines": {"type": "array", "items": {"type": "object"}, "description": "Lines of work, upserted by name: {\"name\", \"prediction\", \"budget\", \"kill\": \"<when to drop it>\", \"status\": \"active|killed|done\", \"reason\"}. Killing one needs the reason."},
                     "best": {"type": "string", "description": "The best result so far (open-ended goals): what it is and where, with its measured value."},
+                    "decide": {
+                        "type": "array",
+                        "description": "Settle questions the user did not answer in time, once you are told so. Each: which question, your answer, why, and how it is undone; or leave: true when only the user may decide it (money, sending, deleting for good, permissions).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": {"type": "string", "description": "Its id (Q1)."},
+                                "answer": {"type": "string", "description": "One of its options, or your own."},
+                                "why": {"type": "string"},
+                                "undo": {"type": "string", "description": "How it is undone if the user wants it otherwise."},
+                                "leave": {"type": "boolean"}
+                            },
+                            "required": ["question"]
+                        }
+                    },
                     "replanReason": {"type": "string", "description": "Why the criteria's dependencies changed (recorded in the decision log)."},
                     "oracles": {"type": "array", "items": {"type": "object"}, "description": "Known-good oracles, named once at charter time ([] if none): {\"kind\": \"differential\" (the pre-mission code vs now on the same command) | \"reference\" (an external tool, exit 0 passes) | \"golden\" (output must match a file), \"command\", \"golden\": \"<file>\"}. Meccha validates each by running it."},
                     "attempt": {"type": "object", "description": "Your current attempt, for its summary if a check later fails: {\"hypothesis\", \"approach\", \"untried\": [...]}."}
@@ -2286,7 +2391,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "AskUserQuestion",
-            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation (explore first). One decision per question: split compound questions. Give each a default (the option to use if unanswered) and its impact; benign ones are never asked, only logged. It waits a few minutes; if nobody answers, independent advisers decide what can be undone and the work goes on (what cannot stays with the user). During a mission it returns at once and they decide at the deadline; keep working on what it does not block.",
+            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation (explore first). One decision per question: split compound questions. Give each its impact, and as default the option you lean to; benign ones are never asked, only logged. It waits a few minutes; if nobody answers you are told what independent advisers say, and you decide what can be undone (what cannot stays with the user). During a mission it returns at once and you are told at the deadline; keep working on what it does not block.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2312,9 +2417,9 @@ fn core_tool_defs() -> Vec<ToolDef> {
                                         "required": ["label", "description"]
                                     }
                                 },
-                                "default": {"type": "string", "description": "Label of the option to use if no one answers (default: the first)."},
+                                "default": {"type": "string", "description": "Label of the option you lean to. It never takes effect by itself: if no one answers, you decide."},
                                 "impact": {"type": "string", "enum": ["critical", "divergent", "benign"], "description": "critical: the task fails without the right answer; divergent: outcomes differ by answer; benign: you can infer it (logged as an assumption, never asked)."},
-                                "reversible": {"type": "boolean", "description": "Can a wrong answer be undone later? (default true)"},
+                                "reversible": {"type": "boolean", "description": "Can a wrong answer be undone later? (default true). Say false for money, sending or publishing, deleting for good and permissions: those wait for the user."},
                                 "blocks": {"type": "array", "items": {"type": "string"}, "description": "Criterion ids (C2) that cannot progress until it is answered."},
                                 "blast_radius": {"type": "string", "description": "What a wrong answer would touch, in a word: file, module, project, data or users."}
                             },
@@ -2485,6 +2590,8 @@ pub(crate) mod tests {
             interactive: false,
             event_tx: None,
             long_goes_on: false,
+            steps: None,
+            call: String::new(),
         }
     }
 
@@ -2840,7 +2947,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_action_a_tool_offers_is_there() {
         // These ask for something first, whatever the action.
-        const FIRST: &[(&str, &str)] = &[("Board", "a mission"), ("Talk", "a mission"), ("Computer", "to be turned on"), ("Terminal", "an open terminal"), ("Debug", "a debugged program"), ("Worktree", "a worktree")];
+        const FIRST: &[(&str, &str)] = &[("Board", "a mission"), ("Talk", "a mission"), ("Computer", "a desktop"), ("Terminal", "an open terminal"), ("Debug", "a debugged program"), ("Worktree", "a worktree")];
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
         let (mut wrong, mut judged) = (Vec::new(), 0);

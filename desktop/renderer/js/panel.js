@@ -1,17 +1,26 @@
 // The activity panel: what Meccha did and is doing in the chat on screen.
-// activity.js reads it out of the messages; this file draws it, and while a
-// reply streams changes only the rows that changed.
+// activity.js reads it out of the messages and out of what the live session
+// says of itself; this file draws it, and while a reply streams changes only
+// the rows that changed.
 import { state, currentChat, prefs, setPref, DEFAULT_PREFS } from './state.js';
 import { on, emit } from './bus.js';
-import { action } from './actions.js';
+import { action, runAction } from './actions.js';
 import { $, h, append, clear } from './ui/dom.js';
 import { keepFocus, focusHome } from './ui/focus.js';
 import { icon } from './ui/icon.js';
 import { showMenu, menuIsOpen } from './ui/menu.js';
 import { toast } from './ui/toast.js';
+import { openDialog } from './ui/dialog.js';
+import * as engine from './chat/engine.js';
+import { textBox } from './chat/tools.js';
 import { renderMarkdown } from './chat/markdown.js';
-import { activityOf, activitySignature, summaryOf, pathInfo, duration, count } from './activity.js';
+import { drawMessages } from './chat/transcript.js';
+import { viewEl, viewWords, followView, showWindowButton } from './chat/view.js';
+import { messagesFromCli } from './sessions.js';
+import { activityOf, activitySignature, pathInfo, duration, count, contextOf, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
 import { diffView } from './chat/diff.js';
+import { runQuietly } from './forms/run.js';
+import { revealHidden } from './composer/ask-rules.js';
 
 const MIN = 300;
 const MAX = 640;
@@ -24,9 +33,11 @@ let drawnChat = null;
 let timer = null;
 let clock = null;
 const memory = new Map(); // chat id -> { open: Set of row ids, all: Set of sections, scroll }
-const folded = new Set(); // sections closed by the person, in every chat
+const chosen = new Map(); // section -> open or not, as the person left it, in every chat
+const REST = new Set(['background', 'files', 'commands', 'agents', 'sources']);
+let ranked = false; // a mission or a plan leads: what is under it is one line each
 
-const shown = () => open && state.view === 'chat';
+const shown = () => open;
 const isOverlay = () => ['absolute', 'fixed'].includes(getComputedStyle($('panel')).position);
 const cwd = () => (currentChat() || {}).workspace || state.activeWorkspace || '';
 
@@ -118,11 +129,27 @@ const KINDS = {
       { label: 'Copy output', icon: 'clipboard', disabled: !c.output, run: () => copy(c.output, 'Output copied') },
     ],
   },
+  // A command that goes on by itself: its last lines, and a way to end it.
+  task: {
+    look: (t) => [t.status, t.tail.join('\n')].join(),
+    main: (t) => [mark(t.status), h('span.act-title.code', t.title), h('span.act-gap'), timeOf(t)],
+    body: (t) => {
+      return h('div.act-body', h('pre.act-code.selectable', t.code), t.tail.some((l) => l.trim()) ? textBox(t.tail.join('\n'), { max: 14, from: 'end' }) : h('p.act-note', t.status === 'running' ? 'Nothing printed yet.' : 'No output.'));
+    },
+    tool: (t) => (t.status === 'running' ? ['square', 'Stop this command', () => stopTask(t)] : null),
+    menu: (t) => [
+      { label: 'Stop', icon: 'square', disabled: t.status !== 'running', run: () => stopTask(t) },
+      { separator: true },
+      { label: 'Copy command', icon: 'copy', run: () => copy(t.code, 'Command copied') },
+      { label: 'Copy the last lines', icon: 'clipboard', disabled: !t.tail.length, run: () => copy(t.tail.join('\n'), 'Output copied') },
+    ],
+  },
   agent: {
-    look: (a) => [a.status, a.report.length].join(),
-    main: (a) => [mark(a.status), h('span.act-title', a.title), a.type && a.type !== 'general-purpose' ? h('span.act-side', a.type) : null, h('span.act-gap'), timeOf(a)],
+    look: (a) => [a.status, a.report.length, a.doing, a.tokens, a.session].join(),
+    main: (a) => [mark(a.status), h('span.act-title', a.title), a.doing && a.status === 'running' ? h('span.act-side', a.doing) : a.type && a.type !== 'general-purpose' ? h('span.act-side', a.type) : null, h('span.act-gap'), timeOf(a)],
     body: agentBody,
-    menu: (a) => [{ label: 'Copy report', icon: 'copy', disabled: !a.report, run: () => copy(a.report, 'Report copied') }],
+    tool: (a) => (a.session && a.status === 'running' ? ['square', 'Stop this helper', () => stopTask({ id: a.session })] : null),
+    menu: (a) => [...(a.session ? [{ label: 'Show all it did', icon: 'message-square', run: () => openHelper(a) }, { label: 'Stop', icon: 'square', disabled: a.status !== 'running', run: () => stopTask({ id: a.session }) }, { separator: true }] : []), { label: 'Copy report', icon: 'copy', disabled: !a.report, run: () => copy(a.report, 'Report copied') }],
   },
   page: {
     look: (p) => [p.status, p.title, p.url].join(),
@@ -188,11 +215,33 @@ function commandBody(cmd) {
   );
 }
 
+const stopTask = (task) => ask(engine.stopTask((currentChat() || {}).id, task.id), 'It could not be stopped.');
+
+/** A helper's own conversation, which the big one only has the report of. */
+async function openHelper(agent) {
+  const chat = currentChat();
+  const list = h('div.helper-talk', h('p.act-note', 'Reading what it did…'));
+  const dialog = openDialog({ title: agent.title, className: 'helper', body: list, actions: [{ label: 'Close', autofocus: true }] });
+  let res;
+  try {
+    res = await engine.get(chat.id, 'agent', { agent: agent.session });
+  } catch (err) {
+    res = { ok: false, error: String((err && err.message) || err) };
+  }
+  if (!dialog.open) return;
+  const messages = res && res.ok ? messagesFromCli(res.data) : [];
+  if (messages.length) list.replaceChildren(...drawMessages(messages, chat));
+  else list.replaceChildren(h('p.act-note', (res && !res.ok && res.error) || 'It has not said or done anything yet.'));
+}
+
 function agentBody(agent) {
+  const facts = [agent.type && agent.type !== 'general-purpose' ? agent.type : '', agent.model, agent.tokens ? `${tokens(agent.tokens)} tokens` : ''].filter(Boolean).join(' · ');
   return h(
     'div.act-body',
+    isLive(agent) && agent.doing ? h('p.act-now', agent.doing) : null,
     agent.report ? h('div.act-report', renderMarkdown(agent.report)) : h('p.act-note', isLive(agent) ? 'The report appears here when the helper is done.' : agent.status === 'stopped' ? 'It was stopped before it could report.' : 'Its report went into the reply.'),
-    agent.task ? h('details.act-task', { open: !agent.report }, h('summary', icon('chevron-right', 14), 'What it was asked'), h('p.selectable', agent.task)) : null
+    agent.task ? h('details.act-task', { open: !agent.report }, h('summary', icon('chevron-right', 14), 'What it was asked'), h('p.selectable', agent.task)) : null,
+    agent.session ? h('div.act-foot', h('button.btn.sm', { type: 'button', onclick: () => openHelper(agent) }, 'Show all it did'), facts ? h('span.act-side', facts) : null) : null
   );
 }
 
@@ -280,6 +329,9 @@ function press(row) {
   const top = row.el.getBoundingClientRect().top - ui.scroll.getBoundingClientRect().top - headHeight();
   toggleBody(row, expand);
   if (!expand && top < 0) ui.scroll.scrollTop += top;
+  // What opened below the edge comes into view, as far as its row can stay.
+  const below = row.el.getBoundingClientRect().bottom - ui.scroll.getBoundingClientRect().bottom;
+  if (expand && below > 0) ui.scroll.scrollTop += Math.max(0, Math.min(below + 8, top));
 }
 
 const headHeight = () => (ui.sections.files.head.offsetHeight || 32);
@@ -294,8 +346,7 @@ function makeSection(id, title, limit) {
       type: 'button',
       'aria-expanded': 'true',
       onclick: () => {
-        if (folded.has(id)) folded.delete(id);
-        else folded.add(id);
+        chosen.set(id, isFolded(section));
         foldSection(section);
       },
     },
@@ -317,8 +368,16 @@ function makeSection(id, title, limit) {
   return section;
 }
 
+/** What failed last is worth a look; what runs well under a mission or a plan is not. */
+function isFolded({ id, failing, content }) {
+  if (chosen.has(id)) return !chosen.get(id);
+  // What the person reads or stands on does not close under them.
+  if (content.contains(document.activeElement) || content.querySelector('.act-item.open')) return false;
+  return ranked && REST.has(id) && !failing;
+}
+
 function foldSection(section) {
-  const closed = folded.has(section.id);
+  const closed = isFolded(section);
   section.content.classList.toggle('hidden', closed);
   section.head.setAttribute('aria-expanded', String(!closed));
 }
@@ -377,6 +436,116 @@ function drawPlan(plan, working) {
   );
 }
 
+// ── What the session says of itself ──────────────────────────────────────
+
+const stepRow = (status, text, said = STEP_LABEL[status]) => h('div.act-step', { class: `is-${status}` }, h('span.act-mark', { role: 'img', 'aria-label': said }, icon(STEP_ICON[status], 14)), h('span.selectable', text));
+
+function drawMission(mission) {
+  const section = ui.sections.mission;
+  section.el.classList.toggle('hidden', !mission);
+  const look = JSON.stringify(mission);
+  if (!mission || section.look === look) return;
+  section.look = look;
+  section.count.textContent = mission.criteria.length ? `${mission.done} of ${mission.criteria.length}` : '';
+  section.side.textContent = mission.phase;
+  section.bar.style.transform = `scaleX(${mission.criteria.length ? mission.done / mission.criteria.length : 0})`;
+  const going = !['Done', 'Stopped', 'Not reached'].includes(mission.phase);
+  const paused = mission.phase === 'Paused';
+  keepFocus(section.list, () =>
+    section.list.replaceChildren(
+      missionView(mission),
+      h(
+        'div.act-foot.mission-foot',
+        going ? h('button.btn.sm', { type: 'button', dataset: { focusKey: 'pause' }, onclick: () => (paused ? engine.command('/mission resume') : tellMission('/mission pause')) }, icon(paused ? 'play' : 'pause', 12), paused ? 'Go on' : 'Pause') : null,
+        h('button.btn.sm.quiet', { type: 'button', dataset: { focusKey: 'more' }, onclick: () => runAction('mission.show') }, 'Decide and change')
+      )
+    )
+  , section.head);
+}
+
+async function tellMission(line) {
+  const res = await runQuietly(line);
+  if (!res.ok) toast(res.markdown.split('\n')[0] || 'This did not work.', { tone: 'error' });
+  return res.ok;
+}
+
+const part = (label, lines) => (lines.length ? h('div.mission-part', h('p.act-label', label), lines.map((l) => h('p.selectable', { dir: 'auto' }, l))) : null);
+
+/** What it is about, what stands in its way, what comes next, and what has to be true at the end. */
+export function missionView(mission) {
+  const sends = mission.sends.length ? part('May send without asking you', mission.sends.map(revealHidden)) : null;
+  if (sends) {
+    const back = h('button.btn.sm', { type: 'button', dataset: { focusKey: 'sends' }, onclick: async () => {
+      back.setAttribute('aria-busy', 'true');
+      const ok = await tellMission('/mission sending off');
+      back.removeAttribute('aria-busy');
+      if (!ok) return;
+      const tab = (back.closest('dialog') || sends).querySelector('[role="tab"][aria-selected="true"]');
+      sends.remove();
+      if (tab) tab.focus();
+    } }, 'Ask me each time');
+    sends.append(h('div.act-foot', back));
+  }
+  return h(
+    'div.mission-view',
+    h('p.mission-goal.selectable', mission.goal),
+    part('What it needs', mission.blockers),
+    part('Next', mission.next),
+    sends,
+    mission.criteria.length ? h('div', h('p.act-label', 'Done when'), mission.criteria.map((c) => stepRow(c.status, c.text, { completed: 'Met', stopped: 'Not met', in_progress: 'Being checked', pending: 'Open' }[c.status]))) : null
+  );
+}
+
+/** The helpers with all one can do about them, for another place than the panel. */
+export function helperRows(helpers) {
+  return h('div.act-list', helpers.map((helper) => {
+    const row = makeRow('agent', helper);
+    updateRow(row, helper);
+    return row.el;
+  }));
+}
+
+function drawContext(context) {
+  // Under half there is nothing to think about.
+  ui.context.el.classList.toggle('hidden', !context || context.share < 0.5);
+  if (!context) return;
+  const percent = Math.round(context.share * 100);
+  const text = `Chat ${percent}% full`;
+  if (ui.context.text.textContent === text) return;
+  ui.context.text.textContent = text;
+  ui.context.bar.style.transform = `scaleX(${context.share})`;
+  ui.context.el.dataset.tip = `How much of this chat the model still has in view: ${tokens(context.used)} of ${tokens(context.window)} tokens. Before it is full, Meccha sums up the older part by itself and goes on.`;
+  ui.context.el.setAttribute('aria-label', `This chat fills ${percent} percent of what the model can keep in view. Before it is full, Meccha sums up the older part by itself.`);
+}
+
+function drawScreen(screen, control) {
+  const section = ui.sections.screen;
+  section.el.classList.toggle('hidden', !screen);
+  if (!screen) {
+    section.view = null;
+    section.list.replaceChildren();
+    return;
+  }
+  section.side.textContent = control || screen.live ? 'Now' : 'Seen last';
+  if (section.shown === screen.view && section.view) return;
+  section.shown = screen.view;
+  followView(screen.view);
+  if (!section.view) {
+    section.view = viewEl(screen.view, { follow: true });
+    section.words = h('p.act-note.selectable', { dir: 'auto' });
+    section.foot = h('div.act-foot');
+    section.list.replaceChildren(h('div.act-screen', section.view, section.words, section.foot));
+  } else section.view.update(screen.view);
+  section.words.textContent = viewWords(screen.view);
+  if (section.window !== screen.view.window || !section.foot.childElementCount) {
+    section.window = screen.view.window;
+    section.foot.replaceChildren(...[showWindowButton(screen.view, (currentChat() || {}).id)].filter(Boolean));
+  }
+}
+
+/** What draws the panel from the live session, in one string: another one is another drawing. */
+const liveSignature = (live) => (live ? JSON.stringify([live.context, live.todos, live.tasks, live.agents, live.mission]) : '');
+
 // ── Drawing ──────────────────────────────────────────────────────────────
 
 /** What the eye is on: the open row in view, else the first row in view once the list was scrolled. */
@@ -401,7 +570,8 @@ function draw(force = false) {
   const chat = currentChat();
   const messages = (chat && chat.messages) || [];
   const other = drawnChat !== chat;
-  const now = `${(chat && chat.id) || ''}${activitySignature(messages)}`;
+  const live = chat && chat.live;
+  const now = `${(chat && chat.id) || ''}${activitySignature(messages)}${liveSignature(live)}`;
   if (!force && !other && now === signature) return;
   signature = now;
 
@@ -412,27 +582,45 @@ function draw(force = false) {
     for (const s of Object.values(ui.sections)) {
       s.rows.clear();
       s.look = null;
+      s.view = null;
       s.list.replaceChildren();
     }
   }
   const a = activityOf(messages, { cwd: cwd() });
-  ui.empty.classList.toggle('hidden', !a.empty);
-  ui.summary.textContent = summaryOf(a);
-  const { files, commands, agents, sources } = ui.sections;
-  drawPlan(a.plan, a.working);
+  const tasks = tasksOf(live);
+  const helpers = helpersOf(live, a.agents);
+  const mission = missionOf(live);
+  const screen = screenOf(chat);
+  const plan = livePlan(live) || a.plan;
+  ui.empty.classList.toggle('hidden', !a.empty || !!(tasks.length || helpers.length || mission || screen || plan));
+  const { files, commands, agents, sources, background } = ui.sections;
+  ranked = !!(mission || plan) && [tasks, a.files, a.commands, helpers, a.sources].filter((l) => l.length).length > 1;
+  background.failing = tasks.some((t) => t.status === 'error');
+  agents.failing = helpers.some((g) => g.status === 'error');
+  commands.failing = a.commands.length > 0 && a.commands[a.commands.length - 1].status === 'error' && !a.working;
+  drawMission(mission);
+  drawContext(contextOf(live));
+  drawScreen(screen, controlOf(chat));
+  drawPlan(plan, a.working);
+  fill(background, tasks, () => 'task', 'commands');
   fill(files, a.files, () => 'file', 'files');
   clear(files.side);
   append(files.side, [counts(a.files.reduce((n, f) => n + f.add, 0), a.files.reduce((n, f) => n + f.del, 0))]);
   fill(commands, a.commands, () => 'command', 'commands');
-  fill(agents, a.agents, () => 'agent', 'helpers');
+  fill(agents, helpers, () => 'agent', 'helpers');
   fill(sources, a.sources, (s) => s.kind, 'sources');
+  for (const [section, list] of [[background, tasks], [agents, helpers]]) {
+    const going = list.filter(isLive).length;
+    section.side.textContent = going ? (going === 1 && list.length === 1 ? 'Running' : `${going} running`) : '';
+  }
+  for (const section of Object.values(ui.sections)) foldSection(section);
 
   if (other) ui.scroll.scrollTop = remembered().scroll;
   else if (hold && hold.el.isConnected) ui.scroll.scrollTop += hold.el.getBoundingClientRect().top - hold.top;
 
-  const live = [...a.commands, ...a.agents].some((i) => i.status === 'running');
-  if (live && !clock) clock = setInterval(tick, 1000);
-  if (!live) stopClock();
+  const counting = [...a.commands, ...helpers].some((i) => i.status === 'running');
+  if (counting && !clock) clock = setInterval(tick, 1000);
+  if (!counting) stopClock();
 }
 
 function tick() {
@@ -449,35 +637,68 @@ function drawSoon() {
   if (!timer && shown()) timer = setTimeout(draw, 120);
 }
 
+function flash(el) {
+  el.classList.remove('found');
+  void el.offsetWidth; // start the animation again
+  el.classList.add('found');
+}
+
+/** Bring a section to the top; one with nothing in it says so. */
+function showSection(id) {
+  const section = ui.sections[id];
+  draw(true);
+  if (!section || section.el.classList.contains('hidden')) {
+    toast(NOTHING[id] || 'There is nothing to show here yet.');
+    return;
+  }
+  chosen.set(id, true);
+  foldSection(section);
+  ui.scroll.scrollTop += section.el.getBoundingClientRect().top - ui.scroll.getBoundingClientRect().top;
+  section.head.focus({ preventScroll: true });
+  flash(section.head);
+}
+
+const NOTHING = {
+  mission: 'This chat has no mission. Type /mission and what should be reached to begin one.',
+  background: 'Nothing runs in the background.',
+  agents: 'No helpers have worked in this chat.',
+  plan: 'Meccha keeps no list of steps in this chat.',
+  screen: 'Meccha has not looked at the screen or a page in this chat.',
+};
+
 function showFocus(focus) {
   if (!focus) return;
+  if (focus.section) {
+    showSection(focus.section);
+    return;
+  }
   const path = focus.path ? pathInfo(String(focus.path), cwd()).key : null;
   const id = path || focus.id;
   if (!id) return;
   const chat = currentChat();
   const a = activityOf((chat && chat.messages) || [], { cwd: cwd() });
+  a.agents = helpersOf(chat && chat.live, a.agents);
   const where = ['files', 'commands', 'agents', 'sources'].find((s) => a[s].some((i) => i.id === id));
   if (!where) return;
   const section = ui.sections[where];
   const mine = remembered();
   mine.open.add(id);
   if (a[where].findIndex((i) => i.id === id) >= section.limit) mine.all.add(where);
-  folded.delete(where);
+  chosen.set(where, true);
   foldSection(section);
   draw(true);
   const row = section.rows.get(id);
   if (!row) return;
   ui.scroll.scrollTop += row.el.getBoundingClientRect().top - ui.scroll.getBoundingClientRect().top - headHeight() - 4;
   row.button.focus({ preventScroll: true });
-  row.head.classList.remove('found');
-  void row.head.offsetWidth; // start the animation again
-  row.head.classList.add('found');
+  flash(row.head);
 }
 
 // ── Opening, closing, width ──────────────────────────────────────────────
 
 let returnFocus = null;
 let changedAt = 0;
+let wide = false; // half the window, for a picture; until the panel closes or is dragged
 
 function apply({ open: want, focus } = {}) {
   changedAt = performance.now();
@@ -489,6 +710,14 @@ function apply({ open: want, focus } = {}) {
     show();
     if (open && isOverlay() && !focus) ui.close.focus({ preventScroll: true });
     if (!open && (panel.contains(document.activeElement) || document.activeElement === document.body)) giveFocusBack();
+  }
+  // Watching needs room: half the window, not more than stays readable beside it.
+  if (open && focus && focus.wide && !isOverlay()) {
+    wide = true;
+    setWidth(Math.round(Math.max(prefs().panelWidth, window.innerWidth / 2)));
+  } else if (!open && wide) {
+    wide = false;
+    setWidth(clampWidth(prefs().panelWidth));
   }
   if (open) showFocus(focus);
   cover();
@@ -512,7 +741,7 @@ function cover() {
   if (chat.inert === over) return;
   chat.inert = over;
   const at = document.activeElement;
-  if (!over || !(chat.contains(at) || $('terminal-view').contains(at) || at === document.body)) return;
+  if (!over || !(chat.contains(at) || at === document.body)) return;
   if (chat.contains(at)) returnFocus = at;
   ui.close.focus({ preventScroll: true });
 }
@@ -567,6 +796,7 @@ function installHandle() {
     if (!from) return;
     from = null;
     handle.classList.remove('dragging');
+    wide = false;
     setPref('panelWidth', width);
   };
   handle.addEventListener('pointerup', end);
@@ -582,28 +812,40 @@ function installHandle() {
 
 export function installPanel() {
   const sections = {
+    mission: makeSection('mission', 'Mission', Infinity),
+    screen: makeSection('screen', 'Screen', Infinity),
     plan: makeSection('plan', 'Plan', Infinity),
+    background: makeSection('background', 'In the background', 10),
     files: makeSection('files', 'Files', 40),
     commands: makeSection('commands', 'Commands', 10),
     agents: makeSection('agents', 'Helpers', 10),
     sources: makeSection('sources', 'Sources', 12),
   };
-  sections.plan.bar = h('span');
-  sections.plan.list.before(h('div.act-progress', { 'aria-hidden': 'true' }, sections.plan.bar));
+  for (const s of [sections.plan, sections.mission]) {
+    s.bar = h('span');
+    s.list.before(h('div.act-progress', { 'aria-hidden': 'true' }, s.bar));
+  }
+  const way = (section, id, words) => section.content.append(h('div.act-way', h('button.btn.sm.quiet', { type: 'button', onclick: () => runAction(id) }, words)));
+  way(sections.files, 'changes.show', 'Review or commit');
+  way(sections.agents, 'team.show', 'Write to one, see the team');
+  const context = { text: h('span.tnum'), bar: h('span') };
+  context.el = h('button.panel-context.hidden', { type: 'button', dataset: { tipSide: 'bottom' }, onclick: () => runAction('context.show') }, h('span.context-bar', context.bar), context.text);
   const close = () => emit('panel', { open: false });
   ui = {
     sections,
-    summary: h('span.panel-summary.truncate'),
+    context,
+    gap: h('span.act-gap'),
     close: h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Close', 'data-keys': 'mod+j', onclick: close }, icon('x')),
     handle: h('div.panel-handle', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': 'Width of the activity panel', 'aria-valuemin': MIN, 'aria-valuemax': MAX }),
     empty: h('div.panel-empty.hidden', icon('activity', 20), h('h3', 'Nothing here yet'), h('p', 'When Meccha works in this chat, you can follow its plan, the files it changes, the commands it runs and the pages it reads here.')),
   };
   ui.scroll = h('div.panel-scroll', ui.empty, Object.values(sections).map((s) => s.el));
-  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('h2', 'Activity'), ui.summary, ui.close), ui.scroll));
+  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('h2', 'Activity'), ui.gap, context.el, ui.close), ui.scroll));
   setWidth(clampWidth(prefs().panelWidth));
   installHandle();
 
-  action({ id: 'panel.toggle', title: 'Show or hide activity', group: 'View', icon: 'panel-right', keys: 'mod+j', when: () => state.view === 'chat', run: () => emit('panel', { open: !open }) });
+  action({ id: 'panel.toggle', title: 'Show or hide activity', group: 'View', icon: 'panel-right', keys: 'mod+j', run: () => emit('panel', { open: !open }) });
+  action({ id: 'panel.show', title: 'Show a part of the activity', group: 'View', hidden: true, run: (section, { wide: roomy = false } = {}) => emit('panel', { open: true, focus: { section: section === 'tasks' ? 'background' : section, wide: roomy } }) });
 
   // Links and copy buttons inside a helper's report.
   ui.scroll.addEventListener('click', (ev) => {
@@ -617,6 +859,7 @@ export function installPanel() {
   // Beside the chat Esc closes the panel from inside it; over the chat, from
   // the top bar and from nowhere too, but not from what lies above the panel.
   document.addEventListener('keydown', (ev) => {
+    if (controlOf(currentChat())) return; // Esc stops Meccha then (composer.js)
     if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || !shown() || menuIsOpen() || document.querySelector('dialog[open]')) return;
     const over = isOverlay() && !('sidebarOver' in document.documentElement.dataset);
     if (!over && !$('panel').contains(ev.target)) return;
@@ -631,7 +874,7 @@ export function installPanel() {
   window.addEventListener('resize', cover);
 
   on('panel', apply);
-  on('view', show);
+  on('live', (chatId) => chatId === (currentChat() || {}).id && drawSoon());
   on('chat', () => draw());
   on('message', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());
   on('finished', ({ chatId }) => chatId === (currentChat() || {}).id && draw());

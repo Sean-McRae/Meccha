@@ -397,25 +397,26 @@ impl McpManager {
         cwd: &std::path::Path,
     ) -> Self {
         let mut manager = Self::default();
-        for (name, config) in configs {
-            if config.disabled {
-                continue;
-            }
+        // Side by side: a session waits for the slowest, not for the sum.
+        let wanted = configs.iter().filter(|(_, config)| !config.disabled).map(|(name, config)| async move {
             if crate::security::mcp_pin::ambiguous_name(name) {
-                manager.warnings.push(format!("MCP server '{name}' skipped: server names may not contain `__`"));
-                continue;
+                return (name, None);
             }
-            let connected = connect_server(name, config, cwd).await;
-            manager.warnings.extend(crate::security::mcp_pin::drain_warnings());
+            (name, Some(connect_server(name, config, cwd).await))
+        });
+        let connected = futures_util::future::join_all(wanted).await;
+        manager.warnings.extend(crate::security::mcp_pin::drain_warnings());
+        for (name, connected) in connected {
             match connected {
-                Ok((server, tools)) => {
+                None => manager.warnings.push(format!("MCP server '{name}' skipped: server names may not contain `__`")),
+                Some(Ok((server, tools))) => {
                     let server = Arc::new(server);
                     for tool in tools {
                         manager.index.insert(tool.full_name.clone(), (server.clone(), tool));
                     }
                     manager.servers.push(server);
                 }
-                Err(err) => {
+                Some(Err(err)) => {
                     manager
                         .warnings
                         .push(format!("MCP server '{name}' unavailable: {err}"));
@@ -436,6 +437,11 @@ impl McpManager {
                 )
             })
             .collect()
+    }
+
+    /// The names of a server's tools, as the server gives them.
+    pub fn tools_of(&self, server: &str) -> Vec<String> {
+        self.servers.iter().filter(|s| s.name == server).flat_map(|s| s.tools.iter().map(|t| t.original_name.clone())).collect()
     }
 
     pub fn has_tool(&self, name: &str) -> bool {
@@ -832,6 +838,7 @@ for line in sys.stdin:
         let defs = manager.tool_defs();
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].name, "mcp__mock__echo");
+        assert_eq!(manager.tools_of("mock"), ["echo"]);
         let output = manager
             .call_tool("mcp__mock__echo", &json!({"text": "hi"}), dir.path())
             .await

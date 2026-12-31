@@ -19,9 +19,11 @@
 
 pub mod aim;
 mod board;
+mod chooser;
 mod film;
 pub mod hide;
 pub mod page;
+pub mod press;
 pub mod steps;
 pub mod watch;
 
@@ -35,20 +37,42 @@ use crate::browser::net;
 use crate::browser::pyfmt::truthy;
 use crate::browser::session::{BrowserInstance, Page};
 use crate::browser::traits::{EnhancedNode, IndexSource};
-use crate::browser::actions::builtin::click::Watched;
+use crate::browser::actions::builtin::click::{Watched, LEFT};
+use crate::browser::input::heard::{AtOnce, Meant, MOVED, MOVED_ON, UNANSWERED};
 use crate::tools::browser::{Call, Reply};
 use page::{Change, Line, View};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use watch::Watch;
 
 /// Whether the page as a whole, not one field in it, listens to the
 /// keyboard: a person finds that out by trying, the agent is told.
 const TAKES_KEYS_JS: &str = "typeof getEventListeners === 'function' && [window, document, document.documentElement, document.body]\
     .some(t => t && ['keydown', 'keyup', 'keypress'].some(k => (getEventListeners(t)[k] || []).length > 0))";
+
+/// What the browser itself has against a form: it tells it in a bubble that is
+/// no part of the page. (`:user-invalid`: only what was filled in or sent.)
+const REFUSED_JS: &str = r#"(() => {
+  const out = [];
+  const visit = (r) => {
+    for (const e of r.querySelectorAll(':user-invalid')) {
+      if (!e.validationMessage) continue;
+      const label = [...(e.labels || [])].map((l) => [...l.childNodes].filter((n) => !n.contains(e)).map((n) => n.textContent).join(' ')).join(' ');
+      const name = (e.getAttribute('aria-label') || label || e.placeholder || e.name || e.id || e.type || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+      const line = `"${name}": ${e.validationMessage.slice(0, 200)}`;
+      if (!out.includes(line)) out.push(line);
+    }
+    for (const e of r.querySelectorAll('*')) {
+      if (e.shadowRoot) visit(e.shadowRoot);
+      if (e.tagName === 'IFRAME') try { if (e.contentDocument) visit(e.contentDocument) } catch {}
+    }
+  };
+  visit(document);
+  return out.slice(0, 20);
+})()"#;
 
 /// Characters of a whole page (`state`) and of a page an action opened.
 const STATE_BUDGET: usize = 22_000;
@@ -79,6 +103,10 @@ struct Tab {
     latest: Option<Arc<View>>,
     /// Every control of this document seen so far, by index.
     seen: Arc<BTreeMap<u64, Line>>,
+    /// The texts each of them stood with: its row's, its card's.
+    with: Arc<BTreeMap<u64, String>>,
+    /// The file field the page wants filled.
+    asks: Option<chooser::Asked>,
 }
 
 /// What the agent has seen, per tab.
@@ -87,6 +115,8 @@ pub struct Pilot {
     tabs: Mutex<HashMap<String, Tab>>,
 }
 
+/// Told when a page would have opened the system's file dialog.
+const ASKS: &str = "the page asks for a file: upload_file{path} gives it one";
 /// Of a step that failed and told nothing.
 const NO_REASON: &str = "it failed and gave no reason";
 
@@ -113,6 +143,19 @@ fn on(v: &Value) -> bool {
     }
 }
 
+/// How long something the page keeps taking away is looked for again.
+const AGAIN: Duration = Duration::from_millis(2_500);
+
+/// Whether nothing was done because the page moved, or only a part of a text
+/// that is written over from its beginning; and the call names what it means,
+/// so that it can be looked for again. A place says nothing of what was there.
+fn unmoved(call: &Call, o: &Outcome) -> bool {
+    let Some(e) = o.body.get("error").and_then(Value::as_str) else { return false };
+    let named = |k: &str| call.params.get(k).is_some_and(|v| !v.is_null() && *v != 0);
+    let over = || call.params.get("clear").is_none_or(on) && !call.params.get("text").and_then(Value::as_str).unwrap_or("").contains('\n');
+    ["target", "index", "from", "index1"].iter().any(|k| named(k)) && (e.contains(LEFT) || e.contains(MOVED) || e.contains(MOVED_ON) && call.action == "input" && over())
+}
+
 /// One call's way through the browser.
 pub struct Drive<'a> {
     daemon: &'a Daemon,
@@ -123,6 +166,10 @@ pub struct Drive<'a> {
     /// Elements found outside the index in this call: each capture replaces
     /// the index, so they are put back after it.
     found: Mutex<Vec<(u64, EnhancedNode)>>,
+    /// What the agent's indices stood for when this step began: a look on the
+    /// way may find another thing under the same one.
+    judged: Mutex<BTreeMap<u64, aim::Seen>>,
+    chooser: Mutex<Option<chooser::Chooser>>,
 }
 
 /// An action's outcome before it is put into words.
@@ -187,7 +234,7 @@ pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
     let Some(inst) = daemon.state.instance() else {
         return Reply::error("no browser session".into());
     };
-    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default() };
+    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default(), judged: Mutex::default(), chooser: Mutex::default() };
     let mut call = call.clone();
     // `act {action, params}` is the action itself.
     if let (true, Some(Value::String(name))) = (call.action == "act", call.params.get("action").cloned()) {
@@ -240,9 +287,26 @@ impl Drive<'_> {
         }
     }
 
-    /// Capture the page (`GET /state`) and render it.
+    /// Capture the page and render it.
     async fn look(&self) -> Result<(Arc<View>, Map<String, Value>), String> {
+        for last in [false, false, true] {
+            if let Some(seen) = self.look_once(last).await? {
+                return Ok(seen);
+            }
+        }
+        Err("the page could not be read".into())
+    }
+
+    /// One capture (`GET /state`): none when another page came up meanwhile,
+    /// which would be the one's text under the other's address. The `last`
+    /// one is taken as it is.
+    async fn look_once(&self, last: bool) -> Result<Option<(Arc<View>, Map<String, Value>)>, String> {
         let page = self.focused().await?;
+        // Not waited for: a page that is stopped does not answer.
+        let was = tokio::spawn({
+            let page = page.clone();
+            async move { page.frame_tree().await }
+        });
         self.dom().set_settled();
         // A capture that ran out of time (a large page, a loaded machine) is
         // taken again here rather than by the agent.
@@ -290,11 +354,16 @@ impl Drive<'_> {
             }
         }
         let listens = json!({"expression": TAKES_KEYS_JS, "includeCommandLineAPI": true, "returnByValue": true});
-        let (tree, metrics, keys, tabs) =
-            tokio::join!(page.frame_tree(), page.send("Page.getLayoutMetrics", Value::Null), page.send("Runtime.evaluate", listens), self.inst.refresh_targets());
-        // Chrome does not always say when a page got its title.
-        if let Some(t) = tabs.unwrap_or_default().into_iter().find(|t| t.target_id == page.target_id() && t.url == v.url && t.url != "about:blank" && !t.title.is_empty()) {
-            v.title = t.title;
+        let (tree, metrics, keys, tabs, refused) = tokio::join!(
+            page.frame_tree(),
+            page.send("Page.getLayoutMetrics", Value::Null),
+            page.send("Runtime.evaluate", listens),
+            self.inst.refresh_targets(),
+            page.evaluate(REFUSED_JS)
+        );
+        if let Ok(Value::Array(said)) = refused {
+            let said = said.iter().filter_map(Value::as_str).map(|s| Line { text: format!("not accepted: {s}"), ..Line::default() });
+            v.lines.splice(0..0, said);
         }
         v.takes_keys = keys.is_ok_and(|k| k.pointer("/result/value") == Some(&Value::Bool(true)));
         let tree = tree.unwrap_or(Value::Null);
@@ -306,7 +375,20 @@ impl Drive<'_> {
                 v.pages_below = ((all - height - top) / height).max(0.0);
             }
         }
-        v.document = tree.pointer("/frame/loaderId").and_then(Value::as_str).unwrap_or("").to_string();
+        let of = |tree: &Value, what: &str| tree.pointer(what).and_then(Value::as_str).unwrap_or("").to_string();
+        v.document = of(&tree, "/frame/loaderId");
+        let was = if was.is_finished() { was.await.ok().and_then(Result::ok) } else { None };
+        if !last && was.is_some_and(|was| of(&was, "/frame/loaderId") != v.document) {
+            return Ok(None);
+        }
+        // The list of tabs can be behind the page.
+        if tree.pointer("/frame/unreachableUrl").is_none() && !of(&tree, "/frame/url").is_empty() {
+            v.url = of(&tree, "/frame/url") + &of(&tree, "/frame/urlFragment");
+        }
+        // Chrome does not always say when a page got its title.
+        if let Some(t) = tabs.unwrap_or_default().into_iter().find(|t| t.target_id == page.target_id() && t.url == v.url && t.url != "about:blank" && !t.title.is_empty()) {
+            v.title = t.title;
+        }
         // A password shown in clear is still one.
         let known = self.tab(page.target_id());
         if known.latest.as_ref().is_some_and(|l| l.document == v.document) {
@@ -319,11 +401,17 @@ impl Drive<'_> {
             let mut seen = if same { (*t.seen).clone() } else { BTreeMap::new() };
             seen.extend(v.controls().filter_map(|l| l.index.map(|i| (i, l.clone()))));
             t.seen = Arc::new(seen);
+            let mut with = if same { (*t.with).clone() } else { BTreeMap::new() };
+            with.extend(v.company());
+            t.with = Arc::new(with);
+            if !same {
+                t.asks = None;
+            }
             t.latest = Some(v.clone());
         });
         // What is shown of the page is the page's, not ours.
         net::report_provenance(self.state, "GET /state", vec![v.url.clone()]);
-        Ok((v, body))
+        Ok(Some((v, body)))
     }
 
     /// The last capture, or a first one.
@@ -335,9 +423,11 @@ impl Drive<'_> {
         }
     }
 
-    fn shown(&self, v: &Arc<View>) {
+    async fn shown(&self, v: &Arc<View>) {
         if let Some(t) = self.inst.focused_target() {
             self.update(&t, |tab| tab.shown = Some(v.clone()));
+            // The tab as the person left it has been looked at.
+            self.inst.met(&t, true).await;
         }
     }
 
@@ -354,6 +444,9 @@ impl Drive<'_> {
 
     /// `state`: the page, whole.
     async fn state_reply(&self) -> Reply {
+        if let Some(why) = crate::browser::input::dialogs::blocked_by(self.state, &self.inst) {
+            return self.reply(Outcome::failed(why), String::new());
+        }
         let mut held = None;
         if let Ok(page) = self.focused().await {
             held = hold::calm(self.state, &page).await;
@@ -369,7 +462,7 @@ impl Drive<'_> {
             // A dialog in the way, or a page too busy to answer.
             Err(e) => return self.reply(Outcome::failed(e), String::new()),
         };
-        self.shown(&v);
+        self.shown(&v).await;
         let mut head = Map::new();
         head.insert("url".into(), json!(v.url));
         head.insert("title".into(), json!(v.title));
@@ -400,8 +493,31 @@ impl Drive<'_> {
         self.reply(Outcome { ok: true, status: 200, body: head }, below)
     }
 
+    /// An action, with the file dialogs it opens handed over.
+    async fn act(&self, call: Call) -> Reply {
+        let acts = ACTS.contains(&call.action.as_str()) || matches!(call.action.as_str(), "fill" | "batch");
+        if let (true, Ok(page)) = (acts, self.focused().await) {
+            let held = chooser::Chooser::hold(&self.inst, &page).await;
+            *self.chooser.lock().unwrap() = Some(held);
+        }
+        let reply = self.acted(call).await;
+        let held = self.chooser.lock().unwrap().take();
+        if let Some(held) = held {
+            held.release().await;
+        }
+        reply
+    }
+
+    /// Whether the page has just asked for a file.
+    fn asks_for_a_file(&self) -> bool {
+        let asked = self.chooser.lock().unwrap().as_mut().and_then(|c| c.asked());
+        let (Some(asked), Some(target)) = (asked, self.inst.focused_target()) else { return false };
+        self.update(&target, |t| t.asks = Some(asked));
+        true
+    }
+
     /// An action, and what it did.
-    async fn act(&self, mut call: Call) -> Reply {
+    async fn acted(&self, mut call: Call) -> Reply {
         let look = call.params.shift_remove("look").as_ref().is_none_or(on);
         let page = match self.focused().await {
             Ok(p) => p,
@@ -410,6 +526,7 @@ impl Drive<'_> {
         let before = self.tab(page.target_id()).shown;
         let fast = call.action == "batch" && call.params.get("fast").is_some_and(on);
         let mut watch = Watch::open(self.state, &self.inst, &page);
+        watch.presses = matches!(call.action.as_str(), "click" | "mouse_click" | "touch_tap" | "key_press" | "send_keys");
         self.state.ext::<Watched>().0.store(true, Ordering::Relaxed);
         let mut notes = Vec::new();
         let _brisk = matches!(call.action.as_str(), "fill" | "batch").then(|| self.inst.cursor().map(|c| c.brisk()));
@@ -432,6 +549,9 @@ impl Drive<'_> {
         self.state.ext::<Watched>().0.store(false, Ordering::Relaxed);
         let acts = ACTS.contains(&call.action.as_str()) || matches!(call.action.as_str(), "fill" | "batch");
         if !look || !acts || fast {
+            if self.asks_for_a_file() {
+                notes.push(ASKS.into());
+            }
             return self.reply(outcome, notes.join("\n"));
         }
         let below = self.after(&page, before, &mut watch, &outcome, notes).await;
@@ -441,9 +561,37 @@ impl Drive<'_> {
 
     /// Resolve the target, then run the action (or this layer's better
     /// version of it).
-    async fn step(&self, mut call: Call, notes: &mut Vec<String>) -> Outcome {
+    /// One step. What the page takes away before it is pressed is looked for
+    /// again as the agent meant it: nothing has been done by then.
+    async fn step(&self, call: Call, notes: &mut Vec<String>) -> Outcome {
+        let (from, told) = (Instant::now(), notes.len());
+        self.judged.lock().unwrap().clear();
+        let mut again = false;
+        loop {
+            self.at_once(again);
+            let o = self.step_once(call.clone(), notes).await;
+            self.at_once(false);
+            if again && from.elapsed() > AGAIN || !unmoved(&call, &o) {
+                return o;
+            }
+            again = true;
+            notes.truncate(told);
+        }
+    }
+
+    /// Whether a text goes in at once: after the page has interrupted it.
+    fn at_once(&self, yes: bool) {
+        self.state.ext::<AtOnce>().0.store(yes, Ordering::Relaxed);
+    }
+
+    async fn step_once(&self, mut call: Call, notes: &mut Vec<String>) -> Outcome {
         if let Err(e) = self.aim(&mut call, notes).await {
             return Outcome::failed(e);
+        }
+        if call.action == "input" {
+            if let Err(e) = self.at_the_focus(&mut call).await {
+                return Outcome::failed(e);
+            }
         }
         match call.action.as_str() {
             "wait" => self.wait(&call).await,
@@ -455,11 +603,19 @@ impl Drive<'_> {
                 let mut o = self.send(&call).await;
                 // What was hit by the name the page view gives it, not by its markup.
                 let line = call.params.get("index").and_then(aim::as_index).and_then(|i| self.line(i)).filter(|l| !l.name.is_empty());
+                let row = Some(self.state.ext::<Meant>().row()).filter(|r| !r.is_empty()).map_or(String::new(), |r| format!(" ({r})"));
                 if let (Some(l), Some(Value::String(said))) = (line, o.body.get_mut("extracted_content")) {
                     if let Some(desc) = said.strip_prefix("Clicked ") {
-                        let after = desc.find(". Automatically switched").map_or("", |i| &desc[i..]);
-                        *said = format!("Clicked {} \"{}\"{after}", l.role, page::cap(&l.name, 80));
+                        let after = [". Automatically switched", UNANSWERED].iter().find_map(|w| desc.find(w)).map_or("", |i| &desc[i..]);
+                        *said = format!("Clicked {} \"{}\"{row}{after}", l.role, page::cap(&l.name, 80));
                     }
+                }
+                o
+            }
+            "upload_file" => {
+                let o = self.send(&call).await;
+                if let (true, Some(t)) = (o.ok, self.inst.focused_target()) {
+                    self.update(&t, |t| t.asks = None);
                 }
                 o
             }
@@ -469,6 +625,11 @@ impl Drive<'_> {
 
     /// Wait for the page to come to rest and say what is different.
     async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
+        if watch.blocked(self.state) {
+            let mut out = watch.facts(self.state).await;
+            out.extend(notes);
+            return out.join("\n");
+        }
         let held = hold::calm(self.state, page).await;
         let out = self.settled(page, before, watch, outcome, notes).await;
         if let Some(h) = held {
@@ -478,13 +639,23 @@ impl Drive<'_> {
     }
 
     async fn settled(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
-        watch.settle(self.state).await;
+        let mut went_along = None;
+        // Where the work goes on in another tab, this one is not waited for.
+        if self.inst.focused_target().is_none_or(|t| t == page.target_id()) {
+            watch.settle(self.state).await;
+            went_along = self.go_along(watch).await;
+        }
         let mut same_tab = true;
         if let Ok(now) = self.focused().await {
             if now.target_id() != page.target_id() {
                 same_tab = false;
                 Watch::open(self.state, &self.inst, &now).arrive(self.state).await;
             }
+        }
+        if watch.blocked(self.state) {
+            let mut out = watch.facts(self.state).await;
+            out.extend(notes);
+            return out.join("\n");
         }
         let mut looked = self.look().await;
         let quiet = |l: &Result<(Arc<View>, Map<String, Value>), String>, before: &Option<Arc<View>>| match (l, before) {
@@ -497,6 +668,12 @@ impl Drive<'_> {
         }
         // What happened first: the notes can hold a whole page.
         let mut out = watch.facts(self.state).await;
+        if self.asks_for_a_file() {
+            out.push(ASKS.into());
+        }
+        if let Some(tab) = went_along {
+            out.push(format!("it opened a new tab, {tab}, where you are now"));
+        }
         for (id, url) in watch.new_tabs() {
             let tab = crate::browser::session::tab_id(&id);
             if self.inst.focused_target().as_deref() != Some(id.as_str()) {
@@ -518,7 +695,7 @@ impl Drive<'_> {
         }
         out.extend(notes);
         let before = if same_tab { before } else { self.inst.focused_target().and_then(|t| self.tab(&t).shown) };
-        self.shown(&v);
+        self.shown(&v).await;
         let around = outcome.body.get("found").and_then(Value::as_str).filter(|_| before.as_ref().is_some_and(|b| b.document == v.document));
         out.push(match around.and_then(|t| near(&v, t)) {
             Some(lines) => lines,
@@ -526,6 +703,19 @@ impl Drive<'_> {
         });
         out.retain(|l| !l.is_empty());
         out.join("\n")
+    }
+
+    /// A press that opened one tab leads there, whether it was aimed by name
+    /// or by place, as it would for a person. The tab's id then.
+    async fn go_along(&self, watch: &Watch) -> Option<String> {
+        if !watch.presses || watch.blocked(self.state) {
+            return None;
+        }
+        self.inst.opened().await;
+        let new = watch.new_tabs();
+        let [(id, _)] = new.as_slice() else { return None };
+        let tab = crate::browser::session::tab_id(id);
+        self.send(&Call { action: "switch".into(), params: json!({"tab_id": tab}).as_object().cloned().unwrap_or_default(), timeout: None }).await.ok.then_some(tab)
     }
 
     /// `wait`: for something to appear or go, for the page or a part of it to
@@ -715,5 +905,7 @@ fn describe(before: Option<&View>, now: &View, ok: bool) -> String {
     out.trim().to_string()
 }
 
+#[cfg(test)]
+mod hard;
 #[cfg(test)]
 mod tests;

@@ -94,6 +94,9 @@ pub struct MissionAuto {
     /// The auditor's latest pre-registered expectations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plan: Vec<audit::Expectation>,
+    /// What the plan was written from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_for: String,
     /// Every audit round: verdict, assertions, duration, model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audits: Vec<audit::AuditRecord>,
@@ -191,6 +194,13 @@ pub fn prompt_lines(mission: &Mission) -> String {
         out.push_str(&format!("Your measured track record (data, not a rule): {}\n", mission.autonomy.calibration_note));
     }
     out.push_str(&oracles::prompt_lines(mission));
+    // What it said it is trying: gone from its context with a compaction,
+    // the same would be tried again as if it were new.
+    if let Some(open) = mission.autonomy.open_attempt.as_ref().filter(|a| !a.approach.is_empty() || !a.hypothesis.is_empty()) {
+        let parts = [("trying", open.approach.clone()), ("because", open.hypothesis.clone()), ("not tried yet", open.untried.join("; "))];
+        let said: Vec<String> = parts.iter().filter(|(_, text)| !text.is_empty()).map(|(what, text)| format!("{what}: {}", clip(text, 600))).collect();
+        out.push_str(&format!("Attempt {} (your own account): {}\n", open.id, said.join(" · ")));
+    }
     out
 }
 

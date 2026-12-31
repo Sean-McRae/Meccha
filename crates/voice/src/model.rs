@@ -49,6 +49,7 @@ pub struct SpeechModel {
     pub aligner: Aligner,
     longest_text: usize,
     listening: RunOptions,
+    hurrying: RunOptions,
     writing: RunOptions,
 }
 
@@ -200,6 +201,7 @@ impl SpeechModel {
             last_state: id("/Slice_1_output_0")?,
             longest_text: config.max_sequence_length,
             listening: threads((cores / 3).clamp(1, 8)),
+            hurrying: threads((cores / 2).clamp(1, 8)),
             writing: threads((cores / 3).clamp(1, 2)),
             encoder,
             decoder,
@@ -210,7 +212,9 @@ impl SpeechModel {
 
     /// Listens to one clip (16 kHz, at most [`LONGEST`]); `None` when it is
     /// too short to hold speech.
-    pub fn hear(&self, sound: &[f32]) -> Result<Option<Heard>, Error> {
+    /// `hurry`: somebody reads along, and each word counts more than what
+    /// else this machine does.
+    pub fn hear(&self, sound: &[f32], hurry: bool) -> Result<Option<Heard>, Error> {
         if sound.len() < SHORTEST {
             return Ok(None);
         }
@@ -219,7 +223,8 @@ impl SpeechModel {
         let features = NdTensor::from_data([1, BANDS, frames], features);
         let features = features.permuted([0, 2, 1]).to_tensor();
         let inputs = vec![(self.encoder_in, ValueOrView::from(features.view()))];
-        let mut out = self.encoder.run(inputs, &self.encoder_out, Some(self.listening.clone()))?.into_iter();
+        let threads = if hurry { &self.hurrying } else { &self.listening };
+        let mut out = self.encoder.run(inputs, &self.encoder_out, Some(threads.clone()))?.into_iter();
         let mut next = || out.next().ok_or("the encoder returned too little");
         Ok(Some(Heard { sound: next()?.try_into()?, evidence: next()?.try_into()?, seconds: frames as f32 / 100.0 }))
     }

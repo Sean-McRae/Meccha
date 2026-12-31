@@ -55,6 +55,59 @@ const FIRST_PAUSE: Duration = if cfg!(test) { Duration::from_millis(20) } else {
 fn pause_after(more: usize) -> Duration {
     FIRST_PAUSE * (1 << more.min(5))
 }
+
+/// The audits of one turn, judged by what they find: whether the gaps get
+/// fewer, not how many audits there were.
+#[derive(Debug, Default)]
+pub(super) struct Audits {
+    pub round: usize,
+    /// Audits in a row that found no fewer gaps than one before them.
+    pub still: usize,
+    /// What the last one found, and the fewest any did.
+    pub last: Option<usize>,
+    fewest: Option<usize>,
+}
+
+impl Audits {
+    /// Take in what an audit found; whether that is fewer than ever before.
+    pub fn fewer(&mut self, gaps: usize) -> bool {
+        self.last = Some(gaps);
+        let fewer = self.fewest.is_some_and(|n| gaps < n);
+        self.fewest = Some(self.fewest.map_or(gaps, |n| n.min(gaps)));
+        self.still = if fewer { 0 } else { self.still + 1 };
+        fewer
+    }
+
+    /// Another way begins: the next audit says whether it gets further.
+    pub fn another_way(&mut self, rounds: usize) {
+        self.still = rounds.saturating_sub(1);
+    }
+}
+
+/// The first pause of a mission whose model gives no answer; each further
+/// one in a row is twice as long, up to about half an hour.
+const NO_ANSWER_PAUSE: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(30) };
+
+/// Whether a request that failed for good may still go through later: a key
+/// that is renewed, a model that is loaded again, a server that is mended.
+/// One the server cannot read is the same the next time, and tries the
+/// person has limited end where they said.
+pub(super) fn may_pass(err: &anyhow::Error, limited: bool) -> bool {
+    use crate::provider::{ProviderError, RetryClass};
+    err.downcast_ref::<ProviderError>().is_some_and(|e| match (e, e.retry_class()) {
+        (ProviderError::Http { status: 400 | 413 | 422, .. }, _) | (_, RetryClass::Overflow) => false,
+        (_, RetryClass::Transient) => !limited,
+        _ => true,
+    })
+}
+
+/// The server read the request and will not have it: the same one is refused
+/// again.
+pub(super) fn is_refused(err: &anyhow::Error) -> bool {
+    use crate::provider::ProviderError;
+    matches!(err.downcast_ref::<ProviderError>(), Some(ProviderError::Http { status: 400 | 413 | 422, .. }))
+}
+
 /// The same failure this often in a row, with nothing new between, is
 /// standing still even where the agent never stops by itself.
 pub(super) const STANDING: u64 = 12;
@@ -220,6 +273,22 @@ impl Agent {
         self.interactive && !self.state.daemon.in_daemon()
     }
 
+    /// The model gives no answer, for the time being. A mission somebody can
+    /// stop pauses, says so, and tries again less and less often, or as soon
+    /// as the person writes or changes the model; `true` when it goes on.
+    pub(super) async fn outlast(&self, tx: &Option<UnboundedSender<AgentEvent>>, before: &mut usize, why: &str) -> bool {
+        let live = self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+        if !live || self.depth > 0 || !self.goes_on() || self.state.clock.work_left().is_some_and(|left| left.is_zero()) {
+            return false;
+        }
+        let pause = NO_ANSWER_PAUSE * (1 << (*before).min(6));
+        *before += 1;
+        self.emit_tx(tx, AgentEvent::Notice(format!("{why} · the mission is kept and tries again in {} · write or change the /model to go on sooner, esc stops", crate::mission::short_duration(pause.as_secs() as i64))));
+        let _ = self.persist_harness_state();
+        self.wait_for_deadline(pause).await;
+        true
+    }
+
     /// The work stands still: close the attempt, keep the best version, and
     /// give the message that begins another one, or after [`FRESH_STARTS`]
     /// of them, where the run is to end by itself, the one that hands over.
@@ -228,10 +297,11 @@ impl Agent {
     /// budget is used up.
     pub(super) async fn try_afresh(&self, tx: &Option<UnboundedSender<AgentEvent>>, final_text: &str) -> Option<String> {
         let k = self.knobs().attempt_summaries;
+        self.state.calls.begin_again(&self.session_id);
         let (proven, tests, best, begun, next) = {
             let guard = self.state.mission.lock().unwrap();
             let a = &guard.as_ref()?.autonomy;
-            (guard.as_ref()?.done_criteria(), guard.as_ref()?.measured.best_passed.values().sum::<u64>(), a.best.clone(), a.fresh_starts, format!("best-A{}", a.attempts.len() + 1))
+            (guard.as_ref()?.done_criteria(), guard.as_ref()?.measured.best_passed.values().sum::<u64>(), a.best.clone(), a.fresh_starts, format!("best-{}", attempts::next_id(&a.attempts)))
         };
         let further = best.as_ref().is_some_and(|b| proven > b.proven || tests > b.tests);
         let kept = if best.is_none() || further {
@@ -280,6 +350,9 @@ impl Agent {
     pub(super) fn stalled_note(&self, open: &[String]) -> String {
         let mut out = harness::finish_with_open_note(open);
         if let Some(m) = self.state.mission.lock().unwrap().as_ref() {
+            if let Some(last) = m.autonomy.audits.last().filter(|a| !a.missing.is_empty()) {
+                out.push_str(&format!("Not confirmed by an independent audit; the last one found missing:\n- {}\n", last.missing.join("\n- ")));
+            }
             let tried = attempts::ground_lines(m, self.knobs().attempt_summaries);
             if !tried.is_empty() {
                 out.push_str(&format!("What was tried:\n- {}\n", tried.join("\n- ")));
@@ -509,12 +582,12 @@ impl Agent {
     /// The gate's wrap-up when the working budget is spent (or the user
     /// tightened): with a reserve kept, the audit still runs once so the
     /// report says what is actually verified.
-    pub(super) async fn wrap_up(&self, tx: &Option<UnboundedSender<AgentEvent>>, final_text: &str, why: &str, audits: &mut usize) -> MissionGateAction {
+    pub(super) async fn wrap_up(&self, tx: &Option<UnboundedSender<AgentEvent>>, final_text: &str, why: &str, audits: &mut Audits) -> MissionGateAction {
         let state = self.harness_state();
         let Some(mission) = state.mission.as_ref() else { return MissionGateAction::Finish };
         let reserve_left = mission.autonomy.reserve_secs > 0 && !crate::mission::over_budget(mission);
-        let (report, inputs) = if reserve_left && *audits == 0 {
-            *audits += 1;
+        let (report, inputs) = if reserve_left && audits.round == 0 {
+            audits.round += 1;
             let mut inputs = self.gather_audit_inputs(tx).await;
             self.emit_tx(tx, AgentEvent::Notice("Wrapping up · the reserved time goes to the independent audit".to_string()));
             let started = Instant::now();
@@ -523,9 +596,13 @@ impl Agent {
                     let (gaps, assertions, omitted) = audit::report_gaps(&report, &inputs);
                     let current = self.harness_state().mission.unwrap_or_else(|| mission.clone());
                     let auditor = verdict_label(&harness::parse_audit_verdict(&report));
-                    let all_gaps = gaps.len() + inputs.gaps(&current).len();
-                    let verdict = if auditor == "met" && all_gaps > 0 { "not_met" } else { auditor };
-                    self.record_audit(1, started, &model, auditor, verdict, all_gaps, assertions, omitted);
+                    let mut all_gaps = inputs.gaps(&current);
+                    all_gaps.extend(gaps);
+                    if auditor == "not_met" {
+                        all_gaps.extend(audit::named_gaps(&report));
+                    }
+                    let verdict = if auditor == "met" && !all_gaps.is_empty() { "not_met" } else { auditor };
+                    self.record_audit(1, started, &model, auditor, verdict, &all_gaps, assertions, omitted);
                     Some(report)
                 }
                 None => None,
@@ -597,18 +674,24 @@ impl Agent {
         let model = audit::choose_model(&self.runtime.loaded.settings.autonomy.audit_models, &self.model, round);
         if knobs.preregister {
             let state = self.harness_state();
+            let asked = audit::plan_prompt(&state, &inputs.rubric);
+            let from = crate::evidence::sha256_hex(asked.as_bytes());
+            // The same is asked of every audit, so that two can be compared.
+            inputs.plan = state.mission.as_ref().filter(|m| m.autonomy.plan_for == from).map(|m| m.autonomy.plan.clone()).unwrap_or_default();
             let request = ChatRequest {
                 model: model.clone().unwrap_or_else(|| self.model.clone()),
                 system: audit::PLAN_SYSTEM.to_string(),
-                messages: vec![Message::user_text(audit::plan_prompt(&state, &inputs.rubric))],
+                messages: vec![Message::user_text(asked)],
                 tools: vec![],
                 max_tokens: self.runtime.max_tokens.min(2_000),
                 temperature: None,
             };
-            if let Ok(reply) = self.runtime.provider.complete(&request).await {
+            if !inputs.plan.is_empty() {
+                // Written before.
+            } else if let Ok(reply) = self.runtime.provider.complete(&request).await {
                 let plan = audit::parse_plan(&reply.text());
                 if let Some(m) = self.state.mission.lock().unwrap().as_mut() {
-                    m.autonomy.plan = plan.clone();
+                    (m.autonomy.plan, m.autonomy.plan_for) = (plan.clone(), from);
                 }
                 inputs.plan = plan;
             }
@@ -622,9 +705,14 @@ impl Agent {
 
     /// Keep the audit round in the ledger.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_audit(&self, round: usize, started: Instant, model: &str, auditor: &str, verdict: &str, gaps: usize, assertions: Vec<audit::AuditAssertion>, omitted: Vec<String>) {
+    pub(super) fn record_audit(&self, round: usize, started: Instant, model: &str, auditor: &str, verdict: &str, gaps: &[String], assertions: Vec<audit::AuditAssertion>, omitted: Vec<String>) {
         if let Some(m) = self.state.mission.lock().unwrap().as_mut() {
             let claimed = m.criteria.iter().filter(|c| c.status == "done").map(|c| c.id.clone()).collect();
+            // The words of the last one only: what an earlier one missed is
+            // done, or it is in the last one too.
+            for earlier in &mut m.autonomy.audits {
+                earlier.missing.clear();
+            }
             m.autonomy.audits.push(audit::AuditRecord {
                 round,
                 at: auto::now_iso(),
@@ -633,7 +721,8 @@ impl Agent {
                 verdict: verdict.to_string(),
                 auditor_verdict: auditor.to_string(),
                 claimed,
-                gaps,
+                gaps: gaps.len(),
+                missing: gaps.iter().map(|g| crate::autonomy::clip(g, 400)).collect(),
                 assertions,
                 omitted,
             });

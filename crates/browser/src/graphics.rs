@@ -311,7 +311,7 @@ async fn draws(chrome: &Path, way: Way) -> Option<bool> {
     let mut args: Vec<String> = ["--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--no-first-run", "--ignore-gpu-blocklist"].iter().chain(way.args()).map(|a| a.to_string()).collect();
     args.push(format!("--user-data-dir={}", profile.path.display()));
     let mut good = None;
-    if let Ok(mut spawned) = launch::spawn_chrome(chrome, &args, way) {
+    if let Ok(mut spawned) = launch::spawn_chrome(chrome, &args, way, None) {
         launch::register_spawned(spawned.pid, Some(profile.path.clone()));
         let cdp = CdpClient::connect_with_timeout(spawned.from_chrome, spawned.to_chrome, TRY);
         good = tokio::time::timeout(TRY, dot(&cdp)).await.ok().map(|v| v.is_some_and(|v| v["dot"] == json!([255, 0, 255, 255]) && is_card(v["by"].as_str().unwrap_or(""))));

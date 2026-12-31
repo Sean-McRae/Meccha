@@ -46,6 +46,7 @@ enum What {
     Sandbox,
     Review,
     Security,
+    Logins,
     Theme,
     Motion,
     ScreenReader,
@@ -60,7 +61,11 @@ enum What {
     Methods,
     Recheck,
     Memory,
+    OwnCursor,
+    SharedMouse,
 }
+
+pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[("set <setting> <value>", "Change one setting, by its name")];
 
 const ON_OFF: &[Opt] = &[Opt("true", "on", ""), Opt("false", "off", "")];
 const OFF_ON: &[Opt] = &[Opt("false", "off", ""), Opt("true", "on", "")];
@@ -95,9 +100,9 @@ const SETTINGS: &[Setting] = &[
         saved: Saved::Settings(&["missions", "questionDeadlineSecs"]),
         options: &[Opt("300", "wait 5 minutes", ""), Opt("900", "wait 15 minutes", ""), Opt("3600", "wait an hour", ""), Opt("0", "do not wait", "Decided at once, and you can overrule it"), Opt("60", "wait a minute", "")],
         opens: None,
-        about: "How long a mission's question waits for you before advisers decide it",
+        about: "How long a mission's question waits for you before Meccha decides it",
     },
-    Setting { section: "Work", label: "Advisers", what: What::Advisers, saved: Saved::Settings(&["missions", "collectiveSize"]), options: &[Opt("3", "3", ""), Opt("4", "4", ""), Opt("5", "5", "")], opens: None, about: "How many decide a question that you did not answer in time" },
+    Setting { section: "Work", label: "Advisers", what: What::Advisers, saved: Saved::Settings(&["missions", "collectiveSize"]), options: &[Opt("3", "3", ""), Opt("4", "4", ""), Opt("5", "5", "")], opens: None, about: "How many independent advisers Meccha hears before it decides a question you did not answer in time" },
     Setting {
         section: "Safety",
         label: "Permissions",
@@ -118,6 +123,25 @@ const SETTINGS: &[Setting] = &[
         about: "",
     },
     Setting { section: "Safety", label: "Trust and secrets", what: What::Security, saved: Saved::ByCommand, options: &[], opens: Some(("/security", false)), about: "Whether this folder's own settings count, which hosts may be reached, known secrets" },
+    Setting {
+        section: "Safety",
+        label: "Browser sign-ins",
+        what: What::Logins,
+        saved: Saved::Config(&["browser", "keep_logins"]),
+        options: &[Opt("true", "keep", "Sites know you again next time; only you can read them"), Opt("false", "keep none", "The browser forgets every sign-in when it closes")],
+        opens: Some(("/browser", true)),
+        about: "",
+    },
+    Setting { section: "Computer", label: "Own cursor", what: What::OwnCursor, saved: Saved::Config(&["computer", "own_cursor"]), options: ON_OFF, opens: None, about: "Show where Meccha points and clicks on the desktop" },
+    Setting {
+        section: "Computer",
+        label: "Shared mouse",
+        what: What::SharedMouse,
+        saved: Saved::Config(&["computer", "shared_mouse"]),
+        options: &[Opt("\"ask\"", "ask me", ""), Opt("\"idle\"", "when I am idle", "In a pause of yours, for a moment"), Opt("\"never\"", "never", "Meccha says what it could not do")],
+        opens: None,
+        about: "Use my mouse and keyboard when a program listens to nothing else",
+    },
     Setting { section: "Look", label: "Theme", what: What::Theme, saved: Saved::ByCommand, options: &[], opens: Some(("/appearance", true)), about: "Colours, light or dark, and the background, with a live preview" },
     Setting {
         section: "Look",
@@ -146,10 +170,10 @@ const SETTINGS: &[Setting] = &[
         saved: Saved::Settings(&["notify", "when"]),
         options: &[Opt("\"away\"", "when I am away", ""), Opt("\"always\"", "always", ""), Opt("\"never\"", "never", "")],
         opens: Some(("/notify", false)),
-        about: "When something needs you or is done, through this terminal",
+        about: "Tell you when something needs you or is done",
     },
     Setting { section: "Notices", label: "On the desktop too", what: What::Desktop, saved: Saved::Settings(&["notify", "desktop"]), options: OFF_ON, opens: None, about: "Also as a notification of your system" },
-    Setting { section: "Notices", label: "Window title", what: What::Title, saved: Saved::Settings(&["terminal", "title"]), options: ON_OFF, opens: None, about: "Show in the title of this window what Meccha is doing" },
+    Setting { section: "Notices", label: "Window title", what: What::Title, saved: Saved::Settings(&["terminal", "title"]), options: ON_OFF, opens: None, about: "Show in the title of the terminal's window what Meccha is doing" },
     Setting { section: "Memory", label: "Keep what worked", what: What::Methods, saved: Saved::Settings(&["memory", "keepMethods"]), options: ON_OFF, opens: None, about: "When a check proves a result, note the steps for similar work, on this machine only" },
     Setting { section: "Memory", label: "Recheck notes", what: What::Recheck, saved: Saved::Settings(&["memory", "verifyWhenIdle"]), options: ON_OFF, opens: None, about: "While idle in the background, check notes that became doubtful" },
     Setting { section: "Memory", label: "Memory", what: What::Memory, saved: Saved::ByCommand, options: &[], opens: Some(("/memory", true)), about: "What Meccha remembers: read it, change it, forget it" },
@@ -184,7 +208,7 @@ fn at<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(root, |v, key| v.get(key)).filter(|v| !v.is_null())
 }
 
-fn read_json(path: &Path) -> Value {
+pub(super) fn read_json(path: &Path) -> Value {
     std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null)
 }
 
@@ -243,6 +267,7 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Review => json!(agent.runtime.auto_verify),
         What::LookFirst => json!(agent.runtime.app_config.look_first.unwrap_or(true)),
         What::Agents => crate::swarm::limit().to_value(),
+        What::Logins => json!(crate::browser::kept::logins_kept_in().is_some()),
         What::Questions => json!(settings.missions.deadline_secs(false)),
         What::Advisers => json!(settings.missions.collective()),
         What::Motion if crate::motion::is_default() => Value::Null,
@@ -254,6 +279,8 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Title => json!(settings.terminal.title.unwrap_or(true)),
         What::Methods => json!(settings.memory.limits().keep_methods),
         What::Recheck => json!(settings.memory.limits().verify_when_idle),
+        What::OwnCursor => json!(crate::tools::computer::own_cursor(&agent.runtime.app_config)),
+        What::SharedMouse => json!(crate::tools::computer::shared_mouse(&agent.runtime.app_config)),
         // Fixed when the session starts: what is saved is what comes.
         What::Effort => files.decided(setting.saved).map(|(v, _)| v).unwrap_or(Value::Null),
         _ => Value::Null,
@@ -304,6 +331,12 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
             crate::motion::settings_changed();
             return None;
         }
+        What::Logins => {
+            // One that is open goes on as it was opened.
+            let keep = value.as_bool().unwrap_or(true);
+            crate::browser::kept::keep_logins_in(keep.then(crate::tools::browser::logins_dir));
+            return Some("Counts from the next browser that opens".to_string());
+        }
         _ => {}
     }
     let runtime = commands::runtime_mut(agent);
@@ -312,6 +345,10 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Sandbox => settings.sandbox.mode = text(),
         What::Review => runtime.auto_verify = value.as_bool().unwrap_or(true),
         What::LookFirst => runtime.app_config.look_first = value.as_bool(),
+        What::OwnCursor | What::SharedMouse => {
+            let key = if what == What::OwnCursor { "own_cursor" } else { "shared_mouse" };
+            let _ = crate::config::set_json_key(runtime.app_config.computer.get_or_insert(Value::Null), &[key], Some(value.clone()));
+        }
         What::Questions => settings.missions.question_deadline_secs = value.as_u64(),
         What::Advisers => settings.missions.collective_size = value.as_u64().map(|n| n as usize),
         What::Notify => settings.notify.when = text(),
@@ -445,6 +482,7 @@ impl<'a> ConfigPage<'a> {
         found.iter().find(|s| s.what == self.at).or(found.first()).copied()
     }
 
+    /// Take the value `by` places from the one in use.
     fn change(&mut self, by: isize) {
         let Some(setting) = self.current() else { return };
         self.at = setting.what;
@@ -454,13 +492,17 @@ impl<'a> ConfigPage<'a> {
         }
         let count = setting.options.len() as isize;
         let value = now(self.agent, setting, &self.files);
-        let before = row(self.agent, setting, &self.files).value;
         let to = match setting.options.iter().position(|o| parsed(o.0) == value) {
             Some(here) => (here as isize + by).rem_euclid(count),
             // A value of the user's own: the default is next.
             None => 0,
         };
-        let value = parsed(setting.options[to as usize].0);
+        self.put(setting, &setting.options[to as usize]);
+    }
+
+    fn put(&mut self, setting: &'static Setting, option: &'static Opt) {
+        let before = row(self.agent, setting, &self.files).value;
+        let value = parsed(option.0);
         if let Err(err) = save(self.agent, setting, &value, &self.files) {
             self.notice = format!("Not saved: {err:#}");
             return;
@@ -480,8 +522,7 @@ impl<'a> ConfigPage<'a> {
         } else if now(self.agent, setting, &self.files) != used {
             self.notice = "Saved, but how this session was started decides until the next one".to_string();
         }
-        let label = setting.options[to as usize].1.to_string();
-        note_change(&mut self.changed, setting.label, before, label);
+        note_change(&mut self.changed, setting.label, before, option.1.to_string());
     }
 
     /// Where the selected setting is kept.
@@ -631,9 +672,73 @@ impl Page for ConfigPage<'_> {
     }
 }
 
+/// A name as one word of a command line: `Look first` is `look-first`.
+fn one_word(name: &str) -> String {
+    name.to_lowercase().split_whitespace().collect::<Vec<_>>().join("-")
+}
+
+/// `/config set <setting> <value>`.
+fn set_config(agent: &mut Agent, words: &str, color: bool) {
+    let (name, value) = words.split_once(char::is_whitespace).unwrap_or((words, ""));
+    let value = one_word(value);
+    let Some(setting) = SETTINGS.iter().find(|s| one_word(s.label) == name.to_lowercase()) else {
+        return out_err(&format!("There is no setting {name} · /config lists them"), color);
+    };
+    let Some(option) = setting.options.iter().find(|o| one_word(o.1) == value || o.0.trim_matches('"').eq_ignore_ascii_case(&value)) else {
+        let values: Vec<String> = setting.options.iter().map(|o| one_word(o.1)).collect();
+        let opens = setting.opens.map(|(command, _)| format!("{command} changes it"));
+        let how = if values.is_empty() { opens.unwrap_or_default() } else { format!("one of {}", values.join(", ")) };
+        return out_usage(&format!("/config set {} <value> · {how}", one_word(setting.label)), color);
+    };
+    let mut page = ConfigPage::new(agent, setting.what, "", color);
+    page.put(setting, option);
+    let (notice, changed) = (std::mem::take(&mut page.notice), !page.changed.is_empty());
+    if notice.starts_with("Not saved") {
+        return out_err(&notice, color);
+    }
+    out_ok(&format!("{}: {}{}", setting.label, option.1, if changed { "" } else { " · as it was" }), color);
+    if !notice.is_empty() {
+        out_note(&notice, color);
+    }
+}
+
+/// The page in a live session.
+fn say_config(page: &ConfigPage) {
+    use crate::live::page as md;
+    let rows: Vec<Row> = page.found().iter().map(|s| row(page.agent, s, &page.files)).collect();
+    if rows.is_empty() {
+        return md::note(&format!("No setting has the words {} · /config lists all", page.query));
+    }
+    md::heading("Config", &format!("Yours are saved in {}. /config set <setting> <value> changes one.", theme::short_path(&crate::config::config_file())));
+    let mut sections: Vec<&str> = rows.iter().map(|r| r.setting.section).collect();
+    sections.dedup();
+    for section in sections {
+        md::say(&format!("### {section}"));
+        let cells = |r: &Row| vec![r.setting.label.to_string(), r.value.clone(), r.source.map(Source::word).unwrap_or("").to_string(), r.about.clone()];
+        md::table(&["Setting", "Value", "From", "What it does"], &rows.iter().filter(|r| r.setting.section == section).map(cells).collect::<Vec<_>>());
+    }
+    let settings = rows.iter().map(|r| {
+        let s = r.setting;
+        let mut actions: Vec<Value> = s.options.iter().map(|o| md::action(o.1, format!("/config set {} {}", one_word(s.label), one_word(o.1)))).collect();
+        if let Some((command, _)) = s.opens {
+            actions.push(md::action("More", if command == "/voice" { "/voice settings" } else { command }));
+        }
+        json!({"name": one_word(s.label), "label": s.label, "section": s.section, "value": r.value, "from": r.source.map(Source::word), "about": r.about, "kept": page.place(r), "actions": actions})
+    });
+    md::data("config", json!({"settings": settings.collect::<Vec<_>>()}));
+}
+
 /// `/config [word]`: the page, searched for `word` when one is given. In a
 /// terminal that cannot host one, the same rows are printed.
 pub(crate) async fn config_command(agent: &mut Agent, word: &str, color: bool) -> Result<()> {
+    if let Some(words) = word.strip_prefix("set ") {
+        set_config(agent, words.trim(), color);
+        return Ok(());
+    }
+    if crate::live::on() {
+        say_config(&ConfigPage::new(agent, SETTINGS[0].what, word, color));
+        return Ok(());
+    }
     let (mut at, mut query) = (SETTINGS[0].what, word.to_string());
     let mut changed: Vec<(&'static str, String, String)> = Vec::new();
     let next = loop {
@@ -676,6 +781,8 @@ mod tests {
             assert_eq!(setting.options.is_empty(), matches!(setting.saved, Saved::ByCommand), "{}", setting.label);
             assert!(!setting.options.is_empty() || setting.opens.is_some(), "{} can be changed", setting.label);
             assert!(theme::str_width(setting.label) < LABEL_W, "{}", setting.label);
+            // `/config set` tells them apart.
+            assert_eq!(SETTINGS.iter().filter(|s| one_word(s.label) == one_word(setting.label)).count(), 1, "{}", setting.label);
             for option in setting.options {
                 assert!(serde_json::from_str::<Value>(option.0).is_ok(), "{}: {}", setting.label, option.0);
             }

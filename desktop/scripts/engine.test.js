@@ -7,21 +7,22 @@ const { test, beforeEach } = require('node:test');
 const assert = require('node:assert');
 
 const listeners = {};
-const sent = [];
-const aborted = [];
+const calls = []; // [name, payload] of everything the bridge was asked
 const saves = [];
-let answer = { ok: true };
+let answer = {};
+let run = 1;
 let stored = null;
 const hear = (name) => (cb) => { listeners[name] = cb; };
+const live = (name) => async (p) => { calls.push([name, p]); return { ok: true, run, full: true, ...answer }; };
 globalThis.window = {
   addEventListener() {},
   meccha: {
     initial: { platform: 'linux', prefs: {} },
-    chatSend: async (p) => { sent.push(p); return answer; },
-    chatAbort: async (id) => { aborted.push(id); },
-    onChatEvent: hear('event'),
-    onChatStderr: hear('stderr'),
-    onChatDone: hear('done'),
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveUnqueue', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, live(name)])),
+    onLiveEvent: hear('event'),
+    onLiveStderr: hear('stderr'),
+    onLiveClosed: hear('closed'),
+    sessionsList: async () => ({ ok: true, sessions: [] }),
     storeLoad: async () => stored,
     storeSave: async (u) => { saves.push(u); return { ok: true, missing: [] }; },
     storeSaveNow: () => ({ ok: true, missing: [] }),
@@ -37,16 +38,37 @@ const parts = (async () => {
   return { store, engine, bus };
 })();
 
-const tick = () => new Promise((r) => setTimeout(r, 0));
-const event = (id, ...events) => listeners.event({ id, events });
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+const asked = (name) => calls.filter(([n]) => n === name).map(([, p]) => p);
+const event = (chat, ...events) => listeners.event({ chat: chat.id, run, events });
+const closed = (chat, fields = {}) => listeners.closed({ chat: chat.id, run, why: 'crash', code: 1, signal: null, error: null, ...fields });
 const delta = (text) => ({ type: 'stream_event', event: { delta: { type: 'text_delta', text } } });
 const result = (fields = {}) => ({ type: 'result', subtype: 'success', is_error: false, result: 'Done', ...fields });
+const use = (id, name, input = {}) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } });
+const back = (id, content, bad = false) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content, is_error: bad }] } });
 
 beforeEach(async () => {
-  const { store } = await parts;
-  for (const list of [sent, aborted, saves]) list.length = 0;
-  answer = { ok: true };
+  const { store, bus } = await parts;
+  answer = {};
+  run = 1;
   Object.assign(store.state, store.migrate({ workspaces: [{ path: '/a', name: 'a' }] }));
+  bus.emit('chats');
+  for (const list of [calls, saves]) list.length = 0;
+});
+
+test('the first content of the box is told to a session that runs, the letters after it are not', async () => {
+  const { store, engine } = await parts;
+  engine.startAhead(true);
+  engine.startAhead();
+  assert.deepStrictEqual(asked('liveAhead').map((p) => [p.chat, p.cwd, p.first]), [[null, '/a', true]]);
+  const chat = store.createChat();
+  await engine.send('secret words', { chatId: chat.id });
+  calls.length = 0;
+  engine.startAhead();
+  assert.strictEqual(asked('liveAhead').length, 0);
+  engine.startAhead(true);
+  assert.deepStrictEqual(asked('liveAhead').map((p) => [p.chat, p.first]), [[chat.id, true]]);
+  assert.deepStrictEqual(Object.keys(asked('liveAhead')[0]).sort(), ['chat', 'cwd', 'effort', 'first', 'mode', 'model', 'sessionId']);
 });
 
 test('two chats answer at the same time without mixing', async () => {
@@ -56,143 +78,380 @@ test('two chats answer at the same time without mixing', async () => {
   await engine.send('first', { chatId: one.id });
   await engine.send('second', { chatId: two.id });
   assert.deepStrictEqual(engine.runningChats(), [one.id, two.id]);
-  const [a, b] = sent.map((s) => s.id);
-  event(a, { type: 'system', subtype: 'init', session_id: 's-1', model: 'm' }, delta('A1 '));
-  event(b, { type: 'system', subtype: 'init', session_id: 's-2', model: 'm' }, delta('B1'));
-  event(a, delta('A2'));
+  event(one, { type: 'ready', protocol: 1, session_id: 's-1' }, { type: 'turn', id: asked('liveSend')[0].id }, { type: 'system', subtype: 'init', session_id: 's-1', model: 'm' }, delta('A1 '));
+  event(two, { type: 'system', subtype: 'init', session_id: 's-2', model: 'm' }, delta('B1'));
+  event(one, delta('A2'));
   assert.strictEqual(one.messages[1].blocks[0].text, 'A1 A2');
   assert.strictEqual(two.messages[1].blocks[0].text, 'B1');
-  event(a, { type: 'assistant', message: { content: [{ type: 'text', text: 'A1 A2' }] } }, result());
-  listeners.done({ id: a, code: 0 });
+  event(one, { type: 'assistant', message: { content: [{ type: 'text', text: 'A1 A2' }] } }, result());
   assert.strictEqual(engine.isRunning(one.id), false);
   assert.strictEqual(engine.isRunning(two.id), true);
   assert.strictEqual(one.unread, true, 'its reply came while another chat was open');
-  assert.strictEqual(one.sessionId, 's-1');
   await engine.send('more', { chatId: one.id });
-  assert.strictEqual(sent[2].sessionId, 's-1');
-  for (const s of sent) listeners.done({ id: s.id, code: 0 });
+  assert.strictEqual(asked('liveSend')[2].sessionId, 's-1');
+  assert.strictEqual(one.messages.length, 4);
 });
 
-test('a message waits its turn; after a stop only one written since goes out', async () => {
+test('a message goes into the running reply, where it was taken in', async () => {
   const { store, engine } = await parts;
   const chat = store.createChat();
   await engine.send('one', { chatId: chat.id });
-  await engine.send('two', { chatId: chat.id, allowedTools: ['Bash(npm test)'] });
-  await engine.send('three', { chatId: chat.id });
-  assert.strictEqual(engine.queued(chat.id).length, 2);
-  listeners.done({ id: sent[0].id, code: 0 });
-  await tick();
-  assert.strictEqual(sent[1].prompt, 'two');
-  assert.deepStrictEqual(sent[1].allowedTools, ['Bash(npm test)']);
-  engine.stop(chat.id);
-  engine.stop(chat.id);
-  assert.deepStrictEqual(aborted, [sent[1].id], 'stopped once');
-  await engine.send('four', { chatId: chat.id });
-  listeners.done({ id: sent[1].id, code: 141 });
-  await tick();
-  assert.strictEqual(sent[2].prompt, 'four');
-  assert.deepStrictEqual(sent[2].allowedTools, [], 'the permission was for one message');
-  assert.deepStrictEqual(engine.queued(chat.id).map((q) => q.text), ['three']);
-  const stopped = chat.messages[3];
-  assert.strictEqual(stopped.stopped, true);
-  assert.ok(!stopped.failure && !stopped.error);
-  engine.stop(chat.id);
-  listeners.done({ id: sent[2].id, code: 141 });
-  await tick();
-  assert.strictEqual(sent.length, 3, 'a stop does not start what was waiting');
-  await engine.sendQueued(chat.id, engine.queued(chat.id)[0].id);
-  assert.strictEqual(sent[3].prompt, 'three');
-  listeners.done({ id: sent[3].id, code: 0 });
+  event(chat, delta('Before '));
+  await engine.send('and two', { chatId: chat.id, attachments: [{ path: '/a/x.png', name: 'x.png', kind: 'image' }] });
+  const { id, when, files } = asked('liveSend')[1];
+  assert.deepStrictEqual([when, files], ['now', ['/a/x.png']]);
+  assert.deepStrictEqual(engine.queued(chat.id).map((q) => [q.text, q.when, q.sent]), [['and two', 'now', true]]);
+  event(chat, { type: 'queue', ids: [id] });
+  event(chat, { type: 'steered', id }, { type: 'queue', ids: [] }, { type: 'assistant', message: { content: [{ type: 'text', text: 'Before it' }] } }, delta('After'));
+  assert.deepStrictEqual(chat.messages[1].blocks.map((b) => [b.type, b.text]), [['text', 'Before it'], ['user', 'and two'], ['text', 'After']]);
+  assert.strictEqual(engine.queued(chat.id).length, 0);
+  assert.strictEqual(chat.messages.length, 2);
 });
 
-test('allow and continue: those rules, one message, never a wider one', async () => {
+test('a message that waits becomes a turn; one dropped after a stop stays for the person', async () => {
   const { store, engine } = await parts;
   const chat = store.createChat();
-  await engine.send('test it', { chatId: chat.id });
-  const id = sent[0].id;
-  const denial = (command, n) => ({ tool_name: 'Bash', tool_use_id: `t${n}`, tool_input: { command }, reason: 'Bash requires approval' });
-  event(id, { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'npm test' } }] } }, result({ permission_denials: [denial('npm test', 1)] }));
-  listeners.done({ id, code: 0 });
-  assert.strictEqual(chat.messages[1].blocks[0].status, 'denied');
-  await engine.allowAndContinue(chat.id);
-  assert.deepStrictEqual(sent[1].allowedTools, ['Bash(npm test)']);
-  assert.match(sent[1].prompt, /npm test/);
-  event(sent[1].id, result({ permission_denials: [denial('rm -r out', 2)] }));
-  listeners.done({ id: sent[1].id, code: 0 });
-  const refused = await engine.allowAndContinue(chat.id, chat.messages[3].denials);
-  assert.ok(refused.error);
-  assert.strictEqual(sent.length, 2);
+  await engine.send('one', { chatId: chat.id });
+  await engine.send('two', { chatId: chat.id, when: 'next' });
+  await engine.send('three', { chatId: chat.id, when: 'next' });
+  const [, two, three] = asked('liveSend').map((p) => p.id);
+  event(chat, { type: 'queue', ids: [two, three] });
+  event(chat, result(), { type: 'queue', ids: [three] }, { type: 'turn', id: two });
+  assert.deepStrictEqual(chat.messages.map((m) => m.text), ['one', undefined, 'two', undefined]);
+  engine.stop(chat.id);
+  assert.strictEqual(asked('liveInterrupt').length, 1);
+  assert.strictEqual(chat.messages[3].status, 'Stopping');
+  await engine.send('four', { chatId: chat.id });
+  assert.strictEqual(asked('liveSend')[3].when, 'next', 'written after Stop: for afterwards');
+  event(chat, result({ subtype: 'interrupted' }), { type: 'queue', ids: [] }, { type: 'turn', id: asked('liveSend')[3].id });
+  assert.strictEqual(chat.messages[3].stopped, true);
+  assert.ok(!chat.messages[3].failure);
+  assert.strictEqual(chat.messages[4].text, 'four');
+  await tick(1100);
+  assert.deepStrictEqual(engine.queued(chat.id).map((q) => [q.text, q.sent]), [['three', false]]);
+  event(chat, result());
+  await engine.sendQueued(chat.id, three);
+  assert.strictEqual(asked('liveSend')[4].text, 'three');
+  assert.strictEqual(asked('liveUnqueue').length, 0, 'nobody else has it');
+});
+
+test('taking a message back, also when it was just begun with', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('one', { chatId: chat.id });
+  await engine.send('two', { chatId: chat.id, when: 'next' });
+  const { id } = asked('liveSend')[1];
+  assert.strictEqual(engine.unqueue(chat.id, id).text, 'two');
+  assert.deepStrictEqual(asked('liveUnqueue'), [{ chat: chat.id, id }]);
+  event(chat, result(), { type: 'turn', id });
+  assert.strictEqual(chat.messages[2].text, 'two', 'the chat shows what the session has');
+});
+
+test('questions: kept until they are closed, answered to the process that asked', async () => {
+  const { store, engine, bus } = await parts;
+  const heard = [];
+  const off = bus.on('ask', (id) => heard.push(id));
+  const chat = store.createChat();
+  await engine.send('push it', { chatId: chat.id });
+  run = 7;
+  event(chat, use('t1', 'Bash', { command: 'git push' }), { type: 'ask', id: 'a1', kind: 'permission', tool: 'Bash', tool_use_id: 't1', input: { command: 'git push' }, title: 'Run a command', always: null });
+  assert.deepStrictEqual([chat.asks[0].run, chat.asks[0].toolUseId, chat.asks[0].warnings], [7, 't1', []]);
+  answer = { ok: false, error: 'no' };
+  assert.ok((await engine.answer(chat.id, 'a1', { choice: 'deny' })).error);
+  assert.strictEqual(chat.asks[0].answering, false);
+  answer = {};
+  assert.ok((await engine.answer(chat.id, 'a1', { choice: 'deny', note: 'later' })).ok);
+  assert.ok((await engine.answer(chat.id, 'a1', { choice: 'allow' })).error, 'once');
+  assert.deepStrictEqual(asked('liveAnswer').pop(), { chat: chat.id, run: 7, id: 'a1', choice: 'deny', note: 'later', answers: undefined, text: undefined });
+  event(chat, { type: 'ask_closed', id: 'a1', why: 'answered' }, back('t1', 'No', true));
+  const tool = chat.messages[1].blocks[0];
+  assert.deepStrictEqual([chat.asks.length, tool.status, tool.decision], [0, 'denied', { choice: 'deny', note: 'later' }]);
+  event(chat, result({ permission_denials: [{ tool_name: 'Bash', tool_use_id: 't1', tool_input: { command: 'git push' } }] }));
+  assert.strictEqual(chat.messages[1].denials[0].decided, true);
+  assert.ok(heard.length >= 3 && heard.every((id) => id === chat.id));
+  off();
+});
+
+test('while the model reads, the reply says how far it is', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('Long question', { chatId: chat.id });
+  const said = (...events) => {
+    event(chat, ...events);
+    return chat.messages.at(-1).status;
+  };
+  const reading = (read, of) => ({ type: 'reading', read, of });
+  assert.strictEqual(said({ type: 'turn', id: chat.messages[0].id }, reading(null, null)), 'Reading your question');
+  assert.strictEqual(said(reading(12000, 15600)), 'The model is reading, 76 % done');
+  assert.strictEqual(said(reading(15599, 15600)), 'The model is reading, 99 % done');
+  assert.strictEqual(said(reading(15600, 15600)), '', 'read: now it thinks');
+  assert.strictEqual(said(reading(0, 900)), 'The model is reading, 0 % done');
+  assert.strictEqual(said(delta('Here')), '', 'the first word ends it');
+  event(chat, result());
+  assert.strictEqual(said(reading(1, 2)), '', 'nothing after the end');
+});
+
+test('commands are entries of the chat, with what they print', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  const res = await engine.send('/memory', { chatId: chat.id });
+  assert.ok(res.command);
+  const [entry] = chat.messages;
+  assert.deepStrictEqual([entry.role, entry.line, chat.title], ['command', '/memory', '/memory']);
+  assert.ok(engine.isRunning(chat.id));
+  event(chat, { type: 'output', id: entry.id, markdown: '**a', done: false });
+  event(chat, { type: 'progress', id: entry.id, tail: ['one', 'two'] });
+  assert.deepStrictEqual(entry.tail, ['one', 'two']);
+  event(chat, { type: 'output', id: entry.id, markdown: '**', data: { rows: 1 }, done: true, ok: true });
+  assert.deepStrictEqual([entry.markdown, entry.data, entry.done, entry.ok], ['**a**', { rows: 1 }, true, true]);
+  assert.ok(!engine.isRunning(chat.id));
+  for (const words of ['/home/robin/notes is wrong', '# Title', '#123 is broken', 'a /memory', '/ no']) {
+    await engine.send(words, { chatId: chat.id });
+    assert.strictEqual(asked('liveSend').pop().text, words, 'a message');
+    event(chat, result());
+  }
+  await engine.send('!dir', { chatId: chat.id });
+  await engine.command('#always run the tests', { chatId: chat.id });
+  assert.deepStrictEqual(asked('liveCommand').map((c) => c.line), ['/memory', '!dir', '#always run the tests']);
+  // A skill begins a turn: the command stands for what was said.
+  await engine.send('/release-notes for May', { chatId: chat.id });
+  const { id } = asked('liveCommand').pop();
+  const before = chat.messages.length;
+  event(chat, { type: 'output', id, markdown: '', done: true, ok: true }, { type: 'turn', id }, delta('Here'));
+  assert.deepStrictEqual(chat.messages.slice(before).map((m) => m.role), ['assistant']);
+});
+
+test('state: what the session says of itself, and what the person chose', async () => {
+  const { store, engine } = await parts;
+  store.setPermissionMode('default');
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  assert.strictEqual(asked('liveSend')[0].mode, 'default');
+  event(chat, { type: 'ready', protocol: 1, session_id: 's' }, { type: 'state', mode: 'default', model: 'm1', effort: null, context: { used: 5, window: 10 }, todos: [{ content: 'x', status: 'pending' }], tasks: [{ id: 'b1', command: 'x', status: 'running', tail: 'a\nb' }], title: 'A better name', trust: 'restricted' });
+  assert.deepStrictEqual([chat.live.status, chat.live.context.used, chat.live.tasks[0].tail, chat.title, chat.untrusted], ['ready', 5, ['a', 'b'], 'A better name', true]);
+  store.setPermissionMode('plan');
+  assert.deepStrictEqual(asked('liveSet').pop(), { chat: chat.id, mode: 'plan' });
+  event(chat, { type: 'state', mode: 'default', model: 'm1' });
+  assert.strictEqual(store.state.permissionMode, 'plan', 'an older line does not undo it');
+  event(chat, { type: 'state', mode: 'plan', model: 'm1' });
+  // The person approved the plan: the session goes on in another mode.
+  event(chat, { type: 'state', mode: 'acceptEdits', model: 'm2', trust: 'trusted' });
+  assert.deepStrictEqual([store.state.permissionMode, chat.settings.model, chat.untrusted], ['acceptEdits', 'm2', false]);
+  assert.strictEqual(asked('liveSet').length, 1, 'and is not told so again');
+  // The default model again: what the configuration names is not a choice.
+  store.setModel({ model: null });
+  assert.strictEqual(asked('liveSet').pop().model, null);
+  event(chat, { type: 'state', model: 'm1' });
+  assert.strictEqual(chat.settings.model, null);
+  store.updateChat(chat.id, { title: 'Mine' });
+  event(chat, { type: 'state', title: 'Another' });
+  assert.strictEqual(chat.title, 'Mine');
+});
+
+test('mode and model belong to a chat; a new one gets the last chosen', async () => {
+  const { store, engine } = await parts;
+  store.setPermissionMode('default');
+  const one = store.createChat();
+  await engine.send('a', { chatId: one.id });
+  store.startNewChat();
+  store.setPermissionMode('bypassPermissions');
+  const two = store.createChat();
+  await engine.send('b', { chatId: two.id });
+  assert.strictEqual(asked('liveSet').length, 0);
+  store.openChat(one.id);
+  assert.strictEqual(store.state.permissionMode, 'default');
+  assert.strictEqual(asked('liveSet').length, 0, 'looking changes nothing');
+  store.openChat(two.id);
+  assert.strictEqual(store.state.permissionMode, 'bypassPermissions');
+});
+
+test('views, progress and helpers', async () => {
+  const { store, engine, bus } = await parts;
+  const views = [];
+  const off = bus.on('view', (v) => views.push(v));
+  const chat = store.createChat();
+  await engine.send('look', { chatId: chat.id });
+  event(chat, use('t1', 'Computer'), { type: 'progress', tool_use_id: 't1', tail: ['50 %'] }, { type: 'view', source: 'computer', tool_use_id: 't1', path: '/v.png', width: 4, height: 3, pointer: [1, 2], what: 'Click' });
+  const tool = chat.messages[1].blocks[0];
+  assert.deepStrictEqual([tool.tail, tool.views.length, tool.views[0].pointer], [['50 %'], 1, [1, 2]]);
+  assert.deepStrictEqual([views[0].toolId, views[0].msg, views[0].view.path], ['t1', chat.messages[1], '/v.png']);
+  event(chat, back('t1', 'ok'), { type: 'agent', id: 'g1', parent_id: null, kind: 'start', agent_type: 'Explore', description: 'Find it', model: 'm' }, { type: 'agent', id: 'g1', kind: 'activity', doing: 'Reading', tokens: 12 });
+  assert.ok(!tool.tail);
+  assert.deepStrictEqual([chat.live.agents[0].type, chat.live.agents[0].doing, chat.live.agents[0].running], ['Explore', 'Reading', true]);
+  event(chat, { type: 'agent', id: 'g1', kind: 'end', summary: 'Found', duration_ms: 9 });
+  assert.deepStrictEqual([chat.live.agents[0].description, chat.live.agents[0].summary, chat.live.agents[0].running], ['Find it', 'Found', false]);
+  off();
+});
+
+test('the first state is where it starts; a mode that is not possible here is not shown as if it were', async () => {
+  const { store, engine } = await parts;
+  store.setPermissionMode('default');
+  store.setModel({ model: null });
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  const ready = { type: 'ready', protocol: 1, session_id: 's' };
+  event(chat, ready, { type: 'state', session_id: 's', mode: 'default', model: 'm1' }, result());
+  // Another process, and another default model since.
+  event(chat, ready, { type: 'state', session_id: 's', mode: 'default', model: 'm2' });
+  assert.strictEqual(chat.settings.model, null, 'nobody chose it');
+  store.setPermissionMode('plan');
+  event(chat, { type: 'state', session_id: 's', mode: 'default', model: 'm2' });
+  await tick(1600);
+  assert.strictEqual(store.state.permissionMode, 'default', 'it is what the session says it is');
+});
+
+test('nothing said yet: no session to go on with; /clear begins another', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('/memory', { chatId: chat.id });
+  event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', session_id: 's1' }, { type: 'output', id: chat.messages[0].id, markdown: '', done: true, ok: true });
+  assert.strictEqual(chat.sessionId, null);
+  await engine.send('hi', { chatId: chat.id });
+  event(chat, { type: 'turn', id: asked('liveSend')[0].id }, result({ session_id: 's1' }));
+  assert.strictEqual(chat.sessionId, 's1');
+  event(chat, { type: 'state', session_id: 's2' });
+  assert.strictEqual(chat.sessionId, null);
+  event(chat, { type: 'turn', id: null, why: 'x' });
+  assert.strictEqual(chat.sessionId, 's2');
+});
+
+test('a notice stands under the reply; a helper shows what it does and did', async () => {
+  const { store, engine } = await parts;
+  const { messagesFromCli } = await import('../renderer/js/sessions.js');
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  event(chat, result(), { type: 'system', subtype: 'status', status: 'notice', message: 'The mode is unchanged' });
+  assert.deepStrictEqual(chat.messages[1].notes, ['The mode is unchanged']);
+  event(chat, { type: 'agent', id: 'g', kind: 'activity', what: 'tool_start', name: 'Read', now: 'a.txt' });
+  assert.strictEqual(chat.live.agents[0].doing, 'Read a.txt');
+  event(chat, { type: 'state', agents: [{ id: 'g', status: 'interrupted' }] });
+  assert.strictEqual(chat.live.agents[0].running, false);
+  const [said, did] = messagesFromCli({ prompt: 'Look', report: 'Found', entries: [{ kind: 'tool', name: 'Read', text: 'a.txt', input: { file_path: 'a.txt' } }, { kind: 'tool_result', name: 'Read', text: 'x', is_error: true }, { kind: 'notice', text: 'n' }] });
+  assert.strictEqual(said.text, 'Look');
+  assert.deepStrictEqual(did.blocks.map((b) => [b.type, b.status, b.result || b.text]), [['tool', 'error', 'x'], ['text', undefined, 'Found']]);
+});
+
+test('Meccha may begin by itself, and a prompt can come back into the box', async () => {
+  const { store, engine, bus } = await parts;
+  const drafts = [];
+  const off = bus.on('draft', (d) => drafts.push(d));
+  const chat = store.createChat();
+  await engine.send('first', { chatId: chat.id });
+  event(chat, result(), { type: 'turn', id: null, why: 'A helper reported' }, delta('It says'), result());
+  assert.deepStrictEqual(chat.messages.map((m) => m.role), ['user', 'assistant', 'assistant']);
+  assert.strictEqual(chat.messages[2].why, 'A helper reported');
+  await engine.send('second', { chatId: chat.id });
+  event(chat, result(), { type: 'draft', text: 'second' });
+  assert.deepStrictEqual(drafts, [{ chatId: chat.id, text: 'second' }]);
+  assert.strictEqual(chat.messages.length, 3);
+  off();
+});
+
+test('a process that ends takes only its own with it', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('one', { chatId: chat.id });
+  event(chat, { type: 'ready', protocol: 1, session_id: 's' }, result());
+  // Closed for being idle, at the moment the next message is on its way to a new one.
+  run = 2;
+  const sending = engine.send('two', { chatId: chat.id });
+  listeners.closed({ chat: chat.id, run: 1, why: 'idle', code: 0 });
+  await sending;
+  assert.ok(engine.isRunning(chat.id) && !chat.messages[3].done);
+  event(chat, { type: 'ready', protocol: 1, session_id: 's' }, delta('Yes'));
+  await engine.send('three', { chatId: chat.id, when: 'next' });
+  event(chat, { type: 'ask', id: 'a1', kind: 'permission', tool: 'Bash' });
+  closed(chat, { code: 3 });
+  assert.strictEqual(chat.messages[3].failure.title, 'Meccha stopped unexpectedly');
+  assert.deepStrictEqual([chat.asks.length, chat.live.status, engine.queued(chat.id)[0].sent], [0, 'closed', false]);
+  assert.strictEqual(chat.sessionId, 's', 'the next message goes on from there');
+});
+
+test('a key that a command asks for is kept nowhere', async () => {
+  const { store, engine } = await parts;
+  const { noticeForAsk } = await import('../renderer/js/notify.js');
+  const chat = store.createChat();
+  await engine.send('/key', { chatId: chat.id });
+  event(chat, { type: 'ask', id: 'a1', kind: 'input', prompt: 'Your key', secret: true });
+  assert.deepStrictEqual([chat.asks[0].prompt, chat.asks[0].secret, noticeForAsk(chat, chat.asks[0]).body], ['Your key', true, 'Your key']);
+  answer = { ok: false, error: 'no' };
+  await engine.answer(chat.id, 'a1', { text: 'secret-0815' });
+  answer = {};
+  await engine.answer(chat.id, 'a1', { text: 'secret-0815' });
+  assert.strictEqual(asked('liveAnswer').pop().text, 'secret-0815');
+  assert.ok(!JSON.stringify(store.state).includes('secret-0815'));
+  event(chat, { type: 'ask_closed', id: 'a1', why: 'answered' });
+  assert.ok(!JSON.stringify([store.state, store.changes()]).includes('secret-0815'));
 });
 
 test('failures: refused start, error result, lost session, crash', async () => {
   const { store, engine } = await parts;
   const chat = store.createChat({ sessionId: 'gone' });
-  answer = { error: 'x', failure: { title: 'No model is connected yet', detail: 'd', action: 'settings.open' } };
+  answer = { ok: false, run: undefined, error: 'x', failure: { title: 'No model is connected yet', detail: 'd', action: 'settings.open' } };
   await engine.send('hi', { chatId: chat.id });
   assert.strictEqual(chat.messages[1].failure.action, 'settings.open');
   assert.ok(chat.messages[1].done && !engine.isRunning(chat.id));
-  answer = { ok: true };
+  answer = {};
   await engine.send('hi', { chatId: chat.id });
-  listeners.stderr({ id: sent[1].id, line: "\u001b[31m✗\u001b[0m Session 'gone' was not found" });
-  listeners.done({ id: sent[1].id, code: 1 });
+  listeners.stderr({ chat: chat.id, run, line: "\u001b[31m✗\u001b[0m Session 'gone' was not found" });
+  closed(chat);
   assert.strictEqual(chat.messages[3].failure.title, 'Meccha no longer remembers this chat');
   assert.strictEqual(chat.sessionId, null);
+  run = 2;
   await engine.send('hi', { chatId: chat.id });
-  event(sent[2].id, delta('Half'), result({ is_error: true, subtype: 'error_during_execution', result: 'Half\n\n[Provider error: HTTP 500: {}]' }));
-  listeners.done({ id: sent[2].id, code: 1 });
+  event(chat, delta('Half'), result({ is_error: true, subtype: 'error_during_execution', result: 'Half\n\n[Provider error: HTTP 500: {}]' }));
   assert.strictEqual(chat.messages[5].failure.title, 'The model server has a problem');
   assert.strictEqual(chat.messages[5].blocks[0].text, 'Half');
   await engine.send('hi', { chatId: chat.id });
-  listeners.done({ id: sent[3].id, code: null, signal: 'SIGSEGV' });
-  assert.match(chat.messages[7].failure.detail, /SIGSEGV/);
+  closed(chat, { code: null, signal: 'SIGSEGV' });
+  assert.strictEqual(chat.messages[7].failure.raw, 'SIGSEGV');
 });
 
-test('a chat deleted while it works is stopped and says nothing', async () => {
+test('a chat deleted while it works is closed and says nothing', async () => {
   const { store, engine, bus } = await parts;
   const chat = store.createChat();
   let finished = 0;
   const off = bus.on('finished', () => { finished += 1; });
   await engine.send('hi', { chatId: chat.id });
+  event(chat, { type: 'ask', id: 'a1', kind: 'permission', tool: 'Bash' });
   store.removeChat(chat.id);
-  assert.deepStrictEqual(aborted, [sent[0].id]);
-  event(sent[0].id, delta('late'));
-  listeners.done({ id: sent[0].id, code: 141 });
+  assert.deepStrictEqual(asked('liveClose'), [{ chat: chat.id }]);
+  event(chat, delta('late'));
+  closed(chat, { why: 'stopped' });
   assert.strictEqual(finished, 0);
-  assert.strictEqual(chat.messages[1].done, true, 'whole again if it is brought back');
-  if (typeof off === 'function') off();
+  assert.deepStrictEqual([chat.messages[1].done, chat.asks.length, chat.live.status], [true, 0, 'closed'], 'whole again if it is brought back');
+  off();
 });
 
 test('the CLI speaks to a terminal: those lines do not reach the reply', async () => {
   const { store, engine } = await parts;
   const chat = store.createChat();
   await engine.send('hi', { chatId: chat.id });
-  for (const line of ['! 1 action was not allowed: npm test', 'This is a restricted folder: hooks are off', 'A real warning', 'A real warning']) listeners.stderr({ id: sent[0].id, line });
+  for (const line of ['! 1 action was not allowed: npm test', 'This is a restricted folder: hooks are off', 'A real warning', 'A real warning']) listeners.stderr({ chat: chat.id, run, line });
   assert.deepStrictEqual(chat.messages[1].notes, ['A real warning']);
   assert.strictEqual(chat.untrusted, true);
-  listeners.done({ id: sent[0].id, code: 0 });
 });
 
 test('thinking knows how long it took, also after the whole message came', async () => {
   const { store, engine } = await parts;
   const chat = store.createChat();
   await engine.send('hi', { chatId: chat.id });
-  const { id } = sent[0];
   const think = (thinking) => ({ type: 'stream_event', event: { delta: { type: 'thinking_delta', thinking } } });
-  event(id, think('Hm'));
+  event(chat, think('Hm'));
   const msg = chat.messages[1];
   assert.ok(msg.blocks[0].startedAt && !msg.blocks[0].endedAt);
   await new Promise((r) => setTimeout(r, 30));
-  event(id, think(' so'), delta('Yes'));
+  event(chat, think(' so'), delta('Yes'));
   const took = msg.blocks[0].endedAt - msg.blocks[0].startedAt;
   assert.ok(took >= 25, `${took} ms`);
-  event(id, { type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'Hm so' }, { type: 'text', text: 'Yes' }] } });
+  event(chat, { type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'Hm so' }, { type: 'text', text: 'Yes' }] } });
   assert.deepStrictEqual(msg.blocks.map((b) => [b.type, !!b.live]), [['thinking', false], ['text', false]]);
   assert.strictEqual(msg.blocks[0].endedAt - msg.blocks[0].startedAt, took);
   // The connection broke in the middle: the answer starts over.
-  event(id, think('Again'), delta('Half'), { type: 'system', subtype: 'api_retry', attempt: 1, error: 'x', discarded_partial: true }, think('Anew'));
+  event(chat, think('Again'), delta('Half'), { type: 'system', subtype: 'api_retry', attempt: 1, error: 'x', discarded_partial: true }, think('Anew'));
   assert.strictEqual(msg.blocks.length, 3);
   assert.strictEqual(msg.blocks[2].text, 'Anew');
-  listeners.done({ id, code: 0 });
+  event(chat, result());
   assert.ok(msg.blocks[2].endedAt);
 });
 
@@ -200,21 +459,20 @@ test('only helpers that still work are counted', async () => {
   const { store, engine } = await parts;
   const chat = store.createChat();
   await engine.send('hi', { chatId: chat.id });
-  const { id } = sent[0];
   const msg = chat.messages[1];
   const state = (agent_id, name) => ({ type: 'system', subtype: 'subagent_state', agent_id, state: name, position: 1 });
   const call = (toolId, name, input = {}) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id: toolId, name, input }] } });
   const answer = (toolId, content) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: toolId, content }] } });
-  event(id, call('a', 'Agent'), state('s-sub-1', 'running'), state('s-sub-1-sub-7', 'running'), state('s-sub-2', 'queued'), state('s-sub-3', 'running'), state('s-sub-10', 'running'));
+  event(chat, call('a', 'Agent'), state('s-sub-1', 'running'), state('s-sub-1-sub-7', 'running'), state('s-sub-2', 'queued'), state('s-sub-3', 'running'), state('s-sub-10', 'running'));
   assert.strictEqual(Object.keys(msg.agents).length, 5);
-  event(id, answer('a', 'The report.\n\n[agent_id: s-sub-1]'));
+  event(chat, answer('a', 'The report.\n\n[agent_id: s-sub-1]'));
   assert.deepStrictEqual(Object.keys(msg.agents), ['s-sub-2', 's-sub-3', 's-sub-10'], 'with its own helpers, and none that only looks alike');
-  event(id, call('b', 'Agent'), answer('b', 'Started background agent s-sub-2 (x). Its report will arrive as an <agent-report id="s-sub-2"> message.\n\n[agent_id: s-sub-2]'));
+  event(chat, call('b', 'Agent'), answer('b', 'Started background agent s-sub-2 (x). Its report will arrive as an <agent-report id="s-sub-2"> message.\n\n[agent_id: s-sub-2]'));
   assert.ok('s-sub-2' in msg.agents);
-  event(id, call('c', 'AgentWait'), answer('c', '<agent-report id="s-sub-2" type="x" status="done">\nok\n</agent-report>'));
-  event(id, call('d', 'TaskStop', { task_id: 's-sub-3' }), answer('d', 'Stopped'));
+  event(chat, call('c', 'AgentWait'), answer('c', '<agent-report id="s-sub-2" type="x" status="done">\nok\n</agent-report>'));
+  event(chat, call('d', 'TaskStop', { task_id: 's-sub-3' }), answer('d', 'Stopped'));
   assert.deepStrictEqual(Object.keys(msg.agents), ['s-sub-10']);
-  listeners.done({ id, code: 0 });
+  event(chat, result());
   assert.ok(!msg.agents);
 });
 
@@ -297,29 +555,85 @@ test('only changed chats are sent to be saved', async () => {
 });
 
 test('notices say what the person would come back for', async () => {
-  const { noticeFor, plain } = await import('../renderer/js/notify.js');
+  const { noticeFor, noticeForAsk, plain } = await import('../renderer/js/notify.js');
   const chat = { title: 'Fix dates' };
   const text = (t) => ({ type: 'text', text: t });
   assert.deepStrictEqual(noticeFor(chat, { blocks: [text('## Done\n- **12** tests in `dates.ts` pass, see [log](x)')] }), { title: 'Fix dates', body: 'Done 12 tests in dates.ts pass, see log' });
   assert.strictEqual(noticeFor(chat, { blocks: [], denials: [{ tool: 'Bash', summary: 'npm test' }] }).body, 'Needs your yes: npm test');
   assert.match(noticeFor(chat, { blocks: [], failure: { title: 'The key was refused', detail: 'Check it.' } }).body, /^The key was refused\. Check it/);
   assert.strictEqual(noticeFor(chat, { blocks: [], stopped: true }), null);
+  assert.strictEqual(noticeFor(chat, { blocks: [text('Fine')], denials: [{ tool: 'Bash', summary: 'x', decided: true }] }).body, 'Fine', 'the person said no: no news');
+  assert.strictEqual(noticeForAsk(chat, { kind: 'permission', tool: 'Bash', input: { command: 'npm test' } }).body, 'Needs your yes: npm test');
+  assert.strictEqual(noticeForAsk(chat, { kind: 'question', questions: [{ question: 'Which boat?' }] }).body, 'Which boat?');
   assert.strictEqual(plain('snake_case_name stays', 100), 'snake_case_name stays');
   assert.ok(plain('word '.repeat(100)).length <= 161);
 });
 
-test('a reply that the app itself ended is stopped, not crashed, and nothing waiting goes out', async () => {
+test('a reply that the app itself ended is stopped, not crashed, and what waited stays', async () => {
   const { store, engine } = await parts;
-  for (const code of [1, 0]) {
-    sent.length = 0;
-    const chat = store.createChat();
-    await engine.send('first', { chatId: chat.id });
-    chat.queue = [{ id: 'q', text: 'later', attachments: [] }];
-    listeners.done({ id: sent[0].id, code, stopped: true });
-    const msg = chat.messages.at(-1);
-    assert.strictEqual(msg.stopped, true);
-    assert.ok(!msg.error && !msg.failure);
-    assert.strictEqual(sent.length, 1, 'the waiting message stays');
-    assert.strictEqual(chat.queue.length, 1);
+  const chat = store.createChat();
+  await engine.send('first', { chatId: chat.id });
+  await engine.send('later', { chatId: chat.id, when: 'next' });
+  closed(chat, { why: 'stopped' });
+  const msg = chat.messages.at(-1);
+  assert.strictEqual(msg.stopped, true);
+  assert.ok(!msg.error && !msg.failure);
+  assert.deepStrictEqual(engine.queued(chat.id).map((q) => [q.text, q.sent]), [['later', false]]);
+});
+
+test('what belongs to a process is not saved, and an unfinished command is over after a start', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('/memory', { chatId: chat.id });
+  event(chat, { type: 'ask', id: 'a1', kind: 'question', questions: [{ question: 'Which?' }] });
+  const saved = JSON.parse(store.changes().chats[chat.id]);
+  for (const name of ['asks', 'live', 'run']) assert.ok(!(name in saved), name);
+  const again = store.migrate({ view: 'terminal', prefs: { theme: 'dark', terminalFontSize: 15 }, chats: { [chat.id]: { ...saved, queue: [{ id: 'q', text: 'x', sent: true, allowedTools: ['Bash(x)'], next: true }] } } });
+  assert.deepStrictEqual([again.chats[chat.id].messages[0].done, again.chats[chat.id].messages[0].ok, 'view' in again], [true, false, false]);
+  assert.deepStrictEqual([again.prefs.theme, 'terminalFontSize' in again.prefs], ['dark', false]);
+  assert.deepStrictEqual(again.chats[chat.id].queue, [{ when: 'next', id: 'q', text: 'x', sent: false }]);
+});
+
+test('a look says where Meccha works; what a later line leaves out is as before', async () => {
+  const { store, engine } = await parts;
+  answer = {};
+  const { chatId } = await engine.send('book it');
+  const chat = store.state.chats[chatId];
+  const see = (fields) => ({ type: 'view', source: 'computer', tool_use_id: 'see', ...fields });
+  event(chat, use('see', 'Computer'), see({ path: '/p/1.png', width: 800, height: 600, app: 'Calendar', window: 'w7', click: true, pointer: [4, 5] }), see({ path: null, wait: 'window' }), see({ path: null, wait: 'what is this' }));
+  const views = chat.messages.at(-1).blocks.find((b) => b.id === 'see').views;
+  assert.deepStrictEqual(views.map((v) => [v.path, v.width, v.app, v.window, v.click, v.wait]), [['/p/1.png', 800, 'Calendar', 'w7', true, ''], ['/p/1.png', 800, 'Calendar', 'w7', false, 'window'], ['/p/1.png', 800, 'Calendar', 'w7', false, '']]);
+  event(chat, { type: 'ask', id: 'a1', kind: 'permission', about: 'mouse', app: 'Calendar', reason: 'To drag it' });
+  assert.deepStrictEqual([chat.asks[0].about, chat.asks[0].app, chat.asks[0].reason], ['mouse', 'Calendar', 'To drag it']);
+});
+
+test('what waits is counted once, although every session tells of all of it', async () => {
+  const { store, engine } = await parts;
+  const { needsCount } = await import('../renderer/js/activity.js');
+  const one = store.state.chats[(await engine.send('a', { chatId: store.createChat().id })).chatId];
+  const two = store.state.chats[(await engine.send('b', { chatId: store.createChat().id })).chatId];
+  event(one, { type: 'state', needs: 3 });
+  event(two, { type: 'state', needs: 3 }, { type: 'ask', id: 'a1', kind: 'question' });
+  assert.strictEqual(needsCount([one, two]), 3);
+  closed(one);
+  closed(two);
+  assert.strictEqual(needsCount([one, two]), 0);
+  assert.strictEqual(needsCount([]), 0);
+});
+
+test('a message that never reached the model is a draft again, and no part of the chat', async () => {
+  const { store, engine, bus } = await parts;
+  const drafts = [];
+  const off = bus.on('draft', (d) => drafts.push(d.text));
+  for (const lines of [[{ type: 'draft', text: 'clearer words' }], []]) {
+    const { chatId } = await engine.send('some words');
+    const chat = store.state.chats[chatId];
+    event(chat, { type: 'turn', id: chat.messages[0].id }, ...lines, result({ subtype: 'not_sent', result: '' }));
+    assert.deepStrictEqual(chat.messages, []);
+    assert.ok(!engine.isRunning(chatId));
+    delete store.state.chats[chatId];
+    store.state.activeChat = {};
   }
+  off();
+  assert.deepStrictEqual(drafts, ['clearer words', 'some words']);
 });

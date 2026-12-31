@@ -59,6 +59,21 @@ test('what a closed step holds', () => {
   assert.equal(find.stepHas({ type: 'thinking', text: 'Perhaps the zone' }, find.pattern('zone')), true);
 });
 
+test('a message that is not on the page reads as it would there', () => {
+  const read = (msg) => find.textOf(msg);
+  assert.equal(read({ role: 'user', text: 'Look at\nthis', attachments: [{ name: 'plan.pdf' }] }), 'plan.pdf\nLook at\nthis');
+  const reply = { role: 'assistant', blocks: [{ type: 'text', text: 'All **of** it, see [the plan](plan.md).\n\n- one\n- two\n\n```js\nconst a = 1;\n```' }, { type: 'tool', name: 'Bash', input: { command: 'npm test' }, result: 'needle here', status: 'done' }] };
+  assert.match(read(reply), /^All of it, see the plan\.\none\ntwo\nconst a = 1;\n.*npm test$/);
+});
+
+test('a message is passed over only when the words cannot be in it', () => {
+  const may = (raw, words) => find.mayHold(raw, find.pattern(words));
+  assert.equal(may('the bold word', 'BOLD  word'), true);
+  assert.equal(may('the bold word', 'bold words'), false);
+  assert.equal(may('caf&eacute;', 'café'), true);
+  assert.equal(may('anything', '=>'), true, 'signs alone are looked for in earnest');
+});
+
 test('a step that got its result is read again', () => {
   const block = { type: 'tool', name: 'Bash', status: 'running', input: { command: 'x' }, result: '' };
   assert.equal(find.stepHas(block, find.pattern('done')), false);

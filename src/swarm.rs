@@ -797,8 +797,11 @@ const PROBE_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(180);
 /// chunkier streams are estimated at four characters per token.
 fn delta_tokens(delta: &Delta) -> u64 {
     let chars = match delta {
+        Delta::Reading(..) => return 0,
         Delta::Text(t) | Delta::Thinking(t) => t.chars().count(),
         Delta::ToolInput(chars) => *chars,
+        // Counted while it came.
+        Delta::Call(_) | Delta::Writing(_) => return 0,
     };
     ((chars as u64) / 4).max(1)
 }
@@ -833,6 +836,9 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
         let failed = &failed;
         async move {
             let count = |d: Delta| {
+                if matches!(d, Delta::Reading(..)) {
+                    return;
+                }
                 let now = Instant::now();
                 let mut t = tally.lock().unwrap();
                 t.tokens += delta_tokens(&d);
@@ -1054,6 +1060,19 @@ pub fn prepare(config: &ProviderConfig, model: &str) {
     } else {
         apply_auto(&control);
     }
+}
+
+/// Whether it was measured that a second answer beside the first hardly
+/// slows it, on this server.
+pub fn free_beside(config: &ProviderConfig, model: &str) -> bool {
+    let key = cache_key(&config.base_url, model);
+    let known = {
+        let control = control().lock().unwrap();
+        (control.key.as_deref() == Some(key.as_str())).then(|| control.measured.clone())
+    };
+    let measured = known.unwrap_or_else(|| load_cache().entries.get(&key).cloned());
+    let speed = |at: usize| measured.as_ref()?.samples.iter().find(|(k, _)| *k == at).map(|(_, speed)| *speed);
+    matches!((speed(1), speed(2)), (Some(one), Some(two)) if two >= one * 1.8)
 }
 
 /// Slots after an answer of a hosted API: half of those at work when it was

@@ -28,7 +28,7 @@ const load = Module._load;
 Module._load = (name, ...rest) => (name === 'electron' ? electron : load(name, ...rest));
 
 const { score, best } = require('../main/fuzzy.js');
-const { chatArgs, joinDeltas } = require('../main/chat.js');
+const { onceArgs, joinDeltas } = require('../main/chat.js');
 const { COLORS } = require('../main/window.js');
 const { isPage } = require('../main/ipc.js');
 const provider = require('../main/provider.js');
@@ -50,10 +50,10 @@ test('only the app page may call', () => {
 });
 
 test('a prompt is never an argument, and no value can become an option', () => {
-  const args = chatArgs({ cwd: '--evil', sessionId: 'abc-1', permissionMode: 'plan', model: '--dangerous', effort: 'high', allowedTools: ['Bash(npm test)', '', 4], prompt: '-x' });
-  assert.deepStrictEqual(args.slice(5), ['--permission-mode=plan', '--model=--dangerous', '--effort=high', '--allowed-tools=Bash(npm test)', '--cwd=--evil', '--resume=abc-1']);
+  const args = onceArgs({ cwd: '--evil', sessionId: 'abc-1', mode: 'plan', model: '--dangerous', effort: 'high', prompt: '-x' });
+  assert.deepStrictEqual(args.slice(5), ['--permission-mode=plan', '--model=--dangerous', '--effort=high', '--cwd=--evil', '--resume=abc-1']);
   assert.ok(!args.includes('-x'));
-  assert.deepStrictEqual(chatArgs({ cwd: '/a', sessionId: '../x y', permissionMode: 'root', effort: 'huge' }).slice(5), ['--cwd=/a']);
+  assert.deepStrictEqual(onceArgs({ cwd: '/a', sessionId: '../x y', mode: 'root', effort: 'huge' }).slice(5), ['--cwd=/a']);
 });
 
 test('text of one frame travels as one event, in order', () => {
@@ -252,6 +252,48 @@ test('chats that cannot be read are set aside, and the person hears where', asyn
     electron.ipcMain.handle = before.handle;
     names.forEach((n, i) => { require.cache[n] = kept[i]; });
   }
+});
+
+test('a draft in the person’s editor comes back when it is saved, whatever the editor makes of it', async () => {
+  const drafts = require('../main/drafts.js');
+  const res = await drafts.edit({ text: 'First\nSecond\n' });
+  assert.ok(res.ok);
+  assert.deepStrictEqual(opened.at(-1), ['open', 'Message to Meccha.txt']);
+  const file = path.join(work, 'drafts', res.id, 'Message to Meccha.txt');
+  assert.strictEqual(drafts.readDraft(file), 'First\nSecond');
+  // Saved as another file in its place, with a mark at the start and other line ends.
+  fs.writeFileSync(`${file}.new`, '\ufeffFirst\r\nThird\r\n');
+  fs.renameSync(`${file}.new`, file);
+  assert.deepStrictEqual(drafts.done({ id: res.id }), { ok: true, text: 'First\nThird' });
+  assert.ok(!fs.existsSync(path.dirname(file)));
+  assert.deepStrictEqual(drafts.done({ id: res.id }), { ok: true, text: null });
+
+  const left = path.join(work, 'drafts', 'left');
+  fs.mkdirSync(left);
+  drafts.clean();
+  assert.ok(fs.existsSync(left));
+  drafts.clean(Date.now() + 8 * 24 * 3600 * 1000);
+  assert.ok(!fs.existsSync(left));
+});
+
+test('a command goes to the person’s terminal as it was typed, and never through a command line', () => {
+  const { plan } = require('../main/terminal.js');
+  const command = `vim "a b" & echo '$HOME' %PATH%`;
+  let kept = '';
+  const write = (text, ending) => { kept = text; return `/kept/run.${ending}`; };
+  const here = { command, cwd: "/home/robin/it's here", write };
+  const win = plan({ ...here, platform: 'win32', env: {}, exists: () => false });
+  assert.ok(!win.args.join(' ').includes('vim') && win.env.MECCHA_TERMINAL_COMMAND === command);
+  const bash = plan({ ...here, cwd: 'C:\\code', platform: 'win32', env: { ProgramFiles: 'C:\\Program Files' }, exists: (f) => /Git.bin.bash\.exe$/.test(f) });
+  assert.match(bash.args.at(-1), /^"start "Meccha" ".*bash\.exe" -li "\/kept\/run\.sh""$/);
+  assert.ok(kept.includes(`\n${command}\n`) && kept.includes("cd -- 'C:/code'"));
+  const mac = plan({ ...here, platform: 'darwin', env: {} });
+  assert.deepStrictEqual([mac.file, mac.args], ['/usr/bin/open', ['-a', 'Terminal', '/kept/run.command']]);
+  assert.ok(kept.includes(`cd -- '/home/robin/it'\\''s here'`));
+  const bin = path.resolve('/usr/bin');
+  const linux = plan({ ...here, platform: 'linux', env: { PATH: bin }, exists: (f) => f === path.join(bin, 'gnome-terminal') });
+  assert.deepStrictEqual(linux.args, ['--', '/kept/run.sh']);
+  assert.ok(plan({ ...here, platform: 'linux', env: { PATH: bin }, exists: () => false }).error);
 });
 
 test('on macOS replies are counted on the icon, without a bar', () => {

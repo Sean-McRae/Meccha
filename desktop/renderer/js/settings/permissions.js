@@ -1,6 +1,8 @@
 import { state, appInfo, PERMISSION_MODES, setPermissionMode } from '../state.js';
 import { h, clear } from '../ui/dom.js';
-import { section, choices, notice } from './kit.js';
+import { section, row, choices, notice } from './kit.js';
+import { fold } from './facts.js';
+import { configSections, configPlace, configControl } from './config.js';
 
 // What each mode really lets happen, as the CLI does it.
 const HONEST = {
@@ -16,7 +18,10 @@ export default {
   id: 'permissions',
   title: 'Permissions',
   icon: 'shield-check',
-  entries: PERMISSION_MODES.map((m) => ({ id: m.value, label: m.label, words: `permission mode ask allow approve safe ${m.detail}` })),
+  entries: [
+    ...PERMISSION_MODES.map((m) => ({ id: m.value, label: m.label, words: `permission mode ask allow approve safe ${m.detail}` })),
+    { id: 'hold-back', label: 'Hold commands back', words: 'sandbox read only write here network folder safe' },
+  ],
   build(ctx) {
     const note = h('div');
     const draw = () => {
@@ -40,12 +45,17 @@ export default {
     });
     draw();
     return [
-      h('p.set-lead', 'How much Meccha may do on its own, in new messages and new terminals.'),
+      h('p.set-lead', 'How much Meccha may do on its own, in this chat and in new ones.'),
       list,
       note,
+      section('In every mode', fold({ id: 'hold-back', title: 'Hold commands back', detail: 'Whatever is chosen above, the operating system can keep commands in this folder.', load: (body) => body.append(...configPlace(ctx, (settings, put) => {
+        const sandbox = configSections(settings).flatMap((s) => s.rows).find((one) => one.name === 'sandbox');
+        if (!sandbox) return h('p.set-text', 'This version of the Meccha program does not have this setting.');
+        return row({ label: 'Commands are held back', detail: sandbox.from === 'this folder' ? 'Set by this folder.' : 'With “Write here only” they have no network either.', control: configControl(sandbox, put, 'Commands are held back') });
+      }, () => 'Hold commands back')) })),
       section('How asking works',
-        h('p.set-text', h('strong', 'In Chat'), ' a reply does not stop halfway. What needed your yes is left undone and listed under the reply.'),
-        h('p.set-text', h('strong', 'In Terminal'), ' Meccha stops and asks you right there.')
+        h('p.set-text', 'Meccha stops and asks above the message box: what it wants to do, and the whole of it. It goes on when you have answered, in every chat on its own.'),
+        h('p.set-text', 'The button “Yes, and don’t ask again” says what it covers. A message you write is never taken for an answer.')
       ),
     ];
   },

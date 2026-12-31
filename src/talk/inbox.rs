@@ -16,6 +16,8 @@ pub enum Tone {
     Accent,
     Warning,
     Success,
+    /// Exactly what would run.
+    Code,
 }
 
 pub type Line = (Tone, String);
@@ -95,22 +97,15 @@ fn title_of(f: &Folded, t: &ThreadState) -> String {
     f.messages.get(&t.id).map(|m| clip(&m.text, 60)).unwrap_or_default()
 }
 
-/// What a question still waits for: `default Postgres in 4m`.
+/// What a question still waits for: `likely Postgres in 4m`.
 pub fn countdown(q: &crate::mission::PendingQuestion) -> String {
     match q.status.as_str() {
-        "awaiting_human" => "needs you".to_string(),
         "answered" => format!("answered: {}", q.answer),
         "decided" => format!("decided: {}", q.decision),
+        "assumed" if q.default.is_empty() => "the agent chose".to_string(),
         "assumed" => format!("assumed: {}", q.default),
         "moot" => "no longer needed".to_string(),
-        _ => {
-            let left = q.remaining_secs();
-            if left > 0 {
-                format!("default {} in {}", q.default, crate::mission::short_duration(left))
-            } else {
-                format!("deciding · default {}", q.default)
-            }
-        }
+        _ => q.outlook(),
     }
 }
 
@@ -434,7 +429,7 @@ fn card(f: &Folded, m: &Message, reader: &str, live_questions: &[crate::mission:
             let q = &current(f, m.thread, question, live_questions);
             out.push((Tone::Text, format!("{ind}{} {}", q.id, q.question)));
             for (i, o) in q.options.iter().enumerate() {
-                let default = if o.label == q.default { "  (default)" } else { "" };
+                let default = if o.label == q.default { "  (Meccha leans to this)" } else { "" };
                 let desc = if o.description.is_empty() { String::new() } else { format!(" — {}", o.description) };
                 let undo = match o.reversible {
                     Some(false) => " · hard to undo",
@@ -462,6 +457,12 @@ fn card(f: &Folded, m: &Message, reader: &str, live_questions: &[crate::mission:
             out.push((Tone::Text, format!("{ind}{} {} → {} ({})", record.id, record.question, record.decision, record.method)));
             if !record.judge.is_empty() {
                 out.push((Tone::Muted, format!("{ind}{}", record.judge)));
+            }
+            if !record.undo.is_empty() {
+                out.push((Tone::Muted, format!("{ind}Undo: {}", record.undo)));
+            }
+            if !record.advice.is_empty() {
+                out.push((Tone::Muted, format!("{ind}{}", crate::mission::decide::advice_line(record))));
             }
             for (i, v) in record.votes.iter().enumerate() {
                 let choice = if v.choice.is_empty() { "(no valid choice)" } else { v.choice.as_str() };
@@ -497,7 +498,7 @@ fn card(f: &Folded, m: &Message, reader: &str, live_questions: &[crate::mission:
             let whole = crate::permissions::permission_target_full(&action.tool, &action.input);
             if !whole.is_empty() && whole != action.summary {
                 for (i, line) in whole.lines().enumerate() {
-                    out.push((Tone::Text, format!("{ind}{} {line}", if i == 0 { "runs:" } else { "     " })));
+                    out.push((Tone::Code, format!("{ind}{} {line}", if i == 0 { "runs:" } else { "     " })));
                 }
             }
             out.push((Tone::Muted, format!("{ind}held because {}", action.reason)));
@@ -573,7 +574,7 @@ pub fn paint(lines: &[Line], width: usize, color: bool) -> String {
             let pad = " ".repeat(if i == 0 { indent } else if hang { indent + 2 } else { indent });
             let painted = match tone {
                 Tone::Heading => theme::paint_bold(theme::BRAND, part, color),
-                Tone::Text => theme::paint_hex(theme::TEXT, part, color),
+                Tone::Text | Tone::Code => theme::paint_hex(theme::TEXT, part, color),
                 Tone::Muted => theme::paint_hex(theme::MUTED, part, color),
                 Tone::Accent => theme::paint_hex(theme::LAVENDER, part, color),
                 Tone::Warning => theme::paint_hex(theme::WARNING, part, color),

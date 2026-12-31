@@ -9,25 +9,41 @@ import { icon } from './ui/icon.js';
 import { openDialog } from './ui/dialog.js';
 import { toast, installToasts } from './ui/toast.js';
 import { findSettings } from './settings/find.js';
+import { endSession } from './settings/session.js';
 import general from './settings/general.js';
 import appearance from './settings/appearance.js';
 import model from './settings/model.js';
 import permissions from './settings/permissions.js';
+import work from './settings/work.js';
+import computer from './settings/computer.js';
+import memory from './settings/memory.js';
+import security from './settings/security.js';
+import checkup from './settings/checkup.js';
 import voice from './settings/voice.js';
 import capabilities from './settings/capabilities.js';
 import keyboard from './settings/keyboard.js';
 import about from './settings/about.js';
 
-const PAGES = [general, appearance, model, permissions, voice, capabilities, keyboard, about];
+const GROUPS = [
+  ['Meccha', [model, work, memory, capabilities]],
+  ['What it may do', [permissions, computer, security]],
+  ['This app', [general, appearance, voice, keyboard]],
+  ['Help', [checkup, about]],
+];
+const PAGES = GROUPS.flatMap(([, pages]) => pages);
 const pageOf = (id) => PAGES.find((p) => p.id === id);
+
+// One column, as in settings.css: then the list of pages is a page of its own.
+const oneColumn = matchMedia('(max-width: 640px)');
 
 let opened = null; // { go } while the dialog is open
 let lastPage = 'general';
 
-export function openSettings(pageId) {
+/** `setting`: what on the page is shown, and its folded part opened. */
+export function openSettings(pageId, setting = '') {
   const wanted = pageOf(pageId) ? pageId : null;
   if (opened) {
-    if (wanted) opened.go(wanted);
+    if (wanted) opened.go(wanted, setting);
     return;
   }
   let page = null; // the page on screen, with what ends when it is left
@@ -38,7 +54,14 @@ export function openSettings(pageId) {
   const column = h('div.settings-column');
   const scroller = h('div.settings-scroll', column);
   scroller.addEventListener('scroll', () => scroller.parentElement.classList.toggle('scrolled', scroller.scrollTop > 0), { passive: true });
+  const listButton = h('button.icon-btn.settings-list', { type: 'button', 'data-tip': 'All settings', onclick: () => list(true) }, icon('arrow-left'));
   const closeButton = h('button.icon-btn.settings-close', { type: 'button', 'data-tip': 'Close', onclick: () => dialog.close() }, icon('x'));
+
+  /** Only seen with one column: the list of pages in the place of the page. */
+  function list(on) {
+    frame.classList.toggle('listing', on);
+    if (oneColumn.matches) (on ? current() : title).focus();
+  }
 
   function leave() {
     if (!page) return;
@@ -56,7 +79,8 @@ export function openSettings(pageId) {
     const reveal = () => {
       const el = setting && [...column.querySelectorAll('[data-setting]')].find((e) => e.dataset.setting === setting);
       if (!el) return;
-      el.scrollIntoView({ block: 'center' });
+      if (el.tagName === 'DETAILS') el.open = true;
+      el.scrollIntoView({ block: el.offsetHeight > scroller.clientHeight ? 'start' : 'center' });
       el.classList.remove('found');
       void el.offsetWidth; // start the highlight again
       el.classList.add('found');
@@ -89,15 +113,16 @@ export function openSettings(pageId) {
     if (search.value.trim()) {
       if (!hits.length) nav.append(h('div.empty-note', 'No setting matches'));
       for (const hit of hits) {
-        nav.append(h('button.nav-item.hit', { type: 'button', tabindex: hit === hits[0] ? '0' : '-1', onclick: () => go(hit.page, hit.id) }, icon(pageOf(hit.page).icon), h('span.nav-words', h('span.truncate', hit.label), hit.id ? h('span.nav-page.truncate', hit.pageTitle) : null)));
+        nav.append(h('button.nav-item.hit', { type: 'button', tabindex: hit === hits[0] ? '0' : '-1', onclick: () => { list(false); go(hit.page, hit.id); } }, icon(pageOf(hit.page).icon), h('span.nav-words', h('span.truncate', hit.label), hit.id ? h('span.nav-page.truncate', hit.pageTitle) : null)));
       }
       return;
     }
-    for (const p of PAGES) {
+    const entry = (p) => {
       const here = !!page && p.id === page.id;
       const news = p.id === 'about' && ['available', 'ready'].includes(update.status);
-      nav.append(h('button.nav-item', { type: 'button', 'aria-current': here ? 'page' : null, tabindex: here ? '0' : '-1', dataset: { page: p.id }, onclick: () => { go(p.id); current().focus(); } }, icon(p.icon), h('span.truncate', p.title), news ? h('span.nav-dot', { 'aria-label': 'An update is waiting' }) : null));
-    }
+      return h('button.nav-item', { type: 'button', 'aria-current': here ? 'page' : null, tabindex: here ? '0' : '-1', dataset: { page: p.id }, onclick: () => { go(p.id); current().focus(); list(false); } }, icon(p.icon), h('span.truncate', p.title), news ? h('span.nav-dot', { 'aria-label': 'An update is waiting' }) : null);
+    };
+    nav.append(...GROUPS.map(([name, pages], i) => h('div.nav-group', { role: 'group', 'aria-labelledby': `nav-group-${i}` }, h('h3', { id: `nav-group-${i}` }, name), pages.map(entry))));
   }
   const current = () => nav.querySelector('[aria-current]') || search;
 
@@ -124,24 +149,27 @@ export function openSettings(pageId) {
     else if (items[next]) {
       items[next].focus();
       // As in a list of tabs, the page follows the arrow keys.
-      if (!search.value.trim()) go(items[next].dataset.page), current().focus();
+      if (!search.value.trim() && !oneColumn.matches) go(items[next].dataset.page), current().focus();
     }
   });
 
   const offUpdate = on('update', () => !search.value.trim() && !nav.contains(document.activeElement) && drawNav());
+  const side = h('div.settings-side', h('div.settings-side-head', h('h2', 'Settings'), h('button.icon-btn', { type: 'button', 'data-tip': 'Close', onclick: () => dialog.close() }, icon('x'))), h('div.search-box', icon('search', 14), search), nav);
+  const frame = h('div.settings-frame', side, h('div.settings-main', h('header.settings-head', listButton, title, closeButton), scroller));
   const dialog = openDialog({
     label: 'Settings',
     className: 'settings',
-    body: h('div.settings-frame', h('div.settings-side', h('div.search-box', icon('search', 14), search), nav), h('div.settings-main', h('header.settings-head', title, closeButton), scroller)),
+    body: frame,
     onClose: () => {
       leave();
       offUpdate();
+      endSession();
       opened = null;
     },
   });
   opened = { go };
-  go(wanted || lastPage);
-  current().focus();
+  go(wanted || lastPage, wanted ? setting : '');
+  if (!setting) (oneColumn.matches ? title : current()).focus();
 }
 
 const STEPS = { available: () => `Download version ${update.latest}`, ready: () => 'Restart to update' };
@@ -157,7 +185,7 @@ async function nextUpdateStep() {
 
 export function installSettings() {
   installToasts();
-  action({ id: 'settings.open', title: 'Settings', group: 'App', icon: 'settings', keys: 'mod+comma', inTerminal: true, run: (page) => openSettings(page) });
+  action({ id: 'settings.open', title: 'Settings', group: 'App', icon: 'settings', keys: 'mod+comma', run: (page, setting) => openSettings(page, setting) });
   action({
     id: 'update.next',
     get title() {

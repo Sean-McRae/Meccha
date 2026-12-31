@@ -75,6 +75,7 @@ pub async fn probe(provider: &ProviderClient, model: &str) -> Option<String> {
 /// A session whose prompt is open while the server is still being asked about
 /// itself: what its plan is made from once the answer is there, before the
 /// first call.
+#[derive(Clone)]
 pub struct Opening {
     /// True when the server has answered, or will not.
     asked: tokio::sync::watch::Receiver<bool>,
@@ -93,6 +94,8 @@ pub fn ask(provider: &ProviderClient, model: &str) -> Option<tokio::sync::watch:
     let (provider, model) = (provider.duplicate(), model.to_string());
     if !mode.eq_ignore_ascii_case("refresh") {
         if let Some(mut report) = provider.remembered(&model) {
+            provider.ask_again(&model, &report);
+            provider.come_near();
             report.server_kind = provider.models.kind_for(Some(&report));
             provider.models.set_probe(report);
             return None;

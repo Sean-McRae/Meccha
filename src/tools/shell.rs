@@ -117,9 +117,15 @@ pub fn leave_for_good() {
 /// Stops a foreground command's whole group if the call is abandoned
 /// (interrupted turn, timeout). A command that finished keeps its group
 /// registered, so anything it left running is stopped when Meccha exits.
-struct GroupGuard {
+pub(crate) struct GroupGuard {
     pgid: Option<i32>,
-    finished: bool,
+    pub(crate) finished: bool,
+}
+
+impl GroupGuard {
+    pub(crate) fn new(pid: Option<u32>) -> Self {
+        Self { pgid: register_group(pid), finished: false }
+    }
 }
 
 impl Drop for GroupGuard {
@@ -442,7 +448,7 @@ fn watch_task(
         let born = Instant::now();
         loop {
             // Closely while its start is watched, then now and then.
-            let pause = if born.elapsed() < BACKGROUND_SETTLE { BACKGROUND_POLL } else { Duration::from_millis(150) };
+            let pause = if born.elapsed() < BACKGROUND_SETTLE { BACKGROUND_POLL } else { Duration::from_millis(50) };
             tokio::time::sleep(pause).await;
             let ended = match slot.lock().unwrap().as_mut().map(|child| child.try_wait()) {
                 Some(Ok(None)) => None,
@@ -471,7 +477,9 @@ fn watch_task(
                 if status.as_str() != "stopped" {
                     *status = ended;
                 }
+                drop(status);
                 running.map(super::running::Running::over);
+                super::registry::bump();
                 return;
             }
         }
@@ -486,6 +494,18 @@ pub const MOVED: &str = "Still running, now in the background: the person wrote 
 
 /// A command about to end is not moved to the background for a message.
 const STEER_GRACE: Duration = Duration::from_millis(1500);
+
+/// Has a shell held ready once a command is over.
+struct HoldNext<'a>(&'a ToolContext, &'a std::path::Path);
+
+impl Drop for HoldNext<'_> {
+    fn drop(&mut self) {
+        // Not while the program ends.
+        if tokio::runtime::Handle::try_current().is_ok() && !leaving() {
+            super::ready::hold(self.0, self.1);
+        }
+    }
+}
 
 async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) -> ToolOutcome {
     let Some(command) = input.get("command").and_then(|v| v.as_str()) else {
@@ -622,19 +642,23 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
     let prepared = crate::tools::sandbox::prepare(ctx, command, input);
     let (mut command_builder, sandboxed) = prepared.command();
     let denial_mark = crate::tools::sandbox::denial_mark();
+    let mut env = vec![("MECCHA_SESSION_ID".to_string(), ctx.session_id.clone())];
+    // Read-only runs neutralize repository config that runs programs;
+    // the canary rides along (security::shell_env).
+    env.extend(crate::security::shell_env(command, &ctx.cwd));
+    env.extend(super::stops::env(ctx, command));
+    // The next command finds its shell ready, however this one ends.
+    let _next = prepared.plain().is_some().then(|| HoldNext(ctx, dir));
+    let ready = prepared.plain().and_then(|line| super::ready::take(ctx, dir, line, &env, &stdout_path, &stderr_path));
     command_builder
         .current_dir(dir)
         .env("MECCHA", "1")
-        .env("MECCHA_SESSION_ID", &ctx.session_id)
-        // Read-only runs neutralize repository config that runs programs;
-        // the canary rides along (security::shell_env).
-        .envs(crate::security::shell_env(command, &ctx.cwd))
-        .envs(super::stops::env(ctx, command))
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .kill_on_drop(true);
-    let mut child = match command_builder.spawn_group() {
+    let mut child = match ready.map_or_else(|| command_builder.spawn_group(), Ok) {
         Ok(c) => c,
         Err(err) => {
             let _ = fs::remove_file(&stdout_path);
@@ -642,7 +666,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
             return ToolOutcome::err(format!("Failed to start {}: {err}. {}", meccha_sys::shell::name(), meccha_sys::shell::MISSING));
         }
     };
-    let mut group = GroupGuard { pgid: register_group(child.id()), finished: false };
+    let mut group = GroupGuard::new(child.id());
     let running = super::running::note(&ctx.session_dir, command, child.id(), None, &[&stdout_path, &stderr_path]);
     let started_at = chrono::Utc::now().to_rfc3339();
     // While it runs, show the command's latest lines live (main agent only),
@@ -693,7 +717,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
                     if tail != shown {
                         *PARTIAL_OUTPUT.lock().unwrap() = Some(tail.join("\n"));
                         if let Some(tx) = &live {
-                            let _ = tx.send(crate::agent::AgentEvent::ToolProgress { tail: tail.clone() });
+                            let _ = tx.send(crate::agent::AgentEvent::ToolProgress { call: ctx.call.clone(), tail: tail.clone() });
                         }
                         shown = tail;
                     }

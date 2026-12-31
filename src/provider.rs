@@ -8,6 +8,7 @@ pub mod probe;
 pub mod reach;
 pub mod shape;
 pub mod silence;
+mod steps;
 pub mod think;
 mod upload;
 
@@ -41,6 +42,16 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// What came on top of `before`.
+    pub fn since(&self, before: &Usage) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens.saturating_sub(before.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(before.output_tokens),
+            cache_read_input_tokens: self.cache_read_input_tokens.saturating_sub(before.cache_read_input_tokens),
+            cache_creation_input_tokens: self.cache_creation_input_tokens.saturating_sub(before.cache_creation_input_tokens),
+        }
+    }
+
     pub fn add_assign(&mut self, other: &Usage) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
@@ -741,11 +752,27 @@ impl LlmResponse {
 
 #[derive(Clone, Debug)]
 pub enum Delta {
+    /// How much of the request the server has read, of how much, in tokens:
+    /// a sign of life before the first word, and no part of the reply.
+    Reading(u64, u64),
     Text(String),
     Thinking(String),
     /// Characters of a tool call's arguments streamed so far in this piece
     /// (a long Write streams for minutes): progress, not content.
     ToolInput(usize),
+    /// A tool call is whole while the reply goes on: the reply up to and with
+    /// it. Only for a caller that goes on from a broken reply
+    /// ([`CallOptions::goes_on`]): once told, it is never asked for again.
+    Call(Vec<Block>),
+    /// The same for a call that is still being written, with the steps of it
+    /// that are whole.
+    Writing(Vec<Block>),
+}
+
+/// The arguments of a call as far as they came, when they are whole beyond
+/// any doubt. None at all may be more to come.
+fn whole_arguments(raw: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(raw.trim()).ok().filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
 }
 
 pub type DeltaCallback<'a> = &'a (dyn Fn(Delta) + Send + Sync);
@@ -1286,6 +1313,10 @@ impl ProviderClient {
         let mut gone = 0;
         let resolved = self.profile(&req.model);
         self.reach.begin();
+        if opts.lane == Lane::Main {
+            self.reach.read_out().await;
+        }
+        let _out = self.reach.takes(opts.lane);
         loop {
             let emitted = AtomicBool::new(false);
             let first_token: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
@@ -1294,7 +1325,21 @@ impl ProviderClient {
             let inline_tags = &resolved.profile.reasoning.inline_tags;
             let inline_on = inline_tags.iter().any(|(open, close)| !open.is_empty() && !close.is_empty());
             let inline = std::sync::Mutex::new(if inline_on { Some(think::InlineThink::new(inline_tags)) } else { None });
+            // A call was handed over: it may have run already.
+            let called = AtomicBool::new(false);
             let wrapped = |delta: Delta| {
+                let delta = match delta {
+                    Delta::Reading(..) => return on_delta(delta),
+                    Delta::Call(_) | Delta::Writing(_) if !opts.goes_on => return,
+                    Delta::Call(so_far) if inline_on => Delta::Call(think::split_inline(so_far, inline_tags)),
+                    Delta::Writing(so_far) if inline_on => Delta::Writing(think::split_inline(so_far, inline_tags)),
+                    delta => delta,
+                };
+                if matches!(delta, Delta::Call(_) | Delta::Writing(_)) {
+                    called.store(true, Ordering::SeqCst);
+                    on_delta(delta);
+                    return;
+                }
                 emitted.store(true, Ordering::SeqCst);
                 first_token.lock().unwrap().get_or_insert_with(std::time::Instant::now);
                 if !inline_on {
@@ -1342,10 +1387,14 @@ impl ProviderClient {
             crate::daemon::breaker::record(&self.config.base_url, Err(perr));
             gone += u32::from(attempt.silent.load(Ordering::SeqCst));
             // What had arrived is not asked for a second time.
-            if opts.goes_on && perr.retry_class() == RetryClass::Transient {
+            if opts.goes_on && (perr.retry_class() == RetryClass::Transient || called.load(Ordering::SeqCst)) {
                 if let Some(kept) = attempt.left.lock().unwrap().take().and_then(|left| worth_keeping(left, &resolved.profile.reasoning.inline_tags)) {
                     return Ok(kept);
                 }
+            }
+            // Nor is a call that may have run.
+            if called.load(Ordering::SeqCst) {
+                return Err(err);
             }
             if matches!(perr, ProviderError::Http { status: 429 | 529, .. }) {
                 crate::swarm::answered(&self.config.base_url, true);
@@ -1772,7 +1821,8 @@ impl ProviderClient {
             }
             response
         } else {
-            self.answered(post(headers.clone()).body(bytes), attempt, || None).await?.map_err(failed)?
+            let body = if self.reach.awaited() { upload::told(bytes, self.reach.clone()) } else { bytes.into() };
+            self.answered(post(headers.clone()).body(body), attempt, || None).await?.map_err(failed)?
         };
         // A measured body cannot be sent on to another address by itself.
         if matches!(response.status().as_u16(), 307 | 308) {
@@ -1803,6 +1853,7 @@ impl ProviderClient {
         let began = std::time::Instant::now();
         let since = || moved().unwrap_or(began);
         let patience = self.models.signs().patience(silence::At::Before, self.retry.quiet, attempt.gone).unwrap_or(self.retry.stall);
+        crate::pace::mark("sent");
         let sending = request.send();
         tokio::pin!(sending);
         loop {
@@ -1834,6 +1885,17 @@ impl ProviderClient {
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
         let response = self.send_stream_request(&url, &body, &req.model, attempt).await?;
+        let on_delta = &|delta: Delta| match delta {
+            Delta::Call(mut so_far) => {
+                note_what_it_followed(&mut so_far, before);
+                on_delta(Delta::Call(so_far))
+            }
+            Delta::Writing(mut so_far) => {
+                note_what_it_followed(&mut so_far, before);
+                on_delta(Delta::Writing(so_far))
+            }
+            other => on_delta(other),
+        };
         let mut reply = self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), None, &req.model, attempt, on_delta).await;
         if let Some(reply) = attempt.left.lock().unwrap().as_mut().or(reply.as_mut().ok()) {
             note_what_it_followed(&mut reply.content, before);
@@ -1904,7 +1966,9 @@ impl ProviderClient {
         watch.signs.longest_ms = watch.signs.longest_ms.max(attempt.waited.load(Ordering::SeqCst));
         let wrote = AtomicBool::new(false);
         let on_delta = &|delta: Delta| {
-            wrote.store(true, Ordering::SeqCst);
+            if !matches!(delta, Delta::Reading(..)) {
+                wrote.store(true, Ordering::SeqCst);
+            }
             on_delta(delta)
         };
         let broke = loop {
@@ -1951,10 +2015,11 @@ impl ProviderClient {
             *attempt.left.lock().unwrap() = reader.broken_off();
             return Err(err);
         }
-        if let Some(lines) = &mut lines {
-            reader.feed(&lines.finish(), on_delta)?;
-        }
-        if let Err(err) = reader.close(on_delta) {
+        let rest = match &mut lines {
+            Some(lines) => reader.feed(&lines.finish(), on_delta).map(drop),
+            None => Ok(()),
+        };
+        if let Err(err) = rest.and_then(|_| reader.close(on_delta)) {
             *attempt.left.lock().unwrap() = reader.broken_off();
             return Err(err);
         }
@@ -2295,7 +2360,7 @@ fn tool_arguments(raw: &str, cut_off: bool, repair: bool) -> Value {
 /// Reasoning deltas of an OpenAI-style reply, by the field they came in:
 /// a text field (`reasoning_content`, `reasoning`, `thinking`) and the
 /// structured `reasoning_details` array, kept exactly as received.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Reasoning {
     text: String,
     field: Option<String>,

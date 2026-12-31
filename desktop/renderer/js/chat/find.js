@@ -1,16 +1,17 @@
 // Find in the conversation. What is on the page is searched as it reads, and
 // marked with the CSS Custom Highlight API, so that nothing in it is rewritten.
 // Each message keeps its own text and matches; only one that changed is read
-// again. Closed steps are not matches, because nobody can see them there: the
+// again, and of one far off the screen the message is read, not the page. Closed steps are not matches, because nobody can see them there: the
 // bar says that they hold the words too, and opens them when asked.
-import { state, prefs } from '../state.js';
+import { prefs } from '../state.js';
 import { on } from '../bus.js';
 import { action } from '../actions.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { focusComposer } from '../composer.js';
 import { page, segments } from './transcript.js';
-import { changesOf, describeStep, numberedLines, plural, shellResult } from './tools.js';
+import { changesOf, describeStep, numberedLines, plural, shellResult, summarize } from './tools.js';
+import { parse } from './markdown.js';
 
 // ── Words ────────────────────────────────────────────────────────────────
 
@@ -20,7 +21,8 @@ const ALIKE = { "'": "['‘’]", '’': "['‘’]", '"': '["“”„]', '“'
 export function pattern(query) {
   if (!query || !query.trim()) return null;
   const source = query.replace(/[^\S\n]+|[\s\S]/gu, (c) => (/^\s/.test(c) ? '[^\\S\\n]+' : ALIKE[c] || c.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&')));
-  return new RegExp(source, 'giu');
+  // `parts`: what has to be somewhere in the text for the whole to be there.
+  return Object.assign(new RegExp(source, 'giu'), { parts: (query.match(/[\p{L}\p{N}]+/gu) || []).map((part) => new RegExp(part, 'iu')) });
 }
 
 /** [[start, end], …] of every match. */
@@ -93,19 +95,22 @@ const ASIDE = '[hidden], svg, .msg-foot, .reply-foot, .code-head, .line-no, .dif
 // Lines set from pieces that only a gap in the layout keeps apart.
 const PIECES = '.work-line, .work-step-main, .refused-what, .search-file';
 
+/** A break after what is there, unless it ends in one. */
+function gapIn(out, c) {
+  if (out.text && !/\s/.test(out.text[out.text.length - 1])) out.text += c;
+}
+
 /** The text as it reads, and which text node each stretch of it comes from. */
 function readText(root) {
   const parts = [];
-  let text = '';
-  const gap = (c) => {
-    if (text && !/\s$/.test(text)) text += c;
-  };
+  const out = { text: '', parts };
+  const gap = (c) => gapIn(out, c);
   const walk = (el, pieces) => {
     for (const child of el.childNodes) {
       if (child.nodeType === Node.TEXT_NODE) {
         if (!child.data) continue;
-        parts.push({ node: child, at: text.length });
-        text += child.data;
+        parts.push({ node: child, at: out.text.length });
+        out.text += child.data;
       } else if (child.nodeType === Node.ELEMENT_NODE) {
         if (child.tagName === 'BR') gap('\n');
         if (child.matches(ASIDE)) continue;
@@ -117,26 +122,92 @@ function readText(root) {
     }
   };
   walk(root, false);
-  return { text, parts };
+  return out;
 }
 
+// ── A message that is not on the page ────────────────────────────────────
+// Far off the screen a message is only room (transcript.js). Its words are
+// read from the message itself, as they would stand there; the page is built
+// only for the match somebody goes to.
+
+/** The words of a parsed reply as the page reads them: `out` { text } grows. */
+function readNodes(nodes, out) {
+  for (const node of nodes) {
+    if (typeof node === 'string') out.text += node;
+    else if (node.t === 'br') gapIn(out, '\n');
+    else {
+      const block = !INLINE.has(node.t.toUpperCase());
+      if (block) gapIn(out, '\n');
+      if (node.t === 'code-block') out.text += node.text;
+      else readNodes(node.c || [], out);
+      if (block) gapIn(out, '\n');
+    }
+  }
+}
+
+/**
+ * A message without a page, as the pieces that would stand there one under
+ * the other: { say } as it is, { read } as Markdown, { say, blocks } a line of
+ * closed steps.
+ */
+function piecesOf(msg, { root = '', thinking = true } = {}) {
+  const said = ({ text, attachments, clearer }) => [...(attachments || []).map((file) => file.name || String(file.path || '').split(/[\\/]/).pop()), text, clearer && `Also sent in clearer words: ${clearer}`].filter(Boolean).map((say) => ({ say }));
+  if (msg.role === 'user') return said(msg);
+  const out = msg.why ? [{ say: msg.why }] : [];
+  for (const part of segments(msg.blocks, { thinking })) {
+    if (part.type === 'said') out.push(...said(part.block));
+    else if (part.type === 'text') out.push({ read: part.block.text });
+    else {
+      const { lead, target, where } = summarize(part.blocks, root, { count: false });
+      out.push({ say: [lead, target, where].filter(Boolean).join(' '), blocks: part.blocks });
+    }
+  }
+  if (msg.failure) out.push({ say: [msg.failure.title, msg.failure.detail].filter(Boolean).join('\n') });
+  return out;
+}
+
+/** The text of a message as it reads, from its pieces or from itself. */
+export function textOf(msg, options, pieces = piecesOf(msg, options)) {
+  const out = { text: '' };
+  for (const { say, read } of pieces) {
+    gapIn(out, '\n');
+    if (read === undefined) out.text += say;
+    else readNodes(parse(read), out);
+  }
+  return out.text;
+}
+
+/** Whether the words can be in `raw` at all: cheap, and never no where they are. */
+export function mayHold(raw, words) {
+  // A sign written as &eacute; is not in the raw text as it reads.
+  return !words || !words.parts.length || /&#?\w+;/.test(raw) || words.parts.every((part) => raw.search(part) >= 0);
+}
+
+const MARKS = /[*_~`\\]+/g; // they may stand in the middle of a word
 // ── What was found ───────────────────────────────────────────────────────
 
 const RENEW = 140; // ms between two looks at a reply that is being written
+const SLICE = 14; // ms of looking before the page may draw again,
+const FIRST = 40; // and until the first match is there
+const SAY = 120; // ms between two counts while it goes on
 
-let bar = null; // { el, field, total, more, moreText }
+let bar = null; // { el, field, total, more, moreText, openMore }
 let chat = null; // the one it was opened for
 let back = null; // had the focus before
 let words = null;
-let entries = new WeakMap(); // view → { stale, text, parts, words, hits, ranges, closed }
+let entries = new WeakMap(); // view → { built, stale, text, parts, words, hits, ranges, shut, closed }
+let told = new WeakMap(); // message → { raw, text, shut }, for those that are not built
 let painted = new Set(); // entries whose matches are marked
-let found = []; // { view, entry, start, end } in the order of the conversation
-let at = -1;
-let here = null; // the current match: { view, range }, the range moves with the text
+let rows = []; // { view, entry } of every message with matches, in the order of the conversation
+let order = new Map(); // view → its place
+let at = null; // the current match: { view, n }
+let here = null; // and where it is: { view, range }, the range moves with the text
+let held = null; // the message it is in stays built
 let go = false; // the next match that turns up is to be shown
 let searching = false;
+let begin = -1; // where this search began
+let drawn = 0;
 let timer = null;
-let builder = null;
 let observer = null;
 let all = null;
 let current = null;
@@ -157,8 +228,8 @@ function rangeOf(entry, start, end, Kind = StaticRange) {
   return range;
 }
 
-/** Steps of a reply whose detail holds the words but is not on the page. */
-function closedSteps(view) {
+/** Steps of a reply whose detail is not on the page: [{ work, line, n, block, seen }]. */
+function shutSteps(view) {
   if (view.msg.role !== 'assistant') return [];
   const out = [];
   const body = view.el.querySelector('.reply-body');
@@ -167,16 +238,19 @@ function closedSteps(view) {
     const line = part.type === 'work' && work && work.querySelector(':scope > .work-line');
     if (!line) return;
     const open = line.getAttribute('aria-expanded') === 'true';
-    const rows = open ? work.querySelectorAll(':scope > .work-body > .work-steps > .work-step > .work-step-main') : [];
-    if (open && !rows.length) return; // a single step, and it is open
+    const steps = open ? work.querySelectorAll(':scope > .work-body > .work-steps > .work-step > .work-step-main') : [];
+    if (open && !steps.length) return; // a single step, and it is open
     part.blocks.forEach((block, n) => {
-      const head = open ? rows[n] : line;
+      const head = open ? steps[n] : line;
       if (!head || (open && head.getAttribute('aria-expanded') === 'true')) return;
-      if (stepHas(block, words, readText(head.parentNode).text)) out.push({ work, line, n });
+      out.push({ work, line, n, block, seen: readText(head.parentNode).text });
     });
   });
   return out;
 }
+
+const rawStep = (block) => [...strings(block.input), block.result, block.text].filter((t) => typeof t === 'string').join('\n');
+const holding = (shut) => (words ? shut.filter(({ block, seen }) => mayHold(rawStep(block), words) && stepHas(block, words, seen)) : []);
 
 function unpaint(entry) {
   for (const range of entry.ranges) all.delete(range);
@@ -184,98 +258,203 @@ function unpaint(entry) {
   painted.delete(entry);
 }
 
+/** A message on the page: what it holds is marked there. */
 function lookAt(view) {
   let entry = entries.get(view);
-  if (!entry) entries.set(view, (entry = { stale: true, ranges: [], hits: [], closed: [], words: null }));
+  if (!entry || !entry.built) entries.set(view, (entry = { built: true, stale: true, ranges: [], hits: [], shut: [], closed: [], words: null }));
   if (!entry.stale && entry.words === words) return entry;
-  if (entry.stale) Object.assign(entry, readText(view.el), { stale: false });
+  if (entry.stale) {
+    Object.assign(entry, readText(view.el), { shut: shutSteps(view), stale: false });
+    // As it stands now it is when it is put away.
+    if (view.msg.done !== false) told.set(view.msg, { raw: null, text: entry.text, shut: entry.shut.map(({ block, seen }) => ({ block, seen })) });
+  }
   entry.words = words;
   unpaint(entry);
   entry.hits = matchesIn(entry.text, words);
-  entry.closed = words ? closedSteps(view) : [];
+  entry.closed = holding(entry.shut);
   entry.ranges = entry.hits.map(([start, end]) => rangeOf(entry, start, end));
   for (const range of entry.ranges) all.add(range);
   if (entry.ranges.length) painted.add(entry);
   return entry;
 }
 
-/** The first match at or after `here`, or -1. */
+/** What is known of a message that is not built: { raw, text, shut }. Its text is worked out when it may hold the words, or `whole`. */
+function tell(msg, whole = false) {
+  let it = told.get(msg);
+  if (!it) {
+    const pieces = piecesOf(msg, { root: (chat || {}).workspace || '', thinking: prefs().showThinking });
+    it = { raw: pieces.map(({ say, read }) => (read === undefined ? say : read)).join('\n').replace(MARKS, ''), text: null, pieces, shut: pieces.flatMap(({ say, blocks }) => (blocks || []).map((block) => ({ block, seen: say }))) };
+    told.set(msg, it);
+  }
+  if (it.text === null && (whole || mayHold(it.raw, words))) Object.assign(it, { text: textOf(msg, {}, it.pieces), pieces: null });
+  return it;
+}
+
+/** A message that is only room on the page. */
+function lookIn(view) {
+  const { msg } = view;
+  // What a command said is laid out in too many ways, and what was opened by
+  // hand reads differently: these are built once and known from then on.
+  if (!told.has(msg) && (msg.role === 'command' || (msg.blocks || []).some(page.isOpen))) {
+    page.fill(view);
+    return lookAt(view);
+  }
+  const { text, shut } = tell(msg);
+  const entry = { built: false, words, hits: text === null ? [] : matchesIn(text, words), closed: holding(shut) };
+  entries.set(view, entry);
+  return entry;
+}
+
+/** The first of `rows` at or after `here`, or null. */
 function fromHere() {
-  const order = page.views().indexOf(here.view);
-  if (order < 0) return -1;
-  const after = new Map(page.views().map((view, i) => [view, i]));
-  return found.findIndex((m) => {
-    const i = after.get(m.view);
-    if (i !== order) return i > order;
-    return rangeOf(m.entry, m.start, m.end, Range).compareBoundaryPoints(Range.START_TO_START, here.range) >= 0;
-  });
+  const mine = order.get(here.view);
+  if (mine === undefined) return null;
+  for (const { view, entry } of rows) {
+    const i = order.get(view);
+    if (i < mine) continue;
+    if (i > mine || !entry.built) return { view, n: 0 };
+    const n = entry.hits.findIndex(([start, end]) => rangeOf(entry, start, end, Range).compareBoundaryPoints(Range.START_TO_START, here.range) >= 0);
+    if (n >= 0) return { view, n };
+  }
+  return null;
 }
 
 /** The first match from the top edge of the page on; when all are above, the nearest. */
 function fromSight() {
   const top = page.scroller().getBoundingClientRect().top;
-  const views = page.views();
-  const first = views.findIndex((v) => v.el.getBoundingClientRect().bottom > top);
-  const after = new Map(views.map((view, i) => [view, i]));
-  const i = found.findIndex((m) => {
-    const order = after.get(m.view);
-    if (order !== first) return order > first;
-    return rangeOf(m.entry, m.start, m.end, Range).getBoundingClientRect().bottom > top;
-  });
-  return i < 0 ? found.length - 1 : i;
+  const first = page.inSight();
+  for (const { view, entry } of rows) {
+    const i = order.get(view);
+    if (i < first) continue;
+    if (i > first || !entry.built) return { view, n: 0 };
+    const n = entry.hits.findIndex(([start, end]) => rangeOf(entry, start, end, Range).getBoundingClientRect().bottom > top);
+    if (n >= 0) return { view, n };
+  }
+  const last = rows[rows.length - 1];
+  return last ? { view: last.view, n: last.entry.hits.length - 1 } : null;
 }
 
+/**
+ * Look through the conversation, from where the person is to its end and then
+ * back to its beginning, for as long as the page can wait; the rest follows.
+ * The first match met this way is the one to show, however many come after.
+ */
 function refresh() {
   if (!bar) return;
   onMutations(observer.takeRecords());
   clearTimeout(timer);
   timer = null;
+  const began = performance.now();
+  const until = began + (go ? FIRST : SLICE);
   const views = page.views();
+  order = new Map(views.map((view, i) => [view, i]));
   const now = new Set();
-  found = [];
-  let closed = 0;
-  searching = false;
-  for (const view of views) {
-    if (!view.filled) {
-      searching = true;
-      continue;
-    }
-    const entry = lookAt(view);
-    now.add(entry);
-    closed += entry.closed.length;
-    for (const [start, end] of entry.hits) found.push({ view, entry, start, end });
-  }
+  for (const view of views) if (view.filled) now.add(lookAt(view));
   for (const entry of [...painted]) if (!now.has(entry)) unpaint(entry);
 
-  at = found.length ? (here ? fromHere() : -1) : -1;
-  if (at < 0 && found.length) at = fromSight();
-  setCurrent();
-  if (go && at >= 0) {
+  if (begin < 0 || begin >= views.length) begin = here && order.has(here.view) ? order.get(here.view) : page.inSight();
+  const from = begin;
+  let seen = views.length;
+  let met = false;
+  searching = false;
+  for (let n = 0; words && n < views.length; n += 1) {
+    const view = views[n < views.length - from ? from + n : views.length - 1 - n];
+    const entry = entries.get(view);
+    // The first match is shown at once; the count can wait for it.
+    if ((met && performance.now() > began + SLICE) || performance.now() > until) {
+      seen = n;
+      searching = true;
+      break;
+    }
+    if (!entry || (!entry.built && entry.words !== words)) lookIn(view);
+    if (go && entries.get(view).hits.length) met = true;
+  }
+  gather();
+
+  const passed = ({ view }) => {
+    const i = order.get(view);
+    return !searching || (i >= from ? i - from : views.length - 1 - i) < seen;
+  };
+  if (!searching || !at) {
+    const next = (here && fromHere()) || fromSight();
+    setCurrent(next && passed(next) ? next : null);
+  }
+  if (go && at) {
     go = false;
     bring();
+    drawn = 0;
   }
-  draw(closed);
+  if (!searching || performance.now() - drawn > SAY) draw();
+  if (searching) timer = setTimeout(refresh);
+}
+
+/** `rows` as the entries say them now. */
+function gather() {
+  rows = [];
+  for (const view of page.views()) {
+    const entry = entries.get(view);
+    if (entry && entry.words === words && entry.hits.length) rows.push({ view, entry });
+  }
 }
 
 const refreshSoon = () => {
   if (!timer) timer = setTimeout(refresh, RENEW);
 };
 
-function setCurrent() {
+/**
+ * Make `m` the current match. Its message is built for it; should the page
+ * read otherwise than the message did, the next one in the direction `by` is it.
+ */
+function setCurrent(m, by = 1) {
   current.clear();
-  const m = found[at];
-  if (!m) return; // `here` stays: more typing goes on from the same place
-  here = { view: m.view, range: rangeOf(m.entry, m.start, m.end, Range) };
-  current.add(here.range);
+  at = null;
+  while (m) {
+    const { view } = m;
+    const i = rows.findIndex((row) => row.view === view);
+    if (!view.filled) page.fill(view);
+    const entry = lookAt(view);
+    if (entry.hits.length) {
+      rows[i] = { view, entry };
+      const n = Math.min(m.n, entry.hits.length - 1);
+      at = { view, n };
+      here = { view, range: rangeOf(entry, ...entry.hits[n], Range) };
+      current.add(here.range);
+      hold(view);
+      return;
+    }
+    rows.splice(i, 1);
+    const next = rows.length && rows[(by > 0 ? i : i - 1 + rows.length) % rows.length];
+    m = next ? { view: next.view, n: by > 0 ? 0 : next.entry.hits.length - 1 } : null;
+  }
+  // `here` stays: more typing goes on from the same place.
 }
 
-function draw(closed) {
-  const none = !!words && !found.length && !closed;
-  bar.total.textContent = words && (found.length || none) ? countText(at, found.length, searching) : '';
+/** The message of the current match is not put away while the search is at it. */
+function hold(view) {
+  if (held && held.view === view) return;
+  if (held) held.view.kept = held.was;
+  held = view ? { view, was: view.kept } : null;
+  if (view) view.kept = true;
+}
+
+const closedOnes = () => page.views().filter((view) => ((entries.get(view) || {}).closed || []).length);
+
+function draw() {
+  drawn = performance.now();
+  const count = rows.reduce((sum, { entry }) => sum + entry.hits.length, 0);
+  const closed = words ? closedOnes().reduce((sum, view) => sum + entries.get(view).closed.length, 0) : 0;
+  const none = !!words && !count && !closed;
+  let index = 0;
+  for (const { view, entry } of rows) {
+    if (!at || view === at.view) break;
+    index += entry.hits.length;
+  }
+  bar.total.setAttribute('aria-busy', String(searching)); // said once, when it is over
+  bar.total.textContent = words && (count || none) ? (count && !at ? 'Searching' : countText(index + (at ? at.n : 0), count, searching)) : '';
   if (none && !searching) bar.field.setAttribute('aria-invalid', 'true');
   else bar.field.removeAttribute('aria-invalid');
   bar.more.hidden = !closed;
-  if (closed) bar.moreText.textContent = `${found.length ? 'Also in' : 'In'} ${plural(closed, 'closed step')}`;
+  if (closed) bar.moreText.textContent = `${count ? 'Also in' : 'In'} ${plural(closed, 'closed step')}`;
 }
 
 // ── Going there ──────────────────────────────────────────────────────────
@@ -315,19 +494,33 @@ function bring(again = 3) {
 function step(by) {
   if (timer) refresh();
   if (!words) return;
-  if (!found.length) {
-    openClosed();
+  if (!rows.length || !at) {
+    if (!searching) openClosed();
     return;
   }
-  at = (at + by + found.length) % found.length;
-  setCurrent();
-  bring();
-  bar.total.textContent = countText(at, found.length);
+  const i = rows.findIndex(({ view }) => view === at.view);
+  const n = at.n + by;
+  if (rows[i].entry.hits[n]) setCurrent({ view: at.view, n }, by);
+  else {
+    const { view, entry } = rows[(i + by + rows.length) % rows.length];
+    setCurrent({ view, n: by > 0 ? 0 : entry.hits.length - 1 }, by);
+  }
+  if (at) bring();
+  draw();
 }
 
+/** Opens the steps that hold the words in what is built; where there are none, in the next message that has some. */
 function openClosed() {
-  const steps = page.views().flatMap((view) => ((entries.get(view) || {}).closed || []).map((s) => ({ ...s, view })));
-  if (!steps.length) return;
+  const holds = closedOnes();
+  if (!holds.length) return;
+  const sight = page.inSight();
+  const views = holds.some((view) => view.filled) ? holds.filter((view) => view.filled) : [holds.find((view) => order.get(view) >= sight) || holds[holds.length - 1]];
+  const steps = views.flatMap((view) => {
+    page.fill(view);
+    view.el.classList.remove('far');
+    return lookAt(view).closed.map((s) => ({ ...s, view }));
+  });
+  if (!steps.length) return refresh();
   const top = page.scroller().getBoundingClientRect().top;
   const first = steps.find((s) => s.line.getBoundingClientRect().top >= top) || steps[steps.length - 1];
   for (const { work, line, n } of steps) {
@@ -344,29 +537,32 @@ function openClosed() {
     }
   }
   go = true;
-  refresh();
+  return refresh();
 }
 
 // ── The bar ──────────────────────────────────────────────────────────────
 
-/** Messages far up are built while the window is idle; a search cannot wait for that. */
-function buildAll() {
-  clearTimeout(builder);
-  const until = performance.now() + 12;
-  const left = page.views().filter((v) => !v.filled);
-  while (left.length && performance.now() < until) page.fill(left.pop());
-  if (left.length) builder = setTimeout(buildAll);
-  else refresh();
+/** Reads ahead while nothing is typed yet, so that the first letter finds everything read. */
+function readAhead(deadline) {
+  if (!bar) return;
+  if (timer) return void requestIdleCallback(readAhead); // the search itself goes first
+  const until = performance.now() + SLICE;
+  const left = page.views().filter((v) => !v.filled && v.msg.role !== 'command' && (told.get(v.msg) || {}).text == null);
+  while (left.length && deadline.timeRemaining() > 2 && performance.now() < until) tell(left.pop().msg, true);
+  if (left.length) requestIdleCallback(readAhead);
 }
 
 function onMutations(records) {
   let changed = false;
+  const byEl = records.length ? new Map(page.views().map((v) => [v.el, v])) : null;
   for (const { target } of records) {
     const el = target.nodeType === Node.ELEMENT_NODE ? target : target.parentElement;
     if (!el || (el.closest(ASIDE) && !el.hidden)) continue;
     const msg = el.closest('.msg');
-    const view = msg && page.views().find((v) => v.el === msg);
-    if (view && entries.has(view)) entries.get(view).stale = true;
+    const view = msg && byEl.get(msg);
+    const entry = view && entries.get(view);
+    if (entry && entry.built) entry.stale = true;
+    else if (view && view.filled) lookAt(view); // it came near and was built: marked before it is seen
     changed = true;
   }
   if (changed) refreshSoon();
@@ -409,6 +605,9 @@ function look() {
   words = pattern(bar.field.value);
   if (!words) here = null;
   go = !!words;
+  begin = -1;
+  at = null;
+  drawn = 0;
   refresh();
 }
 
@@ -430,7 +629,7 @@ function open() {
     observer.observe(page.scroller(), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden'] });
     page.scroller().addEventListener('wheel', letGo, { passive: true });
     page.scroller().addEventListener('pointerdown', letGo);
-    buildAll();
+    requestIdleCallback(readAhead);
   }
   if (inChat && selected.trim() && selected.length < 200 && !selected.includes('\n')) bar.field.value = selected.trim();
   bar.field.focus();
@@ -446,7 +645,6 @@ function letGo() {
 function close(refocus = true) {
   if (!bar) return;
   clearTimeout(timer);
-  clearTimeout(builder);
   observer.disconnect();
   page.scroller().removeEventListener('wheel', letGo);
   page.scroller().removeEventListener('pointerdown', letGo);
@@ -456,10 +654,12 @@ function close(refocus = true) {
   CSS.highlights.delete('find');
   CSS.highlights.delete('find-current');
   entries = new WeakMap();
+  told = new WeakMap();
   painted = new Set();
-  found = [];
-  at = -1;
+  rows = [];
+  at = null;
   here = null;
+  hold(null);
   words = null;
   timer = null;
   page.hold(false);
@@ -475,7 +675,7 @@ export function installFind() {
     group: 'Chat',
     icon: 'search',
     keys: 'mod+f',
-    when: () => state.view === 'chat' && !!page.chat() && page.chat().messages.length > 0,
+    when: () => !!page.chat() && page.chat().messages.length > 0,
     run: open,
   });
   on('chat', () => bar && page.chat() !== chat && close(false));

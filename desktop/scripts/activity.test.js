@@ -213,9 +213,9 @@ test('the signature changes with what happens and not with words', async () => {
 });
 
 test('words for time and numbers', async () => {
-  const { duration, summaryOf } = await load();
+  const { duration, count } = await load();
   assert.deepEqual([0, 420, 1000, 48200, 60000, 125000, 3600000, 3900000].map(duration), ['0.1 s', '0.4 s', '1 s', '48 s', '1 min', '2 min 5 s', '1 h', '1 h 5 min']);
-  assert.equal(summaryOf({ files: [1], commands: [1, 2], agents: [], sources: [] }), '1 file · 2 commands');
+  assert.deepEqual([count(1, 'file'), count(2, 'command')], ['1 file', '2 commands']);
 });
 
 test('a long chat is read quickly', async () => {
@@ -225,4 +225,61 @@ test('a long chat is read quickly', async () => {
   const began = performance.now();
   activityOf(messages, { cwd: CWD });
   assert.ok(performance.now() - began < 60);
+});
+
+test('a live session: background commands, helpers, mission and how full it is', async () => {
+  const a = await load();
+  const live = {
+    context: { used: 124000, window: 200000 },
+    tasks: [{ id: 'bg_1', command: 'npm run build', status: 'exited 1', tail: ['x'] }, { id: 'bg_2', command: 'npm run dev', status: 'running', tail: ['ready'] }, { id: 'bg_3', command: 'sleep 5', status: 'exited 0' }],
+    agents: [{ id: 's-1', description: 'Check the tests', type: 'Explore', doing: 'Read a.ts', running: true }, { id: 's-2', description: 'Read the docs', summary: 'Short', running: false }],
+    mission: { goal: 'Ship it', phase: 'verify_all', criteria: [{ text: 'Tests pass', state: 'met' }, { text: 'It starts', state: 'open' }], next: 'Start it', blockers: [{ question: 'Which port?' }] },
+  };
+  assert.deepEqual(a.tasksOf(live).map((t) => [t.id, t.status]), [['bg_2', 'running'], ['bg_1', 'error'], ['bg_3', 'ok']]);
+  const helpers = a.helpersOf(live, [{ id: 't1', title: 'Read the docs', task: 'Read all', report: 'Long', status: 'ok' }, { id: 't2', title: 'Older', task: '', report: '', status: 'ok' }]);
+  assert.deepEqual(helpers.map((x) => [x.id, x.task, x.report]), [['s-1', '', ''], ['s-2', 'Read all', 'Long'], ['t2', '', '']]);
+  const m = a.missionOf(live);
+  assert.deepEqual([m.phase, m.done, m.criteria[1].status, m.next, m.blockers], ['Checking', 1, 'pending', ['Start it'], ['Which port?']]);
+  assert.deepEqual(m.sends, [], 'an older program says nothing of it');
+  const sends = [{ place: 'Mail', recipient: 'Anna' }, { place: 'mail.example', recipient: 'Anna, Ben' }, { place: 'blog.example', recipient: '' }, {}, null];
+  assert.deepEqual(a.missionOf({ mission: { goal: 'x', sends } }).sends, ['To Anna in Mail', 'To Anna, Ben on mail.example', 'Whatever it publishes on blog.example']);
+  assert.equal(a.missionOf({ mission: null }), null);
+  assert.equal(a.contextOf(live).share, 0.62);
+  assert.equal(a.contextOf({ context: { used: 5, window: 0 } }), null);
+  assert.deepEqual([950, 1000, 12400, 1250000].map(a.tokens), ['950', '1k', '12k', '1.3M']);
+});
+
+test('what Meccha hears is named by the session, and by the step that listens', async () => {
+  const { listeningOf, controlOf } = await load();
+  const step = (tail, status = 'running') => ({ type: 'tool', id: '1', name: 'Computer', input: { action: 'listen', program: 'Firefox' }, status, tail });
+  const chat = (listening, blocks = [], done = false) => ({ live: { listening }, messages: [{ role: 'assistant', done, blocks }] });
+  assert.equal(listeningOf(chat([])), null);
+  assert.equal(listeningOf(null), null);
+  assert.deepEqual(listeningOf(chat(['Firefox', 'VLC'], [], true)), { names: ['Firefox', 'VLC'], what: '' }, 'it goes on after the reply');
+  const hears = chat([], [step(['Listening to Firefox · 0:12 · and the tide · turns'])]);
+  assert.deepEqual(listeningOf(hears), { names: ['Firefox'], what: '0:12 · and the tide · turns' });
+  assert.deepEqual(listeningOf(chat(['Firefox'], [step(['Listening to Firefox · 0:12'])])), { names: ['Firefox'], what: '0:12' });
+  assert.equal(listeningOf(chat([], [step(['Listening to Firefox · 0:12'], 'ok')])), null);
+  assert.equal(controlOf(hears), null, 'it works in no window');
+});
+
+test('the computer is in use only while the running reply uses it', async () => {
+  const { controlOf, controlWords, screenOf } = await load();
+  const view = { source: 'computer', path: 'a.png', width: 10, height: 10, pointer: [1, 2], what: 'Click “Save”' };
+  const click = { type: 'tool', id: '1', name: 'Computer', status: 'ok', views: [view] };
+  const other = (id) => ({ type: 'tool', id, name: 'Read', status: 'ok' });
+  const chat = (blocks, done = false) => ({ messages: [{ role: 'user', text: 'x' }, { role: 'assistant', done, blocks }] });
+  assert.deepEqual(controlOf(chat([click])), { app: '', what: 'Click “Save”', wait: '', window: null });
+  const inExcel = controlOf(chat([{ ...click, views: [{ ...view, app: 'Excel', window: 'w7', wait: 'window' }] }]));
+  assert.deepEqual(inExcel, { app: 'Excel', what: 'Click “Save”', wait: 'window', window: 'w7' });
+  assert.equal(controlWords(inExcel), 'Waiting: you are in this window');
+  assert.equal(controlWords({ app: 'Excel', wait: '' }), 'Working in Excel');
+  assert.equal(controlWords({ app: 'Excel', wait: 'pause' }), 'Waiting until you pause');
+  assert.equal(controlWords({ app: 'Excel', ask: { about: 'mouse' } }), 'May Meccha use your mouse for a moment?');
+  assert.equal(controlOf(chat([click], true)), null);
+  assert.equal(controlOf(chat([click, other('2'), other('3'), other('4')])), null);
+  assert.equal(controlOf(chat([{ ...click, name: 'Browser', views: [{ ...view, source: 'browser' }] }])), null);
+  assert.equal(controlOf(null), null);
+  assert.deepEqual(screenOf(chat([click])), { view, live: true });
+  assert.equal(screenOf(chat([other('1')])), null);
 });

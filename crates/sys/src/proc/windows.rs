@@ -267,6 +267,77 @@ pub fn close_windows(pid: i32) -> bool {
     search.found
 }
 
+/// Put the windows of a program behind all others, without a change of who
+/// has the keyboard. The one the person is in stays.
+pub fn send_behind(pid: i32) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    unsafe extern "system" fn each(window: HWND, pid: LPARAM) -> windows_sys::core::BOOL {
+        let mut owner = 0;
+        // SAFETY: a window the system just named, and a place for a number.
+        unsafe {
+            GetWindowThreadProcessId(window, &mut owner);
+            if owner as LPARAM == pid && IsWindowVisible(window) != 0 && GetForegroundWindow() != window {
+                SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            }
+        }
+        1
+    }
+    // SAFETY: `each` is handed a number.
+    unsafe { EnumWindows(Some(each), pid as LPARAM) };
+}
+
+/// The title of the window of this program that the person is in: it has the
+/// keyboard.
+pub fn in_front(pid: i32) -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
+    let mut owner = 0;
+    let mut title = [0u16; 1024];
+    // SAFETY: a window or none, and places of the size they are said to have.
+    unsafe {
+        let window = GetForegroundWindow();
+        GetWindowThreadProcessId(window, &mut owner);
+        let n = if owner == pid as u32 { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) } else { return None };
+        Some(String::from_utf16_lossy(&title[..n.max(0) as usize]))
+    }
+}
+
+/// Put the window a program works in over the others. Windows lets no program
+/// take the keyboard from the one the person is in, so they keep it there.
+pub fn bring_forward(pid: i32) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowPos, ShowWindow, GUITHREADINFO, HWND_NOTOPMOST, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    };
+    unsafe extern "system" fn each(window: HWND, pid: LPARAM) -> windows_sys::core::BOOL {
+        let mut owner = 0;
+        // SAFETY: a window the system just named, and a place for a number.
+        let thread = unsafe { GetWindowThreadProcessId(window, &mut owner) };
+        if owner as LPARAM != pid || unsafe { IsWindowVisible(window) } == 0 {
+            return 1;
+        }
+        // SAFETY: all zeros is a value of it, but for its size.
+        let mut on: GUITHREADINFO = unsafe { std::mem::zeroed() };
+        on.cbSize = size_of::<GUITHREADINFO>() as u32;
+        // SAFETY: the thread of that window, and a place of the size it says.
+        let known = unsafe { GetGUIThreadInfo(thread, &mut on) } != 0 && !on.hwndActive.is_null();
+        let window = if known { on.hwndActive } else { window };
+        // SAFETY: a window of that program; one that is gone is an error.
+        unsafe {
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+            }
+            for place in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                SetWindowPos(window, place, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+            }
+        }
+        0
+    }
+    // SAFETY: `each` is handed a number.
+    unsafe { EnumWindows(Some(each), pid as LPARAM) };
+}
+
 fn stop_event(pid: u32) -> Vec<u16> {
     wide(format!(r"Local\meccha-stop-{pid}"))
 }

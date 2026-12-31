@@ -10,6 +10,7 @@
 use crate::browser::cdp::{Event, EventFilter, EventStream};
 use crate::browser::net::downloads::DownloadSignal;
 use crate::browser::input::dialogs;
+use crate::browser::input::ground::Ground;
 use crate::browser::net::{self};
 use crate::browser::pyfmt::py_str;
 use crate::browser::session::{BrowserInstance, EvalOptions, Page};
@@ -65,8 +66,12 @@ pub struct Watch {
     /// The main frame is on its way to another document.
     leaving: bool,
     pub went: bool,
+    /// The action presses something: a tab it opens is where it leads.
+    pub presses: bool,
     pub errors: Vec<String>,
     pub dialogs: Vec<String>,
+    /// What the steps of the call stand on.
+    pub ground: Ground,
     pub files: Vec<String>,
     download: Option<String>,
     /// How long the document must hold still to be at rest, in ms.
@@ -174,8 +179,10 @@ impl Watch {
             order: Vec::new(),
             leaving: false,
             went: false,
+            presses: false,
             errors: Vec::new(),
             dialogs: Vec::new(),
+            ground: Ground::new(page),
             files: Vec::new(),
             download: None,
             quiet: QUIET_MS,
@@ -321,7 +328,8 @@ impl Watch {
             .collect()
     }
 
-    fn blocked(&self, state: &DaemonState) -> bool {
+    /// A dialog is open: the page answers nothing until that is answered.
+    pub fn blocked(&self, state: &DaemonState) -> bool {
         dialogs::pending_dialog(state, &self.inst).is_some_and(|d| !d.is_null())
     }
 
@@ -467,7 +475,7 @@ impl Watch {
             .registry()
             .snapshot()
             .into_iter()
-            .filter(|t| t.is_page() && !self.tabs.contains(&t.target_id))
+            .filter(|t| t.is_page() && !self.tabs.contains(&t.target_id) && !self.inst.registry().anothers(t, self.page.target_id()))
             .map(|t| (t.target_id.clone(), t.url))
             .collect()
     }

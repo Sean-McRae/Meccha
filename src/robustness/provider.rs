@@ -92,6 +92,7 @@ fn parse<G: ReplyGrammar>(grammar: G, content_type: &str, chunks: &[Vec<u8>]) ->
             Delta::Text(t) => g.0.push_str(&t),
             Delta::Thinking(t) => g.1.push_str(&t),
             Delta::ToolInput(n) => g.2 += n,
+            Delta::Reading(..) | Delta::Call(_) | Delta::Writing(_) => {}
         }
     };
     let mut reader = ReplyReader::new(grammar, content_type);
@@ -112,6 +113,26 @@ fn openai(content_type: &str, chunks: &[Vec<u8>]) -> anyhow::Result<Seen> {
 
 fn provider_error(err: &anyhow::Error) -> &ProviderError {
     err.downcast_ref::<ProviderError>().unwrap_or_else(|| panic!("not a provider error: {err:#}"))
+}
+
+/// What llama.cpp sends when it is asked how far it has read.
+#[test]
+fn a_server_that_tells_how_far_it_has_read_is_heard_and_the_reply_stays_the_same() {
+    let mut bytes = String::new();
+    for processed in [2048, 4096, 5000] {
+        bytes += &format!("data: {}\n\n", json!({"model": "qwen-x", "choices": [{"index": 0, "finish_reason": null, "delta": {"role": "assistant", "content": null}}], "prompt_progress": {"total": 5000, "cache": 0, "processed": processed, "time_ms": 9}}));
+    }
+    bytes += &openai_stream(false);
+    let read = Mutex::new(Vec::new());
+    let mut reader = ReplyReader::new(OpenAiReply::new("asked", true), "text/event-stream");
+    let on_delta = |d: Delta| {
+        if let Delta::Reading(n, of) = d {
+            read.lock().unwrap().push((n, of));
+        }
+    };
+    reader.feed(bytes.as_bytes(), &on_delta).unwrap();
+    assert_eq!(*read.lock().unwrap(), [(2048, 5000), (4096, 5000), (5000, 5000)]);
+    assert_eq!(openai("text/event-stream", &[bytes.into_bytes()]).unwrap(), openai("text/event-stream", &[openai_stream(false).into_bytes()]).unwrap());
 }
 
 #[test]

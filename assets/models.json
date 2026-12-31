@@ -240,13 +240,12 @@
         "Match effort to the task",
         "Spend effort where it adds value",
         "Intent",
-        "Autonomy and computer use",
         "Durable memory",
         "Collaboration and delegation",
         "Available subagents (Agent tool)"
       ],
       "condense_sections": [
-        "You are the capability", "Look first, then make"
+        "You are the capability", "Look first, then make", "Autonomy and computer use"
       ],
       "short_descriptions": true,
       "bare_schemas": false,
@@ -275,14 +274,13 @@
         "Match effort to the task",
         "Spend effort where it adds value",
         "Intent",
-        "Autonomy and computer use",
         "Durable memory",
         "Collaboration and delegation",
         "Available subagents (Agent tool)",
         "Project commands"
       ],
       "condense_sections": [
-        "You are the capability", "Look first, then make"
+        "You are the capability", "Look first, then make", "Autonomy and computer use"
       ],
       "short_descriptions": true,
       "bare_schemas": true,
@@ -559,7 +557,8 @@
         },
         "request": {
           "extra_body": {
-            "cache_prompt": true
+            "cache_prompt": true,
+            "return_progress": true
           }
         },
         "errors": {

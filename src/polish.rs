@@ -460,11 +460,40 @@ pub fn context_from(cwd: &Path, messages: &[Message]) -> String {
     out
 }
 
+/// What [`file_kinds`] knows, folder by folder.
+static KINDS: Mutex<std::collections::BTreeMap<std::path::PathBuf, Vec<String>>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// See beside the work what kinds of files are there, for the next message:
+/// at the start and after each turn. A walk through a project takes longer
+/// than all else that stands before a request.
+pub fn look_around(cwd: &Path) {
+    if cfg!(test) {
+        return;
+    }
+    let cwd = cwd.to_path_buf();
+    std::thread::spawn(move || {
+        let kinds = count_kinds(&cwd);
+        KINDS.lock().unwrap_or_else(|p| p.into_inner()).insert(cwd, kinds);
+    });
+}
+
 /// What kinds of files the project holds, most common first (`14 py, 3 md`;
 /// ignore rules honored): enough to tell the field. Names are left out on
 /// purpose: a translator that sees them points the agent at the one that
-/// sounds right, without having read it.
+/// sounds right, without having read it. As of the last turn.
 fn file_kinds(cwd: &Path) -> Vec<String> {
+    if cfg!(test) {
+        return count_kinds(cwd);
+    }
+    let known = KINDS.lock().unwrap_or_else(|p| p.into_inner()).get(cwd).cloned();
+    known.unwrap_or_else(|| {
+        let kinds = count_kinds(cwd);
+        KINDS.lock().unwrap_or_else(|p| p.into_inner()).insert(cwd.to_path_buf(), kinds.clone());
+        kinds
+    })
+}
+
+fn count_kinds(cwd: &Path) -> Vec<String> {
     if cwd.parent().is_none() || cwd == crate::config::home_dir() {
         return Vec::new();
     }
@@ -854,14 +883,19 @@ async fn polish_message_unboxed(
 const STEER_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Whether a rewording can be made while the agent works on `session_model`
-/// without taking the server from it: a hosted service, a server seen to
-/// hold several prompts, or another model chosen for it.
+/// without taking the server from it: one that does several things at once,
+/// or another model chosen for it.
 pub fn beside_the_work(runtime: &Runtime, session_model: &str) -> bool {
     let chosen = settings(&runtime.app_config).model.map(|m| runtime.model_for(Some(&m)));
-    chosen.is_some_and(|m| m != session_model)
-        || !crate::swarm::is_local_endpoint(&runtime.provider.config.base_url)
-        || runtime.provider.models.slot_for(session_model, crate::models::Lane::Side).is_some()
-        || crate::swarm::pool().stats().capacity > 1
+    chosen.is_some_and(|m| m != session_model) || runtime.provider.at_once(session_model)
+}
+
+/// Whether the agent reads a loosely worded message itself: where a rewording
+/// would only make the person wait for their answer, and they did not choose
+/// to have one.
+pub fn left_to_the_agent(runtime: &Runtime, session_model: &str) -> bool {
+    let chosen = runtime.app_config.polish.is_some() || MODE_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+    !chosen && !beside_the_work(runtime, session_model)
 }
 
 /// The newest messages with only what [`context_from`] reads of them.

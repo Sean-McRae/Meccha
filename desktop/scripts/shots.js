@@ -2,7 +2,7 @@
 
 // Pictures of the interface, without a CLI or a model:
 //
-//   npm run shots -- --only=home,chat --theme=dark --size=1320x860 --out=DIR
+//   npm run shots -- --only=home,chat --theme=dark --size=1320x860 --zoom=1.5 --out=DIR
 //
 // All of them take a while: `--part=1/4` to `--part=4/4` are four processes
 // that can run side by side.
@@ -27,6 +27,7 @@ const out = path.resolve(arg('out', path.join(__dirname, '..', 'shots-out')));
 const only = arg('only', '').split(',').filter(Boolean);
 const themes = arg('theme', 'light,dark').split(',');
 const forcedSize = arg('size', '');
+const zoom = +arg('zoom', '1'); // 1.5: everything half as large again in the same window
 const platform = arg('platform', process.platform);
 
 app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-shots-')));
@@ -41,6 +42,7 @@ const scenes = fs
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let problems = 0;
+let windows = 0;
 
 async function shoot(scene, theme) {
   const [width, height] = (forcedSize || scene.size || '1320x860').split('x').map(Number);
@@ -54,6 +56,7 @@ async function shoot(scene, theme) {
     frame: false,
     webPreferences: {
       preload: path.join(__dirname, 'mock-preload.js'),
+      partition: `shot-${(windows += 1)}`, // windows of one session share their zoom
       contextIsolation: true,
       sandbox: false,
       offscreen: true,
@@ -86,7 +89,7 @@ async function shoot(scene, theme) {
     return false;
   };
   const point = async (selector) => {
-    const at = await js(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; el.scrollIntoView({ block: 'nearest' }); const r = el.getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`);
+    const at = await js(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; el.scrollIntoView({ block: 'nearest' }); const r = el.getBoundingClientRect(); return { x: Math.round((r.x + r.width / 2) * ${zoom}), y: Math.round((r.y + r.height / 2) * ${zoom}) }; })()`); // the page counts in its own pixels, the mouse in those of the window
     if (!at) say(`nothing matches ${selector}`);
     return at;
   };
@@ -115,13 +118,14 @@ async function shoot(scene, theme) {
   };
   try {
     await win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'), { query: { mock: '1' } });
+    if (zoom !== 1) win.webContents.setZoomFactor(zoom);
     win.webContents.focus();
     // An offscreen window never counts as focused, and focus rings need that.
     win.webContents.debugger.attach('1.3');
     await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
     await waitFor(`'ready' in document.documentElement.dataset`);
     await wait(250);
-    if (scene.run) await scene.run({ js, wait, waitFor, shot, click, hover, key, type, win, theme });
+    if (scene.run) await scene.run({ js, wait, waitFor, shot, click, hover, key, type, win, theme, zoom });
     else await shot();
   } catch (err) {
     say(String((err && err.stack) || err));

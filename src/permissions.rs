@@ -11,12 +11,19 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(test)]
 mod everyday;
 #[cfg(test)]
+mod files_tests;
+#[cfg(test)]
 mod allowed;
 #[cfg(test)]
 mod mixtures;
+pub mod acts;
 mod fetched;
+mod files;
+pub(crate) mod parts;
 mod project;
 mod reached;
+mod sent;
+use files::files_of;
 pub(crate) use reached::{written_by, Unread};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +57,12 @@ pub struct Denial {
 }
 
 impl Denial {
+    /// What it would have done outside the project, where that is why
+    /// ([`PermissionEngine::waits_for_the_person`]).
+    pub fn why(&self) -> Option<&str> {
+        self.reason.strip_prefix("it ")?.split_once("; ").map(|(what, _)| what)
+    }
+
     /// `Edit(app.py)`, on one line.
     pub fn label(&self) -> String {
         let target = permission_target(&self.tool_name, &self.tool_input).split_whitespace().collect::<Vec<_>>().join(" ");
@@ -116,7 +129,48 @@ impl Rule {
             };
             return wildcard_match(&self.tool_pattern, tool) && path.is_some_and(|raw| self.allows_file(&resolve_user_path(raw, cwd), cwd));
         }
-        self.matches(tool, input, cwd) && self.covers_sites(tool, input)
+        self.matches(tool, input, cwd) && self.covers_sites(tool, input) && self.covers_acts(tool, input)
+    }
+
+    /// A rule for the browser or the desktop is for working there: what a
+    /// call sends, deletes or shares is allowed by one that says so
+    /// ([`Rule::gives`]), and what is asked each time by none.
+    fn covers_acts(&self, tool: &str, input: &Value) -> bool {
+        !matches!(tool, "Browser" | "Computer") || acts::of_call(tool, input).is_empty()
+    }
+
+    /// The effect this rule speaks of, and the place it names: sending
+    /// (`send:Mail`), deleting for good (`delete:Mail`) or giving access
+    /// (`share:example.com`). Only the person writes one.
+    pub fn gives(&self) -> Option<(&'static str, &str)> {
+        // `send:*` was read as a prefix.
+        let (word, place) = match &self.prefix {
+            Some(word) => (word.as_str(), "*"),
+            None => self.specifier.as_deref()?.split_once(':')?,
+        };
+        let (_, effect) = GIVEN.iter().find(|(w, _)| *w == word.trim())?;
+        ["Browser", "Computer"].iter().any(|tool| wildcard_match(&self.tool_pattern, tool)).then(|| (*effect, place.trim()))
+    }
+
+    /// Whether this rule lets that happen without the person, more than
+    /// working there does. Deleting and giving access: in one named place.
+    fn gives_there(&self, tool: &str, effect: &str, place: &str) -> bool {
+        let Some((_, spec)) = self.gives().filter(|(e, _)| *e == effect) else { return false };
+        self.speaks_of(tool, effect, place) && (effect == acts::POSTS || self.names_one_place() && {
+            let bare = |s: &str| s.to_lowercase().trim_start_matches("www.").to_string();
+            let (place, spec) = (bare(place), bare(spec));
+            place == spec || tool == "Browser" && place.rsplit_once(':').is_some_and(|(host, _)| host == spec)
+        })
+    }
+
+    /// The same for a rule that forbids or asks: there a pattern counts.
+    fn speaks_of(&self, tool: &str, effect: &str, place: &str) -> bool {
+        let Some((_, spec)) = self.gives().filter(|(e, _)| *e == effect && wildcard_match(&self.tool_pattern, tool)) else { return false };
+        spec == "*" || !place.is_empty() && if tool == "Browser" { site_matches(place, spec) } else { program_matches(spec, place) }
+    }
+
+    fn names_one_place(&self) -> bool {
+        self.gives().is_some_and(|(_, spec)| !spec.is_empty() && !spec.contains(['*', '?']))
     }
 
     /// Whether a rule on files names `path` (resolved, with links followed).
@@ -138,6 +192,12 @@ impl Rule {
     fn covers_sites(&self, tool: &str, input: &Value) -> bool {
         match self.specifier.as_deref().and_then(|s| s.strip_prefix("domain:")) {
             Some(domain) if tool == "Browser" => crate::tools::browser::sites(input).iter().all(|s| site_matches(s, domain)),
+            // Sending is looked at by itself.
+            None if self.gives().is_some() && matches!(tool, "Browser" | "Computer") => false,
+            None if tool == "Computer" => self.specifier.as_deref().is_none_or(|spec| {
+                let programs = crate::tools::computer::programs(input);
+                !programs.is_empty() && programs.iter().all(|p| program_matches(spec, p))
+            }),
             _ => true,
         }
     }
@@ -149,6 +209,9 @@ impl Rule {
         let Some(spec) = self.specifier.as_deref() else {
             return true;
         };
+        if let Some((effect, _)) = self.gives().filter(|_| matches!(tool, "Browser" | "Computer")) {
+            return acts::of_call(tool, input).iter().any(|e| e == effect) && places_of(tool, input, effect).iter().any(|p| self.speaks_of(tool, effect, p));
+        }
         match tool {
             "Bash" => {
                 let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -205,6 +268,8 @@ impl Rule {
                 Some(domain) => crate::tools::browser::sites(input).iter().any(|s| site_matches(s, domain)),
                 None => wildcard_match(spec, &crate::tools::browser::unplaced(input).to_string()),
             },
+            // One of the programs the call acts in; to allow, all of them.
+            "Computer" => crate::tools::computer::programs(input).iter().any(|p| program_matches(spec, p)),
             "Agent" => {
                 let agent = input
                     .get("subagent_type")
@@ -223,6 +288,35 @@ impl Rule {
             }
         }
     }
+}
+
+/// What a yes to working somewhere does not cover and the person can give on
+/// purpose, by the word a rule begins with. Paying is not among them: that is
+/// asked each time.
+const GIVEN: [(&str, &str); 3] = [("send", acts::POSTS), ("delete", acts::DELETES), ("share", acts::ADMITS)];
+
+/// Whether a rule is one that only the person writes, in their own settings
+/// or on the command line: no folder brings it along.
+pub fn persons_rule(raw: &str) -> bool {
+    Rule::parse(raw).gives().is_some()
+}
+
+/// Where a call has this effect; "" stands for a place nobody knows.
+fn places_of(tool: &str, input: &Value, effect: &str) -> Vec<String> {
+    if effect == acts::POSTS {
+        return acts::sending::of_call(tool, input).into_iter().map(|s| s.place).collect();
+    }
+    let all = if tool == "Browser" { crate::tools::browser::sites(input) } else { crate::tools::computer::programs(input) };
+    let mut all: Vec<String> = all.into_iter().filter(|p| p != meccha_desk::hands::MOUSE).collect();
+    if all.is_empty() {
+        all.push(String::new());
+    }
+    all
+}
+
+/// Whether a rule's words, `Computer(Notepad)`, mean this program.
+fn program_matches(spec: &str, program: &str) -> bool {
+    wildcard_match(&spec.to_lowercase(), &program.to_lowercase())
 }
 
 /// Whether `site` (a host, with its port where that is not the usual one)
@@ -449,7 +543,7 @@ pub fn not_a_lookers(session_id: &str, name: &str, input: &Value, cwd: &Path, en
     let effect = if name == "Browser" && crate::tools::browser::hands_over_a_file(input) {
         "gives a file to a page".to_string()
     } else {
-        external_effects(name, input, cwd, &|p| engine.within_workspace(p)).into_iter().find(|e| e != SENDS || !scope.only_sends_to_a_target(name, input))?
+        external_effects(name, &crate::tools::browser::placed(session_id, name, input), cwd, &|p| engine.within_workspace(p)).into_iter().find(|e| e != SENDS || !scope.only_sends_to_a_target(name, input))?
     };
     Some(format!("Not done: it {effect}, and that is for the main session, not for a helper that only looks. Say in your report what should be done and why; go on with the rest."))
 }
@@ -524,27 +618,10 @@ pub fn external_effects(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&
         return crate::security::mcp_pin::external_effect(tool).into_iter().collect();
     }
     if tool != "Bash" {
-        return Vec::new();
+        return acts::of_call(tool, input);
     }
     let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    // What it runs in the end, whatever stands before that or around it.
-    let reach = crate::shell::reach::reach(command, cwd);
-    let mut lines: Vec<Vec<String>> = reach.steps.iter().flat_map(|step| step.lines()).collect();
-    if reach.cut {
-        let words = crate::shell::loose_words(command);
-        lines.extend((0..words.len()).map(|at| words[at..].to_vec()));
-    }
-    let mut effects: Vec<String> = Vec::new();
-    for effect in lines.iter().filter_map(|line| line_external_effect(line)) {
-        if !effects.contains(&effect) {
-            effects.push(effect);
-        }
-    }
-    let outside = |path: &PathBuf| !inside(path) && !project::in_temp(path);
-    if reach.steps.iter().any(|step| step.deletes().iter().any(outside)) {
-        effects.push("deletes files outside the project".to_string());
-    }
-    effects
+    parts::effects(command, cwd, inside).into_iter().map(|(effect, _)| effect).collect()
 }
 
 /// The same for the words of one simple command.
@@ -739,6 +816,7 @@ fn target_as_written(tool: &str, input: &Value) -> String {
         "WebFetch" => input.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         "WebSearch" => input.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         "Browser" => crate::tools::browser::call_label(input),
+        "Computer" => crate::tools::computer::call_label(input),
         "Agent" => format!(
             "{}: {}",
             input.get("subagent_type").and_then(|v| v.as_str()).unwrap_or("general-purpose"),
@@ -1144,6 +1222,12 @@ impl PermissionEngine {
                 }
             }
         }
+        // And wherever else in the call a file is named.
+        let named = files_of(tool, input, &self.cwd);
+        let within = |path: &Path, dir: &Path| path.starts_with(dir) || path.starts_with(crate::security::paths::resolve_real(dir));
+        if named.iter().any(|(path, _)| sealed.iter().any(|dir| within(path, dir) || active(dir) && within(dir, path))) {
+            return Some(reason());
+        }
         None
     }
 
@@ -1257,9 +1341,14 @@ impl PermissionEngine {
             return self.remember_session(&tool, &input);
         }
         let grant = session_grant_with(tool, input, &self.cwd, self.scratch());
+        if !acts::may_last(tool, input) && !matches!(grant, SessionGrant::Domain(_)) {
+            return;
+        }
         let each = match grant {
+            SessionGrant::Sending { tool, to } => to.into_iter().map(|one| SessionGrant::Sending { tool: tool.clone(), to: vec![one] }).collect(),
             SessionGrant::BashPrefixes(prefixes) => prefixes.into_iter().map(SessionGrant::BashPrefix).collect(),
             SessionGrant::Sites(sites) => sites.into_iter().map(|s| SessionGrant::Sites(vec![s])).collect(),
+            SessionGrant::Programs(programs) => programs.into_iter().map(|p| SessionGrant::Programs(vec![p])).collect(),
             // The answer was about a host; the call it came up in was seen
             // too, and is covered as it stands.
             grant @ SessionGrant::Domain(_) if tool != "WebFetch" => vec![grant, as_shown(tool, input, &self.cwd)],
@@ -1274,22 +1363,142 @@ impl PermissionEngine {
     }
 
     fn session_allows(&self, tool: &str, input: &Value) -> bool {
+        if !acts::of_call(tool, input).is_empty() {
+            return self.may_act(tool, input, true);
+        }
+        // Others are heard in a call: no earlier yes counts for them.
+        if tool == "Computer" && crate::tools::listen::asks_each_time(input) {
+            return false;
+        }
         let grants = self.session_allowed.lock().unwrap();
         if grants.is_empty() {
             return false;
         }
+        // A yes to exactly this call.
+        if grants.contains(&as_shown(tool, input, &self.cwd)) {
+            return true;
+        }
         match session_grant_with(tool, input, &self.cwd, self.scratch()) {
             // Letting a host be reached is no answer to what the call does.
-            SessionGrant::Domain(_) if tool != "WebFetch" => {
-                grants.contains(&as_shown(tool, input, &self.cwd))
-                    || match usual_grant(tool, input, &self.cwd, self.scratch()) {
-                        SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
-                        grant => grants.contains(&grant),
-                    }
-            }
+            SessionGrant::Domain(_) if tool != "WebFetch" => match usual_grant(tool, input, &self.cwd, self.scratch()) {
+                SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
+                grant => grants.contains(&grant),
+            },
             SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
+            SessionGrant::Programs(programs) => programs.into_iter().all(|p| grants.contains(&SessionGrant::Programs(vec![p]))),
             grant => grants.contains(&grant),
         }
+    }
+
+    /// Whether the person lets everything happen that this call sends,
+    /// deletes or shares: by their own rules, and for sending also by a yes
+    /// for this place and to these (`earlier`). What comes with it is work
+    /// there and needs its own.
+    fn may_act(&self, tool: &str, input: &Value, earlier: bool) -> bool {
+        let given = |effect: &String| match effect.as_str() {
+            acts::POSTS => acts::sending::of_call(tool, input).iter().all(|s| {
+                let to_these = |g: &SessionGrant| matches!(g, SessionGrant::Sending { tool: t, to } if t == tool && to.iter().any(|(place, whom)| *place == s.place && acts::whom::covers(whom, &s.whom())));
+                !s.place.is_empty() && (self.rule_gives(tool, effect, &s.place) || earlier && self.session_allowed.lock().unwrap().iter().any(to_these))
+            }),
+            _ => places_of(tool, input, effect).iter().all(|place| self.rule_gives(tool, effect, place)),
+        };
+        let effects = acts::of_call(tool, input);
+        !effects.is_empty() && effects.iter().all(given) && (acts::sending::alone(tool, input) || self.may_work(tool, input))
+    }
+
+    fn rule_gives(&self, tool: &str, effect: &str, place: &str) -> bool {
+        self.allow.read().unwrap().iter().any(|r| r.gives_there(tool, effect, place))
+    }
+
+    /// What a command or a server's tool sends, where its place and who gets
+    /// it are certain and it does nothing else; see [`sent`].
+    pub fn told_sends(&self, tool: &str, input: &Value) -> Option<Vec<acts::Sending>> {
+        if let Some((tool, input)) = crate::shell::with_cwd(&self.cwd, || crate::tools::registry::permission_alias(tool, input)) {
+            return self.told_sends(&tool, &input);
+        }
+        let ours = |path: &Path| (self.within_workspace(path) || self.in_scratch(path)) && self.file_rule(RuleKind::Deny, path, false).or_else(|| self.file_rule(RuleKind::Ask, path, false)).is_none();
+        crate::shell::with_cwd(&self.cwd, || sent::of(tool, input, &self.cwd, &ours))
+    }
+
+    /// Whether rules of the person's own let this happen while nobody is
+    /// there.
+    pub fn given_beforehand(&self, tool: &str, input: &Value) -> bool {
+        self.may_act(tool, input, false)
+    }
+
+    /// The rules that are missing for that; none where no rule can: for
+    /// paying, and where it is not known what it would be a rule for.
+    fn rules_missing(&self, tool: &str, input: &Value) -> Option<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for effect in acts::of_call(tool, input) {
+            let (word, _) = GIVEN.iter().find(|(_, e)| *e == effect)?;
+            for place in places_of(tool, input, &effect).into_iter().filter(|p| !self.rule_gives(tool, &effect, p)) {
+                let rule = format!("{tool}({word}:{place})");
+                if !Rule::parse(&rule).gives_there(tool, &effect, &place) {
+                    return None;
+                }
+                if !out.contains(&rule) {
+                    out.push(rule);
+                }
+            }
+        }
+        if !acts::sending::alone(tool, input) && !self.may_work(tool, input) {
+            let places = if tool == "Browser" { crate::tools::browser::sites(input) } else { crate::tools::computer::programs(input) };
+            for place in places {
+                // Their own mouse is asked for by itself.
+                if place.is_empty() || place == meccha_desk::hands::MOUSE {
+                    return None;
+                }
+                out.push(if tool == "Browser" { format!("Browser(domain:{place})") } else { format!("Computer({place})") });
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Why a call that sends, deletes, pays or gives access waits for the
+    /// person, and what they could have allowed beforehand: for the agent,
+    /// and for the end of a run in which nobody could be asked.
+    pub fn waits_for_the_person(&self, tool: &str, input: &Value) -> Option<String> {
+        let effects = acts::of_call(tool, input);
+        if effects.is_empty() {
+            return None;
+        }
+        let mut places: Vec<String> = Vec::new();
+        effects.iter().flat_map(|e| places_of(tool, input, e)).filter(|p| !p.is_empty()).for_each(|p| if !places.contains(&p) { places.push(p) });
+        let at = if places.is_empty() { String::new() } else { format!(" {} {}", if tool == "Browser" { "on" } else { "in" }, places.join(" and ")) };
+        let what = format!("it {}{at}", effects.join(" and "));
+        Some(match self.rule_to_allow(tool, input) {
+            Some(rules) => format!("{what}; only the person allows that, now or beforehand with `{rules}` in their own settings or after --allowed-tools"),
+            None => format!("{what}; the person is asked about that each time"),
+        })
+    }
+
+    /// Whether every site or program of this call is one Meccha may work in.
+    fn may_work(&self, tool: &str, input: &Value) -> bool {
+        let places = if tool == "Browser" { crate::tools::browser::sites(input) } else { crate::tools::computer::programs(input) };
+        let given = |place: &String| {
+            let one = if tool == "Browser" { serde_json::json!({"action": "click", "@page": {"sites": [place]}}) } else { serde_json::json!({"action": "click", "program": place}) };
+            self.allow.read().unwrap().iter().any(|r| r.allows(tool, &one, &self.cwd)) || self.session_allows(tool, &one)
+        };
+        !places.is_empty() && places.iter().all(|p| !p.is_empty() && given(p))
+    }
+
+    /// Rules to allow that can never count, as warnings.
+    pub fn unusable_rule_warnings<'a>(allow: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let vague = |raw: &&str| {
+            let rule = Rule::parse(raw);
+            rule.gives().is_some_and(|(effect, _)| effect != acts::POSTS) && !rule.names_one_place()
+        };
+        allow.into_iter().filter(vague).map(|raw| format!("ignored rule {}: deleting for good and giving access are allowed for one named program or site", raw.trim())).collect()
+    }
+
+    /// The call as the person is asked about it: noted on it whether working
+    /// there is allowed already, so that a lasting yes is for sending.
+    pub fn as_asked(&self, tool: &str, mut shown: Value) -> Value {
+        if !acts::sending::of_call(tool, &shown).is_empty() && self.may_work(tool, &shown) {
+            shown[if tool == "Browser" { "@page" } else { "@desk" }]["works"] = Value::Bool(true);
+        }
+        shown
     }
 
     /// A Bash command whose every segment is read-only, allowed by a rule,
@@ -1397,12 +1606,16 @@ impl PermissionEngine {
         let (name, given) = crate::tools::registry::permission_alias(tool, input).unwrap_or_else(|| (tool.to_string(), input.clone()));
         let final_say = crate::shell::with_cwd(&self.cwd, || {
             catastrophic_reason(&name, &given).is_some()
+                || acts::persons_own(&name, &given).is_some()
                 || self.sealed_reason(&name, &given).is_some()
                 || self.matching_rule(RuleKind::Deny, &name, &given).is_some()
                 || self.matching_rule(RuleKind::Ask, &name, &given).is_some()
         });
         if final_say || matches!(self.current_mode(), PermissionMode::Plan | PermissionMode::BypassPermissions) {
             return None;
+        }
+        if !acts::of_call(&name, &given).is_empty() {
+            return self.rules_missing(&name, &given).map(|rules| rules.join(","));
         }
         Some(match session_grant(tool, input, &self.cwd) {
             // An answer covers every edit tool; a rule names one.
@@ -1434,7 +1647,7 @@ impl PermissionEngine {
     pub fn check(&self, tool: &str, input: &Value) -> Decision {
         // A tool that runs a command (a PTY session, a REPL) is decided as
         // that command (see `tools::registry::Access`).
-        if let Some((tool, input)) = crate::tools::registry::permission_alias(tool, input) {
+        if let Some((tool, input)) = crate::shell::with_cwd(&self.cwd, || crate::tools::registry::permission_alias(tool, input)) {
             return self.check(&tool, &input);
         }
         if let Some(files) = crate::tools::registry::reads(tool, input) {
@@ -1465,8 +1678,12 @@ impl PermissionEngine {
         }
         // Code tools that write files known up front (SymbolEdit,
         // ApplyPatch, `apply_patch` in Bash, AstGrep's path): each file as
-        // an Edit of it.
-        let targets = crate::code::edit_targets(tool, input, &self.cwd)?;
+        // an Edit of it. So with a file another tool of ours makes.
+        let targets = match crate::code::edit_targets(tool, input, &self.cwd) {
+            Some(targets) => targets,
+            None if tool.starts_with("mcp__") => return None,
+            None => files_of(tool, input, &self.cwd).into_iter().filter(|(_, made)| *made).map(|(path, _)| path).collect(),
+        };
         targets.iter().find_map(|path| {
             let raw = path.display().to_string();
             self.protected_path("Edit", &raw)
@@ -1550,6 +1767,9 @@ impl PermissionEngine {
         let mode = self.current_mode();
 
         // Before every mode, bypass included.
+        if let Some(reason) = acts::persons_own(tool, input) {
+            return Decision::Deny(reason);
+        }
         if let Some(reason) = self.sealed_reason(tool, input) {
             return Decision::Deny(reason);
         }
@@ -1676,7 +1896,7 @@ impl PermissionEngine {
                         return Decision::Allow;
                     }
                     return Decision::Ask(format!(
-                        "write outside the working directory: {}",
+                        "write outside the folder: {}",
                         path.display()
                     ));
                 }
@@ -1721,6 +1941,11 @@ pub enum SessionGrant {
     Domain(String),
     /// Everything the browser does on these sites, remembered one by one.
     Sites(Vec<String>),
+    /// Mouse and keyboard in these programs of the desktop, one by one.
+    Programs(Vec<String>),
+    /// Sending from these sites or programs (`tool` says which): each with
+    /// whom it goes to, as [`acts::Sending::whom`] tells it.
+    Sending { tool: String, to: Vec<(String, String)> },
     /// Every call to this tool.
     Tool(String),
     /// Spawning subagents of this type.
@@ -1759,6 +1984,10 @@ impl SessionGrant {
     pub fn option_label(&self) -> String {
         match self {
             SessionGrant::WorkspaceEdits => "Yes, allow all edits this session".to_string(),
+            SessionGrant::Sending { to, .. } => format!("Yes, and {} without asking for this session", crate::theme::reveal_controls(&match to.as_slice() {
+                [(place, who)] if !matches!(who.as_str(), "" | "?") => format!("send to {} {}", acts::whom::shown(who), sent_from(place)),
+                _ => "send here".to_string(),
+            })),
             SessionGrant::Sites(sites) => format!("Yes, and let Meccha use {} this session", crate::theme::reveal_controls(&listed(&named(sites)))),
             other => format!("Yes, and don't ask again for {}", crate::theme::reveal_controls(&other.scope())),
         }
@@ -1784,6 +2013,8 @@ impl SessionGrant {
             SessionGrant::WorkspaceEdits => "Edit(**)".to_string(),
             SessionGrant::Domain(host) => format!("WebFetch(domain:{host})"),
             SessionGrant::Sites(sites) => sites.iter().map(|s| format!("Browser(domain:{s})")).collect::<Vec<_>>().join(", "),
+            SessionGrant::Programs(programs) => programs.iter().map(|p| format!("Computer({p})")).collect::<Vec<_>>().join(", "),
+            SessionGrant::Sending { tool, to } => to.iter().map(|(place, _)| format!("{tool}(send:{place})")).collect::<Vec<_>>().join(", "),
             SessionGrant::Tool(tool) => tool.clone(),
             SessionGrant::Subagent(kind) => format!("Agent({kind})"),
         }
@@ -1812,7 +2043,7 @@ impl SessionGrant {
                 "Read" | "Glob" | "Grep" => format!("reads of {target}"),
                 "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => format!("edits to {target}"),
                 "Skill" => format!("the {target} skill"),
-                "Browser" => "this exact step".to_string(),
+                "Browser" | "Computer" => "this exact step".to_string(),
                 _ => format!("this {tool} call"),
             },
             SessionGrant::WorkspaceEdits => "edits in this directory".to_string(),
@@ -1824,6 +2055,21 @@ impl SessionGrant {
                 None => format!("requests to {host}, also ones that send data"),
             },
             SessionGrant::Sites(sites) => format!("the browser on {}", listed(&named(sites))),
+            SessionGrant::Sending { to, .. } => {
+                let each = |(place, who): &(String, String)| if matches!(who.as_str(), "" | "?") { format!("sending {}", sent_from(place)) } else { format!("sending to {} {}", acts::whom::shown(who), sent_from(place)) };
+                format!("{} in this session", listed(&to.iter().map(each).collect::<Vec<_>>()))
+            }
+            // Meccha's own mouse and keyboard, in these programs; the person's
+            // own are asked for by themselves.
+            SessionGrant::Programs(programs) => {
+                if let Some(listening) = programs.first().and_then(|p| crate::tools::listen::grant(p)) {
+                    return format!("{listening} in this session");
+                }
+                let (own, there): (Vec<String>, Vec<String>) = programs.iter().cloned().partition(|p| p == meccha_desk::hands::MOUSE);
+                let there = (!there.is_empty()).then(|| format!("mouse and keyboard in {}", listed(&there)));
+                let own = (!own.is_empty()).then(|| format!("{} when you pause", meccha_desk::hands::MOUSE));
+                format!("{} in this session", [there, own].into_iter().flatten().collect::<Vec<_>>().join(", and "))
+            }
             SessionGrant::Tool(tool) => match tool.as_str() {
                 "WebSearch" => "web searches".to_string(),
                 name => match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
@@ -1834,6 +2080,12 @@ impl SessionGrant {
             SessionGrant::Subagent(kind) => format!("{kind} subagents"),
         }
     }
+}
+
+/// "in Mail", "on shop.example".
+fn sent_from(place: &str) -> String {
+    let site = place.contains(['.', ':']);
+    format!("{} {}", if site { "on" } else { "in" }, crate::tools::browser::site_name(place))
 }
 
 fn named(sites: &[String]) -> Vec<String> {
@@ -2024,38 +2276,6 @@ fn makes_dirs_where(segment: &crate::shell::Segment, dirs: &Dirs, writable: &dyn
         && made.iter().all(|d| !d.contains(['$', '*', '?', '[', '`']) && dirs.paths.iter().all(|dir| writable(&resolve_user_path(d, dir))))
 }
 
-/// The files a call reads or changes, as far as its arguments name them,
-/// whichever tool it is; `true` for the ones it changes.
-fn files_of(tool: &str, input: &Value, cwd: &Path) -> Vec<(PathBuf, bool)> {
-    if let Some(targets) = crate::code::edit_targets(tool, input, cwd) {
-        return targets.into_iter().map(|path| (path, true)).collect();
-    }
-    if tool == "Bash" {
-        return Vec::new();
-    }
-    // A server's tool is known by its name only: one that says it changes
-    // files is held to the rules on changing them too.
-    let changes = tool.starts_with("mcp__") && ["write", "edit", "create", "delete", "remove", "move", "append", "update"].iter().any(|verb| tool.to_ascii_lowercase().contains(verb));
-    let mut out = Vec::new();
-    for key in ["file_path", "notebook_path", "path", "file", "source", "destination", "paths"] {
-        let named = input.get(key);
-        let several = named.and_then(Value::as_array).into_iter().flatten();
-        for raw in named.into_iter().chain(several).filter_map(Value::as_str).filter(|raw| !raw.trim().is_empty() && !raw.contains("://")) {
-            let path = resolve_user_path(raw, cwd);
-            if !is_edit_tool(tool) {
-                out.push((path.clone(), false));
-            }
-            if changes || is_edit_tool(tool) {
-                out.push((path, true));
-            }
-        }
-    }
-    if let Some(path) = input.get("url").and_then(Value::as_str).and_then(|url| url.strip_prefix("file://")) {
-        out.push((resolve_user_path(path, cwd), false));
-    }
-    out
-}
-
 /// The scope of a "don't ask again" answer for this call. The permission
 /// dialog shows it verbatim, and [`PermissionEngine::remember_session`]
 /// applies exactly this scope.
@@ -2172,14 +2392,25 @@ fn usual_grant(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) ->
                 SessionGrant::Domain(host)
             }
         }
+        // Sending is its own yes; what comes with it is asked for before.
+        "Browser" | "Computer" if acts::may_last(tool, input) && !acts::of_call(tool, input).is_empty() && (acts::sending::alone(tool, input) || acts::sending::works(tool, input)) => {
+            let mut to: Vec<(String, String)> = Vec::new();
+            acts::sending::of_call(tool, input).iter().map(|s| (s.place.clone(), s.whom())).for_each(|one| if !to.contains(&one) { to.push(one) });
+            SessionGrant::Sending { tool: tool.to_string(), to }
+        }
         "Browser" => {
             let sites = crate::tools::browser::sites(input);
-            if sites.is_empty() || sites.iter().any(String::is_empty) {
+            if sites.is_empty() || sites.iter().any(String::is_empty) || !acts::may_last(tool, input) {
                 SessionGrant::Exact { tool: tool.to_string(), target: crate::tools::browser::unplaced(input).to_string() }
             } else {
                 SessionGrant::Sites(sites)
             }
         }
+        "Computer" => match crate::tools::computer::programs(input) {
+            // With the names of what it presses: another control is another act.
+            programs if programs.is_empty() || !acts::may_last(tool, input) => SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() },
+            programs => SessionGrant::Programs(programs),
+        },
         "Agent" => {
             let kind = input
                 .get("subagent_type")
@@ -2195,14 +2426,14 @@ fn usual_grant(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) ->
         // What it brings runs here: each one is asked about.
         "Plugins" => SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() },
         _ => {
-            let edits = crate::code::edit_targets(tool, input, cwd).unwrap_or_default();
-            let made = input.get("to").and_then(Value::as_str).filter(|to| tool == "Generate" && !to.trim().is_empty()).map(|to| resolve_user_path(to, cwd));
-            let inside = |path: &PathBuf| in_dir(path, scratch) || path.starts_with(cwd) && crate::security::protected::reason(path, cwd).is_none();
+            let edits = crate::code::edit_targets(tool, input, cwd).is_some_and(|files| !files.is_empty());
+            let inside = |path: &Path| in_dir(path, scratch) || path.starts_with(cwd) && crate::security::protected::reason(path, cwd).is_none();
             // Files are changed under the same answer whichever tool does
-            // it, and one outside the project only as it was shown.
-            if !edits.iter().chain(&made).all(inside) {
+            // it, and one outside the project only as it was shown. What a
+            // server's tool changes is known to the server alone.
+            if !tool.starts_with("mcp__") && files_of(tool, input, cwd).iter().any(|(path, changed)| *changed && !inside(path)) {
                 SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() }
-            } else if edits.is_empty() {
+            } else if !edits {
                 SessionGrant::Tool(tool.to_string())
             } else {
                 SessionGrant::WorkspaceEdits

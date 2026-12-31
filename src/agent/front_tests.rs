@@ -143,6 +143,35 @@ async fn a_message_sent_during_a_reply_is_read_before_the_rest_of_its_edits() {
     assert!(sent.find("Not run, nothing").unwrap() < sent.find("stop after the first one").unwrap(), "{sent}");
 }
 
+/// A finding in a call that a message held back is not lost when the model
+/// never makes that call again: it stands in the ledger and says so.
+#[tokio::test]
+async fn a_fact_in_a_call_that_was_held_back_is_kept_as_it_stood() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = agent_on(dir.path(), "http://127.0.0.1:9", |_| {});
+    agent.set_mission_goal("Check the books").unwrap();
+    let update = json!({"facts": ["The till of May is off by 11", {"text": ""}, 7, {"text": "June is empty", "proof": [{"call": "never"}]}], "status": "done", "goal": "Something else"});
+    crate::agent_control::steer(&agent.session_id, "use list B from now on");
+    let (results, stopped) = agent.run_batch(&None, &[("c1".into(), "GoalUpdate".into(), update.clone())], None).await;
+    let Some(Block::ToolResult { content, .. }) = results.first() else { panic!("{results:?}") };
+    assert!(!stopped && content.starts_with("Not run") && content.contains("The facts in it are in the ledger"), "{content}");
+    let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+    assert_eq!((mission.goal.as_str(), mission.status.as_str()), ("Check the books", "active"), "nothing else of it is done");
+    let tags: Vec<_> = mission.facts.iter().map(|f| (f.text.as_str(), f.tag())).collect();
+    assert_eq!(tags, [("The till of May is off by 11", "inferred · kept as it stood, not looked at again".to_string()), ("June is empty", "inferred · kept as it stood, not looked at again".to_string())]);
+    // A note to itself is kept too; anything else is only not run.
+    crate::agent_control::steer(&agent.session_id, "and sign it");
+    let calls = [("c2".to_string(), "Bash".to_string(), json!({"command": "touch x"})), ("c3".to_string(), "ContextStatus".to_string(), json!({"note": "the keys are with Ida"}))];
+    let (results, _) = agent.run_batch(&None, &calls, None).await;
+    let said: Vec<_> = results.iter().map(|b| match b { Block::ToolResult { content, .. } => content.as_str(), _ => "" }).collect();
+    assert!(said[0] == HELD_BACK && said[1].ends_with("The note in it is kept."), "{said:?}");
+    assert_eq!(crate::tools::context_tools::take_notes(&agent.session_id), ["the keys are with Ida"]);
+    // Written down by the agent after all, it is a fact like any other.
+    crate::tools::execute_tool(&agent.tool_context(), "GoalUpdate", &json!({"facts": ["June is empty"]})).await;
+    let facts = agent.state.mission.lock().unwrap().clone().unwrap().facts;
+    assert_eq!((facts.len(), facts[0].unlooked, facts[1].unlooked), (2, true, false));
+}
+
 #[tokio::test]
 async fn an_agent_type_is_known_however_it_is_capitalized() {
     let dir = tempfile::tempdir().unwrap();

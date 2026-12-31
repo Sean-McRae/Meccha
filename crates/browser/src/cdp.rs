@@ -36,6 +36,7 @@
 //! filter event streams by session with [`EventFilter::session`].
 
 use super::cursor::Cursor;
+use super::input::press::Gates;
 use futures_util::Stream;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -73,6 +74,9 @@ pub enum CdpError {
     /// The connection is gone: the browser exited, crashed or was closed.
     #[error("browser connection closed: {0}")]
     Closed(String),
+    /// Not sent: a press the gate did not let through, and why.
+    #[error("{0}")]
+    Refused(String),
 }
 
 impl CdpError {
@@ -81,6 +85,9 @@ impl CdpError {
     }
     pub fn is_closed(&self) -> bool {
         matches!(self, CdpError::Closed(_))
+    }
+    pub fn is_refused(&self) -> bool {
+        matches!(self, CdpError::Refused(_))
     }
 }
 
@@ -182,6 +189,7 @@ struct Subscriber {
 
 struct Pending {
     method: String,
+    session: Option<String>,
     tx: oneshot::Sender<Result<Value, CdpError>>,
 }
 
@@ -206,6 +214,10 @@ struct Inner {
     /// added by whoever watches the process.
     exit_note: Mutex<Option<String>>,
     cursor: OnceLock<Weak<Cursor>>,
+    /// Told of all that is done in a browser with a window.
+    acts: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Looks at what is pressed before it is.
+    gates: Arc<Gates>,
 }
 
 impl Inner {
@@ -235,6 +247,24 @@ impl Inner {
         }
         drop(subs); // dropping the senders ends every EventStream
         self.closed_tx.send_replace(true);
+    }
+
+    /// A tab or frame is gone, and Chrome answers nothing that was asked of
+    /// it. What closes itself at a press has had the press.
+    fn left(&self, sid: &str) {
+        let asked: Vec<Pending> = {
+            let mut st = self.state.lock().unwrap();
+            let ids: Vec<u64> = st.pending.iter().filter(|(_, p)| p.session.as_deref() == Some(sid)).map(|(id, _)| *id).collect();
+            ids.iter().filter_map(|id| st.pending.remove(id)).collect()
+        };
+        for p in asked {
+            let said = if p.method.starts_with("Input.") {
+                Ok(json!({}))
+            } else {
+                Err(CdpError::Protocol { method: p.method, code: -32001, message: "Session with given id not found.".into(), data: None })
+            };
+            let _ = p.tx.send(said);
+        }
     }
 
     fn dispatch(&self, message: Value) {
@@ -270,6 +300,11 @@ impl Inner {
                 .and_then(Value::as_str)
                 .map(str::to_string),
         };
+        if event.method == "Target.detachedFromTarget" {
+            if let Some(sid) = event.params.get("sessionId").and_then(Value::as_str) {
+                self.left(sid);
+            }
+        }
         let mut st = self.state.lock().unwrap();
         // Unbounded sends never wait; a failed send means the stream was
         // dropped, so forget that subscriber.
@@ -363,6 +398,8 @@ impl CdpClient {
             tasks: Mutex::new(Vec::new()),
             exit_note: Mutex::new(None),
             cursor: OnceLock::new(),
+            acts: OnceLock::new(),
+            gates: Arc::default(),
         });
         let reader_task = tokio::spawn(read_loop(reader, Arc::downgrade(&inner)));
         let writer_task = tokio::spawn(write_loop(writer, out_rx, Arc::downgrade(&inner)));
@@ -400,6 +437,9 @@ impl CdpClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
+        if method.starts_with("Input.dispatch") {
+            self.inner.gates.before(self, method, &params, session_id).await.map_err(CdpError::Refused)?;
+        }
         // A visible window's cursor follows the input and is not in pictures.
         let _covered = match self.cursor() {
             Some(c) => c.before(method, &params, session_id).await,
@@ -408,9 +448,43 @@ impl CdpClient {
         self.begin(method, params, session_id)?.answer(method, timeout).await
     }
 
+    /// Press a button and let it go `held` later, however long the page takes
+    /// to answer the press: on a busy one it could draw something else under
+    /// the pointer meanwhile, and the click would be lost. Nobody waits longer
+    /// than `patience`; a page that a dialog stops answers neither. Gives
+    /// whether both were answered.
+    pub(crate) async fn press_and_release(&self, down: Value, up: Value, held: Duration, session_id: &str, patience: Duration) -> Result<bool, CdpError> {
+        const MOUSE: &str = "Input.dispatchMouseEvent";
+        let sid = Some(session_id);
+        let mut sent = Vec::new();
+        let mut covered = Vec::new();
+        for event in [down, up] {
+            if !sent.is_empty() {
+                tokio::time::sleep(held).await;
+            }
+            self.inner.gates.before(self, MOUSE, &event, sid).await.map_err(CdpError::Refused)?;
+            if let Some(c) = self.cursor() {
+                covered.push(c.before(MOUSE, &event, sid).await);
+            }
+            sent.push(self.begin(MOUSE, event, sid)?);
+        }
+        let mut answered = true;
+        let until = tokio::time::Instant::now() + patience;
+        for s in sent {
+            match s.answer(MOUSE, until.saturating_duration_since(tokio::time::Instant::now())).await {
+                Err(e) if !e.is_timeout() => return Err(e),
+                r => answered &= r.is_ok(),
+            }
+        }
+        Ok(answered)
+    }
+
     /// Write a command now; its answer is awaited apart. Commands reach a
     /// session in the order they were begun. The cursor is not told.
     pub(crate) fn begin(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Sent, CdpError> {
+        if let Some(acts) = self.inner.acts.get().filter(|_| method.starts_with("Input.")) {
+            acts();
+        }
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -422,6 +496,7 @@ impl CdpClient {
                 id,
                 Pending {
                     method: method.to_string(),
+                    session: session_id.map(str::to_string),
                     tx,
                 },
             );
@@ -446,6 +521,15 @@ impl CdpClient {
     /// The cursor drawn in this browser's window, if there is one.
     pub(crate) fn cursor(&self) -> Option<Arc<Cursor>> {
         self.inner.cursor.get()?.upgrade()
+    }
+
+    /// Called from here on before each input that is sent.
+    pub(crate) fn on_input(&self, acts: impl Fn() + Send + Sync + 'static) {
+        let _ = self.inner.acts.set(Box::new(acts));
+    }
+
+    pub(crate) fn gates(&self) -> Arc<Gates> {
+        self.inner.gates.clone()
     }
 
     pub(crate) fn set_cursor(&self, cursor: &Arc<Cursor>) {
@@ -602,7 +686,44 @@ fn max_nesting(frame: &[u8], max: usize) -> usize {
     deepest
 }
 
+/// Pages hold halves of characters: an emoji cut in two by their scripts, or
+/// by one of ours. Chrome sends such a half as it is (`\ud83d`), which no
+/// JSON text may hold, and the whole answer would be lost. Each becomes the
+/// sign for an unknown character. `None`: there are none.
+fn halves_mended(frame: &[u8]) -> Option<Vec<u8>> {
+    let unit = |at: usize| -> Option<u16> {
+        let hex = frame.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let (mut out, mut at, mut mended) = (Vec::with_capacity(frame.len()), 0, false);
+    while at < frame.len() {
+        let len = match (frame[at], unit(at)) {
+            (b'\\', Some(0xd800..=0xdbff)) if matches!(unit(at + 6), Some(0xdc00..=0xdfff)) => 12,
+            (b'\\', Some(0xd800..=0xdfff)) => {
+                out.extend_from_slice(b"\\ufffd");
+                mended = true;
+                at += 6;
+                continue;
+            }
+            // Also one that only makes the next sign a plain one.
+            (b'\\', _) => 2,
+            _ => 1,
+        };
+        let end = (at + len).min(frame.len());
+        out.extend_from_slice(&frame[at..end]);
+        at = end;
+    }
+    mended.then_some(out)
+}
+
 fn parse_unbounded(frame: &[u8]) -> Result<Value, String> {
+    match parse_as_it_is(frame) {
+        Err(e) => halves_mended(frame).map_or(Err(e), |frame| parse_as_it_is(&frame)),
+        ok => ok,
+    }
+}
+
+fn parse_as_it_is(frame: &[u8]) -> Result<Value, String> {
     use serde::Deserialize as _;
     let mut de = serde_json::Deserializer::from_slice(frame);
     de.disable_recursion_limit();
@@ -774,6 +895,15 @@ mod tests {
     }
 
     #[test]
+    fn half_a_character_does_not_lose_the_answer() {
+        let value = |frame: &str| parse_frame(frame.as_bytes()).unwrap()["v"].as_str().unwrap().to_string();
+        assert_eq!(value(r#"{"v":"ab\ud83d"}"#), "ab\u{fffd}");
+        assert_eq!(value(r#"{"v":"\ude00\ud83d\ud83d\ude00\n"}"#), "\u{fffd}\u{fffd}\u{1f600}\n");
+        assert_eq!(value(r#"{"v":"\\ud83d \ud83d"}"#), "\\ud83d \u{fffd}");
+        assert!(parse_frame(br#"{"v":"\ud83d"#).is_err() && parse_frame(br#"{"v":"\u"}"#).is_err());
+    }
+
+    #[test]
     fn deep_frames_parse_whatever_stack_the_caller_has() {
         // A 2 MiB thread, like a tokio worker running the read loop; the
         // object form needs the most stack per level.
@@ -924,6 +1054,27 @@ mod tests {
         let err = client.send("Page.navigate", json!({}), None).await.unwrap_err();
         assert!(err.is_closed());
         assert!(client.subscribe(EventFilter::any()).recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_closes_leaves_nobody_waiting() {
+        let (client, mut fake) = pair();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                fake.next_command().await.unwrap();
+            }
+            fake.write(json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "S1"}})).await;
+            fake
+        });
+        let press = client.send("Input.dispatchMouseEvent", json!({}), Some("S1"));
+        let asked = client.send("Runtime.evaluate", json!({}), Some("S1"));
+        let other = client.send_timeout("Runtime.evaluate", json!({}), Some("S2"), Duration::from_millis(300));
+        let (press, asked, other) = tokio::join!(press, asked, other);
+        assert_eq!(press.unwrap(), json!({}));
+        assert!(matches!(asked.unwrap_err(), CdpError::Protocol { message, .. } if message.contains("not found")));
+        assert!(other.unwrap_err().is_timeout());
+        server.await.unwrap();
+        assert_eq!(client.pending_count(), 0);
     }
 
     #[tokio::test]

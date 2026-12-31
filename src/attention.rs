@@ -224,7 +224,7 @@ impl Item {
         }
     }
 
-    /// What becomes of a question no one answers: `default SQLite in 3m`.
+    /// What becomes of a question no one answers: `likely SQLite in 3m`.
     fn when(&self, now: DateTime<Utc>) -> Option<String> {
         if self.kind != Kind::Question {
             return None;
@@ -233,9 +233,9 @@ impl Item {
             return Some("waits for you".to_string());
         }
         match self.remaining_secs(now) {
-            _ if self.default.is_empty() => None,
-            Some(left) if left > 0 => Some(format!("default {} in {}", self.default, crate::mission::short_duration(left))),
-            _ => Some(format!("deciding · default {}", self.default)),
+            None if self.default.is_empty() => None,
+            Some(left) if left > 0 => Some(crate::mission::outlook(&self.default, &crate::mission::short_duration(left))),
+            _ => Some(crate::mission::outlook(&self.default, "")),
         }
     }
 
@@ -684,9 +684,14 @@ fn dialog_waiting(header: &str, target: &str, agent: &str) -> PermissionWait {
     PermissionWait { id, _published: published }
 }
 
+/// What this REPL's session works with.
+pub fn session_state() -> Option<Arc<AppState>> {
+    SESSION.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|s| s.state.upgrade())
+}
+
 /// This REPL's mission ledger (a copy), when it has one.
 pub fn session_mission() -> Option<Mission> {
-    let state = SESSION.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|s| s.state.upgrade())?;
+    let state = session_state()?;
     let guard = state.mission.lock().unwrap_or_else(|p| p.into_inner());
     guard.clone()
 }
@@ -1313,7 +1318,7 @@ pub(crate) mod tests {
         let now = parse_time("2026-12-23T10:00:00Z").unwrap();
         let mut q = question("Q3", "2026-12-23T09:00:00Z");
         q.deadline = Some("2026-12-23T10:03:00Z".into());
-        assert_eq!(q.headline(now), "Q3 Store: SQLite or Postgres · default SQLite in 3m");
+        assert_eq!(q.headline(now), "Q3 Store: SQLite or Postgres · likely SQLite in 3m");
         q.critical = true;
         assert_eq!(q.headline(now), "Q3 Store: SQLite or Postgres · waits for you");
         let mut h = question("h1", "x");
@@ -1333,7 +1338,7 @@ pub(crate) mod tests {
         let now = parse_time("2026-12-23T10:00:00Z").unwrap();
         let one = vec![question("Q3", "2026-12-23T09:00:00Z")];
         let line = attention_line(&one, now, false).unwrap();
-        assert!(line.starts_with("? Q3 Store: SQLite or Postgres · default SQLite in") && line.ends_with("ctrl+g to answer"), "{line}");
+        assert!(line.starts_with("? Q3 Store: SQLite or Postgres · likely SQLite in") && line.ends_with("ctrl+g to answer"), "{line}");
         let two = vec![question("Q3", "a"), question("Q4", "b")];
         assert!(attention_line(&two, now, true).unwrap().starts_with("? 2 need you · Q3 Store: SQLite or Postgres · "), "the count, and what is first");
     }
@@ -1348,7 +1353,7 @@ pub(crate) mod tests {
         for room in [46, 60, 78, 100] {
             let line = styled_line(&items, now, room, false).unwrap();
             assert!(crate::theme::str_width(&line) <= room, "{room}: {line}");
-            assert!(line.contains("Q3") && (room < 60 || line.starts_with("? 2 need you · Q3")) && line.contains("default SQLite in 3m") && line.ends_with("ctrl+g to answer"), "{room}: {line}");
+            assert!(line.contains("Q3") && (room < 60 || line.starts_with("? 2 need you · Q3")) && line.contains("likely SQLite in 3m") && line.ends_with("ctrl+g to answer"), "{room}: {line}");
         }
         assert!(styled_line(&[q], now, 200, false).unwrap().ends_with("ctrl+g to answer · /inbox"));
     }

@@ -313,7 +313,6 @@ module.exports = [
       ],
     }),
   ]),
-  // A yes covers only what is on the page.
   scene('denied-many', [
     user('Clean up.'),
     reply([text('These steps need your yes.')], {
@@ -323,25 +322,11 @@ module.exports = [
     async run({ js, shot, wait }) {
       const card = `document.querySelector('.refusal')`;
       await wait(200);
-      await check(js, 'what is not shown is said', `/6 of these can.*2 more are not shown/.test(${card}.textContent) && !${card}.textContent.includes('--force') && !!${card}.querySelector('.unfold')`);
+      await check(js, 'what is not shown is said', `${card}.querySelectorAll('li').length === 6 && /Show all 8/.test(${card}.textContent) && !${card}.textContent.includes('--force') && !!${card}.querySelector('.unfold')`);
       await shot();
       await press(js, '.refusal .unfold');
-      await check(js, 'all of them are on the page', `${card}.querySelectorAll('li').length === 8 && ${card}.textContent.includes('--force') && !/not shown/.test(${card}.textContent)`);
+      await check(js, 'all of them are on the page', `${card}.querySelectorAll('li').length === 8 && ${card}.textContent.includes('--force')`);
       await shot('all');
-    },
-  }),
-  scene('denied-many-part', [
-    user('Clean up.'),
-    reply([text('These steps need your yes.')], {
-      denials: [...Array.from({ length: 7 }, (_, i) => `git tag -d v1.${i}.0`), 'git push --force origin main'].map((command, i) => ({ tool: 'Bash', input: { command }, reason: 'Bash requires approval', summary: command, toolUseId: `d${i}` })),
-    }),
-  ], {
-    async run({ js, shot, wait }) {
-      await wait(200);
-      await press(js, '.refusal-actions .btn');
-      await wait(300);
-      await check(js, 'only what was shown is allowed', `(() => { const said = [...document.querySelectorAll('.transcript-scroll *')].filter((e) => !e.children.length && e.textContent.startsWith('I allow these')).at(-1); const all = said ? said.parentElement.textContent : ''; return all.includes('v1.5.0') && !all.includes('v1.6.0') && !all.includes('--force'); })()`);
-      await shot();
     },
   }),
   scene('focus', [user('Do one of everything.'), reply([...kinds, text('Half of it is')], { stopped: true, meta: null })], {
@@ -427,7 +412,8 @@ module.exports = [
       // Switch away and back, and take the time of it.
       const open = await js(`(async () => { const m = window.__meccha; m.openChat('c2'); await new Promise((r) => setTimeout(r, 200)); const t = performance.now(); m.openChat('x1'); const built = performance.now() - t; document.querySelector('.transcript-scroll').getBoundingClientRect(); const laid = performance.now() - t; return { built, laid }; })()`);
       console.log(`  600 messages: built in ${open.built.toFixed(0)} ms, laid out after ${open.laid.toFixed(0)} ms`);
-      await waitFor(`![...document.querySelectorAll('.msg')].some((e) => e.style.height)`);
+      // Only what is near is built; the last of it is what one sees.
+      await waitFor(`document.querySelector('.msg:last-child').childElementCount > 0`);
       const end = await js(`(() => { const s = document.querySelector('.transcript-scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight; })()`);
       if (Math.abs(end) > 2) console.error(`  PROBLEM: ${end} px away from the end after filling`);
       await js(`document.querySelector('.transcript-scroll').scrollTop = 24000`);
@@ -474,12 +460,7 @@ module.exports = [
       await check('the palette opens it with the keyboard in it', `document.activeElement.matches('.find-bar input')`);
       await key('Escape');
       await findBar(t, 'date');
-      await js(`window.__meccha.setView('terminal')`);
-      await wait(400);
-      await findBar(t);
-      await check('Ctrl+F in Terminal is the terminal\'s', `document.activeElement.matches('.term-find input')`);
-      await js(`window.__meccha.setView('chat')`);
-      await wait(200);
+      await js(`window.__meccha.runAction('composer.focus')`);
       await findBar(t);
       await check('Ctrl+F takes the keyboard back to an open bar', `document.activeElement.matches('.find-bar input') && document.activeElement.value === 'date'`);
       await js(`window.__meccha.openChat('c2')`);
@@ -534,6 +515,9 @@ module.exports = [
       await shot();
       const took = await js(`(async () => { const f = document.querySelector('.find-bar input'); const out = {}; for (const w of ['e', 'er', 'importer', '']) { f.value = w; const t = performance.now(); f.dispatchEvent(new Event('input')); const own = performance.now() - t; await new Promise((r) => requestAnimationFrame(() => setTimeout(r))); out[w] = [Math.round(own), Math.round(performance.now() - t), document.querySelector('.find-total').textContent]; } return JSON.stringify(out); })()`);
       console.log(`  find in 600 messages [ms, ms to the picture, total]: ${took}`);
+      // What the messages say has to be what the page says once it is built.
+      const both = await js(`(async () => { const { page } = await import('./js/chat/transcript.js'); const f = document.querySelector('.find-bar input'); const total = async (w) => { f.value = w; f.dispatchEvent(new Event('input')); do await new Promise((r) => setTimeout(r, 200)); while (document.querySelector('.find-total').ariaBusy === 'true'); return document.querySelector('.find-total').textContent.split(' of ')[1]; }; const words = ['er', 'e', 'importer', 'read']; const before = []; for (const w of words) before.push(await total(w)); for (const v of page.views()) page.fill(v); const after = []; for (const w of words) after.push(await total(w)); return [before.join(' '), after.join(' ')]; })()`);
+      if (both[0] !== both[1]) await js(`console.error(${JSON.stringify(`find: ${both[0]} in the messages, ${both[1]} on the page`)})`);
       await js(`document.querySelector('.find-bar input').value = 'column'; document.querySelector('.find-bar input').dispatchEvent(new Event('input')); 0`);
       for (let i = 0; i < 6; i += 1) {
         await key('Enter', i > 3 ? ['shift'] : []);

@@ -12,6 +12,7 @@ use super::registry::Access;
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
 use futures_util::future::BoxFuture;
+use meccha_sys::keyboard::Echo;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -50,6 +51,8 @@ struct Session {
     pending_line: Mutex<String>,
     last_used: Mutex<Instant>,
     size: Mutex<(u16, u16)>,
+    /// What the person typed that nobody else is to see.
+    unseen: Mutex<Vec<String>>,
     /// It runs in the OS sandbox: a line typed into one that does not is not
     /// held by it either.
     sandboxed: bool,
@@ -123,6 +126,7 @@ pub fn access(input: &Value) -> Access {
         "start" => {
             let command = str_of(input, "command").trim();
             let command = if command.is_empty() { default_shell() } else { command };
+            let command = crate::code::started_in(input.get("cwd").and_then(Value::as_str), command.to_string());
             let mut probe = json!({ "command": command });
             if let Some(flag) = input.get("sandbox") {
                 probe["sandbox"] = flag.clone();
@@ -221,7 +225,7 @@ async fn run_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         "read" => {
             if str_of(input, "mode") == "log" {
                 let raw = std::mem::take(&mut *session.log.lock().unwrap());
-                let text = clean_log(&String::from_utf8_lossy(&raw));
+                let text = without_unseen(&session, clean_log(&String::from_utf8_lossy(&raw)));
                 let text = match text.trim().is_empty() {
                     true => "(no new output since the last log read)".to_string(),
                     false if raw.len() >= LOG_CAP => format!("[only the last {} MB: what came before was not kept; read the log more often or write it to a file]\n{text}", LOG_CAP >> 20),
@@ -278,6 +282,12 @@ fn status(session: &Session) -> String {
         }
         _ => "running".to_string(),
     }
+}
+
+/// Whether the program is at its end. Its output need not say so: Windows
+/// keeps a console open after its program, and so does a job it left behind.
+fn over(session: &Session) -> bool {
+    session.eof.load(Ordering::SeqCst) || (status(session) != "running" && session.last_output.lock().unwrap().elapsed() >= Duration::from_millis(200))
 }
 
 async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
@@ -352,6 +362,7 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         pending_line: Mutex::new(String::new()),
         last_used: Mutex::new(Instant::now()),
         size: Mutex::new((rows, cols)),
+        unseen: Mutex::new(Vec::new()),
         sandboxed: wrapped.label.is_some(),
     });
     spawn_reader(&session, reader, before);
@@ -507,7 +518,7 @@ fn send(session: &Session, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 async fn write(ctx: &ToolContext, session: &Arc<Session>, input: &Value, paste: bool) -> ToolOutcome {
-    if session.eof.load(Ordering::SeqCst) {
+    if over(session) {
         return ToolOutcome::err(format!("{}\nThe program has exited; start a new session.", view(session, None, true)));
     }
     let text = str_of(input, "text");
@@ -596,7 +607,7 @@ async fn wait_until(ctx: &ToolContext, session: &Arc<Session>, input: &Value, si
                 return Some(format!("wait_for matched /{pattern}/"));
             }
         }
-        if session.eof.load(Ordering::SeqCst) {
+        if over(session) {
             return Some("the program exited".to_string());
         }
         let gen = session.generation.load(Ordering::SeqCst);
@@ -620,7 +631,16 @@ async fn wait_until(ctx: &ToolContext, session: &Arc<Session>, input: &Value, si
 fn screen_rows(session: &Session) -> Vec<String> {
     let p = session.parser.lock().unwrap();
     let (_, cols) = p.screen().size();
-    p.screen().rows(0, cols.get()).map(|r| r.trim_end().to_string()).collect()
+    p.screen().rows(0, cols.get()).map(|r| without_unseen(session, r.trim_end().to_string())).collect()
+}
+
+/// `text` without the passwords that were typed here, should the program
+/// have shown one.
+fn without_unseen(session: &Session, mut text: String) -> String {
+    for typed in session.unseen.lock().unwrap().iter() {
+        text = text.replace(typed.as_str(), "••••");
+    }
+    text
 }
 
 fn screen_text(session: &Session) -> String {
@@ -717,6 +737,9 @@ pub fn clean_log(text: &str) -> String {
 
 async fn handover(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome {
     use std::io::IsTerminal;
+    if ctx.interactive && crate::live::on() {
+        return type_for_them(ctx, session).await;
+    }
     if !ctx.interactive || !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
         return ToolOutcome::err(
             "handover needs a person at an interactive terminal, and this session has none. Do not ask for passwords or secrets in chat. Use AskUserQuestion for decisions, or stop and tell the user which command to run themselves.",
@@ -740,6 +763,121 @@ async fn handover(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome {
         }
         Err(err) => ToolOutcome::err(format!("Could not hand the terminal over: {err}")),
     }
+}
+
+/// The line the program stopped in: what it asks.
+fn asked_in(session: &Session) -> String {
+    let row = usize::from(session.parser.lock().unwrap().screen().cursor_position().0);
+    screen_rows(session).get(row).map(|r| r.trim().to_string()).unwrap_or_default()
+}
+
+/// Whether the session's program shows what is typed.
+fn echo(session: &Session) -> Echo {
+    #[cfg(unix)]
+    let echo = session.master.lock().unwrap().as_raw_fd().map(meccha_sys::keyboard::echo);
+    #[cfg(windows)]
+    let echo = session.pid.map(|pid| meccha_sys::keyboard::look(pid).echo);
+    echo.unwrap_or(Echo::Unsure)
+}
+
+/// Whether a line typed for a program is to be hidden while it is typed: also
+/// when nobody can tell.
+pub(crate) fn hidden(echo: Echo, prompt: &str) -> bool {
+    echo != Echo::On || names_secret(prompt)
+}
+
+/// `text`, typed where it was hidden, stays between the person and the
+/// program. True when it is a secret for sure, so that it is struck out
+/// wherever the program shows it.
+pub(crate) fn keep_secret(text: &str, echo: Echo, prompt: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    crate::security::secrets::register("TYPED_SECRET", text, "typed for a program");
+    echo == Echo::Off || names_secret(prompt)
+}
+
+/// It says that it wants a password.
+fn names_secret(prompt: &str) -> bool {
+    let prompt = prompt.to_lowercase();
+    let word = |w: &str| ["pin", "otp", "cvv"].contains(&w);
+    ["passw", "passphrase", "passcode", "secret", "token", "credential", "verification code", "security code", "one-time", "2fa", "api key", "private key"].iter().any(|w| prompt.contains(w))
+        || prompt.split(|c: char| !c.is_alphanumeric()).any(word)
+}
+
+/// The handover where a program leads the session: the person types a line
+/// for each thing asked, until the program goes on by itself.
+async fn type_for_them(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome {
+    use crate::live::prompter::{type_in, Typed};
+    let ended = || format!("The program exited during the handover ({}).", status(&session));
+    let mut answers = 0;
+    let how = loop {
+        if over(&session) {
+            break ended();
+        }
+        let line = asked_in(&session);
+        let rows = screen_rows(&session);
+        let prompt = if line.is_empty() { rows.iter().rev().find(|r| !r.trim().is_empty()).map(|r| r.trim().to_string()).unwrap_or_else(|| session.command.clone()) } else { line.clone() };
+        let of = session.clone();
+        let echo = tokio::task::spawn_blocking(move || echo(&of)).await.unwrap_or(Echo::Unsure);
+        let secret = hidden(echo, &prompt);
+        let screen = rows.join("\n");
+        let bytes: Vec<u8> = match type_in(ctx, &session.program, &prompt, screen.trim_matches('\n'), secret).await {
+            Typed::Stopped => return ToolOutcome::err("The handover was stopped. Nothing more was typed."),
+            Typed::Closed => break "The user closed the handover without typing anything more.".to_string(),
+            Typed::Keys(keys) => {
+                let app_cursor = session.parser.lock().unwrap().screen().application_cursor();
+                keys.iter().filter_map(|key| encode_key(key, app_cursor)).flatten().collect()
+            }
+            Typed::Text(text) => {
+                let text = text.trim_end_matches(['\r', '\n']);
+                if secret && keep_secret(text, echo, &prompt) {
+                    let mut unseen = session.unseen.lock().unwrap();
+                    if !unseen.iter().any(|t| t == text) {
+                        unseen.push(text.to_string());
+                    }
+                }
+                format!("{}\r", text.replace("\r\n", "\r").replace('\n', "\r")).into_bytes()
+            }
+        };
+        let before = session.generation.load(Ordering::SeqCst);
+        if send(&session, &bytes).is_err() {
+            break ended();
+        }
+        answers += 1;
+        *session.last_used.lock().unwrap() = Instant::now();
+        session.pending_line.lock().unwrap().clear();
+        if !came_to_rest(&session, before).await {
+            break "The user typed for the program, and it works on it.".to_string();
+        }
+        // It asks for more, and not for the next command.
+        if !over(&session) && !asked_in(&session).ends_with([':', '?', ']', ')']) {
+            break "The user typed for the program.".to_string();
+        }
+    };
+    session.last_view.lock().unwrap().clear();
+    let count = match answers {
+        0 => "nothing".to_string(),
+        1 => "one line".to_string(),
+        n => format!("{n} lines"),
+    };
+    ToolOutcome::ok(format!("{how} They typed {count}; what it was is not recorded. The program's screen now:\n{}", view(&session, None, false)))
+}
+
+/// Whether the program answered what was typed, once it is quiet again.
+async fn came_to_rest(session: &Session, before: u64) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(10) && !over(session) {
+        let answered = session.generation.load(Ordering::SeqCst) != before;
+        if answered && session.last_output.lock().unwrap().elapsed() >= Duration::from_millis(400) {
+            return true;
+        }
+        if !answered && started.elapsed() >= Duration::from_secs(2) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    over(session)
 }
 
 fn terminal_size() -> (u16, u16) {
@@ -854,7 +992,7 @@ fn handover_ui(session: &Arc<Session>, color: bool) -> Result<String, String> {
             out(&s);
             prev = screen.clone();
         }
-        if session.eof.load(Ordering::SeqCst) {
+        if over(session) {
             std::thread::sleep(Duration::from_millis(300));
             break format!("The program exited during the handover ({}).", status(session));
         }
@@ -873,6 +1011,30 @@ mod tests {
         let mut ctx = crate::tools::tests::test_context(dir);
         ctx.session_id = session.to_string();
         ctx
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ended_is_over_though_its_console_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), "over");
+        // The job left behind keeps the terminal open.
+        let command = if cfg!(windows) { "echo done" } else { "setsid sleep 4 & echo done" };
+        let out = run(&ctx, &json!({"action": "start", "command": command, "wait_seconds": 2})).await;
+        assert!(!out.is_error && out.output.contains("done"), "{}", out.output);
+        let session = SESSIONS.lock().unwrap().iter().find(|s| s.owner == "over").cloned().unwrap();
+        for _ in 0..200 {
+            if over(&session) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(over(&session), "{}", status(&session));
+        // So nobody is asked to type for it.
+        let handed = type_for_them(&ctx, session.clone()).await;
+        assert!(handed.output.contains("exited during the handover"), "{}", handed.output);
+        let typed = run(&ctx, &json!({"action": "write", "id": session.id, "text": "x"})).await;
+        assert!(typed.is_error && typed.output.contains("has exited"), "{}", typed.output);
+        run(&ctx, &json!({"action": "kill", "id": session.id})).await;
     }
 
     #[test]

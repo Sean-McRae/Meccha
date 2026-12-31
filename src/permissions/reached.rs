@@ -170,7 +170,7 @@ impl Rule {
 
     /// This rule on a program holds for `line` (its program without a
     /// folder), wherever the options stand and however they are grouped.
-    fn covers_line(&self, line: &[String], open_ended: bool) -> bool {
+    pub(super) fn covers_line(&self, line: &[String], open_ended: bool) -> bool {
         without_leading_options(line).iter().any(|line| {
             if self.matches_bash_text(&line.join(" ")) {
                 return true;
@@ -198,7 +198,7 @@ impl Rule {
     /// This rule holds for something `step` may run that shows only as its
     /// arguments (see [`Step::commands_behind`]): who does not know the
     /// program in front takes the careful side.
-    fn covers_behind(&self, step: &Step, cwd: &Path, depth: usize) -> bool {
+    pub(super) fn covers_behind(&self, step: &Step, cwd: &Path, depth: usize) -> bool {
         let Some(first) = self.prefix.as_deref().or(self.specifier.as_deref()).and_then(|s| s.split_whitespace().next()) else { return false };
         let first = first.rsplit('/').next().unwrap_or(first);
         if depth > 3 || first.is_empty() || first.starts_with(['*', '?']) {

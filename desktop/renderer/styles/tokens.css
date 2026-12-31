@@ -63,10 +63,6 @@
   --code-comment: #555f5f;
   --code-attr: #0b7268;
 
-  /* Terminal (read by terminal.js) */
-  --term-bg: #fcfcfb;
-  --term-text: #1b2020;
-
   /* Elevation */
   --shadow-1: 0 1px 2px rgba(20, 26, 26, 0.05);
   --shadow-2: 0 1px 2px rgba(20, 26, 26, 0.04), 0 4px 16px rgba(20, 26, 26, 0.06);
@@ -181,8 +177,6 @@
   --code-comment: #a3abaa;
   --code-attr: #79cfc2;
 
-  --term-bg: #1c1e1f;
-  --term-text: #eaedec;
 
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.2);
   --shadow-2: 0 1px 2px rgba(0, 0, 0, 0.2), 0 6px 20px rgba(0, 0, 0, 0.22);

@@ -1,8 +1,9 @@
-// Ctrl+K: one field that finds chats, terminal sessions, folders, actions and
+// Ctrl+K: one field that finds chats, saved sessions, folders, actions and
 // words said in any chat. And the sheet with all keyboard shortcuts.
 import { state, prefs, setPref, currentChat, baseName, shortPath } from './state.js';
 import { on } from './bus.js';
-import { action, allActions, everyAction, runAction } from './actions.js';
+import { action, allActions, everyAction, getAction, runAction } from './actions.js';
+import { commandPlaces, lineKind, placeOf } from './composer/lines.js';
 import { allSessionsIn, sessionsIn, refreshSessions } from './sessions.js';
 import { isRunning } from './chat/engine.js';
 import { chatEntry, sessionEntry, shortTime } from './chat-list.js';
@@ -30,8 +31,18 @@ const sessionItems = () => {
 
 const actionItems = () =>
   allActions()
-    .filter((a) => !a.hidden && !(a.id === 'view.chat' && state.view === 'chat') && !(a.id === 'view.terminal' && state.view === 'terminal'))
-    .map((a) => ({ kind: 'action', key: a.id, id: a.id, title: a.title, icon: a.icon || 'command', keys: a.keys, group: a.group }));
+    .filter((a) => !a.hidden)
+    .map((a) => ({ kind: 'action', key: a.id, id: a.id, title: a.title, icon: a.icon || 'command', keys: a.keys, group: a.group, words: wordsOf(a.id) }))
+    .concat(placeItems());
+
+// The commands that lead somewhere, by the names people have for them. One
+// that is an action already only lends it its words.
+const places = commandPlaces().map((p) => ({ ...p, place: placeOf(lineKind(p.line)) }));
+const wordsOf = (id) => places.filter((p) => p.place.action === id && !p.place.args.length).map((p) => p.words).join(' ');
+const placeItems = () =>
+  places
+    .filter((p) => p.place.args.length && getAction(p.place.action))
+    .map((p) => ({ kind: 'action', key: p.line, id: p.line, title: p.title, words: p.words, icon: p.place.action === 'settings.open' ? 'settings' : getAction(p.place.action).icon || 'command', run: () => runAction(p.place.action, ...p.place.args) }));
 
 const folderItems = () => state.workspaces.map((ws) => ({ kind: 'folder', key: `folder:${ws.path}`, title: ws.name || baseName(ws.path), path: ws.path }));
 
@@ -86,7 +97,7 @@ const marked = (text, ranges) => pieces(text, ranges).map(([part, hit]) => (hit 
 function glyph(item) {
   if (item.kind === 'action') return icon(item.icon);
   if (item.kind === 'folder') return icon('folder');
-  if (item.kind === 'session') return icon('square-terminal');
+  if (item.kind === 'session') return icon('history');
   if (isRunning(item.id)) return icon('circle-dashed');
   return icon(item.chat.pinned ? 'pin' : 'message-square');
 }
@@ -266,7 +277,8 @@ function open(item) {
   else if (item.kind === 'folder') newChatIn(item.path);
   else {
     setPref('paletteUsed', [item.id, ...used().filter((id) => id !== item.id)].slice(0, 6));
-    runAction(item.id);
+    if (item.run) item.run();
+    else runAction(item.id);
   }
 }
 
@@ -325,8 +337,7 @@ function showShortcuts() {
 }
 
 export function installPalette() {
-  // On Windows and Linux Ctrl+K belongs to the terminal while one is typing in it.
-  action({ id: 'palette.open', title: 'Search and commands', group: 'View', icon: 'search', keys: 'mod+k', hidden: true, inTerminal: IS_MAC, run: () => openPalette('all') });
+  action({ id: 'palette.open', title: 'Search and commands', group: 'View', icon: 'search', keys: 'mod+k', hidden: true, run: () => openPalette('all') });
   action({ id: 'chat.search', title: 'Search chats', group: 'Chat', icon: 'search', run: () => openPalette('chats') });
   action({ id: 'shortcuts.show', title: 'Keyboard shortcuts', group: 'View', icon: 'keyboard', keys: 'mod+slash', run: showShortcuts });
 }

@@ -48,6 +48,8 @@ impl PermissionEngine {
         for grant in grants {
             match grant {
                 SessionGrant::BashPrefixes(prefixes) => all.extend(prefixes.into_iter().map(SessionGrant::BashPrefix)),
+                SessionGrant::Programs(programs) => all.extend(programs.into_iter().map(|p| SessionGrant::Programs(vec![p]))),
+                SessionGrant::Sending { tool, to } => all.extend(to.into_iter().map(|one| SessionGrant::Sending { tool: tool.clone(), to: vec![one] })),
                 grant => all.push(grant),
             }
         }
@@ -59,6 +61,14 @@ impl PermissionEngine {
     /// What "allow for this mission" on this call covers.
     pub fn grant_for(&self, tool: &str, input: &Value) -> SessionGrant {
         session_grant_with(tool, input, &self.cwd, self.scratch())
+    }
+
+    /// The grant for this call as it stands, and for no other.
+    pub fn just_this(&self, tool: &str, input: &Value) -> SessionGrant {
+        match crate::tools::registry::permission_alias(tool, input) {
+            Some((tool, input)) => as_shown(&tool, &input, &self.cwd),
+            None => as_shown(tool, input, &self.cwd),
+        }
     }
 
     fn may_write_here(&self, path: &Path) -> bool {

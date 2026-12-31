@@ -1,5 +1,5 @@
 // Starts the window: loads what was saved, then lets each part build itself.
-import { state, appInfo, fitModesTo, loadState, currentChat, baseName, startNewChat, setView } from './state.js';
+import { state, appInfo, fitModesTo, loadState, currentChat, baseName, startNewChat } from './state.js';
 import { on, emit } from './bus.js';
 import { action, installShortcuts, runAction } from './actions.js';
 import { h } from './ui/dom.js';
@@ -15,7 +15,7 @@ import { installPalette } from './palette.js';
 import { installHome } from './home.js';
 import { installComposer, focusComposer } from './composer.js';
 import { installPanel } from './panel.js';
-import { installTerminal } from './terminal.js';
+import { installForms } from './forms/form.js';
 import { installSettings } from './settings.js';
 import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
@@ -25,15 +25,9 @@ import { refreshSessions, refreshSessionsSoon } from './sessions.js';
 import { installTestHooks } from './testhooks.js';
 
 function installCoreActions() {
-  action({ id: 'chat.new', title: 'New chat', group: 'Chat', icon: 'square-pen', keys: 'mod+n', inTerminal: true, run: () => { startNewChat(); focusComposer(); } });
-  action({ id: 'chat.stop', title: 'Stop the reply', group: 'Chat', icon: 'square', when: () => state.view === 'chat' && isRunning((currentChat() || {}).id), run: () => stop() });
-  action({ id: 'view.chat', title: 'Show Chat', group: 'View', icon: 'message-square', keys: 'mod+1', inTerminal: true, run: () => { setView('chat'); focusComposer(); } });
-  action({ id: 'view.terminal', title: 'Show Terminal', group: 'View', icon: 'square-terminal', keys: 'mod+2', inTerminal: true, run: () => setView('terminal') });
-}
-
-function showView() {
-  document.getElementById('chat-view').classList.toggle('hidden', state.view !== 'chat');
-  document.getElementById('terminal-view').classList.toggle('hidden', state.view !== 'terminal');
+  action({ id: 'chat.new', title: 'New chat', group: 'Chat', icon: 'square-pen', keys: 'mod+n', run: () => { startNewChat(); focusComposer(); } });
+  action({ id: 'window.close', title: 'Close the window', group: 'App', icon: 'log-out', run: () => window.close() });
+  action({ id: 'chat.stop', title: 'Stop the reply', group: 'Chat', icon: 'square', when: () => isRunning((currentChat() || {}).id), run: () => stop() });
 }
 
 let lastTitle = '';
@@ -49,8 +43,8 @@ async function init() {
   const query = new URLSearchParams(location.search);
   try {
     Object.assign(appInfo, await window.meccha.info());
-  } catch (err) {
-    Object.assign(appInfo, { binaryFound: false, pty: false, ptyError: String(err) });
+  } catch {
+    appInfo.binaryFound = false;
   }
   fitModesTo(appInfo);
   await loadState({ fresh: query.has('playtest') });
@@ -69,7 +63,7 @@ async function init() {
   installFind();
   installComposer();
   installPanel();
-  installTerminal();
+  installForms();
   installSettings();
   installPalette();
   installOnboarding();
@@ -77,16 +71,13 @@ async function init() {
   installNotify();
   installTestHooks();
 
-  showView();
   windowTitle();
-  on('view', showView);
   for (const name of ['chat', 'chats', 'workspace']) on(name, windowTitle);
   on('workspace', (path) => refreshSessions(path));
   on('finished', ({ chatId }) => refreshSessionsSoon((state.chats[chatId] || {}).workspace));
   on('busy', () => window.meccha.setBusy({ running: runningChats().length }).catch(() => {}));
   window.meccha.onAccessibility?.((enabled) => {
     appInfo.accessibility = enabled;
-    emit('prefs', { key: 'terminalScreenReader', value: state.prefs.terminalScreenReader });
   });
   window.meccha.onMenu(({ id }) => runAction(id));
   window.meccha.onWindowState(({ fullscreen, maximized, focused }) => {
@@ -96,8 +87,7 @@ async function init() {
     root.toggleAttribute('data-blurred', focused === false);
   });
 
-  if (state.view === 'terminal') emit('view', 'terminal');
-  else focusComposer();
+  focusComposer();
   refreshSessions();
   refreshMicrophones();
   setTimeout(checkForUpdates, 1500);

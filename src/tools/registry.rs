@@ -52,8 +52,6 @@ pub struct ExtTool {
     pub access: fn(&Value) -> Access,
     /// Safe to run concurrently with other read-only calls of one batch.
     pub parallel: bool,
-    /// Offered only when the user turned it on (`"tools": {"enable": [...]}`).
-    pub opt_in: bool,
     /// The transcript's verb and target for a call: `("Terminal", "start · python3")`.
     pub label: fn(&Value) -> (String, String),
 }
@@ -95,8 +93,17 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::compare::run,
         access: |i| Access::Reads(super::compare::reads(i)),
         parallel: true,
-        opt_in: false,
         label: |i| ("Compare".into(), [field(i, "result"), field(i, "reference")].iter().filter(|p| !p.is_empty()).map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(" with ")),
+    },
+    ExtTool {
+        name: crate::first_look::TOOL,
+        summary: "see the real things a request rests on before you start",
+        def: crate::first_look::tool_def,
+        run: crate::first_look::tool_run,
+        // Its searches go by the rules for searches.
+        access: |_| Access::ReadOnly,
+        parallel: false,
+        label: |i| ("Look up".into(), i["look"].as_array().into_iter().flatten().map(|l| field(l, "for")).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" · ")),
     },
     ExtTool {
         name: "Watch",
@@ -105,7 +112,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::watch::run,
         access: |i| Access::Reads(super::watch::reads(i)),
         parallel: false,
-        opt_in: false,
         label: |i| ("Watch".into(), [field(i, "file"), field(i, "against")].iter().filter(|p| !p.is_empty()).map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect::<Vec<_>>().join(" with ")),
     },
     ExtTool {
@@ -115,7 +121,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::generate::run,
         access: super::generate::access,
         parallel: false,
-        opt_in: false,
         label: |i| ("Generate".into(), joined(&[field(i, "action"), field(i, "name"), field(i, "to")])),
     },
     ExtTool {
@@ -125,7 +130,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::plugins::run,
         access: crate::plugins::access,
         parallel: false,
-        opt_in: false,
         label: |i| ("Plugins".into(), joined(&[field(i, "action"), field(i, "name"), field(i, "query")])),
     },
     ExtTool {
@@ -135,7 +139,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::paint::run,
         access: super::paint::access,
         parallel: false,
-        opt_in: false,
         label: |i| ("Paint".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
     },
     ExtTool {
@@ -145,7 +148,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::terminal::run,
         access: super::terminal::access,
         parallel: false,
-        opt_in: false,
         label: |i| {
             let action = field(i, "action");
             let target = match action.as_str() {
@@ -163,7 +165,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::monitor::run,
         access: super::monitor::access,
         parallel: false,
-        opt_in: false,
         label: |i| ("Monitor".into(), ["command", "file", "watch", "socket", "task_id"].iter().map(|k| field(i, k)).find(|v| !v.is_empty()).unwrap_or_default()),
     },
     ExtTool {
@@ -173,7 +174,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::script::run,
         access: |_| Access::ReadOnly,
         parallel: false,
-        opt_in: false,
         label: |i| ("Script".into(), described(i, "code")),
     },
     ExtTool {
@@ -183,7 +183,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::repl::run,
         access: super::repl::access,
         parallel: false,
-        opt_in: false,
         label: |i| {
             let lang = if field(i, "language").starts_with('n') || field(i, "language").starts_with('j') { "Node" } else { "Python" };
             let action = field(i, "action");
@@ -197,7 +196,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::worktree::worktree_tool,
         access: super::worktree::worktree_access,
         parallel: false,
-        opt_in: false,
         label: |i| ("Worktree".into(), joined(&[field(i, "action"), field(i, "id")])),
     },
     ExtTool {
@@ -207,7 +205,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::worktree::best_of,
         access: |_| Access::Ask,
         parallel: false,
-        opt_in: false,
         label: |i| (format!("Best of {}", i.get("n").and_then(|n| n.as_u64()).unwrap_or(2).max(2)), described(i, "prompt")),
     },
     ExtTool {
@@ -217,7 +214,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::context_tools::status,
         access: |_| Access::ReadOnly,
         parallel: true,
-        opt_in: false,
         label: |_| ("Context".into(), String::new()),
     },
     ExtTool {
@@ -227,25 +223,16 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: super::context_tools::handoff,
         access: |_| Access::ReadOnly,
         parallel: false,
-        opt_in: false,
         label: |_| ("Handoff".into(), String::new()),
     },
     ExtTool {
         name: "Computer",
-        summary: "desktop control: screenshots, mouse and keyboard (X11, Wayland, WSL, macOS)",
+        summary: "desktop control: windows and their controls by name, screenshots, mouse and keyboard, any program (Windows, WSL, macOS, X11, Wayland)",
         def: super::computer::tool_def,
         run: super::computer::run,
         access: super::computer::access,
         parallel: false,
-        opt_in: true,
-        label: |i| {
-            let action = field(i, "action");
-            let at = match (i.get("x").and_then(|v| v.as_i64()), i.get("y").and_then(|v| v.as_i64())) {
-                (Some(x), Some(y)) => format!("{x}, {y}"),
-                _ => String::new(),
-            };
-            ("Computer".into(), joined(&[action, at, first_line(&field(i, "text")), field(i, "keys")]))
-        },
+        label: |i| ("Computer".into(), super::computer::call_label(i)),
     },
     // Code intelligence (src/code): access by `crate::code::access`.
     ExtTool {
@@ -255,7 +242,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::lsp::tool::run,
         access: |i| crate::code::access("Lsp", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("Lsp".into(), joined(&[field(i, "action"), ["symbol", "query", "file_path"].iter().map(|k| field(i, k)).find(|v| !v.is_empty()).unwrap_or_default()])),
     },
     ExtTool {
@@ -265,7 +251,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::search::run,
         access: |i| crate::code::access("CodeSearch", i),
         parallel: true,
-        opt_in: false,
         label: |i| ("Code search".into(), format!("\"{}\"", field(i, "query"))),
     },
     ExtTool {
@@ -275,7 +260,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::symbol_edit::run,
         access: |i| crate::code::access("SymbolEdit", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("Symbol edit".into(), joined(&[field(i, "action"), field(i, "symbol"), field(i, "file_path")])),
     },
     ExtTool {
@@ -285,7 +269,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::astgrep::run,
         access: |i| crate::code::access("AstGrep", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("AstGrep".into(), joined(&[first_line(&field(i, "pattern")), if field(i, "rewrite").is_empty() { String::new() } else { format!("→ {}", first_line(&field(i, "rewrite"))) }])),
     },
     ExtTool {
@@ -295,7 +278,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::test_impact::run,
         access: |i| crate::code::access("TestImpact", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("Test impact".into(), if i.get("run").and_then(|v| v.as_bool()).unwrap_or(false) { "run".into() } else { String::new() }),
     },
     ExtTool {
@@ -305,7 +287,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::dap::run,
         access: |i| crate::code::access("Debug", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("Debug".into(), joined(&[field(i, "action"), ["program", "expression", "name", "file"].iter().map(|k| field(i, k)).find(|v| !v.is_empty()).unwrap_or_default()])),
     },
     ExtTool {
@@ -315,9 +296,8 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::patch::run,
         access: |i| crate::code::access("ApplyPatch", i),
         parallel: false,
-        opt_in: false,
         label: |i| {
-            let files = crate::code::patch::parse(i.get("patch").and_then(|v| v.as_str()).unwrap_or("")).map(|hunks| hunks.iter().flat_map(|h| h.paths()).collect::<Vec<_>>()).unwrap_or_default();
+            let files = crate::code::patch::parse(super::names::given("ApplyPatch", i, "patch").and_then(|v| v.as_str()).unwrap_or("")).map(|hunks| hunks.iter().flat_map(|h| h.paths()).collect::<Vec<_>>()).unwrap_or_default();
             ("Patch".into(), if files.len() > 3 { format!("{} · +{} more", files[..3].join(", "), files.len() - 3) } else { files.join(", ") })
         },
     },
@@ -328,7 +308,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::checkpoint::run,
         access: |i| crate::code::access("Checkpoint", i),
         parallel: false,
-        opt_in: false,
         label: |i| ("Checkpoint".into(), joined(&[field(i, "action"), ["name", "file_path"].iter().map(|k| field(i, k)).find(|v| !v.is_empty()).unwrap_or_default()])),
     },
     ExtTool {
@@ -338,7 +317,6 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         run: crate::code::dep_source::run,
         access: |i| crate::code::access("DepSource", i),
         parallel: true,
-        opt_in: false,
         label: |i| ("Dependency".into(), joined(&[field(i, "name"), field(i, "symbol"), field(i, "file_path")])),
     },
 ];
@@ -353,10 +331,10 @@ pub fn ext_defs() -> Vec<ToolDef> {
 }
 
 pub async fn dispatch(ctx: &ToolContext, tool: &ExtTool, input: &Value) -> ToolOutcome {
-    if tool.opt_in && !settings(ctx).enabled(tool.name) {
+    if lacks_a_desktop(tool.name) && !settings(ctx).enabled(tool.name) && !(cfg!(test) && input["display"] == "test") {
         return ToolOutcome::err(format!(
-            "{} is off. It is opt-in: the user turns it on with \"tools\": {{\"enable\": [\"{}\"]}} in settings.json. Continue without it.",
-            tool.name, tool.name
+            "{} needs a desktop, and there is none here (a server, a container or a remote shell). Use the program's own command line or files with Bash, or Browser for anything on the web.",
+            tool.name
         ));
     }
     (tool.run)(ctx, input).await
@@ -446,14 +424,16 @@ impl ToolProfile {
     }
 }
 
-/// `"tools": {…}` in settings.json: a profile for every model, opt-in
-/// tools turned on, and per-model-pattern profiles over it.
+/// `"tools": {…}` in settings.json: a profile for every model, tools
+/// offered whatever this machine looks like, and per-model-pattern profiles
+/// over it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolSettings {
     #[serde(flatten)]
     pub base: ToolProfile,
-    /// Opt-in tools turned on (e.g. `["Computer"]`).
+    /// Tools offered even where what they need was not found (`["Computer"]`
+    /// where no desktop shows).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enable: Vec<String>,
     /// A model-name pattern (`*` wildcards, case-insensitive) → its profile,
@@ -571,6 +551,31 @@ const ALWAYS: &[&str] = &["ToolSearch", "Read", "Bash"];
 /// Extension tools every model has at hand from the start, whatever its
 /// window: they are how it sees and measures its work.
 const AT_HAND: &[&str] = &["Compare"];
+/// What works on a desktop, and is offered wherever there is one.
+const NEEDS_A_DESKTOP: &[&str] = &["Computer"];
+
+fn lacks_a_desktop(name: &str) -> bool {
+    NEEDS_A_DESKTOP.contains(&name) && !desktop_here()
+}
+
+/// Whether this session has a desktop to look at and act on. It does not
+/// change while Meccha runs, so neither does the tool list. A test never
+/// touches the desktop of whoever runs it.
+pub fn desktop_here() -> bool {
+    static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !cfg!(test) && *HERE.get_or_init(|| has_desktop(std::env::consts::OS, |name| std::env::var_os(name).is_some_and(|v| !v.is_empty()), || {
+        // In WSL the desktop people mean is Windows'.
+        crate::daemon::notify::is_wsl() && super::sandbox::which("powershell.exe").is_some()
+    }))
+}
+
+fn has_desktop(os: &str, set: impl Fn(&str) -> bool, windows_around: impl Fn() -> bool) -> bool {
+    match os {
+        // A shell reached over SSH has no part in the desktop there.
+        "windows" | "macos" => !set("SSH_CONNECTION"),
+        _ => set("DISPLAY") || set("WAYLAND_DISPLAY") || windows_around(),
+    }
+}
 
 /// A resolved profile: answers "is this tool offered", what the user or a
 /// model table chose, and (with the session's tier) "is it deferred".
@@ -590,16 +595,13 @@ impl Profile {
         list.iter().any(|t| t.eq_ignore_ascii_case(name))
     }
 
-    /// Whether `name` is offered at all (opt-in tools need turning on;
-    /// code mode off hides Script).
+    /// Whether `name` is offered at all (what needs a desktop only where
+    /// there is one; code mode off hides Script).
     pub fn offered(&self, name: &str) -> bool {
         if name == "Script" && self.script_mode == Some(false) {
             return false;
         }
-        match find(name) {
-            Some(tool) if tool.opt_in => Self::listed(&self.enable, name) || Self::listed(&self.load, name),
-            _ => true,
-        }
+        !lacks_a_desktop(name) || Self::listed(&self.enable, name) || Self::listed(&self.load, name)
     }
 
     /// The tools in `at_hand` are loaded from the start and all others wait,
@@ -719,33 +721,44 @@ pub fn search(catalog: Vec<ToolDef>, query: &str, max_results: usize) -> Vec<Too
     let lower = query.to_ascii_lowercase();
     let direct: Vec<&str> = query.strip_prefix("select:").map(|rest| rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
     let terms: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').filter(|s| !s.is_empty()).collect();
-    let mut scored: Vec<(usize, ToolDef)> = Vec::new();
-    for def in catalog {
-        let name = def.name.to_ascii_lowercase();
-        let description = def.description.to_ascii_lowercase();
-        let mut score = 0usize;
+    // The catalog's line says in plain words what a tool is for.
+    let texts: Vec<(String, String)> = catalog.iter().map(|def| (def.name.to_ascii_lowercase(), format!("{} {}", catalog_line(def), def.description).to_ascii_lowercase())).collect();
+    // A word of one or two letters is in the middle of many others.
+    let has = |text: &str, term: &str| if term.len() < 3 { text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == term) } else { text.contains(term) };
+    // The fewer tools a word is in, the more it says: of "work a desktop
+    // program" that is "desktop".
+    let says: Vec<(&str, f64)> = terms
+        .iter()
+        .map(|term| {
+            let tools = texts.iter().filter(|(name, description)| has(name, term) || has(description, term)).count();
+            (*term, (1.0 + texts.len() as f64 / tools.max(1) as f64).ln())
+        })
+        .collect();
+    let mut scored: Vec<(f64, ToolDef)> = Vec::new();
+    for (def, (name, description)) in catalog.into_iter().zip(&texts) {
+        let mut score = 0.0;
         if direct.iter().any(|want| *want == def.name || want.eq_ignore_ascii_case(&def.name)) {
-            score += 1000;
+            score += 1000.0;
         }
-        if name == lower {
-            score += 500;
+        if *name == lower {
+            score += 500.0;
         }
         if name.contains(&lower) {
-            score += 100;
+            score += 100.0;
         }
-        for term in &terms {
-            if name.contains(term) {
-                score += 12;
+        for (term, weight) in &says {
+            if has(name, term) {
+                score += 12.0 * weight;
             }
-            if description.contains(term) {
-                score += 3;
+            if has(description, term) {
+                score += 3.0 * weight;
             }
         }
-        if score > 0 {
+        if score > 0.0 {
             scored.push((score, def));
         }
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     scored.into_iter().take(max_results).map(|(_, def)| def).collect()
 }
 
@@ -764,7 +777,73 @@ fn first_sentence(text: &str) -> String {
 /// Messages for an agent from things running on its behalf (monitor
 /// events, a terminal program that exited), delivered before its next
 /// model call the way `<agent-report>` messages are.
-static NOTICES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static NOTICES: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
+
+struct Notice {
+    session: String,
+    says: Says,
+    /// When the newest of it was seen.
+    at: std::time::Instant,
+    /// The agent asked to be told of it even in the middle of a thought.
+    now: bool,
+}
+
+enum Says {
+    Text(String),
+    Lines(Lines),
+    /// What a source has to say is worded when it is read: words that were
+    /// still changing are never old then.
+    Live { id: String, body: Body },
+}
+
+/// Gives what was not told yet; nothing: an empty text.
+pub type Body = std::sync::Arc<dyn Fn() -> String + Send + Sync>;
+
+/// What a source that is watched has said. What it says before the agent has
+/// read the last of it joins that: one event with everything up to now, not
+/// one after another that are long past.
+pub struct Lines {
+    pub id: String,
+    pub source: String,
+    pub lines: Vec<String>,
+    pub ended: Option<String>,
+    /// Where a text too long to show is put.
+    pub session_dir: std::path::PathBuf,
+}
+
+/// The most of one event that is shown at once; the whole is in a file then.
+const EVENT_CAP: usize = 4_000;
+
+/// How long ago, where that is long enough to matter.
+fn age(at: std::time::Instant) -> String {
+    let ago = at.elapsed().as_secs_f64();
+    if ago < 0.5 { String::new() } else { format!(" seen=\"{ago:.1}s ago\"") }
+}
+
+impl Notice {
+    fn text(self) -> String {
+        let age = age(self.at);
+        match self.says {
+            Says::Text(text) => match text.strip_prefix("<background-task ") {
+                Some(rest) => format!("<background-task{age} {rest}"),
+                None => text,
+            },
+            Says::Live { id, body } => match body() {
+                text if text.is_empty() => text,
+                text => format!("<monitor-event id=\"{}\"{age}>\n{text}\n</monitor-event>", id.replace('"', "'")),
+            },
+            Says::Lines(said) => {
+                let ended = said.ended.map(|e| format!(" ended=\"{}\"", e.replace('"', "'"))).unwrap_or_default();
+                let head = format!("<monitor-event id=\"{}\" source=\"{}\"", said.id, said.source.replace('"', "'"));
+                let body = crate::compaction::kept_whole(&said.session_dir, "monitor", &said.lines.join("\n"), EVENT_CAP);
+                if body.is_empty() {
+                    return format!("{head}{age}{ended} />");
+                }
+                format!("{head} lines=\"{}\"{age}{ended}>\n{body}\n</monitor-event>", said.lines.len())
+            }
+        }
+    }
+}
 
 fn changed() -> &'static tokio::sync::watch::Sender<u64> {
     static TX: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
@@ -777,30 +856,99 @@ pub fn bump() {
 }
 
 pub fn post_notice(session: &str, text: String) {
-    NOTICES.lock().unwrap().push((session.to_string(), text));
+    NOTICES.lock().unwrap().push(Notice { session: session.to_string(), says: Says::Text(text), at: std::time::Instant::now(), now: false });
     bump();
 }
 
+/// Tell `session` what a watched source says; `now`: see [`cuts_in`].
+pub fn post_lines(session: &str, said: Lines, now: bool) {
+    {
+        let mut waiting = NOTICES.lock().unwrap();
+        let at = std::time::Instant::now();
+        let same = waiting.iter_mut().find_map(|n| match &mut n.says {
+            Says::Lines(before) if n.session == session && before.id == said.id => Some((before, &mut n.at, &mut n.now)),
+            _ => None,
+        });
+        match same {
+            Some((before, seen, urgent)) => {
+                before.lines.extend(said.lines);
+                before.ended = said.ended.or(before.ended.take());
+                *seen = at;
+                *urgent |= now;
+            }
+            None => waiting.push(Notice { session: session.to_string(), says: Says::Lines(said), at, now }),
+        }
+    }
+    bump();
+}
+
+/// Tell `session` that the source `id` has something to say; `now`: see
+/// [`cuts_in`].
+pub fn post_live(session: &str, id: &str, now: bool, body: &Body) {
+    {
+        let mut waiting = NOTICES.lock().unwrap();
+        let at = std::time::Instant::now();
+        match waiting.iter_mut().find(|n| n.session == session && matches!(&n.says, Says::Live { id: known, .. } if known == id)) {
+            Some(before) => {
+                before.at = at;
+                before.now |= now;
+            }
+            None => waiting.push(Notice { session: session.to_string(), says: Says::Live { id: id.to_string(), body: body.clone() }, at, now }),
+        }
+    }
+    bump();
+}
+
+/// The agent has read elsewhere what `id` had to say.
+pub fn drop_live(session: &str, id: &str) {
+    NOTICES.lock().unwrap().retain(|n| n.session != session || !matches!(&n.says, Says::Live { id: known, .. } if known == id));
+}
+
 pub fn has_notices(session: &str) -> bool {
-    NOTICES.lock().unwrap().iter().any(|(s, _)| s == session)
+    NOTICES.lock().unwrap().iter().any(|n| n.session == session)
 }
 
 pub fn take_notices(session: &str) -> Vec<String> {
-    let mut guard = NOTICES.lock().unwrap();
-    let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *guard).into_iter().partition(|(s, _)| s == session);
-    *guard = kept;
-    taken.into_iter().map(|(_, text)| text).collect()
+    let taken: Vec<Notice> = {
+        let mut guard = NOTICES.lock().unwrap();
+        let (taken, kept) = std::mem::take(&mut *guard).into_iter().partition(|n| n.session == session);
+        *guard = kept;
+        taken
+    };
+    taken.into_iter().map(Notice::text).filter(|text| !text.is_empty()).collect()
 }
 
 /// Drop `session`'s undelivered notices that open with `start`.
 pub fn drop_notices(session: &str, start: &str) {
-    NOTICES.lock().unwrap().retain(|(s, text)| s != session || !text.starts_with(start));
+    NOTICES.lock().unwrap().retain(|n| n.session != session || !matches!(&n.says, Says::Text(text) if text.starts_with(start)));
+}
+
+/// Whether something waits that the agent wants to know at once.
+pub fn urgent(session: &str) -> bool {
+    NOTICES.lock().unwrap().iter().any(|n| n.now && n.session == session)
+}
+
+/// Resolves once [`urgent`]: what the agent is thinking was thought without it.
+pub async fn cuts_in(session: &str) {
+    let mut rx = changed().subscribe();
+    while !urgent(session) {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Until something may have changed ([`bump`]), at most `most`.
+pub async fn stir(most: std::time::Duration) {
+    let mut rx = changed().subscribe();
+    let _ = tokio::time::timeout(most, rx.changed()).await;
 }
 
 /// True while something the agent asked to hear back from is pending (a
-/// monitor with `until`): its turn does not end yet.
+/// monitor with `until`, a sound it wants to be told of): its turn does not
+/// end yet.
 pub fn blocking(session: &str) -> bool {
-    super::monitor::pending_until(session)
+    super::monitor::pending_until(session) || super::listen::awaits(session)
 }
 
 /// Wait until `session` has a notice or nothing blocks its turn any more.
@@ -866,6 +1014,27 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             return ToolOutcome::err(text);
         }
     }
+    // What a call made directly would be asked about or held for.
+    let mut leaving = None;
+    if !matches!(decision, Decision::Deny(_)) {
+        let (live, alone) = {
+            let guard = ctx.state.mission.lock().unwrap();
+            let live = guard.as_ref().filter(|m| m.is_live());
+            (live.is_some(), live.is_some_and(|m| ctx.runtime.unattended || m.ext.unattended))
+        };
+        if let Some(ask) = crate::security::egress_gate(&ctx.permissions, &ctx.state, name, &input, alone).await {
+            crate::security::audit::record("egress-ask", name, &ask.host, &ask.reason);
+            decision = Decision::Ask(ask.reason.clone());
+            leaving = Some(ask);
+        }
+        let bypassed = matches!(decision, Decision::Allow) && ctx.permissions.current_mode() == crate::config::PermissionMode::BypassPermissions;
+        if live && (alone || bypassed) {
+            let placed = crate::tools::browser::placed(&ctx.session_id, name, &input);
+            if let Some(effect) = crate::permissions::external_effect(name, &placed, &ctx.cwd, &|p| ctx.permissions.within_workspace(p)) {
+                return ToolOutcome::err(format!("Not done from in here: it {effect}, and that waits for the person's word. Call {name} for it directly: it is held for them, and the work goes on around it."));
+            }
+        }
+    }
     match decision {
         Decision::Allow => {}
         Decision::Deny(reason) => return ToolOutcome::err(crate::ui::rule_denial_message(&reason)),
@@ -877,13 +1046,21 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
                 crate::dictate::wait_until_finished();
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
             }
-            let shown = crate::tools::browser::shown(&ctx.session_id, name, &input).await;
+            let shown = ctx.permissions.as_asked(name, crate::tools::browser::shown(&ctx.session_id, name, &input).await);
+            if let Some(ask) = &leaving {
+                crate::security::prepare_grant(name, &shown, ask);
+            }
             let choice = ctx.prompter.ask_permission(name, &shown, &reason);
             if let Some(tx) = &ctx.event_tx {
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(false));
             }
+            if let (Some(ask), PermissionChoice::Allow | PermissionChoice::AllowAlways) = (&leaving, &choice) {
+                crate::security::approved(&ctx.permissions, name, &input, ask, matches!(choice, PermissionChoice::AllowAlways));
+            }
             match choice {
                 PermissionChoice::Allow => {}
+                // The host alone was granted then.
+                PermissionChoice::AllowAlways if leaving.is_some() => {}
                 PermissionChoice::AllowAlways => ctx.permissions.remember_session(name, &shown),
                 PermissionChoice::DenyWithFeedback(feedback) => return ToolOutcome::err(crate::ui::denial_message(name, Some(&feedback))),
                 _ => return ToolOutcome::err(crate::ui::denial_message(name, None)),
@@ -951,11 +1128,31 @@ mod tests {
         }
         let search = offered.iter().find(|d| d.name == "ToolSearch").unwrap();
         assert!(search.description.contains("Terminal — interactive PTY") && search.description.contains("NotebookEdit — "), "{}", search.description);
-        // Opt-in tools are not even listed until turned on.
+        // Without a desktop (a test has none) what needs one is not listed.
         assert!(!search.description.contains("Computer"), "{}", search.description);
         // Without ToolSearch nothing can be loaded, so nothing is deferred.
         let blind = offered_defs(defs(), &settings.resolve("any-model"), &tier("minimal"), &HashSet::new(), false, false);
         assert!(blind.iter().any(|d| d.name == "Terminal") && blind.iter().any(|d| d.name == "TaskCreate"));
+    }
+
+    /// A plain sentence finds the tool by the word that says something, not
+    /// by its little words.
+    #[test]
+    fn a_plain_sentence_finds_its_tool() {
+        for (query, tool) in [("work a desktop program", "Computer"), ("take a look at the desktop", "Computer"), ("open a website in a browser", "Browser")] {
+            let found: Vec<String> = search(crate::tools::builtin_tool_defs(), query, 3).into_iter().map(|d| d.name).collect();
+            assert!(found.iter().any(|n| n == tool), "{query}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_desktop_is_found_where_there_is_one() {
+        let with = |os: &str, vars: &[&str], around: bool| has_desktop(os, |name| vars.contains(&name), || around);
+        assert!(with("windows", &[], false) && with("macos", &[], false));
+        assert!(with("linux", &["DISPLAY"], false) && with("linux", &["WAYLAND_DISPLAY"], false));
+        assert!(with("linux", &[], true), "Windows around WSL");
+        assert!(!with("linux", &[], false), "a server");
+        assert!(!with("windows", &["SSH_CONNECTION"], false) && !with("macos", &["SSH_CONNECTION"], false));
     }
 
     #[test]
@@ -990,7 +1187,7 @@ mod tests {
         assert!(!full.contains(&"Computer".to_string()), "defer wins for this model");
         let coder = names("coder-7b");
         assert!(coder.contains(&"Script".to_string()) && !coder.contains(&"Terminal".to_string()), "{coder:?}");
-        // Computer is enabled, so it is in the catalog.
+        // Computer is enabled, so it is in the catalog, desktop or not.
         let all = offer(defs(), &settings, "other", &HashSet::new());
         assert!(all.iter().find(|d| d.name == "ToolSearch").unwrap().description.contains("Computer — desktop"));
     }
@@ -1141,5 +1338,44 @@ mod tests {
         assert_eq!(take_notices("reg-a"), vec!["one".to_string()]);
         assert!(!has_notices("reg-a"));
         assert_eq!(take_notices("reg-b"), vec!["two".to_string()]);
+    }
+
+    #[test]
+    fn what_is_worded_when_it_is_read_is_never_old() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let said = count.clone();
+        let body: Body = std::sync::Arc::new(move || match said.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => String::new(),
+            n => format!("{n} words"),
+        });
+        post_live("reg-live", "a song", false, &body);
+        assert!(!urgent("reg-live"));
+        count.store(7, std::sync::atomic::Ordering::SeqCst);
+        post_live("reg-live", "a song", true, &body);
+        assert!(urgent("reg-live"));
+        assert_eq!(take_notices("reg-live"), ["<monitor-event id=\"a song\">\n7 words\n</monitor-event>"]);
+        post_live("reg-live", "a song", false, &body);
+        count.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(take_notices("reg-live").is_empty(), "nothing to say is no message");
+        post_live("reg-live", "a song", true, &body);
+        drop_live("reg-live", "a song");
+        assert!(!has_notices("reg-live"));
+    }
+
+    #[tokio::test]
+    async fn what_a_source_says_before_it_is_read_is_one_event_with_its_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |id: &str, line: &str, ended: Option<&str>| Lines { id: id.into(), source: "file a.log".into(), lines: vec![line.into()], ended: ended.map(String::from), session_dir: dir.path().into() };
+        post_lines("reg-one", said("mon_a", "10 percent", None), false);
+        post_lines("reg-one", said("mon_b", "other", None), false);
+        assert!(!urgent("reg-one"));
+        post_lines("reg-one", said("mon_a", "90 percent", Some("done")), true);
+        tokio::time::timeout(std::time::Duration::from_secs(20), cuts_in("reg-one")).await.expect("it cuts in");
+        assert!(!urgent("reg-other"));
+        NOTICES.lock().unwrap().iter_mut().filter(|n| n.session == "reg-one").for_each(|n| n.at -= std::time::Duration::from_secs(3));
+        let told = take_notices("reg-one");
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[0].contains("lines=\"2\" seen=\"3.") && told[0].contains(" ended=\"done\">\n10 percent\n90 percent\n"), "{told:?}");
+        assert!(told[1].contains("mon_b") && !urgent("reg-one"), "{told:?}");
     }
 }

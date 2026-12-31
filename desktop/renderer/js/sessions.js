@@ -1,7 +1,7 @@
 // Conversations the CLI saved for a folder (from the terminal, from scripts,
 // from this app). The CLI is the source of truth; the list shows those that
 // no chat here continues yet, and opening one loads its history.
-import { state, createChat, setView, currentChat, openChat } from './state.js';
+import { state, createChat, currentChat, openChat } from './state.js';
 import { emit } from './bus.js';
 import { resultText, toolBlock } from './chat/engine.js';
 
@@ -52,11 +52,31 @@ export async function openSession(id, path = state.activeWorkspace) {
     fromCli: true,
     updatedAt: at,
   });
-  setView('chat');
   return currentChat() ? null : 'This chat could not be shown.';
 }
 
+/** What a helper did, as its session keeps it: one list of steps. */
+function messagesOfHelper({ entries, prompt, report }) {
+  const blocks = [];
+  for (const [i, e] of entries.entries()) {
+    if (!e) continue;
+    if (e.kind === 'text' || e.kind === 'thinking') blocks.push({ type: e.kind, text: String(e.text || '') });
+    else if (e.kind === 'tool') blocks.push({ ...toolBlock({ id: `h${i}`, name: e.name || '', input: e.input || {} }, 'running'), summary: String(e.text || ''), startedAt: null });
+    else if (e.kind === 'tool_result') {
+      const tool = blocks.find((b) => b.type === 'tool' && b.status === 'running' && b.name === e.name) || blocks.find((b) => b.type === 'tool' && b.status === 'running');
+      if (tool) Object.assign(tool, { status: e.is_error ? 'error' : 'ok', result: String(e.text || '') });
+    }
+  }
+  if (report && !blocks.some((b) => b.type === 'text' && b.text.trim() === String(report).trim())) blocks.push({ type: 'text', text: String(report) });
+  return [
+    ...(prompt ? [{ role: 'user', text: String(prompt), attachments: [] }] : []),
+    ...(blocks.length ? [{ role: 'assistant', blocks, done: true, error: false, notes: [], meta: null }] : []),
+  ];
+}
+
+/** Messages of the window from a session, or a helper's record, of the CLI. */
 export function messagesFromCli(detail) {
+  if (detail && Array.isArray(detail.entries)) return messagesOfHelper(detail);
   const out = [];
   const lastAssistant = () => {
     for (let i = out.length - 1; i >= 0; i -= 1) if (out[i].role === 'assistant') return out[i];

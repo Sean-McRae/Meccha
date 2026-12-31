@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "meccha"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -1236,6 +1236,8 @@ dependencies = [
  "lsp-types",
  "meccha-browser",
  "meccha-compare",
+ "meccha-desk",
+ "meccha-ears",
  "meccha-instrument",
  "meccha-office",
  "meccha-paint",
@@ -1270,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-browser"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",
@@ -1307,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-compare"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "image",
  "serde_json",
@@ -1315,8 +1317,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "meccha-desk"
+version = "0.24.0"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "libc",
+ "meccha-ears",
+ "meccha-watch",
+ "png",
+ "rquickjs",
+ "serde",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
+name = "meccha-ears"
+version = "0.24.0"
+dependencies = [
+ "libc",
+ "meccha-voice",
+ "meccha-watch",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "meccha-instrument"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -1331,14 +1363,14 @@ dependencies = [
 
 [[package]]
 name = "meccha-office"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "miniz_oxide 0.9.1",
 ]
 
 [[package]]
 name = "meccha-paint"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "image",
  "serde_json",
@@ -1346,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-pixels"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "flate2",
  "image",
@@ -1356,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-plugins"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "meccha-sys",
  "serde",
@@ -1366,7 +1398,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-stage"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "rand",
  "unicode-segmentation",
@@ -1376,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-sys"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -1386,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-things"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "image",
  "meccha-sys",
@@ -1395,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-voice"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "libc",
  "meccha-sys",
@@ -1413,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "meccha-watch"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "image",
  "libc",
@@ -3190,6 +3222,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
+name = "windows"
+version = "0.62.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
+dependencies = [
+ "windows-collections",
+ "windows-core",
+ "windows-future",
+ "windows-numerics",
+]
+
+[[package]]
+name = "windows-collections"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
+dependencies = [
+ "windows-core",
+]
+
+[[package]]
 name = "windows-core"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3200,6 +3253,17 @@ dependencies = [
  "windows-link 0.2.1",
  "windows-result",
  "windows-strings",
+]
+
+[[package]]
+name = "windows-future"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
+dependencies = [
+ "windows-core",
+ "windows-link 0.2.1",
+ "windows-threading",
 ]
 
 [[package]]
@@ -3235,6 +3299,16 @@ name = "windows-link"
 version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-numerics"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
+dependencies = [
+ "windows-core",
+ "windows-link 0.2.1",
+]
 
 [[package]]
 name = "windows-result"
@@ -3328,6 +3402,15 @@ dependencies = [
  "windows_x86_64_gnu 0.52.6",
  "windows_x86_64_gnullvm 0.52.6",
  "windows_x86_64_msvc 0.52.6",
+]
+
+[[package]]
+name = "windows-threading"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
+dependencies = [
+ "windows-link 0.2.1",
 ]
 
 [[package]]

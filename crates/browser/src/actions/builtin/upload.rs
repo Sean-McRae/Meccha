@@ -18,14 +18,14 @@ use serde_json::{json, Map, Value};
 
 const PARAMS: &[ParamSpec] = &[
     spec("index", ParamKind::Int, false, None, ""),
-    spec("path", ParamKind::Str, false, None, ""),
+    spec("path", ParamKind::Any, false, None, "a file, or a list of them for a field that takes several"),
 ];
 
 /// browser-use: UploadFileAction
 pub fn model() -> ParamModel {
     ParamModel::type1(
         "UploadFileAction",
-        vec![Field::required("index", Ty::Int), Field::required("path", Ty::Str)],
+        vec![Field::required("index", Ty::Int), Field::required("path", Ty::Any)],
     )
 }
 
@@ -129,53 +129,54 @@ async fn find_file_input_near_element(ctx: &ActionCtx, node: &EnhancedNode) -> O
     node_from_object(&s, found, node).await
 }
 
-/// browser-use: Tools.upload_file
-async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
-    let index = p["index"].as_i64().unwrap_or(0);
-    let mut path = meccha_sys::path::spelled(p["path"].as_str().unwrap_or_default());
+/// The files a call names: one, or a list, also when it comes as text.
+pub fn files_named(v: &Value) -> Vec<String> {
+    let all = match v {
+        Value::String(s) if s.trim_start().starts_with('[') => serde_json::from_str::<Vec<String>>(s).unwrap_or_else(|_| vec![s.clone()]),
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) => a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect(),
+        _ => Vec::new(),
+    };
+    all.into_iter().filter(|p| !p.trim().is_empty()).collect()
+}
+
+/// The path a file is uploaded from, or why it cannot be.
+fn uploadable(ctx: &ActionCtx, asked: &str) -> Result<String, String> {
+    let mut path = meccha_sys::path::spelled(asked);
     if !net::downloads::upload_path_available(&path, &ctx.available_file_paths, &downloaded_files(ctx)) {
         // browser_session.is_local and a FileSystem with a dir.
         let resolved = with_fs(ctx, |fs| {
             fs.get_file(&path)
                 .map(|f| (fs.get_dir().join(f.full_name()), fs.get_dir().to_path_buf()))
         });
-        match resolved {
-            Some((file_path, dir)) => {
-                let real = meccha_sys::path::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
-                let real_dir = meccha_sys::path::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-                if !(real == real_dir || real.starts_with(&real_dir)) {
-                    return Ok(ActionResult {
-                        error: Some(format!(
-                            "Upload of {} escapes FileSystem directory; refusing.",
-                            py_repr_str(&path)
-                        )),
-                        ..Default::default()
-                    });
-                }
-                path = file_path.display().to_string();
-            }
-            None => {
-                return Ok(ActionResult {
-                    error: Some(net::downloads::upload_not_available_message(&path)),
-                    ..Default::default()
-                })
-            }
+        let Some((file_path, dir)) = resolved else { return Err(net::downloads::upload_not_available_message(&path)) };
+        let real = meccha_sys::path::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+        let real_dir = meccha_sys::path::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !(real == real_dir || real.starts_with(&real_dir)) {
+            return Err(format!("Upload of {} escapes FileSystem directory; refusing.", py_repr_str(&path)));
+        }
+        path = file_path.display().to_string();
+    }
+    match std::fs::metadata(&path).map(|m| m.len()) {
+        Err(_) => Err(format!("File {path} does not exist")),
+        Ok(0) => Err(format!("File {path} is empty (0 bytes). The file may not have been saved correctly.")),
+        Ok(_) => Ok(path),
+    }
+}
+
+/// browser-use: Tools.upload_file
+async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult> {
+    let index = p["index"].as_i64().unwrap_or(0);
+    let refused = |why: String| Ok(ActionResult { error: Some(why), ..Default::default() });
+    let mut paths = Vec::new();
+    for asked in files_named(&p["path"]) {
+        match uploadable(ctx, &asked) {
+            Ok(path) => paths.push(path),
+            Err(why) => return refused(why),
         }
     }
-    let meta = std::fs::metadata(&path);
-    let Ok(meta) = meta.as_ref().map(|m| m.len()) else {
-        return Ok(ActionResult {
-            error: Some(format!("File {path} does not exist")),
-            ..Default::default()
-        });
-    };
-    if meta == 0 {
-        return Ok(ActionResult {
-            error: Some(format!(
-                "File {path} is empty (0 bytes). The file may not have been saved correctly."
-            )),
-            ..Default::default()
-        });
+    if paths.is_empty() {
+        return refused("upload_file needs path: a file, or a list of files.".into());
     }
     let items = ctx.index.engine_items();
     let Some(node) = (index >= 0)
@@ -216,6 +217,9 @@ async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionR
         }
     }
     let file_input = file_input.expect("set above");
+    if paths.len() > 1 && file_input.attr("multiple").is_none() {
+        return refused(format!("This field takes one file and {} were given. Look for a field that takes several, or upload them one at a time where the page adds each to a list.", paths.len()));
+    }
     if let Ok(s) = session_for_node(ctx, &file_input).await {
         spawn_highlight(s, file_input.backend_node_id);
     }
@@ -223,13 +227,16 @@ async fn upload_file(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionR
         "UploadFileEvent",
         "DefaultActionWatchdog.on_UploadFileEvent",
         30.0,
-        on_upload_file(ctx, &file_input, &path),
+        on_upload_file(ctx, &file_input, &paths),
     )
     .await;
     match r {
         Ok(()) => Ok(ActionResult {
-            extracted_content: Some(format!("Successfully uploaded file to index {index}")),
-            long_term_memory: Some(format!("Uploaded file {path} to element {index}")),
+            extracted_content: Some(match paths.len() {
+                1 => format!("Successfully uploaded file to index {index}"),
+                n => format!("Successfully uploaded {n} files to index {index}"),
+            }),
+            long_term_memory: Some(format!("Uploaded {} {} to element {index}", if paths.len() == 1 { "file" } else { "files" }, paths.join(", "))),
             ..Default::default()
         }),
         Err(e) => Err(BuError::browser(format!("Failed to upload file: {}", e.message()))),
@@ -255,23 +262,21 @@ async fn session_for_element(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<C
 }
 
 /// browser-use: DefaultActionWatchdog.on_UploadFileEvent
-pub async fn on_upload_file(ctx: &ActionCtx, node: &EnhancedNode, file_path: &str) -> BuResult<()> {
+pub async fn on_upload_file(ctx: &ActionCtx, node: &EnhancedNode, files: &[String]) -> BuResult<()> {
     let idx = selector_index(ctx, node);
     if !is_file_input(node) {
         let msg = format!("Upload failed - element {idx} is not a file input.");
         return Err(BuError::browser_ltm(msg.clone(), msg));
     }
     let s = session_for_element(ctx, node).await?;
-    if let Ok(m) = std::fs::metadata(file_path) {
-        if m.len() == 0 {
-            let msg = format!("Upload failed - file {file_path} is empty (0 bytes).");
-            return Err(BuError::browser_ltm(msg.clone(), msg));
-        }
+    if let Some(empty) = files.iter().find(|f| std::fs::metadata(f).is_ok_and(|m| m.len() == 0)) {
+        let msg = format!("Upload failed - file {empty} is empty (0 bytes).");
+        return Err(BuError::browser_ltm(msg.clone(), msg));
     }
     crate::cursor::approach_node(ctx, &s, node.backend_node_id).await;
     s.send(
         "DOM.setFileInputFiles",
-        json!({"files": [file_path], "backendNodeId": node.backend_node_id}),
+        json!({"files": files, "backendNodeId": node.backend_node_id}),
     )
     .await?;
     Ok(())

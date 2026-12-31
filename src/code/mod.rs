@@ -84,6 +84,15 @@ pub fn shell_word(text: &str) -> String {
     }
 }
 
+/// A command as it is judged when a call starts it in another folder: where
+/// it starts is part of what it reaches.
+pub fn started_in(folder: Option<&str>, command: String) -> String {
+    match folder.map(str::trim).filter(|f| !f.is_empty()) {
+        Some(folder) => format!("cd {} && {command}", shell_word(folder)),
+        None => command,
+    }
+}
+
 /// A program and its arguments as a shell command line, for permission
 /// checks and messages.
 pub fn command_line(program: &Path, args: &[String]) -> String {
@@ -163,7 +172,7 @@ pub fn edit_targets(name: &str, input: &Value, cwd: &Path) -> Option<Vec<PathBuf
         "SymbolEdit" => path("file_path").map(|p| vec![p]),
         // `apply_patch <<'EOF'` in Bash is an ApplyPatch.
         "Bash" => patch_targets(patch::from_shell_command(input.get("command").and_then(Value::as_str)?)?),
-        "ApplyPatch" => patch_targets(input.get("patch").and_then(Value::as_str)?),
+        "ApplyPatch" => patch_targets(crate::tools::names::given(name, input, "patch").and_then(Value::as_str)?),
         "Checkpoint" if input.get("action").and_then(Value::as_str) == Some("restore") && input.get("name").is_none() => path("file_path").map(|p| vec![p]),
         "AstGrep" if !is_read_only_call(name, input) => Some(vec![path("path").unwrap_or_else(|| cwd.to_path_buf())]),
         "Lsp" if !is_read_only_call(name, input) => None,

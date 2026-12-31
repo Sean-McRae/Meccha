@@ -1,0 +1,71 @@
+// Meccha works beside the person, in a window of its own choice and with a
+// cursor of its own. A calm line above the message box says where, and asks
+// there when it needs the mouse they share. Stop is in the message box, once.
+import { currentChat } from '../state.js';
+import { on } from '../bus.js';
+import { runAction } from '../actions.js';
+import { answer, isRunning, stopListening } from '../chat/engine.js';
+import { h } from '../ui/dom.js';
+import { icon } from '../ui/icon.js';
+import { toast } from '../ui/toast.js';
+import { controlOf, controlWords, isMouseAsk, listeningOf } from '../activity.js';
+
+export function createControlLine() {
+  const where = h('strong');
+  const what = h('span.control-what.truncate', { dir: 'auto' });
+  let ask = null; // the one for the mouse
+
+  const say = async (choice) => {
+    const res = await answer(currentChat().id, ask.id, { choice });
+    if (res && res.error) toast(res.error, { tone: 'error' });
+  };
+  const allow = h('button.btn.sm.control-allow', { type: 'button', onclick: () => say('allow') }, 'Yes');
+  const later = h('button.btn.quiet.sm', { type: 'button', onclick: () => say('deny') }, 'No');
+  const watch = h('button.btn.quiet.sm', { type: 'button', onclick: () => runAction('panel.show', 'screen', { wide: true }) }, 'Watch');
+  const el = h('div.control-line.hidden', { role: 'group', 'aria-label': 'What Meccha does on this computer' }, h('span.control-mark', icon('app-window', 16)), h('span.grow', { role: 'status' }, where, what), later, allow, watch);
+
+  const draw = () => {
+    const chat = currentChat();
+    const now = controlOf(chat);
+    ask = ((chat && chat.asks) || []).find((a) => isMouseAsk(a) && !a.answering) || null;
+    el.classList.toggle('hidden', !now && !ask);
+    el.classList.toggle('asks', !!ask); // what it asks for is there to the last word
+    what.classList.toggle('truncate', !ask);
+    if (!now && !ask) return;
+    const app = (ask && ask.app) || (now && now.app) || '';
+    const words = [controlWords({ ...now, app, ask }), ask ? ask.reason || (app && `For ${app}`) || '' : now.wait ? app : now.what];
+    // Said again only when it is something else.
+    if (where.textContent !== words[0]) where.textContent = words[0];
+    if (what.textContent !== words[1]) what.textContent = words[1];
+    for (const b of [allow, later]) b.classList.toggle('hidden', !ask);
+    watch.classList.toggle('hidden', !!ask);
+  };
+  for (const name of ['message', 'busy', 'view', 'ask']) on(name, (it) => (it && it.chatId ? it.chatId : it) === (currentChat() || {}).id && draw());
+  on('chat', draw);
+  draw();
+  return { el };
+}
+
+const list = new Intl.ListFormat('en');
+
+/** The line that says whose sound Meccha hears, for as long as it does. */
+export function createListenLine() {
+  const whose = h('strong', { role: 'status' });
+  const what = h('span.control-what.truncate.tnum', { dir: 'auto' });
+  const end = h('button.btn.quiet.sm', { type: 'button', onclick: () => stopListening(currentChat().id) }, 'Stop');
+  const el = h('div.control-line.hidden', { role: 'group', 'aria-label': 'What Meccha listens to' }, h('span.control-mark', icon('volume-2', 16)), h('span.grow', whose, what), end);
+  const draw = () => {
+    const chat = currentChat();
+    const now = listeningOf(chat);
+    el.classList.toggle('hidden', !now);
+    if (!now) return;
+    const words = `Listening to ${list.format(now.names)}`;
+    if (whose.textContent !== words) whose.textContent = words;
+    if (what.textContent !== now.what) what.textContent = now.what;
+    end.dataset.tip = isRunning(chat.id) ? 'Stop listening, and this reply' : 'Stop listening';
+  };
+  for (const name of ['message', 'busy', 'live', 'progress']) on(name, (it) => (it && it.chatId ? it.chatId : it) === (currentChat() || {}).id && draw());
+  on('chat', draw);
+  draw();
+  return { el };
+}

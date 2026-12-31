@@ -28,6 +28,8 @@ const work = [
 ];
 
 const openPanel = (s, focus) => s.js(`window.__meccha.emit('panel', { open: true${focus ? `, focus: ${JSON.stringify(focus)}` : ''} })`);
+/** Under a plan the rest is one line each: all of it is opened here. */
+const unfold = (s) => s.js(`document.querySelectorAll('.act-section:not(.hidden) .act-head[aria-expanded="false"]').forEach((b) => b.click())`);
 const quiet = async (s) => { await s.wait(350); };
 const row = (i, section = 'Files') => `.act-section[aria-label="${section}"] .act-item:nth-child(${i}) .act-main`;
 
@@ -59,6 +61,7 @@ module.exports = [
     sessions,
     async run(s) {
       await openPanel(s);
+      await unfold(s);
       await quiet(s);
       const all = await heard(s);
       const is = (start, whole, expanded) => {
@@ -84,6 +87,7 @@ module.exports = [
       const change = (name, input) => s.js(`(() => { const m = window.__meccha, chat = m.currentChat(); chat.messages[1].blocks.push({ type: 'tool', id: 'n' + Math.random(), name: ${JSON.stringify(name)}, status: 'ok', startedAt: 1, endedAt: 2, result: '', input: ${JSON.stringify(input)} }); m.emit('finished', { chatId: chat.id, msg: chat.messages[1] }); })()`);
       const mine = `[...document.querySelectorAll('.act-item')].find((e) => e.querySelector('.act-title').textContent === 'dates.ts')`;
       await openPanel(s);
+      await unfold(s);
       for (const button of ['.act-tools > :first-child', '.act-tools > :last-child']) {
         await s.js(`${mine}.querySelector('.act-main').focus()`);
         await s.js(`(window.kept = ${mine}.querySelector('${button}')).focus()`);
@@ -118,18 +122,15 @@ module.exports = [
       await s.key('Escape');
       await isTrue(s, `${hidden} && !${inert} && ${inChat}`, 'Esc did not close the panel and go back to the message box');
       await s.key('j', ['control']);
-      await s.js(`window.__meccha.runAction('view.terminal')`);
-      await s.wait(400);
-      await isTrue(s, `!${inert}`, 'The chat stayed closed behind the terminal');
-      await s.key('1', ['control']);
-      await isTrue(s, `${inert} && document.getElementById('panel').contains(document.activeElement)`, 'Back in the chat the focus was lost');
+      await isTrue(s, `${inert} && document.getElementById('panel').contains(document.activeElement)`, 'Opened again, the panel did not take the focus');
       // Taking the focus while the panel slides in must not pull the window along.
       const { x, y } = await s.js(`document.getElementById('content').getBoundingClientRect().toJSON()`);
       if (x !== 0) throw new Error(`The page moved sideways by ${x}`);
+      await s.wait(120); // a click that comes with the opening is not meant for the chat
       for (const type of ['mouseDown', 'mouseUp']) s.win.webContents.sendInputEvent({ type, x: 8, y: Math.round(y) + 90, button: 'left', clickCount: 1 });
       await s.wait(150);
       await isTrue(s, `${hidden} && !${inert}`, 'A click on the chat did not close the panel');
-      s.win.setContentSize(1320, 700);
+      s.win.setContentSize(Math.round(1320 * s.zoom), 700); // wide enough for both, however large it is drawn
       await s.wait(200);
       await s.js(`window.__meccha.runAction('composer.focus')`);
       await s.key('j', ['control']);
@@ -148,10 +149,6 @@ module.exports = [
       const hidden = () => s.js(`document.getElementById('panel').classList.contains('hidden')`);
       await s.key('j', ['control']);
       if (await hidden()) throw new Error('Ctrl+J did not open the panel');
-      await s.js(`window.__meccha.runAction('view.terminal')`);
-      if (!(await hidden())) throw new Error('The panel of the chat is beside the terminal');
-      await s.js(`window.__meccha.runAction('view.chat')`);
-      if (await hidden()) throw new Error('The panel did not come back with the chat');
       await s.js(`document.querySelector('.act-item .act-main').focus()`);
       await s.key('Return');
       await s.wait(300);
@@ -227,6 +224,7 @@ module.exports = [
       s.js(`window.__meccha.engine.send('Why is the nightly import so slow?')`);
       await s.waitFor(`document.querySelectorAll('.act-section[aria-label="Commands"] .act-item').length === 1`);
       await s.wait(1200);
+      await unfold(s);
       await s.click(row(1));
       await s.js(`window.keptBody = document.querySelector('.act-body')`);
       await s.shot('1-command-runs');
@@ -248,6 +246,8 @@ module.exports = [
       await flood(s, 300);
       await quiet(s);
       await s.shot('1-top');
+      // In a low window the long parts are folded.
+      await s.js(`(() => { const head = document.querySelector('.act-section[aria-label="Files"] [aria-expanded]'); if (head.getAttribute('aria-expanded') === 'false') head.click(); })()`);
       await s.js(`document.querySelector('.act-section[aria-label="Files"] .act-more').click()`);
       await s.js(`document.querySelector('.panel-scroll').scrollTop = 4000`);
       await s.wait(100);
@@ -271,6 +271,7 @@ module.exports = [
       const first = `(() => { const t = document.querySelector('.transcript-scroll'); const top = t.getBoundingClientRect().top; const e = [...t.querySelectorAll('p, li, pre')].find((x) => x.getBoundingClientRect().bottom > top + 1); return Math.round(e.getBoundingClientRect().top - top) + ' ' + e.textContent.slice(0, 40); })()`;
       const before = await s.js(first);
       await openPanel(s);
+      await unfold(s);
       await quiet(s);
       const after = await s.js(first);
       if (before !== after) throw new Error(`The reading place moved: ${before} became ${after}`);

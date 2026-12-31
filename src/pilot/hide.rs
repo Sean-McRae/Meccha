@@ -13,13 +13,13 @@ use crate::tools::browser::{parse_call, Call};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
-/// The steps a call comes to, in order: itself, or those of a `batch`. One
+/// The steps a call comes to, in order: itself, or those it has. One
 /// that cannot be read here (the engine may still make sense of it) stays
 /// the `batch` or `act` it is.
 pub fn steps_of(call: &Call) -> Vec<Call> {
     fn into(call: &Call, out: &mut Vec<Call>) {
         let inner: Option<Vec<Call>> = match call.action.as_str() {
-            "batch" => call.params.get("steps").and_then(Value::as_array).and_then(|s| s.iter().map(|s| parse_call(s).ok()).collect()),
+            "batch" | "play" => call.params.get("steps").and_then(Value::as_array).and_then(|s| s.iter().map(|s| parse_call(s).ok()).collect()),
             "act" => {
                 let params = call.params.get("params").cloned().unwrap_or_else(|| json!({}));
                 call.params.get("action").and_then(|a| parse_call(&json!({"action": a, "params": params})).ok()).map(|c| vec![c])
@@ -65,7 +65,7 @@ pub fn types(call: &Call) -> bool {
 /// The secrets among what `call` types. `live`: the page may be asked.
 pub async fn secrets(daemon: &Daemon, who: &str, tab: &str, call: &Call, live: bool) -> Vec<String> {
     let Some(inst) = daemon.state.instance() else { return Vec::new() };
-    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default() };
+    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default(), judged: Mutex::default(), chooser: Mutex::default() };
     let mut out = Vec::new();
     // Whether the keyboard goes to a secret field, once a step says so.
     // Before that the page knows; after one that moves it nobody does.
@@ -84,7 +84,11 @@ pub async fn secrets(daemon: &Daemon, who: &str, tab: &str, call: &Call, live: b
             let hides = match (&at, c.params.get("frame_id"), c.params.get("selector")) {
                 (Some(t), _, _) => d.hides(tab, t, Want::Field, live).await,
                 (None, Some(f), Some(s)) => live && secret::named(d.state, &d.inst, f, s).await,
-                _ => false,
+                // Where the keyboard is.
+                _ => match focus {
+                    Some(known) => known,
+                    None => live && secret::focused(d.state, &d.inst).await,
+                },
             };
             if hides {
                 out.push(c.params.get("text").map(as_text).unwrap_or_default());

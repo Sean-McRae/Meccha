@@ -42,7 +42,7 @@ export function explainFailure(text, { address = '' } = {}) {
   if (/^session .*was not found/i.test(raw)) {
     return result('Meccha no longer remembers this chat', 'Its saved copy was removed from this computer. Send your message again to go on. Meccha will not know what was said before.');
   }
-  if (/working directory does not exist/i.test(raw)) {
+  if (/(folder|working directory) does not exist/i.test(raw)) {
     return result('This folder is no longer there', 'It was moved, renamed or deleted, or its drive is not connected. Open the folder where it is now and start a new chat there.', 'folder.open');
   }
   if (/parsing config|reading config/i.test(raw)) {

@@ -116,6 +116,12 @@ impl Agent {
         }
     }
 
+    /// The same for the message a turn begins with, where nothing reworded it.
+    pub(super) fn reads_itself(&self, typed: &str) -> Option<String> {
+        let loose = self.with_person() && polish::settings(&self.runtime.app_config).mode != polish::PolishMode::Off && polish::skip_reason(typed, PolishKind::Prompt).is_none();
+        (loose && polish::left_to_the_agent(&self.runtime, &self.model)).then(|| READ_IT.to_string())
+    }
+
     /// What goes along with `typed` as it is delivered: its rewording when it
     /// is there. One that is not follows when it is ready.
     pub(super) fn reading_of(&self, typed: &str) -> Option<(String, Option<String>)> {

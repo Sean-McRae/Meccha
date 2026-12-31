@@ -248,6 +248,7 @@ fn install_exit_handlers_for(ctrl_c: bool) {
 
 /// End the program now. Every way out ends here.
 pub fn leave(code: i32) -> ! {
+    crate::live::finish();
     // Windows runs no exit handlers: the browser's profile goes here.
     #[cfg(windows)]
     meccha_browser::kill_spawned_browsers();
@@ -794,6 +795,8 @@ impl SessionState {
     /// are.
     fn request_interrupt(&self) {
         self.interrupted.store(true, Ordering::SeqCst);
+        // Whoever waits now, and whoever comes to it a moment later.
+        self.interrupts.notify_waiters();
         self.interrupts.notify_one();
     }
 
@@ -895,8 +898,8 @@ impl SessionState {
             self.composer().messages.push_back(message);
             self.steers_notify.notify_one();
         } else if let Some(applied) = crate::mission::live_command(&expand_pastes(&message)) {
-            // `/mission pause|resume|stop|tighten` and `/answer` reach the
-            // running mission at once. Incomplete ones run after the turn,
+            // `/mission pause|resume|stop|tighten`, what it takes back and
+            // `/answer` reach the running mission at once. Incomplete ones run after the turn,
             // which prints how to use them.
             if applied.is_err() {
                 after(message);
@@ -1021,6 +1024,11 @@ pub(crate) fn take_setup_command() -> Option<String> {
     Some(commands.remove(at))
 }
 
+/// Such a line waits.
+pub(crate) fn setup_waits() -> bool {
+    QUEUED_COMMANDS.lock().unwrap().iter().any(|c| crate::interactive::sets_up(c))
+}
+
 /// What a waiting line may do has changed: see [`command_waits`].
 pub(crate) fn look_again() {
     COMMAND_QUEUED.notify_waiters();
@@ -1033,6 +1041,10 @@ pub(crate) async fn command_waits(wanted: impl Fn(&str) -> bool) {
         tokio::pin!(queued);
         queued.as_mut().enable();
         if QUEUED_COMMANDS.lock().unwrap().iter().any(|c| wanted(c)) {
+            return;
+        }
+        // Set from outside: what `/model` would do.
+        if crate::live::on() && crate::live::state::set_waits() && wanted("/model") {
             return;
         }
         queued.await;
@@ -1048,6 +1060,13 @@ pub fn take_queued_commands() -> Vec<String> {
 pub(crate) fn take_first_command() -> Option<String> {
     let mut commands = QUEUED_COMMANDS.lock().unwrap();
     (!commands.is_empty()).then(|| commands.remove(0))
+}
+
+/// Take back the `nth` waiting line of these words. False when it runs.
+pub(crate) fn take_command(line: &str, nth: usize) -> bool {
+    let mut commands = QUEUED_COMMANDS.lock().unwrap();
+    let at = commands.iter().enumerate().filter(|(_, c)| *c == line).map(|(at, _)| at).nth(nth);
+    at.map(|at| commands.remove(at)).is_some()
 }
 
 /// Take the newest `/command` line back, for editing.
@@ -1125,6 +1144,10 @@ impl InputSession {
                 .unwrap();
             queue = guard;
         }
+    }
+
+    pub(crate) fn request_interrupt(&self) {
+        self.state.request_interrupt();
     }
 
     pub fn is_interrupted(&self) -> bool {
@@ -1458,19 +1481,23 @@ pub fn dropped_paths(text: &str, cwd: &std::path::Path) -> Option<String> {
     }
     let mut out = Vec::new();
     for word in &words {
-        let path = dropped_path(word)?;
-        let shown = match path.strip_prefix(cwd) {
-            Ok(rel) if !rel.as_os_str().is_empty() => meccha_sys::path::shown(rel),
-            _ => meccha_sys::path::shown(&path),
-        };
-        let shown = if path.is_dir() && !shown.ends_with('/') { format!("{shown}/") } else { shown };
-        out.push(if shown.chars().any(char::is_whitespace) {
-            format!("\"{}\"", shown.replace('"', "\\\""))
-        } else {
-            format!("@{shown}")
-        });
+        out.push(mention(&dropped_path(word)?, cwd));
     }
     Some(format!("{} ", out.join(" ")))
+}
+
+/// A file as a message names it, so that it goes along.
+pub(crate) fn mention(path: &std::path::Path, cwd: &std::path::Path) -> String {
+    let shown = match path.strip_prefix(cwd) {
+        Ok(rel) if !rel.as_os_str().is_empty() => meccha_sys::path::shown(rel),
+        _ => meccha_sys::path::shown(path),
+    };
+    let shown = if path.is_dir() && !shown.ends_with('/') { format!("{shown}/") } else { shown };
+    if shown.chars().any(char::is_whitespace) {
+        format!("\"{}\"", shown.replace('"', "\\\""))
+    } else {
+        format!("@{shown}")
+    }
 }
 
 /// Read a dialog or selection line with Esc to cancel and Ctrl+C to interrupt.
@@ -1732,10 +1759,15 @@ pub struct TurnInput {
     handle: Option<JoinHandle<()>>,
     /// The prompt was on screen before.
     shown_before: bool,
+    /// A command between two steps of the turn whose session this is.
+    within: bool,
 }
 
 impl TurnInput {
     pub fn start(steer_enabled: bool) -> Option<Self> {
+        if crate::live::on() {
+            return Some(Self::led(steer_enabled));
+        }
         let guard = RawKeys::enter()?;
         // Bracketed paste: a multi-line paste arrives as one key instead of
         // submitting each line as a separate steering message.
@@ -1771,7 +1803,26 @@ impl TurnInput {
             guard: Some(guard),
             handle: Some(handle),
             shown_before,
+            within: false,
         })
+    }
+
+    /// Led by another program, which steers and stops it by its lines.
+    fn led(steer_enabled: bool) -> Self {
+        let running = active_session();
+        let within = running.is_some();
+        let session = running.unwrap_or_else(|| {
+            let composer = crate::composer::session();
+            crate::composer::lock(&composer).busy = true;
+            let session = Arc::new(InputSession::new(steer_enabled, composer, false));
+            *active_slot().lock().unwrap() = Some(session.clone());
+            session
+        });
+        // Told to stop before there was a session to tell.
+        if crate::live::waiting::stopped() {
+            session.request_interrupt();
+        }
+        Self { session, guard: None, handle: None, shown_before: false, within }
     }
 
     pub fn session(&self) -> Arc<InputSession> {
@@ -1781,6 +1832,9 @@ impl TurnInput {
 
 impl Drop for TurnInput {
     fn drop(&mut self) {
+        if self.within {
+            return;
+        }
         self.session.state.stop.store(true, Ordering::SeqCst);
         {
             let _queue = self.session.state.queue.lock().unwrap();
@@ -1791,7 +1845,7 @@ impl Drop for TurnInput {
         }
         crate::panel::unfocus();
         crate::panel::publish(Vec::new());
-        if std::io::stdout().is_terminal() {
+        if !crate::live::on() && std::io::stdout().is_terminal() {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(b"\x1b[?2004l");
             let _ = out.flush();
@@ -1926,6 +1980,34 @@ pub fn steer(text: &str) -> bool {
     true
 }
 
+/// Leave `text` for the turn that runs, or for the next one.
+pub(crate) fn put_message(text: &str) {
+    crate::composer::lock(&crate::composer::session()).messages.push_back(text.to_string());
+    if let Some(session) = active_session() {
+        sent(text);
+        session.state.steers_notify.notify_one();
+    }
+}
+
+/// The oldest message that waits.
+pub(crate) fn first_message() -> Option<String> {
+    crate::composer::lock(&crate::composer::session()).messages.front().cloned()
+}
+
+/// Take the messages that wait, oldest first.
+pub(crate) fn take_messages() -> Vec<String> {
+    crate::composer::lock(&crate::composer::session()).messages.drain(..).collect()
+}
+
+/// Take back the `nth` waiting message of these words. False when it is
+/// not there any more.
+pub(crate) fn take_message(text: &str, nth: usize) -> bool {
+    let composer = crate::composer::session();
+    let mut composer = crate::composer::lock(&composer);
+    let at = composer.messages.iter().enumerate().filter(|(_, m)| *m == text).map(|(at, _)| at).nth(nth);
+    at.and_then(|at| composer.messages.remove(at)).is_some()
+}
+
 /// The messages typed while the turn runs, for the model's next step.
 pub fn drain_steers() -> Vec<String> {
     let Some(session) = active_session() else {
@@ -1934,6 +2016,9 @@ pub fn drain_steers() -> Vec<String> {
     let messages: Vec<String> = session.state.composer().messages.drain(..).collect();
     if !messages.is_empty() && session.state.on_screen {
         crate::composer::delivered();
+    }
+    if crate::live::on() {
+        crate::live::waiting::taken_in(&messages);
     }
     messages.iter().map(|m| expand_pastes(m)).collect()
 }

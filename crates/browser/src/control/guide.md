@@ -20,11 +20,11 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
   (controls and text anywhere on the page, with their index), shot {clip?: "x,y,w,h", scale?, marks?}
   (a picture: for canvas, charts, images, layout; clip + scale zooms in). Coordinates in a full shot are
   the ones mouse_click {x, y} takes.
-- Act: click, input {text, clear?}, fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
+- Act: click, input {text, clear?} (without a target: where the focus is), fill {fields: {"Email": "a@b.c", "Country": "Canada", "I agree": true},
   submit?: "Create account"} (any kind of field, in one call), select_dropdown {text} (native or custom),
-  upload_file {path}, send_keys {keys: "Enter" | "Control+a" | "Tab ArrowDown Enter"}, mouse_move (hover: menus stay open for the
-  next click), mouse_drag / drag_native {target, to} (sliders and canvas / draggable cards),
-  scroll {down?, pages?, index?}, find_text {text} (scrolls to it).
+  upload_file {path: one or a list} (after a click on the page's own upload button, or with target), send_keys {keys: "Enter" | "Control+a" | "Tab ArrowDown Enter"}, mouse_move (hover: menus stay open for the
+  next click), mouse_drag {target, to} (sliders, canvas, cards),
+  scroll {down?, pages?, index?, until?: words to scroll on for, also where more loads on the way}, find_text {text} (scrolls to it).
 - Several steps at once: batch {steps: [{action, params}, ...]}. It stops at the first step that fails.
 - See it move (a game, an animation, a drag): play {steps: [{action: "key_hold", key: "ArrowUp", seconds: 2},
   {action: "key_press", key: "space"}], seconds?}. Same steps as batch, answered with a strip of timed pictures,
@@ -42,11 +42,14 @@ When something does not work the answer says why, and nothing was done unless it
   another way in.
 - a picture instead of text ("there is a canvas or video"): use shot, then mouse_click {x, y}.
 
-When only the user can go on (a code sent to them, a CAPTCHA, a payment to confirm), ask them, and carry on
-from `state` once they answer.
+When only the user can go on (signing in, a code sent to them, a robot check, a payment to confirm), leave the
+page open, ask them, do other work meanwhile, and carry on from `state` once they answer. If they have no window
+to do it in, start {headless: false, force: true} opens one, behind what they do; show_window brings it in front of
+them. A tab they are in is theirs: go on in another. Never get round a robot check or a site that turns
+programs away: another source, or the user.
 
-JavaScript with its value back: js {code}. JS dialogs are answered OK by themselves; dialog_mode
-{mode: "manual"} leaves the next one for resolve_dialog {accept, text?}.
+JavaScript with its value back: js {code}. A JS dialog that asks something waits for your answer:
+resolve_dialog {accept, text?}. dialog_mode {mode: "accept"} answers all of them OK in advance.
 
 More, when you need it: help {about: "NAME"} for any action or endpoint (parameters and known
 traps), help {about: "gotchas" | "eyes" | "hands" | "timing" | "memory" | "collaboration" | "setup"},

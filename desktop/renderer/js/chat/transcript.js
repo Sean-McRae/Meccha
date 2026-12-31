@@ -1,7 +1,6 @@
 // The conversation. Each message has a view that is told to update and only
-// touches what changed; a reply that streams is drawn once per frame. Long
-// chats open at the end: the messages in sight are built first, the rest while
-// the window is idle.
+// touches what changed; a reply that streams is drawn once per frame. Of a
+// long chat only the messages in sight and near it are built.
 import { state, currentChat, prefs, persist } from '../state.js';
 import { on, emit } from '../bus.js';
 import { action, getAction, runAction } from '../actions.js';
@@ -15,7 +14,8 @@ import * as engine from './engine.js';
 import { markdownView, plainText } from './markdown.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
-import { workGroup, describeStep, formatDuration, plural } from './tools.js';
+import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
+import { commandText, commandView } from './command.js';
 
 let scroller;
 let column;
@@ -39,7 +39,11 @@ const isLast = (msg) => !!shown && shown.messages[shown.messages.length - 1] ===
 
 // ── Times ────────────────────────────────────────────────────────────────
 
-const clock = (at) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const written = (how) => { const as = new Intl.DateTimeFormat([], how); return (at) => as.format(at); };
+const clock = written({ hour: 'numeric', minute: '2-digit' });
+const dayOf = written({ day: 'numeric', month: 'short' });
+const dayAndYear = written({ day: 'numeric', month: 'short', year: 'numeric' });
+const inFull = written({ dateStyle: 'full', timeStyle: 'short' });
 
 /** 14:02 today, "Yesterday 14:02", "12 Mar 14:02" before. */
 export function timeText(at, now = Date.now()) {
@@ -49,10 +53,10 @@ export function timeText(at, now = Date.now()) {
   if (days === 0) return clock(at);
   if (days === 1) return `Yesterday ${clock(at)}`;
   const sameYear = new Date(at).getFullYear() === new Date(now).getFullYear();
-  return `${new Date(at).toLocaleDateString([], { day: 'numeric', month: 'short', ...(sameYear ? {} : { year: 'numeric' }) })} ${clock(at)}`;
+  return `${(sameYear ? dayOf : dayAndYear)(at)} ${clock(at)}`;
 }
 
-const timeEl = (at) => (at ? h('time.msg-time.tnum', { datetime: new Date(at).toISOString(), dataset: { tip: new Date(at).toLocaleString([], { dateStyle: 'full', timeStyle: 'short' }) } }, timeText(at)) : null);
+const timeEl = (at) => (at ? h('time.msg-time.tnum', { datetime: new Date(at).toISOString(), dataset: { tip: inFull(at) } }, timeText(at)) : null);
 
 // ── What the person said ─────────────────────────────────────────────────
 
@@ -77,8 +81,30 @@ function attachmentEl(file) {
   return el;
 }
 
+/** What was said: files, then the words, long ones folded. */
+function saidEls({ text = '', attachments = [] }) {
+  const out = [attachments.filter((f) => f.kind === 'image'), attachments.filter((f) => f.kind !== 'image')].filter((row) => row.length).map((row) => h('div.attachments', row.map(attachmentEl)));
+  if (!text) return out;
+  const bubble = h('div.bubble', h('div.bubble-text.selectable', { dir: 'auto' }, text));
+  if (text.length > FOLD_CHARS || text.split('\n').length > FOLD_LINES) {
+    bubble.classList.add('folded');
+    const more = h('button.unfold', { type: 'button', 'aria-expanded': 'false' }, 'Show all');
+    more.addEventListener('click', () => {
+      const folded = bubble.classList.toggle('folded');
+      more.textContent = folded ? 'Show all' : 'Show less';
+      more.setAttribute('aria-expanded', String(!folded));
+    });
+    bubble.append(more);
+  }
+  return [...out, bubble];
+}
+
+/** What was sent beside the person's own words, when Meccha made them clearer (/polish). */
+const clearerEl = ({ clearer }) => (clearer ? h('p.said-clearer.selectable', { dir: 'auto' }, h('span', 'Also sent in clearer words: '), clearer) : null);
+
 function userView(msg) {
   const el = h('article.msg.user', { 'aria-label': 'You' });
+  const clearer = h('div');
   return {
     el,
     msg,
@@ -88,22 +114,8 @@ function userView(msg) {
       el.style.removeProperty('height');
       const text = msg.text || '';
       const files = msg.attachments || [];
-      for (const row of [files.filter((f) => f.kind === 'image'), files.filter((f) => f.kind !== 'image')]) if (row.length) el.append(h('div.attachments', row.map(attachmentEl)));
-      if (text) {
-        const words = h('div.bubble-text.selectable', { dir: 'auto' }, text);
-        const bubble = h('div.bubble', words);
-        if (text.length > FOLD_CHARS || text.split('\n').length > FOLD_LINES) {
-          bubble.classList.add('folded');
-          const more = h('button.unfold', { type: 'button', 'aria-expanded': 'false' }, 'Show all');
-          more.addEventListener('click', () => {
-            const folded = bubble.classList.toggle('folded');
-            more.textContent = folded ? 'Show all' : 'Show less';
-            more.setAttribute('aria-expanded', String(!folded));
-          });
-          bubble.append(more);
-        }
-        el.append(bubble);
-      }
+      el.append(...saidEls({ text, attachments: files }), clearer);
+      this.update();
       el.append(
         h(
           'div.msg-foot',
@@ -114,6 +126,7 @@ function userView(msg) {
       );
     },
     update() {
+      if (msg.clearer && !clearer.firstChild) clearer.append(clearerEl(msg));
       return false;
     },
     tick() {},
@@ -124,13 +137,14 @@ function userView(msg) {
 
 const replyText = (msg) => (msg.blocks || []).filter((b) => b.type === 'text').map((b) => b.text.trim()).filter(Boolean).join('\n\n');
 
-/** Blocks → runs: a text on its own, or everything done between two texts. */
+/** Blocks → runs: a text on its own, something the person put in, or everything done between them. */
 export function segments(blocks, { thinking = true } = {}) {
   const out = [];
   for (const block of blocks || []) {
     if (block.type === 'text') {
       if (block.text && block.text.trim()) out.push({ type: 'text', block });
-    } else if (block.type === 'tool' || (block.type === 'thinking' && thinking && block.text)) {
+    } else if (block.type === 'user') out.push({ type: 'said', block });
+    else if (block.type === 'tool' || (block.type === 'thinking' && thinking && block.text)) {
       const last = out[out.length - 1];
       if (last && last.type === 'work') last.blocks.push(block);
       else out.push({ type: 'work', blocks: [block] });
@@ -168,6 +182,21 @@ function textPart(fresh) {
   };
 }
 
+/** A message that went into the running work: said there, not as a new turn. */
+function saidPart({ block }) {
+  const clearer = h('div');
+  return {
+    type: 'said',
+    block,
+    el: h('div.said', { role: 'group', 'aria-label': 'You, while Meccha worked' }, saidEls(block), clearer, h('span.said-note', 'Added while Meccha worked')),
+    update() {
+      if (block.clearer && !clearer.firstChild) clearer.append(clearerEl(block));
+      return false;
+    },
+    tick() {},
+  };
+}
+
 function workPart(first, root) {
   const group = workGroup({
     root,
@@ -189,7 +218,7 @@ function replyView(msg, chat) {
   const body = h('div.reply-body');
   const extras = h('div.reply-extras');
   const foot = h('div.reply-foot');
-  const el = h('article.msg.reply', { 'aria-label': 'Meccha' }, body, extras, foot);
+  const el = h('article.msg.reply', { 'aria-label': 'Meccha' }, msg.why ? h('p.reply-why', msg.why) : null, body, extras, foot);
   let parts = [];
   let endKey = '';
   let footKey = '';
@@ -199,8 +228,14 @@ function replyView(msg, chat) {
   const working = (fox, words) => {
     const key = `w:${fox}:${words}`;
     if (key === footKey) return;
+    const same = footKey.startsWith(`w:${fox}:`) && foot.querySelector('.work-words');
     footKey = key;
-    foot.className = 'reply-foot working';
+    // Only the words: the fox goes on as it was.
+    if (same) {
+      same.textContent = words;
+      return;
+    }
+    foot.className = 'reply-foot working tnum';
     clear(foot).append(h('span.work-mark', fox ? foxWorking(18) : ''), h('span.work-words', words));
   };
 
@@ -220,13 +255,13 @@ function replyView(msg, chat) {
       let more = false;
       list.forEach((part, i) => {
         const last = i === list.length - 1;
-        if (parts[i] && parts[i].type !== part.type) for (const old of parts.splice(i)) old.el.remove();
+        if (parts[i] && (parts[i].type !== part.type || (part.type === 'said' && parts[i].block !== part.block))) for (const old of parts.splice(i)) old.el.remove();
         if (!parts[i]) {
-          parts[i] = part.type === 'text' ? textPart(live) : workPart(part.blocks[0], chat.workspace);
+          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : workPart(part.blocks[0], chat.workspace);
           body.append(parts[i].el);
         }
         if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last, dt }) || more;
-        else parts[i].update(part, { live: live && last, agents: msg.agents });
+        else if (part.type === 'work') parts[i].update(part, { live: live && last, agents: msg.agents });
       });
       for (const old of parts.splice(list.length)) old.el.remove();
       el.classList.toggle('live', live);
@@ -326,7 +361,10 @@ function* endingEls(msg, chat, last) {
   if (!msg.blocks.length && !msg.failure && !msg.stopped) yield h('p.reply-empty', 'Meccha finished without writing a reply.');
   const failure = msg.failure || (msg.error && !msg.stopped ? { title: 'The reply ended with an error', detail: '' } : null);
   if (failure) yield failureEl(failure, msg, chat, last);
-  if ((msg.denials || []).length && last) yield denialsEl(msg.denials, chat);
+  // What the person said no to themselves is not news to them.
+  const answered = new Set(msg.blocks.filter((b) => b.decision).map((b) => b.id));
+  const denials = (msg.denials || []).filter((d) => !answered.has(d.toolUseId));
+  if (denials.length && last) yield denialsEl(denials, chat);
   if (msg.stopped) {
     yield h(
       'div.reply-stopped',
@@ -390,7 +428,7 @@ function failureEl(failure, msg, chat, last) {
 
 const REFUSED = { command: 'Run', edit: 'Edit', create: 'Write', read: 'Read', page: 'Open', web: 'Search the web for', search: 'Search for', find: 'Look for', agent: 'Start a helper:', skill: 'Use the skill' };
 
-/** All of what a yes would let through, uncut: nobody can agree to what they do not see. */
+/** All of what was refused, uncut. */
 function wholeCall({ tool, input }) {
   if (!input || typeof input !== 'object') return '';
   if (typeof input.command === 'string') return input.command;
@@ -398,73 +436,32 @@ function wholeCall({ tool, input }) {
 }
 
 function denialsEl(denials, chat) {
-  const excluded = new Map(); // denial -> the line that says a yes does not cover it
   const row = (d) => {
     const step = describeStep({ type: 'tool', name: d.tool, input: d.input, summary: d.summary, status: 'denied', result: '' }, chat.workspace);
     const whole = wholeCall(d);
     const short = whole && whole.length <= 80 && !/[\r\n]/.test(whole);
     const target = step.kind === 'command' ? (short ? whole : '') : step.target;
-    return h('li', icon(step.icon, 14), h('div.refused', h('div.refused-what', h('span', step.kind === 'command' && !short ? 'Run this command' : REFUSED[step.kind] || step.live.replace(/^Using/, 'Use')), target ? h('span.target', { class: step.mono ? 'mono' : '', dir: step.mono ? 'ltr' : 'auto' }, target) : null), whole && !short ? h('pre.refused-call', { dir: 'ltr', tabindex: '0' }, whole) : null, d.reason && !/ requires approval$/.test(d.reason) ? h('div.refused-why', d.reason) : null, excluded.get(d)));
+    return h('li', icon(step.icon, 14), h('div.refused', h('div.refused-what', h('span', step.kind === 'command' && !short ? 'Run this command' : REFUSED[step.kind] || step.live.replace(/^Using/, 'Use')), target ? h('span.target', { class: step.mono ? 'mono' : '', dir: step.mono ? 'ltr' : 'auto' }, target) : null), whole && !short ? h('pre.refused-call', { dir: 'ltr', tabindex: '0' }, whole) : null, d.reason && !/ requires approval$/.test(d.reason) ? h('div.refused-why', d.reason) : null));
   };
-  for (const d of denials) excluded.set(d, h('div.refused-why', { hidden: true }, 'Not covered by "Allow and continue"'));
-  const actions = h('div.refusal-actions');
-  const hint = h('p.refusal-hint');
   const list = h('ul.selectable', denials.slice(0, 6).map(row));
-  let seen = Math.min(6, denials.length); // a yes covers only what is on the page
-  let rules = [];
   let more = null;
-  if (denials.length > seen) {
+  if (denials.length > 6) {
     more = h('button.unfold', { type: 'button' }, `Show all ${denials.length}`);
     more.addEventListener('click', () => {
-      const rows = denials.slice(seen).map(row);
-      seen = denials.length;
+      const rows = denials.slice(6).map(row);
       list.append(...rows);
       giveWay(more, rows[0]);
-      draw();
     });
   }
-  const card = h('section.refusal', { 'aria-label': 'Not allowed' }, h('div.refusal-title', icon('shield-alert', 16), h('span', denials.length === 1 ? 'Meccha was not allowed to do this' : `Meccha was not allowed to do ${denials.length} things`)), list, more, hint, actions);
-
-  const button = (label, run, cls = '') => h('button.btn.sm', { type: 'button', class: cls, onclick: run }, label);
-  const others = (cls) => [button('Change permissions', () => runAction('mode.pick'), cls), button('Open Terminal', () => runAction('view.terminal'), cls)];
-  const draw = () => {
-    const allowed = denials.filter((_, i) => i < seen && rules[i]);
-    if (!allowed.length) {
-      hint.textContent = 'This cannot be allowed for one reply only. Change the permissions, or ask for it in Terminal, where Meccha asks you before it acts.';
-      actions.replaceChildren(...others(''));
-      return;
-    }
-    const all = allowed.length === denials.length;
-    const open = denials.length - seen;
-    denials.forEach((d, i) => (excluded.get(d).hidden = !!rules[i]));
-    hint.textContent = all ? 'Allowing it counts for the next reply only.' : `${plural(allowed.length, 'of these can', 'of these can')} be allowed for the next reply. ${open ? `${plural(open, 'more is', 'more are')} not shown yet.` : 'The rest needs other permissions.'}`;
-    actions.replaceChildren(
-      button('Allow and continue', async (ev) => {
-        const yes = ev.currentTarget;
-        yes.disabled = true;
-        const res = await engine.allowAndContinue(chat.id, allowed);
-        if (!res || !res.error) {
-          focusHome();
-          return;
-        }
-        yes.disabled = false;
-        yes.focus();
-        toast(res.error, { tone: 'error' });
-      }),
-      ...others('quiet')
-    );
-  };
-  draw();
-  if (typeof engine.allowAndContinue === 'function') {
-    import('./rules.js').then(
-      ({ ruleFor }) => {
-        rules = denials.map((d) => ruleFor(d));
-        draw();
-      },
-      () => {}
-    );
-  }
-  return card;
+  return h(
+    'section.refusal',
+    { 'aria-label': 'Not allowed' },
+    h('div.refusal-title', icon('shield-alert', 16), h('span', denials.length === 1 ? 'Meccha was not allowed to do this' : `Meccha was not allowed to do ${denials.length} things`)),
+    list,
+    more,
+    h('p.refusal-hint', 'The permissions of this chat refuse such steps without asking you.'),
+    h('div.refusal-actions', h('button.btn.sm', { type: 'button', onclick: () => runAction('mode.pick') }, 'Change permissions'))
+  );
 }
 
 // ── The folder is not trusted ────────────────────────────────────────────
@@ -543,14 +540,7 @@ function rememberPlace() {
     return;
   }
   const top = scroller.getBoundingClientRect().top;
-  // The message at the top edge, found by halving.
-  let low = 0;
-  let high = views.length - 1;
-  while (low < high) {
-    const mid = (low + high) >> 1;
-    if (views[mid].el.getBoundingClientRect().bottom > top) high = mid;
-    else low = mid + 1;
-  }
+  const low = firstBelow(top);
   if (views[low]) places.set(shown.id, { index: low, offset: top - views[low].el.getBoundingClientRect().top });
 }
 
@@ -561,6 +551,7 @@ function onScroll() {
   if (top < lastTop - 1 && left > 4) following = false;
   if (left <= 4 || (top > lastTop && left < 32)) following = true;
   lastTop = top;
+  buildNear();
   drawJump();
   clearTimeout(placeTimer);
   placeTimer = setTimeout(rememberPlace, 200);
@@ -600,6 +591,10 @@ function frame(now) {
     }
     if (!view.update(dt)) dirty.delete(view);
   }
+  if (wanted) {
+    wanted = false;
+    buildNear();
+  }
   const moving = follow(dt);
   drawJump();
   if (dirty.size || moving) ask();
@@ -615,46 +610,131 @@ const touch = (view) => {
 /** Room for a message that is not built yet, close to what it will need. */
 function guess(msg) {
   const lines = (text) => String(text || '').split('\n').reduce((sum, l) => sum + 1 + Math.floor(l.length / 95), 0);
+  if (msg.role === 'command') return 90 + Math.min(20, lines(commandText(msg))) * 22;
   if (msg.role === 'user') return 60 + Math.min(12, lines(msg.text)) * 24 + ((msg.attachments || []).length ? 90 : 0);
   return 70 + segments(msg.blocks).reduce((sum, s) => sum + (s.type === 'text' ? lines(s.block.text) * 25 : 34), 0);
 }
 
-let waiting = []; // views still to be built, nearest to the end last
-let idle = 0;
-let watcher = null;
+// Only what is on the screen and near it is built, however long the chat. The
+// rest is room of the right height; what was opened by hand there is
+// remembered by its block (openGroups, openSteps), or stays built.
+
+const AHEAD = 1.5; // screens built beyond the edge
+const KEPT = 4; // screens after which a message is room again
+const MANY = 120; // so many are built at most while the page keeps moving
+
+const built = new Set();
+let tidyTimer = null;
 
 function fill(view) {
   if (view.filled) return;
-  if (watcher) watcher.unobserve(view.el);
   view.fill();
+  built.add(view);
 }
 
-function fillWhenIdle() {
-  idle = requestIdleCallback(
-    (deadline) => {
-      idle = 0;
-      do {
-        const view = waiting.pop();
-        if (!view) break;
-        fill(view);
-      } while (waiting.length && deadline.timeRemaining() > 6);
-      if (following) toEnd();
-      if (waiting.length) fillWhenIdle();
-    },
-    { timeout: 400 }
-  );
+/** Room for a message that is not built. */
+function leaveRoom(view, height) {
+  view.room = height;
+  view.el.style.height = `${height}px`;
 }
 
-const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg) : replyView(msg, chat));
+/** The first message that ends below `y`, found by halving. */
+function firstBelow(y) {
+  let low = 0;
+  let high = views.length - 1;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (views[mid].el.getBoundingClientRect().bottom > y) high = mid;
+    else low = mid + 1;
+  }
+  return low;
+}
+
+/** Build what is in sight now, and what is near while there is time in this frame. */
+function buildNear() {
+  if (!shown || !views.length || !scroller.clientHeight) return;
+  const until = performance.now() + 5;
+  const { top, bottom, height } = scroller.getBoundingClientRect();
+  /** Builds those between the two heights that are not yet; false when there were none. */
+  const build = (from, to, late = () => false) => {
+    // First which, then build: every look at a height after a change is a layout.
+    const some = [];
+    for (let i = firstBelow(from); i < views.length; i += 1) {
+      if (views[i].el.getBoundingClientRect().top >= to) break;
+      if (!views[i].filled || views[i].el.classList.contains('far')) some.push(views[i]);
+    }
+    for (const view of some) {
+      if (late()) return true;
+      fill(view);
+      view.el.classList.remove('far');
+    }
+    return some.length > 0;
+  };
+  // Real heights differ from the guess: more may come into sight.
+  let changed = false;
+  while (build(top, bottom)) changed = true;
+  // One thing at a time: what is near waits for a frame that had nothing else to do.
+  if (changed || build(top - height * AHEAD, bottom + height * AHEAD, () => performance.now() > until)) {
+    wanted = true;
+    ask();
+  }
+  stay();
+  if (built.size > MANY) tidy();
+  else tidySoon();
+}
+let wanted = false; // more is to be built in the next frame
+
+/** Whoever is at the end stays there when heights change. */
+function stay() {
+  if (following && performance.now() >= holdUntil && !shown.messages.some((m) => m.done === false)) toEnd();
+}
+
+function tidySoon() {
+  clearTimeout(tidyTimer);
+  tidyTimer = setTimeout(tidy, 600);
+}
+
+/** What is far from the screen becomes room again, unless somebody is at it. */
+function tidy() {
+  clearTimeout(tidyTimer);
+  if (!shown || !scroller.clientHeight) return;
+  const { top, bottom, height } = scroller.getBoundingClientRect();
+  const marked = getSelection();
+  const range = marked.rangeCount && !marked.isCollapsed ? marked.getRangeAt(0) : null;
+  const away = [];
+  for (const view of built) {
+    if (view.msg.done === false || view.kept || dirty.has(view) || view === views[views.length - 1]) continue;
+    const box = view.el.getBoundingClientRect();
+    if (box.bottom > top - height * KEPT && box.top < bottom + height * KEPT) continue;
+    if (view.el.contains(document.activeElement) || (range && range.intersectsNode(view.el))) continue;
+    away.push([view, box.height]);
+  }
+  for (const [view, tall] of away) {
+    const room = makeView(view.msg, shown);
+    leaveRoom(room, tall);
+    views[views.indexOf(view)] = room;
+    view.el.replaceWith(room.el);
+    built.delete(view);
+  }
+}
+
+const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg) : msg.role === 'command' ? commandView(msg, chat) : replyView(msg, chat));
+
+/** Messages on their own, for a helper's conversation: all of them, drawn once. */
+export const drawMessages = (messages, chat) =>
+  messages.map((msg) => {
+    const view = makeView(msg, chat);
+    view.fill();
+    return view.el;
+  });
 
 function show(chat) {
   if (shown) rememberPlace();
-  cancelIdleCallback(idle);
-  if (watcher) watcher.disconnect();
+  clearTimeout(tidyTimer);
+  built.clear();
   dirty.clear();
   shown = chat;
   views = [];
-  waiting = [];
   clear(column);
   $('transcript').classList.toggle('hidden', !chat);
   clear(trustBar);
@@ -678,15 +758,11 @@ function show(chat) {
     used += guess(chat.messages[i]);
   }
   views.forEach((view, i) => {
-    if (near.has(i)) view.fill();
+    if (near.has(i)) fill(view);
     else {
       // The same room before and after it is built: nothing moves until it is
       // close enough to be laid out, and then the browser keeps the place.
-      const height = guess(view.msg);
-      view.el.classList.add('far');
-      view.el.style.height = `${height}px`;
-      view.el.style.containIntrinsicHeight = `auto ${height}px`;
-      waiting.push(view);
+      leaveRoom(view, guess(view.msg));
     }
   });
   column.append(...views.map((v) => v.el));
@@ -696,13 +772,7 @@ function show(chat) {
     scroller.scrollTop = views[at].el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + place.offset;
     lastTop = scroller.scrollTop;
   }
-  if (waiting.length) {
-    watcher = new IntersectionObserver((entries) => {
-      for (const entry of entries) if (entry.isIntersecting) fill(views.find((v) => v.el === entry.target) || { filled: true });
-    }, { root: scroller, rootMargin: '1200px' });
-    for (const view of waiting) watcher.observe(view.el);
-    fillWhenIdle();
-  }
+  buildNear();
   drawJump();
 }
 
@@ -712,18 +782,20 @@ function sync() {
   const same = views.findIndex((v, i) => v.msg !== list[i]);
   if (same >= 0) for (const old of views.splice(same)) {
     dirty.delete(old);
+    built.delete(old);
     old.el.remove();
   }
   const before = views[views.length - 1];
   for (const msg of list.slice(views.length)) {
     const view = makeView(msg, shown);
-    view.fill();
+    fill(view);
     view.el.classList.add('new');
     views.push(view);
     column.append(view.el);
     touch(view);
   }
   if (before && before !== views[views.length - 1]) for (const v of views.slice(-4)) touch(v); // no longer the last
+  tidySoon();
 }
 
 function onMessage({ chatId, msg, added }) {
@@ -733,7 +805,7 @@ function onMessage({ chatId, msg, added }) {
     if (added) {
       following = true;
       holdUntil = 0;
-      if (msg.role === 'assistant' && !msg.done && state.view === 'chat') spoken.textContent = 'Meccha is working';
+      if (msg.role === 'assistant' && !msg.done) spoken.textContent = 'Meccha is working';
     }
     startTicking();
   }
@@ -765,7 +837,17 @@ export const page = {
   chat: () => shown,
   views: () => views,
   scroller: () => scroller,
-  fill,
+  /** The place of the message at the top edge. */
+  inSight: () => firstBelow(scroller.getBoundingClientRect().top),
+  /** Whether this step, or the run of steps that begins with it, was opened. */
+  isOpen: (block) => openGroups.has(block) || isStepOpen(block),
+  /** Built, but laid out only when it comes near. */
+  fill(view) {
+    if (view.filled) return;
+    fill(view);
+    view.el.classList.add('far');
+    view.el.style.containIntrinsicHeight = `auto ${view.room}px`;
+  },
   hold(on) {
     holdUntil = on ? Infinity : 0;
     if (on) following = false;
@@ -777,7 +859,7 @@ export const page = {
 export function installTranscript() {
   trustBar = h('div.trust-bar', { hidden: true });
   column = h('div.transcript-column');
-  scroller = h('div.transcript-scroll', { tabindex: '0', role: 'region', 'aria-label': 'Conversation' }, column);
+  scroller = h('div.transcript-scroll', { tabindex: '0', role: 'region', 'aria-label': 'Chat' }, column);
   jump = h('button.btn.jump', { type: 'button', inert: true }, icon('arrow-down', 14), 'Jump to latest');
   spoken = h('div.sr-only', { 'aria-live': 'polite' });
   $('transcript').append(trustBar, h('div.transcript-frame', scroller, jump), spoken);
@@ -791,12 +873,21 @@ export function installTranscript() {
     drawJump();
     focusComposer();
   });
+  // What is copied has to be there, also what lies between the two ends far off the screen.
+  document.addEventListener('copy', () => {
+    const marked = getSelection();
+    if (!shown || !marked.rangeCount || marked.isCollapsed) return;
+    const range = marked.getRangeAt(0);
+    for (const view of views) if (!view.filled && range.intersectsNode(view.el)) fill(view);
+  }, true);
   column.addEventListener('open-file', (ev) => openPath(ev.detail.path, ev.detail.reveal));
   // Opening something is reading: the page must not run away from it.
   column.addEventListener(
     'click',
     (ev) => {
       if (!(ev.target instanceof Element) || !ev.target.closest('[aria-expanded], .unfold, .diff-fold')) return;
+      const view = views.find((v) => v.el.contains(ev.target));
+      if (view && ev.target.closest('.unfold, .diff-fold, .disclosure')) view.kept = true;
       holdUntil = performance.now() + 250;
       setTimeout(() => {
         following = distance() <= 4;
@@ -814,6 +905,7 @@ export function installTranscript() {
   }).observe(column);
   new ResizeObserver(() => {
     if (following) toEnd();
+    buildNear();
     drawJump();
   }).observe(scroller);
 
@@ -823,7 +915,7 @@ export function installTranscript() {
     title: 'Copy the last reply',
     group: 'Chat',
     icon: 'copy',
-    when: () => state.view === 'chat' && !!shown && shown.messages.some((m) => m.role === 'assistant' && replyText(m)),
+    when: () => !!shown && shown.messages.some((m) => m.role === 'assistant' && replyText(m)),
     run: () => {
       const last = [...shown.messages].reverse().find((m) => m.role === 'assistant' && replyText(m));
       window.meccha.clipboardWrite(replyText(last));
@@ -844,11 +936,13 @@ export function installTranscript() {
   on('prefs', ({ key }) => {
     if (key === 'showThinking') show(shown);
   });
-  on('view', (view) => {
-    if (view === 'chat' && shown && following) toEnd();
-  });
   on('finished', ({ chatId, msg }) => {
-    if (!shown || shown.id !== chatId || state.view !== 'chat') return;
+    if (!shown || shown.id !== chatId) return;
+    if (msg.role === 'command') {
+      const said = plainText(commandText(msg)).slice(0, 1200);
+      spoken.textContent = `${msg.ok === false ? 'The command failed.' : 'The command is done.'} ${said}`;
+      return;
+    }
     const text = replyText(msg);
     spoken.textContent = msg.stopped ? 'The reply was stopped.' : text ? `Meccha replied: ${plainText(text).slice(0, 1200)}` : 'The reply failed.';
   });

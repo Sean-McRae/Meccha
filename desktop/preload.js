@@ -45,6 +45,10 @@ contextBridge.exposeInMainWorld('meccha', {
   openFile: call('files:open'),
   showItem: call('app:showItem'),
   gitInfo: call('git:info'),
+  draftEdit: call('draft:edit'),
+  draftDone: call('draft:done'),
+  onDraftSaved: on('draft:saved'),
+  terminalOpen: call('terminal:open'),
 
   // Saved state
   storeLoad: call('store:load'),
@@ -65,22 +69,29 @@ contextBridge.exposeInMainWorld('meccha', {
   // Sessions and trust
   sessionsList: (cwd) => ipcRenderer.invoke('sessions:list', { cwd }),
   sessionsShow: (id, cwd) => ipcRenderer.invoke('sessions:show', { id, cwd }),
+  folderTrusted: call('security:trusted'),
+  folderRevoke: (dir) => ipcRenderer.invoke('security:revoke', { dir }),
+  auditLog: call('security:audit'),
+  checkUp: call('checkup:run'),
   folderTrust: (cwd) => ipcRenderer.invoke('folder:trust', { cwd }),
 
-  // Terminal
-  termCreate: call('term:create'),
-  termWrite: (id, data) => ipcRenderer.invoke('term:write', { id, data }),
-  termResize: (id, cols, rows) => ipcRenderer.invoke('term:resize', { id, cols, rows }),
-  termKill: (id) => ipcRenderer.invoke('term:kill', { id }),
-  onTermData: on('term:data'),
-  onTermExit: on('term:exit'),
-
-  // Chat
-  chatSend: call('chat:send'),
-  chatAbort: (id) => ipcRenderer.invoke('chat:abort', { id }),
-  onChatEvent: on('chat:event'),
-  onChatStderr: on('chat:stderr'),
-  onChatDone: on('chat:done'),
+  // Chats: one live session each
+  liveOpen: call('live:open'),
+  liveAhead: call('live:ahead'),
+  liveSend: call('live:send'),
+  liveUnqueue: call('live:unqueue'),
+  liveInterrupt: call('live:interrupt'),
+  liveAnswer: call('live:answer'),
+  liveCommand: call('live:command'),
+  liveSet: call('live:set'),
+  liveGet: call('live:get'),
+  liveStopTask: call('live:stopTask'),
+  liveShowWindow: call('live:showWindow'),
+  liveClose: call('live:close'),
+  liveRefresh: call('live:refresh'),
+  onLiveEvent: on('live:event'),
+  onLiveStderr: on('live:stderr'),
+  onLiveClosed: on('live:closed'),
 
   // Updates
   updateCheck: call('update:check'),

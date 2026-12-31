@@ -64,17 +64,6 @@ export function activityOf(messages, { cwd = '' } = {}) {
 /** 'a file' / 'n files' */
 export const count = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-export function summaryOf({ files, commands, agents, sources }) {
-  return [
-    files.length && count(files.length, 'file'),
-    commands.length && count(commands.length, 'command'),
-    agents.length && count(agents.length, 'helper'),
-    sources.length && count(sources.length, 'source'),
-  ]
-    .filter(Boolean)
-    .join(' · ');
-}
-
 /** 800 → '0.8 s', 48200 → '48 s', 125000 → '2 min 5 s' */
 export function duration(ms) {
   if (!(ms >= 0)) return '';
@@ -561,4 +550,177 @@ export function sourcesOf(calls) {
   }
   for (const [key, p] of pages) if (!p.title && titles.has(key)) p.title = titles.get(key);
   return [...pages.values(), ...searches.values()].sort((a, b) => b.at - a.at);
+}
+
+// ── What a live session says of itself ───────────────────────────────────
+
+const USES_COMPUTER = /^(Computer(Use)?|Screen|Desktop)$/i;
+/** It hears what the computer plays, and touches no window. */
+const onlyListens = ({ input }) => /^(listen|hear)$/i.test((input || {}).action || '') || (/^wait$/i.test((input || {}).action || '') && typeof input.until === 'string');
+const lastReply = (chat) => [...((chat && chat.messages) || [])].reverse().find((m) => m.role === 'assistant') || null;
+const viewsIn = (msg) => ((msg && msg.blocks) || []).flatMap((b) => (b.type === 'tool' && Array.isArray(b.views) ? b.views.map((view) => ({ view, block: b })) : []));
+
+/** What Meccha saw last of the computer or a page: { view, live } or null. */
+export function screenOf(chat) {
+  const messages = (chat && chat.messages) || [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const views = viewsIn(messages[i]);
+    if (views.length) return { view: views[views.length - 1].view, live: !messages[i].done && i === messages.length - 1 };
+  }
+  return null;
+}
+
+/**
+ * What waits for the person, in all chats. Each session counts what waits
+ * anywhere (`live.needs`), its own questions too, so the counts are not added.
+ */
+export const needsCount = (chats) => Math.max(chats.reduce((n, c) => n + (c.asks || []).length, 0), ...chats.map((c) => Number((c.live || {}).needs) || 0));
+
+/** Meccha asks for the one mouse there is: an ask that the line above the message box holds. */
+export const isMouseAsk = (ask) => !!ask && ask.about === 'mouse';
+
+const WAITS = { pause: 'Waiting until you pause', window: 'Waiting: you are in this window', stop: 'Stopping' };
+
+/** What the line above the message box says of Meccha's work beside the person. */
+export function controlWords({ app = '', wait = '', ask = null } = {}) {
+  if (ask) return 'May Meccha use your mouse for a moment?';
+  return WAITS[wait] || `Working in ${app || 'another window'}`;
+}
+
+/** While the running reply works in a window of this computer: { app, what, wait, window }, else null. */
+export function controlOf(chat) {
+  const msg = lastReply(chat);
+  if (!msg || msg.done) return null;
+  const at = msg.blocks.findLastIndex((b) => b.type === 'tool' && ((USES_COMPUTER.test(b.name) && !onlyListens(b)) || (b.views || []).some((v) => v.source === 'computer')));
+  if (at < 0) return null;
+  // Three steps of something else, and the computer is the person's again.
+  if (msg.blocks[at].status !== 'running' && msg.blocks.slice(at + 1).filter((b) => b.type === 'tool').length > 2) return null;
+  const views = (msg.blocks[at].views || []).filter((v) => v.source === 'computer');
+  const last = views[views.length - 1];
+  const { app, what, wait, window } = last || {};
+  return { app: oneLine(app), what: oneLine(what), wait: msg.status === 'Stopping' ? 'stop' : WAITS[wait] ? wait : '', window: window || null };
+}
+
+/**
+ * What Meccha hears of this computer's sound just now: { names, what }, else
+ * null. The session names it; a step that listens says how far it is, in the
+ * words "Listening to Firefox · 0:12 · the last words".
+ */
+export function listeningOf(chat) {
+  const names = ((chat && chat.live && chat.live.listening) || []).map(oneLine).filter(Boolean);
+  const msg = lastReply(chat);
+  const step = msg && !msg.done && msg.blocks.findLast((b) => b.type === 'tool' && b.status === 'running' && (b.tail || []).some((line) => /^Listening to /.test(line)));
+  const [, said, what] = (step && /^Listening to (.+?) · (.*)$/.exec(oneLine(step.tail.findLast((line) => /^Listening to /.test(line))))) || [];
+  if (said && !names.includes(said)) names.push(said);
+  return names.length ? { names, what: what || '' } : null;
+}
+
+/** { share: 0..1, used, window } or null. */
+export function contextOf(live) {
+  const c = live && live.context;
+  if (!c || !(c.window > 0) || !(c.used >= 0)) return null;
+  return { used: c.used, window: c.window, share: Math.min(1, c.used / c.window) };
+}
+
+/** 950 → '950', 12400 → '12k', 1250000 → '1.3M' */
+export function tokens(n) {
+  if (!(n >= 1000)) return String(Math.round(n || 0));
+  if (n < 999500) return `${n < 9950 ? (n / 1000).toFixed(1).replace(/\.0$/, '') : Math.round(n / 1000)}k`;
+  return `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
+}
+
+const GOING = /^(running|started|starting|active)$/i;
+
+/** Commands that go on in the background: running ones first. */
+export function tasksOf(live) {
+  const tasks = ((live && live.tasks) || []).map((t) => {
+    const state = str(t.status) || 'running';
+    const exit = /(-?\d+)/.exec(state);
+    return {
+      id: str(t.id),
+      code: str(t.command),
+      title: oneLine(t.command) || 'Command',
+      status: GOING.test(state) ? 'running' : /stop|kill/i.test(state) ? 'stopped' : /fail|error/i.test(state) || (exit && +exit[1] !== 0) ? 'error' : 'ok',
+      tail: (Array.isArray(t.tail) ? t.tail : str(t.tail).split('\n')).filter((l) => typeof l === 'string'),
+    };
+  });
+  return tasks.sort((a, b) => (b.status === 'running') - (a.status === 'running'));
+}
+
+/** Helpers as the session knows them, with what the messages tell of those it no longer lists. */
+export function helpersOf(live, fromMessages) {
+  const now = ((live && live.agents) || []).map((a) => ({
+    id: str(a.id),
+    session: str(a.id),
+    title: oneLine(a.description) || oneLine(a.type) || 'Helper',
+    type: str(a.type),
+    model: str(a.model),
+    depth: a.parentId ? 1 : 0,
+    doing: oneLine(a.doing),
+    tokens: a.tokens || 0,
+    task: '',
+    report: str(a.summary),
+    status: a.running ? 'running' : a.ok === false ? 'error' : 'ok',
+    startedAt: a.startedAt || 0,
+    ms: a.durationMs || null,
+  }));
+  if (!now.length) return fromMessages;
+  const rest = [];
+  for (const old of fromMessages) {
+    const same = now.find((a) => !a.task && a.title === old.title);
+    if (!same) rest.push(old);
+    else {
+      same.task = old.task || ' ';
+      same.report = old.report || same.report;
+      if (old.status === 'error' || old.status === 'stopped') same.status = old.status;
+    }
+  }
+  for (const a of now) a.task = a.task.trim();
+  return [...now.sort((a, b) => (b.status === 'running') - (a.status === 'running')), ...rest];
+}
+
+const DONE = /^(met|done|passed|pass|complete|completed|verified|ok|true)$/i;
+const FAILED = /^(failed|fail|unmet|broken)$/i;
+
+/** Where a mission stands, for people: the machine has a word for each step. */
+export function phaseWords(phase, { blocked = false } = {}) {
+  const word = oneLine(phase).toLowerCase();
+  if (blocked || /wait|block|held|question/.test(word)) return 'Waiting for you';
+  if (/pause/.test(word)) return 'Paused';
+  if (/stop|cancel/.test(word)) return 'Stopped';
+  if (/^(done|complete|completed|finished|met)$/.test(word)) return 'Done';
+  if (/fail/.test(word)) return 'Not reached';
+  if (/verif|audit|check|review|test/.test(word)) return 'Checking';
+  if (/plan|understand|chart|spec|research|explore/.test(word)) return 'Planning';
+  return 'Working';
+}
+
+/** Where a mission may send without asking, and to whom: "To Anna in Mail". */
+export function sendWords({ place, recipient }) {
+  const where = oneLine(place);
+  const at = `${/[.:]/.test(where) ? 'on' : 'in'} ${where}`;
+  return oneLine(recipient) ? `To ${oneLine(recipient)} ${at}` : `Whatever it publishes ${at}`;
+}
+
+/** The mission in the panel's words, or null. */
+export function missionOf(live) {
+  const m = live && live.mission;
+  if (!m || !oneLine(m.goal)) return null;
+  const line = (v) => oneLine(typeof v === 'string' ? v : v && (v.text || v.description || v.title || v.criterion || v.question));
+  const criteria = (m.criteria || []).map((c) => {
+    const state = String((c && (c.state ?? c.status ?? c.met)) ?? '');
+    return { text: line(c), status: DONE.test(state) ? 'completed' : FAILED.test(state) ? 'stopped' : /progress|active|working|checking/i.test(state) ? 'in_progress' : 'pending' };
+  }).filter((c) => c.text);
+  const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(line).filter(Boolean);
+  const blockers = list(m.blockers);
+  const sends = (Array.isArray(m.sends) ? m.sends : []).filter((s) => s && oneLine(s.place)).map(sendWords);
+  return { goal: oneLine(m.goal), phase: phaseWords(m.phase || m.status), criteria, done: criteria.filter((c) => c.status === 'completed').length, next: list(m.next), blockers, sends };
+}
+
+/** The plan the session keeps itself, in the same shape as planOf. */
+export function livePlan(live) {
+  const todos = (live && live.todos) || [];
+  if (!todos.length) return null;
+  const steps = todos.map((t) => ({ text: oneLine(t.content || t.subject || t.text), active: oneLine(t.activeForm || t.active), status: STEP.has(t.status) ? t.status : 'pending' })).filter((t) => t.text);
+  return steps.length ? { steps, done: steps.filter((s) => s.status === 'completed').length, total: steps.length } : null;
 }

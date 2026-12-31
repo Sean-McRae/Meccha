@@ -1,0 +1,228 @@
+# A live session over a pipe
+
+`meccha live` is one whole interactive session without a terminal: everything
+the terminal can do, for a program that draws it itself (the desktop app). One
+process per open chat. Both ways one JSON object per line, UTF-8. Unknown
+types and fields are ignored, so either side may be newer. It takes the options
+of an interactive session (`--cwd`, `--resume ID`, `--model`, `--effort`,
+`--permission-mode`, `--allowed-tools`, `--add-dir`, `--name`). It ends when its
+input closes: it stops what runs, saves the session and leaves. When it cannot
+begin (no such folder or session) it says why on its error stream and leaves
+with code 1, without a `ready`. A session that got no message leaves no session
+file, so one may be opened only to ask for the commands. `meccha live --help`
+says "meccha live" in a program that can do this.
+
+`live` is an interactive session in every respect: hooks, missions, the away
+rules, kept browser sign-ins, Talk, steering, polish settings, the todo list.
+It never denies because "nobody can be asked": it asks.
+
+## To Meccha
+
+| Line | Meaning |
+| --- | --- |
+| `{"type":"user","id":"m1","text":"…","files":["C:\\a.png"],"when":"now"}` | A message. Nothing runs: a turn begins. A turn runs: `now` (default) steers it as typing in the terminal does; `next` waits for its end. |
+| `{"type":"unqueue","id":"m1"}` | Take back a message or command that waits. Answered by `queue`. |
+| `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. Without a running turn it ends listening to this computer, if that goes on. |
+| `{"type":"answer","id":"a1","choice":"allow"}` | The answer to an `ask`, see below. |
+| `{"type":"command","id":"c1","line":"/memory"}` | A slash command, `!shell command` or `#lesson`, as typed in the terminal. While a turn runs, one that only looks (`/status`, `/context`, `/tasks`, `/memory search …`, `/mission status`, `/help` and the like) is answered at once, beside it; one that changes something waits for the end of the turn, in the `queue`. |
+| `{"type":"dictate","id":"d1","do":"start"}` | The person wants to speak: the microphone opens, with the settings of `/voice`. `stop` finishes, `cancel` throws the words away. Answered by `dictation`. Send it only at the person's own act; nothing else opens the microphone. |
+| `{"type":"set","mode":"acceptEdits","model":"…","effort":"high"}` | Change what is given. `null` for `model` or `effort` is the default again. Answered by `state`. Counts at once, also in a turn. |
+| `{"type":"get","id":"g1","what":"commands"}` | `commands`, `state`, `models`, `agent` (with `agent_id`: that helper's own transcript). Answered by `{"type":"got","id":"g1","what":"…","value":…}`, or `error` in place of `value`. |
+| `{"type":"stop","task_id":"…"}` | Stop one background command or helper. |
+| `{"type":"show_window","id":"g2","window":7}` | The person wants to see the window a `view` named. Answered by `got` with that id, `value` true or an `error`. |
+| `{"type":"typing"}` | The person begins to write: once, as the empty message box gets its first content (a letter, a paste, a file, a draft that comes back, a suggestion), and again only after the box was empty or a message was sent. It says nothing of the content. It may come before `ready`, and while a turn runs. A server of their own then reads what the next request begins with. Nothing answers it. |
+| `{"type":"presence","focused":true}` | The window has, or lost, the focus: for the away rules. Any message, command, answer or change says as well that somebody is there. |
+
+## From Meccha
+
+Every event of `--output-format stream-json` with partial messages (README,
+"Headless"), where `result` ends a turn and not the process, and counts what that
+turn used; one that was stopped is no error. And:
+
+| Line | Meaning |
+| --- | --- |
+| `{"type":"ready","protocol":1,"version":"…","session_id":"…"}` | First line. |
+| `{"type":"turn","id":"m1"}` | The turn for that message or command began (`id` null: Meccha began it itself, `why` says for what). Exactly one `result` ends it, with the `subtype` `interrupted` when it was stopped, or `not_sent` when the message never reached the model (a `draft` gives it back). |
+| `{"type":"steered","id":"m1"}` | The running turn took that message in. |
+| `{"type":"queue","ids":["m2"]}` | Messages and commands that wait. After an `interrupt` the messages stay until the person writes again. |
+| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `model`, `effort`, `context` `{used, window}`, `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers, and `sends`: what it may send without asking, as `[{"place":"Mail","recipient":"Anna"}]`, `recipient` `""` for nobody in particular) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `needs`, `title`, `trust`, `listening`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
+| `{"type":"ask", …}` | Needs the person. The turn waits. |
+| `{"type":"ask_closed","id":"a1","why":"answered\|away\|stopped"}` | No longer needed. |
+| `{"type":"output","id":"c1","markdown":"…","data":{…},"done":false}` | What a command says, see below. |
+| `{"type":"progress","tool_use_id":"…","tail":["…"]}` | Last lines of a running command, or what a running `LookUp` is at (each search and each page it opens, the newest last); with `id` in place of `tool_use_id` for the person's own `!command`, at most 5 a second. |
+| `{"type":"reading","read":12000,"of":15600}` | The model has said nothing yet to what it was sent. `read` of `of` tokens are read; both null where the server does not tell. Comes once with null as a turn's first request goes out, then as often as the server tells, also between the steps. Over with the first word, thought or call; `read` equal to `of` means that it is read and the model thinks. |
+| `{"type":"agent","id":"…","parent_id":"…","kind":"start\|activity\|end", …}` | Helpers: type, description, model, what it does now, tokens, summary, duration. |
+| `{"type":"view","source":"computer\|browser","tool_use_id":"…","path":"…","width":0,"height":0,"pointer":[x,y],"click":{"x":0,"y":0},"what":"Click “Save”","app":"Mail","window":7,"wait":null}` | What Meccha sees of the screen or page, as a picture file of the session, with where it acts, in pixels of the picture. An act without a new picture has `path` null. `click` is there when it pressed a button at `pointer`. `app` and `window` are where it works; `window` is only handed back, in `show_window`. `wait` while it waits for the person: `pause`, until they pause, or `window`, until they have left this window. What is not known is null. |
+| `{"type":"dictation","id":"d1","event":{…}}` | What is heard, see below. |
+| `{"type":"draft","text":"…"}` | Put this in the message box (a rewound prompt). |
+
+### `ask`
+
+```json
+{"type":"ask","id":"a1","kind":"permission","agent":null,"tool":"Bash","tool_use_id":"…",
+ "input":{"command":"git push origin main"},"title":"Run a command",
+ "warnings":["Pushes to a remote repository"],"said":"Publish the fix","reason":"…",
+ "always":"Yes, and don't ask again for this exact command"}
+```
+
+- `permission`: `choice` is `allow`, `always` (only when `always` is not null) or
+  `deny`, each with an optional `note`; `stop` denies and ends the turn. The words
+  are those of the terminal's dialog, from the same code.
+- `parts` `[{"warning":0,"text":"git push origin main"}]`: the parts of the command,
+  script or message a warning speaks of, by its place in `warnings`, letter for
+  letter as they stand in `input`; a warning may have several. A warning about the
+  whole has none, and without any `parts` is absent. Keep them in sight where a
+  long command is cut.
+- In `input` of a `Browser` call `@page` says what the page is known for, in that
+  of a `Computer` call `@desk`. Each of these is absent when it is not known:
+  - `of` `{"4":"Request 39"}`: what a control stands with, by the control's key,
+    only where other things there have the same name;
+  - `steps` `[{"at":2,"key":"4","acts":["…"]}]`, only for a batch: the steps that do
+    something that is asked about, `at` counted from 0 within the batch. One step may
+    stand there twice. `key` is how the step points at the thing (`4`, `Delete April`,
+    `380, 220`), and is absent where it points at nothing (a key press, a script). A
+    `key` that `names` does not have is a thing whose name is not known yet, because
+    an earlier step will have changed the page: claim none;
+  - `sends[].what`: the text that is sent, with its line breaks, up to 100,000
+    characters, and `cut` true where there is more. It is not all that may go out:
+    attached files, pictures and what is written in another frame than the button's
+    are not in it.
+- A `permission` with `tool` `GoalUpdate` is a mission's question at its start
+  whether it may send without asking each time. `warnings` name every place and
+  who gets it there; `always` is null, and `deny` ("No, ask me each time") lets
+  the work go on. `/mission sending off` takes a yes back, at
+  once also while a turn runs; so does `/mission commands off` for commands.
+- `plan`: the same with the plan as `text` (`ExitPlanMode`).
+- Both also carry `agent_id` (the helper that asks), and `allow` and `deny`, the
+  words of those two answers. In `input` characters that would not be seen are
+  written out (`⟨U+202E⟩`).
+- `about` `mouse` on a `permission`: Meccha asks for the one mouse and keyboard
+  they share, for this one act: `app` is the program it is for (may be empty),
+  `reason` the act in words. The answers are `allow` and `deny` ("Not now"). A
+  call with a `warning` has no `about`: it is to be read whole.
+- `question`: `questions` `[{header, question, options:[{label, description}], multi}]`;
+  the answer is `{"answers":[{"labels":["…"],"other":"…"}]}`, or `choice` `deny`
+  (closed without an answer) or `stop`. `other` false: there is no answer of one's
+  own; `secret` true: what is typed is a key and is not shown.
+- `about` `polish` on a `question`: a clearer wording of a message, before it is
+  sent (`/polish preview`): `polished` and, as it was typed, `original`. Its three
+  options send it, give it back as a `draft` to edit, or send what was typed. After
+  a `draft` the next message goes out as it is. Closed, the message comes back.
+- What a command lets one choose is a `question` too, with what stands above the
+  list as `text`. An option has `current` true when it is the one in use, and
+  `input` `{placeholder, secret}` when it takes a text (`other`).
+- An option with `closes` true only leaves things as they are ("Leave it", "Open
+  without it", "Never mind"): closing the ask (`deny`) comes to the same, so a
+  window needs one way out, not two. A question of the model never has one.
+- `text` on any `ask` is Markdown: a plan as it was written, everything else so
+  that it shows what is there.
+- `input`: something is to be typed, by `prompt`: a key a command needs, or a line
+  a program waits for: one that the Terminal tool hands over (`tool` `Terminal`,
+  its screen as `text`), or a command of the person's own after `!` (`tool` null,
+  the end of its output as `text`). The answer is `{"type":"answer","id":"…","text":"…"}`; for a
+  program also `"keys":["ctrl+c"]` instead, named as the Terminal tool names them.
+  `choice` `deny` closes it with nothing typed, `stop` ends the turn as well; a
+  command after `!` ends with both. The program may ask again with an `ask` of its
+  own, and when it goes on by itself the open one closes (`ask_closed`, `stopped`).
+- `secret` true on an `input`: show dots. It is true when the program names a
+  password or does not show what is typed, and also when that cannot be told (on
+  Windows, any program that reads key by key, as Git Bash does). What is typed goes to the program or into
+  the settings and nowhere else: it is in no event, session file, log, error
+  message or request to the model. A line that is no JSON is never quoted back.
+- An answer to an unknown or closed id changes nothing. Only an `answer` line
+  answers: never a message, never a timeout that means yes.
+
+### `dictation`
+
+One at a time in a session, also while a turn runs. The words go to nobody: put them
+into the message box. `event` is what `meccha voice --json` prints:
+
+| `event` | Meaning |
+| --- | --- |
+| `state`: `state` | `preparing`, `listening` and `speech` (the microphone is open), `finishing` (it is closed, the last words are worked out) |
+| `text`: `settled`, `changing`, `text` | Everything heard so far. `changing` may still be another word |
+| `levels`: `levels` | How loud it was, 0 to 1, one for every 20 ms since the last one; 20 lines a second. None when the waveform is off |
+| `notice`: `kind`, `message` | Something about the microphone (`Silent`, `TooQuiet`, `Clipping`, `MicrophoneChanged`, `SoundLost`), or `Silence`: it stops after a minute in which nobody speaks. `kind` null: that is over |
+| `final`: `text`, `doubts`, `send` | The end. `doubts` `[[from, to]]` are words it was unsure of, counted as in JavaScript. `send` true: the person wants it sent at once; leave it when a command stands in the box |
+| `cancelled`: `text` | The end; `text` is what was heard, to bring back |
+| `needs_model`: `offer` | The end: the speech model is missing. The command `/voice` asks for it; while it loads there are `progress` events (`done`, `total`), with `id` null |
+| `error`: `kind`, `message`, `fix`, `text` | The end; `text` is what was heard before. `busy`: one is running already |
+
+The microphone closes with `stop`, `cancel` and the end of the session.
+
+### `output`
+
+```json
+{"type":"output","id":"c1","markdown":"## Memory\n\nKept on this machine.\n\n","done":false}
+{"type":"output","id":"c1","markdown":"","data":{"kind":"memory","items":[…]},"done":false}
+{"type":"output","id":"c1","markdown":"","done":true,"ok":true}
+```
+
+- A command sends several lines. Their `markdown`, joined in the order they come,
+  is its result: headings, sentences, lists, tables, and code or what a program
+  printed in fences, for a proportional font. No colours, nothing drawn or padded,
+  no keys of the terminal.
+- The last line has `done` true and `ok`, false when the command failed. A command
+  that starts a turn (`/review`, a skill) ends with its own line all the same.
+- `data` comes at most once: the facts behind the text, by `kind`, for a program
+  that lays them out itself. A command with nothing to show sends none, and says so
+  in `markdown`.
+- `actions` in `data`, `[{"label":"Forget","line":"/memory forget 1a2b3c"}]`, stand
+  beside the row they are about: what the terminal does there by a key. Send `line`
+  as a `command`. A field that ends in a space (`change`, `answer`, `reply`, `ask`)
+  is the beginning of a line that the typed text ends.
+- An id in such a line belongs to the thing as it was: when that has changed, the
+  command fails and changes nothing.
+
+| `kind` | From | Facts |
+| --- | --- | --- |
+| `help` | `/help`, `/help all`, `/help NAME` | `commands` as `get` gives them; for one, only that, and its `other_names` |
+| `models` | `/model` | `current`, `models` |
+| `permissions` | `/permissions` | `mode`, `modes`, `rules`, `approved_most` |
+| `config` | `/config [word]` | `settings`: name, section, value, `from`, about |
+| `provider` | `/provider now` | protocol, endpoint, model and the rest of it, never a key; `from` |
+| `memory` | `/memory` | `items`: id, section, text, about, path, `change` |
+| `memory_index`, `memory_open` | `/memory index`, `/memory open` | `parts`, as they load; `questions`, `dead_ends`, `decisions`, `claims`, `conflicts`, how many `proposals` wait |
+| `memory_search`, `memory_credit` | `/memory search WORDS`, `/memory credit` | `words`, `found`; `entries` |
+| `memory_inbox` | `/memory inbox` | `proposals` of helpers. None is kept by itself: only when the person says so (`/memory accept ID` or `all`; `/memory leave ID` sets one aside), or the agent, which names each one it takes. `/memory consolidate` begins a turn for that |
+| `skill_proposal` | `/evolve` | `name`, `path` |
+| `rules` | `/rules` | `rules`: number, text |
+| `mcp`, `hooks`, `skills`, `agents` | the command of that name | `servers` with their `tool_names`; `hooks`, and as a `list`: event, matcher, what runs and `from` which file; `skills`; `agents` |
+| `plugins` | `/plugins [search …]` | `title`, `plugins`: name, fact, about |
+| `status`, `context`, `usage` | `/status`, `/context`, `/cost` | session, model, server, mode, folder; `used`, `window` and its parts; tokens |
+| `doctor` | `/doctor` | `checks`: name, said, ok; `warnings` |
+| `tasks`, `todos` | `/tasks`, `/todos` | `background`, `tasks`; `todos` |
+| `subagents`, `subagent` | `/subagents [id]` | `subagents`; the one |
+| `mission`, `missions` | `/mission status`, `/mission` with only background ones | goal, status, phase, criteria with their proof, next, blockers, decisions, questions, held, charter, `sends` as in `state`; `missions` |
+| `decisions`, `held` | `/mission decisions`, `/mission held` | `decisions`; `held` |
+| `mission_settings` | `/mission config` | how long questions wait, how many advisers, their models |
+| `org`, `journal` | `/org`, `/org journal` | `org`, `tasks`, `lines`; `path`, `text` |
+| `inbox` | `/inbox`, `/inbox history` | `items` of every mission, `missions`; with `history` also `threads`, `agents`, `unverified` |
+| `thread`, `talk` | `/inbox t7`, `/inbox who` | `messages`, `open`, `reply`; `people` |
+| `catchup`, `digest` | `/catchup`, `/digest` | `changed`, `timeline`; `needs_you`, `review`, `at_risk` |
+| `rewind`, `checkpoints` | `/rewind`, `/checkpoints` | `points`: id, prompt, time, changes, files; `prompts` |
+| `restored` | `/undo`, `/rewind …` | `files`: path, state |
+| `diff` | `/diff …` | `files`: path, state, lines `added` and `removed`; the diffs are in the text |
+| `sessions`, `resumed` | `/sessions`, `/resume`; `/resume ID` | `sessions`; `session_id`, `title`, `messages`, `path` |
+| `security`, `secrets`, `audit` | `/security …` | `facts`, `sources`, `hosts`, `restricted`; names only; `events`, `intact` |
+| `browser`, `notify`, `polish`, `appearance`, `voice`, `swarm` | the command of that name (`/voice settings`) | the settings and what else they can be |
+| `name`, `compact` | `/rename …`; `/compact` | `title`; `messages` that were summed up, `used`, `window` |
+| `transcript`, `export` | the command of that name | `title`, how many `messages`, `path` |
+| `copy`, `plain` | `/copy …`, `/polish plain` | `text`, and the code `blocks` of the answer; `text` |
+| `workflow` | `/workflow` | `steps`: command, about, `line` |
+| `shell` | `!command` | `command`, `exit_code`, `saved` |
+
+Lines that stand for what a page or a picker does, beside those `/help all` lists:
+
+- `/permissions allow RULE`, `/permissions remove RULE`, `/permissions MODE`
+- `/config set SETTING VALUE`
+- `/config set browser-sign-ins keep-none` for always, `/browser private` for this
+  session
+- `/memory read|forget|move ID`, `/memory change ID WORDS`, `/memory undo`,
+  `/memory accept|leave ID` (or `all`)
+- `/rewind POINT all|conversation|code|diff` (without the last word it asks)
+- `/inbox settle ID ANSWER`, or `approve`, `always`, `deny`, `resume`: anything
+  that waits, in this session, another one or a background mission. A yes to a
+  held action does not carry it out: it begins a turn, in which the agent looks
+  again and does it if it still is what was approved, or asks anew
+- `/voice set microphone|language|send|waveform VALUE`

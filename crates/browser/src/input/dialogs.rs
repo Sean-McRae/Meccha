@@ -2,10 +2,13 @@
 //! handler, replacing browser-use's auto-accepting PopupsWatchdog, and the
 //! `dialog_mode` / `resolve_dialog` state.
 //!
-//! `auto` (the default) reproduces the watchdog byte for byte: alert,
-//! confirm and beforeunload accepted, prompt dismissed. `manual` leaves the
-//! dialog open and records it as `pending_dialog` for GET /state and
-//! `resolve_dialog`.
+//! A dialog that asks something (confirm, prompt, leaving a page with
+//! unsaved work) is the agent's to answer: it stays open, stands in GET
+//! /state as `pending_dialog` until `resolve_dialog`, and the action that
+//! brought it up ends there. `auto` (the default) closes an alert, which asks
+//! nothing, and tells what it said; `manual` leaves that open too. `accept`
+//! is the agent's answer in advance: everything is answered OK (a prompt is
+//! dismissed) until it says otherwise.
 //!
 //! The hard-won rule: a CDP event handler must never block on its own
 //! command's response. In the contract the handler ran inline on the websocket read
@@ -21,7 +24,7 @@
 //! no per-target attach hook is needed and new tabs cannot revert it.
 
 use super::super::daemon_state::DaemonState;
-use super::super::pyfmt::{py_json, py_repr_str, truthy};
+use super::super::pyfmt::{py_json, py_repr_str};
 use super::super::session::BrowserInstance;
 use super::super::traits::{ActionCtx, ActionError, ActionResult};
 use super::targeting::cdp_error;
@@ -31,7 +34,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
-/// Dialog types `auto` mode accepts.
+/// Dialog types `accept` mode accepts.
 pub const DIALOG_AUTO_ACCEPT: &[&str] = &["alert", "confirm", "beforeunload"];
 
 /// The bound on the handler's wait for Chrome's ack.
@@ -40,8 +43,8 @@ pub const DIALOG_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 struct Inner {
     owner: Weak<BrowserInstance>,
     mode: String,
-    /// `{type, message, session_id}`.
-    pending: Option<Value>,
+    /// Open and not answered yet, each `{type, message, session_id}`.
+    open: Vec<Value>,
     last: Option<Value>,
     /// Dialogs answered without anyone asked, until [`take_answered`].
     answered: Vec<Value>,
@@ -55,7 +58,7 @@ impl Default for Inner {
         Inner {
             owner: Weak::new(),
             mode: "auto".into(),
-            pending: None,
+            open: Vec::new(),
             last: None,
             answered: Vec::new(),
             closed_popup_messages: Vec::new(),
@@ -67,7 +70,7 @@ impl Default for Inner {
 /// Per-session dialog state, in [`DaemonState::ext`]; reset when the
 /// browser instance changes (the contract keeps it on the session object).
 #[derive(Default)]
-pub struct DialogState(Mutex<Inner>);
+pub struct DialogState(Mutex<Inner>, tokio::sync::Notify);
 
 impl DialogState {
     fn with<T>(&self, inst: &Arc<BrowserInstance>, f: impl FnOnce(&mut Inner) -> T) -> T {
@@ -104,9 +107,55 @@ pub fn dialog_mode_of(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Strin
     dialogs(state).with(inst, |d| d.mode.clone())
 }
 
-/// `session._meccha_pending_dialog` (GET /state's `pending_dialog`).
+/// The tab a session belongs to, its own or that of a frame in it.
+fn tab_of(inst: &BrowserInstance, session: &str) -> Option<String> {
+    let mut at = inst.registry().by_session(session)?;
+    for _ in 0..6 {
+        if at.is_page() {
+            return Some(at.target_id);
+        }
+        at = inst.registry().by_session(at.parent_session_id.as_deref()?)?;
+    }
+    None
+}
+
+/// The open dialogs with the tab each is on; one whose tab is gone is gone.
+fn open_dialogs(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Vec<(String, Value)> {
+    let all = dialogs(state).with(inst, |d| d.open.clone());
+    all.into_iter().filter_map(|d| Some((tab_of(inst, d.get("session_id")?.as_str()?)?, d))).collect()
+}
+
+/// The dialog that waits for an answer on the tab being worked in (GET
+/// /state's `pending_dialog`).
 pub fn pending_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Option<Value> {
-    dialogs(state).with(inst, |d| d.pending.clone())
+    pending_on(state, inst, &inst.focused_target()?)
+}
+
+/// The dialog that waits for an answer on the tab `here`.
+pub fn pending_on(state: &DaemonState, inst: &Arc<BrowserInstance>, here: &str) -> Option<Value> {
+    open_dialogs(state, inst).into_iter().rev().find(|(tab, _)| tab == here).map(|(_, d)| d)
+}
+
+/// Why nothing can be done on this tab now, when a dialog blocks it.
+pub fn blocked_by(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Option<String> {
+    let d = pending_dialog(state, inst)?;
+    let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    Some(format!("a dialog is open and blocks the page ({}: {:?}). Nothing done; answer it first: resolve_dialog{{accept,text?}}", text("type"), text("message")))
+}
+
+/// Until a dialog waits for an answer on the tab being worked in, and what
+/// brought it up has had a moment to end.
+pub async fn asked(state: &DaemonState, inst: &Arc<BrowserInstance>) {
+    let ds = dialogs(state);
+    loop {
+        let opened = ds.1.notified();
+        tokio::pin!(opened);
+        opened.as_mut().enable();
+        if pending_dialog(state, inst).is_some() {
+            return tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        opened.await;
+    }
 }
 
 /// `session._meccha_last_dialog` (GET /state's `last_dialog`).
@@ -114,16 +163,11 @@ pub fn last_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Option<V
     dialogs(state).with(inst, |d| d.last.clone())
 }
 
-/// `session._meccha_pending_dialog = None` (the control package `act()`'s stale-dialog clear
-/// after a navigation).
-pub fn clear_pending_dialog(state: &DaemonState, inst: &Arc<BrowserInstance>) {
-    dialogs(state).with(inst, |d| d.pending = None);
-}
-
 /// `stop_loading`'s bookkeeping after it dismissed a dialog.
 pub fn note_dismissed_by_stop_loading(state: &DaemonState, inst: &Arc<BrowserInstance>) {
+    let was = pending_dialog(state, inst);
     dialogs(state).with(inst, |d| {
-        d.pending = None;
+        d.open.retain(|o| Some(o) != was.as_ref());
         d.last = Some(json!({"type": "unknown", "resolved": "dismiss (via stop_loading)"}));
     });
 }
@@ -133,8 +177,9 @@ pub fn closed_popup_messages(state: &DaemonState, inst: &Arc<BrowserInstance>) -
     dialogs(state).with(inst, |d| d.closed_popup_messages.clone())
 }
 
-/// The dialogs `auto` mode has answered since this was last asked, each
-/// `{type, message, resolved}`: whoever acts on the page is owed them.
+/// The dialogs that were closed without `resolve_dialog` since this was last
+/// asked, each `{type, message, resolved}`: whoever acts on the page is owed
+/// them.
 pub fn take_answered(state: &DaemonState, inst: &Arc<BrowserInstance>) -> Vec<Value> {
     dialogs(state).with(inst, |d| std::mem::take(&mut d.answered))
 }
@@ -153,20 +198,27 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
         Some(other) => super::super::pyfmt::py_str(other),
         None => String::new(),
     };
-    let manual = state.with_owner(inst, |d| {
+    let waits = state.with_owner(inst, |d| {
         if !message.is_empty() {
             d.closed_popup_messages.push(format!("[{dialog_type}] {message}"));
         }
-        if d.mode == "manual" {
-            d.pending = Some(json!({"type": dialog_type, "message": message, "session_id": session_id}));
-            true
-        } else {
-            false
+        let waits = match d.mode.as_str() {
+            // What nobody was asked about is still the agent's to answer.
+            "accept" => dialog_type == "confirm" && !super::press::may_answer(inst.cdp(), &message),
+            "manual" => true,
+            _ => dialog_type != "alert",
+        };
+        if waits {
+            // A page shows one at a time.
+            d.open.retain(|o| o.get("session_id").and_then(Value::as_str) != session_id.as_deref());
+            d.open.push(json!({"type": dialog_type, "message": message, "session_id": session_id}));
         }
+        waits
     });
-    let Some(manual) = manual else { return };
-    if manual {
-        return;
+    match waits {
+        None => return,
+        Some(true) => return state.1.notify_waiters(),
+        Some(false) => {}
     }
     let should_accept = DIALOG_AUTO_ACCEPT.contains(&dialog_type.as_str());
     let answered = json!({
@@ -192,6 +244,21 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
     state.with_owner(inst, |d| d.last = Some(answered));
 }
 
+/// One that waited is closed, and not by `resolve_dialog`, which takes it off
+/// the list first: somebody answered it in the window, or its page went.
+fn on_closed(state: &DialogState, inst: &Arc<BrowserInstance>, params: &Value, session_id: Option<&str>) {
+    state.with_owner(inst, |d| {
+        let Some(at) = d.open.iter().position(|o| o.get("session_id").and_then(Value::as_str) == session_id) else { return };
+        let was = d.open.remove(at);
+        let accepted = params.get("result").and_then(Value::as_bool).unwrap_or(false);
+        let closed = json!({"type": was["type"], "message": was["message"], "resolved": if accepted { "accept" } else { "dismiss" }});
+        if d.answered.len() < ANSWERED_KEPT {
+            d.answered.push(closed.clone());
+        }
+        d.last = Some(closed);
+    });
+}
+
 /// (re)install the
 /// handler for `inst`. Mode, pending and last dialog keep their values for
 /// the same instance (the contract sets them only when absent); a new instance
@@ -199,13 +266,17 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
 pub fn install_dialog_handler(state: &DaemonState, inst: &Arc<BrowserInstance>) {
     let ds = dialogs(state);
     // Subscribe before returning so no dialog opened after this call is missed.
-    let mut events = inst.cdp().subscribe(EventFilter::method("Page.javascriptDialogOpening"));
+    let mut events = inst.cdp().subscribe(EventFilter::methods(["Page.javascriptDialogOpening", "Page.javascriptDialogClosed"]));
     let task_state = ds.clone();
     let weak = Arc::downgrade(inst);
     let task = tokio::spawn(async move {
         while let Some(ev) = events.recv().await {
             let Some(inst) = weak.upgrade() else { break };
-            on_dialog(&task_state, &inst, &ev.params, ev.session_id.clone()).await;
+            if ev.method == "Page.javascriptDialogClosed" {
+                on_closed(&task_state, &inst, &ev.params, ev.session_id.as_deref());
+            } else {
+                on_dialog(&task_state, &inst, &ev.params, ev.session_id.clone()).await;
+            }
         }
     });
     ds.with(inst, |d| {
@@ -227,12 +298,12 @@ pub fn reassert_dialog_handler(state: &DaemonState, inst: &Arc<BrowserInstance>)
     }
 }
 
-/// `auto` | `manual` (case-insensitive).
+/// `auto` | `manual` | `accept` (case-insensitive).
 pub fn dialog_mode(ctx: &ActionCtx, mode: &str) -> Result<ActionResult, ActionError> {
     let mode = mode.to_lowercase();
-    if mode != "auto" && mode != "manual" {
+    if !matches!(mode.as_str(), "auto" | "manual" | "accept") {
         return Err(ActionError::value(format!(
-            "mode must be \"auto\" or \"manual\", got {}",
+            "mode must be \"auto\", \"manual\" or \"accept\", got {}",
             py_repr_str(&mode)
         )));
     }
@@ -244,12 +315,12 @@ pub fn dialog_mode(ctx: &ActionCtx, mode: &str) -> Result<ActionResult, ActionEr
 /// session it opened on (`promptText` only when `text` is given).
 pub async fn resolve_dialog(ctx: &ActionCtx, accept: bool, text: Option<&str>) -> Result<ActionResult, ActionError> {
     let ds = dialogs(&ctx.state);
-    let pending = ds.with(&ctx.instance, |d| d.pending.clone());
-    let Some(pending) = pending.filter(truthy) else {
-        return Err(ActionError::value(
-            "no dialog is currently pending (dialog_mode must be \"manual\" and a dialog actually open -- check GET /state.pending_dialog)",
-        ));
+    let Some(pending) = pending_dialog(&ctx.state, &ctx.instance) else {
+        let elsewhere = open_dialogs(&ctx.state, &ctx.instance).pop();
+        let elsewhere = elsewhere.map(|(tab, _)| format!("; one is open on tab {}: switch there first", super::super::session::tab_id(&tab)));
+        return Err(ActionError::value(format!("no dialog is open on this tab{}", elsewhere.unwrap_or_default())));
     };
+    ds.with(&ctx.instance, |d| d.open.retain(|o| *o != pending));
     let mut params = json!({"accept": accept});
     if let Some(t) = text {
         params["promptText"] = json!(t);
@@ -274,9 +345,6 @@ pub async fn resolve_dialog(ctx: &ActionCtx, accept: bool, text: Option<&str>) -
     if let Some(t) = text {
         resolved["text"] = json!(t);
     }
-    ds.with(&ctx.instance, |d| {
-        d.last = Some(resolved.clone());
-        d.pending = None;
-    });
+    ds.with(&ctx.instance, |d| d.last = Some(resolved.clone()));
     Ok(ActionResult::content(py_json(&resolved)))
 }

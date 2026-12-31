@@ -1,0 +1,315 @@
+//! How the session stands: told on every change, at most five times a
+//! second, and changed from outside by `set` and `stop`.
+
+use super::{closed, lock};
+use crate::agent::Agent;
+use crate::attention::Kind;
+use crate::config::PermissionMode;
+use crate::models::Effort;
+use crate::tools::ToolContext;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// What is known of the agent, which is busy most of the time.
+#[derive(Clone)]
+pub(super) struct Seen {
+    pub(super) ctx: ToolContext,
+    pub(super) model: String,
+    pub(super) used: usize,
+    pub(super) messages: usize,
+    pub(super) session: Option<crate::sessions::SessionStore>,
+    pub(super) system_prompt: String,
+    pub(super) allowed_tools: Option<Vec<String>>,
+    pub(super) disallowed_tools: Vec<String>,
+    window: usize,
+    title: Option<String>,
+    trust: &'static str,
+}
+
+static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+
+/// A state is due although nothing may have changed.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+const APART: Duration = Duration::from_millis(200);
+/// Lines of a background command in the state.
+const TAIL: usize = 5;
+
+/// Look at the agent: its session, its model, how full its context is.
+pub(crate) fn watch(agent: &Agent) {
+    if agent.depth > 0 {
+        return;
+    }
+    super::set_session(&agent.session_id);
+    let before = lock(&SEEN).as_ref().filter(|seen| super::turn_open() && seen.ctx.session_id == agent.session_id).map(|seen| seen.trust);
+    let trust = before.unwrap_or_else(|| {
+        let restricted = crate::security::trust::state(&agent.runtime.config_dir, &agent.runtime.cwd).restricted();
+        if restricted { "restricted" } else { "trusted" }
+    });
+    let seen = Seen {
+        // A sender kept here would keep a turn's renderer waiting.
+        ctx: ToolContext { event_tx: None, ..agent.tool_context() },
+        model: agent.model.clone(),
+        used: agent.estimate_request_tokens(),
+        messages: agent.messages.len(),
+        session: agent.session.clone(),
+        system_prompt: agent.system_prompt.clone(),
+        allowed_tools: agent.allowed_tools.clone(),
+        disallowed_tools: agent.disallowed_tools.clone(),
+        window: agent.window(),
+        title: agent.session_meta().and_then(|meta| meta.title.clone()),
+        trust,
+    };
+    *lock(&SEEN) = Some(seen);
+}
+
+pub(super) fn seen() -> Option<Seen> {
+    lock(&SEEN).clone()
+}
+
+/// How many things wait for the person anywhere: what this session asks, and
+/// what its mission and the others left for them. That is read from disk, so
+/// once a second at most.
+fn needs() -> usize {
+    static LEFT: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    let mut left = lock(&LEFT);
+    if left.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1)) {
+        // The dialogs of this session are its open questions.
+        let items = crate::attention::needs_you().into_iter().filter(|item| item.kind != Kind::Permission);
+        *left = Some((Instant::now(), items.map(|item| item.detail).collect()));
+    }
+    let left = left.as_ref().map_or(&[][..], |(_, items)| items);
+    super::asks::count() + left.iter().filter(|text| !super::asks::asks(text)).count()
+}
+
+fn ask() {
+    ASKED.store(true, Ordering::SeqCst);
+}
+
+/// Tell every change from now on.
+pub(super) fn start() {
+    std::thread::spawn(|| {
+        let mut last = String::new();
+        while !closed() {
+            let asked = ASKED.swap(false, Ordering::SeqCst);
+            if let Some(state) = now() {
+                let text = state.to_string();
+                if asked || text != last {
+                    super::emit(state);
+                    last = text;
+                }
+            }
+            std::thread::sleep(APART);
+        }
+    });
+}
+
+/// The end of what a background command has printed.
+fn tail(path: &std::path::Path) -> Vec<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(4096)))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let text = meccha_sys::term::decode(&read().unwrap_or_default());
+    let lines: Vec<String> = text.lines().map(|line| crate::render::sanitize(line).trim_end().to_string()).filter(|line| !line.is_empty()).collect();
+    lines[lines.len().saturating_sub(TAIL)..].to_vec()
+}
+
+fn now() -> Option<Value> {
+    let seen = seen()?;
+    let (state, permissions) = (&seen.ctx.state, &seen.ctx.permissions);
+    let effort = seen.ctx.runtime.provider.models.resolve(&seen.model).profile.effort.default;
+    let modes: Vec<String> = crate::interactive::modes_here(permissions).iter().map(|(mode, _)| mode.to_string()).collect();
+    let mut background: Vec<crate::tools::BackgroundTask> = lock(&state.background).values().cloned().collect();
+    background.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+    let tasks: Vec<Value> = background
+        .iter()
+        .map(|task| json!({"id": task.id, "command": task.command, "description": task.description, "status": lock(&task.status).clone(), "started_at": task.started_at, "tail": tail(&task.output_path)}))
+        .collect();
+    let agents: Vec<Value> = lock(&state.subagents)
+        .iter()
+        .map(|a| json!({"id": a.id, "parent_id": a.parent_id, "agent_type": a.agent_type, "description": a.description, "model": a.model, "status": a.status, "started_at": a.started_at, "tool_calls": a.tool_calls}))
+        .collect();
+    let mission = lock(&state.mission).as_ref().map(|m| {
+        let criteria: Vec<Value> = m.criteria.iter().map(|c| json!({"id": c.id, "text": c.text, "status": c.status})).collect();
+        let sends = crate::mission::grants::sends_facts(m, &seen.ctx.session_dir);
+        json!({"goal": m.goal, "criteria": criteria, "phase": m.status, "next": m.next_steps, "blockers": m.blockers, "sends": sends})
+    });
+    // Models keep one of two lists.
+    let mut todos = lock(&state.todos).clone();
+    if todos.is_empty() {
+        todos = lock(&state.tasks).clone();
+        for todo in &mut todos {
+            todo["content"] = todo["subject"].clone();
+        }
+    }
+    Some(json!({
+        "type": "state",
+        "session_id": seen.ctx.session_id,
+        "mode": permissions.current_mode().to_string(),
+        "modes": modes,
+        "model": seen.model,
+        "effort": effort.map(Effort::as_str),
+        "context": {"used": seen.used, "window": seen.window},
+        "todos": todos,
+        "tasks": tasks,
+        "agents": agents,
+        "mission": mission,
+        "needs": needs(),
+        "title": seen.title,
+        "trust": seen.trust,
+        "listening": crate::tools::listen::now_here(&seen.ctx.session_id),
+    }))
+}
+
+// ── `set` ───────────────────────────────────────────────────────────────
+
+/// A model or an effort that is to be used from the next call on.
+#[derive(Default)]
+struct Wanted {
+    /// None inside: the one of the configuration.
+    model: Option<Option<String>>,
+    effort: Option<Option<Effort>>,
+}
+
+static WANTED: Mutex<Wanted> = Mutex::new(Wanted { model: None, effort: None });
+
+pub(crate) fn set_waits() -> bool {
+    let wanted = lock(&WANTED);
+    wanted.model.is_some() || wanted.effort.is_some()
+}
+
+/// Change what is given. The mode counts for the very next check; a model
+/// and an effort for the next call, which the turn makes at once when the
+/// one it waits for has brought nothing yet.
+pub(super) fn set(said: &Value) {
+    let text = |key: &str| said[key].as_str().unwrap_or("").trim();
+    // `null` means the default; a key that is not there, nothing.
+    let default = |key: &str| said.get(key).is_some_and(Value::is_null);
+    let (mode, model, effort) = (text("mode"), text("model"), text("effort"));
+    if !mode.is_empty() {
+        let permissions = lock(&SEEN).as_ref().map(|seen| seen.ctx.permissions.clone());
+        match (mode.parse::<PermissionMode>(), permissions) {
+            (Ok(PermissionMode::Sandbox), Some(permissions)) if !permissions.sandbox_available() => super::notice("There is no sandbox on this system; the mode is unchanged"),
+            (Ok(mode), Some(permissions)) => permissions.set_users_mode(mode),
+            (Err(err), _) => super::notice(&format!("The mode is unchanged: {err:#}")),
+            _ => {}
+        }
+    }
+    let level = if default("effort") { Some(None) } else { Effort::parse(effort).map(Some) };
+    if !effort.is_empty() && level.is_none() {
+        super::notice(&format!("The effort is unchanged: '{effort}' is none of off, low, medium, high, max"));
+    }
+    let model = if default("model") { Some(None) } else { (!model.is_empty()).then(|| Some(model.to_string())) };
+    if model.is_none() && level.is_none() {
+        return ask();
+    }
+    {
+        let mut wanted = lock(&WANTED);
+        wanted.model = model.or(wanted.model.take());
+        wanted.effort = level.or(wanted.effort);
+    }
+    crate::input::look_again();
+    super::waiting::wake();
+}
+
+/// Use what was set. True when that changes who answers.
+pub(crate) async fn apply(agent: &mut Agent) -> bool {
+    let Wanted { model, effort } = std::mem::take(&mut *lock(&WANTED));
+    if model.is_none() && effort.is_none() {
+        return false;
+    }
+    if let Some(effort) = effort {
+        agent.runtime.provider.models.set_effort(effort);
+    }
+    let before = agent.model.clone();
+    if let Some(model) = model {
+        if let Some(model) = model.or_else(|| usual_model(agent)) {
+            crate::interactive::use_model(agent, &model).await;
+        }
+    }
+    let changed = agent.model != before;
+    watch(agent);
+    ask();
+    changed
+}
+
+/// The model a session begins with when none is asked for.
+fn usual_model(agent: &Agent) -> Option<String> {
+    let saved = || crate::config::resolve_provider(&Default::default()).ok().map(|resolved| resolved.config.model);
+    agent.runtime.loaded.settings.model.clone().or_else(saved).filter(|model| !model.trim().is_empty())
+}
+
+// ── `get` and `stop` ────────────────────────────────────────────────────
+
+pub(super) fn get(id: Value, what: &str, agent_id: &str) {
+    let (what, agent_id) = (what.to_string(), agent_id.to_string());
+    tokio::spawn(async move {
+        let found = match what.as_str() {
+            "commands" => Ok(commands()),
+            "state" => now().ok_or_else(|| "the session has not begun".to_string()),
+            "models" => models().await,
+            "agent" => helper(&agent_id),
+            other => Err(format!("'{other}' is none of commands, state, models, agent")),
+        };
+        let mut event = json!({"type": "got", "id": id, "what": what});
+        match found {
+            Ok(value) => event["value"] = value,
+            Err(why) => event["error"] = json!(why),
+        }
+        super::emit(event);
+    });
+}
+
+pub(crate) fn commands() -> Value {
+    let all = crate::interactive::complete::published();
+    all.iter()
+        .map(|entry| {
+            let subcommands: Vec<Value> = entry.subcommands.iter().map(|(name, about)| json!({"name": name, "description": super::keys_as_commands(about)})).collect();
+            json!({"name": entry.name, "description": super::keys_as_commands(&entry.description), "group": entry.group, "subcommands": subcommands})
+        })
+        .collect()
+}
+
+async fn models() -> Result<Value, String> {
+    let runtime = lock(&SEEN).as_ref().map(|seen| seen.ctx.runtime.clone()).ok_or("the session has not begun")?;
+    let list = runtime.provider.list_models().await.map_err(|err| crate::render::friendly_error(&format!("{err:#}")))?;
+    serde_json::to_value(&list.models).map_err(|err| err.to_string())
+}
+
+fn helper(id: &str) -> Result<Value, String> {
+    let state = lock(&SEEN).as_ref().map(|seen| seen.ctx.state.clone()).ok_or("the session has not begun")?;
+    if id.is_empty() {
+        return Err("say which helper in agent_id".into());
+    }
+    let records = lock(&state.subagents);
+    let record = records.iter().find(|record| record.id == id).ok_or_else(|| format!("there is no helper {id}"))?;
+    serde_json::to_value(record).map_err(|err| err.to_string())
+}
+
+/// Stop one background command or one helper.
+pub(super) fn stop(id: &str) {
+    let Some(ctx) = lock(&SEEN).as_ref().map(|seen| seen.ctx.clone()) else { return };
+    if lock(&ctx.state.background).contains_key(id) {
+        let id = id.to_string();
+        tokio::spawn(async move {
+            let outcome = crate::tools::execute_tool(&ctx, "TaskStop", &json!({"task_id": id})).await;
+            if outcome.is_error {
+                super::notice(&outcome.output);
+            }
+            ask();
+        });
+    } else if lock(&ctx.state.subagents).iter().any(|record| record.id == id) {
+        crate::agent_control::stop(id);
+        ask();
+    } else {
+        super::notice(&format!("Nothing runs under the name {id}"));
+    }
+}

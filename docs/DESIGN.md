@@ -1381,9 +1381,14 @@ Inside a store:
   renamed `lessons.jsonl.migrated`.
 - `rollups/YYYY-MM.md`: monthly digests written by idle upkeep;
   searchable, never listed in the view.
-- `inbox/`: subagents' Memory calls (and their note proposals) land here;
-  the root merges them (`Memory action=merge_inbox`, `/memory inbox`,
-  consolidation). A claim that disagrees with the recorded value becomes an
+- `inbox/`: subagents' Memory calls (and their note proposals) land here
+  and wait on disk until somebody decides; nothing takes them by itself. The
+  agent does with `Memory action=merge_inbox`: without `ids` it lists each
+  with its id, who proposes it, on what evidence and what it contradicts;
+  `ids` takes those, `leave` with `why` turns those down (a `proposal_left`
+  episode). The person does with `/memory accept` and `/memory leave`. What
+  is turned down lies under `inbox/left/`. How many wait stands in the memory
+  view and once, in a line, after a compaction. A claim that disagrees with the recorded value becomes an
   open `CONFLICT` entry, never last-write-wins. Every merge is a `merge`
   episode with its inputs, outputs and rule; `Memory action=unmerge
   id=ep:…` reverses one by appending (old claim value back or the key
@@ -1413,8 +1418,8 @@ byte cap, with a count of older ones), then `### Notes not in the index
 feedback are not listed). Falling out of the view never deletes anything.
 
 Tools: `MemorySearch` (read-only, parallel-safe, given to the read-only
-built-in agents) runs BM25 (k1 1.2, b 0.75) over episodes, notes,
-registers, inbox and the research cache, plus the project's session logs
+built-in agents) runs BM25 (k1 1.2, b 0.75) over the mission's
+own facts, notes to self and failed ways, episodes, notes, registers, inbox and the research cache, plus the project's session logs
 with `scope: history`. Each file's documents and postings are cached by
 size and mtime (session logs are extended incrementally) and scoring walks
 the postings without copying the corpus. Long events and notes are indexed
@@ -1460,8 +1465,8 @@ that cites it. Near matches use shingle similarity at
 advises.
 
 Consolidation: at compaction (root only, `memory.consolidateAtCompaction`,
-default on) and `/memory consolidate`. It merges the inbox, then asks the
-model for at most three learnings only when there are unconsolidated
+default on) and `/memory consolidate`, which afterwards has the agent decide
+about the inbox and say what it kept. The step itself asks the model for at most three learnings only when there are unconsolidated
 verified outcomes (a prompt or steer after the agent acted, or a
 fail→pass); each learning must cite one of them and goes to
 `notes/learnings.md`. Nothing new means no model call. The prompt skips
@@ -1577,9 +1582,9 @@ lesson asks `Forget "…"?` and removes it from the file and from the running
 session's prompt. Without a terminal it prints the same list.
 Subcommands: `/memory index` prints the views a new session loads,
 `/memory open` every register (open items first), `/memory search <words>`
-the MemorySearch results, `/memory consolidate` and `/memory inbox` run
-those steps and print one `✓` line with what changed (the inbox also lists
-learned-skill proposals), `/memory credit` every lesson, skill and used
+the MemorySearch results, `/memory consolidate` runs that step and prints
+one `✓` line with what changed, `/memory inbox` lists what helpers propose
+(learned skills too) and keeps nothing of it before `/memory accept <id|all>`, `/memory credit` every lesson, skill and used
 note with its id, source and record, `/memory adopt [skill]` lists or adopts them.
 
 ## Phase 0 — speed
@@ -1697,7 +1702,67 @@ tool result tells the model exactly how to get more.
   compaction the files the summarized part read or edited (up to 5,
   re-read now with a content hash, 20k characters each), the skills it
   invoked, instructions loaded on demand and a small code map are attached
-  once in `<rehydrated_context>`, within 40% of the window.
+  once in `<rehydrated_context>`, within a tenth of the window.
+- **Half the window stays for the work, and a quarter holds the notes.**
+  What is carried on (the person's words, notes, what failed, the ledger)
+  takes about a quarter of the window together, whatever its size and
+  however long the work goes on (`compaction::notes_room`), so the steps
+  between two compactions do not become fewer. The messages kept verbatim (a
+  fifth of the window at most, a sixteenth at least) and the files put back,
+  which can be read again, take what is left of the first half. In view in
+  any case are the person's wishes, the goal, the open criteria, open todos
+  and steps, and blockers. What is settled takes a line each: a request that
+  stands whole under "Still holds" is not said twice (`Said::settle`), calls
+  that failed alike but for a number are one line with their count
+  (`Tried::merge_alike`), of many criteria a met one is a short line and only
+  the last twelve stand there, of many todos the last five that are done, all
+  but the last 8 history lines are one, folders with many edited files are a
+  count, and the summarizer names notes that are settled (`notes settled: N1,
+  N4 -> one line`).
+- **Nothing noted is thrown away; what is out of view comes back.** Facts
+  (`state.json`), notes to self and what failed (`kept.json`) stay whole in
+  the session's files. When not all fit, `in_view::choose` shows in turn the
+  one that bears most on what is open and was done last (rare shared words),
+  and the newest; facts a later one sums up (`derivedFrom`) go first. One
+  line says what is not shown: `… 81 more facts in the mission's file:
+  prices, hosts, … MemorySearch(query="a word of it") shows them`, and
+  MemorySearch finds them with their ids and sources. The choice is made at a
+  compaction and stands until the next, so nothing the server has read
+  changes. When a call's words meet something out of view (two of its words,
+  one of them rare), it comes along with that call's result, once
+  (`in_view::touched`, at most three; a test keeps its delay). A list that
+  grows is told by its new lines only (`live_state::news_of`).
+
+  Measured on Windows, 31 Dec 2026: 1,200 steps of one mission, the program
+  before this change and the one with it, given the same work. It records
+  110, 440 and 1,320 facts at 32k, 64k and 200k.
+
+  | | 32k before | 32k after | 64k before | 64k after | 200k before | 200k after |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | Mean steps between two compactions, steps 1-300 | 8.0 | 13.4 | 17.6 | 29.1 | 83.0 | one compaction only |
+  | 301-600 | 4.4 | 11.8 | 16.5 | 27.0 | 90.2 | 104.7 |
+  | 601-900 | 4.7 | 11.8 | 14.2 | 28.0 | 91.7 | 80.0 |
+  | 901-1,200 | 4.8 | 11.6 | 12.1 | 26.8 | 84.7 | 78.5 |
+  | Compactions before step 1,200 | 228 | 96 | 78 | 41 | 12 | 12 |
+  | Notes at the end, share of the window | 46% | 26% | 27% | 25% | 9% | 25% |
+  | Facts out of view when asked for | 73 | 92 | 396 | 297 | 1,152 | 456 |
+  | Of ten of those, found by a word with their source | 10 | 10 | 10 | 10 | 5 | 10 |
+  | Of three met by a call, came along by themselves | 0 | 3 | 0 | 3 | 0 | 3 |
+  | Of five things that failed, in view at the end | 3 | 5 | 3 | 5 | 5 | 5 |
+
+  What it does not show:
+  - The model was a script that asks when it is told to. Whether a real model
+    looks for what is out of view, and when, is not measured.
+  - Each column is one run. At 200k a mean stands on three or four
+    compactions.
+  - At 32k more facts are out of view than before (92, not 73): the steady
+    room for the work is paid for with them.
+  - At 200k the steps between two compactions fall by a quarter while the
+    notes fill their share, and end slightly below the program before (78.5,
+    not 84.7). The room goes to facts: 864 of 1,320 were in view when they
+    were asked for, before it 168.
+  - The searches and calls named the invoice number that stands in the fact.
+    A question in other words is harder, and was not tried.
 - **Truncation footers.** Cut-off output always ends with what was shown
   and the exact next call: `[Meccha: showing lines 1–400 of 2,310; use offset=401
   to continue]` (Read), `[Meccha: showing matching lines 1–200 of 3,140; use
@@ -1829,10 +1894,61 @@ they bring as untrusted data.
   the first subject: what people look at hardest.
 - `lookFirst: false` in the config turns it off.
 
+**One thing at a time (`ProviderClient::at_once`).** A service answers many
+calls at once, and a question beside the answer costs the person nothing. On
+one graphics card nothing is beside, everything is in line: with a real model
+on a server of one's own the two side questions made a first word of 2 s come
+after 6 to 13 s. So there (a local server, unless two answers at once were
+measured to come about as fast as one) the person's message goes out first and
+alone:
+
+- The agent decides itself what its request rests on. It is asked so at the
+  end of the message, and says it with `LookUp`, whose fields are those of the
+  side question, said shorter. The look then asks the model nothing:
+  it searches and opens pages side by side, takes out of each the passages
+  that say the most of what was asked (by their words, one page of each place
+  first), and shows the sheets of pictures. Which pictures are the real thing
+  and what sets the best apart, a side question elsewhere, is for the agent to
+  judge: the ones it measures together are what its work is held against. It
+  goes on some seconds after each thing asked for has something to show; what
+  is slower follows with its next step.
+- Pictures of all searches come on one sheet, the best first and each once. It
+  is handed over when there is enough to judge by (eight different ones that go
+  by the name of the thing, from more than one place), else the next search is
+  waited for, 45 s from the start at most. The answer says which searches are
+  still under way. What they bring comes with the next step, only what is new,
+  and an answer does not end the work before the agent has seen it: a sheet it
+  asked for and never saw is a drawing from too little.
+- Whose target it is (`src/scope.rs`) is asked when a call comes that could
+  try something. That call waits for the answer, as everywhere.
+- A loosely worded message is read by the agent, not reworded before it.
+- Questions that remain give way: they go out when the agent needs nothing of
+  the model, and are dropped and asked anew when it does (`provider::Reach`).
+- While the person types, the server reads what the next request begins with
+  (`src/agent/warming.rs`). For that the start of the prompt is the same in
+  every session and folder: paths stand in `<turn_context>`. Other programs
+  at that server come first: it waits until none is served (`/slots`) and
+  stops when one waits (`/metrics`). Where the server does not tell both, it
+  reads only once, as the person begins to type. A message sent meanwhile
+  waits for what is being read and goes on from there: it begins with just
+  that, and a server that is stopped may forget it. Keeping several
+  beginnings beside each other is the server's own work, not Meccha's:
+  llama.cpp puts what it has read aside in memory (`--cache-ram`, on by
+  default) or on disk (`--cache-disk`, also over a restart) and takes back
+  what fits a request best.
+- The LookUp call lasts as long as its look and says each search and page as
+  it comes, and before the first word it is shown how far the server has read
+  (`return_progress`), where it tells.
+
+`scripts/pace.mjs --only own` holds this with a stand-in that does one thing
+at a time and reads and writes at the speed of such a machine.
+
 **Pictures (`src/research/pictures.rs`, `src/tools/pictures.rs`).** `pictures:
 true` on WebSearch and WebFetch opens the pages, finds each picture's
 original address (not the thumbnail), asks a wiki's own API when the site is
-one, drops near-duplicates, keeps no source from filling the sheet, saves
+one, leaves out what the page itself is made of (by where it stands, where a
+click on it leads, its shape, how often it is there and what it is called;
+never by a list of sites), drops near-duplicates, keeps no source from filling the sheet, saves
 the files untouched and returns one numbered sheet. Each address is checked
 like a WebFetch.
 
@@ -2258,7 +2374,17 @@ otherwise it becomes `not met` with the harness's gaps. `impossible` ends
 the mission (status `impossible`, reason kept in `outcome`). Every ending
 appends `final_report`: verified criteria with evidence, unverified items,
 checks re-run, the measured line, and what more effort would buy (from the
-auditor). The "keep going" continuation is unchanged.
+auditor). The "keep going" continuation is unchanged. A report without a
+verdict is no finding: another auditor is asked once, and then the
+harness's own checks decide, and the ending says that no independent audit
+confirmed it. There is no number of audits after which it ends: the gaps
+are counted (Meccha's own, and each point the auditor names), and the work
+goes on with them for as long as they get fewer. Where they do not, two
+audits in a row, that is standing still: another attempt begins with the
+gaps, and one audit judges each. In an attended session this goes on with
+growing pauses; a `-p` run and a daemon turn hand over after two further
+attempts and end with "not confirmed" and what is missing, as does every
+mission whose budget is used up.
 
 **Shifts.** A shift is a fresh start of the working context: at every
 compaction, when a criterion becomes met while others remain open (only
@@ -2356,9 +2482,10 @@ killing one requires a reason.
 | `/mission pause` · `resume` · `stop` · `tighten` | Mid-turn too: applied before the next model call. Tighten finishes in-flight work, starts nothing new, and ends with the final report |
 | `/mission decisions` | Review decisions made without you; overrule one |
 | `/mission overrule <D1> <answer>` | Roll back to its checkpoint and redo with your answer |
-| `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; approve runs it now as you, always also allows calls like it for this mission |
+| `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; after an approval Meccha looks again and does it itself, once; always also allows calls like it for this mission |
 | `/mission commands on\|off` | Whether commands inside this project run without asking while you are away |
-| `/mission config` | Question deadlines and the collective |
+| `/mission sending off` | Ask again before everything the mission sends |
+| `/mission config` | Question deadlines and the advisers |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
 | `/inbox` | Everything waiting for you, by mission and by what you do (see [`/inbox`](#inbox)) |
 | `/quick <request>` · `/btw <request>` | A side request: handled now, then the work goes on |
@@ -2426,30 +2553,40 @@ the answer before the approval.
 **Questions outside a mission (`tools/ask.rs`).** The dialog waits five
 minutes (`missions.questionDeadlineSecs`), and longer while keys are being
 pressed or were in the last two minutes (`presence::nobody_answers`). Then it
-closes and the work goes on: answers already given stand, a benign question
-takes its default, one that cannot be undone is left for the person, and the
-rest goes to the collective below, whose advisers are given what the person
-asked for. The result names each choice and why, and asks for them to be told
-at the end. What was half typed moves to the composer. A message sent
+closes and the work goes on: answers already given stand, one that cannot be
+undone is left for the person, and the rest is the agent's to decide, told
+what the advisers below say (they are given what the person asked for). No
+option takes effect by itself. The agent tells the person at the end what it
+chose, why and how it is undone. What was half typed moves to the composer. A message sent
 meanwhile stops the advisers and counts as the answer. Consent never comes
 from silence: permission prompts, keys and installs treat no answer as no.
 
 **Questions.** `AskUserQuestion` during a live mission never waits. One
 decision per question (a compound question is refused: split it), 2+
-options, each with an optional `reversible`, plus `default` (first option
-if omitted), `impact` (critical, divergent, benign), `reversible` and
+options, each with an optional `reversible`, plus `default` (the option the
+agent leans to; none is taken for it), `impact` (critical, divergent, benign), `reversible` and
 `blocks` (criterion ids). Questions are batched; each gets `Q<n>`.
-Benign ones take their default at once (logged as an assumption).
-Critical irreversible ones wait for the human only. Others wait until the
-deadline: 5 minutes attended, 0 (immediate) unattended (`meccha -p`,
+Benign ones are not asked: the agent's own choice is logged. Ones that
+cannot be undone wait for the human only, whatever their impact. Others wait
+until the deadline: 5 minutes attended, 0 (immediate) unattended (`meccha -p`,
 the daemon, or a charter with `unattended`). The tool returns at once; the
 question becomes a `#mission` thread waiting on `@you` (`blast_radius`, a
 word for what a wrong answer touches, rides along), `daemon::notify`
 notifies, and the answer (a reply in that thread, from `/inbox`, `/answer`
 or `meccha talk`) arrives later as a `<question-answer>` message.
 
-**The collective** (`mission::collective`). When a question's deadline
-passes:
+**Nobody answered** (`mission::decide`). When the deadline passes the
+question's status becomes `with_agent` and the agent is woken with
+`<question-unanswered>`: the question, the option it leaned to, what the
+checks and advisers say and come to, and that nobody answered. It decides
+with `GoalUpdate` `decide: [{question, answer, why, undo}]`, in its own words
+if none of the options fits, or hands the question back with `leave: true`
+when only the person may decide it (money, sending, deleting for good,
+permissions). Meccha refuses a decision on a question or option marked as not
+to be undone, on one still inside its time, and from a helper. Until the
+agent decides, nothing has been decided, and the person can still answer.
+
+**The advice** (`mission::collective`) is gathered first:
 
 1. *Evidence first.* When the options were prepared in their own
    worktrees, the shared probe matrix (`org::readout::select`) runs the
@@ -2461,7 +2598,7 @@ passes:
    each propose one command whose outcome would differ between them, and
    which outcome is better; Meccha runs the ones the permission layer
    allows without asking and that have no external effect. An option
-   nothing beat decides the question (`method: evidence`) and no adviser
+   nothing beat is the advice and no adviser
    runs. A check with the same outcome everywhere is shown as dropped.
 2. *Lens-partitioned advisers.* Otherwise 3 (3–5) read-only `Explore`
    advisers each read the real state mainly through a different lens (the
@@ -2473,33 +2610,33 @@ passes:
    carries no weight. Their models are drawn from `collectiveModels` by
    track record (Thompson sampling; with one model, always it); one after
    another when the pool has 1–2 slots.
-3. *Divergence audit.* If the advisers agree, that is the decision.
+3. *Divergence audit.* If the advisers agree, that is the advice.
    Otherwise the confirmed claims on which the groups differ (no
    near-duplicate in another group) go to one fresh auditor (the consult
    model when one is configured) with no labels and no counts: it never
    sees who made a claim, what it argues for or how anyone voted, and
    finds each true or false with evidence Meccha re-checks. The choice
-   whose contested claims survive wins. The auditor is a trait
+   whose contested claims survive leads. The auditor is a trait
    (`collective::Auditor`), so a stronger audit can replace the built-in
    one.
 4. *Measured weights.* If the audit does not separate them, votes are
    weighted by each adviser model's track record against later ground
    truth (the human confirming or overruling decisions), `(s+2)/(n+4)`,
    so equal while there is little history; a weighted strict majority
-   wins.
+   leads.
 5. *Residue.* A tie left after that is recombined by recursive
    self-aggregation over the advisers' answers
-   (`missions.aggregateTies`, default on), then the most reversible
-   option wins, then the asker's default. No judge reads the votes.
+   (`missions.aggregateTies`, default on). A tie that stays is said as one,
+   with the option easiest to undo. No judge reads the votes.
 
-Right before the decision is delivered, `snapshot::take` checkpoints the
+Right before the agent's decision is recorded, `snapshot::take` checkpoints the
 workspace in a shadow git repo (`<session>/snapshots.git`, its own index,
 `.git` and `.meccha` excluded; the project's repo is never touched). The
 record (question, options, the probe matrix, each adviser's model, lens,
-choice, reasoning and checked claims, the audit's findings, decision,
-checkpoint, each rejected option with why, `one-way` or `two-way` door,
+choice, reasoning and checked claims, the audit's findings, what they came
+to, the decision, why, how it is undone, checkpoint, each rejected option with why, `one-way` or `two-way` door,
 blast radius) is in the ledger, in the decision register
-(`decisions/` in the memory store, by `collective`, with `Door`, `Blast radius`
+(`decisions/` in the memory store, by `agent`, with `Door`, `Blast radius`
 and `## Rejected`), and in the question's thread with a `[Keep]` action and
 one `[Overrule → option]` per other option, for the user only. An answer
 from the user
@@ -2507,9 +2644,9 @@ after the decision overrules it: the workspace is restored to the
 checkpoint, files created since are removed, evidence is re-checked, and
 the agent is told to redo the work with the user's answer. Confirming or
 overruling is recorded in the track record of every adviser (and the
-auditor when the audit decided).
+auditor when the audit settled the advice).
 
-**The authority line.** The collective decides only reversible matters
+**The authority line.** The agent decides only reversible matters
 inside the project. Irreversible or external actions are classified by
 program, not wording (`permissions::external_effect`): `git push`,
 `git send-email`, `gh` writes, package publishing, container pushes,
@@ -2523,8 +2660,8 @@ call is not run (nor in a bypass mode the user did not choose, see below): it go
 told it is queued, and keeps working. A press from anywhere (the REPL, the
 CLI, another terminal) runs or drops it once; the root applies presses
 made outside its process at its next step. With the user present the normal
-permission dialog decides. Permission prompts are never decided by the
-collective; the daemon holds unattended permission asks itself. A dialog
+permission dialog decides. Permission prompts are never decided for
+the person; the daemon holds unattended permission asks itself. A dialog
 nobody answers for the away limit moves to the held queue too, and the
 mission carries on. Open dialogs are published (`attention::prompts`), so
 `meccha inbox` lists them from any terminal.
@@ -2543,6 +2680,23 @@ Grants are written by a user's action only and sealed in a daemon mission's
 record (`mission::chosen`); an agent's shell is refused. The agent's first
 wording of a goal the user set is the same mission, so the answer still
 holds; a different goal later is another mission, without it.
+
+What a mission is going to send is asked once too, when its agent names it
+(`GoalUpdate`, `sends`: place, who gets it, what). The question goes through
+the permission dialog and only a yes of the person counts: not a hook's, not
+an adviser's, not silence. The yes (`Allowed::Sends`) is sealed for that
+mission. A press counts as covered (`grants::covers`) when all it does is
+send, and the place and the people read from the page or window itself are the
+ones named, in any order; where they cannot be read, or not to the end, it is
+asked or held as ever. A command or a tool of an MCP server is read from the
+call itself (`permissions::sent`), and only where all of it is certain before
+it runs: `curl` posting to one https address (place: the site; who: the path,
+`/services/T1/B2`), `mail`, `mailx`, `sendmail` or `msmtp` with every address
+on the line, or a tool whose name says "send" and whose fields are all known
+(place: the server). A variable, a second command, an option that may lead it
+elsewhere, a secret or a file from outside the folder: asked each time. After a no the same is not asked beforehand again.
+`/mission sending off` counts at once (`grants::take_back`), beside a running
+turn too, and for a call that was allowed and has not begun.
 
 **The trail and the ribbon (`trail`).** A mission's goal, trail and time
 are one row above the composer while it runs, and the same marks head
@@ -2568,7 +2722,30 @@ the registers, then maintenance. Waits name a checkable condition: the
 daemon's `Wait` tool unattended; in the REPL, once continuations are
 spent, the agent waits without a model slot until the earliest question
 deadline or any input from the user (capped by `maxInlineWaitSecs`),
-then continues. There are no loop detectors.
+then continues.
+
+**Going in circles** (`again::Calls`). Every finished call is compared with
+the agent's earlier ones: the same call with the same outcome is said to it
+from the third time on, in the result, as a fact (how often, and whether
+anything was changed in between), and so is a run of `BARREN` (12) calls
+that brought nothing new. Waiting (a call of 10 s or more) and keeping books
+are no circles, and after a compaction looking again is none. Nothing is
+refused and nothing is chosen for it. A live mission that stands still like
+this, or on the same failure (`STANDING`), closes its attempt and asks for
+another way (`try_afresh`); elsewhere the person gets a notice at each 24.
+What failed goes through every compaction word for word (`tried`): the
+summarizer names new ways once, calls seen failing are added, and a line
+goes when the same call later works or the model says so.
+
+**What goes wrong in days.** A request the server refuses (400, 413, 422)
+is not sent again: a live mission goes on from a summary of its work once,
+and after that with pauses. Where a call is held back unrun (a message of the
+person's came first, a stop), the facts and the note in it are kept all the
+same, marked "kept as it stood, not looked at again" until the agent records
+them itself (`Agent::not_run`). A helper without any sign for 10 minutes
+(`agent::quiet`) is told to whoever waits for it, who decides. A session
+that opens with an `active` mission says that it is not finished and how it
+goes on; it never goes on by itself.
 
 **Settings** (`settings.json` → `missions`, shown in `/config` →
 Questions and `/mission config`): `questionDeadlineSecs` 300 (while you
@@ -2736,8 +2913,8 @@ built from harness records; no surface makes a model call.
 
 - A question asked while you are present gets `questionDeadlineSecs`
   (300) with its countdown; asked while you are away it follows the
-  unattended rule at once (the collective decides reversible ones;
-  critical irreversible ones still wait). A daemon mission asking while
+  unattended rule at once (the agent decides, told what its advisers say;
+  what cannot be undone still waits). A daemon mission asking while
   someone sits at an attached REPL gets the attended window (clients
   report `{"op":"presence","state":…}` on their subscription).
 
@@ -2840,8 +3017,10 @@ that survives the terminal closing (`src/daemon/`). No systemd: `start`
 spawns `meccha daemon supervise` in its own session (setsid), output to
 `daemon.log`; the supervisor is a watchdog that holds `daemon.lock`
 (flock), writes `daemon.pid` (PID + start time), and runs `meccha daemon
-serve` as its child, restarting it with backoff (1 s doubling to 60 s; more
-than 5 restarts in 10 minutes and it stops and notifies). Everything lives
+serve` as its child, restarting it with backoff (1 s doubling to 60 s; after
+5 restarts in 10 minutes it notifies and tries every 10 minutes). A daemon
+that was cut off with missions left (the computer was restarted) is started
+again when Meccha next opens; one the person stopped is not. Everything lives
 under `<config dir>/daemon` (`MECCHA_CONFIG_DIR` honoured). `stop` asks over
 the socket; a running mission is resumed warm on the next start, not
 counted as a crash.
@@ -2859,7 +3038,7 @@ Command line (command-line output grammar):
 
   ID        STATUS    WORKED  GOAL                         DETAIL
   3f2a9c1e  parked    2.1h    Speed up the parser 2x       wakes when job bg_3 ends
-  a81b07d2  needs you 40m     Port the renderer            it crashed 3 times within 1h…
+  a81b07d2  needs you 40m     Port the renderer            only you can settle what is…
 ```
 
 `meccha mission "<goal>"` starts the daemon if needed and submits the goal
@@ -2924,18 +3103,16 @@ A new digest prints one muted line under the welcome:
 - Supervisor (`daemon.crashWindowSecs`, default 3600): a crash (panic, or a
   turn that failed for a reason other than an outage) restarts from the
   journal; the second within the window restarts from the brief in a fresh
-  session; the third escalates (needs you + notification). A mission that
-  merely stops short (goal open, an audit gap, no more turns, a server that
+  session; after the third it pauses as a stalled one does, then starts
+  again from the brief, and the person is told once. A mission that merely stops short (goal open, an audit gap, no more turns, a server that
   is up but fails every request) does not call the user: it parks and tries
   another way after 1, 4, 16, 64 minutes and so on up to six hours
   (`daemon.stallPauseSecs` sets the first), so a goal that cannot be met
   costs a few turns a day. Each try is told how the last one ended; from the
   second on independent advisers say what they would try. A newly proven goal
   or a word from the user starts the count again. After four in a row the
-  user is told once, without being asked for anything; after eight it ends as
-  stopped with its goal not reached, listing what was tried, and a word from
-  the user sets it going again (a server that is down never counts to
-  eight). It needs them only for
+  user is told, without being asked for anything, and again after every eight
+  more; it goes on until it is done or they stop it. It needs them only for
   what is theirs: a held action, a decision that cannot be undone, a budget.
   Subagents in the
   daemon run under the same policy and escalate to their parent as the tool
@@ -2948,8 +3125,8 @@ A new digest prints one muted line under the welcome:
   under 500 is up). The model is pinned per mission and changes only at a
   wake-up, recorded as a model swap.
 - Budgets (`daemon.budget.{agent,mission,day}` with `tokens`, `hours`,
-  `usd`; `missionDays`, default 7): local servers default to agent 20 h/day,
-  mission 100 h, day 40 h; hosted with pricing to $10 / $50 / $25; hosted
+  `usd`; `missionDays`, default 7): local servers have none unless the
+  person sets one; hosted with pricing defaults to $10 / $50 / $25; hosted
   without pricing to 20M / 100M / 50M tokens. Hours are working time, not
   sleep. Pace goes into `turn_context()` (`Budget: 38% of this mission's
   budget used, day 2 of 7 · 12% of today's`). Over a daily budget the
@@ -3164,7 +3341,7 @@ each in each candidate's working directory, cheap and preferred ones
 first, only across candidates nothing has beaten yet, and stops when one
 is left unbeaten. Ranking is Pareto dominance over the probes that
 discriminated; what stays tied is left to opinion. Probes cost commands,
-not tokens. Used by collective decisions over option worktrees,
+not tokens. Used by the advice over option worktrees,
 investigations (hypotheses ranked by surviving predictions) and the
 digest's best lines.
 
@@ -3373,8 +3550,8 @@ when it resumes.
 
 Messages are short markdown with typed data validated in Rust and never
 parsed from text: `ask` (a mission question with its options, default,
-deadline, door and blast radius), `answer`, `decision` (the collective's
-record), `held` (an action waiting for approval), `handoff`, `proposal`,
+deadline, door and blast radius), `answer`, `decision` (the agent's,
+with the advice behind it), `held` (an action waiting for approval), `handoff`, `proposal`,
 `steer`, `failure` and `nudge` (both written by the harness, never by a
 model), `finding`, `resolved`. Actions (approve, deny, keep, overrule,
 promote, dismiss) render from that data only, name who may press them,
@@ -3412,8 +3589,8 @@ and are pressed once.
 - **Asks between agents** are bounded: an owner (the addressee), one
   concrete question, and an end (the reply closes it). Decisions stay
   independent: the collective's advisers never read a thread, and a
-  question an agent cannot settle goes to the user as an `ask` with a
-  default, decided by the collective if nobody answers in time.
+  question an agent cannot settle goes to the user as an `ask`; if nobody
+  answers in time, the main agent decides it.
 
 ### Delivery and waking
 
@@ -3790,6 +3967,105 @@ or a proxy, and its `voice` settings are never read. Model addresses are
 pinned in the source to one revision with a SHA-256 each (`download.rs`);
 a file gets its name only after its checksum matched.
 
+## Ears
+
+`crates/ears` hears what the computer plays: a video, a game, a song, a
+voice message, an alert. `src/tools/listen.rs` offers it as the action
+`listen` of `Computer`.
+
+```text
+what is played ─► one clock ─► measures (crates/watch) ─► facts, picture
+  win, pulse,       mix.rs  ├► moments (crates/watch) ──► what happened
+  mac, remote               └► speech (crates/voice) ───► timed lines
+                               listening.rs                 say.rs
+                                    └► `tell`: the agent's inbox
+```
+
+**Never a microphone.** The crate can only open what is played, by its types
+and not by a check that could be left out:
+
+| System | How | What keeps microphones out |
+| --- | --- | --- |
+| Linux | PulseAudio's protocol, which PipeWire serves too: the monitor of the loudspeaker in use, or one program's stream in it | A record stream takes a `Monitor`, made only from a source the server calls the monitor of a loudspeaker. The answer's source is compared, and the stream may not be moved |
+| Windows | WASAPI loopback; for one program process loopback (Windows 10 version 2004 on), with all it started | `Speaker` is made only from a device whose direction is "render", and opened only as a loopback |
+| macOS | A tap on processes (14.2 on) in a device of Meccha's own | That device's list of parts is empty but for the tap |
+| WSL | `meccha.exe --ears-helper` listens on Windows and sends the sound through its pipe | The same code there |
+
+`tests::no_way_to_a_microphone` reads the crate's sources: no name with
+which a system opens a microphone may stand there, and what opens sound
+stands in one place each.
+
+**One clock.** Streams come and go; `mix.rs` puts them where they were
+played and fills the rest with silence, so the samples are also the time.
+
+**Silence is said only where it is known.** macOS gives zeros where Meccha
+may not hear the system's sound, and a tap can stop. Where a program says
+that it plays and nothing comes, `Played::doubt` says so; that stretch is
+told first, as not known, with the reason, and is left out of the pauses. New
+taps are made after two seconds, then ever more seldom. Waiting for quiet does not end
+as quiet while there is doubt.
+
+**What happens is known at once.** `moments.rs` looks at the sound in steps
+of 5 ms: a sound starts or stops, a tone and its pitch, also through other
+sound, louder, quieter, to another side, the same sound again. It takes 15
+to 45 ms of sound to know; only a low tone with overtones, which a voice has
+too, takes about 110. Where a program closes its sound instead of playing
+silence, a stop is known 0.2 s later: until then its next piece may only be
+late. Where the sound itself stopped coming (see above) nothing is said to
+have stopped, and a stop that was told already is taken back.
+
+**Reading along.** While somebody waits for words or reads along, the open
+stretch is heard again every 0.2 s, but only its last 2 to 4 s, from a gap
+between two words on, and on half of the cores instead of a third. These words are a first version and marked as not
+final; a word at the very end of the sound is left out until it is whole. A
+closed stretch is heard as a whole once more, so the final words are those
+one would have had without.
+
+**Hearing wakes, it does not act.** With `until` a call ends when what it
+waits for comes. With `tell` the agent goes on with other work, and what it
+named goes to its inbox (`registry::post_live`) from the thread that heard
+it: a sound or certain words cut into a thought, words to read along wait
+for the next step. The text is made when it is read, so it is never old and
+never piles up. The turn stays open for it, but not for ever: when nothing
+comes for ten minutes (or `seconds`), the agent is told that, and decides.
+What to do about anything it hears is always the agent's next decision.
+
+**A beginning is not missed.** On macOS a tap on a program can be made only
+once that uses sound, and takes up to half a second. So while a program is
+waited for there is a tap on all that are not there yet. What it gives is
+held back until it is known who came, and used only if that is the program
+alone; its own tap takes over then. PulseAudio prepares up to two seconds of
+sound at once, and what was prepared before a program's stream is repeated
+never comes. So one paused stream for each loudspeaker, which gives no sound,
+makes it work in small steps.
+
+**An hour costs time, not memory.** Measures are kept by the minute in short,
+words as text. Sound that waits for the recogniser lies in the session's
+scratch folder once it is more than ten minutes, in a file that is gone when
+nobody has it open. Words are written once for each stretch of speech; only
+while somebody waits for certain words is the open stretch heard again and
+again.
+
+**Words** are written by the model on this machine, also where the person's
+own voice goes to a server. Without the model there are the facts, and one
+line that says how to get it; nothing is downloaded unasked.
+
+**Who is asked.** A program's sound is allowed by itself, apart from acting
+in it: `Computer(sound of Firefox)`, once per program and session, or by
+rule. Programs and pages for calls are asked for each time, and the question
+says that other people are heard. Free are a page in Meccha's own browser
+that is no call, and asking again what a listening has heard. `placed` puts
+the program on the call for the permission engine; `run` looks again.
+
+**Its end.** The person's stop, the end of the session and `on: false` close
+the sound; after the person's stop the agent reads that it was the person.
+A helper's listening ends with the helper. `state` of `docs/LIVE.md` names
+whom the session and its helpers hear, `listening`.
+
+**Tests that were seen to fail.** `scripts/faults.mjs` breaks one thing after
+another on purpose and expects the test that guards it to find it
+(`.github/workflows/ears.yml`).
+
 ## Security model
 
 Meccha's defenses preserve capability: nothing the user could do before is
@@ -4047,9 +4323,45 @@ One process has it at a time (a lock file beside it): a second session, and
 every run without a person (`-p`, the daemon, tests), gets a temporary
 profile that is deleted. Local pages keep their storage and service workers
 too, so `/browser private` (this session) or `"keep_logins": false` under
-`browser` (always; `MECCHA_BROWSER_KEEP_LOGINS=0`) is the way to a clean one.
+`browser` (always, also `/config set browser-sign-ins keep-none`; `MECCHA_BROWSER_KEEP_LOGINS=0`) is the way to a clean one.
 `/browser forget` deletes everything kept. Chrome is asked to end and given
 two seconds before it is killed, because it writes the last logins then.
+
+**What a page asks is the agent's to answer.** A confirm, a prompt and the
+question before unsaved work is left stay open until `resolve_dialog`; the
+action that brought one up ends there, and OK is judged by the words of the
+question like a button by its own. A batch ends where the page did what its
+steps cannot have reckoned with (`input/ground.rs`). Cookie banners too are
+the agent's; `"cookie_banners": true` under `browser`
+(`MECCHA_BROWSER_COOKIE_BANNERS=1`) has an extension answer cookie banners by
+itself, which accepts where that is the quickest way past one.
+
+**Beside the person.** A browser with a window opens behind their windows and
+stays there (`crates/browser/src/beside`). `Page.bringToFront` and
+`Target.activateTarget` take the keyboard, and so does a mouse press or a
+dialog in the tab a window shows, though in no other. So the window shows a tab
+that rests, and the work goes on in the tabs behind it. Their pages are told
+that they have the focus. Chrome draws one frame a second of what is in no
+picture, so each has a small live picture that is never sent: with it they run
+and are photographed at full speed. `show_window` is the one action that brings
+the window to the front. A tab the person is in is left alone, and looked at
+again before it is taken up; so it is with tabs with logins of their own
+(`new_place`), where a window and its tab are matched by their title.
+What a page opens itself stays behind too. A link to a new tab is opened by
+Meccha (`beside/links.js`, `links.rs`) with the referrer and the logins it would
+have had; `window.open` and `rel=opener` are left to Chrome, since the two pages
+may talk to each other (a sign-in window), and the tab is put behind again
+(`beside/worker.js`). On Linux any program may take the keyboard, so there
+Chrome talks to the X server through `beside/stand.rs`, which blanks the
+requests that would raise a window, take the keyboard, move the pointer or own
+the clipboard, unless the person is in the browser or asked to see it; under
+Wayland a visible browser runs through XWayland for that.
+Copy, cut and paste use a clipboard of the browser's own there, whether by key,
+by a page's button or by `navigator.clipboard` (`beside/clipboard.js`,
+`copies.js`); in a tab the person is in it is theirs as ever. Pages show no
+notifications. Without a window Chrome has its own clipboard. Not covered: a
+window a page opens on macOS may still come forward, and a page at a `data:`
+address runs no such script.
 
 **The browser.** Its capabilities (logins, profiles, origins) are
 unchanged, and in the user's own bypass mode nothing about it prompts.
@@ -4279,7 +4591,7 @@ here adds prompt text until the mission has something to show.
 ### Knobs
 
 Every tunable number lives in `autonomy::profile::Knobs`: continuations (3),
-audit rounds (2), attempt fan-out (`auto`), attempt summaries carried (3),
+audits in a row without fewer gaps before another way (2), attempt fan-out (`auto`), attempt summaries carried (3),
 and switches for differential proof, pre-registration, consensus challenge,
 rubrics, milestone re-validation, the calibration line, the audit reserve and
 strengthening on slack (all on). A value comes from the default, then the
@@ -4440,7 +4752,7 @@ prompt bytes or requests until it is used.
   cached prompt prefix before the tool list.
 - A native tool registers in one place: an `ExtTool` entry in
   `EXT_TOOLS` (schema, handler, permission access, catalog line, whether it
-  may run in a parallel batch, whether it is opt-in). Dispatch, validation,
+  may run in a parallel batch). Dispatch, validation,
   the permission engine (`Access::ReadOnly`, `Access::Like(tool, input)`,
   `Access::Ask`), ToolSearch and the tool list read it from there. A call
   checked as another (`Access::Like`) is also shown as that call in the
@@ -4466,9 +4778,13 @@ prompt bytes or requests until it is used.
   user's `"tools"` settings, then the user's `"tools": {"models":
   {"<pattern>": {…}}}` entries (`*` wildcards, case-insensitive). A `load`
   always beats a `deferred`; ToolSearch, Read and Bash are never deferred.
-- Opt-in tools (Computer) are not offered or listed until `"tools":
-  {"enable": ["Computer"]}`; a call anyway is refused with that setting
-  named.
+- Computer is offered, behind ToolSearch, wherever there is a desktop
+  (`registry::desktop_here`: Windows and macOS outside an SSH session, a
+  Linux session with `DISPLAY` or `WAYLAND_DISPLAY`, WSL with Windows
+  around it). Elsewhere it is not listed, and a call says what to use
+  instead; `"tools": {"enable": ["Computer"]}` offers it all the same.
+  Whether it may act is the permission engine's to say, not the list's. A
+  helper that only looks may look at the desktop, not act on it.
 
 ### Terminal (`src/tools/terminal.rs`)
 
@@ -4519,11 +4835,16 @@ command to run; never ask for secrets in chat.
   lines), `socket` (`tcp://host:port`, `unix:/path`; link-local and cloud
   metadata addresses refused) or `task_id` (a background Bash task's new
   output, ending with the task).
-- Lines pass `filter` (regex), are batched for `coalesce_ms` (default 500)
-  and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
+- Lines pass `filter` (regex), are gathered until a burst is over (20 ms
+  without a new one, 500 ms at most; or for `coalesce_ms`) and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
   the agent's next model call, the way `<agent-report>` messages are. The
   last one carries `ended="until matched"` (or the timeout, `max_events`,
-  the source closing).
+  the source closing). What a source says before the agent has read the last
+  of it joins that event, and `seen="2.4s ago"` tells how old the newest line
+  is where it waited.
+- `cut_in`: the agent wants to know at once. Such an event ends a thought
+  that was begun without it (never a text or a call that is being written),
+  and the wait for a running command; the next reply is thought to its end.
 - `until` ends the watch at its first match, and keeps the agent's turn
   open until then (or `timeout_ms`, default 5 min, max 30): "start the dev
   server and tell me when it listens" takes one tool call and no polling.
@@ -4618,19 +4939,170 @@ command to run; never ask for secrets in chat.
   none passes, every worktree is kept and each attempt's check output is
   shown.
 
-### Computer (`src/tools/computer.rs`)
+### Computer (`src/tools/computer.rs`, `crates/desk`)
 
-- Opt-in desktop control: `screenshot`, `click`, `move`, `drag`, `scroll`,
-  `type`, `key`, `cursor`. Screenshots are scaled to at most 1568 px on the
-  longest side; coordinates are the screenshot's pixels and are scaled back.
-  Actions return a fresh screenshot unless `screenshot_after=false`.
-- Backends: X11 by speaking the protocol over the display socket (GetImage,
-  XTEST, the Xauthority cookie; no tools needed); Wayland via `grim`,
-  `ydotool`, `wtype`; Windows and WSL via PowerShell (System.Drawing,
-  user32, SendKeys; WSL picks the Windows desktop); macOS via
-  `screencapture` and `cliclick`. A missing helper is named in the error.
-- Screenshots and the cursor position only read; every input action needs
-  approval.
+- Desktop control, wherever there is a desktop. `state` and `find` read windows and controls as
+  short lines with an `[index]`; `click`, `double`, `right`, `hover`,
+  `drag`, `scroll`, `type`, `set`, `key`, `hold`, `open`, `window`,
+  `clipboard` act by index, by words or by a point of a picture: the
+  last one the model had seen when it wrote the reply, however many calls
+  the reply holds and whatever pictures they bring, or the one a step names
+  (`"picture": 5`). The agent tells it at each request (`has_read`);
+  `wait` and `batch` join them. `screenshot` shows the screen, a window or
+  a region in full detail. Pictures are at most 1568 px long; points are
+  scaled back and follow a window that has moved.
+- Several alike are told apart by what they stand with (`hands/same.rs`): a
+  line keeps the words of its row and the control that says the first of
+  them, not only its own identity, since some programs hand their controls on
+  from row to row. An index means the control the model saw when it wrote the
+  call. Right before a press or a letter both are asked for once more; if the
+  row has moved it is found again, if it is gone nothing is done. A place in a
+  picture is not judged by the list as it was read, which may be older than a
+  row that came since: the system is asked what lies at that one point
+  (`Desk::under`), right before the press and right after, and the words of
+  that row have to look as they did in the picture. Between that last look
+  and the act nothing can be stopped: `tests/moving.rs` prints how long it is,
+  and the answer says so when the window moved in just that time.
+- `crates/desk`: the trait `Desk` has few plain primitives, one backend per
+  system; everything clever is in `hands.rs` and the same everywhere: a
+  control is found again when it moved, does its work through its own
+  pattern where it has one and by mouse otherwise, and each act ends with
+  what changed. One thread per desktop (`worker.rs`).
+- Backends: Windows by Win32 and UI Automation; WSL through one lasting
+  helper (`meccha.exe --desk-helper wsl`, else one PowerShell with
+  `helper.ps1`), newline-separated JSON both ways; macOS by CoreGraphics
+  and the Accessibility API; X11 by its protocol; Wayland by `grim`,
+  `ydotool`, `wtype`; on both of these the controls come over AT-SPI.
+  Browsers there name their controls only when they are told at their start:
+  `open` tells them. On Wayland only controls work beside the person (read,
+  press, fill in); points, keys and scrolling need the shared mouse, and
+  there are no covered windows, no own pointer and no places of windows.
+  No test proves that system yet, and `state` says so.
+- Looking only reads. Acting asks, per program: `placed` names the programs
+  a call acts in, a grant is `Computer(Notepad)`, and at each step the
+  program really acted in is checked again. Text for a terminal is judged as
+  a command too.
+- What a press does is told from the control, by the judge the browser's
+  pages have (`permissions/acts.rs`). When a call is asked about, every step
+  of it is looked up: the name of the control at the index, the words or the
+  point, for Enter the buttons that follow the field, for a shortcut the
+  control that goes by it (`hands/press.rs`). `computer::placed` writes it on
+  the call as `@desk` (whatever a caller wrote there is dropped). Right
+  before the press it is looked at again (`Watch::press`): under another
+  name, to somebody else, or with an effect nobody was asked about, nothing
+  is pressed. Where the program names nothing, the question says so, and
+  `does` in the call says what the press does. An order of `play` ends when a
+  control comes up where it clicks.
+- For pages and programs alike, a yes to working there is none to sending
+  there (`permissions/acts/sending.rs`). Sending is asked for by itself, with
+  what goes out, to whom and where, once for every place; somebody else to
+  send to is another place. Who gets it is read from the field for it, from
+  the field written in ("Message Anna"), else only the title is known, and
+  the question says so. The lasting yes is `SessionGrant::Sending`, the
+  person's rule `Computer(send:Mail)` or `Browser(send:example.com)`. A form
+  that only searches or filters sends nothing. Buying, deleting for good and
+  giving access are asked each time, also where the program is allowed.
+- What shall happen while nobody is there the person allows beforehand
+  (`Rule::gives`): `send:PLACE` or `send:*`, `delete:PLACE` and
+  `share:PLACE` for one named place, nothing for paying. Such rules count
+  from their own settings and the command line only; a folder's are left out
+  (`context::restrict_project_settings`), and a hook's "allow" does not stand
+  for them. A mission does what they allow instead of holding it. A refusal
+  names the rule that is missing, to the agent and at the end of the run.
+- Password fields, password managers, the system's security questions,
+  Meccha's own windows and its terminal are never acted on.
+- Meccha works beside the person. An act is done the first way that shows an
+  effect: by the control itself; by input handed to that window alone, also
+  where it is covered (posted messages on Windows, events for one process on
+  macOS); last, and only with the person's yes, by their own
+  mouse and keyboard in a pause of theirs, after which pointer, focus and
+  order of the windows are put back. A window they are working in is left
+  alone until they leave it. Its own pointer is a small window that is in no
+  picture: a teal arrow with a white rim, and a small fox beside it that goes
+  after a second without movement, so that it covers no text; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
+  stops it from anywhere. Held keys are always let go.
+- Killed in the middle of something, Meccha leaves nothing held down: a small
+  process that outlives it knows what is owed, told before each act, and pays
+  it (`keeper.rs`; on X11 `x11/keeper.rs`).
+- On X11 Meccha has no pointer and keyboard of its own (`Desk::beside`), and
+  shows none: what the controls do themselves works beside the person, for
+  the rest they are asked for theirs. The server can give a second pair, and
+  `x11/beside.rs` knows how to use it, but Chromium before the end of 2026
+  (Chrome, Electron) heeds only the keyboard made last, so the person could
+  no longer write there; and once it is taken away, GTK ends its programs.
+  The question to the person says so (`computer::why_the_mouse`).
+  Beside the person there, as measured: read, pictures of covered windows,
+  press buttons, tick, choose from lists and menus (while they stay shut: an
+  open one takes every key), dialogs, rows, also those out of view, and
+  writing into fields of GTK and Qt programs. With the person's mouse and
+  keyboard, after asking: writing in Chrome and Electron, key combinations,
+  scrolling, aiming at a place, drawing; in Qt also rows and lists.
+- Which of several alike: a press goes to the control itself where that can
+  be, and its row is read right before and right after. A list that goes on
+  by itself (`hands/same.rs`, `aim`) is watched, and pressed in right after it
+  went on, when the next time is furthest away; with less than ten times the
+  room a press has needed, nothing is pressed and the model hears what else
+  there is.
+- Open: an X display of Meccha's own for the programs it opens itself. It
+  would work there without asking. It needs an X server and a window manager
+  that few desktops have installed, more memory, and a view of it for the
+  person. What would not work: a browser profile that is open on the person's
+  desktop, programs that run only once, and the graphics card for 3D as a
+  rule; the clipboard has to be carried across. Estimated, not tried.
+- Steps written ahead go on only while the screen is as the model knows it:
+  a window that came up unseen ends them.
+- `play` is an order the model gives its hands about what it has just seen,
+  never a player of its own: it names its things, keys and place, runs a few
+  lines of script in QuickJS for every new picture (`order.rs`, no files, no
+  network), and ends when a thing is gone, another screen comes up, its acts
+  have no effect or the model has not looked for `seconds` (30). `watch` shows
+  a stretch of time as one sheet of pictures.
+- A game does not wait for a model that thinks, so the way to an order is
+  short. An act or a look after which something moves is answered with what
+  moves (`moves.rs`: a few pictures over some 200 ms; color, size, place and
+  speed of each thing, and what stands still), and the answer after that says
+  how much time went by. `start` begins the game once the order stands, and
+  what is named may come up later. The next order takes over while the hands
+  go on: keys both may hold stay held, `state`, time and counts go on. The
+  answer says what came of each kind of thing (`fish: 12 came, 11 went at
+  basket`), never what that is worth. `gather` meets what the model calls good
+  and keeps clear of what it calls bad.
+- An order may click anywhere in its place but on a control: the controls are
+  read anew for each click, after the picture it was decided on, and one that
+  would press a button, a link, a menu or the window's own frame ends the
+  order, also when that came up under the aim just then or has no name. With
+  the person's mouse another window lying there ends it too.
+  A program tells of a new control later than it shows it (a browser on
+  Windows by more than a tenth of a second), so last of all, right before the
+  press, a small picture of the place is taken: a thing that was named or found
+  has to be there still in its size and form, and the click goes where it is by
+  then; any other place has to look as it did 0.3 s ago, but for what was named and has come there. A thing that became
+  another size all at once, as it never was before, is not clicked for that
+  long. What does not hold is not pressed, and the model hears of it at once.
+  What has only just come may have been drawn in part: it may still become
+  whole. Nobody can tell a button that looks just like the thing, or one that is drawn
+  in the very frame of the press.
+  `region` keeps the window's frame and letters out of what it sees.
+- What comes straight on goes nowhere in a picture, it grows: `grow` is the part
+  of its size it gains in a second, and at an even pace it is there after
+  1 / `grow`, however large it looks. `first(list, me)` and `first(list)` say
+  which one is there first, with the seconds until then and until it is past,
+  counted from when a key pressed now takes effect. One over the size of what
+  comes at an even pace falls evenly; a size that does not follow that, or that
+  was seen while the thing touches another, is partly covered or lies at the
+  edge of the place, says nothing: then `grow`, `in` and `out` are missing and
+  the answer says "not known". Such a one is ranked by its size beside the
+  others. A size that changed only because something moved away from in front
+  of it made small discs far off look close, and cost more than it gave.
+- The code runs once everything with a plain name has been seen, so it need not
+  ask whether a thing is there. `name?` and `name*` it has to ask about.
+  In a list each keeps its `id`, so that an order does a thing once.
+- While `listen` is on, an order hears what `tell` would tell, by the same
+  words and with its side, at once and not at the next picture. An order that
+  goes by sound may name nothing to see, and its acts need no effect in the
+  picture. What waits for its player needs no order: the model looks, judges
+  and acts. `crates/desk/tests/five.rs` plays five kinds that differ in this.
+- What the screen says marks the session as a web page does.
 
 ### ContextStatus and Handoff (`src/tools/context_tools.rs`)
 
@@ -4764,9 +5236,70 @@ wherever an index goes: the name, optionally with its role, or with a word
 from its row (`Delete Invoice 47`). An exact name beats a prefix, which beats
 a part; two equal matches are never guessed between, they are listed. What is
 not in the last view is looked for in the whole live document, open shadow
-roots and same-origin frames included. An index whose element was rendered
-anew is resolved by role and name if exactly one element has them, and the
-reply says so.
+roots and same-origin frames included. An index stands for its element beside
+the texts it was shown with. Where the page has rendered it anew, or put the
+same element to use for another row, the one with that role and name beside
+those texts is taken, and the reply says so; if none stands with them, nothing
+is done.
+
+**Who gets it** (`permissions/acts/whom.rs`, `press.js`). The recipients are
+compared as a set, whole: names and addresses, apart at commas, semicolons and
+line ends, from To, Cc and Bcc alike, also from a field that is not shown and
+from the pieces a page makes of them (chips, with the address in their
+attributes). An address counts before the name. At the press they must be
+those that were allowed, or fewer of them; one more, another address behind the
+same name, or "Anna" where "Annabel" was is a new question. A yes for the
+session is compared the same way; a `send:` rule is for a site or a program,
+and covers whomever is written to there. Where nobody can be read, the title of
+the page or window stands for them, with its numbers except counts in brackets.
+Not seen: a field of type `hidden`, ticked names in a list, a site's own number
+behind a name without an address, those behind "+2", and recipients a page
+shows with no field beside them.
+
+**What a question says of a press** (`@page`, written by Meccha alone):
+`names` what each thing the call points at is called, `of` what it stands with
+where others are called the same ("Request 39"), `acts` what the call does that
+is asked about, `steps` which step of a batch does it (`at`, from 0, `key` as in
+`names`, `acts`), and `sends` what goes where, to whom, and `what`: the text as
+it is written there, whole. Only beyond 100,000 characters is it cut, and then
+`cut` says so. Not in it: what is written in another frame than the button's,
+pictures and attached files. A yes that comes later is for the same words, the
+same row and the same recipients.
+
+**Another row under the pointer** (`who.js`, `heard.js`). Chrome presses a
+place, and a row pushed in above puts another "Accept" there. What is meant is
+therefore marked when the action begins: its kind, its words, and what it
+stands with (the texts of its row, card or group; the largest box around it
+that holds no other like it). A listener in an isolated world, set up in every
+document before the page's own scripts, compares that at the event itself. If
+another thing lies there, `pointerdown`, `mousedown`, `mouseup` and `click` are
+stopped before the page gets them, and the answer is "the page moved, nothing
+was pressed: "Accept" (Request 40) is there now, not "Accept" (Request 39)". The
+same for every letter of `input` and `fill`: one that would go to another field
+goes nowhere, also where the page moved between the key and its letter. One that
+is drawn anew before the press is followed in the page itself, where exactly one
+has the same kind, words and texts beside it. The keyboard may move on where the
+typing itself led it: from a box that is full, into an editor a key opened. Where
+the call named the element, it is looked for again for 2.5 s, since nothing was
+done, and a text that was interrupted goes into a plain field in one turn of the
+page (`put`), so that a page that never rests has no moment to come between; a
+place is the agent's to look at again. Texts that change several times within a third of a
+second (a clock) do not count. Looking costs well under a millisecond in the
+page and three short questions to Chrome per press.
+
+What stays open: a page that was open before Meccha came to it, or that has
+called `document.open`, may have listeners of its own that hear a press first
+(the answer says so for the first). For taps `touchstart` is only listened to
+while one is made, so a page's own window listener for it comes first there;
+the mouse events that follow are stopped all the same. In a frame of another
+site the listener is there too; a frame that slides in between the look and the
+press gets it unseen, and so does one in a page that turns or scales its
+frames. Two rows with exactly the same texts are the same to it. Between an
+agent's screenshot and its call by coordinates nothing is compared: what lies
+there when the call begins counts. Where a dragged thing is let go is looked at
+right before, not at the event, unless it is let go where it was pressed. Dates, colours, sliders, native lists and files
+are set by script, a millisecond or so after the last look. `send_keys` and the
+raw key actions go to whatever has the keyboard.
 
 **Whether a click lands** (`ready.js`). Before a click: scrolled into view,
 the same box over two frames, enabled, and hit at one of several points, for
@@ -4774,6 +5307,19 @@ up to 2 s. Covered, disabled or gone is an error with the facts (what covers
 it, and the buttons that has); nothing was clicked. The engine used to click
 through a cover by script, which no person can do and which reported success;
 `click {force: true}` still does it.
+
+**Files a page asks for** (`chooser.rs`). An upload button opens the system's
+file dialog, where no agent can go. While a call acts, Chrome hands over the
+file field behind the dialog instead of opening it
+(`Page.setInterceptFileChooserDialog`), also one that was never put into the
+page or lies in a frame. The reply says the page asks for a file, and
+`upload_file {path}` without a target fills that field. Between calls the
+dialogs open as ever: the person may be clicking.
+
+**What is the person's.** Signing in, codes, robot checks and payments: the
+page stays open, they are asked, and the work goes on from there. A robot
+check or a site that turns programs away is never got round; the guide and
+the contract say so and name the other ways.
 
 **Secrets** (`crates/browser/src/input/secret.rs`, `hide.rs`). A field is
 secret when the page says so, by its type or its `autocomplete` purpose. What

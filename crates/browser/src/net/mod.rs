@@ -8,7 +8,7 @@
 //! | `_on_console_api_called`, `_on_exception_thrown`, `console_log` | [`console`] |
 //! | `fetch` | [`fetch`] |
 //! | `SecurityWatchdog` | [`security`] |
-//! | `PermissionsWatchdog` | [`permissions`] |
+//! | `PermissionsWatchdog` | `beside::permit` |
 //! | `bounded_read` (the control package's, for a standalone [`register`]) | [`bounded_read`] |
 //!
 //! # Wiring (for the control package)
@@ -54,7 +54,6 @@ pub mod errors;
 pub mod fetch;
 pub mod files;
 pub mod har;
-pub mod permissions;
 pub mod refused;
 pub mod security;
 
@@ -150,6 +149,7 @@ impl From<CdpError> for PyException {
                     fmt_0f(timeout.as_secs_f64())
                 ),
             ),
+            CdpError::Refused(why) => Self::value_error(why),
             CdpError::Closed(reason) => PyException {
                 type_name: "ConnectionError".into(),
                 message: reason,
@@ -495,7 +495,7 @@ pub async fn on_session_start(
     }
 
     // BrowserConnectedEvent: PermissionsWatchdog (already sent by the core
-    // launch sequence, see `permissions`), then HarRecordingWatchdog.
+    // launch sequence, see `beside::permit`), then HarRecordingWatchdog.
     let recorder = match har.filter(|h| !h.is_empty()) {
         Some(path) => Some(har::HarRecorder::start(instance, path).await),
         None => None,

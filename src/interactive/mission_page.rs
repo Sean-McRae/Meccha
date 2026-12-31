@@ -73,8 +73,92 @@ pub(crate) fn head(shown: &Shown, watch: Option<&mut Watch>, width: usize, color
     out
 }
 
+/// One thing the page says.
+pub(crate) enum Part {
+    /// A label, what stands beside it and its color. Without a label it says
+    /// more about the one before.
+    Row(&'static str, String, &'static str),
+    Title(&'static str, &'static str),
+    /// Lines, and how many of them there is room for.
+    List(Vec<String>, usize),
+    Goals(Vec<crate::trail::Goal>),
+    /// When, and what happened.
+    Log(Vec<(String, String)>),
+}
+
 /// All the rest, most pressing first.
 pub(crate) fn body(shown: &Shown, width: usize, color: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in parts(shown, width) {
+        match part {
+            Part::Row(label, value, hex) => row(label, &value, hex, width, color, &mut out),
+            Part::Title(text, detail) => title(text, detail, color, &mut out),
+            Part::List(items, most) => list(&items, most, width, color, &mut out),
+            Part::Goals(goals) => goal_rows(&goals, width, color, &mut out),
+            Part::Log(log) => {
+                out.push(String::new());
+                for (at, what) in log {
+                    let room = width.saturating_sub(9).max(12);
+                    for (i, line) in theme::wrap_plain(&what, room).iter().take(2).enumerate() {
+                        out.push(format!("  {}  {}", theme::paint_hex(theme::SUBTLE, &format!("{:5}", if i == 0 { at.as_str() } else { "" }), color), muted(line, color)));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn goal_rows(goals: &[crate::trail::Goal], width: usize, color: bool, out: &mut Vec<String>) {
+    out.push(String::new());
+    let room = width.saturating_sub(5);
+    for goal in goals {
+        let (glyph, hex) = if goal.proven { (theme::glyph::CHECK, theme::SUCCESS) } else { ("◯", theme::MUTED) };
+        let text = rows::visible(&goal.text);
+        let note = rows::visible(&goal.note);
+        let beside = !note.is_empty() && theme::str_width(&text) + 3 + theme::str_width(&note) <= room;
+        let lines = theme::wrap_plain(&text, room);
+        for (i, line) in lines.iter().enumerate() {
+            let lead = if i == 0 { theme::paint_hex(hex, glyph, color) } else { " ".into() };
+            let tail = if beside { format!("   {}", muted(&note, color)) } else { String::new() };
+            out.push(format!("  {lead}  {}{tail}", theme::paint_hex(theme::TEXT, line, color)));
+        }
+        if !beside && !note.is_empty() {
+            out.push(format!("     {}", muted(&theme::truncate_visible(&note, room), color)));
+        }
+    }
+}
+
+/// The same in a live session.
+pub(crate) fn say(shown: &Shown) {
+    use crate::live::page as md;
+    md::heading(&shown.face.goal, &shown.face.time(shown.at));
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    for part in parts(shown, usize::MAX) {
+        if let Part::Row(label, value, _) = part {
+            rows.push((label, rows::visible(&value)));
+            continue;
+        }
+        md::facts(&std::mem::take(&mut rows));
+        match part {
+            Part::Row(..) => {}
+            Part::Title(text, detail) if detail.is_empty() => md::say(&format!("### {text}")),
+            Part::Title(text, detail) => md::say(&format!("### {text}\n\n{}", md::line(detail))),
+            Part::List(items, _) => md::items(&items.iter().map(|item| (String::new(), String::new(), rows::visible(item))).collect::<Vec<_>>()),
+            Part::Goals(goals) => {
+                md::say("### Goals");
+                md::table(&["Goal", "State", ""], &goals.iter().map(|g| vec![rows::visible(&g.text), if g.proven { "proven" } else { "open" }.to_string(), rows::visible(&g.note)]).collect::<Vec<_>>());
+            }
+            Part::Log(log) => {
+                md::say("### What happened");
+                md::items(&log.into_iter().map(|(at, what)| (String::new(), at, what)).collect::<Vec<_>>());
+            }
+        }
+    }
+    md::facts(&rows);
+}
+
+fn parts(shown: &Shown, width: usize) -> Vec<Part> {
     let mission = shown.mission;
     let mut out = Vec::new();
 
@@ -92,81 +176,58 @@ pub(crate) fn body(shown: &Shown, width: usize, color: bool) -> Vec<String> {
         },
     };
     let now_hex = if matches!(mission.status.as_str(), "impossible" | "stopped" | "paused") { theme::WARNING } else { theme::TEXT };
-    row("Now", &now, now_hex, width, color, &mut out);
+    out.push(Part::Row("Now", now, now_hex));
 
     // Needs you.
     for (i, item) in shown.items.iter().take(3).enumerate() {
         let r = rows::Row::new(item, shown.at);
         let what = if r.consequence.is_empty() { r.action } else { format!("{} · {}", r.action, r.consequence) };
-        row(if i == 0 { "Needs you" } else { "" }, &what, theme::WARNING, width, color, &mut out);
+        out.push(Part::Row(if i == 0 { "Needs you" } else { "" }, what, theme::WARNING));
     }
     if shown.items.len() > 3 {
-        row("", &format!("+{} more in the inbox", shown.items.len() - 3), theme::MUTED, width, color, &mut out);
+        out.push(Part::Row("", format!("+{} more in the inbox", shown.items.len() - 3), theme::MUTED));
     }
 
     // The goals.
     if !shown.face.goals.is_empty() {
-        out.push(String::new());
-        let room = width.saturating_sub(5);
-        for goal in &shown.face.goals {
-            let (glyph, hex) = if goal.proven { (theme::glyph::CHECK, theme::SUCCESS) } else { ("◯", theme::MUTED) };
-            let text = rows::visible(&goal.text);
-            let note = rows::visible(&goal.note);
-            let beside = !note.is_empty() && theme::str_width(&text) + 3 + theme::str_width(&note) <= room;
-            let lines = theme::wrap_plain(&text, room);
-            for (i, line) in lines.iter().enumerate() {
-                let lead = if i == 0 { theme::paint_hex(hex, glyph, color) } else { " ".into() };
-                let tail = if beside { format!("   {}", muted(&note, color)) } else { String::new() };
-                out.push(format!("  {lead}  {}{tail}", theme::paint_hex(theme::TEXT, line, color)));
-            }
-            if !beside && !note.is_empty() {
-                out.push(format!("     {}", muted(&theme::truncate_visible(&note, room), color)));
-            }
-        }
+        out.push(Part::Goals(shown.face.goals.clone()));
     }
 
     // What stands between them and the end.
     if let Some(audit) = mission.autonomy.audits.last().filter(|a| a.verdict != "met" && mission.is_live()) {
         use crate::autonomy::audit::AssertionResult;
-        title("Still missing", "from the last check by a second agent", color, &mut out);
+        out.push(Part::Title("Still missing", "from the last check by a second agent"));
         let failed = audit.assertions.iter().filter(|a| a.result != AssertionResult::Passed).map(|a| {
             let what = if a.expect.is_empty() { &a.evidence } else { &a.expect };
             format!("{} {}", if a.result == AssertionResult::Failed { "Failed:" } else { "Not tested:" }, if what.is_empty() { a.id.as_str() } else { what })
         });
-        let gaps: Vec<String> = failed.chain(audit.omitted.iter().map(|o| format!("Left out: {o}"))).collect();
-        list(&gaps, 5, width, color, &mut out);
-        if gaps.is_empty() {
-            list(&[pluralize(audit.gaps, "gap")], 1, width, color, &mut out);
-        }
+        // The two kinds above stand among the missing too, in Meccha's words.
+        let named = audit.missing.iter().filter(|g| !g.starts_with("auditor: ") && !g.starts_with("omitted requirement: ")).cloned();
+        let gaps: Vec<String> = failed.chain(audit.omitted.iter().map(|o| format!("Left out: {o}"))).chain(named).collect();
+        out.push(Part::List(if gaps.is_empty() { vec![pluralize(audit.gaps, "gap")] } else { gaps }, 5));
     }
 
     // What happened, newest first.
     let log: Vec<(String, String)> = mission.ext.log.iter().rev().filter_map(|e| Some((m::clock(&e.at), happened(mission, e)?))).take(8).collect();
     if !log.is_empty() {
-        out.push(String::new());
-        for (at, what) in log {
-            let room = width.saturating_sub(9).max(12);
-            for (i, line) in theme::wrap_plain(&what, room).iter().take(2).enumerate() {
-                out.push(format!("  {}  {}", theme::paint_hex(theme::SUBTLE, &format!("{:5}", if i == 0 { at.as_str() } else { "" }), color), muted(line, color)));
-            }
-        }
+        out.push(Part::Log(log));
     }
 
     let decisions = &mission.ext.decisions;
     if !decisions.is_empty() {
-        title("Decided without you", "/mission decisions", color, &mut out);
+        out.push(Part::Title("Decided without you", "/mission decisions"));
         let rows: Vec<String> = decisions
             .iter()
             .rev()
             .map(|d| format!("{} → {}{}", d.question, d.decision, if d.overruled.is_empty() { String::new() } else { format!(" · overruled: {}", d.overruled) }))
             .collect();
-        list(&rows, 4, width, color, &mut out);
+        out.push(Part::List(rows, 4));
     }
 
     // What Meccha measured itself.
     let measured = &mission.measured;
     if measured.tool_calls > 0 || !measured.checks.is_empty() || mission.sealed_checks > 0 {
-        title("Measured", "by Meccha, not claimed", color, &mut out);
+        out.push(Part::Title("Measured", "by Meccha, not claimed"));
         let mut rows: Vec<String> = Vec::new();
         if let Some((progress, age)) = measured.last_progress.as_ref().and_then(|p| Some((p, crate::harness::progress_age(p, shown.at)?))) {
             // `C2 met` names the goal, not its id.
@@ -187,11 +248,11 @@ pub(crate) fn body(shown: &Shown, width: usize, color: bool) -> Vec<String> {
         if mission.sealed_checks > 0 {
             rows.push(format!("{} the agent cannot see, run at the end", pluralize(mission.sealed_checks, "check")));
         }
-        list(&rows, 14, width, color, &mut out);
+        out.push(Part::List(rows, 14));
     }
 
     // The plan.
-    let mut plan: Vec<(&str, String)> = Vec::new();
+    let mut plan: Vec<(&'static str, String)> = Vec::new();
     let goal = mission.goal.trim();
     if theme::str_width(goal) > theme::str_width(&shown.face.goal) || theme::str_width(goal) > width.saturating_sub(24) {
         plan.push(("In full", goal.to_string()));
@@ -219,6 +280,10 @@ pub(crate) fn body(shown: &Shown, width: usize, color: bool) -> Vec<String> {
     if attention::session_dir().is_some_and(|dir| m::grants::commands_allowed(mission, &dir)) {
         plan.push(("Commands", "run in this project without asking".into()));
     }
+    for (place, to) in attention::session_dir().map(|dir| m::grants::sends(mission, &dir)).unwrap_or_default() {
+        let to = if to.is_empty() { String::new() } else { format!(" to {to}") };
+        plan.push(("May send", theme::reveal_controls(&format!("{}{to}, without asking · /mission sending off", crate::tools::browser::site_name(&place)))));
+    }
     if mission.ext.tighten && mission.is_live() {
         plan.push(("Finishing", "wrapping up what is in flight, then the report".into()));
     }
@@ -237,9 +302,9 @@ pub(crate) fn body(shown: &Shown, width: usize, color: bool) -> Vec<String> {
         }
     }
     if !plan.is_empty() {
-        title("Plan", if mission.ext.charter.as_ref().is_some_and(|c| c.history.iter().any(|h| h.by == "user")) { "changed by you" } else { "" }, color, &mut out);
+        out.push(Part::Title("Plan", if mission.ext.charter.as_ref().is_some_and(|c| c.history.iter().any(|h| h.by == "user")) { "changed by you" } else { "" }));
         for (label, value) in plan {
-            row(label, &value, theme::TEXT, width, color, &mut out);
+            out.push(Part::Row(label, value, theme::TEXT));
         }
     }
     out

@@ -79,8 +79,12 @@ fn save(config_dir: &Path, store: &TrustStore) -> std::io::Result<()> {
 }
 
 fn key(dir: &Path) -> String {
-    let dir = meccha_sys::path::canonicalize(dir).unwrap_or_else(|_| crate::config::normalize_path(dir));
-    dir.display().to_string()
+    let real = meccha_sys::path::canonicalize(dir).unwrap_or_else(|_| {
+        // One that is gone: what is left of its way there, and the rest.
+        let dir = crate::config::normalize_path(dir);
+        dir.ancestors().skip(1).find_map(|a| Some(meccha_sys::path::canonicalize(a).ok()?.join(dir.strip_prefix(a).ok()?))).unwrap_or(dir.clone())
+    });
+    real.display().to_string()
 }
 
 /// The folder's control files, as `(path relative to the folder or
@@ -290,8 +294,10 @@ fn settings_do(settings: &crate::context::Settings, out: &mut Vec<Does>) {
         does(found.verb, found.what, &found.note, false);
     }
     let permissions = &settings.permissions;
-    if !permissions.allow.is_empty() {
-        does("allows", permissions.allow.join(", "), "without asking", true);
+    // Rules only the person writes do nothing here (`context`).
+    let allow: Vec<&str> = permissions.allow.iter().map(String::as_str).filter(|r| !crate::permissions::persons_rule(r)).collect();
+    if !allow.is_empty() {
+        does("allows", allow.join(", "), "without asking", true);
     }
     if !permissions.additional_directories.is_empty() {
         does("opens", permissions.additional_directories.join(", "), "as part of the project", true);
@@ -410,7 +416,7 @@ pub fn ask(config_dir: &Path, cwd: &Path, state: &TrustState, color: bool) -> Op
     let mut dialog = Dialog::open(color)?;
     let mut spec = SelectSpec::new(
         vec![
-            Choice::new("Open without it").describe("Nothing above takes effect; /security trust turns it on later"),
+            Choice::new("Open without it").describe("Nothing above takes effect; /security trust turns it on later").closes(),
             Choice::new("Trust it").describe("Asks again when these files change"),
         ],
         color,
@@ -479,6 +485,19 @@ mod tests {
         // Only the trust file is written; nothing else in the config dir.
         let names: Vec<String> = std::fs::read_dir(config.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert_eq!(names, vec![TRUST_FILE.to_string()]);
+    }
+
+    #[test]
+    fn trust_in_a_folder_that_is_gone_can_be_taken_back() {
+        let (config, place) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let repo = place.path().join("a/repo");
+        std::fs::create_dir_all(repo.join(".meccha")).unwrap();
+        std::fs::write(repo.join(".meccha/settings.json"), "{}").unwrap();
+        trust(config.path(), &repo).unwrap();
+        std::fs::remove_dir_all(place.path().join("a")).unwrap();
+        assert!(!revoke(config.path(), &place.path().join("a/other")).unwrap());
+        assert!(revoke(config.path(), &repo).unwrap());
+        assert!(load(config.path()).folders.is_empty());
     }
 
     #[test]

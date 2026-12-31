@@ -1,8 +1,10 @@
 # Meccha Desktop: how the code fits together
 
-The app is a window around the real `meccha` binary. The main process starts
-it, the window shows it. No framework, no bundler: the renderer is ES modules
-and CSS files the browser loads as they are.
+The app is a window around the real `meccha` binary. Every open chat is one
+`meccha live` process (contract: `../docs/LIVE.md`): the main process starts it
+at the first message or command and keeps it, the window shows it. No
+framework, no bundler: the renderer is ES modules and CSS files the browser
+loads as they are.
 
 ```
 main.js, main/        Electron main process: window, CLI processes, files, updates
@@ -17,10 +19,32 @@ renderer/js/actions.js  everything a person can do, with its shortcut
 renderer/js/ui/       component kit: dom, icon, menu, dialog, toast, tooltip, keys
 renderer/js/chat/     engine (running replies), transcript, tools, markdown, describe
 renderer/js/*.js      one file per part: sidebar, topbar, palette, home, composer, panel,
-                      terminal, settings, onboarding, updates, voice, sessions, theme, brand
+                      settings, onboarding, updates, voice, sessions, theme, brand
                       chat-list, chat-actions, chat-export, palette-search: helpers of the sidebar and palette
 scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preload.js)
+scripts/fake-live.js  speaks the contract of `meccha live` from a script, for tests and the playtest
+scripts/record-live.js  leads the real program through sessions and keeps what it said, in scripts/fixtures/live
+main/playtest*.js     the real app led by a script (talk, walk, measure) with a small model server
 ```
+
+## The main process (`main/`)
+
+| File | What it holds |
+| --- | --- |
+| `chat.js` | the live sessions, one per chat; `cli.js` finds and starts the program |
+| | Its start ahead: while the person writes, `live:ahead` starts the program unseen, and the first message takes that session over when folder, session, mode, model and effort are the same. The first content of an empty message box, whoever put it there, is told once (`typing` in docs/LIVE.md), nothing of the words with it |
+| `trust.js` | which folders the person trusted. Read from the program's own `trust.json` and never written; whoever would start something of a folder asks here first |
+| `git.js` | `git` and `findRepo`. Git runs only in a trusted folder, because a repository can name programs git then starts; elsewhere the branch is read from the files |
+| `gitignore.js` | what `.gitignore` files say, for folders where git is not started. No regular expressions: the patterns come from strangers |
+| `shares.js` | `otherShare(path, folder)`: a path on another server. Windows signs in there as soon as it is touched, so nothing the model names is opened there |
+| `paths.js` | `configDir()`: where the program keeps its files |
+| `drafts.js` | a long message as a file in the person's own editor; every save comes back |
+| `terminal.js` | a program that needs a terminal, opened in that of the system. The command is never part of a command line of ours |
+| `security.js` | trusted folders, the security log and the check-up, asked of the program |
+| `store.js`, `files.js`, `provider.js`, `sessions.js`, `voice.js`, `updates.js`, `notify.js`, `window.js`, `menu.js` | as they are named |
+
+`store.js` sends `store:state` when the chats cannot be written (`{ ok: false,
+error }`, once per reason; it keeps trying) and when they can again (`{ ok: true }`).
 
 ## Rules
 
@@ -47,14 +71,19 @@ scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preloa
 | `busy` | chatId | a reply started or ended in that chat |
 | `finished` | `{ chatId, msg }` | a reply ended |
 | `queue` | chatId | messages waiting for that chat changed |
-| `trust` | chatId | the CLI said the chat's folder is not trusted |
+| `trust` | chatId | `chat.untrusted` changed |
+| `ask` | chatId | `chat.asks` changed: a question came, is being answered or is closed |
+| `live` | chatId | `chat.live` changed (at most 5 times a second per chat) |
+| `progress` | chatId | a running step said how far it is (`tool.tail`) |
+| `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
+| `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
 | `sessions` | path | the CLI's saved sessions of a folder were read |
-| `view` | `chat` \| `terminal` | |
-| `mode`, `model` | | permission mode; model or effort |
+| `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |
 | `prefs` | `{ key, value }` | a preference changed |
 | `theme` | dark? | light became dark or the reverse |
 | `voice` | voice | microphone state or its line of text changed |
+| `voice-levels` | voice | how loud it was: 0 to 1, one for every 20 ms since the last ones |
 | `update` | update | update state changed |
 | `provider` | | the model connection was changed in settings or onboarding |
 | `panel` | `{ open, focus? }` | the activity panel opened, closed or should show something |
@@ -68,21 +97,63 @@ sessions whose chat was deleted here; `prefs.paletteUsed` counts chosen actions,
 `prefs.fullAccessExplained` that full access was explained once.
 `#home-below` is added by home.js after `#composer`. Files written by older versions load.
 
+There is one view, and no terminal: everything the program can do is in the chat.
+`state.view` is gone. `state.permissionMode`, `state.model`
+and `state.effort` are those of the chat on screen (`chat.settings`), or on the
+home screen the last ones chosen. `setPermissionMode()` and `setModel()` change
+both and reach a running session at once.
+
 ```
 chat    { id, workspace, title, sessionId, model, messages[], queue[], untrusted, pinned, pinnedAt?,
-          unread, draft, draftFiles[], fromCli?, createdAt, updatedAt }
-user    { role: 'user', text, attachments: [{ path, name, kind: image|file|folder }], at }
-reply   { role: 'assistant', blocks[], done, error, stopped, status, notes[], model, agents?,
-          failure?: { title, detail }, denials?: [{ tool, input, reason, summary, toolUseId }],
+          unread, draft, draftFiles[], fromCli?, createdAt, updatedAt,
+          settings?: { mode, model, effort },   model and effort null: Meccha's own configuration
+          asks[], live }                        not saved: they end with the process
+
+messages[] holds three kinds:
+user    { role: 'user', id?, text, attachments: [{ path, name, kind: image|file|folder }], at }
+command { role: 'command', id, line, markdown, data, done, ok, at, endedAt? }
+          `line` as typed (`/memory`, `!dir`, `#lesson`), `markdown` what it says so far;
+          `data`: the same as JSON for a page of its own, or null
+reply   { role: 'assistant', blocks[], done, error, stopped, status, notes[], model, why?,
+          failure?: { title, detail }, denials?: [{ tool, input, reason, summary, toolUseId, decided? }],
           meta?: { durationMs, turns, usage, subtype, costUsd }, startedAt, endedAt }
+          `why`: Meccha began this turn itself (a helper reported, a mission goes on)
 block   { type: 'text' | 'thinking', text, live? }
+        { type: 'user', id, text, attachments, at }      a message that went into the running reply
         { type: 'tool', id, name, input, summary, result, startedAt, endedAt,
-          status: running | ok | error | denied | stopped }
+          status: running | ok | error | denied | stopped,
+          tail?: ['last lines while it runs'],
+          decision?: { choice: allow|always|deny|stop, note? }   what the person answered
+          views?: [{ source: computer|browser, path, width, height, pointer: [x, y] | null, click, what,
+                     app, window, wait: '' | pause | window, at }] }
+          what a line leaves out (picture, app, window) is as in the one before
+
+queue[] { id, text, attachments, when: now | next, sent }
+          sent and `now`: goes into the running reply at its next step; sent and `next`: after it;
+          not sent (after a stop, an error or a restart): waits for the person
+
+asks[]  { id, run, kind: permission | plan | question | input, agent, tool, toolUseId, input, title, warnings[],
+          said, reason, always, text, questions[], prompt, secret, at, answering }
+          `about: 'mouse'` with `app` and `reason`: the line above the message box asks, no card;
+          always: the words of that button, or null when there is none; text: the plan;
+          questions: [{ header, question, options: [{ label, description, current?, input? }], multi, other?, secret? }];
+          input: one line of text for `prompt`. `secret`: a key or password. What is typed goes
+          straight to the process and stands nowhere else: not in `state`, the transcript, a
+          log or a file, so the field that takes it forgets it once it is sent
+
+live    { status: none | starting | ready | closed, full, mode, modes[], model, effort,
+          context: { used, window } | null, todos[], tasks: [{ id, command, status, tail[] }],
+          agents: [{ id, parentId, type, description, model, doing, tokens, summary, durationMs,
+                     running, startedAt }],
+          mission: { goal, criteria[], phase, next, blockers[] } | null, trust,
+          needs: what waits for the person anywhere, this chat's own questions too }
+          status `closed`: nothing runs, the next message continues it, nobody has to know;
+          full: false when the Meccha program is older and has no `live`: no asks, no commands
 ```
 
 ## Shared actions
 
-Core: `chat.new`, `chat.stop`, `view.chat`, `view.terminal`. Each owner adds
+Core: `chat.new`, `chat.stop`. Each owner adds
 its own with exactly these ids, which other parts call:
 
 | Id | Owner | Keys |
@@ -93,12 +164,68 @@ its own with exactly these ids, which other parts call:
 | `folder.open` | sidebar | mod+o |
 | `shortcuts.show` | palette | mod+slash |
 | `composer.focus`, `composer.attach`, `composer.voice`, `mode.pick`, `model.pick` | composer | composer.voice: mod+shift+m |
-| `panel.toggle` | panel | mod+j |
-| `chat.find` | find (js/chat/find.js) | mod+f in Chat |
-| `terminal.restart`, `terminal.find` | terminal | terminal.find: mod+f in Terminal |
-| `settings.open` (argument: page id) | settings | mod+comma |
+| `composer.earlier`, `composer.editor` | composer | mod+r, mod+shift+e |
+| `panel.toggle`, `panel.show` (argument: section) | panel | mod+j |
+| `needs.show`, `mission.show`, `changes.show`, `team.show`, `context.show` (argument: tab), `rewind.show`, `help.show` | forms | needs.show: mod+shift+n |
+| `ask.focus` | composer | mod+shift+a |
+| `window.close` | main.js | |
+| `chat.find` | find (js/chat/find.js) | mod+f |
+| `settings.open` (arguments: page id, setting to show) | settings | mod+comma |
 | `update.next`, `setup.open` | settings | |
 | `folder.trust` | transcript | |
+
+## Every command has a form (`command-forms.js`)
+
+One table says what each command and subcommand of the Meccha program is in
+this window: `screen` (a settings page, `page#setting`), `panel` (a section of
+the activity panel), `menu` (an action's id), `turn` (goes to the model) or
+`reply` (runs in the chat). `formOf('/memory search tests')` gives the form,
+its target, the words to find it by and the `rest` of the line; `null` for the
+person's own commands and skills. `scripts/parity.test.js` reads the program's own lists and fails
+when a command has no form, a form has no command, or a target is missing.
+
+## Forms (`forms/`)
+
+What a command answers with rows and buttons opens as a dialog with a few
+tabs. `pages.js` holds what they are (words and command lines only), `form.js`
+draws them, `run.js` runs a line in the chat's own session without an entry in
+the conversation, `facts.js` finds the rows in any `data` (`actions`: lines to
+run) and `rows.js` draws them, also in the conversation. `rewind.js` and
+`start-mission.js` are forms of their own.
+
+A program that needs a whole terminal (`needsTerminal` in `composer/lines.js`,
+or what it says without one) is offered in the person's own.
+
+## Settings that come out of the program (`settings/session.js`)
+
+Memory, rules, plugins, hooks, the way of working and most of security are not
+read out of files: `runLine('/memory')` runs a command in a live session that
+belongs to no chat (one per folder, closed with the dialog) and gives back
+`{ ok, markdown, data, error }`. `facts(res, 'memory')` are the facts of that
+kind; their `actions` are lines to run. Where a command has no `data`, its words
+are shown as they are. `inChat` asks the session of the chat on screen, for what
+only that one knows. What the program asks on the way (install this? trust
+that?) is a dialog of `settings/ask.js`: only a press on an answer answers it.
+`scripts/mock-answers.js` holds what the pictures show; `fixtures.test.js` lets
+it show only facts the program gives.
+
+`settings/config.js` draws what `/config` names: a page takes the settings it
+wants and changes one with `put(one, label)`. The Computer page takes the
+settings `own-cursor` (on, off) and `shared-mouse` (ask me, when I am idle,
+never) of the section Computer, and says so when the program has neither.
+
+## The engine (`chat/engine.js`)
+
+| Call | What it does |
+| --- | --- |
+| `send(text, { chatId, attachments, when })` | A message. While a reply runs, `when: 'now'` (default) goes into it, `'next'` waits for its end. A text that begins with `/name` or `!` is a command, unless `plain: true` or something is attached. → `{ ok, chatId, queued?, command? }` or `{ error }` |
+| `command(line, { chatId })` | A command, also `#lesson`. → the same |
+| `answer(chatId, askId, answer)` | permission and plan: `{ choice, note? }`; question: `{ answers: [{ labels[], other? }] }`, or `{ choice: 'deny' }` to close it without an answer; input: `{ text }`, or `{ choice: 'deny' }`. → `{ ok }` or `{ error }` |
+| `stop(chatId)` | Ends the turn; the session stays |
+| `stopTask(chatId, taskId)` | One background command or helper |
+| `get(chatId, what, { agent, cwd })` | `commands`, `state`, `models`, `agent` → `{ ok, data }`. `commands` also works without a chat (`null` with `cwd`) |
+| `unqueue(chatId, id)`, `sendQueued(chatId, id)` | Take back a message that waits (gives it back), send one now |
+| `isRunning`, `runningChats`, `queued` | as before |
 
 ## The bridge (`window.meccha`, preload.js)
 
@@ -109,12 +236,15 @@ something that can happen in normal use.
 | Call | Takes → gives |
 | --- | --- |
 | `initial` | `{ platform, prefs }`, known before the first paint |
-| `info()` | `{ appVersion, cliVersion, platform, arch, binary, binaryFound, home, cwd, pty, ptyError, isPackaged, userName, userData, sandbox, accessibility }`; `sandbox` is null when it cannot be known |
+| `info()` | `{ appVersion, cliVersion, platform, arch, binary, binaryFound, home, cwd, isPackaged, userName, userData, sandbox, accessibility }`; `sandbox` is null when it cannot be known |
 | `windowTheme({ theme, dark })` | window buttons, background and native theme follow |
 | `onWindowState` | `{ fullscreen, maximized, focused }` |
+| `onStoreState` | `{ ok, error? }`: the chats could not be saved, or can be again |
+| `draftEdit({ text })`, `draftDone({ id })` | opens a file with the text in the person's editor → `{ ok, id }`; ends that → `{ ok, text }`, the text saved last (null: unknown id). `onDraftSaved({ id, text })` at every save |
+| `terminalOpen({ command, cwd })` | runs a command in the person's own terminal, only after their click |
 | `onWake`, `onAccessibility(enabled)` | the computer woke up; a screen reader came or went |
 | `onMenu` | `{ id }`: an action chosen in the macOS menu |
-| `notify({ title, body, chatId })` | a system notification; `onNotifyClick({ chatId })` |
+| `notify({ title, body, chatId, test })` | a system notification (`test`: also while the window is in front); `onNotifyClick({ chatId })` |
 | `setBusy({ running })` | taskbar or dock shows that work is going on |
 | `pickFiles()` | paths, `[]` when cancelled; `pickFolder()` → path or null |
 | `saveImage({ bytes, type })` | a pasted picture → `{ ok, path, name }` |
@@ -131,15 +261,66 @@ something that can happen in normal use.
 | `skillsList(cwd)`, `agentsList(cwd)` | `{ ok, items: [{ name, description, builtin }] }` |
 | `connectorsList(cwd)` | `{ ok, items: [{ name, status: connected|error|off, tools, detail }], configPath }` |
 | `openConfig({ which })` | opens `config` or `mcp` in the editor |
-| `chatSend({ id, cwd, sessionId, prompt, permissionMode, model, effort, allowedTools })` | `{ ok }` or `{ error }`; then `onChatEvent({ id, events })`, `onChatStderr({ id, line })`, `onChatDone({ id, code, signal })` |
+| `liveOpen({ chat, cwd, sessionId, mode, model, effort })` | starts the chat's process, or does nothing when it runs. → `{ ok, run, full }`; `run` names this process |
+| `liveSend({ …the same, id, text, files, when })`, `liveCommand({ …, id, line })` | open it when needed. Failures: `{ error, failure?: { title, detail, action } }` |
+| `liveAnswer({ chat, run, id, choice, note, answers, text })` | only to the process that asked, only while it asks |
+| `liveUnqueue({ chat, id })`, `liveInterrupt({ chat })`, `liveSet({ chat, mode, model, effort })`, `liveStopTask({ chat, id })`, `liveClose({ chat })` | `{ ok }` or `{ error }` |
+| `liveShowWindow({ chat, window })` | brings a window forward that Meccha works in: a line `{"type":"show_window","id","window"}`, answered by a `got`. Only a click of the person calls it |
+| `liveRefresh({ cwd?, except? })` | what a session reads at its start has changed: idle ones begin anew with their next message, busy ones when they are done. `except`: the session that made the change |
+| `folderTrusted()`, `folderRevoke(dir)` | `{ ok, folders: [{ folder, at }] }`, `{ ok, error? }`: out of `meccha trust` |
+| `auditLog({ lines })` | `{ ok, events: [{ ts, kind, subject, target, detail }], whole, problem }`, newest first; `whole` is null when nobody could check |
+| `checkUp({ cwd, full })` | `meccha doctor` as `{ ok, server, model, chat, tools, connectors, counts, warnings }`; `full` also asks the model something |
+| `liveGet({ chat, cwd, what, agent })` | `{ ok, data }` |
+| `onLiveEvent({ chat, run, events })` | lines of `docs/LIVE.md`, those of one frame together |
+| `onLiveStderr({ chat, run, line })`, `onLiveClosed({ chat, run, why, code, signal, error })` | why: idle, stopped, crash |
 | `storeAside()` | where a damaged file of chats was set aside, or an empty string; answers once |
 | `voiceDownloadCancel()` | stops the download of the speech model |
 | `storeSaveNow(state)` | synchronous, only while the window closes |
 
-The rest (sessions, trust, terminal, updates, voice) is as it was.
+`voiceStart({ id, chat, cwd, sessionId, mode, model, effort })` lets the session of
+that chat listen (`dictate` in docs/LIVE.md), or the one that is started ahead for
+it; without a folder or a model the program listens by itself. `levels` in its
+answer says whether it tells how loud it is.
+
+The rest (sessions, trust, updates) is as it was.
 
 ## Looking at it
 
 `npm run shots -- --only=NAME[,NAME*] --theme=light,dark --size=1320x860 --out=DIR`
 draws scenes from `scripts/scenes/*.js` with the mock engine, in seconds, and
 fails on console errors. Each part keeps its scenes in its own file there.
+
+## What the real program says
+
+The stand-in may say nothing the real `meccha live` does not. When the program
+changes, record it again and mend what then fails:
+
+    node scripts/record-live.js <meccha program> [session names]
+    node --test scripts/fixtures.test.js
+
+The recorder leads the program through the sessions in `SESSIONS`, with the
+model of the playtest, in folders of its own, and takes out paths, ids, times
+and what belongs to this computer. The test then plays every recording into the
+engine, leads the stand-in through the same sessions, and compares both what
+happens and the fields of each line.
+
+`npm run playtest` with `MECCHA_BIN=<meccha program>` leads the whole app with
+that program; `--part=talk`, `walk`, `measure` or `long` runs one part. `measure`
+puts into `report.json` (`numbers`) the time from Enter to the first sign of
+work, to the model and from its first word to the screen, how long a long chat
+takes to open, and the memory before and after it. From Enter to the first sign
+of work, and from the first word to the screen, it fails above 80 ms (half of
+the messages) or 300 ms (any of them): `LIMIT` in `main/playtest-measure.js`.
+`long` opens a chat of 2,000 messages (`MECCHA_PLAYTEST_MESSAGES`), scrolls it,
+writes, copies and searches in it, and fails when memory grows, a frame takes
+too long or a place stays empty.
+
+`first` (run with `--part=first` only) starts with nothing saved and an empty
+home folder, and goes from the welcome to the first permission.
+
+The transcript builds only what is near the screen. Every other message is an
+empty element of the height it had or is likely to have, and what is far away
+goes back to that once scrolling rests. Whoever needs all of a chat reads the
+messages themselves (find works their text out, copy writes them down) and builds
+the one it wants with `page.fill()`; nothing may count on a message being in the
+page.

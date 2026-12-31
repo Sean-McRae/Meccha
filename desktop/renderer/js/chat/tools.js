@@ -13,13 +13,15 @@ import { markdownView, renderMarkdown } from './markdown.js';
 import { codeBlock, copyButton, highlightLines, languageOf, tokenNodes } from './highlight.js';
 import { diffLines, diffView, giveWay, parseUnified, countChanges } from './diff.js';
 import { duration } from '../activity.js';
+import { viewEl } from './view.js';
 
 // ── Words ────────────────────────────────────────────────────────────────
 
 const flat = (text) => String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
 const cut = (text, max) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 const fileName = (path) => String(path || '').split(/[\\/]/).filter(Boolean).pop() || String(path || '');
-export const plural = (count, one, many = `${one}s`) => `${count.toLocaleString()} ${count === 1 ? one : many}`;
+const digits = new Intl.NumberFormat(); // toLocaleString() makes one each time, and a long chat says thousands
+export const plural = (count, one, many = `${one}s`) => `${digits.format(count)} ${count === 1 ? one : many}`;
 const hostOf = (url) => (/^https?:\/\/([^/?#]+)/i.exec(String(url || '')) || ['', ''])[1].replace(/^www\./, '') || flat(url);
 const spaced = (name) => name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').toLowerCase();
 const upper = (text) => text.charAt(0).toUpperCase() + text.slice(1);
@@ -62,6 +64,7 @@ const KINDS = {
   page: { icon: 'globe', live: 'Reading', done: 'Read', many: (c) => `read ${plural(c, 'web page')}` },
   web: { icon: 'globe', live: 'Searching the web for', done: 'Searched the web for', many: (c) => `searched the web${c === 1 ? '' : c === 2 ? ' twice' : ` ${c} times`}` },
   browser: { icon: 'app-window', live: 'Using the browser', done: 'Used the browser', many: () => 'used the browser' },
+  computer: { icon: 'app-window', live: 'Working in an app', done: 'Worked in an app', many: () => 'worked in an app' },
   plan: { icon: 'list-todo', live: 'Updating the plan', done: 'Updated the plan', many: () => 'updated the plan' },
   agent: { icon: 'bot', live: 'Helper at work:', done: 'Helper finished:', many: (c) => `used ${plural(c, 'helper')}` },
   skill: { icon: 'book-open', live: 'Opening the skill', done: 'Used the skill', many: (c) => `used ${plural(c, 'skill')}` },
@@ -74,7 +77,7 @@ const KINDS = {
 const NAMED = {
   Read: 'read', Edit: 'edit', MultiEdit: 'edit', NotebookEdit: 'edit', SymbolEdit: 'edit', ApplyPatch: 'edit', Write: 'create',
   Bash: 'command', Terminal: 'command', Shell: 'command', PowerShell: 'command', Script: 'command', Repl: 'command',
-  Grep: 'search', CodeSearch: 'search', AstGrep: 'search', Glob: 'find', WebFetch: 'page', WebSearch: 'web', Browser: 'browser',
+  Grep: 'search', CodeSearch: 'search', AstGrep: 'search', Glob: 'find', WebFetch: 'page', WebSearch: 'web', Browser: 'browser', Computer: 'computer',
   TodoWrite: 'plan', TaskCreate: 'plan', TaskUpdate: 'plan', TaskList: 'plan', TaskGet: 'plan', GoalUpdate: 'plan',
   Agent: 'agent', Task: 'agent', Skill: 'skill', AskUserQuestion: 'ask',
 };
@@ -100,6 +103,7 @@ const OWN_WORDS = {
   Watch: ['Watching', 'Watched', 'eye'],
   Generate: ['Generating', 'Generated', 'wand-sparkles'],
   Paint: ['Painting', 'Painted', 'palette'],
+  LookUp: ['Looking up', 'Looked up', 'globe'],
 };
 
 const connectorOf = (name) => {
@@ -117,6 +121,9 @@ function kindOf(block) {
   if (kind === 'create' && /^(Updated|Wrote|Replaced|No change)/.test(block.result || '')) return 'edit';
   return kind;
 }
+
+/** What a look before the work is about: [words]. Empty when nothing has to be looked up. */
+const lookedUp = (input) => (Array.isArray(input.look) ? input.look : []).map((one) => flat(one && one.for)).filter(Boolean);
 
 /** One step in words. `target` may be long; the row cuts it. */
 export function describeStep(block, root = '') {
@@ -160,6 +167,11 @@ export function describeStep(block, root = '') {
   if (own) {
     [step.live, step.done, step.icon] = own;
     if (block.name === 'TaskCreate') step.target = flat(input.subject);
+    else if (block.name === 'LookUp') {
+      step.target = lookedUp(input).join(', ');
+      if (step.target) step.sum = 'looked things up';
+      else Object.assign(step, { live: 'Deciding what to look up', done: 'Found nothing to look up' });
+    }
     else if (kind === 'other' && /^(MemorySearch|Compare|Watch|Generate|Paint)$/.test(block.name)) step.target = flat(input.query || fileName(input.result || input.file || input.to || '') || input.name || block.summary);
     step.many = spaced(block.name);
   } else if (kind === 'other') {
@@ -196,14 +208,14 @@ export function changesOf(block) {
 // ── The line ─────────────────────────────────────────────────────────────
 
 /** What a finished run of steps comes to, in one sentence. */
-export function summarize(blocks, root = '') {
+export function summarize(blocks, root = '', { count = true } = {}) {
   const tools = blocks.filter((b) => b.type === 'tool');
   const out = { icon: 'brain', lead: 'Thought', target: '', mono: false, failed: 0, denied: 0, stopped: 0, added: 0, removed: 0 };
   for (const block of tools) {
     if (block.status === 'error') out.failed += 1;
     else if (block.status === 'denied') out.denied += 1;
     else if (block.status === 'stopped') out.stopped += 1;
-    if (!succeeded(block) || block.status === 'running') continue;
+    if (!count || !succeeded(block) || block.status === 'running') continue;
     const rows = changesOf(block);
     if (!rows) continue;
     const { added, removed } = countChanges(rows);
@@ -231,7 +243,7 @@ export function summarize(blocks, root = '') {
     groups.set(key, group);
   }
   const all = [...groups.values()];
-  const words = (g) => (OWN_WORDS_BY_NAME.has(g.many) ? lower(g.done.replace(/:$/, '')) : KINDS[g.kind].many(g.things.size, g.many));
+  const words = (g) => g.sum || (OWN_WORDS_BY_NAME.has(g.many) ? lower(g.done.replace(/:$/, '')) : KINDS[g.kind].many(g.things.size, g.many));
   // One or two files read better by name.
   if (all.length === 1 && all[0].path && all[0].things.size <= 2) {
     return { ...out, icon: all[0].icon, lead: `${all[0].done} ${[...all[0].things].map(fileName).join(' and ')}` };
@@ -284,7 +296,7 @@ function fileLink(path, root, line) {
 }
 
 const label = (text) => h('div.work-step-label', text);
-const cleanOutput = (text) =>
+export const cleanOutput = (text) =>
   String(text || '')
     // eslint-disable-next-line no-control-regex
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-_]/g, '')
@@ -302,21 +314,21 @@ function lineBox(lines, { max = 12, from = 'start', row = (line) => h('span', li
   }
   const at = from === 'end' ? lines.length - max : 0;
   body.append(...lines.slice(at, at + max).map((line, i) => row(line, at + i)));
-  const more = h('button.unfold', { type: 'button' }, `Show all ${lines.length.toLocaleString()} ${what}`);
+  const more = h('button.unfold', { type: 'button' }, `Show all ${digits.format(lines.length)} ${what}`);
   more.addEventListener('click', () => {
     if (from === 'end') body.prepend(...lines.slice(0, at).map(row));
     else body.append(...lines.slice(max).map((line, i) => row(line, max + i)));
     el.classList.add('tall');
-    giveWay(more, body, `All ${lines.length.toLocaleString()} ${what}`);
+    giveWay(more, body, `All ${digits.format(lines.length)} ${what}`);
   });
   if (from === 'end') el.prepend(more);
   else el.append(more);
   return el;
 }
 
-const textBox = (text, options) => lineBox(cleanOutput(text).replace(/\s+$/, '').split('\n'), options);
+export const textBox = (text, options) => lineBox(cleanOutput(text).replace(/\s+$/, '').split('\n'), options);
 
-function listing(text, path, first = 1, max = 16) {
+export function listing(text, path, first = 1, max = 16) {
   const lines = String(text).replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
   const tokens = highlightLines(lines.join('\n'), languageOf(path));
   const digits = String(first + lines.length - 1).length;
@@ -437,7 +449,7 @@ function valueEl(value) {
 }
 
 /** What a tool was given, as names and values instead of JSON. */
-function fields(input, skip = []) {
+export function fields(input, skip = []) {
   const entries = Object.entries(input || {}).filter(([k, v]) => !skip.includes(k) && v != null && v !== '');
   if (!entries.length) return null;
   return h('dl.fields.selectable', entries.map(([k, v]) => [h('dt', upper(spaced(k))), h('dd', valueEl(v))]));
@@ -464,8 +476,23 @@ function picture(path) {
   return img;
 }
 
-/** Everything about one step, made for its kind. */
+/** The last lines a running command wrote, or how far another step says it is. */
+const tailOf = (block) => cleanOutput((block.tail || []).join('\n')).replace(/\s+$/, '').split('\n').filter((line, i, all) => line.trim() || all.length > 1);
+
+const DECIDED = { allow: 'You said yes', always: 'You said yes, and not to ask again', deny: 'You said no', stop: 'You stopped it' };
+
+/** Everything about one step: what the person answered, what it was, what Meccha saw. */
 export function stepDetail(block, root) {
+  const el = detail(block, root);
+  const { decision } = block;
+  if (decision && DECIDED[decision.choice]) el.prepend(h('div.work-step-note.selectable', `${DECIDED[decision.choice]}${decision.note ? `: ${decision.note}` : ''}`));
+  const views = block.views || [];
+  if (views.length) el.append(viewEl(views[views.length - 1], { views }));
+  return el;
+}
+
+/** Made for its kind. */
+function detail(block, root) {
   const input = block.input && typeof block.input === 'object' ? block.input : {};
   const step = describeStep(block, root);
   const el = h('div.work-step-detail');
@@ -480,7 +507,9 @@ export function stepDetail(block, root) {
     const box = h('div.shell', h('div.shell-command', h('span.prompt', { 'aria-hidden': 'true' }, '$'), h('code.selectable', { dir: 'ltr' }, highlightLines(command, 'bash').flatMap((line, i) => [i ? '\n' : '', ...tokenNodes(line)])), copyButton(() => command, { tip: 'Copy command' })));
     if (out.trim()) box.append(textBox(out, { max: 14, from: 'end' }));
     if (err.trim()) box.append(out.trim() ? label('Errors') : '', textBox(err, { max: 14, from: 'end' }));
-    if (!out.trim() && !err.trim()) box.append(h('div.shell-empty', block.status === 'running' ? 'No output yet' : 'No output'));
+    const tail = block.status === 'running' ? tailOf(block) : [];
+    if (tail.length) box.append(lineBox(tail, { max: 14, from: 'end' }));
+    else if (!out.trim() && !err.trim()) box.append(h('div.shell-empty', block.status === 'running' ? 'No output yet' : 'No output'));
     add(box);
     if (exit) add(h('div.work-step-note.bad', `Ended with exit code ${exit}`));
     return el;
@@ -512,7 +541,7 @@ export function stepDetail(block, root) {
       const ul = h('ul.hits.selectable', files.slice(0, max).map(row));
       add(ul);
       if (files.length > max) {
-        const more = h('button.unfold', { type: 'button' }, `Show all ${files.length.toLocaleString()} files`);
+        const more = h('button.unfold', { type: 'button' }, `Show all ${digits.format(files.length)} files`);
         more.addEventListener('click', () => {
           const rows = files.slice(max).map(row);
           ul.append(...rows);
@@ -561,11 +590,19 @@ export function stepDetail(block, root) {
     add(h('div.report', renderMarkdown(input.plan)));
     return el;
   }
+  const said = block.status === 'running' ? tailOf(block) : [];
+  if (block.name === 'LookUp' && !bad) {
+    const about = lookedUp(input);
+    if (about.length) add(h('ul.selectable', about.map((words) => h('li', { dir: 'auto' }, words))));
+    add(said.length ? textBox(said.join('\n'), { cls: 'wrap prose' }) : resultEl(block.result) || h('div.work-step-note', 'Nothing to show yet'));
+    return el;
+  }
   const given = step.kind === 'skill' ? null : fields(input);
   if (given) add(given);
   const result = bad ? textBox(block.result || 'No reason given', { cls: 'wrap bad' }) : resultEl(block.result);
   if (result) add(given ? label(bad ? 'What went wrong' : 'Result') : null, result);
-  if (!given && !result) add(h('div.work-step-note', block.status === 'running' ? 'Nothing to show yet' : 'Nothing more to show'));
+  if (said.length) add(textBox(said.join('\n'), { cls: 'wrap prose' }));
+  if (!given && !result && !said.length) add(h('div.work-step-note', block.status === 'running' ? 'Nothing to show yet' : 'Nothing more to show'));
   return el;
 }
 
@@ -578,7 +615,7 @@ function revealButton(path) {
 // ── Steps ────────────────────────────────────────────────────────────────
 
 const STATUS_WORDS = { error: 'Failed', denied: 'Not allowed', stopped: 'Stopped' };
-const stamp = (b) => (b.type === 'thinking' ? `k${(b.text || '').length}${b.live ? 'l' : ''}` : `${b.status}:${(b.result || '').length}`);
+const stamp = (b) => (b.type === 'thinking' ? `k${(b.text || '').length}${b.live ? 'l' : ''}` : `${b.status}:${(b.result || '').length}:${b.status === 'running' ? (b.tail || []).join('\n') : ''}:${(b.views || []).length}`);
 
 /** A small fact at the end of a step's row: lines changed, lines read, hits. */
 function factEl(block, step) {
@@ -605,10 +642,11 @@ function factEl(block, step) {
 
 export function changeCount({ added, removed }) {
   if (!added && !removed) return null;
-  return h('span.changes.tnum', added ? h('span.plus', `+${added.toLocaleString()}`) : null, removed ? h('span.minus', `−${removed.toLocaleString()}`) : null);
+  return h('span.changes.tnum', added ? h('span.plus', `+${digits.format(added)}`) : null, removed ? h('span.minus', `−${digits.format(removed)}`) : null);
 }
 
 const openSteps = new WeakSet(); // blocks whose detail is open, also after coming back to the chat
+export const isStepOpen = (block) => openSteps.has(block);
 
 function thoughtBody() {
   const view = markdownView();
@@ -687,8 +725,9 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
   const time = h('span.work-time.tnum');
   const line = h('button.work-line', { type: 'button', 'aria-expanded': String(open) }, mark, words, flags, time, h('span.work-chevron', icon('chevron-right', 14)));
   const crew = h('ul.crew', { hidden: true });
+  const tail = h('pre.work-tail', { hidden: true, 'aria-hidden': 'true', dir: 'ltr' });
   const body = h('div.work-body', { hidden: true });
-  const el = h('div.work', line, crew, body);
+  const el = h('div.work', line, crew, tail, body);
   let blocks = [];
   let state = { live: false, agents: null };
   let key = '';
@@ -752,6 +791,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
   line.addEventListener('click', () => {
     open = !open;
     onToggle(open);
+    drawTail();
     drawBody();
   });
 
@@ -805,8 +845,26 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
     crew.replaceChildren(...(many ? agents.slice(0, 5).map((b) => h('li', { dir: 'auto' }, cut(describeStep(b, root).target, 120))) : []), ...(agents.length > 5 ? [h('li', `and ${agents.length - 5} more`)] : []));
   };
 
+  /** The last lines of a step that runs, under the quiet line. What it does on this computer stands above the message box. */
+  const drawTail = () => {
+    const running = state.live && !open ? blocks.filter((b) => b.type === 'tool' && b.status === 'running' && kindOf(b) !== 'computer' && (b.tail || []).length) : [];
+    const lines = running.length === 1 ? tailOf(running[0]).slice(kindOf(running[0]) === 'command' ? -4 : -5) : [];
+    const indent = Math.min(...lines.filter((l) => l.trim()).map((l) => /^\s*/.exec(l)[0].length));
+    const text = lines.map((l) => cut(l.slice(indent), 200)).join('\n');
+    tail.hidden = !text.trim();
+    tail.classList.toggle('in-words', !!text && kindOf(running[0]) !== 'command');
+    if (tail.textContent !== text) tail.textContent = text;
+  };
+
   return {
     el,
+    /** Open it without anybody having asked for it: the page stays where it is. */
+    open() {
+      if (open) return;
+      open = true;
+      drawTail();
+      drawBody();
+    },
     update(nextBlocks, nextState) {
       const live = !!nextState.live;
       const nextKey = `${live}|${nextBlocks.map(stamp).join()}|${nextState.agents ? Object.values(nextState.agents).join() : ''}`;
@@ -817,6 +875,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
       state = { live, agents: nextState.agents || null };
       drawLine();
       drawCrew();
+      drawTail();
       drawBody();
     },
     tick(now) {

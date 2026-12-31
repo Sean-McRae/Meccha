@@ -446,6 +446,8 @@ pub struct Wrapped {
 /// call did not opt out, and behind the scope's fence.
 pub struct Prepared {
     wrapped: Wrapped,
+    /// The line for the shell, when nothing is around it.
+    plain: Option<String>,
     /// How the workspace stood; [`held::Before::after`] is due at the end.
     pub before: Option<held::Before>,
 }
@@ -454,7 +456,8 @@ pub fn prepare(ctx: &crate::tools::ToolContext, command: &str, input: &Value) ->
     ctx.permissions.note_run(command);
     // After the shell's own start files, which set PATH anew.
     let own: Vec<&Path> = ctx.runtime.loaded.plugins.iter().filter_map(|p| p.bin.as_deref()).collect();
-    let argv = meccha_sys::shell::run(&format!("{}{command}", meccha_sys::shell::also_on_path(&own)));
+    let line = format!("{}{command}", meccha_sys::shell::also_on_path(&own));
+    let argv = meccha_sys::shell::run(&line);
     let (policy, held) = policy_for(ctx, command, input);
     let mounts = policy.as_ref().is_some_and(|p| p.held.len() == held.kept.len());
     let mut wrapped = wrap(policy.as_ref(), &argv, Tty::No, crate::scope::fence::rules(ctx).as_ref());
@@ -469,7 +472,8 @@ pub fn prepare(ctx: &crate::tools::ToolContext, command: &str, input: &Value) ->
     } else {
         crate::scope::fence::around(ctx, Some(command), &mut wrapped);
     }
-    Prepared { wrapped, before: held::Before::look(&ctx.permissions.cwd, &held, mounts) }
+    let plain = (policy.is_none() && wrapped.program == argv[0] && wrapped.args == argv[1..]).then_some(line);
+    Prepared { wrapped, plain, before: held::Before::look(&ctx.permissions.cwd, &held, mounts) }
 }
 
 impl Prepared {
@@ -479,6 +483,11 @@ impl Prepared {
         let mut cmd = tokio::process::Command::new(&w.program);
         cmd.args(&w.args).envs(w.env.iter().cloned());
         (cmd, w.label.clone())
+    }
+
+    /// The line for a login shell, when it runs in neither.
+    pub fn plain(&self) -> Option<&str> {
+        self.plain.as_deref()
     }
 
     /// The command as a shell line that runs it in the sandbox and behind the

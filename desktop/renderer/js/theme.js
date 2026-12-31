@@ -7,6 +7,9 @@ const systemCalm = matchMedia('(prefers-reduced-motion: reduce)');
 
 export const isDark = () => document.documentElement.dataset.theme === 'dark';
 
+/** Nothing moves for whoever wants it so, here or in the settings of the system. */
+export const isCalm = () => document.documentElement.dataset.motion === 'reduced';
+
 export function applyAppearance() {
   const root = document.documentElement;
   const { theme, textSize, motion } = state.prefs;

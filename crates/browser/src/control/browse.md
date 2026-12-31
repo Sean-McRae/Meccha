@@ -25,10 +25,11 @@ Setup (idempotent):
    every agent in this Meccha process, and closes when the process exits.
 2. Call `start` yourself only to choose launch options or to re-read the contract: `har` (path),
    `proxy` (`"http://host:port"` or `{"server":...,"username":...,"password":...}`) to route
-   through a proxy — the fix for IP-reputation soft-blocks; also the `MECCHA_BROWSER_PROXY` /
+   through a proxy the user has; also the `MECCHA_BROWSER_PROXY` /
    `MECCHA_BROWSER_PROFILE_DIR` environment; `"headless": false` to open a real, visible Chrome window on
    this machine — e.g. to watch the session live or hand off a manual step (login, CAPTCHA) —
-   instead of MECCHA_BROWSER_HEADLESS / `$DISPLAY`; only useful when a real display is attached. Its
+   instead of MECCHA_BROWSER_HEADLESS / `$DISPLAY`; only useful when a real display is attached. It
+   opens behind the person's windows and works there at full speed; `show_window` brings it to the front. Its
    response advertises the authoritative `actions` and `keys` lists — trust them over this prose.
    A repeat `start` from the client that owns the live session is a no-op that returns the same
    contract (`already_running: true`, current `url`) — safe to call again to re-read the docs;
@@ -52,7 +53,8 @@ Eyes:
   `{"lite": 1}` lists them too with `via`.
   It also reports `soft_block_suspected` + `diagnostics` {failed_api_calls, skeleton_count,
   ready_state}: true means the shell loaded but same-origin data calls failed and skeletons
-  remain — a bot-manager soft-block, not a slow page. Stop flailing; retry via proxy or give up.
+  remain — the site turning programs away, not a slow page. That is its decision: take another
+  source, or ask the user to do this step.
 - `state` with `{"lite": 1}` — the fast view: visible, unoccluded interactive elements of the
   main frame with viewport boxes ({tag,text,x,y,w,h,cx,cy,id?,role?}), from one native DOM walk in
   an isolated world (~10ms even on a 20k-node page, vs ~1s for the full build). Act on them with
@@ -88,7 +90,7 @@ Eyes:
   action landed (a non-`ok:false` response, `extracted_content`, the trusted-event report raw
   input actions return) — trust that instead of re-screenshotting after each step out of habit.
   `shot` stays fully available and unrestricted whenever visual confirmation is actually needed
-  (an uncertain outcome, a CAPTCHA/visual challenge, the final check before claiming success) —
+  (an uncertain outcome, a page that is drawn, the final check before claiming success) —
   this is guidance on default cadence, not a new restriction.
 - `decode` (GET /decode) — QR/barcode/datamatrix decode of a region (same `clip: "x,y,w,h"` /
   `clip_index: N` as `shot`, omit both for the full viewport). Returns
@@ -107,10 +109,8 @@ Eyes:
   the x pixel offset where img_b (a template/piece image) best aligns inside img_a (a
   larger/background image); transparent pixels in img_b are excluded from the match score.
   Returns `{ok, x, score, y0, search_range, runners_up:[{x,score},...]}`. Use this for
-  jigsaw/slider-style challenges (GeeTest v4 slider and clones, "slide to fit" puzzles):
-  download/screenshot the background and the piece, call this to get the target x, then drag to
-  it — do NOT hand-write pixel/PNG decoding logic for this, it is slow and error-prone by
-  comparison.
+  jigsaw games, finding a sprite or an icon in a picture, and lining up two pictures, instead of
+  writing pixel code. Not for robot checks: those are the user's.
 - `js` (POST /js) `{code: "..."}` — JS WITH the return value back (the `evaluate` action does
   not return data). Pass `frame_id` (or `target_id`) to evaluate INSIDE a frame, cross-origin
   included. Both `js` and `evaluate` run in the SAME JS execution context across every call for
@@ -166,7 +166,7 @@ result content.) The full action space:
   several `screenshot` steps back to back inside one `batch` call, e.g. to catch a fast transient
   like a spinner or flash, gets one distinct file per call, never a collision), save_as_pdf, done
   (agent-internal completion marker).
-- Indexed DOM (each `index` may be a `target` instead): click{index,force}, input{index,text,clear}, send_keys{keys: one key, a combination, or several apart by spaces}, upload_file{index,path},
+- Indexed DOM (each `index` may be a `target` instead): click{index,force}, input{index,text,clear}, send_keys{keys: one key, a combination, or several apart by spaces}, upload_file{index,path: a file or a list of them},
   dropdown_options{index}, select_dropdown{index,text}, find_text, find_elements,
   a click waits up to 2 s until its element is in view, still, enabled and not covered, and is an
   error with the reason when it is not: nothing was clicked. `force: true` clicks by script
@@ -187,14 +187,12 @@ result content.) The full action space:
   OWN selector with click/input's `frame_id`+`selector` (below) — this works for the MAIN
   document too, not just cross-origin iframes: pass the top-level entry's `frame_id` from
   `frames` (the one with no parent) alongside the same CSS selector.
-- Raw input (trusted CDP events): mouse_move, mouse_click{x,y,button,clicks}, mouse_down/up,
-  mouse_hold{x,y,index,seconds,button} — atomic press-hold-release that stays dead still while
-  the button is down (PerimeterX reads periodic hold-jitter as the non-human tell, not the
-  other way around), THE tool for "Press & Hold" human challenges; mouse_drag{x1,y1,x2,y2} —
-  raw mouse events only (mousedown/mousemove/mouseup — no dragstart/dragover/drop); for a REAL
-  HTML5 drag-and-drop (draggable="true" sources, dropzone listeners), use drag_native{x1,y1,x2,y2}
-  instead — it drives Chromium's own drag machinery via CDP Input.setInterceptDrags +
-  Input.dispatchDragEvent with a synthesized DataTransfer; same target resolver (index1/index2 or
+- Raw input (trusted CDP events): mouse_move, mouse_click{x,y,button,clicks}, mouse_down, mouse_up,
+  mouse_hold{x,y,index,seconds,button} — press, hold and release in one call, for controls that
+  want holding (a record button, a game); mouse_drag{x1,y1,x2,y2} —
+  the mouse, and the page's own drag-and-drop where it starts one (draggable="true" sources);
+  drag_native{x1,y1,x2,y2} also sends dragenter/dragover/drop where the page starts none, with a
+  synthesized DataTransfer; same target resolver (index1/index2 or
   frame_id+selector pairs) as mouse_drag;
   mouse_wheel{x,y,dx,dy} (scroll-chains into whichever frame, incl. a cross-origin OOPIF,
   actually owns the point under x,y — same as a real mouse hovering a nested scrollable
@@ -261,14 +259,14 @@ result content.) The full action space:
   after being interrupted, and recovery can legitimately take real wall-clock time (minutes, in
   the worst case live on techcrunch.com) while that script activity runs its course — retry, but
   expect to possibly need to wait it out rather than treat one stop_loading as a guaranteed fix.
-- JS dialogs (alert/confirm/prompt/beforeunload): default behavior is unchanged — accepted/
-  dismissed instantly, same as always. dialog_mode{mode:"manual"} instead leaves the next dialog
-  OPEN, surfaced on every `state` as `pending_dialog: {type,message}` (and `last_dialog` for the
-  most recently resolved one, in either mode, for free on every poll) — `state` answers
-  immediately from cache while one is pending rather than blocking on a DOM build the paused
-  renderer can't finish. resolve_dialog{accept,text} then clicks OK/Allow (accept, default True)
-  or Cancel (False), with `text` as the typed value for a "prompt" dialog's input. Switch back
-  with dialog_mode{mode:"auto"}.
+- JS dialogs: one that asks something (confirm/prompt/beforeunload) stays OPEN until you answer it,
+  surfaced on every `state` as `pending_dialog: {type,message}`; the action that brought it up ends
+  there, and the page takes no other until resolve_dialog{accept,text} clicks OK (accept, default
+  True) or Cancel (False), with `text` as the value for a "prompt". An alert asks nothing: it is
+  closed and told (`last_dialog`). dialog_mode{mode:"accept"} answers everything OK in advance, for
+  steps you know will ask; {mode:"manual"} leaves alerts open too; {mode:"auto"} is the default.
+- A `batch` ends early when a dialog comes up, or when the page goes to another by itself and the
+  next step is meant for a point or the keyboard of the page before.
 
 Memory & history (yours to use; the browser layer stores, never interprets):
 - `memory` (GET /memory) `{key?}` / `memory` (POST /memory) `{key, value | append |
@@ -305,16 +303,16 @@ Collaboration (a second, read-only observer process watching the same session):
   session.
 
 Gotchas:
-- "Press & Hold" human challenges (PerimeterX-style): one `mouse_hold{index, seconds:6}` call —
-  do NOT hand-roll mouse_down/wait/mouse_up across separate calls.
+- Robot checks (a CAPTCHA, "press and hold", "verify you are human") are never solved or got
+  round: leave the page open and ask the user, or take another source.
+- An upload button that opens the system's file dialog: click it, then `upload_file{path}`. The
+  dialog itself never opens for you; the reply to the click says the page asks for a file.
 - Hardened sites overwrite Element.prototype.getBoundingClientRect (it returns undefined).
   Use element_bounds / click{index} — CDP-level geometry, immune to the tamper.
 - native <select>: use dropdown_options + select_dropdown; popup menus ignore synthetic clicks.
 - Some sites reject JS .click() — use raw mouse_click. Canvas games need touch_swipe/touch_tap.
-- Cloudflare Turnstile: its real checkbox sits in a second closed-shadow layer click{frame_id,
-  selector} can't reach. Use raw mouse_click{x,y} at screenshot-derived coordinates instead.
-- An element rendered anew has a new index. The old one is followed when exactly one element has its
-  role and name, and the reply says which was used; otherwise it is an error and nothing is done.
+- An element rendered anew has a new index. The old one is followed when one element has its role,
+  its name and the texts it stood with, and the reply says which was used; otherwise nothing is done.
 
 Timing & reasoning discipline (capability-benchmark findings, not tool gaps —
 no primitive fixes these; only changing how you approach the task does):

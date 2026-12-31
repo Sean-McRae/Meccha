@@ -73,6 +73,9 @@ pub struct AuditRecord {
     pub claimed: Vec<String>,
     #[serde(default)]
     pub gaps: usize,
+    /// The gaps in words, of the newest audit only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assertions: Vec<AuditAssertion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -305,6 +308,29 @@ pub fn report_gaps(report: &str, inputs: &AuditInputs) -> (Vec<String>, Vec<Audi
         gaps.push(format!("omitted requirement: {o}"));
     }
     (gaps, assertions, omitted)
+}
+
+/// The gaps an auditor lists itself, one for each point of its section, so
+/// that two audits can be compared. Points under a point belong to it.
+pub fn named_gaps(report: &str) -> Vec<String> {
+    let Some(section) = crate::harness::report_section(report, &["Gaps", "Missing", "Unmet"]) else { return Vec::new() };
+    let point = |line: &str| {
+        let text = line.trim_start();
+        let rest = text.strip_prefix(['-', '*', '•']).filter(|r| r.starts_with(' ')).or_else(|| text.split_once(['.', ')']).filter(|(n, r)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && r.starts_with(' ')).map(|(_, r)| r))?;
+        Some((line.len() - text.len(), rest.trim().to_string()))
+    };
+    // The section comes without the space before its first line.
+    let depth = section.lines().skip(1).filter_map(point).map(|(depth, _)| depth).min().unwrap_or(0);
+    let mut out: Vec<String> = Vec::new();
+    for (at, line) in section.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        match point(line) {
+            Some((d, text)) if at == 0 || d <= depth => out.push(text),
+            _ if out.is_empty() => out.push(line.trim().to_string()),
+            _ => out.last_mut().expect("not empty").push_str(&format!(" {}", line.trim())),
+        }
+    }
+    out.retain(|g| !matches!(g.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str(), "" | "none" | "n/a" | "nothing"));
+    out
 }
 
 /// The audit prompt's extra sections (between the harness's evidence and
@@ -558,6 +584,15 @@ pub async fn audit_claim(ctx: &crate::tools::ToolContext, claim: &DisputedClaim)
 mod tests {
     use super::*;
     use crate::harness::{Criterion, Mission};
+
+    #[test]
+    fn the_gaps_an_auditor_names_are_counted_by_their_points() {
+        let of = |gaps: &str| named_gaps(&format!("AUDIT: NOT MET\nVerified:\n- the build\nGaps:{gaps}\nResidual risk: none"));
+        assert_eq!(of("\n- no docs\n  - neither README\n  - nor help\n- tests fail\n"), ["no docs - neither README - nor help", "tests fail"]);
+        assert_eq!(of("\n  1. no docs\n  2. tests fail\n     in the parser\n"), ["no docs", "tests fail in the parser"]);
+        assert_eq!(of(" z.txt is missing"), ["z.txt is missing"]);
+        assert!(of(" none").is_empty() && of("\n- None.\n").is_empty() && named_gaps("AUDIT: NOT MET").is_empty());
+    }
 
     #[test]
     fn the_plan_and_the_assertions_parse_and_reconcile() {

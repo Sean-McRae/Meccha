@@ -1,10 +1,24 @@
 // Dialogs in the window's own style.
 import { h } from './dom.js';
+import { icon } from './icon.js';
 import { closeMenu } from './menu.js';
 import { liveRegion } from './say.js';
 import { hostToasts } from './toast.js';
 
 let count = 0;
+
+/** Nobody should press a yes under words that go on without being told so. */
+function tellMore(el, body) {
+  el.append(h('div.dialog-more', { 'aria-hidden': 'true' }, icon('chevron-down', 12), 'More below'));
+  const look = () => {
+    const hidden = body.scrollHeight - body.clientHeight;
+    el.classList.toggle('more', hidden > 2);
+    el.classList.toggle('end', body.scrollTop >= hidden - 2);
+  };
+  body.addEventListener('scroll', look, { passive: true });
+  const seen = new ResizeObserver(() => requestAnimationFrame(look));
+  for (const part of [body, ...body.children]) seen.observe(part);
+}
 
 /**
  * openDialog({ title, body, className, actions, onClose }) → the <dialog>.
@@ -27,7 +41,9 @@ export function openDialog({ title, body, className = '', actions = [], onClose,
     const paragraphs = [body].flat().map((part) => (typeof part === 'string' ? h('p.selectable', { id: `dialog-text-${(count += 1)}` }, part) : part));
     const words = paragraphs.filter((p, i) => typeof [body].flat()[i] === 'string').map((p) => p.id);
     if (words.length) el.setAttribute('aria-describedby', words.join(' '));
-    el.append(h('div.dialog-body', paragraphs));
+    const text = h('div.dialog-body', paragraphs);
+    el.append(text);
+    if (actions.length) tellMore(el, text);
   }
   if (actions.length) {
     el.append(

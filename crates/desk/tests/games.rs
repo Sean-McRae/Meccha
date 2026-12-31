@@ -1,0 +1,154 @@
+//! Games on a real desktop, played by a stand-in for the model through the
+//! tool's own calls. Two speeds are printed and never mixed up: how quickly
+//! the agent itself sees, judges and acts, one call after another, and how
+//! quickly its hands follow an order it has given.
+
+mod common;
+
+use common::*;
+use meccha_desk::hands::{Ask, Reply, Shared};
+use meccha_desk::{worker, Picture};
+use serde_json::{json, Value};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// A call as Meccha makes it: orders go on between calls.
+fn call(input: Value) -> Reply {
+    let ask = Ask { session: "g".into(), input, sees: true, pointer: false, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None };
+    worker::run(&backend(), ask, Box::new(All)).unwrap()
+}
+
+struct Played {
+    _app: App,
+    out: std::path::PathBuf,
+}
+
+impl Played {
+    fn new(kind: &str) -> Played {
+        let out = std::env::temp_dir().join(format!("desk-game-{kind}-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let app = game(&[kind, &out.to_string_lossy()]);
+        let r = call(json!({"action": "wait", "window": "Desk game", "seconds": 40}));
+        assert!(!r.error, "{}", r.text);
+        std::thread::sleep(Duration::from_millis(500));
+        Played { _app: app, out }
+    }
+
+    /// Hits, misses, the typical and the longest time between two hits.
+    fn result(&self) -> Option<Vec<f64>> {
+        let all: Vec<f64> = std::fs::read_to_string(&self.out).ok()?.split(' ').filter_map(|n| n.parse().ok()).collect();
+        (all.len() == 4).then_some(all)
+    }
+}
+
+/// Where the red thing is in a picture. The button that closes a window on
+/// macOS is a paler red, and no target.
+fn red(p: &Picture) -> Option<(i32, i32)> {
+    let (mut n, mut sx, mut sy) = (0i64, 0i64, 0i64);
+    for (i, c) in p.rgb.chunks_exact(3).enumerate() {
+        if c[0] > 200 && c[1] < 80 && c[2] < 80 {
+            (n, sx, sy) = (n + 1, sx + (i as i64 % p.w as i64), sy + (i as i64 / p.w as i64));
+        }
+    }
+    (n > 40).then(|| ((sx / n) as i32, (sy / n) as i32))
+}
+
+#[test]
+fn the_agent_aims_call_by_call() {
+    if !asked() {
+        return;
+    }
+    let g = Played::new("aim");
+    let (mut looks, mut acts) = (Vec::new(), Vec::new());
+    // It does as the answer says: where nobody knows whether a click arrived,
+    // the next at that place is made with the real mouse.
+    let (mut by, mut shared) = (None::<(i32, i32)>, 0);
+    let end = Instant::now() + Duration::from_secs(120);
+    while g.result().is_none() && Instant::now() < end {
+        let began = Instant::now();
+        let r = call(json!({"action": "screenshot", "window": "Desk game"}));
+        looks.push(began.elapsed().as_millis());
+        let Some((x, y)) = r.shown.picture.as_ref().and_then(red) else { continue };
+        let began = Instant::now();
+        let mut click = json!({"action": "click", "x": x, "y": y, "wait": false});
+        if by.take() == Some((x as i32, y as i32)) {
+            click["by"] = json!("shared");
+            shared += 1;
+        }
+        let r = call(click);
+        acts.push(began.elapsed().as_millis());
+        if r.text.contains("not known whether it arrived") {
+            by = Some((x as i32, y as i32));
+        }
+        if r.error || acts.len() <= 4 {
+            println!("Red at {x}, {y}. {}", r.text);
+        }
+    }
+    (looks.sort_unstable(), acts.sort_unstable());
+    let mid = |v: &[u128]| v.get(v.len() / 2).copied().unwrap_or(0);
+    println!("\n{} looks of {} ms, {} acts of {} ms, at worst {:?}", looks.len(), mid(&looks), acts.len(), mid(&acts), acts.last());
+    println!("AGENT aim, {}: {shared} of {} clicks with the real mouse, because the other way did not say whether they arrived", std::env::consts::OS, acts.len());
+    if g.result().is_none() {
+        // What it says when it looks after the click, and what else is there.
+        for input in [json!({"action": "state", "window": "Desk game"}), json!({"action": "screenshot", "window": "Desk game"}), json!({"action": "click", "x": 165, "y": 216}), json!({"action": "click", "x": 165, "y": 216, "by": "shared"})] {
+            println!("{input}: {}", call(input.clone()).text);
+        }
+    }
+    let r = g.result().expect("30 targets within two minutes");
+    println!("\nAGENT aim, {}: {} targets, {} misses; from one hit to the next {} ms, at worst {} ms (a look {} ms, an act {} ms; a real model's thinking comes on top)", std::env::consts::OS, r[0], r[1], r[2], r[3], mid(&looks), mid(&acts));
+}
+
+/// Give an order and look after it as a model does that takes so long to
+/// think, until the game is over.
+fn follow(g: &Played, order: Value, thinks: Duration) -> String {
+    call(json!({"action": "screenshot", "window": "Desk game"}));
+    let r = call(order.clone());
+    println!("{}", r.text);
+    assert!(!r.error, "{}", r.text);
+    let mut speed = r.text.clone();
+    let end = Instant::now() + Duration::from_secs(90);
+    while g.result().is_none() && Instant::now() < end {
+        std::thread::sleep(thinks);
+        let r = call(json!({"action": "play", "look": 0.2}));
+        if let Some(l) = r.text.lines().find(|l| l.starts_with("Speed")) {
+            speed = l.to_string();
+        }
+        if g.result().is_none() && (r.error || r.text.contains("ended")) {
+            // It stopped for a reason: look, and give it again.
+            println!("{}", r.text);
+            call(json!({"action": "screenshot", "window": "Desk game"}));
+            call(order.clone());
+        }
+    }
+    let r = call(json!({"action": "play"}));
+    println!("{}", r.text);
+    speed
+}
+
+#[test]
+fn hands_follow_an_order_to_aim() {
+    if !asked() {
+        return;
+    }
+    let g = Played::new("aim");
+    let speed = follow(&g, json!({"action": "play", "order": "click each red target as soon as it is there", "window": "Desk game", "see": {"target?": "#ff3030"}, "clicks": true, "sudden": true,
+        "code": "if (!target) return; if (state.x !== target.x || state.y !== target.y || t - state.at > 0.3) { click(target); state.x = target.x; state.y = target.y; state.at = t }"}), Duration::from_millis(300));
+    let r = g.result().expect("30 targets");
+    println!("\nHANDS aim, {}: {} targets, {} misses; from one hit to the next {} ms, at worst {} ms. {speed}", std::env::consts::OS, r[0], r[1], r[2], r[3]);
+}
+
+#[test]
+fn hands_follow_an_order_to_catch() {
+    if !asked() {
+        return;
+    }
+    for thinks in [Duration::from_millis(200), Duration::from_secs(3)] {
+        let g = Played::new("fall");
+        let speed = follow(&g, json!({"action": "play", "order": "keep the green catcher under what falls", "window": "Desk game", "see": {"thing?": "#ff3030", "catcher": "#30c850"}, "keys": "left right", "seconds": 8,
+            "code": "follow(catcher, thing, 'left', 'right')"}), thinks);
+        let r = g.result().expect("12 things fall within a minute");
+        println!("\nHANDS catch, {}, {} s of thought at a time: {} of 12 caught. {speed}", std::env::consts::OS, thinks.as_secs_f64(), r[0]);
+        assert!(r[0] >= 10.0, "{r:?}");
+    }
+}

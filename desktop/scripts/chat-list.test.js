@@ -14,6 +14,7 @@ test('in the sidebar a time is as short as it can be', async () => {
   assert.equal(briefTime(at(2026, 2, 12, 8, 0), NOW), '6 d');
   assert.equal(briefTime(at(2026, 1, 2, 8, 0), NOW), '2 Feb');
   assert.equal(briefTime(0, NOW), '');
+  assert.equal(briefTime(1, NOW), '', 'a time that was never written down is no year 1969');
 });
 
 test('times are relative while recent and dates when old', async () => {
@@ -49,7 +50,7 @@ test('days are counted by the calendar when the clocks change', async () => {
 const chat = (id, updatedAt, fields = {}) => ({ id, title: id, workspace: '/a', updatedAt, messages: [], ...fields });
 const session = (id, time, title = id) => ({ id, title, updated_at: new Date(time).toISOString() });
 
-test('chats and terminal sessions are one list in time order', async () => {
+test('chats and saved sessions are one list in time order', async () => {
   const { mergeEntries } = await load();
   const list = mergeEntries([chat('old', NOW - 9e6), chat('new', NOW)], [session('s1', NOW - 5e6), session('gone', NOW)], '/a', ['gone']);
   assert.deepEqual(list.map((e) => e.key), ['new', 'session:s1', 'old']);
@@ -60,7 +61,7 @@ test('chats and terminal sessions are one list in time order', async () => {
 test('a session without a title or a time still has a row', async () => {
   const { mergeEntries } = await load();
   const [entry] = mergeEntries([], [{ id: 'x', title: '  ' }], '/a');
-  assert.equal(entry.title, 'Chat from the terminal');
+  assert.equal(entry.title, 'Untitled chat');
   assert.equal(entry.at, 0);
 });
 

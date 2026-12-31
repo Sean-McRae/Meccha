@@ -1,5 +1,6 @@
 import { state, appInfo } from '../state.js';
 import { update, advanceUpdate, checkForUpdates } from '../updates.js';
+import { shortTime } from '../chat-list.js';
 import { foxMark } from '../brand.js';
 import { readProvider } from '../provider-form.js';
 import { h, clear } from '../ui/dom.js';
@@ -11,10 +12,8 @@ import { diagnostics } from './diagnostics.js';
 export const RELEASES = 'https://github.com/Sean-McRae/Meccha/releases';
 
 const when = (at) => {
-  const minutes = Math.round((Date.now() - at) / 60e3);
-  if (minutes < 1) return 'just now';
-  if (minutes < 60) return `${minutes} min ago`;
-  return `at ${new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+  const time = shortTime(at);
+  return time === 'now' ? 'just now' : / (min|h)$/.test(time) ? `${time} ago` : time === 'Yesterday' ? 'yesterday' : `on ${time}`;
 };
 
 /** What the update line says and which button goes with it. */
@@ -116,7 +115,7 @@ export default {
         h('p.set-text', { dataset: { setting: 'data' } }, 'Chats, preferences and configuration stay in your user folder on this computer. What you write, and the files Meccha reads for it, go to the model server you connected. Web searches, web pages and connectors receive what Meccha asks them.'),
         data),
       section('Help', row({ id: 'diagnostics', label: 'Diagnostics for a bug report', detail: 'Versions and the kind of system. No keys, no paths, nothing from your chats.', control: copy })),
-      section('Licences', h('p.set-text', { dataset: { setting: 'licences' } }, 'Meccha is open source under the Apache License 2.0. It includes the Geist and JetBrains Mono typefaces (SIL Open Font License), Lucide icons (ISC), and xterm.js, highlight.js, Electron and parts of browser-use (MIT and BSD).')),
+      section('Licences', h('p.set-text', { dataset: { setting: 'licences' } }, 'Meccha is open source under the Apache License 2.0. It includes the Geist and JetBrains Mono typefaces (SIL Open Font License), Lucide icons (ISC), and highlight.js, Electron and parts of browser-use (MIT and BSD).')),
     ];
   },
 };

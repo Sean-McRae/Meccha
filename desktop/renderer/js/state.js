@@ -1,6 +1,6 @@
 // What the window remembers: folders, chats, preferences. The main process
 // keeps it in one file (desktop-state.json); see ARCHITECTURE.md for the shape.
-import { emit } from './bus.js';
+import { emit, on } from './bus.js';
 
 const OLD_STORE_KEY = 'meccha.desktop.v1'; // localStorage, before the file store
 
@@ -26,8 +26,6 @@ export const DEFAULT_PREFS = {
   sendKey: 'enter', // enter | mod+enter
   notifications: true, // tell me when a reply is ready and the window is not in front
   showThinking: true,
-  terminalFontSize: 13,
-  terminalScreenReader: 'auto', // auto | on | off
   sidebarWidth: 272,
   sidebarCollapsed: false,
   panelWidth: 380,
@@ -38,12 +36,13 @@ const defaults = () => ({
   version: 2,
   workspaces: [], // { path, name, collapsed }
   activeWorkspace: null,
-  view: 'chat', // chat | terminal
   chats: {},
   activeChat: {}, // folder path -> chat id
+  // What the pickers show: those of the chat on screen, else the last ones chosen.
   permissionMode: 'acceptEdits',
   model: null, // null: the model in Meccha's own configuration
   effort: null, // null: the model's default
+  chosen: null, // { mode, model, effort } for new chats
   prefs: { ...DEFAULT_PREFS },
 });
 
@@ -58,8 +57,6 @@ export const appInfo = {
   platform: '',
   binary: '',
   binaryFound: true,
-  pty: true,
-  ptyError: null,
   home: '',
   cwd: '',
 };
@@ -77,7 +74,11 @@ export function migrate(saved, home = '/') {
   if (!next.workspaces.length) next.workspaces.push({ path: home, name: baseName(home) || home });
   if (!next.workspaces.some((w) => w.path === next.activeWorkspace)) next.activeWorkspace = next.workspaces[0].path;
   if (!PERMISSION_MODES.some((m) => m.value === next.permissionMode)) next.permissionMode = base.permissionMode;
-  if (next.view !== 'terminal') next.view = 'chat';
+  // Up to 0.23 there was a terminal beside the chat.
+  delete next.view;
+  for (const name of Object.keys(next.prefs)) if (name.startsWith('terminal')) delete next.prefs[name];
+  const chosen = next.chosen || {};
+  next.chosen = { mode: PERMISSION_MODES.some((m) => m.value === chosen.mode) ? chosen.mode : next.permissionMode, model: chosen.model !== undefined ? chosen.model : next.model, effort: chosen.effort !== undefined ? chosen.effort : next.effort };
   next.chats = {};
   for (const [id, chat] of Object.entries(from.chats || {})) {
     if (chat && typeof chat === 'object') next.chats[id] = migrateChat(id, chat, next.activeWorkspace);
@@ -93,11 +94,16 @@ export function migrate(saved, home = '/') {
 const TERMINAL_NOTE = /^Denied: \d+ action|restricted folder/i;
 
 function migrateChat(id, chat, workspace) {
-  const messages = (Array.isArray(chat.messages) ? chat.messages : []).filter((m) => m && (m.role === 'user' || m.role === 'assistant'));
+  const messages = (Array.isArray(chat.messages) ? chat.messages : []).filter((m) => m && ['user', 'assistant', 'command'].includes(m.role));
   for (const msg of messages) {
     if (msg.role === 'user') {
       msg.text = String(msg.text == null ? '' : msg.text);
       msg.attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+      continue;
+    }
+    if (msg.role === 'command') {
+      msg.text = String(msg.text == null ? '' : msg.text);
+      if (!msg.done) Object.assign(msg, { done: true, ok: false });
       continue;
     }
     msg.blocks = Array.isArray(msg.blocks) ? msg.blocks.filter(Boolean) : [];
@@ -112,25 +118,33 @@ function migrateChat(id, chat, workspace) {
       if (b.type === 'tool' && b.status === 'running') b.status = 'stopped';
     }
   }
-  return { title: 'New chat', sessionId: null, model: null, untrusted: false, pinned: false, unread: false, draft: '', ...chat, id, workspace: chat.workspace || workspace, messages };
+  // What waited was with a process that is gone: the person sends it again.
+  const queue = (Array.isArray(chat.queue) ? chat.queue : []).filter((q) => q && q.id).map(({ allowedTools, next, ...q }) => ({ when: 'next', ...q, sent: false }));
+  return { title: 'New chat', sessionId: null, model: null, untrusted: false, pinned: false, unread: false, draft: '', ...chat, id, workspace: chat.workspace || workspace, messages, queue, ...unsaved() };
 }
 
+/** What a chat has only while its process runs. */
+const unsaved = () => ({ asks: [], live: noLive() });
+export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, context: null, todos: [], tasks: [], agents: [], mission: null, trust: null, needs: 0, listening: [] });
+const saved = ({ asks, live, run, ...chat }) => JSON.stringify(chat);
+
 export async function loadState({ fresh = false } = {}) {
-  let saved = null;
+  let from = null;
   let here = false; // the main process already has these chats
   if (!fresh) {
     try {
-      saved = await window.meccha.storeLoad();
-      if (typeof saved === 'string') saved = JSON.parse(saved);
-      here = !!saved;
+      from = await window.meccha.storeLoad();
+      if (typeof from === 'string') from = JSON.parse(from);
+      here = !!from;
     } catch {}
-    if (!saved) {
+    if (!from) {
       try {
-        saved = JSON.parse(localStorage.getItem(OLD_STORE_KEY) || 'null');
+        from = JSON.parse(localStorage.getItem(OLD_STORE_KEY) || 'null');
       } catch {}
     }
   }
-  Object.assign(state, migrate(saved, appInfo.home || appInfo.cwd || '/'));
+  Object.assign(state, migrate(from, appInfo.home || appInfo.cwd || '/'));
+  showSettings();
   stamps.clear();
   if (here) for (const chat of Object.values(state.chats)) stamps.set(chat.id, stampOf(chat));
 }
@@ -147,7 +161,7 @@ let sending = false;
 let cost = 0; // ms the last save took here
 let lastError = '';
 
-const stampOf = (c) => [c.updatedAt, c.messages.length, c.title, c.pinned, c.unread, c.draft, c.sessionId, c.untrusted, c.model, (c.queue || []).map((q) => q.id), JSON.stringify(c.draftFiles || []), c.pinnedAt, c.workspace].join('\u0001');
+const stampOf = (c) => [c.updatedAt, c.messages.length, c.title, c.pinned, c.unread, c.draft, c.sessionId, c.untrusted, c.model, (c.queue || []).map((q) => q.id), JSON.stringify(c.draftFiles || []), c.pinnedAt, c.workspace, JSON.stringify(c.settings || null)].join('\u0001');
 
 /** { base, ids, chats } with the chats that changed since the last call. */
 export function changes() {
@@ -157,7 +171,7 @@ export function changes() {
   for (const [id, chat] of Object.entries(chats)) {
     const stamp = stampOf(chat);
     if (stamps.get(id) === stamp && !touched.has(id) && chat !== open) continue;
-    sent[id] = JSON.stringify(chat);
+    sent[id] = saved(chat);
     stamps.set(id, stamp);
   }
   touched.clear();
@@ -235,17 +249,43 @@ export function setPref(key, value) {
 
 export function setPermissionMode(mode) {
   if (!PERMISSION_MODES.some((m) => m.value === mode) || state.permissionMode === mode) return;
-  state.permissionMode = mode;
-  persist();
-  emit('mode', mode);
+  choose({ mode });
 }
+
+/** The chat on screen gets it, and every new one. */
+function choose(fields) {
+  Object.assign(state.chosen, fields);
+  const chat = currentChat();
+  if (chat) {
+    chat.settings = { ...settingsOf(chat), ...fields };
+    persist(chat.id);
+  } else persist();
+  showSettings();
+}
+
+/** { mode, model, effort } a chat works with. */
+export const settingsOf = (chat) => ({ ...state.chosen, ...(chat && chat.settings) });
+
+/** A running session changed them itself, by a command or an approved plan. */
+export function takeSettings(chat, fields) {
+  chat.settings = { ...settingsOf(chat), ...fields };
+  persist(chat.id);
+  if (chat === currentChat()) showSettings();
+}
+
+/** The pickers show the chat on screen. */
+function showSettings() {
+  const { mode, model, effort } = settingsOf(currentChat());
+  const [a, b] = [state.permissionMode !== mode, state.model !== model || state.effort !== effort];
+  Object.assign(state, { permissionMode: mode, model, effort });
+  if (a) emit('mode', mode);
+  if (b) emit('model');
+}
+on('chat', showSettings);
 
 /** model or effort for the next messages; null goes back to the default. */
 export function setModel({ model, effort }) {
-  if (model !== undefined) state.model = model;
-  if (effort !== undefined) state.effort = effort;
-  persist();
-  emit('model');
+  choose({ ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}) });
 }
 
 // ── Folders ──────────────────────────────────────────────────────────────
@@ -318,6 +358,8 @@ export function createChat(fields = {}) {
     draft: '',
     createdAt: now,
     updatedAt: now,
+    queue: [],
+    ...unsaved(),
     ...fields,
   };
   state.chats[chat.id] = chat;
@@ -339,7 +381,6 @@ export function startNewChat(path = state.activeWorkspace) {
     emit('chats');
     emit('chat', null);
   }
-  setView('chat');
 }
 
 export function openChat(id) {
@@ -354,7 +395,6 @@ export function openChat(id) {
   if (moved) emit('workspace', chat.workspace);
   emit('chats');
   emit('chat', chat);
-  setView('chat');
 }
 
 /** Change a chat's title, pinned, draft... and tell the list. */
@@ -382,14 +422,4 @@ export function restoreChat(chat) {
   state.chats[chat.id] = chat;
   persist();
   emit('chats');
-}
-
-// ── View ─────────────────────────────────────────────────────────────────
-
-export function setView(view) {
-  const next = view === 'terminal' ? 'terminal' : 'chat';
-  if (state.view === next) return;
-  state.view = next;
-  persist();
-  emit('view', next);
 }

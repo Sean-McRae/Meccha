@@ -12,6 +12,8 @@
 //! | [`focus`] | `_key_session`, `_FOCUS_SUMMARY_JS`, `_focus_summary`, `_key_landing_report` |
 //! | [`dialogs`] | `DIALOG_AUTO_ACCEPT`, `install_dialog_handler`, `reassert_dialog_handler`, `dialog_mode`, `resolve_dialog` |
 //! | [`secret`] | Fields whose text is never repeated |
+//! | [`press`] | What a press does, asked right before it happens |
+//! | [`heard`] | Whether the page took it |
 //! | [`actions`] | `make_tools`' 24 registry entries (`evaluate` override, `batch`; the `screenshot` slot is the capture package's [`ScreenshotAction`](crate::capture::shot::ScreenshotAction)) |
 //! | [`stealth_timer`] | `reset_stealth_timer`, `_report_stealth_delay` |
 //! | [`state`] | `_meccha_mouse_pos`, `_meccha_held_mods` |
@@ -26,7 +28,10 @@ pub mod targeting;
 pub mod frames;
 pub mod focus;
 pub mod dialogs;
+pub mod ground;
 pub mod secret;
+pub mod press;
+pub mod heard;
 pub mod actions;
 pub mod stealth_timer;
 pub mod state;
@@ -34,7 +39,7 @@ pub mod num;
 
 pub use actions::{input_actions, BrowserAction, BROWSER_ACTION_NAMES, WINDMOUSE_ACTIONS};
 pub use dialogs::{
-    clear_pending_dialog, closed_popup_messages, install_dialog_handler, last_dialog, pending_dialog,
+    closed_popup_messages, install_dialog_handler, last_dialog, pending_dialog,
     reassert_dialog_handler,
 };
 pub use frames::{frame_act, frame_interactive, frame_world};
