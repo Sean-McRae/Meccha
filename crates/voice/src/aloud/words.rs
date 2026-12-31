@@ -9,9 +9,15 @@ const ENDINGS: &str = " rs js mjs cjs ts jsx tsx py rb go java kt swift c h cc c
 /// Prose, with the paths, addresses and signs in it.
 pub fn prose(text: &str, dot: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for word in text.split_inclusive(char::is_whitespace) {
+    let mut words = text.split_inclusive(char::is_whitespace).peekable();
+    while let Some(word) = words.next() {
         let bare = word.trim_end_matches(char::is_whitespace);
         let space = &word[bare.len()..];
+        if bare == "*" && ends_in_digit(out.trim_end()) && words.peek().is_some_and(|next| begins_with_digit(next)) {
+            out.push('×');
+            out.push_str(space);
+            continue;
+        }
         // The signs around a word stay where they are.
         let around = |c: char| "()[]{}<>\"'“”„‘’«»,;:!?…。，、".contains(c);
         let core = bare.trim_start_matches(around).trim_end_matches(|c| c == '.' || around(c));
@@ -116,7 +122,15 @@ fn parts(word: &str, dot: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Signs that are seen and not said.
+fn ends_in_digit(text: &str) -> bool {
+    text.ends_with(|c: char| c.is_ascii_digit())
+}
+
+fn begins_with_digit(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Signs that are seen and not said. Between two numbers a star is said.
 fn signs(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -125,6 +139,7 @@ fn signs(text: &str) -> String {
             '→' | '⇒' | '←' | '↔' | '—' | '–' | '|' => out.push(','),
             '_' => out.push(' '),
             '~' | '#' if chars.peek().is_some_and(char::is_ascii_digit) => out.push(c),
+            '*' if ends_in_digit(&out) && chars.peek().is_some_and(char::is_ascii_digit) => out.push_str(" × "),
             '*' | '`' | '~' | '#' | '•' | '·' => {}
             // Pictures, and what holds them together.
             '\u{2190}'..='\u{21ff}' | '\u{2300}'..='\u{23ff}' | '\u{2500}'..='\u{27bf}' | '\u{2b00}'..='\u{2bff}' | '\u{fe0f}' | '\u{200d}' | '\u{1f000}'..='\u{1faff}' => {}

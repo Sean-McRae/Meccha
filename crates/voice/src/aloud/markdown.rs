@@ -208,7 +208,7 @@ fn inline(text: &str) -> Vec<Run> {
                 }
             },
             // Emphasis, not a product and not a name with a line in it.
-            '*' | '~' if c == '~' && next != '~' && before != '~' || c == '*' && before == ' ' && next == ' ' => {
+            '*' | '~' if c == '~' && next != '~' && before != '~' || c == '*' && (before == ' ' && next == ' ' || before.is_ascii_digit() && next.is_ascii_digit()) => {
                 add(&rest[..1], false);
                 rest = tail;
             }

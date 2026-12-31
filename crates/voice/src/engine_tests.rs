@@ -16,6 +16,8 @@ use super::*;
 #[derive(Clone)]
 struct Fake {
     seconds: Vec<f32>,
+    /// So many of them were said by now; the rest comes when this grows.
+    upto: Arc<AtomicUsize>,
     /// The microphone breaks after this many seconds, once.
     breaks_after: Option<usize>,
     comes_back: bool,
@@ -32,6 +34,7 @@ impl Default for Fake {
     fn default() -> Fake {
         Fake {
             seconds: vec![0.0, 0.1, 0.2, 0.0],
+            upto: Arc::new(AtomicUsize::new(usize::MAX)),
             breaks_after: None,
             comes_back: false,
             model_takes: Duration::ZERO,
@@ -69,7 +72,7 @@ impl Source for Mic {
     }
     fn read(&mut self) -> Result<Heard, VoiceError> {
         let mut played = self.0.played.lock().unwrap();
-        let Some(value) = self.0.seconds.get(*played) else {
+        let Some(value) = self.0.seconds.get(*played).filter(|_| *played < self.0.upto.load(SeqCst)) else {
             std::thread::sleep(Duration::from_millis(5));
             return Ok(Heard::Nothing);
         };
@@ -231,21 +234,35 @@ async fn silence_after_speech_ends_the_session_when_asked_to() {
 
 /// A conversation: each thing said comes by itself, and the microphone stays
 /// open until somebody closes it.
+///
+/// The person goes on when they were heard, as a real one does. A microphone
+/// that gives ten seconds at once gives one long sentence.
 #[tokio::test]
 async fn listening_goes_on_after_each_thing_said() {
     let fake = Fake { seconds: vec![0.0, 0.1, 0.0, 0.0, 0.0, 0.2, 0.3, 0.0, 0.0, 0.0], ..Fake::default() };
-    let before = Instant::now();
+    // Up to one second of silence after the first words.
+    fake.upto.store(3, SeqCst);
     let mut session = fake.start(Listen { goes_on: Some(|_| Duration::from_millis(1500)), ..Listen::default() });
     let (mut said, mut halts) = (Vec::new(), Vec::new());
-    while said.len() < 2 {
-        match session.next().await.expect("it ended") {
-            Event::SoFar(text) => halts.push((said.len(), text)),
-            Event::Said(transcript, _) => said.push(transcript.text),
-            Event::Final(_) | Event::Failed(_) | Event::Cancelled => panic!("it ended by itself"),
-            _ => {}
+    let hears = async {
+        while said.len() < 2 {
+            match session.next().await.expect("it ended") {
+                Event::SoFar(text) => {
+                    halts.push((said.len(), text));
+                    fake.upto.fetch_add(2, SeqCst);
+                }
+                Event::Said(transcript, _) => {
+                    said.push(transcript.text);
+                    fake.upto.fetch_add(3, SeqCst);
+                }
+                Event::Final(_) | Event::Failed(_) | Event::Cancelled => panic!("it ended by itself"),
+                _ => {}
+            }
         }
-    }
-    assert_eq!(said, ["1", "2 3"], "after {:?}", before.elapsed());
+    };
+    let in_time = tokio::time::timeout(Duration::from_secs(30), hears).await.is_ok();
+    assert!(in_time, "it stopped listening: said {said:?}, halts {halts:?}, {} seconds were read", fake.played.lock().unwrap());
+    assert_eq!(said, ["1", "2 3"]);
     // Each was told once before it was known to be the end.
     assert_eq!(halts, [(0, "1".to_string()), (1, "2 3".to_string())]);
     fake.all_played().await;

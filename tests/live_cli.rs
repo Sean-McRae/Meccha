@@ -1581,7 +1581,7 @@ fn the_answer_is_begun_at_a_halt_and_thrown_away_when_they_go_on() {
     let marks = folders.config.path().join("marks");
     let script = "What is in the folder? [halt] [said] [pause:4] And which one is new [halt] [pause:1] [said] [pause:4] \
         Tell me about the old [halt] [pause:0.4] one with the lamps [halt] [pause:1] [said] [pause:60]";
-    let mut live = Live::with(&folders, &[], &[("MECCHA_VOICE_SCRIPT", script), ("MECCHA_PACE", marks.to_str().unwrap())]);
+    let mut live = Live::with(&folders, &[], &[("MECCHA_VOICE_SCRIPT", script), ("MECCHA_PACE", marks.to_str().unwrap()), ("MECCHA_THINK_AHEAD", "1")]);
     live.send(json!({"type": "talk", "id": "t1", "do": "start", "hands": "free"}));
     let mut talk = Talks(live);
     for words in ["What is in the folder?", "And which one is new", "Tell me about the old one with the lamps"] {
