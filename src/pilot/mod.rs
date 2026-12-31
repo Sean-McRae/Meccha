@@ -269,9 +269,26 @@ impl Drive<'_> {
         }
     }
 
-    /// Capture the page (`GET /state`) and render it.
+    /// Capture the page and render it.
     async fn look(&self) -> Result<(Arc<View>, Map<String, Value>), String> {
+        for last in [false, false, true] {
+            if let Some(seen) = self.look_once(last).await? {
+                return Ok(seen);
+            }
+        }
+        Err("the page could not be read".into())
+    }
+
+    /// One capture (`GET /state`): none when another page came up meanwhile,
+    /// which would be the one's text under the other's address. The `last`
+    /// one is taken as it is.
+    async fn look_once(&self, last: bool) -> Result<Option<(Arc<View>, Map<String, Value>)>, String> {
         let page = self.focused().await?;
+        // Not waited for: a page that is stopped does not answer.
+        let was = tokio::spawn({
+            let page = page.clone();
+            async move { page.frame_tree().await }
+        });
         self.dom().set_settled();
         // A capture that ran out of time (a large page, a loaded machine) is
         // taken again here rather than by the agent.
@@ -330,10 +347,6 @@ impl Drive<'_> {
             let said = said.iter().filter_map(Value::as_str).map(|s| Line { text: format!("not accepted: {s}"), ..Line::default() });
             v.lines.splice(0..0, said);
         }
-        // Chrome does not always say when a page got its title.
-        if let Some(t) = tabs.unwrap_or_default().into_iter().find(|t| t.target_id == page.target_id() && t.url == v.url && t.url != "about:blank" && !t.title.is_empty()) {
-            v.title = t.title;
-        }
         v.takes_keys = keys.is_ok_and(|k| k.pointer("/result/value") == Some(&Value::Bool(true)));
         let tree = tree.unwrap_or(Value::Null);
         if let Ok(m) = metrics {
@@ -344,7 +357,20 @@ impl Drive<'_> {
                 v.pages_below = ((all - height - top) / height).max(0.0);
             }
         }
-        v.document = tree.pointer("/frame/loaderId").and_then(Value::as_str).unwrap_or("").to_string();
+        let of = |tree: &Value, what: &str| tree.pointer(what).and_then(Value::as_str).unwrap_or("").to_string();
+        v.document = of(&tree, "/frame/loaderId");
+        let was = if was.is_finished() { was.await.ok().and_then(Result::ok) } else { None };
+        if !last && was.is_some_and(|was| of(&was, "/frame/loaderId") != v.document) {
+            return Ok(None);
+        }
+        // The list of tabs can be behind the page.
+        if tree.pointer("/frame/unreachableUrl").is_none() && !of(&tree, "/frame/url").is_empty() {
+            v.url = of(&tree, "/frame/url") + &of(&tree, "/frame/urlFragment");
+        }
+        // Chrome does not always say when a page got its title.
+        if let Some(t) = tabs.unwrap_or_default().into_iter().find(|t| t.target_id == page.target_id() && t.url == v.url && t.url != "about:blank" && !t.title.is_empty()) {
+            v.title = t.title;
+        }
         // A password shown in clear is still one.
         let known = self.tab(page.target_id());
         if known.latest.as_ref().is_some_and(|l| l.document == v.document) {
@@ -367,7 +393,7 @@ impl Drive<'_> {
         });
         // What is shown of the page is the page's, not ours.
         net::report_provenance(self.state, "GET /state", vec![v.url.clone()]);
-        Ok((v, body))
+        Ok(Some((v, body)))
     }
 
     /// The last capture, or a first one.

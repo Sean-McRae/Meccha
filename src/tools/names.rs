@@ -256,7 +256,7 @@ mod tests {
             ],
             sources(&["src/pilot", "src/tools/browser.rs"]),
         );
-        assert!(desk.contains("arguments") && web.contains("script") && web.contains("duration_ms"), "the source reads otherwise now: {desk:?} {web:?}");
+        assert!(desk.contains("coordinate") && web.contains("script") && web.contains("duration_ms"), "the source reads otherwise now: {desk:?} {web:?}");
         // What the browser's own actions declare they refuse others by.
         let declared: Vec<&str> = declared().into_iter().flat_map(|(_, names)| names).collect();
         for (tool, read) in [("Computer", desk), ("Browser", web)] {

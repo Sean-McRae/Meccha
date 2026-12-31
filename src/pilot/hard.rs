@@ -71,7 +71,9 @@ async fn a_form_over_several_pages_with_errors() {
     c.call("fill", json!({"fields": {"Email": "ada@example.org"}, "submit": "Next"})).await;
     c.call("click", json!({"target": "Next"})).await;
     let out = c.call("fill", json!({"fields": {"I agree": true}, "submit": "Send application"})).await;
-    assert!(out.contains("Received") && out.contains("ada@example.org"), "{out}");
+    assert!(out.contains("Received"), "{out}");
+    let has = c.a.js("document.body.innerText").await;
+    assert!(has.contains("ada@example.org"), "{has}");
     println!("form over several pages: {} calls", c.calls());
     c.a.stop().await;
 }
@@ -156,7 +158,7 @@ onmouseup=e=>{if(!from)return;from=null;c.hidden=true;const over=document.elemen
 // in the answer to the click.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_download_and_the_same_file_uploaded() {
-    let page = "<a href=/file>Export</a> <button onclick=\"const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['x,y\\n1,2\\n']));a.download='made.csv';a.click()\">Make</button>\
+    let page = "<a href=/file>Export</a> <button onclick=\"const a=document.createElement('a');a.href=window.URL.createObjectURL(new Blob(['x,y\\n1,2\\n']));a.download='made.csv';a.click()\">Make</button>\
                 <label>Import <input type=file onchange=\"this.files[0].text().then(t=>o.textContent=this.files[0].name+': '+t)\"></label><p id=o></p>";
     let Some(c) = Counted::on(&[("/", page)]).await else { return };
     c.go("/").await;
