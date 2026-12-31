@@ -168,8 +168,17 @@
 }
 
 .side-end > .side-time,
+.side-end > .side-crew,
 .side-inside {
   padding-right: 4px;
+}
+
+.side-crew {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-2);
+  font-size: var(--fs-micro);
 }
 
 /* The buttons take the place of the time while the row is pointed at. */
@@ -183,9 +192,9 @@
   display: inline-grid;
 }
 
-.side-row:hover .side-end > .side-time,
-.side-row:focus-visible .side-end > .side-time,
-.side-row.menu-open .side-end > .side-time {
+.side-row:hover .side-end > :is(.side-time, .side-crew),
+.side-row:focus-visible .side-end > :is(.side-time, .side-crew),
+.side-row.menu-open .side-end > :is(.side-time, .side-crew) {
   display: none;
 }
 

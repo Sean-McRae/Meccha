@@ -71,7 +71,7 @@ module.exports = [
       is('Run the date tests', 'Run the date tests Failed', false);
       is('Correct the rows', 'Correct the rows Not allowed', false);
       is('dates.ts', 'Changed dates.ts src 4 added, 0 removed', false);
-      is('Which date formats', 'Done Which date formats come in Explore 45 s', false);
+      is('Done Which date formats come in 45 s The importer reads', '', undefined); // leads to its session
       is('docs.example.com', '', undefined); // opens the browser, nothing here
       await s.click(row(3));
       const [name, expanded] = (await heard(s)).find(([n]) => n.includes('dates.ts src'));

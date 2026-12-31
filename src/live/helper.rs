@@ -115,7 +115,7 @@ fn line(id: &str, event: &AgentEvent, answered: &mut Answered) -> Option<Value> 
     Some(line)
 }
 
-/// Pictures are most of a session's size, and a window shows its own.
+/// Pictures are most of a session's size, and `view` shows them.
 fn without_pictures(message: &mut Value) {
     if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
         content.retain(|block| block["type"] != "image");
@@ -194,16 +194,17 @@ pub(crate) fn session(record: &SubagentRecord) -> (Value, Vec<u64>) {
     if let Some(facts) = value.as_object_mut() {
         facts.remove("session_dir");
         if !said.is_empty() {
+            // One that works once more was asked something before.
+            let (asked, ..) = crate::sessions::whole::asked_and_answered(&said);
+            if !asked.is_empty() {
+                facts.insert("prompt".into(), json!(asked));
+            }
             // The same once more, and shorter.
             facts.remove("entries");
             facts.remove("thinking");
             let messages: Vec<Value> = said
                 .iter()
-                .map(|one| {
-                    let mut message = one.to_json();
-                    without_pictures(&mut message);
-                    message
-                })
+                .map(|one| one.to_json_in(Path::new(&record.session_dir)))
                 .collect();
             facts.insert("messages".into(), json!(messages));
         }

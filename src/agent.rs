@@ -6903,6 +6903,8 @@ fn saved_records(session_dir: &Path, parent: &str) -> Vec<SubagentRecord> {
         .filter_map(|entry| {
             let dir = entry.path();
             let meta = load_subagent_meta(&dir)?;
+            let said = crate::sessions::whole::so_far(&dir.join(crate::sessions::SUBAGENT_LOG)).unwrap_or_default();
+            let (prompt, report, turns) = crate::sessions::whole::asked_and_answered(&said);
             Some(SubagentRecord {
                 id: meta.id,
                 agent_type: meta.agent_type,
@@ -6912,12 +6914,12 @@ fn saved_records(session_dir: &Path, parent: &str) -> Vec<SubagentRecord> {
                 status: if meta.status.is_empty() { "done".to_string() } else { meta.status },
                 started_at: meta.started_at,
                 duration_ms: meta.duration_ms,
-                turns: 0,
+                turns,
                 tool_calls: meta.tool_calls,
                 thinking: String::new(),
-                report: String::new(),
+                report,
                 entries: Vec::new(),
-                prompt: String::new(),
+                prompt,
                 session_dir: dir.display().to_string(),
             })
         })
@@ -7706,6 +7708,7 @@ async fn run_subagent_inner(
         );
     }
     crate::agent_control::begin(&child_session_id);
+    crate::live::view::sent_out(&child_session_id, ctx);
     // Its session view: the main view's renderer, fed its own stream.
     let screen = crate::render::screen::start(&child_session_id, &prompt);
     emit_optional(

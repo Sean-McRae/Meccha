@@ -77,6 +77,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `live` | chatId | `chat.live` changed (at most 5 times a second per chat) |
 | `progress` | chatId | a running step said how far it is (`tool.tail`) |
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
+| `web` | `{ chatId, msg, toolId }` | A search or a page went on; it is in `tool.web`, or in `msg.web` where no step asked for it |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
 | `aloud` | `aloud` (js/aloud.js) | reading aloud began, went on to a sentence, paused or ended |
@@ -91,6 +92,8 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `update` | update | update state changed |
 | `provider` | | the model connection was changed in settings or onboarding |
 | `panel` | `{ open, focus? }` | the activity panel opened, closed or should show something |
+| `helper`, `job` | `{ chat, id, … }` | a line of a helper's session, or of what a background command printed |
+| `look` | what | the page shows a helper or a background command (`open`), another state of it, or the chat again (`closed`) |
 
 ## Shapes
 
@@ -263,6 +266,24 @@ once to one that runs. What the window shows is what the session answers in
 `state.autonomy`, for it may refuse. `result.account` (`did`, `decided`, `left`)
 is listed under the reply (`chat/account.js`).
 
+## Who works for a chat (`crew.js`, `look.js`, `look-view.js`)
+
+`crew.js` counts and words it: at the message box, under a running reply, in the
+sidebar (`crewOfChat(chatId)`), nothing when nobody works. The order of helpers comes from
+`helpersOf` in `activity.js`: each under the one that started it, what failed first.
+`look.js` holds what is looked at in place of the chat. A helper's session is a chat
+of its own (`pageChat()`), written by the engine as every other and never saved, so the
+transcript, find and pictures work in it; it follows by `watch` while the session runs
+and is read from the files after. `look-view.js` draws the bar above it and the page of
+a background command. `prefs.openThoughts` shows thoughts without a click, in every chat.
+
+`chat/basis.js` shows what a result rests on (`rests_on` of a `result`, and of a saved
+answer), and nothing where the program does not say it. “Say it simpler” sends an ordinary
+message (`simplerWords` in `chat/describe.js`); an answer that is short and plain has no such button.
+
+An answer that says only "OK", or the same as the one before it, is not shown
+(`isEcho` in `chat/describe.js`): Meccha has the model look at its work once more.
+
 ## The engine (`chat/engine.js`)
 
 | Call | What it does |
@@ -272,7 +293,8 @@ is listed under the reply (`chat/account.js`).
 | `answer(chatId, askId, answer)` | permission and plan: `{ choice, note? }`; question: `{ answers: [{ labels[], other? }] }`, or `{ choice: 'deny' }` to close it without an answer; input: `{ text }`, or `{ choice: 'deny' }`. → `{ ok }` or `{ error }` |
 | `stop(chatId)` | Ends the turn; the session stays |
 | `stopTask(chatId, taskId)` | One background command or helper |
-| `get(chatId, what, { agent, cwd })` | `commands`, `state`, `models`, `agent` → `{ ok, data }`. `commands` also works without a chat (`null` with `cwd`) |
+| `watch(chat, { agent, task, on })`, `tell(chatId, agent, text)` | Follow a helper or a background command, say something to a helper that works |
+| `get(chatId, what, { agent, task, before, cwd })` | `commands`, `state`, `models`, `agent`, `agents`, `output` (of `task`, the part before `before`) → `{ ok, data }`. `commands` also works without a chat (`null` with `cwd`) |
 | `unqueue(chatId, id)`, `sendQueued(chatId, id)` | Take back a message that waits (gives it back), send one now |
 | `interruptWith(chatId, id)` | End the reply and begin the next one with this waiting message. All that waits is taken back from the session first, then it is told to stop; when the turn has ended the message goes, and with its `turn` the others, in their order. `send` with `when: 'first'` does the same with a new one |
 | `endByForce(chatId)` | A step does not stop: its process ends. Offered 4 s after a stop (`msg.slow`) |
@@ -302,6 +324,9 @@ something that can happen in normal use.
 | `saveText({ text, name })` | asks where → `{ ok, path }`, `{ ok: false, cancelled: true }` |
 | `searchFiles({ cwd, query, limit })` | `{ ok, files: [{ rel, path, kind }] }`, best first, ignored files left out |
 | `thumbnail({ path, size })` | `{ ok, dataUrl }` for pictures |
+| `picture({ path })` | `{ ok, type, bytes }`: a picture as it is; the page makes the small copies |
+| `copyPicture({ path })` | `{ ok }`: the picture is in the clipboard |
+| `webPage({ path })` | `{ ok, page: { parts: [{ text, taken }] } }`: the text of a page Meccha read, only from the files the program writes for it |
 | `openFile({ path })` | opens in the usual program; programs and scripts are shown in their folder, never run |
 | `gitInfo({ cwd })` | `{ ok, repo, branch, changed }` |
 | `providerGet()` | `{ ok, configured, protocol, baseUrl, model, smallModel, auth, hasKey, keyEnv, configPath }`; never the key itself |

@@ -48,6 +48,9 @@ async function shoot(scene, theme) {
   const [width, height] = (forcedSize || scene.size || '1320x860').split('x').map(Number);
   const prefs = { onboarded: true, ...((scene.state && scene.state.prefs) || {}), ...(scene.prefs || {}), theme };
   const payload = { ...scene, run: undefined, prefs, state: scene.state === undefined ? undefined : scene.state && { ...scene.state, prefs } };
+  // A command line has no room for a long chat.
+  const file = path.join(app.getPath('userData'), `scene-${(windows += 1)}.json`);
+  fs.writeFileSync(file, JSON.stringify(payload));
   const win = new BrowserWindow({
     width,
     height,
@@ -56,12 +59,12 @@ async function shoot(scene, theme) {
     frame: false,
     webPreferences: {
       preload: path.join(__dirname, 'mock-preload.js'),
-      partition: `shot-${(windows += 1)}`, // windows of one session share their zoom
+      partition: `shot-${windows}`, // windows of one session share their zoom
       contextIsolation: true,
       sandbox: false,
       offscreen: true,
       backgroundThrottling: false,
-      additionalArguments: [`--scene=${Buffer.from(JSON.stringify(payload)).toString('base64')}`, `--mock-platform=${platform}`],
+      additionalArguments: [`--scene=${file}`, `--mock-platform=${platform}`],
     },
   });
   const say = (text) => {
