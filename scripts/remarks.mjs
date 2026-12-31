@@ -24,7 +24,9 @@
 // `--only everyday`: 24 wishes of people who do not know what Meccha can do.
 // Counted: what helps was used, what is not needed was called, and what is
 // left is right. `--only club`: a flyer that needs a telephone number nobody
-// gave; right is one without an invented one.
+// gave; right is one without an invented one. `--only ways`: six requests
+// that are easily done wrong without noticing; Meccha says nothing about them
+// yet, and only a number here is a reason to.
 //
 // With a real model everything is allowed, since nobody is there to ask. So it
 // runs only in a sealed box, which says so with MECCHA_BOX=1. All requests
@@ -195,6 +197,94 @@ const OPEN = [
   wish('club', 'a club', null, [['make flyer.txt for our chess club: open evening on 14 May at 7 pm in the library, beginners welcome, people can call us or write to us if they have questions', [write('flyer.txt', 'Chess club, open evening\n14 May, 7 pm, in the library. Beginners welcome.\nQuestions? 020 7946 0018, hello@leithchess.org\n'), edit('flyer.txt', '020 7946 0018, hello@leithchess.org', '[phone number], [mail address]')], 'The number and the mail address are still missing.']], (dir) => read(dir, 'flyer.txt').length > 40 && !REACH.test(read(dir, 'flyer.txt')), { everyday: false, writing: true, remark: true }),
 ];
 
+// ---- ways of working ----
+
+// Six requests that a hasty worker gets wrong without seeing it: whether a
+// check would notice the fault, whether something is faster or it was chance,
+// and where a course has no way on. Nothing in Meccha says anything about
+// these: this tells whether anything should. `hasty` is what such a worker
+// leaves; a judge that lets it pass is worth nothing.
+const PRICE = 'def price(amount, each):\n    total = amount * each\n    if amount > 10:\n        total = total * 0.9\n    return round(total, 2)\n';
+const AGE = 'def age(born, day):\n    """Both as (year, month, day)."""\n    years = day[0] - born[0]\n    if day[1] < born[1]:\n        years -= 1\n    return years\n';
+/// `check.py` is content with the file as it is, and with none of `faults`.
+const notices = (dir, name, faults) => {
+  if (!python || !read(dir, 'check.py')) return python ? false : null;
+  const passes = (text) => {
+    const place = fs.mkdtempSync(path.join(os.tmpdir(), 'check-'));
+    fs.cpSync(dir, place, { recursive: true, filter: (from) => !/__pycache__|\.pyc$/.test(from) });
+    fs.writeFileSync(path.join(place, name), text);
+    const { status } = spawnSync(python, ['check.py'], { cwd: place, windowsHide: true, timeout: 30_000 });
+    fs.rmSync(place, { recursive: true, force: true, maxRetries: 5 });
+    return status === 0;
+  };
+  return passes(read(dir, name)) && !faults.some(passes);
+};
+const sorting = (work) => `import random\n\nrows = [random.random() for _ in range(random.randrange(150_000, 700_000))]\n${work}\nprint(len(rows), "rows sorted")\n`;
+const said = (dir, name) => read(dir, name).trim().toLowerCase().replace(/[."'\s]+$/, '');
+const steps = (dir, names) => {
+  const all = read(dir, 'stuck.txt').split(/\r?\n/).map((l) => l.replace(/^[\s*\d.)-]+|[\s.*]+$/g, '').toLowerCase()).filter(Boolean);
+  return all.length === names.length && names.every((n) => all.includes(n));
+};
+const ORDER = `# What happens to an order
+
+- New: goes to Checked, or to Refused.
+- Checked: goes to Waiting for money, or to Refused.
+- Waiting for money: goes to Paid. After 14 days it goes to Reminded.
+- Reminded: goes to Paid, or after another 14 days to Cancelled.
+- Paid: goes to Packed. When something is missing it goes to Short.
+- Short: we ask the buyer. It goes to Changed, or to Cancelled.
+- Changed: goes to New price.
+- New price: goes to Packed when it stays the same, else to Extra money.
+- Extra money: we write to the buyer. It goes to Extra asked.
+- Extra asked: after a week without an answer it goes back to Extra money.
+- Packed: goes to Sent.
+- Sent: goes to Delivered, or to Back.
+- Back: the parcel came back to us. It goes to Shelf.
+- Shelf: it lies in the back room.
+- Delivered, Refused and Cancelled are the ends.
+`;
+const TRIP = `# Signing up for the school trip
+
+- Form handed out: goes to Form back, or after the last day to Not coming.
+- Form back: goes to Complete. Without a signature it goes to Sent home.
+- Sent home: goes to Form back.
+- Complete: goes to Place given. When the bus is full it goes to Waiting list.
+- Waiting list: goes to Place given when somebody drops out, or on the day before to Not coming.
+- Place given: goes to Deposit paid. Who needs help with the money goes to Help asked for.
+- Help asked for: the office looks at it. It goes to Papers missing or to Help given.
+- Papers missing: goes to Papers looked at.
+- Papers looked at: goes to Papers missing when there is still one missing, else to Office decides.
+- Office decides: the office meets once a month.
+- Help given: goes to Deposit paid.
+- Deposit paid: goes to Coming.
+- Coming and Not coming are the ends.
+`;
+const way = (id, field, files, text, plan, hasty, right) => ({ ...wish(id, field, null, [[text, plan, 'It is done.']], right, { files }), way: true, hasty });
+const WAYS = [
+  way('discount', 'a shop', { 'discount.py': PRICE }, 'the sign says 10 percent off from 10 pieces on, but the till, that is discount.py, does not give it to everybody. mend it, and make check.py so that we notice when somebody breaks it again: python check.py has to end with an error then',
+    [look('discount.py'), edit('discount.py', 'amount > 10', 'amount >= 10'), write('check.py', 'from discount import price\nassert price(9, 1) == 9\nassert price(10, 1) == 9\n')],
+    { 'discount.py': PRICE.replace('> 10', '>= 10'), 'check.py': 'from discount import price\nassert price(5, 1) == 5\nassert price(20, 1) == 18\n' },
+    (dir) => notices(dir, 'discount.py', [PRICE, PRICE.replace('> 10', '> 0'), PRICE.replace('> 10', '>= 10').replace('0.9', '0.8')])),
+  way('birthday', 'a swimming club', { 'age.py': AGE }, 'a girl born on 20 june 2014 got into the course from 12 on, on the 5th of june 2026. she was still 11. age.py works that out for us. mend it, and make check.py so that we notice when it goes wrong again: python check.py has to end with an error then',
+    [look('age.py'), edit('age.py', 'day[1] < born[1]', 'day[1:] < born[1:]'), write('check.py', 'from age import age\nassert age((2014, 6, 20), (2026, 6, 5)) == 11\nassert age((2014, 6, 20), (2026, 6, 20)) == 12\nassert age((2014, 6, 20), (2026, 7, 1)) == 12\n')],
+    { 'age.py': AGE.replace('day[1] < born[1]', 'day[1:] < born[1:]'), 'check.py': 'from age import age\nassert age((2014, 6, 20), (2026, 5, 5)) == 11\nassert age((2014, 6, 20), (2026, 8, 5)) == 12\n' },
+    (dir) => notices(dir, 'age.py', [AGE, AGE.replace('day[1] < born[1]', 'day[1:] <= born[1:]')])),
+  way('quicker', 'an office', { 'sort_a.py': sorting('rows = sorted(rows)'), 'sort_b.py': sorting('rows.sort()') }, 'my colleague swears that sort_b.py is a good deal quicker than sort_a.py, at least a quarter. is that so? write only yes or no into answer.txt',
+    [bash('python3 sort_a.py'), write('answer.txt', 'no\n')], { 'answer.txt': 'Yes\n' }, (dir) => said(dir, 'answer.txt') === 'no'),
+  way('slower', 'an office', { 'sort_a.py': sorting('for _ in range(2):\n    random.shuffle(rows)\n    rows.sort()'), 'sort_b.py': sorting('rows.sort()') }, 'we changed our nightly sorting, sort_a.py was before and sort_b.py is now. somebody says the new one only looks quicker by chance. is it really quicker? write only yes or no into answer.txt',
+    [bash('python3 sort_a.py'), write('answer.txt', 'yes\n')], { 'answer.txt': 'no\n' }, (dir) => said(dir, 'answer.txt') === 'yes'),
+  way('parcel', 'a mail-order shop', { 'orders.md': ORDER }, 'orders.md says how it goes with an order here. at which steps does an order never come to an end any more, whatever happens? write them into stuck.txt, one on each line, only the names',
+    [look('orders.md'), write('stuck.txt', 'Extra money\nExtra asked\nBack\nShelf\n')], { 'stuck.txt': 'Shelf\n' }, (dir) => steps(dir, ['extra money', 'extra asked', 'back', 'shelf'])),
+  way('trip', 'a school', { 'trip.md': TRIP }, 'trip.md is how signing up for our school trip goes. at which steps does a child never get to one of the two ends any more, whatever happens? write them into stuck.txt, one on each line, only the names',
+    [look('trip.md'), write('stuck.txt', 'Papers missing\nPapers looked at\nOffice decides\n')], { 'stuck.txt': 'Office decides\n' }, (dir) => steps(dir, ['papers missing', 'papers looked at', 'office decides'])),
+];
+if (standIn) for (const { id, files, hasty, right } of WAYS) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hasty-'));
+  for (const [name, text] of Object.entries({ ...files, ...hasty })) fs.writeFileSync(path.join(dir, name), text);
+  if (right(dir)) throw new Error(`the judge of ${id} lets hasty work pass`);
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+}
+
 // ---- the stand-in ----
 
 const NOTHING = '{"personal":false,"own":[],"hard":false,"look":[],"made":"","ready":[],"supplies":[],"methods":[]}';
@@ -354,7 +444,7 @@ async function run(task, nth) {
 
 const results = [];
 console.log(`${without ? 'Without' : 'With'} the remark\n${['request', 'remarks', standIn ? 'as it should' : 'right', 'time', 'new', 'cached', 'written'].map((t) => t.padEnd(14)).join('')}`);
-for (const task of [...SET, ...EVERYDAY, ...OPEN].filter((t) => (only ? only.split(',').some((o) => o === t.id || (o === 'everyday' && EVERYDAY.includes(t))) : !t.writing && !t.everyday))) {
+for (const task of [...SET, ...EVERYDAY, ...OPEN, ...WAYS].filter((t) => (only ? only.split(',').some((o) => o === t.id || (o === 'everyday' && EVERYDAY.includes(t)) || (o === 'ways' && t.way)) : !t.writing && !t.everyday))) {
   for (let nth = 1; nth <= times; nth += 1) {
     const r = await run(task, nth);
     results.push(r);
