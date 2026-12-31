@@ -7,7 +7,7 @@
 mod common;
 
 use common::*;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 const LIST: &str = "Desk requests";
@@ -43,14 +43,25 @@ fn list(kind: &str, beat: &str) -> (App, std::path::PathBuf) {
     (app.unwrap(), out)
 }
 
-/// Two hundred presses while new rows come at any time, and how many of them
-/// another row got.
+/// What came of a press.
+enum Came {
+    Right,
+    /// Another row got it; whether that was said.
+    Wrong(bool),
+    Nothing,
+    Held(String),
+}
+
+/// Two hundred presses while new rows come at any time: how many were right,
+/// how many another row got, and how many were held back. After one that was
+/// held back a stand-in for the model does what the answer says, and it is
+/// counted whether it gets there.
 fn presses(kind: &str) {
     let (_app, out) = list(kind, "wild");
     let did = || -> Vec<u32> { std::fs::read_to_string(&out).unwrap_or_default().lines().filter_map(|l| l.strip_prefix("accept ")?.parse().ok()).collect() };
     let mut s = hands();
     s.ok(json!({"action": "wait", "window": LIST, "seconds": 60}));
-    s.ok(json!({"action": "wait", "window": LIST, "text": "Request 40", "seconds": 30}));
+    s.ok(json!({"action": "wait", "window": LIST, "text": if kind == "still" { "Request 39" } else { "Request 40" }, "seconds": 30}));
     gaps();
     // Some chance, the same each time.
     let mut seed = 11u64;
@@ -58,59 +69,113 @@ fn presses(kind: &str) {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (seed >> 33) % below
     };
-    let (mut right, mut wrong, mut silent, mut none, mut held, mut took) = (0, 0, 0, 0, Vec::new(), Vec::new());
-    for i in 0..200 {
+    // A row that is in view, by its number and the index of its button.
+    let pick = |s: &mut Session, at: usize| {
         let text = s.0.run(&ask(json!({"action": "state", "window": LIST})), &mut All).text;
         let all = rows(&text);
         assert!(all.len() > 5, "{text}");
-        let (n, _, yes) = all[1 + chance(4) as usize];
-        std::thread::sleep(Duration::from_millis(chance(400)));
+        (all[at].0, all[at].2)
+    };
+    let press = |s: &mut Session, n: u32, input: Value| {
         let had = did().len();
-        let input = match i % 4 {
-            0 | 2 => json!({"action": "click", "target": yes}),
-            1 => json!({"action": "click", "target": format!("Accept Request {n}"), "window": LIST}),
-            _ => json!({"action": "click", "target": yes, "by": "mouse"}),
-        };
-        let began = Instant::now();
         let r = s.0.run(&ask(input.clone()), &mut All);
-        took.push(began.elapsed().as_millis());
         let end = Instant::now() + Duration::from_millis(if r.error { 200 } else { 3_000 });
         while did().len() == had && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
         }
         let now = did()[had..].to_vec();
-        let said = r.text.contains("another row may have got it") || r.text.contains("the WRONG row");
         match now.as_slice() {
-            [d] if *d == n && !r.error => right += 1,
-            [] if r.error => held.push(r.text.lines().next().unwrap_or("").to_string()),
+            [d] if *d == n && !r.error => Came::Right,
+            [] if r.error => Came::Held(r.text.lines().next().unwrap_or("").to_string()),
             [] => {
-                none += 1;
-                println!("NOTHING came of press {i}, {input}: {}", r.text);
+                println!("NOTHING came of {input}: {}", r.text);
+                Came::Nothing
             }
             _ => {
+                println!("WRONG ROW, {input}: {n} was meant, done was {now:?}: {}", r.text);
+                Came::Wrong(r.text.contains("another row may have got it") || r.text.contains("the WRONG row"))
+            }
+        }
+    };
+    let many = if kind == "still" { 40 } else { 200 };
+    let (mut right, mut wrong, mut silent, mut none) = (0, 0, 0, 0);
+    let (mut held, mut by_mouse, mut tries, mut took) = (Vec::new(), 0, [0; 4], Vec::new());
+    for i in 0..many {
+        let (n, yes) = pick(&mut s, 1 + chance(4) as usize);
+        std::thread::sleep(Duration::from_millis(chance(400)));
+        let mouse = i % 4 == 3;
+        let input = match i % 4 {
+            0 | 2 => json!({"action": "click", "target": yes}),
+            1 => json!({"action": "click", "target": format!("Accept Request {n}"), "window": LIST}),
+            _ => json!({"action": "click", "target": yes, "by": "mouse"}),
+        };
+        let mut count = |came: &Came| match came {
+            Came::Right => {}
+            Came::Wrong(said) => {
                 wrong += 1;
                 silent += usize::from(!said);
-                println!("WRONG ROW at press {i}, {input}: {n} was meant, done was {now:?}: {}", r.text);
             }
+            Came::Nothing => none += 1,
+            Came::Held(_) => {}
+        };
+        let began = Instant::now();
+        let came = press(&mut s, n, input);
+        count(&came);
+        match came {
+            Came::Right => {
+                right += 1;
+                took.push(began.elapsed().as_millis());
+            }
+            Came::Held(why) => {
+                held.push(why.split(':').next().unwrap_or("").to_string() + " ... " + &why.chars().rev().take(160).collect::<Vec<_>>().into_iter().rev().collect::<String>());
+                by_mouse += usize::from(mouse);
+                // First without the mouse on a row that is there now, then
+                // with the list paused, then paused once more.
+                let mut there = 3;
+                for again in 0..3 {
+                    if again > 0 {
+                        s.ok(json!({"action": "set", "target": "Pause", "value": true, "window": LIST}));
+                    }
+                    let (n, yes) = pick(&mut s, 2);
+                    let came = press(&mut s, n, json!({"action": "click", "target": yes}));
+                    count(&came);
+                    if again > 0 {
+                        s.ok(json!({"action": "set", "target": "Pause", "value": false, "window": LIST}));
+                    }
+                    if matches!(came, Came::Right) {
+                        there = again;
+                        break;
+                    }
+                }
+                tries[there] += 1;
+            }
+            _ => {}
         }
     }
     took.sort_unstable();
     let mut gaps = gaps();
     gaps.sort_by(f64::total_cmp);
     println!(
-        "\nPRESSES {kind}, {}: 200 in a list that goes on after 200 to 1500 ms: {right} right, {wrong} at another row ({silent} of them without a word), {none} without effect, {} held back; a call takes {} ms, at worst {} ms; from the last look to the act {:.1} ms, at worst {:.1} ms",
+        "\nPRESSES {kind}, {}: of {many}: {right} right, {wrong} at another row ({silent} of them without a word), {none} without effect, {} held back ({by_mouse} of them with the mouse); a call took {} ms as a rule, {} ms for one in ten, at worst {} ms; from the last look to the act {:.1} ms, at worst {:.1} ms",
         std::env::consts::OS,
         held.len(),
         took[took.len() / 2],
+        took[took.len() * 9 / 10],
         took[took.len() - 1],
         gaps[gaps.len() / 2],
         gaps[gaps.len() - 1]
     );
+    println!("AFTER one held back, {kind}, {}: the stand-in did as the answer said and got there at the first try {}, the second {}, the third {}, not at all {}", std::env::consts::OS, tries[0], tries[1], tries[2], tries[3]);
     held.sort();
     held.dedup();
     held.iter().take(6).for_each(|h| println!("HELD BACK: {h}"));
-    assert_eq!((wrong, none), (0, 0));
-    assert!(right > 100, "too many were held back");
+    assert_eq!((wrong, none, tries[3]), (0, 0, 0));
+    if kind == "still" {
+        assert!(held.is_empty(), "a clock makes no list go on");
+        assert!(took[took.len() / 2] < 1_000, "it waited for nothing");
+    } else {
+        assert!(right > many / 2, "too many were held back");
+    }
 }
 
 #[test]
@@ -124,6 +189,13 @@ fn two_hundred_presses_where_rows_keep_their_controls() {
 fn two_hundred_presses_where_they_hand_them_on() {
     if asked() && !cfg!(target_os = "macos") {
         presses("reused");
+    }
+}
+
+#[test]
+fn a_clock_and_a_progress_bar_make_no_list_go_on() {
+    if asked() && !cfg!(target_os = "macos") {
+        presses("still");
     }
 }
 

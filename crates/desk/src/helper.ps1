@@ -221,7 +221,7 @@ public static class Desk {
     static string Id(AutomationElement e) { var v = Got(e, AutomationElement.RuntimeIdProperty) as int[]; return v == null ? null : string.Join(".", v); }
 
     static string Words(AutomationElement e) {
-        try { return ((TextPattern)e.GetCurrentPattern(TextPattern.Pattern)).DocumentRange.GetText(20000); } catch { return null; }
+        try { return ((TextPattern)e.GetCurrentPattern(TextPattern.Pattern)).DocumentRange.GetText(100001); } catch { return null; }
     }
 
     static Json Node(AutomationElement e, string id, int depth) {

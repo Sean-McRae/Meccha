@@ -273,17 +273,28 @@ fn name_of(p: &Press) -> &str {
     p.names.first().map(String::as_str).or_else(answers).unwrap_or("")
 }
 
-/// What the presses of a call come to, as [`DESK`] says it.
-fn on_desk(presses: &[Press]) -> Option<Value> {
+/// What the presses of a call come to, as [`DESK`] says it; `several`: of a
+/// list of steps.
+fn on_desk(presses: &[Press], several: bool) -> Option<Value> {
     let mut acts: Vec<&str> = Vec::new();
     presses.iter().flat_map(effects).for_each(|e| if !acts.contains(&e) { acts.push(e) });
-    let names: serde_json::Map<String, Value> = presses.iter().filter(|p| !name_of(p).is_empty() && !p.guess).map(|p| (p.at.clone(), json!(if p.row.is_empty() { name_of(p).to_string() } else { format!("{} ({})", name_of(p), p.row) }))).collect();
+    let names: serde_json::Map<String, Value> = presses.iter().filter(|p| !name_of(p).is_empty() && !p.guess).map(|p| (p.at.clone(), json!(name_of(p)))).collect();
+    // What it stands with, where others are called the same.
+    let of: serde_json::Map<String, Value> = presses.iter().filter(|p| names.contains_key(&p.at) && !p.row.is_empty()).map(|p| (p.at.clone(), json!(p.row))).collect();
+    // Which step of several does what.
+    let steps: Vec<Value> = presses.iter().filter(|p| !effects(p).is_empty()).map(|p| if names.contains_key(&p.at) { json!({"at": p.step, "key": p.at, "acts": effects(p)}) } else { json!({"at": p.step, "acts": effects(p)}) }).collect();
     let mut out = serde_json::Map::new();
     if !acts.is_empty() {
         out.insert("acts".into(), json!(acts));
     }
     if !names.is_empty() {
         out.insert("names".into(), Value::Object(names));
+    }
+    if !of.is_empty() {
+        out.insert("of".into(), Value::Object(of));
+    }
+    if several && !steps.is_empty() {
+        out.insert("steps".into(), json!(steps));
     }
     let mut sent: Vec<Sending> = Vec::new();
     presses.iter().filter_map(sends).for_each(|s| if !sent.contains(&s) { sent.push(s) });
@@ -302,7 +313,9 @@ fn on_desk(presses: &[Press]) -> Option<Value> {
 
 /// The names of the controls a placed call presses.
 fn names(input: &Value) -> Vec<String> {
-    input.get(DESK).and_then(|d| d.get("names")).and_then(Value::as_object).into_iter().flat_map(|o| o.values()).filter_map(|n| n.as_str().map(str::to_string)).collect()
+    let of = |key: &str| input.get(DESK)?.get("of")?.get(key)?.as_str();
+    let named = input.get(DESK).and_then(|d| d.get("names")).and_then(Value::as_object);
+    named.into_iter().flatten().filter_map(|(key, n)| Some((key, n.as_str()?))).map(|(key, n)| of(key).map_or_else(|| n.to_string(), |row| format!("{n} ({row})"))).collect()
 }
 
 /// Whether a placed call presses something that has no name.
@@ -324,8 +337,11 @@ pub fn as_called(input: &Value) -> Value {
 pub fn acts_on(placed: &Value) -> Value {
     let Some(program) = placed.get(PROGRAM) else { return Value::Null };
     let mut out = json!({"program": program});
-    if let Some(names) = placed.get(DESK).and_then(|d| d.get("names")) {
-        out["names"] = names.clone();
+    // Another row, recipient or text is another act.
+    for key in ["names", "of", "sends"] {
+        if let Some(what) = placed.get(DESK).and_then(|d| d.get(key)) {
+            out[key] = what.clone();
+        }
     }
     out
 }
@@ -374,7 +390,7 @@ pub fn placed(session_id: &str, input: &Value) -> Value {
             calls.pop_front();
         }
     }
-    if let (Some(desk), Some(o)) = (on_desk(&presses), out.as_object_mut()) {
+    if let (Some(desk), Some(o)) = (on_desk(&presses, hands::action(input) == "batch"), out.as_object_mut()) {
         o.insert(DESK.into(), desk);
     }
     let named = match programs.len() {
@@ -836,10 +852,17 @@ mod tests {
         ] {
             assert_eq!(effects(&p), does, "{p:?}");
         }
-        let desk = on_desk(&[Press { at: "12".into(), ..press("Next") }, Press { at: "3, 4".into(), first: false, ..press("Delete all") }]).unwrap();
+        let desk = on_desk(&[Press { at: "12".into(), ..press("Next") }, Press { at: "3, 4".into(), first: false, ..press("Delete all") }], false).unwrap();
         assert_eq!(desk, json!({"acts": [DELETES], "names": {"12": "Next", "3, 4": "Delete all"}}));
-        assert_eq!(on_desk(&[]), None);
-        assert!(unread(&json!({DESK: on_desk(&[Press { unnamed: true, ..Press::default() }]).unwrap()})));
+        assert_eq!(on_desk(&[], true), None);
+        // Which step of several does it, and what a control stands with.
+        let two = [Press { at: "12".into(), ..press("Next") }, Press { at: "4".into(), step: 2, row: "Request 39".into(), ..press("Delete") }];
+        let several = on_desk(&two, true).unwrap();
+        assert_eq!(several, json!({"acts": [DELETES], "names": {"12": "Next", "4": "Delete"}, "of": {"4": "Request 39"}, "steps": [{"at": 2, "key": "4", "acts": [DELETES]}]}));
+        let several = json!({"action": "batch", "program": "Mail", DESK: several});
+        assert_eq!(acts_on(&several), json!({"program": "Mail", "names": {"12": "Next", "4": "Delete"}, "of": {"4": "Request 39"}}));
+        assert_eq!(names(&several), ["Next", "Delete (Request 39)"]);
+        assert!(unread(&json!({DESK: on_desk(&[Press { unnamed: true, ..Press::default() }], false).unwrap()})));
         let placed = json!({"action": "click", "target": 12, "program": "Mail", DESK: desk});
         assert_eq!(call_label(&placed), "Click [12] \"Next\", \"Delete all\" · Mail");
         assert_eq!(acts_on(&placed), json!({"program": "Mail", "names": {"12": "Next", "3, 4": "Delete all"}}));
@@ -877,7 +900,7 @@ mod tests {
         let to = |to: &str, program: &str, more: &[Press]| {
             let send = Press { program: program.into(), title: program.into(), alone: true, fields: vec![("To".into(), to.into()), ("Body".into(), "hello".into())], ..press("Send") };
             let presses: Vec<Press> = more.iter().cloned().chain([send]).collect();
-            json!({"action": "click", "target": "Send", "program": program, DESK: on_desk(&presses).unwrap()})
+            json!({"action": "click", "target": "Send", "program": program, DESK: on_desk(&presses, false).unwrap()})
         };
         let allows = |input: &Value| matches!(engine.check(NAME, input), Decision::Allow);
         let work = json!({"action": "click", "target": "Next", "program": "Mail"});
@@ -917,7 +940,7 @@ mod tests {
         // A row that went wrong is no reason to throw all of them away
         // without a word: not even where the whole tool is allowed and edits
         // are.
-        let wipe = json!({"action": "click", "target": 1, "program": "Python3", DESK: on_desk(&[Press { title: "Harbour bookings".into(), names: vec!["Delete all".into()], ..press("Delete all") }])});
+        let wipe = json!({"action": "click", "target": 1, "program": "Python3", DESK: on_desk(&[Press { title: "Harbour bookings".into(), names: vec!["Delete all".into()], ..press("Delete all") }], false)});
         for rule in ["Computer", "Computer(*)", "Computer(Python3)", "Computer(send:*)", "Computer(delete:*)", "Computer(delete:Pyth*)", "Computer(delete:)", "Computer(delete:Mail)", "Computer(share:Python3)", "Computer(delete:Python3)"] {
             let engine = ruled(rule);
             engine.set_mode(crate::config::PermissionMode::AcceptEdits);
@@ -943,7 +966,7 @@ mod tests {
         assert!(why.starts_with("it deletes something for good in Python3; ") && why.contains("`Computer(delete:Python3)`"), "{why}");
         assert_eq!(bare.waits_for_the_person(NAME, &work), None);
         // Paying is never allowed beforehand.
-        let pay = json!({"action": "click", "target": 1, "program": "Shop", DESK: on_desk(&[press("Buy now")])});
+        let pay = json!({"action": "click", "target": 1, "program": "Shop", DESK: on_desk(&[press("Buy now")], false)});
         for rule in ["Computer(buy:Shop)", "Computer(pay:Shop)", "Computer(send:*)", "Computer(delete:Shop)", "Computer(share:Shop)"] {
             assert!(!matches!(many(&["Computer", rule], &[]).check(NAME, &pay), Decision::Allow), "{rule}");
         }

@@ -328,7 +328,7 @@ fn dropped(w: HWND) -> bool {
 fn words(el: &IUIAutomationElement) -> Option<String> {
     unsafe {
         let p: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-        Some(p.DocumentRange().ok()?.GetText(20_000).ok()?.to_string())
+        Some(p.DocumentRange().ok()?.GetText(100_001).ok()?.to_string())
     }
 }
 

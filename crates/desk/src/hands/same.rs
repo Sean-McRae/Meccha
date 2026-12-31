@@ -112,25 +112,25 @@ impl Hands {
     /// were and its lower ones as they are, and between them a place where
     /// nothing seems to be. A few are asked again; when they have moved, all
     /// that are in view are, each by itself, which takes less time.
-    pub(super) fn of_one_moment(&mut self, nodes: &mut [Node]) -> Result<bool> {
+    pub(super) fn of_one_moment(&mut self, nodes: &mut [Node]) -> Result<()> {
         let seen: Vec<usize> = (0..nodes.len()).filter(|i| !nodes[*i].away && !nodes[*i].rect.empty()).collect();
-        let mut went = false;
         for _ in 0..3 {
             let mut other = false;
-            for i in seen.iter().step_by((seen.len() / 12).max(1)) {
+            // Those read first are the oldest: a change right after them shows
+            // nowhere else.
+            for i in seen.iter().take(12).chain(seen.iter().skip(12).step_by((seen.len() / 12).max(1))) {
                 other |= self.desk.node(&nodes[*i].id)?.is_some_and(|n| n.rect != nodes[*i].rect);
             }
             if !other {
                 break;
             }
-            went = true;
             for i in &seen {
                 if let Some(n) = self.desk.node(&nodes[*i].id)? {
                     nodes[*i] = Node { depth: nodes[*i].depth, ..n };
                 }
             }
         }
-        Ok(went)
+        Ok(())
     }
 
     /// The control at a place right now. A window that moves is read until
@@ -143,7 +143,15 @@ impl Hands {
             let near = |l: &Line| l.alike && Rect::new(l.rect.x, l.rect.y - l.rect.h, l.rect.w, l.rect.h * 3).holds(x, y);
             let sure = match &line {
                 Some(l) if l.alike => self.desk.node(&l.node)?.is_none_or(|n| n.lies(x, y)),
-                _ => !self.went || !seen.as_ref().is_some_and(|s| s.view.lines.iter().any(near)),
+                // Nothing seems to be there: then what is next to it has to
+                // stand where it was read.
+                _ => {
+                    let mut still = true;
+                    for l in seen.iter().flat_map(|s| &s.view.lines).filter(|l| near(l)) {
+                        still &= self.desk.node(&l.node)?.is_some_and(|n| n.rect == l.rect);
+                    }
+                    still
+                }
             };
             if sure {
                 return Ok((line, seen));

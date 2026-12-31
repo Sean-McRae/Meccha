@@ -2,7 +2,8 @@
 button called like all the others. "kept": every row has controls of its own
 that move down. "reused": the controls stay where they are, and the next
 request gets them. What was really done is written to a file. "wild": not in a
-beat, but after 200 to 1500 ms, and no more than 14 rows."""
+beat, but after 200 to 1500 ms, and no more than 14 rows; it can be paused.
+"still": no new rows, only a clock and a progress bar go on."""
 import random
 import sys
 
@@ -20,7 +21,12 @@ win.connect("destroy", Gtk.main_quit)
 pane = Gtk.ScrolledWindow()
 whole = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
 pane.add(whole)
-win.add(pane)
+outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+clock, bar, pause = Gtk.Label(label="0.0 s"), Gtk.ProgressBar(), Gtk.ToggleButton(label="Pause")
+outer.pack_start(pane, True, True, 0)
+for one in [clock, bar] if kind == "still" else [pause] if wild else []:
+    outer.pack_start(one, False, False, 0)
+win.add(outer)
 own = False
 
 
@@ -62,8 +68,21 @@ for row in rows:
 coming = 40
 
 
+def turn():
+    turn.at += 1
+    clock.set_text("%.1f s" % (turn.at / 10))
+    bar.set_fraction(turn.at % 100 / 100)
+    return True
+
+
+turn.at = 0
+
+
 def tick():
     global coming, own
+    if pause.get_active():
+        GLib.timeout_add(200, tick)
+        return False
     request = {"n": coming, "note": ""}
     coming += 1
     if kind == "kept":
@@ -84,6 +103,6 @@ def tick():
     return False
 
 
-GLib.timeout_add(700, tick)
+GLib.timeout_add(*((100, turn) if kind == "still" else (700, tick)))
 win.show_all()
 Gtk.main()

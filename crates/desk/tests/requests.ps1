@@ -2,7 +2,8 @@
 # button called like all the others. "kept": every row has controls of its
 # own that move down. "reused": the controls stay where they are, and the
 # next request gets them. What was really done is written to a file.
-# "wild": not in a beat, but after 200 to 1500 ms, and no more than 14 rows.
+# "wild": not in a beat, but after 200 to 1500 ms, and no more than 14 rows; it
+# can be paused. "still": no new rows, only a clock and a progress bar go on.
 param([string]$kind, [string]$out, [string]$beat)
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $win = New-Object Windows.Forms.Form -Property @{ Text = 'Desk requests'; ClientSize = '460,600'; StartPosition = 'Manual'; Location = '160,60' }
@@ -61,5 +62,24 @@ $timer.Add_Tick({
   }
   $win.ResumeLayout()
 })
-$timer.Start()
+if ($kind -eq 'still') {
+  $clock = New-Object Windows.Forms.Label -Property @{ Text = '0.0 s'; Location = '16,500'; Width = 100 }
+  $bar = New-Object Windows.Forms.ProgressBar -Property @{ Location = '130,500'; Width = 260 }
+  $win.Controls.AddRange(@($clock, $bar))
+  $script:at = 0
+  $going = New-Object Windows.Forms.Timer -Property @{ Interval = 100 }
+  $going.Add_Tick({
+    $script:at += 1
+    $clock.Text = "$([math]::Floor($script:at / 10)).$($script:at % 10) s"
+    $bar.Value = $script:at % 100
+  })
+  $going.Start()
+} else {
+  if ($beat -eq 'wild') {
+    $pause = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Pause'; Location = '16,560'; Width = 100 }
+    $pause.Add_CheckedChanged({ $timer.Enabled = -not $pause.Checked })
+    $win.Controls.Add($pause)
+  }
+  $timer.Start()
+}
 [void]$win.ShowDialog()

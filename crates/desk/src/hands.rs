@@ -341,8 +341,6 @@ pub struct Hands {
     wrote: Option<(u64, String)>,
     /// The windows in which something always moves.
     lively: HashSet<u64>,
-    /// The window went on while it was last read.
-    went: bool,
     /// Which windows go on by themselves, and how.
     paces: HashMap<u64, same::Pace>,
     /// When Meccha last did something: what comes then may come of it.
@@ -613,7 +611,7 @@ fn is_document(name: &str) -> bool {
 
 impl Hands {
     pub fn new(desk: Box<dyn Desk>) -> Hands {
-        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, wrote: None, lively: HashSet::new(), went: false, paces: HashMap::new(), did: None, needed: Default::default(), playing: None }
+        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, wrote: None, lively: HashSet::new(), paces: HashMap::new(), did: None, needed: Default::default(), playing: None }
     }
 
     pub fn desk(&mut self) -> &mut dyn Desk {
@@ -739,7 +737,9 @@ impl Hands {
         let popups: Vec<u64> = self.desk.windows()?.iter().filter(|p| p.popup && p.pid == w.pid && p.id != w.id).map(|p| p.id).collect();
         let began = Instant::now();
         let mut main = self.desk.tree(w.id, MOST)?;
-        self.went = began.elapsed() > ONE_MOMENT && self.of_one_moment(&mut main.nodes)?;
+        if began.elapsed() > ONE_MOMENT {
+            self.of_one_moment(&mut main.nodes)?;
+        }
         let mut had: HashSet<String> = main.nodes.iter().map(|n| n.id.clone()).collect();
         let mut tree = Tree { nodes: Vec::new(), cut: main.cut };
         for p in popups {
@@ -4460,6 +4460,9 @@ mod tests {
             next.iter_mut().filter(|n| n.id == "c").for_each(|n| n.value = Some("Blue".into()));
             s.next = Some(next);
         }
+        call(&mut h, json!({"action": "state"}));
+        // They type in another program all the while.
+        d.0.borrow_mut().windows.iter_mut().for_each(|w| w.front = w.id == 2);
         let r = call(&mut h, json!({"action": "set", "target": "Color", "value": "Blue"}));
         assert!(!r.error && r.text.contains("Chose \"Blue\""), "{}", r.text);
         let r = call(&mut h, json!({"action": "click", "target": "Tools"}));
