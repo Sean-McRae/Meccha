@@ -694,6 +694,7 @@ function draw(force = false) {
   const counting = [...a.commands, ...helpers, ...tasks].some((i) => i.status === 'running');
   if (counting && !clock) clock = setInterval(tick, 1000);
   if (!counting) stopClock();
+  tick(); // all of them at once: else one just drawn looks older than the one that started it
 }
 
 function tick() {
