@@ -1,0 +1,71 @@
+/* Where the parts of the window go. What is inside each part is styled in
+   that part's own file. */
+
+#app {
+  display: flex;
+  height: 100vh;
+}
+
+#sidebar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: var(--sidebar);
+  flex: none;
+  min-height: 0;
+}
+
+:root[data-sidebar='collapsed'] #sidebar {
+  display: none;
+}
+
+#main {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  border-left: 1px solid var(--line);
+}
+
+:root[data-sidebar='collapsed'] #main {
+  border-left: none;
+}
+
+#topbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--topbar);
+  flex: none;
+  padding: 0 calc(var(--caption) + 8px) 0 14px;
+}
+
+#content {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.view {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+#transcript {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+#panel {
+  width: var(--panel);
+  flex: none;
+  min-height: 0;
+  border-left: 1px solid var(--line);
+}

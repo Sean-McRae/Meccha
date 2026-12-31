@@ -1,0 +1,103 @@
+// Dialogs in the window's own style.
+import { h } from './dom.js';
+
+/**
+ * openDialog({ title, body, className, actions, onClose }) → the <dialog>.
+ * `body` is a node, a string or an array of them. An action is
+ * { label, kind: 'primary' | 'danger' | '', value, autofocus, run }; `run`
+ * returning false keeps the dialog open. Closing gives onClose(value).
+ */
+export function openDialog({ title, body, className = '', actions = [], onClose, label } = {}) {
+  const el = h('dialog.dialog', { class: className, 'aria-label': label || title || null });
+  const returnFocus = document.activeElement;
+  let result;
+  const close = (value) => {
+    result = value;
+    el.close();
+  };
+  if (title) el.append(h('div.dialog-head', h('h2', title)));
+  if (body != null) {
+    const paragraphs = [body].flat().map((part) => (typeof part === 'string' ? h('p.selectable', part) : part));
+    el.append(h('div.dialog-body', paragraphs));
+  }
+  if (actions.length) {
+    el.append(
+      h(
+        'div.dialog-foot',
+        actions.map((action) =>
+          h(
+            'button.btn',
+            {
+              type: 'button',
+              class: action.kind === 'danger' ? 'danger solid' : action.kind || '',
+              autofocus: !!action.autofocus,
+              onclick: async () => {
+                if (action.run && (await action.run()) === false) return;
+                close(action.value);
+              },
+            },
+            action.label
+          )
+        )
+      )
+    );
+  }
+  el.addEventListener('close', () => {
+    el.remove();
+    if (returnFocus && document.contains(returnFocus) && returnFocus.focus) returnFocus.focus();
+    if (onClose) onClose(result);
+  });
+  // A press that starts and ends on the backdrop closes; dragging a text
+  // selection out of a field does not.
+  let downOnBackdrop = false;
+  el.addEventListener('pointerdown', (ev) => {
+    downOnBackdrop = ev.target === el;
+  });
+  el.addEventListener('click', (ev) => {
+    if (ev.target === el && downOnBackdrop) close();
+  });
+  document.body.append(el);
+  el.showModal();
+  el.closeWith = close;
+  return el;
+}
+
+/** Ask before something that cannot be undone. Resolves to true or false. */
+export function confirmDialog({ title, body, confirm = 'OK', cancel = 'Cancel', danger = false } = {}) {
+  return new Promise((resolve) => {
+    openDialog({
+      title,
+      body,
+      actions: [
+        { label: cancel, value: false },
+        { label: confirm, value: true, kind: danger ? 'danger' : 'primary', autofocus: true },
+      ],
+      onClose: (value) => resolve(value === true),
+    });
+  });
+}
+
+/** Ask for one line of text. Resolves to the text, or null. */
+export function promptDialog({ title, value = '', placeholder = '', confirm = 'Save', label } = {}) {
+  return new Promise((resolve) => {
+    const field = h('input.field', { type: 'text', placeholder, spellcheck: 'false', 'aria-label': label || title });
+    field.value = value;
+    const el = openDialog({
+      title,
+      body: h('div', { style: { padding: '8px 0 4px' } }, field),
+      actions: [
+        { label: 'Cancel', value: null },
+        { label: confirm, kind: 'primary', run: () => { el.closeWith(field.value.trim() || null); return false; } },
+      ],
+      onClose: (v) => resolve(v == null ? null : v),
+    });
+    field.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.isComposing) {
+        ev.preventDefault();
+        el.closeWith(field.value.trim() || null);
+      }
+    });
+    field.focus();
+    field.select();
+  });
+}

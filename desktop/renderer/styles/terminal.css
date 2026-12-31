@@ -1,0 +1,3 @@
+/* terminal */
+.terminal-host { flex: 1; min-height: 0; position: relative; padding: 8px; }
+.term-instance { width: 100%; height: 100%; }
