@@ -2562,11 +2562,14 @@ impl Agent {
                 stops_turn: false,
             };
         }
-        let mut decision = self.permissions.check(name, &crate::tools::browser::placed(&self.session_id, name, &input));
+        let placed = crate::tools::browser::placed(&self.session_id, name, &input);
+        let mut decision = self.permissions.check(name, &placed);
         let mut hook_asked = false;
         match pre.permission_decision.as_deref() {
             Some("allow") => {
-                if matches!(decision, Decision::Ask(_)) {
+                // What only the person allows no hook does, which a folder
+                // may have brought along.
+                if matches!(decision, Decision::Ask(_)) && self.permissions.waits_for_the_person(name, &placed).is_none() {
                     decision = Decision::Allow;
                 }
             }
@@ -2711,8 +2714,12 @@ impl Agent {
                 announced: false,
                 stops_turn: false,
             },
-            Decision::Deny(reason) => {
-                self.note_denial(id, name, &input, &reason, self.permissions.rule_to_allow(name, &input));
+            Decision::Deny(mut reason) => {
+                let rule = self.permissions.rule_to_allow(name, &placed);
+                if let Some(why) = self.permissions.waits_for_the_person(name, &placed).filter(|_| rule.is_some()) {
+                    reason = why;
+                }
+                self.note_denial(id, name, &input, &reason, rule);
                 PreparedCall {
                     id: id.to_string(),
                     name: name.to_string(),
@@ -2763,7 +2770,8 @@ impl Agent {
                 if !self.interactive {
                     // Nobody can approve: deny with a message that keeps the
                     // model from retrying (the user sees it in the transcript).
-                    self.note_denial(id, name, &input, &reason, self.permissions.rule_to_allow(name, &input));
+                    let reason = self.permissions.waits_for_the_person(name, &placed).unwrap_or(reason);
+                    self.note_denial(id, name, &input, &reason, self.permissions.rule_to_allow(name, &placed));
                     let target = permission_target(name, &input);
                     let label = if target.is_empty() { name.to_string() } else { format!("{name}({target})") };
                     // Say what IS allowed, so the model never has to guess
@@ -2805,7 +2813,7 @@ impl Agent {
                     self.emit_tx(tx, AgentEvent::Notice(message.clone()));
                 }
                 // As the user may see it, and as their answer is remembered.
-                let shown = crate::tools::browser::shown(&self.session_id, name, &input).await;
+                let shown = self.permissions.as_asked(name, crate::tools::browser::shown(&self.session_id, name, &input).await);
                 // Show the tool header above the dialog so its outcome line
                 // lands under the call it decides. (A subagent's events feed
                 // its live tree instead; its dialog is labeled with its type.)
@@ -2929,6 +2937,11 @@ impl Agent {
         };
         let bypassed = matches!(decision, Decision::Allow) && self.permissions.current_mode() == PermissionMode::BypassPermissions;
         if !unattended && !bypassed {
+            return None;
+        }
+        let placed = crate::tools::browser::placed(&self.session_id, name, input);
+        // What their own rules let happen without them does.
+        if matches!(decision, Decision::Allow) && self.permissions.given_beforehand(name, &placed) {
             return None;
         }
         let reason = self.effect_of(name, input)?;

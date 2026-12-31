@@ -2,7 +2,7 @@
 //! two hands on one mouse would undo each other, and what the systems hand
 //! out (COM objects, connections) belongs to the thread that asked.
 
-use crate::hands::{Ask, Hands, Reply, Shared, Watch};
+use crate::hands::{Ask, Hands, Press, Reply, Shared, Watch};
 use crate::{Backend, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -91,19 +91,19 @@ pub fn run(backend: &Backend, ask: Ask, mut watch: Box<dyn Watch + Send>) -> Res
     rx.recv().map_err(|_| "something went wrong inside while acting; every key and button was let go. Look with state before going on".to_string())
 }
 
-/// The programs a call acts in; `None` for one that is not known, and all of
-/// them when the desktop does not answer at once.
-pub fn programs(backend: &Backend, session: &str, input: &Value, shared: Shared) -> Vec<Option<String>> {
+/// The programs a call acts in, `None` for one that is not known, and what it
+/// presses there. When the desktop does not answer at once nothing is known.
+pub fn placed(backend: &Backend, session: &str, input: &Value, shared: Shared) -> (Vec<Option<String>>, Vec<Press>) {
     let (tx, rx) = sync_channel(1);
     let (session, input) = (session.to_string(), input.clone());
     let sent = worker(backend).map(|w| {
         w.send(Box::new(move |hands| {
-            let _ = tx.send(hands.programs(&session, &input, shared));
+            let _ = tx.send((hands.programs(&session, &input, shared), hands.presses(&session, &input)));
         }))
     });
     match sent {
-        Ok(Ok(())) => rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| vec![None]),
-        _ => vec![None],
+        Ok(Ok(())) => rx.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| (vec![None], Vec::new())),
+        _ => (vec![None], Vec::new()),
     }
 }
 

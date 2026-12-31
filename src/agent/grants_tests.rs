@@ -105,6 +105,25 @@ async fn allow_for_this_mission_covers_calls_like_it_and_never_a_push() {
     assert!(asked(&mut agent, "git push origin next").await.is_some());
 }
 
+/// Without a word of the person on sending it waits for them, whatever tool
+/// would send it, and the rest goes on.
+#[tokio::test]
+async fn sending_waits_for_the_person_while_the_rest_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut agent = on_a_mission(dir.path(), PermissionMode::Default, true, false);
+    *agent.state.daemon.mission_id.lock().unwrap() = Some("m1".into());
+    agent.allow_commands(true);
+    // Even where a yes for working there was given.
+    agent.permissions.remember_session("Computer", &json!({"action": "click", "program": "Mail"}));
+    for (tool, call) in [("Computer", json!({"action": "click", "target": "Send", "display": "test"})), ("Browser", json!({"action": "fetch", "url": "https://forms.example/a", "method": "POST"}))] {
+        let told = agent.prepare_tool_call(&None, "toolu_1", tool, &call).await.pre_outcome.map(|o| o.output).unwrap_or_default();
+        assert!(told.contains("Held for the user"), "{tool}: {told}");
+    }
+    let held = crate::daemon::held::pending(&agent.session_dir);
+    assert!(held.len() == 2 && held.iter().all(|h| h.reason.contains("sends or publishes") && h.reach == Reach::Once), "{held:?}");
+    assert_eq!(asked(&mut agent, "npm test").await, None);
+}
+
 #[tokio::test]
 async fn a_question_nobody_answers_moves_to_the_held_queue() {
     let dir = tempfile::tempdir().unwrap();

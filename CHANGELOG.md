@@ -13,6 +13,9 @@ All notable changes to Meccha, newest first.
 - **What helpers propose to remember is no longer merged into project memory by itself.** The agent sees each proposal with its evidence and keeps the ones it names, or you do with `/memory accept`. The others wait.
 - **A command after `!` can ask you in the app** for a line or a password, and shows what it prints while it runs. A password stays between you and the program.
 
+### Permissions
+- **Allowing a tool no longer allows what it sends, deletes or shares.** Up to 0.23.0 a rule for the whole tool (`Browser`, `Computer`, in your settings or after `--allowed-tools`) or for a site or program also covered pressing "Send", "Delete all" or "Invite" there. Now such a rule is for working there. **What you will notice:** runs without you leave these steps undone and name the rule that is missing. Allow on purpose what you want: `Browser(send:example.com)`, `Computer(send:Mail)` or `send:*` for sending, `Computer(delete:Mail)` for deleting for good and `Browser(share:example.com)` for giving access, each for one named place. These count only from your own settings or the command line, never from a folder's. Paying is asked each time.
+
 ### Browser
 - **It works behind your windows.** A visible browser opens in the background, takes neither your keyboard nor your pointer, keeps what it copies out of your clipboard, shows no notifications of sites, and runs at full speed there. It comes to the front when you ask to see it. While you are in one of its tabs, Meccha leaves that tab alone and looks at it again before it goes on there.
 - **What a page asks is no longer answered by itself.** Questions such as "Delete all?" or "Leave this page?" wait for the agent, and saying OK to one that deletes, buys or sends is asked about like pressing such a button.
