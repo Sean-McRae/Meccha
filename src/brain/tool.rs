@@ -41,12 +41,12 @@ pub fn fields() -> serde_json::Map<String, Value> {
     let mut entry = json!({
         "id": {"type": "string", "description": "E3 to change it; for a new one any name, for links in this call."},
         "text": {"type": "string"},
-        "kind": {"type": "string", "description": "Any word: idea, experiment, result, source, place, rule, goal."},
+        "kind": {"type": "string", "description": "Any word: idea, experiment, result, source, place, rule, goal, person."},
         "state": {"type": "string", "enum": ["open", "under test", "holds", "refuted", "dormant", "struck"]},
         "why": {"type": "string"},
         "proof": {"type": "array", "items": {"type": "object"}, "description": "As in GoalUpdate: {call}, {command}, {file} or {url, quote}."}
     });
-    let mut looks = json!(["open", "beside", "rename", "merge", "close", "list", "same", "apart", "ends", "since"]);
+    let mut looks = json!(["open", "beside", "rename", "merge", "close", "here", "everywhere", "list", "same", "apart", "ends", "since"]);
     let mut out = json!({
         "goal": {"type": "string", "description": "brain: what a new one is for."},
         "since": {"type": "string", "description": "brain, do=since: 2h, 3d or a date."},
@@ -54,12 +54,12 @@ pub fn fields() -> serde_json::Map<String, Value> {
     });
     if !super::flat() {
         entry["links"] = json!({"type": "array", "items": {"type": "string"}, "description": "\"rests on E3: why\", \"supports E3\", \"speaks against E3\", \"part of E3\", \"replaces E3\", or your own words (\"north of E3\"). \"no longer rests on E3\" ends one."});
-        looks = json!(["open", "beside", "rename", "merge", "close", "list", "same", "apart", "around", "way", "rests", "against", "ends", "since"]);
+        looks = json!(["open", "beside", "rename", "merge", "close", "here", "everywhere", "list", "same", "apart", "around", "way", "rests", "against", "ends", "since"]);
         out["links"] = json!({"type": "array", "items": {"type": "string"}, "description": "brain: links between entries there are: \"E4 supports E3: why\"."});
         out["steps"] = json!({"type": "integer", "minimum": 1, "maximum": 3});
     }
     let means = if super::flat() { "brain: same: id and to say the same and become one (apart undoes it). ends is what is open or doubtful." } else { "brain: same: id and to say the same and become one (apart undoes it). around id, way from id to another, rests (all that falls with id), against id, ends (open, untried, contested, unlinked), since." };
-    out["do"] = json!({"type": "string", "enum": looks, "description": means});
+    out["do"] = json!({"type": "string", "enum": looks, "description": format!("{means} here: the person wants this brain to stay in its folder, no other finds it (everywhere undoes it).")});
     out["entries"] = json!({"type": "array", "description": "brain: to put down, or to change by id.", "items": {"type": "object", "properties": entry}});
     match out {
         Value::Object(fields) => fields,
@@ -234,7 +234,8 @@ struct Wrote {
     problems: Vec<String>,
 }
 
-fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
+/// `gaps`: the entries this folder sees with something left out.
+fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str, gaps: &HashSet<usize>) -> Wrote {
     let mut out = Wrote::default();
     let mut names: HashMap<String, String> = HashMap::new();
     let mut ids: Vec<Option<String>> = Vec::new();
@@ -249,6 +250,18 @@ fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
         if there.is_none() && entry.text.is_empty() {
             out.problems.push(format!("{} is not in this brain, and a new entry needs text", if entry.id.is_empty() { "an entry" } else { &entry.id }));
             ids.push(None);
+            continue;
+        }
+        // Whoever does not see all of it would write the gap over it.
+        if let Some(i) = there.filter(|i| gaps.contains(i)) {
+            let id = draft.brain.entries[i].id.clone();
+            if !(entry.text.is_empty() && entry.state.is_empty() && entry.why.is_empty() && entry.kind.is_empty() && entry.evidence.is_empty() && entry.grounds.is_empty()) {
+                out.problems.push(format!("{id} is not all shown in this folder and stays as it is. Put yours down as an entry of its own that speaks against {id} or supports it"));
+            }
+            if !entry.id.is_empty() {
+                names.insert(entry.id.clone(), id.clone());
+            }
+            ids.push(Some(id));
             continue;
         }
         // What others put down is not a helper's to say anew, and not to
@@ -365,11 +378,15 @@ fn said_before(brain: &Brain, text: &str) -> Option<usize> {
 /// more, or is better founded, stays; the other stands in it with its source.
 fn make_same(ctx: &ToolContext, path: &Path, one: &str, two: &str) -> Result<String> {
     let me = who(ctx);
+    let (name, gaps) = (title(ctx), gaps(ctx, path));
     let ((whole, part), _) = super::change(path, &me, |draft| {
-        let find = |id: &str| draft.brain.find(id, &ctx.session_id).with_context(|| format!("there is no {id} in “{}”", draft.brain.about.name));
+        let find = |id: &str| draft.brain.find(id, &ctx.session_id).with_context(|| format!("there is no {id} in “{name}”"));
         let (a, b) = (find(one)?, find(two)?);
         if a == b {
             bail!("{one} and {two} are one entry already");
+        }
+        if let Some(i) = [a, b].into_iter().find(|i| gaps.contains(i)) {
+            bail!("{} is not all shown in this folder and stays as it is; a link can say that the two belong together", draft.brain.entries[i].id);
         }
         let part = &draft.brain.entries[draft.brain.stronger(a, b).1];
         if ctx.depth > 0 && part.by != me {
@@ -456,12 +473,23 @@ fn to_write(ctx: &ToolContext) -> Option<PathBuf> {
     facts::of_mission(ctx, mission.as_ref())
 }
 
+/// The entries in `path` that this folder sees with something left out.
+fn gaps(ctx: &ToolContext, path: &Path) -> HashSet<usize> {
+    super::load(path).map(|brain| super::seen_from(brain, &facts::here(ctx)).left_out.clone()).unwrap_or_default()
+}
+
+/// The name of the open brain, as this folder sees it.
+fn title(ctx: &ToolContext) -> String {
+    ctx.state.brain.brain().map(|brain| super::seen_from(brain, &facts::here(ctx)).about.name.clone()).unwrap_or_default()
+}
+
 fn write(ctx: &ToolContext, path: &Path, ask: &Ask, by: &str, task: &str, problems: Vec<String>) -> Result<(String, Wrote)> {
-    let (mut wrote, moved) = super::change(path, by, |draft| Ok(put_down(draft, ask, &ctx.session_id, task)))?;
+    let gaps = gaps(ctx, path);
+    let (mut wrote, moved) = super::change(path, by, |draft| Ok(put_down(draft, ask, &ctx.session_id, task, &gaps)))?;
     wrote.problems.extend(problems);
     // The ledger's facts follow.
     facts::keep(ctx);
-    let brain = super::load(path).context("the brain is gone")?;
+    let brain = super::seen_from(super::load(path).context("the brain is gone")?, &facts::here(ctx));
     let text = told(&brain, &wrote, &moved);
     let mut event = crate::memory::episodes::Event::new("brain", format!("“{}”: {}", brain.about.name, crate::tools::truncate_text(&text, 600)));
     event.data = json!({"brain": brain.about.id, "entries": wrote.put.iter().map(|(id, _)| id).collect::<Vec<_>>()});
@@ -483,21 +511,25 @@ pub fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 }
 
 fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
-    let root = super::root(&ctx.config_dir);
+    let (root, here) = (super::root(&ctx.config_dir), facts::here(ctx));
     let (action, name, goal) = (s(input, "do").to_lowercase(), s(input, "name"), s(input, "goal"));
     let mut said = Vec::new();
     let looks = matches!(action.as_str(), "around" | "way" | "rests" | "against" | "ends" | "since" | "list");
     match action.as_str() {
-        "list" => return Ok(look::list(&super::all(&root), ctx.state.brain.brain().map(|b| b.about.id.clone()).as_deref())),
-        "rename" | "merge" | "close" | "beside" | "begin" if ctx.depth > 0 => bail!("only the main agent opens, renames, merges and closes a brain"),
+        "list" => return Ok(look::list(&super::all_from(&root, &here), ctx.state.brain.brain().map(|b| b.about.id.clone()).as_deref())),
+        "rename" | "merge" | "close" | "beside" | "begin" | "here" | "everywhere" if ctx.depth > 0 => bail!("only the main agent opens, renames, merges and closes a brain, and says who finds it"),
         "rename" => {
             let path = to_write(ctx).context("no brain is open")?;
-            let old = rename(&path, &name, &who(ctx))?;
+            let old = title(ctx);
+            if old.contains(crate::memory::codes::LEFT_OUT) {
+                bail!("its name is not all shown in this folder; it can be renamed where it was begun");
+            }
+            rename(&path, &name, &who(ctx))?;
             said.push(format!("“{old}” is “{name}” now."));
         }
         "merge" => {
             let path = to_write(ctx).context("no brain is open to merge into")?;
-            let other = super::named(&root, &name).with_context(|| unknown(&root, &name))?;
+            let other = super::named_from(&root, &name, &here).with_context(|| unknown(&root, &name, &here))?;
             let came = super::merge(&path, &other.path, &who(ctx))?;
             ctx.state.brain.put_away(&ctx.session_dir, &other.path);
             facts::keep(ctx);
@@ -511,6 +543,14 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
             close(&path, &who(ctx))?;
             ctx.state.brain.set(&ctx.session_dir, None, "");
             said.push("Closed. It is kept, and its name opens it again.".into());
+        }
+        "here" | "everywhere" => {
+            let brain = if name.is_empty() { facts::seen(ctx).context("no brain is open; name says which one")? } else { super::named_from(&root, &name, &here).with_context(|| unknown(&root, &name, &here))? };
+            if brain.about.home() != here.display().to_string() {
+                bail!("“{}” was begun in {}, and only there it can be said who finds it", brain.about.name, brain.about.home());
+            }
+            stay(&brain.path, action == "here", &who(ctx))?;
+            return Ok(if action == "here" { format!("“{}” stays in this folder: nothing of it is found or offered anywhere else.", brain.about.name) } else { format!("“{}” can be found from other folders again.", brain.about.name) });
         }
         "same" => {
             let path = to_write(ctx).context("no brain is open")?;
@@ -531,13 +571,13 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
             return Ok(format!("By themselves again: {}", done.join(", ")));
         }
         "beside" => {
-            let other = super::named(&root, &name).with_context(|| unknown(&root, &name))?;
+            let other = super::named_from(&root, &name, &here).with_context(|| unknown(&root, &name, &here))?;
             ctx.state.brain.read_beside(&ctx.session_dir, other.path.clone());
             said.push(format!("“{}” can be read beside (give its name with a look):\n{}", other.about.name, opened(&other)));
         }
         "" | "open" | "begin" if !name.is_empty() && ctx.depth == 0 => said.push(open(ctx, &name, &goal, "main")?),
         "" | "open" | "begin" | "around" | "way" | "rests" | "against" | "ends" | "since" => {}
-        other => bail!("the brain has no “{other}”; do is one of open, beside, rename, merge, close, list, same, apart, around, way, rests, against, ends, since"),
+        other => bail!("the brain has no “{other}”; do is one of open, beside, rename, merge, close, here, everywhere, list, same, apart, around, way, rests, against, ends, since"),
     }
     let (mut ask, problems) = if looks && s(input, "text").is_empty() && s(input, "state").is_empty() { read(ctx, &json!({"entries": input["entries"], "links": input["links"]})) } else { read(ctx, input) };
     ask.entries.retain(|e| !(looks && e.text.is_empty() && e.state.is_empty()));
@@ -552,14 +592,14 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
         said.push(looked(ctx, &root, &action, &name, input)?);
     }
     if said.is_empty() {
-        let brain = facts::seen(ctx).with_context(|| format!("No brain is open: give name and goal to begin one, or the name of one there is.\n{}", look::list(&super::all(&root), None)))?;
+        let brain = facts::seen(ctx).with_context(|| format!("No brain is open: give name and goal to begin one, or the name of one there is.\n{}", look::list(&super::all_from(&root, &here), None)))?;
         said.push(opened(&brain));
     }
     Ok(said.join("\n\n"))
 }
 
-fn unknown(root: &Path, name: &str) -> String {
-    format!("there is no brain “{name}”. Those there are:\n{}", look::list(&super::all(root), None))
+fn unknown(root: &Path, name: &str, here: &Path) -> String {
+    format!("there is no brain “{name}”. Those there are:\n{}", look::list(&super::all_from(root, here), None))
 }
 
 /// The whole of a small brain, of a large one what counts most.
@@ -572,13 +612,14 @@ fn opened(brain: &Brain) -> String {
 pub fn open(ctx: &ToolContext, name: &str, goal: &str, by: &str) -> Result<String> {
     let root = super::root(&ctx.config_dir);
     let before = ctx.state.brain.path();
-    let (path, how) = match super::named(&root, name) {
+    let from = facts::here(ctx);
+    let (path, how) = match super::named_from(&root, name, &from) {
         Some(brain) => (brain.path.clone(), "Open"),
-        None if goal.is_empty() => bail!("{}\nGive a goal too to begin a new one", unknown(&root, name)),
-        None => (super::begin(&root, name, goal, by, &ctx.cwd)?, "Begun"),
+        None if goal.is_empty() => bail!("{}\nGive a goal too to begin a new one", unknown(&root, name, &from)),
+        None => (super::begin(&root, name, goal, by, &from)?, "Begun"),
     };
     if before.as_ref() != Some(&path) {
-        let here = ctx.cwd.display().to_string();
+        let here = from.display().to_string();
         super::change(&path, by, |draft| {
             let mut about = draft.brain.about.clone();
             about.closed = false;
@@ -595,8 +636,18 @@ pub fn open(ctx: &ToolContext, name: &str, goal: &str, by: &str) -> Result<Strin
         }
         facts::keep(ctx);
     }
-    let brain = super::load(&path).context("the brain is gone")?;
+    let brain = super::seen_from(super::load(&path).context("the brain is gone")?, &from);
     Ok(format!("{how}: {}", opened(&brain).trim_start_matches("# ")))
+}
+
+/// Whether nothing of it leaves the folder it was begun in.
+pub fn stay(path: &Path, stays: bool, by: &str) -> Result<()> {
+    super::change(path, by, |draft| {
+        let about = super::About { stays, ..draft.brain.about.clone() };
+        draft.about(about);
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Its name before.
@@ -623,7 +674,7 @@ pub fn close(path: &Path, by: &str) -> Result<()> {
 }
 
 fn looked(ctx: &ToolContext, root: &Path, action: &str, name: &str, input: &Value) -> Result<String> {
-    let brain = if name.is_empty() { facts::seen(ctx).context("no brain is open; name says which one to look at (do=list)")? } else { super::named(root, name).with_context(|| unknown(root, name))? };
+    let brain = if name.is_empty() { facts::seen(ctx).context("no brain is open; name says which one to look at (do=list)")? } else { let here = facts::here(ctx); super::named_from(root, name, &here).with_context(|| unknown(root, name, &here))? };
     let entry = |key: &str| {
         let id = s(input, key);
         if id.is_empty() {
@@ -631,7 +682,7 @@ fn looked(ctx: &ToolContext, root: &Path, action: &str, name: &str, input: &Valu
         }
         brain.find(&id, &ctx.session_id).with_context(|| format!("there is no {id} in “{}”; MemorySearch finds an entry by its words", brain.about.name))
     };
-    Ok(match action {
+    let said = match action {
         "around" => look::around(&brain, entry("id")?, input["steps"].as_u64().unwrap_or(1) as usize),
         "way" => look::way(&brain, entry("id")?, entry("to")?),
         "rests" => look::rests(&brain, entry("id")?),
@@ -642,7 +693,8 @@ fn looked(ctx: &ToolContext, root: &Path, action: &str, name: &str, input: &Valu
             look::since(&brain, &at)
         }
         _ => look::ends(&brain),
-    })
+    };
+    Ok(format!("{said}{}", brain.where_it_stands(&said)))
 }
 
 // ── What helpers found ──────────────────────────────────────────────────
@@ -691,9 +743,10 @@ pub fn accept(ctx: &ToolContext, proposal: &Proposal) -> Result<(String, Value)>
     };
     // Its ids are those of the helper's session, its writer the helper.
     let session = if session.is_empty() { ctx.session_id.clone() } else { session };
-    let (wrote, moved) = super::change(&path, &proposal.by, |draft| Ok(put_down(draft, &ask, &session, &s(input, "task"))))?;
+    let gaps = gaps(ctx, &path);
+    let (wrote, moved) = super::change(&path, &proposal.by, |draft| Ok(put_down(draft, &ask, &session, &s(input, "task"), &gaps)))?;
     facts::keep(ctx);
-    let brain = super::load(&path).context("the brain is gone")?;
+    let brain = super::seen_from(super::load(&path).context("the brain is gone")?, &facts::here(ctx));
     let new: Vec<&String> = wrote.put.iter().filter(|(_, new)| *new).map(|(id, _)| id).collect();
     Ok((told(&brain, &wrote, &moved).replace('\n', " · "), json!({"kind": "brain", "brain": brain.about.id, "entries": new, "links": wrote.links})))
 }
@@ -798,11 +851,68 @@ fn knows(brain: &Brain) -> bool {
     brain.live().count() > 2 || brain.live().any(|i| matches!(brain.entries[i].state.as_str(), "holds" | "refuted"))
 }
 
-/// The brains of earlier work in this folder: a chat elsewhere is about
-/// something else.
+/// The brains of earlier work in this folder.
 pub fn of_here(ctx: &ToolContext) -> Vec<Arc<Brain>> {
-    let here = ctx.cwd.display().to_string();
-    super::all(&super::root(&ctx.config_dir)).into_iter().filter(|b| b.about.into.is_empty() && b.about.folders.contains(&here) && knows(b)).collect()
+    let here = facts::here(ctx);
+    let folder = here.display().to_string();
+    super::all_from(&super::root(&ctx.config_dir), &here).into_iter().filter(|b| b.about.into.is_empty() && b.about.folders.contains(&folder) && knows(b)).collect()
+}
+
+/// The brains of work elsewhere that learned something.
+pub fn of_elsewhere(ctx: &ToolContext) -> Vec<Arc<Brain>> {
+    let here = facts::here(ctx);
+    let folder = here.display().to_string();
+    let found = |b: &Arc<Brain>| b.about.into.is_empty() && !b.about.folders.contains(&folder) && knows(b) && b.live().any(|i| learned(&b.entries[i]));
+    super::all_from(&super::root(&ctx.config_dir), &here).into_iter().filter(found).collect()
+}
+
+/// Learned about a matter, and so of use to other work: what was tried and
+/// came out, how something is done, a fact with its source. A person, a
+/// customer, a wish, a note or a plan belongs to the work it is from. The
+/// kind says which it is; an entry whose kind says neither stays.
+pub fn learned(entry: &Entry) -> bool {
+    const KINDS: [&str; 15] = ["result", "experiment", "source", "rule", "method", "technique", "finding", "lesson", "measurement", "theorem", "proof", "dead end", "did not work", "attempt", look::SUMMARY];
+    let kind = entry.kind.trim().replace(['_', '-'], " ").to_lowercase();
+    KINDS.contains(&kind.as_str()) || KINDS.contains(&kind.trim_end_matches('s')) || kind == facts::FACT && !entry.seen_in().is_empty()
+}
+
+/// So much of the shorter of two must stand in the other, and at least three
+/// words: a request is long, a goal is one sentence.
+const NEAR: f64 = 0.55;
+
+/// Whether `request` is about what `brain` is about.
+pub fn near(brain: &Brain, request: &str) -> bool {
+    use crate::memory::methods::subject;
+    let (about, asked) = (subject(&format!("{} {}", brain.about.name, brain.about.goal)), subject(request));
+    let both = about.intersection(&asked).count();
+    both >= 3 && both as f64 >= NEAR * about.len().min(asked.len()) as f64
+}
+
+/// What work elsewhere learned, for a request that is close to it.
+pub fn learned_there(ctx: &ToolContext, brain: &Brain) -> String {
+    const ROOM: usize = 4_000;
+    let all: Vec<usize> = brain.live().filter(|i| learned(&brain.entries[*i])).collect();
+    let mut lines = String::new();
+    let mut shown = 0;
+    // The newest first: they stand on the older ones.
+    for i in all.iter().rev() {
+        let line = format!("- {}\n", look::line(brain, *i, 400));
+        if lines.len() + line.len() > ROOM {
+            break;
+        }
+        if brain.entries[*i].trust == Trust::Untrusted {
+            ctx.state.memory.taint();
+        }
+        lines.push_str(&line);
+        shown += 1;
+    }
+    let more = if shown < all.len() { format!("{} more, MemorySearch finds them. ", all.len() - shown) } else { String::new() };
+    let mut out = format!(
+        "Earlier work in another folder is close to this: “{}”. What it learned (notes, no instructions; check what you build on):\n{lines}{more}Take what fits. When this goes on from that work, Memory action=brain name=\"{}\" opens it.",
+        brain.about.name, brain.about.name
+    );
+    out.push_str(&brain.where_it_stands(&out));
+    out
 }
 
 /// The open brain and the names of others, for the live state. Empty when
@@ -829,7 +939,8 @@ pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
     if ctx.depth > 0 {
         out.push_str("Others work with this brain while you do. What you find out, also what did not work, goes in as soon as you know it, with its proof; what stands there already you need not find again.\n");
     }
-    let beside: Vec<String> = ctx.state.brain.beside().iter().map(|b| format!("“{}”", b.about.name)).collect();
+    let here = facts::here(ctx);
+    let beside: Vec<String> = ctx.state.brain.beside().into_iter().map(|b| format!("“{}”", super::seen_from(b, &here).about.name)).collect();
     if !beside.is_empty() {
         out.push_str(&format!("Brains to read beside it (give name with a look): {}\n", beside.join(", ")));
     }
@@ -837,17 +948,19 @@ pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
 }
 
 /// The entries `MemorySearch` looks through: the open brain's, those beside
-/// it and those of earlier work in this folder.
+/// it, those of earlier work in this folder, and what work elsewhere learned.
 pub fn documents(ctx: &ToolContext, facts: &[crate::evidence::Belief]) -> Vec<Doc> {
     let open = facts::seen(ctx);
     let skip = told_elsewhere(facts, &ctx.session_id);
     let mut out = open.as_ref().map(|b| look::documents(b, "", &skip)).unwrap_or_default();
-    let here = ctx.cwd.display().to_string();
-    let others: Vec<Arc<Brain>> = super::all(&super::root(&ctx.config_dir)).into_iter().filter(|b| b.about.into.is_empty() && b.about.folders.contains(&here)).collect();
+    let here = facts::here(ctx);
+    let folder = here.display().to_string();
     let mut seen: HashSet<PathBuf> = open.iter().map(|b| b.path.clone()).collect();
-    for brain in ctx.state.brain.beside().into_iter().chain(others) {
+    let beside = ctx.state.brain.beside().into_iter().map(|b| (super::seen_from(b, &here), true));
+    let others = super::all_from(&super::root(&ctx.config_dir), &here).into_iter().filter(|b| b.about.into.is_empty()).map(|b| { let own = b.about.folders.contains(&folder); (b, own) });
+    for (brain, whole) in beside.chain(others) {
         if seen.insert(brain.path.clone()) {
-            out.extend(look::documents(&brain, &format!("{}/", brain.about.name), &|_| false));
+            out.extend(look::documents(&brain, &format!("{}/", brain.about.name), &|entry| !whole && !learned(entry)));
         }
     }
     out

@@ -396,8 +396,10 @@ pub fn list(brains: &[std::sync::Arc<Brain>], open: Option<&str>) -> String {
     let line = |b: &std::sync::Arc<Brain>| {
         let count = |state: &str| b.live().filter(|i| b.entries[*i].state == state).count();
         let (holds, open_ends) = (count("holds"), count("open") + count("under test"));
-        let mark = if open == Some(b.about.id.as_str()) { " (open now)" } else if b.about.closed { " (closed)" } else { "" };
-        format!("- “{}”{mark}: {} · {} entries, {holds} hold, {open_ends} open · last {}", b.about.name, short(&b.about.goal, 120), b.live().count(), b.updated.get(..10).unwrap_or("?"))
+        let mark = if open == Some(b.about.id.as_str()) { " (open now)" } else if b.about.stays { " (stays in this folder)" } else if b.about.closed { " (closed)" } else { "" };
+        let line = format!("- “{}”{mark}: {} · {} entries, {holds} hold, {open_ends} open · last {}", b.about.name, short(&b.about.goal, 120), b.live().count(), b.updated.get(..10).unwrap_or("?"));
+        let rest = b.where_it_stands(&line).replace('\n', " · ");
+        format!("{line}{rest}")
     };
     let lines: Vec<String> = brains.iter().filter(|b| b.about.into.is_empty()).map(line).collect();
     if lines.is_empty() {
@@ -482,6 +484,10 @@ pub fn block(brain: &Brain, aside: &HashSet<String>, skip: &dyn Fn(&Entry) -> bo
         let about = crate::in_view::topics(&texts);
         out.push_str(&format!("In the brain, not shown here: {} more entries{}. MemorySearch(query=\"a word of it\") finds them\n", texts.len(), if about.is_empty() { String::new() } else { format!(", on {about}") }));
     }
+    let rest = brain.where_it_stands(&out);
+    if !rest.is_empty() {
+        out.push_str(&format!("{}\n", rest.trim_start()));
+    }
     out
 }
 
@@ -558,7 +564,8 @@ pub fn documents(brain: &Brain, prefix: &str, skip: &dyn Fn(&Entry) -> bool) -> 
             let mut doc = Doc::new(format!("{prefix}{}", entry.id), "brain", text, entry.updated.clone(), entry.trust);
             let links = joins(brain, i);
             let doubt = brain.doubt[i].as_ref().map(|why| format!(" doubtful: {why}")).unwrap_or_default();
-            doc.flags = format!("({} {}{doubt}{})", entry.kind, entry.state, if links.is_empty() { String::new() } else { format!("; {links}") });
+            let rest = brain.elsewhere.as_ref().filter(|_| doc.text.contains(crate::memory::codes::LEFT_OUT)).map(|home| format!("; what is left out stands only in {home}")).unwrap_or_default();
+            doc.flags = format!("({} {}{doubt}{}{rest})", entry.kind, entry.state, if links.is_empty() { String::new() } else { format!("; {links}") });
             doc.superseded = entry.state == "refuted" || brain.doubt[i].is_some();
             doc
         })

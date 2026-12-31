@@ -41,6 +41,8 @@ struct Held {
     /// The facts as both sides had them last, and the lines the brain had.
     facts: HashMap<String, Belief>,
     rows: usize,
+    /// The folder the main agent works in.
+    folder: Option<PathBuf>,
 }
 
 /// The session's brain, shared by all its agents.
@@ -110,12 +112,23 @@ impl Open {
     }
 }
 
-/// The brain `ctx`'s agent may see: none for one that is to judge blind.
+/// The folder this session works in. A helper with a copy of the folder to
+/// itself belongs to the same.
+pub fn here(ctx: &ToolContext) -> PathBuf {
+    let mut held = ctx.state.brain.held();
+    if ctx.depth == 0 {
+        held.folder = Some(ctx.cwd.clone());
+    }
+    held.folder.clone().unwrap_or_else(|| ctx.cwd.clone())
+}
+
+/// The brain `ctx`'s agent may see, as it sees it: none for one that is to
+/// judge blind.
 pub fn seen(ctx: &ToolContext) -> Option<Arc<Brain>> {
     if ctx.depth > 0 && ctx.state.org.is_blind(&ctx.session_id) {
         return None;
     }
-    ctx.state.brain.brain()
+    ctx.state.brain.brain().map(|brain| super::seen_from(brain, &here(ctx)))
 }
 
 /// The highest number an id of the open brain has: a new fact comes after it.
@@ -145,7 +158,7 @@ pub fn of_mission(ctx: &ToolContext, mission: Option<&Mission>) -> Option<PathBu
         return Some(path);
     }
     let name = crate::memory::entries::short(&goal, 60);
-    let path = super::begin(&super::root(&ctx.config_dir), &name, &goal, "Meccha", &ctx.cwd).ok()?;
+    let path = super::begin(&super::root(&ctx.config_dir), &name, &goal, "Meccha", &here(ctx)).ok()?;
     ctx.state.brain.set(&ctx.session_dir, Some(path.clone()), &mission.created_at);
     if let Some(open) = open {
         ctx.state.brain.read_beside(&ctx.session_dir, open);
@@ -217,13 +230,13 @@ pub fn keep(ctx: &ToolContext) -> Vec<String> {
     }
     let Some(path) = of_mission(ctx, Some(&*mission)) else { return Vec::new() };
     attempts(&path, mission, trust);
-    match keep_in(&ctx.state.brain, &path, mission, &by, &task) {
+    match keep_in(&ctx.state.brain, &path, mission, &by, &task, &here(ctx)) {
         Ok(lines) => lines,
         Err(err) => vec![format!("The brain could not be written: {err:#}")],
     }
 }
 
-fn keep_in(open: &Open, path: &Path, mission: &mut Mission, by: &str, task: &str) -> anyhow::Result<Vec<String>> {
+fn keep_in(open: &Open, path: &Path, mission: &mut Mission, by: &str, task: &str, here: &Path) -> anyhow::Result<Vec<String>> {
     let Some(brain) = super::load(path) else { return Ok(Vec::new()) };
     let (last, rows) = {
         let held = open.held();
@@ -263,6 +276,15 @@ fn keep_in(open: &Open, path: &Path, mission: &mut Mission, by: &str, task: &str
                     format!("F{top}")
                 };
                 let mut entry = entry(fact, &id, old.as_ref().filter(|_| same));
+                // From another folder a fact is known with a gap: the gap is
+                // not written over what stands there.
+                if let Some(old) = old.as_ref().filter(|_| same) {
+                    for (new, old) in [(&mut entry.text, &old.text), (&mut entry.why, &old.why)] {
+                        if new.contains(crate::memory::codes::LEFT_OUT) {
+                            new.clone_from(old);
+                        }
+                    }
+                }
                 if entry.task.is_empty() && old.is_none() {
                     entry.task = crate::memory::codes::for_another_chat(task).into_owned();
                 }
@@ -290,10 +312,16 @@ fn keep_in(open: &Open, path: &Path, mission: &mut Mission, by: &str, task: &str
         }
         lines = moved.lines(&|id| names.contains_key(id));
     }
-    let Some(brain) = super::load(path) else { return Ok(lines) };
+    let Some(whole) = super::load(path) else { return Ok(lines) };
+    let brain = super::seen_from(whole.clone(), here);
     for fact in &mut mission.facts {
         if let Some(i) = brain.at(&fact.id) {
-            take(fact, &brain.entries[i], brain.doubt[i].as_ref());
+            let mut entry = brain.entries[i].clone();
+            // What this chat knows itself, it knows.
+            if whole.entries[i].text == fact.text {
+                entry.text.clone_from(&fact.text);
+            }
+            take(fact, &entry, brain.doubt[i].as_ref());
         }
     }
     for criterion in &mut mission.criteria {

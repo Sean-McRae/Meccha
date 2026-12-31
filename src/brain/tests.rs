@@ -793,3 +793,132 @@ fn what_a_step_costs() {
         assert!(built < std::time::Duration::from_secs(2));
     }
 }
+
+/// A chat in another folder of the same person.
+fn elsewhere(dir: &Path, name: &str) -> ToolContext {
+    std::fs::create_dir_all(dir.join(name)).unwrap();
+    let mut ctx = crate::tools::tests::test_context(&dir.join(name));
+    ctx.config_dir = dir.join(".meccha-test");
+    ctx.session_dir = dir.join(name).join("session");
+    ctx.session_id = name.into();
+    std::fs::create_dir_all(&ctx.session_dir).unwrap();
+    ctx
+}
+
+const CODE: &str = "4417-9026";
+
+/// A brain begun in `dir` with a code, a rule and a person in it.
+fn lock(dir: &Path) -> ToolContext {
+    let home = context(dir);
+    let told = use_brain(&home, json!({"name": "Lock of the mill", "goal": "Open the old lock of the mill", "entries": [
+        {"text": format!("The code for the mill door is {CODE}"), "kind": "result", "state": "holds"},
+        {"text": "Oil the lock before it is turned", "kind": "rule", "state": "holds"},
+        {"text": "Mrs. Vance pays late", "kind": "person"}
+    ]}));
+    assert!(!told.contains("(left out)"), "{told}");
+    home
+}
+
+fn found(ctx: &ToolContext) -> String {
+    tool::documents(ctx, &[]).iter().map(|d| format!("{} {} {}\n", d.id, d.text, d.flags)).collect()
+}
+
+#[test]
+fn a_brain_is_whole_where_it_was_begun_and_says_elsewhere_what_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = lock(dir.path());
+    let at = dir.path().display().to_string();
+    let there = elsewhere(dir.path(), "there");
+    let around = json!({"do": "around", "id": "E1", "name": "Lock of the mill"});
+    assert!(use_brain(&home, around.clone()).contains(CODE));
+    // A helper with a copy of the folder to itself belongs to the same work.
+    let helper = ToolContext { depth: 1, session_id: "helper".into(), cwd: there.cwd.clone(), ..home.clone() };
+    assert!(use_brain(&helper, around.clone()).contains(CODE));
+    // By its name, and once it is open there too.
+    for ask in [around.clone(), json!({"do": "beside", "name": "Lock of the mill"}), json!({"name": "Lock of the mill"}), json!({"do": "around", "id": "E1"})] {
+        let told = use_brain(&there, ask);
+        assert!(told.contains("(left out)") && told.contains(&at) && !told.contains(CODE), "{told}");
+    }
+    assert!(!tool::state_lines(&there, &HashSet::new()).contains(CODE) && !found(&there).contains(CODE));
+    // The gap is not written over it; what is new goes in beside it.
+    let told = use_brain(&there, json!({"id": "E1", "text": "The code for the mill door is (left out), and it sticks", "state": "refuted", "why": "it sticks"}));
+    assert!(told.contains("E1 is not all shown in this folder"), "{told}");
+    let told = use_brain(&there, json!({"text": "The door has a new lock", "kind": "result", "state": "holds", "links": ["speaks against E1: it was changed"]}));
+    assert!(told.contains("speaks against E1"), "{told}");
+    let told = refused(&there, json!({"do": "same", "id": "E1", "to": "E2"}));
+    assert!(told.contains("not all shown in this folder"), "{told}");
+    let whole = home.state.brain.brain().unwrap();
+    assert!(whole.entries[0].text.contains(CODE) && whole.entries[0].state == "holds" && whole.live().count() == 4);
+    assert!(use_brain(&home, around).contains(CODE), "home loses nothing");
+    // Taken into a brain with another home it would be whole there.
+    let third = elsewhere(dir.path(), "third");
+    use_brain(&third, json!({"name": "Doors", "goal": "All the doors", "text": "Doors have locks", "state": "holds"}));
+    let told = refused(&third, json!({"do": "merge", "name": "Lock of the mill"}));
+    assert!(told.contains("stands only in") && !told.contains(CODE), "{told}");
+}
+
+#[test]
+fn names_and_goals_with_a_code_go_through_the_same_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = context(dir.path());
+    use_brain(&home, json!({"name": "Safe", "goal": format!("Open the safe, the code is {CODE}"), "text": "It turns left", "kind": "result", "state": "holds"}));
+    assert!(use_brain(&home, json!({"do": "list"})).contains(CODE));
+    let there = elsewhere(dir.path(), "there");
+    for told in [use_brain(&there, json!({"do": "list"})), refused(&there, json!({"name": "Sofa"}))] {
+        assert!(told.contains("“Safe”") && told.contains("(left out)") && !told.contains(CODE), "{told}");
+    }
+}
+
+#[test]
+fn elsewhere_only_what_was_learned_is_found_until_it_is_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = lock(dir.path());
+    let there = elsewhere(dir.path(), "there");
+    let told = found(&there);
+    assert!(told.contains("Lock of the mill/E1") && told.contains("Oil the lock") && !told.contains("Vance") && !told.contains(CODE), "{told}");
+    assert!(found(&home).contains("Vance"));
+    use_brain(&there, json!({"name": "Lock of the mill"}));
+    assert!(found(&there).contains("Vance"));
+}
+
+/// Offered where the request is close, read and not taken over.
+#[tokio::test]
+async fn work_elsewhere_is_offered_to_a_request_close_to_it_and_to_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = lock(dir.path());
+    let there = elsewhere(dir.path(), "there");
+    let ready = |ask: &str| crate::skill_list::ready(&there, ask, 200_000).all;
+    let near = ready("I have to open the old lock at my mill without breaking it, how do I begin, and what do I need for it on Saturday?");
+    assert!(near.contains("- Lock of the mill (what earlier work in another folder learned"), "{near}");
+    assert!(!ready("Write the bill for the flour of the mill").contains("Lock of the mill"));
+    let name = crate::skill_list::tool_named(&there, "Lock of the mill").unwrap();
+    crate::skill_due::add(&there, name, "the lock".into());
+    let told = crate::skill_due::hand_over(&there, &None, 200_000, &[]).await.unwrap();
+    assert!(told.contains("Oil the lock") && !told.contains("Vance") && !told.contains(CODE), "{told}");
+    assert!(there.state.brain.path().is_none(), "it is not this work's brain");
+}
+
+#[test]
+fn a_brain_that_is_to_stay_is_found_nowhere_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = lock(dir.path());
+    use_brain(&home, json!({"do": "here"}));
+    let there = elsewhere(dir.path(), "there");
+    assert!(!use_brain(&there, json!({"do": "list"})).contains("Lock of the mill") && found(&there).is_empty() && tool::of_elsewhere(&there).is_empty());
+    for ask in [json!({"name": "Lock of the mill"}), json!({"do": "everywhere", "name": "Lock of the mill"})] {
+        refused(&there, ask);
+    }
+    assert!(use_brain(&home, json!({"do": "list"})).contains("stays in this folder"));
+    use_brain(&home, json!({"do": "everywhere"}));
+    assert!(found(&there).contains("Oil the lock"));
+}
+
+#[test]
+fn a_request_is_close_to_a_goal_when_most_of_the_shorter_is_in_the_other() {
+    let about = |name: &str, goal: &str| Brain { about: About { name: name.into(), goal: goal.into(), ..Default::default() }, ..Default::default() };
+    let bell = about("Bell for the tower", "cast the bell for the tower");
+    assert!(tool::near(&bell, "cast a second bell for the small tower, the mould is there already, and write down what the wax did"));
+    assert!(!tool::near(&bell, "write a letter to the tower office that the bell tower tour is cancelled"));
+    let engine = about("Chess engine", "Write a chess engine that beats level 1800");
+    assert!(!tool::near(&engine, "write a letter to the car dealer, the engine is broken and the level of oil is low"));
+}

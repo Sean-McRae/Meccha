@@ -34,7 +34,11 @@ Memory is capped (60 KB per memory file, 160 KB total) to protect context. For l
 
 Research, a hard proof, an invention, a big game: work that goes on for days gets a brain. It keeps ideas, experiments, results, dead ends and decisions, and how they hang together: what rests on what, what supports it, what speaks against it. When something turns out wrong, Meccha knows at once what else has become doubtful.
 
-A mission begins one by itself, and so does a chat that has become so long that it was summed up. When you come back to such work in a new chat, Meccha opens its brain before it starts. You can also ask for one ("start a brain for this, call it Turbine") and open it again in any later chat, in any folder, by its name. Two can be used side by side, and joined. It lies in `brains/` under the config directory, on your machine only.
+A mission begins one by itself, and so does a chat that has become so long that it was summed up. When you come back to such work in a new chat, Meccha opens its brain before it starts. You can also ask for one ("start a brain for this, call it Turbine") and open it again in any later chat, in any folder, by its name. Two can be used side by side, and joined.
+
+What a brain learned is of use to other work too: a chat in another folder finds its results, methods, sources and what did not work, and is offered them when what you ask for is close to it. What was put down there about a person or a customer, plans and notes stay with their work until you open the brain by its name. Codes and passwords in it are shown only in the folder it was begun in; anywhere else Meccha says that something is left out and where it stands. Is a brain to stay in its folder altogether, say so ("this stays in this folder"), or press **Keep it in its folder** in Memory. Meccha does not recognise the name of a customer inside a result; for such work, keep the brain in its folder.
+
+It lies in `brains/` under the config directory, on your machine only.
 
 ### Lessons
 

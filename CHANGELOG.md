@@ -2,6 +2,11 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Memory
+- **What long work learned is found from other folders.** Results, methods, sources and dead ends of a brain turn up in a search anywhere and are offered when your request is close to them. Codes and passwords are shown only in the folder the brain was begun in, and "this stays in this folder" keeps all of it there.
+
 ## v0.25.0 (2026-12-31)
 
 ### Agent
