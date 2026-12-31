@@ -454,7 +454,7 @@ async fn beside(what: Plays, late: u64) -> Vec<Event> {
 /// never does anything come of it, and then the person is heard.
 #[tokio::test]
 async fn what_this_computer_plays_is_never_taken_for_the_person() {
-    for (what, all) in [(Plays::Own, &[18, 93, 200][..]), (Plays::Film, &[18, 93, 200]), (Plays::FilmOverThem, &[93])] {
+    for (what, all) in [(Plays::Own, &[18, 93, 200][..]), (Plays::Film, &[18, 93, 200][..]), (Plays::FilmOverThem, &[93][..])] {
         for &late in all {
             let events = beside(what, late).await;
             let of = |said: bool| events.iter().filter_map(move |event| match event {
