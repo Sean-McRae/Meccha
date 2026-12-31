@@ -1036,6 +1036,79 @@
   flex: none;
 }
 
+.ask-window {
+  overflow: hidden;
+}
+
+/* What is between the first lines and the last. */
+.ask-between {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  width: 100%;
+  min-height: 24px;
+  padding: 3px 12px;
+  border: 0;
+  border-block: 1px dashed var(--line-strong);
+  background: var(--raised);
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-small);
+  line-height: 1.5;
+  text-align: left;
+}
+
+.ask-between > span:first-child {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ask-between > span + span {
+  color: var(--warn);
+}
+
+.ask-between:hover {
+  background: var(--sunken);
+  color: var(--text);
+}
+
+.ask-between:active {
+  background: var(--press);
+}
+
+.ask-between:focus-visible {
+  outline-offset: -2px;
+}
+
+.ask-text {
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  color: var(--text);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ask-to > span {
+  color: var(--text-3);
+}
+
+/* Nothing of what is asked about may lie beyond the edge at the side. */
+.ask-what .box-body,
+.ask-what .diff-row {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ask-what .diff-body {
+  width: auto;
+}
+
+.ask-what .diff-text {
+  min-width: 0;
+}
+
 .ask-steps {
   display: flex;
   flex-direction: column;

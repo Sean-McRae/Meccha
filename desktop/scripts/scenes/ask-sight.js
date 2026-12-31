@@ -21,6 +21,10 @@ const ASKS = {
   oneLine: ask({ input: { command: `node get.js ${long('--place harbor-# ', 30)}&& git push --force` }, warnings: DANGERS, always: ALWAYS }),
   write: ask({ tool: 'Write', title: `Create ${long('notes-', 12)}.txt`, input: { file_path: file, content: long('Tides at six on day #.\n', 60) }, warnings: [`Write outside the working directory: ${file}`, 'Your rule Write(//c/Users/**) asks every time'], always: 'Yes, allow all edits this session' }),
   edit: ask({ tool: 'Edit', title: 'Edit dates.ts', input: { file_path: `${ATLAS}\\src\\dates.ts`, old_string: long('const day# = new Date(text);\n', 12), new_string: long('const day# = parse(text);\n', 20) }, always: 'Yes, allow all edits this session' }),
+  // The bad part stands in the middle, and the program has said where.
+  named: ask({ input: { command: `${long('node check.js --day # --quiet\n', 30)}git push --force origin main\n${long('node check.js --night # --quiet\n', 30)}echo done` }, warnings: DANGERS.slice(0, 1), parts: [{ warning: 0, text: 'git push --force origin main' }] }),
+  script: ask({ tool: 'Script', title: 'Run a script', input: { language: 'python', code: `${long('print("day #")\n', 600)}print("the end")` }, warnings: DANGERS.slice(1, 3) }),
+  mail: ask({ tool: 'Browser', title: 'Use the browser · mail.example', input: { action: 'click', index: 4, '@page': { sites: ['mail.example'], acts: ['sends or publishes something'], alone: true, names: { 4: 'Send' }, sends: [{ place: 'mail.example', to: 'Anna', what: `${long('Lunch at one on day #? ', 20)}Then pay Ben 40.` }] } }, warnings: ['Sends to Anna on mail.example: “Lunch”'], always: 'Yes, and let Meccha send to Anna on mail.example' }),
   browser: ask({ tool: 'Browser', title: 'Use the browser · mail.example', input: { action: 'click', index: 4, '@page': { sites: ['mail.example'], names: { 4: 'Send' } } }, warnings: [MESSAGE, 'Spends money or places an order', 'Deletes something that cannot be brought back', 'A lasting yes is for working there: sending is asked for by itself'], always: 'Yes, and let Meccha work on mail.example in this chat' }),
   steps: ask({ tool: 'Browser', title: 'Use the browser · hotel.example and 2 more', input: { action: 'batch', steps: [{ action: 'input', target: 'Name', text: 'Robin' }, { action: 'fill', fields: { City: 'Oslo', Arrival: '2026-03-01', Wishes: long('a quiet room # ', 12) } }, { action: 'click', index: 114 }], '@page': { names: { 114: 'Confirm booking' } } }, warnings: ['Spends money or places an order', 'Nothing there has a name: Meccha cannot tell you what a press does'] }),
   computer: ask({ tool: 'Computer', title: 'Type "Lunch at one?" into [12] "Message to the whole team of the harbor" · Mail', input: { action: 'type', target: 12, text: long('Lunch at one on day #? ', 8), program: 'Mail', '@desk': { names: { 12: 'Message to the whole team of the harbor' } } }, warnings: [MESSAGE.replace('on mail.example', 'in Mail')], always: 'Yes, and let Meccha work in Mail in this chat' }),
@@ -35,6 +39,12 @@ const ASKS = {
   password: ask({ kind: 'input', tool: 'Terminal', title: 'git push waits for you', prompt: 'Passphrase for the key “work”:', text: `\`\`\`\n${long('counting objects #\n', 20)}\`\`\``, secret: true }),
   mouse: ask({ tool: 'Computer', about: 'mouse', app: 'Calendar', title: 'Drag', reason: `Drag “${long('Lunch with the team of the harbor # ', 4).trim()}” to Monday, Type “moved” into “Notes”` }),
 };
+
+/** How what is cut there ends. */
+const LAST = { command: 'done', oneLine: 'git push --force', named: 'echo done', script: 'print("the end")', mail: 'Then pay Ben 40.', page: 'place24=north&' };
+
+/** Nothing on the page is moving to its place. */
+const STILL = "!document.getAnimations().some((a) => a.playState === 'running' && a.effect.getComputedTiming().endTime !== Infinity)";
 
 /** In the page: what is wrong with the ask on screen, or ''. Looked at by what lies at a point, not by what the layout says of itself. */
 function look() {
@@ -57,6 +67,40 @@ function look() {
   for (const [name, one] of el.classList.contains('flow') ? all.slice(0, 1) : all) if (begins(one)) bad.push(`${name} is ${begins(one)}`);
   const card = el.getBoundingClientRect();
   if (card.top < 40 || card.bottom > innerHeight + 1) bad.push(`the card goes from ${Math.round(card.top)} to ${Math.round(card.bottom)} of ${innerHeight}`);
+  // Never only the start: of what is cut both ends are there, and whatever the program has named.
+  const flow = el.classList.contains('flow');
+  for (const cut of el.querySelectorAll('.ask-cut')) {
+    const windows = [...cut.querySelectorAll('.ask-window')];
+    const ends = windows.length ? [windows[0], windows.at(-1)] : [cut, cut];
+    const [from, to] = [ends[0].getBoundingClientRect(), ends[1].getBoundingClientRect()];
+    if (windows.length && !/^[\d,]+ lines? between/.test(cut.querySelector('.ask-between').textContent)) bad.push('nothing says how much is between');
+    if (windows.length && Math.min(from.height, to.height) < 50) bad.push('fewer than three lines of an end');
+    if (!flow && (!seen(ends[0], from.x + 20, from.y + 5) || !seen(ends[1], to.x + 20, to.bottom - 5))) bad.push('an end of it is out of sight');
+    const last = window.lastWords;
+    if (last && !flow) {
+      const walk = document.createTreeWalker(ends[1], NodeFilter.SHOW_TEXT);
+      let at = null;
+      while (walk.nextNode()) if (walk.currentNode.data.trim()) at = walk.currentNode;
+      const range = document.createRange();
+      range.selectNodeContents(at);
+      const r = range.getClientRects()[range.getClientRects().length - 1];
+      if (!ends[1].textContent.trimEnd().endsWith(last) || !seen(ends[1], r.x + 3, r.y + r.height / 2)) bad.push('its last words are out of sight');
+    }
+  }
+  if (window.namedPart) {
+    const hit = [...el.querySelectorAll('.ask-window, .ask-cut > :only-child')].some((w) => {
+      const walk = document.createTreeWalker(w, NodeFilter.SHOW_TEXT);
+      while (walk.nextNode()) if (walk.currentNode.data.includes('--force')) {
+        const range = document.createRange();
+        range.selectNodeContents(walk.currentNode);
+        const r = range.getBoundingClientRect();
+        const box = w.getBoundingClientRect();
+        if (flow ? r.top >= box.top && r.bottom <= box.bottom : seen(w, r.x + 3, r.y + r.height / 2)) return true;
+      }
+      return false;
+    });
+    if (!hit) bad.push('the dangerous line is not among those shown');
+  }
   if (el.scrollWidth > el.clientWidth + 1) bad.push('it is wider than its card');
   if (!el.classList.contains('flow')) {
     const answers = el.querySelector('.ask-answers').getBoundingClientRect();
@@ -83,15 +127,18 @@ module.exports = [
           s.win.setContentSize(width, height);
           s.win.webContents.setZoomFactor(zoom);
           await s.waitFor(`Math.abs(innerWidth - ${width / zoom}) < 2`);
+          await s.wait(50);
+          await s.waitFor(STILL); // the sidebar has gone or come
           for (const [name, one] of Object.entries(ASKS)) {
             await give(s, []);
+            await s.js(`window.lastWords = ${JSON.stringify(LAST[name] || '')}; window.namedPart = ${name === 'named'}; 1`);
             await give(s, [{ ...one, id: `${name}-${width}-${zoom}` }]);
             await s.wait(230); // it has come in
             const shape = await s.js(`['whole', 'flow', 'tight'].find((c) => document.querySelector('.ask').classList.contains(c)) || 'full'`);
             const bad = await s.js(`(${look})()`);
             shapes[name] = [...(shapes[name] || []), shape];
             if (bad) wrong.push(`${name} at ${width}, ${zoom * 100} %, ${shape}: ${bad}`);
-            if (bad || /^(command|browser|mission|question)$/.test(name)) await s.shot(`${name}-${width}-${zoom * 100}`);
+            if (bad || /^(command|oneLine|named|mail|browser|mission|question)$/.test(name)) await s.shot(`${name}-${width}-${zoom * 100}`);
           }
         }
       }
@@ -100,7 +147,7 @@ module.exports = [
     },
   },
   {
-    // Where the message box stepped aside: "3 more" opens, a word goes to the box, and nothing out of sight is answered.
+    // Where the message box stepped aside: "3 more warnings" opens, a word goes to the box, and nothing out of sight is answered.
     name: 'ask-room',
     state: withChat(fixedDates),
     sessions,
@@ -115,7 +162,7 @@ module.exports = [
       await s.shot('1-first');
       await s.js('document.querySelector(".ask-fold").click()');
       await s.wait(200);
-      await must('document.querySelectorAll(".ask-dangers li:not(.hidden)").length === 4 && !document.querySelector(".ask-fold")', '"3 more" should show them all');
+      await must('document.querySelectorAll(".ask-dangers li:not(.hidden)").length === 4 && !document.querySelector(".ask-fold")', '"3 more warnings" should show them all');
       await s.shot('2-all');
       await s.key('w');
       await s.wait(300);
@@ -124,6 +171,22 @@ module.exports = [
       await s.key('a', ['control', 'shift']);
       await s.wait(300);
       await must('document.querySelector(".ask").contains(document.activeElement) && document.querySelector("#composer").matches(".stepped-aside")', 'Back at the question it has the room again');
+      // Its card gets narrower by itself, as beside the panel: the end is still the end.
+      s.win.webContents.setZoomFactor(1);
+      await give(s, [{ ...ASKS.named, id: 'r3' }]);
+      await s.js('window.lastWords = "echo done"; window.namedPart = true; document.querySelector(".ask").style.maxWidth = "250px"; 1');
+      await s.wait(500);
+      const bad = await s.js(`(${look})()`);
+      if (bad) throw new Error(`Made narrower: ${bad}`);
+      await must('document.querySelectorAll(".ask-between").length === 2 && !/warning/.test(document.querySelector(".ask-cut").textContent)', 'Before and after the named line something is left out');
+      // What is named and not there is not taken for shown.
+      await give(s, [{ ...ASKS.named, id: 'r4', parts: [{ warning: 0, text: 'git push -f' }] }]);
+      await s.wait(300);
+      await must('/A warning may be about them/.test(document.querySelector(".ask-between").textContent)', 'It should say that a warning may be about what is left out');
+      await s.js('document.querySelector(".ask-between").click()');
+      await s.wait(200);
+      await must('!document.querySelector(".ask-between") && document.querySelectorAll(".ask-cut > *").length === 1 && document.querySelector(".ask-cut").textContent.split("\\n").length === 62', 'All of it opens');
+      await s.js('document.querySelector(".ask").style.maxWidth = ""; 1');
       // On one page to scroll even a harmless ask is not answered by a key alone.
       s.win.webContents.setZoomFactor(2);
       await give(s, [{ ...ASKS.page, id: 'r2' }]);

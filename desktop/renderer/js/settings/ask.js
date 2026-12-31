@@ -38,7 +38,8 @@ function permission(ask, shown) {
   const does = h('div.set-ask-body');
   const dangers = h('div.ask-dangers');
   let unfolded = false;
-  const parts = layer({ ask, words, root: state.activeWorkspace, onfold: () => { unfolded = true; relay(); } });
+  let opened = false;
+  const parts = layer({ ask, words, root: state.activeWorkspace, onfold: () => { unfolded = true; relay(); }, onopen: () => { opened = true; relay(); } });
   // The same rule as above the message box: what it does is in sight before the answers.
   const relay = () => {
     const el = does.closest('dialog');
@@ -51,7 +52,7 @@ function permission(ask, shown) {
     };
     const foot = el.querySelector('.dialog-foot');
     foot.before(dangers);
-    fit({ root: el, shapes: ['', 'tight', 'flow'], lay, first: parts.first, whole: () => [foot, ...dangers.querySelectorAll('li:first-child')] });
+    fit({ root: el, shapes: ['', 'tight', 'flow'], lay, parts, open: opened, whole: () => [foot, ...dangers.querySelectorAll('li:first-child')] });
   };
   window.addEventListener('resize', relay);
   const answer = shown(() => ({

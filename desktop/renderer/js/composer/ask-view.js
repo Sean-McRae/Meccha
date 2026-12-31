@@ -220,6 +220,11 @@ export function createAsks({ input, type }) {
         relay();
         el.focus({ preventScroll: true });
       },
+      onopen: () => {
+        fill(ask).opened = true;
+        relay();
+        el.focus({ preventScroll: true });
+      },
     });
     const scroll = h('div.ask-body', { id: 'ask-body', class: ask.kind });
     const more = h('div.ask-more', { 'aria-hidden': 'true' }, icon('chevron-down', 12), 'More below');
@@ -266,7 +271,7 @@ export function createAsks({ input, type }) {
       if (!el.isConnected) return lay('');
       const read = [scroll.scrollTop, el.scrollTop, shape];
       const at = document.activeElement;
-      fit({ root: el, shapes: ['', 'tight', ...(writing ? [] : ['whole']), 'flow'], lay, first: parts.first, whole: () => [answers, ...dangers.querySelectorAll('li:first-child')] });
+      fit({ root: el, shapes: ['', 'tight', ...(writing ? [] : ['whole']), 'flow'], lay, parts, mark: toEnd, open: !!fill(ask).opened, whole: () => [answers, ...dangers.querySelectorAll('li:first-child')] });
       if (shape === read[2]) [scroll.scrollTop, el.scrollTop] = read;
       else el.scrollTop = 0;
       // Only what scrolls needs the keyboard to get to it.
@@ -414,6 +419,14 @@ export function createAsks({ input, type }) {
   input.addEventListener('focus', () => write(true));
   input.addEventListener('blur', () => setTimeout(() => write(document.activeElement === input)));
   window.addEventListener('resize', () => relay());
+  // The sidebar or the panel makes it narrower: lines break elsewhere, and what was cut is cut anew.
+  let width = 0;
+  new ResizeObserver(([entry]) => {
+    const now = Math.round(entry.contentRect.width);
+    if (now === width) return;
+    width = now;
+    if (shown && now) requestAnimationFrame(() => shown && relay());
+  }).observe(el);
 
   on('ask', (chatId) => chat() && chatId === chat().id && draw());
   on('chat', () => {

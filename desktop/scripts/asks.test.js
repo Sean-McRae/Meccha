@@ -107,10 +107,57 @@ test('what the browser and the computer do is said in words, with the names of t
   assert.deepEqual(lines('Computer', { action: 'click', x: 1, y: 2, '@desk': { names: { '1, 2': 'Delete all' } } }), ['Click “Delete all”']);
   assert.deepEqual(lines('Computer', { action: 'set', target: 'Volume', value: 0 }), ['Set “Volume” to “0”']);
   assert.deepEqual(lines('Browser', { action: 'batch', steps: [{ action: 'key_press', key: 'Enter' }, { action: 'navigate', url: 'https://a.example' }] }), ['Press Enter', 'Open https://a.example']);
+  const said = (input) => stepsOf({ tool: 'Browser', title: '', input }).map(({ line, rest }) => ({ line, rest }));
   // What cannot be said in the line stands beside it, never only behind "Details".
-  assert.deepEqual(stepsOf({ tool: 'Browser', title: '', input: { action: 'fill', fields: { Card: '••••' }, submit: 'Book', timeout: 5 } }), [{ line: 'Fill in', rest: { fields: { Card: '••••' }, submit: 'Book' } }]);
-  assert.deepEqual(stepsOf({ tool: 'Browser', title: '', input: { action: 'some_new_act', note: 'x' } }), [{ line: 'Some new act', rest: { note: 'x' } }]);
+  assert.deepEqual(said({ action: 'fill', fields: { Card: '••••' }, submit: 'Book', timeout: 5 }), [{ line: 'Fill in', rest: { fields: { Card: '••••' }, submit: 'Book' } }]);
+  assert.deepEqual(said({ action: 'some_new_act', note: 'x' }), [{ line: 'Some new act', rest: { note: 'x' } }]);
   assert.equal(stepsOf({ tool: 'mcp__mail__send', input: { to: 'Anna' } }), null);
+});
+
+test('the title of an ask is the act, told only from what the program gives as such', async () => {
+  const { actOf, askWords } = await load();
+  const POSTS = 'sends or publishes something';
+  const web = (input, page = {}) => ({ kind: 'permission', tool: 'Browser', title: 'Use the browser · x.example', warnings: [], input: { ...input, '@page': { sites: ['x.example'], ...page } } });
+  const desk = (input, put = {}, title = 'Click [3] “x” · Mail') => ({ kind: 'permission', tool: 'Computer', title, warnings: [], input: { program: 'Mail', ...input, '@desk': put } });
+  const sent = (more) => ({ acts: [POSTS], alone: true, names: { 4: 'Send' }, sends: [{ place: 'mail.example', what: 'At one?', ...more }] });
+  const click = { action: 'click', index: 4 };
+  for (const [ask, title] of [
+    [web(click, sent({ to: 'Anna' })), 'Send this to Anna on mail.example?'],
+    [desk({ action: 'click', target: 3 }, { ...sent({ to: 'Anna', place: 'Mail' }) }), 'Send this to Anna in Mail?'],
+    [web(click, sent({ unsure: true, title: 'Anna Smith' })), 'Send this on mail.example?'],
+    [web(click, { ...sent({}), names: { 4: 'Publish' } }), 'Click “Publish” on mail.example?'],
+    [web(click, { ...sent({}), names: {} }), 'Send or publish this on mail.example?'],
+    [web(click, { ...sent({ to: 'Anna' }), acts: [POSTS, 'spends money or places an order'], names: { 4: 'Pay and send' } }), 'Click “Pay and send” on mail.example?'],
+    [web({ action: 'batch', steps: [click, click] }, { ...sent({ to: 'Anna' }), alone: false }), 'Do 2 things on mail.example?'],
+    [web(click, { names: { 4: 'Accept' }, of: { 4: 'Request 39' } }), 'Click “Accept” (Request 39) on x.example?'],
+    [web(click, { names: { 4: 'Delete' }, of: { 4: 'March' }, acts: ['deletes something for good'] }), 'Delete “March” on x.example?'],
+    // Of something in March, and not March.
+    [web(click, { names: { 4: 'Delete attachment' }, of: { 4: 'March' }, acts: ['deletes something for good'] }), 'Click “Delete attachment” (March) on x.example?'],
+    [web(click, { names: { 4: 'Delete' }, acts: ['deletes something for good'] }), 'Click “Delete” on x.example?'],
+    [web(click), 'Click something that has no name on x.example?'],
+    [web({ action: 'input', target: 'Remark', text: 'Late' }), 'Type into “Remark” on x.example?'],
+    [web({ action: 'navigate', url: 'https://x.example/a' }), 'Open https://x.example/a?'],
+    [web({ action: 'evaluate', code: 'x()' }), 'Run a script on x.example?'],
+    [web({ action: 'some_new_act' }), 'Use the browser on x.example?'],
+    [web({ action: 'some_new_act' }, { sites: [] }), 'Use the browser?'],
+    [web(click, { sites: ['a.example', 'b.example', 'c.example'], names: { 4: 'Go' } }), 'Click “Go” on a.example and 2 more?'],
+    [desk({ action: 'key', keys: 'Ctrl+S' }), 'Press Ctrl+S in Mail?'],
+    // For what has no words here the program has its own.
+    [desk({ action: 'listen' }, {}, 'Listen to Mail'), 'Listen to Mail?'],
+  ]) assert.equal(askWords(ask).title, title);
+  // What the title says is not said again; the text of a message always is.
+  const act = actOf(web(click, sent({ to: 'Anna' })));
+  assert.deepEqual([act.steps, act.messages], [[], [{ to: '', text: 'At one?', short: false }]]);
+  assert.equal(actOf(web({ action: 'input', target: 'Remark', text: 'Late' })).text, 'Late');
+  assert.equal(actOf(web(click, sent({ to: `Anna, ${'Ben, '.repeat(30)}` }))).messages[0].to.startsWith('Anna, Ben'), true, 'many are named below');
+  // The line for what is sent is said by both; that nobody knows to whom is a warning.
+  const line = 'Sends something on mail.example. Meccha cannot read to whom, only what is open there: “Anna Smith”: “At one?”';
+  assert.deepEqual(askWords({ ...web(click, sent({ to: 'Anna' })), warnings: ['Sends to Anna on mail.example: “At one?”', 'Something new'] }).warnings, ['Something new']);
+  assert.deepEqual(askWords({ ...web(click, sent({ unsure: true, title: 'Anna Smith' })), warnings: [line] }).warnings, ['Meccha cannot read to whom. What is open there: “Anna Smith”']);
+  // Cut by the program, it stands whole where the call types it.
+  const text = 'word '.repeat(60).trim();
+  assert.equal(actOf(web({ action: 'input', target: 'To Anna', text }, sent({ to: 'Anna', what: `${text.slice(0, 200)}…` }))).messages[0].text, text);
+  assert.equal(actOf(web(click, sent({ to: 'Anna', what: `${text.slice(0, 200)}…` }))).messages[0].short, true);
 });
 
 test('an option that only closes the question is no second way out', async () => {
