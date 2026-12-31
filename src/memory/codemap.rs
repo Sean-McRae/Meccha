@@ -1,6 +1,6 @@
 //! On-demand code map: a deterministic, budgeted list of the files and
-//! top-level definitions most related to a focus, built the way Aider's
-//! repo map is (definitions and references per file, a reference graph,
+//! top-level definitions most related to a focus, built as a
+//! repository map (definitions and references per file, a reference graph,
 //! personalized PageRank), with pure-Rust regex tags instead of
 //! tree-sitter so a default build needs no C toolchain.
 //!
@@ -400,7 +400,7 @@ fn render(defs: &[(String, Def, f64)]) -> String {
 
 /// The map for `focus` within about `tokens` tokens (4 characters each),
 /// binary-searched over how many ranked definitions to include (15%
-/// tolerance, as Aider). Empty when the project has no recognised source.
+/// tolerance). Empty when the project has no recognised source.
 pub fn map(cwd: &Path, focus: &Focus, tokens: usize) -> String {
     let files = scan(cwd);
     map_of(&files, focus, tokens)

@@ -725,9 +725,15 @@ fn latest_or(cwd: &Path, id: Option<String>) -> Result<(SessionStore, Vec<Messag
 fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
     match action {
         SessionsAction::List { json, all } => print_session_list(cwd, all, json, color),
-        SessionsAction::Show { id, json } => {
+        SessionsAction::Show { id, json, whole } => {
             let (store, messages) = latest_or(cwd, id)?;
             if json {
+                let messages = if whole {
+                    let said = crate::sessions::whole::whole(&store.path)?;
+                    json!(said.iter().map(crate::sessions::whole::Said::to_json).collect::<Vec<_>>())
+                } else {
+                    json!(messages)
+                };
                 print_json(&json!({"meta": store.meta, "messages": messages}));
             } else {
                 cli_out::raw(&export_markdown(&messages, Some(&store.meta)));

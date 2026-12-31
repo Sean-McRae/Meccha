@@ -5,6 +5,7 @@ use super::{closed, lock};
 use crate::agent::Agent;
 use crate::attention::Kind;
 use crate::config::PermissionMode;
+use crate::filling::Filling;
 use crate::models::Effort;
 use crate::tools::ToolContext;
 use serde_json::{json, Value};
@@ -17,13 +18,12 @@ use std::time::{Duration, Instant};
 pub(super) struct Seen {
     pub(super) ctx: ToolContext,
     pub(super) model: String,
-    pub(super) used: usize,
+    pub(super) filling: Filling,
     pub(super) messages: usize,
     pub(super) session: Option<crate::sessions::SessionStore>,
     pub(super) system_prompt: String,
     pub(super) allowed_tools: Option<Vec<String>>,
     pub(super) disallowed_tools: Vec<String>,
-    window: usize,
     title: Option<String>,
     trust: &'static str,
 }
@@ -52,13 +52,12 @@ pub(crate) fn watch(agent: &Agent) {
         // A sender kept here would keep a turn's renderer waiting.
         ctx: ToolContext { event_tx: None, ..agent.tool_context() },
         model: agent.model.clone(),
-        used: agent.estimate_request_tokens(),
+        filling: Filling::of(agent),
         messages: agent.messages.len(),
         session: agent.session.clone(),
         system_prompt: agent.system_prompt.clone(),
         allowed_tools: agent.allowed_tools.clone(),
         disallowed_tools: agent.disallowed_tools.clone(),
-        window: agent.window(),
         title: agent.session_meta().and_then(|meta| meta.title.clone()),
         trust,
     };
@@ -157,7 +156,7 @@ fn now() -> Option<Value> {
         "modes": modes,
         "model": seen.model,
         "effort": effort.map(Effort::as_str),
-        "context": {"used": seen.used, "window": seen.window},
+        "context": seen.filling.facts(),
         "todos": todos,
         "tasks": tasks,
         "agents": agents,

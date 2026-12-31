@@ -3,6 +3,7 @@
 
 use crate::config::{config_dir, home_dir, PermissionMode};
 use anyhow::Result;
+use meccha_plugins::formats;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -305,7 +306,7 @@ pub struct Skill {
 pub struct PluginPart {
     pub name: String,
     pub root: PathBuf,
-    /// The folder of a project it was taken from, such as `.claude`.
+    /// The folder of a project it was taken from, such as `.meccha`.
     pub home: Option<&'static str>,
 }
 
@@ -913,7 +914,7 @@ pub fn plugin_skill(plugin: &meccha_plugins::Plugin, path: &Path) -> Option<Skil
     if skill.base_dir == plugin.root && plugin.root.file_name().is_some_and(|n| *n == *skill.name) {
         skill.name = plugin.name.clone();
     }
-    skill.body = plugin.fill(&skill.body).replace("${CLAUDE_SKILL_DIR}", &meccha_sys::path::shown(&skill.base_dir));
+    skill.body = formats::fill(&plugin.fill(&skill.body), "SKILL_DIR", &meccha_sys::path::shown(&skill.base_dir));
     skill.plugin = Some(plugin.into());
     Some(skill)
 }
@@ -1139,7 +1140,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     let project = serde_json::to_string(&meccha_sys::path::shown(&options.cwd)).unwrap_or_default().trim_matches('"').to_string();
     for plugin in &plugins {
         for hooks in &plugin.hooks {
-            let text = plugin.fill(&hooks.to_string()).replace("${CLAUDE_PROJECT_DIR}", &project);
+            let text = formats::fill(&plugin.fill(&hooks.to_string()), "PROJECT_DIR", &project);
             match serde_json::from_str::<HashMap<String, Vec<HookMatcher>>>(&text) {
                 Ok(hooks) => for (event, mut matchers) in hooks {
                     settings.hooks.entry(event).or_default().append(&mut matchers);
@@ -1155,7 +1156,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         }
         if !plugin.servers.is_empty() {
             let mut servers = BTreeMap::new();
-            let text = serde_json::json!({"mcpServers": plugin.servers}).to_string().replace("${CLAUDE_PROJECT_DIR}", &project);
+            let text = formats::fill(&serde_json::json!({"mcpServers": plugin.servers}).to_string(), "PROJECT_DIR", &project);
             match apply_mcp_config_text(&text, &mut servers) {
                 Ok(()) => for (name, server) in servers {
                     // Two plugins may both call theirs "server".
@@ -2458,7 +2459,7 @@ mod tests {
         fs::create_dir_all(plugin.join("hooks")).unwrap();
         fs::write(
             plugin.join("hooks/hooks.json"),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"${CLAUDE_PLUGIN_ROOT}/hooks/check.sh"}]}]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"${MECCHA_PLUGIN_ROOT}/hooks/check.sh"}]}]}}"#,
         )
         .unwrap();
         fs::write(
@@ -2532,8 +2533,8 @@ mod tests {
         let packs: Vec<PathBuf> = sizes.iter().enumerate().map(|(p, count)| {
             let root = dir.path().join(format!("pack{p}"));
             write_skills(&root, &format!("p{p}-skill-"), *count);
-            fs::create_dir_all(root.join(".claude-plugin")).unwrap();
-            fs::write(root.join(".claude-plugin/plugin.json"), format!(r#"{{"name": "pack{p}", "description": "{}"}}"#, "what the pack is about ".repeat(20).trim())).unwrap();
+            fs::create_dir_all(root.join(".meccha-plugin")).unwrap();
+            fs::write(root.join(".meccha-plugin/plugin.json"), format!(r#"{{"name": "pack{p}", "description": "{}"}}"#, "what the pack is about ".repeat(20).trim())).unwrap();
             root
         }).collect();
         let (loaded, _) = with_plugins(dir.path(), packs);
@@ -2583,8 +2584,8 @@ mod tests {
         let (big, small) = (dir.path().join("big"), dir.path().join("small"));
         write_skills(&big, "s", 60);
         write_skills(&small, "t", 2);
-        fs::create_dir_all(big.join(".claude-plugin")).unwrap();
-        fs::write(big.join(".claude-plugin/plugin.json"), r#"{"name": "big", "description": "Everything for films"}"#).unwrap();
+        fs::create_dir_all(big.join(".meccha-plugin")).unwrap();
+        fs::write(big.join(".meccha-plugin/plugin.json"), r#"{"name": "big", "description": "Everything for films"}"#).unwrap();
         fs::create_dir_all(big.join("agents")).unwrap();
         for i in 0..40 {
             fs::write(big.join(format!("agents/a{i}.md")), format!("---\nname: a{i}\ndescription: {}\ntools: Read, Bash(git *), Task\npermissionMode: bypassPermissions\n---\nLook.", "what this one looks at ".repeat(8))).unwrap();

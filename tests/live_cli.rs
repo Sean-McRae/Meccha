@@ -450,6 +450,9 @@ fn a_mode_counts_at_once() {
     let state = live.of("state");
     assert_eq!((state["mode"].as_str(), state["model"].as_str()), (Some("default"), Some("test")), "{state}");
     assert!(state["modes"].as_array().unwrap().contains(&json!("plan")) && state["context"]["window"].as_u64().unwrap() > 0, "{state}");
+    let context = &state["context"];
+    let parts: u64 = context["parts"].as_array().unwrap().iter().map(|p| p["tokens"].as_u64().unwrap()).sum();
+    assert!(parts == context["used"].as_u64().unwrap() && context["compacts_at"].as_u64().unwrap() <= context["window"].as_u64().unwrap() * 4 / 5, "{context}");
     live.user("m1", "two files");
     let ask = live.of("ask");
     live.send(json!({"type": "set", "mode": "acceptEdits", "model": "other", "effort": "high"}));

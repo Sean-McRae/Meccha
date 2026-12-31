@@ -89,7 +89,7 @@ pub(crate) fn start(agent: &Agent) -> Watcher {
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(500));
                 let delivered = crate::alerts::tick();
-                // The Notification hook, with Claude Code's
+                // The Notification hook, with the public
                 // `notification_type` names.
                 if let Some(runtime) = runtime.as_ref() {
                     for alert in delivered {

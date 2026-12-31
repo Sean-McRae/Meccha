@@ -535,6 +535,12 @@ pub struct ResolvedProvider {
 
 pub use meccha_browser::host::{config_dir, home_dir};
 
+/// The home folder, a folder that holds it, or a whole disk: no project.
+/// Every program of the person writes in there at any time.
+pub fn is_home_or_above(folder: &Path) -> bool {
+    folder.parent().is_none() || home_dir().starts_with(folder)
+}
+
 pub fn config_file() -> PathBuf {
     config_dir().join("config.json")
 }

@@ -229,7 +229,7 @@ fn send(socket: &mut UnixStream, channel: u32, payload: &[u8]) -> std::io::Resul
 /// clip in `MECCHA_TEST_CLIP` (48 kHz mono `f32`) at the speed of speech,
 /// then silence, and writes its address to `MECCHA_TEST_CLIP_ADDRESS`.
 #[test]
-#[ignore = "runs until stopped; docs/TESTING.md"]
+#[ignore = "runs until stopped; docs/testing.md"]
 fn serve_a_clip() {
     let bytes = std::fs::read(std::env::var("MECCHA_TEST_CLIP").unwrap()).unwrap();
     let mut sound = vec![0.0; 24_000];

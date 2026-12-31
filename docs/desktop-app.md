@@ -1,0 +1,54 @@
+# Desktop app
+
+The same Meccha in a window of its own, on Windows, macOS and Linux. It uses the same configuration, permissions, skills and saved chats as the terminal.
+
+- **Chat**: replies written live, work as one quiet line that opens into commands, diffs and searches, several chats at once, files and pictures by `@`, paste or drop, skills by `/`, voice.
+- **Commands**: everything the terminal interface can do, in the chat: `/` lists it, `!` runs a line in the shell, `#` notes a lesson.
+- **Activity**: the plan, changed files, commands, helpers and sources of the chat on screen.
+- **Permissions**: from Ask first to Full access. What was refused is shown whole and can be allowed for one reply.
+- **Search** over all chats, **settings** with a guided first start and a tested model connection, light and dark, and updates from inside the app.
+
+[Install it](install.md#desktop-app) first. How the app is built, packaged and tested is in [`desktop/README.md`](../desktop/README.md).
+
+## The first start
+
+The first start asks three things:
+
+1. **Which model thinks for Meccha.** On this computer: a free program such as Ollama or LM Studio with a model downloaded in it. Online: a service such as Anthropic, OpenAI or OpenRouter, with a key from its website. Meccha tries the connection before it saves it.
+2. **Which folder to work in.** A project, a report, a pile of files to sort.
+3. **How much it may do on its own.** With the recommended choice it changes files in that folder and asks before a command that changes something.
+
+Then write what you want in your own words. When Meccha needs a yes, it shows the whole command or change above the message box and waits for you.
+
+## What is in it
+
+- **Chat.** Replies as prose, tables and highlighted code, written live. Work shows as one quiet line that opens into its steps: commands with their output, changes as diffs, searches with their hits. Several chats can work at the same time, in the same folder or in others.
+- **Commands.** Everything the program can do is in the chat: `/` lists the commands and skills, `!` runs one for the shell, `#` notes a lesson. Their answers stand in the chat.
+- **Activity** (Ctrl+J). The plan, the changed files with their diffs, the commands, the helpers and the sources of the chat on screen.
+- **Search** (Ctrl+K) over chats and commands, and find in the open chat (Ctrl+F).
+- **Settings** (Ctrl+,). Look, model connection, permissions, voice, skills, helpers and connectors, shortcuts, updates. The first start asks for a model and a folder and tests the connection before it saves it.
+- **The message box.** `@` names a file, `/` picks a command or a skill, files and pictures can be attached, dropped or pasted. A message written while Meccha works goes into the work at its next step, or waits for its end if you say so.
+
+On macOS the shortcuts use Cmd. Ctrl+/ lists them all.
+
+## Permissions
+
+The button in the message box says what Meccha may do without asking: **Ask first**, **Accept edits**, **Sandbox**, **Plan only**, **Refuse, don't ask** and **Full access**. Each chat has its own choice, and it can change while Meccha works.
+
+Meccha asks in the chat before an action that needs a yes, with the whole command or change, and waits for your answer: once, always for exactly this, or no. When the window is not in front, a notification says that it waits. There is no sandbox on Windows; that choice then works like Accept edits.
+
+A folder that is new to Meccha is not trusted yet: its settings, skills, helpers and connectors stay off until you press **Trust folder**.
+
+The same modes in detail: [Permissions](permissions.md).
+
+## Voice
+
+Ctrl+Shift+M, or the microphone in the message box. Words land at the cursor while you speak; Enter keeps them for you to send, Esc takes them away. The first use offers the speech model with its size and source. Speech becomes text on this computer, unless your own configuration names a voice server.
+
+## Where things are kept
+
+Chats and preferences are in the app's own folder (Settings, About and updates, shows where). Deleting a chat in the app leaves the copy that `meccha` keeps for `/resume`.
+
+## Updates
+
+The update button at the bottom of the sidebar looks for the latest release, downloads the installer for your system and offers **Restart to update**. The `meccha` program inside the app is brought up to date with it.

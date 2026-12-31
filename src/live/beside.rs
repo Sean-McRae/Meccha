@@ -5,13 +5,14 @@
 use super::state::Seen;
 use super::{lock, Running, RUNNING};
 use crate::agent::Agent;
+use crate::filling::Filling;
 use std::cell::RefCell;
 use std::sync::Arc;
 
 /// A command that runs beside the turn, on the thread that runs it.
 struct Beside {
     running: Running,
-    used: usize,
+    filling: Filling,
     messages: usize,
 }
 
@@ -35,10 +36,10 @@ pub(super) fn failed() {
     }
 }
 
-/// How full the context is and how many messages it has, where the agent at
+/// What fills the context and how many messages it has, where the agent at
 /// hand is only the copy.
-pub(crate) fn told() -> Option<(usize, usize)> {
-    BESIDE.with_borrow(|beside| beside.as_ref().map(|beside| (beside.used, beside.messages)))
+pub(crate) fn told() -> Option<(Filling, usize)> {
+    BESIDE.with_borrow(|beside| beside.as_ref().map(|beside| (beside.filling.clone(), beside.messages)))
 }
 
 /// Whether this command changes nothing and needs no more of the
@@ -81,7 +82,7 @@ pub(super) fn answer(id: &Option<String>, line: &str) -> bool {
     let thread = std::thread::Builder::new().name("live-beside".into()).stack_size(16 * 1024 * 1024);
     thread.spawn(move || {
         let running = Running { id: id.clone(), ok: true };
-        BESIDE.set(Some(Beside { running, used: seen.used, messages: seen.messages }));
+        BESIDE.set(Some(Beside { running, filling: seen.filling.clone(), messages: seen.messages }));
         let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.block_on(async {
                 let mut agent = copy(&seen);

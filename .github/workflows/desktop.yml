@@ -181,7 +181,16 @@ jobs:
         run: |
           set -euo pipefail
           case "$RUNNER_OS" in
-            Linux) xvfb-run -a dist/linux-unpacked/meccha-desktop --no-sandbox --playtest="$PWD/playtest-out" ;;
+            Linux)
+              # A made-up loudspeaker, so that there is something to listen to.
+              sudo apt-get update -q
+              sudo apt-get install -yq --no-install-recommends pulseaudio pulseaudio-utils
+              export XDG_RUNTIME_DIR="$RUNNER_TEMP/run"
+              mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+              pulseaudio --start --exit-idle-time=-1
+              pactl load-module module-null-sink sink_name=loudspeaker
+              pactl set-default-sink loudspeaker
+              xvfb-run -a dist/linux-unpacked/meccha-desktop --no-sandbox --playtest="$PWD/playtest-out" ;;
             Windows) ./dist/win-unpacked/Meccha.exe --playtest="$PWD/playtest-out" | cat ;;
             macOS) dist/mac/Meccha.app/Contents/MacOS/Meccha --playtest="$PWD/playtest-out" ;;
           esac

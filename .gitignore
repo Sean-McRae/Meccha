@@ -1,14 +1,5 @@
 /target
 .meccha/
-.claude/
-
-# Local agent state, skills and private notes (never published)
-.agents/
-.freebuff/
-skills-lock.json
-CLAUDE.md
-docs/superpowers/
-docs/BRAINSTORM*.md
 
 # Desktop client
 /desktop/node_modules/

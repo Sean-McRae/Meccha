@@ -1,0 +1,14 @@
+name: An idea
+description: Something Meccha should do, or do better.
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What do you want to get done?
+      description: The task itself, more than how Meccha should solve it.
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: How do you do it today, and what is in the way?

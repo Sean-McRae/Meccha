@@ -8,8 +8,8 @@ export const PRESETS = [
   { id: 'ollama', name: 'Ollama', local: true, protocol: 'openai', about: 'Free, quick to set up', address: 'http://localhost:11434/v1', key: 'none', getPage: 'https://ollama.com/download', ready: 'installed and running, with a model downloaded in it' },
   { id: 'lmstudio', name: 'LM Studio', local: true, protocol: 'openai', about: 'Free, models to browse', address: 'http://localhost:1234/v1', key: 'none', getPage: 'https://lmstudio.ai/download', ready: 'installed, with a model loaded and its server switched on' },
   { id: 'llamacpp', name: 'llama.cpp', local: true, protocol: 'openai', about: 'Free, for experts', address: 'http://localhost:8080/v1', key: 'none', getPage: 'https://github.com/ggml-org/llama.cpp', ready: 'installed, and its server started with a model' },
-  { id: 'anthropic', name: 'Anthropic', about: 'The Claude models', protocol: 'anthropic', address: 'https://api.anthropic.com', key: 'paste', env: 'ANTHROPIC_API_KEY', keyPage: 'https://console.anthropic.com/settings/keys' },
-  { id: 'openai', name: 'OpenAI', about: 'The GPT models', protocol: 'openai', address: 'https://api.openai.com/v1', key: 'paste', env: 'OPENAI_API_KEY', keyPage: 'https://platform.openai.com/api-keys' },
+  { id: 'anthropic', name: 'Anthropic', about: 'Online service, needs a key', protocol: 'anthropic', address: 'https://api.anthropic.com', key: 'paste', env: 'ANTHROPIC_API_KEY', keyPage: 'https://console.anthropic.com/settings/keys' },
+  { id: 'openai', name: 'OpenAI', about: 'Online service, needs a key', protocol: 'openai', address: 'https://api.openai.com/v1', key: 'paste', env: 'OPENAI_API_KEY', keyPage: 'https://platform.openai.com/api-keys' },
   { id: 'openrouter', name: 'OpenRouter', about: 'Models of many makers', protocol: 'openai', address: 'https://openrouter.ai/api/v1', key: 'paste', env: 'OPENROUTER_API_KEY', keyPage: 'https://openrouter.ai/settings/keys' },
 ];
 

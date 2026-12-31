@@ -2,7 +2,7 @@
 members = ["crates/browser", "crates/compare", "crates/desk", "crates/ears", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
 default-members = [".", "crates/browser", "crates/compare", "crates/desk", "crates/ears", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
 # Worktrees kept inside the checkout are checkouts of their own.
-exclude = [".claude", ".meccha"]
+exclude = [".meccha"]
 
 [workspace.package]
 version = "0.24.0"
@@ -14,7 +14,7 @@ repository = "https://github.com/Sean-McRae/Meccha"
 name = "meccha"
 version.workspace = true
 edition.workspace = true
-description = "Meccha — a local-first terminal coding agent"
+description = "Meccha — an agent that works on your computer, with the model you choose"
 license.workspace = true
 repository.workspace = true
 default-run = "meccha"

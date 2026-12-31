@@ -1789,7 +1789,7 @@ impl Agent {
         }
         let streamed = std::mem::take(&mut *self.streamed_reply.lock().unwrap());
         if !streamed.trim().is_empty() && self.messages.last().is_some_and(|m| m.role == "user") {
-            let message = Message::assistant_text(format!("{}\n\n[The user stopped this reply here.]", streamed.trim_end()));
+            let message = Message::assistant_text(format!("{}\n\n{}", streamed.trim_end(), crate::sessions::REPLY_STOPPED));
             self.messages.push(message.clone());
             self.persist_message(&message);
         }
@@ -1871,7 +1871,7 @@ impl Agent {
     /// The reply budget of the next request: after the server showed a
     /// smaller window than planned (or the model changed to a smaller one),
     /// it leaves the prompt room in it.
-    fn request_max_tokens(&self) -> u32 {
+    pub(crate) fn request_max_tokens(&self) -> u32 {
         if self.model != self.runtime.model || self.runtime.provider.models.learned_window(&self.model).is_some() {
             self.runtime.max_tokens.min((self.window() / 2).max(256) as u32)
         } else {
@@ -1959,6 +1959,14 @@ impl Agent {
         (estimate as f64 * provider.models.token_ratio(&self.model)) as usize
     }
 
+    /// Past this many tokens the older part of the history is summed up. The
+    /// reply budget keeps its room inside the window: a large one must not
+    /// push a full prompt past the server's limit.
+    pub(crate) fn compacts_at(&self) -> usize {
+        let window = self.window().max(8_000);
+        (window * 4 / 5).min(window.saturating_sub(self.request_max_tokens() as usize)).max(1_024)
+    }
+
     async fn maybe_compact(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<()> {
         let mut context_window = self.window().max(8_000);
         self.mask_if_cache_cold(tx, context_window);
@@ -1970,10 +1978,7 @@ impl Agent {
             self.runtime.provider.refresh_window(&self.model).await;
             context_window = self.window().max(8_000);
         }
-        // Leave room for the reply budget inside the window: a large
-        // output budget must not push a full prompt past the server's limit.
-        let prompt_room = context_window.saturating_sub(self.request_max_tokens() as usize);
-        let threshold = (context_window * 4 / 5).min(prompt_room).max(1_024);
+        let threshold = self.compacts_at();
         // When the system prompt and tool schemas alone nearly fill the
         // window, compacting a short history frees nothing: only compact
         // once the history itself is a real share of the window.
@@ -5349,7 +5354,15 @@ impl Agent {
                         if files.is_empty() {
                             // A result written by a command (a render, a build)
                             // is not in the edited list; find what changed on disk.
-                            files = visual_check::deliverables(&crate::last_word::changed(&self.runtime.cwd, turn_began));
+                            // Other programs change files there too, so it
+                            // has to be this turn's own.
+                            let turn = &self.messages[turn_start.min(self.messages.len())..];
+                            let own = visual_check::Own::of(turn, &final_text, crate::config::is_home_or_above(&self.runtime.cwd));
+                            if own.any() {
+                                let mut changed = crate::last_word::changed(&self.runtime.cwd, turn_began);
+                                changed.retain(|path| own.made(path));
+                                files = visual_check::deliverables(&changed);
+                            }
                         }
                         if !files.is_empty() {
                             let examples = self.state.held.lock().unwrap().as_ref().map(|h| h.examples.clone()).unwrap_or_default();
