@@ -1480,13 +1480,13 @@ fn who_stops_to_think_loses_no_word() {
     let heard = |rate: u32, sound: &[i16]| words_in(rate, sound).iter().map(|w| w.word.text.as_str()).collect::<String>();
     let halves = (1..=lines.len()).map(|n| {
         let ((rate, one), (_, two)) = (samples(&parts.join(format!("{n}-1.wav"))), samples(&parts.join(format!("{n}-2.wav"))));
-        Some((rate, one, two))
+        Some((n - 1, rate, one, two))
     });
     let cut = lines.iter().enumerate().map(|(n, line)| {
         let (rate, one) = samples(&parts.join(format!("{}-whole.wav", n + 1)));
         let (first, second) = line.split_once('|').unwrap();
         let at = between(rate, &one, first, second)?;
-        Some((rate, one[..at].to_vec(), one[at..].to_vec()))
+        Some((n, rate, one[..at].to_vec(), one[at..].to_vec()))
     });
     let ways = [("each half a sentence of its own", halves.collect::<Vec<_>>()), ("one sentence, cut between two words", cut.collect::<Vec<_>>())];
     let url = model_for_each(|_| text("It is done. Nothing else has changed."));
@@ -1511,7 +1511,7 @@ fn who_stops_to_think_loses_no_word() {
     }
     let mut cases = Vec::new();
     for (way, halt) in (0..ways.len()).flat_map(|way| [700, 1200, 2000].map(|halt| (way, halt))) {
-        for (rate, one, two) in ways[way].1.iter().flatten() {
+        for (n, rate, one, two) in ways[way].1.iter().flatten() {
             with_halt(*rate, one, two, Duration::from_millis(halt), &whole);
             let loud = |s: &i16| s.unsigned_abs() > 200;
             let spoken = one.iter().rposition(loud).unwrap() - one.iter().position(loud).unwrap();
@@ -1521,10 +1521,13 @@ fn who_stops_to_think_loses_no_word() {
             std::thread::sleep(Duration::from_secs(5));
             talk.0.get("state");
             let said: Vec<String> = talk.all("said")[before..].iter().map(|s| s["text"].as_str().unwrap().to_string()).collect();
-            // Held against what is heard of both halves by themselves.
+            // Held against what is heard of both halves by themselves, where
+            // that is what was written.
             let (all, meant) = (plain(&said.join(" ")), plain(&format!("{} {}", heard(*rate, one), heard(*rate, two))));
+            let written = plain(&lines[*n].replace('|', ""));
+            let written: Vec<&str> = written.split_whitespace().collect();
             let mut all = all.split_whitespace();
-            let lost = meant.split_whitespace().filter(|word| !all.clone().any(|w| w == *word) || !all.any(|w| w == *word)).map(str::to_string).collect();
+            let lost = meant.split_whitespace().filter(|word| written.contains(word)).filter(|word| !all.clone().any(|w| w == *word) || !all.any(|w| w == *word)).map(str::to_string).collect();
             cases.push(Case { way, halt, began, goes_on: spoken as f64 / f64::from(*rate) * 1000.0 + halt as f64, said, lost });
         }
     }

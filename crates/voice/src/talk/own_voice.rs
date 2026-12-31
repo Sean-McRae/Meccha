@@ -267,6 +267,18 @@ mod tests {
     }
 
     #[test]
+    fn it_knows_where_it_was_quieter() {
+        let own = OwnVoice::default();
+        for (n, soft) in [false, true, true, false].into_iter().enumerate() {
+            own.turns(soft);
+            own.says_at(160 * n as i64, RATE as u32, &[0.1; 160]);
+        }
+        let from = own.line().end - 4 * 160;
+        let was: Vec<bool> = (0..4).map(|n| own.was_soft(from + 160 * n + 80)).collect();
+        assert_eq!(was, [false, true, true, false]);
+    }
+
+    #[test]
     fn it_listens_again_from_a_beginning_on() {
         for (cut, rests) in [(false, Deaf::RESTS), (true, Deaf::CUT)] {
             let mut deaf = Deaf::default();

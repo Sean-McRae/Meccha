@@ -440,6 +440,15 @@ mod tests {
         assert_eq!(next(&mut told).await, Told::Begins(3));
     }
 
+    #[test]
+    fn it_becomes_quieter_without_a_jump() {
+        let (mut loudness, whole) = (1.0, [0.8; 320]);
+        let sound: Vec<f32> = [false, true, true, false].into_iter().flat_map(|soft| turned(&whole, &mut loudness, soft)).collect();
+        assert!(sound.windows(2).all(|two| (two[1] - two[0]).abs() < 0.01));
+        assert_eq!((sound[0], loudness), (0.8, 1.0));
+        assert!((sound[700] - 0.8 * SOFT).abs() < 1e-3, "{}", sound[700]);
+    }
+
     #[tokio::test]
     async fn held_in_the_middle_it_goes_on_from_there() {
         let (says, mut told) = says();
