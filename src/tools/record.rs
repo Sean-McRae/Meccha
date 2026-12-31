@@ -135,6 +135,8 @@ struct Going {
     goes_on: bool,
     film: Mutex<Option<Recording>>,
     captions: bool,
+    /// Who has spoken in it.
+    voices: Mutex<Vec<String>>,
     of: Of,
     sits: watch::Sits,
     state: Arc<AppState>,
@@ -167,7 +169,7 @@ impl Going {
         let shows = if step.close.is_some() || !step.marks.is_empty() { SHOWS } else { 0.0 };
         let least = seconds.unwrap_or(if self.captions { reads(&step.title) } else { 0.0 }.max(shows));
         let film = lock(&self.film);
-        chapter(film.as_ref().ok_or("The recording has ended already.")?, Step { least: least.min(600.0), ..step }, say, spoken)
+        chapter(film.as_ref().ok_or("The recording has ended already.")?, Step { least: least.min(600.0), ..step }, say, &self.voices, spoken)
     }
 
     /// Finishes the film. Takes as long as putting it together does.
@@ -176,7 +178,7 @@ impl Going {
         let done = film.end()?;
         self.state.read_files.lock().unwrap_or_else(|p| p.into_inner()).insert(self.path.clone());
         self.state.mark_edited(&self.path);
-        Ok(told(&self.shown, &done))
+        Ok(told(&self.shown, &done, &lock(&self.voices)))
     }
 
     /// The same where no call waits for it: the person reads how it went.
@@ -196,11 +198,14 @@ fn clock(seconds: f64) -> String {
 }
 
 /// What the agent has to know of a finished film.
-fn told(shown: &str, done: &Done) -> String {
+fn told(shown: &str, done: &Done, voices: &[String]) -> String {
     let mut out = format!("The film is {shown}: {}, {}x{}.", clock(done.seconds), done.size.0, done.size.1);
     if !done.chapters.is_empty() {
         let all: Vec<String> = done.chapters.iter().map(|c| format!("{} {}", clock(c.at), c.title)).collect();
         out += &format!("\nChapters: {}.", all.join("; "));
+    }
+    if !voices.is_empty() {
+        out += &format!("\nSpoken by {}.", voices.join(" and "));
     }
     if done.left_out >= 1.0 {
         out += &format!("\nNot in it: {:.0} s in which nothing changed.", done.left_out);
@@ -224,8 +229,16 @@ fn told(shown: &str, done: &Done) -> String {
     out + "\nLook at it with Watch before you hand it on."
 }
 
-/// A sentence as sound, by this computer's own voice.
-fn spoken(sentence: &str) -> Result<(u32, Vec<f32>), String> {
+/// A sentence as sound, and whose voice it is. How long it takes is known from
+/// the sound alone.
+struct Spoken {
+    rate: u32,
+    sound: Vec<f32>,
+    by: String,
+}
+
+/// Who speaks is not chosen here.
+fn spoken(sentence: &str) -> Result<Spoken, String> {
     /// Kept: beginning anew takes most of a second on some systems.
     static MOUTH: Mutex<Option<System>> = Mutex::new(None);
     let language = crate::voice::aloud::detect(sentence).unwrap_or("en");
@@ -235,7 +248,7 @@ fn spoken(sentence: &str) -> Result<(u32, Vec<f32>), String> {
         sound.extend_from_slice(piece);
         true
     }).map_err(|e| e.to_string())?;
-    if rate == 0 || sound.is_empty() { Err("the voice gave no sound".into()) } else { Ok((rate, sound)) }
+    if rate == 0 || sound.is_empty() { Err("the voice gave no sound".into()) } else { Ok(Spoken { rate, sound, by: "this computer's own voice".into() }) }
 }
 
 /// Seconds somebody needs to find what is shown close or marked.
@@ -247,19 +260,25 @@ fn reads(title: &str) -> f64 {
 }
 
 /// Begins a chapter; gives what is to be told of it.
-fn chapter(film: &Recording, mut step: Step, say: Option<&str>, voice: impl Fn(&str) -> Result<(u32, Vec<f32>), String>) -> Result<String, String> {
-    let (title, close) = (step.title.clone(), step.close.is_some());
+fn chapter(film: &Recording, mut step: Step, say: Option<&str>, voices: &Mutex<Vec<String>>, voice: impl Fn(&str) -> Result<Spoken, String>) -> Result<String, String> {
+    let (title, close, mut by) = (step.title.clone(), step.close.is_some(), None);
     let mut note = String::new();
     match say.map(voice) {
         None => {}
-        Some(Ok(sound)) => {
-            note = format!(" Its sentence takes {:.0} s; go on meanwhile.", sound.1.len() as f64 / f64::from(sound.0));
-            step.sound = Some(sound);
+        Some(Ok(said)) => {
+            note = format!(" Its sentence takes {:.0} s; go on meanwhile.", said.sound.len() as f64 / f64::from(said.rate));
+            (step.sound, by) = (Some((said.rate, said.sound)), Some(said.by));
         }
         // The film is worth having without it.
         Some(Err(why)) => note = format!(" Nothing is spoken: {why}."),
     }
     let begun = film.chapter(step)?;
+    if let Some(by) = by {
+        let mut all = lock(voices);
+        if !all.contains(&by) {
+            all.push(by);
+        }
+    }
     if close {
         note += &format!(" It is shown {:.1} times as large.", begun.times);
         if begun.times < 1.3 {
@@ -389,6 +408,7 @@ async fn begin_with(ctx: &ToolContext, input: &Value, (name, of): (String, Of), 
         goes_on: input["goes_on"] == json!(true),
         film: Mutex::new(None),
         captions,
+        voices: Mutex::default(),
         of,
         sits,
         state: ctx.state.clone(),
@@ -692,8 +712,8 @@ mod tests {
             path: "a.mp4".into(), seconds: 62.4, size: (980, 620), chapters: vec![Chapter { at: 0.0, title: "Open it".into() }, Chapter { at: 31.2, title: "Save".into() }],
             left_out: 40.0, held: 0.2, unseen: vec![Unseen { at: 12.0, seconds: 3.0, why: "its window is minimised".into() }], outside: vec![44.0], over: None, pace: 12.0, in_browsers: true,
         };
-        let said = told("a.mp4", &done);
-        for part in ["a.mp4: 1:02, 980x620", "0:00 Open it; 0:31 Save", "40 s in which nothing changed", "At 0:12 there are 3 s missing: its window is minimised", "At 0:44 something was pressed beside"] {
+        let said = told("a.mp4", &done, &["Ada".into(), "this computer's own voice".into()]);
+        for part in ["a.mp4: 1:02, 980x620", "0:00 Open it; 0:31 Save", "40 s in which nothing changed", "At 0:12 there are 3 s missing: its window is minimised", "At 0:44 something was pressed beside", "Spoken by Ada and this computer's own voice."] {
             assert!(said.contains(part), "{part} in {said}");
         }
         assert!(!said.contains("last picture stands") && !said.contains("Browsers do not"));
@@ -762,12 +782,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let film = Recording::begin(&dir.path().join("a.mp4"), bar(), None, false).unwrap();
         let named = |title: &str| Step { title: title.into(), ..Step::default() };
-        let said = chapter(&film, named("One"), Some("Hello."), |_| Err("no voice is installed".into())).unwrap();
-        assert!(said.contains("Nothing is spoken: no voice is installed"), "{said}");
-        let said = chapter(&film, named("Two"), Some("Hello."), |_| Ok((8_000, vec![0.1; 16_000]))).unwrap();
+        let voices = Mutex::default();
+        let said = chapter(&film, named("One"), Some("Hello."), &voices, |_| Err("no voice is installed".into())).unwrap();
+        assert!(said.contains("Nothing is spoken: no voice is installed") && lock(&voices).is_empty(), "{said}");
+        let said = chapter(&film, named("Two"), Some("Hello."), &voices, |_| Ok(Spoken { rate: 8_000, sound: vec![0.1; 16_000], by: "Ada".into() })).unwrap();
+        assert_eq!(*lock(&voices), ["Ada"]);
         assert!(said.contains("takes 2 s"), "{said}");
         // Without a sentence it has the time that was asked for.
-        chapter(&film, Step { least: 3.0, ..named("Three") }, None, |_| unreachable!()).unwrap();
+        chapter(&film, Step { least: 3.0, ..named("Three") }, None, &voices, |_| unreachable!()).unwrap();
         let done = film.end().unwrap();
         assert!(done.seconds >= 5.0 && done.held > 3.5, "{done:?}");
     }

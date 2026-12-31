@@ -490,6 +490,9 @@ its own.
   at least. A small thing that changed by it lights up for a second. With
   `real_time` none of this is added. A page brings its own pointer, so there only
   the sentence is waited for.
+- Who speaks is chosen where Meccha's voice is chosen, not here. A sentence is as
+  long as the sound that was made of it, never an estimate. The answer to `end`
+  says whose voice it was; nothing is fetched for a film.
 - `close` shows one place near for a chapter, at most three times as large,
   `marks` are those of Mark. The agent names both; nothing is shown close by
   itself. Places are said in the newest whole picture it was shown of what is
