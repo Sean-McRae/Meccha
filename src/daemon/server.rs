@@ -1881,9 +1881,8 @@ mod tests {
         let server = MockServer::start(vec![Reply::Text("done after all".into())]).await;
         let works = factory(server.url.clone());
         let tries = Arc::new(AtomicU64::new(0));
-        let counted = tries.clone();
         let breaks: RuntimeFactory = Arc::new(move |cwd, record| {
-            if counted.fetch_add(1, Ordering::SeqCst) < 3 {
+            if tries.fetch_add(1, Ordering::SeqCst) < 3 {
                 return Box::pin(async { Err::<Arc<Runtime>, _>(anyhow!("no space left on device")) }) as RuntimeFuture;
             }
             works(cwd, record)
@@ -1897,7 +1896,7 @@ mod tests {
         assert!(parked.attention.is_none(), "nothing is asked of the person");
         // The disk has room again.
         let done = until(&daemon, &record.id, Status::Done, 60).await;
-        assert_eq!((tries.load(Ordering::SeqCst), done.stalls), (4, 1));
+        assert_eq!((done.crashes.len(), done.stalls), (3, 1), "the fourth start is the one that works");
         let sent = server.bodies.lock().unwrap()[0]["messages"].to_string();
         assert!(sent.contains("Train the model and report") && sent.contains("Restarted from the brief alone"), "{sent}");
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));

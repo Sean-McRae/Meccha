@@ -186,7 +186,7 @@ result content.) The full action space:
   OWN selector with click/input's `frame_id`+`selector` (below) — this works for the MAIN
   document too, not just cross-origin iframes: pass the top-level entry's `frame_id` from
   `frames` (the one with no parent) alongside the same CSS selector.
-- Raw input (trusted CDP events): mouse_move, mouse_click{x,y,button,clicks}, mouse_down/up,
+- Raw input (trusted CDP events): mouse_move, mouse_click{x,y,button,clicks}, mouse_down, mouse_up,
   mouse_hold{x,y,index,seconds,button} — press, hold and release in one call, for controls that
   want holding (a record button, a game); mouse_drag{x1,y1,x2,y2} —
   raw mouse events only (mousedown/mousemove/mouseup — no dragstart/dragover/drop); for a REAL

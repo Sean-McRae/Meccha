@@ -7,6 +7,11 @@ use crate::browser::cdp::{EventFilter, EventStream};
 use crate::browser::session::{BrowserInstance, Page};
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// A page that is busy takes the word when it is free again; the act itself is
+/// what waits for it, and says so.
+const A_MOMENT: Duration = Duration::from_millis(500);
 
 const INTERCEPT: &str = "Page.setInterceptFileChooserDialog";
 
@@ -52,7 +57,7 @@ impl Chooser {
 
     async fn set(&self, enabled: bool) {
         let cdp = self.inst.cdp();
-        futures_util::future::join_all(self.sessions.iter().map(|s| cdp.send(INTERCEPT, json!({"enabled": enabled}), Some(s)))).await;
+        futures_util::future::join_all(self.sessions.iter().map(|s| cdp.send_timeout(INTERCEPT, json!({"enabled": enabled}), Some(s), A_MOMENT))).await;
     }
 
     /// The last field asked for since the last time this was called.
@@ -69,7 +74,7 @@ impl Chooser {
         last
     }
 
-    /// The dialogs are the person's again when this returns.
+    /// The dialogs are the person's again.
     pub async fn release(mut self) {
         self.set(false).await;
         self.sessions.clear();

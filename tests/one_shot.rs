@@ -145,6 +145,15 @@ fn a_run_with_a_server_left_running_ends_by_itself_after_one_word_about_it() {
     assert!(!still_there(dir.path()), "nothing outlives the run");
 }
 
+/// What the model is told it can load, at the end of ToolSearch's own text:
+/// names alone in a small window, a line for each in a large one.
+fn can_load(asked: &str, name: &str) -> bool {
+    let body: Value = serde_json::from_str(asked).unwrap();
+    let search = body["tools"].as_array().unwrap().iter().find(|t| t["name"] == "ToolSearch").expect("ToolSearch is always there");
+    let (_, list) = search["description"].as_str().unwrap().split_once("Deferred tools").expect("a list of what waits");
+    list.split(['\n', ',', ':']).any(|one| one.trim_start_matches([' ', '-']).split(' ').next() == Some(name))
+}
+
 #[test]
 fn a_desktop_is_found_by_the_model_itself_and_only_where_there_is_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -158,7 +167,7 @@ fn a_desktop_is_found_by_the_model_itself_and_only_where_there_is_one() {
     assert!(out.status.success(), "{out:?}");
     let asked = asked.lock().unwrap();
     assert_eq!(asked.len(), 3);
-    assert!(asked[0].contains("Computer, where there is a desktop") && asked[0].contains("- Computer — "), "named in the prompt and in the catalog");
+    assert!(asked[0].contains("Computer, where there is a desktop") && can_load(&asked[0], "Computer"), "named in the prompt and in the catalog");
     assert!(asked[1].contains("## Computer"), "loaded by what it is for");
     assert!(!asked[2].contains("Computer needs a desktop"));
 
@@ -167,7 +176,7 @@ fn a_desktop_is_found_by_the_model_itself_and_only_where_there_is_one() {
     let (out, _) = run_at(dir.path(), &address, None, None);
     assert!(out.status.success(), "{out:?}");
     let asked = asked.lock().unwrap();
-    assert!(!asked[0].contains("- Computer — "), "not listed on a server");
+    assert!(can_load(&asked[0], "Browser") && !can_load(&asked[0], "Computer"), "not listed on a server");
     assert!(asked[1].contains("Computer needs a desktop") && asked[1].contains("command line"));
 }
 
