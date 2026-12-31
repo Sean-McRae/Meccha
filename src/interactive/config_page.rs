@@ -87,7 +87,7 @@ const SETTINGS: &[Setting] = &[
         about: "How long the model thinks before it acts, from the next session on",
     },
     Setting { section: "Work", label: "Look first", what: What::LookFirst, saved: Saved::Config(&["lookFirst"]), options: ON_OFF, opens: None, about: "Look at the real thing on the web before starting work that rests on it" },
-    Setting { section: "Work", label: "Camera", what: What::Camera, saved: Saved::Config(&["camera"]), options: OFF_ON, opens: None, about: "New: see you through your camera when you ask for it. Small pictures go to the server of your model, and none is kept unless you say so" },
+    Setting { section: "Work", label: "Camera", what: What::Camera, saved: Saved::Config(&["camera"]), options: OFF_ON, opens: None, about: "New: see you through your camera when you ask for it. Small pictures go to your model's server, and none is kept unless you say so" },
     Setting { section: "Work", label: "Second opinion", what: What::Review, saved: Saved::Either(&["autoVerify"], &["auto_verify"]), options: ON_OFF, opens: None, about: "Have larger changes reviewed by a separate agent" },
     Setting {
         section: "Work",
