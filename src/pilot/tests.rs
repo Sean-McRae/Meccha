@@ -1701,7 +1701,7 @@ async fn a_page_gives_its_pictures_for_a_film_and_so_does_the_next_tab() {
     let (say, seen) = std::sync::mpsc::channel();
     let film = std::thread::spawn(move || {
         let mut views = opens().unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(40);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
         let mut last = [0; 3];
         while std::time::Instant::now() < until {
             match views.next() {
@@ -1721,7 +1721,7 @@ async fn a_page_gives_its_pictures_for_a_film_and_so_does_the_next_tab() {
     });
     let like = |c: [u8; 3], red: bool| if red { c[0] > 150 && c[2] < 90 } else { c[2] > 150 && c[0] < 90 };
     let next = |red: bool| {
-        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let (color, size) = seen.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).expect("a picture in time");
             if like(color, red) {
