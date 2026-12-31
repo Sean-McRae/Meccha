@@ -1,6 +1,6 @@
 // The Terminal view: the real interactive CLI in a real PTY, one per folder.
 // Each keeps running while another folder or the chat is on screen.
-import { state, appInfo, modeInfo, setView, setPermissionMode, PERMISSION_MODES } from './state.js';
+import { state, appInfo, modeInfo, setView } from './state.js';
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
 import { $, h, append, clear } from './ui/dom.js';
@@ -8,6 +8,7 @@ import { icon } from './ui/icon.js';
 import { IS_MAC, keysEl } from './ui/keys.js';
 import { showMenu } from './ui/menu.js';
 import { confirmDialog } from './ui/dialog.js';
+import { modeItems, MODE_MENU_WIDTH } from './composer/pickers.js';
 import { terminalTheme, findColours, MIN_CONTRAST } from './terminal-theme.js';
 
 // folder path -> { id, term, fit, search, webgl, el, ws, mode, phase, ... }
@@ -322,7 +323,7 @@ export async function restartTerminal() {
   if (isWorking(entry)) {
     const yes = await confirmDialog({
       title: 'Restart while Meccha is working?',
-      body: 'What it is doing now stops. The conversation is saved: type /resume to go on with it.',
+      body: 'What it is doing now stops. The chat is saved: type /resume to go on with it.',
       confirm: 'Restart',
     });
     if (!yes) return;
@@ -414,7 +415,7 @@ function draw() {
   const wanted = modeInfo(state.permissionMode);
   const used = modeInfo((running && entry.mode) || state.permissionMode);
 
-  clear(ui.mode).append(icon(used.icon, 14), h('span', used.label));
+  clear(ui.mode).append(icon(used.icon, 14), h('span', used.label), icon('chevron-down', 12));
   ui.mode.classList.toggle('warn', !!used.warn);
   const stale = running && used.value !== wanted.value;
   ui.stale.classList.toggle('hidden', !stale);
@@ -440,14 +441,17 @@ function drawFailure(entry) {
   ui.failedFor = entry.error;
   const missing = /ENOENT|not found|cannot find|no such file/i.test(entry.error);
   const noPty = !appInfo.pty || /pty/i.test(entry.error);
-  const why = missing
-    ? 'The Meccha program is not where the app expects it. Installing the app again puts it back.'
-    : noPty
-      ? 'The part of the app that runs terminals did not load. Installing the app again usually repairs it.'
-      : 'The Meccha program is there, but this system did not let it start.';
+  const moved = /no longer there/i.test(entry.error);
+  const why = moved
+    ? 'This folder was moved, renamed or deleted, or its drive is not connected. Open the folder where it is now.'
+    : missing
+      ? 'The Meccha program is not where the app expects it. Installing the app again puts it back.'
+      : noPty
+        ? 'The part of the app that runs terminals did not load. Installing the app again usually repairs it.'
+        : 'The Meccha program is there, but this system did not let it start.';
   append(clear(ui.failed), [
     h('h2', 'The terminal could not start'),
-    h('p.selectable', `${why} Chat works without the terminal.`),
+    h('p.selectable', missing || moved ? why : `${why} Chat works without the terminal.`),
     h(
       'div.term-failed-actions',
       h('button.btn', { type: 'button', onclick: () => restart(entry) }, icon('rotate-cw'), 'Try again'),
@@ -469,9 +473,9 @@ function pickMode() {
     ui.mode,
     [
       { heading: running ? 'Permissions, from the next start' : 'Permissions' },
-      ...PERMISSION_MODES.map((m) => ({ label: m.label, detail: m.detail, icon: m.icon, checked: m.value === state.permissionMode, run: () => setPermissionMode(m.value) })),
+      ...modeItems(),
     ],
-    { width: 300 }
+    { width: MODE_MENU_WIDTH }
   );
 }
 

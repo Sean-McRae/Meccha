@@ -6,7 +6,6 @@ const HOUR = 60 * MINUTE;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-const two = (n) => String(n).padStart(2, '0');
 const midnight = (at) => new Date(at.getFullYear(), at.getMonth(), at.getDate());
 
 /** "now", "5 min", "3 h", "Yesterday", "Mon", "12 Mar", "Mar 2024" */
@@ -27,12 +26,20 @@ export function shortTime(at, now = Date.now()) {
   return `${MONTHS[when.getMonth()]} ${when.getFullYear()}`;
 }
 
-/** "Tuesday 3 March 2026, 14:05" for details. */
+/** The same for the sidebar, where every letter costs the title one: "1 d". */
+export function briefTime(at, now = Date.now()) {
+  const text = shortTime(at, now);
+  if (text === 'Yesterday') return '1 d';
+  if (!DAYS.some((d) => d.startsWith(text)) || !text) return text;
+  return `${Math.round((midnight(new Date(now)) - midnight(new Date(at))) / (24 * HOUR))} d`;
+}
+
+/** "Tuesday 3 March 2026, 14:05" for details, the clock as this computer shows it. */
 export function fullTime(at) {
   const when = new Date(at);
   if (!at || Number.isNaN(when.getTime())) return '';
   const month = when.toLocaleDateString('en-GB', { month: 'long' });
-  return `${DAYS[when.getDay()]} ${when.getDate()} ${month} ${when.getFullYear()}, ${two(when.getHours())}:${two(when.getMinutes())}`;
+  return `${DAYS[when.getDay()]} ${when.getDate()} ${month} ${when.getFullYear()}, ${when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
 }
 
 export const PAGE = 5;
@@ -40,7 +47,7 @@ export const PAGE = 5;
 /** How many rows a folder shows after "Show more": 5, 10, 20, 40… */
 export const nextLimit = (limit) => (limit < PAGE ? PAGE : limit * 2);
 
-export const sessionTitle = (s) => String((s && s.title) || '').trim().replace(/\s+/g, ' ') || 'Terminal session';
+export const sessionTitle = (s) => String((s && s.title) || '').trim().replace(/\s+/g, ' ') || 'Chat from the terminal';
 
 export const chatEntry = (chat) => ({ kind: 'chat', key: chat.id, id: chat.id, title: chat.title || 'New chat', at: chat.updatedAt || 0, path: chat.workspace, chat });
 

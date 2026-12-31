@@ -11,6 +11,7 @@ import { foxWorking } from '../brand.js';
 import { markdownView, renderMarkdown } from './markdown.js';
 import { codeBlock, copyButton, highlightLines, languageOf, tokenNodes } from './highlight.js';
 import { diffLines, diffView, parseUnified, countChanges } from './diff.js';
+import { duration } from '../activity.js';
 
 // ── Words ────────────────────────────────────────────────────────────────
 
@@ -31,11 +32,10 @@ export function relPath(path, root) {
   return text;
 }
 
+/** Whole seconds that have passed, for a clock that runs. */
 export function formatDuration(ms) {
   const s = Math.floor((ms || 0) / 1000);
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
-  return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`;
+  return s ? duration(s * 1000) : '0 s';
 }
 
 /** The command without the "cd into the folder we are in" before it. */
@@ -62,7 +62,7 @@ const KINDS = {
   web: { icon: 'globe', live: 'Searching the web for', done: 'Searched the web for', many: (c) => `searched the web${c === 1 ? '' : c === 2 ? ' twice' : ` ${c} times`}` },
   browser: { icon: 'app-window', live: 'Using the browser', done: 'Used the browser', many: () => 'used the browser' },
   plan: { icon: 'list-todo', live: 'Updating the plan', done: 'Updated the plan', many: () => 'updated the plan' },
-  agent: { icon: 'bot', live: 'Agent at work:', done: 'Agent finished:', many: (c) => `used ${plural(c, 'agent')}` },
+  agent: { icon: 'bot', live: 'Helper at work:', done: 'Helper finished:', many: (c) => `used ${plural(c, 'helper')}` },
   skill: { icon: 'book-open', live: 'Opening the skill', done: 'Used the skill', many: (c) => `used ${plural(c, 'skill')}` },
   ask: { icon: 'circle-help', live: 'Asking', done: 'Asked', many: (c) => `asked ${plural(c, 'question')}` },
   connector: { icon: 'plug', live: 'Using', done: 'Used', many: (c, name) => `used ${name}${c === 1 ? '' : ` ${c} times`}` },
@@ -82,7 +82,7 @@ const NAMED = {
 const OWN_WORDS = {
   BashOutput: ['Checking on a running command', 'Checked on a running command', 'terminal'],
   TaskStop: ['Stopping background work', 'Stopped background work', 'circle-stop'],
-  AgentWait: ['Waiting for the agents', 'Waited for the agents', 'bot'],
+  AgentWait: ['Waiting for the helpers', 'Waited for the helpers', 'bot'],
   Wait: ['Waiting', 'Waited', 'clock'],
   TaskCreate: ['Adding to the plan:', 'Added to the plan:', 'list-todo'],
   TaskList: ['Looking at the plan', 'Looked at the plan', 'list-todo'],
@@ -246,7 +246,7 @@ export function summarize(blocks, root = '') {
 const OWN_WORDS_BY_NAME = new Set(Object.keys(OWN_WORDS).map(spaced));
 
 // A step that did not work out, or was not allowed at all, did not happen.
-const TRIED = { read: 'read', edit: 'edit', create: 'write', page: 'read', agent: 'use an agent:', skill: 'use the skill' };
+const TRIED = { read: 'read', edit: 'edit', create: 'write', page: 'read', agent: 'start a helper:', skill: 'use the skill' };
 const REFUSED = { command: 'run', web: 'search the web for', search: 'search for', find: 'look for' };
 const triedWords = (step, status) => {
   const verb = TRIED[step.kind] || (status === 'denied' && REFUSED[step.kind]);
@@ -261,7 +261,7 @@ export function liveWords(blocks, root = '', agents = null) {
   const working = running.filter((b) => kindOf(b) === 'agent');
   if (working.length > 1) {
     const waiting = Object.values(agents || {}).filter((s) => s === 'queued').length;
-    return { lead: waiting && waiting < working.length ? `${plural(working.length - waiting, 'agent')} at work, ${waiting} waiting for a turn` : `${plural(working.length, 'agent')} at work`, target: '', mono: false, since };
+    return { lead: waiting && waiting < working.length ? `${plural(working.length - waiting, 'helper')} at work, ${waiting} waiting for a turn` : `${plural(working.length, 'helper')} at work`, target: '', mono: false, since };
   }
   const steps = running.map((b) => describeStep(b, root));
   const same = steps.length > 1 && steps.every((s) => s.kind === steps[0].kind);
@@ -544,7 +544,7 @@ export function stepDetail(block, root) {
   }
   if (step.kind === 'agent') {
     const type = flat(input.subagent_type || input.subagentType);
-    if (type || input.run_in_background) add(h('div.work-step-note', [type && `${upper(spaced(type))} agent`, input.run_in_background && 'in the background'].filter(Boolean).join(', ')));
+    if (type || input.run_in_background) add(h('div.work-step-note', [type && `${upper(spaced(type))} helper`, input.run_in_background && 'in the background'].filter(Boolean).join(', ')));
     if (input.prompt) add(label('Task'), textBox(input.prompt, { max: 5, cls: 'wrap prose' }));
     if (block.result) add(label(bad ? 'What went wrong' : 'Report'), bad ? textBox(block.result, { cls: 'wrap bad' }) : resultEl(block.result, { md: true }));
     return el;
@@ -780,8 +780,8 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
       wordsEl(sum);
       time.textContent = took >= 1000 && /^(command|agent)$/.test(kindOf(blocks[0])) ? formatDuration(took) : '';
       const alone = blocks.filter((b) => b.type === 'tool').length === 1;
-      const flag = (count, tone, one, many) => (count ? h('span.flag', { class: tone }, alone ? one : `${count} ${many}`) : '');
-      flags.replaceChildren(changeCount(sum) || '', flag(sum.failed, 'error', 'failed', 'failed'), flag(sum.denied, 'denied', 'not allowed', 'not allowed'), flag(sum.stopped, 'stopped', 'stopped', 'stopped'));
+      const flag = (count, tone) => (count ? h('span.flag', { class: tone }, alone ? STATUS_WORDS[tone] : `${count} ${STATUS_WORDS[tone].toLowerCase()}`) : '');
+      flags.replaceChildren(changeCount(sum) || '', flag(sum.failed, 'error'), flag(sum.denied, 'denied'), flag(sum.stopped, 'stopped'));
       setMark(sum.icon, () => icon(sum.icon, 16));
     }
   };

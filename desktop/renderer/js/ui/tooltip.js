@@ -26,6 +26,11 @@ function show(el) {
   const at = el.getBoundingClientRect();
   const w = tip.offsetWidth;
   const height = tip.offsetHeight;
+  if (el.dataset.tipSide === 'right' && at.right + 8 + w < window.innerWidth - 6) {
+    tip.style.left = `${Math.round(at.right + 8)}px`;
+    tip.style.top = `${Math.round(Math.min(Math.max(6, at.top + at.height / 2 - height / 2), window.innerHeight - height - 6))}px`;
+    return;
+  }
   const below = el.dataset.tipSide !== 'top' && at.bottom + 6 + height < window.innerHeight - 6;
   tip.style.top = `${Math.round(below ? at.bottom + 6 : at.top - height - 6)}px`;
   tip.style.left = `${Math.round(Math.min(Math.max(6, at.left + at.width / 2 - w / 2), window.innerWidth - w - 6))}px`;

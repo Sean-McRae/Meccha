@@ -77,7 +77,7 @@ const isLive = (item) => item.status === 'running' || item.status === 'queued' |
 function timeOf(item) {
   if (item.status === 'running' && item.startedAt) return h('span.act-time.tnum', { dataset: { since: item.startedAt } }, duration(Date.now() - item.startedAt));
   const said = { queued: 'Waiting', background: 'In background', denied: 'Not allowed', stopped: 'Stopped' }[item.status];
-  if (said) return h('span.act-time', said);
+  if (said) return h('span.act-time', { class: item.status === 'denied' ? 'warn' : '' }, said);
   if (item.status === 'error') return h('span.act-time.bad', 'Failed');
   return item.ms >= 100 ? h('span.act-time.tnum', duration(item.ms)) : null;
 }
@@ -179,7 +179,7 @@ function commandBody(cmd) {
     cmd.output
       ? h('pre.act-output.selectable', { tabindex: '0', 'aria-label': 'Output' }, cut ? cmd.output.slice(-OUTPUT_MOST) : cmd.output)
       : h('p.act-note', live ? 'The output appears here when the command ends.' : cmd.status === 'denied' ? 'It was not run: it needs your permission.' : 'No output.'),
-    cmd.exit ? h('p.act-note', `Ended with code ${cmd.exit}.`) : null
+    cmd.exit ? h('p.act-note.bad', `Ended with exit code ${cmd.exit}`) : null
   );
 }
 

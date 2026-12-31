@@ -37,6 +37,7 @@ export function openSettings(pageId) {
   const title = h('h2', { tabindex: '-1' });
   const column = h('div.settings-column');
   const scroller = h('div.settings-scroll', column);
+  scroller.addEventListener('scroll', () => scroller.parentElement.classList.toggle('scrolled', scroller.scrollTop > 0), { passive: true });
   const closeButton = h('button.icon-btn.settings-close', { type: 'button', 'data-tip': 'Close', onclick: () => dialog.close() }, icon('x'));
 
   function leave() {
@@ -59,7 +60,7 @@ export function openSettings(pageId) {
       el.classList.remove('found');
       void el.offsetWidth; // start the highlight again
       el.classList.add('found');
-      const control = el.querySelector('input:not(:disabled), button:not(:disabled)');
+      const control = el.querySelector('input:checked, [aria-checked="true"]') || el.querySelector('input:not(:disabled), button:not(:disabled)');
       if (control) control.focus({ preventScroll: true });
     };
     const ctx = {

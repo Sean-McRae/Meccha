@@ -1,7 +1,7 @@
 // The first run: a model to think with, a folder to work in, and how much
 // Meccha may do on its own. Esc leaves it at any point; nothing is lost, and
 // Settings has all of it.
-import { state, appInfo, setPref, setPermissionMode, openWorkspace, removeWorkspace, chatsIn, setView, baseName, shortPath } from './state.js';
+import { state, appInfo, modeInfo, setPref, setPermissionMode, openWorkspace, removeWorkspace, chatsIn, setView, baseName, shortPath } from './state.js';
 import { action, getAction, runAction } from './actions.js';
 import { focusComposer } from './composer.js';
 import { foxMark } from './brand.js';
@@ -15,9 +15,9 @@ import { hostOf, shownModel } from './settings/connection.js';
 import { RELEASES } from './settings/about.js';
 
 const MODES = [
-  { value: 'default', icon: 'hand', label: 'Ask me first', detail: 'Meccha reads your files. Every change and every command needs your yes.' },
-  { value: 'acceptEdits', icon: 'file-pen', label: 'Edit files, ask for the rest', badge: 'Recommended', detail: 'Meccha changes files in the folder. Commands that change something need your yes.' },
-  { value: 'bypassPermissions', icon: 'shield-off', warn: true, label: 'Do everything', detail: 'Meccha changes files and runs commands without asking. For folders you can restore.' },
+  { value: 'default', icon: 'hand', label: modeInfo('default').label, detail: 'Meccha reads freely. Edits, and commands that change something, need your yes.' },
+  { value: 'acceptEdits', icon: 'file-pen', label: modeInfo('acceptEdits').label, badge: 'Recommended', detail: 'Meccha changes files in the folder. Commands that change something need your yes.' },
+  { value: 'bypassPermissions', icon: 'shield-off', warn: true, label: modeInfo('bypassPermissions').label, detail: 'Meccha changes files and runs commands without asking. Only for folders you can restore.' },
 ];
 
 let opened = false;
@@ -142,14 +142,14 @@ export function openOnboarding() {
       });
       pick.dataset.firstFocus = '';
       draw();
-      return [[heading('Choose a folder', 'Meccha works in one folder at a time: a project, a report, a pile of files to sort. You can add more later.'), body], [go]];
+      return [[heading('Choose a folder', 'Each chat works in one folder: a project, a report, a pile of files to sort. You can add more folders later.'), body], [go]];
     },
 
     permissions() {
       const list = choices({ label: 'How much Meccha may do', value: state.permissionMode, options: MODES, onchange: (mode) => setPermissionMode(mode) });
       const now = list.querySelector('input:checked') || list.querySelector('input');
       now.dataset.firstFocus = '';
-      return [[heading('How much may it do alone?', 'You can change this for every message, right beside the message box.'), list], [button('Start working', finish, 'primary')]];
+      return [[heading('How much may Meccha do on its own?', 'You can change this at any time in the message box.'), list], [button('Start working', finish, 'primary')]];
     },
 
     missing() {

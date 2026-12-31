@@ -7,7 +7,7 @@ import { action, runAction } from './actions.js';
 import { isRunning, runningChats } from './chat/engine.js';
 import { sessionsIn, refreshSessions } from './sessions.js';
 import { update, advanceUpdate } from './updates.js';
-import { listModel, chatOrder, neighbour, nextLimit, shortTime, PAGE } from './chat-list.js';
+import { listModel, chatOrder, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
 import {
   tryAction, goToChat, goToSession, renameChat, togglePin, exportChat, deleteChat, hiddenSessions, hideFromList, chatMenu, sessionMenu,
   newChatIn, openFolder, renameFolder, moveFolder, removeFolder, folderMenu, editInPlace,
@@ -86,7 +86,7 @@ function drawRow(row, entry, currentId, now) {
   row.entry = entry;
   infoOf.set(row.el, row);
   const open = entry.kind === 'chat' && entry.id === currentId;
-  const next = { title: entry.title, time: shortTime(entry.at, now), mark: markOf(entry, open), open };
+  const next = { title: entry.title, time: briefTime(entry.at, now), mark: markOf(entry, open), open };
   const { seen } = row;
   if (seen.title !== next.title) row.title.textContent = next.title;
   if (seen.time !== next.time) row.time.textContent = next.time;
@@ -192,7 +192,7 @@ function updateTimes() {
   if (document.hidden) return;
   const now = Date.now();
   for (const row of rows.values()) {
-    const time = shortTime(row.entry.at, now);
+    const time = briefTime(row.entry.at, now);
     if (time === row.seen.time) continue;
     row.seen.time = time;
     row.time.textContent = time;
@@ -533,7 +533,7 @@ let connection = 'ok'; // ok | none | down
 let wantedUpdate = false; // an update the person asked for and that failed
 
 function status() {
-  if (!appInfo.binaryFound) return { icon: 'triangle-alert', tone: 'warn', text: 'Part of Meccha is missing', run: explainMissing };
+  if (!appInfo.binaryFound) return { icon: 'triangle-alert', tone: 'warn', text: 'A part of Meccha is missing', run: explainMissing };
   if (connection === 'none') return { icon: 'unplug', tone: 'warn', text: 'No model connected', run: () => tryAction('settings.open', 'model') };
   if (connection === 'down') return { icon: 'wifi-off', tone: 'warn', text: 'The model is not answering', run: () => tryAction('settings.open', 'model') };
   if (update.status === 'ready') return { icon: 'rotate-cw', text: 'Restart to update', end: update.latest, run: restartToUpdate };
@@ -560,7 +560,7 @@ async function restartToUpdate() {
 
 function explainMissing() {
   openDialog({
-    title: 'Part of Meccha is missing',
+    title: 'A part of Meccha is missing',
     body: ['The program that does the work was not found, so chats and the terminal cannot start. Installing Meccha again puts it back. Your chats are kept.', appInfo.binary ? h('p.missing-path', 'Expected at ', h('span.mono.selectable', appInfo.binary)) : null].filter(Boolean),
     actions: [{ label: 'Close', autofocus: true }],
   });
@@ -659,6 +659,7 @@ function build() {
     const el = ev.target.closest('.chat-row');
     if (!el || el.contains(ev.relatedTarget)) return;
     const title = infoOf.get(el).title;
+    el.dataset.tipSide = 'right'; // under the row it would cover the next chat
     if (title.isConnected && title.scrollWidth > title.clientWidth) el.dataset.tip = title.textContent;
     else delete el.dataset.tip;
   });

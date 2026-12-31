@@ -84,6 +84,11 @@ pre {
   outline-offset: 1px;
 }
 
+/* It has the focus only until an arrow key picks a row. */
+.menu:focus-visible {
+  outline: none;
+}
+
 .selectable,
 .selectable * {
   user-select: text;

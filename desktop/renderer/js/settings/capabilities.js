@@ -8,21 +8,21 @@ const KINDS = {
     label: 'Skills',
     load: (cwd) => window.meccha.skillsList(cwd),
     lead: 'Ways of working Meccha takes up by itself when a task calls for them. Type / in a message to start one yourself.',
-    empty: ['No skills here', 'A skill is a folder with a SKILL.md file, kept in .meccha/skills of a project.'],
+    empty: ['No skills here', 'A skill is a folder with a SKILL.md file, kept in .meccha/skills inside this folder.'],
     find: 'Find a skill',
   },
   agents: {
-    label: 'Agents',
+    label: 'Helpers',
     load: (cwd) => window.meccha.agentsList(cwd),
-    lead: 'Helpers with a job of their own. Meccha sends them out for parts of a task and reads what they bring back.',
-    empty: ['No agents here', 'An agent is a text file in .meccha/agents of a project.'],
-    find: 'Find an agent',
+    lead: 'Each helper has a job of its own. Meccha gives them parts of a task and reads what they report.',
+    empty: ['No helpers here', 'A helper is a text file in the .meccha/agents folder inside this folder.'],
+    find: 'Find a helper',
   },
   connectors: {
     label: 'Connectors',
     load: (cwd) => window.meccha.connectorsList(cwd),
-    lead: 'Other programs and services Meccha can use, over MCP.',
-    empty: ['No connectors yet', 'Add an MCP server to the configuration, and its tools appear here.'],
+    lead: 'Other programs and services Meccha can use. They connect through a standard called MCP.',
+    empty: ['No connectors yet', 'Choose “Edit configuration” and add an MCP server. Its tools then appear here.'],
     find: 'Find a connector',
   },
 };
@@ -41,7 +41,7 @@ export default {
   icon: 'blocks',
   entries: [
     { id: 'skills', label: 'Skills', words: 'playbook command slash' },
-    { id: 'agents', label: 'Agents', words: 'subagent helper' },
+    { id: 'agents', label: 'Helpers', words: 'agents subagent' },
     { id: 'connectors', label: 'Connectors', words: 'mcp server tools integration plugin' },
   ],
   build(ctx) {

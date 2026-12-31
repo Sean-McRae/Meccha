@@ -6,7 +6,7 @@ import { section, choices, notice } from './kit.js';
 const HONEST = {
   default: 'Reads freely. Every edit, and every command that changes something, needs your yes.',
   acceptEdits: 'Creates and changes files in this folder without asking. Commands that change something, and files elsewhere, need your yes.',
-  sandbox: 'Changes files like Accept edits, and runs commands without asking. The system closes them off: they write only in this folder and have no network.',
+  sandbox: 'Changes files like Accept edits, and runs commands without asking. The operating system holds them back: they can write only in this folder and have no network.',
   plan: 'Reads and thinks, then tells you what it would do. It changes nothing.',
   dontAsk: 'Reads freely. Whatever would need your yes is refused, and Meccha works around it.',
   bypassPermissions: 'Changes any file and runs any command without asking. Mistakes happen before you see them.',
@@ -22,9 +22,9 @@ export default {
     const draw = () => {
       clear(note);
       if (state.permissionMode === 'bypassPermissions') {
-        note.append(notice('warn', 'triangle-alert', 'Full access is on. Use it in folders you can restore, and with tasks you trust the model with. Only commands that would wipe the system or your home folder are still refused.'));
+        note.append(notice('warn', 'triangle-alert', 'Full access is on. Use it in folders you can restore, and with tasks you trust the model with. A few commands are still refused, such as wiping a disk or your home folder, and whatever your own rules forbid.'));
       } else if (state.permissionMode === 'sandbox' && appInfo.platform === 'win32') {
-        note.append(notice('warn', 'triangle-alert', 'Windows has no such sandbox. Here this works like Accept edits: files in the folder are changed freely, commands need your yes.'));
+        note.append(notice('warn', 'triangle-alert', 'There is no sandbox on Windows. Here this works like Accept edits: files in the folder are changed without asking, and commands that change something need your yes.'));
       }
     };
     const list = choices({

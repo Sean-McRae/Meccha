@@ -355,7 +355,7 @@ function failureEl(failure, msg, chat, last) {
   );
 }
 
-const REFUSED = { command: 'Run', edit: 'Edit', create: 'Write', read: 'Read', page: 'Open', web: 'Search the web for', search: 'Search for', find: 'Look for', agent: 'Start an agent:', skill: 'Use the skill' };
+const REFUSED = { command: 'Run', edit: 'Edit', create: 'Write', read: 'Read', page: 'Open', web: 'Search the web for', search: 'Search for', find: 'Look for', agent: 'Start a helper:', skill: 'Use the skill' };
 
 /** All of what a yes would let through, uncut: nobody can agree to what they do not see. */
 function wholeCall({ tool, input }) {
@@ -388,11 +388,11 @@ function denialsEl(denials, chat) {
   const card = h('section.refusal', { 'aria-label': 'Not allowed' }, h('div.refusal-title', icon('shield-alert', 16), h('span', denials.length === 1 ? 'Meccha was not allowed to do this' : `Meccha was not allowed to do ${denials.length} things`)), list, hint, actions);
 
   const button = (label, run, cls = '') => h('button.btn.sm', { type: 'button', class: cls, onclick: run }, label);
-  const others = (cls) => [getAction('mode.pick') ? button('Change permissions', () => runAction('mode.pick'), cls) : null, button('Open Terminal', () => runAction('view.terminal'), cls)].filter(Boolean);
+  const others = (cls) => [button('Change permissions', () => runAction('mode.pick'), cls), button('Open Terminal', () => runAction('view.terminal'), cls)];
   const draw = (rules) => {
     const allowed = denials.filter((_, i) => rules[i]);
     if (!allowed.length) {
-      hint.textContent = 'This cannot be allowed for one time only. Change what Meccha may do in this chat, or do it yourself in the Terminal.';
+      hint.textContent = 'This cannot be allowed for one reply only. Change the permissions, or ask for it in Terminal, where Meccha asks you before it acts.';
       actions.replaceChildren(...others(''));
       return;
     }
@@ -433,7 +433,7 @@ function drawTrust() {
     drawTrust();
   });
   trustBar.append(
-    h('div.notice.warn', { role: 'status' }, icon('shield-question-mark', 16), h('div.grow', h('strong', 'This folder is not trusted yet. '), 'Its own instructions, skills and hooks stay off until you trust it.'), h('button.btn.sm', { type: 'button', onclick: () => runAction('folder.trust') }, 'Trust folder'), put)
+    h('div.notice.warn', { role: 'status' }, icon('shield-question-mark', 16), h('div.grow', h('strong', 'This folder is not trusted yet. '), 'Its settings, skills, helpers and connectors stay off until you trust it. Its written instructions are read with caution.'), h('button.btn.sm', { type: 'button', onclick: () => runAction('folder.trust') }, 'Trust folder'), put)
   );
 }
 
@@ -450,7 +450,7 @@ async function trustFolder() {
     emit('trust', chat.id);
   }
   persist();
-  toast('Folder trusted. Its instructions, skills and hooks load with your next message.', { tone: 'ok' });
+  toast('Folder trusted. Its settings, skills, helpers and connectors load with your next message.', { tone: 'ok' });
   return true;
 }
 

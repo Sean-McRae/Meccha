@@ -36,7 +36,7 @@ export async function openSession(id, path = state.activeWorkspace) {
     return null;
   }
   const res = await window.meccha.sessionsShow(id, path);
-  if (!res || !res.ok || !res.session) return (res && res.error) || 'This session could not be read.';
+  if (!res || !res.ok || !res.session) return (res && res.error) || 'This chat could not be read.';
   const meta = res.session.meta || {};
   const at = Date.parse(meta.updated_at || '') || Date.now();
   if (state.activeWorkspace !== path) {
@@ -45,7 +45,7 @@ export async function openSession(id, path = state.activeWorkspace) {
   }
   createChat({
     workspace: path,
-    title: meta.title || `Session ${String(id).slice(0, 8)}`,
+    title: meta.title || `Chat ${String(id).slice(0, 8)}`,
     sessionId: meta.id || id,
     model: meta.model || null,
     messages: messagesFromCli(res.session),
@@ -53,7 +53,7 @@ export async function openSession(id, path = state.activeWorkspace) {
     updatedAt: at,
   });
   setView('chat');
-  return currentChat() ? null : 'This session could not be shown.';
+  return currentChat() ? null : 'This chat could not be shown.';
 }
 
 export function messagesFromCli(detail) {
