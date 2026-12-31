@@ -10,6 +10,7 @@
 use crate::browser::cdp::{Event, EventFilter, EventStream};
 use crate::browser::net::downloads::DownloadSignal;
 use crate::browser::input::dialogs;
+use crate::browser::input::ground::Ground;
 use crate::browser::net::{self};
 use crate::browser::pyfmt::py_str;
 use crate::browser::session::{BrowserInstance, EvalOptions, Page};
@@ -67,6 +68,8 @@ pub struct Watch {
     pub went: bool,
     pub errors: Vec<String>,
     pub dialogs: Vec<String>,
+    /// What the steps of the call stand on.
+    pub ground: Ground,
     pub files: Vec<String>,
     download: Option<String>,
     /// How long the document must hold still to be at rest, in ms.
@@ -176,6 +179,7 @@ impl Watch {
             went: false,
             errors: Vec::new(),
             dialogs: Vec::new(),
+            ground: Ground::new(page),
             files: Vec::new(),
             download: None,
             quiet: QUIET_MS,
@@ -321,7 +325,8 @@ impl Watch {
             .collect()
     }
 
-    fn blocked(&self, state: &DaemonState) -> bool {
+    /// A dialog is open: the page answers nothing until that is answered.
+    pub fn blocked(&self, state: &DaemonState) -> bool {
         dialogs::pending_dialog(state, &self.inst).is_some_and(|d| !d.is_null())
     }
 

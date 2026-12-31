@@ -107,6 +107,20 @@ pub fn run(line: &str) -> Vec<String> {
     start(line, has_login_settings(), &[])
 }
 
+/// A shell like [`run`]'s that has read the settings and then takes one
+/// command line, up to a zero byte, from its input.
+pub fn waiting() -> Option<Vec<String>> {
+    if language() != Language::Bash {
+        return None;
+    }
+    // Its input is moved out of the way of the settings first.
+    Some(if has_login_settings() {
+        start(r#"exec 9<&0 </dev/null; exec -a "$0" "$BASH" -lc "$1""#, false, &["/usr/bin/bash".into(), super::TAKES_ONE.into()])
+    } else {
+        start(&format!("exec 9<&0 </dev/null; {}", super::TAKES_ONE), false, &[])
+    })
+}
+
 /// What to put before a command line that is to find programs in these
 /// folders too.
 pub fn also_on_path(dirs: &[&Path]) -> String {

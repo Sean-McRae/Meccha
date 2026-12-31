@@ -26,6 +26,7 @@ pub mod targeting;
 pub mod frames;
 pub mod focus;
 pub mod dialogs;
+pub mod ground;
 pub mod secret;
 pub mod actions;
 pub mod stealth_timer;
@@ -34,7 +35,7 @@ pub mod num;
 
 pub use actions::{input_actions, BrowserAction, BROWSER_ACTION_NAMES, WINDMOUSE_ACTIONS};
 pub use dialogs::{
-    clear_pending_dialog, closed_popup_messages, install_dialog_handler, last_dialog, pending_dialog,
+    closed_popup_messages, install_dialog_handler, last_dialog, pending_dialog,
     reassert_dialog_handler,
 };
 pub use frames::{frame_act, frame_interactive, frame_world};

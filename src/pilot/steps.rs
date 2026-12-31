@@ -352,6 +352,10 @@ impl Drive<'_> {
         let raw = |s: &Call| (fast || RAW_STEPS.contains(&s.action.as_str())) && !ours(s);
         // Timed input runs in the daemon, with nothing in between.
         if parsed.len() != steps.len() || parsed.is_empty() || parsed.iter().all(raw) {
+            if let Some(why) = parsed.first().and_then(|s| watch.ground.unforeseen(self.state, &s.action, &s.params)) {
+                return Outcome::failed(format!("step 1: {why}"));
+            }
+            let ran: Vec<String> = parsed.iter().map(|s| s.action.clone()).collect();
             let mut c = c.clone();
             if parsed.len() == steps.len() {
                 // As they were read: a step may be written flat, too.
@@ -365,6 +369,7 @@ impl Drive<'_> {
                 c.params.insert("steps".into(), parsed.into_iter().map(step).collect());
             }
             let mut o = self.send(&c).await;
+            ran.iter().for_each(|action| watch.ground.after(action));
             // Its report is JSON text.
             if let Some(Ok(Value::Object(mut inner))) = o.body.get("extracted_content").and_then(Value::as_str).map(serde_json::from_str) {
                 let ok = inner.get("ok") == Some(&json!(true));
@@ -387,7 +392,9 @@ impl Drive<'_> {
         }
         for (i, s) in parsed.iter().enumerate() {
             let name = s.action.clone();
+            let surprise = watch.ground.unforeseen(self.state, &name, &s.params);
             let (o, extra) = match name.as_str() {
+                _ if surprise.is_some() => (Outcome::failed(surprise.unwrap_or_default()), None),
                 "batch" => (Outcome::failed("a batch inside a batch: put its steps in this one"), None),
                 "state" | "find" | "read" => {
                     let r = match name.as_str() {
@@ -411,6 +418,7 @@ impl Drive<'_> {
                 ok = false;
                 break;
             }
+            watch.ground.after(&name);
             if PAGE_STEPS.contains(&name.as_str()) && i + 1 < parsed.len() {
                 watch.settle(self.state).await;
                 if let Ok(now) = self.focused().await {

@@ -139,9 +139,28 @@ impl ProviderClient {
         report
     }
 
-    /// What the server said about itself a short while ago.
+    /// What the server said about itself a short while ago. One on this
+    /// machine or in the house may run with another window by now and answers
+    /// at once when it is asked; a service far away says the same for weeks.
     pub fn remembered(&self, model: &str) -> Option<ProbeReport> {
-        mp::load_cached(&self.config.base_url, model, chrono::Utc::now().timestamp())
+        let now = chrono::Utc::now().timestamp();
+        let known = mp::load_cached(&self.config.base_url, model, now)?;
+        (known.is_fresh(now) || !crate::swarm::is_local_endpoint(&self.config.base_url)).then_some(known)
+    }
+
+    /// Have what is remembered from longer ago said anew, for the next
+    /// session: this one does not wait for it.
+    pub fn ask_again(&self, model: &str, known: &ProbeReport) {
+        if known.is_fresh(chrono::Utc::now().timestamp()) {
+            return;
+        }
+        let (provider, model) = (self.duplicate(), model.to_string());
+        tokio::spawn(async move {
+            let fresh = provider.probe_server(&model).await;
+            if fresh.listed {
+                mp::save_cached(&fresh);
+            }
+        });
     }
 
     /// The session's probe: a fresh cached one, else a new one (saved).
@@ -153,7 +172,10 @@ impl ProviderClient {
         }
         let refresh = refresh || mode.eq_ignore_ascii_case("refresh");
         let report = match (!refresh).then(|| self.remembered(model)).flatten() {
-            Some(cached) => cached,
+            Some(cached) => {
+                self.ask_again(model, &cached);
+                cached
+            }
             None => {
                 let fresh = self.probe_server(model).await;
                 if fresh.listed {

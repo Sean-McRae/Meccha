@@ -92,6 +92,7 @@ fn parse<G: ReplyGrammar>(grammar: G, content_type: &str, chunks: &[Vec<u8>]) ->
             Delta::Text(t) => g.0.push_str(&t),
             Delta::Thinking(t) => g.1.push_str(&t),
             Delta::ToolInput(n) => g.2 += n,
+            Delta::Call(_) | Delta::Writing(_) => {}
         }
     };
     let mut reader = ReplyReader::new(grammar, content_type);

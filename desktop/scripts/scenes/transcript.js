@@ -412,7 +412,8 @@ module.exports = [
       // Switch away and back, and take the time of it.
       const open = await js(`(async () => { const m = window.__meccha; m.openChat('c2'); await new Promise((r) => setTimeout(r, 200)); const t = performance.now(); m.openChat('x1'); const built = performance.now() - t; document.querySelector('.transcript-scroll').getBoundingClientRect(); const laid = performance.now() - t; return { built, laid }; })()`);
       console.log(`  600 messages: built in ${open.built.toFixed(0)} ms, laid out after ${open.laid.toFixed(0)} ms`);
-      await waitFor(`![...document.querySelectorAll('.msg')].some((e) => e.style.height)`);
+      // Only what is near is built; the last of it is what one sees.
+      await waitFor(`document.querySelector('.msg:last-child').childElementCount > 0`);
       const end = await js(`(() => { const s = document.querySelector('.transcript-scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight; })()`);
       if (Math.abs(end) > 2) console.error(`  PROBLEM: ${end} px away from the end after filling`);
       await js(`document.querySelector('.transcript-scroll').scrollTop = 24000`);

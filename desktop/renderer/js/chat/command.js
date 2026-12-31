@@ -19,14 +19,17 @@ export const commandText = (msg) => cleanOutput(msg.markdown).trimEnd();
 
 const isShell = (msg) => String(msg.line || '')[0] === '!';
 
-// Output may come as one code block: the box around it is ours.
-const unfenced = (text) => (/^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:\n\1)?\s*$/.exec(text) || [0, 0, text])[2];
+/** What a command printed stands in code blocks, one for each stream: the box around it is ours. */
+export const unfenced = (text) => text.replace(/^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:\n\1[ \t]*(?:\n+|$)|$(?![\s\S]))/gm, (all, fence, inside) => `${inside}\n`).trimEnd();
 
 const status = (msg) => (!msg.done ? 'running' : msg.ok === false ? 'error' : 'ok');
 
 /** The same as a step of a reply. */
 export function shellStep(msg) {
-  const out = unfenced(commandText(msg));
+  // What the program adds in words is shown in the way of a step.
+  const { kind, exit_code: exit } = msg.data || {};
+  const said = commandText(msg);
+  const out = kind === 'shell' ? unfenced(said.replace(/(^|\n)(No output|✗ (Exit code -?\d+|Killed by a signal))(?=\n|$)/g, '$1').trimStart()) + (exit ? `\n\nExit code: ${exit}` : '') : unfenced(said);
   return {
     type: 'tool',
     id: msg.id,

@@ -1,0 +1,271 @@
+//! A person at work beside the browser: a window of another program holds the
+//! focus and is typed into the whole time (`tests/fixtures/beside/person.py`).
+//! These need a screen with a window manager, and take the focus for the
+//! person's window, so they are asked for by name (the job `beside`).
+
+use crate::control::testkit::{act, chrome, config, daemon, fixture_server};
+use crate::control::{Daemon, ProfileNaming};
+use crate::launch::LaunchConfig;
+use crate::session::{BrowserInstance, Page};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct Person {
+    child: Child,
+    to: ChildStdin,
+    from: Receiver<String>,
+}
+
+impl Person {
+    fn sit_down() -> Person {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/beside/person.py");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut child = Command::new(python).arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("python");
+        let (to, out) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+        let (tell, from) = channel();
+        std::thread::spawn(move || out.lines().map_while(Result::ok).try_for_each(|line| tell.send(line)));
+        let mut person = Person { child, to, from };
+        assert_eq!(person.line()["ready"], true);
+        person
+    }
+
+    fn line(&mut self) -> Value {
+        let line = self.from.recv_timeout(Duration::from_secs(40)).expect("the person's window answers");
+        serde_json::from_str(&line).unwrap_or(Value::Null)
+    }
+
+    /// A click into the window that is before them.
+    fn visits(&mut self) {
+        writeln!(self.to, "visit").unwrap();
+        assert_eq!(self.line()["at"], "visit");
+    }
+
+    /// What was wrong for them since they were last asked; then they are in
+    /// their own window again.
+    fn met_with(&mut self, during: &str) -> Vec<String> {
+        writeln!(self.to, "{during}").unwrap();
+        let said = self.line();
+        println!("{during}: {said}");
+        assert!(said["keys"].as_u64().is_some_and(|n| n > 0), "nobody typed during {during}: {said}");
+        said["wrong"].as_array().unwrap().iter().map(|w| w.as_str().unwrap_or_default().to_string()).collect()
+    }
+}
+
+impl Drop for Person {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Desk {
+    d: Daemon,
+    base: String,
+    _data: tempfile::TempDir,
+}
+
+impl Desk {
+    async fn open() -> Option<Desk> {
+        let chrome = chrome()?;
+        let data = tempfile::tempdir().unwrap();
+        let cfg = LaunchConfig { headless: Some(false), ..config(&chrome, data.path()) };
+        let d = daemon(cfg, ProfileNaming::Process);
+        let (status, said) = crate::control::testkit::post(&d, "/start", None, json!({})).await;
+        assert_eq!(status, 200, "{said}");
+        Some(Desk { d, base: fixture_server().await, _data: data })
+    }
+
+    fn inst(&self) -> Arc<BrowserInstance> {
+        self.d.state.instance().unwrap()
+    }
+
+    async fn page(&self) -> Page {
+        self.inst().focused_page().await.unwrap()
+    }
+
+    async fn ask(&self, code: &str) -> Value {
+        self.page().await.evaluate(code).await.unwrap()
+    }
+
+    async fn does(&self, action: &str, params: Value) -> Value {
+        let (status, said) = act(&self.d, None, action, params).await;
+        assert_eq!(status, 200, "{action}: {said}");
+        said
+    }
+
+    async fn refused(&self, action: &str, params: Value) -> String {
+        let (status, said) = act(&self.d, None, action, params).await;
+        assert_ne!(status, 200, "{action}: {said}");
+        said["error"].as_str().unwrap_or_default().to_string()
+    }
+
+    /// The page runs at full speed, seen or not.
+    async fn runs(&self, when: &str) {
+        let before = self.ask("({...seen})").await;
+        let t0 = Instant::now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after = self.ask("({...seen})").await;
+        let rate = |k: &str| (after[k].as_f64().unwrap() - before[k].as_f64().unwrap()) / t0.elapsed().as_secs_f64();
+        println!("{when}: {:.0} frames and {:.0} ticks a second", rate("frames"), rate("ticks"));
+        // A slow machine draws less than 60; a tab held back draws one.
+        assert!(rate("frames") > 10.0 && rate("ticks") > 50.0, "{when}: {before} {after}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a screen and takes its focus"]
+async fn nothing_the_browser_does_disturbs_the_person() {
+    let mut person = Person::sit_down();
+    assert_eq!(person.met_with("nothing yet"), [""; 0]);
+    let Some(desk) = Desk::open().await else { return };
+    let mut wrong: Vec<(&str, Vec<String>)> = vec![("the start", person.met_with("the start"))];
+
+    desk.does("navigate", json!({"url": format!("{}/beside.html", desk.base)})).await;
+    wrong.push(("a page", person.met_with("a page")));
+
+    desk.runs("covered").await;
+    assert_eq!(desk.ask("[document.hasFocus(), document.visibilityState]").await, json!([true, "visible"]));
+
+    desk.does("mouse_move", json!({"x": 100, "y": 40})).await;
+    assert_eq!(desk.ask("getComputedStyle($('over')).backgroundColor").await, "rgb(1, 2, 3)");
+    desk.does("mouse_click", json!({"x": 100, "y": 100})).await;
+    assert_eq!(desk.ask("seen.clicks").await, 1);
+    desk.does("mouse_click", json!({"x": 100, "y": 160})).await;
+    desk.does("type_paced", json!({"text": "hello", "cps": 60})).await;
+    assert_eq!(desk.ask("$('field').value").await, "hello");
+    desk.does("key_press", json!({"key": "a", "modifiers": ["ctrl"]})).await;
+    desk.does("key_press", json!({"key": "x"})).await;
+    assert_eq!(desk.ask("$('field').value").await, "x");
+    // Copied, cut and pasted beside the person's own clipboard.
+    let field = "$('field').value";
+    for (key, now) in [("a", "x"), ("c", "x"), ("v", "x"), ("v", "xx"), ("a", "xx"), ("x", ""), ("v", "xx")] {
+        desk.does("key_press", json!({"key": key, "modifiers": ["ctrl"]})).await;
+        assert_eq!(desk.ask(field).await, now, "after ctrl+{key}");
+    }
+    assert_eq!(desk.ask("navigator.clipboard.writeText('page').then(() => 'done', () => 'denied')").await, "denied");
+    desk.does("mouse_drag", json!({"x1": 60, "y1": 220, "x2": 400, "y2": 220})).await;
+    let at = desk.ask("$('box').offsetLeft").await.as_i64().unwrap();
+    assert!((378..=382).contains(&at), "dragged to {at}");
+    wrong.push(("mouse and keys", person.met_with("mouse and keys")));
+
+    // Another tab, and back: each is drawn as soon as it is taken up.
+    let first = desk.page().await.target_id().to_string();
+    desk.does("navigate", json!({"url": format!("{}/normal.html", desk.base), "new_tab": true})).await;
+    assert_ne!(desk.page().await.target_id(), first);
+    for tab in [first.clone(), desk.page().await.target_id().to_string(), first] {
+        desk.does("switch", json!({"tab_id": crate::session::tab_id(&tab)})).await;
+        let t0 = Instant::now();
+        desk.does("screenshot", json!({})).await;
+        println!("a picture after a change of tab: {} ms", t0.elapsed().as_millis());
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+    desk.runs("another tab and back").await;
+    wrong.push(("tabs", person.met_with("tabs")));
+
+    desk.ask("setTimeout(() => alert('hello'), 0), 1").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    desk.ask("setTimeout(() => confirm('sure?'), 0), 1").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t0 = Instant::now();
+    desk.does("resolve_dialog", json!({"accept": false})).await;
+    println!("a dialog answered: {} ms", t0.elapsed().as_millis());
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    wrong.push(("dialogs", person.met_with("dialogs")));
+
+    desk.ask("(() => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['x'])); a.download = 'x.txt'; a.click(); })()").await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    wrong.push(("a download", person.met_with("a download")));
+
+    // A link that opens a new tab, as the page would see it.
+    desk.ask(
+        "(() => { const a = document.createElement('a'); a.href = '/normal.html'; a.target = '_blank'; a.textContent = 'More'; \
+         a.style = 'position:absolute;left:40px;top:300px;width:200px;height:40px'; a.onclick = () => { seen.followed = 1; }; document.body.append(a); return 1; })()",
+    )
+    .await;
+    let (status, state) = crate::control::testkit::get(&desk.d, "/state", None, &[]).await;
+    let link = state["dom"].as_str().and_then(|dom| dom.split_once("]<a")).and_then(|(before, _)| before.rsplit('[').next()?.parse::<u64>().ok());
+    assert!(status == 200 && link.is_some(), "{state}");
+    let from = desk.page().await;
+    let t0 = Instant::now();
+    let said = desk.does("click", json!({"index": link})).await;
+    println!("a click on a link to a new tab: {} ms", t0.elapsed().as_millis());
+    // It is the tab the agent is in, as after any such click.
+    assert_ne!(desk.page().await.target_id(), from.target_id(), "{said}");
+    assert_eq!(from.evaluate("seen.followed").await.unwrap(), 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    wrong.push(("a link to a new tab", person.met_with("a link to a new tab")));
+
+    // Tabs with logins of their own have a window of their own.
+    let place = desk.inst().new_place().await.unwrap();
+    let apart = desk.inst().new_page_in(Some(&place), Some(&format!("{}/beside.html", desk.base))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    apart.bring_to_front().await.unwrap();
+    for kind in ["mousePressed", "mouseReleased"] {
+        apart.send("Input.dispatchMouseEvent", json!({"type": kind, "x": 100, "y": 100, "button": "left", "clickCount": 1})).await.unwrap();
+    }
+    assert_eq!(apart.evaluate("seen.clicks").await.unwrap(), 1);
+    wrong.push(("a place of its own", person.met_with("a place of its own")));
+    desk.inst().close_place(&place).await;
+
+    // What the two questions to the extension cost.
+    let (inst, page) = (desk.inst(), desk.page().await);
+    let (mut picks, mut looks) = (Vec::new(), Vec::new());
+    for _ in 0..40 {
+        let t0 = Instant::now();
+        page.bring_to_front().await.unwrap();
+        picks.push(t0.elapsed());
+        let t0 = Instant::now();
+        inst.met(page.target_id(), false).await.unwrap();
+        looks.push(t0.elapsed());
+    }
+    for (what, times) in [("to have the tab out of the way", &mut picks), ("to see where the person is", &mut looks)] {
+        times.sort();
+        println!("{what}: typical {:?}, worst {:?}", times[20], times[39]);
+        assert!(times[20] < Duration::from_millis(60), "{what}: {times:?}");
+    }
+    wrong.push(("the whole time", person.met_with("the whole time")));
+    wrong.retain(|(_, w)| !w.is_empty());
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a screen and takes its focus"]
+async fn a_tab_the_person_is_in_is_theirs() {
+    let mut person = Person::sit_down();
+    let Some(desk) = Desk::open().await else { return };
+    desk.does("navigate", json!({"url": format!("{}/beside.html", desk.base)})).await;
+    assert_eq!(person.met_with("the start"), [""; 0]);
+    let tab = desk.page().await.target_id().to_string();
+
+    // They want to see it, and are in it from then on.
+    desk.does("show_window", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    person.visits();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let why = desk.refused("mouse_click", json!({"x": 100, "y": 100})).await;
+    assert!(why.contains("the person is in this tab"), "{why}");
+    assert_eq!(desk.ask("seen.clicks").await, 0);
+    // The work goes on in another, and theirs stays before them.
+    desk.does("navigate", json!({"url": format!("{}/normal.html", desk.base), "new_tab": true})).await;
+    let other = desk.page().await;
+    assert_ne!(other.target_id(), tab);
+    desk.does("mouse_click", json!({"x": 100, "y": 100})).await;
+    desk.does("screenshot", json!({})).await;
+    assert!(desk.inst().met(&tab, false).await.unwrap().here, "their tab was turned away");
+
+    // Back in their own window: the tab is looked at before it is taken up.
+    person.met_with("their turn");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    desk.does("switch", json!({"tab_id": crate::session::tab_id(&tab)})).await;
+    let why = desk.refused("mouse_click", json!({"x": 100, "y": 100})).await;
+    assert!(why.contains("since you last looked"), "{why}");
+    desk.inst().met(&tab, true).await;
+    desk.does("mouse_click", json!({"x": 100, "y": 100})).await;
+    assert_eq!(desk.ask("seen.clicks").await, 1);
+    desk.runs("shown, and put back").await;
+    assert_eq!(person.met_with("after it"), [""; 0]);
+}

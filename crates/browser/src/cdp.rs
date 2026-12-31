@@ -35,6 +35,7 @@
 //! session id to `send` to address a target, `None` for the browser itself;
 //! filter event streams by session with [`EventFilter::session`].
 
+use super::beside::clipboard::Clipboard;
 use super::cursor::Cursor;
 use futures_util::Stream;
 use serde_json::{json, Value};
@@ -206,6 +207,8 @@ struct Inner {
     /// added by whoever watches the process.
     exit_note: Mutex<Option<String>>,
     cursor: OnceLock<Weak<Cursor>>,
+    /// Of a browser with a window.
+    clipboard: OnceLock<Clipboard>,
 }
 
 impl Inner {
@@ -363,6 +366,7 @@ impl CdpClient {
             tasks: Mutex::new(Vec::new()),
             exit_note: Mutex::new(None),
             cursor: OnceLock::new(),
+            clipboard: OnceLock::new(),
         });
         let reader_task = tokio::spawn(read_loop(reader, Arc::downgrade(&inner)));
         let writer_task = tokio::spawn(write_loop(writer, out_rx, Arc::downgrade(&inner)));
@@ -405,7 +409,16 @@ impl CdpClient {
             Some(c) => c.before(method, &params, session_id).await,
             None => None,
         };
-        self.begin(method, params, session_id)?.answer(method, timeout).await
+        let clipboard = self.inner.clipboard.get();
+        let pressed = match clipboard {
+            Some(c) => c.before(self, method, &params, session_id, timeout).await?,
+            None => None,
+        };
+        let done = self.begin(method, params, session_id)?.answer(method, timeout).await;
+        if let (Some(clipboard), Some(pressed)) = (clipboard, pressed) {
+            clipboard.after(self, pressed, session_id).await;
+        }
+        done
     }
 
     /// Write a command now; its answer is awaited apart. Commands reach a
@@ -446,6 +459,11 @@ impl CdpClient {
     /// The cursor drawn in this browser's window, if there is one.
     pub(crate) fn cursor(&self) -> Option<Arc<Cursor>> {
         self.inner.cursor.get()?.upgrade()
+    }
+
+    /// From here on what is copied and pasted by key stays in this browser.
+    pub(crate) fn own_clipboard(&self) {
+        let _ = self.inner.clipboard.set(Clipboard::default());
     }
 
     pub(crate) fn set_cursor(&self, cursor: &Arc<Cursor>) {

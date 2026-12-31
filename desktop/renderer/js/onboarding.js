@@ -83,7 +83,7 @@ export function openOnboarding() {
         h('p.first-lead', 'Give it a task. It reads, writes, runs and checks things for you, with the model you choose.'),
         connected ? h('p.first-connected', icon('circle-check', 16), h('span', `Already connected to ${shownModel(saved.model) || 'a model'} at ${hostOf(saved.baseUrl)}`)) : null,
         h('div.first-start', start, later()),
-        h('p.first-small', 'Chats are kept on this computer. Messages go to the model server you connect.'),
+        h('p.first-small', 'Chats are kept on this computer. What you write goes to the model you connect.'),
       ]];
     },
 
@@ -114,7 +114,7 @@ export function openOnboarding() {
       draw(form.view());
       const first = form.el.querySelector('.preset');
       if (first) first.dataset.firstFocus = '';
-      return [[heading('Connect a model', 'Meccha needs a model to think with. Pick a program that runs one on this computer, or a service you have a key for.'), form.el], [skip, stop, go]];
+      return [[heading('Connect a model', 'A model is what reads, thinks and writes for Meccha. Choose where it runs.'), form.el], [skip, stop, go]];
     },
 
     folder() {

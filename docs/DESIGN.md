@@ -4112,6 +4112,34 @@ too, so `/browser private` (this session) or `"keep_logins": false` under
 `/browser forget` deletes everything kept. Chrome is asked to end and given
 two seconds before it is killed, because it writes the last logins then.
 
+**What a page asks is the agent's to answer.** A confirm, a prompt and the
+question before unsaved work is left stay open until `resolve_dialog`; the
+action that brought one up ends there, and OK is judged by the words of the
+question like a button by its own. A batch ends where the page did what its
+steps cannot have reckoned with (`input/ground.rs`). Cookie banners too are
+the agent's; `"cookie_banners": true` under `browser`
+(`MECCHA_BROWSER_COOKIE_BANNERS=1`) has an extension answer cookie banners by
+itself, which accepts where that is the quickest way past one.
+
+**Beside the person.** A browser with a window opens behind their windows and
+stays there (`crates/browser/src/beside`). `Page.bringToFront` and
+`Target.activateTarget` take the keyboard, and so does a mouse press or a
+dialog in the tab a window shows, though in no other. So the window shows a tab
+that rests, and the work goes on in the tabs behind it. Their pages are told
+that they have the focus. Chrome draws one frame a second of what is in no
+picture, so each has a small live picture that is never sent: with it they run
+and are photographed at full speed. `show_window` is the one action that brings
+the window to the front. A tab the person is in is left alone, and looked at
+again before it is taken up. A link to a new tab opens it behind
+(`beside/links.js`); a window a page's script opens (`window.open`) Chrome still
+puts in front. Tabs with logins of their own (`new_place`) rest in the same way,
+but the extension does not see them, so links there open as Chrome opens them
+and nobody notices the person in one.
+Copy, cut and paste by key use a clipboard of the browser's own there
+(`beside/clipboard.rs`), and pages may neither read nor write the system's nor
+show notifications; without a window Chrome has its own clipboard. A "Copy"
+button that uses the old `execCommand` still reaches the system's.
+
 **The browser.** Its capabilities (logins, profiles, origins) are
 unchanged, and in the user's own bypass mode nothing about it prompts.
 What a `Browser` call returns taints the session like a fetched page
@@ -4584,11 +4612,16 @@ command to run; never ask for secrets in chat.
   lines), `socket` (`tcp://host:port`, `unix:/path`; link-local and cloud
   metadata addresses refused) or `task_id` (a background Bash task's new
   output, ending with the task).
-- Lines pass `filter` (regex), are batched for `coalesce_ms` (default 500)
-  and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
+- Lines pass `filter` (regex), are gathered until a burst is over (20 ms
+  without a new one, 500 ms at most; or for `coalesce_ms`) and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
   the agent's next model call, the way `<agent-report>` messages are. The
   last one carries `ended="until matched"` (or the timeout, `max_events`,
-  the source closing).
+  the source closing). What a source says before the agent has read the last
+  of it joins that event, and `seen="2.4s ago"` tells how old the newest line
+  is where it waited.
+- `cut_in`: the agent wants to know at once. Such an event ends a thought
+  that was begun without it (never a text or a call that is being written),
+  and the wait for a running command; the next reply is thought to its end.
 - `until` ends the watch at its first match, and keeps the agent's turn
   open until then (or `timeout_ms`, default 5 min, max 30): "start the dev
   server and tell me when it listens" takes one tool call and no polling.
@@ -4683,19 +4716,49 @@ command to run; never ask for secrets in chat.
   none passes, every worktree is kept and each attempt's check output is
   shown.
 
-### Computer (`src/tools/computer.rs`)
+### Computer (`src/tools/computer.rs`, `crates/desk`)
 
-- Desktop control, wherever there is one: `screenshot`, `click`, `move`, `drag`, `scroll`,
-  `type`, `key`, `cursor`. Screenshots are scaled to at most 1568 px on the
-  longest side; coordinates are the screenshot's pixels and are scaled back.
-  Actions return a fresh screenshot unless `screenshot_after=false`.
-- Backends: X11 by speaking the protocol over the display socket (GetImage,
-  XTEST, the Xauthority cookie; no tools needed); Wayland via `grim`,
-  `ydotool`, `wtype`; Windows and WSL via PowerShell (System.Drawing,
-  user32, SendKeys; WSL picks the Windows desktop); macOS via
-  `screencapture` and `cliclick`. A missing helper is named in the error.
-- Screenshots and the cursor position only read; every input action needs
-  approval.
+- Desktop control, wherever there is a desktop. `state` and `find` read windows and controls as
+  short lines with an `[index]`; `click`, `double`, `right`, `hover`,
+  `drag`, `scroll`, `type`, `set`, `key`, `hold`, `open`, `window`,
+  `clipboard` act by index, by words or by a point of the latest picture;
+  `wait` and `batch` join them. `screenshot` shows the screen, a window or
+  a region in full detail. Pictures are at most 1568 px long; points are
+  scaled back and follow a window that has moved.
+- `crates/desk`: the trait `Desk` has few plain primitives, one backend per
+  system; everything clever is in `hands.rs` and the same everywhere: a
+  control is found again when it moved, does its work through its own
+  pattern where it has one and by mouse otherwise, and each act ends with
+  what changed. One thread per desktop (`worker.rs`).
+- Backends: Windows by Win32 and UI Automation; WSL through one lasting
+  helper (`meccha.exe --desk-helper wsl`, else one PowerShell with
+  `helper.ps1`), newline-separated JSON both ways; macOS by CoreGraphics
+  and the Accessibility API; X11 by its protocol; Wayland by `grim`,
+  `ydotool`, `wtype`; on both of these the controls come over AT-SPI.
+- Looking only reads. Acting asks, per program: `placed` names the programs
+  a call acts in, a grant is `Computer(Notepad)`, and at each step the
+  program really acted in is checked again. Text for a terminal is judged as
+  a command too.
+- Password fields, password managers, the system's security questions,
+  Meccha's own windows and its terminal are never acted on.
+- Meccha works beside the person. An act is done the first way that shows an
+  effect: by the control itself; by input handed to that window alone, also
+  where it is covered (posted messages, a second pointer on X11, events for
+  one process on macOS); last, and only with the person's yes, by their own
+  mouse and keyboard in a pause of theirs, after which pointer, focus and
+  order of the windows are put back. A window they are working in is left
+  alone until they leave it. Its own pointer is a small window that is in no
+  picture; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
+  stops it from anywhere. Held keys are always let go.
+- Steps written ahead go on only while the screen is as the model knows it:
+  a window that came up unseen ends them.
+- `play` is an order the model gives its hands about what it has just seen,
+  never a player of its own: it names its things, keys and place, runs a few
+  lines of script in QuickJS for every new picture (`order.rs`, no files, no
+  network), and ends when a thing is gone, another screen comes up, its acts
+  have no effect or the model has not looked for a few seconds. `watch` shows
+  a stretch of time as one sheet of pictures.
+- What the screen says marks the session as a web page does.
 
 ### ContextStatus and Handoff (`src/tools/context_tools.rs`)
 

@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><title>Beside</title>
+<style>
+  body { margin: 0; font: 16px sans-serif }
+  #over, #press, #field, #box { position: absolute; left: 40px; width: 200px; height: 40px; box-sizing: border-box }
+  #over { top: 20px; background: #ddd } #over:hover { background: rgb(1, 2, 3) }
+  #press { top: 80px } #field { top: 140px } #box { top: 200px; width: 60px; background: #36c }
+</style>
+<div id="over">over</div><button id="press">Press</button><input id="field"><div id="box"></div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const seen = { frames: 0, ticks: 0, clicks: 0, hidden: 0, blurred: 0 };
+  (function draw() { seen.frames++; requestAnimationFrame(draw); })();
+  setInterval(() => seen.ticks++, 10);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) seen.hidden++; });
+  addEventListener('blur', () => seen.blurred++);
+  $('press').onclick = () => seen.clicks++;
+  let held = false;
+  $('box').onpointerdown = () => { held = true; };
+  onpointermove = (e) => { if (held) $('box').style.left = (e.clientX - 20) + 'px'; };
+  onpointerup = () => { held = false; };
+</script>

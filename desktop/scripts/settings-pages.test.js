@@ -128,7 +128,7 @@ test('the check-up says first what is wrong, and where to put it right', async (
   const well = { server: { ok: true, address: 'https://models.example.com', models: 2 }, model: { name: 'sonata', listed: true }, chat: { ok: null }, tools: { ok: null }, connectors: { servers: [], count: 0 }, counts: { skills: 1, helpers: 2, instructions: 0 }, warnings: [] };
   assert.ok(checkRows(well).every((r) => r.ok));
   const rows = checkRows({ ...well, server: { ok: false, address: 'http://127.0.0.1:9', error: 'Connection refused (os error 10061)' }, connectors: { servers: [{ name: 'design', error: 'gone' }], count: 1 }, warnings: ['Restricted folder: its hooks are ignored'] });
-  assert.deepEqual(rows.filter((r) => r.ok === false).map((r) => r.actions[0].label), ['Open Model', 'Connectors', 'Security']);
+  assert.deepEqual(rows.filter((r) => r.ok === false).map((r) => r.actions[0].label), ['Open Model', 'Open Connectors', 'Open Security']);
   assert.ok(rows.findIndex((r) => r.ok !== false) === 3);
 });
 
