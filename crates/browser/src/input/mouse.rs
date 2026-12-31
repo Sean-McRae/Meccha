@@ -295,55 +295,97 @@ pub async fn mouse_drag(
     let (ex, ey, _) = reach(ctx, &cdp, &sid, to, end.cx, end.cy, 0, mods).await?;
     move_to(ctx, &cdp, &sid, sx, sy, 0, straight, mods).await?;
     let (sx, sy, ear) = reach(ctx, &cdp, &sid, from, sx, sy, 0, mods).await?;
-    mouse_event(
-        &cdp,
-        &sid,
-        json!({"type": "mousePressed", "x": sx.to_json(), "y": sy.to_json(), "button": "left", "buttons": 1, "clickCount": 1, "modifiers": mods}),
-    )
-    .await?;
-    if straight {
-        for i in 1..=steps.max(2) {
-            let px = lerp(sx, ex, i, steps)?;
-            let py = lerp(sy, ey, i, steps)?;
-            mouse_event(
-                &cdp,
-                &sid,
-                json!({"type": "mouseMoved", "x": px.to_json(), "y": py.to_json(), "buttons": 1, "modifiers": mods}),
-            )
-            .await?;
+    let mut hold = Hold::arm(&cdp, &sid, mods).await?;
+    let body = async {
+        mouse_event(
+            &cdp,
+            &sid,
+            json!({"type": "mousePressed", "x": sx.to_json(), "y": sy.to_json(), "button": "left", "buttons": 1, "clickCount": 1, "modifiers": mods}),
+        )
+        .await?;
+        if straight {
+            for i in 1..=steps.max(2) {
+                hold.to(lerp(sx, ex, i, steps)?.to_json(), lerp(sy, ey, i, steps)?.to_json()).await?;
+            }
+        } else {
+            let mut dispatched = false;
+            for (px, py) in wind_mouse_path(sx.f(), sy.f(), ex.f(), ey.f()) {
+                hold.to(json!(px), json!(py)).await?;
+                let delay = tick_delay();
+                sleep_s(delay).await;
+                report_stealth_delay(delay);
+                dispatched = true;
+            }
+            if !dispatched {
+                hold.to(ex.to_json(), ey.to_json()).await?;
+            }
+            set_mouse_pos(ctx, ex, ey);
         }
-    } else {
-        let mut dispatched = false;
-        for (px, py) in wind_mouse_path(sx.f(), sy.f(), ex.f(), ey.f()) {
-            mouse_event(
-                &cdp,
-                &sid,
-                json!({"type": "mouseMoved", "x": px, "y": py, "buttons": 1, "modifiers": mods}),
-            )
-            .await?;
-            let delay = tick_delay();
-            sleep_s(delay).await;
-            report_stealth_delay(delay);
-            dispatched = true;
-        }
-        if !dispatched {
-            mouse_event(
-                &cdp,
-                &sid,
-                json!({"type": "mouseMoved", "x": ex.to_json(), "y": ey.to_json(), "buttons": 1, "modifiers": mods}),
-            )
-            .await?;
-        }
-        set_mouse_pos(ctx, ex, ey);
+        hold.release(ex.to_json(), ey.to_json()).await
     }
-    mouse_event(
-        &cdp,
-        &sid,
-        json!({"type": "mouseReleased", "x": ex.to_json(), "y": ey.to_json(), "button": "left", "buttons": 0, "clickCount": 1, "modifiers": mods}),
-    )
-    .await?;
+    .await;
+    hold.disarm().await?;
+    body?;
     pressed(&ear, sx, sy).await?;
-    Ok(ActionResult::content(format!("dragged ({sx},{sy})->({ex},{ey})")))
+    let took = if hold.data.is_some() { "; the page took it as its own drag and drop" } else { "" };
+    Ok(ActionResult::content(format!("dragged ({sx},{sy})->({ex},{ey}){took}")))
+}
+
+/// A button held down while the pointer moves. What the page lets be dragged
+/// (a `draggable` card, a link, a picture) the browser drags itself: it sends
+/// no more mouse events then, and with a window the system would take the
+/// drag over. So the drag is caught where it starts and carried to its end.
+struct Hold<'a> {
+    cdp: &'a super::super::cdp::CdpClient,
+    sid: &'a str,
+    mods: i64,
+    events: super::super::cdp::EventStream,
+    /// What the page put into its drag, once it has started one.
+    data: Option<Value>,
+}
+
+impl<'a> Hold<'a> {
+    async fn arm(cdp: &'a super::super::cdp::CdpClient, sid: &'a str, mods: i64) -> Result<Hold<'a>, ActionError> {
+        let events = cdp.subscribe(super::super::cdp::EventFilter::method("Input.dragIntercepted").session(sid.to_string()));
+        send(cdp, "Input.setInterceptDrags", json!({"enabled": true}), Some(sid)).await?;
+        Ok(Hold { cdp, sid, mods, events, data: None })
+    }
+
+    async fn disarm(&self) -> Result<(), ActionError> {
+        send(self.cdp, "Input.setInterceptDrags", json!({"enabled": false}), Some(self.sid)).await.map(|_| ())
+    }
+
+    async fn drag(&self, kind: &str, x: &Value, y: &Value) -> Result<(), ActionError> {
+        let event = json!({"type": kind, "x": x, "y": y, "data": self.data, "modifiers": self.mods});
+        send(self.cdp, "Input.dispatchDragEvent", event, Some(self.sid)).await.map(|_| ())
+    }
+
+    async fn to(&mut self, x: Value, y: Value) -> Result<(), ActionError> {
+        if self.data.is_some() {
+            return self.drag("dragOver", &x, &y).await;
+        }
+        mouse_event(self.cdp, self.sid, json!({"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1, "modifiers": self.mods})).await?;
+        self.data = self.events.try_recv().and_then(|e| e.params.get("data").cloned());
+        if self.data.is_some() {
+            self.drag("dragEnter", &x, &y).await?;
+        }
+        Ok(())
+    }
+
+    async fn release(&mut self, x: Value, y: Value) -> Result<(), ActionError> {
+        if self.data.is_none() {
+            // One that started with the last move.
+            self.data = self.events.wait_for(Duration::from_millis(30), |_| true).await.ok().flatten().and_then(|e| e.params.get("data").cloned());
+            if self.data.is_some() {
+                self.drag("dragEnter", &x, &y).await?;
+            }
+        }
+        if self.data.is_some() {
+            self.drag("dragOver", &x, &y).await?;
+            self.drag("drop", &x, &y).await?;
+        }
+        mouse_event(self.cdp, self.sid, json!({"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1, "modifiers": self.mods})).await
+    }
 }
 
 /// What the page put into its drag (`dataTransfer.setData` and the rest),
@@ -421,6 +463,11 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
         for i in 1..=steps {
             let px = lerp(sx, ex, i, steps)?;
             let py = lerp(sy, ey, i, steps)?;
+            // What follows the mouse is moved by the mouse.
+            if !own {
+                let held = json!({"type": "mouseMoved", "x": px.to_json(), "y": py.to_json(), "button": "left", "buttons": 1, "modifiers": 0});
+                mouse_event(&cdp, &sid, held).await?;
+            }
             send(
                 &cdp,
                 "Input.dispatchDragEvent",

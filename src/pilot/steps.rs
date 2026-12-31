@@ -4,13 +4,13 @@
 
 use super::aim::{as_index, Picked, Want};
 use super::page::{cap, Change, Line};
-use super::watch::Watch;
+use super::watch::{change_within, Watch};
 use super::{on, Drive, Outcome};
 use crate::browser::input::WINDMOUSE_ACTIONS;
 use crate::browser::traits::IndexSource;
 use crate::tools::browser::{parse_call, Call};
 use serde_json::{json, Map, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Steps that change the page as a whole: the next one waits for it.
 const PAGE_STEPS: &[&str] = &[
@@ -49,6 +49,12 @@ const SCROLL_JS: &str = r#"(down) => {
   const fixed = [document.documentElement, document.body].some((e) => e && /hidden|clip/.test(getComputedStyle(e).overflowY));
   return { sum: sum + Math.round(scrollY), page: room(root) && !fixed, area, url: location.href };
 }"#;
+
+const NOTHING_SCROLLED: &str = "Nothing scrolled";
+/// Seconds `scroll {until}` goes on for in one call.
+const LOOK_FOR: f64 = 30.0;
+/// How long the end of a page is given to grow.
+const MORE_COMES: Duration = Duration::from_millis(1500);
 
 fn call(action: &str, params: Value) -> Call {
     Call { action: action.into(), params: params.as_object().cloned().unwrap_or_default(), timeout: None }
@@ -259,6 +265,76 @@ impl Drive<'_> {
     /// has nowhere to go and an area on it has, that area moves, as a wheel
     /// over it would; when nothing moves, that is what is said.
     pub(super) async fn scroll(&self, c: &Call) -> Outcome {
+        match c.params.get("until").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+            Some(text) => self.scroll_until(text, c).await,
+            None => self.scroll_once(c).await,
+        }
+    }
+
+    /// Scroll on until `text` is there, through what the page loads or draws
+    /// only when it is reached.
+    async fn scroll_until(&self, text: &str, c: &Call) -> Outcome {
+        let page = match self.focused().await {
+            Ok(p) => p,
+            Err(e) => return Outcome::failed(e),
+        };
+        let mut watch = Watch::open(self.state, &self.inst, &page).brief();
+        let mut c = c.clone();
+        c.params.shift_remove("until");
+        // Less than a whole view: a row on the edge is seen whole.
+        c.params.entry("pages").or_insert(json!(0.9));
+        let way = if c.params.get("down").is_none_or(on) { "down" } else { "up" };
+        let time = c.timeout.as_ref().and_then(Value::as_f64).filter(|s| *s > 0.0).unwrap_or(LOOK_FOR);
+        let (t0, mut steps, mut end) = (Instant::now(), 0, None);
+        loop {
+            if self.on_page(text).await {
+                let to = call("find_text", json!({"text": text}));
+                let mut o = self.find_text(&to).await;
+                if !o.ok {
+                    o = Outcome::done(format!("\"{text}\" is there"));
+                }
+                if let (true, Some(Value::String(said))) = (steps > 0, o.body.get_mut("extracted_content")) {
+                    said.push_str(&format!(", after scrolling {way} {steps} times"));
+                }
+                return o;
+            }
+            if watch.blocked(self.state) || watch.went {
+                return Outcome::failed(format!("stopped after scrolling {way} {steps} times: {}", if watch.went { "the page changed to another" } else { "a dialog opened" }));
+            }
+            if t0.elapsed().as_secs_f64() > time {
+                return Outcome::failed(format!("\"{text}\" did not come up in {steps} steps {way} ({time} s), and there is more: the same call goes on from here"));
+            }
+            let o = self.scroll_once(&c).await;
+            if !o.ok {
+                return o;
+            }
+            // More may be on its way, from the network or a timer of the page.
+            watch.settle(self.state).await;
+            if o.text().starts_with(NOTHING_SCROLLED) {
+                let since: Instant = *end.get_or_insert_with(Instant::now);
+                let left = MORE_COMES.saturating_sub(since.elapsed());
+                if left.is_zero() || !change_within(&page, left).await.unwrap_or(true) {
+                    return Outcome::failed(format!("\"{text}\" did not come up: this is the end, after scrolling {way} {steps} times"));
+                }
+                continue;
+            }
+            (steps, end) = (steps + 1, None);
+        }
+    }
+
+    /// Of something that was not found: how to look further, where the page
+    /// goes on.
+    pub(super) async fn more_below(&self, what: &str) -> String {
+        let Ok(page) = self.focused().await else { return String::new() };
+        let at = page.evaluate(&format!("({SCROLL_JS})(true)")).await.unwrap_or(Value::Null);
+        if at["page"] != json!(true) && !at["area"].is_object() {
+            return String::new();
+        }
+        format!("\nMore may load further down: scroll{} goes on until it is there", json!({"until": what}))
+    }
+
+    /// One scroll of the page, or of what scrolls in it.
+    async fn scroll_once(&self, c: &Call) -> Outcome {
         let down = c.params.get("down").is_none_or(on);
         let index = c.params.get("index").and_then(super::aim::as_index).filter(|i| *i > 0);
         // What scrolls inside another site's frame cannot be seen from here.
@@ -295,7 +371,7 @@ impl Drive<'_> {
             }
         }
         let way = if down { "down" } else { "up" };
-        o.body.insert("extracted_content".into(), json!(format!("Nothing scrolled: there is no further {way} to go")));
+        o.body.insert("extracted_content".into(), json!(format!("{NOTHING_SCROLLED}: there is no further {way} to go")));
         o.body.shift_remove("long_term_memory");
         o
     }

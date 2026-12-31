@@ -64,7 +64,7 @@ pub const BROWSER_ACTIONS: &[(&str, &str)] = &[
     ("switch", "tab_id"),
     ("close", "tab_id"),
     ("wait", "seconds,for,gone,still"),
-    ("scroll", "down,pages"),
+    ("scroll", "down,pages,until"),
     ("screenshot", "file_name"),
     ("save_as_pdf", ""),
     ("done", "text,success"),
@@ -1086,6 +1086,7 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
         // `keys` may be several: that is send_keys' to press.
         "key_press" if params.contains_key("keys") && !params.contains_key("key") => return "send_keys".into(),
         "input" => rename(params, "value", "text"),
+        "scroll" => rename(params, "text", "until"),
         "select_dropdown" => {
             rename(params, "option", "text");
             rename(params, "value", "text");

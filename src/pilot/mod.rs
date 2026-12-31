@@ -51,6 +51,27 @@ use watch::Watch;
 const TAKES_KEYS_JS: &str = "typeof getEventListeners === 'function' && [window, document, document.documentElement, document.body]\
     .some(t => t && ['keydown', 'keyup', 'keypress'].some(k => (getEventListeners(t)[k] || []).length > 0))";
 
+/// What the browser itself has against a form: it tells it in a bubble that is
+/// no part of the page. (`:user-invalid`: only what was filled in or sent.)
+const REFUSED_JS: &str = r#"(() => {
+  const out = [];
+  const visit = (r) => {
+    for (const e of r.querySelectorAll(':user-invalid')) {
+      if (!e.validationMessage) continue;
+      const label = [...(e.labels || [])].map((l) => [...l.childNodes].filter((n) => !n.contains(e)).map((n) => n.textContent).join(' ')).join(' ');
+      const name = (e.getAttribute('aria-label') || label || e.placeholder || e.name || e.id || e.type || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+      const line = `"${name}": ${e.validationMessage.slice(0, 200)}`;
+      if (!out.includes(line)) out.push(line);
+    }
+    for (const e of r.querySelectorAll('*')) {
+      if (e.shadowRoot) visit(e.shadowRoot);
+      if (e.tagName === 'IFRAME') try { if (e.contentDocument) visit(e.contentDocument) } catch {}
+    }
+  };
+  visit(document);
+  return out.slice(0, 20);
+})()"#;
+
 /// Characters of a whole page (`state`) and of a page an action opened.
 const STATE_BUDGET: usize = 22_000;
 const PAGE_BUDGET: usize = 8_000;
@@ -296,8 +317,17 @@ impl Drive<'_> {
             }
         }
         let listens = json!({"expression": TAKES_KEYS_JS, "includeCommandLineAPI": true, "returnByValue": true});
-        let (tree, metrics, keys, tabs) =
-            tokio::join!(page.frame_tree(), page.send("Page.getLayoutMetrics", Value::Null), page.send("Runtime.evaluate", listens), self.inst.refresh_targets());
+        let (tree, metrics, keys, tabs, refused) = tokio::join!(
+            page.frame_tree(),
+            page.send("Page.getLayoutMetrics", Value::Null),
+            page.send("Runtime.evaluate", listens),
+            self.inst.refresh_targets(),
+            page.evaluate(REFUSED_JS)
+        );
+        if let Ok(Value::Array(said)) = refused {
+            let said = said.iter().filter_map(Value::as_str).map(|s| Line { text: format!("not accepted: {s}"), ..Line::default() });
+            v.lines.splice(0..0, said);
+        }
         // Chrome does not always say when a page got its title.
         if let Some(t) = tabs.unwrap_or_default().into_iter().find(|t| t.target_id == page.target_id() && t.url == v.url && t.url != "about:blank" && !t.title.is_empty()) {
             v.title = t.title;

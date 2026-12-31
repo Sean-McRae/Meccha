@@ -365,7 +365,7 @@ impl Drive<'_> {
                 return Err(format!("{} elements match \"{q}\"; nothing done. Use one's index, or add a word from beside it:\n{}", hits.len(), list.join("\n")));
             }
             if t0.elapsed() >= APPEAR {
-                return Err(self.nothing(q, &view, want));
+                return Err(format!("{}{}", self.nothing(q, &view, want), self.more_below(q).await));
             }
             let page = self.focused().await?;
             if super::watch::change_within(&page, Duration::from_millis(400)).await.is_none() {
@@ -571,7 +571,7 @@ impl Drive<'_> {
         }
         crate::browser::net::report_provenance(self.state, "GET /state", vec![crate::browser::net::focused_url(&self.inst)]);
         if lines.is_empty() {
-            return self.reply(Outcome::failed(format!("\"{q}\" is not on the page, on screen or off")), String::new());
+            return self.reply(Outcome::failed(format!("\"{q}\" is not on the page, on screen or off{}", self.more_below(&q).await)), String::new());
         }
         let more = if total > lines.len() { format!("\n… {} more (a longer query narrows it)", total - lines.len()) } else { String::new() };
         crate::tools::browser::Reply { output: format!("{}\n{}{more}", json!({"ok": true, "matches": total}), lines.join("\n")), ..Default::default() }
@@ -582,7 +582,7 @@ impl Drive<'_> {
         let q = call.params.get("text").and_then(Value::as_str).unwrap_or("").to_string();
         match self.search(&q, 8).await {
             Err(e) => Outcome::failed(e),
-            Ok((0, _)) => Outcome::failed(format!("Text '{q}' is not on the page, on screen or off")),
+            Ok((0, _)) => Outcome::failed(format!("Text '{q}' is not on the page, on screen or off{}", self.more_below(&q).await)),
             Ok((n, hits)) => {
                 // Text as it reads, before a control that is named by it.
                 let Some(h) = hits.iter().find(|h| !h.control).or(hits.first()) else {
