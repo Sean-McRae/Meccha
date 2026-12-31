@@ -1054,8 +1054,13 @@ impl Repl {
 
 /// The project's files for the `@` menu, gathered in the background each
 /// time the prompt opens. Returns what is known now: the new list if it
-/// comes at once, else the last one.
+/// comes at once, else the last one. A home folder is not gone through
+/// before somebody types `@`.
 fn gather_files(cwd: &Path) -> Vec<String> {
+    if crate::config::is_home_or_above(cwd) {
+        files_when_asked(cwd);
+        return Vec::new();
+    }
     static GATHERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static LAST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let known = || LAST.lock().unwrap_or_else(|p| p.into_inner()).clone();

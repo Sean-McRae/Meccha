@@ -49,6 +49,11 @@ jobs:
         with:
           key: pace
       - run: cargo build --locked --release -p meccha
+      - name: What tells which folders are read
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends strace
       - name: Measure
         run: |
           exe=target/release/meccha

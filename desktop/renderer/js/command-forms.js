@@ -118,6 +118,7 @@ export const FORMS = {
   'pause all': reply('halt every mission', 'needs.show#others'),
 
   // Setup
+  tidy: reply('free space disk room old copies for undoing clean up'),
   memory: screen('memory', 'remember lessons notes knowledge'),
   'memory index': screen('memory#loads', 'what loads into a chat'),
   'memory open': screen('memory#registers', 'questions dead ends decisions claims'),
