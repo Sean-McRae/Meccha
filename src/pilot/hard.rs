@@ -392,6 +392,42 @@ r.innerHTML='Request '+i+' <button>Accept</button> <input aria-label=\"Note '+i+
     c.a.stop().await;
 }
 
+/// The same where every answer of the browser comes later than the next
+/// drawing, as on a machine with much to do: made so on purpose, so that it
+/// holds on any machine. Nothing is known any more by its node when the answer
+/// is there, only by what it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answers_that_come_after_the_next_drawing_lose_nothing() {
+    // `BUSY`: ms of each 60 the page itself takes. What it throws away is gone.
+    let page = "<h1>Queue</h1><div id=l></div><script>let did=[];const notes={},l=document.querySelector('#l');const draw=()=>{l.innerHTML='';for(let i=70;i>28;i--){const r=document.createElement('p');\
+r.innerHTML='Request '+i+' <button>Accept</button> <input aria-label=\"Note '+i+'\">';const f=r.querySelector('input');f.value=notes[i]||'';f.oninput=()=>notes[i]=f.value;r.querySelector('button').onclick=()=>did.push(i);l.append(r)}\
+window.waste=new Array(2e5).fill(i=>i);const e=performance.now()+BUSY;while(performance.now()<e);};draw();setInterval(draw,60)</script>";
+    let Some(c) = Counted::on(&[("/calm", &page.replace("BUSY", "0")), ("/busy", &page.replace("BUSY", "40"))]).await else { return };
+    let late = |ms: u64| c.a.hub.state().instance().unwrap().cdp().answer_late(std::time::Duration::from_millis(ms));
+    for (path, ms) in [("/calm", 150), ("/busy", 0), ("/busy", 60)] {
+        c.go(path).await;
+        let kind = format!("{path}, answers {ms} ms late");
+        for (what, row) in [("text", 31), ("press", 30)] {
+            c.a.js("scrollTo(0, 0); return 1").await;
+            let t = Try::new(&c, &kind, what).await;
+            late(ms);
+            let from = std::time::Instant::now();
+            let out = match what {
+                "text" => c.call("input", json!({"target": format!("Note {row}"), "text": "call back"})).await,
+                _ => c.call("click", json!({"target": format!("Accept Request {row}")})).await,
+            };
+            let took = from.elapsed();
+            late(0);
+            let did = done_so_far(&c).await;
+            let came = if what == "text" { noted(&c, row).await == "call back" } else { did == [row] };
+            t.told(took, came, &out).await;
+            assert!(did.is_empty() || did == [30], "another row was pressed: {did:?} {out}");
+            assert!(came && out.contains("\"ok\":true"), "{kind}, {what}: {out}");
+        }
+    }
+    c.a.stop().await;
+}
+
 /// The keyboard goes on by itself from a box that is full, and to an editor
 /// that a key opens; what takes it away gets nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

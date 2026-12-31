@@ -72,7 +72,17 @@ was pressed: "Accept" (Request 40) is there now, not "Accept" (Request 39)". The
 same for every letter of `input` and `fill`: one that would go to another field
 goes nowhere, also where the page moved between the key and its letter. One that
 is drawn anew before the press is followed in the page itself, where exactly one
-has the same kind, words and texts beside it. The keyboard may move on where the
+has the same kind, words and texts beside it. Between finding a thing and acting
+on it lie a good dozen questions to Chrome, and on a busy machine a page may have
+drawn itself anew by each answer, and have thrown away what the last one spoke
+of. So what goes along is what the thing is, not its node (`live` in `aim.rs`,
+`mark`, `here`): finding is one step in the page, and so is what acts, which
+looks it up by that, compares it, brings it into view and writes, all between
+two drawings. How long the answers take no longer matters. A click is the
+mouse's: its place is found in one step, press and release are sent together
+where the page draws itself anew, and the listener compares at the event. Where
+two would fit, nothing is done. `answers_that_come_after_the_next_drawing_lose_nothing`
+makes every answer late on purpose. The keyboard may move on where the
 typing itself led it: from a box that is full, into an editor a key opened. Where
 the call named the element, it is looked for again for 2.5 s, since nothing was
 done, and a text that was interrupted goes into a plain field in one turn of the

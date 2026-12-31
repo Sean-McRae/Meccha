@@ -218,6 +218,8 @@ struct Inner {
     acts: OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Looks at what is pressed before it is.
     gates: Arc<Gates>,
+    /// Milliseconds every answer comes later, for tests of a slow machine.
+    late: AtomicU64,
 }
 
 impl Inner {
@@ -357,7 +359,12 @@ pub(crate) struct Sent {
 
 impl Sent {
     pub(crate) async fn answer(self, method: &str, timeout: Duration) -> Result<Value, CdpError> {
-        match tokio::time::timeout(timeout, self.rx).await {
+        let answered = tokio::time::timeout(timeout, self.rx).await;
+        let late = self.guard.inner.late.load(Ordering::Relaxed);
+        if late > 0 {
+            tokio::time::sleep(Duration::from_millis(late)).await;
+        }
+        match answered {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CdpError::Closed(CdpClient { inner: self.guard.inner.clone() }.closed_text())),
             Err(_) => Err(CdpError::Timeout {
@@ -400,6 +407,7 @@ impl CdpClient {
             cursor: OnceLock::new(),
             acts: OnceLock::new(),
             gates: Arc::default(),
+            late: AtomicU64::new(0),
         });
         let reader_task = tokio::spawn(read_loop(reader, Arc::downgrade(&inner)));
         let writer_task = tokio::spawn(write_loop(writer, out_rx, Arc::downgrade(&inner)));
@@ -526,6 +534,13 @@ impl CdpClient {
     /// Called from here on before each input that is sent.
     pub(crate) fn on_input(&self, acts: impl Fn() + Send + Sync + 'static) {
         let _ = self.inner.acts.set(Box::new(acts));
+    }
+
+    /// Every answer from here on comes this much later. For tests: a machine
+    /// that is busy, without having to make it so.
+    #[doc(hidden)]
+    pub fn answer_late(&self, by: Duration) {
+        self.inner.late.store(by.as_millis() as u64, Ordering::Relaxed);
     }
 
     pub(crate) fn gates(&self) -> Arc<Gates> {
