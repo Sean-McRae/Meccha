@@ -11,6 +11,12 @@ use std::time::{Duration, Instant};
 /// Per request: a slow or absent endpoint must not hold up the first prompt.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(4000);
 
+/// A server that was too busy for that is asked again while the session goes
+/// on, with so much time, and so long after it.
+const LATER: [Duration; 5] = [Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(240), Duration::from_secs(480)];
+
+const TOO_LATE: &str = "no answer in time";
+
 /// The server's root (`http://host:port`) without `/v1` or an endpoint.
 pub fn server_root(base_url: &str) -> String {
     let mut base = base_url.trim_end_matches('/').to_string();
@@ -25,6 +31,9 @@ pub fn server_root(base_url: &str) -> String {
 impl ProviderClient {
     /// The error as text; one that means no connection is remembered.
     fn not_there(&self, err: &reqwest::Error) -> String {
+        if err.is_timeout() && !err.is_connect() {
+            return TOO_LATE.to_string();
+        }
         let text = super::network_error_text(err);
         if err.is_connect() {
             self.reach.unreachable(&self.config.model, &super::ProviderError::Connect(text.clone()));
@@ -32,23 +41,23 @@ impl ProviderClient {
         text
     }
 
-    async fn probe_get(&self, url: &str) -> Result<Value, String> {
+    async fn probe_get(&self, url: &str, most: Duration) -> Result<Value, String> {
         let headers = self.headers().map_err(|e| e.to_string())?;
-        let response = self.client.get(url).headers(headers).timeout(PROBE_TIMEOUT).send().await.map_err(|e| self.not_there(&e))?;
+        let response = self.client.get(url).headers(headers).timeout(most).send().await.map_err(|e| self.not_there(&e))?;
         let status = response.status();
-        let text = response.text().await.map_err(|e| e.to_string())?;
+        let text = response.text().await.map_err(|e| self.not_there(&e))?;
         if !status.is_success() {
             return Err(format!("HTTP {}", status.as_u16()));
         }
         serde_json::from_str(&text).map_err(|_| "not JSON".to_string())
     }
 
-    async fn probe_post(&self, url: &str, body: &Value) -> Result<Value, String> {
+    async fn probe_post(&self, url: &str, body: &Value, most: Duration) -> Result<Value, String> {
         let headers = self.headers().map_err(|e| e.to_string())?;
         let response =
-            self.client.post(url).headers(headers).json(body).timeout(PROBE_TIMEOUT).send().await.map_err(|e| self.not_there(&e))?;
+            self.client.post(url).headers(headers).json(body).timeout(most).send().await.map_err(|e| self.not_there(&e))?;
         let status = response.status();
-        let text = response.text().await.map_err(|e| e.to_string())?;
+        let text = response.text().await.map_err(|e| self.not_there(&e))?;
         if !status.is_success() {
             return Err(format!("HTTP {}", status.as_u16()));
         }
@@ -56,12 +65,12 @@ impl ProviderClient {
     }
 
     /// The extra endpoints of `steps`, at the same time.
-    async fn probe_all(&self, root: &str, model: &str, steps: &[String]) -> Vec<(String, Result<Value, String>)> {
+    async fn probe_all(&self, root: &str, model: &str, steps: &[String], most: Duration) -> Vec<(String, Result<Value, String>)> {
         futures_util::future::join_all(steps.iter().map(|step| async move {
             let answer = match step.as_str() {
-                "props" => self.probe_get(&format!("{root}/props")).await,
-                "ollama_show" => self.probe_post(&format!("{root}/api/show"), &json!({"model": model})).await,
-                "ollama_ps" => self.probe_get(&format!("{root}/api/ps")).await,
+                "props" => self.probe_get(&format!("{root}/props"), most).await,
+                "ollama_show" => self.probe_post(&format!("{root}/api/show"), &json!({"model": model}), most).await,
+                "ollama_ps" => self.probe_get(&format!("{root}/api/ps"), most).await,
                 _ => Ok(Value::Null),
             };
             (step.clone(), answer)
@@ -71,6 +80,11 @@ impl ProviderClient {
 
     /// Ask the server about itself and `model`.
     pub async fn probe_server(&self, model: &str) -> ProbeReport {
+        self.probe_within(model, PROBE_TIMEOUT).await
+    }
+
+    /// With so much time for each question.
+    async fn probe_within(&self, model: &str, most: Duration) -> ProbeReport {
         let started = Instant::now();
         let mut report = ProbeReport {
             base_url: self.config.base_url.trim_end_matches('/').to_string(),
@@ -89,9 +103,12 @@ impl ProviderClient {
         if unnamed && !asked.iter().any(|s| s == "props") {
             asked.push("props".to_string());
         }
-        let health = async { if unnamed { self.probe_get(&format!("{root}/health")).await.ok() } else { None } };
+        let health = async { if unnamed { Some(self.probe_get(&format!("{root}/health"), most).await) } else { None } };
         let endpoint = self.config.models_endpoint();
-        let (list, early, health) = tokio::join!(self.probe_get(&endpoint), self.probe_all(&root, model, &asked), health);
+        let (list, early, health) = tokio::join!(self.probe_get(&endpoint, most), self.probe_all(&root, model, &asked, most), health);
+        let too_late = |answer: &Result<Value, String>| answer.as_ref().is_err_and(|e| e == TOO_LATE);
+        report.late = too_late(&list) || health.as_ref().is_some_and(too_late) || early.iter().any(|(_, answer)| too_late(answer));
+        let health = health.and_then(Result::ok);
         match list {
             Ok(body) => {
                 report.listed = true;
@@ -106,7 +123,8 @@ impl ProviderClient {
             steps.push("props".to_string());
         }
         let missing: Vec<String> = steps.iter().filter(|s| !asked.contains(s)).cloned().collect();
-        let late = self.probe_all(&root, model, &missing).await;
+        let late = self.probe_all(&root, model, &missing, most).await;
+        report.late |= late.iter().any(|(_, answer)| too_late(answer));
         for (step, answer) in early.into_iter().chain(late).filter(|(step, _)| steps.contains(step)) {
             match (step.as_str(), answer) {
                 ("props", Ok(body)) => report.props = mp::parse_props(&body),
@@ -157,8 +175,33 @@ impl ProviderClient {
         let (provider, model) = (self.duplicate(), model.to_string());
         tokio::spawn(async move {
             let fresh = provider.probe_server(&model).await;
-            if fresh.listed {
-                mp::save_cached(&fresh);
+            fresh.remember(&model);
+        });
+    }
+
+    /// A busy server that did not say its window in time is asked until it
+    /// does, so that the session need not go on with a guess.
+    fn ask_until_told(&self, model: &str) {
+        let (provider, model) = (self.duplicate(), model.to_string());
+        tokio::spawn(async move {
+            for (n, most) in LATER.into_iter().enumerate() {
+                let report = provider.probe_within(&model, most).await;
+                if !report.owes_window(&model) {
+                    report.remember(&model);
+                    if !provider.models.asked_again(&model) {
+                        provider.models.state_window(&model, report.served_window(&model));
+                    }
+                    return;
+                }
+                if n + 1 == LATER.len() && report.listed {
+                    // It never answers that one.
+                    mp::save_cached(&report);
+                    return;
+                }
+                tokio::time::sleep(most).await;
+                if provider.models.asked_again(&model) {
+                    return;
+                }
             }
         });
     }
@@ -177,9 +220,13 @@ impl ProviderClient {
                 cached
             }
             None => {
-                let fresh = self.probe_server(model).await;
-                if fresh.listed {
-                    mp::save_cached(&fresh);
+                let mut fresh = self.probe_server(model).await;
+                fresh.remember(model);
+                if fresh.owes_window(model) {
+                    self.ask_until_told(model);
+                    // Until then what it said the last time, not a guess.
+                    let before = mp::load_cached(&self.config.base_url, model, chrono::Utc::now().timestamp());
+                    fresh.server_window = before.and_then(|b| b.served_window(model));
                 }
                 fresh
             }
@@ -201,10 +248,22 @@ impl ProviderClient {
         if self.models.probe_report().is_none() {
             return;
         }
-        let report = self.probe_server(model).await;
+        // A session that has only a guess waits longer: it is about to give
+        // up what it remembers.
+        let most = if self.models.stated_window(model).is_some() { PROBE_TIMEOUT } else { LATER[0] };
+        let report = self.probe_within(model, most).await;
         if report.listed {
-            mp::save_cached(&report);
+            report.remember(model);
             self.models.state_window(model, report.served_window(model));
+        }
+    }
+}
+
+impl ProbeReport {
+    /// Kept for the next sessions, unless its window may still come.
+    fn remember(&self, model: &str) {
+        if self.listed && !self.owes_window(model) {
+            mp::save_cached(self);
         }
     }
 }
@@ -363,6 +422,56 @@ mod tests {
         server.route("/health", json!({"status": "ok", "context": 1048576}));
         client.refresh_window("house-model").await;
         assert_eq!(client.models.window("house-model"), 1_048_576);
+    }
+
+    /// A server with one place that is at work does not answer in time, and
+    /// says its window later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_server_is_asked_again_and_its_window_taken() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let still = busy.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (mut stream, still) = (stream.unwrap(), still.clone());
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
+                    let first = lines.next().unwrap_or_default();
+                    lines.take_while(|line| !line.is_empty()).for_each(drop);
+                    let (code, body) = match first.split(' ').nth(1).unwrap_or("") {
+                        "/v1/models" => (200, r#"{"data": [{"id": "slow-one", "owned_by": "house"}]}"#),
+                        "/health" => (200, r#"{"status": "ok", "context": 262144}"#),
+                        _ => (404, "{}"),
+                    };
+                    if body.contains("context") && still.load(std::sync::atomic::Ordering::SeqCst) {
+                        // Until the one who asked goes away.
+                        let _ = stream.read(&mut [0; 1]);
+                        return;
+                    }
+                    let _ = write!(stream, "HTTP/1.1 {code} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let client = client(&url, Protocol::Openai);
+        let free = async {
+            tokio::time::sleep(PROBE_TIMEOUT - Duration::from_millis(500)).await;
+            busy.store(false, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (report, ()) = tokio::join!(client.start_session("slow-one", true), free);
+        let report = report.expect("probing is on");
+        assert!(report.listed && report.late && report.elapsed_ms < 9_000, "{report:?}");
+        assert!(mp::load_cached(&client.config.base_url, "slow-one", chrono::Utc::now().timestamp()).is_none(), "half an answer is not kept");
+        for _ in 0..200 {
+            if client.models.window("slow-one") == 262_144 {
+                let kept = mp::load_cached(&client.config.base_url, "slow-one", chrono::Utc::now().timestamp());
+                assert_eq!(kept.and_then(|k| k.served_window("slow-one")), Some(262_144));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("still {}", client.models.window("slow-one"));
     }
 
     #[tokio::test]

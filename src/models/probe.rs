@@ -150,6 +150,10 @@ pub struct ProbeReport {
     /// What did not answer, for `doctor --model`.
     pub notes: Vec<String>,
     pub elapsed_ms: u64,
+    /// Something had no answer in the time there was: a busy server, which
+    /// may say more when it is asked again.
+    #[serde(skip)]
+    pub late: bool,
 }
 
 fn as_usize(v: &Value) -> Option<usize> {
@@ -452,6 +456,11 @@ impl ProbeReport {
         }
         ids.dedup();
         ids
+    }
+
+    /// It may be the window that had no answer in time.
+    pub fn owes_window(&self, model: &str) -> bool {
+        self.late && self.served_window(model).is_none()
     }
 
     /// The window the server says it serves `model` with. What was loaded
