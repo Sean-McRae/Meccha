@@ -5510,7 +5510,7 @@ mod tests {
             let (mut h, d) = desk();
             d.0.borrow_mut().takes = Some(Sent::Yes);
             let r = held_after(&mut h, &d, 6, json!({"action": "drag", "target": "Save", "to": "Title"}));
-            assert!(!r.error && r.text.starts_with("Held: the person wrote. I hold button \"Save\"") && r.text.contains("the button still down"), "{}", r.text);
+            assert!(!r.error && r.text.starts_with("Held: the person wrote. I hold [3] button \"Save\"") && r.text.contains("the button still down"), "{}", r.text);
             assert_eq!((ups(&d), d.0.borrow().released), (0, 0), "{:?}", d.0.borrow().handed);
             // One may look at it.
             call(&mut h, json!({"action": "screenshot"}));
@@ -5520,7 +5520,7 @@ mod tests {
         };
         let (mut h, d) = hung();
         let r = call(&mut h, json!({"action": "drag", "do": "go on"}));
-        assert!(!r.error && r.text.contains("Dragged button \"Save\" to"), "{}", r.text);
+        assert!(!r.error && r.text.contains("Dragged [3] button \"Save\" to"), "{}", r.text);
         assert_eq!((ups(&d), last(&d)), (1, Some((60, 50))));
         let r = call(&mut h, json!({"action": "drag", "do": "drop"}));
         assert!(r.error && r.text.contains("o drag is held"), "{}", r.text);
@@ -5528,7 +5528,7 @@ mod tests {
         let (mut h, d) = hung();
         let there = last(&d);
         let r = call(&mut h, json!({"action": "batch", "steps": ["drag drop"]}));
-        assert!(!r.error && r.text.contains("Dropped button \"Save\""), "{}", r.text);
+        assert!(!r.error && r.text.contains("Dropped [3] button \"Save\""), "{}", r.text);
         assert_eq!((ups(&d), last(&d)), (1, there));
 
         // Back to where it began, and nothing is dropped on the way.

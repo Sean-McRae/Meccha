@@ -31,15 +31,17 @@ pub(super) struct Handed {
     clicked: Option<(HWND, i32, i32)>,
     /// Keys held, with the control they went to; Shift, Ctrl and Alt among
     /// them make the program's thread think they are down.
-    keys: Vec<(HWND, u16, bool)>,
+    keys: Vec<(HWND, u16, bool, String)>,
     joined: Option<u32>,
+    /// Where the button went down that was moved since.
+    dragged: Option<(i32, i32)>,
     /// Whether a window has a password field, and when that was looked up.
     secrets: HashMap<u64, (Instant, bool)>,
 }
 
 impl Handed {
     pub(super) fn new() -> Handed {
-        Handed { at: (0, 0), grip: None, buttons: Vec::new(), late: None, clicked: None, keys: Vec::new(), joined: None, secrets: HashMap::new() }
+        Handed { at: (0, 0), grip: None, buttons: Vec::new(), late: None, clicked: None, keys: Vec::new(), joined: None, dragged: None, secrets: HashMap::new() }
     }
 }
 
@@ -284,9 +286,14 @@ impl Windows {
                 post(w, msg, wp, lp)?;
             }
             let (x, y) = self.handed.at;
+            let from = (x, y);
             match step {
                 Step::Move { x, y } => {
                     self.handed.at = (*x, *y);
+                    if self.handed.dragged.is_none() && !self.handed.buttons.is_empty() {
+                        self.handed.dragged = Some(from);
+                        self.owe();
+                    }
                     let w = self.handed.grip.unwrap_or_else(|| aim(top, *x, *y));
                     post(w, WM_MOUSEMOVE, self.mask(), inner(w, *x, *y))?;
                 }
@@ -314,6 +321,9 @@ impl Windows {
                     let w = self.handed.grip.unwrap_or_else(|| aim(top, x, y));
                     if self.handed.buttons.is_empty() {
                         self.handed.grip = None;
+                        if self.handed.dragged.take().is_some() {
+                            self.owe();
+                        }
                     }
                     let msg = match button {
                         Button::Left => WM_LBUTTONUP,
@@ -379,17 +389,20 @@ impl Windows {
         if let Some(general) = general(vk) {
             self.pretend(w, vk, general, true)?;
         }
-        self.handed.keys.push((w, vk, extended));
+        self.handed.keys.push((w, vk, extended, key.to_string()));
+        // Known before it is down.
+        self.owe();
         let (msg, lp) = self.key_message(vk, extended, true);
         post(w, msg, general(vk).unwrap_or(vk) as usize, lp)
     }
 
     fn key_up(&mut self, vk: u16) -> Result<()> {
         let Some(i) = self.handed.keys.iter().position(|k| k.1 == vk) else { return Ok(()) };
-        let (w, vk, extended) = self.handed.keys[i];
+        let (w, vk, extended) = (self.handed.keys[i].0, self.handed.keys[i].1, self.handed.keys[i].2);
         let (msg, lp) = self.key_message(vk, extended, false);
         let done = post(w, msg, general(vk).unwrap_or(vk) as usize, lp);
         self.handed.keys.remove(i);
+        self.owe();
         if let Some(general) = general(vk) {
             // It looks at its keys only when it gets to the messages.
             std::thread::sleep(Duration::from_millis(30));
@@ -437,12 +450,44 @@ impl Windows {
         Ok(())
     }
 
+    /// What is held in one control: which, where the button went down, and
+    /// the steps that did it. A click is over sooner than anybody could step
+    /// in, so a button counts once it is moved.
+    pub(super) fn owes(&self) -> (u64, (i32, i32), Vec<Step>) {
+        let h = &self.handed;
+        let mut all: Vec<Step> = h.keys.iter().map(|k| Step::Press { key: k.3.clone() }).collect();
+        if h.dragged.is_some() {
+            all.extend(h.buttons.iter().map(|b| Step::Down { button: *b, count: 1 }));
+        }
+        let w = h.grip.filter(|_| h.dragged.is_some()).or(h.keys.first().map(|k| k.0));
+        (w.map_or(0, |w| w.0 as usize as u64), h.dragged.unwrap_or_default(), all)
+    }
+
+    /// Take over what another Meccha was holding, so as to let go of it.
+    pub(super) fn takes_over(&mut self, w: HWND, at: (i32, i32), steps: &[Step]) {
+        self.handed.at = at;
+        for s in steps {
+            match s {
+                Step::Let { key } => {
+                    if let Some((vk, extended)) = self.code(key) {
+                        self.handed.keys.push((w, vk, extended, key.clone()));
+                    }
+                }
+                Step::Up { button, .. } => {
+                    self.handed.grip = Some(w);
+                    self.handed.buttons.push(*button);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Let go of all that is held in the window worked in.
     pub(super) fn let_go(&mut self) {
         if let Some((w, msg, wp, lp)) = self.handed.late.take() {
             let _ = post(w, msg, wp, lp);
         }
-        for (_, vk, _) in self.handed.keys.clone().into_iter().rev() {
+        for (_, vk, ..) in self.handed.keys.clone().into_iter().rev() {
             let _ = self.key_up(vk);
         }
         self.handed.keys.clear();
@@ -456,6 +501,9 @@ impl Windows {
                 };
                 let _ = post(w, msg, 0, inner(w, x, y));
             }
+        }
+        if self.handed.dragged.take().is_some() {
+            self.owe();
         }
         if let Some(other) = self.handed.joined.take() {
             let _ = unsafe { AttachThreadInput(GetCurrentThreadId(), other, false) };

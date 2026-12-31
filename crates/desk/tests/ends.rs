@@ -36,6 +36,10 @@ fn the_desktop_outlives_every_end() {
 fn one_that_is_killed() {
     let Ok(at) = std::env::var("MECCHA_DESK_KILLED") else { return };
     let mut s = hands();
+    if at == "handing" {
+        s.call(json!({"action": "hold", "keys": "right", "seconds": 30, "window": "Desk game"}));
+        return;
+    }
     s.ok(json!({"action": "click", "target": "Greet", "window": "Desk test"}));
     if at == "holding" {
         println!("AT WORK");
@@ -82,6 +86,42 @@ fn left() -> Vec<String> {
     }
     out.extend(meccha_desk::mac::cursor::seen().map(|at| format!("Meccha's pointer at {at:?}")));
     out
+}
+
+/// How far to the right the catcher is, of a thousand.
+#[cfg(not(target_os = "linux"))]
+fn catcher(s: &mut Session) -> i64 {
+    let p = s.ok(json!({"action": "screenshot", "window": "Desk game"})).shown.picture.unwrap();
+    let xs: Vec<i64> = p.rgb.chunks_exact(3).enumerate().filter(|(_, c)| c[0] < 100 && c[1] > 170 && c[2] < 120).map(|(i, _)| i as i64 % p.w as i64).collect();
+    assert!(xs.len() > 40, "the catcher is not in the picture");
+    xs.iter().sum::<i64>() / xs.len() as i64 * 1_000 / p.w as i64
+}
+
+/// A key handed to one window: a program that never hears it come up goes on
+/// as if it were held, and the other direction does nothing.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_key_handed_to_a_window_comes_up_when_it_is_killed() {
+    if !asked() {
+        return;
+    }
+    let _game = game(&["fall", &std::env::temp_dir().join("desk-game-killed.txt").to_string_lossy()]);
+    let mut s = hands();
+    s.ok(json!({"action": "wait", "window": "Desk game", "seconds": 60}));
+    let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "one_that_is_killed", "--nocapture"]).env("MECCHA_DESK_KILLED", "handing").spawn().unwrap();
+    let began = Instant::now();
+    while catcher(&mut s) < 800 {
+        assert!(began.elapsed() < Duration::from_secs(9), "the key never went down");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(1_500));
+    let before = catcher(&mut s);
+    s.ok(json!({"action": "hold", "keys": "left", "seconds": 0.5, "window": "Desk game"}));
+    let after = catcher(&mut s);
+    println!("KILLED with a key handed to a window: the catcher at {before}, then with the other key at {after}");
+    assert!(after < before - 100, "the first key is still down in the program");
 }
 
 #[test]
