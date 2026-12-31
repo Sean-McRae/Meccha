@@ -175,6 +175,8 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("link <id> <id>", "Link two things"),
     ("unlink <id> <id>", "Take that link away"),
     ("join <id> <id> <words>", "Make one of two"),
+    ("tidy", "Keep what you said that goes on holding, and make one of what is there twice"),
+    ("apart <id>", "Take one that was made of several apart again"),
     ("keep <id>", "Remember for good what only this chat knows"),
     ("sort", "Find what you said that is about you and not about this folder"),
     ("graph [all|chat]", "All of it with its links, for a program that draws it"),

@@ -217,6 +217,17 @@ run) and `rows.js` draws them, also in the conversation. `rewind.js` and
 A program that needs a whole terminal (`needsTerminal` in `composer/lines.js`,
 or what it says without one) is offered in the person's own.
 
+## Memory (`memory.js`, `memory/`)
+
+`talk.js` runs the `/memory` commands and reads their facts, `model.js` turns
+those into nodes and links and says what may be done with each (`can` and `do`
+come from the program; the view invents no command). `stage.js` is the picture:
+camera, names, pointer and keys; `draw.js` paints it on the graphics card and
+`layout.js` (in a worker for many) finds the places. It draws only while something
+changes. `list.js` is the same as a table, `card.js` one entry, `fresh.js` what
+came by itself since yesterday. `scripts/memory-graph.js` is the stand-in for
+pictures and tests; `meccha`'s own form is in docs/LIVE.md.
+
 ## Settings that come out of the program (`settings/session.js`)
 
 Memory, rules, plugins, hooks, the way of working and most of security are not

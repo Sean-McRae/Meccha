@@ -19,7 +19,7 @@ import { followLarge, openLarge } from './chat/large.js';
 import { chatPictures } from './chat/pictures.js';
 import { webOf, webSignature } from './chat/web.js';
 import { openWeb, webView } from './chat/web-view.js';
-import { activityOf, activitySignature, pathInfo, duration, count, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf } from './activity.js';
+import { activityOf, activitySignature, controlOf, count, duration, helpersOf, livePlan, missionOf, notInBackground, pathInfo, screenOf, tasksOf } from './activity.js';
 import { diffView } from './chat/diff.js';
 import { runQuietly } from './forms/run.js';
 import { factsOf, isGoing, jobWords, nowOf, sumWords, targetEl } from './crew.js';
@@ -36,6 +36,7 @@ let open = false;
 let signature = null;
 let drawnChat = null;
 let timer = null;
+let drawnAt = 0;
 let clock = null;
 const memory = new Map(); // chat id -> { open: Set of row ids, all: Set of sections, scroll }
 const chosen = new Map(); // section -> open or not, as the person left it, in every chat
@@ -639,6 +640,7 @@ function draw(force = false) {
   const now = `${(chat && chat.id) || ''}${activitySignature(messages)}${liveSignature(live)}${webSignature(web)}`;
   if (!force && !other && now === signature) return;
   signature = now;
+  drawnAt = performance.now();
 
   const hold = other ? null : anchor();
   if (other) {
@@ -654,6 +656,7 @@ function draw(force = false) {
   }
   const a = activityOf(messages, { cwd: cwd() });
   const tasks = tasksOf(live);
+  a.commands = notInBackground(a.commands, tasks);
   const helpers = helpersOf(live, a.agents, (chat && chat.asks) || []);
   if (a.agents.length) readSaved(chat);
   const mission = missionOf(live);
@@ -692,6 +695,7 @@ function draw(force = false) {
   const counting = [...a.commands, ...helpers, ...tasks].some((i) => i.status === 'running');
   if (counting && !clock) clock = setInterval(tick, 1000);
   if (!counting) stopClock();
+  tick(); // all of them at once: else one just drawn looks older than the one that started it
 }
 
 function tick() {
@@ -715,9 +719,10 @@ function readSaved(chat) {
 
 const drawAgain = () => shown() && draw(true);
 
-// A reply sends up to 200 events a second; the panel follows a few times a second.
+// A reply sends up to 200 events a second; the panel follows a few
+// times a second. After a quiet moment the first of them is drawn at once.
 function drawSoon() {
-  if (!timer && shown()) timer = setTimeout(draw, 120);
+  if (!timer && shown()) timer = setTimeout(draw, Math.max(0, drawnAt + 120 - performance.now()));
 }
 
 function flash(el) {

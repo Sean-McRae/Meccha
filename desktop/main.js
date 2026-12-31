@@ -56,7 +56,7 @@ function installApp() {
     } catch {}
     return {
       appVersion: version,
-      cliVersion: found ? await cli.cliVersion() : null,
+      cliVersion: found ? cli.cliVersionKnown() : null,
       platform: process.platform,
       arch: process.arch,
       binary,
@@ -69,6 +69,14 @@ function installApp() {
       userName,
       userData: app.getPath('userData'),
     };
+  });
+  // The window is there to be used. Only now is the CLI started for the first
+  // time: until the virus scanner has read a new program, Windows holds up
+  // whoever starts it, and that would be this process.
+  handle('app:drawn', () => {
+    cli.syncAtStart();
+    cli.sayVersion();
+    return true;
   });
   // The playtest leaves the person's clipboard alone.
   const board = playtest ? playtest.clipboard : clipboard;
@@ -102,7 +110,6 @@ async function start() {
       await chat.settled();
     },
   });
-  cli.syncAtStart();
   const win = createWindow({ prefs: readPrefs(), running: chat.working, onGone: stopChildren });
   followWindow(win);
   powerMonitor.on('resume', () => send('app:wake'));

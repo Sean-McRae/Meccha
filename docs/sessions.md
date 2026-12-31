@@ -52,4 +52,10 @@ or in a session, with `#` or `/learn`:
 
 Lessons are plain lines with their date in `notes/feedback.md`, in the same place as Meccha's other notes on the folder. `/memory` shows, changes and forgets them, and makes one hold everywhere.
 
+### What you say in passing
+
+You do not have to ask for it. "Anything for customers in French", said while you want something else, is kept in your own words and holds in later chats, for helpers too: everywhere when it is about you, in this folder when it is about the project. Meccha goes through what you wrote once you have been quiet for a while, keeps what goes on holding and says so. A chat that begins before that is given your last messages as they are. When you change your mind, your newest word counts and the older one stays readable under it.
+
+In the same quiet moment what is remembered twice becomes one, also in other words. Each wording stays readable with its date and source (`/memory read ID`, or the card in the app), two that contradict each other are marked and never merged, and different numbers, names or a "not" always keep two apart. A code or a password said in passing (“the code for the door is 4417”) is not kept and not handed to the next chat; ask for it, and Meccha still finds it in what was said. It is known by its words (code, PIN, password, in several languages), in the same sentence or the next; a number that nobody calls a code is not recognised. In the app, Memory shows what came by itself since yesterday, to change, take apart or forget. `/memory undo` takes the last round back, `/memory apart ID` takes one apart, and `/memory tidy` does it now. `"memory": {"tidy": false}` in `settings.json` turns all of this off.
+
 How to turn a session into a skill is in [Plugins and skills](plugins-and-skills.md#from-a-session-to-a-skill).

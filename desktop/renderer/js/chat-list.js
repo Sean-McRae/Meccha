@@ -45,8 +45,23 @@ export function fullTime(at) {
   return `${DAYS[when.getDay()]} ${when.getDate()} ${month} ${when.getFullYear()}, ${when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
 }
 
-/** One name for a folder however it is written: C:\\Code\\ and c:/code are the same. */
-export function folderKey(path) {
+let realKeys = new Map();
+
+/** `names`: folders and what the system calls them, [[path, real], …]. */
+export function nameFolders(names) {
+  realKeys = new Map((names || []).map(([path, real]) => [plainKey(path), plainKey(real)]));
+}
+
+/** One name for a folder however it is written: C:\\Code\\ and c:/code are the same, and so is a link to it. */
+export const folderKey = (path) => realKeys.get(plainKey(path)) || plainKey(path);
+
+/** Folders by their real names, each once: the first of those that are the same. */
+export function eachOnce(workspaces) {
+  const keys = new Set();
+  return workspaces.filter((ws) => !keys.has(folderKey(ws.path)) && keys.add(folderKey(ws.path)));
+}
+
+function plainKey(path) {
   let text = String(path || '').replace(/^\\\\\?\\(?=[a-z]:)/i, '');
   if (/^([a-z]:|\\\\)/i.test(text)) text = text.replace(/\//g, '\\').toLowerCase();
   return text.length > 1 ? text.replace(/[\\/]+$/, '') : text;
@@ -116,7 +131,7 @@ export function listModel({ workspaces, chats, sessionsIn, sessionFolders = [], 
   };
   return {
     pinned,
-    folders: workspaces.map(part),
+    folders: eachOnce(workspaces).map(part),
     others: [...others.values()].map((path) => part(workspaceOf(path))).filter((f) => f.entries.length).sort((a, b) => newestFirst(a.entries[0], b.entries[0])),
   };
 }

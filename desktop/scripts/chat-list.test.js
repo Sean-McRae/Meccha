@@ -91,10 +91,25 @@ test('the model: pinned apart, closed folders keep their count, folders taken of
 });
 
 test('folders nobody opened here stand below, whoever wrote their name how', async () => {
-  const { folderKey, listModel } = await load();
+  const { folderKey, listModel, nameFolders } = await load();
   assert.equal(folderKey('\\\\?\\C:\\Code\\Atlas\\'), folderKey('c:/code/atlas'));
   assert.notEqual(folderKey('/home/Atlas'), folderKey('/home/atlas'));
   assert.equal(folderKey('/'), '/');
+  // A link and a short name are the folder they lead to.
+  nameFolders([['/tmp/atlas', '/private/tmp/atlas'], ['C:\\Users\\ROBIN~1\\atlas', 'C:\\Users\\Robin Hall\\atlas']]);
+  assert.equal(folderKey('/tmp/atlas/'), folderKey('/private/tmp/atlas'));
+  assert.equal(folderKey('c:/users/robin~1/atlas'), folderKey('C:\\Users\\Robin Hall\\atlas'));
+  // Both names open: one folder, with the chats of both, each once.
+  const twice = listModel({
+    workspaces: [{ path: '/tmp/atlas' }, { path: '/private/tmp/atlas' }],
+    chats: { a: { id: 'a', workspace: '/tmp/atlas', title: 'a', updatedAt: 1, messages: [] }, b: { id: 'b', workspace: '/private/tmp/atlas', title: 'b', updatedAt: 2, messages: [] } },
+    sessionsIn: () => [{ id: 's1', title: 's', updated_at: '2026-03-01T10:00:00Z' }],
+    sessionFolders: ['/private/tmp/atlas'],
+  });
+  assert.equal(twice.folders.length + twice.others.length, 1);
+  assert.equal(twice.folders[0].entries.length, 3);
+  nameFolders();
+  assert.notEqual(folderKey('/tmp/atlas'), folderKey('/private/tmp/atlas'));
   const sessions = { [folderKey('C:\\code\\atlas')]: [{ id: 's1', title: 'a', updated_at: '2026-03-01T10:00:00Z' }], '/old': [{ id: 's2', title: 'b', updated_at: '2026-01-01T10:00:00Z' }], '/new': [{ id: 's3', title: 'c', updated_at: '2026-02-01T10:00:00Z' }], '/gone': [{ id: 's4', title: 'd' }], '/hid': [{ id: 's5', title: 'e' }] };
   const model = listModel({
     workspaces: [{ path: 'c:\\Code\\atlas' }],

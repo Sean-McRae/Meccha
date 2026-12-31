@@ -363,6 +363,30 @@ test('of a saved session the pictures that are files are shown, and the rest sta
   assert.deepStrictEqual(withoutPictures(session).messages[0].content, [{ type: 'text', text: 'a' }, { type: 'image', path: 'v.png', width: 2, height: 1 }]);
 });
 
+test('the real names of folders are waited for, but not on a drive that does not answer', async (t) => {
+  const { learnNames } = require('../main/sessions.js');
+  const real = fs.realpath.native;
+  t.after(() => { fs.realpath.native = real; });
+  const at = (name) => path.join(work, name);
+  const calls = [];
+  fs.realpath.native = (dir, done) => {
+    calls.push(dir);
+    if (!dir.includes('dead')) setTimeout(() => done(null, `${dir}-real`), 5);
+  };
+  let from = Date.now();
+  await learnNames([at('one'), at('two'), at('three'), 'not/whole', null], 5000);
+  assert.deepStrictEqual(calls, [at('one'), at('two'), at('three')]);
+  assert.ok(Date.now() - from < 2000, 'over when all are known');
+  from = Date.now();
+  await learnNames([at('dead-1'), at('four')], 100);
+  assert.ok(Date.now() - from < 2000);
+  assert.ok(calls.includes(at('four')), 'the others are asked beside it');
+  await learnNames([at('dead-1'), at('dead-2')], 20);
+  await learnNames([at('dead-1'), at('dead-2'), at('dead-3')], 20);
+  assert.strictEqual(calls.filter((dir) => dir.includes('dead')).length, 2, 'never more than two that hang, each asked once');
+  await learnNames(undefined, 20);
+});
+
 test('a picture has its preview when the system never answers', { skip: process.platform === 'linux' }, async () => {
   const file = path.join(work, 'photo.png');
   fs.writeFileSync(file, 'a picture');

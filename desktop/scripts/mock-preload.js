@@ -386,6 +386,7 @@ contextBridge.exposeInMainWorld('meccha', {
   initial: { platform, prefs: (state && state.prefs) || scene.prefs || {} },
 
   info: answer('info', { appVersion: '0.23.0', cliVersion: '0.23.0', platform, arch: 'x64', binary: 'C:\\Program Files\\Meccha\\resources\\bin\\meccha.exe', binaryFound: true, home: 'C:\\Users\\Robin', cwd: 'C:\\code\\atlas', isPackaged: true, userName: 'Robin' }),
+  drawn: answer('drawn', true),
   setTitle: answer('setTitle', true),
   windowTheme: (opts) => ipcRenderer.invoke('mock:theme', opts),
   onWindowState: on('window:state'),

@@ -15,6 +15,7 @@ All notable changes to Meccha, newest first.
 - **It knows everything it has when it begins.** The first look chooses from skills, tool servers and the tools that wait, not only from installed skills, and has them open when the work gets to that part.
 - **A tool server that does not run says why**, in the words of the program, in `/mcp`, `meccha mcp list` and to the agent.
 - **A skill file that comes with a download instructs nobody.** Only what you installed, what lies in a folder you trust from the start, or what Meccha wrote itself is used.
+- **A model with a small window gets the part of a page it asked for.** A page a little too long for it was cut in the middle, also where the answer stood. Now Meccha picks the parts that fit the question and the window, and the app marks exactly those.
 
 ### Voice mode
 - **Talk with Meccha and it talks back**, with the same session, model, tools, permissions, helpers and memory as in writing. In the app: Ctrl+Shift+J or the button with the sound lines, a calm view with the fox that listens, works and speaks. In the terminal: `/talk`. What was said and answered stands in the chat, and you can type at any moment, also in the middle of a turn.
@@ -33,8 +34,13 @@ All notable changes to Meccha, newest first.
 ### Desktop
 - **A small picture beside every step that brought one.** Click it and it grows out of its place, large over the chat: wheel and drag for its real pixels, arrow keys for all pictures of the chat, copy, and open the file. Old chats have them too.
 - **You see Meccha on the web.** The activity panel shows each search as it is asked, the results as they come in, and the page it reads, with what it takes from it marked. Several go side by side when you make it large.
+- **The window no longer waits for the program behind it.** After an update Windows checks that program before it runs, and the window stood still meanwhile. Now it is there first and can be written in.
+- **A folder shows its saved chats under every name it has**: opened through a link, or by the short name Windows gives long ones. Before, they were missing there. Open under several names, it stands in the list once.
 
 ### Memory
+- **What you say once is there in the next chat.** A wish, a correction, a name or a fact about you, said in passing, is kept in your own words even when the agent did not think of it, and helpers have it too. A new chat that begins right after has your last messages. When you change your mind, the newest word counts.
+- **What is remembered twice becomes one.** While you are quiet, Meccha draws together what says the same in other words, and keeps each wording with its date and source. Other numbers, other names or a "not" never become one, contradictions are marked, and `/memory undo` takes it back. `/memory tidy` does it now.
+- **Helpers work in the same brain.** They start from what bears on their order, write down what they find at once, and what nobody has checked yet is shown as such. When a finding falls, everyone who built on it hears of it.
 - **Long work gets a brain.** Meccha keeps ideas, experiments, results, dead ends and decisions of one piece of work as a web: what rests on what, what supports it, what speaks against it. It looks at that web before it chooses the next step. When something is refuted, everything that rests on it turns doubtful at once, through all steps, and Meccha is told which. A mission gets a brain without being asked, and you open it by its name in any later chat and any folder.
 - **Nobody has to ask for the brain.** Work that has grown long begins one by itself, a part that is over is put down, attempts that failed a check are kept in it, and a new chat that goes on from earlier work opens its brain first. Small tasks see nothing of it.
 - **What you say about yourself holds in every folder.** "I always want metric units", said in passing, is kept for all your work and no longer only for the folder you said it in.

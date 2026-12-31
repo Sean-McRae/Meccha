@@ -259,7 +259,9 @@ pub enum Verdict {
     Different,
 }
 
-pub const ASKED_AS: &str = "You compare notes and say which of them say the same.";
+/// Who answers in the quiet, whichever question it is: what goes on holding,
+/// what is there twice, what one line says a row.
+pub const ASKED_AS: &str = "You keep the memory of an agent that works for a person. You do what each question asks and answer in exactly the form it names.";
 
 /// The question about `pairs`, numbered from 1.
 pub fn question(pairs: &[(&str, &str)]) -> String {
@@ -333,8 +335,8 @@ pub mod tests {
                 if is { right += 1 } else { wrong.push(format!("{} | {}", set[*i].0, set[*j].0)) }
             }
         }
-        println!("{} pairs of {} are looked at, {certain} are certain; {asked} of 60 doubles are among them", pairs.len(), set.len() * (set.len() - 1) / 2);
-        println!("if a judge called all of them the same: {right} merged rightly, {} wrongly\n{}", wrong.len(), wrong.join("\n"));
+        crate::memory::figure(format!("{} pairs of {} are looked at, {certain} are certain; {asked} of 60 doubles are among them", pairs.len(), set.len() * (set.len() - 1) / 2));
+        crate::memory::figure(format!("if a judge called all of them the same: {right} merged rightly, {} wrongly\n{}", wrong.len(), wrong.join("\n")));
         assert!(asked >= 54 && right >= 44 && wrong.len() <= 36 && pairs.len() < 200, "{asked} {right} {}", wrong.len());
     }
 

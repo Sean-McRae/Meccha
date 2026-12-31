@@ -139,6 +139,23 @@ function lastMoment(messages) {
 
 const size = (msg) => (msg.blocks || []).reduce((sum, b) => sum + 1 + String(b.text || b.result || '').length, 0);
 
+const squeeze = (text) => String(text || '').replace(/\s+/g, '');
+
+/**
+ * Whether what was last written into the session is the window's own reply:
+ * nobody else is at work there or was cut off, nothing was written after it,
+ * and it ends on the same words. Seen a second time it must not have more
+ * messages either. In doubt it is not: that costs one reading, while a turn
+ * taken for the window's own would never be shown.
+ */
+export function isOwn(chat, session) {
+  if (session.elsewhere || session.unfinished || (Date.parse(session.updated_at || '') || 0) > (chat.updatedAt || 0)) return false;
+  if (chat.seenCount != null && chat.seenFor === chat.updatedAt) return session.message_count === chat.seenCount;
+  const last = chat.messages[chat.messages.length - 1];
+  const words = squeeze(((last && last.blocks) || []).filter((b) => b.type === 'text').map((b) => b.text).join(''));
+  return !!session.last_reply && words.includes(squeeze(session.last_reply));
+}
+
 /**
  * The messages of a chat with what only the program has of it: said before
  * the window knew the chat, in a terminal since, or while the window was
