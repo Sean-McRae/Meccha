@@ -264,6 +264,11 @@ fn read(path: &Path) -> Result<(Whole, Unfinished)> {
                 unfinished = Unfinished::default();
                 whole.replaced(messages);
             }
+            SessionRecord::Cleared { .. } => {
+                // The model has none of it any more; it stays to be read.
+                whole.settle(&mut unfinished, None);
+                whole.live.clear();
+            }
             SessionRecord::Meta { .. } | SessionRecord::Title { .. } | SessionRecord::Summary { .. } => {}
             loose => unfinished.note(loose),
         }

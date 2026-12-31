@@ -713,6 +713,7 @@ pub fn begin(root: &Path, name: &str, goal: &str, by: &str, cwd: &Path) -> Resul
     let at = crate::evidence::now_iso();
     let about = About { id: id.clone(), name, goal: goal.trim().to_string(), begun: at.clone(), folders: vec![cwd.display().to_string()], ..Default::default() };
     let path = root.join(format!("{id}.jsonl"));
+    crate::memory::clear::barred(&path)?;
     crate::daemon::append_jsonl_synced(&path, &Row { at, by: by.to_string(), about: Some(about), ..Default::default() })?;
     Ok(path)
 }
@@ -876,6 +877,7 @@ impl Moved {
 /// Change the brain in `path`. Others may write to it at the same time: it is
 /// read afresh under a lock, and only lines are added.
 pub fn change<T>(path: &Path, by: &str, work: impl FnOnce(&mut Draft) -> Result<T>) -> Result<(T, Moved)> {
+    crate::memory::clear::barred(path)?;
     let _lock = crate::config::lock_beside(path)?;
     let old = load(path).with_context(|| format!("no brain in {}", path.display()))?;
     let mut draft = Draft { brain: (*old).clone(), rows: Vec::new(), by: by.to_string(), at: crate::evidence::now_iso() };

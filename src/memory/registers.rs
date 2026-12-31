@@ -195,6 +195,7 @@ pub fn drop_dead_end(root: &Path, id: &str, why: &str) -> Result<bool> {
 pub fn retract_decision(root: &Path, number: u32, why: &str) -> Result<bool> {
     let Some(d) = decisions(root).into_iter().find(|d| d.number == number) else { return Ok(false) };
     let path = root.join(&d.rel);
+    super::clear::barred(&path)?;
     let body = std::fs::read_to_string(&path)?;
     let updated: Vec<String> = body.lines().map(|l| if l.trim().starts_with("- Status:") { format!("- Status: retracted ({why})") } else { l.to_string() }).collect();
     std::fs::write(&path, updated.join("\n") + "\n")?;
@@ -636,6 +637,7 @@ pub fn decide(root: &Path, new: NewDecision<'_>) -> Result<Decision> {
         text.push_str(&format!("\n## Consequences\n\n{}\n", new.consequences.trim()));
     }
     let dir = decisions_dir(root);
+    super::clear::barred(&dir)?;
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join(&name), crate::security::secrets::redact(&text).as_ref())?;
     if let Some(old) = new.supersedes {
@@ -671,6 +673,7 @@ pub struct Proposal {
 
 pub fn propose(root: &Path, proposal: &Proposal) -> Result<PathBuf> {
     let dir = inbox_dir(root);
+    super::clear::barred(&dir)?;
     std::fs::create_dir_all(&dir)?;
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%3f");
     let rand = &uuid::Uuid::new_v4().simple().to_string()[..6];

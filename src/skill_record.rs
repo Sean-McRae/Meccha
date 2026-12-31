@@ -84,6 +84,55 @@ pub fn made(path: &Path) -> Option<Made> {
     (made.text == hash(&std::fs::read_to_string(path).ok()?)).then_some(made)
 }
 
+/// Whose a skill is, where Meccha wrote skills and the person did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Whose {
+    Person,
+    Meccha,
+    /// Meccha wrote it, and it does not say what Meccha wrote last.
+    Changed,
+}
+
+/// Whose the skill in `path` is that says `text`.
+pub fn whose(path: &Path, text: &str) -> Whose {
+    match all(&place(path)).get(&key(path)) {
+        Some(made) if made.theirs => Whose::Person,
+        Some(made) if made.text == hash(text) => Whose::Meccha,
+        Some(_) => Whose::Changed,
+        // Learned from what went wrong and adopted.
+        None => {
+            let (fields, _) = crate::memory::notes::parse_frontmatter(text);
+            let has = |name: &str| fields.iter().any(|(key, _)| key == name);
+            if has("derived_from") && has("adopted") { Whose::Meccha } else { Whose::Person }
+        }
+    }
+}
+
+/// Meccha's skill in `path` is gone: so are its record and what it said
+/// before.
+pub fn forget(path: &Path) -> Result<()> {
+    let (place, key) = (place(path), key(path));
+    let mut book = all(&place);
+    if let Some(made) = book.remove(&key) {
+        for text in made.before.iter().chain([&made.text]) {
+            let _ = std::fs::remove_file(text_of(path, text));
+        }
+        save(&place, &book)?;
+    }
+    Ok(())
+}
+
+/// Earlier texts in `place` that belong to no skill any more.
+pub fn sweep(place: &Path) {
+    let kept: HashSet<String> = all(place).iter().flat_map(|(key, made)| made.before.iter().chain([&made.text]).map(|text| format!("{key}-{text}.md")).collect::<Vec<_>>()).collect();
+    for text in std::fs::read_dir(place.join("skills")).into_iter().flatten().flatten() {
+        if !kept.contains(&*text.file_name().to_string_lossy()) {
+            let _ = std::fs::remove_file(text.path());
+        }
+    }
+    let _ = std::fs::remove_dir(place.join("skills"));
+}
+
 fn text_of(path: &Path, hash: &str) -> PathBuf {
     place(path).join("skills").join(format!("{}-{hash}.md", key(path)))
 }

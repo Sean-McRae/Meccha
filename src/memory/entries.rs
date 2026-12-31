@@ -177,7 +177,7 @@ pub fn folders(config_dir: &Path, cwd: &Path, all: bool) -> Vec<Folder> {
 }
 
 /// The folder whose key this is: the chats held there say where they were.
-fn path_of(project: &Path, key: &str) -> Option<PathBuf> {
+pub(super) fn path_of(project: &Path, key: &str) -> Option<PathBuf> {
     use std::io::BufRead as _;
     let logs = std::fs::read_dir(project).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl"));
     for log in logs {
