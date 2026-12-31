@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(test)]
 mod everyday;
 #[cfg(test)]
+mod files_tests;
+#[cfg(test)]
 mod mixtures;
 mod fetched;
 mod project;
