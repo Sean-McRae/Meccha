@@ -17,6 +17,7 @@ use crate::tools::ToolContext;
 
 pub const HEADING: &str = "## Memory and code pointers for this task (harness, not the parent)";
 const MEMORY_HITS: usize = 5;
+const FAILED_HITS: usize = 3;
 const MEMORY_CHARS: usize = 6_000;
 const MAP_TOKENS: usize = 1_000;
 /// Hits scoring below this fraction of the best one are left out.
@@ -68,8 +69,9 @@ fn one_line(text: &str, max: usize) -> String {
 }
 
 /// What memory holds that matches `text`, a line each, the best first.
-/// Nothing that is `own` stands for another entry that says the same.
-fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, limit: usize, own: &dyn Fn(&search::Doc) -> bool, wanted: impl Fn(&search::Doc) -> bool) -> Vec<String> {
+/// Nothing that is `own` stands for another entry that says the same; `mark`
+/// is said of an entry beside its flags.
+fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, limit: usize, own: &dyn Fn(&search::Doc) -> bool, mark: &dyn Fn(&search::Doc) -> Option<String>, wanted: impl Fn(&search::Doc) -> bool) -> Vec<String> {
     let corpus = Corpus::for_project(cwd, config_dir);
     let options = |limit: usize| Options { kinds: None, limit, window: Default::default() };
     let best = search::rank_corpus(&corpus, text, &options(1)).0.first().map(|h| h.score).unwrap_or(0.0);
@@ -78,7 +80,11 @@ fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, lim
     let mut used = 0;
     for hit in hits.iter().filter(|h| h.doc.trust == Trust::Trusted && h.score >= best * RELATIVE_FLOOR && wanted(&h.doc)).take(limit) {
         let date = hit.doc.ts.get(..10).map(|d| format!(" {d}")).unwrap_or_default();
-        let flags = if hit.doc.flags.is_empty() { String::new() } else { format!(" {}", hit.doc.flags) };
+        let mut flags = if hit.doc.flags.is_empty() { String::new() } else { format!(" {}", hit.doc.flags) };
+        if let Some(mark) = mark(&hit.doc) {
+            flags.push(' ');
+            flags.push_str(&mark);
+        }
         let line = format!("- [{}] {}{date}{flags}: {}", hit.doc.id, hit.doc.kind.replace('_', " "), one_line(&hit.for_another_chat(text), 300));
         if used + line.len() > MEMORY_CHARS {
             break;
@@ -94,7 +100,7 @@ fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, lim
 /// What loads anyway (`told`) is left out, and so is what no longer holds.
 fn earlier(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str) -> Vec<String> {
     let told: std::collections::HashSet<String> = super::view::told_shown(&super::own::written(cwd)[0]).1.into_iter().map(|key| format!("claim:{key}")).collect();
-    matching(cwd, config_dir, text, MEMORY_HITS, &|_| false, |doc| {
+    matching(cwd, config_dir, text, MEMORY_HITS, &|_| false, &|_| None, |doc| {
         let kept = doc.kind != "episode" || ["user ", "steer ", "decision ", "learning ", "lesson "].iter().any(|k| doc.text.starts_with(k));
         kept && !doc.superseded && !being_worked_on(doc, text) && !told.contains(&doc.id)
     })
@@ -146,14 +152,21 @@ pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str, alo
     if !told.is_empty() {
         sections.push(format!("What the person asked to be remembered (keep to it where it bears on your task):\n{}", told.join("\n")));
     }
-    let mut lines = Vec::new();
+    let (mut lines, mut failed) = (Vec::new(), Vec::new());
     if !alone {
         let work = super::works::of(ctx);
         // What a helper proposed and nobody took is no memory yet.
-        lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, &|doc| doc.kind == "inbox" || work.own(doc), |doc| !being_worked_on(doc, &theirs) && !told.iter().any(|line| line.contains(doc.text.trim())));
+        lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, &|doc| doc.kind == "inbox" || work.own(doc), &|_| None, |doc| !being_worked_on(doc, &theirs) && !told.iter().any(|line| line.contains(doc.text.trim())));
+        // What did not work so far is told as that, or two of its helpers
+        // walk into the same dead end one after the other.
+        let tried = |doc: &search::Doc| doc.kind == "dead_end" && work.own(doc);
+        failed = matching(&ctx.cwd, &ctx.config_dir, brief, FAILED_HITS, &|doc| !tried(doc), &|doc| work.mark(doc), |_| true);
     }
     if !lines.is_empty() {
         sections.push(format!("Memory that matches the brief (MemorySearch for more; cite the ids):\n{}", lines.join("\n")));
+    }
+    if !failed.is_empty() {
+        sections.push(format!("Tried before in this very work, and it did not work:\n{}", failed.join("\n")));
     }
     let files = codemap::scan(code_cwd);
     let focus = codemap::Focus::from_text(brief, &files);
@@ -253,6 +266,8 @@ mod tests {
         let ran = format!("ep:{}", super::super::episodes::append(&ctx, ran).unwrap());
         claim(&ctx, "pool.size", "a connection pool of 64 is safe under load", &[&ran]);
         claim(&ctx, "pool.timeout", "a connection pool timeout of 5 s is enough under load", &["it is obvious"]);
+        let failed = crate::memory::tool::memory_tool(&ctx, &serde_json::json!({"action": "dead_end", "tried": "a connection pool of 128 under load", "why": "the server refused", "evidence": ["cmd:make load#2"]}));
+        assert!(!failed.is_error, "{}", failed.output);
         // And one of its helpers proposed something, which was taken.
         let one = helper(&ctx, "test-session-sub-1");
         claim(&one, "pool.driver", "the connection pool driver retries under load", &[]);
@@ -269,6 +284,9 @@ mod tests {
         for own in ["pool.size", "pool.timeout", "pool.driver", "cargo test pool"] {
             assert!(!block.contains(own), "{own}: {block}");
         }
+        // Only what did not work is told, and openly as this work's.
+        let (memory, tried) = block.split_once("Tried before in this very work").unwrap_or_else(|| panic!("{block}"));
+        assert!(!memory.contains("pool of 128") && tried.contains("pool of 128") && tried.contains("(put down in this work by the main agent; behind it: `make load` (exit 2))"), "{block}");
         // Who searches finds it, with whose it is and what was run for it.
         let two = helper(&ctx, "test-session-sub-2");
         let seen = found(&two, "connection pool under load");
@@ -286,6 +304,7 @@ mod tests {
         let mut later = crate::tools::tests::test_context(cwd);
         later.session_id = "later".into();
         let (block, seen) = (for_brief(&later, cwd, brief, false).unwrap(), found(&later, "connection pool under load"));
+        assert!(block.contains("pool of 128") && !block.contains("in this very work"), "{block}");
         assert!(block.contains("[claim:pool.timeout]") && seen.contains("[claim:pool.timeout]") && !seen.contains("in this work"), "{block}\n{seen}");
     }
 
@@ -304,10 +323,11 @@ mod tests {
         ctx.state.security.note_user(wish);
         super::super::episodes::append(&ctx, super::super::episodes::Event::new("user", wish));
         claim(&ctx, "pool.size", "a connection pool of 64 is safe under load", &[]);
+        crate::memory::tool::memory_tool(&ctx, &serde_json::json!({"action": "dead_end", "tried": "a connection pool of 128", "why": "slower under load too"}));
         let brief = "Is the ConnectionPool in pool.rs right for the connection load it must hold? The connection pool is claimed to be safe.";
         let block = for_brief(&ctx, cwd, brief, true).expect("the person's word and the code");
         assert!(block.contains(wish) && block.contains("pool.rs"), "{block}");
-        for concluded in ["Memory that matches", "pool.size", "slower under load", "notes/pool.md"] {
+        for concluded in ["Memory that matches", "Tried before", "pool.size", "slower under load", "notes/pool.md"] {
             assert!(!block.contains(concluded), "{concluded}: {block}");
         }
         let judge = helper(&ctx, "test-session-sub-1");

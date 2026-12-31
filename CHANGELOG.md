@@ -22,7 +22,7 @@ All notable changes to Meccha, newest first.
 ### Agents that check each other
 - **Who checks is not told what the others think.** The agents that review a change, judge a result or audit a mission get your request, your rules and the thing itself, but no longer what Meccha had noted about it before. They find out for themselves.
 - **Agreement decides nothing any more.** When nobody answers a question and Meccha hears several advisers, it is no longer the answer most of them gave that leads. The same model makes the same mistake several times over. What was run or looked up decides; where nothing was, Meccha sees the different answers with their reasons and what they differ in.
-- **What Meccha noted a minute ago does not come back as knowledge.** A helper is no longer handed the notes of the very work it helps with as if they were older experience. When it searches it finds them, with who wrote them and what was run for them.
+- **What Meccha noted a minute ago does not come back as knowledge.** A helper is no longer handed the notes of the very work it helps with as if they were older experience. When it searches it finds them, with who wrote them and what was run for them. What already failed in this work it is told, as that.
 - **Saying something twice makes it no surer.** The same note again counts only when something new was seen.
 
 ### Memory

@@ -273,7 +273,13 @@ What one agent put down must not come back to another as a second voice
 never among a brief's memory hits; an entry of earlier work that says the
 same still is. A helper that searches does find it, with whose it is and
 what was run or looked at for it, for nobody should find out again what is
-known. A proposal nobody took is in no brief.
+known. What failed in this work and matches the brief (three at most) is
+in the brief, under a heading of its own that says so and with the same
+words about whose it is and what is behind it; with a brain open its
+refuted entries stand in what the helper sees of the brain. A proposal
+nobody took is in no brief. A new session's work is a new one: what an
+earlier session of the same task put down counts as memory for it, with
+the sources it names. One that is resumed goes on with the same work.
 
 Agents that judge (`critic`, `code-reviewer`, `ux-reviewer`, the auditors,
 the rubric writer, the blind agents of the organization, and what these
