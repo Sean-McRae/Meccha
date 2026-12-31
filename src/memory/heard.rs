@@ -192,7 +192,8 @@ where
 fn keep(own: &Path, global: &Path, line: Line, quote: String, row: &Row) -> Result<Option<Did>> {
     let known = kept([own, global]);
     let said = Said::read(&quote);
-    if known.values().any(|v| Said::read(v).is(&said)) {
+    // The agent kept it while it worked: with a sentence beside it perhaps.
+    if known.values().any(|v| v.contains(&quote) || Said::read(v).is(&said)) {
         return Ok(None);
     }
     // One key holds one thing: another one under it would drive it out.
@@ -260,6 +261,11 @@ mod tests {
         hear(cwd.path(), "two", "Tables have no lines between the rows");
         assert!(read(config.path(), cwd.path(), &|_| ready(Some("person | tables | Tables have no lines between the rows | -".to_string()))).await.is_empty());
         assert_eq!(did.len(), 1);
+
+        // What the agent kept itself in the same turn stays under its key.
+        registers::claim(&own, Claim { key: "week".into(), value: "Thursday to Wednesday".into(), said: Some("Our week begins on Thursday. It ends on Wednesday.".into()), from_user: true, ..Default::default() }, false).unwrap();
+        hear(cwd.path(), "two", "Our week begins on Thursday.");
+        assert!(read(config.path(), cwd.path(), &|_| ready(Some("folder | week.start | Our week begins on Thursday. | -".to_string()))).await.is_empty());
     }
 
     #[tokio::test]

@@ -216,6 +216,7 @@ The microphone closes with `stop`, `cancel` and the end of the session.
 | `memory_entry` | `/memory read ID`, `/memory brain ID read E4` | One entry whole: `whole`, `before` (what it said until when), `sources`, `learned` (session, at, event), `doubtful` |
 | `memory_changed` | every `/memory` command that changes something | `said`: what was done, in one sentence that can be spoken; `ids`; `undo`: the line that takes it back, or null |
 | `memory_sort` | `/memory sort` | `ids` of what the person said for this folder that is about themselves, with one action that lets them hold everywhere. Nothing is moved by looking |
+| `memory_tidy` | `/memory tidy` | What was drawn together: `kept` (said by the person and remembered now), `same` (made one), `against` (pairs that disagree), `rows` (summed up), `compared`. It asks a model and takes a while |
 | `memory_index`, `memory_open` | `/memory index`, `/memory open` | `parts`, as they load; `questions`, `dead_ends`, `decisions`, `claims`, `conflicts`, how many `proposals` wait |
 | `memory_search`, `memory_credit` | `/memory search WORDS`, `/memory credit` | `words`, `found`; `entries` |
 | `memory_inbox` | `/memory inbox` | `proposals` of helpers. None is kept by itself: only when the person says so (`/memory accept ID` or `all`; `/memory leave ID` sets one aside), or the agent, which names each one it takes. `/memory consolidate` begins a turn for that |
@@ -255,10 +256,10 @@ Lines that stand for what a page or a picker does, beside those `/help all` list
 - `/memory add WORDS` (`add everywhere WORDS`), `read ID`, `change ID WORDS`,
   `forget ID …` (or words of it), `reach ID … everywhere|folder`, `link ID ID`,
   `unlink ID ID`, `join ID ID WORDS`, `keep ID` (of this chat, for good), `sort`,
-  `undo`, `accept|leave ID` (or `all`)
+  `tidy`, `apart ID`, `undo`, `accept|leave ID` (or `all`)
 - `/memory brain ID` with `open`, `close`, `rename NAME`, `add WORDS`, `read E4`,
   `change E4 WORDS`, `state E4 refuted: why`, `strike E4`, `restore E4`,
-  `link E4 E2 rests on: why`, `unlink E4 E2`; `/memory brain begin NAME: goal`
+  `link E4 E2 rests on: why`, `unlink E4 E2`, `same E4 E2` (E2 goes into E4), `apart E4`; `/memory brain begin NAME: goal`
 - `/rewind POINT all|conversation|code|diff` (without the last word it asks)
 - `/inbox settle ID ANSWER`, or `approve`, `always`, `deny`, `resume`: anything
   that waits, in this session, another one or a background mission. A yes to a
@@ -278,7 +279,10 @@ own words, `own`: Meccha noted it, `outside`: from a page or file); `created`,
 `updated`, `used`, `used_at`; `doubtful`: why it should be looked at; `learned`;
 `before`; `can`: what may be done to it. A field that has nothing to say is left
 out. In a brain also `state` (`open`, `under test`, `holds`, `refuted`,
-`dormant`), `why`, `by`, `seen_in`, and `gone` for one that was struck.
+`dormant`), `why`, `by`, `seen_in`, `unchecked` (a helper's, and nobody has looked at
+it), `gone` for one that was struck, and `into`: the id of the one it stands in now.
+`drawn` lists what went into a node, each with `text`, `at`, `seen_in` and `how`
+(`same`, or `earlier`: the person said it otherwise before).
 
 A link: `from`, `to`, `kind`, `why`. Each stands for something that is so:
 `derived`, `mentions`, `source`, `chat`, `folder`, `replaces`, `contradicts`,
