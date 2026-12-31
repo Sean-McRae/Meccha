@@ -67,7 +67,7 @@ jobs:
       matrix:
         os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 25
     env:
       TESTS: "cargo test --locked -p meccha-browser --lib beside:: -- --ignored --test-threads=1 --nocapture"
     steps:

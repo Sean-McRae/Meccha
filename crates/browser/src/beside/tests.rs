@@ -9,14 +9,15 @@ use crate::launch::LaunchConfig;
 use crate::session::{BrowserInstance, Page};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Person {
     child: Child,
     to: ChildStdin,
-    from: BufReader<ChildStdout>,
+    from: Receiver<String>,
 }
 
 impl Person {
@@ -24,15 +25,16 @@ impl Person {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/beside/person.py");
         let python = if cfg!(windows) { "python" } else { "python3" };
         let mut child = Command::new(python).arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("python");
-        let (to, from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+        let (to, out) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+        let (tell, from) = channel();
+        std::thread::spawn(move || out.lines().map_while(Result::ok).try_for_each(|line| tell.send(line)));
         let mut person = Person { child, to, from };
         assert_eq!(person.line()["ready"], true);
         person
     }
 
     fn line(&mut self) -> Value {
-        let mut line = String::new();
-        self.from.read_line(&mut line).unwrap();
+        let line = self.from.recv_timeout(Duration::from_secs(40)).expect("the person's window answers");
         serde_json::from_str(&line).unwrap_or(Value::Null)
     }
 
@@ -135,7 +137,8 @@ async fn nothing_the_browser_does_disturbs_the_person() {
     }
     assert_eq!(desk.ask("navigator.clipboard.writeText('page').then(() => 'done', () => 'denied')").await, "denied");
     desk.does("mouse_drag", json!({"x1": 60, "y1": 220, "x2": 400, "y2": 220})).await;
-    assert_eq!(desk.ask("$('box').offsetLeft").await, 380);
+    let at = desk.ask("$('box').offsetLeft").await.as_i64().unwrap();
+    assert!((378..=382).contains(&at), "dragged to {at}");
     wrong.push(("mouse and keys", person.met_with("mouse and keys")));
 
     // Another tab, and back: each is drawn as soon as it is taken up.

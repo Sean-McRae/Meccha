@@ -3,7 +3,10 @@ typed into with real keys the whole time. Whatever takes the focus, covers it
 or moves the pointer is written down. Commands by line on stdin:
 `say NAME` answers with one JSON line of what happened since the last one,
 `end` stops. Linux (X11) and Windows, with what the system has."""
-import ctypes, json, sys, threading, time
+import ctypes, faulthandler, json, sys, threading, time
+
+# Where it hangs, should it hang.
+faulthandler.dump_traceback_later(60, repeat=True)
 
 W, H = 1200, 820
 wrong, typed, got = [], 0, ""
