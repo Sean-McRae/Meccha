@@ -65,7 +65,7 @@ pub struct View {
 }
 
 /// What it is, whatever it can do: listed with an index.
-const WORKS: &[&str] = &[
+pub(crate) const WORKS: &[&str] = &[
     "button", "split button", "toggle button", "checkbox", "switch", "radio button", "combo box", "text box", "password box", "link", "list item", "menu item", "slider", "spinner", "tab",
     "tree item", "row", "cell", "column header", "icon", "document", "calendar",
 ];
@@ -453,7 +453,10 @@ impl View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Want {
     Any,
+    /// To type into.
     Field,
+    /// To set: also what is only on or off.
+    Set,
 }
 
 #[derive(Debug, PartialEq)]
@@ -616,7 +619,7 @@ impl View {
         let (mut near, mut label) = (String::new(), String::new());
         let mut best: Vec<(u8, &Line)> = Vec::new();
         for l in self.lines.iter().chain(&self.away) {
-            if let Some(s) = score(l, &near, &label, &w).filter(|_| want == Want::Any || l.field) {
+            if let Some(s) = score(l, &near, &label, &w).filter(|_| want == Want::Any || l.field || want == Want::Set && matches!(l.role.as_str(), "toggle button" | "menu item")) {
                 // Mere text only when nothing that works fits as well.
                 best.push((s * 4 + if l.away { 2 } else { 0 } + u8::from(l.index.is_none()), l));
             }

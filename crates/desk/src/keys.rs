@@ -1,6 +1,7 @@
 //! Keys by name: `ctrl+s`, `Return`, `ctrl+k ctrl+c`, `win+shift+s`.
 
 use crate::Result;
+use std::time::{Duration, Instant};
 
 /// Every name a key goes by, the one the desktops know first.
 const NAMES: &[&[&str]] = &[
@@ -145,6 +146,40 @@ pub fn said(keys: &[String]) -> String {
     keys.iter().map(cap).collect::<Vec<_>>().join("+")
 }
 
+/// The keys Meccha itself holds down, by the system's codes, and those it let
+/// go of last: the system may say for a moment that they are still down.
+#[derive(Default)]
+pub struct Mine(Vec<Key>);
+
+struct Key {
+    code: u16,
+    /// Since when it is as it is.
+    at: Instant,
+    down: bool,
+    /// The system has said of it that it is down: not every key is taken.
+    seen: bool,
+}
+
+impl Mine {
+    pub fn down(&mut self, code: u16) {
+        self.0.retain(|k| k.code != code);
+        self.0.push(Key { code, at: Instant::now(), down: true, seen: false });
+    }
+
+    pub fn up(&mut self, code: u16) {
+        self.0.retain(|k| k.code != code && (k.down || k.at.elapsed() < Duration::from_secs(2)));
+        self.0.push(Key { code, at: Instant::now(), down: false, seen: false });
+    }
+
+    /// Whether somebody else uses the keyboard: one of `all` keys is down that
+    /// Meccha does not hold, or one that it holds is up, since they pressed
+    /// and let go of the same. The system may be late by `just`.
+    pub fn other(&mut self, mut all: impl Iterator<Item = u16>, just: Duration, down: impl Fn(u16) -> bool) -> bool {
+        self.0.iter_mut().for_each(|k| k.seen |= k.down && down(k.code));
+        self.0.iter().any(|k| k.down && k.seen && k.at.elapsed() >= just && !down(k.code)) || all.any(|code| down(code) && !self.0.iter().any(|k| k.code == code && (k.down || k.at.elapsed() < just)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +218,24 @@ mod tests {
         assert_eq!(seq("ctrl+A"), ["ctrl+a"]);
         assert_eq!(seq("ü"), ["ü"]);
         assert_eq!(said(&["ctrl".into(), "s".into()]), "Ctrl+S");
+    }
+
+    #[test]
+    fn a_key_is_mecchas_while_it_holds_it_and_a_moment_longer() {
+        let (mut m, just) = (Mine::default(), Duration::from_millis(60));
+        let other = |m: &mut Mine, now: &[u16]| m.other(0..127, just, |k| now.contains(&k));
+        assert!(!other(&mut m, &[]) && other(&mut m, &[30]));
+        m.down(30);
+        m.down(42);
+        // One that the system does not take.
+        m.down(99);
+        assert!(!other(&mut m, &[]), "the system may not know it yet");
+        assert!(!other(&mut m, &[30, 42]) && other(&mut m, &[30, 42, 31]));
+        std::thread::sleep(just * 2);
+        assert!(!other(&mut m, &[30, 42]) && other(&mut m, &[42]), "they let go of the one Meccha holds");
+        m.up(30);
+        assert!(!other(&mut m, &[30, 42]), "the system may be late");
+        std::thread::sleep(just * 2);
+        assert!(other(&mut m, &[30, 42]) && !other(&mut m, &[42]));
     }
 }

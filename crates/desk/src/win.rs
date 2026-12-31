@@ -4,6 +4,7 @@
 mod beside;
 mod cursor;
 mod eyes;
+mod heard;
 mod menus;
 
 use crate::view::squash;
@@ -71,6 +72,8 @@ pub struct Windows {
     own: Vec<u32>,
     raised: bool,
     held: Vec<Step>,
+    /// The keys among it, and those let go of last.
+    mine: std::cell::RefCell<crate::keys::Mine>,
     /// Who lets go of it if Meccha is killed, once something was held.
     keeper: Option<Option<crate::keeper::Keeper>>,
     handed: beside::Handed,
@@ -326,7 +329,7 @@ fn dropped(w: HWND) -> bool {
 fn words(el: &IUIAutomationElement) -> Option<String> {
     unsafe {
         let p: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-        Some(p.DocumentRange().ok()?.GetText(20_000).ok()?.to_string())
+        Some(p.DocumentRange().ok()?.GetText(100_001).ok()?.to_string())
     }
 }
 
@@ -366,7 +369,7 @@ impl Windows {
             };
             let whole = request(TreeScope_Subtree).map_err(bad("UI Automation"))?;
             let one = request(TreeScope_Element).map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
+            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
         }
     }
 
@@ -498,8 +501,30 @@ impl Windows {
         if inputs.is_empty() {
             return Ok(());
         }
+        self.note(inputs);
         let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if n as usize == inputs.len() { Ok(()) } else { Err("Windows did not let the input through: the window in front may run as administrator, or the screen is locked".into()) }
+    }
+
+    /// Which keys are Meccha's own from now on.
+    fn note(&self, inputs: &[INPUT]) {
+        let mut mine = self.mine.borrow_mut();
+        for i in inputs.iter().filter(|i| i.r#type == INPUT_KEYBOARD) {
+            // SAFETY: it is one of a keyboard.
+            let k = unsafe { i.Anonymous.ki };
+            // The left one where a code stands for either.
+            let code = match k.wVk.0 {
+                0 => continue,
+                0x10 => 0xa0,
+                0x11 => 0xa2,
+                0x12 => 0xa4,
+                code => code,
+            };
+            // AltGr brings Ctrl along, on some layouts.
+            for code in [Some(code), (code == 0xa5).then_some(0xa2)].into_iter().flatten() {
+                if k.dwFlags.contains(KEYEVENTF_KEYUP) { mine.up(code) } else { mine.down(code) }
+            }
+        }
     }
 
     fn mouse(&self, x: i32, y: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -999,6 +1024,10 @@ impl Desk for Windows {
             }
             Err(_) => Ok(None),
         }
+    }
+
+    fn under(&mut self, window: u64, x: i32, y: i32, until: &str) -> Result<Option<Vec<Node>>> {
+        Ok(self.lies_under(hwnd(window), x, y, until))
     }
 
     fn focus(&mut self) -> Result<Focus> {

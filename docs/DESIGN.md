@@ -4925,8 +4925,11 @@ command to run; never ask for secrets in chat.
   them, not only its own identity, since some programs hand their controls on
   from row to row. An index means the control the model saw when it wrote the
   call. Right before a press or a letter both are asked for once more; if the
-  row has moved it is found again, if it is gone nothing is done, and a place
-  in a picture whose row has changed since is not pressed. Between that look
+  row has moved it is found again, if it is gone nothing is done. A place in a
+  picture is not judged by the list as it was read, which may be older than a
+  row that came since: the system is asked what lies at that one point
+  (`Desk::under`), right before the press and right after, and the words of
+  that row have to look as they did in the picture. Between that last look
   and the act nothing can be stopped: `tests/moving.rs` prints how long it is,
   and the answer says so when the window moved in just that time.
 - `crates/desk`: the trait `Desk` has few plain primitives, one backend per
@@ -4979,8 +4982,8 @@ command to run; never ask for secrets in chat.
   Meccha's own windows and its terminal are never acted on.
 - Meccha works beside the person. An act is done the first way that shows an
   effect: by the control itself; by input handed to that window alone, also
-  where it is covered (posted messages, a second pointer on X11, events for
-  one process on macOS); last, and only with the person's yes, by their own
+  where it is covered (posted messages on Windows, events for one process on
+  macOS); last, and only with the person's yes, by their own
   mouse and keyboard in a pause of theirs, after which pointer, focus and
   order of the windows are put back. A window they are working in is left
   alone until they leave it. Its own pointer is a small window that is in no
@@ -4989,11 +4992,32 @@ command to run; never ask for secrets in chat.
   stops it from anywhere. Held keys are always let go.
 - Killed in the middle of something, Meccha leaves nothing held down: a small
   process that outlives it knows what is owed, told before each act, and pays
-  it (`keeper.rs`; on X11 `x11/keeper.rs`). On X11 the second pointer itself
-  stays, unseen and in the last corner, and the next Meccha takes it up: a
-  program that has just seen a pointer asks the server about it, and GTK ends
-  the program when it is gone. Its pictures stand still, since X servers fall
-  over the timer of a moving one.
+  it (`keeper.rs`; on X11 `x11/keeper.rs`).
+- On X11 Meccha has no pointer and keyboard of its own (`Desk::beside`), and
+  shows none: what the controls do themselves works beside the person, for
+  the rest they are asked for theirs. The server can give a second pair, and
+  `x11/beside.rs` knows how to use it, but Chromium before the end of 2026
+  (Chrome, Electron) heeds only the keyboard made last, so the person could
+  no longer write there; and once it is taken away, GTK ends its programs.
+  The question to the person says so (`computer::why_the_mouse`).
+  Beside the person there, as measured: read, pictures of covered windows,
+  press buttons, tick, choose from lists and menus (while they stay shut: an
+  open one takes every key), dialogs, rows, also those out of view, and
+  writing into fields of GTK and Qt programs. With the person's mouse and
+  keyboard, after asking: writing in Chrome and Electron, key combinations,
+  scrolling, aiming at a place, drawing; in Qt also rows and lists.
+- Which of several alike: a press goes to the control itself where that can
+  be, and its row is read right before and right after. A list that goes on
+  by itself (`hands/same.rs`, `aim`) is watched, and pressed in right after it
+  went on, when the next time is furthest away; with less than ten times the
+  room a press has needed, nothing is pressed and the model hears what else
+  there is.
+- Open: an X display of Meccha's own for the programs it opens itself. It
+  would work there without asking. It needs an X server and a window manager
+  that few desktops have installed, more memory, and a view of it for the
+  person. What would not work: a browser profile that is open on the person's
+  desktop, programs that run only once, and the graphics card for 3D as a
+  rule; the clipboard has to be carried across. Estimated, not tried.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.
 - `play` is an order the model gives its hands about what it has just seen,

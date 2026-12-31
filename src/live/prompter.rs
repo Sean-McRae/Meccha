@@ -88,7 +88,7 @@ impl Permission {
         if let Some(app) = takes_the_mouse(&words.tool, &words.input).filter(|_| event["warnings"].as_array().is_some_and(Vec::is_empty)) {
             event["about"] = json!("mouse");
             event["app"] = json!(app);
-            event["reason"] = json!(words.title());
+            event["reason"] = json!(crate::tools::computer::why_the_mouse(&words.input).map(|why| theme::reveal_controls(&why)).unwrap_or_default());
             event["deny"] = json!("Not now");
         }
         let waiting = crate::attention::permission_waiting(&words.label, kind.unwrap_or(""));

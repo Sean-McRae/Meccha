@@ -170,7 +170,12 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
             view.aside.push(more);
             view.allow_always = !crate::tools::listen::asks_each_time(input);
         }
-        "Computer" => view.allow_always = crate::permissions::acts::may_last(tool, input),
+        "Computer" => {
+            view.allow_always = crate::permissions::acts::may_last(tool, input);
+            if crate::tools::computer::asks_for_the_mouse(input) {
+                view.title = "Use your mouse and keyboard for this?".into();
+            }
+        }
         "Agent" => view.title = "Start another agent".into(),
         "Skill" => view.title = format!("Use the skill {}", str_field(input, "skill")),
         "ExitPlanMode" => {
@@ -406,7 +411,12 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
         }
         // All of it stands above, as sentences.
         "GoalUpdate" => {}
-        "Computer" => lines.extend(crate::tools::computer::as_called(input).as_object().map(values).unwrap_or_default()),
+        "Computer" => {
+            if let Some(why) = crate::tools::computer::why_the_mouse(input) {
+                push_wrapped(&mut lines, &why, &text, usize::MAX);
+            }
+            lines.extend(crate::tools::computer::as_called(input).as_object().map(values).unwrap_or_default());
+        }
         _ => lines.extend(input.as_object().map(values).unwrap_or_default()),
     }
     while lines.last().is_some_and(String::is_empty) {
@@ -1056,6 +1066,16 @@ mod tests {
         assert_eq!((mcp.title.as_str(), mcp.aside().as_deref()), ("Use github", Some("create_issue")));
         assert_eq!(permission_view("Paint", &json!({"to": "art/fox.png"})).title, "Create fox.png");
         assert!(!permission_view("ExitPlanMode", &json!({})).allow_always);
+    }
+
+    #[test]
+    fn the_persons_mouse_is_asked_for_with_the_reason() {
+        let input = json!({"action": "click", "target": "Save", "by": "shared", "backend": "x11", "program": ["Chrome", meccha_desk::hands::MOUSE]});
+        assert_eq!(permission_view("Computer", &input).title, "Use your mouse and keyboard for this?");
+        let rows = permission_body("Computer", &input, "", 80, false);
+        assert_eq!(rows[0], "On this desktop Meccha cannot work beside you in Chrome.", "{rows:?}");
+        let own = json!({"action": "click", "target": "Save", "program": "Chrome"});
+        assert_eq!(permission_view("Computer", &own).title, "Computer");
     }
 
     #[test]

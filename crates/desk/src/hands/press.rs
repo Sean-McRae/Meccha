@@ -31,6 +31,8 @@ pub struct Press {
     pub unnamed: bool,
     /// Only the call's own words: the control is not there yet.
     pub guess: bool,
+    /// The step of a batch it belongs to, the first is 0.
+    pub step: usize,
     /// The call does nothing before it.
     pub first: bool,
     /// The call does nothing but write and press.
@@ -47,6 +49,12 @@ pub struct Press {
     pub node: String,
     /// The row it stands in, where others in the window are called the same.
     pub row: String,
+}
+
+/// What a field holds, as it is sent: with its lines, and one character more
+/// than is ever shown whole, so that who shows it knows that it goes on.
+fn whole(text: &str) -> String {
+    text.trim().replace("\r\n", "\n").replace('\r', "\n").chars().take(100_001).collect()
 }
 
 /// Whether a press does something that is asked about.
@@ -338,7 +346,7 @@ impl Hands {
         out.near = lines[..end].iter().rev().filter(|l| l.index.is_some()).take(12).map(|l| (l.role.clone(), l.name.clone())).collect();
         let holds = |n: &&Node| !n.secret && !n.fixed && matches!(n.role.as_str(), "text box" | "combo box" | "document") && n.value.as_deref().is_some_and(|v| !v.trim().is_empty());
         // Whole: somebody at the end of a long list gets it too.
-        out.fields = seen.nodes.iter().filter(holds).map(|n| (squash(&n.name), squash(n.value.as_deref().unwrap_or("")))).collect();
+        out.fields = seen.nodes.iter().filter(holds).map(|n| (squash(&n.name), whole(n.value.as_deref().unwrap_or("")))).collect();
         out.pieces = pieces(&seen.nodes);
         Ok(())
     }
@@ -410,7 +418,7 @@ impl Hands {
         let (mut first, mut opened, mut alone) = (true, false, true);
         // What the call writes before it presses.
         let mut wrote: Vec<(String, String, bool)> = Vec::new();
-        for step in steps.iter().filter(|s| !only_looks(s)) {
+        for (number, step) in steps.iter().enumerate().filter(|(_, s)| !only_looks(s)) {
             let had = out.len();
             self.writes_of(session, step, opened, &mut wrote);
             self.presses_of(session, step, opened, &mut known, &mut out);
@@ -420,7 +428,7 @@ impl Hands {
                 out.push(Press { program: self.program_of(session, step).unwrap_or_default(), ..Press::default() });
             }
             for (i, p) in out[had..].iter_mut().enumerate() {
-                (p.does, p.first) = (does.clone(), first && i == 0);
+                (p.does, p.first, p.step) = (does.clone(), first && i == 0, number);
                 for (name, text, over) in &wrote {
                     match p.fields.iter_mut().find(|(n, _)| n == name) {
                         Some((_, had)) if *over => *had = text.clone(),
@@ -447,7 +455,7 @@ impl Hands {
         for (target, value) in all {
             let Some((_, line)) = self.there(session, step, &target, Want::Field, opened) else { continue };
             if matches!(line.role.as_str(), "text box" | "combo box" | "document") {
-                let text = squash(&text_of(&value));
+                let text = whole(&text_of(&value));
                 match out.iter_mut().find(|(name, ..)| *name == line.name) {
                     Some(had) if over => *had = (line.name, text, true),
                     Some(had) => had.1.push_str(&text),

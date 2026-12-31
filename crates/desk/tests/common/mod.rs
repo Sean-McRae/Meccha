@@ -66,6 +66,9 @@ fn presses(steps: &[Step]) -> bool {
     steps.iter().any(|s| matches!(s, Step::Down { .. } | Step::Text { .. }))
 }
 
+/// When the last picture was begun and done.
+pub static TAKEN: Mutex<Option<(Instant, Instant)>> = Mutex::new(None);
+
 /// A desktop that is timed.
 pub struct Timed(Box<dyn Desk>);
 
@@ -77,6 +80,9 @@ macro_rules! timed {
             }
             fn sure(&self) -> bool {
                 self.0.sure()
+            }
+            fn beside(&self) -> bool {
+                self.0.beside()
             }
             fn act(&mut self, id: &str, act: &Act) -> Got<bool> {
                 if matches!(act, Act::Press | Act::Toggle | Act::Set(_) | Act::Write(_)) {
@@ -111,6 +117,9 @@ macro_rules! timed {
                 if stringify!($name) == "node" {
                     LOOKED.lock().unwrap().0 = Some(Instant::now());
                 }
+                if matches!(stringify!($name), "capture" | "portrait") {
+                    *TAKEN.lock().unwrap() = Some((began, Instant::now()));
+                }
                 lap(stringify!($name), began);
                 out
             })*
@@ -123,6 +132,7 @@ timed! {
     windows() -> Got<Vec<Window>>;
     tree(window: u64, most: usize) -> Got<Tree>;
     node(id: &str) -> Got<Option<Node>>;
+    under(window: u64, x: i32, y: i32, until: &str) -> Got<Option<Vec<Node>>>;
     focus() -> Got<Focus>;
     capture(area: Rect) -> Got<Picture>;
     portrait(window: u64) -> Got<Option<Picture>>;
@@ -167,8 +177,7 @@ pub fn hands() -> Session {
 impl Session {
     pub fn call(&mut self, input: Value) -> Reply {
         let began = Instant::now();
-        let ask = Ask { session: "t".into(), input: input.clone(), sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None };
-        let r = self.0.run(&ask, &mut All);
+        let r = self.0.run(&ask(input.clone()), &mut All);
         println!("\n>>> {input}\n    {} ms{} ({})\n{}", began.elapsed().as_millis(), if r.error { ", an error" } else { "" }, laps(), r.text);
         r
     }
@@ -185,13 +194,17 @@ impl Session {
     }
 }
 
-pub struct App(std::process::Child);
+pub struct App(pub std::process::Child);
 
 impl Drop for App {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+pub fn ask(input: Value) -> Ask {
+    Ask { session: "t".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None }
 }
 
 /// The test window, or its twin with a name and a place of its own.
@@ -224,7 +237,7 @@ pub fn attempt(s: &mut Session, rows: &mut Vec<Row>, on: &str, what: &'static st
     let began = Instant::now();
     let r = s.call(input);
     let ms = began.elapsed().as_millis();
-    let way = if r.text.contains("shared mouse") { "shared" } else if r.text.contains("only the real mouse") { "none" } else { "beside" };
+    let way = if r.text.contains("shared mouse") { "shared" } else if r.text.contains("only the real mouse") || r.text.contains("cannot type or click beside") { "none" } else { "beside" };
     let mut ok = !r.error && r.text.contains(text);
     if !ok && !r.error {
         // It may be told a moment later.
