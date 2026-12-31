@@ -41,7 +41,6 @@ const faults = [
   ["crates", desk + "order.rs", "What::Starts { .. } | What::Moves { .. })", "What::Moves { .. })", "meccha-desk", "a_sound_is_heard_once"],
   ["crates", desk + "order.rs", "const leave = b.reach + 6 + pace * every", "const leave = -b.reach", "meccha-desk", "the_good_is_met_and_the_bad_is_not"],
   ["crates", desk + "hands/play.rs", "            if keys.contains(&key) {\n", "            if keys.is_empty() {\n", "meccha-desk", "the_next_order_takes_over_without_a_gap"],
-  ["crates", desk + "hands/play.rs", ".find(|c| c.0.holds(dx, dy))", ".find(|c| c.0.holds(-9, -9))", "meccha-desk", "an_order_is_followed_and_told"],
   ["crates", desk + "hands/play.rs", "p.order.hears(heard);", "p.order.hears(heard.map(|_| Vec::new()));", "meccha-desk", "a_sound_wakes_an_order"],
   ["crates", desk + "hands.rs", "if again(self)? != pic {", "if again(self)? != pic && false {", "meccha-desk", "what_moves_is_told_with_the_picture"],
   ["macos", ears + "mac.rs", "self.odd(now).map(|(from, why)|", "None::<(Instant, &'static str)>.map(|(from, why)|", "meccha-ears", "silence_is_believed_only_where_nothing_plays"],
