@@ -1130,6 +1130,43 @@ fn a_camera_picture_is_sent_and_never_written() {
     none("after the end");
 }
 
+/// Watching goes on between replies, and so does the person's Esc: it ends
+/// it without a turn that runs, and at once.
+#[test]
+#[cfg(debug_assertions)]
+fn esc_ends_the_watching_when_no_reply_runs() {
+    let url = model_for_each(|request| {
+        if request.contains("robin opens the camera") && !request.contains("\"tool_result\"") {
+            tools(&[("Watch", json!({"live": "camera", "for": [{"name": "wave", "when": "a person waves", "say": "hello"}]}))])
+        } else {
+            text("The robin has seen it.")
+        }
+    });
+    let folders = folders(&url);
+    let config = folders.config.path().join("config.json");
+    let mut chosen: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    chosen["camera"] = json!(true);
+    std::fs::write(&config, chosen.to_string()).unwrap();
+    let film = tempfile::tempdir().unwrap();
+    let film = film.path().join("room.png");
+    image::RgbImage::from_pixel(640, 480, image::Rgb([90, 120, 60])).save(&film).unwrap();
+
+    let mut live = Live::with(&folders, FREE, &[("MECCHA_CAMERA_FILM", film.to_str().unwrap())]);
+    let on = |e: &Value| e["type"] == "state" && e["camera"]["on"] == true && e["watching"].as_array().is_some_and(|w| !w.is_empty());
+    live.user("m1", "robin opens the camera");
+    live.of("result");
+    if !live.said.iter().any(on) {
+        live.until(on);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let pressed = Instant::now();
+    live.send(json!({"type": "interrupt"}));
+    live.until(|e| e["type"] == "state" && e["camera"]["on"] == false && e["watching"] == json!([]));
+    println!("Esc ended the watching after {:?}", pressed.elapsed());
+    assert!(pressed.elapsed() < Duration::from_secs(2));
+    live.close();
+}
+
 #[test]
 fn a_session_without_a_message_leaves_no_file() {
     let (url, _asked) = model(vec![text("Hello.")]);

@@ -81,16 +81,40 @@ module.exports = [
   },
   {
     name: 'watching', state: base(), sessions, size: small,
-    async run({ js, wait, waitFor, shot }) {
+    async run({ js, wait, waitFor, shot, key, type }) {
+      const film = () => line(js, { type: 'state', watching: [{ name: 'the film in Firefox', camera: false, unseen: null, to: 'api.example.com', tokens_a_minute: 12000 }] });
       await js(`window.__meccha.runAction('talk.start'); 1`);
       await waitFor(`${text('.talk-state')} === 'Listening'`);
+      // No reply runs: the large view names what is watched, with a Stop.
+      await film();
+      await waitFor(`${text('.talk-stage')}.includes('Watching the film in Firefox')`);
+      await wait(300);
+      await shot('0-large');
+      await js(`[...document.querySelectorAll('.talk-stage .control-line:not(.hidden) button')].find((b) => b.textContent === 'Stop').click(); 1`);
+      await waitFor(`document.querySelector('.talk-stage [aria-label="What Meccha watches"]').classList.contains('hidden')`);
+      // Esc shows the chat, and the next one ends the watching; the draft stays.
+      await film();
+      await key('Escape');
+      await waitFor(`document.getElementById('talk').classList.contains('hidden')`);
+      const gone = `document.querySelector('.composer-above [aria-label="What Meccha watches"]').classList.contains('hidden')`;
+      await js(must('it is still watched', `!${gone}`));
+      await type('A draft');
+      await key('Escape');
+      await waitFor(gone);
+      await js(must('the draft stays', `document.getElementById('input').value === 'A draft'`));
+      // The same where the keyboard is in no box.
+      await film();
+      await waitFor(`!${gone}`);
+      await js(`document.activeElement.blur(); 1`);
+      await key('Escape');
+      await waitFor(gone);
       await js(`window.__meccha.runAction('talk.end'); 1`);
       await line(js, { type: 'state', camera: { on: true, allowed: true, asked: false }, watching: [{ name: 'the camera', camera: true, to: 'api.example.com', tokens_a_minute: 9000 }, { name: 'the film in Firefox', camera: false, unseen: 'its window is minimized', to: 'api.example.com', tokens_a_minute: 12000 }] });
       await waitFor(`${text('.composer-above')}.includes('Watching the film in Firefox')`);
       await wait(300);
       await shot('1-both');
       await js(`window.__meccha.runAction('settings.open', 'work', 'camera'); 1`);
-      await waitFor(`document.body.innerText.includes('Small pictures go to the server of your model')`);
+      await waitFor(`document.body.innerText.includes('Small pictures go to your model\\'s server')`);
       await wait(600);
       await shot('2-switch');
     },

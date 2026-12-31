@@ -641,6 +641,9 @@ export function watchingOf(chat, camera = false) {
   };
 }
 
+/** Meccha hears or sees something along: this goes on between replies too. */
+export const isAlong = (chat) => !!(listeningOf(chat) || watchingOf(chat) || watchingOf(chat, true));
+
 /** { share: 0..1, used, window } or null. */
 export function contextOf(live) {
   const c = live && live.context;

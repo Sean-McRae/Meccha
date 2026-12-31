@@ -14,7 +14,7 @@ globalThis.window = {
   addEventListener() {},
   meccha: {
     initial: { platform: 'linux', prefs: {} },
-    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveTalk', 'liveCamera', 'liveUnqueue', 'liveClose'].map((name) => [name, async (p) => { calls.push([name, p]); return { ok: true, run: 1, full: true, ...answer }; }])),
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveInterrupt', 'liveTalk', 'liveCamera', 'liveUnqueue', 'liveClose'].map((name) => [name, async (p) => { calls.push([name, p]); return { ok: true, run: 1, full: true, ...answer }; }])),
     onLiveEvent: hear('event'),
     onLiveStderr: hear('stderr'),
     onLiveClosed: hear('closed'),
@@ -113,6 +113,25 @@ test('the camera opens at a click only, and an open one is known in every chat',
   assert.strictEqual(cameraChat(), chat, 'also while another chat is on the screen');
   listeners.closed({ chat: chat.id, run: 1, why: 'crash', code: 1, signal: null, error: null });
   assert.strictEqual(cameraChat(), null, 'it went with its program');
+});
+
+test('what is watched along ends at a stop also when no reply runs', async () => {
+  const { chat, engine } = await talking();
+  const { isAlong } = await import('../renderer/js/activity.js');
+  const stops = () => calls.filter(([n]) => n === 'liveInterrupt').map(([, p]) => p.chat);
+  assert.strictEqual(isAlong(chat), false);
+  for (const now of [{ watching: [{ name: 'a film' }] }, { watching: [{ name: 'the camera', camera: true }] }, { listening: ['this computer'], watching: [] }]) {
+    tells(chat, { type: 'state', ...now });
+    assert.strictEqual(isAlong(chat), true, JSON.stringify(now));
+  }
+  assert.strictEqual(engine.isRunning(chat.id), false);
+  engine.stop(chat.id);
+  assert.deepStrictEqual(stops(), [], 'only a reply is meant by that');
+  engine.stopListening(chat.id);
+  assert.deepStrictEqual(stops(), [chat.id]);
+  tells(chat, { type: 'state', listening: [], watching: [] });
+  assert.strictEqual(isAlong(chat), false);
+  assert.strictEqual(isAlong(null), false);
 });
 
 test('when it breaks off, what was heard and not sent is given back', async () => {
