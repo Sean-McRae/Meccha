@@ -103,6 +103,7 @@ contextBridge.exposeInMainWorld('meccha', {
   onNotifyClick: on('app:notifyClick'),
   setBusy: answer('setBusy', true),
   onWake: on('app:wake'),
+  onStoreState: on('store:state'),
   onAccessibility: on('app:accessibility'),
 
   pickFolder: answer('pickFolder', 'C:\\code\\harbor'),

@@ -10,7 +10,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 
 const { playtestDir, realModel } = require('./flags.js');
-const { handle, handleSync, errorText } = require('./ipc.js');
+const { handle, handleSync, send, errorText } = require('./ipc.js');
 
 const GAP = 1500; // between two writes, at least
 
@@ -24,24 +24,47 @@ let folders = [];
 let aside = ''; // where a file went that could not be read
 let blocked = ''; // why nothing may be written: it would replace chats that nobody has read
 
+const BUSY = new Set(['EBUSY', 'EPERM', 'EACCES']);
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Do it again for about a second while another program (a virus scanner, a backup) holds the file. */
+function patiently(act, ms = 1000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    try {
+      return act();
+    } catch (err) {
+      if (!BUSY.has(err.code) || Date.now() >= end) throw err;
+      pause(50);
+    }
+  }
+}
+
 function readState() {
   let raw;
   try {
-    raw = fs.readFileSync(stateFile(), 'utf8');
+    raw = patiently(() => fs.readFileSync(stateFile(), 'utf8'));
+  } catch (err) {
+    if (err.code !== 'ENOENT') block(err);
+    return null;
+  }
+  try {
     const state = JSON.parse(raw);
     if (state && typeof state === 'object' && !Array.isArray(state)) return { raw, state };
-  } catch (err) {
-    if (err.code === 'ENOENT') return null;
-  }
+  } catch {}
   // Never write over chats that could not be read: put them aside.
   const to = stateFile().replace(/\.json$/, `.unreadable-${Date.now()}.json`);
   try {
-    fs.renameSync(stateFile(), to);
+    patiently(() => fs.renameSync(stateFile(), to));
     aside = to;
   } catch (err) {
-    blocked = `The chats in ${stateFile()} could not be read, so nothing is written over them. ${errorText(err)}`;
+    block(err);
   }
   return null;
+}
+
+function block(err) {
+  blocked = `Another program keeps ${stateFile()} from being read, so nothing is written over it. Start Meccha again. ${errorText(err)}`;
 }
 
 const foldersOf = (state) => (Array.isArray(state.workspaces) ? state.workspaces.map((w) => w && w.path).filter((p) => typeof p === 'string') : []);
@@ -109,56 +132,72 @@ function* pieces() {
   yield `${part}}}`;
 }
 
-let writing = null;
-let again = false;
+let version = 0; // counts the changes
+let onDisk = 0; // the change the file on disk has
+let writing = false;
 let lastEnd = 0;
 let timer = null;
-let failure = null;
-let saves = 0; // writes made at once: a slow one begun before is out of date
+let failure = null; // why the last write failed, until one succeeds
+let failures = 0;
+
+const dirty = () => onDisk !== version;
+
+function wrote(at) {
+  onDisk = Math.max(onDisk, at);
+  failures = 0;
+  if (failure) send('store:state', { ok: true });
+  failure = null;
+}
+
+function notWritten(err) {
+  const why = `${err.code === 'ENOSPC' ? 'The disk is full.' : errorText(err)} Meccha keeps trying.`;
+  failures += 1;
+  if (why !== failure) send('store:state', { ok: false, error: why });
+  failure = why;
+}
 
 async function writeFile() {
-  const before = saves;
+  const at = version;
   const file = stateFile();
   const temp = `${file}.tmp`;
   await fs.promises.mkdir(path.dirname(file), { recursive: true });
   const out = await fs.promises.open(temp, 'w');
   try {
     for (const piece of pieces()) await out.write(piece);
+    // On the disk itself before it takes the old one's name: a power cut
+    // would otherwise leave an empty file in its place.
+    await out.sync();
   } finally {
     await out.close();
   }
-  if (before === saves) fs.renameSync(temp, file);
+  if (at > onDisk) fs.renameSync(temp, file); // else flushNow() was quicker
+  return at;
 }
 
+/** Until it is on disk: after a failure again, with growing pauses. */
 function writeSoon() {
-  if (blocked) return;
-  if (writing) {
-    again = true;
-    return;
-  }
-  if (timer) return;
-  timer = setTimeout(() => {
+  if (blocked || writing || timer || !dirty()) return;
+  const gap = failures ? Math.min(30000, 500 * 2 ** failures) : GAP;
+  timer = setTimeout(async () => {
     timer = null;
-    writing = writeFile()
-      .then(() => { failure = null; }, (err) => { failure = err.code === 'ENOSPC' ? 'The disk is full.' : String(err.message || err); })
-      .finally(() => {
-        writing = null;
-        lastEnd = Date.now();
-        if (again) {
-          again = false;
-          writeSoon();
-        }
-      });
-  }, Math.max(0, lastEnd + GAP - Date.now()));
+    writing = true;
+    try {
+      wrote(await writeFile());
+    } catch (err) {
+      notWritten(err);
+    }
+    writing = false;
+    lastEnd = Date.now();
+    writeSoon();
+  }, Math.max(0, lastEnd + gap - Date.now()));
 }
 
 /** Write what is not on disk yet, now: the window or the app is about to go. */
 function flushNow() {
   if (blocked) return false;
-  if (base === null || (!timer && !writing && !again)) return true;
+  if (base === null || !dirty()) return true;
   clearTimeout(timer);
   timer = null;
-  again = false;
   try {
     const file = stateFile();
     const temp = `${file}.last.tmp`;
@@ -166,14 +205,16 @@ function flushNow() {
     const out = fs.openSync(temp, 'w');
     try {
       for (const piece of pieces()) fs.writeSync(out, piece);
+      fs.fsyncSync(out);
     } finally {
       fs.closeSync(out);
     }
-    fs.renameSync(temp, file);
-    saves += 1;
+    patiently(() => fs.renameSync(temp, file));
+    wrote(version);
     return true;
   } catch (err) {
-    failure = errorText(err);
+    notWritten(err);
+    writeSoon();
     return false;
   }
 }
@@ -182,6 +223,7 @@ function flushNow() {
 function save(update) {
   if (!update || typeof update.base !== 'string' || !Array.isArray(update.ids)) return { ok: false, error: 'Nothing to save.' };
   const missing = apply(update);
+  version += 1;
   writeSoon();
   const error = blocked || failure;
   return error ? { ok: false, error, missing } : { ok: true, missing };
@@ -211,8 +253,8 @@ function installStore() {
     'store:saveNow',
     (update) => {
       if (off) return { ok: true, missing: [] };
-      const result = save(update);
-      return { ...result, ok: flushNow() && result.ok };
+      const { missing } = save(update);
+      return flushNow() ? { ok: true, missing } : { ok: false, missing, error: blocked || failure };
     },
     { ok: false, missing: [] }
   );

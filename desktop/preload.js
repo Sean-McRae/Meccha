@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('meccha', {
   onNotifyClick: on('app:notifyClick'),
   setBusy: call('app:setBusy'),
   onWake: on('app:wake'),
+  onStoreState: on('store:state'),
   onAccessibility: on('app:accessibility'),
 
   // Files and folders

@@ -178,6 +178,14 @@ export function persistSoon(chatId) {
   if (!saveTimer) saveTimer = setTimeout(flush, Math.max(1000, cost * 40));
 }
 
+/** What became of a save: said once when it goes wrong, and once when it is well again. */
+function heard(res) {
+  const error = res && res.ok === false ? res.error || 'The disk did not take it.' : '';
+  if (error && error !== lastError) emit('saveFailed', error);
+  if (!error && lastError) emit('saveWorks');
+  lastError = error;
+}
+
 async function flush() {
   saveTimer = null;
   if (sending) {
@@ -194,9 +202,7 @@ async function flush() {
       for (const id of res.missing) stamps.delete(id);
       persist();
     }
-    const error = res && res.ok === false ? res.error || 'The disk did not take it.' : '';
-    if (error && error !== lastError) emit('saveFailed', error);
-    lastError = error;
+    heard(res);
   } catch {
     stamps.clear(); // nobody knows what arrived
   } finally {
@@ -205,6 +211,8 @@ async function flush() {
 }
 
 if (typeof window !== 'undefined') {
+  // The main process writes later than it answers.
+  window.meccha?.onStoreState?.(heard);
   window.addEventListener('beforeunload', () => {
     if (!saveTimer && !sending) return;
     const res = window.meccha.storeSaveNow(changes());

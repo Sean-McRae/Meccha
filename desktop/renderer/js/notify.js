@@ -56,4 +56,5 @@ export function installNotify() {
     });
   }).catch(() => {});
   on('saveFailed', (why) => toast(`Your chats could not be saved. ${why}`, { tone: 'error', ms: 12000 }));
+  on('saveWorks', () => toast('Your chats are saved again.', { tone: 'ok' }));
 }
