@@ -154,14 +154,18 @@ const CORE = [0.02, -0.1, 0];
 /** Units of the picture from the middle to the forehead, so that `count` entries have room. */
 export const sizeFor = (count) => max(170, 25 * Math.cbrt(count / 1.5));
 
-const solid = (x, y, z) => { const p = parts(x, y, z); return min(p[0], p[1]); };
+const ANY = (p) => min(p[0], p[1]);
+const BIG = (p) => max(p[0], 0.05 - p[1]);
+const SMALL = (p) => max(p[1], 0.03 - p[0]);
+const nudge = (i, k) => { const v = sin(i * 12.9898 + k * 78.233) * 43758.5453; return (v - Math.floor(v) - 0.5) * 0.11; };
 /** `count` even points inside, the same each time. */
-function points(count, skinned = 0.045) {
+function points(count, part, skinned = 0.045) {
   const out = [];
   const [a, b, c] = [0.8191725134, 0.6710436067, 0.5497004779];
-  for (let i = 1; out.length < count && i < count * 40 + 4000; i += 1) {
-    const p = [((i * a) % 1) * 2.2 - 1.1, ((i * b) % 1) * 1.4 - 0.76, ((i * c) % 1) * 1.5 - 0.75];
-    if (solid(...p) < -skinned) out.push(p);
+  for (let i = 1; out.length < count && i < count * 90 + 4000; i += 1) {
+    // A nudge for each, or even points stand in rows when one looks along them.
+    const p = [((i * a) % 1) * 2.2 - 1.1 + nudge(i, 1), ((i * b) % 1) * 1.4 - 0.76 + nudge(i, 2), ((i * c) % 1) * 1.5 - 0.75 + nudge(i, 3)];
+    if (part(parts(...p)) < -skinned) out.push(p);
   }
   return out;
 }
@@ -197,11 +201,16 @@ export function inLobes({ count, groups, links, lobes }) {
   const room = new Array(lobes.length).fill(0);
   for (const g of groups) room[g] += 1;
   // Few light up around the middles of the lobes, many fill all of it.
-  const spots = points(max(count, 130));
+  // The cerebellum is a region of its own, as full as it happens to be; nothing
+  // else spreads into it, unless there is far too much for it.
+  const alone = lobes.indexOf(LOBES.place);
+  const few = alone >= 0 && room[alone] < count * 0.2 ? room[alone] : -1;
+  const all = max(count, 130);
+  const spots = few < 0 ? points(all, ANY) : [...points(all - few, BIG), ...points(few, SMALL, 0.03)];
   const own = new Int32Array(spots.length).fill(-1);
   const away = (p, g) => hypot(p[0] - lobes[g][0], p[1] - lobes[g][1], (abs(p[2]) - lobes[g][2]) * 0.8);
   const near = new Float32Array(spots.length * lobes.length);
-  spots.forEach((p, i) => lobes.forEach((_, g) => { near[i * lobes.length + g] = away(p, g) ** 2; }));
+  spots.forEach((p, i) => lobes.forEach((_, g) => { near[i * lobes.length + g] = away(p, g) ** 2 + (few >= 0 && (i >= all - few) !== (g === alone) ? 50 : 0); }));
   if (count === spots.length) {
     // The borders move until every lobe has as many places as it needs.
     const pull = new Float64Array(lobes.length);
@@ -266,12 +275,16 @@ export function aroundCore({ count, links, shares }) {
     }
   }
   // The rind in a direction, the cleft left out.
-  const rind = (d) => { let r = 0.16; while (r < 1.3 && min(...parts(CORE[0] + d[0] * r, CORE[1] + d[1] * r, max(0.09, abs(d[2] * r))).slice(0, 2)) < -0.02) r += 0.03; return r; };
-  // Even along the rind as it is seen from the side.
+  const rind = (d) => {
+    let r = 1.35;
+    while (r > 0.2 && depth(CORE[0] + d[0] * r, CORE[1] + d[1] * r, max(0.09, abs(d[2] * r))) > -0.02) r -= 0.03;
+    return r;
+  };
+  // Even along the rind as it is seen from the side; right below the core stands its name.
   const steps = 240;
   const way = (i) => { const a = (i / steps) * Math.PI * 2 - 2.2; return [cos(a), sin(a)]; };
   const sum = [0];
-  for (let i = 0; i < steps; i += 1) { const [c, s] = way(i); sum.push(sum[i] + rind([c, s, 0.3]) ** 0.8); }
+  for (let i = 0; i < steps; i += 1) { const [c, s] = way(i); sum.push(sum[i] + rind([c, s, 0.3]) ** 0.8 * (s > 0.72 ? 0.1 : 1)); }
   const layers = max(1, Math.round(count / 30));
   order.forEach((n, i) => {
     const at = ((i + 0.5) / order.length) * sum[steps];
@@ -282,7 +295,11 @@ export function aroundCore({ count, links, shares }) {
     const l = hypot(c, s, z);
     const d = [c / l, s / l, z / l];
     const r = rind(d) * shares[n] * (1 + (layers > 1 ? sin(i * 5.1) * 0.08 : 0));
-    out.set(d.map((v, e) => (CORE[e] + v * r) * S), n * 3);
+    const p = d.map((v) => v * r);
+    // Seen as it opens, nothing stands behind the goal's name.
+    const across = p[0] * 0.91 + p[2] * 0.41;
+    if (p[1] > -0.02 && p[1] < 0.36 && abs(across) < 0.44) p[0] += (across < 0 ? -0.44 : 0.44) - across;
+    out.set(p.map((v, e) => (CORE[e] + v) * S), n * 3);
   });
   for (let n = 0; n < count; n += 1) if (!shares[n]) out.set(CORE.map((v) => v * S), n * 3);
   return out;

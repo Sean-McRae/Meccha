@@ -535,7 +535,8 @@ fn brain_changed(ctx: &ToolContext, known: &Brain, is_open: bool, act: &str, res
     };
     let ((id, before, after), moved) = brain::change(&path, "you", |draft| {
         let before = draft.brain.at(&new.id).map(|i| draft.brain.entries[i].clone());
-        let id = draft.put(new);
+        // What went through the person's hands is checked.
+        let id = draft.put(brain::Entry { unchecked: false, ..new });
         let after = draft.brain.at(&id).map(|i| draft.brain.entries[i].clone()).context("it was not kept")?;
         Ok((id, before, after))
     })?;
