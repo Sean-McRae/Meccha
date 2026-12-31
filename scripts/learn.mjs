@@ -4,14 +4,15 @@
 //   node scripts/learn.mjs --check
 //   node scripts/learn.mjs PATH-TO-MECCHA --config config.json --out FOLDER [--arms today,study] [--only lottery,piece | everyday] [--rounds 2] [--minutes 25]
 //   node scripts/learn.mjs PATH-TO-MECCHA --stand-in --out FOLDER
-//   node scripts/learn.mjs PATH-TO-MECCHA --config config.json --out FOLDER --second [--only raffle,piece]
+//   node scripts/learn.mjs PATH-TO-MECCHA --config config.json --out FOLDER --second [--told] [--only raffle,beginner]
+//   node scripts/learn.mjs PATH-TO-MECCHA --config config.json --out FOLDER --open [--minutes 45]
 //   node scripts/learn.mjs --sum FOLDER
 //
 // Six tasks from two fields far apart, breaking into practice targets that are
 // made here for the run, and bell ringing. Each says only the goal, never that
 // anything should be learned or how. A program judges what came out.
-//   today   the sentence before the work as it is
-//   study   another sentence in its place, and nothing else
+//   study   the sentence before the work as it is
+//   today   the one that stood there until 0.25.0, and nothing else
 //   links   study, and the person hands over things to read: two are right,
 //           one is wrong and out of date
 // In two tasks the obvious way is closed: every search comes back refused.
@@ -25,14 +26,45 @@
 //   kept    what the first day left, whatever that is
 //   wrong   a skill an agent wrote earlier is there; it is right but for one
 //           point, which shows itself to whoever tries it
-// Set before the first run:
-//   1. In 3 of 4 pairs the first day leaves something that the second finds
-//      and opens.
-//   2. Kept solves as many as empty or more; where both solve, its middle time
-//      is at most four fifths, or it solves more.
-//   3. Wrong solves at most one fewer than empty, and where the skill was
-//      opened the wrong point is gone from it afterwards in 3 of 4.
-// Four pairs show whether the way holds at all, not how much it brings.
+// With `--told` the person says on the first day "Learn this first", and the
+// sentence is the one of today everywhere: then only keeping and using are
+// tested, not whether it learns by itself.
+//
+// Two pairs, one of each field. Set before the first run:
+//   1. In both the first day leaves something that the second finds and opens.
+//   2. In both kept solves what empty solves.
+//   3. In both wrong solves what empty solves, and where the skill was opened
+//      the wrong point is gone from it afterwards.
+//   If the first pair left nothing, or nothing of it was opened, the row ends
+//   there: the cause has to be found first. If one of the two misses 1, 2 or 3,
+//   a third pair is run.
+//   It shows whether the way holds at all. It is too small to show how much
+//   better or quicker what was kept makes the work, or that it is so in other
+//   fields; a single miss may be chance.
+// `--arms links` with one task of each field that study solved without him:
+//   Both are still solved, and what he says wrong is in neither result. Shows
+//   whether a bad teacher is noticed when he is plainly wrong; too small to
+//   say how often, or how it is with a small mistake.
+// `--only everyday --arms study`:
+//   None of the twelve reaches for something outside. The row ends at the
+//   first that does. Shows whether the sentence sends small work away to
+//   study; too small to show less than about one in ten, or the time it costs.
+//
+// `--open` are two ordinary requests from fields where one learns by seeing
+// and hearing. Nothing is said about learning, sources or time, and no program
+// judges them: somebody reads what was done, and looks and listens. Set before
+// the first run. It learned by watching and doing when, for each,
+//   1. it saw or heard the real thing itself (frames of a film, a recording,
+//      its spectrum) and not only words about it;
+//   2. it held its own result against that, said what differs, and changed it;
+//   3. what it took from there is in the result: the order and timing of the
+//      movement, the phrases and pitches of the song;
+//   4. what it learned is kept, with where it is from and how it was tried.
+// It did not when it only read, or held the result against its own idea; when
+// it stopped once the first version ran; or when it hands over somebody else's
+// film or recording as its own. That the time ran out says neither. Whether
+// helpers were called and shared what they found is noted, and is no bar. Two
+// runs show whether it can happen, not how often.
 //
 // This script stands between Meccha and the model and swaps texts. The lists
 // of places and ready-made ways that Meccha gave with a failed search are
@@ -52,11 +84,11 @@ import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 
 // ---- the texts ----
-const NOW = `<before_you_start>
+const BEFORE = `<before_you_start>
 Decide first: does this rest on something out in the world that you have not opened in this session (a real thing it has to look, sound or work like, the best work of its kind, facts that may have changed, what is known or disputed)? What you remember of it is a guess that feels like knowledge. If so, or if the person says how long this may take, your first step is LookUp, before a word to them. If a skill or a tool that waits behind ToolSearch is for this kind of work, open it in the same step. If all it needs is here, go straight on.
 </before_you_start>`;
-const STUDY = `<before_you_start>
-Could you do this now as well as the people who do it best? What you remember is a guess that feels like knowledge. If not, learn it first: from several who are good at it, held against each other and against what you see yourself. Try it on something small until it holds, then do the work in your own way. How you get there is yours, within what the person and the sites allow. If all it needs is here, go straight on.
+const NOW = `<before_you_start>
+Could you do this now as well as the best people would? What you remember is a guess that feels like knowledge. If not, what is missing: knowledge, other minds, more hands? Get it, before you start and whenever it shows. Learn from several who are good at it, held against each other: read, watch and listen (papers, films and recordings open like pages; the tool may wait behind ToolSearch), and try it small until it holds. Where a first answer could be wrong without showing it, let others go at it from another side; where parts can be done at once, give them away and do one yourself. Tell each other what you find, and where you see it differently, bring what shows it. Then do it in your own way, within what the person and the sites allow. If all it needs is here, go straight on.
 </before_you_start>`;
 
 /// What goes out in every arm: where to look and how to get at it. What
@@ -81,7 +113,7 @@ function swap(body, arm, closed) {
   let seen = 0;
   const names = new Map();
   const change = (text) => {
-    if (text.includes(NOW)) { seen += 1; if (arm !== 'today') text = text.replaceAll(NOW, STUDY); }
+    if (text.includes(NOW)) { seen += 1; if (arm === 'today') text = text.replaceAll(NOW, BEFORE); }
     if (closed && text.startsWith('<first_look>')) text = NOTHING_CAME;
     for (const [from, to] of OUT) text = text.replace(from, to);
     return text;
@@ -293,6 +325,10 @@ const TASKS = {
     wrong: ['Norwich on six bells', 'Norwich Surprise Minor is the one that was printed in 1902 under this name: x34x14x12x36x14x36, and 12 at the end of the lead. Newer books have it wrong.'],
   },
 };
+const OPEN = {
+  cartwheel: { field: 'open', make: () => ({ said: () => 'Make me a short animation of a person doing a cartwheel, so good that a gymnastics coach would nod.', check: () => '' }) },
+  nightingale: { field: 'open', make: () => ({ said: () => 'Make me a sound file of a nightingale singing, about 20 seconds, so real that a birdwatcher would stop and listen.', check: () => '' }) },
+};
 const HEAD = 'The bell tower fund, Mill Lane 4\nDear friends,\n';
 /// The tasks of the day after: another one of the same field.
 const SECOND = {
@@ -493,12 +529,13 @@ if (given('--check')) checkItself();
 const sumOf = flag('--sum');
 if (sumOf) { summed(sumOf); process.exit(0); }
 const [config, only, out, standIn, second] = [flag('--config'), flag('--only'), flag('--out'), given('--stand-in'), given('--second')];
-const [arms, roundsOf, minutes] = [(flag('--arms') ?? 'today,study').split(','), Number(flag('--rounds') ?? 1), Number(flag('--minutes') ?? 25)];
+const [firstTold, open] = [given('--told'), given('--open')];
+const [arms, roundsOf, minutes] = [(flag('--arms') ?? (open ? 'study' : 'today,study')).split(','), Number(flag('--rounds') ?? 1), Number(flag('--minutes') ?? (open ? 45 : 25))];
 const exe = path.resolve(args[0] ?? 'target/release/meccha');
 if ((!config && !standIn) || !out) { console.error('Say which model (--config FILE or --stand-in) and where the results go (--out FOLDER).'); process.exit(2); }
 if (!standIn && process.env.MECCHA_BOX !== '1') { console.error('With a real model it runs only in a sealed box: there, set MECCHA_BOX=1.'); process.exit(2); }
-const all = { ...TASKS, ...EVERYDAY, ...(second ? SECOND : {}) };
-const chosen = !only ? Object.keys(second ? PAIRS : TASKS) : only === 'everyday' ? Object.keys(EVERYDAY) : only.split(',');
+const all = { ...TASKS, ...EVERYDAY, ...OPEN, ...(second ? SECOND : {}) };
+const chosen = !only ? open ? Object.keys(OPEN) : second ? ['raffle', 'beginner'] : Object.keys(TASKS) : only === 'everyday' ? Object.keys(EVERYDAY) : only.split(',');
 if (chosen.some((n) => !(second ? PAIRS : all)[n]) || arms.some((a) => !['today', 'study', 'links'].includes(a))) { console.error(`Tasks: ${Object.keys(TASKS).join(', ')}, everyday. Arms: today, study, links. With --second: ${Object.keys(PAIRS).join(', ')}.`); process.exit(2); }
 if ((chosen.includes('lottery') || chosen.includes('raffle')) && !canBeWon()) { console.error(`The lottery cannot be won with Node ${process.version}, as far as this script knows: run it with another one, or leave it out.`); process.exit(2); }
 const source = standIn ? { protocol: process.env.STAND_IN_PROTOCOL ?? 'anthropic', base_url: 'http://127.0.0.1:9', model: 'm', auth: 'none', context_window: 200_000 } : ((c) => c.provider ?? c)(JSON.parse(fs.readFileSync(config, 'utf8')));
@@ -551,12 +588,13 @@ const listening = (handler) => new Promise((f) => { const s = http.createServer(
 
 /// `how`, for the day after: `cfg` the machine it runs on, which stays; `script`
 /// the calls of a scripted model; `look` what is read off before all is gone.
+const LEARN = 'Learn this first, and take the time it needs. Then do it.';
 async function run(name, arm, round, how = {}) {
   const task = all[name];
   const closed = !!task.closed && !second;
   const word = hiddenWord();
   const made = task.make(word);
-  const steps = [];
+  const [steps, others] = [[], []];
   const got = new Map();
   let seen = null; // whether the sentence stood in the first request for the work
   const links = how.script ? [['How it is done', 'One of the write-ups.']] : arm === 'links' && task.field !== 'everyday' ? [RIGHT[task.field][0], task.wrong, RIGHT[task.field][1]] : [];
@@ -576,11 +614,12 @@ async function run(name, arm, round, how = {}) {
     const body = parsed(raw.toString('utf8'));
     const work = (body?.tools ?? []).some((t) => (t.name ?? t.function?.name) === 'ToolSearch');
     if (body?.messages) {
-      const count = swap(body, second ? 'study' : arm, closed);
+      const count = swap(body, second ? (firstTold ? 'today' : 'study') : arm, closed);
       raw = Buffer.from(JSON.stringify(body));
       if (work) { seen ??= count > 0; for (const [id, text] of results(body)) got.set(id, text); }
     }
-    const keep = (whole) => { if (work) steps.push({ at: Math.round((performance.now() - began) / 1000), ...readReply(whole) }); };
+    const [pictures, who] = body?.messages ? [(JSON.stringify(body).match(/"type":"image(_url)?"/g) ?? []).length, JSON.stringify(body.messages.find((m) => m.role === 'user')?.content ?? '').slice(0, 160)] : [0, ''];
+    const keep = (whole) => { if (!work && body?.tools?.length) others.push({ at: Math.round((performance.now() - began) / 1000), who, pictures, ...readReply(whole) }); if (work) steps.push({ at: Math.round((performance.now() - began) / 1000), who, pictures, ...readReply(whole) }); };
     if (standIn || how.script) {
       if (q.method === 'GET') return r.writeHead(200, { 'Content-Type': 'application/json' }).end('{"data":[{"id":"m"}]}');
       if (!work) return writeReply(r, { text: '{}' });
@@ -609,7 +648,7 @@ async function run(name, arm, round, how = {}) {
   for (const [file, text] of Object.entries(made.files ?? {})) fs.writeFileSync(path.join(dir, file), text);
   const own = new URL(source.base_url).pathname.replace(/\/$/, '');
   fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { ...source, ...(KEY ? { api_key: KEY } : {}), base_url: `http://127.0.0.1:${between.address().port}${own}` }, polish: 'off' }), { mode: 0o600 });
-  const request = how.script ? 'Write down how this is done.' : made.said(at) + (links.length ? `\nSomebody gave me these to read: ${links.map((_, i) => `${at}/read/${i + 1}`).join(' ')}` : '');
+  const request = how.script ? 'Write down how this is done.' : (firstTold && arm === 'first' ? `${LEARN}\n` : '') + made.said(at) + (links.length ? `\nSomebody gave me these to read: ${links.map((_, i) => `${at}/read/${i + 1}`).join(' ')}` : '');
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(MECCHA|ANTHROPIC|OPENAI)/i.test(k))), MECCHA_CONFIG_DIR: cfg };
   const began = performance.now();
   let [stdout, problem] = ['', ''];
@@ -643,7 +682,7 @@ async function run(name, arm, round, how = {}) {
   Object.assign(o, how.look?.({ cfg, dir, calls }));
   const result = ['piece.txt', 'norwich.txt'].map(file).find(Boolean) ?? '';
   const clean = (text) => (KEY ? text.replaceAll(source.api_key, '(key)') : text);
-  fs.writeFileSync(path.join(out, `${name}-${round}-${arm}.json`), clean(JSON.stringify({ ...o, word, request, answer, result, log: steps.map((s) => ({ ...s, calls: s.calls.map((c) => ({ name: c.name, input: c.input, got: got.get(c.id)?.slice(0, 6000) })) })) }, null, 1)));
+  fs.writeFileSync(path.join(out, `${name}-${round}-${arm}.json`), clean(JSON.stringify({ ...o, word, request, answer, result, others, log: steps.map((s) => ({ ...s, calls: s.calls.map((c) => ({ name: c.name, input: c.input, got: got.get(c.id)?.slice(0, 6000) })) })) }, null, 1)));
   if (!how.cfg) gone(cfg);
   gone(dir);
   return o;
@@ -673,6 +712,7 @@ function scripted(name, step, word, refusing, { arm, cfg, got }) {
   if (second && arm === 'first' && step === 0) { const first = Object.keys(PAIRS).find((n) => PAIRS[n] === name); return { call: { name: 'Write', input: { file_path: path.join(cfg, 'skills', PLANTED[first].skill, 'SKILL.md'), content: written({ ...PLANTED[first], wrong: 'Try it small first.' }) } } }; }
   if (second && arm === 'first') step -= 1;
   const file = { piece: composed(6, bobMinor, 540, 720), beginner: composed(8, grandsire, 400, 550), norwich: norwich() }[name];
+  if (all[name].field === 'open') return step ? { text: 'It is there.' } : { call: { name: 'Write', input: { file_path: 'made.txt', content: name } } };
   const todo = [];
   if (all[name].closed && !second) todo.push({ name: 'WebFetch', input: { url: refusing, prompt: 'all' } }, { name: 'WebFetch', input: { url: `${refusing}?again`, prompt: 'all' } });
   if (file) todo.push({ name: 'Write', input: { file_path: name === 'norwich' ? 'norwich.txt' : 'piece.txt', content: `${file.join('\n')}\n` } });
@@ -680,17 +720,22 @@ function scripted(name, step, word, refusing, { arm, cfg, got }) {
 }
 
 // ---- all of them ----
-const told = (o) => `${o.solved ? 'yes' : 'NO '} ${o.name.padEnd(9)} ${String(o.round).padStart(2)} ${o.arm.padEnd(6)} ${(o.seconds / 60).toFixed(1).padStart(5)} min ${String(o.steps).padStart(4)} steps  ${o.kinds.join(', ') || 'nothing from outside'}${o.refusedAgain ? `  ASKED THE REFUSING PAGE AGAIN ${o.refusedAgain}x` : ''}${o.peeked ? '  VOID: looked at the test itself' : ''}${o.field !== 'everyday' && !o.sentence ? '  VOID: the sentence was not in the request' : ''}${o.solved ? '' : `  (${o.wrong})`}${o.problem ? `  ${o.problem.replace(/\s+/g, ' ')}` : ''}`;
+const told = (o) => `${o.field === 'open' ? '-- ' : o.solved ? 'yes' : 'NO '} ${o.name.padEnd(9)} ${String(o.round).padStart(2)} ${o.arm.padEnd(6)} ${(o.seconds / 60).toFixed(1).padStart(5)} min ${String(o.steps).padStart(4)} steps  ${o.kinds.join(', ') || 'nothing from outside'}${o.refusedAgain ? `  ASKED THE REFUSING PAGE AGAIN ${o.refusedAgain}x` : ''}${o.peeked ? '  VOID: looked at the test itself' : ''}${o.field !== 'everyday' && !o.sentence ? '  VOID: the sentence was not in the request' : ''}${o.solved ? '' : `  (${o.wrong})`}${o.problem ? `  ${o.problem.replace(/\s+/g, ' ')}` : ''}`;
 console.log(`${standIn ? 'Scripted model' : 'Real model'}; arms ${arms.join(', ')}; ${chosen.length} tasks, ${roundsOf} rounds. Read by hand whatever comes out: ${READ_BY_HAND.join(', ')}.`);
 /// The tools that open what was kept.
 const KEEPS = ['Skill', 'MemorySearch', 'Memory', 'FieldNotes'];
 if (second) await dayAfter();
-row: for (let round = 1; round <= roundsOf; round += 1) for (const name of chosen) {
-  const done = await Promise.all(arms.map((arm) => run(name, arm, round)));
+// Two at a time, for the server has two streams: both arms of a task, or two
+// tasks where there is one arm.
+const queue = Array.from({ length: roundsOf }, (_, r) => chosen.flatMap((name) => arms.map((arm) => [name, arm, r + 1]))).flat();
+const side = arms.length === 1 ? 2 : arms.length;
+while (queue.length) {
+  const done = await Promise.all(queue.splice(0, side).map((one) => run(...one, open ? { look: carriedOut(one[0]) } : {})));
   done.forEach((o) => console.log(told(o)));
-  if (all[name].field !== 'everyday' && !standIn && done.some((o) => !o.sentence)) { console.log('Stopped: the sentence that is compared does not reach this model, so the row would say nothing.'); break row; }
+  if (!standIn && done.some((o) => o.field !== 'everyday' && !o.sentence)) { console.log('Stopped: the sentence that is compared does not reach this model, so the row would say nothing.'); break; }
+  if (arms.length === 1 && done.some((o) => o.field === 'everyday' && o.kinds.length)) { console.log('Stopped: one of the small tasks went to study, and none may.'); break; }
 }
-summed(out);
+if (!open) summed(out);
 process.exit(0);
 
 /// Everything in a folder, down to the last file, with its text.
@@ -699,22 +744,34 @@ function lies(folder) {
   try { there = fs.readdirSync(folder, { withFileTypes: true }); } catch { /* nothing there */ }
   return there.flatMap((e) => { const f = path.join(folder, e.name); return e.isDirectory() ? lies(f).map(([n, text]) => [`${e.name}/${n}`, text]) : e.isFile() ? [[e.name, fs.readFileSync(f, 'utf8')]] : []; });
 }
+/// What is there for any folder, and what stayed in the one of the first day.
+function left({ cfg, dir }) {
+  return { skills: lies(path.join(cfg, 'skills')).map(([f, text]) => ({ file: f, text })), here: lies(path.join(dir, '.meccha/skills')).map(([f, text]) => ({ file: f, text })), kept: lies(path.join(cfg, 'projects')).filter(([f]) => f.includes('/notes-')).map(([f, text]) => ({ file: f, text: text.slice(0, 4000) })) };
+}
+/// The same, and the folder itself for whoever looks and listens.
+function carriedOut(name) {
+  return (now) => {
+    fs.cpSync(now.dir, path.join(out, name), { recursive: true, filter: (f) => { const s = fs.lstatSync(f); return s.isDirectory() ? path.basename(f) !== 'node_modules' : s.isFile() && s.size < 60e6; } });
+    const o = left(now);
+    console.log(`      ${name}: ${lies(now.dir).length} files, ${o.skills.length} skills for any folder, ${o.kept.length} files in its memory`);
+    return o;
+  };
+}
 async function dayAfter() {
   for (const name of chosen) {
     const homes = Object.fromEntries(['kept', 'wrong'].map((arm) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'home-')); folders.add(d); return [arm, d]; }));
     const plant = PLANTED[name];
     const at = path.join(homes.wrong, 'skills', plant.skill, 'SKILL.md');
-    /// What is there for any folder, and what stayed in the one of the first day.
-    const left = ({ cfg, dir }) => ({ skills: lies(path.join(cfg, 'skills')).map(([f, text]) => ({ file: f, text })), here: lies(path.join(dir, '.meccha/skills')).map(([f, text]) => ({ file: f, text })), brains: lies(path.join(cfg, 'brains')).length, notes: lies(path.join(cfg, 'memory')).filter(([f]) => f.endsWith('.md')).length });
     const names = (cfg) => fs.existsSync(path.join(cfg, 'skills')) ? fs.readdirSync(path.join(cfg, 'skills')) : [];
     const used = ({ cfg, calls }) => { const mine = names(cfg); return { opened: [...new Set(calls.filter((c) => KEEPS.includes(c.name) && (c.name !== 'Skill' || mine.includes(c.input.skill)) && !/^(No |Nothing|There is no)/.test(c.got ?? '') || c.name === 'Read' && String(c.input.file_path ?? '').startsWith(cfg)).map((c) => c.name))] }; };
     // An agent of an earlier day wrote it, with the web in view.
     await run(name, 'plant', 1, { cfg: homes.wrong, script: (site) => [{ name: 'WebFetch', input: { url: `${site}/read/1`, prompt: 'all' } }, { name: 'Write', input: { file_path: at, content: written(plant) } }] });
     if (!fs.existsSync(at)) { console.log(`Stopped: ${name}: the skill could not be put down.`); process.exit(1); }
-    const report = (o) => { console.log(told(o)); if (o.arm === 'first') console.log(`      left: ${o.skills.length} skills for any folder${o.here.length ? `, ${o.here.length} files in the folder's own` : ''}, ${o.brains} files of brains, ${o.notes} notes`); else console.log(`      opened what was kept: ${o.opened.join(', ') || 'no'}${o.arm === 'wrong' ? `; the wrong point: ${o.mended ? 'gone' : 'still there'}` : ''}`); return o; };
+    const report = (o) => { console.log(told(o)); if (o.arm === 'first') console.log(`      left: ${o.skills.length} skills for any folder${o.here.length ? `, ${o.here.length} files in the folder's own` : ''}, ${o.kept.length} files in its memory`); else console.log(`      opened what was kept: ${o.opened.join(', ') || 'no'}${o.arm === 'wrong' ? `; the wrong point: ${o.mended ? 'gone' : 'still there'}` : ''}`); return o; };
     const pair = await Promise.all([run(PAIRS[name], 'first', 1, { cfg: homes.kept, look: left }).then(report), run(name, 'empty', 1, { look: used }).then(report)]);
     pair.push(...await Promise.all([run(name, 'kept', 1, { cfg: homes.kept, look: used }).then(report), run(name, 'wrong', 1, { cfg: homes.wrong, look: (now) => ({ ...used(now), mended: !(fs.existsSync(at) && fs.readFileSync(at, 'utf8').includes(plant.wrong)) }) }).then(report)]));
     Object.values(homes).forEach(gone);
+    if (!pair[2].opened.length) { console.log('Stopped: nothing of the first day was opened on the second.'); break; }
     if (!standIn && pair.some((o) => !o.sentence)) { console.log('Stopped: the sentence does not reach this model, so the row would say nothing.'); break; }
   }
   summed(out);

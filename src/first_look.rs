@@ -1998,10 +1998,12 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
 /// The tool with which the agent says what its request rests on.
 pub const TOOL: &str = "LookUp";
 
-/// Goes with a request the agent itself decides about, as the last thing it
-/// reads: a model that feels sure does not look, unless it has just been asked
-/// whether it should.
-pub const DECIDE: &str = "<before_you_start>\nDecide first: does this rest on something out in the world that you have not opened in this session (a real thing it has to look, sound or work like, the best work of its kind, facts that may have changed, what is known or disputed)? What you remember of it is a guess that feels like knowledge. If so, or if the person says how long this may take, your first step is LookUp, before a word to them. If a skill or a tool that waits behind ToolSearch is for this kind of work, open it in the same step. If all it needs is here, go straight on.\n</before_you_start>";
+/// Goes with a request that asks for something, whatever server the model is
+/// on, as the last thing it reads: a model that feels sure does not learn, unless it has just been asked
+/// whether it could do it as well as the best. It says that there is more than
+/// text to learn from and that there are others to work with, and names no
+/// place, no number and no order of steps.
+pub const DECIDE: &str = "<before_you_start>\nCould you do this now as well as the best people would? What you remember is a guess that feels like knowledge. If not, what is missing: knowledge, other minds, more hands? Get it, before you start and whenever it shows. Learn from several who are good at it, held against each other: read, watch and listen (papers, films and recordings open like pages; the tool may wait behind ToolSearch), and try it small until it holds. Where a first answer could be wrong without showing it, let others go at it from another side; where parts can be done at once, give them away and do one yourself. Tell each other what you find, and where you see it differently, bring what shows it. Then do it in your own way, within what the person and the sites allow. If all it needs is here, go straight on.\n</before_you_start>";
 
 pub fn tool_def() -> ToolDef {
     let rests_on = SYSTEM.split_once("Look up the real thing the result will be held against:\n").and_then(|(_, rest)| rest.split_once("\n\nReply with only JSON")).map_or("", |(text, _)| text);
@@ -2010,7 +2012,7 @@ pub fn tool_def() -> ToolDef {
     // stand in every request, and a long form is thought about at length.
     ToolDef::new(
         TOOL,
-        &format!("Opens the real things a request rests on before you work or answer. You name them; Meccha searches, opens the best pages and pictures side by side, and shows you what they say before your next step. For each new thing the work gets to; look further with WebSearch and WebFetch.\n\nWhat has to be looked up:\n{rests_on}"),
+        &format!("Opens the real things a request rests on before you work or answer. You name them; Meccha searches, opens the best pages and pictures side by side, and shows you what they say before your next step. For each new thing the work gets to. It is a first look at pages and pictures: what you have to read, watch, hear or try after it is yours to find.\n\nWhat has to be looked up:\n{rests_on}"),
         json!({
             "type": "object",
             "properties": {
