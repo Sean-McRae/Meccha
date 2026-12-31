@@ -10,21 +10,50 @@
 //! Pages are told that they have the focus
 //! (`Emulation.setFocusEmulationEnabled`), and a small live picture that
 //! nobody receives ([`run`]) has Chrome draw them as if they were shown, at
-//! full speed and for pictures too.
+//! full speed and for pictures too. What a page itself opens or copies is
+//! kept from the person's screen and clipboard by scripts in the pages, and
+//! on Linux, where any program may take the keyboard, by [`stand`].
 
-pub(crate) mod clipboard;
 pub(crate) mod links;
+#[cfg(target_os = "linux")]
+pub(crate) mod stand;
+/// Elsewhere there is none.
+#[cfg(not(target_os = "linux"))]
+pub(crate) mod stand {
+    pub(crate) enum Stand {}
+    impl Stand {
+        pub(crate) fn open() -> Option<Stand> {
+            None
+        }
+        pub(crate) fn display(&self) -> &str {
+            match *self {}
+        }
+        pub(crate) fn front(&self) -> Option<String> {
+            match *self {}
+        }
+        pub(crate) fn lets_through(&self) {
+            match *self {}
+        }
+        pub(crate) fn acts(&self) {
+            match *self {}
+        }
+    }
+}
 
 use super::cdp::CdpError;
 use super::session::BrowserInstance;
+use stand::Stand;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 const MANIFEST: &str = include_str!("manifest.json");
 const WORKER: &str = include_str!("worker.js");
 const RESTING: &str = include_str!("resting.html");
 const LINKS: &str = include_str!("links.js");
+const CLIPBOARD: &str = include_str!("clipboard.js");
+const COPIES: &str = include_str!("copies.js");
 /// How long the extension may take for one answer.
 const ANSWER: Duration = Duration::from_secs(3);
 
@@ -75,10 +104,12 @@ enum Worker {
 
 /// What a browser with a window has for this.
 pub struct Beside {
+    pid: u32,
     dir: PathBuf,
     worker: tokio::sync::Mutex<Worker>,
     /// Held while a link's new tab is on its way.
-    pub(crate) opening: tokio::sync::Mutex<()>,
+    pub(crate) opening: Arc<tokio::sync::Mutex<()>>,
+    stand: Option<Arc<Stand>>,
 }
 
 /// The live picture of a tab that keeps it running at full speed: of what is
@@ -102,17 +133,18 @@ pub(crate) fn rests(url: &str) -> bool {
 }
 
 impl Beside {
-    pub(crate) fn new(profile: &Path) -> Beside {
-        Beside { dir: profile.join("meccha-tabs"), worker: Default::default(), opening: Default::default() }
+    pub(crate) fn new(pid: u32, profile: &Path, stand: Option<Arc<Stand>>) -> Beside {
+        Beside { pid, dir: profile.join("meccha-tabs"), worker: Default::default(), opening: Default::default(), stand }
     }
 
     async fn load(&self, inst: &BrowserInstance) -> Result<String, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        for (name, text) in [("manifest.json", MANIFEST), ("worker.js", WORKER), ("resting.html", RESTING), ("links.js", LINKS)] {
+        let files = [("manifest.json", MANIFEST), ("worker.js", WORKER), ("resting.html", RESTING), ("links.js", LINKS), ("clipboard.js", CLIPBOARD), ("copies.js", COPIES)];
+        for (name, text) in files {
             std::fs::write(self.dir.join(name), text).map_err(|e| e.to_string())?;
         }
         let cdp = inst.cdp();
-        let loaded = cdp.send("Extensions.loadUnpacked", json!({"path": self.dir.to_string_lossy()}), None).await.map_err(|e| e.to_string())?;
+        let loaded = cdp.send("Extensions.loadUnpacked", json!({"path": self.dir.to_string_lossy(), "enableInIncognito": true}), None).await.map_err(|e| e.to_string())?;
         let at = format!("chrome-extension://{}/", loaded.get("id").and_then(Value::as_str).unwrap_or_default());
         for _ in 0..60 {
             let all = cdp.send("Target.getTargets", json!({"filter": [{"type": "service_worker"}]}), None).await.map_err(|e| e.to_string())?;
@@ -165,19 +197,36 @@ impl Beside {
     pub(crate) async fn room(&self, inst: &BrowserInstance) -> bool {
         let made = self.ask(inst, "room()").await;
         if made == Some(json!(true)) {
-            behind(inst.pid());
+            behind(self.pid);
         }
         made.is_some()
+    }
+
+    /// The title of the window of this browser the person is in, null when
+    /// they are surely in another program, true where nobody can say.
+    pub(crate) fn front(&self) -> Value {
+        if let Some(stand) = &self.stand {
+            return json!(stand.front());
+        }
+        in_front(self.pid)
+    }
+
+    /// The person wants the window before them.
+    pub(crate) fn wanted(&self) {
+        if let Some(stand) = &self.stand {
+            stand.lets_through();
+        }
     }
 
     /// Before something is done in the tab: it is not the one shown, unless
     /// the person has it in front.
     pub(crate) async fn work(&self, inst: &BrowserInstance, target: &str) {
-        self.ask(inst, &format!("rest({}, {})", json!(target), in_front(inst.pid()))).await;
+        self.ask(inst, &format!("rest({}, {})", json!(target), self.front())).await;
     }
 
     pub(crate) async fn met(&self, inst: &BrowserInstance, target: &str, seen: bool) -> Met {
-        let met = self.ask(inst, &format!("met({}, {seen}, {})", json!(target), in_front(inst.pid()))).await.unwrap_or_default();
+        let name = inst.registry().get(target).map(|t| t.title).unwrap_or_default();
+        let met = self.ask(inst, &format!("met({}, {seen}, {}, {})", json!(target), self.front(), json!(name))).await.unwrap_or_default();
         Met { here: met["here"] == true, been: met["been"] == true }
     }
 }
@@ -191,21 +240,21 @@ pub(crate) fn behind(pid: u32) {
     let _ = pid;
 }
 
-/// False when the person is surely in another program.
-fn in_front(pid: u32) -> bool {
+/// [`Beside::front`] where there is no stand.
+fn in_front(pid: u32) -> Value {
     #[cfg(windows)]
-    return meccha_sys::proc::in_front(pid as i32);
+    return json!(meccha_sys::proc::in_front(pid as i32));
     #[cfg(not(windows))]
     {
         let _ = pid;
-        true
+        json!(true)
     }
 }
 
 /// Where a program may not come to the front by itself, it is put there.
 pub(crate) fn forward(pid: u32) {
     #[cfg(windows)]
-    if !in_front(pid) {
+    if in_front(pid).is_null() {
         meccha_sys::proc::bring_forward(pid as i32);
     }
     #[cfg(not(windows))]

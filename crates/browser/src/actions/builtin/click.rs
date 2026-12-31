@@ -51,13 +51,39 @@ fn sleep(secs: f64) -> tokio::time::Sleep {
     tokio::time::sleep(Duration::from_secs_f64(secs))
 }
 
+/// Whether a click on the node is one on a link that opens a new tab.
+const TO_NEW_TAB: &str = "function() { let n = this; while (n && !(n.matches && n.matches('a[href],area[href]'))) n = n.assignedSlot || n.parentNode || n.host; \
+    n = n || (this.querySelector && this.querySelector('a[target]')); if (!n) return false; \
+    const base = document.querySelector('base[target]'); return (n.target || (base && base.target) || '').toLowerCase() === '_blank'; }";
+
+/// How long such a tab may take to come. One a script opens is there as soon
+/// as the click is over.
+const NEW_TAB: Duration = Duration::from_millis(500);
+
+async fn leads_to_new_tab(s: &CdpSession, node: &EnhancedNode) -> bool {
+    let Ok(Some(oid)) = s.resolve_node(node.backend_node_id).await else { return false };
+    s.call_value(&oid, TO_NEW_TAB, &[]).await.is_ok_and(|v| v == true)
+}
+
 /// browser-use: Tools._detect_new_tab_opened
-async fn detect_new_tab_opened(ctx: &ActionCtx, tabs_before: &HashSet<String>) -> String {
-    sleep(0.05).await;
-    if let Some(beside) = &ctx.instance.beside {
-        let _ = tokio::time::timeout(Duration::from_secs(5), beside.opening.lock()).await;
+async fn detect_new_tab_opened(ctx: &ActionCtx, tabs_before: &HashSet<String>, expected: bool) -> String {
+    let registry = ctx.instance.registry();
+    let from = ctx.instance.focused_target().unwrap_or_default();
+    let fresh = || page_targets(ctx).into_iter().find(|t| !tabs_before.contains(&t.target_id) && !registry.anothers(t, &from));
+    let mut changes = registry.changes();
+    let until = tokio::time::Instant::now() + NEW_TAB;
+    let mut new_tab;
+    loop {
+        new_tab = fresh();
+        if new_tab.is_some() {
+            // Whose it is stands once it is ready.
+            ctx.instance.opened().await;
+            new_tab = fresh();
+        }
+        if new_tab.is_some() || !expected || !tokio::time::timeout_at(until, changes.changed()).await.is_ok_and(|told| told.is_ok()) {
+            break;
+        }
     }
-    let new_tab = page_targets(ctx).into_iter().find(|t| !tabs_before.contains(&t.target_id));
     if let Some(t) = new_tab {
         let id4 = tab_id(&t.target_id);
         // `event_result(raise_if_any=False)`: handler errors do not raise.
@@ -83,6 +109,7 @@ async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
         let s = session_for_node(ctx, &node).await?;
         let element_desc = click_description(ctx, &s, &node).await;
         let tabs_before: HashSet<String> = page_targets(ctx).into_iter().map(|t| t.target_id).collect();
+        let expected = leads_to_new_tab(&s, &node).await;
         spawn_highlight(s.clone(), node.backend_node_id);
         let metadata = with_event_timeout(
             "ClickElementEvent",
@@ -105,7 +132,7 @@ async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
                 ..Default::default()
             });
         }
-        let memory = format!("Clicked {element_desc}") + &detect_new_tab_opened(ctx, &tabs_before).await;
+        let memory = format!("Clicked {element_desc}") + &detect_new_tab_opened(ctx, &tabs_before, expected).await;
         Ok(ActionResult {
             extracted_content: Some(memory),
             metadata: metadata.map(Value::Object),
@@ -543,8 +570,8 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
     let force = FORCE.try_with(|f| *f).unwrap_or(false);
     let at = if force { None } else { Some(ready(&s, node).await?) };
     match at {
-        // 50 ms pass between the move and the press below.
-        Some((x, y)) => cursor::approach(ctx, &s, x, y, Duration::from_millis(50)).await,
+        // A frame passes between the move and the press below.
+        Some((x, y)) => cursor::approach(ctx, &s, x, y, Duration::from_millis(16)).await,
         None => cursor::approach_node(ctx, &s, backend).await,
     }
     let Some((cx, cy)) = at else {
@@ -568,7 +595,9 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
     }
     let result: BuResult<Option<Map<String, Value>>> = async {
         s.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": cx, "y": cy})).await?;
-        sleep(0.05).await;
+        // What answers to the pointer has a frame to be drawn, and what looks
+        // at the button once a frame sees it down.
+        sleep(0.016).await;
         match s
             .send_timeout(
                 "Input.dispatchMouseEvent",
@@ -577,7 +606,7 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
             )
             .await
         {
-            Ok(_) => sleep(0.08).await,
+            Ok(_) => sleep(0.034).await,
             Err(e) if e.is_timeout() => {}
             Err(e) => return Err(e.into()),
         }

@@ -1,44 +1,57 @@
-// Copy, cut or paste with a clipboard of Meccha's own (`held`), in place of
-// what the next key press would do with the person's. The page is asked and
-// told as it would be: by the key, and by the event of that name.
-(kind, held) => new Promise((done) => {
-  let w = window;
-  for (;;) {
-    const f = w.document.activeElement;
-    let inside = null;
-    try { inside = f && f.contentDocument && f.contentWindow; } catch { /* another site's */ }
-    if (!inside) break;
-    w = inside;
+// What is copied here is kept with Meccha, and pasted from there: the
+// system's clipboard is the person's. The page is told as it would be, by an
+// event it can answer. Where the person is in the tab it is as ever.
+let held = {};
+let yours = false;
+let asked = 0;
+const kept = chrome.storage.session;
+const take = (now) => { held = now ?? {}; };
+kept.get("held").then((all) => take(all.held), () => {});
+kept.onChanged.addListener((all) => all.held && take(all.held.newValue));
+// Whose hands these are: told in the time from a click, or from Ctrl, to C.
+const used = () => {
+  if (Date.now() - asked < 1000 || !chrome.runtime?.id) return;
+  asked = Date.now();
+  chrome.runtime.sendMessage({ used: true }).then((theirs) => { yours = theirs === true; }, () => {});
+};
+
+const own = (e) => {
+  if (!e.isTrusted || yours || !chrome.runtime?.id) return;
+  const pastes = e.type !== "copy" && e.type !== "cut";
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  const at = e.composedPath()[0];
+  const data = new DataTransfer();
+  if (pastes) for (const [type, text] of Object.entries(held)) data.setData(type, text);
+  const told = new ClipboardEvent(pastes ? "paste" : e.type, { clipboardData: data, bubbles: true, cancelable: true, composed: true });
+  const goesOn = at.dispatchEvent(told);
+  // Not within a command of the page's: that one would refuse it.
+  const does = (what, text) => document.execCommand(what, false, text) || setTimeout(() => document.execCommand(what, false, text));
+  if (pastes) {
+    if (goesOn && held["text/plain"]) does("insertText", held["text/plain"]);
+    return;
   }
-  const end = (v) => { clearTimeout(late); w.removeEventListener('keydown', pressed, true); done(v); };
-  const late = setTimeout(end, 1000, null);
-  const pressed = (key) => {
-    let refused = false;
-    key.preventDefault();
-    key.preventDefault = () => { refused = true; };
-    setTimeout(() => {
-      if (refused) return end(null);
-      const at = w.document.activeElement || w.document.body;
-      const field = 'value' in at && typeof at.selectionStart === 'number';
-      const data = new w.DataTransfer();
-      if (kind === 'paste') for (const [type, text] of Object.entries(held || {})) data.setData(type, text);
-      const event = new w.ClipboardEvent(kind, { clipboardData: data, bubbles: true, cancelable: true, composed: true });
-      const goes_on = at.dispatchEvent(event);
-      if (kind === 'paste') {
-        const text = (held || {})['text/plain'];
-        if (goes_on && text) w.document.execCommand('insertText', false, text);
-        return end(null);
-      }
-      const taken = {};
-      if (!goes_on) for (const type of data.types) taken[type] = data.getData(type);
-      else {
-        const text = field ? at.value.slice(at.selectionStart, at.selectionEnd) : String(w.getSelection());
-        if (!text || at.type === 'password') return end(null);
-        taken['text/plain'] = text;
-        if (kind === 'cut') w.document.execCommand('delete');
-      }
-      end(taken);
-    });
-  };
-  w.addEventListener('keydown', pressed, true);
-})
+  const taken = {};
+  if (goesOn) {
+    const text = typeof at.selectionStart === "number" ? at.value.slice(at.selectionStart, at.selectionEnd) : String(getSelection());
+    if (!text || at.type === "password") return;
+    taken["text/plain"] = text;
+    if (e.type === "cut") does("delete");
+  } else for (const type of data.types) taken[type] = data.getData(type);
+  if (!Object.keys(taken).length) return;
+  take(taken);
+  kept.set({ held: taken });
+};
+for (const type of ["copy", "cut", "paste"]) addEventListener(type, own, true);
+
+// A paste already at its key, once the page has had that: it would first
+// fetch what the person has, from a program that may take its time.
+const key = (e) => {
+  if (!e.defaultPrevented && (e.ctrlKey || e.metaKey) && !e.altKey && e.code === "KeyV") own(e);
+};
+addEventListener("keydown", () => {
+  used();
+  removeEventListener("keydown", key);
+  addEventListener("keydown", key);
+}, true);
+addEventListener("pointerdown", used, true);

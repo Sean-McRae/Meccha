@@ -269,6 +269,51 @@ async fn an_action_answers_with_what_it_did() {
     a.stop().await;
 }
 
+// What a press opens is where the work goes on, whether it was aimed by name
+// or by place, and it is there soon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_that_opens_a_tab_leads_there() {
+    let Some(a) = Agent::on(&[(
+        "/",
+        "<style>*{margin:0}a,button{position:absolute;left:20px;width:200px;height:40px}</style><a href=/two target=_blank style='top:20px'>More</a>\
+         <button style='top:80px' onclick=\"open('/two')\">Open</button><button style='top:140px' onclick=\"open('/ask')\">Ask</button>",
+    ), ("/two", "<h1>Second page</h1>"), ("/ask", "<h1>Sign in</h1><button onclick='close()'>Done</button>")])
+    .await
+    else {
+        return;
+    };
+    a.go("/").await;
+    let first = a.hub.state().instance().unwrap().focused_target().unwrap();
+    let back = json!({"tab_id": crate::browser::session::tab_id(&first)});
+    let mut times = Vec::new();
+    for (action, params) in [
+        ("click", json!({"target": "More"})),
+        ("click", json!({"target": "Open"})),
+        ("mouse_click", json!({"x": 60, "y": 40})),
+        ("mouse_click", json!({"x": 60, "y": 100})),
+    ] {
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            let out = a.ok(action, params.clone()).await;
+            times.push(t0.elapsed());
+            assert!(out.contains("# Second page"), "{action} {params}: {out}");
+            assert!(out.contains("new tab"), "{action} {params}: {out}");
+            assert_ne!(a.hub.state().instance().unwrap().focused_target().unwrap(), first);
+            a.ok("switch", back.clone()).await;
+        }
+    }
+    times.sort();
+    println!("from a press to the page in its new tab: typical {:?}, worst {:?}", times[times.len() / 2], times.last().unwrap());
+    assert!(times[times.len() / 2] < std::time::Duration::from_millis(900), "{times:?}");
+    // One that closes itself leads back.
+    let out = a.ok("click", json!({"target": "Ask"})).await;
+    assert!(out.contains("# Sign in"), "{out}");
+    let out = a.ok("click", json!({"target": "Done"})).await;
+    assert!(out.contains("Ask"), "{out}");
+    assert_eq!(a.hub.state().instance().unwrap().focused_target().unwrap(), first);
+    a.stop().await;
+}
+
 // The steps of a call end where the page does what the agent could not have
 // seen when it wrote them; what it said in advance goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

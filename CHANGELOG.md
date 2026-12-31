@@ -6,9 +6,14 @@ All notable changes to Meccha, newest first.
 
 ### Browser
 - **It works behind your windows.** A visible browser opens in the background, takes neither your keyboard nor your pointer, keeps what it copies out of your clipboard, shows no notifications of sites, and runs at full speed there. It comes to the front when you ask to see it. While you are in one of its tabs, Meccha leaves that tab alone and looks at it again before it goes on there.
+- **What a page opens stays behind too**: sign-in windows, new tabs and "Copy" buttons work without coming over your windows or touching your clipboard, also in tabs with separate logins. A sign-in window that closes itself leads back to the page it came from.
+- **A click on a link to a new tab is answered several times faster**, and the work goes on in the new tab however the click was aimed.
 - **What a page asks is no longer answered by itself.** Questions such as "Delete all?" or "Leave this page?" wait for the agent, and saying OK to one that deletes, buys or sends is asked about like pressing such a button.
 - **Several steps in one call stop at a surprise**, such as a page that went somewhere else by itself.
 - **Cookie banners are the agent's to answer.** The extension that answers cookie banners by itself is off; `"cookie_banners": true` under `browser` turns it on.
+
+### Security
+- **Rules on files hold for every name a tool takes them under**, and for a folder that is opened on the desktop. A field a tool does not know is left out of the call, and the model is told.
 
 ## v0.23.0 (2026-12-30)
 

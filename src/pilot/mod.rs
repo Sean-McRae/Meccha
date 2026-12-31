@@ -447,6 +447,7 @@ impl Drive<'_> {
         let before = self.tab(page.target_id()).shown;
         let fast = call.action == "batch" && call.params.get("fast").is_some_and(on);
         let mut watch = Watch::open(self.state, &self.inst, &page);
+        watch.presses = matches!(call.action.as_str(), "click" | "mouse_click" | "touch_tap" | "key_press" | "send_keys");
         self.state.ext::<Watched>().0.store(true, Ordering::Relaxed);
         let mut notes = Vec::new();
         let _brisk = matches!(call.action.as_str(), "fill" | "batch").then(|| self.inst.cursor().map(|c| c.brisk()));
@@ -530,7 +531,12 @@ impl Drive<'_> {
     }
 
     async fn settled(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
-        watch.settle(self.state).await;
+        let mut went_along = None;
+        // Where the work goes on in another tab, this one is not waited for.
+        if self.inst.focused_target().is_none_or(|t| t == page.target_id()) {
+            watch.settle(self.state).await;
+            went_along = self.go_along(watch).await;
+        }
         let mut same_tab = true;
         if let Ok(now) = self.focused().await {
             if now.target_id() != page.target_id() {
@@ -556,6 +562,9 @@ impl Drive<'_> {
         let mut out = watch.facts(self.state).await;
         if self.asks_for_a_file() {
             out.push(ASKS.into());
+        }
+        if let Some(tab) = went_along {
+            out.push(format!("it opened a new tab, {tab}, where you are now"));
         }
         for (id, url) in watch.new_tabs() {
             let tab = crate::browser::session::tab_id(&id);
@@ -586,6 +595,19 @@ impl Drive<'_> {
         });
         out.retain(|l| !l.is_empty());
         out.join("\n")
+    }
+
+    /// A press that opened one tab leads there, whether it was aimed by name
+    /// or by place, as it would for a person. The tab's id then.
+    async fn go_along(&self, watch: &Watch) -> Option<String> {
+        if !watch.presses || watch.blocked(self.state) {
+            return None;
+        }
+        self.inst.opened().await;
+        let new = watch.new_tabs();
+        let [(id, _)] = new.as_slice() else { return None };
+        let tab = crate::browser::session::tab_id(id);
+        self.send(&Call { action: "switch".into(), params: json!({"tab_id": tab}).as_object().cloned().unwrap_or_default(), timeout: None }).await.ok.then_some(tab)
     }
 
     /// `wait`: for something to appear or go, for the page or a part of it to

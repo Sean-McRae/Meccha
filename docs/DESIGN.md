@@ -4119,15 +4119,23 @@ that they have the focus. Chrome draws one frame a second of what is in no
 picture, so each has a small live picture that is never sent: with it they run
 and are photographed at full speed. `show_window` is the one action that brings
 the window to the front. A tab the person is in is left alone, and looked at
-again before it is taken up. A link to a new tab opens it behind
-(`beside/links.js`); a window a page's script opens (`window.open`) Chrome still
-puts in front. Tabs with logins of their own (`new_place`) rest in the same way,
-but the extension does not see them, so links there open as Chrome opens them
-and nobody notices the person in one.
-Copy, cut and paste by key use a clipboard of the browser's own there
-(`beside/clipboard.rs`), and pages may neither read nor write the system's nor
-show notifications; without a window Chrome has its own clipboard. A "Copy"
-button that uses the old `execCommand` still reaches the system's.
+again before it is taken up; so it is with tabs with logins of their own
+(`new_place`), where a window and its tab are matched by their title.
+What a page opens itself stays behind too. A link to a new tab is opened by
+Meccha (`beside/links.js`, `links.rs`) with the referrer and the logins it would
+have had; `window.open` and `rel=opener` are left to Chrome, since the two pages
+may talk to each other (a sign-in window), and the tab is put behind again
+(`beside/worker.js`). On Linux any program may take the keyboard, so there
+Chrome talks to the X server through `beside/stand.rs`, which blanks the
+requests that would raise a window, take the keyboard, move the pointer or own
+the clipboard, unless the person is in the browser or asked to see it; under
+Wayland a visible browser runs through XWayland for that.
+Copy, cut and paste use a clipboard of the browser's own there, whether by key,
+by a page's button or by `navigator.clipboard` (`beside/clipboard.js`,
+`copies.js`); in a tab the person is in it is theirs as ever. Pages show no
+notifications. Without a window Chrome has its own clipboard. Not covered: a
+window a page opens on macOS may still come forward, and a page at a `data:`
+address runs no such script.
 
 **The browser.** Its capabilities (logins, profiles, origins) are
 unchanged, and in the user's own bypass mode nothing about it prompts.

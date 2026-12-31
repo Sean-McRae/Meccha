@@ -35,7 +35,6 @@
 //! session id to `send` to address a target, `None` for the browser itself;
 //! filter event streams by session with [`EventFilter::session`].
 
-use super::beside::clipboard::Clipboard;
 use super::cursor::Cursor;
 use futures_util::Stream;
 use serde_json::{json, Value};
@@ -207,8 +206,8 @@ struct Inner {
     /// added by whoever watches the process.
     exit_note: Mutex<Option<String>>,
     cursor: OnceLock<Weak<Cursor>>,
-    /// Of a browser with a window.
-    clipboard: OnceLock<Clipboard>,
+    /// Told of all that is done in a browser with a window.
+    acts: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Inner {
@@ -366,7 +365,7 @@ impl CdpClient {
             tasks: Mutex::new(Vec::new()),
             exit_note: Mutex::new(None),
             cursor: OnceLock::new(),
-            clipboard: OnceLock::new(),
+            acts: OnceLock::new(),
         });
         let reader_task = tokio::spawn(read_loop(reader, Arc::downgrade(&inner)));
         let writer_task = tokio::spawn(write_loop(writer, out_rx, Arc::downgrade(&inner)));
@@ -409,21 +408,15 @@ impl CdpClient {
             Some(c) => c.before(method, &params, session_id).await,
             None => None,
         };
-        let clipboard = self.inner.clipboard.get();
-        let pressed = match clipboard {
-            Some(c) => c.before(self, method, &params, session_id, timeout).await?,
-            None => None,
-        };
-        let done = self.begin(method, params, session_id)?.answer(method, timeout).await;
-        if let (Some(clipboard), Some(pressed)) = (clipboard, pressed) {
-            clipboard.after(self, pressed, session_id).await;
-        }
-        done
+        self.begin(method, params, session_id)?.answer(method, timeout).await
     }
 
     /// Write a command now; its answer is awaited apart. Commands reach a
     /// session in the order they were begun. The cursor is not told.
     pub(crate) fn begin(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Sent, CdpError> {
+        if let Some(acts) = self.inner.acts.get().filter(|_| method.starts_with("Input.")) {
+            acts();
+        }
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -461,9 +454,9 @@ impl CdpClient {
         self.inner.cursor.get()?.upgrade()
     }
 
-    /// From here on what is copied and pasted by key stays in this browser.
-    pub(crate) fn own_clipboard(&self) {
-        let _ = self.inner.clipboard.set(Clipboard::default());
+    /// Called from here on before each input that is sent.
+    pub(crate) fn on_input(&self, acts: impl Fn() + Send + Sync + 'static) {
+        let _ = self.inner.acts.set(Box::new(acts));
     }
 
     pub(crate) fn set_cursor(&self, cursor: &Arc<Cursor>) {
