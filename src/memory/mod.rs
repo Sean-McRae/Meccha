@@ -126,9 +126,13 @@ pub struct MemorySettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consolidate_at_compaction: Option<bool>,
     /// Draw together what was put down twice while nobody waits (default
-    /// true).
+    /// [`tidy::MERGES`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tidy: Option<bool>,
+    /// Keep by itself what goes on holding of what the person wrote (default
+    /// [`tidy::REMEMBERS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember: Option<bool>,
     /// Notes outside INDEX.md shown in the loaded view, by activation
     /// (default 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,7 +212,8 @@ impl MemorySettings {
             dormant_after_days,
             verify_when_idle,
             keep_methods,
-            tidy
+            tidy,
+            remember
         );
     }
 
