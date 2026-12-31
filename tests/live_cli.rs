@@ -366,7 +366,7 @@ fn messages_steer_wait_and_come_back_and_a_turn_stops() {
     // itself and be told in a request of its own.
     let url = model_for_each(move |request| {
         seen.lock().unwrap().push(request.to_string());
-        let said = [("work the first", None), ("steer to the left", Some("First done.")), ("after that", Some("Second done.")), ("work the second", None), ("go on", Some("Third done."))];
+        let said = [("heron begins", None), ("heron turns left", Some("First done.")), ("heron comes later", Some("Second done.")), ("heron begins again", None), ("heron goes on", Some("Third done."))];
         let latest = said.iter().filter_map(|(word, answer)| Some((request.rfind(word)?, answer))).max_by_key(|(at, _)| *at);
         match latest {
             Some((_, Some(answer))) => text(answer),
@@ -375,28 +375,28 @@ fn messages_steer_wait_and_come_back_and_a_turn_stops() {
     });
     let folders = folders(&url);
     let mut live = Live::start(&folders, FREE);
-    live.user("m1", "work the first");
+    live.user("m1", "heron begins");
     live.until(|e| e["type"] == "assistant");
-    live.send(json!({"type": "user", "id": "m2", "text": "after that", "when": "next"}));
+    live.send(json!({"type": "user", "id": "m2", "text": "heron comes later", "when": "next"}));
     assert_eq!(live.of("queue")["ids"], json!(["m2"]));
-    live.send(json!({"type": "user", "id": "m3", "text": "and this", "when": "next"}));
+    live.send(json!({"type": "user", "id": "m3", "text": "heron never comes", "when": "next"}));
     assert_eq!(live.of("queue")["ids"], json!(["m2", "m3"]));
     live.send(json!({"type": "unqueue", "id": "m3"}));
     assert_eq!(live.of("queue")["ids"], json!(["m2"]));
-    live.user("m4", "steer to the left");
+    live.user("m4", "heron turns left");
     live.until(is("steered", "m4"));
     assert_eq!(live.of("result")["result"], "First done.");
-    assert!(last(&asked).contains("steer to the left"));
+    assert!(last(&asked).contains("heron turns left"));
     live.until(is("turn", "m2"));
     assert_eq!(live.of("result")["result"], "Second done.");
-    assert!(last(&asked).contains("after that") && !asked.lock().unwrap().iter().any(|a| a.contains("and this")));
-    live.user("m5", "work the second");
+    assert!(last(&asked).contains("heron comes later") && !asked.lock().unwrap().iter().any(|a| a.contains("heron never comes")));
+    live.user("m5", "heron begins again");
     live.until(|e| e["type"] == "assistant");
     let began = Instant::now();
     live.send(json!({"type": "interrupt"}));
     assert_eq!(live.of("result")["subtype"], "interrupted");
     assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
-    live.user("m6", "go on");
+    live.user("m6", "heron goes on");
     live.until(is("turn", "m6"));
     assert_eq!(live.of("result")["result"], "Third done.");
     live.close();
@@ -435,7 +435,7 @@ fn commands_print_ask_and_say_how_they_ended() {
     let (url, asked) = model(vec![text("Hello."), text("Again.")]);
     let folders = folders(&url);
     let mut live = Live::start(&folders, &[]);
-    let (help, done) = live.command("c1", "/help");
+    let (help, done) = live.command("c1", "/help all");
     assert!(help.contains("| /rewind") && done["data"]["kind"] == "help" && done["ok"] == true, "{help}");
     let (said, done) = live.command("c2", "/nosuchthing");
     assert!(said.contains("nosuchthing") && done["ok"] == false, "{said}");
@@ -702,7 +702,7 @@ fn two_helpers_ask_at_once_and_each_hears_its_own_answer() {
         tools(&[call("one"), call("two")])
     });
     let folders = folders(&url);
-    let mut live = Live::start(&folders, &["--max-parallel-agents", "4"]);
+    let mut live = Live::start(&folders, &["--max-parallel-agents", "4", "--allowed-tools", "Agent"]);
     live.user("m1", "Lead them");
     let asks = [live.of("ask"), live.of("ask")];
     let of = |name: &str| asks.iter().find(|ask| ask["input"]["command"] == format!("git init {name}")).unwrap_or_else(|| panic!("{asks:?}")).clone();

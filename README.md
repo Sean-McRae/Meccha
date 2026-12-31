@@ -291,7 +291,7 @@ When stdin and stdout are both a terminal and `-p` is absent, Meccha opens an in
 
 In print mode the prompt comes from the arguments, stdin, or both. Piped stdin alone is the prompt. Next to a prompt argument it is added after it (`git diff | meccha -p "review this"`); if stdin stays open but sends nothing for 3 seconds, Meccha notes that on stderr and runs without it. With `--input-format stream-json`, it reads one JSON user message per line; consecutive messages share one session.
 
-For a program that wants the whole session and not only answers there is `meccha live`: an interactive session with one JSON object per line both ways, for as long as its input stays open. It sends the events of stream-json with partial messages, and asks for permission, puts questions, can be steered, stopped and switched to another mode or model in the middle of a turn, and runs every slash command. The desktop app is built on it; [docs/LIVE.md](docs/LIVE.md) has every line.
+For a program that wants the whole session and not only answers there is `meccha live`: an interactive session with one JSON object per line both ways, for as long as its input stays open. It sends the events of stream-json with partial messages, and asks for permission, puts questions, can be steered, stopped and switched to another mode or model in the middle of a turn, and runs every slash command, with the result as Markdown and as facts to lay out. The desktop app is built on it; [docs/LIVE.md](docs/LIVE.md) has every line.
 
 ```bash
 meccha live --cwd ~/project --resume 1a2b3c4d

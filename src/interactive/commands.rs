@@ -42,9 +42,11 @@ fn report_revert(agent: &mut Agent, command: &str, headline: &str, undone: &crat
     let files = &undone.files();
     let cwd = agent.runtime.cwd.clone();
     out_ok(headline, color);
-    if list && live::on() {
+    if live::on() {
         let done = |removed: bool| if removed { "removed" } else { "restored" };
-        page::items(&files.iter().map(|(path, removed)| (String::new(), nice_path(path, &cwd), done(*removed).to_string())).collect::<Vec<_>>());
+        if list {
+            page::items(&files.iter().map(|(path, removed)| (String::new(), nice_path(path, &cwd), done(*removed).to_string())).collect::<Vec<_>>());
+        }
         page::data("restored", json!({"files": files.iter().map(|(path, removed)| json!({"path": path, "state": done(*removed)})).collect::<Vec<_>>()}));
     }
     let width = out_width().saturating_sub(14);
