@@ -477,6 +477,8 @@ impl Atspi {
             // Anywhere in view.
             Act::Show => ask(Self::call(&r, COMPONENT, "ScrollTo").with("u", vec![V::U32(6)])),
             Act::Focus => ask(Self::call(&r, COMPONENT, "GrabFocus")),
+            // It has no word for this: the wheel does it.
+            Act::Scroll { .. } => false,
         })
     }
 

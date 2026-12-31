@@ -5,7 +5,7 @@
 //! for controls and input, once for pictures; what is missing is said with
 //! the place where it is turned on.
 
-use crate::{run_in, run_out, Act, Button, Can, Desk, Focus, Node, Picture, Pointer, Rect, Result, Screen, Step, Tree, Window, WindowDo};
+use crate::{run_in, run_out, Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::process::Command;
@@ -73,6 +73,8 @@ extern "C" {
     fn CGEventSetIntegerValueField(e: Ptr, field: u32, v: i64);
     fn CGEventSetFlags(e: Ptr, flags: u64);
     fn CGEventPost(tap: u32, e: Ptr);
+    fn CGEventPostToPid(pid: i32, e: Ptr);
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGWindowListCopyWindowInfo(option: u32, of: u32) -> Ptr;
     fn CGRectMakeWithDictionaryRepresentation(d: Ptr, r: *mut Place) -> bool;
@@ -296,6 +298,10 @@ pub struct Mac {
     down: Vec<(Button, u8)>,
     held: Vec<String>,
     at: Point,
+    /// What is posted goes to this program and window alone.
+    to: Option<(u32, u64)>,
+    /// Where a pointer of its own was left, there.
+    beside: Point,
     own: Vec<u32>,
 }
 
@@ -464,7 +470,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -626,7 +632,15 @@ impl Mac {
             if flags {
                 CGEventSetFlags(e.0, self.held.iter().map(|k| flag(k)).fold(0, |a, b| a | b));
             }
-            CGEventPost(0, e.0);
+            match self.to {
+                Some((pid, window)) => {
+                    // The window under the pointer, and the one that takes it.
+                    CGEventSetIntegerValueField(e.0, 91, window as i64);
+                    CGEventSetIntegerValueField(e.0, 92, window as i64);
+                    CGEventPostToPid(pid as i32, e.0);
+                }
+                None => CGEventPost(0, e.0),
+            }
         }
         // Events sent at once are at times taken together.
         std::thread::sleep(Duration::from_millis(1));
@@ -657,6 +671,55 @@ impl Mac {
             }
             self.post(e, !shifted)
         }
+    }
+
+    /// What scrolls around a control: its place, how far it can go in points
+    /// down and to the right, and its bars.
+    fn pane(&self, e: &Cf) -> Option<(Rect, (f64, f64), (Option<Cf>, Option<Cf>))> {
+        let mut up = Some(e.clone());
+        for _ in 0..40 {
+            let p = up?;
+            let kind = attribute(&p, "AXRole").and_then(|r| r.text()).unwrap_or_default();
+            if kind == "AXScrollArea" {
+                let size = |e: &Cf| attribute(e, "AXSize").and_then(|v| v.point(2));
+                let here = size(&p)?;
+                let place = rect(attribute(&p, "AXPosition").and_then(|v| v.point(1))?, here);
+                let inside = attribute(&p, "AXContents").and_then(|l| l.list().iter().find_map(size)).unwrap_or(here);
+                let bars = (attribute(&p, "AXVerticalScrollBar"), attribute(&p, "AXHorizontalScrollBar"));
+                return Some((place, ((inside.y - here.y).max(0.0), (inside.x - here.x).max(0.0)), bars));
+            }
+            if matches!(kind.as_str(), "AXWindow" | "AXApplication") {
+                return None;
+            }
+            up = attribute(&p, "AXParent");
+        }
+        None
+    }
+
+    /// Move the bars by points.
+    fn shift(&self, e: &Cf, down: f64, right: f64) -> bool {
+        let Some((_, (far_down, far_right), (upright, across))) = self.pane(e) else { return false };
+        let by = |bar: Option<Cf>, n: f64, far: f64| {
+            let Some(bar) = bar.filter(|_| n != 0.0) else { return n == 0.0 };
+            let Some(now) = attribute(&bar, "AXValue").and_then(|v| v.real()) else { return false };
+            far > 0.0 && put(&bar, "AXValue", &Cf::number((now + n / far).clamp(0.0, 1.0))) == 0
+        };
+        by(upright, down, far_down) && by(across, right, far_right)
+    }
+
+    /// In notches of three lines.
+    fn scroll(&self, e: &Cf, down: i32, right: i32) -> bool {
+        self.shift(e, down as f64 * 48.0, right as f64 * 48.0)
+    }
+
+    /// Bring a control into the middle of what scrolls around it.
+    fn bring(&self, e: &Cf) -> bool {
+        let Some((pane, ..)) = self.pane(e) else { return false };
+        let Some((at, size)) = attribute(e, "AXPosition").and_then(|v| v.point(1)).zip(attribute(e, "AXSize").and_then(|v| v.point(2))) else { return false };
+        let (here, there) = (rect(at, size).center(), pane.center());
+        let down = if here.1 < pane.y || here.1 >= pane.y + pane.h { here.1 - there.1 } else { 0 };
+        let right = if here.0 < pane.x || here.0 >= pane.x + pane.w { here.0 - there.0 } else { 0 };
+        self.shift(e, down as f64, 0.0) && (right == 0 || self.shift(e, 0.0, right as f64))
     }
 
     fn front(&self) -> (u32, Option<u64>) {
@@ -819,7 +882,8 @@ impl Desk for Mac {
                 is == Some(*open) || is.is_some() && put(&e, "AXExpanded", &truth(*open)) == 0 || done(perform(&e, if *open { "AXPress" } else { "AXCancel" }))
             }
             Act::Select => put(&e, "AXSelected", &truth(true)) == 0,
-            Act::Show => perform(&e, "AXScrollToVisible") == 0,
+            Act::Show => perform(&e, "AXScrollToVisible") == 0 || self.bring(&e),
+            Act::Scroll { down, right } => self.scroll(&e, *down, *right),
             Act::Focus => put(&e, "AXFocused", &truth(true)) == 0,
             Act::Set(text) => {
                 let is_number = attribute(&e, "AXValue").is_some_and(|v| v.is(CFNumberGetTypeID));
@@ -856,9 +920,70 @@ impl Desk for Mac {
         Ok(Pointer { x: p.x.round() as i32, y: p.y.round() as i32, hidden: false, esc: unsafe { CGEventSourceKeyState(1, 53) } })
     }
 
+    fn person(&mut self) -> Result<Person> {
+        let (pid, window) = self.front();
+        let window = match window {
+            Some(w) => w,
+            None => self.windows()?.iter().find(|w| w.front && (pid == 0 || w.pid == pid)).map_or(0, |w| w.id),
+        };
+        // Of the hardware, and of what is posted as if by it.
+        let idle = unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) };
+        let down = |key: u16| unsafe { CGEventSourceKeyState(1, key) };
+        Ok(Person { window, idle: Some((idle.max(0.0) * 1000.0) as u64), stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
+    }
+
+    fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
+        if matches!(step, Step::Move { .. } | Step::Down { .. } | Step::Up { .. } | Step::Wheel { .. }) {
+            return Ok(Sent::Perhaps);
+        }
+        let (w, e) = self.found(window)?;
+        let Some(app) = app(w.pid) else { return Ok(Sent::No) };
+        // Keys reach a program, and there its window in front.
+        let is = |app: &Cf| attribute(app, "AXFocusedWindow").as_ref().and_then(number_of) == Some(window);
+        if !is(&app) {
+            put(&e, "AXMain", &truth(true));
+            put(&app, "AXFocusedWindow", &e);
+            if !is(&app) {
+                return Ok(Sent::No);
+            }
+        }
+        let field = attribute(&app, "AXFocusedUIElement");
+        if let Some(want) = node.and_then(|id| id.parse().ok()).and_then(|id: u64| self.by_id.get(&id)).cloned() {
+            let same = |f: &Option<Cf>| f.as_ref().is_some_and(|f| unsafe { CFEqual(f.0, want.0) } != 0);
+            if !same(&field) {
+                put(&want, "AXFocused", &truth(true));
+                if !same(&attribute(&app, "AXFocusedUIElement")) {
+                    return Ok(Sent::No);
+                }
+            }
+        } else if field.and_then(|f| self.read(&f, 0)).is_some_and(|n| n.0.secret) {
+            return Err("the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on".into());
+        }
+        Ok(Sent::Perhaps)
+    }
+
+    fn deliver(&mut self, window: u64, _: Option<&str>, steps: &[Step]) -> Result<()> {
+        let pid = match self.to {
+            Some((pid, w)) if w == window => pid,
+            _ => self.found(window)?.0.pid,
+        };
+        self.to = Some((pid, window));
+        let done = self.input(steps);
+        self.beside = self.at;
+        // What is held is let go of there as well.
+        if self.down.is_empty() && self.held.is_empty() {
+            self.to = None;
+        }
+        done
+    }
+
     fn input(&mut self, steps: &[Step]) -> Result<()> {
         self.trusted()?;
-        if self.down.is_empty() {
+        if self.to.is_some() {
+            if self.down.is_empty() {
+                self.at = self.beside;
+            }
+        } else if self.down.is_empty() {
             let p = self.pointer()?;
             self.at = Point { x: p.x as f64, y: p.y as f64 };
         }
@@ -956,6 +1081,7 @@ impl Desk for Mac {
                 spot(s.x, s.y).map(|v| put(&e, "AXPosition", &v));
                 size(s.w, s.h).map_or(-1, |v| put(&e, "AXSize", &v))
             }
+            WindowDo::Behind { .. } => return Err("macOS lets no other program put a window behind another".into()),
             WindowDo::Close => attribute(&e, "AXCloseButton").map_or(-1, |b| perform(&b, "AXPress")),
         };
         if done == 0 || done == BUSY { Ok(()) } else { Err("this window does not let that be done to it".into()) }
@@ -967,6 +1093,8 @@ impl Desk for Mac {
             None => name.to_string(),
         };
         let mut c = Command::new("/usr/bin/open");
+        // The person keeps the front.
+        c.arg("-g");
         if name.contains("://") || name.starts_with("mailto:") || name.contains('/') && std::path::Path::new(&name).exists() {
             c.arg(&name);
         } else {
@@ -1002,6 +1130,7 @@ impl Desk for Mac {
         for key in self.held.clone().into_iter().rev() {
             let _ = self.input(&[Step::Let { key }]);
         }
+        self.to = None;
     }
 }
 

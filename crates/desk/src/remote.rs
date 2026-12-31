@@ -3,7 +3,7 @@
 //! answer. The helper is Meccha for Windows when it is installed, else a
 //! PowerShell that runs [`HELPER`].
 
-use crate::{Act, Desk, Focus, Node, Picture, Pointer, Rect, Result, Screen, Step, Tree, Window, WindowDo};
+use crate::{Act, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,6 +36,10 @@ enum Ask {
     Glimpse { area: Rect },
     At { x: i32, y: i32 },
     Pointer,
+    Person,
+    Takes { window: u64, node: Option<String>, step: Step },
+    Deliver { window: u64, node: Option<String>, steps: Vec<Step> },
+    Cursor { at: Option<(i32, i32)>, window: u64 },
     Input { steps: Vec<Step> },
     Window { id: u64, what: WindowDo },
     Open { name: String, args: Vec<String> },
@@ -63,6 +67,13 @@ fn answer(desk: &mut dyn Desk, ask: Ask) -> Result<Value> {
         Ask::Glimpse { area } => value(desk.glimpse(area)?),
         Ask::At { x, y } => value(desk.at(x, y)?),
         Ask::Pointer => value(desk.pointer()?),
+        Ask::Person => value(desk.person()?),
+        Ask::Takes { window, node, step } => value(desk.takes(window, node.as_deref(), &step)?),
+        Ask::Deliver { window, node, steps } => value(desk.deliver(window, node.as_deref(), &steps)?),
+        Ask::Cursor { at, window } => {
+            desk.cursor(at, window);
+            Ok(Value::Null)
+        }
         Ask::Input { steps } => value(desk.input(&steps)?),
         Ask::Window { id, what } => value(desk.window(id, what)?),
         Ask::Open { name, args } => value(desk.open(&name, &args)?),
@@ -241,6 +252,18 @@ impl Desk for Remote {
     }
     fn pointer(&mut self) -> Result<Pointer> {
         self.ask(&Ask::Pointer)
+    }
+    fn person(&mut self) -> Result<Person> {
+        self.ask(&Ask::Person)
+    }
+    fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
+        self.ask(&Ask::Takes { window, node: node.map(Into::into), step: step.clone() })
+    }
+    fn deliver(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Result<()> {
+        self.ask(&Ask::Deliver { window, node: node.map(Into::into), steps: steps.to_vec() })
+    }
+    fn cursor(&mut self, at: Option<(i32, i32)>, window: u64) {
+        let _ = self.ask::<Value>(&Ask::Cursor { at, window });
     }
     fn input(&mut self, steps: &[Step]) -> Result<()> {
         self.ask(&Ask::Input { steps: steps.to_vec() })

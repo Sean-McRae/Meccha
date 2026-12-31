@@ -146,6 +146,22 @@ impl Picture {
         out
     }
 
+    /// Put another picture on this one, its corner there.
+    pub fn lay(&mut self, other: &Picture, x: i32, y: i32) {
+        let part = Rect::new(x, y, other.w as i32, other.h as i32).meet(&Rect::new(0, 0, self.w as i32, self.h as i32));
+        for row in part.y..part.y + part.h {
+            let to = (row as usize * self.w as usize + part.x as usize) * 3;
+            let from = ((row - y) as usize * other.w as usize + (part.x - x) as usize) * 3;
+            let n = part.w as usize * 3;
+            self.rgb[to..to + n].copy_from_slice(&other.rgb[from..from + n]);
+        }
+    }
+
+    /// Whether the eye would see that something is different.
+    pub fn differs(&self, other: &Picture) -> bool {
+        (self.w, self.h) != (other.w, other.h) || self.rgb.chunks_exact(3).zip(other.rgb.chunks_exact(3)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 24)).take(6).count() > 5
+    }
+
     /// Nothing but one color: what a protected window or a dark screen gives.
     pub fn plain(&self) -> bool {
         self.rgb.chunks_exact(3).skip(1).step_by(7).all(|p| p == &self.rgb[..3])

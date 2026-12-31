@@ -34,7 +34,7 @@ struct Session(Hands);
 impl Session {
     fn call(&mut self, input: Value) -> Reply {
         let began = Instant::now();
-        let ask = Ask { session: "t".into(), input: input.clone(), sees: true, stop: Arc::new(AtomicBool::new(false)) };
+        let ask = Ask { session: "t".into(), input: input.clone(), sees: true, pointer: true, stop: Arc::new(AtomicBool::new(false)) };
         let r = self.0.run(&ask, &mut All);
         println!("\n>>> {input}\n    {} ms{}\n{}", began.elapsed().as_millis(), if r.error { ", an error" } else { "" }, r.text);
         r
@@ -180,7 +180,7 @@ fn a_window_is_worked_with_from_start_to_end() {
         }
     });
     let began = Instant::now();
-    let r = s.call(json!({"action": "hold", "keys": "shift", "seconds": 8}));
+    let r = s.call(json!({"action": "hold", "keys": "shift", "seconds": 8, "by": "shared"}));
     other.join().unwrap();
     assert!(r.error && r.text.contains("took over") && began.elapsed() < Duration::from_secs(5), "{}", r.text);
 

@@ -2,8 +2,10 @@
 //! the hints window managers keep, input by XTEST, pictures by GetImage, the
 //! clipboard as X programs pass it to each other. Controls come from AT-SPI.
 
+mod beside;
+
 use crate::atspi::Atspi;
-use crate::{nix, Act, Button, Desk, Focus, Node, Picture, Pointer, Rect, Result, Screen, Step, Tree, Window, WindowDo};
+use crate::{nix, Act, Button, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -318,13 +320,18 @@ impl Conn {
     }
 
     fn picture(&mut self, area: Rect) -> Result<Picture> {
-        let part = area.meet(&Rect::new(0, 0, self.width as i32, self.height as i32));
+        self.part_of(self.root, Rect::new(0, 0, self.width as i32, self.height as i32), area)
+    }
+
+    /// A part of a window or of what is drawn apart, as large as `whole`.
+    fn part_of(&mut self, drawable: u32, whole: Rect, area: Rect) -> Result<Picture> {
+        let part = area.meet(&whole);
         if part.empty() {
             return Ok(Picture::new(area.w.max(0) as u32, area.h.max(0) as u32));
         }
         let mut req = vec![73, 2];
         req.extend(5u16.to_le_bytes());
-        req.extend(self.root.to_le_bytes());
+        req.extend(drawable.to_le_bytes());
         for n in [part.x, part.y, part.w, part.h] {
             req.extend((n as u16).to_le_bytes());
         }
@@ -472,6 +479,22 @@ pub struct X11 {
     down: Vec<u8>,
     own: Vec<u32>,
     lock: (Option<Instant>, bool),
+    /// Meccha's own pointer and keyboard, or why there is none.
+    second: Option<beside::Second>,
+    alone: Option<String>,
+    heard: Option<beside::Heard>,
+    composite: Option<u8>,
+    /// Windows whose picture the server keeps apart.
+    apart: Vec<u32>,
+}
+
+impl Drop for X11 {
+    fn drop(&mut self) {
+        self.release();
+        if let Some(s) = &mut self.second {
+            s.end();
+        }
+    }
 }
 
 fn letter(c: char) -> u32 {
@@ -550,13 +573,38 @@ impl X11 {
         if let Some(op) = randr {
             let _ = c.ask(op, 0, &[1, 5]);
         }
+        let composite = c.extension("Composite")?;
+        if let Some(op) = composite {
+            let _ = c.ask(op, 0, &[0, 4]);
+        }
         let map = c.keymap()?;
         let mut own = nix::own();
         // The terminal tells its own window.
         if let Some(w) = std::env::var("WINDOWID").ok().and_then(|w| w.parse::<u32>().ok()) {
             own.extend(c.numbers(w, "_NET_WM_PID"));
         }
-        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), held: Vec::new(), down: Vec::new(), own, lock: (None, false) })
+        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: None, heard: None, composite, apart: Vec::new() })
+    }
+
+    fn let_all_go(&mut self) {
+        let op = self.xtest;
+        for (_, codes) in std::mem::take(&mut self.held).into_iter().rev() {
+            for c in codes.iter().rev() {
+                let _ = self.c.fake(op, 3, *c, 0, 0);
+            }
+        }
+        for b in std::mem::take(&mut self.down) {
+            let _ = self.c.fake(op, 5, b, 0, 0);
+        }
+        if !self.lent.is_empty() {
+            let _ = self.c.sync();
+            // Not before the programs have read what they wrote.
+            std::thread::sleep(Duration::from_millis(80));
+            for (code, _) in std::mem::take(&mut self.lent) {
+                let _ = self.lend(code, 0);
+            }
+        }
+        let _ = self.c.sync();
     }
 
     fn at(&mut self) -> Result<&mut Atspi> {
@@ -622,6 +670,21 @@ impl X11 {
 
     fn active(&mut self) -> u32 {
         let root = self.c.root;
+        // With a second keyboard about, the hint may mean that one: what the
+        // person's own keyboard goes to is asked of the server.
+        if self.second.is_some() {
+            let mut w = self.c.ask(43, 0, &[]).map(|r| le32(&r, 8)).unwrap_or(0);
+            let all = self.c.numbers(root, "_NET_CLIENT_LIST");
+            for _ in 0..32 {
+                if w <= 1 || w == root {
+                    break;
+                }
+                if all.contains(&w) || all.is_empty() {
+                    return w;
+                }
+                w = self.c.family(w).map_or(0, |f| f.0);
+            }
+        }
         let by_hint = self.c.numbers(root, "_NET_ACTIVE_WINDOW").first().copied().unwrap_or(0);
         if by_hint != 0 {
             return by_hint;
@@ -690,6 +753,7 @@ impl X11 {
 
     /// Have a key write this (0: nothing again).
     fn lend(&mut self, code: u8, sym: u32) -> Result<()> {
+        self.lend_both(code, sym);
         self.c.words(100, 1, &[code as u32 | 2 << 8, sym, sym]).map(|_| ())
     }
 
@@ -864,6 +928,26 @@ impl Desk for X11 {
         Ok(Pointer { x: le16(&r, 16) as i16 as i32, y: le16(&r, 18) as i16 as i32, hidden: false, esc })
     }
 
+    fn portrait(&mut self, window: u64) -> Result<Option<Picture>> {
+        self.apart(window)
+    }
+
+    fn person(&mut self) -> Result<Person> {
+        self.now()
+    }
+
+    fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
+        self.would_take(window, node, step)
+    }
+
+    fn deliver(&mut self, window: u64, _: Option<&str>, steps: &[Step]) -> Result<()> {
+        self.hand(window, steps)
+    }
+
+    fn cursor(&mut self, at: Option<(i32, i32)>, window: u64) {
+        self.draw(at, window);
+    }
+
     fn input(&mut self, steps: &[Step]) -> Result<()> {
         let op = self.xtest;
         for s in steps {
@@ -946,6 +1030,10 @@ impl Desk for X11 {
                 self.c.message(w, "_NET_WM_STATE", [0, upright, across, 2, 0])?;
                 self.c.message(w, "_NET_ACTIVE_WINDOW", [2, 0, 0, 0, 0])?;
             }
+            WindowDo::Behind { id } if managed => self.c.message(w, "_NET_RESTACK_WINDOW", [2, id as u32, 1, 0, 0])?,
+            WindowDo::Behind { id } => {
+                self.c.words(12, 0, &[w, 96, id as u32, 1])?;
+            }
             WindowDo::Close if managed => self.c.message(w, "_NET_CLOSE_WINDOW", [0, 2, 0, 0, 0])?,
             WindowDo::Close => {
                 self.c.words(113, 0, &[w])?;
@@ -1020,24 +1108,13 @@ impl Desk for X11 {
     }
 
     fn release(&mut self) {
-        let op = self.xtest;
-        for (_, codes) in std::mem::take(&mut self.held).into_iter().rev() {
-            for c in codes.iter().rev() {
-                let _ = self.c.fake(op, 3, *c, 0, 0);
-            }
+        self.let_go();
+        self.let_all_go();
+        if self.second.is_some() {
+            self.swap();
+            self.let_all_go();
+            self.swap();
         }
-        for b in std::mem::take(&mut self.down) {
-            let _ = self.c.fake(op, 5, b, 0, 0);
-        }
-        if !self.lent.is_empty() {
-            let _ = self.c.sync();
-            // Not before the programs have read what they wrote.
-            std::thread::sleep(Duration::from_millis(80));
-            for (code, _) in std::mem::take(&mut self.lent) {
-                let _ = self.lend(code, 0);
-            }
-        }
-        let _ = self.c.sync();
     }
 }
 

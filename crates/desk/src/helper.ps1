@@ -330,6 +330,48 @@ public static class Desk {
         return Of("window", GetForegroundWindow().ToInt64(), "node", n, "secret", false);
     }
 
+    [StructLayout(LayoutKind.Sequential)] struct LASTINPUT { public uint size, time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUT l);
+    [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr w);
+    [DllImport("user32.dll", EntryPoint = "GetParent")] static extern IntPtr ParentOf(IntPtr w);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] static extern IntPtr Ask(IntPtr w, uint m, IntPtr a, string b, uint how, uint ms, out IntPtr res);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)] static extern IntPtr Ask(IntPtr w, uint m, IntPtr a, IntPtr b, uint how, uint ms, out IntPtr res);
+
+    static object Person() {
+        var l = new LASTINPUT(); l.size = 8; Func<int, bool> on = k => GetAsyncKeyState(k) < 0;
+        object idle = null; if (GetLastInputInfo(ref l)) idle = (long)unchecked((uint)Environment.TickCount - l.time);
+        return Of("window", GetForegroundWindow().ToInt64(), "idle", idle, "stop", on(0x1b) && on(0x11) && on(0x12) && on(0x10));
+    }
+
+    // What an old list or combo box does not tell its program by itself.
+    static void Tell(IntPtr w) { IntPtr r; Ask(ParentOf(w), 0x111, new IntPtr((GetDlgCtrlID(w) & 0xffff) | 1 << 16), w, 2, 1000, out r); }
+
+    static bool Choose(AutomationElement e, string text) {
+        var w = new IntPtr(e.Current.NativeWindowHandle); IntPtr at, r;
+        if (w == IntPtr.Zero || e.Current.ClassName.IndexOf("combobox", StringComparison.OrdinalIgnoreCase) < 0) return false;
+        if (Ask(w, 0x158, new IntPtr(-1), text, 2, 1000, out at) == IntPtr.Zero || (int)at.ToInt64() < 0) return false;
+        Ask(w, 0x14e, at, IntPtr.Zero, 2, 1000, out r); Tell(w); return true;
+    }
+
+    static void Chosen(AutomationElement e) {
+        for (int i = 0; i < 4 && e != null; i++) {
+            e = TreeWalker.ControlViewWalker.GetParent(e); if (e == null) return;
+            var w = new IntPtr(e.Current.NativeWindowHandle);
+            if (w != IntPtr.Zero) { if (e.Current.ClassName.IndexOf("listbox", StringComparison.OrdinalIgnoreCase) >= 0) Tell(w); return; }
+        }
+    }
+
+    static bool Scroll(AutomationElement e, int down, int right) {
+        for (int i = 0; i < 30 && e != null; i++, e = TreeWalker.ControlViewWalker.GetParent(e)) {
+            object p; if (!e.TryGetCurrentPattern(ScrollPattern.Pattern, out p)) continue;
+            var s = (ScrollPattern)p; if (!(down != 0 && s.Current.VerticallyScrollable || right != 0 && s.Current.HorizontallyScrollable)) continue;
+            Func<int, ScrollAmount> by = n => n > 0 ? ScrollAmount.SmallIncrement : n < 0 ? ScrollAmount.SmallDecrement : ScrollAmount.NoAmount;
+            for (int n = 0; n < 3 * Math.Max(Math.Abs(down), Math.Abs(right)); n++) s.Scroll(by(right), by(down));
+            return true;
+        }
+        return false;
+    }
+
     static bool Act(string id, object act) {
         AutomationElement e;
         if (!els.TryGetValue(id, out e)) return false;
@@ -339,14 +381,13 @@ public static class Desk {
             switch (what) {
                 case "press": if (!e.TryGetCurrentPattern(InvokePattern.Pattern, out p)) return false; ((InvokePattern)p).Invoke(); return true;
                 case "toggle": if (!e.TryGetCurrentPattern(TogglePattern.Pattern, out p)) return false; ((TogglePattern)p).Toggle(); return true;
-                // The system's old lists take a choice made this way without
-                // telling their program: the mouse does it there.
-                case "select": var kind = e.Current.FrameworkId; if (kind == "Win32" || kind == "WinForm") return false; if (!e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) return false; ((SelectionItemPattern)p).Select(); return true;
+                case "select": if (!e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) return false; ((SelectionItemPattern)p).Select(); if (e.Current.FrameworkId == "Win32" || e.Current.FrameworkId == "WinForm") Chosen(e); return true;
+                case "scroll": var by = (Json)d["scroll"]; return Scroll(e, I(by["down"]), I(by["right"]));
                 case "open": if (!e.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out p)) return false; if ((bool)d["open"]) ((ExpandCollapsePattern)p).Expand(); else ((ExpandCollapsePattern)p).Collapse(); return true;
                 case "show": if (!e.TryGetCurrentPattern(ScrollItemPattern.Pattern, out p)) return false; ((ScrollItemPattern)p).ScrollIntoView(); return true;
                 case "focus": e.SetFocus(); return true;
                 case "set":
-                    var text = (string)d["set"]; double v;
+                    var text = (string)d["set"]; double v; if (Choose(e, text)) return true;
                     if (e.TryGetCurrentPattern(ValuePattern.Pattern, out p)) { try { ((ValuePattern)p).SetValue(text); return true; } catch { } }
                     if (e.TryGetCurrentPattern(RangeValuePattern.Pattern, out p) && double.TryParse(text, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out v)) { ((RangeValuePattern)p).SetValue(v); return true; }
                     return false;
@@ -482,13 +523,14 @@ public static class Desk {
             case "size": SetWindowPos(w, IntPtr.Zero, 0, 0, I(a["w"]) + (r.R - r.L) - (f.R - f.L), I(a["h"]) + (r.B - r.T) - (f.B - f.T), 0x16); break;
             case "minimise": ShowWindowAsync(w, 6); break;
             case "maximise": ShowWindowAsync(w, 3); break;
-            case "restore": ShowWindowAsync(w, 9); break;
+            case "restore": ShowWindowAsync(w, 4); break;
+            case "behind": SetWindowPos(w, new IntPtr(L(a["id"])), 0, 0, 0, 0, 0x4013); break;
             case "close": PostMessage(w, 0x10, IntPtr.Zero, IntPtr.Zero); break;
         }
     }
 
     static void Shell(string file, string args) {
-        var i = new SHELLEXECUTEINFO { mask = 0x500, file = file, args = args == "" ? null : args, dir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), show = 1 };
+        var i = new SHELLEXECUTEINFO { mask = 0x500, file = file, args = args == "" ? null : args, dir = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), show = 4 };
         i.size = Marshal.SizeOf(i);
         if (!ShellExecuteEx(ref i)) throw new Refused(new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()).Message);
     }
@@ -581,6 +623,11 @@ public static class Desk {
             case "glimpse": return Glimpse((Json)q["area"]);
             case "at": { var p = new POINT(); p.X = I(q["x"]); p.Y = I(q["y"]); var w = GetAncestor(WindowFromPoint(p), 2); return w == IntPtr.Zero ? null : (object)w.ToInt64(); }
             case "pointer": return Pointer();
+            case "person": return Person();
+            // Only Meccha for Windows hands input to one window alone.
+            case "takes": return "no";
+            case "deliver": throw new Refused("this window takes only the real mouse and keyboard");
+            case "cursor": return null;
             case "input": foreach (var s in (IEnumerable)q["steps"]) Do((Json)s); return null;
             case "window": Window(L(q["id"]), q["what"]); return null;
             case "open": Open((string)q["name"], (IEnumerable)q["args"]); return null;

@@ -465,6 +465,10 @@ pub struct AppConfigFile {
     /// keep_logins), kept as raw JSON. The `MECCHA_BROWSER_*` environment variables win over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser: Option<serde_json::Value>,
+    /// The desktop (`crate::tools::computer`): `{"pointer": false}` hides
+    /// Meccha's own pointer there. Kept as raw JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<serde_json::Value>,
     /// Prompt polish (`crate::polish::PolishSettings`): a mode string or an
     /// object, kept as raw JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]

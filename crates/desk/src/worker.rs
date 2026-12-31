@@ -7,7 +7,7 @@ use crate::{Backend, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, sync_channel, Sender};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -39,9 +39,22 @@ fn worker(backend: &Backend) -> Result<Sender<Job>> {
                 }
             };
             let _ = ready.send(Ok(()));
-            for job in rx {
-                if catch_unwind(AssertUnwindSafe(|| job(&mut hands))).is_err() {
-                    hands.desk().release();
+            let mut awake = false;
+            loop {
+                // Between calls it hears the stop keys and tidies up.
+                let job = if awake { rx.recv_timeout(Duration::from_millis(80)) } else { rx.recv().map_err(RecvTimeoutError::from) };
+                let done = catch_unwind(AssertUnwindSafe(|| match job {
+                    Ok(job) => {
+                        job(&mut hands);
+                        Some(true)
+                    }
+                    Err(RecvTimeoutError::Timeout) => Some(hands.tick()),
+                    Err(RecvTimeoutError::Disconnected) => None,
+                }));
+                match done {
+                    Ok(Some(a)) => awake = a,
+                    Ok(None) => break,
+                    Err(_) => hands.desk().release(),
                 }
             }
             hands.desk().release();

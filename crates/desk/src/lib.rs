@@ -10,6 +10,10 @@
 //! - Wayland ([`wayland`]): the tools the desktop allows.
 //! - On both of these the controls come from AT-SPI ([`atspi`]).
 //!
+//! Meccha works beside the person: a control does it by itself, or one window
+//! alone is handed the mouse and the keys ([`Desk::deliver`]). The person's
+//! own pointer and keyboard ([`Desk::input`]) are the last way, by turns.
+//!
 //! What makes one call enough is above that and the same everywhere
 //! ([`hands`]): windows and controls as short lines with an [index], a target
 //! by index, description or point, waiting until the screen is at rest, and
@@ -22,12 +26,14 @@ mod bus;
 pub mod guard;
 pub mod hands;
 pub mod keys;
+pub mod lines;
 #[cfg(target_os = "macos")]
 pub mod mac;
 #[cfg(unix)]
 mod nix;
 pub mod picture;
 pub mod remote;
+mod sprite;
 pub mod view;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland;
@@ -215,6 +221,35 @@ pub struct Pointer {
     pub esc: bool,
 }
 
+/// The keys that stop Meccha, whatever program is in front. No common program
+/// uses them.
+pub const STOP: &str = "Ctrl+Alt+Shift+Esc";
+
+/// What the person is doing with their computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Person {
+    /// The window their keyboard goes to; 0 where it is not known.
+    pub window: u64,
+    /// Milliseconds since the mouse and keyboard they use were last used, by
+    /// them or by [`Desk::input`]; none where the system does not tell.
+    pub idle: Option<u64>,
+    /// [`STOP`] is held down.
+    pub stop: bool,
+}
+
+/// Whether a window takes input that is handed to it alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Sent {
+    /// It takes only the real mouse and keyboard.
+    No,
+    /// Whether it heeds it has to be seen.
+    Perhaps,
+    /// Its kind is known to take it.
+    Yes,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Button {
@@ -250,6 +285,8 @@ pub enum Act {
     Open(bool),
     Show,
     Focus,
+    /// Scroll whatever holds it, in notches of the wheel.
+    Scroll { down: i32, right: i32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +299,8 @@ pub enum WindowDo {
     Maximise,
     Restore,
     Close,
+    /// Right behind this other one, without the keyboard.
+    Behind { id: u64 },
 }
 
 /// A system's desktop. Everything is in the pixels its screen is laid out in;
@@ -296,6 +335,28 @@ pub trait Desk {
         Ok(None)
     }
     fn pointer(&mut self) -> Result<Pointer>;
+    /// What the person is doing now. Asked often: it must be quick.
+    fn person(&mut self) -> Result<Person> {
+        Ok(Person { window: self.windows()?.iter().find(|w| w.front).map_or(0, |w| w.id), ..Person::default() })
+    }
+    /// Whether this window takes such a step when it is handed to it alone.
+    /// `node`: the control the keys are for.
+    fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
+        let _ = (window, node, step);
+        Ok(Sent::No)
+    }
+    /// Hand steps to one window alone, also where it lies behind others: the
+    /// person's pointer, keyboard and windows stay as they are.
+    fn deliver(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Result<()> {
+        let _ = (window, node, steps);
+        Err("this window takes only the real mouse and keyboard".into())
+    }
+    /// Draw Meccha's own pointer going to a place in a window; none: it is
+    /// taken away. It is not in the pictures.
+    fn cursor(&mut self, at: Option<(i32, i32)>, window: u64) {
+        let _ = (at, window);
+    }
+    /// The person's own mouse and keyboard.
     fn input(&mut self, steps: &[Step]) -> Result<()>;
     fn window(&mut self, id: u64, what: WindowDo) -> Result<()>;
     /// Start a program by name, or open a file or an address.

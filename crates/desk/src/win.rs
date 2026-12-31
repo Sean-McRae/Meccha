@@ -1,8 +1,11 @@
 //! Windows, by its own interfaces: Win32 for windows, pictures, mouse and
 //! keyboard, UI Automation for what is in the windows.
 
+mod beside;
+mod cursor;
+
 use crate::view::squash;
-use crate::{Act, Button, Can, Desk, Focus, Node, Picture, Pointer, Rect, Result, Screen, Step, Tree, Window, WindowDo};
+use crate::{Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -55,6 +58,8 @@ pub struct Windows {
     own: Vec<u32>,
     raised: bool,
     held: Vec<Step>,
+    handed: beside::Handed,
+    cursor: Option<cursor::Cursor>,
     /// Browser windows that have been asked for their page before.
     woken: Vec<u64>,
 }
@@ -329,7 +334,7 @@ impl Windows {
             };
             let whole = request(TreeScope_Subtree).map_err(bad("UI Automation"))?;
             let one = request(TreeScope_Element).map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), woken: Vec::new() })
+            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), handed: beside::Handed::new(), cursor: None, woken: Vec::new() })
         }
     }
 
@@ -758,7 +763,8 @@ fn shell_open(file: &str, args: &str) -> windows::core::Result<()> {
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: if args.is_empty() { PCWSTR::null() } else { PCWSTR(args.as_ptr()) },
         lpDirectory: if home.is_empty() { PCWSTR::null() } else { PCWSTR(home.as_ptr()) },
-        nShow: SW_SHOWNORMAL.0,
+        // The person keeps the keyboard.
+        nShow: SW_SHOWNOACTIVATE.0,
         ..Default::default()
     };
     unsafe { ShellExecuteExW(&mut info) }
@@ -985,14 +991,21 @@ impl Desk for Windows {
             Ok(match act {
                 Act::Press => el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok_and(|p| done(p.Invoke())),
                 Act::Toggle => el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_ok_and(|p| done(p.Toggle())),
-                // The system's old lists take a choice made this way without
-                // telling their program: the mouse does it there.
-                Act::Select if el.CurrentFrameworkId().is_ok_and(|f| matches!(f.to_string().as_str(), "Win32" | "WinForm")) => false,
-                Act::Select => el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok_and(|p| done(p.Select())),
+                Act::Select => {
+                    let ok = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok_and(|p| done(p.Select()));
+                    if ok && el.CurrentFrameworkId().is_ok_and(|f| matches!(f.to_string().as_str(), "Win32" | "WinForm")) {
+                        self.chosen(&el);
+                    }
+                    ok
+                }
+                Act::Scroll { down, right } => self.scroll(&el, *down, *right),
                 Act::Open(open) => el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).is_ok_and(|p| done(if *open { p.Expand() } else { p.Collapse() })),
                 Act::Show => el.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).is_ok_and(|p| done(p.ScrollIntoView())),
                 Act::Focus => el.SetFocus().is_ok(),
                 Act::Set(text) => {
+                    if self.choose(&el, text) {
+                        return Ok(true);
+                    }
                     if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
                         if done(p.SetValue(&BSTR::from(text.as_str()))) {
                             return Ok(true);
@@ -1049,6 +1062,24 @@ impl Desk for Windows {
         // Held right now; what was pressed before does not count.
         let esc = unsafe { GetAsyncKeyState(0x1b) } < 0;
         Ok(Pointer { x: info.ptScreenPos.x, y: info.ptScreenPos.y, hidden: !known || info.flags != CURSOR_SHOWING, esc })
+    }
+
+    fn person(&mut self) -> Result<Person> {
+        Ok(self.now())
+    }
+
+    fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
+        self.would_take(window, node, step)
+    }
+
+    fn deliver(&mut self, window: u64, node: Option<&str>, steps: &[Step]) -> Result<()> {
+        self.hand(window, node, steps)
+    }
+
+    fn cursor(&mut self, at: Option<(i32, i32)>, window: u64) {
+        if at.is_some() || self.cursor.is_some() {
+            self.cursor.get_or_insert_with(cursor::Cursor::start).go(at, window);
+        }
     }
 
     fn input(&mut self, steps: &[Step]) -> Result<()> {
@@ -1161,8 +1192,9 @@ impl Desk for Windows {
                     let _ = ShowWindowAsync(w, SW_MAXIMIZE);
                 }
                 WindowDo::Restore => {
-                    let _ = ShowWindowAsync(w, SW_RESTORE);
+                    let _ = ShowWindowAsync(w, SW_SHOWNOACTIVATE);
                 }
+                WindowDo::Behind { id } => SetWindowPos(w, Some(hwnd(id)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).map_err(bad("the window cannot be put behind another"))?,
                 WindowDo::Close => PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(bad("the window cannot be closed"))?,
             }
         }
@@ -1259,6 +1291,7 @@ impl Desk for Windows {
     }
 
     fn release(&mut self) {
+        self.let_go();
         for s in std::mem::take(&mut self.held).into_iter().rev() {
             let _ = match s {
                 Step::Down { button, count } => self.input(&[Step::Up { button, count }]),
