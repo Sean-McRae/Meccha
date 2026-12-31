@@ -676,6 +676,12 @@ mod tests {
         assert!(e.contains("is not in the picture (800 by 600)"), "{e}");
     }
 
+    /// Points of a dark label that are more light than dark: a thin letter has
+    /// few that are white through and through.
+    fn lit(p: &RgbImage, at: &Place) -> usize {
+        p.enumerate_pixels().filter(|(x, y, c)| (at.x..at.right()).contains(&(*x as f32)) && (at.y..at.bottom()).contains(&(*y as f32)) && c.0.iter().all(|v| *v > 128)).count()
+    }
+
     #[test]
     fn words_keep_clear_of_the_places() {
         let mut p = ground(1_000, 700, true);
@@ -684,7 +690,7 @@ mod tests {
         for m in &marks {
             assert!(lies[0].within(&m.at).area() < 1.0 && lies[2].within(&m.at).area() < 1.0, "{lies:?}");
         }
-        assert!(p.pixels().filter(|c| c.0 == WHITE).count() > 300);
+        assert!(lit(&p, &lies[0]) > 150);
     }
 
     #[test]
@@ -718,7 +724,7 @@ mod tests {
         for text in ["Größe, déjà vu", "Zażółć gęślą", "Нажмите сюда", "ここを押す"] {
             let mut p = ground(900, 400, true);
             match draw(&mut p, &[mark(Kind::Label, [40.0, 40.0, 80.0, 30.0], text)]) {
-                Ok(_) => assert!(p.pixels().filter(|c| c.0 == WHITE).count() > 200, "{text}"),
+                Ok(lies) => assert!(lit(&p, &lies[0]) > 150, "{text}"),
                 Err(e) => {
                     println!("{text}: {e}");
                     assert!(e.contains("no font on this computer has these letters"), "{e}");

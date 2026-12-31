@@ -305,9 +305,12 @@ not depend on the model heeding it.
 
 **The pictures the agent was shown (`src/kept.rs`).** Those of `Computer` and
 `Browser` lie in full size in the chat's folder, with what was read in them
-and where, readable by the person's account only, at most 500 MB for a chat.
-They go 30 days after the chat was last used (`"computer": {"pictures": 90}`
-or `"keep"` for longer). Known keys are written into the list by name only,
+and where, readable by the person's account only. They stay until the person
+deletes them. `"computer": {"pictures": 30}` lets them go 30 days after the
+chat was last used, `"pictures_limit": 500` the oldest when a chat has more
+than 500 MB; neither is set by itself. A picture whose file is named in the
+chat, as a report does that shows it, goes by neither, and where the chat cannot
+be read none does. Known keys are written into the list by name only,
 but a picture shows what the screen showed. None are kept of a chat that is
 not saved, of a password program, of the whole desktop while one is open
 there, or of the camera. `Mark` covers with solid black before anything else

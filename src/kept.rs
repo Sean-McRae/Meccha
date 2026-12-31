@@ -8,24 +8,27 @@
 //! - What is only the person's never comes here: the hands give out no picture
 //!   of a password program, and none of the whole desktop while one is open
 //!   there. Pictures of the camera are not kept.
-//! - Together they take at most [`MOST`] for a chat; the oldest go first, and
-//!   whoever asks for one of those is told. All of them go some time after the
-//!   chat was last used ([`days`], in the settings). What was saved by name is
-//!   the person's file and stays.
+//! - They stay until the person deletes them. Only where they chose it in the
+//!   settings do those of a chat go some time after it was last used
+//!   ([`days`]), or the oldest when a chat has more than so much ([`limit`]).
+//!   Whoever asks for one that went is told. What was saved by name is the
+//!   person's file, and one whose file is named in the chat, in a report for
+//!   example, is in use: neither goes by itself.
 //! - They are written beside the work, while the answer is packed, and the
 //!   answer waits for them: what it shows is kept when it goes out.
 //! - A chat and its helpers have one row of numbers, and each finds the
 //!   pictures of the others: a helper is often the one who looks.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 
-/// Bytes the pictures of one chat take together.
-pub const MOST: u64 = 500_000_000;
+/// Bytes the pictures of one chat may take together, as [`limit`] said last.
+static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
 const INDEX: &str = "index.jsonl";
 
 /// One picture, a line in the list.
@@ -148,12 +151,15 @@ fn row(chat: &Path) -> Vec<PathBuf> {
 
 /// The days they are kept after the chat was last used, as the person chose
 /// (`computer.pictures` in the config file). `None`: until they delete them.
+/// What is not understood deletes nothing.
 pub fn days(app: &crate::config::AppConfigFile) -> Option<u64> {
-    match app.computer.as_ref().and_then(|c| c.get("pictures")) {
-        Some(v) if v == "keep" => None,
-        Some(v) => Some(v.as_u64().filter(|d| *d > 0).unwrap_or(30)),
-        None => Some(30),
-    }
+    app.computer.as_ref()?.get("pictures")?.as_u64().filter(|d| *d > 0)
+}
+
+/// The megabytes the pictures of one chat may take, as the person chose
+/// (`computer.pictures_limit`). `None`: there is no limit.
+pub fn limit(app: &crate::config::AppConfigFile) -> Option<u64> {
+    app.computer.as_ref()?.get("pictures_limit")?.as_u64().filter(|mb| *mb > 0)
 }
 
 /// What was done last in a session, for the pictures that only look: `did` is
@@ -171,6 +177,7 @@ pub fn after(session: &str, did: Option<String>) -> String {
 /// Before the first picture of this session in this program: the numbers go
 /// on where they were, and the old ones of other chats go.
 pub fn begin(ctx: &crate::tools::ToolContext) {
+    MOST.store(limit(&ctx.runtime.app_config).map_or(u64::MAX, |mb| mb.saturating_mul(1_000_000)), Ordering::Relaxed);
     static BEGUN: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut begun = BEGUN.lock().unwrap_or_else(|p| p.into_inner());
     if begun.contains(&ctx.session_id) {
@@ -241,9 +248,77 @@ fn all_of(root: &Path) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
         .collect()
 }
 
+/// How many went. A chat of which nobody can say when it was used is not old.
 fn tidy(root: &Path, age: std::time::Duration) -> usize {
-    let old = |used: &Option<std::time::SystemTime>| used.is_none_or(|t| t.elapsed().is_ok_and(|e| e > age));
-    all_of(root).iter().filter(|(d, used)| old(used) && std::fs::remove_dir_all(d).is_ok()).count()
+    let old = |used: &Option<std::time::SystemTime>| used.is_some_and(|t| t.elapsed().is_ok_and(|e| e > age));
+    let mut gone = 0;
+    for (dir, _) in all_of(root).iter().filter(|(d, used)| old(used) && files_of(d).next().is_some()) {
+        if let Some(used) = dir.parent().and_then(|session| in_use(&chat_of(session))) {
+            gone += forget(dir, &used);
+        }
+    }
+    gone
+}
+
+/// Delete the pictures of one folder but these, and say how many went. The
+/// list stays with their names, so that no number is given twice and whoever
+/// asks for one hears that it is gone; what was seen in them goes.
+fn forget(dir: &Path, but: &HashSet<String>) -> usize {
+    let mut list = list(dir);
+    let ours: HashSet<String> = list.iter().map(|s| s.file.clone()).collect();
+    let gone = ours.iter().filter(|file| !but.contains(*file) && std::fs::remove_file(dir.join(file)).is_ok()).count();
+    // Those that made room before are named here too.
+    let lost: HashSet<&String> = ours.iter().filter(|file| !dir.join(file).exists()).collect();
+    if !lost.is_empty() {
+        for s in list.iter_mut().filter(|s| lost.contains(&s.file)) {
+            (s.of, s.after, s.words) = Default::default();
+        }
+        let text: String = list.iter().filter_map(|s| serde_json::to_string(s).ok()).map(|line| line + "\n").collect();
+        let part = dir.join(INDEX).with_extension("part");
+        let _ = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, dir.join(INDEX)));
+    }
+    gone
+}
+
+/// The pictures of a chat whose files are named in it or in the work of its
+/// helpers: a report shows them, or the person spoke of them. Meccha itself
+/// never says these names. `None`: it cannot be read, so nobody knows.
+fn in_use(chat: &Path) -> Option<HashSet<String>> {
+    use std::io::Read as _;
+    let (mut texts, mut open) = (vec![chat.with_extension("jsonl")], vec![chat.to_path_buf()]);
+    while let Some(d) = open.pop() {
+        for e in std::fs::read_dir(&d).ok()? {
+            let (path, kind) = e.and_then(|e| Ok((e.path(), e.file_type()?))).ok()?;
+            if kind.is_dir() && path.file_name().is_some_and(|n| n != "pictures") {
+                open.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|x| x == "jsonl") {
+                texts.push(path);
+            }
+        }
+    }
+    /// Letters of a name before its dot, and as many as a kind has at most.
+    const NAME: usize = 16;
+    const KIND: usize = 5;
+    let mut out = HashSet::new();
+    for path in texts {
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut piece: Vec<u8> = Vec::new();
+        loop {
+            let more = file.by_ref().take(1 << 20).read_to_end(&mut piece).ok()?;
+            for dot in NAME..piece.len() {
+                if piece[dot] == b'.' && piece[dot - NAME..dot].iter().all(u8::is_ascii_hexdigit) {
+                    let kind = piece[dot + 1..].iter().take(KIND).take_while(|c| c.is_ascii_alphanumeric()).count();
+                    out.insert(String::from_utf8_lossy(&piece[dot - NAME..dot + 1 + kind]).to_lowercase());
+                }
+            }
+            if more == 0 {
+                break;
+            }
+            // A name may lie across two pieces.
+            piece.drain(..piece.len().saturating_sub(NAME + 1 + KIND));
+        }
+    }
+    Some(out)
 }
 
 /// The bytes the pictures of all chats take, for the settings.
@@ -269,7 +344,7 @@ pub fn keep(session_dir: &Path, picture: Source, mut shown: Shown) {
         clean(&mut shown.of);
         clean(&mut shown.after);
         shown.words.iter_mut().for_each(|w| clean(&mut w.0));
-        give(Work::Keep { session_dir: session_dir.to_path_buf(), picture, shown: Box::new(shown), most: MOST });
+        give(Work::Keep { session_dir: session_dir.to_path_buf(), picture, shown: Box::new(shown), most: MOST.load(Ordering::Relaxed) });
     }
 }
 
@@ -316,7 +391,7 @@ fn write(session_dir: &Path, picture: &Source, mut shown: Shown, most: u64, take
         let sum = takes.entry(chat.clone()).or_insert_with(|| row(&chat).iter().map(|d| size_of(d)).sum::<u64>().saturating_sub(new));
         *sum += new;
         if *sum > most {
-            *sum = make_room(&row(&chat), most, &path);
+            *sum = make_room(&chat, most, &path);
         }
     }
     let line = serde_json::to_string(&shown).map_err(|e| e.to_string())?;
@@ -332,19 +407,24 @@ fn size_of(dir: &Path) -> u64 {
     files_of(dir).map(|(_, size)| size).sum()
 }
 
-/// The oldest go until a tenth is free. What is left takes so many bytes.
-fn make_room(row: &[PathBuf], most: u64, but: &Path) -> u64 {
-    let mut files = Vec::new();
-    for dir in row {
-        let list = list(dir);
-        for (path, size) in files_of(dir) {
-            // One that was seen again later counts from then.
+/// The oldest that nobody uses go until a tenth is free. What is left takes so
+/// many bytes.
+fn make_room(chat: &Path, most: u64, but: &Path) -> u64 {
+    let used = in_use(chat);
+    let (mut files, mut left) = (Vec::new(), 0);
+    for dir in row(chat) {
+        let list = list(&dir);
+        for (path, size) in files_of(&dir) {
+            left += size;
+            // One that was seen again later counts from then, and one that is
+            // not in the list is not ours.
             let last = list.iter().enumerate().rev().find(|(_, s)| path.file_name() == Some(s.file.as_ref()));
-            files.push((last.map(|(i, s)| (s.at.clone(), i)), path, size));
+            if let Some((i, s)) = last.filter(|(_, s)| used.as_ref().is_some_and(|u| !u.contains(&s.file))) {
+                files.push(((s.at.clone(), i), path, size));
+            }
         }
     }
     files.sort();
-    let mut left: u64 = files.iter().map(|f| f.2).sum();
     for (_, path, size) in files {
         if left <= most / 10 * 9 {
             break;
@@ -384,7 +464,7 @@ pub fn find(session_dir: &Path, name: &str) -> Option<Result<(Shown, PathBuf), S
     let path = dir.join(&shown.file);
     if !path.is_file() {
         let first = list(&dir).into_iter().find(|s| dir.join(&s.file).is_file()).map(|s| format!(". The oldest there is: {}", s.name));
-        return Some(Err(format!("picture {name} is no longer there: the pictures of one chat take at most {} MB, and the oldest went{}", MOST / 1_000_000, first.unwrap_or_default())));
+        return Some(Err(format!("picture {name} is no longer there: the person deleted it, or the time or the size they set for pictures was over{}", first.unwrap_or_default())));
     }
     Some(Ok((shown, path)))
 }
@@ -504,9 +584,43 @@ mod tests {
             write(&chat, &Source::Pixels(picture(n)), shown(&n.to_string()), one * 5, &mut takes).unwrap();
         }
         assert!(size_of(&dir(&chat)) <= one * 5 + 200, "{}", size_of(&dir(&chat)));
+        assert_eq!(last_number(&chat), 8);
         assert!(find(&chat, "8").unwrap().is_ok());
         let e = find(&chat, "1").unwrap().unwrap_err();
         assert!(e.contains("no longer there") && e.contains("The oldest there is: "), "{e}");
+    }
+
+    // A report shows the first picture by the file here, the person put a file
+    // of their own beside it.
+    #[test]
+    fn what_a_report_uses_never_goes_by_itself() {
+        let root = tempfile::tempdir().unwrap();
+        let chat = chat(root.path());
+        let one = picture(0).png().unwrap().len() as u64;
+        let mut takes = HashMap::new();
+        let mut see = |n: u8, most: u64| write(&chat, &Source::Pixels(picture(n)), shown(&n.to_string()), most, &mut takes).unwrap();
+        see(1, u64::MAX);
+        see(2, u64::MAX);
+        let file = |n: &str| find(&chat, n).unwrap().map(|(s, _)| s.file);
+        let used = file("1").unwrap();
+        // Also where the name lies across two pieces of the text.
+        std::fs::write(root.path().join("one.jsonl"), format!("{}![Before](pictures/{used})", "x".repeat((1 << 20) - 30))).unwrap();
+        std::fs::write(dir(&chat).join("mine.png"), [0; 10]).unwrap();
+        for n in 3..=8 {
+            see(n, one * 3);
+        }
+        assert!(file("1").is_ok() && file("2").is_err() && file("8").is_ok());
+        assert!(dir(&chat).join("mine.png").is_file());
+
+        assert_eq!(in_use(&chat), Some(HashSet::from([used.clone()])));
+        let there = files_of(&dir(&chat)).count();
+        assert_eq!(forget(&dir(&chat), &in_use(&chat).unwrap()), there - 2);
+        assert!(file("1").is_ok() && file("8").unwrap_err().contains("no longer there") && dir(&chat).join("mine.png").is_file());
+        // The numbers go on, and what was seen in the others is gone.
+        assert_eq!(last_number(&chat), 8);
+        assert_eq!(list(&dir(&chat)).iter().filter(|s| !s.words.is_empty() || !s.of.is_empty()).map(|s| s.file.clone()).collect::<Vec<_>>(), [used]);
+        // What cannot be read is no leave to delete.
+        assert_eq!(in_use(&root.path().join("three.files")), None);
     }
 
     #[test]
@@ -520,6 +634,7 @@ mod tests {
             for at in [chat.clone(), chat.join("subagents/a1")] {
                 std::fs::create_dir_all(dir(&at)).unwrap();
                 std::fs::write(dir(&at).join("1.png"), [0; 10]).unwrap();
+                std::fs::write(dir(&at).join(INDEX), serde_json::to_string(&Shown { file: "1.png".into(), ..shown("1") }).unwrap()).unwrap();
             }
             std::fs::write(chat.join("state.json"), "{}").unwrap();
         }
@@ -527,19 +642,26 @@ mod tests {
         let old = std::fs::File::options().write(true).open(project.join("old.jsonl")).unwrap();
         old.set_modified(std::time::SystemTime::now() - day * 31).unwrap();
         assert_eq!(tidy(root.path(), day * 30), 2);
-        assert!(!project.join("old.files/pictures").exists() && !project.join("old.files/subagents/a1/pictures").exists());
+        assert!(!project.join("old.files/pictures/1.png").exists() && !project.join("old.files/subagents/a1/pictures/1.png").exists());
+        // The time of its last use is not known: that is not long ago.
+        std::fs::remove_file(project.join("new.jsonl")).unwrap();
+        assert_eq!(tidy(root.path(), std::time::Duration::ZERO), 0);
         assert!(project.join("old.files/state.json").is_file() && project.join("old.jsonl").is_file());
         assert!(project.join("new.files/pictures/1.png").is_file() && project.join("new.files/subagents/a1/pictures/1.png").is_file());
         assert_eq!(all_of(root.path()).iter().map(|(d, _)| size_of(d)).sum::<u64>(), 20);
     }
 
     #[test]
-    fn how_long_they_stay_is_the_persons_choice() {
+    fn they_stay_unless_the_person_chose_otherwise() {
         let of = |computer: serde_json::Value| {
             let app = serde_json::json!({"provider": crate::config::ProviderConfig::default(), "computer": computer});
-            days(&serde_json::from_value(app).unwrap())
+            let app = serde_json::from_value(app).unwrap();
+            (days(&app), limit(&app))
         };
-        assert_eq!([of(serde_json::Value::Null), of(serde_json::json!({"pictures": 90})), of(serde_json::json!({"pictures": "keep"}))], [Some(30), Some(90), None]);
+        for nothing in [serde_json::Value::Null, serde_json::json!({}), serde_json::json!({"pictures": "keep", "pictures_limit": null}), serde_json::json!({"pictures": "soon", "pictures_limit": 0})] {
+            assert_eq!(of(nothing.clone()), (None, None), "{nothing}");
+        }
+        assert_eq!(of(serde_json::json!({"pictures": 90, "pictures_limit": 500})), (Some(90), Some(500)));
     }
 
     #[cfg(unix)]

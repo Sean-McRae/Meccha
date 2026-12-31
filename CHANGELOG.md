@@ -16,7 +16,7 @@ All notable changes to Meccha, newest first.
 - **It shows where it means.** Boxes, circles, arrows, highlights, numbers for steps, labels and enlarged parts, also in a picture you give it. The original stays as it is.
 - **Tokens, names and cookies are covered for good**, in solid black, also in enlarged parts, and what else a picture file tells is left out. Meccha is told when something that looks like a key is still to be read.
 - **It films what it does.** Ask for a walkthrough and you get an .mp4 of the one window or page it works in, with chapters and, if you like, captions and spoken sentences; the time it thinks is not in it. You see that it records for as long as it does, and Stop or "stop recording" ends it with a film that plays. The pointer and its clicks are in it. A token that was on the screen can be covered afterwards, in a second film. It needs ffmpeg, and a Wayland desktop does not allow it for windows.
-- **How long the pictures stay is yours to choose** in the settings: 30 days after a chat was last used, 90 days, or until you delete them. Only your account can read them.
+- **The pictures stay until you delete them.** If you want, they go 30 or 90 days after a chat was last used, or the oldest go when a chat has more than so many megabytes: both are off until you choose them in the settings. What a report uses never goes by itself, and only your account can read them.
 
 ## v0.25.0 (2026-12-31)
 
