@@ -65,7 +65,10 @@ async fn offers(client: &reqwest::Client, page: &str, query: &str, with_library:
         all.sort_by(|a, b| a.url.cmp(&b.url));
         all.dedup_by(|a, b| a.url == b.url);
         // Several pages of one wiki: its library once is enough.
-        let all = if with_library { pictures::sample(all, &own) } else { Vec::new() };
+        let mut all = if with_library { pictures::sample(all, &own) } else { Vec::new() };
+        // They are the wiki's, and nothing of what this page is about.
+        let home = reqwest::Url::parse(page).ok().and_then(|p| p.join("/").ok()).map_or(String::new(), |h| h.to_string());
+        all.iter_mut().for_each(|p| p.page = home.clone());
         if !own.is_empty() || !all.is_empty() {
             return vec![own, all];
         }
@@ -111,7 +114,7 @@ async fn fetch_one(client: &reqwest::Client, picture: Picture) -> Option<Got> {
 /// page that shows others: badges and buttons. Pieces of a collection come in
 /// numbers.
 fn odd_ones(all: &[Got], query: &str) -> Vec<usize> {
-    let terms = crate::research::rank::content_terms(query);
+    let terms = crate::research::rank::content_terms(&crate::research::rank::plain(query));
     let near = |a: u32, b: u32| a.max(b) as f32 / a.min(b).max(1) as f32 <= 1.5;
     (0..all.len())
         .filter(|&i| {
@@ -120,7 +123,7 @@ fn odd_ones(all: &[Got], query: &str) -> Vec<usize> {
             let others: Vec<(u32, u32)> = all.iter().enumerate().filter(|(k, g)| *k != i && g.from == one.from).map(|(_, g)| g.img.dimensions()).collect();
             w * h < 40_000
                 && one.about.trim().is_empty()
-                && crate::research::rank::coverage(&one.name.to_lowercase(), &terms) == 0.0
+                && crate::research::rank::coverage(&crate::research::rank::plain(&one.name), &terms) == 0.0
                 && others.len() >= 2
                 && !others.iter().any(|o| near(o.0, w) && near(o.1, h))
         })
@@ -168,7 +171,7 @@ pub async fn gather(ctx: &ToolContext, query: &str, pages: &[String]) -> ToolOut
             let client = &client;
             async move {
                 let mut lists = offers(client, page, query, with_library).await;
-                lists.iter_mut().flatten().for_each(|p| p.page = page.clone());
+                lists.iter_mut().flatten().filter(|p| p.page.is_empty()).for_each(|p| p.page = page.clone());
                 lists
             }
         })

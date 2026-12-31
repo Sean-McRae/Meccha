@@ -700,10 +700,10 @@ const COMPARED: usize = 40;
 async fn sheets(ctx: &ToolContext, look: &Look, nth: usize, best: Best<'_>) {
     best.shows();
     let words: Vec<String> = std::iter::once(&look.search).chain(&look.originals).take(if nth == 0 { 4 } else { 2 }).cloned().collect();
-    let mut searching: FuturesUnordered<_> = words.into_iter().map(|w| call(ctx, "WebSearch", json!({"query": w, "pictures": true}))).collect();
+    let mut searching: FuturesUnordered<_> = words.into_iter().map(|w| async move { let got = call(ctx, "WebSearch", json!({"query": w, "pictures": true})).await; (w, got) }).collect();
     let into = crate::tools::pictures::folder(ctx, &format!("all {}", look.search)).unwrap_or_else(|_| ctx.session_dir.clone());
     let (at, asked) = (ctx.clone(), look.search.clone());
-    let mut found: Vec<Brought> = aside(move || originals::offer(&at, &asked, None)).await.iter().map(Brought::of).collect();
+    let mut found: Vec<Brought> = aside(move || originals::offer(&at, &asked, None)).await.iter().map(|kept| Brought::of(&look.search, kept)).collect();
     let mut new = !found.is_empty();
     // What the agent has seen, and what is ready for it.
     let (mut seen, mut ready): (Vec<Shown>, Vec<Shown>) = (Vec::new(), Vec::new());
@@ -712,8 +712,8 @@ async fn sheets(ctx: &ToolContext, look: &Look, nth: usize, best: Best<'_>) {
         if !std::mem::take(&mut new) {
             tokio::select! {
                 got = searching.next() => match got {
-                    Some(got) if got.is_error => continue,
-                    Some(got) => found.push(Brought::of(&got)),
+                    Some((_, got)) if got.is_error => continue,
+                    Some((words, got)) => found.push(Brought::of(&words, &got)),
                     None => return,
                 },
                 _ = tokio::time::sleep_until(best.board.began + PICTURES), if !waited => {
@@ -742,7 +742,13 @@ async fn sheets(ctx: &ToolContext, look: &Look, nth: usize, best: Best<'_>) {
             continue;
         }
         ready = sheet.pictures;
-        let pages = found.iter().take(2).map(|f| results(&f.said, 2, 200)).collect::<Vec<_>>().join("\n");
+        let mut pages: Vec<String> = Vec::new();
+        for page in found.iter().flat_map(|f| entries(&f.said, 2, 200)) {
+            if pages.len() < 4 && !pages.iter().any(|p| p.lines().next() == page.lines().next()) {
+                pages.push(page);
+            }
+        }
+        let pages = pages.join("\n");
         let text = format!("{}\n\n{pages}", clip(&sheet.text, best.room() * 3 / 4));
         if waited || sheet.enough || !seen.is_empty() {
             best.set(text, "", sheet.image);
@@ -755,6 +761,7 @@ async fn sheets(ctx: &ToolContext, look: &Look, nth: usize, best: Best<'_>) {
 /// What one search for pictures brought.
 #[derive(Clone)]
 struct Brought {
+    search: String,
     said: String,
     pictures: Vec<Shown>,
     /// The pages it named: title and address.
@@ -762,8 +769,8 @@ struct Brought {
 }
 
 impl Brought {
-    fn of(found: &ToolOutcome) -> Brought {
-        Brought { said: found.output.clone(), pictures: shown(&found.output), pages: pages(&found.output) }
+    fn of(search: &str, found: &ToolOutcome) -> Brought {
+        Brought { search: search.to_string(), said: found.output.clone(), pictures: shown(&found.output), pages: pages(&found.output) }
     }
 }
 
@@ -778,27 +785,47 @@ struct Sheet {
 /// those that go by the name of what is looked for, or stand on a page that
 /// does; and the more of one page are in, the better the next has to be.
 fn together(found: &[Brought], seen: &[Shown], search: &str, into: &Path) -> Option<Sheet> {
-    use crate::research::rank::{content_terms, coverage};
+    use crate::research::rank::{content_terms, coverage, plain};
     // Its name, and what kind of thing it is: other works of the same maker
     // have the name alone.
-    let (names, terms) = (names_in(search), content_terms(search));
+    let names: Vec<String> = names_in(search).iter().map(|n| plain(n)).collect();
+    let terms = content_terms(&plain(search));
     let kind: Vec<String> = terms.iter().filter(|t| !names.contains(t)).cloned().collect();
     let says = |text: &str| (coverage(text, &names) + coverage(text, &terms)) / 2.0;
-    let grade = |text: &str| match (coverage(text, if names.is_empty() { &terms } else { &names }) >= 0.5, coverage(text, &kind) > 0.0) {
-        (true, true) => 2,
-        (true, false) => 1,
-        _ => 0,
+    let by = if names.is_empty() { &terms } else { &names };
+    // Whether a text is about what a search asked for. A number in a name
+    // tells the one meant from its kin.
+    let about = |text: &str, by: &[String]| coverage(text, by) >= 0.5 && by.iter().filter(|n| n.chars().any(char::is_numeric)).all(|n| coverage(text, std::slice::from_ref(n)) > 0.0);
+    // One of several made alike for the same page, as whoever collects a kind
+    // of thing shows them.
+    let kin = |a: &Shown| {
+        let near = |x: f64, y: f64| (x - y).abs() <= 0.02 * x;
+        found.iter().any(|f| f.pictures.iter().filter(|b| b.page == a.page && (near(a.size.0, b.size.0) || near(a.size.1, b.size.1))).count() >= 4)
+    };
+    // 2: this kind of thing by this name, and the picture itself says so or
+    // has its like. 1: it says the name. 0: it only stands on a page that has
+    // the name, or not even that.
+    let grade = |s: &Shown, itself: &str, page: &str, asked: &[String]| {
+        let text = format!("{itself} {page}");
+        if !about(&text, by) && !about(&text, asked) {
+            0
+        } else if coverage(&text, &kind) > 0.0 && (coverage(itself, &terms) > 0.0 || kin(s)) {
+            2
+        } else {
+            u8::from(coverage(itself, by) > 0.0)
+        }
     };
     let mut all: Vec<(Shown, f64, u8)> = Vec::new();
     for one in found {
+        let asked = content_terms(&plain(&one.search));
         for s in &one.pictures {
             if seen.contains(s) {
                 continue;
             }
-            let itself = format!("{} {}", s.about, s.path.file_stem().unwrap_or_default().to_string_lossy().replace(['-', '_'], " ")).to_lowercase();
+            let itself = plain(&format!("{} {}", s.about, s.path.file_stem().unwrap_or_default().to_string_lossy().replace(['-', '_'], " ")));
             let title = one.pages.iter().find(|(_, url)| *url == s.page).map_or("", |(title, _)| title.as_str());
-            let page = format!("{title} {}", s.page).to_lowercase();
-            all.push((s.clone(), says(&itself) + says(&page) * 0.8, grade(&format!("{itself} {page}"))));
+            let page = plain(&format!("{title} {}", crate::research::backends::percent_decode(&s.page)));
+            all.push((s.clone(), says(&itself) + says(&page) * 0.8, grade(s, &itself, &page, &asked)));
         }
     }
     let mut picked: Vec<(Shown, u8)> = Vec::new();
@@ -817,10 +844,11 @@ fn together(found: &[Brought], seen: &[Shown], search: &str, into: &Path) -> Opt
     let mut had: std::collections::HashSet<usize> = stands.iter().take(seen.len()).copied().collect();
     let mut new: Vec<(Shown, u8)> = stands.iter().skip(seen.len()).filter(|at| had.insert(**at)).filter_map(|at| picked.get(at.checked_sub(seen.len())?).cloned()).collect();
     let called = new.iter().filter(|p| p.1 == 2).count();
-    // With enough of the thing itself, none that has not even its name.
-    if called >= SEVERAL {
+    // With enough of the thing itself, none that does not say its name.
+    if called + seen.len() >= SEVERAL {
         new.retain(|p| p.1 > 0);
     }
+    new.sort_by_key(|p| std::cmp::Reverse(p.1));
     new.truncate(ON_ONE);
     let places: std::collections::HashSet<String> = new.iter().filter(|p| p.1 == 2).map(|p| crate::research::host_of(&p.0.page)).collect();
     let enough = called >= SEVERAL && places.len() >= 2;
@@ -2352,6 +2380,24 @@ pub(crate) mod tests {
         };
         tokio::join!(sheets(&ctx, &look, 0, best), told);
         assert!(board.state.lock().unwrap().parts[0].done);
+    }
+
+    #[test]
+    fn enough_is_counted_in_pictures_of_the_thing() {
+        let dir = tempfile::tempdir().unwrap();
+        let on = |page: &str, from: u32, count: u32| Brought {
+            search: "Pokemon Red Blue front sprites".into(),
+            said: String::new(),
+            pictures: (from..from + count).map(|n| put(&dir.path().join(from.to_string()), &format!("dp{n}.png"), &scene(300, 200, n), page)).collect(),
+            pages: Vec::new(),
+        };
+        // What a wiki has besides, and one page of the thing itself.
+        let mut found = vec![on("https://w.example/", 1, 9), on("https://b.example/pokemon-red-blue-sprites", 21, 4)];
+        let sheet = together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap();
+        assert!(!sheet.enough && sheet.pictures.len() == 13 && sheet.pictures[0].page.starts_with("https://b.example"), "{}", sheet.text);
+        found.push(on("https://c.example/Pok%C3%A9mon_Red_Sprites", 31, 4));
+        let sheet = together(&found, &[], "Pokemon Red Blue front sprites", dir.path()).unwrap();
+        assert!(sheet.enough && sheet.pictures.len() == 8, "{}", sheet.text);
     }
 
     #[test]
