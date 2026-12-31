@@ -700,7 +700,7 @@ async fn sheets(ctx: &ToolContext, look: &Look, nth: usize, best: Best<'_>) {
             }
             return;
         };
-        let many = |kin: &[Shown]| kin.first().map(|s| format!("{} of one kind from {}", kin.len(), s.page));
+        let many = |kin: &[Shown]| kin.first().map(|s| format!("{} of about one size from {}", kin.len(), s.page));
         let more: Vec<String> = found.iter().filter(|(f, _)| f.image.is_some() && folder(f) != folder(lead)).filter_map(|(f, kin)| {
             Some(format!("- {} ({} pictures{})", folder(f)?, shown(&f.output).len(), many(kin).map_or(String::new(), |m| format!(", {m}"))))
         }).collect();
@@ -2177,7 +2177,7 @@ pub(crate) mod tests {
         let look = Look { what: "the lamp".into(), alone: String::new(), search: "lamps".into(), originals: vec!["a lamp archive".into()], pictures: true, kept: 0 };
         sheets(&ctx_at(dir.path(), "http://127.0.0.1:9"), &look, 0, board.part(LOOKS, "", "")).await;
         let (told, _, picture) = board.state.lock().unwrap().parts[0].now.clone().unwrap();
-        assert!(told.contains("5 of one kind from https://a.example/all: 1, 2, 3, 4, 5"), "{told}");
+        assert!(told.contains("5 of about one size from https://a.example/all: 1, 2, 3, 4, 5"), "{told}");
         assert!(told.contains("mixed/sheet.png (6 pictures)") && told.starts_with("Pictures, numbered") && picture.is_some(), "{told}");
     }
 
