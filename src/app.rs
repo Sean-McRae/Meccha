@@ -2213,6 +2213,8 @@ pub fn main() {
     crate::tools::sandbox::maybe_run_helper();
     #[cfg(windows)]
     meccha_sys::proc::run_helper();
+    #[cfg(windows)]
+    meccha_sys::keyboard::run_helper();
     // The hands on this desktop of a Meccha inside WSL, or Meccha's own
     // pointer on macOS.
     #[cfg(any(windows, target_os = "macos"))]
