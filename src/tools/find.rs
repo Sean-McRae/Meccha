@@ -4,8 +4,10 @@
 //!
 //! There is one way in, ToolSearch, and nothing of it is in the prompt. The
 //! best match comes whole and can be used at once, the next ones in a line
-//! each. Where nothing fits well that is said, with what is nearest and what
-//! to do instead: an answer that only looks like one costs more than none.
+//! each. Words can be put in more ways than any list of them holds. So where
+//! nothing fits well that is said, and all there is stands there by name:
+//! whoever asked knows what they meant and picks. After it, what to do when
+//! none of it is it: an answer that only looks like one costs more than none.
 //!
 //! `ways.txt` says for each command how an agent does the same, or that it
 //! stays with the person, and which words people use for it.
@@ -323,8 +325,31 @@ fn line(what: &What, waits: &HashSet<String>) -> String {
     }
 }
 
+/// All an agent can do besides its tools, a few words each; what stays with
+/// the person and the tools that wait by their names.
+fn everything(tools: &[&Entry], waits: &HashSet<String>) -> String {
+    let about = |name: &str| {
+        let said = crate::interactive::complete::about(name).unwrap_or("Do it at a time or in a rhythm");
+        clipped(said.split([':', ';', ',', '(', '·']).next().unwrap_or(said).trim(), 60)
+    };
+    let (mut own, mut theirs) = (String::new(), Vec::new());
+    for entry in KNOWN.iter() {
+        match &entry.what {
+            What::Way(way) if way.theirs => theirs.push(way.name.as_str()),
+            What::Way(way) => own.push_str(&format!("{} {}\n", way.name, about(&way.name))),
+            _ => {}
+        }
+    }
+    let wait: Vec<&str> = tools.iter().map(|e| e.name()).filter(|name| waits.contains(*name)).collect();
+    let mut out = format!("All there is; pick by what it does.\n{own}The person's: {}\n", theirs.join(" "));
+    if !wait.is_empty() {
+        out.push_str(&format!("Tools: {}\n", wait.join(", ")));
+    }
+    out
+}
+
 /// What to do when nothing here does it. Never an end.
-const ELSE: &str = "What Meccha cannot do yet it can get: Plugins {\"action\": \"find\", \"query\": \"…\"} looks for something ready to add, WebSearch for how others do it, a program with Bash may do it, and what does not exist you write yourself: a script, a tool server, a skill.";
+const ELSE: &str = "If none of it is what you need: what Meccha cannot do yet it can get. Plugins {\"action\": \"find\", \"query\": \"…\"} looks for something ready to add, WebSearch for how others do it, a program with Bash may do it, and what does not exist you write yourself: a script, a tool server, a skill.";
 
 /// The answer to a query in words.
 pub fn look(ctx: &ToolContext, query: &str, most: usize) -> String {
@@ -339,16 +364,20 @@ pub fn look(ctx: &ToolContext, query: &str, most: usize) -> String {
     if sure {
         out.push_str(&whole(ctx, &found[0].entry.what, &tools, &waits));
     }
-    let further: Vec<String> = found.iter().skip(usize::from(sure)).take(most.saturating_sub(usize::from(sure))).map(|f| line(&f.entry.what, &waits)).collect();
-    if !further.is_empty() {
-        out.push_str(if sure { "\nAlso near it:\n" } else { "Nothing here fits these words well. The nearest:\n" });
-        out.push_str(&further.join("\n"));
-        out.push_str("\nselect:NAME gives one of them whole.\n");
-    } else if !sure {
-        out.push_str("Nothing here does that.\n");
-    }
+    // Unsure, three do: the list after them has the rest.
+    let more = if sure { most.saturating_sub(1) } else { most.min(3) };
+    let further: Vec<String> = found.iter().skip(usize::from(sure)).take(more).map(|f| line(&f.entry.what, &waits)).collect();
     if !sure {
-        out.push_str(ELSE);
+        out.push_str("Nothing here is certain to fit these words.");
+    }
+    if !further.is_empty() {
+        out.push_str(if sure { "\nAlso near it:\n" } else { " The nearest:\n" });
+        out.push_str(&further.join("\n"));
+    }
+    if sure {
+        out.push_str("\nselect:NAME gives one of them whole.");
+    } else {
+        out.push_str(&format!("\n\n{}select:NAME gives one of them whole.\n{ELSE}", everything(&tools, &waits)));
     }
     out.trim_end().to_string()
 }
@@ -481,7 +510,8 @@ mod tests {
         let ctx = test_context(dir.path());
         for wish in ["order a pizza", "send an sms", "drive a CNC mill", "weather forecast"] {
             let said = look(&ctx, wish, 5);
-            assert!(said.starts_with("Nothing here") && said.contains("Plugins {\"action\": \"find\"") && !said.contains("Input schema"), "{wish}: {said}");
+            assert!(said.len() < 4_000, "{wish}: {}", said.len());
+            assert!(said.starts_with("Nothing here") && said.contains("/schedule Do it at a time") && said.contains("/undo Take back") && said.contains("Plugins {\"action\": \"find\"") && !said.contains("Input schema"), "{wish}: {said}");
         }
         assert!(ctx.state.loaded_tools.lock().unwrap().is_empty());
     }

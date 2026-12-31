@@ -89,6 +89,11 @@ pub(crate) struct SlashEntry {
     pub(crate) subcommands: Subcommands,
 }
 
+/// What a built-in command (`/undo`) does, in a line.
+pub(crate) fn about(command: &str) -> Option<&'static str> {
+    BUILTIN_COMMANDS.iter().find(|(_, usage, _)| usage.split_whitespace().next() == Some(command)).map(|(_, _, about)| *about)
+}
+
 /// The names of all built-in commands, without the slash.
 #[cfg(test)]
 pub(crate) fn command_names() -> impl Iterator<Item = &'static str> {
