@@ -39,6 +39,10 @@ const LEAD: usize = 80;
 const EVERY: usize = 10;
 /// The peak of what is alike in both sounds stands so high above the rest.
 const SURE: f32 = 15.0;
+/// Below this so many times, one after the other, and nothing of it is there:
+/// a headset, whoever speaks meanwhile.
+const NOTHING: f32 = 6.0;
+const LOOKED: usize = 4;
 /// What was heard, for the words from before it was noticed.
 const HELD: usize = RATE;
 /// A window of the bands.
@@ -239,7 +243,7 @@ impl Room {
         let (mut may, mut over) = ([0.0; BANDS], [0.0; BANDS]);
         for band in 0..BANDS {
             self.soon[band] = (self.soon[band] * 0.75).max(own[band]);
-            self.long[band] = (self.long[band] * 0.89).max(own[band] * 0.03);
+            self.long[band] = (self.long[band] * 0.75).max(own[band] * 0.03);
             may[band] = self.soon[band] * times_as_much(levels.soon[band]) + self.long[band] * times_as_much(levels.later[band]) + floor[band];
             over[band] = (10.0 * (left[band] / may[band]).max(1e-9).log10()).clamp(0.0, CLEAR);
         }
@@ -422,8 +426,10 @@ pub(crate) struct Apart {
     levels: Levels,
     loudest: Bands,
     bend: Bend,
-    /// It speaks where the microphone does not hear it: a headset.
+    /// It speaks where the microphone does not hear it: a headset. And how
+    /// often nothing of it was found.
     apart: bool,
+    nothing: usize,
     /// What is there when nobody speaks.
     rest: Option<Bands>,
     calm: Bands,
@@ -467,6 +473,7 @@ impl Apart {
             loudest: [1e-7; BANDS],
             bend: Bend::default(),
             apart: false,
+            nothing: 0,
             rest: None,
             calm: [0.0; BANDS],
             sounded: 0,
@@ -664,11 +671,12 @@ impl Apart {
             return;
         }
         let (late, sure) = lateness(&own, heard);
+        self.nothing = if sure < NOTHING { self.nothing + 1 } else { 0 };
         if sure < SURE && !self.fits {
             if self.sounded >= 60 && !self.rooms.is_empty() {
                 self.forgets();
             } else {
-                self.apart |= self.rooms.is_empty() && self.sounded >= 60 && self.is_calm();
+                self.apart |= self.rooms.is_empty() && (self.nothing >= LOOKED || self.sounded >= 60 && self.is_calm());
             }
             return;
         }

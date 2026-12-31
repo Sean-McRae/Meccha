@@ -85,7 +85,8 @@ impl OwnVoice {
         *end += sound.len() as i64;
         if self.since.fetch_add(sound.len() as u32, SeqCst) > FORGIVES {
             self.since.store(0, SeqCst);
-            let _ = self.doubts.fetch_update(SeqCst, SeqCst, |doubts| doubts.checked_sub(1));
+            let doubts = self.doubts();
+            let _ = self.doubts.compare_exchange(doubts, doubts.saturating_sub(1), SeqCst, SeqCst);
         }
         kept.extend(sound);
         let old = kept.len().saturating_sub(KEPT as usize);
