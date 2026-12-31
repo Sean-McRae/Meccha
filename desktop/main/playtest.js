@@ -21,6 +21,12 @@ const { walk } = require('./playtest-walk.js');
 const { measure } = require('./playtest-measure.js');
 const { long } = require('./playtest-long.js');
 const { first } = require('./playtest-first.js');
+const { saved } = require('./playtest-saved.js');
+const { jump } = require('./playtest-jump.js');
+const { crew } = require('./playtest-crew.js');
+const { web } = require('./playtest-web.js');
+const { memory } = require('./playtest-memory.js');
+const { voice } = require('./playtest-voice.js');
 const { madeForMac } = require('./made-for-mac.js');
 const chat = require('./chat.js');
 
@@ -29,8 +35,9 @@ let model = null;
 let updates = null;
 let copied = '';
 let standIn = false; // for `meccha live`
+let ownTime = 0; // ms this run took for itself before the window
 
-const clipboard = { writeText: (text) => { copied = text; }, readText: () => copied };
+const clipboard = { writeText: (text) => { copied = text; }, readText: () => copied, writeImage: (image) => { copied = `picture ${Object.values(image.getSize()).join('x')}`; } };
 const project = () => path.join(work, 'project');
 const answer = (request) => scriptFor(project())(request);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -53,6 +60,14 @@ function filesWith(words) {
 
 /** A place of its own for everything, set before Electron asks where files go. */
 function prepare() {
+  const from = Date.now();
+  prepareFiles();
+  ownTime += Date.now() - from;
+}
+
+function prepareFiles() {
+  // A window that another one covers draws nothing, and then nothing could be measured.
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
   // What earlier runs could not remove while they still had it open.
   for (const name of fs.readdirSync(os.tmpdir())) {
     if (!name.startsWith('meccha-playtest-')) continue;
@@ -105,16 +120,24 @@ function prepare() {
   );
 }
 
-function configure(provider) {
-  fs.writeFileSync(path.join(process.env.MECCHA_CONFIG_DIR, 'config.json'), JSON.stringify(provider ? { provider } : {}, null, 2));
+function configure(provider, more = {}) {
+  fs.writeFileSync(path.join(process.env.MECCHA_CONFIG_DIR, 'config.json'), JSON.stringify(provider ? { provider, ...more } : {}, null, 2));
 }
 
 const scripted = (fields = {}) => ({ protocol: 'anthropic', base_url: model.url, model: 'play-large', small_model: 'play-small', auth: 'x-api-key', api_key: 'play-key-0001', ...fields });
 
 async function servers() {
-  if (!realModel && !(await chat.hasLive())) {
+  const from = Date.now();
+  await startServers();
+  ownTime += Date.now() - from;
+}
+
+async function startServers() {
+  // The memory part has a memory of its own, as large as it asks for.
+  if (playtestPart === 'memory') process.env.MECCHA_PLAY_MEMORY = '5';
+  if (!realModel && (playtestPart === 'memory' || !(await chat.hasLive()))) {
     standIn = true;
-    chat.useStandIn({ file: process.execPath, args: [path.join(__dirname, '..', 'scripts', 'fake-live.js')], env: { ELECTRON_RUN_AS_NODE: '1' } });
+    chat.useStandIn({ file: process.execPath, args: [path.join(__dirname, '..', 'scripts', 'fake-live.js')], env: { ELECTRON_RUN_AS_NODE: '1', ...(playtestPart === 'memory' && { MECCHA_PLAY_MEMORY: '5' }) } });
   }
   if (!realModel) {
     model = await startModelServer(answer);
@@ -198,7 +221,7 @@ async function run(win) {
   const check = (name, ok, detail) => {
     const text = typeof detail === 'string' ? detail : detail === undefined ? '' : JSON.stringify(detail);
     checks.push({ name, ok: !!ok, detail: text.slice(0, 2000) });
-    console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${ok ? '' : `\n     ${text.slice(0, 600)}`}`);
+    console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${ok ? '' : `\n     ${text.slice(0, 1500)}`}`);
   };
   win.webContents.on('console-message', (event) => {
     if (event.level === 'error') problems.push(event.message);
@@ -229,6 +252,13 @@ async function run(win) {
   const part = (name) => !playtestPart || playtestPart === name;
   try {
     check('the window starts', await until(`document.documentElement.dataset.ready !== undefined`, 30000), problems);
+    // From the start of the program, as a click on its icon makes one, without what only a playtest does.
+    const zero = process.getCreationTime() + ownTime;
+    await until(`performance.getEntriesByName('first-contentful-paint').length`, 5000);
+    const page = await js(`({ from: performance.timeOrigin, ready: performance.getEntriesByName('ready')[0].startTime, seen: (performance.getEntriesByName('first-contentful-paint')[0] || {}).startTime || null })`);
+    t.numbers.start = { pageMs: Math.round(page.from - zero), usableMs: Math.round(page.from + page.ready - zero), seenMs: page.seen ? Math.round(page.from + page.seen - zero) : null };
+    console.log('Start (ms):', JSON.stringify(t.numbers.start));
+    check('it can be used soon after the click on its icon', t.numbers.start.usableMs < 6000, t.numbers.start);
     if (part('talk')) {
       await basics(t);
       if (realModel) await withRealModel(t);
@@ -238,6 +268,12 @@ async function run(win) {
     if (!realModel && part('walk')) await walk(t);
     if (!realModel && part('measure')) await measure(t);
     if (!realModel && part('long')) await long(t);
+    if (!realModel && part('saved')) await saved(t);
+    if (!realModel && part('jump')) await jump({ ...t, standIn, breakDown: chat.breakDown });
+    if (!realModel && part('crew')) await crew({ ...t, standIn, breakDown: chat.breakDown });
+    if (!realModel && part('web')) await web({ ...t, standIn, configure: (more) => configure(scripted(), more) });
+    if (!realModel && playtestPart === 'memory') await memory(t);
+    if (!realModel && playtestPart === 'voice') await voice(t);
     // Needs a start of its own, with nothing saved.
     if (!realModel && playtestPart === 'first') await first(t);
   } catch (err) {
@@ -261,7 +297,9 @@ async function run(win) {
 
 async function basics({ js, call, get, check, shot }) {
   if (process.platform === 'darwin' && app.isPackaged) madeForMac(path.join(path.dirname(app.getPath('exe')), '..', '..'), check);
-  const info = await js('window.meccha.info()');
+  // The window does not wait for the version: it may come a moment later.
+  let info = await js('window.meccha.info()');
+  for (let i = 0; i < 100 && info.binaryFound && !info.cliVersion; i += 1) info = await wait(100).then(() => js('window.meccha.info()'));
   check('the meccha program is found and says its version', info.binaryFound && !!info.cliVersion, info);
   check('the page has no way to the system', await js(`typeof require === 'undefined' && typeof process === 'undefined'`));
 
@@ -334,6 +372,16 @@ async function withScriptedModel(t) {
   check('an answer that was not offered counts for nothing', !!(await answerIt({ choice: 'sure' })).error && (await get('chat.asks.length')) === 1);
   await answerIt({ choice: 'deny', note: 'Not now' });
   check('no means no', (await until(`last.done && m.replyText().includes('WAS-REFUSED')`)) && !fs.existsSync(made) && (await get('chat.asks.length')) === 0, await get('last'));
+  await call('engine.send', 'PLAY: long and dangerous');
+  await asking();
+  const cut = () => js(`[...document.querySelectorAll('.ask-window')].map((w) => { const box = w.getBoundingClientRect(); const lines = []; const walk = document.createTreeWalker(w, NodeFilter.SHOW_TEXT); while (walk.nextNode()) { const r = document.createRange(); r.selectNodeContents(walk.currentNode); for (const at of r.getClientRects()) if (at.top >= box.top - 1 && at.bottom <= box.bottom + 1) { lines.push(walk.currentNode.data); break; } } return lines.join(''); }).join(' ... ')`);
+  const inSight = await cut();
+  check('of a long command both ends are in sight', /before 1\b/.test(inSight) && /after 40\b/.test(inSight) && !/after 20\b/.test(inSight), inSight);
+  // The stand-in does not know what is dangerous.
+  if (!standIn) check('and the part a warning is about', /git push/.test(inSight) && (await get(`chat.asks[0].parts.every((p) => chat.asks[0].input.command.includes(p.text))`)), [inSight, await get('chat.asks')]);
+  await shot('04-asks-long');
+  await answerIt({ choice: 'deny' });
+  await until(`last.done && m.replyText().includes('WAS-REFUSED')`);
   await call('engine.send', 'PLAY: needs a yes');
   await asking();
   await answerIt({ choice: 'allow' });
@@ -441,7 +489,7 @@ async function withScriptedModel(t) {
   await until('last.done');
   await call('engine.send', 'PLAY: polish this');
   await until(`last.role === 'assistant' && last.done`);
-  check('and what was sent beside it stands under it', await get(`chat.messages.at(-2).clearer === 'PLAY: polished words' && document.querySelector('.said-clearer').textContent.includes('PLAY: polished words') && !last.notes.length`), await get('chat.messages.slice(-2)'));
+  check('and what was sent beside it stands under it', await until(`chat.messages.at(-2).clearer === 'PLAY: polished words' && document.querySelector('.said-clearer').textContent.includes('PLAY: polished words') && !last.notes.length`, 3000), await get('chat.messages.slice(-2)'));
 
   // Writing while it works.
   await call('createChat');
@@ -449,7 +497,10 @@ async function withScriptedModel(t) {
   await until(`m.replyText().includes('STEER-START')`);
   await call('engine.send', 'PLAY: steered');
   await call('engine.send', 'PLAY: next one', { when: 'next' });
-  check('one goes into the reply, one waits', await get(`chat.queue.map((q) => q.when).join() === 'now,next'`), await get('chat.queue'));
+  // The program may have read the first one already.
+  check('one goes into the reply, one waits', await get(`['now,next', 'next'].includes(chat.queue.map((q) => q.when).join()) && (chat.queue.length === 2 || chat.messages[1].blocks.some((b) => b.type === 'user' && b.text === 'PLAY: steered'))`), await get('[chat.queue, chat.messages]'));
+  const early = await js(`new Promise((go) => { const m = window.__meccha; const looks = setInterval(() => { const [, reply, next] = m.currentChat().messages; if (reply.done || next) { clearInterval(looks); go(!reply.done); } }, 5); })`);
+  check('the one in line waits until the reply is over', !early, await get('chat.messages'));
   check('and each comes where it belongs', (await until(`m.idle() && m.replyText().includes('NEXT-OK')`)) && (await get(`chat.messages.length === 4 && chat.messages[1].blocks.some((b) => b.type === 'user' && b.text === 'PLAY: steered') && chat.queue.length === 0`)), await get('chat.messages'));
 
   // Two chats at once.
@@ -591,7 +642,9 @@ async function withScriptedModel(t) {
   // Saved sessions, and a folder that brings its own instructions.
   const session = await get('chat.sessionId');
   await call('sessions.refreshSessions');
-  check('sessions of the CLI are listed', (await call('sessions.allSessionsIn', dir)).some((s) => s.id === session));
+  const inList = (await call('sessions.allSessionsIn', project())).some((s) => s.id === session);
+  // A chat that is not to be found is the worst there is: say whether the program did not answer, left it out, or the window lost it.
+  check('sessions of the CLI are listed', inList, inList ? '' : { session, reading: await get('m.sessions.reading'), window: await get(`m.sessions.allSessionsIn(${JSON.stringify(project())}).map((s) => s.id)`), program: await bridge('sessionsList').then((r) => ({ ok: r.ok, error: r.error, ids: r.sessions.map((s) => [s.id, s.cwd, s.message_count]) })), files: fs.readdirSync(path.join(process.env.MECCHA_CONFIG_DIR, 'projects'), { recursive: true }).filter((f) => f.endsWith('.jsonl')) });
   await call('removeChat', await get('chat.id'));
   await call('sessions.openSession', session);
   check('a session opens as a chat', await get(`chat && chat.fromCli && m.replyText().includes('HELLO-OK')`), await get('chat'));

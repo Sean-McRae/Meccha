@@ -82,6 +82,7 @@ impl Run<'_> {
         if hits.is_empty() {
             return self.problem(format!("{name} found nothing on the asked sites"));
         }
+        crate::live::web::found(name, &hits);
         let good = rank::on_topic(&hits, &self.terms);
         self.report.used.push(format!("{name} ({}{})", hits.len(), if good { "" } else { ", off topic" }));
         self.lists.push((place, hits));

@@ -5,7 +5,8 @@
 //! hands and eyes: [`waiting`] is what was sent and waits to be done,
 //! [`asks`] are the questions that are open, [`page`] is what commands say,
 //! [`beside`] answers those that only look while a turn runs,
-//! [`state`] tells how things stand. Standard input and output belong to this module alone (see
+//! [`state`] tells how things stand, [`helper`] and [`job`] show the whole of
+//! one helper and one background command to who looks at it. Standard input and output belong to this module alone (see
 //! `meccha_sys::term::take_streams`), so nothing else that prints can get
 //! between two lines.
 
@@ -14,11 +15,15 @@ pub(crate) mod beside;
 pub(crate) mod command;
 pub(crate) mod dictation;
 pub(crate) mod events;
+pub(crate) mod helper;
+pub(crate) mod job;
 pub(crate) mod page;
 pub(crate) mod prompter;
 pub(crate) mod state;
+mod talk;
 pub(crate) mod view;
 pub(crate) mod waiting;
+pub(crate) mod web;
 
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
@@ -199,7 +204,7 @@ fn heard(line: &str) {
     let text = |key: &str| said[key].as_str().unwrap_or("");
     let kind = text("type");
     // Whoever sends one of these is there.
-    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "typing" | "set" | "stop" | "show_window") {
+    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "talk" | "typing" | "set" | "stop" | "tell" | "show_window") {
         crate::presence::note_key();
     }
     // What was being written is here now.
@@ -213,6 +218,8 @@ fn heard(line: &str) {
             if message.trim().is_empty() {
                 return notice("A message without text or files was ignored");
             }
+            // Written words interrupt it as well.
+            crate::voice_mode::hush();
             waiting::message(id, message, text("when") == "next");
         }
         "unqueue" => waiting::take_back(id.as_deref().unwrap_or("")),
@@ -231,10 +238,19 @@ fn heard(line: &str) {
             }
             dictation::heard(id, &said)
         }
+        "talk" => talk::heard(id, &said),
         "typing" => crate::presence::types(true),
         "set" => state::set(&said),
-        "get" => state::get(said["id"].clone(), text("what"), text("agent_id")),
+        "get" => state::get(said["id"].clone(), &said),
         "stop" => state::stop(text("task_id")),
+        "tell" => helper::tell(said["id"].clone(), text("agent_id"), text("text")),
+        "watch" => {
+            let on = said["on"].as_bool().unwrap_or(true);
+            match (text("agent_id"), text("task_id")) {
+                ("", id) => state::watch_job(id, on),
+                (id, _) => helper::watch(id, on),
+            }
+        }
         "show_window" => view::show_window(said["id"].clone(), &said["window"]),
         "presence" => {
             if let Some(focused) = said["focused"].as_bool() {
@@ -261,6 +277,7 @@ fn with_files(text: &str, files: &[&str]) -> String {
 
 /// Esc: stop what runs. The session stays.
 pub(crate) fn interrupt() {
+    crate::voice_mode::hush();
     waiting::stop();
     if let Some(session) = crate::input::active_session() {
         session.request_interrupt();
@@ -276,6 +293,7 @@ pub(crate) fn close() {
     }
     // First of all the microphone.
     dictation::cancel();
+    crate::voice_mode::stop();
     waiting::stop();
     if let Some(session) = crate::input::active_session() {
         session.request_interrupt();

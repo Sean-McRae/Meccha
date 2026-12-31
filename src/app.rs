@@ -129,12 +129,20 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         }
     }
     crate::render::set_key_env(resolved.config.key_env_name());
-    let app: AppConfigFile = load_app_config().unwrap_or_default();
-
     let interactive = runs_interactive(cli);
     // The security layer: the user's own settings, the secret registry,
     // the canary and the audit log (see `security`).
     crate::security::init(&crate::config::config_dir());
+    // What came into the person's settings without them: they are asked where
+    // they sit, once, before any of it could count.
+    if interactive && start_session && !crate::live::on() && !crate::security::daemon_guard::held_back() {
+        use crate::security::agreed;
+        let new = agreed::strangers(&config_dir());
+        if let Some(yes) = (!new.is_empty()).then(|| agreed::ask(&config_dir(), &new, cli_out::stdout_color(cli.no_color))).flatten() {
+            agreed::answer(&config_dir(), &new, yes).map_err(|e| anyhow!(e))?;
+        }
+    }
+    let app: AppConfigFile = crate::security::agreed::app_config().unwrap_or_default();
 
     let mut sources = match &cli.setting_sources {
         Some(value) => SettingSources::parse(value)?,
@@ -159,6 +167,25 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         trust: None,
     };
     crate::context::check_command_line(&mut options)?;
+    // From the shell of an agent whose session asks: what the command line
+    // gives beyond that session is refused, not quietly less.
+    let held_back = crate::security::daemon_guard::held_back();
+    if held_back {
+        let more = [
+            (cli.dangerously_skip_permissions || cli.permission_mode.is_some_and(|m| crate::security::daemon_guard::at_most(m) != m), "a permission mode that asks less"),
+            (cli.trust_project, "--trust-project"),
+            (!cli.allowed_tools.is_empty(), "--allowed-tools"),
+            (!cli.mcp_configs.is_empty(), "--mcp-config"),
+            (!cli.plugin_dirs.is_empty(), "--plugin-dir"),
+            (!cli.add_dirs.is_empty(), "--add-dir"),
+            (cli.agents.is_some(), "--agents"),
+        ];
+        let more: Vec<&str> = more.iter().filter(|(is, _)| *is).map(|(_, what)| *what).collect();
+        if !more.is_empty() {
+            crate::security::audit::record("refused-from-agent", &more.join(", "), &cwd.display().to_string(), "a session from an agent's shell");
+            return Err(anyhow!("Refused: a Meccha started in the shell of a Meccha session may do no more than that session, so it takes no {}. The person can start it in their own terminal.", more.join(", no ")));
+        }
+    }
     // Nobody hears a live session yet: it says that the folder is restricted,
     // and `/security trust` asks.
     options.trust = decide_trust(cli, &cwd, interactive && start_session && !crate::live::on());
@@ -178,6 +205,8 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         loaded.warnings.push(format!("Restricted folder: its {} are ignored until you trust it · {remedy}", join_list(&loaded.restricted)));
     }
     loaded.warnings.extend(app.problems());
+    let remedy = if interactive { "/security settings".to_string() } else { crate::cli_out::as_typed("start meccha in a terminal to decide") };
+    loaded.warnings.extend(crate::security::agreed::line(&crate::security::agreed::strangers(&config_dir()), &remedy));
     // Which subagent types only read, from their resolved definitions.
     crate::permissions::set_read_only_agents(&cwd, &loaded.agents.values().cloned().collect::<Vec<_>>());
     let model = cli
@@ -203,7 +232,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     });
     let mcp = Arc::new(mcp);
     crate::pace::mark("servers");
-    loaded.warnings.extend(mcp.warnings.clone());
+    loaded.warnings.extend(mcp.warnings());
     let small_model = cli
         .small_model
         .clone()
@@ -228,6 +257,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
             .or(app.permission_mode)
             .unwrap_or(PermissionMode::Default)
     };
+    let mode = crate::security::daemon_guard::at_most(mode);
     let allowed_patterns = split_tool_patterns(&cli.allowed_tools);
     let disallowed_patterns = split_tool_patterns(&cli.disallowed_tools);
     let tools_patterns = cli
@@ -289,6 +319,15 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     } else {
         mode
     };
+    // Full autonomy is the person's own word: the flag of this run, or their
+    // config file.
+    let full = cli.autonomy.as_deref().map_or_else(|| crate::tools::computer::full_autonomy(&app), |said| said == "full");
+    if full && start_session {
+        let how = if cli.autonomy.is_some() { "for this run, on the command line" } else { "in their settings" };
+        if let Err(why) = permissions.choose_full_autonomy(true, how) {
+            loaded.warnings.push(why);
+        }
+    }
     let hooks = Arc::new(HookEngine::new(
         loaded.settings.hooks.clone(),
         cwd.clone(),
@@ -414,6 +453,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         cwd: cwd.clone(),
         config_dir: config_dir(),
         loaded,
+        abilities: Default::default(),
         system_prompt,
         permissions: permissions.clone(),
         hooks,
@@ -460,7 +500,11 @@ fn decide_trust(cli: &Cli, cwd: &Path, can_ask: bool) -> Option<bool> {
     }
     let config = crate::config::config_dir();
     if cli.trust_project {
-        let _ = trust::trust(&config, cwd);
+        // Where an agent chose it, it is for this session and no yes of the
+        // person's to the folder.
+        if crate::security::daemon_guard::own_agent_session().is_none() {
+            let _ = trust::trust(&config, cwd);
+        }
         return Some(true);
     }
     let state = trust::state(&config, cwd);
@@ -511,6 +555,7 @@ fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, json_out
     // Whether a folder's own settings, hooks and servers run is the user's
     // decision, not that of an agent working in it.
     crate::security::daemon_guard::refuse_from_agent("trust a folder").map_err(|e| anyhow!(e))?;
+    crate::security::init(&config);
     if revoke {
         let removed = trust::revoke(&config, &dir)?;
         let line = if removed { format!("Stopped trusting {}", dir.display()) } else { format!("{} was not trusted", dir.display()) };
@@ -725,9 +770,24 @@ fn latest_or(cwd: &Path, id: Option<String>) -> Result<(SessionStore, Vec<Messag
 fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
     match action {
         SessionsAction::List { json, all } => print_session_list(cwd, all, json, color),
-        SessionsAction::Show { id, json } => {
+        SessionsAction::Show { id, json, whole, helpers, helper } => {
             let (store, messages) = latest_or(cwd, id)?;
-            if json {
+            if helpers || helper.is_some() {
+                let all = crate::agent::saved_helpers(&store.files_dir(), store.id());
+                let Some(wanted) = helper else {
+                    print_json(&json!(all.iter().map(crate::live::state::told).collect::<Vec<_>>()));
+                    return Ok(());
+                };
+                let record = all.iter().find(|record| record.id == wanted).ok_or_else(|| anyhow!("session {} had no helper {wanted}", short_id(store.id())))?;
+                print_json(&crate::live::helper::session(record).0);
+            } else if json {
+                let messages = if whole {
+                    let said = crate::sessions::whole::whole(&store.path)?;
+                    let files = store.files_dir();
+                    json!(said.iter().map(|one| one.to_json_in(&files)).collect::<Vec<_>>())
+                } else {
+                    json!(messages)
+                };
                 print_json(&json!({"meta": store.meta, "messages": messages}));
             } else {
                 cli_out::raw(&export_markdown(&messages, Some(&store.meta)));
@@ -1236,13 +1296,13 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             }
         }
     }
-    for warning in &runtime.mcp.warnings {
+    for warning in &runtime.mcp.warnings() {
         if !warnings.contains(warning) {
             warnings.push(warning.clone());
         }
     }
     let mcp_statuses = runtime.mcp.statuses();
-    let mcp_ok = runtime.mcp.warnings.is_empty();
+    let mcp_ok = runtime.mcp.warnings().is_empty();
     for status in &mcp_statuses {
         let good = status.error.is_none();
         let detail = format!("{} tool{}", status.tools, if status.tools == 1 { "" } else { "s" });
@@ -1250,19 +1310,11 @@ async fn run_doctor(prepared: &Prepared, full: bool, json_out: bool, color: bool
             if good { cli_out::Check::Ok } else { cli_out::Check::Fail },
             &format!("MCP {}", status.name),
             None,
-            &if good { detail.clone() } else { status.status.clone() },
-            &if good { detail } else { status.status.clone() },
+            &if good { detail.clone() } else { "not connected".to_string() },
+            &if good { detail } else { "not connected".to_string() },
         );
         if let (Some(err), false) = (&status.error, json_out) {
             cli_out::put(&cli_out::check_detail(err, true, color));
-        }
-    }
-    for warning in &runtime.mcp.warnings {
-        if let Some((name, reason)) = mcp_failure(warning) {
-            row(cli_out::Check::Fail, &format!("MCP {name}"), None, "not connected", "not connected");
-            if !json_out {
-                cli_out::put(&cli_out::check_detail(&reason, true, color));
-            }
         }
     }
     let ok = model_list_ok
@@ -1443,8 +1495,12 @@ async fn run_plugin(act: crate::plugins::Act, cwd: &Path, color: bool) -> Result
     let (listing, adding) = (act == crate::plugins::Act::List, matches!(act, crate::plugins::Act::Add { yes: false, .. }));
     // A question and a moving line do not share the screen.
     let spinner = (!adding).then(|| cli_out::Spinner::start("Working", color && std::io::stdout().is_terminal()));
+    let change = crate::security::agreed::Change::of_plugins(&config_dir());
     let done = crate::plugins::act(&config_dir(), cwd, act, &ask).await;
     drop(spinner);
+    if done.is_ok() {
+        change.done(&config_dir());
+    }
     let done = done.map_err(|why| anyhow!("{why}{}", if why.contains("By itself it would start") { "\nAdd --yes to install it" } else { "" }))?;
     if done.rows.is_empty() {
         cli_out::put(&theme::status_ok(&done.title, color));
@@ -1470,11 +1526,10 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
         .map(|tool| json!({"name": tool.name, "description": tool.description}))
         .collect();
     if json_out {
-        print_json(&json!({"servers": statuses, "tools": tools, "warnings": prepared.runtime.mcp.warnings}));
+        print_json(&json!({"servers": statuses, "tools": tools, "warnings": prepared.runtime.mcp.warnings()}));
         return Ok(());
     }
-    let failures: Vec<(String, String)> = prepared.runtime.mcp.warnings.iter().filter_map(|w| mcp_failure(w)).collect();
-    if statuses.is_empty() && failures.is_empty() {
+    if statuses.is_empty() {
         cli_out::put("  No MCP servers configured\n");
         let global = theme::short_path(&config_dir().join("mcp.json"));
         cli_out::put(&cli_out::next_step(&format!("Add servers to .meccha/mcp.json or {global}, or pass --mcp-config <FILE>"), 2, color));
@@ -1488,7 +1543,7 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
         match &status.error {
             None => cli_out::put(&theme::status_ok(&line, color)),
             Some(err) => {
-                cli_out::put(&theme::status_err(&status.name, color));
+                cli_out::put(&theme::status_err(&format!("{} {}", status.name, cli_out::muted("· not connected", color)), color));
                 cli_out::put(&cli_out::check_detail(err, true, color));
             }
         }
@@ -1501,14 +1556,7 @@ async fn run_mcp_list(prepared: &Prepared, json_out: bool, color: bool) -> Resul
             .collect();
         cli_out::put(&cli_out::name_list(&rows, color));
     }
-    for (name, reason) in &failures {
-        if !statuses.is_empty() {
-            cli_out::put("\n");
-        }
-        cli_out::put(&theme::status_err(&format!("{name} {}", cli_out::muted("· not connected", color)), color));
-        cli_out::put(&cli_out::check_detail(&reason, true, color));
-    }
-    for warning in &prepared.runtime.mcp.warnings {
+    for warning in &prepared.runtime.mcp.warnings() {
         if mcp_failure(warning).is_none() {
             cli_out::warn(warning);
         }
@@ -1897,14 +1945,33 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
     match action {
         DaemonAction::Serve => crate::daemon::server::serve().await,
         DaemonAction::Supervise => client::supervise().await,
-        DaemonAction::Start => {
+        DaemonAction::Start { waiting } => {
+            if waiting && !client::wants_back(&state_dir) {
+                return Ok(0);
+            }
             let (_, started) = tokio::task::spawn_blocking(move || client::start(&state_dir)).await??;
             let line = if started { "Daemon started" } else { "Daemon already running" };
             cli_out::put(&cli_out::check_row(cli_out::Check::Ok, line, None, "", color));
             cli_out::put(&cli_out::next_step(cli_out::pick("`meccha daemon status` shows it; it keeps running after this terminal closes", "It keeps running after this terminal closes · meccha daemon status"), 4, color));
             Ok(0)
         }
+        DaemonAction::AtLogin { set, json } => {
+            use crate::daemon::login;
+            let done = set.as_deref().map_or(Ok(()), |set| login::set(set == "on"));
+            if json {
+                // `null`: this system has no such moment.
+                print_json(&json!({"at_login": login::is_on(), "problem": done.as_ref().err()}));
+                return Ok(i32::from(done.is_err()));
+            }
+            done.map_err(|why| anyhow!(why))?;
+            let on = login::is_on().unwrap_or(false);
+            let line = if on { "Background missions go on after the computer was started again" } else { "Nothing of Meccha starts with the computer" };
+            cli_out::put(&cli_out::check_row(if on { cli_out::Check::Ok } else { cli_out::Check::Info }, line, None, "", color));
+            cli_out::put(&cli_out::next_step(if on { "`meccha daemon at-login off` takes it back" } else { "`meccha daemon at-login on` lets background missions go on by themselves" }, 4, color));
+            Ok(0)
+        }
         DaemonAction::Stop => {
+            let _ = client::stay_away(&state_dir);
             if tokio::task::spawn_blocking(move || client::stop(&state_dir)).await?? {
                 cli_out::put(&cli_out::check_row(cli_out::Check::Ok, "Daemon stopped", None, "", color));
                 cli_out::put(&cli_out::follow_up("Running missions resume when it starts again", 4, color));
@@ -1981,7 +2048,7 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
     }
 }
 
-fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<PermissionMode>, allow_commands: bool, json_out: bool, color: bool) -> Result<i32> {
+fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<PermissionMode>, autonomy: Option<bool>, allow_commands: bool, json_out: bool, color: bool) -> Result<i32> {
     use crate::daemon::client;
     if goal.trim().is_empty() {
         return Err(anyhow!("say what the mission is for: meccha mission \"port the renderer to wgpu\""));
@@ -1989,17 +2056,21 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     if allow_commands {
         crate::security::daemon_guard::refuse_from_agent("allow a mission's commands").map_err(|e| anyhow!(e))?;
     }
+    let full = autonomy == Some(true);
+    if full {
+        crate::security::daemon_guard::refuse_from_agent("switch on full autonomy").map_err(|e| anyhow!(e))?;
+    }
     let state_dir = crate::daemon::state_dir();
     // Asked once, before anything starts; a script says it with the flag.
-    let asks = !allow_commands && crate::interactive::allow::worth_asking(mode.unwrap_or_else(crate::daemon::DaemonConfig::configured_mode));
+    let asks = !allow_commands && !full && crate::interactive::allow::worth_asking(mode.unwrap_or_else(crate::daemon::DaemonConfig::configured_mode));
     let here = asks && !json_out && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && crate::security::daemon_guard::own_agent_session().is_none();
     let allow_commands = allow_commands || here && crate::interactive::allow::ask_commands(color).unwrap_or(false);
     let (_, started) = client::start(&state_dir)?;
-    let spec = crate::daemon::mission::MissionSpec { goal, cwd: cwd.to_path_buf(), model, permission_mode: mode, ledger: true, allow_commands };
-    // Bypass through the socket needs the user's say (U13): a one-time
+    let spec = crate::daemon::mission::MissionSpec { goal, cwd: cwd.to_path_buf(), model, permission_mode: mode, ledger: true, allow_commands, full_autonomy: autonomy };
+    // Bypass or full autonomy through the socket needs the user's say (U13): a one-time
     // token, minted only here at their own terminal, never from inside a
     // Meccha session's shell.
-    let token = (mode == Some(PermissionMode::BypassPermissions) && std::io::stdin().is_terminal() && crate::security::daemon_guard::own_agent_session().is_none())
+    let token = ((full || mode == Some(PermissionMode::BypassPermissions)) && std::io::stdin().is_terminal() && crate::security::daemon_guard::own_agent_session().is_none())
         .then(|| crate::security::daemon_guard::mint_token(&state_dir))
         .flatten();
     let mission = client::submit_with_token(&state_dir, &spec, token.as_deref())?;
@@ -2011,6 +2082,7 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     let detail = if started { "daemon started" } else { "" };
     cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &format!("Mission {id} started"), None, detail, color));
     let waits = match (asks, allow_commands) {
+        _ if full => "Nothing asks and nothing waits · what is left for you is named at the end",
         (false, false) => "Pushes, deploys and messages wait for you",
         (_, true) => "Commands in this project run without asking · pushes, deploys and messages wait for you",
         (true, false) => "Commands wait for you, tests and builds too · meccha inbox shows them · --allow-commands lets them run",
@@ -2035,7 +2107,7 @@ fn apply_main_agent_option(agent: &mut Agent, cli: &Cli) -> Result<()> {
             .get(name)
             .cloned()
             .ok_or_else(|| {
-                let names: Vec<String> = agent.runtime.agents.keys().cloned().collect();
+                let names: Vec<String> = agent.runtime.kinds().into_keys().collect();
                 anyhow!(
                     "unknown --agent '{}'. Available agents: {}",
                     name,
@@ -2061,6 +2133,8 @@ fn apply_main_agent_option(agent: &mut Agent, cli: &Cli) -> Result<()> {
 }
 
 async fn run_session_end(agent: &Agent, reason: &str, verbose: bool) {
+    crate::tools::computer::forget(&agent.session_id);
+    crate::pilot::order::let_go(&agent.session_id);
     let outcome = agent
         .runtime
         .hooks
@@ -2306,7 +2380,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             return match command {
                 Some(CliCommand::Daemon { action }) => run_daemon(action, color).await,
                 Some(CliCommand::Mission { goal, mission_model, mission_mode, allow_commands, json }) => {
-                    run_mission(&resolve_cwd(&cli)?, goal.join(" "), mission_model, mission_mode, allow_commands, json, color)
+                    run_mission(&resolve_cwd(&cli)?, goal.join(" "), mission_model, mission_mode, cli.autonomy.as_deref().map(|said| said == "full"), allow_commands, json, color)
                 }
                 _ => unreachable!(),
             };
@@ -2349,6 +2423,15 @@ async fn run(mut cli: Cli) -> Result<i32> {
     let start_session = command.is_none();
     let probe_model = start_session || matches!(command, Some(CliCommand::Doctor { .. }));
     let _listening = (start_session && runs_interactive(&cli) && !crate::live::on()).then(theme::backdrop::ask);
+    if start_session && runs_interactive(&cli) {
+        // The computer was off while background missions waited: they go on.
+        let state_dir = crate::daemon::state_dir();
+        std::thread::spawn(move || {
+            if crate::daemon::client::wants_back(&state_dir) {
+                let _ = crate::daemon::client::start(&state_dir);
+            }
+        });
+    }
     let prepared = prepare(&cli, start_session, probe_model).await?;
     crate::pace::mark("prepared");
 

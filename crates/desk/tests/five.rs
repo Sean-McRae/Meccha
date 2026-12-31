@@ -69,6 +69,15 @@ else { follow(me, n, 'left', 'right'); follow(me, n, 'up', 'down'); }"})
     },
 ];
 
+/// The numbers of the title: of the window that is there now, not of one that
+/// closed, which the answer tells of too.
+fn score() -> Option<Vec<f64>> {
+    let text = call("judge", json!({"action": "state", "window": TITLE})).text;
+    let title = text.lines().rfind(|l| l.starts_with("Controls of ") && l.contains(TITLE))?;
+    let score: Vec<f64> = title.split(" over ").nth(1)?.split_whitespace().map_while(|n| n.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect();
+    (!score.is_empty()).then_some(score)
+}
+
 /// Where the game is in the picture: what a model sees at once. Its ground is
 /// one color, and the frame and the words around it are another.
 fn field(p: &Picture) -> Option<Value> {
@@ -202,6 +211,9 @@ fn thinks(over: &Over) -> Result<Vec<f64>, String> {
 fn listen() -> Result<Listening, String> {
     let options = Options { words: false, keep: None, scratch: std::env::temp_dir() };
     let ears = Listening::start(Target::Everything, options, Box::new(|| unreachable!()))?;
+    if !ears.until_open(Duration::from_secs(60)) {
+        return Err("the sound does not open".into());
+    }
     ears.follow(Some(Arc::new(|step: &Step| {
         for m in step.moments {
             println!("    heard {:?}, {:.0} ms after it was played", m.what, (step.at - m.at) * 1_000.0 + step.taken.elapsed().as_secs_f64() * 1_000.0);
@@ -354,9 +366,8 @@ if (state.at && t - state.at > 0.33) { state.at = 0; if (state.n % 2) click(stat
         }
         back += r.text.split("picture ").filter_map(|l| l.split_once(" clicks were not made")?.0.rsplit(' ').next()?.parse::<f64>().ok()).sum::<f64>();
         ended += usize::from(r.text.contains("would have pressed"));
-        let text = call("judge", json!({"action": "state", "window": TITLE})).text;
-        if let Some(rest) = text.split("Desk five over ").nth(1) {
-            break rest.split_whitespace().map_while(|n| n.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect::<Vec<f64>>();
+        if let Some(score) = score() {
+            break score;
         }
         assert!(Instant::now() < end, "the game does not end: {}", r.text);
         // The agent would look at the button; here the game goes on.
@@ -366,7 +377,9 @@ if (state.at && t - state.at > 0.33) { state.at = 0; if (state.n % 2) click(stat
     drop(app);
     let ages: Vec<Vec<f64>> = score[2..].split(|n| *n < 0.0).skip(1).map(<[f64]>::to_vec).collect();
     println!("COVER {}: {} discs hit, {} not clicked. Buttons pressed, by the ms each had been there: grey {:?}, larger in the same color {:?}, just like the disc {:?}. {back} clicks held back by the picture, {ended} by the controls. {} {}", std::env::consts::OS, score[0], score[1], ages[0], ages[1], ages[2], speed[0], speed[1]);
-    assert!(score[0] > 20.0, "too little happened");
+    // It clicks a third of a second after it saw the disc, and the button comes
+    // 200 to 450 ms after the disc: about one disc in four can be hit.
+    assert!(score[0] >= 12.0, "too little happened");
     // Two frames and the one in which a page tells of them.
     assert!(ages[0].iter().chain(&ages[1]).all(|a| *a <= 50.0), "{ages:?}");
 }
@@ -389,12 +402,6 @@ fn five_kinds_in_a_browser() {
         } else {
             run(&program, &args)
         };
-        let over = || {
-            let text = call("judge", json!({"action": "state", "window": TITLE})).text;
-            let rest = text.split("Desk five over ").nth(1)?;
-            let score: Vec<f64> = rest.split_whitespace().map_while(|n| n.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()).collect();
-            (!score.is_empty()).then_some(score)
-        };
-        (app, Box::new(over))
+        (app, Box::new(score))
     });
 }

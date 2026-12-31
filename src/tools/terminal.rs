@@ -315,6 +315,8 @@ async fn start(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     builder.env("TERM", "xterm-256color");
     builder.env("MECCHA", "1");
     builder.env("MECCHA_SESSION_ID", &ctx.session_id);
+    let (name, may) = crate::security::daemon_guard::rights(&ctx.session_id, ctx.permissions.current_mode());
+    builder.env(name, may);
     for (k, v) in super::stops::env(ctx, &command) {
         builder.env(k, v);
     }
@@ -737,6 +739,10 @@ pub fn clean_log(text: &str) -> String {
 
 async fn handover(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome {
     use std::io::IsTerminal;
+    if ctx.permissions.nothing_waits() {
+        ctx.state.account.left("A program in a terminal waits for your keyboard", "only you can type there what it asks for");
+        return ToolOutcome::err(format!("{} {}", crate::account::UNASKED, crate::account::LEFT));
+    }
     if ctx.interactive && crate::live::on() {
         return type_for_them(ctx, session).await;
     }

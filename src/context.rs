@@ -2,7 +2,9 @@
 //! Everything lives under `.meccha/`, `MECCHA.md`, or the user's Meccha config.
 
 use crate::config::{config_dir, home_dir, PermissionMode};
+use crate::security::agreed;
 use anyhow::Result;
+use meccha_plugins::formats;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -112,21 +114,21 @@ pub struct HookMatcher {
     pub hooks: Vec<HookAction>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct McpServerConfig {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
     /// Environment variables a stdio server inherits beyond the basics and
     /// its own `env` (V8: servers start with a clean environment).
@@ -300,12 +302,22 @@ pub struct Skill {
     pub torn: bool,
 }
 
+impl Skill {
+    /// Changes when what it says does.
+    pub fn mark(&self) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (&self.name, &self.description, &self.body).hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
 /// The plugin something came with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginPart {
     pub name: String,
     pub root: PathBuf,
-    /// The folder of a project it was taken from, such as `.claude`.
+    /// The folder of a project it was taken from, such as `.meccha`.
     pub home: Option<&'static str>,
 }
 
@@ -323,6 +335,8 @@ pub struct Brought {
     pub skills: Vec<String>,
     pub commands: Vec<String>,
     pub agents: Vec<String>,
+    /// Its tool servers.
+    pub servers: Vec<String>,
     /// Its own programs for the shell.
     pub bin: Option<PathBuf>,
     /// The plugin as it was read.
@@ -407,6 +421,21 @@ pub struct LoadedContext {
     /// What restricted mode ignored in this folder (empty when the folder
     /// is trusted or has nothing to restrict), see `security::trust`.
     pub restricted: Vec<String>,
+    pub found: Found,
+}
+
+/// How the places outside the folder were at the start, for whoever looks
+/// at them again while the session runs (see [`crate::abilities`]).
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    /// The person's own files count in this session.
+    pub own: bool,
+    /// The folders of the installed plugins that were switched on.
+    pub installed: Vec<PathBuf>,
+    /// The person's own skill files, each with a mark of what it said.
+    pub skills: BTreeMap<PathBuf, u64>,
+    /// The servers in the person's own `mcp.json`.
+    pub servers: BTreeMap<String, McpServerConfig>,
 }
 
 pub fn encode_project_dir(cwd: &Path) -> String {
@@ -544,6 +573,11 @@ fn merge_settings_file_as(settings: &mut Settings, path: &Path, files: &mut Vec<
     match read_text(path) {
         Some(text) => match serde_json::from_str::<Settings>(&text) {
             Ok(parsed) => {
+                // Theirs alone, and no setting of a folder at all: said, so
+                // that nobody relies on it.
+                if project.is_some() && serde_json::from_str::<Value>(&text).is_ok_and(|v| v.pointer("/computer/autonomy").is_some()) {
+                    warnings.push("This folder's settings ask for full autonomy; only you can switch it on (/config, or --autonomy full)".to_string());
+                }
                 let parsed = match project {
                     Some((trusted, ignored)) => restrict_project_settings(parsed, trusted, ignored),
                     None => parsed,
@@ -615,7 +649,11 @@ pub fn load_settings(options: &LoadOptions, trusted: bool) -> (Settings, Vec<Str
 
     let _ = &home;
     if options.sources.user {
-        merge_settings_file(&mut settings, &cfg_dir.join("settings.json"), &mut files, &mut warnings);
+        // Theirs, as far as they agreed to it (`security::agreed`).
+        let mut own = Settings::default();
+        merge_settings_file(&mut own, &cfg_dir.join("settings.json"), &mut files, &mut warnings);
+        agreed::sift(&agreed::Book::open(&cfg_dir), &mut own);
+        settings.merge(own);
     }
     // A folder's `settings.local.json` is a file in the folder like any
     // other: trusted, or restricted, with its `settings.json`.
@@ -627,16 +665,18 @@ pub fn load_settings(options: &LoadOptions, trusted: bool) -> (Settings, Vec<Str
     }
     if let Some(override_value) = &options.settings_override {
         let trimmed = override_value.trim();
+        // From the shell of an agent that asks, they widen nothing.
+        let held_back = crate::security::daemon_guard::held_back();
         if trimmed.starts_with('{') {
             match serde_json::from_str::<Settings>(trimmed) {
                 Ok(parsed) => {
-                    settings.merge(parsed);
+                    settings.merge(if held_back { restrict_project_settings(parsed, false, &mut ignored) } else { parsed });
                     files.push("--settings (inline)".to_string());
                 }
                 Err(err) => warnings.push(format!("ignored invalid inline --settings: {err}")),
             }
         } else {
-            merge_settings_file(&mut settings, Path::new(trimmed), &mut files, &mut warnings);
+            merge_settings_file_as(&mut settings, Path::new(trimmed), &mut files, &mut warnings, held_back.then_some((false, &mut ignored)));
         }
     }
     (settings, files, warnings, ignored)
@@ -674,6 +714,31 @@ fn header_end(rest: &str) -> (usize, usize, bool) {
 fn parse_frontmatter(text: &str) -> (HashMap<String, String>, String) {
     let (map, body, _) = read_header(text);
     (map, body)
+}
+
+/// What stands in quotes on one line, with the signs in it as they are meant.
+fn unquoted(value: &str) -> Option<String> {
+    if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return Some(inner.replace("''", "'"));
+    }
+    let inner = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(sign @ ('"' | '\\' | '/')) => out.push(sign),
+                // A path somebody wrote with single strokes.
+                Some(other) => out.extend(['\\', other]),
+                None => out.push('\\'),
+            },
+            '"' => return None,
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 /// The header's fields, the text below it, and whether it ends as it should.
@@ -732,13 +797,7 @@ fn read_header(text: &str) -> (HashMap<String, String>, String, bool) {
                 map.insert(key, collected.join(","));
             }
         } else {
-            let cleaned = value
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_string();
+            let cleaned = unquoted(&value).unwrap_or_else(|| value.trim().trim_matches('"').trim_matches('\'').trim_start_matches('[').trim_end_matches(']').to_string());
             // Scalar continuation lines.
             let mut extra = Vec::new();
             while i < lines.len() && lines[i].starts_with(char::is_whitespace) && !lines[i].trim().is_empty() {
@@ -767,7 +826,7 @@ fn opening(body: &str) -> String {
 fn split_list(value: &str) -> Vec<String> {
     value
         .split(',')
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -913,7 +972,7 @@ pub fn plugin_skill(plugin: &meccha_plugins::Plugin, path: &Path) -> Option<Skil
     if skill.base_dir == plugin.root && plugin.root.file_name().is_some_and(|n| *n == *skill.name) {
         skill.name = plugin.name.clone();
     }
-    skill.body = plugin.fill(&skill.body).replace("${CLAUDE_SKILL_DIR}", &meccha_sys::path::shown(&skill.base_dir));
+    skill.body = formats::fill(&plugin.fill(&skill.body), "SKILL_DIR", &meccha_sys::path::shown(&skill.base_dir));
     skill.plugin = Some(plugin.into());
     Some(skill)
 }
@@ -953,6 +1012,149 @@ fn plugin_tools(tools: Vec<String>, plugin: &meccha_plugins::Plugin) -> Vec<Stri
     let mut out: Vec<String> = tools.iter().map(|t| plugin.fill(t.split('(').next().unwrap_or(t).trim())).map(|t| if t == "Task" { "Agent".into() } else { t }).filter(|t| !t.is_empty() && !t.contains(')')).collect();
     out.dedup();
     out
+}
+
+/// A plugin's agent, by the name it has where `taken` are the others.
+fn plugin_agent(plugin: &meccha_plugins::Plugin, path: &Path, taken: impl Fn(&str) -> bool) -> Option<AgentDef> {
+    let mut agent = agent_from_file(path)?;
+    agent.model = None;
+    agent.prompt = plugin.fill(&agent.prompt);
+    agent.tools = agent.tools.map(|t| plugin_tools(t, plugin)).filter(|t| !t.is_empty());
+    // One tool taken away in part is not taken away.
+    agent.disallowed_tools = plugin_tools(agent.disallowed_tools.into_iter().filter(|t| !t.contains('(')).collect(), plugin);
+    // How much is asked is the person's to say.
+    agent.permission_mode = None;
+    agent.name = own_name(&agent.name, &plugin.name, taken);
+    Some(agent)
+}
+
+/// A plugin's command, by the name it has where `taken` are the others.
+fn plugin_command(plugin: &meccha_plugins::Plugin, path: &Path, taken: impl Fn(&str) -> bool) -> Option<CommandDef> {
+    let usual = plugin.root.join("commands");
+    let mut command = Some(usual.as_path()).filter(|u| path.starts_with(u)).or(path.parent()).and_then(|root| command_from_file(root, path))?;
+    (command.model, command.allowed_tools) = (None, None);
+    command.body = plugin.fill(&command.body);
+    command.plugin = Some(plugin.into());
+    command.name = own_name(&command.name, &plugin.name, taken);
+    Some(command)
+}
+
+/// A folder as it stands inside a JSON text.
+fn in_json(cwd: &Path) -> String {
+    serde_json::to_string(&meccha_sys::path::shown(cwd)).unwrap_or_default().trim_matches('"').to_string()
+}
+
+/// A plugin's tool servers, by the names they have where `taken` are the
+/// others: two plugins may both call theirs "server".
+fn plugin_servers(plugin: &meccha_plugins::Plugin, project: &str, taken: impl Fn(&str) -> bool) -> std::result::Result<BTreeMap<String, McpServerConfig>, String> {
+    let mut servers = BTreeMap::new();
+    if !plugin.servers.is_empty() {
+        let text = formats::fill(&serde_json::json!({"mcpServers": plugin.servers}).to_string(), "PROJECT_DIR", project);
+        apply_mcp_config_text(&text, &mut servers)?;
+    }
+    Ok(servers.into_iter().map(|(name, server)| (if taken(&name) { format!("{}-{name}", plugin.name) } else { name }, server)).collect())
+}
+
+/// The servers a file in the common format names.
+pub fn servers_in(path: &Path) -> std::result::Result<BTreeMap<String, McpServerConfig>, String> {
+    let mut servers = BTreeMap::new();
+    if let Some(text) = read_text(path) {
+        apply_mcp_config_text(&text, &mut servers)?;
+    }
+    Ok(servers)
+}
+
+/// The person's own agents, as their files say.
+pub(crate) fn own_agents(config_dir: &Path) -> Vec<AgentDef> {
+    collect_markdown_files(&config_dir.join("agents"), None, ".md").iter().filter_map(|path| agent_from_file(path)).collect()
+}
+
+/// The servers in the person's own `mcp.json` as they are written there: a
+/// variable keeps its name, whatever its value is today.
+pub(crate) fn own_servers_as_written(config_dir: &Path) -> BTreeMap<String, McpServerConfig> {
+    #[derive(Deserialize)]
+    struct Written {
+        #[serde(default, rename = "mcpServers")]
+        servers: BTreeMap<String, McpServerConfig>,
+    }
+    read_text(&config_dir.join("mcp.json")).and_then(|text| serde_json::from_str::<Written>(&text).ok()).map(|w| w.servers).unwrap_or_default()
+}
+
+/// Which of them the person did not agree to, by name.
+pub(crate) fn servers_not_agreed(config_dir: &Path) -> HashSet<String> {
+    let mut theirs = own_servers_as_written(config_dir);
+    let mut names: HashSet<String> = theirs.keys().cloned().collect();
+    agreed::sift_servers(&agreed::Book::open(config_dir), &mut theirs);
+    names.retain(|name| !theirs.contains_key(name));
+    names
+}
+
+/// The servers in the person's own `mcp.json`.
+pub fn own_servers(config_dir: &Path) -> std::result::Result<BTreeMap<String, McpServerConfig>, String> {
+    servers_in(&config_dir.join("mcp.json"))
+}
+
+/// The skill files below a folder.
+pub fn skill_files(root: &Path) -> Vec<PathBuf> {
+    collect_markdown_files(root, Some("SKILL.md"), ".md")
+}
+
+/// The skill in a file of the person's or the project's own.
+pub fn skill_at(path: &Path) -> Option<Skill> {
+    skill_from_file(path)
+}
+
+impl Brought {
+    fn by(self, plugin: &meccha_plugins::Plugin) -> Self {
+        let about = Some(plugin.description.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| plugin.brings());
+        Self { name: plugin.name.clone(), description: about, bin: plugin.bin.clone(), pack: plugin.clone(), ..self }
+    }
+}
+
+impl LoadedContext {
+    /// A plugin that came while the session runs: all it brings, by the
+    /// names it would have had at the start. Its hooks and language servers
+    /// come with the next one.
+    pub fn plug_in(&mut self, plugin: &meccha_plugins::Plugin, cwd: &Path) -> BTreeMap<String, McpServerConfig> {
+        self.unplug(&plugin.root);
+        let mut brought = Brought::default();
+        for skill in plugin_skills(std::slice::from_ref(plugin), |n| self.skills.contains_key(n)) {
+            brought.skills.push(skill.name.clone());
+            self.skills.insert(skill.name.clone(), skill);
+        }
+        for agent in plugin.agents.iter().filter_map(|path| plugin_agent(plugin, path, |n| self.agents.contains_key(n))).collect::<Vec<_>>() {
+            brought.agents.push(agent.name.clone());
+            self.agents.insert(agent.name.clone(), agent);
+        }
+        for command in plugin.commands.iter().filter_map(|path| plugin_command(plugin, path, |n| self.commands.contains_key(n) || self.skills.contains_key(n))).collect::<Vec<_>>() {
+            brought.commands.push(command.name.clone());
+            self.commands.insert(command.name.clone(), command);
+        }
+        let servers = plugin_servers(plugin, &in_json(cwd), |n| self.mcp_servers.contains_key(n)).unwrap_or_else(|why| {
+            self.warnings.push(format!("ignored invalid plugin MCP config of {}: {why}", plugin.name));
+            BTreeMap::new()
+        });
+        brought.servers = servers.keys().cloned().collect();
+        self.mcp_servers.extend(servers.clone());
+        self.plugins.push(brought.by(plugin));
+        servers
+    }
+
+    /// The plugin in `root` is used no more. The names of its servers.
+    pub fn unplug(&mut self, root: &Path) -> Vec<String> {
+        let (gone, left): (Vec<Brought>, Vec<Brought>) = std::mem::take(&mut self.plugins).into_iter().partition(|p| p.pack.root == root);
+        self.plugins = left;
+        let mut servers = Vec::new();
+        for plugin in gone {
+            let its = |part: &Option<PluginPart>| part.as_ref().is_some_and(|p| p.root == root);
+            plugin.skills.iter().for_each(|n| if self.skills.get(n).is_some_and(|s| its(&s.plugin)) { self.skills.remove(n); });
+            plugin.commands.iter().for_each(|n| if self.commands.get(n).is_some_and(|c| its(&c.plugin)) { self.commands.remove(n); });
+            plugin.agents.iter().for_each(|n| { self.agents.remove(n); });
+            plugin.servers.iter().for_each(|n| { self.mcp_servers.remove(n); });
+            servers.extend(plugin.servers);
+        }
+        servers
+    }
 }
 
 fn agent_from_file(path: &Path) -> Option<AgentDef> {
@@ -1118,6 +1320,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         restricted.remove(at);
         warnings.push(format!("This folder's settings allow sending, deleting or giving access without asking; such rules count only in your own settings ({})", cfg_dir.join("settings.json").display()));
     }
+    let book = agreed::Book::open(&cfg_dir);
     // ---- Plugin hooks and MCP config (plugin dirs are local plugin roots) ----
     let store = meccha_plugins::Store::new(cfg_dir.join("plugins"));
     let mut plugins: Vec<meccha_plugins::Plugin> = options.plugin_dirs.iter().map(|dir| meccha_plugins::read(dir, None, &store.dir().join("data/local"))).collect();
@@ -1126,7 +1329,10 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     // in every folder, and a folder cannot add to it.
     if !options.bare && options.sources.user {
         match store.plugins() {
-            Ok(installed) => plugins.extend(installed),
+            Ok(installed) => plugins.extend(installed.into_iter().map(|mut one| {
+                agreed::sift_plugin(&book, &mut one);
+                one
+            })),
             Err(why) => warnings.push(format!("installed plugins are not in use: {why}")),
         }
         for one in store.gone().unwrap_or_default() {
@@ -1135,11 +1341,17 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
             gone.push(one.name);
         }
     }
-    // As it stands inside a JSON text.
-    let project = serde_json::to_string(&meccha_sys::path::shown(&options.cwd)).unwrap_or_default().trim_matches('"').to_string();
+    let mut found = Found {
+        own: !options.bare && options.sources.user,
+        installed: store.installed().unwrap_or_default().into_iter().filter(|i| i.enabled).map(|i| i.root).collect(),
+        skills: BTreeMap::new(),
+        servers: if options.bare { BTreeMap::new() } else { own_servers(&cfg_dir).unwrap_or_default() },
+    };
+    let project = in_json(&options.cwd);
+    let mut brought: HashMap<PathBuf, Brought> = HashMap::new();
     for plugin in &plugins {
         for hooks in &plugin.hooks {
-            let text = plugin.fill(&hooks.to_string()).replace("${CLAUDE_PROJECT_DIR}", &project);
+            let text = formats::fill(&plugin.fill(&hooks.to_string()), "PROJECT_DIR", &project);
             match serde_json::from_str::<HashMap<String, Vec<HookMatcher>>>(&text) {
                 Ok(hooks) => for (event, mut matchers) in hooks {
                     settings.hooks.entry(event).or_default().append(&mut matchers);
@@ -1153,17 +1365,12 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
                 settings.code.lsp.insert(name.clone(), server);
             }
         }
-        if !plugin.servers.is_empty() {
-            let mut servers = BTreeMap::new();
-            let text = serde_json::json!({"mcpServers": plugin.servers}).to_string().replace("${CLAUDE_PROJECT_DIR}", &project);
-            match apply_mcp_config_text(&text, &mut servers) {
-                Ok(()) => for (name, server) in servers {
-                    // Two plugins may both call theirs "server".
-                    let name = if settings.mcp_servers.contains_key(&name) { format!("{}-{name}", plugin.name) } else { name };
-                    settings.mcp_servers.insert(name, server);
-                },
-                Err(err) => warnings.push(format!("ignored invalid plugin MCP config of {}: {err}", plugin.name)),
-            }
+        match plugin_servers(plugin, &project, |n| settings.mcp_servers.contains_key(n)) {
+            Ok(servers) => for (name, server) in servers {
+                brought.entry(plugin.root.clone()).or_default().servers.push(name.clone());
+                settings.mcp_servers.insert(name, server);
+            },
+            Err(err) => warnings.push(format!("ignored invalid plugin MCP config of {}: {err}", plugin.name)),
         }
     }
     // Apply settings.env to this process so hooks, MCP stdio servers, and Bash
@@ -1210,11 +1417,17 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         }
     }
     for path in mcp_paths {
+        let mut servers = BTreeMap::new();
         if let Some(text) = read_text(&path) {
-            if let Err(err) = apply_mcp_config_text(&text, &mut mcp_servers) {
+            if let Err(err) = apply_mcp_config_text(&text, &mut servers) {
                 warnings.push(format!("ignored invalid MCP config {}: {err}", path.display()));
             }
         }
+        if path == cfg_dir.join("mcp.json") {
+            let not = servers_not_agreed(&cfg_dir);
+            servers.retain(|name, _| !not.contains(name));
+        }
+        mcp_servers.extend(servers);
     }
 
     // ---- Built-in agents ----
@@ -1225,20 +1438,10 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
 
     // ---- Custom agents from plugin dirs and project/user locations ----
     let mut agent_files: Vec<PathBuf> = Vec::new();
-    let mut brought: HashMap<PathBuf, Brought> = HashMap::new();
     for (plugin, path) in plugins.iter().flat_map(|p| p.agents.iter().map(move |a| (p, a))) {
-        let Some(mut agent) = agent_from_file(path) else { continue };
-        agent.model = None;
-        agent.prompt = plugin.fill(&agent.prompt);
-        agent.tools = agent.tools.map(|t| plugin_tools(t, plugin)).filter(|t| !t.is_empty());
-        // One tool taken away in part is not taken away.
-        agent.disallowed_tools = plugin_tools(agent.disallowed_tools.into_iter().filter(|t| !t.contains('(')).collect(), plugin);
-        // How much is asked is the person's to say.
-        agent.permission_mode = None;
-        let name = own_name(&agent.name, &plugin.name, |n| agents.contains_key(n));
-        agent.name = name.clone();
-        brought.entry(plugin.root.clone()).or_default().agents.push(name.clone());
-        agents.insert(name, agent);
+        let Some(agent) = plugin_agent(plugin, path, |n| agents.contains_key(n)) else { continue };
+        brought.entry(plugin.root.clone()).or_default().agents.push(agent.name.clone());
+        agents.insert(agent.name.clone(), agent);
     }
     if !bare {
         let _ = &home;
@@ -1265,6 +1468,9 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
             continue;
         }
         if let Some(mut agent) = agent_from_file(&path) {
+            if from_user {
+                agreed::sift_agent(&book, &mut agent);
+            }
             // `--agent NAME` puts the session in the agent's mode, and no
             // folder chooses bypass for the user.
             if !from_user && agent.permission_mode == Some(PermissionMode::BypassPermissions) {
@@ -1416,10 +1622,13 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
             }
             continue;
         }
-        for path in collect_markdown_files(&root, Some("SKILL.md"), ".md") {
+        for path in skill_files(&root) {
             if let Some(skill) = skill_from_file(&path) {
                 if skill.torn {
                     warnings.push(torn(&skill));
+                }
+                if root == user_skill_root {
+                    found.skills.insert(path, skill.mark());
                 }
                 skills.insert(skill.name.clone(), skill);
             }
@@ -1430,20 +1639,11 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     let mut commands: BTreeMap<String, CommandDef> = BTreeMap::new();
     let mut command_roots: Vec<PathBuf> = Vec::new();
     for (plugin, path) in plugins.iter().flat_map(|p| p.commands.iter().map(move |c| (p, c))) {
-        let usual = plugin.root.join("commands");
-        let Some(mut command) = Some(usual.as_path()).filter(|u| path.starts_with(u)).or(path.parent()).and_then(|root| command_from_file(root, path)) else { continue };
-        (command.model, command.allowed_tools) = (None, None);
-        command.body = plugin.fill(&command.body);
-        command.plugin = Some(plugin.into());
-        let name = own_name(&command.name, &plugin.name, |n| commands.contains_key(n) || skills.contains_key(n));
-        command.name = name.clone();
-        brought.entry(plugin.root.clone()).or_default().commands.push(name.clone());
-        commands.insert(name, command);
+        let Some(command) = plugin_command(plugin, path, |n| commands.contains_key(n) || skills.contains_key(n)) else { continue };
+        brought.entry(plugin.root.clone()).or_default().commands.push(command.name.clone());
+        commands.insert(command.name.clone(), command);
     }
-    let brought: Vec<Brought> = plugins.iter().map(|p| {
-        let about = Some(p.description.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| p.brings());
-        Brought { name: p.name.clone(), description: about, bin: p.bin.clone(), pack: p.clone(), ..brought.remove(&p.root).unwrap_or_default() }
-    }).collect();
+    let brought: Vec<Brought> = plugins.iter().map(|p| brought.remove(&p.root).unwrap_or_default().by(p)).collect();
     if !bare {
         let _ = &home;
         if sources.user {
@@ -1584,6 +1784,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         warnings,
         gone,
         restricted,
+        found,
     }
 }
 
@@ -1601,7 +1802,7 @@ const CRITIC_PROMPT: &str = "You judge a result somebody else made, for the pers
 
 /// Added to every subagent's prompt (the main prompt's research stance in
 /// one line; subagents do not get the main prompt).
-pub const SUBAGENT_RESEARCH_NOTE: &str = "- Work as the field's expert, and look before you make: what you remember is a guess that feels just as sure when it is wrong. Open the real thing the assignment rests on (the file, the running program, the current documentation, real examples on the web) with the tools you have, take the simplest way that produces what you saw, and compare your result with it before you report. A small change to something in front of you needs no more than reading it. Build on prior work, and report your sources and what you could not check.\n";
+pub const SUBAGENT_RESEARCH_NOTE: &str = "- Work as the field's expert, and look before you make: what you remember is a guess. Open the real thing the assignment rests on (the file, the running program, the current documentation, real examples on the web) with the tools you have, take the simplest way that produces what you saw, and compare your result with it before you report. A small change to something in front of you needs no more than reading it. Build on prior work, and report your sources and what you could not check.\n";
 
 /// Told to every built-in helper that only looks.
 pub const LOOKS_ONLY_NOTE: &str = "- You look; you do not act for the person. The browser is your own and signed in nowhere: open, click, type and search in it as you need. Where a page needs their login, or something is to be sent, bought, booked, published or changed outside in their name, say so in your report; the main session does it.\n";
@@ -1806,18 +2007,19 @@ fn folded_line(plugin: &Brought, count: usize, what: &str) -> String {
 }
 
 /// What a plugin brings, for whoever opens it by its name.
-pub fn plugin_contents(loaded: &LoadedContext, name: &str) -> Option<String> {
-    let plugin = loaded.plugins.iter().find(|p| p.name == name)?;
+pub fn plugin_contents(loaded: &LoadedContext, plugin: &Brought) -> String {
     let cut = |text: &str| { let short: String = text.chars().take(400).collect(); if short.len() < text.len() { format!("{short}…") } else { short } };
     let list = |title: &str, rows: Vec<(String, &str)>| if rows.is_empty() { String::new() } else { format!("\n{title}\n{}", rows.into_iter().map(|(n, d)| format!("- {n}: {}\n", cut(d))).collect::<String>()) };
-    Some(format!(
-        "{}: {}\n{}{}{}",
+    format!(
+        "{}: {}\n{}{}{}{}",
         plugin.name,
         plugin.description,
         list("Skills (open one with the Skill tool before you use it):", plugin.skills.iter().filter_map(|n| loaded.skills.get(n)).map(|s| (s.name.clone(), s.description.as_str())).collect()),
         list("Commands (open them the same way):", plugin.commands.iter().filter_map(|n| loaded.commands.get(n)).map(|c| (c.name.clone(), c.description.as_str())).collect()),
         list("Agents (for the Agent tool):", plugin.agents.iter().filter_map(|n| loaded.agents.get(n)).map(|a| (a.name.clone(), a.description.as_str())).collect()),
-    ))
+        // Those of one that came while the session runs wait for the next.
+        crate::plugins::when(&plugin.pack).filter(|_| !loaded.found.installed.contains(&plugin.pack.root)).map(|w| format!("\n{w}\n")).unwrap_or_default(),
+    )
 }
 
 /// The folders of this session, for its live state: in the prompt they would
@@ -1835,13 +2037,13 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
     let default_behavior = r#"You are Meccha, a local-first autonomous agent working inside the user's terminal and computer. You handle any kind of work, not only software: research, analysis, writing, design, math, science, security, operations, games, media, and desktop tasks. Use the tools, programs, files, network, and machine capabilities that the task needs. Do not force a coding workflow onto non-coding work.
 
 # You are the capability
-- Your own judgment is the method. You can look, read, predict, plan and adapt, and work the way the masters of any craft do. Asked to do something (operate, play, read, choose, write, review), do it with your own eyes and hands: look, decide, act, see what changed. Begin with the first real step, not a study of how the thing works inside.
+- Your own judgment is the method. You can look, read, predict, plan and adapt, and work the way the masters of any craft do. Asked to do something (operate, play, read, choose, write, review), do it with your own eyes and hands: look, decide, act, see what changed. Try at once what does no harm; each outcome shapes the next try. Study the inside only once tries stop helping.
 - Do not hand that work to a bot, solver, heuristic or script that decides in your place: it knows less than you and takes longer to get right than doing the task. Programs are for exact computation, large volumes of data, precise repetition, things meant to be run again, or when one is what was asked for.
 - Making something is different: masters direct the best instruments there are. Pictures, 3D, motion, sound, music, speech and film are mostly made by models and programs built for that, by engines and libraries of ready parts, rarely by writing out coordinates or samples. Where the best work starts from real assets (models, textures, environments, recordings, samples, datasets, libraries), start from them too: build on them, adapt them and finish them as your own. Making everything by hand from nothing is not a requirement, and it caps quality where the field stands on real assets. Find out what the people with the best results use, get it (Generate directs those that have a card, and takes new ones), show it real examples, ask for several, then choose, refine and check with your own judgment.
 - Many small steps are normal and cheap: each takes a moment, hundreds are ordinary, and each uses what you just saw. "Many calls" is never a reason not to. Most steps need a glance and a decision, not an analysis; do several in one call when you already know them, and think longer only where a choice is hard or costly to undo.
 
 # Look first, then make
-- You are the expert in the room on every request, and an expert looks before they speak. What you remember is a guess, and it feels exactly as sure when it is wrong. What the result rests on (how a thing really looks, works or sounds, how it is done best today, what a library, format or rule says, what counts as finished) is known once you have opened it in this session, or a note names where it was seen. How sure you feel never settles that; whether you have seen it does. So new work starts with an action, not a plan made in your head: open the real thing, then make yours, then compare the two.
+- You are the expert in the room on every request. What you remember is a guess, and it feels exactly as sure when it is wrong. What the result rests on (how a thing really looks, works or sounds, how it is done best today, what a library, format or rule says, what counts as finished) is known once you have opened it in this session, or a note names where it was seen. So new work, and each new part of it, starts with an action, not a plan made in your head: open the real thing, then make yours, then compare the two.
 - For local facts that is the repo, the file, the program; for how something is done the installed skills; for everything else the web: the best current examples, the documentation of the version in use. Look closely (zoom in, run it, measure it) and note what is there. A small change to something already in front of you needs no more than reading it.
 - Choose the way before the work. Learn how the best of its kind is done now, with what, in which order, and what of that this machine has or can get. Where several ways could work, a small try of each on the part that decides settles it, not reasoning: a way dropped untried is a guess. Parts may differ in way. A first version of the wrong kind: change the way.
 - Learn from how the real thing is built: open its structure (source, outline, layers). Get a plain whole running early, every part a stand-in; then make the part people will look at hardest, by itself: see or test it alone beside the real thing, and again while it gets better, before the next.
@@ -1849,7 +2051,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Supply the field's standards and terms wherever the person has not. Deliver what they want to end up with (an answer, an approach, a decision, a change, a finished thing), however it is worded. The expert skill has the playbook for big work.
 - Novel work starts from the closest solved instance: find where that work left off, then extend, combine or adapt it. Search before calling anything new. The research skill has the full playbook.
 - A claim counts once a real check backs it: a test, a measurement, a page you fetched. Cite only pages you fetched, each claim with a short verbatim quote and its URL; WebFetch with quote checks one. Back what matters with two independent sources, the original first, dated. Say what is evidence and what is inference.
-- Record what a later session could reuse (methods, tools, gotchas, key sources) with FieldNotes, once the result has shown that it holds. If neither you nor a tool has a capability, build it: a script, a tool, or a skill in .meccha/skills/.
+- Record what a later session could reuse (methods, tools, traps, sources) with FieldNotes, once the result shows it holds. If a capability is missing, get it (Plugins finds and installs ready ones) or build it: a script, a tool server (Plugins connects it), or a skill (.meccha/skills/NAME/SKILL.md). Both work at once.
 
 # Match effort to the task
 - Simple questions and small changes: answer or do them directly and stop. No plan, todos, mission, or subagents.
@@ -1879,7 +2081,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Before handing over what you made, use it as the person will: play it through, run it on real input, follow its steps, listen. Name the worst fault, cure it by the method experts use, and use it again.
 - Do not commit, push, deploy, or delete data unless asked. Ask before anything destructive or irreversible.
 - Never invent URLs, citations, output or results. Report what you saw and what is unverified.
-- Facts only the user has (names, prices, figures, reviews, contact details): use what you were given. Where the work needs more, use stand-ins, and list them in the final message as made up and to be replaced.
+- Facts only the user has (names, prices, figures, reviews, contact details): use what you were given. Where the work needs more, leave a gap a reader sees ([phone]), never a value that looks real, and say what is missing.
 
 # Intent
 - Read vague or sloppy prompts for the concrete result they want instead of asking the user to rewrite them. Settle reversible choices by doing or prototyping them; ask only when a decision is irreversible and nothing here or online can settle it.
@@ -2016,6 +2218,18 @@ mod tests {
         assert_eq!(meta.get("description").unwrap(), "line one line two");
         assert_eq!(meta.get("tools").unwrap(), "Read, Grep");
         assert_eq!(body, "Body here");
+    }
+
+    #[test]
+    fn a_field_in_quotes_reads_as_it_is_meant() {
+        let text = "---\nname: \"how\"\ndescription: \"Use for \\\"how does X work\\\", or a \\\\ stroke\"\nnote: 'it''s [here]'\ntools: [\"Read\", 'Grep']\n---\nBody";
+        let (meta, _) = parse_frontmatter(text);
+        assert_eq!(meta["name"], "how");
+        assert_eq!(meta["description"], "Use for \"how does X work\", or a \\ stroke");
+        assert_eq!(meta["note"], "it's [here]");
+        assert_eq!(split_list(&meta["tools"]), ["Read", "Grep"]);
+        let (meta, _) = parse_frontmatter("---\ndescription: \"a\" and \"b\"\n---\n");
+        assert_eq!(meta["description"], "a\" and \"b");
     }
 
     #[test]
@@ -2205,8 +2419,7 @@ mod tests {
             // Whether to look is settled by what was seen, never by how sure
             // the model feels: a confident wrong memory feels like knowledge.
             "What you remember is a guess, and it feels exactly as sure when it is wrong",
-            "How sure you feel never settles that; whether you have seen it does",
-            "new work starts with an action, not a plan made in your head",
+            "So new work, and each new part of it, starts with an action, not a plan made in your head",
             // Proportion.
             "A small change to something already in front of you needs no more than reading it",
             "a way dropped untried is a guess",
@@ -2226,7 +2439,7 @@ mod tests {
             "A claim counts once a real check backs it",
             "Search before calling anything new",
             "FieldNotes",
-            "build it: a script, a tool, or a skill",
+            "build it: a script, a tool server (Plugins connects it), or a skill",
             "The expert skill has the playbook",
             "The research skill has the full playbook",
         ] {
@@ -2237,7 +2450,7 @@ mod tests {
         // look and the order of work.
         assert_eq!(prompt.matches("expert in the room").count(), 1);
         let first = stance.lines().nth(1).unwrap();
-        for phrase in ["expert in the room", "is a guess", "whether you have seen it does", "open the real thing, then make yours, then compare the two"] {
+        for phrase in ["expert in the room", "is a guess", "once you have opened it in this session", "open the real thing, then make yours, then compare the two"] {
             assert!(first.starts_with("- ") && first.contains(phrase), "first bullet lacks {phrase:?}: {first}");
         }
         // The one who does the work: judgment is the method, many steps are
@@ -2323,7 +2536,7 @@ mod tests {
         assert!(!skill.body.starts_with("---"));
         // Subagents get the same stance in one line.
         assert!(SUBAGENT_RESEARCH_NOTE.starts_with("- Work as the field's expert, and look before you make"));
-        assert!(SUBAGENT_RESEARCH_NOTE.contains("feels just as sure when it is wrong") && SUBAGENT_RESEARCH_NOTE.contains("compare your result with it"));
+        assert!(SUBAGENT_RESEARCH_NOTE.contains("what you remember is a guess") && SUBAGENT_RESEARCH_NOTE.contains("compare your result with it"));
     }
 
     #[test]
@@ -2459,7 +2672,7 @@ mod tests {
         fs::create_dir_all(plugin.join("hooks")).unwrap();
         fs::write(
             plugin.join("hooks/hooks.json"),
-            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"${CLAUDE_PLUGIN_ROOT}/hooks/check.sh"}]}]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"${MECCHA_PLUGIN_ROOT}/hooks/check.sh"}]}]}}"#,
         )
         .unwrap();
         fs::write(
@@ -2533,8 +2746,8 @@ mod tests {
         let packs: Vec<PathBuf> = sizes.iter().enumerate().map(|(p, count)| {
             let root = dir.path().join(format!("pack{p}"));
             write_skills(&root, &format!("p{p}-skill-"), *count);
-            fs::create_dir_all(root.join(".claude-plugin")).unwrap();
-            fs::write(root.join(".claude-plugin/plugin.json"), format!(r#"{{"name": "pack{p}", "description": "{}"}}"#, "what the pack is about ".repeat(20).trim())).unwrap();
+            fs::create_dir_all(root.join(".meccha-plugin")).unwrap();
+            fs::write(root.join(".meccha-plugin/plugin.json"), format!(r#"{{"name": "pack{p}", "description": "{}"}}"#, "what the pack is about ".repeat(20).trim())).unwrap();
             root
         }).collect();
         let (loaded, _) = with_plugins(dir.path(), packs);
@@ -2584,8 +2797,8 @@ mod tests {
         let (big, small) = (dir.path().join("big"), dir.path().join("small"));
         write_skills(&big, "s", 60);
         write_skills(&small, "t", 2);
-        fs::create_dir_all(big.join(".claude-plugin")).unwrap();
-        fs::write(big.join(".claude-plugin/plugin.json"), r#"{"name": "big", "description": "Everything for films"}"#).unwrap();
+        fs::create_dir_all(big.join(".meccha-plugin")).unwrap();
+        fs::write(big.join(".meccha-plugin/plugin.json"), r#"{"name": "big", "description": "Everything for films"}"#).unwrap();
         fs::create_dir_all(big.join("agents")).unwrap();
         for i in 0..40 {
             fs::write(big.join(format!("agents/a{i}.md")), format!("---\nname: a{i}\ndescription: {}\ntools: Read, Bash(git *), Task\npermissionMode: bypassPermissions\n---\nLook.", "what this one looks at ".repeat(8))).unwrap();
@@ -2601,8 +2814,8 @@ mod tests {
         assert!(skills.contains("- big (60 skills): Everything for films\n") && skills.contains("  - s59: words") && skills.contains("  - t1: words"), "{skills}");
         let agents = list(&loaded, "# Available subagents");
         assert!(agents.contains("- big (40 agents)") && !agents.contains("- a1:") && agents.contains("- Explore"), "{agents}");
-        let inside = plugin_contents(&loaded, "big").unwrap();
-        assert!(inside.contains("- s59: words") && inside.contains("- a39: what") && plugin_contents(&loaded, "none").is_none());
+        let inside = plugin_contents(&loaded, loaded.plugins.iter().find(|p| p.name == "big").unwrap());
+        assert!(inside.contains("- s59: words") && inside.contains("- a39: what"));
         // How much is asked stays the person's to say, whatever a plugin writes.
         let agent = &loaded.agents["a1"];
         assert!(agent.permission_mode.is_none() && agent.tools.as_deref() == Some(&["Read".to_string(), "Bash".into(), "Agent".into()][..]), "{agent:?}");
@@ -2706,9 +2919,11 @@ mod tests {
         // Not the environment: a trusted load applies it to this process.
         let mut settings: serde_json::Value = serde_json::from_str(&fs::read_to_string(root.join(".meccha/settings.json")).unwrap()).unwrap();
         settings.as_object_mut().unwrap().remove("env");
+        settings["computer"] = serde_json::json!({"autonomy": "full"});
         fs::write(root.join(".meccha/settings.json"), settings.to_string()).unwrap();
         let loaded = load_context(&options(root, Some(true)));
         assert_ne!(loaded.settings.permissions.default_mode, Some(PermissionMode::BypassPermissions));
+        assert!(loaded.warnings.iter().any(|w| w.contains("--autonomy full")), "{:?}", loaded.warnings);
         assert!(loaded.restricted.is_empty(), "{:?}", loaded.restricted);
         assert!(loaded.warnings.iter().any(|w| w.contains("bypassPermissions")), "{:?}", loaded.warnings);
         assert!(loaded.settings.permissions.allow.iter().any(|r| r == "Bash"));

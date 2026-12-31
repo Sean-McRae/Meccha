@@ -122,6 +122,8 @@ impl Lane {
     }
 }
 
+use crate::swarm::order::Need;
+
 /// Per-request options beyond the [`crate::provider::ChatRequest`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CallOptions {
@@ -134,11 +136,31 @@ pub struct CallOptions {
     /// The caller goes on from a reply that broke off (see
     /// [`crate::provider::LlmResponse::cut_off`]) instead of asking anew.
     pub goes_on: bool,
+    /// Who waits for it, where the lane does not say (see
+    /// [`crate::swarm::order`]).
+    pub need: Option<Need>,
+    /// The sender ends it himself when it has to make way
+    /// ([`crate::swarm::order::Order::given_up`]); 0 where he does not.
+    pub ticket: u64,
+    /// It does not make way.
+    pub firm: bool,
 }
 
 impl CallOptions {
     pub fn lane(lane: Lane) -> CallOptions {
         CallOptions { lane, ..CallOptions::default() }
+    }
+
+    /// Nobody waits for the answer.
+    pub fn quiet(self) -> CallOptions {
+        CallOptions { need: Some(Need::Quiet), ..self }
+    }
+
+    pub fn need(&self) -> Need {
+        self.need.unwrap_or(match self.lane {
+            Lane::Agent => Need::Helper,
+            _ => Need::Step,
+        })
     }
 }
 
@@ -851,6 +873,11 @@ impl Registry {
         self.learned.lock().unwrap().calls.record(call);
     }
 
+    /// Where the time of the main conversation's last call went, told once.
+    pub fn last_step(&self) -> Option<String> {
+        self.learned.lock().unwrap().calls.take_last()
+    }
+
     pub fn call_totals(&self) -> calls::Totals {
         self.learned.lock().unwrap().calls.totals()
     }
@@ -1022,7 +1049,7 @@ mod tests {
         assert_eq!(local.profile.matched, ["anthropic_compatible"], "how to speak to it is known, not what it is");
         assert_eq!(local.profile.sampling.temperature, Some(0.7));
         assert_eq!(local.profile.limits.window(), 32_768, "unknown and unprobed: the fallback, not 200k");
-        // A Claude model behind a gateway keeps the server's sampling.
+        // Such a model behind a gateway keeps the server's sampling.
         let gateway = registry("http://litellm.local:4000", Protocol::Openai).build("anthropic.claude-sonnet-4-5", None, None);
         assert_eq!(gateway.profile.sampling.mode, SamplingMode::ServerDefault);
         assert!(gateway.profile.sampling.exclusive_temperature_top_p);

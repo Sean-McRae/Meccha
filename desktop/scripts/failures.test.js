@@ -20,6 +20,7 @@ test('each failure says what it is and what to do', async () => {
     ['gave up after 600s of retries: HTTP 429: {"error":{"message":"slow down"}}', 'The model server is busy', undefined],
     ['gave up after 600s of retries: HTTP 500: {}', 'The model server has a problem', undefined],
     ["✗ Session 'abc' was not found", 'Meccha no longer remembers this chat', undefined],
+    ['Meccha is at work in this conversation in another window or terminal. Send this again when it is done there, or stop it there first. To go on beside it, begin a copy: --fork-session.', 'This chat is at work elsewhere', { id: 'chat.copy', label: 'Go on in a copy' }],
     ['the folder does not exist: C:\\code\\gone', 'This folder is no longer there', 'folder.open'],
     ['Working directory does not exist: C:\\code\\gone', 'This folder is no longer there', 'folder.open'],
     ['✗ Parsing config C:\\x\\config.json (expected JSON)', "Meccha's configuration file is damaged", 'settings.open'],
@@ -27,7 +28,7 @@ test('each failure says what it is and what to do', async () => {
   for (const [raw, title, action] of cases) {
     const got = explainFailure(raw);
     assert.strictEqual(got.title, title, raw);
-    assert.strictEqual(got.action, action, raw);
+    assert.deepStrictEqual(got.action, action, raw);
     assert.ok(got.detail.length > 20 && !/undefined/.test(got.detail), got.detail);
   }
   assert.match(explainFailure(cases[7][0]).detail, /Nothing is running at http:\/\/127\.0\.0\.1:1234\. Start your model server/);

@@ -160,8 +160,8 @@ fn post(ctx: &ToolContext, org: &OrgState, input: &Value) -> Result<String> {
     let mut batch = Vec::new();
     for item in items {
         let task = board::NewTask::from_value(item)?;
-        if !task.specialist.is_empty() && !ctx.runtime.agents.contains_key(&task.specialist) && !dispatch::maintenance_roles().iter().any(|r| r.name == task.specialist) {
-            let names: Vec<String> = ctx.runtime.agents.keys().cloned().collect();
+        if !task.specialist.is_empty() && !ctx.runtime.kinds().contains_key(&task.specialist) && !dispatch::maintenance_roles().iter().any(|r| r.name == task.specialist) {
+            let names: Vec<String> = ctx.runtime.kinds().into_keys().collect();
             bail!("task \"{}\" names specialist '{}', which is not defined (available: {})", task.title, task.specialist, names.join(", "));
         }
         batch.push(task);
@@ -257,9 +257,15 @@ pub fn promote_proposal(ctx: &ToolContext, org: &OrgState, proposal: &ledger::Pr
         }
         "question" | "hypothesis" => {
             let state = if entry.kind == "hypothesis" { Some("under_test") } else { None };
-            crate::memory::registers::question(&root, None, &entry.belief.text, state, &ev, &format!("org {} {}", org.id, entry.id), "steward", trust).map(|q| q.id).unwrap_or_default()
+            let as_entry = crate::brain::tool::note(ctx, &entry.kind, &entry.belief.text, if state.is_some() { "under test" } else { "open" }, "", entry.belief.evidence.clone(), trust);
+            if let Some(id) = as_entry {
+                id
+            } else {
+                crate::memory::registers::question(&root, None, &entry.belief.text, state, &ev, &format!("org {} {}", org.id, entry.id), "steward", trust).map(|q| q.id).unwrap_or_default()
+            }
         }
-        "rejected" => crate::memory::registers::dead_end(&root, &entry.belief.text, &s(input, "reason"), &ev, "steward", trust).map(|d| d.id).unwrap_or_default(),
+        "rejected" => crate::brain::tool::note(ctx, "dead end", &entry.belief.text, "refuted", &s(input, "reason"), entry.belief.evidence.clone(), trust)
+            .unwrap_or_else(|| crate::memory::registers::dead_end(&root, &entry.belief.text, &s(input, "reason"), &ev, "steward", trust).map(|d| d.id).unwrap_or_default()),
         "decision" => crate::memory::registers::decide(
             &root,
             crate::memory::registers::NewDecision {
@@ -276,7 +282,10 @@ pub fn promote_proposal(ctx: &ToolContext, org: &OrgState, proposal: &ledger::Pr
                 rejected: &[],
             },
         )
-        .map(|d| d.rel)
+        .map(|d| {
+            crate::brain::tool::decided(ctx, d.number, &d.title, None, trust);
+            d.rel
+        })
         .unwrap_or_default(),
         _ => String::new(),
     };

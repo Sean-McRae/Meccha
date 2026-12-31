@@ -139,6 +139,90 @@ fn assistant_event_json(
     })
 }
 
+/// Model, stop reason and usage of the model call whose message is next.
+pub(crate) type Answered = Option<(String, String, crate::provider::Usage)>;
+
+/// An event of an agent's work as a line of stream-json: of the session's
+/// own, and of a helper that somebody looks at (`crate::live::helper`).
+pub(crate) fn stream_json(event: &AgentEvent, session_id: &str, answered: &mut Answered) -> Option<serde_json::Value> {
+    let delta = |delta: serde_json::Value| {
+        serde_json::json!({
+            "type": "stream_event",
+            "session_id": session_id,
+            "event": {"type": "content_block_delta", "index": 0, "delta": delta}
+        })
+    };
+    let line = match event {
+        AgentEvent::TextDelta(text) => delta(serde_json::json!({"type": "text_delta", "text": text})),
+        AgentEvent::ThinkingDelta(text) => delta(serde_json::json!({"type": "thinking_delta", "thinking": text})),
+        AgentEvent::AssistantMeta { model, stop_reason, usage, .. } => {
+            *answered = Some((model.clone(), stop_reason.clone(), usage.clone()));
+            return None;
+        }
+        AgentEvent::AssistantMessage(message) => assistant_event_json(message, answered.take().as_ref(), session_id),
+        AgentEvent::UserMessage(message) => {
+            // Only echo real user prompts and tool result batches; the
+            // agent emits both kinds through this event.
+            let mut content = content_blocks_to_json(&message.content);
+            if crate::live::on() {
+                crate::live::events::held_is_no_failure(&mut content);
+            }
+            serde_json::json!({
+                "type": "user",
+                "message": {"role": "user", "content": content},
+                "session_id": session_id,
+                "parent_tool_use_id": null,
+            })
+        }
+        AgentEvent::SubagentState { id, state } => {
+            let mut record = serde_json::json!({
+                "type": "system",
+                "subtype": "subagent_state",
+                "agent_id": id,
+                "session_id": session_id,
+            });
+            if let (Some(map), Ok(serde_json::Value::Object(extra))) = (record.as_object_mut(), serde_json::to_value(state)) {
+                map.extend(extra);
+            }
+            record
+        }
+        AgentEvent::Retrying { attempt, max_retries, delay_ms, error, status, discarded_partial, .. } => serde_json::json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "attempt": attempt,
+            "max_retries": max_retries,
+            "retry_delay_ms": delay_ms,
+            "error_status": status,
+            "error": error,
+            "discarded_partial": discarded_partial,
+            "session_id": session_id,
+        }),
+        AgentEvent::Compacting => serde_json::json!({
+            "type": "system",
+            "subtype": "status",
+            "status": "compacting",
+            "session_id": session_id,
+        }),
+        AgentEvent::Compacted { summarized } => serde_json::json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "compact_metadata": {"trigger": "auto", "summarized_messages": summarized},
+            "session_id": session_id,
+        }),
+        AgentEvent::Notice(message) | AgentEvent::Checking(message) => serde_json::json!({
+            "type": "system",
+            "subtype": "status",
+            "status": "notice",
+            "message": message,
+            // Work on the answer, not a word to the person.
+            "checking": matches!(event, AgentEvent::Checking(_)),
+            "session_id": session_id,
+        }),
+        _ => return None,
+    };
+    Some(line)
+}
+
 /// `  ⎿  text` under a `--verbose` tool line, wrapped under itself on a
 /// terminal so its rows never fall back to the first column.
 fn activity_rows(text: &str, is_error: bool, color: bool) -> String {
@@ -467,8 +551,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
     let mut told = false;
     let mut session_id = crate::live::session();
     let mut cwd_path = std::path::PathBuf::new();
-    // Model, stop reason and usage of the model call whose message is next.
-    let mut message_meta: Option<(String, String, crate::provider::Usage)> = None;
+    let mut answered: Answered = None;
     let color = opts.color;
     let muted = |text: &str| theme::paint_hex(theme::MUTED, text, color);
     let verbose_text = opts.format == OutputFormat::Text && opts.verbose;
@@ -476,6 +559,18 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
     while let Some(event) = rx.recv().await {
         if live {
             crate::live::events::also(&event);
+        }
+        crate::voice_mode::also(&event);
+        if opts.format == OutputFormat::StreamJson {
+            let hidden = match &event {
+                AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) => !opts.include_partial,
+                // Its `steered` said it.
+                AgentEvent::Notice(message) | AgentEvent::Checking(message) => crate::live::waiting::steered(message),
+                _ => false,
+            };
+            if let Some(line) = stream_json(&event, &session_id, &mut answered).filter(|_| !hidden) {
+                emit_stream_json(&line);
+            }
         }
         match event {
             AgentEvent::Init {
@@ -514,59 +609,12 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                     _ => {}
                 }
             }
-            AgentEvent::TextDelta(text) => {
-                if opts.format == OutputFormat::StreamJson && opts.include_partial {
-                    emit_stream_json(&serde_json::json!({
-                        "type": "stream_event",
-                        "session_id": session_id,
-                        "event": {
-                            "type": "content_block_delta",
-                            "index": 0,
-                            "delta": {"type": "text_delta", "text": text}
-                        }
-                    }));
-                }
-            }
-            AgentEvent::ThinkingDelta(text) => {
-                if opts.format == OutputFormat::StreamJson && opts.include_partial {
-                    emit_stream_json(&serde_json::json!({
-                        "type": "stream_event",
-                        "session_id": session_id,
-                        "event": {
-                            "type": "content_block_delta",
-                            "index": 0,
-                            "delta": {"type": "thinking_delta", "thinking": text}
-                        }
-                    }));
-                }
-            }
-            AgentEvent::AssistantMeta { model, stop_reason, usage } => {
+            AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::AssistantMessage(_) | AgentEvent::UserMessage(_) => {}
+            AgentEvent::AssistantMeta { usage, step, .. } => {
                 if verbose_text {
-                    if let Some(line) = cache_line(&usage) {
+                    if let Some(line) = step.or_else(|| cache_line(&usage)) {
                         stderr_write(&format!("{}\n", muted(&format!("· {line}"))));
                     }
-                }
-                message_meta = Some((model, stop_reason, usage));
-            }
-            AgentEvent::AssistantMessage(message) => {
-                let meta = message_meta.take();
-                if opts.format == OutputFormat::StreamJson {
-                    emit_stream_json(&assistant_event_json(&message, meta.as_ref(), &session_id));
-                }
-            }
-            AgentEvent::UserMessage(message) => {
-                if opts.format == OutputFormat::StreamJson {
-                    // Only echo real user prompts and tool result batches; the
-                    // agent emits both kinds through this event.
-                    emit_stream_json(&serde_json::json!({
-                        "type": "user",
-                        "message": {
-                            "role": "user",
-                            "content": content_blocks_to_json(&message.content),
-                        },
-                        "session_id": session_id,
-                        "parent_tool_use_id": null,
-                    }));
                 }
             }
             AgentEvent::ToolStart { id: _id, name, input } => {
@@ -678,8 +726,8 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
             AgentEvent::PromptActive(_) => {}
             // Headless: swarm scheduling is visible with --verbose and in
             // stream-json (the interactive agent panel renders it live).
-            AgentEvent::SubagentState { id, state } => match opts.format {
-                OutputFormat::Text if verbose_text => {
+            AgentEvent::SubagentState { id, state } => {
+                if verbose_text {
                     let label = match &state {
                         crate::agent::SubagentState::Queued { position } => format!("queued #{position}"),
                         crate::agent::SubagentState::Running => "running".to_string(),
@@ -688,87 +736,33 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                     let short: String = id.rsplit("-sub-").next().unwrap_or(&id).to_string();
                     stderr_write(&format!("  {}  {}\n", muted(theme::glyph::RESULT), muted(&format!("agent {short} {label}"))));
                 }
-                OutputFormat::StreamJson => {
-                    let mut record = serde_json::json!({
-                        "type": "system",
-                        "subtype": "subagent_state",
-                        "agent_id": id,
-                        "session_id": session_id,
-                    });
-                    if let (Some(map), Ok(serde_json::Value::Object(extra))) =
-                        (record.as_object_mut(), serde_json::to_value(&state))
-                    {
-                        map.extend(extra);
-                    }
-                    emit_stream_json(&record);
-                }
-                _ => {}
-            },
-            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) | AgentEvent::Reading(_) | AgentEvent::View(_) => {}
-            AgentEvent::Retrying { attempt, max_retries, delay_ms, reason, error, status, discarded_partial } => {
-                match opts.format {
-                    // Always shown: otherwise a print run waiting out an
-                    // outage looks hung.
-                    OutputFormat::Text | OutputFormat::Json => stderr_write(&format!(
+            }
+            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) | AgentEvent::Reading(_) | AgentEvent::View(_) | AgentEvent::Looking { .. } => {}
+            AgentEvent::Retrying { attempt, delay_ms, reason, discarded_partial, .. } => {
+                // Always shown: otherwise a print run waiting out an outage
+                // looks hung.
+                if opts.format != OutputFormat::StreamJson {
+                    stderr_write(&format!(
                         "{}\n",
                         muted(&format!("· {}", retry_status_text(&reason, Some(delay_ms.div_ceil(1000)), attempt, discarded_partial)))
-                    )),
-                    OutputFormat::StreamJson => emit_stream_json(&serde_json::json!({
-                        "type": "system",
-                        "subtype": "api_retry",
-                        "attempt": attempt,
-                        "max_retries": max_retries,
-                        "retry_delay_ms": delay_ms,
-                        "error_status": status,
-                        "error": error,
-                        "discarded_partial": discarded_partial,
-                        "session_id": session_id,
-                    })),
+                    ));
                 }
             }
-            AgentEvent::Compacting => match opts.format {
-                OutputFormat::Text if opts.verbose => {
+            AgentEvent::Compacting => {
+                if verbose_text {
                     stderr_write(&format!("{}\n", muted("· Compacting conversation…")));
                 }
-                OutputFormat::StreamJson => emit_stream_json(&serde_json::json!({
-                    "type": "system",
-                    "subtype": "status",
-                    "status": "compacting",
-                    "session_id": session_id,
-                })),
-                _ => {}
-            },
-            AgentEvent::Compacted { summarized } => match opts.format {
-                OutputFormat::Text if opts.verbose => {
+            }
+            AgentEvent::Compacted { summarized } => {
+                if verbose_text {
                     stderr_write(&format!("{}\n", muted(&format!("· {}", compacted_text(summarized)))));
                 }
-                OutputFormat::StreamJson => emit_stream_json(&serde_json::json!({
-                    "type": "system",
-                    "subtype": "compact_boundary",
-                    "compact_metadata": {"trigger": "auto", "summarized_messages": summarized},
-                    "session_id": session_id,
-                })),
-                _ => {}
-            },
-            AgentEvent::Notice(message) | AgentEvent::Checking(message) => match opts.format {
-                OutputFormat::Text => {
-                    if opts.verbose {
-                        stderr_write(&format!("{}\n", muted(&format!("· {message}"))));
-                    }
+            }
+            AgentEvent::Notice(message) | AgentEvent::Checking(message) => {
+                if verbose_text {
+                    stderr_write(&format!("{}\n", muted(&format!("· {message}"))));
                 }
-                // Its `steered` said it.
-                OutputFormat::StreamJson if crate::live::waiting::steered(&message) => {}
-                OutputFormat::StreamJson => {
-                    emit_stream_json(&serde_json::json!({
-                        "type": "system",
-                        "subtype": "status",
-                        "status": "notice",
-                        "message": message,
-                        "session_id": session_id,
-                    }));
-                }
-                OutputFormat::Json => {}
-            },
+            }
             AgentEvent::Result(result) => {
                 session_id = result.session_id.clone();
                 match opts.format {
@@ -908,7 +902,7 @@ mod headless_tests {
 // Scrollback only ever receives finished blocks; everything still happening
 // (the spinner, a thinking preview, running tools and subagents, a partial
 // line of prose, the steering composer) lives in the live region at the
-// bottom of the screen (see `crate::input`). Grammar, per docs/DESIGN.md:
+// bottom of the screen (see `crate::input`). Grammar, per docs/design/transcript.md:
 //
 //   ● Verb(target)        tool call; bullet green on success, red on error
 //     ⎿  summary          one-line result, then an optional short preview
@@ -1449,6 +1443,7 @@ fn tool_result_rows(ctx: &ResultCtx, output: &str, is_error: bool) -> Vec<String
             settled.map(|row| theme::paint_hex(theme::TEXT, &row, ctx.color)).collect()
         }
         // These outputs are instructions to the model; the user sees what changed.
+        "EnterPlanMode" if out.starts_with(crate::account::UNASKED) => vec![ctx.muted("Full autonomy · it plans and goes on")],
         "EnterPlanMode" => vec![ctx.muted("Plan mode on · no edits until the plan is approved")],
         // The plan stays readable: the work is checked against it.
         "ExitPlanMode" if out.starts_with("Plan approved") => {
@@ -5107,7 +5102,7 @@ impl InteractiveUi {
             }
             AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
             // Drawn by a program that leads the session, not here.
-            AgentEvent::View(_) => {}
+            AgentEvent::View(_) | AgentEvent::Looking { .. } => {}
             AgentEvent::Reading(far) => {
                 self.last_activity = self.now();
                 self.reading = Some(far);
@@ -5192,12 +5187,14 @@ async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: 
                         // sustained stream waits for frames.
                         let quiet = event_at.elapsed() >= FRAME;
                         event_at = tokio::time::Instant::now();
+                        crate::voice_mode::also(&event);
                         if ui.handle_event(event) {
                             break;
                         }
                         // Drain whatever else is ready before redrawing.
                         let mut done = false;
                         while let Ok(event) = rx.try_recv() {
+                            crate::voice_mode::also(&event);
                             if ui.handle_event(event) {
                                 done = true;
                                 break;
@@ -5470,6 +5467,7 @@ mod tests {
         let ctx = |name| ResultCtx { name, input: &input, cwd: Path::new("/w"), width: 80, verbose: false, color: false };
         let rows = tool_result_rows(&ctx("EnterPlanMode"), "Plan mode is now on. Explore and produce a concrete plan. Do not edit files.", false);
         assert_eq!(rows, vec!["  ⎿  Plan mode on · no edits until the plan is approved"]);
+        assert_eq!(tool_result_rows(&ctx("EnterPlanMode"), crate::account::UNASKED, false), vec!["  ⎿  Full autonomy · it plans and goes on"]);
         let approved = "Plan approved. Plan mode is off and file edits are auto-accepted. Implement the plan.";
         assert_eq!(tool_result_rows(&ctx("ExitPlanMode"), approved, false), vec!["  ⎿  Plan approved · edits run without asking"]);
         // The plan stays, and nothing is called approved that nobody was asked about.

@@ -108,7 +108,7 @@ pub(super) fn memory_kind(path: &Path, cwd: &Path) -> &'static str {
 
 /// Plain text from the memory module, one wrapped line at a time:
 /// `##`/`###` lines as bold headings, `>` quotes muted.
-fn out_memory_text(text: &str, color: bool) {
+pub(super) fn out_memory_text(text: &str, color: bool) {
     if live::on() {
         return page::prose(text, true);
     }
@@ -167,10 +167,20 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("inbox", "What helpers propose to remember; nothing of it is kept before you say so"),
     ("accept <id|all>", "Keep a proposal of the inbox"),
     ("leave <id|all>", "Set a proposal of the inbox aside"),
+    ("add <words>", "Remember something for good; begin with everywhere to have it hold in every folder"),
     ("read <id>", "Read one thing that is remembered"),
-    ("change <id> <words>", "Say something you asked for anew"),
-    ("move <id>", "Keep it for this project only, or everywhere"),
-    ("forget <id>", "Forget it"),
+    ("change <id> <words>", "Say it anew; what it said before is kept"),
+    ("reach <id> <everywhere|folder>", "Let it hold in every folder, or only in this one"),
+    ("forget <id|words>", "Forget it"),
+    ("link <id> <id>", "Link two things"),
+    ("unlink <id> <id>", "Take that link away"),
+    ("join <id> <id> <words>", "Make one of two"),
+    ("tidy", "Keep what you said that goes on holding, and make one of what is there twice"),
+    ("apart <id>", "Take one that was made of several apart again"),
+    ("keep <id>", "Remember for good what only this chat knows"),
+    ("sort", "Find what you said that is about you and not about this folder"),
+    ("graph [all|chat]", "All of it with its links, for a program that draws it"),
+    ("brain [<id>]", "The brains of long work"),
     ("undo", "Take the last change back"),
     ("credit", "How checks went with each lesson, skill and note"),
     ("adopt <skill>", "Adopt a learned-skill proposal"),
@@ -181,11 +191,12 @@ pub(crate) const TASKS_SUBCOMMANDS: &[(&str, &str)] = &[("stop <id>", "Stop a ba
 
 pub(crate) const SECURITY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("trust", "Trust this folder: its settings, hooks and MCP servers load next session"),
+    ("settings", "What came into your settings without you, to take or leave out"),
     ("secrets", "Secrets the agent can use as stand-ins (names only)"),
     ("audit", "Recent security events and whether the log is intact"),
 ];
 
-/// `/security [trust|secrets|audit]`: the session's security state.
+/// `/security [trust|settings|secrets|audit]`: the session's security state.
 fn security_subcommand(agent: &Agent, args: &str, color: bool) {
     use crate::security;
     let config = crate::config::config_dir();
@@ -224,6 +235,10 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
             let settings = security::settings();
             let rows: Vec<(&str, String)> = vec![
                 ("folder", folder),
+                ("your settings", match security::agreed::left_out(&config).len() {
+                    0 => "all of it is yours".to_string(),
+                    n => format!("{n} left out, not set by you in Meccha · /security settings"),
+                }),
                 ("this session", session),
                 ("sending data", if settings.egress_on() { "asks when something from the web could be behind it".to_string() } else { "does not ask".to_string() }),
                 ("sites allowed", if hosts.is_empty() { "none yet".to_string() } else { hosts.join(", ") }),
@@ -242,14 +257,42 @@ fn security_subcommand(agent: &Agent, args: &str, color: bool) {
                 if !agent.runtime.loaded.restricted.is_empty() {
                     actions.insert(0, page::action("Trust this folder", "/security trust"));
                 }
+                if !security::agreed::left_out(&config).is_empty() {
+                    actions.insert(0, page::action("What is new in your settings", "/security settings"));
+                }
                 let facts: Vec<Value> = rows.iter().map(|(name, value)| json!({"name": name, "value": value})).collect();
                 page::data("security", json!({"facts": facts, "sources": sources, "hosts": hosts, "secrets": secrets, "restricted": agent.runtime.loaded.restricted, "actions": actions}));
                 return;
             }
             out_note(&crate::cli_out::as_typed("Audit log: meccha audit · settings under security in your settings.json"), color);
         }
+        "settings" | "settings take" | "settings leave" => {
+            let parts = security::agreed::left_out(&config);
+            if parts.is_empty() {
+                return out_note("Everything in your settings is yours; nothing is left out", color);
+            }
+            let yes = match args.trim() {
+                "settings take" => Some(true),
+                "settings leave" => Some(false),
+                _ => security::agreed::ask(&config, &parts, color),
+            };
+            let Some(yes) = yes else {
+                out_heading("Left out of your settings", color);
+                let rows: Vec<(String, String, String)> = parts.iter().map(|p| (theme::paint_hex(theme::MUTED, theme::glyph::BULLET, color), format!("{} {}", p.does.verb, theme::reveal_controls(&p.does.what)), theme::reveal_controls(&p.does.note))).collect();
+                out_list(&rows, color);
+                return out_note("/security settings take puts it into force, /security settings leave keeps it out", color);
+            };
+            match security::agreed::answer(&config, &parts, yes) {
+                Ok(()) if yes => out_note("Taken · it counts from the next session", color),
+                Ok(()) => out_note("Left out · it stays in the file and does nothing", color),
+                Err(err) => out_err(&err, color),
+            }
+        }
         "trust" => {
             use security::trust::{ask, state, trust, TrustState};
+            if let Err(why) = security::daemon_guard::refuse_from_agent("trust a folder") {
+                return out_err(&why, color);
+            }
             let trusted = match state(&config, &cwd) {
                 TrustState::NotNeeded => return out_note("This folder has no Meccha files of its own, so there is nothing to trust", color),
                 TrustState::Trusted => return out_note("This folder is trusted already", color),
@@ -320,7 +363,11 @@ async fn memory_subcommand(agent: &mut Agent, line: &str, args: &str, verbose: b
     let root = memory::project_root(&cwd);
     match sub.to_ascii_lowercase().as_str() {
         "" => memory_page::memory_command(agent, color),
-        act @ ("read" | "forget" | "move" | "change" | "undo") => memory_page::memory_act(agent, act, rest, color),
+        "graph" => memory_entries::show(agent, rest, color),
+        "brain" => memory_entries::brain_act(agent, rest, color),
+        "sort" => memory_entries::sort(agent, color).await,
+        "tidy" => memory_entries::tidy(agent, color).await,
+        act @ ("add" | "read" | "forget" | "reach" | "move" | "change" | "link" | "unlink" | "join" | "apart" | "keep" | "undo") => memory_entries::act(agent, act, rest, color),
         "index" | "view" => {
             let limits = agent.runtime.loaded.settings.memory.limits();
             let now = chrono::Utc::now();
@@ -425,7 +472,7 @@ async fn memory_subcommand(agent: &mut Agent, line: &str, args: &str, verbose: b
                 return;
             }
             match adopt_skill(agent, rest) {
-                Ok(path) => out_ok(&format!("Adopted {} · loads next session", nice_path(&path, &cwd)), color),
+                Ok(path) => out_ok(&format!("Adopted {} · in use from now on", nice_path(&path, &cwd)), color),
                 Err(err) => out_err(&format!("Could not adopt it: {err:#}"), color),
             }
         }
@@ -440,7 +487,7 @@ fn hook_facts(agent: &Agent) -> Vec<Value> {
     let mut from: Vec<(Value, String)> = loaded.setting_files.iter().map(|file| (config_page::read_json(Path::new(file)).get("hooks").cloned().unwrap_or_default(), file.clone())).collect();
     from.extend(loaded.plugins.iter().flat_map(|p| p.pack.hooks.iter().map(|hooks| (serde_json::from_str(&p.pack.fill(&hooks.to_string())).unwrap_or_default(), format!("plugin {}", p.name)))));
     let project = meccha_sys::path::shown(&agent.runtime.cwd).to_string();
-    let runs = |action: &Value| ["command", "url", "prompt"].iter().find_map(|k| action[*k].as_str()).unwrap_or("").replace("${CLAUDE_PROJECT_DIR}", &project);
+    let runs = |action: &Value| meccha_plugins::formats::fill(["command", "url", "prompt"].iter().find_map(|k| action[*k].as_str()).unwrap_or(""), "PROJECT_DIR", &project);
     let does = |matcher: &Value| (matcher["matcher"].clone(), matcher["hooks"].as_array().into_iter().flatten().map(runs).collect::<Vec<_>>());
     let mut events: Vec<&String> = agent.runtime.hooks.hooks.keys().collect();
     events.sort();
@@ -510,7 +557,9 @@ fn registers_facts(root: &Path) -> Value {
 /// the file that changed in it is the one they just chose.
 pub(super) fn adopt_skill(agent: &Agent, name: &str) -> Result<PathBuf> {
     let cwd = &agent.runtime.cwd;
-    crate::security::trust::keeping(&agent.runtime.config_dir, cwd, ".meccha/skills/", || crate::memory::skills::adopt(cwd, name, true))
+    let path = crate::security::trust::keeping(&agent.runtime.config_dir, cwd, ".meccha/skills/", || crate::memory::skills::adopt(cwd, name, true))?;
+    crate::abilities::take_up(&agent.runtime, &path);
+    Ok(path)
 }
 
 /// Open a file in `$VISUAL` or `$EDITOR` (which may carry arguments) and
@@ -527,10 +576,85 @@ pub(super) fn open_in_editor(path: &Path, cwd: &Path, color: bool) {
     };
     let status = crate::composer::run_editor(&editor, path);
     match status {
-        Ok(status) if status.success() => out_ok(&format!("Edited {shown} · changes load in the next session"), color),
+        Ok(status) if status.success() => {
+            let when = if path.ends_with("SKILL.md") { "it counts from now on" } else { "changes load in the next session" };
+            out_ok(&format!("Edited {shown} · {when}"), color)
+        }
         Ok(_) => out_err(&format!("The editor exited with an error · {shown} is unchanged unless you saved it"), color),
         Err(err) => out_err(&format!("Could not start the editor: {err}"), color),
     }
+}
+
+/// `/skills`: all there are, and in one place what Meccha made here itself,
+/// with what became of it. `edit`, `remove`, `keep` and `back` take a name.
+fn skills_page(agent: &mut Agent, args: &str, color: bool) {
+    use crate::skill_record as record;
+    let (word, name) = args.trim().split_once(char::is_whitespace).unwrap_or((args.trim(), ""));
+    let (word, name) = (word.to_ascii_lowercase(), name.trim());
+    let rt = agent.runtime.clone();
+    let now = rt.now();
+    if !word.is_empty() {
+        if !["edit", "remove", "keep", "back"].contains(&word.as_str()) || name.is_empty() {
+            return out_err("/skills shows them all · /skills edit, remove, keep or back NAME", color);
+        }
+        if word == "remove" && !now.skills.contains_key(name) && crate::abilities::made(&rt.cwd).contains_key(name) {
+            let done = crate::abilities::disconnect(&agent.tool_context(), name);
+            return if done.is_error { out_err(&done.output, color) } else { out_ok(&done.output, color) };
+        }
+        let Some(skill) = now.skills.get(name) else { return out_err(&format!("There is no skill {name} · /skills shows them all"), color) };
+        if skill.builtin || skill.plugin.is_some() {
+            return out_err(&match &skill.plugin {
+                Some(plugin) => format!("{name} is part of the plugin {} · /plugins off or remove takes it out", plugin.name),
+                None => format!("{name} comes with Meccha · a skill of your own by that name takes its place"),
+            }, color);
+        }
+        // Its folder stays trusted: what changes in it the person just chose.
+        let kept = |change: &dyn Fn() -> Result<String>| crate::security::trust::keeping(&rt.config_dir, &rt.cwd, ".meccha/skills/", change);
+        let done = match word.as_str() {
+            "edit" => {
+                let _ = kept(&|| { open_in_editor(&skill.path, &rt.cwd, color); Ok(String::new()) });
+                crate::abilities::take_up(&rt, &skill.path);
+                return;
+            }
+            "remove" => kept(&|| record::remove(skill).map(|to| format!("Took {name} away · its folder is kept in {}", nice_path(&to, &rt.cwd)))).inspect(|_| crate::abilities::let_go(&rt, name)),
+            "keep" => record::confirm(skill).map(|()| format!("{name} counts as yours now")),
+            _ => kept(&|| record::back(skill).map(|()| format!("{name} says again what it said before"))).inspect(|_| crate::abilities::take_up(&rt, &skill.path)),
+        };
+        return match done {
+            Ok(text) => out_ok(&text, color),
+            Err(why) => out_err(&format!("{why:#}"), color),
+        };
+    }
+    let servers = crate::abilities::made(&rt.cwd);
+    if now.skills.is_empty() && servers.is_empty() {
+        return out_note("No skills · add .meccha/skills/<name>/SKILL.md or run /evolve", color);
+    }
+    out_heading("Skills", color);
+    let mut skills: Vec<(&crate::context::Skill, Option<String>)> = now.skills.values().map(|s| (s, record::standing(&rt.cwd, s))).collect();
+    // Its own first: they are what the person may want to look through.
+    skills.sort_by(|(a, x), (b, y)| y.is_some().cmp(&x.is_some()).then(a.name.cmp(&b.name)));
+    let statuses = rt.mcp.statuses();
+    let server = |name: &str| match statuses.iter().find(|s| s.name == name) {
+        Some(s) if s.error.is_none() => format!("tool server made by Meccha · runs, {} tools", s.tools),
+        Some(s) => format!("tool server made by Meccha · does not run: {}", s.error.as_deref().unwrap_or("")),
+        None => "tool server made by Meccha · not started".to_string(),
+    };
+    let mut rows: Vec<(String, String, String)> = servers.keys().map(|name| (String::new(), theme::paint_hex(theme::TEXT, name, color), server(name))).collect();
+    rows.extend(skills.iter().map(|(s, standing)| (String::new(), theme::paint_hex(theme::TEXT, &s.name, color), standing.as_ref().map_or_else(|| s.description.clone(), |how| format!("{} · {how}", s.description)))));
+    out_list(&rows, color);
+    let act = |label: &str, word: &str, name: &str| page::action(label, format!("/skills {word} {name}"));
+    let shown: Vec<Value> = skills.iter().map(|(s, standing)| {
+        let mut actions: Vec<Value> = s.user_invocable.then(|| page::action("Use", format!("/{}", s.name))).into_iter().collect();
+        if !s.builtin && s.plugin.is_none() {
+            let (confirm, back) = record::can(s);
+            actions.extend(confirm.then(|| act("It is right", "keep", &s.name)));
+            actions.extend(back.then(|| act("As it was before", "back", &s.name)));
+            actions.push(act("Remove", "remove", &s.name));
+        }
+        json!({"name": s.name, "description": s.description, "path": (!s.builtin).then_some(&s.path), "builtin": s.builtin, "arguments": s.arguments, "made": standing, "actions": actions})
+    }).collect();
+    let servers: Vec<Value> = servers.keys().map(|name| json!({"name": name, "made": server(name), "actions": [act("Remove", "remove", name)]})).collect();
+    page::data("skills", json!({"skills": shown, "servers": servers}));
 }
 
 /// What can be done about the plugins a list names.
@@ -1006,7 +1130,7 @@ pub(super) fn format_cost(usd: f64) -> String {
 /// Run a slow command step under a live `● Label… (12s · esc to cancel)`
 /// row that is erased when it ends (never left in scrollback). `None` when
 /// Esc cancelled it.
-async fn with_live_row<T>(label: &str, work: impl std::future::Future<Output = T>) -> Option<T> {
+pub(super) async fn with_live_row<T>(label: &str, work: impl std::future::Future<Output = T>) -> Option<T> {
     while_working(work, Working::new(label, "esc to cancel"), |_| {}).await
 }
 
@@ -1178,7 +1302,9 @@ pub(crate) async fn handle_slash(
     verbose: bool,
 ) -> Result<bool> {
     let raw = line.trim().trim_start_matches('/');
-    let own = |name: &str| agent.runtime.loaded.commands.contains_key(name) || agent.runtime.loaded.skills.contains_key(name);
+    crate::abilities::look_again(&agent.runtime);
+    let now = agent.runtime.now();
+    let own = |name: &str| now.commands.contains_key(name) || now.skills.contains_key(name);
     let (cmd, args) = match raw.split_once(char::is_whitespace) {
         Some((c, rest)) => (command_named(c, own), rest.trim()),
         None => (command_named(raw, own), ""),
@@ -1190,8 +1316,7 @@ pub(crate) async fn handle_slash(
         "plan" | "research" | "spec" => !args.is_empty(),
         "exit" | "clear" | "transcript" => true,
         other => {
-            agent.runtime.loaded.commands.contains_key(other)
-                || agent.runtime.loaded.skills.contains_key(other)
+            own(other)
         }
     };
     if !runs_turn {
@@ -1443,7 +1568,7 @@ pub(crate) async fn handle_slash(
             if args.trim().is_empty() {
                 out_usage("/research <question>", color);
             } else {
-                let prompt = research_command_prompt(agent.runtime.loaded.skills.get("research"), args.trim());
+                let prompt = research_command_prompt(now.skills.get("research"), args.trim());
                 run_command_turn(agent, line, &prompt, verbose, color).await;
             }
         }
@@ -1492,7 +1617,7 @@ pub(crate) async fn handle_slash(
         "goal" | "mission" => mission_command(agent, args, verbose, color).await?,
         "org" => org::org_command(agent, args, color)?,
         "answer" => answer_command(agent, args, verbose, color).await?,
-        "inbox" | "talk" => super::inbox::inbox_command(agent, args, verbose, color).await?,
+        "inbox" => super::inbox::inbox_command(agent, args, verbose, color).await?,
         "quick" => {
             if args.trim().is_empty() {
                 out_usage("/quick <request> · a side request: answered at once, and the work goes on after it", color);
@@ -1504,6 +1629,7 @@ pub(crate) async fn handle_slash(
         "polish" => polish_command(agent, args, color).await?,
         "rules" => rules_command(agent, args, color).await,
         "voice" => voice_command(args, color).await?,
+        "talk" => super::talk_ui::talk_command(args, color).await?,
         "browser" => super::browser_ui::browser_command(args, color).await?,
         "swarm" => swarm_command(agent, args, color).await?,
         "appearance" => look_command(agent, args.trim(), line.trim(), color)?,
@@ -1531,28 +1657,10 @@ pub(crate) async fn handle_slash(
         "context" => status::print_context(agent, color),
         "cost" => status::print_usage(agent, color),
         "memory" => memory_subcommand(agent, line, args, verbose, color).await,
-        "skills" => {
-            if agent.runtime.loaded.skills.is_empty() {
-                out_note("No skills · add .meccha/skills/<name>/SKILL.md or run /evolve", color);
-            } else {
-                out_heading("Skills", color);
-                let mut skills: Vec<_> = agent.runtime.loaded.skills.values().collect();
-                skills.sort_by(|a, b| a.name.cmp(&b.name));
-                let rows: Vec<(String, String, String)> = skills
-                    .iter()
-                    .map(|s| (String::new(), theme::paint_hex(theme::TEXT, &s.name, color), s.description.clone()))
-                    .collect();
-                out_list(&rows, color);
-                let rows = skills.iter().map(|s| {
-                    let actions: Vec<Value> = s.user_invocable.then(|| page::action("Use", format!("/{}", s.name))).into_iter().collect();
-                    json!({"name": s.name, "description": s.description, "path": (!s.builtin).then_some(&s.path), "builtin": s.builtin, "arguments": s.arguments, "actions": actions})
-                });
-                page::data("skills", json!({"skills": rows.collect::<Vec<_>>()}));
-            }
-        }
+        "skills" => skills_page(agent, args, color),
         "agents" => {
             out_heading("Subagent types", color);
-            let mut defs: Vec<_> = agent.runtime.loaded.agents.values().collect();
+            let mut defs: Vec<_> = now.agents.values().collect();
             defs.sort_by(|a, b| b.builtin.cmp(&a.builtin).then(a.name.cmp(&b.name)));
             let rows: Vec<(String, String, String)> = defs
                 .iter()
@@ -1607,6 +1715,30 @@ pub(crate) async fn handle_slash(
             }
         }
         "digest" => supervise::digest_command(args, color),
+        "tidy" => {
+            use crate::daemon::janitor::copies;
+            let projects = crate::sessions::sessions_root();
+            let at = projects.clone();
+            let found = tokio::task::spawn_blocking(move || copies::look(&at)).await?;
+            // They asked for it themselves, so it need not be brought up.
+            copies::say_once(&crate::daemon::state_dir());
+            let open = match found.open {
+                0 => String::new(),
+                1 => " · one open session is left out".to_string(),
+                n => format!(" · {n} open sessions are left out"),
+            };
+            if found.files == 0 {
+                out_note(&format!("There are no old copies to delete{open}"), color);
+                return Ok(false);
+            }
+            let yes = agent.prompter.ask_question(&found.question()).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == copies::YES));
+            if !yes {
+                out_note("The old copies stay · /tidy asks again", color);
+                return Ok(false);
+            }
+            let gone = tokio::task::spawn_blocking(move || copies::free(&projects)).await?;
+            out_ok(&format!("Deleted {} old cop{}, {} freed{open}", gone.files, if gone.files == 1 { "y" } else { "ies" }, gone.size()), color);
+        }
         "transcript" => {
             let records = agent.state.subagents.lock().unwrap().clone();
             let log = agent.session.as_ref().map(|s| s.path.as_path());
@@ -1643,14 +1775,13 @@ pub(crate) async fn handle_slash(
             if !listing {
                 out_note("Working…", color);
             }
+            let change = crate::security::agreed::Change::of_plugins(&crate::config::config_dir());
             match crate::plugins::act(&crate::config::config_dir(), &agent.runtime.cwd.clone(), act, &ask).await {
                 Ok(mut done) => {
+                    change.done(&crate::config::config_dir());
+                    // The model hears of it with the next message.
+                    done.notes.extend(crate::abilities::settle(&agent.runtime).await);
                     crate::plugins::as_opened(&agent.runtime, &mut done);
-                    if !done.added.is_empty() {
-                        let message = crate::provider::Message::from_meccha(crate::plugins::came(&agent.runtime, &done.added));
-                        agent.messages.push(message.clone());
-                        agent.persist_message(&message);
-                    }
                     if done.rows.is_empty() {
                         out_ok(&done.title, color);
                     } else {
@@ -2132,10 +2263,7 @@ pub(crate) async fn handle_slash(
             if args.trim().is_empty() {
                 out_usage("/learn <lesson>", color);
             } else {
-                evolve::record_lesson_in(&agent.runtime.cwd, args, &agent.session_id, &agent.state.memory)?;
-                agent
-                    .system_prompt
-                    .push_str(&format!("\n- Learned lesson: {}\n", args.trim()));
+                memory_entries::remember(agent, args, None)?;
                 out_ok("Remembered · kept for this folder · /memory shows it", color);
             }
         }
@@ -2176,7 +2304,7 @@ pub(crate) async fn handle_slash(
             }
         }
         other => {
-            if let Some(command) = agent.runtime.loaded.commands.get(other).cloned() {
+            if let Some(command) = now.commands.get(other).cloned() {
                 let prompt = crate::skill_text::command(&agent.tool_context(), &command, args).await;
                 run_one_interactive_turn_with(
                     agent,
@@ -2188,7 +2316,7 @@ pub(crate) async fn handle_slash(
                     color,
                 )
                 .await;
-            } else if let Some(skill) = agent.runtime.loaded.skills.get(other).cloned() {
+            } else if let Some(skill) = now.skills.get(other).cloned() {
                 if !skill.user_invocable {
                     out_note(
                         &format!("Skill {} is model-only · ask Meccha to use it", skill.name),
@@ -2355,7 +2483,7 @@ fn remove_permission_entry(agent: &Agent, entry: &PermissionEntry, color: bool) 
 /// in effect. Choosing the mode changes it; choosing a rule offers to
 /// remove it.
 fn permissions_menu(agent: &Agent, color: bool) {
-    let current = agent.permissions.current_mode();
+    let current = agent.permissions.chosen_mode();
     let entries = permission_entries(agent);
     let mut rows: Vec<(String, String)> = vec![(
         format!("Mode: {}", mode_name(current)),
@@ -2413,8 +2541,11 @@ fn permissions_menu(agent: &Agent, color: bool) {
 /// what only the person's own settings may say, everywhere.
 fn allow_rule(agent: &Agent, rule: &str, color: bool) {
     let own = crate::config::config_dir();
+    if let Err(why) = crate::security::daemon_guard::refuse_from_agent("allow a rule") {
+        return out_err(&why, color);
+    }
     let saved = if crate::permissions::persons_rule(rule) {
-        crate::approvals::allow_for_the_person(&own, rule)
+        crate::security::agreed::by_the_person(&own, &[crate::security::agreed::rule(rule)], || crate::approvals::allow_for_the_person(&own, rule))
     } else {
         crate::security::trust::keeping(&own, &agent.runtime.cwd, ".meccha/settings.local.json", || crate::approvals::allow_in_project(&agent.runtime.cwd, rule))
     };
@@ -2429,9 +2560,13 @@ fn allow_rule(agent: &Agent, rule: &str, color: bool) {
 
 /// The page in a live session.
 fn say_permissions(agent: &Agent, entries: &[PermissionEntry], habits: &[crate::approvals::Habit]) {
-    let current = agent.permissions.current_mode();
+    let current = agent.permissions.chosen_mode();
     let modes = modes_here(&agent.permissions);
-    page::heading("Permissions", &format!("Now: {}. {}.", mode_name(current), mode_about(current)));
+    page::heading("Permissions", &if agent.permissions.full_autonomy() {
+        format!("Now: full autonomy, nothing asks. {} comes back when it is switched off, and choosing a mode that asks switches it off.", mode_name(current))
+    } else {
+        format!("Now: {}. {}.", mode_name(current), mode_about(current))
+    });
     page::say("### Modes");
     let word = |mode: PermissionMode| if mode == current { "in use" } else { "" }.to_string();
     page::table(&["Mode", "What it means", ""], &modes.iter().map(|(mode, about)| vec![mode_name(*mode).to_string(), about.to_string(), word(*mode)]).collect::<Vec<_>>());
@@ -2467,7 +2602,7 @@ pub(crate) fn modes_here(permissions: &crate::permissions::PermissionEngine) -> 
 }
 
 fn pick_permission_mode(agent: &Agent, color: bool) {
-    let current = agent.permissions.current_mode();
+    let current = agent.permissions.chosen_mode();
     let modes = modes_here(&agent.permissions);
     let picker_rows: Vec<(String, String)> = modes
         .iter()
@@ -2483,8 +2618,11 @@ fn pick_permission_mode(agent: &Agent, color: bool) {
 
 /// Static listing for terminals without the picker.
 fn print_permissions(agent: &Agent, entries: &[PermissionEntry], color: bool) {
-    let current = agent.permissions.current_mode();
+    let current = agent.permissions.chosen_mode();
     out_heading("Permission mode", color);
+    if agent.permissions.full_autonomy() {
+        out_note("Full autonomy is on: nothing asks. The marked mode comes back when it is switched off", color);
+    }
     let rows: Vec<(String, String, String)> = modes_here(&agent.permissions)
         .iter()
         .map(|(mode, desc)| {

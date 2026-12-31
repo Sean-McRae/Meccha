@@ -8,12 +8,14 @@ pub mod paint;
 pub mod pictures;
 pub mod computer;
 pub mod context_tools;
+pub mod find;
 pub mod fs_tools;
 pub mod generate;
 pub mod listen;
 pub mod monitor;
 pub mod names;
 mod office;
+pub mod order_news;
 pub mod pages;
 pub mod picture;
 pub mod readers;
@@ -334,6 +336,9 @@ pub struct AppState {
     /// Calls refused this turn because nobody could be asked (see
     /// `TurnResult::permission_denials`).
     pub denials: Mutex<Vec<crate::permissions::Denial>>,
+    /// What was done this turn without asking, what is left for the person
+    /// and what the agent settled by itself (`TurnResult::account`).
+    pub account: crate::account::Book,
     pub read_files: Mutex<HashSet<PathBuf>>,
     pub edited_files: Mutex<HashSet<PathBuf>>,
     pub edited_this_turn: Mutex<HashSet<PathBuf>>,
@@ -348,8 +353,12 @@ pub struct AppState {
     pub look_up: Mutex<Option<crate::first_look::Looking>>,
     /// The request it would look things up for.
     pub look_about: Mutex<Option<Arc<crate::first_look::About>>>,
+    /// The answer to words that are not sent yet.
+    pub(crate) thought: Mutex<Option<crate::agent::thinks_ahead::Thought>>,
     /// Installed skills that wait for their part of the work.
     pub skills_due: Mutex<Vec<crate::skill_due::Due>>,
+    /// Whether something should go into the brain.
+    pub brain_due: Mutex<crate::brain::due::Due>,
     /// How the work looked the last time each part of it was looked at.
     pub looks: crate::look::Looks,
     /// What the call that runs now would hand back if it were stopped.
@@ -360,6 +369,8 @@ pub struct AppState {
     pub runs: crate::again::Runs,
     /// Every agent's calls, to tell it when it goes in circles.
     pub calls: crate::again::Calls,
+    /// Why something stood there that a call took out.
+    pub reasons: crate::reason::Reasons,
     /// Shells that wait for the next command.
     pub ready: Mutex<Vec<ready::Ready>>,
     /// Something is to be made: what works on this machine is worth telling.
@@ -370,6 +381,7 @@ pub struct AppState {
     pub silent: Mutex<HashMap<String, u64>>,
     /// The automatic review that runs beside the prompt (attended sessions).
     pub review: crate::agent::side_review::SideReview,
+    pub tidy: crate::memory::tidy::Beside,
     /// What every tool call returned, for confirming evidence (see `evidence`).
     pub observations: Mutex<crate::evidence::ObservationLog>,
     /// Durable-memory bookkeeping: episode ids, command outcomes, taint.
@@ -383,6 +395,8 @@ pub struct AppState {
     pub security: crate::security::SessionSecurity,
     /// What the person wants kept to, for every agent of the session.
     pub rules: crate::rules::Register,
+    /// The web of what this work knows (`crate::brain`).
+    pub brain: crate::brain::facts::Open,
     /// What may be attacked in this session (`crate::scope`).
     pub scope: crate::scope::Scopes,
 }
@@ -393,6 +407,7 @@ impl Default for AppState {
             mission: Mutex::new(None),
             decided_commands: Mutex::new(HashMap::new()),
             denials: Mutex::new(Vec::new()),
+            account: Default::default(),
             todos: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             next_task_id: AtomicU64::new(1),
@@ -410,22 +425,27 @@ impl Default for AppState {
             own: Mutex::new(None),
             look_up: Mutex::new(None),
             look_about: Mutex::new(None),
+            thought: Mutex::new(None),
             skills_due: Mutex::default(),
+            brain_due: Mutex::default(),
             looks: Default::default(),
             so_far: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
             calls: Default::default(),
+            reasons: Default::default(),
             ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
             silent: Mutex::new(HashMap::new()),
             review: Default::default(),
+            tidy: Default::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
             memory: crate::memory::SessionMemory::default(),
             daemon: crate::daemon::AgentHooks::default(),
             org: crate::org::OrgHooks::default(),
             security: crate::security::SessionSecurity::default(),
+            brain: Default::default(),
             rules: Default::default(),
             scope: Default::default(),
         }
@@ -761,6 +781,8 @@ pub struct ToolContext {
     pub steps: Option<Steps>,
     /// The id of the model's call that runs; empty outside one.
     pub call: String,
+    /// The tools of the agent that searches; none where nobody does.
+    pub can: Option<Arc<find::Can>>,
 }
 
 pub type Steps = Arc<Mutex<Option<std::sync::mpsc::Receiver<meccha_desk::hands::Next>>>>;
@@ -1023,6 +1045,7 @@ pub fn save_checkpoints(state: &AppState) {
     }
     if let Some(dir) = index.parent() {
         let _ = fs::create_dir_all(dir);
+        crate::daemon::janitor::copies::hold(dir);
     }
     if let Ok(text) = serde_json::to_vec(&*list) {
         let _ = crate::durable::write_atomic(&index, &text, Some(0o600));
@@ -1033,6 +1056,9 @@ pub fn save_checkpoints(state: &AppState) {
 /// with those an earlier run of it made.
 pub fn open_checkpoints(state: &AppState, session_dir: &std::path::Path) {
     let index = session_dir.join("checkpoints").join("index.json");
+    if index.exists() {
+        crate::daemon::janitor::copies::hold(session_dir);
+    }
     let list: Vec<Checkpoint> = fs::read(&index).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     *state.checkpoints.lock().unwrap() = list;
     *state.checkpoint_index.lock().unwrap() = Some(index);
@@ -1233,11 +1259,17 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     // real values in tools that act, and secrets in the output replaced by
     // stand-ins before anyone sees it.
     let run = crate::security::before_tool(ctx, name, &value);
+    let writing = crate::abilities::before(ctx, name, &run);
+    let taken = crate::reason::before(ctx, name, &run);
     crate::input::hold_if_exiting().await;
     let mut outcome = dispatch_tool(ctx, name, &run).await;
     crate::input::hold_if_exiting().await;
     if name == "Bash" {
         crate::security::rewind::after_bash(ctx);
+        outcome.output.extend(crate::abilities::strangers(ctx));
+    }
+    if let Some(writing) = writing.filter(|_| !outcome.is_error) {
+        outcome.output.push_str(&writing.done(ctx));
     }
     crate::security::after_tool(&mut outcome);
     if !unknown.is_empty() {
@@ -1247,9 +1279,17 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     // (worked out before the call is recorded, so recall never cites it).
     let attached = crate::memory::jit::attachments(ctx, name, &value, &outcome);
     crate::memory::observe_tool(ctx, name, &value, &outcome);
+    let mended = ctx.state.memory.take_mended();
+    if mended {
+        outcome.output.extend(crate::abilities::mended(&ctx.runtime));
+    }
+    if !outcome.is_error {
+        outcome.output.extend(crate::brain::due::after(ctx, name, &value, mended));
+    }
     if let Some(text) = attached {
         outcome.output.push_str(&text);
     }
+    outcome.output.extend(crate::reason::after(ctx, taken.filter(|_| !outcome.is_error)).await);
     outcome
 }
 
@@ -1325,6 +1365,8 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "Board" => crate::org::board_tool(ctx, &value).await,
         "Talk" => crate::talk::tool::talk_tool(ctx, &value).await,
         "Consult" => crate::org::consult::consult_tool(ctx, &value).await,
+        // The plan would wait for a yes.
+        "EnterPlanMode" if ctx.permissions.full_autonomy() => ToolOutcome::ok(format!("{} So no plan waits for a yes: look around as far as you need, decide the plan yourself and carry it out.", crate::account::UNASKED)),
         "EnterPlanMode" => {
             ctx.permissions.enter_plan();
             ToolOutcome::ok(
@@ -1363,7 +1405,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         other if crate::mcp::McpManager::is_mcp_tool(other) => {
             match ctx.runtime.mcp.call_tool(other, &value, &ctx.session_dir.join("tool-output")).await {
                 Ok(outcome) => outcome,
-                Err(err) => ToolOutcome::err(format!("MCP tool error: {err:#}")),
+                Err(err) => ToolOutcome::err(format!("{err:#}")),
             }
         }
         other => ToolOutcome::err(unknown_tool(ctx, other).unwrap_or_else(|| format!("Tool '{other}' cannot run here."))),
@@ -1376,6 +1418,9 @@ pub fn unknown_tool(ctx: &ToolContext, name: &str) -> Option<String> {
     let known = builtin_tools().iter().any(|def| def.name == name)
         || registry::find(name).is_some()
         || (crate::mcp::McpManager::is_mcp_tool(name) && ctx.runtime.mcp.has_tool(name));
+    if !known && crate::mcp::McpManager::is_mcp_tool(name) {
+        return Some(ctx.runtime.mcp.why_not(name));
+    }
     (!known).then(|| {
         format!(
             "Unknown tool '{name}'. Call one of the tools in your tool list by its exact name; MCP tools that are not loaded yet can be found with ToolSearch."
@@ -1464,36 +1509,19 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .max(1) as usize;
     if query.is_empty() {
         if let Some(tool) = input.get("tool").and_then(Value::as_str) {
+            if crate::mcp::McpManager::is_mcp_tool(tool) && !ctx.runtime.mcp.has_tool(tool) {
+                return ToolOutcome::err(ctx.runtime.mcp.why_not(tool));
+            }
+            // What the person starts with a slash: how an agent does it.
+            if let Some(way) = find::way(tool) {
+                return ToolOutcome::ok(way);
+            }
             return ToolOutcome::err(format!("'{tool}' is not a tool you can use. Search with 'query' to see what there is."));
         }
         return ToolOutcome::err("ToolSearch requires a non-empty 'query' (or 'tool' and 'input' to call a loaded tool).");
     }
-    let mut found = registry::search(registry::catalog(ctx), &query, usize::MAX);
-    let further: Vec<String> = found.split_off(found.len().min(max_results)).into_iter().map(|def| def.name).collect();
-    if found.is_empty() {
-        let (of_servers, own): (Vec<String>, Vec<String>) = registry::catalog(ctx).into_iter().map(|def| def.name).partition(|name| name.starts_with("mcp__"));
-        let servers = if of_servers.is_empty() { String::new() } else { format!(", and {} of MCP servers", of_servers.len()) };
-        return ToolOutcome::ok(format!("No tools matched '{query}'. There are: {}{servers}. Load one with select:Name; for what none of them does, use a program with Bash.", own.join(", ")));
-    }
-    let mut loaded = ctx.state.loaded_tools.lock().unwrap();
-    let mut out = String::new();
-    let names: Vec<String> = found.iter().map(|def| def.name.clone()).collect();
-    for def in found {
-        loaded.insert(def.name.clone());
-        out.push_str(&format!(
-            "## {}\n{}\nInput schema:\n{}\n\n",
-            def.name,
-            def.description,
-            serde_json::to_string_pretty(&def.input_schema).unwrap_or_default()
-        ));
-    }
-    if !further.is_empty() && !query.starts_with("select:") {
-        out.push_str(&format!("Matched as well, less closely, and not loaded: {}", further.join(", ")));
-    }
-    ToolOutcome::ok(format!(
-        "Loaded {}.\nCall one that is not in your tool list as ToolSearch {{\"tool\": NAME, \"input\": {{…}}}}.\n\n{out}",
-        names.join(", ")
-    ))
+    let named = query.strip_prefix("select:").and_then(|names| find::named(ctx, names));
+    ToolOutcome::ok(named.unwrap_or_else(|| find::look(ctx, query.trim_start_matches("select:"), max_results)))
 }
 
 /// `Known tasks: T1, T2.`, for a not-found error.
@@ -1610,6 +1638,7 @@ pub fn capture_state(ctx: &ToolContext) -> SessionState {
 }
 
 pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
+    crate::brain::facts::keep(ctx);
     capture_state(ctx).save(&ctx.session_dir)
 }
 
@@ -1620,7 +1649,7 @@ pub(crate) fn keep_facts(ctx: &ToolContext, input: &Value) -> usize {
         let outside = |path: &Path| !ctx.permissions.within_workspace(path);
         let cache_root = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
         let pages = |url: &str, quote: &str| crate::research::citations::quote_status(&ctx.session_id, url, quote, &cache_root);
-        let grounding = harness::Grounding { log: &log, harness_runs: &[], cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages };
+        let grounding = harness::Grounding { log: &log, harness_runs: &[], cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages, taken: crate::brain::facts::taken(ctx) };
         harness::keep_facts(&mut ctx.state.mission.lock().unwrap(), input, &grounding)
     };
     if kept > 0 {
@@ -1693,7 +1722,7 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let pages = |url: &str, quote: &str| {
             crate::research::citations::quote_status(&ctx.session_id, url, quote, &cache_root)
         };
-        let grounding = harness::Grounding { log: &log, harness_runs: &runs, cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages };
+        let grounding = harness::Grounding { log: &log, harness_runs: &runs, cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages, taken: crate::brain::facts::taken(ctx) };
         let mut mission = ctx.state.mission.lock().unwrap();
         let met = |m: &Option<harness::Mission>| -> Vec<String> { m.iter().flat_map(|m| &m.criteria).filter(|c| c.is_met()).map(|c| c.text.clone()).collect() };
         let met_before = met(&mission);
@@ -1764,6 +1793,9 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     match result {
         Ok(mut report) => {
+            for line in crate::brain::facts::keep(ctx) {
+                report.push_str(&format!("\n{line}"));
+            }
             let mut saved = persist_state(ctx);
             if saved.is_ok() && !sends.is_empty() {
                 report.push_str(&format!("\n{}", ask::may_send(ctx, &sends).await));
@@ -1947,18 +1979,16 @@ async fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let name = name.trim().trim_start_matches('/');
     let args = input.get("args").and_then(|v| v.as_str()).unwrap_or("");
-    let loaded = &ctx.runtime.loaded;
+    let now = ctx.runtime.now();
     let hit = crate::skill_names::find(&ctx.runtime, name);
     if !matches!(&hit, Hit::Skill(s) if s.name == name) {
         // A plugin's own name shows what it brings; its commands open as skills do.
-        if let Some(command) = loaded.commands.get(name).filter(|c| c.plugin.is_some()) {
+        if let Some(command) = now.commands.get(name).filter(|c| c.plugin.is_some()) {
             return ToolOutcome::ok(crate::skill_text::command(ctx, command, args).await);
         }
-        let contents = loaded.plugins.iter().find(|p| p.name == name && p.pack.root.is_dir()).and_then(|_| crate::context::plugin_contents(loaded, name));
-        if let Some(mut text) = contents.or_else(|| crate::skill_names::contents(&ctx.runtime, name)) {
-            if let Some(pack) = crate::skill_names::packs(&ctx.runtime).iter().rev().find(|p| p.name == name) {
-                text.extend(crate::plugins::lacks(&ctx.config_dir, pack).await.into_iter().map(|l| format!("\n{l}")));
-            }
+        if let Some(plugin) = now.plugins.iter().rev().find(|p| p.name == name && p.pack.root.is_dir()) {
+            let mut text = crate::context::plugin_contents(&now, plugin);
+            text.extend(crate::plugins::lacks(&ctx.config_dir, &plugin.pack).await.into_iter().map(|l| format!("\n{l}")));
             return ToolOutcome::ok(text);
         }
     }
@@ -1968,6 +1998,10 @@ async fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Hit::None => return ToolOutcome::err(crate::skill_names::unknown(&ctx.runtime, name)),
     };
     let mut out = crate::skill_text::skill(ctx, &skill, args).await;
+    if let Some(caution) = crate::skill_record::caution(ctx, &skill) {
+        out.insert_str(0, &caution);
+    }
+    crate::abilities::opened(&ctx.runtime, &skill);
     // The skill a plugin is named after stands for all of it.
     let others: Vec<String> = crate::skill_names::of(&ctx.runtime, &skill.name).into_iter().map(|s| s.name).filter(|n| *n != skill.name).collect();
     if !others.is_empty() {
@@ -2209,7 +2243,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "TodoWrite",
-            "Replace the session todo list. Use for planning and progress tracking; keep exactly one item in_progress when working. Each item has content, status (pending|in_progress|completed), and activeForm.",
+            "Replace the session todo list. Keep exactly one item in_progress when working. Meccha looks up each item's search before the step begins.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2220,9 +2254,10 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "properties": {
                                 "content": {"type": "string"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
-                                "activeForm": {"type": "string"}
+                                "activeForm": {"type": "string"},
+                                "search": {"type": "string", "description": "Search words: how the best do this, what goes wrong; \"\" if it makes nothing"}
                             },
-                            "required": ["content", "status", "activeForm"]
+                            "required": ["content", "status", "activeForm", "search"]
                         }
                     }
                 },
@@ -2445,11 +2480,11 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "ToolSearch",
-            "Find and load deferred tools (MCP tools, and the built-in ones listed below). Use when you need a capability not in your list. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas. Call a loaded tool that is not in your list by passing `tool` and `input` here.",
+            "Find what is not in your list: more tools, and all else Meccha can do. Tools: of MCP servers, and those below. The rest: a schedule, work with the window closed, undo, sessions, settings, how it works. Say in plain words what you want to do; `select:Name1,Name2` gives exact names. The best match comes whole. Call a tool that is not in your list by passing `tool` and `input` here.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Keywords, or select:Name1,Name2."},
+                    "query": {"type": "string", "description": "What you want to do, or select:Name1,Name2."},
                     "max_results": {"type": "integer", "minimum": 1, "description": "Default 5."},
                     "tool": {"type": "string", "description": "Call this loaded tool."},
                     "input": {"type": "object", "description": "Its input."}
@@ -2592,6 +2627,7 @@ pub(crate) mod tests {
             long_goes_on: false,
             steps: None,
             call: String::new(),
+            can: None,
         }
     }
 
@@ -2632,6 +2668,7 @@ pub(crate) mod tests {
             warnings: vec![],
             gone: vec![],
             restricted: vec![],
+            found: Default::default(),
         };
         let permissions = Arc::new(PermissionEngine::new(
             cwd.to_path_buf(),
@@ -2654,6 +2691,7 @@ pub(crate) mod tests {
             cwd: cwd.to_path_buf(),
             config_dir: cwd.join(".meccha-test"),
             loaded,
+            abilities: Default::default(),
             system_prompt: "test".to_string(),
             permissions: permissions.clone(),
             hooks: Arc::new(HookEngine::default()),
@@ -2802,12 +2840,10 @@ pub(crate) mod tests {
     async fn tool_search_names_what_it_did_not_load() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
-        let one = execute_tool(&ctx, "ToolSearch", &json!({"query": "file", "max_results": 1})).await;
-        let rest = one.output.split("not loaded: ").nth(1).unwrap_or_else(|| panic!("{}", one.output));
-        assert!(rest.split(", ").count() > 5, "{rest}");
-        assert_eq!(ctx.state.loaded_tools.lock().unwrap().len(), 1);
-        let all = execute_tool(&ctx, "ToolSearch", &json!({"query": "file", "max_results": 100})).await;
-        assert!(!all.output.contains("not loaded: ") && ctx.state.loaded_tools.lock().unwrap().len() > 20, "{}", all.output.len());
+        let some = execute_tool(&ctx, "ToolSearch", &json!({"query": "jupyter notebook", "max_results": 3})).await.output;
+        assert!(some.starts_with("## NotebookEdit") && some.contains("Also near it:\n- "), "{some}");
+        assert_eq!(some.lines().filter(|l| l.starts_with("- ")).count(), 2, "{some}");
+        assert_eq!(ctx.state.loaded_tools.lock().unwrap().len(), 1, "only what came whole counts as loaded");
     }
 
     #[tokio::test]

@@ -65,6 +65,9 @@ pub const BESIDE: &[(&str, &str, &str)] = &[
     ("Browser", "duration", "seconds"),
     ("Browser", "time", "seconds"),
     ("Browser", "raw", ""),
+    ("Browser", "state", ""),
+    ("Browser", "sudden", ""),
+    ("Browser", "again", ""),
     ("Browser", "clock", ""),
     ("Browser", "engine", ""),
     ("Browser", "look", ""),
@@ -100,10 +103,12 @@ pub const BESIDE: &[(&str, &str, &str)] = &[
     ("Computer", "screen", ""),
     ("Computer", "state", ""),
     ("Computer", "sudden", ""),
+    ("Computer", "again", ""),
     // Meccha's own marks.
     ("Computer", "opened", ""),
     ("Computer", "heard", ""),
     ("Computer", "people", ""),
+    ("Computer", "waited", ""),
 ];
 
 /// The schema's name for a second name of `tool`.

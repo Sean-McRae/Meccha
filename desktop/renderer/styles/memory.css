@@ -1,0 +1,646 @@
+/* The view "Memory": a slim side, the picture or the list, a card. */
+
+#memory-view {
+  position: absolute;
+  inset: 0;
+  z-index: calc(var(--z-panel) + 1);
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+
+  /* One colour for each kind; what they mean stands in the legend. */
+  --mem-hull: #0b6f64;
+  --mem-goal: #33403f;
+  --mem-you: #0c8b7d;
+  --mem-note: #3a72b8;
+  --mem-fact: #7560b8;
+  --mem-decision: #a8700c;
+  --mem-question: #ad4688;
+  --mem-dead: #bd4a3d;
+  --mem-way: #4c8538;
+  --mem-place: #7f8887;
+  --mem-gone: #858d8c;
+  --mem-line: rgba(40, 52, 52, 0.34);
+}
+
+:root[data-theme='dark'] #memory-view {
+  --mem-hull: #63d2c3;
+  --mem-goal: #e6eeed;
+  --mem-you: #45bfae;
+  --mem-note: #6fa6e4;
+  --mem-fact: #a592ea;
+  --mem-decision: #d8a34b;
+  --mem-question: #de88bd;
+  --mem-dead: #e07f70;
+  --mem-way: #86bd76;
+  --mem-place: #87908f;
+  --mem-gone: #6d7574;
+  --mem-line: rgba(196, 214, 212, 0.3);
+}
+
+.mem-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--topbar);
+  flex: none;
+  padding: 0 calc(var(--caption) + 8px) 0 16px;
+}
+
+:root[data-platform='darwin'][data-sidebar='collapsed']:not([data-fullscreen]) .mem-top {
+  padding-left: 86px;
+}
+
+.mem-top h2 {
+  margin-right: 6px;
+  font-size: var(--fs-body);
+  font-weight: 600;
+}
+
+.mem-gap {
+  flex: 1;
+}
+
+.mem-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+/* ── The side ─────────────────────────────────────────────────────────── */
+
+.mem-side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  width: 212px;
+  flex: none;
+  padding: 6px 4px 14px 16px;
+  overflow-y: auto;
+}
+
+.mem-search {
+  position: relative;
+}
+
+.mem-search > svg {
+  position: absolute;
+  top: 9px;
+  left: 10px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+
+.mem-search > .field {
+  padding-left: 31px;
+}
+
+.mem-which,
+.mem-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.mem-filters {
+  margin-left: -8px;
+}
+
+.mem-side .chip.on {
+  background: var(--selected);
+  color: var(--text);
+}
+
+.mem-legend {
+  display: flex;
+  flex-direction: column;
+  margin: 0 -2px 0 -8px;
+}
+
+.mem-key {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 27px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-small);
+  text-align: left;
+}
+
+.mem-key:hover {
+  background: var(--hover);
+}
+
+.mem-key > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+}
+
+.mem-key[aria-pressed='false'] {
+  color: var(--text-3);
+}
+
+.mem-key[aria-pressed='false'] > span:nth-child(2) {
+  text-decoration: line-through;
+}
+
+.mem-key[aria-pressed='false'] > .mem-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--dot);
+}
+
+.mem-n,
+.mem-count,
+.mem-quiet {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.mem-count {
+  margin-top: auto;
+}
+
+/* The cut stone of the picture, small. */
+.mem-dot {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  background: var(--dot);
+  clip-path: polygon(25% 3%, 75% 3%, 100% 50%, 75% 97%, 25% 97%, 0 50%);
+}
+
+.mem-dot.gone {
+  border-radius: 50%;
+  clip-path: none;
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--dot);
+}
+
+/* ── The picture ──────────────────────────────────────────────────────── */
+
+.mem-main {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.mem-stage {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  touch-action: none;
+}
+
+.mem-stage:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -3px;
+  border-radius: var(--r-md);
+}
+
+.mem-canvas,
+.mem-names {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.mem-names {
+  pointer-events: none;
+}
+
+.mem-bottom {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--raised);
+  box-shadow: var(--shadow-2);
+  transform: translateX(-50%);
+}
+
+.mem-grows {
+  position: absolute;
+  bottom: 74px;
+  left: 50%;
+  width: min(430px, calc(100% - 48px));
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  line-height: 1.5;
+  text-align: center;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.mem-how {
+  margin: 6px 8px 0;
+  line-height: 1.45;
+}
+
+.mem-tools {
+  display: flex;
+}
+
+.mem-bottom > .segmented {
+  flex-wrap: nowrap;
+}
+
+.mem-pick {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 32px);
+  padding: 5px 6px 5px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--overlay);
+  box-shadow: var(--shadow-2);
+  font-size: var(--fs-ui);
+  transform: translateX(-50%);
+}
+
+.mem-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 24px;
+  color: var(--text-2);
+  text-align: center;
+  background: var(--bg);
+}
+
+.mem-empty > p {
+  max-width: 440px;
+  line-height: 1.55;
+}
+
+.mem-empty > h3 {
+  color: var(--text);
+  font-size: var(--fs-heading);
+  font-weight: 600;
+}
+
+.mem-tries {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin: 4px 0 6px;
+}
+
+.bare :is(.mem-search, .mem-legend, .mem-filters, .mem-count),
+[data-shape='graph'] .mem-list,
+[data-shape='list'] :is(.mem-stage, .mem-bottom, .mem-grows),
+.mem-main:has(.mem-empty:not(.hidden)) .mem-bottom {
+  display: none;
+}
+
+/* ── The list ─────────────────────────────────────────────────────────── */
+
+.mem-list {
+  position: absolute;
+  inset: 0;
+  padding: 2px 16px 24px;
+  overflow-y: auto;
+}
+
+.mem-many {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  font-size: var(--fs-small);
+}
+
+.mem-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 8px;
+  border-radius: var(--r-sm);
+  content-visibility: auto;
+  contain-intrinsic-height: 34px;
+}
+
+.mem-row:hover {
+  background: var(--hover);
+}
+
+.mem-row.chosen {
+  background: var(--selected);
+}
+
+.mem-row-go {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px 0 6px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-ui);
+  text-align: left;
+}
+
+.mem-row-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mem-row.gone .mem-row-text {
+  color: var(--text-3);
+  text-decoration: line-through;
+}
+
+.mem-row-warn {
+  display: inline-flex;
+  color: var(--warn);
+}
+
+.mem-row-kind,
+.mem-row-reach,
+.mem-row-when {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mem-row-kind {
+  width: 128px;
+}
+
+.mem-row-reach {
+  width: 88px;
+}
+
+.mem-row-when {
+  width: 64px;
+  text-align: right;
+}
+
+/* ── The card ─────────────────────────────────────────────────────────── */
+
+.mem-card {
+  width: 332px;
+  flex: none;
+  overflow-y: auto;
+  border-left: 1px solid var(--line);
+}
+
+.mem-card > header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 10px 8px 18px;
+  background: var(--bg);
+}
+
+.mem-card h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: 500;
+  outline: none;
+}
+
+.mem-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+  padding: 0 18px 24px;
+}
+
+.mem-whole {
+  font-size: var(--fs-body);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.mem-why {
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  line-height: 1.5;
+}
+
+.mem-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mem-acts:empty {
+  display: none;
+}
+
+.mem-facts {
+  display: grid;
+  grid-template-columns: 74px minmax(0, 1fr);
+  gap: 6px 8px;
+  margin: 0;
+  font-size: var(--fs-small);
+}
+
+.mem-facts dt {
+  color: var(--text-3);
+}
+
+.mem-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.mem-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-size: inherit;
+  text-align: left;
+}
+
+.mem-link:hover {
+  text-decoration: underline;
+}
+
+.mem-before {
+  font-size: var(--fs-small);
+}
+
+.mem-before > summary {
+  color: var(--text-2);
+}
+
+.mem-before > p {
+  margin-top: 6px;
+}
+
+.mem-rels > h4 {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: 500;
+}
+
+.mem-rels > .mem-quiet {
+  margin-bottom: 4px;
+}
+
+.mem-rel {
+  display: flex;
+  align-items: center;
+  margin: 0 -8px;
+}
+
+.mem-rel-go {
+  display: flex;
+  align-items: baseline;
+  gap: 9px;
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-ui);
+  line-height: 1.4;
+  text-align: left;
+}
+
+.mem-rel-go > .mem-dot {
+  width: 9px;
+  height: 9px;
+}
+
+.mem-rel-go:hover {
+  background: var(--hover);
+}
+
+.mem-fresh-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.mem-fresh {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+
+.mem-fresh-text {
+  color: var(--text);
+  line-height: 1.45;
+}
+
+.mem-fresh-part {
+  margin-top: 4px;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.mem-fresh > .mem-acts {
+  margin-top: 8px;
+}
+
+.mem-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 6px 0 4px;
+}
+
+.mem-reach {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mem-offer {
+  display: flex;
+  gap: 9px;
+  padding: 5px 0;
+}
+
+/* The place in a chat where something was learned, for a moment. */
+.mem-place {
+  border-radius: var(--r-md);
+  outline: 2px solid var(--accent);
+  outline-offset: 6px;
+}
+
+/* ── Narrow ───────────────────────────────────────────────────────────── */
+
+@media (max-width: 1099px) {
+  .mem-card {
+    position: absolute;
+    inset: var(--topbar) 0 0 auto;
+    z-index: 2;
+    background: var(--bg);
+    box-shadow: var(--shadow-3);
+  }
+
+  /* A list to go through takes the picture's place. */
+  .mem-card.glance {
+    left: 212px;
+    width: auto;
+    box-shadow: none;
+  }
+
+  .mem-row-reach {
+    display: none;
+  }
+}
+
+@media (max-width: 819px) {
+  .mem-side {
+    width: 172px;
+  }
+
+  .mem-card.glance {
+    left: 172px;
+  }
+
+  .mem-row-kind {
+    display: none;
+  }
+}

@@ -4,12 +4,13 @@
 // again, and of one far off the screen the message is read, not the page. Closed steps are not matches, because nobody can see them there: the
 // bar says that they hold the words too, and opens them when asked.
 import { prefs } from '../state.js';
-import { on } from '../bus.js';
+import { on, emit } from '../bus.js';
 import { action } from '../actions.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { focusComposer } from '../composer.js';
-import { page, segments } from './transcript.js';
+import { looking } from '../look.js';
+import { page, segments, SUMMED_UP, thoughts } from './transcript.js';
 import { changesOf, describeStep, numberedLines, plural, shellResult, summarize } from './tools.js';
 import { parse } from './markdown.js';
 
@@ -150,13 +151,15 @@ function readNodes(nodes, out) {
  * the other: { say } as it is, { read } as Markdown, { say, blocks } a line of
  * closed steps.
  */
-function piecesOf(msg, { root = '', thinking = true } = {}) {
+function piecesOf(msg, { root = '', thinking = true, open = false } = {}) {
   const said = ({ text, attachments, clearer }) => [...(attachments || []).map((file) => file.name || String(file.path || '').split(/[\\/]/).pop()), text, clearer && `Also sent in clearer words: ${clearer}`].filter(Boolean).map((say) => ({ say }));
   if (msg.role === 'user') return said(msg);
   const out = msg.why ? [{ say: msg.why }] : [];
-  for (const part of segments(msg.blocks, { thinking })) {
+  for (const part of segments(msg.blocks, { thinking, open })) {
     if (part.type === 'said') out.push(...said(part.block));
     else if (part.type === 'text') out.push({ read: part.block.text });
+    else if (part.type === 'thought') out.push({ say: part.block.text.trim() });
+    else if (part.type === 'summary') out.push({ say: SUMMED_UP });
     else {
       const { lead, target, where } = summarize(part.blocks, root, { count: false });
       out.push({ say: [lead, target, where].filter(Boolean).join(' '), blocks: part.blocks });
@@ -233,12 +236,12 @@ function shutSteps(view) {
   if (view.msg.role !== 'assistant') return [];
   const out = [];
   const body = view.el.querySelector('.reply-body');
-  segments(view.msg.blocks, { thinking: prefs().showThinking }).forEach((part, i) => {
+  segments(view.msg.blocks, thoughts()).forEach((part, i) => {
     const work = body && body.children[i];
-    const line = part.type === 'work' && work && work.querySelector(':scope > .work-line');
+    const line = part.type === 'work' && work && work.querySelector(':scope > .work-head > .work-line');
     if (!line) return;
     const open = line.getAttribute('aria-expanded') === 'true';
-    const steps = open ? work.querySelectorAll(':scope > .work-body > .work-steps > .work-step > .work-step-main') : [];
+    const steps = open ? work.querySelectorAll(':scope > .work-body > .work-steps > .work-step > .work-step-head > .work-step-main') : [];
     if (open && !steps.length) return; // a single step, and it is open
     part.blocks.forEach((block, n) => {
       const head = open ? steps[n] : line;
@@ -282,7 +285,7 @@ function lookAt(view) {
 function tell(msg, whole = false) {
   let it = told.get(msg);
   if (!it) {
-    const pieces = piecesOf(msg, { root: (chat || {}).workspace || '', thinking: prefs().showThinking });
+    const pieces = piecesOf(msg, { root: (chat || {}).workspace || '', ...thoughts() });
     it = { raw: pieces.map(({ say, read }) => (read === undefined ? say : read)).join('\n').replace(MARKS, ''), text: null, pieces, shut: pieces.flatMap(({ say, blocks }) => (blocks || []).map((block) => ({ block, seen: say }))) };
     told.set(msg, it);
   }
@@ -526,7 +529,8 @@ function openClosed() {
   for (const { work, line, n } of steps) {
     if (line.getAttribute('aria-expanded') !== 'true') line.click();
     const row = work.querySelectorAll(':scope > .work-body > .work-steps > .work-step')[n];
-    if (row && row.firstElementChild.getAttribute('aria-expanded') !== 'true') row.firstElementChild.click();
+    const head = row && row.querySelector(':scope > .work-step-head > .work-step-main');
+    if (head && head.getAttribute('aria-expanded') !== 'true') head.click();
     const detail = row ? row.lastElementChild : work.querySelector(':scope > .work-body');
     // Long output shows its first lines only: the words may be in the rest.
     if (readText(detail).text.search(words) < 0) for (const button of detail.querySelectorAll('.unfold, .diff-fold')) button.click();
@@ -675,8 +679,8 @@ export function installFind() {
     group: 'Chat',
     icon: 'search',
     keys: 'mod+f',
-    when: () => !!page.chat() && page.chat().messages.length > 0,
-    run: open,
+    when: () => !!page.chat() && (page.chat().messages.length > 0 || !!(looking() || {}).out),
+    run: () => ((looking() || {}).out ? emit('look', 'find') : open()),
   });
-  on('chat', () => bar && page.chat() !== chat && close(false));
+  for (const name of ['chat', 'look']) on(name, () => bar && (page.chat() !== chat || (looking() || {}).out) && close(false));
 }

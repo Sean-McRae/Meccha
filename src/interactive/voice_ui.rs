@@ -14,8 +14,8 @@ pub(crate) fn refresh_vocabulary(agent: &Agent, files: &[String]) {
     const MESSAGES: usize = 40;
     let mut names: Vec<String> = Vec::new();
     names.extend(git_branch(&agent.runtime.cwd));
-    names.extend(agent.runtime.agents.keys().cloned());
-    names.extend(agent.runtime.loaded.skills.keys().cloned());
+    names.extend(agent.runtime.kinds().into_keys());
+    names.extend(agent.runtime.now().skills.keys().cloned());
     names.extend(all_slash_entries(agent).iter().map(|entry| entry.command_plain().to_string()));
     dictate::vocabulary::refresh(dictate::vocabulary::Sources {
         cwd: agent.runtime.cwd.clone(),
@@ -62,6 +62,29 @@ pub(crate) async fn voice_command(args: &str, color: bool) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The speech model is there: it was, or it is fetched after a question.
+/// What keeps it away is said.
+pub(crate) async fn fetched(color: bool) -> bool {
+    match dictate::engine().readiness() {
+        Readiness::Ready => return true,
+        Readiness::Unavailable(error) => {
+            out_err_hint(&error.message, &error.fix, color);
+            return false;
+        }
+        Readiness::NeedsModel(offer) => {
+            if !offered(&offer, color) {
+                out_note("Nothing was downloaded", color);
+                return false;
+            }
+        }
+    }
+    let got = download(color).await;
+    if got {
+        dictate::downloaded();
+    }
+    got
 }
 
 async fn start(color: bool) -> Result<()> {

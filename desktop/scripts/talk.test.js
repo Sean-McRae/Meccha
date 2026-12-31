@@ -1,0 +1,132 @@
+'use strict';
+
+// Voice mode in the window: what the session tells of it, without a session.
+
+const { test, beforeEach } = require('node:test');
+const assert = require('node:assert');
+
+const listeners = {};
+const calls = [];
+let answer = {};
+const hear = (name) => (cb) => { listeners[name] = cb; };
+globalThis.document = { addEventListener() {}, documentElement: { dataset: {} } };
+globalThis.window = {
+  addEventListener() {},
+  meccha: {
+    initial: { platform: 'linux', prefs: {} },
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveTalk', 'liveUnqueue', 'liveClose'].map((name) => [name, async (p) => { calls.push([name, p]); return { ok: true, run: 1, full: true, ...answer }; }])),
+    onLiveEvent: hear('event'),
+    onLiveStderr: hear('stderr'),
+    onLiveClosed: hear('closed'),
+    sessionsList: async () => ({ ok: true, sessions: [] }),
+    storeSave: async () => ({ ok: true, missing: [] }),
+    voiceStatus: async () => ({ ready: true, state: 'ready' }),
+    notify: async () => {},
+  },
+};
+
+const parts = (async () => {
+  const store = await import('../renderer/js/state.js');
+  const engine = await import('../renderer/js/chat/engine.js');
+  const bus = await import('../renderer/js/bus.js');
+  const mode = await import('../renderer/js/talk.js');
+  engine.installEngine();
+  mode.installTalkEvents();
+  return { store, engine, bus, ...mode };
+})();
+
+const tells = (chat, ...events) => listeners.event({ chat: chat.id, run: 1, events });
+const orders = () => calls.filter(([n]) => n === 'liveTalk').map(([, p]) => p.do);
+
+/** A chat that talks. */
+async function talking() {
+  const m = await parts;
+  assert.strictEqual(await m.startTalk(), null);
+  const chat = m.talkChat();
+  return { ...m, chat, say: (event) => tells(chat, { type: 'talk', id: m.talk.id, event }) };
+}
+
+beforeEach(async () => {
+  const { store, talk } = await parts;
+  if (talk.on) listeners.closed({ chat: talk.chatId, run: 1, why: 'crash', code: 1, signal: null, error: null });
+  assert.strictEqual(talk.on, false, 'it is over when its program is gone');
+  answer = {};
+  Object.assign(store.state, store.migrate({ workspaces: [{ path: '/a', name: 'a' }] }));
+  calls.length = 0;
+});
+
+test('it is the session of the chat that listens and speaks, with the mode and the rights of that chat', async () => {
+  const { chat, talk, startTalk } = await talking();
+  const [[name, p]] = calls.filter(([n]) => n === 'liveTalk');
+  assert.deepStrictEqual([name, p.chat, p.cwd, p.do, p.hands, p.talk], ['liveTalk', chat.id, '/a', 'start', 'free', talk.id]);
+  assert.ok('mode' in p && 'model' in p);
+  await startTalk();
+  assert.deepStrictEqual(orders(), ['start'], 'a second one brings back the first');
+});
+
+test('what was said stands in the chat like a written message, once', async () => {
+  const { chat, say, engine, talk } = await talking();
+  say({ type: 'said', message: 'said-1', text: 'Mend the date' });
+  assert.deepStrictEqual(engine.queued(chat.id).map((q) => [q.id, q.text, q.sent]), [['said-1', 'Mend the date', true]]);
+  tells(chat, { type: 'turn', id: 'said-1' });
+  assert.deepStrictEqual(engine.queued(chat.id), []);
+  assert.strictEqual(chat.messages.filter((m) => m.role === 'user' && m.text === 'Mend the date').length, 1);
+  assert.strictEqual(talk.theirs, 'Mend the date');
+  assert.strictEqual(calls.filter(([n]) => n === 'liveSend').length, 0, 'the session has it already');
+});
+
+test('its states, words and questions are known, another talk is not listened to', async () => {
+  const { chat, say, talk } = await talking();
+  say({ type: 'state', state: 'speaking' });
+  say({ type: 'speaks', n: 1, text: 'Done.' });
+  assert.deepStrictEqual([talk.state, talk.own, talk.speaks], ['speaking', 'Done.', true]);
+  say({ type: 'state', state: 'listening' });
+  assert.strictEqual(talk.speaks, false);
+  say({ type: 'question', ask: 'q', say: 'Which one?', aloud: true });
+  assert.deepStrictEqual(talk.question, { ask: 'q', say: 'Which one?', aloud: true });
+  tells(chat, { type: 'talk', id: 'another', event: { type: 'ended' } });
+  assert.strictEqual(talk.on, true);
+  say({ type: 'ended' });
+  assert.deepStrictEqual([talk.on, talk.question], [false, null]);
+});
+
+test('while it speaks or the computer plays, the view says that nothing is heard', async () => {
+  const { say, talk } = await talking();
+  say({ type: 'deaf', why: 'speaks', message: 'I listen again when I have finished.' });
+  assert.deepStrictEqual([talk.deaf, talk.deafSays], ['speaks', 'I listen again when I have finished.']);
+  say({ type: 'deaf', why: null, message: 'Your last words were lost, please say them again.' });
+  assert.deepStrictEqual([talk.deaf, talk.deafSays], ['', 'Your last words were lost, please say them again.']);
+  say({ type: 'text', text: 'Again' });
+  assert.strictEqual(talk.deafSays, '');
+});
+
+test('when it breaks off, what was heard and not sent is given back', async () => {
+  const { say, talk, bus } = await talking();
+  const told = [];
+  bus.on('talk-failed', (t) => told.push(t));
+  say({ type: 'error', kind: 'microphone_gone', message: 'The microphone was unplugged', fix: 'Plug it in', text: ' and the ' });
+  assert.deepStrictEqual(told, [{ message: 'The microphone was unplugged. Plug it in', lost: 'and the' }]);
+  assert.strictEqual(talk.on, false);
+});
+
+test('a session that cannot be started ends it with the reason', async () => {
+  const { startTalk, talk } = await parts;
+  answer = { ok: false, error: 'No model is set.' };
+  assert.match(await startTalk(), /No model/);
+  assert.strictEqual(talk.on, false);
+});
+
+test('held to talk: one press and one release, and nothing where it listens all the time', async () => {
+  const { store, holdTalk, talk, startTalk } = await parts;
+  store.state.prefs.talkHands = 'key';
+  await startTalk();
+  assert.strictEqual(calls.find(([n]) => n === 'liveTalk')[1].hands, 'key');
+  for (const down of [true, true, false, false]) holdTalk(down);
+  assert.deepStrictEqual(orders(), ['start', 'press', 'release']);
+  store.state.prefs.talkHands = 'free';
+  listeners.closed({ chat: talk.chatId, run: 1, why: 'crash', code: 1, signal: null, error: null });
+  calls.length = 0;
+  await startTalk();
+  holdTalk(true);
+  assert.deepStrictEqual(orders(), ['start']);
+});

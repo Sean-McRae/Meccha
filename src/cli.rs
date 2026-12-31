@@ -51,8 +51,8 @@ const H_CONTEXT: &str = "Context";
 #[command(
     name = "meccha",
     version,
-    about = "Meccha — a local-first terminal coding agent",
-    long_about = "Meccha — a local-first terminal coding agent\n\nStreaming tools, isolated subagents, hooks, MCP, skills, sessions, and provider-agnostic model access. Run with no arguments for an interactive session.",
+    about = "Meccha — an agent that works on your computer, with the model you choose",
+    long_about = "Meccha — an agent that works on your computer, with the model you choose\n\nStreaming tools, isolated subagents, hooks, MCP, skills, sessions, and provider-agnostic model access. Run with no arguments for an interactive session.",
     override_usage = "meccha [OPTIONS] [PROMPT]...\n       meccha <COMMAND> [OPTIONS]",
     disable_help_subcommand = true,
     max_term_width = 100
@@ -151,6 +151,11 @@ pub struct Cli {
     /// Skip every permission check (trusted sandboxes only)
     #[arg(global = true, long = "dangerously-skip-permissions", help_heading = H_PERMISSIONS)]
     pub dangerously_skip_permissions: bool,
+
+    /// ask, or full: this run asks nothing, whatever it needs: files, commands,
+    /// programs, the browser; sending, deleting and buying included
+    #[arg(global = true, long = "autonomy", value_name = "WHAT", value_parser = ["ask", "full"], help_heading = H_PERMISSIONS)]
+    pub autonomy: Option<String>,
 
     /// Trust this folder's settings, hooks, MCP servers and agents (remembered)
     #[arg(global = true, long = "trust-project", help_heading = H_PERMISSIONS, hide_short_help = true)]
@@ -427,7 +432,20 @@ pub enum CliCommand {
 #[derive(Subcommand, Debug)]
 pub enum DaemonAction {
     /// Start the daemon in the background
-    Start,
+    Start {
+        /// Only if a mission waits to go on (what `at-login` starts)
+        #[arg(long)]
+        waiting: bool,
+    },
+    /// Start it whenever you sign in to this computer, while a mission waits: on or off
+    AtLogin {
+        /// on or off; without it, what is set
+        #[arg(value_parser = ["on", "off"])]
+        set: Option<String>,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop the daemon (missions resume when it starts again)
     Stop,
     /// Show the daemon, its missions and what they wait on
@@ -489,6 +507,15 @@ pub enum SessionsAction {
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// With --json: every message from the first on, also what summaries replaced
+        #[arg(long, requires = "json")]
+        whole: bool,
+        /// With --json: the helpers it had, and theirs, in place of its messages
+        #[arg(long, requires = "json", conflicts_with = "whole")]
+        helpers: bool,
+        /// With --json: everything one of its helpers did
+        #[arg(long, value_name = "AGENT_ID", requires = "json", conflicts_with_all = ["whole", "helpers"])]
+        helper: Option<String>,
     },
     /// Export a session to a Markdown file
     Export {
@@ -600,6 +627,9 @@ pub struct VoiceArgs {
     /// Save a microphone choice and exit ("default" clears it)
     #[arg(long = "set-microphone", value_name = "ID")]
     pub set_microphone: Option<String>,
+    /// Say how texts are read aloud: a request on stdin, the sentences on stdout, line by line
+    #[arg(long)]
+    pub aloud: bool,
 }
 
 #[derive(Args, Debug)]
@@ -637,7 +667,7 @@ Examples:
   meccha plugin add owner/name                   Install from any repository
   meccha plugin market add owner/name            Look in one more marketplace
 
-Plugins and marketplaces made for Claude Code work as they are.";
+Plugins and marketplaces in the public plugin format work as they are.";
 
 const DOCTOR_EXAMPLES: &str = "\
 Examples:

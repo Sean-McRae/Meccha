@@ -75,16 +75,16 @@ fn format_list(items: &[String]) -> String {
     format!("[{}]", items.join(", "))
 }
 
-fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
+pub(super) fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
     fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
-fn is_url(source: &str) -> bool {
+pub(super) fn is_url(source: &str) -> bool {
     source.starts_with("http://") || source.starts_with("https://") || source.starts_with("url:")
 }
 
 /// Resolve a source path against the project the store belongs to.
-fn resolve_source(base: &Path, path: &str) -> PathBuf {
+pub(super) fn resolve_source(base: &Path, path: &str) -> PathBuf {
     let path = path.strip_prefix("file:").unwrap_or(path);
     let expanded = crate::config::resolve_user_path(path, base);
     crate::config::normalize_path(&expanded)
@@ -100,7 +100,7 @@ fn hash_sources(base: &Path, sources: &[String]) -> Vec<String> {
             }
             let path = source.strip_prefix("file:").unwrap_or(source);
             let path = path.rsplit_once('@').map(|(p, _)| p).unwrap_or(path);
-            match std::fs::read(resolve_source(base, path)) {
+            match crate::code::read(resolve_source(base, path)) {
                 Ok(bytes) => format!("{path}@{}", content_hash(&bytes)),
                 Err(_) => path.to_string(),
             }
@@ -130,6 +130,12 @@ pub fn stamp(new_text: &str, old_text: Option<&str>, base: &Path, trust: Trust, 
     for (key, value) in &new_fields {
         if !STAMPED.contains(&key.as_str()) {
             out.push_str(&format!("{key}: {value}\n"));
+        }
+    }
+    // What the person linked it with goes on, whoever writes it anew.
+    if field(&new_fields, "links").is_none() {
+        if let Some(links) = field(&old_fields, "links") {
+            out.push_str(&format!("links: {links}\n"));
         }
     }
     out.push_str(&format!("updated: {}\n", now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)));
@@ -206,7 +212,7 @@ impl NoteInfo {
     }
 }
 
-fn summary_of(fields: &[(String, String)], body: &str) -> String {
+pub(super) fn summary_of(fields: &[(String, String)], body: &str) -> String {
     let from_front = field(fields, "description").or_else(|| field(fields, "summary")).map(unquote);
     let line = from_front.unwrap_or_else(|| {
         body.lines()
@@ -242,7 +248,7 @@ pub fn inspect(base: &Path, rel: &str, text: &str, mtime_fallback: Option<DateTi
             stale |= matches!(crate::evidence::recheck(&mut belief, &mut super::NoteProbe), crate::evidence::Recheck::Failed(_));
             continue;
         }
-        match std::fs::read(&resolved) {
+        match crate::code::read(&resolved) {
             Err(_) => stale = true,
             Ok(_) => {
                 let modified = std::fs::metadata(&resolved).and_then(|m| m.modified()).ok().map(DateTime::<Utc>::from);
@@ -407,6 +413,13 @@ pub fn guard_write(writer: &Writer<'_>, path: &Path, old: Option<&str>, new: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A note may name anything; a device never ends, a pipe never begins.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_is_no_file_is_not_read() {
+        assert_eq!(hash_sources(Path::new("/"), &["/dev/zero".to_string()]), ["/dev/zero"]);
+    }
 
     fn writer(dir: &Path) -> Writer<'_> {
         Writer { config_dir: dir, depth: 0, trust: Trust::Trusted, limits: Limits::default() }

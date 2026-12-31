@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('meccha', {
 
   // App and window
   info: call('app:info'),
+  drawn: call('app:drawn'),
   setTitle: call('app:setTitle'),
   windowTheme: call('window:theme'),
   onWindowState: on('window:state'),
@@ -42,6 +43,9 @@ contextBridge.exposeInMainWorld('meccha', {
   saveText: call('files:saveText'),
   searchFiles: call('files:search'),
   thumbnail: call('files:thumbnail'),
+  picture: call('files:picture'),
+  copyPicture: call('files:copyPicture'),
+  webPage: call('files:webPage'),
   openFile: call('files:open'),
   showItem: call('app:showItem'),
   gitInfo: call('git:info'),
@@ -58,6 +62,7 @@ contextBridge.exposeInMainWorld('meccha', {
 
   // Meccha's own configuration
   providerGet: call('provider:get'),
+  autonomyGet: call('autonomy:get'),
   providerSet: call('provider:set'),
   providerTest: call('provider:test'),
   modelsList: call('models:list'),
@@ -67,8 +72,9 @@ contextBridge.exposeInMainWorld('meccha', {
   openConfig: call('config:open'),
 
   // Sessions and trust
-  sessionsList: (cwd) => ipcRenderer.invoke('sessions:list', { cwd }),
+  sessionsList: call('sessions:list'),
   sessionsShow: (id, cwd) => ipcRenderer.invoke('sessions:show', { id, cwd }),
+  onSessionsChanged: on('sessions:changed'),
   folderTrusted: call('security:trusted'),
   folderRevoke: (dir) => ipcRenderer.invoke('security:revoke', { dir }),
   auditLog: call('security:audit'),
@@ -80,11 +86,17 @@ contextBridge.exposeInMainWorld('meccha', {
   liveAhead: call('live:ahead'),
   liveSend: call('live:send'),
   liveUnqueue: call('live:unqueue'),
+  liveTakeBack: call('live:takeBack'),
   liveInterrupt: call('live:interrupt'),
   liveAnswer: call('live:answer'),
   liveCommand: call('live:command'),
   liveSet: call('live:set'),
   liveGet: call('live:get'),
+  liveTalk: call('live:talk'),
+  talkSign: call('talk:sign'),
+  onTalkAct: on('talk:act'),
+  liveWatch: call('live:watch'),
+  liveTell: call('live:tell'),
   liveStopTask: call('live:stopTask'),
   liveShowWindow: call('live:showWindow'),
   liveClose: call('live:close'),
@@ -108,6 +120,7 @@ contextBridge.exposeInMainWorld('meccha', {
   voiceStop: (id) => ipcRenderer.invoke('voice:stop', { id }),
   voiceCancel: (id) => ipcRenderer.invoke('voice:cancel', { id }),
   voiceSetMicrophone: (id) => ipcRenderer.invoke('voice:setMicrophone', { id }),
+  voiceSentences: call('voice:sentences'),
   onVoiceEvent: on('voice:event'),
   onVoiceDone: on('voice:done'),
   onVoiceProgress: on('voice:progress'),

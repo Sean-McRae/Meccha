@@ -21,7 +21,7 @@ fn sse(event: &Value) -> String {
 /// multi-byte characters, a tool call streamed in pieces, usage, pings.
 fn anthropic_stream() -> String {
     let mut out = String::from(": keep-alive comment\n\n");
-    out += &sse(&json!({"type": "message_start", "message": {"model": "claude-x", "usage": {"input_tokens": 42, "cache_read_input_tokens": 7}}}));
+    out += &sse(&json!({"type": "message_start", "message": {"model": "model-x", "usage": {"input_tokens": 42, "cache_read_input_tokens": 7}}}));
     out += &sse(&json!({"type": "ping"}));
     out += &sse(&json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}));
     out += &sse(&json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Plan: read ✓ then édit"}}));
@@ -92,7 +92,7 @@ fn parse<G: ReplyGrammar>(grammar: G, content_type: &str, chunks: &[Vec<u8>]) ->
             Delta::Text(t) => g.0.push_str(&t),
             Delta::Thinking(t) => g.1.push_str(&t),
             Delta::ToolInput(n) => g.2 += n,
-            Delta::Reading(..) | Delta::Call(_) | Delta::Writing(_) => {}
+            Delta::Reading(..) | Delta::Arguments(..) | Delta::Call(_) | Delta::Writing(_) => {}
         }
     };
     let mut reader = ReplyReader::new(grammar, content_type);

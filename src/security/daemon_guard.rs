@@ -9,10 +9,12 @@
 //! `allowSocketBypass`), or a one-time token the interactive `meccha
 //! mission` mints at their terminal.
 
+use crate::config::PermissionMode;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Who is on the other end of a connection.
@@ -75,7 +77,8 @@ pub fn agent_session_of(pid: i32) -> Option<String> {
 /// [`agent_session_of`] this process: who a command acting without the
 /// daemon is run by.
 pub fn own_agent_session() -> Option<String> {
-    agent_session_of(std::process::id() as i32)
+    // Its own environment is known on every system.
+    std::env::var("MECCHA_SESSION_ID").ok().filter(|s| !s.is_empty()).or_else(|| agent_session_of(std::process::id() as i32))
 }
 
 /// Refuse a decision that is the user's own when an agent's shell asks.
@@ -83,6 +86,69 @@ pub fn refuse_from_agent(what: &str) -> Result<(), String> {
     let Some(session) = own_agent_session() else { return Ok(()) };
     super::audit::record("refused-from-agent", what, &format!("session {session}"), "");
     Err(format!("Refused: a shell inside Meccha session {session} cannot {what} for the user. They can do it in their own terminal."))
+}
+
+/// In the environment of an agent's shells: what its session may do.
+pub const RIGHTS: &str = "MECCHA_SESSION_RIGHTS";
+
+/// The mode of a session, for the shells it starts, sealed: a Meccha started
+/// in one of them believes it.
+pub fn rights(session_id: &str, mode: PermissionMode) -> (String, String) {
+    let seal = crate::talk::auth::seal("session-rights", &format!("{session_id}\0{mode}")).unwrap_or_default();
+    (RIGHTS.to_string(), format!("{mode}.{seal}"))
+}
+
+fn proven(session_id: &str, said: &str) -> Option<PermissionMode> {
+    let (mode, seal) = said.split_once('.')?;
+    crate::talk::auth::sealed("session-rights", &format!("{session_id}\0{mode}"), seal).then(|| mode.parse().ok())?
+}
+
+/// What this Meccha may do at most, where an agent's shell started it: what
+/// that session may. One that does not prove what it may, asks.
+fn most() -> Option<PermissionMode> {
+    static MOST: OnceLock<Option<PermissionMode>> = OnceLock::new();
+    if cfg!(test) {
+        return None;
+    }
+    *MOST.get_or_init(|| {
+        own_agent_session()?;
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        Some(proven(&var("MECCHA_SESSION_ID"), &var(RIGHTS)).unwrap_or(PermissionMode::Default))
+    })
+}
+
+static MISSIONS: AtomicBool = AtomicBool::new(false);
+
+/// This process is the daemon: it works for whoever hands in a mission, and
+/// looks at each of them ([`check_submit`]), not at who started it.
+pub fn serves_missions() {
+    MISSIONS.store(true, Ordering::SeqCst);
+}
+
+/// An agent's shell started this Meccha, and its session asks: then so does
+/// this one, and what widens it comes only from the person's own settings.
+pub fn held_back() -> bool {
+    most().is_some_and(|most| most != PermissionMode::BypassPermissions)
+}
+
+/// How much happens without a question.
+fn freedom(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::Plan | PermissionMode::DontAsk => 0,
+        PermissionMode::Default => 1,
+        PermissionMode::AcceptEdits => 2,
+        PermissionMode::Sandbox => 3,
+        PermissionMode::BypassPermissions => 4,
+    }
+}
+
+fn capped(mode: PermissionMode, most: Option<PermissionMode>) -> PermissionMode {
+    most.filter(|most| freedom(mode) > freedom(*most)).unwrap_or(mode)
+}
+
+/// `mode`, or the most this Meccha may.
+pub fn at_most(mode: PermissionMode) -> PermissionMode {
+    if MISSIONS.load(Ordering::SeqCst) { mode } else { capped(mode, most()) }
 }
 
 use meccha_sys::proc::parent as parent_of;
@@ -107,19 +173,26 @@ pub fn check_submit(request: &Value, peer: &Peer, config_mode_is_bypass: bool, a
     if peer.agent_session.is_some() && request.get("allow_commands").and_then(Value::as_bool) == Some(true) {
         return Err("a shell inside a Meccha session cannot allow a mission's commands for the user; they can, in their own terminal, with `meccha mission --allow-commands`".into());
     }
+    let full = request.get("full_autonomy").and_then(Value::as_bool) == Some(true);
+    if full && peer.agent_session.is_some() {
+        return Err("full autonomy cannot be switched on from inside a Meccha session's shell; the person starts such a mission in their own terminal with `meccha mission --autonomy full`".into());
+    }
     let mode = request.get("permission_mode").and_then(Value::as_str).unwrap_or("");
-    if mode != "bypassPermissions" {
+    if mode != "bypassPermissions" && !full {
         return Ok(());
     }
     if peer.agent_session.is_some() {
         return Err("bypass mode cannot be chosen from inside a Meccha session's shell; start the mission yourself with `meccha mission --mission-mode bypassPermissions`".into());
     }
-    if config_mode_is_bypass || allow_socket_bypass {
+    if config_mode_is_bypass && !full || allow_socket_bypass {
         return Ok(());
     }
     let token = request.get("token").and_then(Value::as_str).unwrap_or("");
     if consume_token(state_dir, token) {
         return Ok(());
+    }
+    if full {
+        return Err("full autonomy through the daemon socket needs your say: run `meccha mission --autonomy full` at your terminal, or switch it on in /config".into());
     }
     Err("bypass mode through the daemon socket needs your say: run `meccha mission --mission-mode bypassPermissions` at your terminal, or set daemon.allowSocketBypass in your config".into())
 }
@@ -224,6 +297,11 @@ mod tests {
         // An agent's shell never chooses bypass, and its steers are tagged.
         let agent = Peer { agent_session: Some("s1".into()), ..peer.clone() };
         assert!(check_submit(&bypass, &agent, true, true, state.path()).is_err());
+        let full = json!({"op": "submit", "full_autonomy": true});
+        assert!(check_submit(&full, &agent, true, true, state.path()).is_err());
+        assert!(check_submit(&full, &peer, true, false, state.path()).is_err(), "bypass that is configured is another choice");
+        let token = mint_token(state.path()).unwrap();
+        assert!(check_submit(&json!({"op": "submit", "full_autonomy": true, "token": token}), &peer, false, false, state.path()).is_ok());
         assert!(tag_steer("push now", &agent).contains("not typed by the user"));
         assert_eq!(tag_steer("hi", &peer), "hi");
         // Nor does it answer or approve in the user's place; looking is fine.
@@ -234,6 +312,21 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_from_an_agents_shell_may_what_that_session_may() {
+        use PermissionMode::*;
+        for (wanted, most, gets) in [(BypassPermissions, Default, Default), (AcceptEdits, Default, Default), (Default, Default, Default), (Plan, Default, Plan), (Sandbox, AcceptEdits, AcceptEdits), (Default, Plan, Plan), (BypassPermissions, BypassPermissions, BypassPermissions)] {
+            assert_eq!(capped(wanted, Some(most)), gets, "{wanted} from {most}");
+        }
+        assert_eq!(capped(BypassPermissions, None), BypassPermissions);
+        // What it may is proven by a seal over its own name and mode.
+        let (_, said) = rights("s1", BypassPermissions);
+        assert_eq!((proven("s1", &said), proven("s2", &said)), (Some(BypassPermissions), None));
+        let (_, asks) = rights("s1", Default);
+        assert_eq!(proven("s1", &asks.replace("default", "bypassPermissions")), None);
+        assert_eq!((proven("s1", "bypassPermissions"), proven("s1", "")), (None, None));
+    }
+
     #[test]
     fn a_process_started_by_an_agent_is_known_without_its_environment() {
         // What a monitor, a REPL or a check runs carries no session id.

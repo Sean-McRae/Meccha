@@ -11,6 +11,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub(crate) mod held;
+pub mod whole;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: String,
@@ -24,6 +27,22 @@ pub struct SessionMeta {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
+    /// The Meccha that began it. Those that kept no record of what the person
+    /// agreed to (`security::agreed`) did not say.
+    #[serde(default)]
+    pub version: String,
+}
+
+/// Whether a session in this config folder says which Meccha began it.
+pub(crate) fn any_with_a_version(config_dir: &Path) -> bool {
+    use std::io::BufRead as _;
+    let folders = fs::read_dir(config_dir.join("projects")).into_iter().flatten().flatten();
+    let logs = folders.filter_map(|f| fs::read_dir(f.path()).ok()).flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl"));
+    logs.into_iter().any(|log| {
+        let mut first = String::new();
+        let read = fs::File::open(log).and_then(|f| std::io::BufReader::new(f).read_line(&mut first));
+        read.is_ok() && matches!(serde_json::from_str(&first), Ok(SessionRecord::Meta { meta }) if !meta.version.is_empty())
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,7 +91,14 @@ struct Unfinished {
 /// Ends a reply that was cut off because the process ended.
 pub const REPLY_CUT: &str = "[The reply stops here: the session ended while it was being written.]";
 
+/// Ends a reply the person stopped.
+pub const REPLY_STOPPED: &str = "[The user stopped this reply here.]";
+
 impl Unfinished {
+    fn is_empty(&self) -> bool {
+        self.results.is_empty() && self.reply.is_empty() && self.begun.is_empty()
+    }
+
     fn note(&mut self, record: SessionRecord) {
         match record {
             SessionRecord::Result { blocks } => self.results.extend(blocks),
@@ -90,7 +116,7 @@ impl Unfinished {
     /// Put it at the end of `messages`, ahead of `next` (the message the log
     /// goes on with), unless that one holds it already.
     fn settle(&mut self, messages: &mut Vec<Message>, next: Option<&mut Message>) {
-        if self.results.is_empty() && self.reply.is_empty() && self.begun.is_empty() {
+        if self.is_empty() {
             return;
         }
         let Unfinished { mut results, reply, begun } = std::mem::take(self);
@@ -144,6 +170,9 @@ pub struct ReplyLog {
     unsaved: String,
     over: bool,
     saved: std::time::Instant,
+    /// Itself, for the save that comes when no more words do.
+    me: std::sync::Weak<std::sync::Mutex<ReplyLog>>,
+    due: bool,
 }
 
 /// Every reply being written now, for the exit signal.
@@ -152,7 +181,7 @@ const REPLY_SAVED_EVERY: std::time::Duration = std::time::Duration::from_secs(1)
 
 impl ReplyLog {
     pub fn start(path: PathBuf) -> std::sync::Arc<std::sync::Mutex<Self>> {
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Self { path, unsaved: String::new(), over: false, saved: std::time::Instant::now() }));
+        let log = std::sync::Arc::new_cyclic(|me| std::sync::Mutex::new(Self { path, unsaved: String::new(), over: false, saved: std::time::Instant::now(), me: me.clone(), due: false }));
         let mut all = REPLIES.lock().unwrap_or_else(|p| p.into_inner());
         all.retain(|one| one.strong_count() > 0);
         all.push(std::sync::Arc::downgrade(&log));
@@ -161,8 +190,23 @@ impl ReplyLog {
 
     pub fn push(&mut self, text: &str) {
         self.unsaved.push_str(text);
-        if self.saved.elapsed() >= REPLY_SAVED_EVERY {
+        let since = self.saved.elapsed();
+        if since >= REPLY_SAVED_EVERY {
             self.save();
+        } else if !self.due {
+            // The model may fall silent now: what stands on the screen is in
+            // the log all the same, as long as this reply is being written.
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+            self.due = true;
+            let me = self.me.clone();
+            runtime.spawn(async move {
+                tokio::time::sleep(REPLY_SAVED_EVERY.saturating_sub(since)).await;
+                if let Some(log) = me.upgrade() {
+                    let mut log = log.lock().unwrap_or_else(|p| p.into_inner());
+                    log.due = false;
+                    log.save();
+                }
+            });
         }
     }
 
@@ -205,6 +249,13 @@ pub struct SessionInfo {
     /// ended before the model had answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_reply: Option<String>,
+    /// It ends in the middle of a turn: stopped, cut off, or still running
+    /// somewhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished: bool,
+    /// Another process works in it now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub working: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -407,8 +458,10 @@ fn append_line(path: &Path, record: &impl Serialize) -> Result<()> {
     // Private to the user, with secrets as stand-ins (security, V7/U5).
     ensure_private(path);
     let text = serde_json::to_string(record)?;
-    crate::durable::append_line(path, &crate::security::secrets::redact_persisted(&text), false)
-        .with_context(|| format!("appending to {}", path.display()))
+    held::adds(path, || {
+        crate::durable::append_line(path, &crate::security::secrets::redact_persisted(&text), false)
+            .with_context(|| format!("appending to {}", path.display()))
+    })
 }
 
 /// Append-only message log of a subagent (no metadata record): message and
@@ -420,8 +473,8 @@ pub const SUBAGENT_LOG: &str = "transcript.jsonl";
 /// it and lost (`durable::append_line`).
 pub fn append_log_record(path: &Path, record: &SessionRecord) -> Result<()> {
     ensure_private(path);
-    crate::durable::append_line(path, &record_line(record)?, false)
-        .with_context(|| format!("appending to {}", path.display()))
+    let line = record_line(record)?;
+    held::adds(path, || crate::durable::append_line(path, &line, false).with_context(|| format!("appending to {}", path.display())))
 }
 
 /// A transcript is readable by this user only (V7): a new one is created
@@ -513,6 +566,7 @@ struct SessionScan {
     title: Option<String>,
     message_count: usize,
     last_reply: Option<String>,
+    unfinished: bool,
 }
 
 const MESSAGE_PREFIX: &str = "{\"type\":\"message\"";
@@ -529,9 +583,12 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
     let mut every_snapshot_counted = None;
     // The newest message, parsed once at the end.
     let mut newest = String::new();
+    // Something of a step stands behind it whose message never came.
+    let mut loose = false;
     for_each_line(path, |_, line| {
         if line.starts_with(MESSAGE_PREFIX) {
             count += 1;
+            loose = false;
             newest.clear();
             newest.push_str(line);
             if derived.is_none() && line.contains("\"role\":\"user\"") {
@@ -547,11 +604,13 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
         if line.starts_with(SNAPSHOT_PREFIX) {
             snapshot = Some(line.to_string());
             count = 0;
+            loose = false;
             return;
         }
         match serde_json::from_str::<SessionRecord>(line) {
             Ok(SessionRecord::Meta { meta: m }) if meta.is_none() => meta = Some(m),
             Ok(SessionRecord::Title { title: t }) => title = Some(t),
+            Ok(SessionRecord::Result { .. } | SessionRecord::Begun { .. } | SessionRecord::Piece { .. }) => loose = true,
             _ => {}
         }
     })?;
@@ -566,7 +625,18 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
     let count = every_snapshot_counted.unwrap_or(count);
     let meta = meta.ok_or_else(|| anyhow!("session {} has no metadata record", path.display()))?;
     let title = title.or_else(|| meta.title.clone()).or(derived);
-    Ok(SessionScan { meta, title, message_count: count, last_reply: closing_reply(&newest) })
+    let unfinished = loose || stops_mid_turn(&newest);
+    Ok(SessionScan { meta, title, message_count: count, last_reply: closing_reply(&newest), unfinished })
+}
+
+/// Whether nothing answered this newest message, or it is a step whose
+/// results never came (as [`ended_mid_turn`] finds it in a loaded history), or
+/// a reply cut short.
+fn stops_mid_turn(line: &str) -> bool {
+    let Ok(SessionRecord::Message { message, .. }) = serde_json::from_str(line) else { return false };
+    message.role == "user"
+        || message.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
+        || [REPLY_CUT, REPLY_STOPPED].iter().any(|end| message.text().trim_end().ends_with(end))
 }
 
 /// The reply a session ended on: its newest message, when that is the
@@ -651,10 +721,12 @@ impl SessionStore {
             title,
             parent_id,
             summary: None,
+            version: crate::config::VERSION.to_string(),
         };
         let path = session_file(cwd, &id);
         append_log_record(&path, &SessionRecord::Meta { meta: meta.clone() })
             .with_context(|| format!("creating session {}", path.display()))?;
+        held::reads(&path);
         Ok(Self { meta, path, resumed_mid_turn: false, not_logged: 0 })
     }
 
@@ -675,6 +747,7 @@ impl SessionStore {
             }
             candidate = found.ok_or_else(|| anyhow!("session '{id}' was not found"))?;
         }
+        held::reads(&candidate);
         let (meta, messages, _, _, logged) = parse_records(&candidate)?;
         Ok(Self::loaded(meta, candidate, messages, logged))
     }
@@ -712,6 +785,7 @@ impl SessionStore {
                 Ok(scan) if scan.message_count > 0 => {}
                 _ => continue,
             }
+            held::reads(&path);
             let Ok((meta, messages, _, _, logged)) = parse_records(&path) else {
                 continue;
             };
@@ -742,6 +816,8 @@ impl SessionStore {
             let _ = fs::copy(&source_state, target_dir.join(crate::harness::STATE_FILE));
         }
         crate::in_view::Kept::load(&self.files_dir()).save(&store.files_dir());
+        // Both work on with the same brain.
+        let _ = fs::copy(self.files_dir().join(crate::brain::facts::FILE), store.files_dir().join(crate::brain::facts::FILE));
         Ok(store)
     }
 
@@ -830,7 +906,7 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let Ok(SessionScan { meta, title, message_count, last_reply }) = scan_session(&path) else {
+            let Ok(SessionScan { meta, title, message_count, last_reply, unfinished }) = scan_session(&path) else {
                 continue;
             };
             if message_count == 0 {
@@ -850,8 +926,10 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                     message_count,
                     model: meta.model,
                     parent_id: meta.parent_id,
+                    working: held::elsewhere(&path),
                     path: path.to_string_lossy().to_string(),
                     last_reply,
+                    unfinished,
                 },
             ));
         }
@@ -1300,6 +1378,30 @@ mod tests {
     }
 
     #[test]
+    fn a_listing_says_which_sessions_stopped_in_the_middle() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path();
+        let mut store = SessionStore::create(cwd, "m", Some("mid-1".into()), None, None).unwrap();
+        let unfinished = || list_sessions(Some(cwd)).unwrap()[0].unfinished;
+        store.append_message(&Message::user_text("go")).unwrap();
+        assert!(unfinished());
+        store.append_message(&tool_use("t1")).unwrap();
+        assert!(unfinished());
+        store.append_message(&Message::assistant_text("done")).unwrap();
+        assert!(!unfinished());
+        append_log_record(&store.path, &SessionRecord::Piece { text: "and".into(), over: false }).unwrap();
+        assert!(unfinished());
+        store.append_message(&Message::user_text("more")).unwrap();
+        store.append_message(&Message::assistant_text("all of it")).unwrap();
+        assert!(!unfinished());
+        store.append_message(&Message::user_text("and?")).unwrap();
+        store.append_message(&Message::assistant_text(format!("half\n\n{REPLY_STOPPED}"))).unwrap();
+        assert!(unfinished());
+        assert!(serde_json::to_value(&list_sessions(Some(cwd)).unwrap()[0]).unwrap()["unfinished"].as_bool().unwrap());
+        let _ = fs::remove_dir_all(project_sessions_dir(cwd));
+    }
+
+    #[test]
     fn borrowed_records_are_written_as_session_records() {
         let message = Message::assistant_text("hi");
         let borrowed = serde_json::to_string(&RecordRef::Message { message: &message, timestamp: "t".into() }).unwrap();
@@ -1360,6 +1462,7 @@ mod tests {
             title: Some("Fix the parser".into()),
             parent_id: None,
             summary: None,
+            version: String::new(),
         };
         let messages = vec![
             Message::user_text("fix it"),

@@ -140,6 +140,11 @@ jobs:
             cp target/release/meccha desktop/vendor/meccha
           fi
           ./desktop/vendor/meccha --version || ./desktop/vendor/meccha.exe --version
+      - name: Test what the app reads of the CLI's files
+        working-directory: desktop
+        env:
+          TEST_BUILT_CLI: "1"
+        run: node --test --test-name-pattern="trust is read" scripts/safety.test.js
       - name: Package
         working-directory: desktop
         shell: bash
@@ -180,6 +185,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Which call into macOS's sound takes how long, or never comes back.
+          export MECCHA_EARS_STEPS="$RUNNER_TEMP/ears-steps.txt"
+          told() {
+            cat "$MECCHA_EARS_STEPS" 2>/dev/null || true
+            # Whether macOS had a question about sound on its screen meanwhile.
+            [[ "$RUNNER_OS" != "macOS" ]] || sudo log show --last 12m --style compact --info --debug --predicate 'subsystem == "com.apple.TCC"' 2>/dev/null | grep -E "AudioCapture|PROMPT" | cut -c1-400 | head -60 || true
+          }
+          trap told EXIT
           case "$RUNNER_OS" in
             Linux)
               # A made-up loudspeaker, so that there is something to listen to.

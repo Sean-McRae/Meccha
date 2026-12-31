@@ -32,6 +32,9 @@ waited for up to 2.5 s. If several match, nothing is done and you get the list.
   A page that draws too slowly for this machine is played on its own clock, also in a batch with a key held
   down, and the answer says so (clock: "own", "real", or "whole", which draws every step, asks play for one way). Sound, workers and timers set
   before go by real time.
+- What does not wait for you (a game, a simulation, a live view): play with code is an order your hands follow at
+  every new picture while you think. {"action": "play"} tells how to write one and how the running one does;
+  stop: true ends it.
 - Wait: wait {for: "Payment received"}, wait {gone: "Loading"}, or {seconds}. Actions already wait for the
   page to come to rest, and say when a request is still open.
 

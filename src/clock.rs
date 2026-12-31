@@ -284,7 +284,7 @@ pub struct Made {
 fn new_files(dirs: &[&Path], since: SystemTime) -> Vec<(PathBuf, u64)> {
     let mut out: Vec<(PathBuf, u64)> = Vec::new();
     for dir in dirs {
-        let found = ignore::WalkBuilder::new(dir).max_depth(Some(4)).build().flatten().take(5_000).filter(|e| e.file_type().is_some_and(|t| t.is_file()));
+        let found = crate::around::look(dir, 4, 5_000).filter(|e| e.file_type().is_some_and(|t| t.is_file()));
         for entry in found {
             let Ok(meta) = entry.metadata() else { continue };
             if meta.modified().is_ok_and(|m| m >= since) && !out.iter().any(|(p, _)| p == entry.path()) {
@@ -318,7 +318,7 @@ fn series(root: &Path, files: &[(PathBuf, u64)]) -> Option<Made> {
 /// folder; not the pictures a look-up beside it fetched meanwhile.
 pub fn made(cwd: &Path, since: SystemTime) -> Option<Made> {
     let scratch = crate::permissions::scratch_dir();
-    let dirs: Vec<&Path> = std::iter::once(cwd).chain(scratch.filter(|s| !s.starts_with(cwd))).collect();
+    let dirs: Vec<&Path> = std::iter::once(cwd).chain(scratch.filter(|s| !s.starts_with(cwd) || crate::config::is_home_or_above(cwd))).collect();
     let mut files = new_files(&dirs, since);
     files.retain(|(path, _)| !scratch.is_some_and(|s| path.starts_with(s.join("pictures"))));
     series(cwd, &files)
@@ -353,7 +353,8 @@ fn size(bytes: u64) -> String {
 fn there(cwd: &Path, since: SystemTime) -> String {
     let files = new_files(&[cwd], since);
     if files.is_empty() {
-        return "nothing".into();
+        let home = crate::config::is_home_or_above(cwd);
+        return if home { "nothing on its first level (it is the home folder, so what lies deeper was not looked at)" } else { "nothing" }.into();
     }
     let mut named: Vec<String> = files.iter().take(8).map(|(p, bytes)| {
         let broken = broken(p).map(|why| format!(", {why}")).unwrap_or_default();

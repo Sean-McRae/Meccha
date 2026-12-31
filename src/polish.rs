@@ -494,14 +494,11 @@ fn file_kinds(cwd: &Path) -> Vec<String> {
 }
 
 fn count_kinds(cwd: &Path) -> Vec<String> {
-    if cwd.parent().is_none() || cwd == crate::config::home_dir() {
+    if crate::config::is_home_or_above(cwd) {
         return Vec::new();
     }
     let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
-    ignore::WalkBuilder::new(cwd)
-        .max_depth(Some(3))
-        .build()
-        .filter_map(Result::ok)
+    crate::around::look(cwd, 3, usize::MAX)
         .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
         .take(2_000)
         .filter_map(|entry| entry.path().extension().map(|e| e.to_string_lossy().to_ascii_lowercase()))

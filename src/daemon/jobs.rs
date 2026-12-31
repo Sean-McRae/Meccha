@@ -95,12 +95,13 @@ pub fn state(record: &JobRecord) -> JobState {
 /// Start `command` as a managed job: own process group, not stopped when
 /// Meccha exits, exit code recorded. Returns the child (its waiter keeps the
 /// in-process status current while this process lives) and the record. `run`
-/// is what runs in its place when a sandbox holds it.
+/// is what runs in its place when a sandbox holds it, `may` the mode its
+/// session works in.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_managed(
     session_dir: &Path,
     cwd: &Path,
-    session_id: &str,
+    (session_id, may): (&str, crate::config::PermissionMode),
     id: &str,
     command: &str,
     run: Option<&str>,
@@ -117,6 +118,7 @@ pub fn spawn_managed(
         .current_dir(cwd)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", session_id)
+        .envs([crate::security::daemon_guard::rights(session_id, may)])
         .env("MECCHA_JOB_ID", id)
         .envs(crate::tools::stops::session_env(session_dir, session_id))
         .stdin(Stdio::null())
@@ -240,7 +242,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("bg_1.log");
         let (mut child, record) =
-            spawn_managed(dir.path(), dir.path(), "s", "bg_1", "echo hi; exit 7", None, "", &log).unwrap();
+            spawn_managed(dir.path(), dir.path(), ("s", Default::default()), "bg_1", "echo hi; exit 7", None, "", &log).unwrap();
         assert!(record.pid > 0);
         assert_eq!(load(dir.path(), "bg_1").unwrap(), record);
         let status = child.wait().await.unwrap();
@@ -255,7 +257,7 @@ mod tests {
     async fn jobs_are_reattached_into_the_background_table() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("bg_4.log");
-        let (mut child, _) = spawn_managed(dir.path(), dir.path(), "s", "bg_4", "sleep 30", None, "", &log).unwrap();
+        let (mut child, _) = spawn_managed(dir.path(), dir.path(), ("s", Default::default()), "bg_4", "sleep 30", None, "", &log).unwrap();
         let state = AppState::default();
         assert_eq!(restore_background(&state, dir.path()), vec!["bg_4".to_string()]);
         assert_eq!(state.background.lock().unwrap()["bg_4"].status.lock().unwrap().as_str(), "running");

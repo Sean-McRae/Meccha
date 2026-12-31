@@ -152,6 +152,22 @@ impl Picture {
         out
     }
 
+    /// The same with exactly so many pixels.
+    pub fn sized(self, w: u32, h: u32) -> Picture {
+        if (self.w, self.h) == (w, h) || self.w == 0 || self.h == 0 {
+            return self;
+        }
+        let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+        let across: Vec<usize> = (0..w as usize).map(|x| x * self.w as usize / w as usize * 3).collect();
+        for y in 0..h as usize {
+            let row = y * self.h as usize / h as usize * self.w as usize * 3;
+            for x in &across {
+                rgb.extend_from_slice(&self.rgb[row + x..row + x + 3]);
+            }
+        }
+        Picture { w, h, rgb }
+    }
+
     /// Put another picture on this one, its corner there.
     pub fn lay(&mut self, other: &Picture, x: i32, y: i32) {
         let part = Rect::new(x, y, other.w as i32, other.h as i32).meet(&Rect::new(0, 0, self.w as i32, self.h as i32));

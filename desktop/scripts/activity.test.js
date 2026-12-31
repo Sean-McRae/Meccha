@@ -12,6 +12,33 @@ const tool = (name, input, result = '', extra = {}) => ({ type: 'tool', id: `t${
 const reply = (blocks, extra = {}) => ({ role: 'assistant', blocks, done: true, ...extra });
 const read = async (blocks, extra) => (await load()).activityOf([{ role: 'user', text: 'go' }, reply(blocks, extra)], { cwd: CWD });
 
+test('the window of the model: what is told is shown, what is not is left out', async () => {
+  const a = await import('../renderer/js/activity.js');
+  const facts = (context, chat = {}) => a.contextFacts({ live: { context }, ...chat });
+  assert.equal(facts(null), null);
+  const plain = facts({ used: 4000, window: 200000 });
+  assert.deepEqual([plain.level, plain.rows.map((r) => r.label), plain.at, plain.parts], ['calm', ['In use', 'Free'], 0, false]);
+  const parts = [{ name: 'own', tokens: 6000 }, { name: 'messages', tokens: 20000 }, { name: 'tool_results', tokens: 10000, count: 1 }, { name: 'new_thing', tokens: 1000 }, { name: 'skills', tokens: 0 }];
+  const all = facts({ used: 38000, window: 200000, parts, compacts_at: 160000, answer: 8000, compacted: { times: 2, last: '2026-03-04T10:00:00Z' } });
+  assert.deepEqual(all.rows.map((r) => [r.label, r.tokens]), [['Messages', 20000], ['What its steps found', 10000], ['Meccha’s own instructions', 6000], ['new thing', 1000], ['Free', 154000], ['Kept free for the answer', 8000]]);
+  assert.deepEqual([all.rows[1].count, all.left, all.times, all.last], ['1 result', 122000, 2, Date.parse('2026-03-04T10:00:00Z')]);
+  // What the parts do not cover is said.
+  assert.equal(facts({ used: 60000, window: 200000, parts }).rows.find((r) => r.label === 'Not told apart').tokens, 23000);
+  assert.equal(facts({ used: 137000, window: 200000, compacts_at: 160000 }).level, 'near');
+  assert.equal(facts({ used: 190000, window: 200000 }).level, 'full');
+  // Opened again: as it was.
+  assert.equal(facts(null, { context: { used: 5, window: 10 } }).old, true);
+});
+
+test('when the older part is summed up, in one sentence', async () => {
+  globalThis.document ||= { createElementNS() {} };
+  const { contextSentences, percent } = await import('../renderer/js/composer/context-ring.js');
+  assert.deepEqual(contextSentences({ at: 160000, left: 122000, times: 0 }), ['Meccha sums up the older part at about 160k tokens, that is 122k from now.']);
+  assert.deepEqual(contextSentences({ at: 160000, left: -1, times: 1, last: Date.now() }), ['Meccha sums up the older part before its next step.', 'It did so once in this chat, just now.']);
+  assert.deepEqual(contextSentences({ at: 0, times: 3, last: null }), ['It did so 3 times in this chat.']);
+  assert.deepEqual([percent(0), percent(0.004), percent(0.19)], ['0%', 'under 1%', '19%']);
+});
+
 test('a chat of words alone has no activity', async () => {
   const { activityOf } = await load();
   assert.equal(activityOf([]).empty, true);
@@ -167,7 +194,50 @@ test('a command in the background goes on until its end is seen', async () => {
   assert.equal((await read([start, tool('TaskStop', { task_id: 'bg_1' })])).commands[0].status, 'stopped');
 });
 
+test('a background command says how it ended when the program is gone', async () => {
+  const a = await import('../renderer/js/activity.js');
+  const start = tool('Bash', { command: 'npm run dev', run_in_background: true }, 'Started in the background: bg_1');
+  const word = async (block, tasks = [], elsewhere = false) => a.notInBackground((await read([block])).commands, tasks, elsewhere).map((c) => c.status).join();
+  assert.equal(await word(start), 'ended');
+  assert.equal(await word(start, [], true), 'background');
+  assert.equal(await word({ ...start, job: { status: 'stopped', exit: null, ms: 900 } }), 'stopped');
+  const messages = [{ role: 'assistant', done: true, blocks: [start] }];
+  assert.equal(a.jobStep(messages, { id: 'bg_1', code: 'npm run dev' }), start);
+  assert.equal(a.jobStep(messages, { id: 'bg_1', code: 'npm run docs' }), null);
+});
+
+test('what the program adds for the model hides neither the exit code nor the helper', async () => {
+  const [cmd] = (await read([tool('Bash', { command: 'npm test' }, 'stdout:\nno\n\nExit code: 3\n[took 12 s]', { status: 'error' })])).commands;
+  assert.equal(cmd.exit, 3);
+  const [agent] = (await read([tool('Agent', { description: 'Look' }, 'All seen.\n\n[agent_id: s-sub-1]\n[took 1m 01s: 3 files a_#.png, 20 s each]')])).agents;
+  assert.deepEqual([agent.report, agent.session], ['All seen.', 's-sub-1']);
+});
+
 // ── Agents ───────────────────────────────────────────────────────────────
+
+test('a page that was refused is called the same everywhere', async () => {
+  const { whyFailed } = await import('../renderer/js/chat/web.js');
+  const { sources } = await read([tool('WebFetch', { url: 'https://a.example/' }, 'WebFetch got HTTP 403 for https://a.example/.', { status: 'error' })]);
+  assert.equal(whyFailed(sources[0]).word, 'Blocked');
+});
+
+test('what stands under On the web is no source a second time', async () => {
+  const a = await import('../renderer/js/activity.js');
+  const { sources } = await read([tool('WebSearch', { query: 'harbor hours' }, ''), tool('WebFetch', { url: 'https://a.example/hours#top' }, 'Title: Hours'), tool('WebFetch', { url: 'https://b.example/' }, 'Title: Boats')]);
+  const web = { items: [{ kind: 'search', query: 'harbor hours' }, { kind: 'page', url: 'https://a.example/hours/' }] };
+  assert.deepEqual(a.notOnTheWeb(sources, web).map((s) => s.host), ['b.example']);
+  assert.equal(a.notOnTheWeb(sources, null).length, 3);
+});
+
+test('a command in the background stands in the panel once', async () => {
+  const a = await import('../renderer/js/activity.js');
+  const { commands } = await read([tool('Bash', { command: 'npm run dev', run_in_background: true }, 'Started in the background: bg_1'), tool('Bash', { command: 'npm test' }, 'ok')]);
+  const job = (command) => a.tasksOf({ tasks: [{ id: 'bg_1', command, status: 'running' }] });
+  assert.deepEqual(a.notInBackground(commands, job('npm run dev')).map((c) => c.code), ['npm test']);
+  // Another program began to count anew: that is another command.
+  assert.equal(a.notInBackground(commands, job('npm run docs')).length, 2);
+  assert.equal(a.notInBackground(commands, []).length, 2);
+});
 
 test('helpers: report without its trailer, background ones by their report', async () => {
   const id = 's1-sub-1-abc123';
@@ -222,9 +292,13 @@ test('a long chat is read quickly', async () => {
   const { activityOf } = await load();
   const messages = Array.from({ length: 200 }, (_, m) => reply([0, 1, 2, 3, 4].flatMap((i) => [tool('Edit', { file_path: `f${(m * 5 + i) % 300}.ts`, old_string: 'a\nb', new_string: 'a\nc' }), tool('Bash', { command: `echo ${i}` }, 'x')])));
   activityOf(messages, { cwd: CWD });
-  const began = performance.now();
-  activityOf(messages, { cwd: CWD });
-  assert.ok(performance.now() - began < 60);
+  // The best of five: a machine that pauses for a moment says nothing of it.
+  const took = Array.from({ length: 5 }, () => {
+    const began = performance.now();
+    activityOf(messages, { cwd: CWD });
+    return performance.now() - began;
+  });
+  assert.ok(Math.min(...took) < 60, `${took.map(Math.round).join(', ')} ms`);
 });
 
 test('a live session: background commands, helpers, mission and how full it is', async () => {
@@ -247,6 +321,21 @@ test('a live session: background commands, helpers, mission and how full it is',
   assert.equal(a.contextOf(live).share, 0.62);
   assert.equal(a.contextOf({ context: { used: 5, window: 0 } }), null);
   assert.deepEqual([950, 1000, 12400, 1250000].map(a.tokens), ['950', '1k', '12k', '1.3M']);
+});
+
+test('fifty helpers: a tree, what failed first, nobody lost', async () => {
+  const a = await load();
+  const agents = Array.from({ length: 50 }, (_, i) => ({ id: `h${i}`, description: `Part ${i}`, running: i !== 40 && i !== 41, ended: i === 40 ? 'error' : i === 41 ? 'ok' : null, parentId: i === 10 ? 'h2' : null, startedAt: 1000 + i }));
+  const helpers = a.helpersOf({ agents, tasks: [] }, []);
+  assert.equal(helpers.length, 50);
+  assert.equal(helpers[0].id, 'h40', 'the one that failed stands first');
+  assert.equal(helpers.at(-1).id, 'h41', 'what is done comes last');
+  const child = helpers.findIndex((x) => x.id === 'h10');
+  assert.deepEqual([helpers[child - 1].id, helpers[child].depth, helpers[child].by], ['h2', 1, 'Part 2']);
+  const deep = a.helpersOf({ agents: [...agents, { id: 'x', description: 'Under one that is done', ended: 'error', running: false, parentId: 'h41', startedAt: 9 }], tasks: [] }, []);
+  assert.deepEqual(deep.slice(0, 3).map((x) => x.id), ['h40', 'h41', 'x'], 'also one that stands under another');
+  const old = a.helpersOf({ agents: agents.map((x) => ({ ...x, old: true })), tasks: [] }, []);
+  assert.notEqual(old[0].id, 'h40', 'a failure of long ago does not push itself forward');
 });
 
 test('what Meccha hears is named by the session, and by the step that listens', async () => {

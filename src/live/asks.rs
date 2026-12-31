@@ -1,6 +1,7 @@
 //! The questions that are open. Each has an id of its own, and only an
 //! `answer` line with that id answers it: not a message, not a text a model
-//! or a tool wrote, not time that passes, and not the end of the input.
+//! or a tool wrote, not time that passes, and not the end of the input. The
+//! person's switch to full autonomy closes it unanswered ([`End::Freed`]).
 
 use super::{closed, lock};
 use serde_json::{json, Value};
@@ -15,6 +16,9 @@ pub(crate) enum End {
     Answered(Value),
     /// Nobody is there.
     Away,
+    /// The person switched on full autonomy: nothing waits for them now. No
+    /// yes: a permission is judged again, a question is the agent's.
+    Freed,
     /// What asked was stopped.
     Stopped,
 }
@@ -37,6 +41,8 @@ struct Open {
     /// the turn ends with it.
     helper: bool,
     questions: Vec<String>,
+    /// As it was put last.
+    event: Mutex<Value>,
     fits: Fits,
     end: Mutex<Option<End>>,
     ended: Condvar,
@@ -58,11 +64,12 @@ impl Ask {
     pub(crate) fn open(mut event: Value, helper: bool, fits: impl Fn(&Value) -> bool + Send + Sync + 'static) -> Ask {
         let id = format!("a{}", COUNT.fetch_add(1, Ordering::SeqCst) + 1);
         let questions = event["questions"].as_array().into_iter().flatten().filter_map(|q| q["question"].as_str().map(str::to_string)).collect();
-        let open = Arc::new(Open { id: id.clone(), helper, questions, fits: Box::new(fits), end: Mutex::new(None), ended: Condvar::new(), told: tokio::sync::Notify::new() });
         event["type"] = json!("ask");
         event["id"] = json!(id);
+        let open = Arc::new(Open { id, helper, questions, event: Mutex::new(event.clone()), fits: Box::new(fits), end: Mutex::new(None), ended: Condvar::new(), told: tokio::sync::Notify::new() });
         // Open before it is said: an answer cannot come too early.
         lock(&OPEN).push(open.clone());
+        crate::voice_mode::asked(&event);
         super::emit(event);
         if closed() || (!helper && crate::input::active_session().is_some_and(|session| session.is_interrupted())) {
             close(&open, End::Stopped);
@@ -70,8 +77,22 @@ impl Ask {
         Ask(open)
     }
 
-    /// Wait on this thread. `gone`: nobody will answer.
-    pub(crate) fn wait(&self, gone: Option<&dyn Fn() -> bool>) -> End {
+    /// Put it again under its id, with `key` as it is now. False when it is
+    /// closed: then nothing is said, for it would come up once more.
+    pub(crate) fn say_again(&self, key: &str, now: Value) -> bool {
+        let mut event = lock(&self.0.event);
+        event[key] = now;
+        // Held until it is said, so that its end is told after it.
+        let all = lock(&OPEN);
+        let open = all.iter().any(|open| Arc::ptr_eq(open, &self.0));
+        if open {
+            super::emit(event.clone());
+        }
+        open
+    }
+
+    /// Wait on this thread. `ends`: how it ends without an answer, once it does.
+    pub(crate) fn wait(&self, ends: Option<&dyn Fn() -> Option<End>>) -> End {
         let wait = || {
             let mut end = lock(&self.0.end);
             loop {
@@ -79,9 +100,9 @@ impl Ask {
                     return end.clone();
                 }
                 end = self.0.ended.wait_timeout(end, LOOK).unwrap_or_else(|p| p.into_inner()).0;
-                if end.is_none() && gone.is_some_and(|gone| gone()) {
+                if let Some(so) = ends.filter(|_| end.is_none()).and_then(|ends| ends()) {
                     drop(end);
-                    close(&self.0, End::Away);
+                    close(&self.0, so);
                     end = lock(&self.0.end);
                 }
             }
@@ -93,15 +114,16 @@ impl Ask {
     }
 
     /// The same without holding up anything else.
-    pub(crate) async fn answered(&self, gone: Option<&(dyn Fn() -> bool + Send + Sync)>) -> End {
+    pub(crate) async fn answered(&self, ends: Option<&(dyn Fn() -> Option<End> + Send + Sync)>) -> End {
         loop {
             if let Some(end) = lock(&self.0.end).as_ref() {
                 return end.clone();
             }
             // One permit is kept, so an answer between the two is not missed.
             let _ = tokio::time::timeout(LOOK, self.0.told.notified()).await;
-            if lock(&self.0.end).is_none() && gone.is_some_and(|gone| gone()) {
-                close(&self.0, End::Away);
+            let open = lock(&self.0.end).is_none();
+            if let Some(so) = ends.filter(|_| open).and_then(|ends| ends()) {
+                close(&self.0, so);
             }
         }
     }
@@ -123,9 +145,11 @@ fn close(open: &Arc<Open>, end: End) -> bool {
     let why = match &end {
         End::Answered(_) => "answered",
         End::Away => "away",
+        End::Freed => "autonomy",
         End::Stopped => "stopped",
     };
     super::emit(json!({"type": "ask_closed", "id": open.id, "why": why}));
+    crate::voice_mode::settled(&open.id);
     *lock(&open.end) = Some(end);
     open.ended.notify_all();
     open.told.notify_one();
@@ -183,9 +207,20 @@ mod tests {
         assert!(matches!(two.wait(None), End::Answered(line) if line["note"] == "n"));
         assert!(lock(&one.0.end).is_none());
         // Nobody there is no yes, and what comes later changes nothing.
-        assert!(matches!(one.wait(Some(&|| true)), End::Away));
+        assert!(matches!(one.wait(Some(&|| Some(End::Away))), End::Away));
         answer(&one.0.id, &json!({"choice": "allow"}));
         assert!(matches!(one.wait(None), End::Away));
+    }
+
+    #[test]
+    fn what_is_closed_is_not_put_again() {
+        let _alone = lock(&ALONE);
+        let one = asked(false);
+        assert!(one.say_again("autonomy", json!("runs")));
+        let event = lock(&one.0.event).clone();
+        assert_eq!((&event["autonomy"], &event["id"]), (&json!("runs"), &json!(one.0.id)));
+        answer(&one.0.id, &json!({"choice": "allow"}));
+        assert!(!one.say_again("autonomy", json!("waits")));
     }
 
     #[test]

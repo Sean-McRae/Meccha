@@ -2,37 +2,12 @@
 //! sheet. A row is there only when a person can act on it.
 
 use super::*;
+use crate::filling::{Filling, Part};
 
-/// What the next request holds, by what put it there, in tokens.
-struct Filling {
-    total: usize,
-    window: usize,
-    conversation: usize,
-    memory: usize,
-    tools: usize,
-    own: usize,
-}
-
-impl Filling {
-    fn of(agent: &Agent) -> Self {
-        let tools = serde_json::to_string(&agent.tool_definitions()).map(|s| s.len() / 4).unwrap_or(0);
-        let system = agent.effective_system_prompt().len() / 4;
-        let memory = (agent.runtime.loaded.memory.len() / 4).min(system);
-        let total = live::beside::told().map_or_else(|| agent.estimate_request_tokens(), |(used, _)| used);
-        Self { total, window: agent.window().max(1), conversation: total.saturating_sub(tools + system), memory, tools, own: system - memory }
-    }
-
-    fn percent(&self) -> usize {
-        (self.total as f64 / self.window as f64 * 100.0).round() as usize
-    }
-
-    fn facts(&self) -> Value {
-        json!({"used": self.total, "window": self.window, "conversation": self.conversation, "memory": self.memory, "tools": self.tools, "own": self.own})
-    }
-
-    fn of_window(&self) -> String {
-        format!("{} of {}", theme::format_tokens(self.total), theme::format_tokens(self.window))
-    }
+/// What fills the context: of the turn that runs, where the agent at hand is
+/// only its copy.
+fn filling(agent: &Agent) -> Filling {
+    live::beside::told().map_or_else(|| Filling::of(agent), |(filling, _)| filling)
 }
 
 /// `224k in · 315 out · 180k cache read · $0.42`, or nothing used yet.
@@ -65,8 +40,8 @@ fn next_steps(text: &str, color: bool) {
 }
 
 pub(crate) fn print_status(agent: &Agent, color: bool) {
-    let filling = Filling::of(agent);
-    let mode = agent.permissions.current_mode();
+    let filling = filling(agent);
+    let mode = agent.permissions.chosen_mode();
     let short: String = agent.session_id.chars().take(8).collect();
     let name = agent.session_meta().and_then(|m| m.title.clone()).unwrap_or_else(|| "new session".to_string());
     let muted = |text: &str| theme::paint_hex(theme::MUTED, text, color);
@@ -83,6 +58,7 @@ pub(crate) fn print_status(agent: &Agent, color: bool) {
     )];
     let asks = commands::mode_about(mode);
     rows.push(("permissions", match mode_indicator(mode, true) {
+        _ if agent.permissions.full_autonomy() => format!("{} {}", theme::paint_hex(theme::MODE_BYPASS, "full autonomy", color), muted(&format!("· nothing asks · {} comes back after it", mode_name(mode)))),
         Some((_, hex)) => format!("{} {}", theme::paint_hex(hex, mode_name(mode), color), muted(&format!("· {asks}"))),
         None => asks.to_string(),
     }));
@@ -106,7 +82,7 @@ pub(crate) fn print_status(agent: &Agent, color: bool) {
     let bar = if live::on() { String::new() } else { format!("{}  ", context_bar(filling.total, filling.window, color)) };
     let more = vec![
         ("context", format!("{bar}{}% · {} tokens", filling.percent(), filling.of_window())),
-        ("", muted(&format!("conversation {} · memory {} · tools {} · Meccha {}", theme::format_tokens(filling.conversation), theme::format_tokens(filling.memory), theme::format_tokens(filling.tools), theme::format_tokens(filling.own)))),
+        ("", muted(&format!("conversation {} · memory {} · tools {} · Meccha {}", theme::format_tokens(filling.conversation()), theme::format_tokens(filling.memory.tokens), theme::format_tokens(filling.tools.tokens + filling.servers.tokens), theme::format_tokens(filling.own)))),
         ("used", used(agent).unwrap_or_else(|| "nothing yet".to_string())),
     ];
     if live::on() {
@@ -133,7 +109,7 @@ pub(crate) fn print_status(agent: &Agent, color: bool) {
 
 /// `/context`: what fills the window, and what a person can do about each.
 pub(crate) fn print_context(agent: &Agent, color: bool) {
-    let filling = Filling::of(agent);
+    let filling = filling(agent);
     out_sheet("Context", &format!("{} tokens · {}%", filling.of_window(), filling.percent()), color);
     if !live::on() {
         write_out(&format!("    {}\n\n", context_bar(filling.total, filling.window, color)));
@@ -143,18 +119,23 @@ pub(crate) fn print_context(agent: &Agent, color: bool) {
         true => format!("{} · {what}", tokens(n)),
         false => format!("{:<7}{}", tokens(n), theme::paint_hex(theme::MUTED, &what, color)),
     };
-    let mcp = agent.runtime.mcp.tool_defs().len();
-    let tools = pluralize(agent.tool_definitions().len(), "tool");
-    out_kv(
-        &[
-            ("conversation", about(filling.conversation, pluralize(messages(agent), "message"))),
-            ("memory", about(filling.memory, format!("{} · /memory", pluralize(agent.runtime.loaded.memory_files.len(), "file")))),
-            ("tools", about(filling.tools, if mcp > 0 { format!("{tools}, {mcp} from connected servers · /mcp") } else { tools })),
-            ("Meccha", about(filling.own, "how it works".to_string())),
-        ],
-        color,
-    );
-    next_steps("Summarized by itself at 80% · /compact does it now", color);
+    let some = |part: &Part, what: &str, more: &str| (part.tokens > 0).then(|| about(part.tokens, format!("{}{more}", pluralize(part.count, what))));
+    let rows = [
+        ("messages", some(&filling.messages, "message", "")),
+        ("tool results", some(&filling.results, "result", "")),
+        ("pictures", some(&filling.pictures, "picture", "")),
+        ("memory", some(&filling.memory, "file", " · /memory")),
+        ("tools", some(&filling.tools, "tool", "")),
+        ("servers", some(&filling.servers, "tool", " from connected servers · /mcp")),
+        ("skills", some(&filling.skills, "skill", " to choose from · /skills")),
+        ("Meccha", Some(about(filling.own, "how it works".to_string()))),
+        ("free", Some(about(filling.window.saturating_sub(filling.total), format!("{} of it kept for the reply", tokens(filling.answer))))),
+    ];
+    let width = rows.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    let rows: Vec<(String, String)> = rows.into_iter().filter_map(|(name, text)| Some((format!("{name:<width$}"), text?))).collect();
+    out_kv(&rows.iter().map(|(name, text)| (name.as_str(), text.clone())).collect::<Vec<_>>(), color);
+    let before = if filling.compacted > 0 { format!(" · done {} so far", pluralize(filling.compacted, "time")) } else { String::new() };
+    next_steps(&format!("Summed up by itself at about {} tokens{before} · /compact does it now", tokens(filling.compacts_at)), color);
     let mut facts = filling.facts();
     facts["actions"] = json!([page::action("Summarize now", "/compact")]);
     page::data("context", facts);

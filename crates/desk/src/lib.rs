@@ -32,10 +32,12 @@ pub mod keys;
 pub mod lines;
 #[cfg(target_os = "macos")]
 pub mod mac;
-mod moves;
+pub mod moves;
 #[cfg(unix)]
 mod nix;
 pub mod order;
+#[cfg(any(target_os = "macos", test))]
+mod patience;
 pub mod picture;
 pub mod remote;
 mod sprite;
@@ -258,6 +260,17 @@ pub struct Person {
     pub theirs: Option<u64>,
 }
 
+/// What is new on the desktop since this was asked last.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stirred {
+    /// The system tells of every change itself: nothing else is new.
+    pub told: bool,
+    /// The places that were drawn again.
+    pub places: Vec<Rect>,
+    /// A window came, went, moved or has another title.
+    pub windows: bool,
+}
+
 /// Whether a window takes input that is handed to it alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -351,6 +364,12 @@ pub trait Desk {
     fn windows(&mut self) -> Result<Vec<Window>>;
     /// The controls of a window, at most about `most`.
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree>;
+    /// The same as `tree` once a window was read, by asking only for what may
+    /// be different since. None: it has to be read, or that is as quick.
+    fn again(&mut self, window: u64, most: usize) -> Result<Option<Tree>> {
+        let _ = (window, most);
+        Ok(None)
+    }
     /// One control as it is now; `None` when it is gone.
     fn node(&mut self, id: &str) -> Result<Option<Node>>;
     /// What lies at a place of a window at this moment, asked for that one
@@ -364,6 +383,18 @@ pub trait Desk {
     fn focus(&mut self) -> Result<Focus>;
     /// Whether the control did it. `false`: it cannot, use the mouse.
     fn act(&mut self, id: &str, act: &Act) -> Result<bool>;
+    /// Read what a closed submenu holds: its program may make that up only
+    /// then, so that it is no mere look. From then on it is among the controls
+    /// of the window. `false`: this is none that was left unread.
+    fn unfold(&mut self, id: &str) -> Result<bool> {
+        let _ = id;
+        Ok(false)
+    }
+    /// What the system did not do as it should since this was asked last, in
+    /// words for the agent.
+    fn trouble(&mut self) -> Option<String> {
+        None
+    }
     /// What a place on the desktop shows.
     fn capture(&mut self, area: Rect) -> Result<Picture>;
     /// A window by itself, also where others cover it, if the system can.
@@ -375,9 +406,26 @@ pub trait Desk {
     fn glimpse(&mut self, area: Rect) -> Result<Vec<u8>> {
         Ok(self.capture(area)?.coarse())
     }
+    /// When what `capture` gave last was drawn, where that is told: a picture
+    /// may be on its way for a while. Else it is as old as the call for it.
+    fn taken(&mut self) -> Option<std::time::Instant> {
+        None
+    }
     /// Wait until something may look different, at most this long.
     fn next(&mut self, most: std::time::Duration) {
         std::thread::sleep(most);
+    }
+    /// What is new since this was asked last, for the eye that watches between
+    /// the calls. Where there is nothing, or the system does not tell, it
+    /// takes this long.
+    fn stirred(&mut self, most: std::time::Duration) -> Stirred {
+        std::thread::sleep(most);
+        Stirred::default()
+    }
+    /// What [`Desk::windows`] left out when it was last asked, though it can
+    /// be seen: hints, notices of the system.
+    fn notices(&mut self) -> Result<Vec<Window>> {
+        Ok(Vec::new())
     }
     /// Nothing is looked at for a while: let go of what that takes.
     fn rest(&mut self) {}
@@ -408,6 +456,15 @@ pub trait Desk {
     /// themselves, else with the person's.
     fn beside(&self) -> bool {
         true
+    }
+    /// Let go of what a Meccha that is gone was holding in a window: these
+    /// are the steps that do it, a button at `at`.
+    fn mend(&mut self, window: u64, at: (i32, i32), steps: &[Step]) -> Result<()> {
+        let mut all = steps.to_vec();
+        if steps.iter().any(|s| matches!(s, Step::Up { .. })) {
+            all.insert(0, Step::Move { x: at.0, y: at.1 });
+        }
+        self.deliver(window, None, &all)
     }
     /// Whether what is handed to a window that takes it is known to get
     /// there. `false`: each press is judged by what comes of it.

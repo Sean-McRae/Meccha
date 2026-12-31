@@ -7,6 +7,7 @@
 //! a call is a call of the tool itself: it is unwrapped as it arrives and
 //! wrapped again when the history is sent.
 
+use crate::mcp::McpManager;
 use crate::provider::{Block, Message};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -19,17 +20,18 @@ pub const LATE: [&str; 2] = ["Talk", "Board"];
 
 impl super::Agent {
     /// It came after the server had read the list, and so is not in it yet.
+    /// The tools of a tool server that came are part of the live state
+    /// (`abilities::news`); the others are told of below.
     pub(super) fn waits_off_the_list(&self, name: &str) -> bool {
-        LATE.contains(&name)
+        (McpManager::is_mcp_tool(name) || LATE.contains(&name) && self.state.loaded_tools.lock().unwrap().contains(name))
             && self.late_listed.as_ref().is_some_and(|listed| !listed.contains(name))
-            && self.state.loaded_tools.lock().unwrap().contains(name)
             && self.may_use(CARRIER)
     }
 
     /// Before each request: a tool that has just come is told of where the
     /// history ends, instead of at the top of the prompt.
     pub(super) fn meet_late_tools(&mut self, tx: &Option<super::UnboundedSender<super::AgentEvent>>) {
-        let offered: Vec<_> = self.definitions(false).into_iter().filter(|def| LATE.contains(&def.name.as_str())).collect();
+        let offered: Vec<_> = self.definitions(false).into_iter().filter(|def| LATE.contains(&def.name.as_str()) || McpManager::is_mcp_tool(&def.name)).collect();
         let Some(listed) = &self.late_listed else {
             self.late_listed = Some(offered.into_iter().map(|def| def.name).collect());
             return;
@@ -37,7 +39,7 @@ impl super::Agent {
         if !self.may_use(CARRIER) {
             return;
         }
-        let new: Vec<_> = offered.into_iter().filter(|def| !listed.contains(&def.name) && self.state.loaded_tools.lock().unwrap().insert(def.name.clone())).collect();
+        let new: Vec<_> = offered.into_iter().filter(|def| !McpManager::is_mcp_tool(&def.name) && !listed.contains(&def.name) && self.state.loaded_tools.lock().unwrap().insert(def.name.clone())).collect();
         if !new.is_empty() {
             let names: Vec<&str> = new.iter().map(|def| def.name.as_str()).collect();
             let mut text = format!("You now have {}. Call it as {CARRIER} {{\"tool\": NAME, \"input\": {{…}}}}.", names.join(" and "));

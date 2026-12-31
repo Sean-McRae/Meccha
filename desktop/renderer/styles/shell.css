@@ -58,6 +58,12 @@
   padding-left: 86px;
 }
 
+/* Never cut: that Meccha asks nothing has to be seen. */
+.topbar-autonomy {
+  flex: none;
+  margin-left: auto;
+}
+
 #content {
   position: relative;
   display: flex;

@@ -124,9 +124,26 @@ pub fn read_pidfile(state_dir: &Path) -> Option<PidFile> {
     serde_json::from_str(&std::fs::read_to_string(super::pid_path(state_dir)).ok()?).ok()
 }
 
+/// Written when the person stops it: then it stays away until they start it.
+const STOPPED: &str = "stopped";
+
+pub fn stay_away(state_dir: &Path) -> std::io::Result<()> {
+    if state_dir.is_dir() { std::fs::write(state_dir.join(STOPPED), "") } else { Ok(()) }
+}
+
+/// Whether a mission waits to go on while no daemon runs, and nobody stopped
+/// it: the computer was off, or it was ended with everything else.
+pub fn wants_back(state_dir: &Path) -> bool {
+    use super::mission::Status;
+    !state_dir.join(STOPPED).exists()
+        && super::mission::load_all(state_dir).iter().any(|m| matches!(m.status, Status::Queued | Status::Running | Status::Parked))
+        && !running(state_dir)
+}
+
 /// Start the daemon (detached) unless it is running. Returns its pid.
 pub fn start(state_dir: &Path) -> Result<(i32, bool)> {
     std::fs::create_dir_all(state_dir)?;
+    let _ = std::fs::remove_file(state_dir.join(STOPPED));
     if running(state_dir) {
         let pid = read_pidfile(state_dir).map(|p| p.pid).unwrap_or(0);
         return Ok((pid, false));
@@ -462,6 +479,23 @@ async fn attach_loop(state_dir: PathBuf, state: std::sync::Arc<crate::tools::App
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_comes_back_for_a_waiting_mission_unless_the_person_stopped_it() {
+        use crate::daemon::mission::{save, MissionRecord, MissionSpec, Status};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!super::wants_back(dir.path()), "nothing waits");
+        let mut record = MissionRecord::new(&MissionSpec { goal: "every Monday".into(), cwd: dir.path().into(), ..Default::default() });
+        record.status = Status::Parked;
+        save(dir.path(), &record).unwrap();
+        assert!(super::wants_back(dir.path()));
+        super::stay_away(dir.path()).unwrap();
+        assert!(!super::wants_back(dir.path()), "they stopped it");
+        std::fs::remove_file(dir.path().join(super::STOPPED)).unwrap();
+        record.status = Status::NeedsHuman;
+        save(dir.path(), &record).unwrap();
+        assert!(!super::wants_back(dir.path()), "it waits for them, not for time");
+    }
 
     #[test]
     fn a_daemon_whose_answer_to_stop_is_lost_still_counts_as_stopped() {

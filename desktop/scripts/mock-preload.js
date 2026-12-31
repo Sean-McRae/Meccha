@@ -10,7 +10,7 @@ const path = require('node:path');
 const ANSWERS = require('./mock-answers.js');
 
 const arg = (name) => (process.argv.find((a) => a.startsWith(`--${name}=`)) || '').slice(name.length + 3);
-const scene = JSON.parse(Buffer.from(arg('scene') || 'e30=', 'base64').toString('utf8'));
+const scene = arg('scene') ? JSON.parse(fs.readFileSync(arg('scene'), 'utf8')) : {};
 const platform = arg('mock-platform') || process.platform;
 const state = scene.state === undefined ? null : scene.state;
 
@@ -29,6 +29,29 @@ const on = (name) => (cb) => {
   return () => listeners[name].delete(cb);
 };
 const fire = (name, payload) => (listeners[name] || []).forEach((cb) => cb(payload));
+
+/** A made-up window for a path, another one for each. */
+function shot(file) {
+  const n = [...String(file)].reduce((sum, c) => (sum * 31 + c.charCodeAt(0)) % 9973, 7);
+  const tint = `hsl(${(n * 47) % 360} 32% 46%)`;
+  const rows = Array.from({ length: 9 }, (_, i) => `<rect x="430" y="${250 + i * 66}" width="${300 + ((n * (i + 3) * 37) % 620)}" height="20" rx="6" fill="#c3ccd3"/><rect x="1180" y="${250 + i * 66}" width="${60 + ((n * (i + 2) * 13) % 120)}" height="20" rx="6" fill="#d9dfe4"/>`).join('');
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900"><rect width="1440" height="900" fill="#fff"/><rect width="1440" height="64" fill="#eceff1"/><rect y="64" width="340" height="836" fill="#f5f6f7"/><rect x="24" y="18" width="190" height="28" rx="8" fill="${tint}"/>${[0, 1, 2, 3, 4].map((i) => `<rect x="36" y="${110 + i * 56}" width="${150 + ((n * (i + 1) * 29) % 120)}" height="18" rx="6" fill="${i === n % 5 ? tint : '#cfd6db'}"/>`).join('')}<text x="430" y="170" font-family="sans-serif" font-size="44" font-weight="600" fill="#2b3338">Bookings ${1200 + (n % 700)}</text>${rows}<rect x="1210" y="800" width="180" height="52" rx="10" fill="${tint}"/><text x="1300" y="834" font-family="sans-serif" font-size="24" fill="#fff" text-anchor="middle">Save</text></svg>`;
+}
+
+const pngs = new Map();
+async function drawn(svg) {
+  if (!pngs.has(svg)) {
+    const img = new Image();
+    img.src = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+    await img.decode();
+    const canvas = Object.assign(document.createElement('canvas'), { width: img.naturalWidth, height: img.naturalHeight });
+    canvas.getContext('2d').drawImage(img, 0, 0);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+    pngs.set(svg, new Uint8Array(await blob.arrayBuffer()));
+  }
+  return pngs.get(svg);
+}
+const told = []; // what was opened, copied and read, for the scenes that ask
 const later = (value, ms = 20) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
 const answer = (name, value) => async () => later(scene.answers && name in scene.answers ? scene.answers[name] : value);
 let provider = (scene.answers && scene.answers.providerGet) || { ok: true, configured: true, protocol: 'anthropic', baseUrl: 'https://models.example.com/v1', model: 'sonata-large', smallModel: 'sonata-mini', auth: 'x-api-key', hasKey: true, keyEnv: 'EXAMPLE_API_KEY', configPath: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\config.json' };
@@ -41,7 +64,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 //             { system }, { stderr }, { fail: 'error text' }, { crash: true },
 //             { ask: { kind, … } } (waits for the answer; `{answer}` in later
 //             texts is what was chosen), { state: {…} }, { lines: [any line of
-//             docs/LIVE.md] } (tool ids: use `id` of a tool)
+//             docs/LIVE.md] }, { account: {…} } (that of the result; tool ids: use `id` of a tool)
 //   commands  { '/memory': { markdown, data, ok, ms, pieces: [], ask: { kind, … } } }
 //   live      { chatId: [lines] }: sent once the window listens, as if that
 //             chat's session said them (state, ask, agent, view …)
@@ -49,16 +72,25 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const chats = new Map(); // chat id -> { run, turn, waiting, asks }
 const speed = Number(scene.speed || 1);
 let downloading = false; // the speech model
+let talking = null; // voice mode: { chat, id }
+let everywhere = (scene.answers && scene.answers.autonomyGet && scene.answers.autonomyGet.autonomy) || 'ask';
 let runs = 0;
 let steps = 0;
 
-const say = (chat, ...events) => fire('live:event', { chat, run: chats.get(chat).run, events });
+const say = (chat, ...events) => {
+  const c = chats.get(chat);
+  for (const e of events) {
+    if (e.type === 'ask') c.open.set(e.id, e.autonomy);
+    if (e.type === 'ask_closed') c.open.delete(e.id);
+  }
+  fire('live:event', { chat, run: c.run, events });
+};
 const MODES = ['default', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions'];
 
 function open(opts) {
   if (chats.has(opts.chat)) return chats.get(opts.chat);
   runs += 1;
-  const c = { run: runs, turn: null, waiting: [], asks: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, context: { used: 18400, window: 200000 }, todos: [], tasks: [], agents: [], mission: null, trust: scene.trust || 'trusted' } };
+  const c = { run: runs, turn: null, waiting: [], asks: new Map(), open: new Map(), session: opts.sessionId || 'mock-0001', state: { mode: opts.mode, modes: MODES, model: opts.model || 'sonata-large', effort: opts.effort || null, autonomy: opts.autonomy || everywhere, context: scene.context || { used: 18400, window: 200000, compacts_at: 160000 }, todos: [], tasks: [], agents: [], mission: null, trust: scene.trust || 'trusted' } };
   chats.set(opts.chat, c);
   setTimeout(() => say(opts.chat, { type: 'ready', protocol: 1, version: '0.23.0', session_id: c.session }, { type: 'state', ...c.state }), 0);
   return c;
@@ -87,6 +119,8 @@ async function play(chat, message) {
   const started = Date.now();
   const denials = [];
   let error = null;
+  let account = null;
+  let restsOn = null;
   let given = '';
   for (const step of script) {
     if (run.stopped) break;
@@ -129,6 +163,8 @@ async function play(chat, message) {
     if (step.system) send({ type: 'system', ...step.system });
     if (step.stderr) fire('live:stderr', { chat, run: c.run, line: step.stderr });
     if (step.fail) error = step.fail;
+    if (step.account) account = step.account;
+    if (step.rests_on) restsOn = step.rests_on;
     // What the person said meanwhile goes in between two steps.
     const steers = c.waiting.filter((m) => m.when !== 'next');
     if (steers.length && !run.stopped) {
@@ -139,7 +175,7 @@ async function play(chat, message) {
   }
   if (!chats.has(chat)) return; // closed meanwhile
   c.turn = null;
-  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials });
+  send({ type: 'result', subtype: run.stopped ? 'interrupted' : error ? 'error_during_execution' : 'success', is_error: !!error && !run.stopped, result: error || '', duration_ms: Date.now() - started, num_turns: 3, usage: { input_tokens: 18211, output_tokens: 920 }, total_cost_usd: 0.021, permission_denials: denials, ...(account ? { account } : {}), ...(restsOn ? { rests_on: restsOn } : {}) });
   const next = c.waiting.shift();
   if (next) {
     queue$(chat);
@@ -147,6 +183,7 @@ async function play(chat, message) {
   }
 }
 
+const watched = new Map(); // what somebody looks at
 const given = (name) => scene.answers && name in scene.answers;
 const COMMANDS = [
   { name: 'memory', description: 'What Meccha remembers here', kind: 'command' },
@@ -175,6 +212,7 @@ const live = {
     const c = open(opts);
     const known = { ...scene.commands, ...Object.fromEntries(Object.entries(ANSWERS).filter(([n]) => !(scene.commands || {})[n])) };
     const name = Object.keys(known).find((n) => opts.line === n || opts.line.startsWith(`${n} `));
+    if (/^\/config set autonomy /.test(opts.line)) everywhere = /full/i.test(opts.line) ? 'full' : 'ask';
     const { markdown = '', data = null, ok = true, ms = 60, pieces = [], ask: question = null } = name ? known[name] : { markdown: `Nothing is written for \`${opts.line}\` in this scene.` };
     (async () => {
       if (question) await ask(opts.chat, question);
@@ -194,6 +232,26 @@ const live = {
     queue$(chat);
     return { ok: true };
   },
+  liveTakeBack: async ({ chat, ids }) => {
+    const c = chats.get(chat);
+    if (!c) return { error: 'Nothing is running in this chat.' };
+    const free = ids.filter((id) => c.waiting.some((m) => m.id === id));
+    c.waiting = c.waiting.filter((m) => !ids.includes(m.id));
+    queue$(chat);
+    return { ok: true, free, taken: ids.filter((id) => !free.includes(id)) };
+  },
+  // Voice mode is led by the scene: `window.mock.talk(event)`.
+  liveTalk: async (opts) => {
+    if (opts.do === 'start') {
+      open(opts);
+      talking = { chat: opts.chat, id: opts.talk };
+      setTimeout(() => say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'state', state: 'listening' } }), 30);
+    } else if (opts.do === 'stop') say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'ended' } });
+    else if (/mute$/.test(opts.do)) say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'state', state: opts.do === 'mute' ? 'muted' : 'listening' } });
+    return { ok: true, full: true };
+  },
+  talkSign: async (shows) => { fire('mock:sign', shows); return true; },
+  onTalkAct: on('talk:act'),
   liveInterrupt: async ({ chat }) => {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };
@@ -217,15 +275,61 @@ const live = {
     if (resolve) resolve(opts);
     return { ok: true };
   },
-  liveSet: async ({ chat, mode, model, effort }) => {
+  liveSet: async ({ chat, mode, model, effort, autonomy }) => {
     if (!chats.has(chat)) return { error: 'Nothing is running in this chat.' };
-    state$(chat, { ...(mode ? { mode } : {}), ...(model !== undefined ? { model: model || 'sonata-large' } : {}), ...(effort !== undefined ? { effort } : {}) });
+    if (['default', 'acceptEdits', 'sandbox'].includes(mode) && autonomy === undefined) autonomy = 'ask';
+    state$(chat, { ...(mode ? { mode } : {}), ...(model !== undefined ? { model: model || 'sonata-large' } : {}), ...(effort !== undefined ? { effort } : {}), ...(autonomy !== undefined && !scene.refuses ? { autonomy: autonomy || everywhere } : {}) });
+    // What is open is settled as each ask says of itself.
+    const c = chats.get(chat);
+    if (autonomy !== undefined && c.state.autonomy === 'full' && !['plan', 'dontAsk'].includes(c.state.mode)) {
+      for (const [id, becomes] of [...c.open]) {
+        if (!becomes || becomes === 'waits') continue;
+        say(chat, { type: 'ask_closed', id, why: 'autonomy' });
+        const resolve = c.asks.get(id);
+        c.asks.delete(id);
+        if (resolve) resolve({ choice: becomes === 'left' ? 'deny' : 'allow' });
+      }
+    }
     return { ok: true };
   },
-  liveGet: async ({ chat, what }) => {
+  liveGet: async ({ chat, what, before }) => {
     if (given(`get:${what}`)) return later(scene.answers[`get:${what}`]);
-    const data = { commands: COMMANDS, models: [{ id: 'sonata-large' }, { id: 'sonata-mini' }], state: (chats.get(chat) || {}).state, agent: { prompt: 'Find every place that reads a date.', entries: [{ kind: 'tool', name: 'Grep', text: 'parseDate', input: { pattern: 'parseDate' } }, { kind: 'tool_result', name: 'Grep', text: 'src/dates.ts:12' }], report: 'Two places read dates.' } }[what];
+    if (what === 'output' && scene.earlier) return later({ ok: true, data: { text: scene.earlier.slice(0, before), from: 0, to: before, size: before } });
+    const data = { commands: COMMANDS, models: [{ id: 'sonata-large' }, { id: 'sonata-mini' }], state: (chats.get(chat) || {}).state }[what];
     return later(data ? { ok: true, data } : { ok: false, error: 'Nothing is running in this chat.' });
+  },
+  // A helper's session and a command's output, as the scene has them: all of
+  // it at first, and then what still comes.
+  liveWatch: async ({ chat, agent, task, on: wanted }) => {
+    const key = `${chat} ${agent || task}`;
+    watched.delete(key);
+    if (wanted === false) return { ok: true };
+    if (!chats.has(chat)) return { ok: false, error: 'Nothing is running in this chat.' };
+    const look = {};
+    watched.set(key, look);
+    const mine = () => watched.get(key) === look && chats.has(chat);
+    const { then = [], every = 400, ...first } = ((agent ? scene.helpers : scene.outputs) || {})[agent || task] || {};
+    (async () => {
+      await wait(60 / speed);
+      if (!mine()) return;
+      if (agent) say(chat, { type: 'helper', agent_id: agent, ...(first.messages ? { whole: first } : { whole: null, error: `there is no helper ${agent}` }) });
+      else {
+        const { text = '', from = 0, status = 'running' } = first;
+        say(chat, { type: 'job', task_id: task, text, from, to: from + text.length, size: from + text.length, status });
+      }
+      let to = (first.from || 0) + (first.text || '').length;
+      for (const next of then) {
+        await wait((next.wait ?? every) / speed);
+        if (!mine()) return;
+        if (agent) say(chat, { type: 'helper', agent_id: agent, event: next.event || next });
+        else say(chat, { type: 'job', task_id: task, text: next.text, from: to, to: (to += next.text.length), size: to, status: next.status || 'running' });
+      }
+    })();
+    return { ok: true };
+  },
+  liveTell: async ({ chat, agent, text }) => {
+    setTimeout(() => say(chat, { type: 'helper', agent_id: agent, event: { type: 'user', message: { role: 'user', content: [{ type: 'text', text }], said: text, steer: true } } }), (scene.reads || 900) / speed);
+    return { ok: true };
   },
   liveShowWindow: answer('liveShowWindow', { ok: true }),
   liveStopTask: async ({ chat, id }) => {
@@ -282,6 +386,7 @@ contextBridge.exposeInMainWorld('meccha', {
   initial: { platform, prefs: (state && state.prefs) || scene.prefs || {} },
 
   info: answer('info', { appVersion: '0.23.0', cliVersion: '0.23.0', platform, arch: 'x64', binary: 'C:\\Program Files\\Meccha\\resources\\bin\\meccha.exe', binaryFound: true, home: 'C:\\Users\\Robin', cwd: 'C:\\code\\atlas', isPackaged: true, userName: 'Robin' }),
+  drawn: answer('drawn', true),
   setTitle: answer('setTitle', true),
   windowTheme: (opts) => ipcRenderer.invoke('mock:theme', opts),
   onWindowState: on('window:state'),
@@ -306,7 +411,16 @@ contextBridge.exposeInMainWorld('meccha', {
     return later({ ok: true, files: all.filter((f) => f.toLowerCase().includes(query.toLowerCase())).map((rel) => ({ rel, path: `C:\\code\\atlas\\${rel.replace(/\//g, '\\')}`, kind: 'file' })) });
   },
   thumbnail: answer('thumbnail', { ok: true, dataUrl: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="96" height="72"><rect width="96" height="72" fill="%23c9b8a0"/><path d="M0 72l30-34 20 20 14-12 32 26z" fill="%236f7f6a"/><circle cx="72" cy="20" r="8" fill="%23f3e6c8"/></svg>' }),
-  openFile: answer('openFile', { ok: true }),
+  // `answers.pictures`: SVG by path; what is not there is drawn from its name, null is gone.
+  picture: async ({ path: file }) => {
+    told.push(`read ${file}`);
+    const svg = ((scene.answers && scene.answers.pictures) || {})[file];
+    return svg === null ? { ok: false, error: 'This picture is no longer there.' } : { ok: true, type: 'image/png', bytes: await drawn(svg || shot(scene.answers && scene.answers.same ? 'the same' : file)) };
+  },
+  webPage: async ({ path: file }) => { const parts = ((scene.answers || {}).pages || {})[file]; return parts ? { ok: true, page: { parts } } : { ok: false, error: 'The text of this page is no longer there.' }; },
+  copyPicture: async ({ path: file }) => { told.push(`copy ${file}`); return { ok: true }; },
+  told: () => told,
+  openFile: async ({ path: file }) => { told.push(`open ${file}`); return answer('openFile', { ok: true })(); },
   showItem: answer('showItem', true),
   gitInfo: answer('gitInfo', { ok: true, repo: true, branch: 'fix/import-dates', changed: 3 }),
 
@@ -324,6 +438,7 @@ contextBridge.exposeInMainWorld('meccha', {
   storeSaveNow: () => true,
 
   // What was saved is what is read afterwards, as with the real program.
+  autonomyGet: async () => ({ ok: true, autonomy: everywhere }),
   providerGet: async () => later({ ...provider }),
   providerSet: async (change) => {
     const done = (scene.answers && scene.answers.providerSet) || { ok: true };
@@ -340,8 +455,9 @@ contextBridge.exposeInMainWorld('meccha', {
   connectorsList: answer('connectorsList', { ok: true, items: [{ name: 'issues', status: 'connected', tools: 14, detail: '' }, { name: 'design', status: 'error', tools: 0, detail: 'The server closed the connection' }], configPath: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\mcp.json' }),
   openConfig: answer('openConfig', true),
 
-  sessionsList: async (cwd) => later({ ok: true, sessions: (scene.sessions || {})[cwd] || [] }),
-  sessionsShow: answer('sessionsShow', { ok: true, session: { meta: { id: 's-1', title: 'Terminal session', model: 'sonata-large' }, messages: [{ role: 'user', content: 'What does this repo do?' }, { role: 'assistant', content: [{ type: 'text', text: 'It imports travel bookings.' }] }] } }),
+  sessionsList: async () => later((scene.answers && scene.answers.sessionsList) || { ok: true, sessions: Object.entries(scene.sessions || {}).flatMap(([cwd, list]) => list.map((s) => ({ cwd, ...s }))) }),
+  onSessionsChanged: on('sessions:changed'),
+  sessionsShow: answer('sessionsShow', { ok: true, whole: true, session: { meta: { id: 's-1', title: 'Terminal session', model: 'sonata-large' }, messages: [{ role: 'user', content: 'What does this repo do?' }, { role: 'assistant', content: [{ type: 'text', text: 'It imports travel bookings.' }] }] } }),
   folderTrust: answer('folderTrust', { ok: true }),
 
   folderTrusted: answer('folderTrusted', { ok: true, folders: [{ folder: 'C:\\code\\atlas', at: '2026-03-02 09:14' }, { folder: 'C:\\code\\harbor-site', at: '2026-02-11 17:40' }] }),
@@ -379,6 +495,7 @@ contextBridge.exposeInMainWorld('meccha', {
     downloading = false;
     return { ok: true };
   },
+  voiceSentences: async ({ blocks }) => ({ sentences: blocks.map((b, block) => { const say = b.runs.map((r) => r.text).join(''); return { block, from: 0, to: say.length, say, language: 'en' }; }) }),
   voiceDownloadCancel: async () => { downloading = false; return { ok: true }; },
   voiceStart: async ({ id }) => {
     const { state, offer } = (scene.answers || {}).voiceStatus || {};
@@ -410,5 +527,11 @@ contextBridge.exposeInMainWorld('meccha', {
 
 contextBridge.exposeInMainWorld('mock', {
   fire: (name, payload) => fire(name, payload),
+  say: (chat, ...lines) => say(chat, ...lines),
   read: (file) => fs.readFileSync(path.resolve(file), 'utf8'),
+  /** Answers too large to travel with the scene. */
+  /** What happens in voice mode; { message, text } begins a turn with it as well. */
+  talk: (event) => say(talking.chat, { type: 'talk', id: talking.id, event }),
+  line: (event) => say(talking.chat, event),
+  commands: (more) => { scene.commands = { ...scene.commands, ...more }; },
 });

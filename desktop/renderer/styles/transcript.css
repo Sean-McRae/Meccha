@@ -161,8 +161,18 @@
   opacity: 1;
 }
 
-.msg-foot .icon-btn {
+.msg-foot .icon-btn,
+.msg-foot .simpler {
   color: var(--text-3);
+}
+
+.msg-foot .simpler {
+  padding: 0 6px;
+  font-weight: 400;
+}
+
+.msg-foot .simpler:hover {
+  color: var(--text);
 }
 
 .msg-foot .icon-btn:hover,
@@ -182,6 +192,16 @@
 
 .reply .msg-foot {
   margin-left: -6px;
+}
+
+/* A reply that just ended: the buttons come in beside the fox. */
+.msg-foot.ended > :not(.work-mark) {
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+/* The fox stays where it stood at work. */
+.reply .msg-foot > .work-mark {
+  margin: 0 5px 0 6px;
 }
 
 .reply .msg-foot.last > .msg-time {
@@ -226,6 +246,20 @@
   gap: var(--s2);
   color: var(--text-2);
   font-size: var(--fs-ui);
+}
+
+.crew-count {
+  flex: none;
+  color: var(--text-2);
+}
+
+.crew-count > svg {
+  color: var(--text-3);
+}
+
+/* Beside no words of its own it stands in their place. */
+.reply-foot.working > :is(.work-mark, .work-words):empty {
+  display: none;
 }
 
 .reply-foot.working .work-words {
@@ -506,12 +540,13 @@
 
 /* ── Find ─────────────────────────────────────────────────────────────── */
 
-#transcript {
+#transcript,
+#look {
   --found: #f6e3b4;
   --found-current: #efc258;
 }
 
-:root[data-theme='dark'] #transcript {
+:root[data-theme='dark'] :is(#transcript, #look) {
   --found: #4a4327;
   --found-current: #7d6420;
 }
@@ -644,6 +679,87 @@
   padding: 4px 4px 0;
 }
 
+.said-by {
+  padding: 0 4px 6px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+/* ── A thought that is shown open ─────────────────────────────────────── */
+
+.thought {
+  margin: var(--s3) 0;
+  padding-left: var(--s3);
+  border-left: 2px solid var(--line);
+}
+
+.thought-label {
+  padding-bottom: 3px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.thought-words {
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* While it thinks its last lines stand here, after that the first. */
+.thought.thinks > .thought-words {
+  display: flex;
+  flex-direction: column-reverse;
+  max-height: calc(var(--fs-ui) * 1.6 * 9);
+  overflow: hidden;
+}
+
+.thought.folded > .thought-words {
+  max-height: calc(var(--fs-ui) * 1.6 * 9);
+  overflow: hidden;
+  mask-image: linear-gradient(#000 60%, transparent 97%);
+}
+
+.thought > .unfold {
+  padding-inline: 0;
+}
+
+.summed-up {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0 12px;
+  margin: 6px 0;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 24px;
+}
+
+.summed-up::before,
+.summed-up::after {
+  flex: 1;
+  height: 1px;
+  margin-top: 12px;
+  background: var(--line);
+  content: '';
+}
+
+.summed-up::after {
+  order: 1;
+}
+
+/* Opened, its words take the whole width under the line. */
+.summed-up > .disclosed {
+  display: contents;
+}
+
+.summed-up .reply-notes {
+  order: 2;
+  flex: 0 0 100%;
+  min-width: 0;
+}
+
 .said-clearer {
   max-width: 100%;
   padding: 6px 4px 0;
@@ -658,4 +774,188 @@
 
 .reply-why {
   padding: var(--s3) 0 2px;
+}
+
+/* ── What was done without asking, and what was left ──────────────────── */
+
+.account {
+  align-self: stretch;
+  padding: 12px 14px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  font-size: var(--fs-ui);
+}
+
+.account h4 {
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+
+.account ul {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.account ul + h4 {
+  margin-top: 14px;
+}
+
+.account li {
+  display: flex;
+  gap: 10px;
+  line-height: 1.5;
+}
+
+.account li > svg {
+  margin-top: 3px;
+  color: var(--text-3);
+}
+
+.account li > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.account-did {
+  color: var(--text-2);
+}
+
+.account-more {
+  margin-left: 6px;
+  color: var(--text-2);
+}
+
+/* ── What a result rests on ───────────────────────────────────────────── */
+
+.basis-counts {
+  margin-left: 5px;
+  color: var(--text-3);
+}
+
+.basis {
+  max-width: 100%;
+  margin: 4px 0 var(--s2);
+}
+
+.basis ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.basis-row {
+  display: flex;
+  gap: 10px;
+  width: 100%;
+  padding: 5px 0;
+  border: none;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-ui);
+  line-height: 1.45;
+  text-align: left;
+}
+
+.basis-row > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-3);
+}
+
+.basis-words {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.basis-how {
+  color: var(--text-2);
+}
+
+button.basis-row:hover .basis-how {
+  color: var(--text);
+}
+
+.basis-counts > .bad,
+.basis .bad .basis-how,
+.basis .bad .basis-row > svg {
+  color: var(--danger);
+}
+
+.basis-counts > .open,
+.basis .open .basis-how,
+.basis .open .basis-row > svg {
+  color: var(--warn);
+}
+
+.basis-step {
+  margin: 2px 0 8px 24px;
+}
+
+.basis-note {
+  margin: 6px 0 0 24px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+/* ── Reading aloud ────────────────────────────────────────────────────── */
+
+::highlight(aloud) {
+  background-color: var(--selected);
+}
+
+.msg-foot > .aloud-btn[aria-pressed='true'] {
+  opacity: 1;
+}
+
+/* Beside "Jump to latest", which stands in the middle. */
+#aloud {
+  position: relative;
+  width: min(var(--reading), 100% - 40px);
+  height: 0;
+  margin: 0 auto;
+}
+
+.aloud-bar {
+  position: absolute;
+  right: 0;
+  bottom: var(--s3);
+  z-index: var(--z-panel);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--overlay);
+  box-shadow: var(--shadow-2);
+  font-size: var(--fs-small);
+}
+
+.aloud-bar[hidden],
+.aloud-marked[hidden] {
+  display: none;
+}
+
+.aloud-where {
+  min-width: 72px;
+  padding: 0 var(--s1);
+  color: var(--text-2);
+  text-align: center;
+}
+
+.aloud-marked {
+  position: fixed;
+  z-index: var(--z-menu);
+  border-color: var(--line-strong);
+  background: var(--overlay);
+  box-shadow: var(--shadow-2);
 }

@@ -673,6 +673,7 @@ public static class Desk {
             case "screens": return Screens();
             case "windows": return Windows();
             case "tree": return Tree(L(q["window"]), I(q["most"]));
+            case "again": return null;
             case "node": return One((string)q["id"]);
             case "under": return Under(L(q["window"]), I(q["x"]), I(q["y"]), (string)q["until"]);
             case "focus": return Focus();

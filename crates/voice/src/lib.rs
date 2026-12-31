@@ -1,6 +1,6 @@
 //! Voice: microphone capture and live speech-to-text, everything below the
 //! screen. The interface (`/voice`, transcript, waveform) uses only what
-//! this file and [`script`] export; the contract is in docs/DESIGN.md,
+//! this file and [`script`] export; the contract is in docs/design/voice.md,
 //! "Voice engine".
 //!
 //! ```text
@@ -16,6 +16,7 @@
 //! [`Voice::scripted`] gives the same types with no microphone and no model.
 
 mod alignment;
+pub mod aloud;
 pub mod capture;
 mod condition;
 mod download;
@@ -25,11 +26,13 @@ pub mod error;
 pub mod features;
 pub mod live;
 pub mod model;
+pub mod play;
 pub mod recognizer;
 pub mod script;
 mod server;
 pub mod settings;
 pub mod sound;
+pub mod talk;
 pub mod vad;
 pub mod vocabulary;
 
@@ -71,9 +74,28 @@ pub enum Event {
     /// The microphone's condition: something to tell the person, or `None`
     /// once it is over.
     Notice(Option<Notice>),
+    /// With [`Listen::goes_on`]: a halt, and these words are all that was said
+    /// before it. Whether it is the end is not known yet: [`Event::Said`]
+    /// follows, or more of the text.
+    SoFar(String),
+    /// With [`Listen::goes_on`]: one thing was said to its end, and when the
+    /// person began with it. Listening goes on, and the live text begins anew.
+    Said(Transcript, std::time::Instant),
+    /// From now on nothing that is heard counts, for something sounds here;
+    /// `None`: it counts again.
+    Deaf(Option<Deafened>),
     Final(Transcript),
     Cancelled,
     Failed(Failure),
+}
+
+/// Why nothing that is heard counts, with [`Listen::own`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deafened {
+    pub why: talk::own_voice::Covered,
+    /// The person was in the middle of something. It is thrown away: half a
+    /// request may be the opposite of it.
+    pub cut: bool,
 }
 
 /// Live text. Show `settled` followed by `changing`; spaces are included.
@@ -101,6 +123,28 @@ pub struct Transcript {
     pub words: Vec<Word>,
     /// How much sound was recorded.
     pub recorded: Duration,
+    pub beside: Beside,
+}
+
+/// Whether this computer played something while the person spoke. Words that
+/// came from a loudspeaker of its own are known by that.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Beside {
+    #[default]
+    Unknown,
+    Silent,
+    Sounds,
+}
+
+impl Beside {
+    /// Of two moments the one that says less for the person.
+    fn and(self, other: Beside) -> Beside {
+        match (self, other) {
+            (Beside::Sounds, _) | (_, Beside::Sounds) => Beside::Sounds,
+            (Beside::Silent, Beside::Silent) => Beside::Silent,
+            _ => Beside::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,6 +181,8 @@ pub enum NoticeKind {
     MicrophoneChanged,
     /// Sound was lost between the microphone and Meccha.
     SoundLost,
+    /// What the computer plays is not known, and is heard as speech.
+    LoudspeakerUnknown,
 }
 
 /// One 20 ms slice of sound for the waveform.
@@ -206,6 +252,15 @@ pub struct Listen {
     /// Finish by itself after this much silence following speech. `None`
     /// listens until [`Session::stop`].
     pub stop_after_silence: Option<Duration>,
+    /// A conversation: after each thing said comes [`Event::Said`], and the
+    /// microphone stays open. Given the words so far, this says how long a
+    /// silence means that they are finished ([`talk::turn::pause`]).
+    pub goes_on: Option<fn(&str) -> Duration>,
+    /// Opens what this computer plays. While it plays, nothing the microphone
+    /// hears counts.
+    pub played: Option<capture::echo::Played>,
+    /// Meccha's own voice, where it speaks while this listens: the same.
+    pub own: Option<Arc<talk::own_voice::OwnVoice>>,
 }
 
 /// What it takes to write down a sound that comes from no microphone (what

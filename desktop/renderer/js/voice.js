@@ -197,7 +197,8 @@ export function closeVoiceModel() {
   updateVoiceUi();
 }
 
-function offerModel(offer) {
+/** The speech model is missing: the card above the message box offers it. */
+export function offerModel(offer) {
   voice.offer = offer || {};
   voice.model = 'offer';
   setVoiceStatus('');

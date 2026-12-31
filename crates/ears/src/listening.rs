@@ -14,6 +14,7 @@ use meccha_voice::vad::FRAME;
 use meccha_voice::{Readiness, Scribe, Word};
 use meccha_watch::moments::{Moment, Moments, What};
 use meccha_watch::{Hearing, Sounds};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -27,6 +28,9 @@ const PIECE: f64 = 60.0;
 const SILENT: f32 = -55.0;
 /// Sound goes to the recogniser in parts of at most this many samples.
 const PART: usize = SPOKEN * 2 / FRAME * FRAME;
+/// So much of it at once while somebody reads along: all that came during the
+/// last pass, or the next one would hear old sound and fall further behind.
+const NEWEST: usize = SPOKEN * 10 / FRAME * FRAME;
 
 pub struct Options {
     /// Write down what is said.
@@ -41,6 +45,12 @@ pub struct Options {
 pub type Scribes = Box<dyn FnOnce() -> std::result::Result<Scribe, Readiness> + Send>;
 /// Opens what is played; called on the thread that reads it.
 pub type Opens = Box<dyn FnOnce() -> Result<Box<dyn Played>> + Send>;
+/// Told how a beginning ended that took longer than [`SOON`].
+pub type Then = Box<dyn FnOnce(Result<()>) + Send>;
+
+/// A system opens its sound in less than this, unless it waits for something:
+/// macOS for the person's answer. Nobody is held longer.
+const SOON: Duration = Duration::from_secs(2);
 
 /// Told of each step, on the thread that made it: be quick.
 pub type Follows = Arc<dyn Fn(&Step) + Send + Sync>;
@@ -123,6 +133,8 @@ pub struct Heard {
     /// not silence, it is not known. And why.
     pub unsure: Vec<(f64, f64)>,
     pub doubt: Option<&'static str>,
+    /// How long after they were said words came, as [`Listening::late`].
+    pub late: Option<f64>,
 }
 
 impl Heard {
@@ -142,6 +154,11 @@ enum Words {
 }
 
 struct State {
+    /// Whether the sound could be opened; `None`: the system has not said yet.
+    opened: Option<bool>,
+    then: Option<Then>,
+    /// The file of `kept`, while nothing was heard.
+    file: Option<PathBuf>,
     /// Frames taken in.
     frames: u64,
     hearing: Option<Hearing>,
@@ -175,6 +192,10 @@ struct State {
     unfinished: String,
     /// When the unfinished words began.
     since: f64,
+    /// Until when the newest word was said that was there so far, and how
+    /// late the latest ones came.
+    newest: f64,
+    late: VecDeque<f64>,
 }
 
 struct Shared {
@@ -221,8 +242,8 @@ fn seconds(frames: u64) -> f64 {
 }
 
 impl Listening {
-    /// Hear what this computer plays. Returns once it is open; `scribes` as
-    /// [`meccha_voice::Voice::scribe`].
+    /// Hear what this computer plays. Returns once it is open, or while it
+    /// still [waits](Self::waits); `scribes` as [`meccha_voice::Voice::scribe`].
     pub fn start(target: Target, options: Options, scribes: Scribes) -> Result<Listening> {
         let what = target.clone();
         Listening::over(target, options, Box::new(move || crate::open(&what)), scribes)
@@ -235,6 +256,9 @@ impl Listening {
             None => None,
         };
         let state = State {
+            opened: None,
+            then: None,
+            file: options.keep.clone(),
             frames: 0,
             hearing: None,
             began: 0,
@@ -258,6 +282,8 @@ impl Listening {
             lines: Vec::new(),
             unfinished: String::new(),
             since: 0.0,
+            newest: 0.0,
+            late: VecDeque::new(),
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
@@ -268,17 +294,22 @@ impl Listening {
             along: AtomicBool::new(false),
             follows: Mutex::new(None),
         });
-        let (ready, is_ready) = std::sync::mpsc::sync_channel(1);
         let ears = shared.clone();
         spawn("ears", move || {
-            let mut source = match opens() {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = ready.send(Err(e));
-                    return;
+            let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(opens)).unwrap_or_else(|_| Err("Listening could not begin.".into()));
+            let Some(mut source) = ears.opened(opened) else { return };
+            if options.words {
+                let pen = ears.clone();
+                let begun = spawn("ears-words", move || {
+                    let run = std::panic::AssertUnwindSafe(|| pen.write(scribes));
+                    if !matches!(std::panic::catch_unwind(run), Ok(Ok(()))) {
+                        pen.no_words(stopped("The speech model stopped"));
+                    }
+                });
+                if let Err(why) = begun {
+                    ears.no_words(stopped(&why));
                 }
-            };
-            let _ = ready.send(Ok(()));
+            }
             let run = std::panic::AssertUnwindSafe(|| ears.hear(source.as_mut()));
             let end = std::panic::catch_unwind(run).unwrap_or_else(|_| Err("something went wrong inside while listening".into()));
             // Closed before anybody is told that it is over.
@@ -292,22 +323,44 @@ impl Listening {
             ears.changed.notify_all();
             ears.tell(&Step { at, taken: Instant::now(), moments: &[], quiet: None, open: None, doubt: None, words: false, ended: Some(&why) });
         })?;
-        if let Err(e) = is_ready.recv().unwrap_or_else(|_| Err("Listening could not begin.".into())) {
-            shared.lock().kept = None;
-            // Nothing was heard: no empty file stays behind.
-            options.keep.iter().for_each(|path| drop(std::fs::remove_file(path)));
-            return Err(e);
+        let ears = Listening { target, shared };
+        ears.until_open(SOON);
+        let state = ears.shared.lock();
+        let failed = if state.opened == Some(false) { state.ended.clone() } else { None };
+        drop(state);
+        failed.map_or(Ok(ears), Err)
+    }
+
+    /// Waits until the sound is open, at most so long; gives whether it is.
+    pub fn until_open(&self, most: Duration) -> bool {
+        let until = Instant::now() + most;
+        let mut state = self.shared.lock();
+        while state.opened.is_none() && state.ended.is_none() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            state = self.shared.changed.wait_timeout(state, left).unwrap_or_else(|p| p.into_inner()).0;
         }
-        if options.words {
-            let pen = shared.clone();
-            spawn("ears-words", move || {
-                let run = std::panic::AssertUnwindSafe(|| pen.write(scribes));
-                if !matches!(std::panic::catch_unwind(run), Ok(Ok(()))) {
-                    pen.no_words(Readiness::Unavailable(meccha_voice::VoiceError::new(meccha_voice::ErrorKind::Internal, "The speech model stopped", "Listen again")));
-                }
-            })?;
+        state.opened == Some(true)
+    }
+
+    /// The system has not opened the sound yet. It begins by itself once it
+    /// does.
+    pub fn waits(&self) -> bool {
+        let state = self.shared.lock();
+        state.opened.is_none() && state.ended.is_none()
+    }
+
+    /// Be told once how the waiting ended, but not when [`Self::end`] ended
+    /// it. `false`: it does not wait any more, and nobody will be told.
+    pub fn then(&self, then: Then) -> bool {
+        let mut state = self.shared.lock();
+        let waits = state.opened.is_none() && state.ended.is_none();
+        if waits {
+            state.then = Some(then);
         }
-        Ok(Listening { target, shared })
+        waits
     }
 
     pub fn target(&self) -> &Target {
@@ -437,9 +490,21 @@ impl Listening {
         Some(state.unfinished.clone()).filter(|u| !u.is_empty()).or_else(|| state.lines.last().map(|l| l.text.clone()))
     }
 
+    /// How many seconds after it was said a word is there, typically, while
+    /// somebody waits for words: what this machine needs to write them down.
+    pub fn late(&self) -> Option<f64> {
+        self.shared.lock().typical()
+    }
+
     /// Hear no more. What was heard is still there to be asked for.
     pub fn end(&self) {
+        let mut state = self.shared.lock();
         self.shared.stop.store(true, Ordering::Relaxed);
+        if state.opened.is_none() && state.ended.is_none() {
+            // Whatever the system opens late is closed again by its thread.
+            state.never(String::new());
+        }
+        drop(state);
         self.shared.changed.notify_all();
     }
 
@@ -461,7 +526,7 @@ impl Listening {
         let mut state = self.shared.lock();
         // The first words of the first listening wait for the model.
         let goal = state.given;
-        if matches!(state.words, Words::Loading | Words::On) {
+        if state.opened == Some(true) && matches!(state.words, Words::Loading | Words::On) {
             state.asked = Some(goal);
             self.shared.changed.notify_all();
             while matches!(state.words, Words::Loading | Words::On) && (state.asked.is_some() || state.ended.is_some()) && Instant::now() < until && !stop.load(Ordering::Relaxed) {
@@ -497,11 +562,38 @@ impl Listening {
             open: state.open,
             unsure,
             doubt,
+            late: state.typical(),
         }
     }
 }
 
 impl State {
+    /// `to`: until when the newest word was said that is there now.
+    fn came(&mut self, to: f64) {
+        if to > self.newest + 0.01 {
+            self.newest = to;
+            self.late.push_back((seconds(self.frames) - to).max(0.0));
+            if self.late.len() > 9 {
+                self.late.pop_front();
+            }
+        }
+    }
+
+    fn typical(&self) -> Option<f64> {
+        let mut all: Vec<f64> = self.late.iter().copied().collect();
+        all.sort_by(f64::total_cmp);
+        all.get(all.len() / 2).copied()
+    }
+
+    /// It ends before anything was heard: no empty file stays behind.
+    fn never(&mut self, why: String) {
+        self.ended = Some(why);
+        self.words = Words::Done;
+        self.then = None;
+        self.kept = None;
+        self.file.take().iter().for_each(|path| drop(std::fs::remove_file(path)));
+    }
+
     /// Notes since when what comes is not known to be silence.
     fn doubted(&mut self, doubt: Option<Doubt>) {
         let now = seconds(self.frames);
@@ -534,6 +626,33 @@ impl State {
 }
 
 impl Shared {
+    /// The system has answered. Gives what is to be read, if anything is.
+    fn opened(&self, opened: Result<Box<dyn Played>>) -> Option<Box<dyn Played>> {
+        let mut state = self.lock();
+        if state.ended.is_some() {
+            // Ended while it waited. Closing may take the system its time:
+            // not under the lock.
+            drop(state);
+            return None;
+        }
+        let then = state.then.take();
+        state.opened = Some(opened.is_ok());
+        let why = opened.as_ref().err().cloned();
+        match &why {
+            Some(why) => state.never(why.clone()),
+            None => state.file = None,
+        }
+        drop(state);
+        self.changed.notify_all();
+        if let Some(why) = &why {
+            self.tell(&Step { at: 0.0, taken: Instant::now(), moments: &[], quiet: None, open: None, doubt: None, words: false, ended: Some(why) });
+        }
+        if let Some(then) = then {
+            then(why.map_or(Ok(()), Err));
+        }
+        opened.ok()
+    }
+
     /// Until the end: take in what is played.
     fn hear(&self, source: &mut dyn Played) -> Result<()> {
         let mut to_spoken = Resampler::between(RATE, SPOKEN as u32);
@@ -607,10 +726,11 @@ impl Shared {
                 while state.waits.len() < FRAME && state.asked.is_none() && state.ended.is_none() {
                     state = self.changed.wait_timeout(state, Duration::from_millis(500)).unwrap_or_else(|p| p.into_inner()).0;
                 }
-                let part = state.waits.take(PART, FRAME);
+                let wanted = self.eager.load(Ordering::Relaxed) || self.along.load(Ordering::Relaxed);
+                let part = state.waits.take(if wanted { NEWEST } else { PART }, FRAME);
                 // Ahead of the end of a sentence only when somebody waits for
                 // words and this machine keeps up with the sound.
-                dictation.listener.live = (self.eager.load(Ordering::Relaxed) || self.along.load(Ordering::Relaxed)) && state.waits.len() <= PART;
+                dictation.listener.live = wanted && state.waits.len() <= PART;
                 dictation.along = dictation.listener.live.then(Along::default);
                 let next = state.done + part.len() as u64;
                 let over = state.ended.is_some() && part.is_empty();
@@ -630,6 +750,9 @@ impl Shared {
             let mut state = self.lock();
             state.done += part.len() as u64;
             let new = !words.is_empty() || state.unfinished != unfinished;
+            if let Some(to) = dictation.upto().or(words.last().map(|w| w.to)).filter(|_| dictation.listener.live) {
+                state.came(to);
+            }
             state.lines.extend(lines(&words));
             state.unfinished = unfinished;
             state.since = dictation.since();
@@ -679,6 +802,10 @@ impl Listener for Pen {
     fn hurry(&mut self, on: bool) {
         self.listener.hurry(on)
     }
+}
+
+fn stopped(what: &str) -> Readiness {
+    Readiness::Unavailable(meccha_voice::VoiceError::new(meccha_voice::ErrorKind::Internal, what, "Listen again"))
 }
 
 fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> Result<()> {
@@ -900,6 +1027,60 @@ mod tests {
         }
     }
 
+    /// Made-up sound as it is played, ten times as fast.
+    struct Quick(Tape, Instant);
+
+    impl Played for Quick {
+        fn read(&mut self) -> Result<Vec<f32>> {
+            let due = Duration::from_secs_f64(self.0.at as f64 / RATE as f64 / 10.0);
+            std::thread::sleep(due.saturating_sub(self.1.elapsed()));
+            self.0.read()
+        }
+        fn open(&self) -> Option<bool> {
+            self.0.open()
+        }
+    }
+
+    /// Takes as long for each pass as three seconds of that sound, and notes
+    /// how much of it a pass did not hear, for it came before it began.
+    struct Slow(Hears, Arc<Mutex<Option<Arc<Shared>>>>, Arc<Mutex<Vec<f64>>>);
+
+    impl Listener for Slow {
+        fn transcribe(&mut self, sound: &[f32], speech: &[bool]) -> std::result::Result<Vec<Word>, Error> {
+            if let Some(shared) = &*self.1.lock().unwrap() {
+                self.2.lock().unwrap().push(shared.lock().waits.len() as f64 / SPOKEN as f64);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            self.0.transcribe(sound, speech)
+        }
+        fn times(&self) -> Vec<(f64, f64)> {
+            self.0.times()
+        }
+    }
+
+    /// Where a pass takes long the next one hears all that came meanwhile, or
+    /// words come later and later; and it is known how late they come.
+    #[test]
+    fn a_slow_machine_hears_the_newest_sound_and_says_how_late_words_come() {
+        let (shared, missed): (Arc<Mutex<Option<Arc<Shared>>>>, Arc<Mutex<Vec<f64>>>) = Default::default();
+        let (of, to) = (shared.clone(), missed.clone());
+        let scribes: Scribes = Box::new(move || Ok(Scribe { detector: Box::new(|f: &[f32]| if f.iter().any(|s| s.abs() > 0.02) { 1.0 } else { 0.0 }), listener: Box::new(Slow(Hears(Vec::new()), of, to)) }));
+        let seconds: Vec<f32> = (0..40).map(|n| if n % 2 == 1 { 0.1 + n as f32 / 100.0 } else { 0.0 }).collect();
+        let options = Options { words: true, keep: None, scratch: std::env::temp_dir() };
+        let l = Listening::over(Target::Everything, options, Box::new(move || Ok(Box::new(Quick(Tape { at: 0, seconds, stays: true, deaf: usize::MAX / RATE as usize / 2 }, Instant::now())))), scribes).unwrap();
+        *shared.lock().unwrap() = Some(l.shared.clone());
+        l.read_along(true);
+        let until = Instant::now() + Duration::from_secs(30);
+        while l.seconds() < 39.9 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut missed = missed.lock().unwrap().clone();
+        missed.sort_by(f64::total_cmp);
+        assert!(missed.len() > 5 && missed[missed.len() / 2] < 0.5, "seconds of sound that waited when a pass began: {missed:?}");
+        assert!(l.late().is_some_and(|late| (2.0..15.0).contains(&late)), "{:?}", l.late());
+    }
+
     #[test]
     fn without_a_recogniser_the_sound_is_still_measured() {
         let why = Readiness::Unavailable(meccha_voice::VoiceError::new(meccha_voice::ErrorKind::Internal, "no", "none"));
@@ -919,6 +1100,89 @@ mod tests {
         let e = Listening::over(Target::Everything, options, Box::new(|| Err("no sound here".into())), scribe()).err();
         assert_eq!(e.as_deref(), Some("no sound here"));
         assert!(!path.exists());
+    }
+
+    /// Says when it is closed.
+    struct Closes(Tape, std::sync::mpsc::Sender<()>);
+
+    impl Played for Closes {
+        fn read(&mut self) -> Result<Vec<f32>> {
+            self.0.read()
+        }
+    }
+
+    impl Drop for Closes {
+        fn drop(&mut self) {
+            let _ = self.1.send(());
+        }
+    }
+
+    type Answer = std::sync::mpsc::Sender<Result<()>>;
+
+    /// A system that opens nothing before it has an answer, as macOS while
+    /// its question stands; the answer, and word of the closing.
+    fn hangs(keep: Option<PathBuf>) -> (Listening, Answer, std::sync::mpsc::Receiver<()>) {
+        let ((answer, asked), (closes, closed), (gives, given)) = (std::sync::mpsc::channel::<Result<()>>(), std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let options = Options { words: true, keep, scratch: std::env::temp_dir() };
+        let opens: Opens = Box::new(move || {
+            asked.recv().unwrap_or_else(|_| Err("nobody answered".into()))?;
+            Ok(Box::new(Closes(Tape { at: 0, seconds: vec![0.3; 4], stays: true, deaf: usize::MAX / RATE as usize / 2 }, closes)))
+        });
+        // On a thread of its own, or this test would hang with it.
+        std::thread::spawn(move || gives.send(Listening::over(Target::Everything, options, opens, scribe())));
+        let l = given.recv_timeout(SOON + Duration::from_secs(5)).expect("the start holds whoever asked for it").unwrap();
+        (l, answer, closed)
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_start_that_hangs_holds_nobody_and_begins_by_itself() {
+        let (l, answer, _closed) = hangs(None);
+        assert!(l.waits() && l.is_on());
+        let asked = Instant::now();
+        assert_eq!(l.heard(LONG, &AtomicBool::new(false)).to, 0.0);
+        assert!(asked.elapsed() < Duration::from_secs(1), "there is nothing to wait for yet");
+        let (says, said) = std::sync::mpsc::channel();
+        assert!(l.then(Box::new(move |how| drop(says.send(how)))));
+        answer.send(Ok(())).unwrap();
+        assert_eq!(said.recv_timeout(LONG).unwrap(), Ok(()));
+        assert!(l.until_open(LONG) && !l.waits());
+        let until = Instant::now() + LONG;
+        while l.seconds() < 4.0 && Instant::now() < until {
+            l.stir(Duration::from_millis(20));
+        }
+        let heard = l.heard(LONG, &AtomicBool::new(false));
+        assert!(!heard.lines.is_empty() || !heard.unfinished.is_empty(), "words are written as ever");
+        assert!(!l.then(Box::new(|_| ())), "it waits no more");
+    }
+
+    #[test]
+    fn a_start_that_hangs_is_ended_at_once_and_closed_when_it_comes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("kept.wav");
+        let (l, answer, closed) = hangs(Some(path.clone()));
+        let (says, said) = std::sync::mpsc::channel();
+        assert!(l.then(Box::new(move |how| drop(says.send(how)))));
+        let asked = Instant::now();
+        l.close();
+        assert!(asked.elapsed() < Duration::from_millis(500), "ended after {:?}", asked.elapsed());
+        assert!(!l.is_on() && !l.waits() && !path.exists());
+        answer.send(Ok(())).unwrap();
+        closed.recv_timeout(LONG).expect("what came late stays open");
+        assert_eq!(l.seconds(), 0.0);
+        assert!(said.try_recv().is_err(), "nobody is told of a beginning after the end");
+    }
+
+    #[test]
+    fn a_start_that_hangs_and_fails_says_why() {
+        let (l, answer, _closed) = hangs(None);
+        let (says, said) = std::sync::mpsc::channel();
+        assert!(l.then(Box::new(move |how| drop(says.send(how)))));
+        answer.send(Err("refused".into())).unwrap();
+        assert_eq!(said.recv_timeout(LONG).unwrap(), Err("refused".to_string()));
+        assert!(!l.is_on());
+        assert_eq!(l.heard(LONG, &AtomicBool::new(false)).ended.as_deref(), Some("refused"));
     }
 
     #[cfg(target_os = "linux")]

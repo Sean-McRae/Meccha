@@ -85,6 +85,11 @@ jobs:
           pactl set-default-sink loudspeaker
           pactl info
           cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1 || failed=1
+          pactl load-module module-null-sink sink_name=booth
+          pactl set-default-sink booth
+          pactl load-module module-remap-source master=booth.monitor source_name=speaker_booth
+          MECCHA_VOICE_TEST=speaker_booth cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
+          pactl set-default-sink loudspeaker
           if [ -n "$WHOLE" ]; then
             CARGO_PROFILE_DEV_OPT_LEVEL=0 cargo test --locked -p meccha --lib tools::listen -- --nocapture || failed=1
           fi
@@ -155,6 +160,19 @@ jobs:
       - run: cargo test --locked -p meccha-ears --no-run
       - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
       - run: cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1
+      # What the made-up loudspeaker plays, its made-up microphone hears.
+      - name: Speaking to Meccha
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_VOICE_TEST: CABLE Output
+        run: cargo test --locked -p meccha-voice --test whole_way -- --nocapture
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: ears-red-windows
+          path: ${{ runner.temp }}/ears-red-*.wav
+          if-no-files-found: ignore
+          retention-days: 7
 
   macos:
     name: macOS
@@ -202,3 +220,10 @@ jobs:
       - name: Faults on purpose
         if: ${{ !cancelled() }}
         run: node scripts/faults.mjs macos
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: ears-red-macos
+          path: ${{ runner.temp }}/ears-red-*.wav
+          if-no-files-found: ignore
+          retention-days: 7

@@ -455,7 +455,8 @@ pub struct Prepared {
 pub fn prepare(ctx: &crate::tools::ToolContext, command: &str, input: &Value) -> Prepared {
     ctx.permissions.note_run(command);
     // After the shell's own start files, which set PATH anew.
-    let own: Vec<&Path> = ctx.runtime.loaded.plugins.iter().filter_map(|p| p.bin.as_deref()).collect();
+    let now = ctx.runtime.now();
+    let own: Vec<&Path> = now.plugins.iter().filter_map(|p| p.bin.as_deref()).collect();
     let line = format!("{}{command}", meccha_sys::shell::also_on_path(&own));
     let argv = meccha_sys::shell::run(&line);
     let (policy, held) = policy_for(ctx, command, input);

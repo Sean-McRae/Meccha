@@ -71,9 +71,10 @@ const BUSY = live({
   todos: [{ content: 'Read the parser', status: 'completed' }, { content: 'Test three time zones', activeForm: 'Testing three time zones', status: 'in_progress' }, { content: 'List the old rows', status: 'pending' }],
 });
 
-const SCREEN = `data:image/svg+xml;utf8,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#dfe5ea"/><rect x="160" y="110" width="1280" height="780" rx="14" fill="#fff"/><rect x="160" y="110" width="1280" height="56" rx="14" fill="#eef1f4"/><g fill="#c9d2da"><rect x="200" y="210" width="260" height="22" rx="6"/><rect x="200" y="262" width="1200" height="2"/><rect x="200" y="300" width="420" height="18" rx="6"/><rect x="200" y="346" width="380" height="18" rx="6"/><rect x="200" y="392" width="440" height="18" rx="6"/><rect x="200" y="438" width="350" height="18" rx="6"/></g><rect x="1210" y="800" width="180" height="52" rx="10" fill="#3d6f8f"/><text x="1300" y="834" font-family="sans-serif" font-size="24" fill="#fff" text-anchor="middle">Save</text></svg>')}`;
+const DRAWN = '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#dfe5ea"/><rect x="160" y="110" width="1280" height="780" rx="14" fill="#fff"/><rect x="160" y="110" width="1280" height="56" rx="14" fill="#eef1f4"/><g fill="#c9d2da"><rect x="200" y="210" width="260" height="22" rx="6"/><rect x="200" y="262" width="1200" height="2"/><rect x="200" y="300" width="420" height="18" rx="6"/><rect x="200" y="346" width="380" height="18" rx="6"/><rect x="200" y="392" width="440" height="18" rx="6"/><rect x="200" y="438" width="350" height="18" rx="6"/></g><rect x="1210" y="800" width="180" height="52" rx="10" fill="#3d6f8f"/><text x="1300" y="834" font-family="sans-serif" font-size="24" fill="#fff" text-anchor="middle">Save</text></svg>';
+const SCREEN = `data:image/svg+xml;utf8,${encodeURIComponent(DRAWN)}`;
 const view = (fields = {}) => ({ source: 'computer', path: 'C:\\Users\\Robin\\AppData\\view-1.png', width: 1600, height: 1000, pointer: [1300, 826], what: 'Click “Save”', at: now, ...fields });
-const seen = { thumbnail: { ok: true, dataUrl: SCREEN } };
+const seen = { thumbnail: { ok: true, dataUrl: SCREEN }, pictures: { [view().path]: DRAWN } };
 
 const LOG = Array.from({ length: 46 }, (_, i) => `${E}90m${String(i + 1).padStart(3)}${E}0m  ${i % 9 === 4 ? `${E}33mwarning${E}0m  the date is missing` : `${E}32mok${E}0m       row ${1200 + i} imported`}`).join('\n');
 const command = (line, markdown, fields = {}) => ({ role: 'command', id: `k${line}`, line, markdown, data: null, done: true, ok: true, at: now, endedAt: now, ...fields });
@@ -388,10 +389,10 @@ module.exports = [
   }),
   ...each('live-screen', withChat([]), async (s) => {
     await s.js('window.__meccha.engine.send("Enter the corrected bookings in the calendar app.")');
-    await s.waitFor('!document.querySelector(".control-line").classList.contains("hidden")', 5000);
+    await s.waitFor('!document.querySelector(".control-line[aria-label^=What]").classList.contains("hidden")', 5000);
     // What the session says of the window it works in.
     const says = (fields) => s.js(`(() => { const m = window.__meccha; const c = m.currentChat(); const t = c.messages.at(-1).blocks.findLast((b) => b.views); t.views = [...t.views, { ...t.views.at(-1), ...${JSON.stringify(fields)} }]; m.emit('view', { chatId: c.id, msg: c.messages.at(-1), toolId: t.id, view: t.views.at(-1) }); })()`);
-    const line = (words, else_) => must(s, `document.querySelector('.control-line strong').textContent === ${JSON.stringify(words)}`, else_);
+    const line = (words, else_) => must(s, `document.querySelector('.control-line[aria-label^=What] strong').textContent === ${JSON.stringify(words)}`, else_);
     await says({ app: 'Calendar', window: 'w7', click: true });
     await s.wait(300);
     await line('Working in Calendar', 'The line should name the app');
@@ -414,41 +415,16 @@ module.exports = [
     await s.wait(500);
     await s.shot('large');
     await s.key('Escape');
-    await s.wait(300);
-    await must(s, 'document.querySelector(".control-line") && !window.__meccha.currentChat().messages.at(-1).done', 'Esc closes the picture first');
+    await s.wait(120);
+    await must(s, 'document.querySelector(".control-line[aria-label^=What]") && !window.__meccha.currentChat().messages.at(-1).done', 'Esc closes the picture first');
     await s.js('document.activeElement.blur()');
     await s.key('Escape');
-    await s.waitFor('document.querySelector(".control-line").classList.contains("hidden") || document.querySelector(".control-line strong").textContent === "Stopping"', 3000);
+    await s.waitFor('document.querySelector(".control-line[aria-label^=What]").classList.contains("hidden") || document.querySelector(".control-line[aria-label^=What] strong").textContent === "Stopping"', 3000);
   }, { answers: seen, script: [
     { text: 'I will put them in one by one.' },
     { lines: [{ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'see', name: 'Computer', input: { action: 'click', target: 'Save' } }] } }, { type: 'view', tool_use_id: 'see', ...view() }] },
     { wait: 60000 },
   ] }),
-  {
-    // A helper's own conversation, from its row.
-    name: 'live-helper',
-    state: withChat(fixedDates),
-    sessions,
-    answers: { 'get:agent': { ok: true, data: { id: 's-2', messages: [
-      { role: 'user', content: 'Check every row of the February import. Say which are a day early and why.' },
-      { role: 'assistant', content: [{ type: 'text', text: 'I will compare the file with the table.' }, { type: 'tool_use', id: 'h1', name: 'Bash', input: { command: 'node scripts/compare.js february' } }] },
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'h1', content: '311 of 1204 differ by one day' }] },
-      { role: 'assistant', content: [{ type: 'text', text: '**311 of 1,204 rows** are a day early. All of them came from the plain date format.' }] },
-    ] } } },
-    async run(s) {
-      await s.wait(400);
-      await give(s, { live: BUSY });
-      await s.js('window.__meccha.runAction("panel.show", "agents")');
-      await s.wait(300);
-      await s.js('document.querySelector("[data-id=\\"s-2\\"] .act-main").click()');
-      await s.wait(200);
-      await s.shot('row');
-      await s.js('document.querySelector("[data-id=\\"s-2\\"] .act-foot .btn").click()');
-      await s.wait(500);
-      await must(s, 'document.querySelector("dialog.helper").textContent.includes("compare the file")', 'What the helper said is not shown');
-      await s.shot('talk');
-    },
-  },
   {
     // A command of the person runs like a step, and opens when it is done.
     name: 'live-command',

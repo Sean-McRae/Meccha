@@ -1,4 +1,4 @@
-//! Installed skills the first look chose for parts of the work. A model that
+//! Skills and tools the first look chose for parts of the work. A model that
 //! has begun does not stop to fetch one, and often does several parts in one
 //! step: so all are open before the work begins, in the order the work gets
 //! to them, each with the part it is for.
@@ -30,11 +30,19 @@ pub async fn hand_over(ctx: &ToolContext, tx: &Events, window: usize, opened: &[
     let due = std::mem::take(&mut *ctx.state.skills_due.lock().unwrap());
     let mut out: Vec<String> = Vec::new();
     for Due { skill, part } in due.into_iter().filter(|d| !opened.contains(&d.skill)) {
-        let Some(size) = ctx.runtime.find_skill(&skill).map(|s| s.body.len()) else { continue };
         let part = if part.is_empty() { String::new() } else { format!(" for this part of the work: {part}") };
+        let Some(size) = ctx.runtime.find_skill(&skill).map(|s| s.body.len()) else {
+            if let Some(tool) = tool(ctx, &skill, &part).await {
+                if let Some(tx) = tx {
+                    let _ = tx.send(AgentEvent::Notice(format!("Got {skill} ready{part}")));
+                }
+                out.push(tool);
+            }
+            continue;
+        };
         // Four characters a token.
         if !out.is_empty() && out.iter().map(String::len).sum::<usize>() + size > window {
-            out.push(format!("The installed skill {skill} is there too{part}. It is long (about {} tokens): open it with the Skill tool when the work gets there.", crate::tools::thousands((size / 400).max(1) * 100)));
+            out.push(format!("The skill {skill} is there too{part}. It is long (about {} tokens): open it with the Skill tool when the work gets there.", crate::tools::thousands((size / 400).max(1) * 100)));
             continue;
         }
         let input = json!({"skill": skill});
@@ -46,9 +54,23 @@ pub async fn hand_over(ctx: &ToolContext, tx: &Events, window: usize, opened: &[
         if let Some(tx) = tx {
             let _ = tx.send(AgentEvent::Notice(format!("Opened the skill {skill}{part}")));
         }
-        out.push(format!("Meccha opened the installed skill {skill}{part}. It is open now, as if you had called the Skill tool.\n{}", got.output));
+        out.push(format!("Meccha opened the skill {skill}{part}. It is open now, as if you had called the Skill tool.\n{}", got.output));
     }
     (!out.is_empty()).then(|| out.join("\n\n"))
+}
+
+/// A tool server, with what its tools take, a tool that waited, loaded, or
+/// what earlier work here found out.
+async fn tool(ctx: &ToolContext, name: &str, part: &str) -> Option<String> {
+    if let Some(tools) = crate::abilities::tools_of(&ctx.runtime, name) {
+        return Some(format!("The tool server {name} is there{part}. {tools}"));
+    }
+    if let Some(brain) = crate::skill_list::brain_named(ctx, name) {
+        crate::brain::tool::open(ctx, &brain.about.name, "", "Meccha").ok()?;
+        return Some(format!("This goes on from earlier work here: its brain “{}” is open now and stands in the state of this session, what holds and what was refuted. Begin from there, and put down what you find.", brain.about.name));
+    }
+    let got = crate::tools::registry::guarded_call(ctx, "ToolSearch", &json!({"query": format!("select:{name}")})).await;
+    (!got.is_error).then(|| format!("The tool {name} is there{part}. It is loaded: call it, or pass its name and input to ToolSearch where it is not in your list.\n{}", got.output))
 }
 
 #[cfg(test)]

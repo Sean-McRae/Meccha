@@ -23,10 +23,7 @@ const NIGHT = ['#24434f', '#10212c'];
 const svg = (w, h, inner, view = `0 0 ${w} ${h}`) => `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="${view}">${inner}</svg>\n`;
 
 // Files have no stylesheet: leave out what only shows in motion.
-const still = (markup, { asleep = false } = {}) => {
-  const quiet = markup.replace(/<polygon class="fox-light[^>]*\/>/g, '');
-  return (asleep ? quiet : quiet.replace(/<g class="fox-blink">.*?<\/g>/g, '')).replace(/ class="[^"]*"/g, '');
-};
+const still = (markup, { asleep = false } = {}) => (asleep ? markup : markup.replace(/<g class="fox-blink">.*?<\/g>/g, '')).replace(/ class="[^"]*"/g, '');
 
 function night(w, h, shape, facets) {
   return (

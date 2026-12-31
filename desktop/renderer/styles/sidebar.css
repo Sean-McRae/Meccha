@@ -168,8 +168,23 @@
 }
 
 .side-end > .side-time,
+.side-end > .side-crew,
 .side-inside {
   padding-right: 4px;
+}
+
+.side-crew {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: var(--fs-micro);
+}
+
+.side-many {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
 }
 
 /* The buttons take the place of the time while the row is pointed at. */
@@ -183,9 +198,9 @@
   display: inline-grid;
 }
 
-.side-row:hover .side-end > .side-time,
-.side-row:focus-visible .side-end > .side-time,
-.side-row.menu-open .side-end > .side-time {
+.side-row:hover .side-end > :is(.side-time, .side-crew),
+.side-row:focus-visible .side-end > :is(.side-time, .side-crew),
+.side-row.menu-open .side-end > :is(.side-time, .side-crew) {
   display: none;
 }
 
@@ -284,6 +299,18 @@
   color: var(--text-3);
   font-size: var(--fs-small);
   line-height: 28px;
+}
+
+.side-empty > button {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+.side-empty > button:hover {
+  color: var(--text);
 }
 
 .more-row {

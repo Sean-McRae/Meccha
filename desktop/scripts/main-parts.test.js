@@ -49,6 +49,15 @@ test('only the app page may call', () => {
   for (const url of ['', 'about:blank', 'https://example.com/index.html', `${page}.evil`, page.replace('index', 'other')]) assert.ok(!isPage(url), url);
 });
 
+test('the sign of voice mode is there when the window is not in front, and takes only what it knows', () => {
+  const { wanted, needed } = require('../main/sign.js');
+  assert.strictEqual(wanted({ on: false, words: 'x' }), null);
+  const shows = wanted({ on: true, state: 'hear', words: 'a'.repeat(999), levels: [0.5, 'x', NaN], more: 1 });
+  assert.deepStrictEqual([shows.words.length, shows.levels, shows.voice, 'more' in shows], [300, [0.5], 0, false]);
+  const win = (focused, minimized = false) => ({ isFocused: () => focused, isMinimized: () => minimized, isVisible: () => true });
+  assert.deepStrictEqual([needed(shows, win(true)), needed(shows, win(false)), needed(shows, win(true, true)), needed(null, win(false)), needed(shows, null)], [false, true, true, false, false]);
+});
+
 test('a prompt is never an argument, and no value can become an option', () => {
   const args = onceArgs({ cwd: '--evil', sessionId: 'abc-1', mode: 'plan', model: '--dangerous', effort: 'high', prompt: '-x' });
   assert.deepStrictEqual(args.slice(5), ['--permission-mode=plan', '--model=--dangerous', '--effort=high', '--cwd=--evil', '--resume=abc-1']);
@@ -131,6 +140,9 @@ test('the key stays in the main process', async () => {
   write({ protocol: 'openai', base_url: 'https://api.openai.com/v1', model: 'm' });
   assert.strictEqual(provider.resolve().key, 'exported');
   delete process.env.OPENAI_API_KEY;
+  assert.strictEqual(provider.autonomy(), 'ask');
+  fs.writeFileSync(file, JSON.stringify({ computer: { autonomy: 'full' } }));
+  assert.strictEqual(provider.autonomy(), 'full');
   fs.writeFileSync(file, '{ broken');
   assert.match(provider.get().error, /damaged/);
 });
@@ -317,6 +329,62 @@ test('on macOS replies are counted on the icon, without a bar', () => {
   }
   assert.deepStrictEqual(badges, ['2', '']);
   assert.deepStrictEqual(bars, [2, -1], 'only where the system draws it without the icon');
+});
+
+test('a picture comes as it is, and only a picture', async () => {
+  const file = path.join(work, 'shot.png');
+  fs.writeFileSync(file, 'the picture');
+  fs.writeFileSync(path.join(work, 'key.txt'), 'a secret');
+  const got = await files.picture({ path: file });
+  assert.deepStrictEqual([got.ok, got.type, String(got.bytes)], [true, 'image/png', 'the picture']);
+  for (const wrong of [path.join(work, 'key.txt'), 'shot.png', path.join(work, 'gone.png'), '\\\\server\\share\\a.png', null, 7]) assert.strictEqual((await files.picture({ path: wrong })).ok, false, String(wrong));
+  let copied = null;
+  electron.nativeImage.createFromBuffer = (bytes) => ({ isEmpty: () => String(bytes) !== 'the picture', bytes });
+  assert.deepStrictEqual(await files.copyPicture({ path: file }, { writeImage: (image) => { copied = String(image.bytes); } }), { ok: true });
+  assert.strictEqual(copied, 'the picture');
+  assert.strictEqual((await files.copyPicture({ path: path.join(work, 'gone.png') }, {})).ok, false);
+});
+
+test('the text of a page comes only from the file the program wrote for it', async () => {
+  const views = path.join(process.env.MECCHA_CONFIG_DIR, 'projects', 'a', 's.files', 'views');
+  fs.mkdirSync(views, { recursive: true });
+  const write = (file, value) => { fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value)); return file; };
+  const page = { url: 'https://example.org', title: 'x', parts: [{ text: 'a', taken: true }, { text: 'b' }, { text: 7 }, null] };
+  assert.deepStrictEqual(await files.webPage({ path: write(path.join(views, 'web_1.json'), page) }), { ok: true, page: { parts: [{ text: 'a', taken: true }, { text: 'b', taken: false }] } });
+  fs.mkdirSync(path.join(work, 'views'), { recursive: true });
+  for (const wrong of [write(path.join(views, 'other.json'), page), write(path.join(work, 'views', 'web_2.json'), page), write(path.join(views, '..', 'web_3.json'), page), write(path.join(views, 'web_4.json'), 'no page'), path.join(views, 'web_9.json'), null]) {
+    assert.strictEqual((await files.webPage({ path: wrong })).ok, false, String(wrong));
+  }
+});
+
+test('of a saved session the pictures that are files are shown, and the rest stays here', () => {
+  const { withoutPictures } = require('../main/sessions.js');
+  const session = { messages: [{ content: [{ type: 'text', text: 'a' }, { type: 'image', data: 'AAAA', path: 'v.png', width: 2, height: 1, source: 'x' }, { type: 'image', data: 'BBBB' }] }, { content: 'text' }, null] };
+  assert.deepStrictEqual(withoutPictures(session).messages[0].content, [{ type: 'text', text: 'a' }, { type: 'image', path: 'v.png', width: 2, height: 1 }]);
+});
+
+test('the real names of folders are waited for, but not on a drive that does not answer', async (t) => {
+  const { learnNames } = require('../main/sessions.js');
+  const real = fs.realpath.native;
+  t.after(() => { fs.realpath.native = real; });
+  const at = (name) => path.join(work, name);
+  const calls = [];
+  fs.realpath.native = (dir, done) => {
+    calls.push(dir);
+    if (!dir.includes('dead')) setTimeout(() => done(null, `${dir}-real`), 5);
+  };
+  let from = Date.now();
+  await learnNames([at('one'), at('two'), at('three'), 'not/whole', null], 5000);
+  assert.deepStrictEqual(calls, [at('one'), at('two'), at('three')]);
+  assert.ok(Date.now() - from < 2000, 'over when all are known');
+  from = Date.now();
+  await learnNames([at('dead-1'), at('four')], 100);
+  assert.ok(Date.now() - from < 2000);
+  assert.ok(calls.includes(at('four')), 'the others are asked beside it');
+  await learnNames([at('dead-1'), at('dead-2')], 20);
+  await learnNames([at('dead-1'), at('dead-2'), at('dead-3')], 20);
+  assert.strictEqual(calls.filter((dir) => dir.includes('dead')).length, 2, 'never more than two that hang, each asked once');
+  await learnNames(undefined, 20);
 });
 
 test('a picture has its preview when the system never answers', { skip: process.platform === 'linux' }, async () => {

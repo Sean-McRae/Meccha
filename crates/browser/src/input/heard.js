@@ -37,7 +37,7 @@
     const down = /down$|start$/.test(e.type);
     if (!m.hit) {
       if (!down) return;
-      const n = m.el ? there(m, path, at, e.clientX || 0, e.clientY || 0) : free(m, at);
+      const n = m.el ? there(m, path, at, e.clientX || 0, e.clientY || 0) : m.moved ? null : free(m, at);
       if (!n) {
         const now = W.control(at) || at;
         m.stopped = W.page(now) ? 'nothing' : W.say(W.who(now), m.was);
@@ -78,7 +78,8 @@
   const passed = (m, at) => m.keys > 0 && m.el.isConnected && at !== m.el && at.localName === 'input' && m.el.localName === 'input' && !at.value
     && (m.el.maxLength > 0 && m.el.value.length >= m.el.maxLength || m.el.value.length === 1);
   const key = (e, m, path, at) => {
-    if (m.loose) return;
+    if (m.loose && m.el.isConnected) return;
+    m.loose = false;
     if (m.stopped) return stop(e);
     // What gets the keyboard while this is handled got it for this.
     const turn = () => { m.given = null; m.turn = e; setTimeout(() => { if (m.turn === e) m.turn = null; }, 0); };
@@ -142,16 +143,33 @@
     return all.length === 1 ? all[0] : null;
   };
 
+  // `given`: null where the page has thrown away what `was` was.
   const mark = (given, was, typed, any) => {
     // Drawn anew since it was judged.
-    const el = given && was && !given.isConnected && anew(was, given.localName) || given;
+    const found = was && !(given && given.isConnected) && anew(was, given ? given.localName : was.kind.split('|')[0]), el = found || given;
     const now = el && W.who(el);
-    const m = { el, was: now, typed: !!typed, any: !!any, got: 0, keys: 0, wrote: 0, stopped: '', hit: null, turn: null, given: null, fields: typed ? written() : null };
-    if (was && W.differs(was, now, ticks)) (m.was = was), (m.moved = W.say(now, was));
-    const follow = () => { if (!m.moved && m.el && !m.el.isConnected) m.el = anew(m.was, m.el.localName) || m.el; };
+    const m = { el, was: now, typed: !!typed, any: !!any, got: 0, keys: 0, wrote: 0, stopped: '', hit: null, turn: null, given: null, fields: typed ? written() : null, redrawn: !!found };
+    if (was && !now) (m.was = was), (m.moved = 'gone');
+    else if (was && W.differs(was, now, ticks)) (m.was = was), (m.moved = W.say(now, was));
+    const follow = () => {
+      const n = !m.moved && m.el && !m.el.isConnected && anew(m.was, m.el.localName);
+      if (n) (m.el = n), (m.redrawn = true);
+    };
     // The element it is by now, where that is another than was last said.
     let known = given;
     m.next = () => { follow(); return !m.moved && m.el && m.el !== known && m.el.isConnected ? (known = m.el) : null; };
+    // What is meant as it is on the page now, drawn anew or not.
+    m.here = () => { follow(); return !m.moved && m.el && m.el.isConnected ? m.el : null; };
+    // Whether the page has drawn it anew since it was judged.
+    m.drew = () => { follow(); return m.redrawn; };
+    // Whether a press at this point of its document still lands on it, or its
+    // corner has not moved; `anew`: it does, and the page draws itself anew.
+    m.stays = (x, y, bx, by) => {
+      const el = m.here();
+      if (!el) return 'left';
+      const r = el.getBoundingClientRect();
+      return holds(el, x, y) || Math.hypot(r.x - bx, r.y - by) < 2 ? (m.redrawn ? 'anew' : 'there') : 'moved';
+    };
     // Right before: what stands there now, where that is another; else nothing.
     m.again = () => {
       if (m.moved) return [m.moved, W.say(m.was)];
@@ -196,15 +214,23 @@
       if (f && !W.page(f) && (W.inside(f, m.el) || W.inside(m.el, f))) return null;
       const bare = !f || W.page(f);
       // Led there by a press on it, or edited in its place.
-      if (m.got > 0 && bare) { m.loose = true; return null; }
+      if (m.got > 0 && bare) {
+        // What was drawn anew after the press no longer has the keyboard.
+        if (!m.el.isConnected) return ['gone', W.say(m.was)];
+        m.loose = true;
+        return null;
+      }
       if (!bare && (m.got > 0 || !m.el.isConnected && !W.lost(m.was.beside, W.who(f).beside, ticks).length)) { (m.el = f), (m.was = W.who(f)); return null; }
       return [!m.el.isConnected ? 'gone' : bare ? 'nothing' : W.say(W.who(f), m.was), W.say(m.was)];
     };
     return begin(m);
   };
 
+  // What was looked at last stays known, also where the page throws it away.
+  let held = null;
   w.mecchaHears = {
     listen, mark,
+    held: () => held && held[0],
     // Whatever lies at the point; in a frame of the same site, in there.
     at: (x, y, any) => {
       const el = w.document.elementFromPoint(x, y);
@@ -227,6 +253,11 @@
     // Whether it is what a view of the page showed, and what it is. `follow`:
     // where it is gone, the one thing that is the same.
     fits: (el, want, follow) => {
+      held = [el];
+      if (want && want.is) {
+        const now = el.isConnected ? el : follow && anew(want.is, el.localName), is = now && W.who(now);
+        return is ? [!W.differs(want.is, is, ticks), W.kept(is)] : [false, null];
+      }
       if (!el.isConnected) {
         if (!follow || !want) return [false, null];
         const kind = W.kind(el), own = W.cut(el.textContent, 4000);
@@ -238,9 +269,19 @@
       if (!want) return [true, W.kept(is)];
       const words = (s) => String(s).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
       const inner = [...el.querySelectorAll('[alt],[aria-label],[title],title')].slice(0, 20).map((n) => [W.attr(n, 'alt'), W.attr(n, 'aria-label'), W.attr(n, 'title'), n.localName === 'title' ? n.textContent : ''].join(' '));
-      const all = new Set(words([is.kind, is.name, ...is.own.map((p) => p.text), ...is.beside.map((p) => p.text), ...(is.twin ? [] : W.back(el).map((p) => p.text)), ...inner].join(' ')));
+      // One with a label of its own is known by what comes before it, too.
+      const like = is.twin && [...w.document.querySelectorAll(el.localName)].some((n) => n !== el && W.kind(n) === is.kind && W.cut(n.textContent, 200) === W.cut(el.textContent, 200));
+      const all = new Set(words([is.kind, is.name, ...is.own.map((p) => p.text), ...is.beside.map((p) => p.text), ...(like ? [] : W.back(el).map((p) => p.text)), ...inner].join(' ')));
       const known = (s) => { const l = words(s); if (/(\u2026|\.\.\.)$/.test(s)) l.pop(); return l.every((t) => all.has(t)); };
       return [known(want.name) && want.lines.every(known), W.kept(is)];
+    },
+    // The same where even the element is gone: of `tag`, with these attributes.
+    lost: (tag, attrs, want) => {
+      const all = want.is ? [anew(want.is, tag)].filter(Boolean)
+        : [...w.document.querySelectorAll(tag)].filter((n) => !W.page(n) && W.CALLED.every((a) => W.attr(n, a) === (attrs[a] || '')) && w.mecchaHears.fits(n, want)[0]);
+      const is = all.length === 1 && W.who(all[0]);
+      held = is ? all : null;
+      return is && !(is.twin && !want.is && (!want.lines.length || is.beside.every((p) => /^#\d+$/.test(p.text)))) ? [true, W.kept(is)] : [false, null];
     },
   };
   listen();

@@ -131,7 +131,7 @@ pub enum BenchAction {
 /// The runtime factory for real runs: the configured provider, `model`
 /// when given, `mode` (default acceptEdits), unattended.
 pub fn configured_factory(model: Option<String>, mode: Option<PermissionMode>) -> Result<Factory> {
-    let app = crate::config::load_app_config().unwrap_or_default();
+    let app = crate::security::agreed::app_config().unwrap_or_default();
     let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
     let mut config = crate::daemon::DaemonConfig::from_app(&app, &resolved.config);
     config.permission_mode = mode.unwrap_or(PermissionMode::AcceptEdits);
@@ -140,7 +140,7 @@ pub fn configured_factory(model: Option<String>, mode: Option<PermissionMode>) -
         let config = config.clone();
         let model = model.clone();
         Box::pin(async move {
-            let spec = crate::daemon::mission::MissionSpec { goal: "bench".into(), cwd: cwd.clone(), model: model.clone(), permission_mode: Some(config.permission_mode), ledger: true, allow_commands: false };
+            let spec = crate::daemon::mission::MissionSpec { goal: "bench".into(), cwd: cwd.clone(), model: model.clone(), permission_mode: Some(config.permission_mode), ledger: true, allow_commands: false, full_autonomy: None };
             let record = crate::daemon::mission::MissionRecord::new(&spec);
             let rt = crate::daemon::server::build_runtime(&cwd, &record, &config).await?;
             let mut rt = (*rt).with_cwd(cwd, Vec::new());

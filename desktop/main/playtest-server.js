@@ -8,6 +8,9 @@ const http = require('node:http');
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** What is said aloud in the voice part: without a first word of its own (playtest-voice.js). */
+const SPOKEN = /^\s*(what time is it|which files did you change|how long will the tests take)/i;
+
 /** What the person asked last, and what the tools answered since. */
 function readRequest(body) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -20,7 +23,7 @@ function readRequest(body) {
     for (const part of parts) {
       if (part.type === 'tool_result') {
         results.push(typeof part.content === 'string' ? part.content : (part.content || []).map((p) => p.text || '').join('\n'));
-      } else if (part.type === 'text' && /^\s*(-+\s*|<steer>\s*)?PLAY:|^\s*I allow th(is|ese):|^\s*Read the file word\.txt|^Call the ping tool|^You are an independent auditor/.test(part.text || '')) {
+      } else if (part.type === 'text' && (SPOKEN.test(part.text || '') || /^\s*(-+\s*|<steer>\s*)?PLAY:|^\s*I allow th(is|ese):|^\s*Read the file word\.txt|^Call the ping tool|^You are an independent auditor/.test(part.text || ''))) {
         // At the start only: the CLI quotes earlier messages in its context.
         ask = part.text;
         results = [];

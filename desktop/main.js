@@ -18,11 +18,15 @@ const playtest = playtestDir ? require('./main/playtest.js') : null;
 // Before anything asks where files go.
 if (playtest) playtest.prepare();
 
+// Linux: the voices of the system are asked for only with this.
+if (process.platform === 'linux') app.commandLine.appendSwitch('enable-speech-dispatcher');
+
 const cli = require('./main/cli.js');
 const chat = require('./main/chat.js');
 const voice = require('./main/voice.js');
 const { handle, handleSync, send } = require('./main/ipc.js');
 const { createWindow, installWindow, focusWindow } = require('./main/window.js');
+const { installSign, followWindow, signGone } = require('./main/sign.js');
 const { installMenu } = require('./main/menu.js');
 const { installStore, readPrefs, flushNow } = require('./main/store.js');
 const { installFiles } = require('./main/files.js');
@@ -37,6 +41,7 @@ const { displayName } = require('./main/person.js');
 const { sandboxWorks } = require('./main/sandbox.js');
 
 function stopChildren() {
+  signGone();
   voice.stopAll();
   chat.stopAll();
 }
@@ -51,7 +56,7 @@ function installApp() {
     } catch {}
     return {
       appVersion: version,
-      cliVersion: found ? await cli.cliVersion() : null,
+      cliVersion: found ? cli.cliVersionKnown() : null,
       platform: process.platform,
       arch: process.arch,
       binary,
@@ -64,6 +69,14 @@ function installApp() {
       userName,
       userData: app.getPath('userData'),
     };
+  });
+  // The window is there to be used. Only now is the CLI started for the first
+  // time: until the virus scanner has read a new program, Windows holds up
+  // whoever starts it, and that would be this process.
+  handle('app:drawn', () => {
+    cli.syncAtStart();
+    cli.sayVersion();
+    return true;
   });
   // The playtest leaves the person's clipboard alone.
   const board = playtest ? playtest.clipboard : clipboard;
@@ -81,7 +94,7 @@ async function start() {
   installWindow();
   installMenu();
   installStore();
-  installFiles();
+  installFiles({ board: playtest ? playtest.clipboard : clipboard });
   installProvider({ changed: () => chat.refresh() });
   installSessions();
   installSecurity();
@@ -90,14 +103,15 @@ async function start() {
   installNotifications();
   chat.installChat();
   voice.installVoice();
+  installSign({ focusWindow });
   installUpdates({
     stop: async () => {
       stopChildren();
       await chat.settled();
     },
   });
-  cli.syncAtStart();
   const win = createWindow({ prefs: readPrefs(), running: chat.working, onGone: stopChildren });
+  followWindow(win);
   powerMonitor.on('resume', () => send('app:wake'));
   // A screen reader was started or closed.
   app.on('accessibility-support-changed', (_event, enabled) => send('app:accessibility', enabled));

@@ -1,17 +1,18 @@
 // The left side of the window: new chat, search, one list of everything said
 // in every folder, settings. Rows are kept and changed in place: a reply that
 // runs, a new title or a chat that moves up touches only its own row.
-import { state, prefs, appInfo, currentChat, setPref, persist } from './state.js';
+import { state, prefs, appInfo, baseName, currentChat, setPref, persist } from './state.js';
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
 import { needsCount } from './activity.js';
+import { crewOfChat } from './crew.js';
 import { isRunning } from './chat/engine.js';
-import { sessionsIn, refreshSessions } from './sessions.js';
+import { allSessionsIn, reading, sessionFolders, sessionsIn, refreshSessions } from './sessions.js';
 import { update, advanceUpdate } from './updates.js';
-import { listModel, chatOrder, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
+import { listModel, chatOrder, folderKey, cutEntries, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
 import {
-  tryAction, goToChat, goToSession, renameChat, togglePin, exportChat, deleteChat, hiddenSessions, hideFromList, chatMenu, sessionMenu,
-  newChatIn, openFolder, renameFolder, moveFolder, removeFolder, folderMenu, editInPlace,
+  tryAction, goToChat, goToSession, renameChat, togglePin, exportChat, deleteChat, goOnInCopy, hiddenSessions, hideFromList, chatMenu, sessionMenu,
+  newChatIn, openFolder, folderOf, renameFolder, moveFolder, removeFolder, folderMenu, editInPlace,
 } from './chat-actions.js';
 import { foxMark } from './brand.js';
 import { showMenu } from './ui/menu.js';
@@ -29,6 +30,7 @@ const NARROW = matchMedia('(max-width: 899px)');
 
 const root = document.documentElement;
 const limits = new Map(); // folder path → rows shown
+const OTHERS = 'others'; // in `limits`: how many of the other folders
 const rows = new Map(); // key → row
 const folders = new Map(); // folder path → { row, group, more, empty, el }
 const infoOf = new WeakMap(); // row element → what it stands for
@@ -56,8 +58,9 @@ function makeRow(entry) {
   const mark = h('span.side-mark');
   const title = h('span.side-title', { dir: 'auto' });
   const time = h('span.side-time.tnum');
-  const el = h('div.side-row.chat-row', { role: 'treeitem', tabindex: '-1', 'aria-level': '2', dataset: { key: entry.key } }, mark, title, h('span.side-end', time, moreButton()));
-  return { el, mark, title, time, seen: {}, entry };
+  const crew = h('span.side-crew.tnum.hidden');
+  const el = h('div.side-row.chat-row', { role: 'treeitem', tabindex: '-1', 'aria-level': '2', dataset: { key: entry.key } }, mark, title, h('span.side-end', crew, time, moreButton()));
+  return { el, mark, title, time, crew, seen: {}, entry };
 }
 
 function markOf(entry, open) {
@@ -86,6 +89,18 @@ function drawMark(el, mark) {
   el.replaceChildren(...(MARKS[mark] ? [MARKS[mark](), h('span.sr-only', `${MARK_WORDS[mark]}: `)] : []));
 }
 
+/** Who works for this chat stands where its time did: that is now. */
+function drawCrew(row) {
+  const { helpers, jobs, words } = row.entry.kind === 'chat' ? crewOfChat(row.entry.id) : { words: '' };
+  if (row.crewed === words) return;
+  row.crewed = words;
+  row.crew.classList.toggle('hidden', !words);
+  row.time.classList.toggle('hidden', !!words);
+  const many = (name, n) => (n ? h('span.side-many', { 'aria-hidden': 'true' }, icon(name, 12), String(n)) : null);
+  row.crew.replaceChildren(...(words ? [many('users', helpers), many('square-terminal', jobs), h('span.sr-only', `${words} at work`)].filter(Boolean) : []));
+  row.crew.title = words;
+}
+
 /** Write only what differs from last time. */
 function drawRow(row, entry, currentId, now) {
   row.entry = entry;
@@ -102,6 +117,7 @@ function drawRow(row, entry, currentId, now) {
   }
   row.el.classList.toggle('unread', next.mark === 'unread' || next.mark === 'failed');
   row.seen = next;
+  drawCrew(row);
   return row.el;
 }
 
@@ -124,7 +140,7 @@ function makeFolder(ws) {
   );
   const group = h('div.side-group', { role: 'group' });
   const more = h('div.side-row.more-row', { role: 'treeitem', tabindex: '-1', 'aria-level': '2', dataset: { key: `more:${ws.path}` } }, h('span.side-mark'), h('span.side-title'), h('span.side-end', h('span.side-time.tnum')));
-  const empty = h('div.side-empty', 'No chats yet');
+  const empty = h('div.side-empty');
   const folder = { ws, row: { el, title, inside, mark }, group, more, empty, el: h('div.side-folder', { role: 'presentation' }, el, group), seen: {} };
   infoOf.set(el, { folder });
   infoOf.set(more, { more: folder });
@@ -141,7 +157,7 @@ function drawFolder(part, currentId, now) {
   folder.ws = ws;
   const { row, seen } = folder;
   const mark = open ? '' : entries.map((e) => markOf(e, false)).filter((m) => m && m !== 'session').sort()[0] || '';
-  const current = ws.path === state.activeWorkspace;
+  const current = folderKey(ws.path) === folderKey(state.activeWorkspace);
   if (seen.name !== ws.name) {
     row.title.textContent = ws.name;
     row.title.dataset.tip = breakable(ws.path); // not on the row: an open one shows no tip
@@ -160,8 +176,14 @@ function drawFolder(part, currentId, now) {
   if (seen.more !== more) folder.more.querySelector('.side-time').textContent = more || '';
   folder.seen = { name: ws.name, open, current, mark, moreText, more };
   if (open) {
+    // Nothing is said to be missing before it was looked for.
     const list = shown.map((e) => rowFor(e, currentId, now));
-    if (!entries.length) list.push(folder.empty);
+    if (!entries.length && reading.done) {
+      const gone = allSessionsIn(ws.path).some((s) => hiddenSessions().includes(s.id));
+      if (seen.gone !== gone || !folder.empty.hasChildNodes()) folder.empty.replaceChildren(gone ? h('button', { type: 'button', onclick: () => runAction('chat.removed') }, 'Show removed chats') : 'No chats yet');
+      folder.seen.gone = gone;
+      list.push(folder.empty);
+    }
     if (moreText) list.push(folder.more);
     arrange(folder.group, list);
   } else arrange(folder.group, []);
@@ -169,6 +191,13 @@ function drawFolder(part, currentId, now) {
 }
 
 // ── The list ─────────────────────────────────────────────────────────────
+
+// Folders nobody opened here: each keeps its object while the window is open.
+const otherFolders = new Map();
+function workspaceOf(path) {
+  if (!otherFolders.has(path)) otherFolders.set(path, { path, name: baseName(path) || path, collapsed: true });
+  return otherFolders.get(path);
+}
 
 let queued = 0;
 const renderSoon = () => {
@@ -193,7 +222,7 @@ function draw() {
   const now = Date.now();
   const chat = currentChat();
   const currentId = chat ? chat.id : null;
-  model = listModel({ workspaces: state.workspaces, chats: state.chats, sessionsIn, hidden: hiddenSessions(), limits, currentId: chat && chat.id });
+  model = listModel({ workspaces: state.workspaces, chats: state.chats, sessionsIn, sessionFolders: sessionFolders(), removed: state.removedFolders, workspaceOf, hidden: hiddenSessions(), limits, currentId: chat && chat.id });
 
   const waits = needsCount(Object.values(state.chats));
   ui.needs.classList.toggle('hidden', !waits);
@@ -202,10 +231,16 @@ function draw() {
   ui.pinned.classList.toggle('hidden', !model.pinned.length);
   arrange(ui.pinnedRows, model.pinned.map((e) => rowFor(e, currentId, now)));
   arrange(ui.folders, model.folders.map((part) => drawFolder(part, currentId, now)));
+  const others = cutEntries(model.others, limits.get(OTHERS) || PAGE);
+  ui.others.classList.toggle('hidden', !model.others.length);
+  arrange(ui.otherFolders, others.shown.map((part) => drawFolder(part, currentId, now)));
+  ui.moreOthers.classList.toggle('hidden', !others.more);
+  ui.moreOthers.querySelector('.side-time').textContent = others.more || '';
 
-  const live = new Set([...model.pinned, ...model.folders.flatMap((f) => (f.open ? f.shown : []))].map((e) => e.key));
+  const live = new Set([...model.pinned, ...[...model.folders, ...others.shown].flatMap((f) => (f.open ? f.shown : []))].map((e) => e.key));
   for (const key of rows.keys()) if (!live.has(key)) rows.delete(key);
-  for (const path of folders.keys()) if (!state.workspaces.some((w) => w.path === path)) folders.delete(path);
+  const drawn = new Set([...model.folders, ...others.shown].map((f) => f.ws.path));
+  for (const path of folders.keys()) if (!drawn.has(path)) folders.delete(path);
   keepOneTabStop(currentId);
 }
 
@@ -220,7 +255,7 @@ function updateTimes() {
   }
 }
 
-const visibleRows = () => [...ui.list.querySelectorAll('[role="treeitem"]')];
+const visibleRows = () => [...ui.list.querySelectorAll('[role="treeitem"]:not(.hidden)')];
 
 function keepOneTabStop(currentId) {
   const now = ui.list.querySelector('[tabindex="0"]');
@@ -244,7 +279,6 @@ function toggleFolder(folder, open = !!folder.ws.collapsed) {
   if (!open) limits.delete(folder.ws.path);
   persist();
   render();
-  if (open) loadSessions(folder.ws.path);
 }
 
 function showMore(folder) {
@@ -258,14 +292,12 @@ function showMore(folder) {
   if (had) focusRow(limits.has(path) ? visibleRows()[before] : folder.row.el);
 }
 
-// Asking the CLI starts a process, so one folder at a time, and a folder that
-// was read a minute ago is not read again for being opened.
-const readAt = new Map();
-let reading = Promise.resolve();
-function loadSessions(path) {
-  if (Date.now() - (readAt.get(path) || 0) < 60e3) return;
-  readAt.set(path, Date.now());
-  reading = reading.then(() => refreshSessions(path)).catch(() => {});
+function showMoreOthers() {
+  const at = visibleRows().indexOf(ui.moreOthers);
+  const had = ui.moreOthers === document.activeElement;
+  limits.set(OTHERS, nextLimit(limits.get(OTHERS) || PAGE));
+  render();
+  if (had) focusRow(visibleRows()[at]);
 }
 
 // ── What a row does ──────────────────────────────────────────────────────
@@ -274,6 +306,7 @@ function openRow(el, { stay = false } = {}) {
   const info = infoOf.get(el);
   if (!info) return;
   if (info.folder) toggleFolder(info.folder);
+  else if (info.others) showMoreOthers();
   else if (info.more) showMore(info.more);
   else if (info.entry.kind === 'chat') {
     if (!stay) closeOverlay(); // first: nothing under it takes the keyboard
@@ -292,7 +325,7 @@ function openRow(el, { stay = false } = {}) {
 
 function renameRow(el) {
   const info = infoOf.get(el);
-  if (!info || info.more || (info.entry && info.entry.kind !== 'chat')) return;
+  if (!info || info.more || (info.entry && info.entry.kind !== 'chat') || (info.folder && !state.workspaces.includes(info.folder.ws))) return;
   const title = info.folder ? info.folder.row.title : info.title;
   el.classList.add('renaming');
   const save = info.folder ? (text) => renameFolder(info.folder.ws, text) : (text) => renameChat(info.entry.id, text);
@@ -572,6 +605,7 @@ function status() {
   if (!appInfo.binaryFound) return { icon: 'triangle-alert', tone: 'warn', text: 'A part of Meccha is missing', say: 'A part of Meccha is missing', run: explainMissing };
   if (connection === 'none') return { icon: 'unplug', tone: 'warn', text: 'No model connected', say: 'No model connected', run: () => tryAction('settings.open', 'model') };
   if (connection === 'down') return { icon: 'wifi-off', tone: 'warn', text: 'The model is not answering', say: 'The model is not answering', run: () => tryAction('settings.open', 'model') };
+  if (reading.error) return { icon: 'triangle-alert', tone: 'warn', text: 'Saved chats not read. Try again', say: `The saved chats could not be read. ${reading.error}`, tip: reading.error, run: refreshSessions };
   if (update.status === 'ready') return { icon: 'rotate-cw', text: 'Restart to update', say: 'The update is ready. Restart to update.', end: update.latest, run: restartToUpdate };
   if (update.status === 'installing') return { icon: 'loader-circle', spin: true, text: 'Updating Meccha' };
   if (update.status === 'downloading') return { icon: 'download', text: 'Downloading update', say: 'Downloading the update', end: update.percent == null ? '' : `${Math.round(update.percent)}%`, percent: update.percent || 0 };
@@ -613,6 +647,8 @@ function renderStatus() {
       row.children[0].replaceChildren(glyph);
       row.children[1].textContent = s.text;
       row.classList.toggle('warn', s.tone === 'warn');
+      if (s.tip) row.dataset.tip = s.tip;
+      else delete row.dataset.tip;
       if (s.run) row.removeAttribute('aria-disabled');
       else row.setAttribute('aria-disabled', 'true');
     }
@@ -658,6 +694,11 @@ function build() {
     pinned,
     h('div.side-section', { role: 'presentation' }, h('div.side-label', h('span', 'Folders'), h('button.icon-btn.sm', { type: 'button', dataset: { tip: 'Open folder', keys: 'mod+o' }, onclick: () => runAction('folder.open') }, icon('folder-plus'))), h('div.side-folders-box', { role: 'presentation' }, dropHost, folderHost))
   );
+  const otherFolders = h('div.side-folders', { role: 'presentation' });
+  const moreOthers = h('div.side-row.more-row.hidden', { role: 'treeitem', tabindex: '-1', 'aria-level': '1', dataset: { key: OTHERS } }, h('span.side-mark'), h('span.side-title', 'Show more'), h('span.side-end', h('span.side-time.tnum')));
+  infoOf.set(moreOthers, { more: true, others: true });
+  const others = h('div.side-section.hidden', { role: 'presentation' }, h('div.side-label', { dataset: { tip: 'Meccha was used here, in a terminal for example' } }, 'Other folders'), otherFolders, moreOthers);
+  list.append(others);
   const statusRow = h('button.side-row.status-row.hidden', { type: 'button', onclick: () => (status() || {}).run?.() }, h('span.side-mark'), h('span.side-title'), h('span.side-time.tnum'));
   const statusBar = h('div.status-bar.hidden', { role: 'progressbar', 'aria-label': 'Downloading update', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('div'));
   const statusLive = h('div.sr-only', { role: 'status' });
@@ -668,12 +709,12 @@ function build() {
     h('div.side-top.drag', h('span.side-brand', foxMark(20), h('span', 'Meccha')), hide),
     h('nav.side-head', { 'aria-label': 'Start' }, topRow('chat.new', 'square-pen', 'New chat', 'mod+n'), topRow('chat.search', 'search', 'Search', 'mod+k'), needs),
     list,
-    h('div.side-foot', h('div.side-status', statusRow, statusBar, statusLive), settings),
+    h('div.side-foot', h('div.side-status', statusRow, statusBar, statusLive), topRow('memory.open', 'brain', 'Memory', 'mod+shift+g'), settings),
     edge
   );
   const scrim = h('div', { id: 'sidebar-scrim', onclick: closeOverlay });
   $('app').append(scrim);
-  ui = { side, list, needs, pinned, pinnedRows, folders: folderHost, dropHost, status: { row: statusRow, bar: statusBar, live: statusLive }, hide, settings, edge };
+  ui = { side, list, needs, pinned, pinnedRows, folders: folderHost, others, otherFolders, moreOthers, dropHost, status: { row: statusRow, bar: statusBar, live: statusLive }, hide, settings, edge };
 
   list.addEventListener('click', (ev) => {
     const el = ev.target.closest('[role="treeitem"]');
@@ -701,7 +742,7 @@ function build() {
   });
   list.addEventListener('pointerdown', (ev) => {
     const el = ev.target.closest('.folder-row');
-    if (ev.button === 0 && el && !ev.target.closest('button, input')) startFolderDrag(ev, infoOf.get(el).folder);
+    if (ev.button === 0 && el && ui.folders.contains(el) && !ev.target.closest('button, input')) startFolderDrag(ev, infoOf.get(el).folder);
   });
   // A title gets a tooltip only when it does not fit.
   list.addEventListener('pointerover', (ev) => {
@@ -736,7 +777,8 @@ function installSidebarActions() {
     run: (id) => togglePin(here(id)),
   });
   action({ id: 'chat.export', title: 'Export chat as Markdown', group: 'Chat', icon: 'download', when: () => has() && currentChat().messages.length > 0, run: (id) => exportChat(here(id)) });
-  action({ id: 'chat.delete', title: 'Delete chat', group: 'Chat', icon: 'trash-2', when: has, run: (id) => deleteChat(here(id)) });
+  action({ id: 'chat.copy', title: 'Go on in a copy', group: 'Chat', icon: 'copy', when: () => has() && !!currentChat().sessionId && !isRunning(currentChat().id), run: (id) => goOnInCopy(here(id)) });
+  action({ id: 'chat.delete', title: 'Remove chat from the list', group: 'Chat', icon: 'x', when: has, run: (id) => deleteChat(here(id)) });
   action({ id: 'folder.open', title: 'Open folder', group: 'Folder', icon: 'folder-plus', keys: 'mod+o', run: () => openFolder() });
   action({ id: 'sidebar.toggle', title: 'Show or hide the sidebar', group: 'View', icon: 'panel-left', keys: 'mod+b', run: toggleSidebar });
 }
@@ -751,13 +793,15 @@ export function installSidebar() {
   lastChat = currentChat();
 
   for (const name of ['chats', 'busy', 'ask', 'sessions', 'workspace']) on(name, renderSoon);
-  on('sessions', (path) => readAt.set(path, Date.now()));
+  on('sessions', renderStatus);
+  on('live', (chatId) => {
+    for (const row of rows.values()) if (row.entry.kind === 'chat' && row.entry.id === chatId) drawCrew(row);
+  });
   on('chat', (chat) => {
     // Where the person is has to be visible in the list.
-    const ws = chat && chat !== lastChat && state.workspaces.find((w) => w.path === chat.workspace);
+    const ws = chat && chat !== lastChat && folderOf(chat.workspace);
     if (ws && ws.collapsed && !chat.pinned) {
       ws.collapsed = false;
-      loadSessions(ws.path);
     }
     lastChat = chat;
     render();
@@ -790,10 +834,7 @@ export function installSidebar() {
     ev.preventDefault();
     closeOverlay();
   });
-  setTimeout(() => {
-    for (const ws of state.workspaces) if (!ws.collapsed) loadSessions(ws.path);
-    readProvider();
-  }, 700);
+  setTimeout(readProvider, 700);
   // The first move of the sidebar is not at the start of the app.
   requestAnimationFrame(() => root.setAttribute('data-sidebar-ready', ''));
 }

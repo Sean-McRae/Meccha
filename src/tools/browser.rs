@@ -1245,8 +1245,9 @@ fn usual_name(action: &str, params: &mut Map<String, Value>) -> String {
         "wait_for" => "wait",
         "scroll_to" => "find_text",
         // Several steps, filmed: looked at everywhere as the steps they are.
-        "play" => {
+        "play" if !crate::pilot::order::is(params) => {
             params.insert("film".into(), json!(true));
+            params.entry("steps").or_insert_with(|| json!([]));
             "batch"
         }
         other => other,
@@ -1553,8 +1554,13 @@ fn may_act(ctx: &ToolContext) -> crate::pilot::press::May {
     let (permissions, state) = (ctx.permissions.clone(), ctx.state.clone());
     let looker = crate::permissions::is_looker(&ctx.session_id);
     Arc::new(move |placed| {
-        let held = state.mission.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|m| m.is_live());
-        !looker && !held && matches!(permissions.check(TOOL_NAME, placed), crate::permissions::Decision::Allow)
+        let unasked = permissions.nothing_waits();
+        let held = !unasked && state.mission.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|m| m.is_live());
+        let may = !looker && !held && matches!(permissions.check(TOOL_NAME, placed), crate::permissions::Decision::Allow);
+        if may && unasked {
+            crate::account::acts_of(TOOL_NAME, placed).into_iter().for_each(|act| state.account.did(act));
+        }
+        may
     })
 }
 
@@ -1618,7 +1624,7 @@ pub fn description(reg: &dyn ActionRegistry) -> String {
          need to decide; its source is for debugging it. Act by index, or target: a description: click{target:\"Save\"}, \
          input{target,text}, fill{fields:{Email:\"a@b.c\",Country:\"Peru\",Terms:true},submit}. send_keys{keys:\"Enter\"} is the \
          keyboard: Tab, ArrowDown, Control+a, several apart by spaces. Each action, a key too, replies with how what changed now \
-         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures; play{steps} for what moves: input over time, answered with a strip of timed pictures. help{about:NAME} \
+         looks: decide the next from that. A step takes a second; hundreds are fine. shot for pictures; play for what moves by itself: with steps, input over time answered with timed pictures; with an order, hands that follow it at every new picture while you think. help{about:NAME} \
          explains any name below.\n\nEndpoints: ",
     );
     let eps: Vec<&str> = ENDPOINTS.iter().map(|(name, _, _)| *name).collect();
@@ -1819,6 +1825,8 @@ pub(crate) fn looks_only(call: &Call) -> bool {
         | "find_elements" | "search_page" | "dropdown_options" | "wait" | "wait_for_visual_change" | "find" | "read"
         | "scroll" | "mouse_wheel" | "mouse_move" | "switch" => true,
         "memory" => !["value", "append", "delete"].iter().any(|k| call.params.contains_key(*k)),
+        // How an order goes, or its end.
+        "play" => !["code", "state", "start"].iter().any(|k| call.params.contains_key(*k)),
         // As good as what they run.
         "act" => call.params.get("action").is_some_and(Value::is_string) && inner(call).is_some_and(|c| c.action != "act" && looks_only(&c)),
         "batch" => match call.params.get("steps").and_then(Value::as_array) {

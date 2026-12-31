@@ -49,7 +49,13 @@ pub fn steer(id: &str, text: &str) {
         c.steers.push_back(text.to_string());
         c.steer_notify.clone()
     });
-    notify.notify_one();
+    // Several may wait: the loop, and the call whose hands are to hold.
+    notify.notify_waiters();
+}
+
+/// Told of every message for `id`.
+pub(crate) fn steers(id: &str) -> Arc<Notify> {
+    with(id, |c| c.steer_notify.clone())
 }
 
 /// Take every queued message, oldest first.

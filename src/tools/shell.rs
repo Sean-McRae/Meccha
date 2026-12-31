@@ -493,7 +493,7 @@ fn watch_task(
 pub const MOVED: &str = "Still running, now in the background: the person wrote to you while it ran";
 
 /// A command about to end is not moved to the background for a message.
-const STEER_GRACE: Duration = Duration::from_millis(1500);
+pub(super) const STEER_GRACE: Duration = Duration::from_millis(300);
 
 /// Has a shell held ready once a command is over.
 struct HoldNext<'a>(&'a ToolContext, &'a std::path::Path);
@@ -546,13 +546,14 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
         let child = if managed {
             drop((log_file, stderr_file));
             let run = prepared.shell_line();
-            crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, &ctx.session_id, &id, command, run.as_deref(), &description, &output_path)
+            crate::daemon::jobs::spawn_managed(&ctx.session_dir, dir, (&ctx.session_id, ctx.permissions.current_mode()), &id, command, run.as_deref(), &description, &output_path)
                 .map(|(child, _)| child)
         } else {
             let mut run = prepared.command().0;
             run.current_dir(dir)
                 .env("MECCHA", "1")
                 .env("MECCHA_SESSION_ID", &ctx.session_id)
+                .envs([crate::security::daemon_guard::rights(&ctx.session_id, ctx.permissions.current_mode())])
                 .envs(crate::security::shell_env(command, &ctx.cwd))
                 .envs(super::stops::env(ctx, command))
                 .stdin(Stdio::null())
@@ -642,7 +643,7 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
     let prepared = crate::tools::sandbox::prepare(ctx, command, input);
     let (mut command_builder, sandboxed) = prepared.command();
     let denial_mark = crate::tools::sandbox::denial_mark();
-    let mut env = vec![("MECCHA_SESSION_ID".to_string(), ctx.session_id.clone())];
+    let mut env = vec![("MECCHA_SESSION_ID".to_string(), ctx.session_id.clone()), crate::security::daemon_guard::rights(&ctx.session_id, ctx.permissions.current_mode())];
     // Read-only runs neutralize repository config that runs programs;
     // the canary rides along (security::shell_env).
     env.extend(crate::security::shell_env(command, &ctx.cwd));
@@ -686,18 +687,20 @@ async fn run_bash_in(ctx: &ToolContext, input: &Value, dir: &std::path::Path) ->
     let waited = tokio::time::timeout(limit, async {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut shown: Vec<String> = Vec::new();
-        let mut written: Option<Instant> = None;
+        let mut written: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
                 exit = child.wait() => break Some(exit),
-                _ = tick.tick() => {
-                    // Something the person wrote goes to the model now, not
-                    // when a long command is over.
-                    if !crate::agent::person_waits(ctx) {
-                        written = None;
-                    } else if written.get_or_insert_with(Instant::now).elapsed() >= STEER_GRACE {
+                // Something the person wrote goes to the model now, not when
+                // a long command is over.
+                _ = crate::agent::person_wrote(ctx), if written.is_none() => written = Some(tokio::time::Instant::now() + STEER_GRACE),
+                _ = tokio::time::sleep_until(written.unwrap_or_else(tokio::time::Instant::now)), if written.is_some() => {
+                    if crate::agent::person_waits(ctx) {
                         break None;
                     }
+                    written = None;
+                }
+                _ = tick.tick() => {
                     if began.elapsed() >= patience {
                         break None;
                     }

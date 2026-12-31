@@ -93,7 +93,8 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
     // folder does not speak for them.
     let told = told_lines(root);
     if !told.is_empty() {
-        out.push(format!("### What the user told you to keep in mind\nIt holds for your work here. What they say now wins over it, and of two that disagree the newer one counts. Memory forget (key) drops one.\n{}", told.join("\n")));
+        let holds = if scope == Scope::Global { "It holds in every folder." } else { "It holds for your work here." };
+        out.push(format!("### What the user told you to keep in mind\n{holds} What they say now wins over it, and of two that disagree the newer one counts. Memory forget (key) drops one.\n{}", told.join("\n")));
     }
 
     // Pinned: open items always show (up to the per-kind limit).
@@ -182,12 +183,18 @@ pub fn render(root: &Path, scope: Scope, limits: &Limits, now: DateTime<Utc>) ->
 }
 
 /// Room for what the person said, in bytes.
-const TOLD: usize = 1_500;
+const TOLD: usize = 4_000;
 
 /// What the person said, newest first, one line each.
 pub fn told_lines(root: &Path) -> Vec<String> {
+    told_shown(root).0
+}
+
+/// The same, with the keys that found room.
+pub fn told_shown(root: &Path) -> (Vec<String>, std::collections::HashSet<String>) {
+    let mut keys = std::collections::HashSet::new();
     if super::own::books(root) != root {
-        return Vec::new();
+        return (Vec::new(), keys);
     }
     let (mut out, mut used, all) = (Vec::<String>::new(), 0, registers::told(root));
     for (at, (claim, since)) in all.iter().enumerate() {
@@ -200,6 +207,7 @@ pub fn told_lines(root: &Path) -> Vec<String> {
         let since = since.as_ref().map(|c| format!(" · recorded since from elsewhere: {} ({})", c.value, c.ts.get(..10).unwrap_or(""))).unwrap_or_default();
         let line = format!("- {} ({day}){since}", text.split_whitespace().collect::<Vec<_>>().join(" "));
         if out.contains(&line) {
+            keys.insert(claim.key.clone());
             continue;
         }
         used += line.len() + 1;
@@ -207,9 +215,10 @@ pub fn told_lines(root: &Path) -> Vec<String> {
             out.push(format!("- … {} more (MemorySearch)", all.len() - at));
             break;
         }
+        keys.insert(claim.key.clone());
         out.push(line);
     }
-    out
+    (out, keys)
 }
 
 /// Lesson rows (`- …` lines) of the store's feedback notes, newest last in

@@ -22,7 +22,7 @@ pub fn stands(reply: &str) -> bool {
 
 /// Files under `cwd` that were made or changed since `since`.
 pub(crate) fn changed(cwd: &Path, since: SystemTime) -> Vec<PathBuf> {
-    ignore::WalkBuilder::new(cwd).max_depth(Some(4)).build().flatten().take(5_000)
+    crate::around::look(cwd, 4, 5_000)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && e.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|m| m >= since))
         .map(|e| e.into_path()).take(60).collect()
 }
@@ -35,10 +35,13 @@ pub fn out_of_sight(cwd: &Path, scratch: &Path, answer: &str, since: SystemTime)
     if made.is_empty() {
         return None;
     }
-    let theirs: Vec<PathBuf> = ignore::WalkBuilder::new(cwd).max_depth(Some(6)).build().flatten().take(5_000).map(|e| e.into_path()).collect();
+    // Where it could be anywhere below their home folder, only a path into
+    // the scratch folder says that it is not theirs.
+    let home = crate::config::is_home_or_above(cwd);
+    let theirs: Vec<PathBuf> = crate::around::look(cwd, 6, 5_000).map(|e| e.into_path()).collect();
     let mut lost: Vec<&PathBuf> = named.into_iter().filter_map(|n| {
         let same = |p: &PathBuf| p.file_name().is_some_and(|f| f.to_string_lossy() == name_of(n));
-        made.iter().find(|p| same(p)).filter(|_| !theirs.iter().any(same))
+        made.iter().find(|p| same(p) && (!home || p.as_path() == Path::new(n))).filter(|_| !theirs.iter().any(same))
     }).collect();
     lost.sort();
     lost.dedup();

@@ -96,6 +96,34 @@ pub fn steady(sound: &[f32], hz: f32) -> f32 {
     all.get(all.len() / 2).copied().unwrap_or(-120.0)
 }
 
+/// Whether a tone that plays goes on evenly: its phase from each tenth of a
+/// second to the next tells how many samples are missing or too many.
+pub fn slips(sound: &[f32], hz: f32) -> String {
+    let turn = hz as f64 * std::f64::consts::TAU / RATE as f64;
+    let phases: Vec<f64> = sound
+        .chunks_exact(2 * RATE as usize / 10)
+        .enumerate()
+        .map(|(n, part)| {
+            let at = n * part.len() / 2;
+            let (re, im) = part.chunks_exact(2).enumerate().fold((0.0, 0.0), |(re, im), (i, s)| (re + s[0] as f64 * ((at + i) as f64 * turn).cos(), im - s[0] as f64 * ((at + i) as f64 * turn).sin()));
+            if (re * re + im * im).sqrt() / (part.len() as f64) < 0.01 { f64::NAN } else { im.atan2(re) }
+        })
+        .collect();
+    let wrapped = |d: f64| (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+    let all: Vec<f64> = phases.windows(2).map(|p| wrapped(p[1] - p[0]) / turn).filter(|s| s.is_finite()).collect();
+    let uneven = all.iter().filter(|s| s.abs() > 0.2).count();
+    format!("{uneven} of {} tenths of a second go on unevenly, at most by {:.1} samples", all.len(), all.iter().fold(0.0f64, |m, s| m.max(s.abs())))
+}
+
+/// Keeps the sound of a test that is about to fail: GitHub's machine hands
+/// out what lies there.
+pub fn red(name: &str, sound: &[f32]) -> PathBuf {
+    let path = std::env::var_os("RUNNER_TEMP").map_or_else(std::env::temp_dir, PathBuf::from).join(format!("ears-red-{name}.wav"));
+    let mut file = meccha_ears::keep::Wav::create(&path).unwrap();
+    file.add(sound).unwrap();
+    path
+}
+
 pub fn hear(source: &mut dyn Played, seconds: f64) -> Vec<f32> {
     let (mut all, until) = (Vec::new(), Instant::now() + Duration::from_secs_f64(seconds));
     while Instant::now() < until {

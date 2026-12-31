@@ -77,17 +77,50 @@ test('five rows, then more, and the open chat is always there', async () => {
   assert.equal(cutEntries(entries, 20).more, 0);
 });
 
-test('the model: pinned apart, closed folders keep their count, removed folders are left out', async () => {
+test('the model: pinned apart, closed folders keep their count, folders taken off are left out', async () => {
   const { listModel, chatOrder } = await load();
   const chats = Object.fromEntries(
     [chat('a1', 3), chat('a2', 5), chat('p1', 1, { pinned: true, pinnedAt: 10 }), chat('p2', 9, { pinned: true, pinnedAt: 4 }), chat('b1', 8, { workspace: '/b' }), chat('x', 9, { workspace: '/gone', pinned: true })].map((c) => [c.id, c])
   );
-  const model = listModel({ workspaces: [{ path: '/a' }, { path: '/b', collapsed: true }], chats, sessionsIn: () => [] });
+  const model = listModel({ workspaces: [{ path: '/a' }, { path: '/b', collapsed: true }], chats, sessionsIn: () => [], removed: ['/gone'] });
   assert.deepEqual(model.pinned.map((e) => e.id), ['p1', 'p2']);
   assert.deepEqual(model.folders[0].entries.map((e) => e.id), ['a2', 'a1']);
   assert.equal(model.folders[1].open, false);
   assert.equal(model.folders[1].entries.length, 1);
   assert.deepEqual(chatOrder(model), ['p1', 'p2', 'a2', 'a1']);
+});
+
+test('folders nobody opened here stand below, whoever wrote their name how', async () => {
+  const { folderKey, listModel, nameFolders } = await load();
+  assert.equal(folderKey('\\\\?\\C:\\Code\\Atlas\\'), folderKey('c:/code/atlas'));
+  assert.notEqual(folderKey('/home/Atlas'), folderKey('/home/atlas'));
+  assert.equal(folderKey('/'), '/');
+  // A link and a short name are the folder they lead to.
+  nameFolders([['/tmp/atlas', '/private/tmp/atlas'], ['C:\\Users\\ROBIN~1\\atlas', 'C:\\Users\\Robin Hall\\atlas']]);
+  assert.equal(folderKey('/tmp/atlas/'), folderKey('/private/tmp/atlas'));
+  assert.equal(folderKey('c:/users/robin~1/atlas'), folderKey('C:\\Users\\Robin Hall\\atlas'));
+  // Both names open: one folder, with the chats of both, each once.
+  const twice = listModel({
+    workspaces: [{ path: '/tmp/atlas' }, { path: '/private/tmp/atlas' }],
+    chats: { a: { id: 'a', workspace: '/tmp/atlas', title: 'a', updatedAt: 1, messages: [] }, b: { id: 'b', workspace: '/private/tmp/atlas', title: 'b', updatedAt: 2, messages: [] } },
+    sessionsIn: () => [{ id: 's1', title: 's', updated_at: '2026-03-01T10:00:00Z' }],
+    sessionFolders: ['/private/tmp/atlas'],
+  });
+  assert.equal(twice.folders.length + twice.others.length, 1);
+  assert.equal(twice.folders[0].entries.length, 3);
+  nameFolders();
+  assert.notEqual(folderKey('/tmp/atlas'), folderKey('/private/tmp/atlas'));
+  const sessions = { [folderKey('C:\\code\\atlas')]: [{ id: 's1', title: 'a', updated_at: '2026-03-01T10:00:00Z' }], '/old': [{ id: 's2', title: 'b', updated_at: '2026-01-01T10:00:00Z' }], '/new': [{ id: 's3', title: 'c', updated_at: '2026-02-01T10:00:00Z' }], '/gone': [{ id: 's4', title: 'd' }], '/hid': [{ id: 's5', title: 'e' }] };
+  const model = listModel({
+    workspaces: [{ path: 'c:\\Code\\atlas' }],
+    chats: { k: chat('k', 3, { workspace: '/old' }) },
+    sessionsIn: (path) => sessions[folderKey(path)] || [],
+    sessionFolders: ['C:\\code\\atlas', '/old', '/new', '/gone', '/hid'],
+    removed: ['/gone/'],
+    hidden: ['s5'],
+  });
+  assert.deepEqual(model.folders.map((f) => f.entries.map((e) => e.id)), [['s1']]);
+  assert.deepEqual(model.others.map((f) => [f.ws.path, f.open, f.entries.map((e) => e.id)]), [['/new', false, ['s3']], ['/old', false, ['s2', 'k']]]);
 });
 
 test('next and previous go round', async () => {

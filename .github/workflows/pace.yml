@@ -17,6 +17,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
+  # What is on trial can be switched on in this program; no released one can.
+  MECCHA_TRIAL: "1"
 
 jobs:
   pace:
@@ -47,11 +49,21 @@ jobs:
         with:
           key: pace
       - run: cargo build --locked --release -p meccha
+      - name: What tells which folders are read
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends strace
       - name: Measure
         run: |
           exe=target/release/meccha
           [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
           node scripts/pace.mjs "$exe" --check --json pace.json
+      - name: The person's words while it works
+        run: |
+          exe=target/release/meccha
+          [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
+          node scripts/words.mjs "$exe" --only "many places" --check --json words.json
       - name: A desktop
         if: ${{ runner.os == 'Linux' }}
         run: |
@@ -72,6 +84,7 @@ jobs:
           name: meccha-pace-${{ matrix.name }}
           path: |
             pace.json
+            words.json
             pace-pictures
             target/release/meccha
             target/release/meccha.exe

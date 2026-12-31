@@ -117,7 +117,7 @@ async fn ask(ctx: ToolContext, prompt: String, screen: String, echo: Echo) -> An
 /// Run `command` as they typed it. `None`: they stopped it at a question.
 pub(crate) async fn run(ctx: &ToolContext, command: &str) -> io::Result<Option<Ran>> {
     let (mut child, keys) = keyboard::spawn(&meccha_sys::shell::run(command), |process| {
-        process.current_dir(&ctx.cwd).env("MECCHA", "1").env("MECCHA_SESSION_ID", &ctx.session_id).kill_on_drop(true);
+        process.current_dir(&ctx.cwd).env("MECCHA", "1").env("MECCHA_SESSION_ID", &ctx.session_id).envs([crate::security::daemon_guard::rights(&ctx.session_id, ctx.permissions.current_mode())]).kill_on_drop(true);
     })?;
     // What it started stops with it, now or when Meccha ends.
     let mut group = crate::tools::shell::GroupGuard::new(child.id());

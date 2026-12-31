@@ -365,8 +365,8 @@ pub(crate) async fn connect_provider(agent: &mut Agent, reason: Option<&str>, co
     };
     body.extend(now);
     let kinds = vec![
-        Choice::new("Anthropic API").describe("Claude models · needs an API key"),
-        Choice::new("OpenAI API").describe("GPT models · needs an API key"),
+        Choice::new("Anthropic API").describe("Online service · needs an API key"),
+        Choice::new("OpenAI API").describe("Online service · needs an API key"),
         Choice::new("A server on this machine").describe("Ollama, LM Studio, llama.cpp, vLLM"),
         Choice::new("Another server").describe("Any OpenAI- or Anthropic-compatible URL"),
     ];
@@ -559,7 +559,7 @@ async fn finish(agent: &mut Agent, mut config: ProviderConfig, color: bool) -> b
     }
 }
 
-/// The provider in one line: `Anthropic · claude-x`, or what is wrong.
+/// The provider in one line: `Anthropic · model-x`, or what is wrong.
 pub(crate) fn provider_line(agent: &Agent) -> String {
     let config = &agent.runtime.provider.config;
     match crate::setup::provider_problem(config, &agent.runtime.provider_source) {

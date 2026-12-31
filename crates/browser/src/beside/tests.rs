@@ -127,6 +127,16 @@ impl Desk {
         self.inst().targets().into_iter().filter(|t| t.is_page()).map(|t| t.target_id).collect()
     }
 
+    /// Until the system says that the person is in this browser: on a slow
+    /// computer their click takes its time.
+    async fn is_entered(&self) {
+        let t0 = Instant::now();
+        while self.inst().beside.as_ref().unwrap().front().is_null() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "the person's click never came to the browser");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn refused(&self, action: &str, params: Value) -> String {
         let (status, said) = act(&self.d, None, action, params).await;
         assert_ne!(status, 200, "{action}: {said}");
@@ -313,6 +323,15 @@ async fn nothing_the_browser_does_disturbs_the_person() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+#[test]
+fn without_an_answer_the_title_of_the_window_says_which_tab_it_shows() {
+    let shows = |window, title| super::shows(window, title, "http://127.0.0.1:80/beside.html");
+    assert_eq!(shows("Beside - Google Chrome", "Beside"), Some(true));
+    assert_eq!(shows("Resting - Google Chrome", "Beside"), Some(false));
+    // Nothing to tell it by: that is no "nobody is there".
+    assert_eq!((shows("Beside - Google Chrome", ""), shows("127.0.0.1/beside.html - Chromium", "127.0.0.1:80/beside.html")), (None, None));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a screen and takes its focus"]
 async fn a_tab_the_person_is_in_is_theirs() {
@@ -326,6 +345,7 @@ async fn a_tab_the_person_is_in_is_theirs() {
     desk.does("show_window", json!({})).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     person.visits();
+    desk.is_entered().await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     let why = desk.refused("mouse_click", json!({"x": 100, "y": 100})).await;
     assert!(why.contains("the person is in this tab"), "{why}");
@@ -360,6 +380,7 @@ async fn a_tab_the_person_is_in_is_theirs() {
     desk.does("show_window", json!({})).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     person.visits();
+    desk.is_entered().await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     let why = desk.refused("mouse_click", json!({"x": 100, "y": 100})).await;
     assert!(why.contains("the person is in this tab"), "{why}");

@@ -70,7 +70,10 @@ impl Theirs {
             if let Some(w) = desk.windows().unwrap().into_iter().find(|w| w.title.contains(self.title)) {
                 return w;
             }
-            assert!(Instant::now() < end, "no window {}", self.title);
+            if Instant::now() > end && self.lines.is_some() {
+                stuck_by_name("Terminal");
+            }
+            assert!(Instant::now() < end, "no window {}, only {:?}", self.title, desk.windows().unwrap().iter().map(|w| format!("{} {:?}", w.program, w.title)).collect::<Vec<_>>());
             std::thread::sleep(Duration::from_millis(200));
         }
     }
@@ -291,7 +294,8 @@ fn in_a_terminal() {
     let body = if cfg!(windows) {
         format!("@echo off\r\ntitle desk-term\r\n:again\r\nset /p x=<con\r\necho(%x%>>\"{out}\"\r\ngoto again\r\n")
     } else {
-        format!("#!/bin/bash\nwhile IFS= read -r x; do echo \"$x\" >> \"{out}\"; done\n")
+        // Else the window is called as the system likes.
+        format!("#!/bin/bash\nprintf '\\033]0;desk-term\\007'\nwhile IFS= read -r x; do echo \"$x\" >> \"{out}\"; done\n")
     };
     std::fs::write(&script, body).unwrap();
     let of = |all: &[&str]| all.iter().map(|a| a.to_string()).collect::<Vec<_>>();

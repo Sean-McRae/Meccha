@@ -33,7 +33,7 @@ pub fn skills_root(cwd: &Path) -> PathBuf {
     cwd.join(".meccha/skills")
 }
 
-const FEEDBACK_HEADER: &str = "---\ndescription: Lessons the user gave (# or /learn); follow unless the user overrides them\ntype: feedback\n---\n# Lessons from the user\n\n";
+pub(crate) const FEEDBACK_HEADER: &str = "---\ndescription: Lessons the user gave (# or /learn); follow unless the user overrides them\ntype: feedback\n---\n# Lessons from the user\n\n";
 
 /// One lesson row: `- text (YYYY-MM-DD)`.
 fn lesson_row(lesson: &Lesson) -> String {
@@ -42,7 +42,7 @@ fn lesson_row(lesson: &Lesson) -> String {
     if day.is_empty() { format!("- {text}\n") } else { format!("- {text} ({day})\n") }
 }
 
-fn parse_row(line: &str) -> Option<Lesson> {
+pub(crate) fn parse_row(line: &str) -> Option<Lesson> {
     let row = line.trim().strip_prefix("- ")?.trim();
     if row.is_empty() {
         return None;

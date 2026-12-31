@@ -19,6 +19,50 @@ const ROOT = 'C:\\code\\atlas';
 const tool = (name, input, result = '', extra = {}) => ({ type: 'tool', name, input, result, status: 'ok', ...extra });
 const show = (rows) => rows.map((r) => ({ add: '+', del: '-', same: ' ', gap: '@' })[r.type] + (r.text || '')).join('|');
 
+test('an answer that only repeats the one before, or says only OK, is not shown', () => {
+  const text = (words, live = false) => ({ type: 'text', text: words, live });
+  const seen = (blocks, how) => transcript.segments(blocks, how).filter((s) => s.type === 'text').map((s) => s.block.text);
+  const think = { type: 'thinking', text: 'Is it all there?' };
+  assert.deepEqual(seen([text('Done: 3 files.'), think, text('OK')]), ['Done: 3 files.']);
+  assert.deepEqual(seen([text('Done: 3 files.'), text('Done: 3 files.\n')]), ['Done: 3 files.']);
+  assert.deepEqual(seen([text('Done: 3 files.'), text('Done: 3', true)]), ['Done: 3 files.'], 'also while it is being written');
+  assert.deepEqual(seen([text('Done: 3 files.'), text('One is missing.')]), ['Done: 3 files.', 'One is missing.']);
+  assert.deepEqual(seen([text('OK')]), ['OK'], 'alone it is the answer');
+  assert.deepEqual(seen([text('Shall I?'), { type: 'user', text: 'Say OK' }, text('OK')]), ['Shall I?', 'OK'], 'asked anew it is answered anew');
+  assert.deepEqual(seen([text('OK'), { ...tool('Bash', { command: 'ls' }), id: 't' }, text('OK')]), ['OK', 'OK']);
+});
+
+test('an answer is asked for again in simpler words, the last one or an earlier one', async () => {
+  const { isPlain, simplerWords } = await import('../renderer/js/chat/describe.js');
+  assert.deepEqual(['Yes, it is done.', 'Run `git rebase`.', 'It is so. '.repeat(40)].map(isPlain), [true, false, false]);
+  assert.match(simplerWords(), /^Say that again in simpler words/);
+  assert.match(simplerWords('## The **old** importer\n\nreads dates as UTC. '.repeat(4)), /^Say your answer that begins with “The old importer reads dates as UTC\. The old importer reads dates as…” again/);
+  assert.match(simplerWords('Done.'), /begins with “Done\.” again/);
+});
+
+test('what a result rests on: what did not hold and what was found nowhere first, new words as they come', async () => {
+  const { basisOf } = await import('../renderer/js/chat/basis.js');
+  for (const none of [undefined, null, [], 'x', [null, {}, { what: 'x' }, { how: 'read' }]]) assert.equal(basisOf(none), null);
+  const { rows, counts } = basisOf([
+    { what: 'a', how: 'read', from: ['https://example.com/manual', 'C:\\data\\takings.csv'], call: 't1' },
+    { what: 'b', how: 'checked', by: 'python3 check.py', passed: true },
+    { what: 'c', how: 'not_found' },
+    { what: 'd', how: 'checked', by: 'npm test', passed: false },
+    { what: 'e', how: 'asked_somebody', from: 7 },
+    { what: 'f', how: 'constructor' },
+  ]);
+  assert.deepEqual(rows.map((r) => `${r.what}: ${r.how}`), ['d: Checked with npm test, and it did not hold', 'c: Not found in anything that was read', 'a: Read in example.com and takings.csv', 'b: Checked with python3 check.py', 'e: Asked somebody', 'f: Constructor']);
+  assert.deepEqual(counts.slice(0, 3), [{ words: '1 did not hold', tone: 'bad' }, { words: '1 not found', tone: 'open' }, { words: '1 read', tone: '' }]);
+});
+
+test('thoughts stand behind a line, open, or not at all', () => {
+  const blocks = [{ type: 'thinking', text: 'Where is it?' }, { type: 'text', text: 'Here.' }];
+  const kinds = (how) => transcript.segments(blocks, how).map((s) => s.type);
+  assert.deepEqual(kinds({}), ['work', 'text']);
+  assert.deepEqual(kinds({ open: true }), ['thought', 'text']);
+  assert.deepEqual(kinds({ thinking: false, open: true }), ['text']);
+});
+
 test('line diffs', () => {
   assert.equal(show(diff.diffLines('a\nb\nc\n', 'a\nx\nc\nd\n')), ' a|-b|+x| c|+d');
   assert.equal(show(diff.diffLines('', 'a\nb')), '+a|+b');
@@ -105,6 +149,8 @@ test('what is going on now', () => {
   assert.deepEqual([one.lead, one.target, one.since], ['Running', 'npm test', 5]);
   const agents = [1, 2, 3].map((i) => tool('Agent', { description: `d${i}` }, '', running));
   assert.equal(tools.liveWords(agents, '', { a: 'running', b: 'running', c: 'queued' }).lead, '2 helpers at work, 1 waiting for a turn');
+  // One of the three has a helper of its own: the same number as everywhere else.
+  assert.equal(tools.liveWords(agents, '', null, 4).lead, '4 helpers at work');
 });
 
 test('results are read the way the CLI writes them', () => {

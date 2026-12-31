@@ -49,7 +49,7 @@ pub(super) fn heard(id: Option<String>, said: &Value) {
             let (tell, told) = unbounded_channel();
             {
                 let mut running = lock(&RUNNING);
-                if running.is_some() {
+                if running.is_some() || crate::voice_mode::on() {
                     return say(&id, problem("Meccha is listening already", "Finish that first"));
                 }
                 *running = Some(Running { id: id.clone(), tell });
@@ -60,6 +60,11 @@ pub(super) fn heard(id: Option<String>, said: &Value) {
         Some("cancel") => tell(Told::Cancel),
         _ => {}
     }
+}
+
+/// Whether the microphone is taken.
+pub(super) fn runs() -> bool {
+    lock(&RUNNING).is_some()
 }
 
 /// Nobody listens any more: close the microphone.
@@ -118,6 +123,9 @@ async fn listen(id: &Option<String>, mut told: UnboundedReceiver<Told>) -> Value
                         // program sees what else stands in its box.
                         let sure = value["doubts"].as_array().is_some_and(Vec::is_empty) && value["text"] != "";
                         value["send"] = json!(settings.send && sure);
+                        if settings.send && sure {
+                            crate::voice_mode::spoke(value["text"].as_str().unwrap_or(""));
+                        }
                     }
                     return value;
                 }

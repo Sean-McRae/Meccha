@@ -10,7 +10,7 @@
 use super::super::cdp::CdpClient;
 use super::super::daemon_state::DaemonState;
 use super::super::session::BrowserInstance;
-use super::super::traits::ActionCtx;
+use super::super::traits::{ActionCtx, EnhancedNode};
 use super::mouse::TargetArgs;
 use super::reach::on_top;
 use super::targeting::{send, session_for_node};
@@ -45,6 +45,11 @@ pub const NOT_TYPED: &str = "nothing was typed: ";
 /// Whether an error says that the page moved.
 pub fn has_moved(error: &str) -> bool {
     error.contains(MOVED) || error.contains(MOVED_ON)
+}
+
+/// What a thing on the page is, for other scripts of Meccha's.
+pub fn who_js() -> &'static str {
+    WHO_JS.trim()
 }
 
 fn setup() -> &'static str {
@@ -102,8 +107,9 @@ pub enum Put {
 
 /// A thing of the page, compared with what a view of it showed.
 pub enum Fits {
-    /// It is that, and this is what it is.
-    Yes(Value),
+    /// It is that, and this is what it is. The node it is now, where the
+    /// page has thrown the other away.
+    Yes(Value, Option<i64>),
     /// The page does not say it in those words.
     No(Value),
     Gone,
@@ -112,13 +118,31 @@ pub enum Fits {
 }
 
 /// Whether a node still is what a view showed: `{name, lines}`, its words and
-/// the last ones it stood with. `follow`: where the page has drawn it anew,
+/// the last ones it stood with, or `{is}`, what it was when it was found.
+/// `follow`: where the page has drawn it anew,
 /// the one that is the same counts, and the action finds it by what it is.
-pub async fn fits(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, node: i64, want: &Value, follow: bool) -> Fits {
-    let asked = tokio::time::timeout(PATIENCE, on_node(cdp, inst, sid, node, "fits(this, a, b)", &[want.clone(), json!(follow)], true)).await;
-    let Ok(said) = asked else { return Fits::Unsaid };
+pub async fn fits(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, node: &EnhancedNode, want: &Value, follow: bool) -> Fits {
+    let asked = async {
+        let known = on_node(cdp, inst, sid, node.backend_node_id, "fits(this, a, b)", &[want.clone(), json!(follow)], true).await;
+        if known.is_some() || !follow || want.is_null() {
+            return (known, None);
+        }
+        // Thrown away by the page, nothing can be asked about it any more.
+        let attrs: serde_json::Map<String, Value> = node.attributes.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let what = format!("lost({}, {}, {want})", json!(node.tag.to_lowercase()), Value::Object(attrs));
+        let said = in_world(cdp, inst, sid, None, &what, true).await;
+        if said.as_ref().and_then(|v| v.pointer("/result/value/0")) != Some(&json!(true)) {
+            return (said, None);
+        }
+        let now = match in_world(cdp, inst, sid, None, "held()", false).await {
+            Some(r) => node_of(cdp, sid, &r).await,
+            None => None,
+        };
+        (said.filter(|_| now.is_some()), now)
+    };
+    let Ok((said, anew)) = tokio::time::timeout(PATIENCE, asked).await else { return Fits::Unsaid };
     match said.map(|v| v.pointer("/result/value").cloned().unwrap_or(Value::Null)) {
-        Some(v) if v[1].is_object() => if v[0] == true { Fits::Yes(v[1].clone()) } else { Fits::No(v[1].clone()) },
+        Some(v) if v[1].is_object() => if v[0] == true { Fits::Yes(v[1].clone(), anew) } else { Fits::No(v[1].clone()) },
         Some(v) if v[0] == false => Fits::Gone,
         _ => Fits::Unsaid,
     }
@@ -130,6 +154,21 @@ async fn world(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, frame: O
         None => inst.registry().by_session(sid)?.target_id,
     };
     send(cdp, "Page.createIsolatedWorld", json!({"frameId": frame, "worldName": WORLD}), Some(sid)).await.ok()?.get("executionContextId")?.as_i64()
+}
+
+/// Calls one of the listener's own functions in a page or frame.
+async fn in_world(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, frame: Option<&str>, what: &str, by_value: bool) -> Option<Value> {
+    let world = world(cdp, inst, sid, frame).await?;
+    let ask = json!({"expression": format!("({})(window, false).{what}", setup()), "contextId": world, "returnByValue": by_value});
+    send(cdp, "Runtime.evaluate", ask, Some(sid)).await.ok().filter(|v| v.get("exceptionDetails").is_none())
+}
+
+/// The node of an element that a script has given back.
+async fn node_of(cdp: &CdpClient, sid: &str, r: &Value) -> Option<i64> {
+    let object = r.pointer("/result/objectId")?.as_str()?;
+    let node = send(cdp, "DOM.describeNode", json!({"objectId": object}), Some(sid)).await.ok();
+    let _ = cdp.begin("Runtime.releaseObject", json!({"objectId": object}), Some(sid));
+    node?.pointer("/node/backendNodeId")?.as_i64()
 }
 
 /// Calls one of the listener's own functions with a node, in the document the
@@ -254,7 +293,14 @@ impl Heard {
     /// For a press on an element, or `typed` into it. `was`: as it was judged.
     pub async fn node(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, node: i64, was: Option<Value>, typed: bool, any: bool) -> Option<Heard> {
         let args = [was.unwrap_or(Value::Null), json!(typed), json!(any)];
-        let r = tokio::time::timeout(PATIENCE, on_node(cdp, inst, sid, node, "mark(this, a, b, c)", &args, false)).await.ok()??;
+        let asked = async {
+            match on_node(cdp, inst, sid, node, "mark(this, a, b, c)", &args, false).await {
+                // Thrown away since: what it was finds it in the page.
+                None if args[0].is_object() => in_world(cdp, inst, sid, None, &format!("mark(null, {}, {typed}, {any})", args[0]), false).await,
+                r => r,
+            }
+        };
+        let r = tokio::time::timeout(PATIENCE, asked).await.ok()??;
         Self::of(cdp, sid, &r, true)
     }
 
@@ -269,13 +315,8 @@ impl Heard {
     }
 
     async fn evaluate(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, frame: Option<&str>, what: &str) -> Option<Heard> {
-        let asked = async {
-            let world = world(cdp, inst, sid, frame).await?;
-            let ask = json!({"expression": format!("({})(window, false).{what}", setup()), "contextId": world});
-            send(cdp, "Runtime.evaluate", ask, Some(sid)).await.ok()
-        };
         // One that cannot be listened to is pressed all the same.
-        Self::of(cdp, sid, &tokio::time::timeout(PATIENCE, asked).await.ok()??, false)
+        Self::of(cdp, sid, &tokio::time::timeout(PATIENCE, in_world(cdp, inst, sid, frame, what, false)).await.ok()??, false)
     }
 
     fn of(cdp: &CdpClient, sid: &str, r: &Value, one: bool) -> Option<Heard> {
@@ -294,15 +335,34 @@ impl Heard {
         Some(said.ok().and_then(|v| v.pointer("/result/value").cloned()).unwrap_or(Value::Null))
     }
 
+    /// The object in the page that stands for what is meant, for a script
+    /// that asks it `here()`.
+    pub(crate) fn object(&self) -> &str {
+        &self.object
+    }
+
+    /// Whether the page has drawn it anew since it was judged.
+    pub async fn redrawn(&self) -> bool {
+        self.ask("drew").await.is_some_and(|v| v == true)
+    }
+
+    /// Whether a press at a point still lands on what is meant: `there`,
+    /// `anew` where it does on a page that draws itself anew, `moved` or
+    /// `left`. `None`: no answer.
+    pub(crate) async fn stays(&self, own: (f64, f64), corner: (f64, f64)) -> Option<String> {
+        let ask = json!({"functionDeclaration": "function (x, y, bx, by) { return this.stays(x, y, bx, by); }", "objectId": self.object, "returnByValue": true,
+            "arguments": [{"value": own.0}, {"value": own.1}, {"value": corner.0}, {"value": corner.1}]});
+        let said = tokio::time::timeout(PATIENCE, send(&self.cdp, "Runtime.callFunctionOn", ask, Some(&self.session))).await.ok()?;
+        // Its document is gone with it.
+        Some(said.ok().and_then(|v| v.pointer("/result/value")?.as_str().map(String::from)).unwrap_or_else(|| "left".into()))
+    }
+
     /// The node of what is meant, where the page has drawn it anew since.
     pub async fn next(&self) -> Option<i64> {
         let ask = json!({"functionDeclaration": "function () { return this.next(); }", "objectId": self.object});
         let asked = async {
             let r = send(&self.cdp, "Runtime.callFunctionOn", ask, Some(&self.session)).await.ok()?;
-            let object = r.pointer("/result/objectId")?.as_str()?.to_string();
-            let node = send(&self.cdp, "DOM.describeNode", json!({"objectId": object}), Some(&self.session)).await.ok();
-            let _ = self.cdp.begin("Runtime.releaseObject", json!({"objectId": object}), Some(&self.session));
-            node?.pointer("/node/backendNodeId")?.as_i64()
+            node_of(&self.cdp, &self.session, &r).await
         };
         tokio::time::timeout(PATIENCE, asked).await.ok()?
     }

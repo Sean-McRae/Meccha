@@ -675,6 +675,17 @@ pub struct ChatRequest {
 }
 
 impl ChatRequest {
+    /// Whether the server would be asked exactly the same.
+    pub fn same_as(&self, other: &ChatRequest) -> bool {
+        self.model == other.model
+            && self.system == other.system
+            && (self.max_tokens, self.temperature) == (other.max_tokens, other.temperature)
+            && (self.messages.len(), self.tools.len()) == (other.messages.len(), other.tools.len())
+            && self.tools.iter().zip(&other.tools).all(|(a, b)| format!("{a:?}") == format!("{b:?}"))
+            // The newest first: that is where two differ.
+            && self.messages.iter().zip(&other.messages).rev().all(|(a, b)| format!("{a:?}") == format!("{b:?}"))
+    }
+
     pub fn new(model: &str, system: &str, messages: Vec<Message>, tools: Vec<ToolDef>, max_tokens: u32) -> Self {
         Self {
             model: model.to_string(),
@@ -760,6 +771,9 @@ pub enum Delta {
     /// Characters of a tool call's arguments streamed so far in this piece
     /// (a long Write streams for minutes): progress, not content.
     ToolInput(usize),
+    /// The same piece itself, with the name of the call it belongs to: for
+    /// whoever breaks the reply off and hands back what there was of it.
+    Arguments(String, String),
     /// A tool call is whole while the reply goes on: the reply up to and with
     /// it. Only for a caller that goes on from a broken reply
     /// ([`CallOptions::goes_on`]): once told, it is never asked for again.
@@ -1289,7 +1303,32 @@ impl ProviderClient {
         on_delta: DeltaCallback<'a>,
         on_retry: RetryCallback<'a>,
     ) -> BoxFuture<'a, Result<LlmResponse>> {
-        Box::pin(self.stream_with_options_unboxed(req, opts, on_delta, on_retry))
+        use crate::swarm::order::{self, Need};
+        Box::pin(async move {
+            // Many at once: nobody stands in anybody's way.
+            let room = || crate::swarm::room(&self.config, &req.model);
+            if room().is_none() {
+                return self.stream_with_options_unboxed(req, opts, on_delta, on_retry).await;
+            }
+            let (order, need) = (order::at(&self.config.base_url), opts.need());
+            loop {
+                let ticket = if opts.ticket == 0 { order::ticket() } else { opts.ticket };
+                let place = order.enter(ticket, need, opts.firm, || room().unwrap_or(order::Room::MANY)).await;
+                tokio::select! {
+                    biased;
+                    reply = self.stream_with_options_unboxed(req, CallOptions { ticket, ..opts }, on_delta, on_retry) => {
+                        place.is_over();
+                        return reply;
+                    }
+                    _ = order.given_up(ticket), if opts.ticket == 0 || need == Need::Ahead => {}
+                }
+                // The connection is closed: the server has the place again.
+                drop(place);
+                if matches!(need, Need::Look | Need::Ahead) {
+                    return Err(anyhow::Error::new(order::MadeWay));
+                }
+            }
+        })
     }
 
     async fn stream_with_options_unboxed(
@@ -1327,6 +1366,11 @@ impl ProviderClient {
             let inline = std::sync::Mutex::new(if inline_on { Some(think::InlineThink::new(inline_tags)) } else { None });
             // A call was handed over: it may have run already.
             let called = AtomicBool::new(false);
+            let parts = std::sync::Mutex::new(crate::models::calls::Parts::default());
+            let tell = |delta: Delta| {
+                parts.lock().unwrap().hears(&delta);
+                on_delta(delta);
+            };
             let wrapped = |delta: Delta| {
                 let delta = match delta {
                     Delta::Reading(..) => return on_delta(delta),
@@ -1336,23 +1380,30 @@ impl ProviderClient {
                     delta => delta,
                 };
                 if matches!(delta, Delta::Call(_) | Delta::Writing(_)) {
-                    called.store(true, Ordering::SeqCst);
+                    if !called.swap(true, Ordering::SeqCst) && opts.ticket != 0 {
+                        crate::swarm::order::at(&self.config.base_url).holds(opts.ticket);
+                    }
                     on_delta(delta);
                     return;
                 }
                 emitted.store(true, Ordering::SeqCst);
-                first_token.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+                first_token.lock().unwrap().get_or_insert_with(|| {
+                    if opts.ticket != 0 {
+                        crate::swarm::order::at(&self.config.base_url).speaks(opts.ticket);
+                    }
+                    std::time::Instant::now()
+                });
                 if !inline_on {
-                    on_delta(delta);
+                    tell(delta);
                     return;
                 }
                 match delta {
                     Delta::Text(text) => {
                         for part in inline.lock().unwrap().as_mut().expect("inline reasoning").push(&text) {
-                            on_delta(part);
+                            tell(part);
                         }
                     }
-                    other => on_delta(other),
+                    other => tell(other),
                 }
             };
             let attempt = Attempt { gone, ..Attempt::default() };
@@ -1363,7 +1414,7 @@ impl ProviderClient {
             };
             if inline_on {
                 for part in inline.lock().unwrap().as_mut().expect("inline reasoning").finish() {
-                    on_delta(part);
+                    tell(part);
                 }
             }
             let err = match result {
@@ -1376,8 +1427,8 @@ impl ProviderClient {
                     crate::daemon::breaker::record(&self.config.base_url, Ok(()));
                     crate::swarm::answered(&self.config.base_url, false);
                     self.reach.clear();
-                    let first = *first_token.lock().unwrap();
-                    return Ok(self.finish_response(req, opts, &resolved, response, started, first));
+                    let (first, parts) = (*first_token.lock().unwrap(), *parts.lock().unwrap());
+                    return Ok(self.finish_response(req, opts, &resolved, response, started, first, parts));
                 }
                 Err(err) => err,
             };
@@ -1571,6 +1622,7 @@ impl ProviderClient {
         mut response: LlmResponse,
         started: std::time::Instant,
         first_token: Option<std::time::Instant>,
+        parts: crate::models::calls::Parts,
     ) -> LlmResponse {
         let tags = &resolved.profile.reasoning.inline_tags;
         if !tags.is_empty() {
@@ -1578,7 +1630,8 @@ impl ProviderClient {
         }
         let total = started.elapsed();
         let wait = first_token.map_or(total, |first| first.duration_since(started));
-        self.models.record_call(crate::models::calls::Call::new(opts.lane, &req.model, wait, total, &response.usage));
+        let call = crate::models::calls::Call::new(opts.lane, &req.model, wait, total, &response.usage);
+        self.models.record_call(call.with(parts, first_token, self.sent_pictures(req, resolved).len(), self.sent_bytes(req, resolved)));
         if opts.lane == Lane::Main {
             let usage = &response.usage;
             let prompt = usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens;
@@ -2458,7 +2511,7 @@ const OLD_CHECKS: [&str; 3] = ["<blind_judge>", "<held_against_the_best>", "<wha
 /// report, a decision about a held action. Nobody asked
 /// anything new, so the reasoning so far still counts.
 fn is_turn_context(block: &Block) -> bool {
-    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || OLD_CHECKS.iter().any(|open| text.starts_with(open)) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::GO_ON_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || crate::mission::is_notice(text))
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || OLD_CHECKS.iter().any(|open| text.starts_with(open)) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::BROKEN_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::GO_ON_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || crate::mission::is_notice(text))
 }
 
 /// A message of its own that holds only what the harness said.

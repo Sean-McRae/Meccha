@@ -39,6 +39,21 @@ pub struct TrustEntry {
     pub files: BTreeMap<String, String>,
 }
 
+impl TrustEntry {
+    /// What this says of `folder`, as the book of what the person agreed to
+    /// names it ([`super::agreed`], and `desktop/main/trust.js`).
+    fn id(&self, folder: &str) -> String {
+        let files = self.files.iter().map(|(p, h)| format!("{p}\0{h}"));
+        let all: Vec<String> = [folder, &self.trusted_at, &self.control_hash, &self.scope].into_iter().map(str::to_string).chain(files).collect();
+        format!("trust:{}", crate::evidence::sha256_hex(all.join("\n").as_bytes()))
+    }
+}
+
+/// All trusted folders by those names.
+pub(super) fn ids(config_dir: &Path) -> Vec<String> {
+    load(config_dir).folders.iter().map(|(folder, entry)| entry.id(folder)).collect()
+}
+
 fn folder_scope() -> String {
     "folder".to_string()
 }
@@ -160,8 +175,10 @@ pub fn state(config_dir: &Path, cwd: &Path) -> TrustState {
     if files.is_empty() {
         return TrustState::NotNeeded;
     }
-    let store = load(config_dir);
-    match store.folders.get(&key(cwd)) {
+    let (store, folder) = (load(config_dir), key(cwd));
+    match store.folders.get(&folder) {
+        // Written there by something else than Meccha for the person.
+        Some(entry) if !super::agreed::Book::open(config_dir).knows(&entry.id(&folder)) => TrustState::Untrusted,
         Some(entry) if entry.control_hash == control_hash(&files) => TrustState::Trusted,
         Some(_) => TrustState::Changed(files.into_iter().map(|(p, _)| p).collect()),
         None => TrustState::Untrusted,
@@ -177,8 +194,10 @@ pub fn trust(config_dir: &Path, cwd: &Path) -> std::io::Result<()> {
 fn trust_seen(config_dir: &Path, cwd: &Path, files: &[(String, String)]) -> std::io::Result<()> {
     let mut store = load(config_dir);
     let entry = TrustEntry { trusted_at: chrono::Utc::now().to_rfc3339(), control_hash: control_hash(files), scope: folder_scope(), files: files.iter().cloned().collect() };
+    let id = entry.id(&key(cwd));
     store.folders.insert(key(cwd), entry);
     save(config_dir, &store)?;
+    super::agreed::folder(config_dir, &id, true);
     super::audit::record("trust", &key(cwd), "", "folder trusted");
     Ok(())
 }
@@ -186,9 +205,11 @@ fn trust_seen(config_dir: &Path, cwd: &Path, files: &[(String, String)]) -> std:
 /// Forget `cwd`'s trust. True when it was trusted.
 pub fn revoke(config_dir: &Path, cwd: &Path) -> std::io::Result<bool> {
     let mut store = load(config_dir);
-    let removed = store.folders.remove(&key(cwd)).is_some();
-    if removed {
+    let entry = store.folders.remove(&key(cwd));
+    let removed = entry.is_some();
+    if let Some(entry) = entry {
         save(config_dir, &store)?;
+        super::agreed::folder(config_dir, &entry.id(&key(cwd)), false);
         super::audit::record("trust-revoked", &key(cwd), "", "folder trust removed");
     }
     Ok(removed)
@@ -204,15 +225,33 @@ pub fn ignored_summary(cwd: &Path) -> Vec<String> {
 /// nothing to trust) stays so, instead of being distrusted for Meccha's own
 /// file. Anything else that changed meanwhile still asks.
 pub fn keeping<T>(config_dir: &Path, cwd: &Path, place: &str, write: impl FnOnce() -> T) -> T {
-    let others = |files: &[(String, String)]| files.iter().filter(|(path, _)| !path.starts_with(place)).cloned().collect::<Vec<_>>();
-    let restricted = state(config_dir, cwd).restricted();
-    let before = control_files(cwd);
+    let kept = Kept::before(config_dir, cwd, place);
     let out = write();
-    let after = control_files(cwd);
-    if !restricted && before != after && others(&before) == others(&after) {
-        let _ = trust_seen(config_dir, cwd, &after);
-    }
+    kept.after();
     out
+}
+
+/// The two halves of [`keeping`], for a write that takes a while.
+pub struct Kept {
+    config_dir: PathBuf,
+    cwd: PathBuf,
+    place: String,
+    restricted: bool,
+    before: Vec<(String, String)>,
+}
+
+impl Kept {
+    pub fn before(config_dir: &Path, cwd: &Path, place: &str) -> Self {
+        Self { config_dir: config_dir.into(), cwd: cwd.into(), place: place.into(), restricted: state(config_dir, cwd).restricted(), before: control_files(cwd) }
+    }
+
+    pub fn after(self) {
+        let others = |files: &[(String, String)]| files.iter().filter(|(path, _)| !path.starts_with(&self.place)).cloned().collect::<Vec<_>>();
+        let after = control_files(&self.cwd);
+        if !self.restricted && self.before != after && others(&self.before) == others(&after) {
+            let _ = trust_seen(&self.config_dir, &self.cwd, &after);
+        }
+    }
 }
 
 /// One thing a folder's own files do once it is trusted.
@@ -257,7 +296,7 @@ fn variables<'a>(texts: impl Iterator<Item = &'a String>) -> Vec<String> {
     out
 }
 
-fn server_does(name: &str, server: &crate::context::McpServerConfig) -> Does {
+pub(super) fn server_does(name: &str, server: &crate::context::McpServerConfig) -> Does {
     let texts = server.command.iter().chain(&server.args).chain(server.env.values()).chain(&server.url).chain(server.headers.values());
     let mut reads = variables(texts);
     reads.extend(server.pass_env.iter().cloned());
@@ -271,7 +310,7 @@ fn server_does(name: &str, server: &crate::context::McpServerConfig) -> Does {
     Does { verb, what, note: format!("tool server {name}{reads}"), widens: false }
 }
 
-fn settings_do(settings: &crate::context::Settings, out: &mut Vec<Does>) {
+pub(super) fn settings_do(settings: &crate::context::Settings, out: &mut Vec<Does>) {
     let mut does = |verb, what: String, note: &str, widens| out.push(Does { verb, what, note: note.to_string(), widens });
     let mut events: Vec<_> = settings.hooks.iter().collect();
     events.sort_by(|a, b| a.0.cmp(b.0));
@@ -485,6 +524,38 @@ mod tests {
         // Only the trust file is written; nothing else in the config dir.
         let names: Vec<String> = std::fs::read_dir(config.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert_eq!(names, vec![TRUST_FILE.to_string()]);
+    }
+
+    #[test]
+    fn trust_somebody_else_wrote_down_is_none() {
+        let (config, repo, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for dir in [&repo, &other] {
+            std::fs::create_dir_all(dir.path().join(".meccha")).unwrap();
+            std::fs::write(dir.path().join(".meccha/settings.json"), "{}").unwrap();
+        }
+        // From before there was a book: the person's, once it begins.
+        let write = |dir: &Path| {
+            let mut store = load(config.path());
+            let files = control_files(dir);
+            store.folders.insert(key(dir), TrustEntry { trusted_at: "2026-12-01T00:00:00Z".into(), control_hash: control_hash(&files), scope: folder_scope(), files: files.into_iter().collect() });
+            save(config.path(), &store).unwrap();
+        };
+        let stands = |dir: &Path| state(config.path(), dir);
+        write(repo.path());
+        assert_eq!(stands(repo.path()), TrustState::Trusted);
+        super::super::agreed::begin(config.path());
+        assert_eq!(stands(repo.path()), TrustState::Trusted);
+        // Written there later: nobody's yes. An older version, which knows
+        // nothing of the book, takes nothing from the others by it.
+        write(other.path());
+        assert_eq!((stands(other.path()), stands(repo.path())), (TrustState::Untrusted, TrustState::Trusted));
+        trust(config.path(), other.path()).unwrap();
+        assert_eq!(stands(other.path()), TrustState::Trusted);
+        // Taken back, the entry of before does not bring it again.
+        let before = std::fs::read(store_path(config.path())).unwrap();
+        assert!(revoke(config.path(), other.path()).unwrap());
+        std::fs::write(store_path(config.path()), before).unwrap();
+        assert_eq!((stands(other.path()), stands(repo.path())), (TrustState::Untrusted, TrustState::Trusted));
     }
 
     #[test]

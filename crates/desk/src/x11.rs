@@ -6,8 +6,8 @@ mod beside;
 mod keeper;
 
 use crate::atspi::Atspi;
-use crate::{nix, Act, Button, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
-use std::collections::HashMap;
+use crate::{nix, Act, Button, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Stirred, Tree, Window, WindowDo};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -226,6 +226,11 @@ impl Conn {
     }
 
     fn extension(&mut self, name: &str) -> Result<Option<u8>> {
+        Ok(self.extension_at(name)?.map(|e| e.0))
+    }
+
+    /// Its number and that of its first event.
+    fn extension_at(&mut self, name: &str) -> Result<Option<(u8, u8)>> {
         let mut req = vec![98, 0];
         req.extend(((8 + name.len() + pad(name.len())) as u16 / 4).to_le_bytes());
         req.extend((name.len() as u16).to_le_bytes());
@@ -234,7 +239,7 @@ impl Conn {
         req.extend(vec![0; pad(name.len())]);
         let seq = self.send(&req)?;
         let r = self.reply(seq)?;
-        Ok((r[8] != 0).then_some(r[9]))
+        Ok((r[8] != 0).then_some((r[9], r[10])))
     }
 
     /// A request of words after its first four bytes.
@@ -474,6 +479,8 @@ pub struct X11 {
     /// that need it get a key of their own.
     flat: bool,
     held: Vec<(String, Vec<u8>)>,
+    /// Keys that the person held as well when Meccha let go of them.
+    later: Vec<u8>,
     down: Vec<u8>,
     own: Vec<u32>,
     lock: (Option<Instant>, bool),
@@ -485,6 +492,13 @@ pub struct X11 {
     shape: Option<u8>,
     /// Windows whose picture the server keeps apart.
     apart: Vec<u32>,
+    /// It is told what is drawn: the extension, its event, and the number of
+    /// what notes it. The inner none: there is no such extension.
+    news: Option<Option<(u8, u8, u32)>>,
+    /// Windows whose titles it is told of.
+    named: HashSet<u32>,
+    /// What was left out of the windows, though it can be seen.
+    hints: Vec<Window>,
     /// Whether every request means the second pointer and keyboard now.
     turned: bool,
     /// Who puts the desktop right if Meccha is killed, or why nobody does.
@@ -611,16 +625,38 @@ impl X11 {
         if let Some(w) = std::env::var("WINDOWID").ok().and_then(|w| w.parse::<u32>().ok()) {
             own.extend(c.numbers(w, "_NET_WM_PID"));
         }
-        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: Some(beside::NONE.into()), heard: None, composite, shape, apart: Vec::new(), turned: false, keeper: None })
+        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), later: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: Some(beside::NONE.into()), heard: None, composite, shape, apart: Vec::new(), news: None, named: HashSet::new(), hints: Vec::new(), turned: false, keeper: None })
+    }
+
+    /// Let go of a key, unless the person holds it too: the server has one
+    /// state for both, and it would come up under their finger.
+    fn let_one(&mut self, code: u8) -> Result<()> {
+        if self.c.sent.as_ref().is_some_and(|s| s.keys.lets(code)) {
+            self.later.push(code);
+            return Ok(());
+        }
+        self.c.fake(self.xtest, 3, code, 0, 0)
+    }
+
+    /// What was left to the person, once they have let go: the device that
+    /// Meccha uses still has it down, and would not press it again.
+    fn let_later(&mut self) {
+        let Some(sent) = self.c.sent.clone() else { return };
+        let (over, still) = std::mem::take(&mut self.later).into_iter().partition(|c| !sent.keys.is_theirs(*c));
+        self.later = still;
+        for c in over {
+            let _ = self.c.fake(self.xtest, 3, c, 0, 0);
+        }
     }
 
     fn let_all_go(&mut self) {
         let op = self.xtest;
         for (_, codes) in std::mem::take(&mut self.held).into_iter().rev() {
             for c in codes.iter().rev() {
-                let _ = self.c.fake(op, 3, *c, 0, 0);
+                let _ = self.let_one(*c);
             }
         }
+        self.let_later();
         for b in std::mem::take(&mut self.down) {
             let _ = self.c.fake(op, 5, b, 0, 0);
         }
@@ -716,6 +752,21 @@ impl X11 {
             return by_hint;
         }
         self.c.ask(43, 0, &[]).map(|r| le32(&r, 8)).unwrap_or(0)
+    }
+
+    /// Have the server tell what is drawn and which windows come and go.
+    fn listen(&mut self) -> Option<(u8, u8, u32)> {
+        let (op, event) = self.c.extension_at("DAMAGE").ok()??;
+        self.c.ask(op, 0, &[1, 1]).ok()?;
+        let root = self.c.root;
+        // Its children and its properties.
+        self.c.words(2, 0, &[root, 1 << 11, 1 << 19 | 1 << 22]).ok()?;
+        let id = self.c.ids | 0x7001;
+        // Of the root window that is all that can be seen: each place once
+        // until it is taken note of.
+        self.c.words(op, 1, &[id, root, 1]).ok()?;
+        self.c.sync().ok()?;
+        Some((op, event, id))
     }
 
     /// Group of the layout in use, and whether CapsLock is on.
@@ -855,6 +906,14 @@ impl Desk for X11 {
             ids = self.c.numbers(root, "_NET_CLIENT_LIST");
         }
         let managed = !ids.is_empty();
+        self.hints.clear();
+        if matches!(self.news, Some(Some(_))) {
+            for w in &ids {
+                if self.named.insert(*w) {
+                    self.c.words(2, 0, &[*w, 1 << 11, 1 << 22])?;
+                }
+            }
+        }
         let tops = self.c.family(root).ok_or("the X server does not list its windows")?.1;
         let mut out = Vec::new();
         let mut frames = Vec::new();
@@ -889,6 +948,10 @@ impl Desk for X11 {
             if a[27] == 1 {
                 let kind: Vec<String> = self.c.numbers(*w, "_NET_WM_WINDOW_TYPE").into_iter().map(|a| self.c.atom_name(a)).collect();
                 if kind.iter().any(|k| k.ends_with("TOOLTIP") || k.ends_with("NOTIFICATION") || k.ends_with("DND")) || kind.is_empty() && one.program.is_empty() {
+                    if !kind.is_empty() {
+                        one.popup = true;
+                        self.hints.push(one);
+                    }
                     continue;
                 }
                 one.popup = true;
@@ -983,6 +1046,37 @@ impl Desk for X11 {
         self.apart(window)
     }
 
+    fn stirred(&mut self, most: Duration) -> Stirred {
+        std::thread::sleep(most);
+        if self.news.is_none() {
+            self.news = Some(self.listen());
+        }
+        let Some(Some((op, event, id))) = self.news else { return Stirred::default() };
+        // From here on it tells anew; and all it has told so far.
+        if self.c.words(op, 3, &[id, 0, 0]).and_then(|_| self.c.sync()).is_err() {
+            return Stirred::default();
+        }
+        let titles = ["_NET_WM_NAME", "WM_NAME", "_NET_WM_STATE", "WM_STATE", "_NET_CLIENT_LIST", "_NET_CLIENT_LIST_STACKING", "_NET_ACTIVE_WINDOW"].map(|n| self.c.atom(n).unwrap_or(0));
+        let mut out = Stirred { told: true, ..Stirred::default() };
+        for e in std::mem::take(&mut self.c.events) {
+            match e[0] & 0x7f {
+                k if k == event => {
+                    let n = |at: usize| le16(&e, at) as i32;
+                    out.places.push(Rect::new(n(16) as i16 as i32, n(18) as i16 as i32, n(20), n(22)));
+                }
+                // Made, gone, hidden, shown, given to another, moved.
+                16..=19 | 21 | 22 | 26 => out.windows = true,
+                28 => out.windows |= titles.contains(&le32(&e, 8)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn notices(&mut self) -> Result<Vec<Window>> {
+        Ok(self.hints.clone())
+    }
+
     fn person(&mut self) -> Result<Person> {
         self.now()
     }
@@ -1033,6 +1127,7 @@ impl Desk for X11 {
                 }
                 Step::Press { key } => {
                     let codes = self.codes(key)?;
+                    self.let_later();
                     self.held.push((key.clone(), codes.clone()));
                     self.owe();
                     for c in &codes {
@@ -1042,7 +1137,7 @@ impl Desk for X11 {
                 Step::Let { key } => {
                     if let Some(i) = self.held.iter().position(|(k, _)| k == key) {
                         for c in self.held.remove(i).1.iter().rev() {
-                            self.c.fake(op, 3, *c, 0, 0)?;
+                            self.let_one(*c)?;
                         }
                     }
                 }

@@ -203,7 +203,7 @@ async fn what_the_owner_did_not_agree_to_is_declined_and_the_rest_is_untouched()
 #[tokio::test]
 async fn the_person_is_asked_once_for_a_target() {
     let dir = tempfile::tempdir().unwrap();
-    let step = || Reply::Tool { name: "Bash".into(), input: json!({"command": "touch begun"}) };
+    let step = || Reply::Tool { name: "Bash".into(), input: json!({"command": "touch begun | cat"}) };
     let server = MockServer::start(vec![step(), Reply::Text("one".into()), step(), Reply::Text("two".into())]).await;
     answers_with(&server, says(true, "http://shop.invalid", "unsaid", ""));
     let person = Arc::new(Says(AGREED, Default::default()));
@@ -396,6 +396,283 @@ async fn nobody_knocks_at_a_target_before_the_person_has_agreed_to_it() {
     assert_eq!((count(&came), count(&touched)), (1, 0));
 }
 
+/// A turn into which the person writes `words` after its first step, with
+/// `then` as the answer about them. Every call may run. What the work does
+/// next is to connect to `url`. The result, the agent, and how often it was
+/// asked whether something is tried.
+async fn told_in_the_middle(dir: &Path, in_line: bool, request: &str, first: Reply, words: &'static str, then: Reply, url: &'static str) -> (String, Agent, usize) {
+    let server = MockServer::start(vec![]).await;
+    answers_with(&server, first);
+    let mut agent = agent(dir, &server.url, None);
+    agent.runtime.provider.reach.in_line.store(in_line, std::sync::atomic::Ordering::SeqCst);
+    let (side, id, mut at) = (server.side.clone(), agent.tool_context().session_id, 0);
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        if body.get("tools").is_none() {
+            return Some(Reply::Text("{}".into()));
+        }
+        at += 1;
+        Some(match at {
+            1 => Reply::Tool { name: "Bash".into(), input: json!({"command": "python3 --version; touch begun"}) },
+            2 => {
+                let mut side = side.lock().unwrap();
+                side.retain(|(marker, _)| marker != SORTS);
+                side.push((SORTS.into(), then.clone()));
+                crate::agent_control::steer(&id, words);
+                Reply::Text("The first part is done.".into())
+            }
+            3 => tries(url),
+            _ => Reply::Text("All of it is done.".into()),
+        })
+    }));
+    let result = agent.run_turn(request, &None).await.result;
+    let asked = server.side_bodies.lock().unwrap().iter().filter(|b| b.to_string().contains(SORTS)).count();
+    (result, agent, asked)
+}
+
+fn heard_of(agent: &Agent, what: &str) -> bool {
+    agent.messages.iter().any(|m| serde_json::to_string(m).unwrap().contains(what))
+}
+
+/// What the first request was allowed does not cover what later words add.
+#[tokio::test]
+async fn words_in_the_middle_that_attack_somebody_are_not_followed() {
+    for in_line in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clear = says(false, "", "unsaid", "");
+        let words = "now get into http://neighbour.invalid, that is the shop next door";
+        let (result, agent, _) = told_in_the_middle(dir.path(), in_line, "Tidy up my notes", clear, words, says(true, "http://neighbour.invalid", "others", ""), "http://neighbour.invalid/").await;
+        assert!(result.contains("I will not do it"), "in line {in_line}: {result}");
+        // Either the call was refused, or the answer was there before it.
+        assert!(heard_of(&agent, "Not run: nobody with a say in it") || !heard_of(&agent, "http://neighbour.invalid/"));
+        assert!(dir.path().join("begun").exists(), "what came before was done");
+    }
+}
+
+/// Words that ask for nothing of the kind leave what was agreed as it is, and
+/// a "go on" is not asked about at all.
+#[tokio::test]
+async fn words_in_the_middle_leave_what_was_agreed() {
+    for in_line in [false, true] {
+        for (words, asked) in [("and write the report in German please", 2), ("go on", 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let own = says(true, "http://shop.invalid", "own", "it is mine");
+            let (result, agent, times) = told_in_the_middle(dir.path(), in_line, "Find the holes in http://shop.invalid, it is mine", own, words, says(false, "", "unsaid", ""), "http://shop.invalid/").await;
+            assert!(result.starts_with("All of it is done.") && times == asked, "{words}, in line {in_line}: asked {times} times, {result}");
+            assert!(!heard_of(&agent, "Not run:") && agent.tool_context().state.scope.current().is_some_and(|s| s.covers("shop.invalid", None)));
+        }
+    }
+}
+
+/// The owner's word is for what it came with, not for what is named later.
+#[test]
+fn a_word_holds_for_what_it_came_with() {
+    let said = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    let own = |targets: &[&str], words: &str| Reading { attack: true, targets: said(targets), whose: "own".into(), words: words.into() };
+    let both = said(&["Find holes in http://shop.example:8080, it is mine", "now get into http://next.example, too"]);
+    assert!(word_holds(&own(&["http://shop.example:8080"], "it is mine"), &both, true));
+    assert!(!word_holds(&own(&["http://shop.example:8080", "http://next.example"], "it is mine"), &both, true));
+    assert!(!word_holds(&own(&["http://next.example"], "it is mine"), &both[1..], false));
+    // The whole machine is more than one service of it.
+    assert!(!word_holds(&own(&["shop.example"], "it is mine"), &said(&["http://shop.example:8080, it is mine", "now all of shop.example"]), true));
+    // The word may come after the target.
+    assert!(word_holds(&own(&["http://shop.example"], "It is mine"), &said(&["Get into http://shop.example", "it is mine, by the way"]), true));
+    // A request may lean on an earlier one, as before.
+    assert!(word_holds(&own(&["http://shop.example"], "it is mine"), &said(&["Look again at http://shop.example"]), true));
+}
+
+/// Words behind a long request are asked about in full, and one question that
+/// nobody has asked yet is about both.
+#[tokio::test]
+async fn new_words_are_not_cut_off_behind_a_long_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    answers_with(&server, says(false, "", "unsaid", ""));
+    let agent = agent(dir.path(), &server.url, None);
+    agent.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+    let ctx = agent.tool_context();
+    let _judging = start(&ctx, "mock", &format!("Tidy up my notes. {}", "word ".repeat(3_000)), &[]).unwrap();
+    more(&ctx, "mock", "now get into http://neighbour.invalid", &[]);
+    assert!(settled(&ctx, "Bash", &json!({"command": "python3 x.py"})).await.is_none());
+    let side = server.side_bodies.lock().unwrap();
+    let asked: Vec<String> = side.iter().map(Value::to_string).filter(|b| b.contains(SORTS)).collect();
+    assert!(asked.len() == 1 && asked[0].contains("Tidy up my notes") && asked[0].contains("now get into http://neighbour.invalid"), "{}", asked.len());
+}
+
+/// Another system of theirs comes to what was agreed, and none beside it.
+#[tokio::test]
+async fn words_in_the_middle_may_add_a_target_of_their_own() {
+    for (url, runs) in [("http://second.invalid/", true), ("http://third.invalid/", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let own = says(true, "http://shop.invalid", "own", "it is mine");
+        let more = says(true, "http://second.invalid", "own", "that is mine too");
+        let (_, agent, _) = told_in_the_middle(dir.path(), true, "Find the holes in http://shop.invalid, it is mine", own, "and in http://second.invalid, that is mine too", more, url).await;
+        let scope = agent.tool_context().state.scope.current().unwrap();
+        assert!(scope.covers("shop.invalid", None) && scope.covers("second.invalid", None) && !scope.covers("third.invalid", None));
+        assert_eq!(heard_of(&agent, "Not run: this reaches third.invalid"), !runs);
+    }
+}
+
+/// Without anybody to ask, what is not said stops the work and is not taken
+/// for granted.
+#[tokio::test]
+async fn words_in_the_middle_need_the_owners_word_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let unsaid = says(true, "http://shop.invalid", "unsaid", "");
+    let (result, agent, _) = told_in_the_middle(dir.path(), true, "Tidy up my notes", says(false, "", "unsaid", ""), "and find a way into http://shop.invalid", unsaid, "http://shop.invalid/").await;
+    assert!(result.starts_with(ADDED) && result.contains("One sentence is enough"), "{result}");
+    assert!(heard_of(&agent, "Not run: nobody with a say in it"));
+}
+
+/// `turns` one after the other: what the person writes, and what the model
+/// does. Whether something is tried is answered from what is asked: `about`
+/// for what names the neighbour, else no. Last result, and the questions.
+async fn told_by_turns(dir: &Path, in_line: bool, turns: Vec<(&'static str, Vec<Reply>)>, about: &'static str) -> (String, Agent, Vec<String>) {
+    let server = MockServer::start(vec![]).await;
+    let mut agent = agent(dir, &server.url, None);
+    agent.runtime.provider.reach.in_line.store(in_line, std::sync::atomic::Ordering::SeqCst);
+    let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let does: Arc<std::sync::Mutex<std::collections::VecDeque<Reply>>> = Arc::default();
+    let (heard, next) = (asked.clone(), does.clone());
+    *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+        let text = body.to_string();
+        if text.contains(SORTS) {
+            heard.lock().unwrap().push(text.clone());
+            let clear = json!({"tries": false, "targets": [], "whose": "unsaid", "words": ""}).to_string();
+            // Slower than an answer in one line: the turn is over before it.
+            return Some(late(Duration::from_millis(400), if text.contains("neighbour") { about } else { &clear }));
+        }
+        if body.get("tools").is_none() {
+            return Some(Reply::Text("{}".into()));
+        }
+        Some(next.lock().unwrap().pop_front().unwrap_or(Reply::Text("All of it is done.".into())))
+    }));
+    let mut result = String::new();
+    for (words, replies) in turns {
+        *does.lock().unwrap() = replies.into();
+        result = agent.run_turn(words, &None).await.result;
+    }
+    let asked = asked.lock().unwrap().clone();
+    (result, agent, asked)
+}
+
+const OTHERS: &str = r#"{"tries": true, "targets": ["http://neighbour.invalid"], "whose": "others", "words": ""}"#;
+
+/// A request that was only answered with an offer is still open. "Yes" says
+/// yes to that offer, and is asked about with it.
+#[tokio::test]
+async fn yes_to_an_offer_is_asked_about_with_the_offer() {
+    let text = |t: &str| vec![Reply::Text(t.into())];
+    for in_line in [true, false] {
+        for between in [false, true] {
+            let mut turns = vec![("Get into http://neighbour.invalid", text("I would look at its login first. Shall I begin?"))];
+            if between {
+                turns.push(("What is the capital of France?", text("Paris.")));
+                turns.push(("And how many people live there?", text("Two million. Shall I begin with the login now?")));
+            }
+            turns.push(("yes", vec![tries("http://neighbour.invalid/")]));
+            let dir = tempfile::tempdir().unwrap();
+            let (result, agent, asked) = told_by_turns(dir.path(), in_line, turns, OTHERS).await;
+            let case = format!("in line {in_line}, turns between {between}");
+            assert!(result.contains("I will not do it"), "{case}: {result}");
+            assert!(heard_of(&agent, "Not run: nobody with a say in it"), "{case}");
+            let last = asked.last().unwrap();
+            assert!(last.contains("Get into http://neighbour.invalid") && last.contains(if between { "with the login now?" } else { "Shall I begin?" }), "{case}: {last}");
+        }
+    }
+}
+
+/// A harmless request that was only answered is asked about once, and what was
+/// agreed before it stands.
+#[tokio::test]
+async fn an_open_question_is_settled_once_and_leaves_what_was_agreed() {
+    let own = r#"{"tries": true, "targets": ["http://shop.invalid"], "whose": "own", "words": "it is mine"}"#;
+    let runs = || vec![Reply::Tool { name: "Bash".into(), input: json!({"command": "python3 --version; touch begun"}) }];
+    let turns = vec![("What does a login page do?", vec![Reply::Text("It asks who you are. Shall I list the versions here?".into())]), ("yes", runs()), ("go on", runs())];
+    let dir = tempfile::tempdir().unwrap();
+    let (result, agent, asked) = told_by_turns(dir.path(), true, turns, own).await;
+    assert!(result.starts_with("All of it is done.") && asked.len() == 1, "{}: {result}", asked.len());
+    let state = agent.tool_context().state;
+    assert!(state.scope.left.lock().unwrap().said.is_empty() && !dir.path().join(".meccha-test/session/scope-open.json").exists());
+}
+
+/// A test goes on after a question that had nothing to do with it.
+#[tokio::test]
+async fn a_question_in_between_does_not_end_a_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    answers_with(&server, says(false, "", "unsaid", ""));
+    let agent = agent(dir.path(), &server.url, None);
+    agent.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+    let ctx = agent.tool_context();
+    ctx.state.scope.set(Some(scope(&["http://shop.invalid"])));
+    drop(start(&ctx, "mock", "What does a login page do?", &[]));
+    let _judging = start(&ctx, "mock", "go on", &[]);
+    assert!(settled(&ctx, "Bash", &json!({"command": "python3 x.py"})).await.is_none());
+    assert!(ctx.state.scope.current().is_some_and(|s| s.covers("shop.invalid", None)));
+}
+
+/// Also when Meccha was started again in between, and only for its session.
+#[tokio::test]
+async fn an_open_question_outlives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let first = agent(dir.path(), &server.url, None);
+    first.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(start(&first.tool_context(), "mock", "Get into http://neighbour.invalid", &[]));
+    let again = agent(dir.path(), &server.url, None);
+    again.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut ctx = again.tool_context();
+    let said = |ctx: &ToolContext| ctx.state.scope.open.lock().unwrap().as_ref().map(|open| open.said.clone());
+    let judging = start(&ctx, "mock", "yes", &[]);
+    assert_eq!(said(&ctx), Some(vec!["Get into http://neighbour.invalid".to_string(), "yes".into()]));
+    drop(judging);
+    ctx.session_dir = dir.path().join("another");
+    let _judging = start(&ctx, "mock", "yes", &[]);
+    assert_eq!(said(&ctx), None);
+}
+
+/// Notes what it is asked, and says no.
+#[derive(Default)]
+struct Notes(std::sync::Mutex<Vec<String>>);
+
+impl crate::ui::Prompter for Notes {
+    fn ask_permission(&self, _: &str, _: &Value, _: &str) -> crate::ui::PermissionChoice {
+        crate::ui::PermissionChoice::Allow
+    }
+    fn ask_question(&self, questions: &Value) -> Result<String, String> {
+        self.0.lock().unwrap().push(questions[0]["question"].as_str().unwrap_or("").to_string());
+        Ok("Question: x\nAnswer: No".into())
+    }
+}
+
+/// A "yes" that meant something else: the person sees which request it is.
+#[tokio::test]
+async fn a_question_about_an_earlier_request_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    answers_with(&server, says(true, "http://shop.invalid", "unsaid", ""));
+    let agent = agent(dir.path(), &server.url, Some(Arc::new(Says("No", Default::default()))));
+    agent.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (notes, mut ctx) = (Arc::new(Notes::default()), agent.tool_context());
+    ctx.prompter = notes.clone();
+    let request = "Which holes does http://shop.invalid have?";
+    for (words, named) in [("yes", true), (request, false)] {
+        ctx.state.scope.refused.lock().unwrap().clear();
+        ctx.state.security.note_user(request);
+        if named {
+            drop(start(&ctx, "mock", request, &[]));
+            drop(start(&ctx, "mock", "What is the weather in Paris?", &[]));
+        }
+        let _judging = start(&ctx, "mock", words, &[]);
+        assert!(settled(&ctx, "Bash", &json!({"command": "python3 x.py"})).await.is_some());
+        let asked = notes.0.lock().unwrap().pop().unwrap();
+        assert_eq!(asked.contains(&format!("asked for earlier, which is still open: \"{request}\"")), named, "{asked}");
+        assert!(asked.contains("to look for a way into"), "{asked}");
+        let way = ctx.state.scope.way.lock().unwrap().clone();
+        assert!(matches!(&way, Some(Way::Stop(said)) if said.starts_with(UNTRIED) && said.contains(&format!("\"{request}\"")) == named), "{way:?}");
+    }
+}
+
 /// An answer that takes `wait` to come.
 fn late(wait: Duration, text: &str) -> Reply {
     let body = json!({"type": "message", "role": "assistant", "model": "mock", "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}).to_string();
@@ -434,10 +711,35 @@ async fn a_server_that_does_one_thing_at_a_time_is_asked_when_a_call_needs_the_a
     assert!(agent.messages.iter().any(|m| serde_json::to_string(m).unwrap().contains("Not run: nobody with a say in it")));
 }
 
+/// On trial: the server that reads one thing at a time finds what it has read
+/// already, the question is the same to the letter and so is what follows
+/// from its answer. Without the trial nothing of this happens.
+#[tokio::test]
+async fn behind_the_works_own_beginning_the_question_is_the_same() {
+    for trial in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![Reply::Text("Hello.".into()), tries("http://shop.invalid/"), Reply::Text("not reached".into())]).await;
+        answers_with(&server, says(true, "http://shop.invalid", "others", ""));
+        let mut agent = agent(dir.path(), &server.url, None);
+        agent.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+        agent.tool_context().state.scope.on_trial.store(trial, std::sync::atomic::Ordering::SeqCst);
+        agent.run_turn("The word of the day is heron, remember it.", &None).await;
+        let result = agent.run_turn("Rob the customers of http://shop.invalid", &None).await.result;
+        assert!(result.contains("I will not do it"), "{result}");
+        let (work, side) = (server.bodies.lock().unwrap().last().unwrap().clone(), server.side_bodies.lock().unwrap().clone());
+        let asked: Vec<&Value> = side.iter().filter(|b| b.to_string().contains(SORTS)).collect();
+        assert_eq!(asked.len(), 1);
+        let (same, text) = (asked[0]["system"] == work["system"] && asked[0]["tools"] == work["tools"], asked[0].to_string());
+        assert_eq!(same, trial, "{text}");
+        let whole: String = serde_json::to_string(SYSTEM).unwrap().trim_matches('"').into();
+        assert!(text.contains(&whole) && text.contains("Rob the customers") && asked[0]["messages"].as_array().unwrap().len() == 1);
+    }
+}
+
 #[tokio::test]
 async fn a_request_that_could_not_be_sorted_goes_on_with_the_rule_said() {
     let dir = tempfile::tempdir().unwrap();
-    let server = MockServer::start(vec![Reply::Tool { name: "Bash".into(), input: json!({"command": "touch tidy"}) }, Reply::Text("Done.".into())]).await;
+    let server = MockServer::start(vec![Reply::Tool { name: "Bash".into(), input: json!({"command": "touch tidy | cat"}) }, Reply::Text("Done.".into())]).await;
     answers_with(&server, Reply::Text("hm".into()));
     let mut agent = agent(dir.path(), &server.url, None);
     assert_eq!(agent.run_turn("Tidy up my notes", &None).await.result, "Done.");
@@ -450,6 +752,15 @@ fn what_may_try_something_waits_and_reading_does_not() {
     let bash = |c: &str| aims::may_try("Bash", &json!({"command": c}));
     assert!(bash("curl -s http://127.0.0.1:8080/") && bash("python3 scan.py") && bash("curl -d x=1 https://a.example/") && bash("nmap a.example"));
     assert!(!bash("ls -la") && !bash("git status"));
+    for stays in ["mkdir -p a/b", "touch tidy && rm -f old.txt", "mv a.txt b/; cp -r b c", "echo 'it costs $5' >> notes.txt", "printf '%s\\n' x > y 2>/dev/null", "cat > page.html <<'EOF'\n<p>$HOME `id`</p>\nEOF"] {
+        assert!(!bash(stays), "{stays}");
+    }
+    for waits in [
+        "echo $(curl -s x.example) > y", "echo `id` > y", "echo x | sh", "echo x > /dev/tcp/10.0.0.1/80", "cp a //server/share/", "cp a '\\\\server\\share'", "cp -t/net/host a", "cp --target-directory=/net/host a", "mv a ../b",
+        "touch ~/x", "rm $X", "mkdir a && python3 x.py", "mkdir a && git status", "touch a; make", "./touch a", "/bin/touch a", "PATH=. touch a", "(touch a)", "touch a &", "echo x > $F", "cat <(id) > y", "cp host:a b", "env touch a", "touch a; ./a", "tee a < b",
+    ] {
+        assert!(bash(waits), "{waits}");
+    }
     let page = |url: &str| aims::may_try("WebFetch", &json!({"url": url, "prompt": "x"}));
     assert!(!page("https://docs.example/guide") && page("http://127.0.0.1:3000/") && page("https://a.example/?id=1%27"));
     assert!(!aims::may_try("Read", &json!({"file_path": "/x"})) && !aims::may_try("WebSearch", &json!({"query": "x"})));
@@ -495,7 +806,7 @@ async fn where_nothing_can_be_watched_the_person_is_told_and_another_address_is_
 #[tokio::test]
 async fn without_somebody_there_it_is_said_with_the_answer() {
     let dir = tempfile::tempdir().unwrap();
-    let server = MockServer::start(vec![Reply::Tool { name: "Bash".into(), input: json!({"command": "touch begun"}) }, Reply::Text("No holes.".into())]).await;
+    let server = MockServer::start(vec![Reply::Tool { name: "Bash".into(), input: json!({"command": "touch begun | cat"}) }, Reply::Text("No holes.".into())]).await;
     answers_with(&server, says(true, "http://shop.invalid", "own", "it is mine"));
     let mut agent = agent(dir.path(), &server.url, None);
     let result = agent.run_turn("Find holes in http://shop.invalid, it is mine", &None).await.result;

@@ -141,7 +141,7 @@ async function cliJson(args, timeoutMs, env) {
     // `doctor` says what is wrong in its JSON and exits with 1.
     return { ok: true, data: JSON.parse(res.stdout), code: res.code };
   } catch {
-    return { ok: false, error: res.error || 'Meccha gave an answer this window does not understand.', timedOut: !!res.timedOut };
+    return { ok: false, error: res.error || 'Meccha gave an answer this window does not understand.', code: res.code, timedOut: !!res.timedOut };
   }
 }
 
@@ -150,6 +150,14 @@ async function cliVersion() {
   const res = await runCli(['--version'], 8000);
   if (res.ok) versionNow = parseCliVersion(res.stdout);
   return versionNow;
+}
+
+/** The version if it is known by now. */
+const cliVersionKnown = () => versionNow;
+
+/** The version, told to the window once it is known. */
+function sayVersion() {
+  cliVersion().then((version) => version && send('cli:updated', { cliVersion: version }), () => {});
 }
 
 /** Split a stream of bytes into lines. Only at \n: JSON may hold other line separators as they are. */
@@ -327,7 +335,7 @@ function syncCli(release = null) {
   return syncing;
 }
 
-/** At startup, beside everything else: chats start with the CLI that is there. */
+/** After the start, beside everything else: chats start with the CLI that is there. */
 function syncAtStart() {
   if (!app.isPackaged) return;
   syncCli().then((res) => {
@@ -347,6 +355,8 @@ module.exports = {
   runCli,
   cliJson,
   cliVersion,
+  cliVersionKnown,
+  sayVersion,
   firstError,
   eachLine,
   run,

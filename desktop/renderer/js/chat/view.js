@@ -1,11 +1,7 @@
-// The window or page Meccha works in: its picture, with Meccha's own cursor. Small in a row, large in a dialog that follows the work.
+// The window or page Meccha works in: its picture, with Meccha's own cursor.
 import { h } from '../ui/dom.js';
-import { openDialog } from '../ui/dialog.js';
-import { icon } from '../ui/icon.js';
 import { foxMark } from '../brand.js';
 import { toast } from '../ui/toast.js';
-
-const SOURCES = { computer: 'Your computer', browser: 'The browser' };
 
 /** Meccha's cursor: a pointer whose tip is where it acts. */
 function pointer() {
@@ -27,6 +23,24 @@ export function markAt({ pointer, width, height }) {
   return { left: `${((x / width) * 100).toFixed(2)}%`, top: `${((y / height) * 100).toFixed(2)}%` };
 }
 
+/** { el, update(view) }: Meccha's cursor over a picture, hidden where it acts nowhere in it. */
+export function cursorMark() {
+  const el = h('span.view-mark', { hidden: true }, pointer(), h('span.view-fox', foxMark(16)));
+  let clicked = null;
+  return {
+    el,
+    update(view) {
+      const at = view && markAt(view);
+      el.hidden = !at;
+      if (at) Object.assign(el.style, at);
+      // The fox stays beside the cursor, on the side with room.
+      el.classList.toggle('left', !!at && parseFloat(at.left) > 88);
+      if (at && view.click && view !== clicked) el.append(h('span.view-click', { onanimationend: (ev) => ev.target.remove() }));
+      clicked = view;
+    },
+  };
+}
+
 const pictures = new Map(); // path and size → data URL, the last few
 async function load(path, size) {
   const key = `${size}:${path}`;
@@ -41,10 +55,9 @@ async function load(path, size) {
 /** { el, update(view) }: a picture that changes without a flash of nothing between. */
 export function viewPicture({ size = 640 } = {}) {
   const img = h('img', { alt: '' });
-  const mark = h('span.view-mark', { hidden: true }, pointer(), h('span.view-fox', foxMark(16)));
-  const el = h('div.view-picture', img, mark);
+  const mark = cursorMark();
+  const el = h('div.view-picture', img, mark.el);
   let asked = 0;
-  let clicked = null;
   return {
     el,
     async update(view) {
@@ -61,21 +74,36 @@ export function viewPicture({ size = 640 } = {}) {
       el.classList.toggle('gone', !url);
       if (url) img.src = url;
       if (view.width > 0 && view.height > 0) el.style.aspectRatio = `${view.width} / ${view.height}`;
-      const at = url && markAt(view);
-      mark.hidden = !at;
-      if (at) Object.assign(mark.style, at);
-      // The fox stays beside the cursor, on the side with room.
-      mark.classList.toggle('left', !!at && parseFloat(at.left) > 88);
-      if (at && view.click && view !== clicked) mark.append(h('span.view-click', { onanimationend: (ev) => ev.target.remove() }));
-      clicked = view;
+      mark.update(url ? view : null);
     },
   };
 }
 
-export const viewWords = (view) => {
-  const where = view.app || SOURCES[view.source] || 'The screen';
-  return view.what ? `${where}: ${view.what}` : where;
+// The program says an act as what to do ("Click “Save”"); here it is done.
+const DONE = {
+  click: 'clicked', 'double-click': 'double-clicked', 'right-click': 'right-clicked', type: 'typed', open: 'opened', search: 'searched', go: 'went', point: 'pointed',
+  fill: 'filled', choose: 'chose', press: 'pressed', hold: 'held', drag: 'dragged', scroll: 'scrolled', find: 'found', look: 'looked', read: 'read', take: 'took',
+  wait: 'waited', run: 'ran', upload: 'uploaded', download: 'downloaded', release: 'released', swipe: 'swiped', move: 'moved', select: 'selected', set: 'set',
+  switch: 'switched', close: 'closed', play: 'played', bring: 'brought', start: 'started', copy: 'copied', paste: 'pasted', focus: 'went to',
 };
+const PLACES = { computer: 'on your computer', browser: 'in the browser' };
+const SEEN = { computer: 'Your screen', browser: 'A page in the browser' };
+
+/** What was done and where, as somebody would tell it: "Clicked Save in the browser". */
+export function viewWords(view) {
+  const what = String(view.what || '').replace(/["“”]/g, '').replace(/ ?\[\d+\](?=,|$)/g, '').trim();
+  const place = view.app ? `in ${view.app}` : PLACES[view.source] || '';
+  if (!what) return view.app || SEEN[view.source] || 'A picture';
+  let known = true;
+  const said = what.replace(/(^|, )([a-z-]+)/gi, (all, before, verb) => {
+    const done = DONE[verb.toLowerCase()];
+    if (!before) known = !!done;
+    return done ? before + done : all;
+  });
+  const told = known ? said : `${what}${place ? ',' : ''}`;
+  // "Looked at the page" says already where.
+  return `${told.charAt(0).toUpperCase()}${told.slice(1)}${place && !(view.source === 'browser' && !view.app && /\bpage\b/.test(told)) ? ` ${place}` : ''}`;
+}
 
 /** Only this brings the window to the front, never Meccha by itself. null when it cannot be done. */
 export function showWindowButton(view, chatId) {
@@ -86,55 +114,13 @@ export function showWindowButton(view, chatId) {
   } }, 'Show window');
 }
 
-let large = null; // the open dialog, told of new pictures
-
-/** The picture large. `follow`: newer ones take its place while it is open. */
-export function openView(view, { follow = false, views = null } = {}) {
-  if (large) return;
-  const picture = viewPicture({ size: 1920 });
-  const words = h('p.view-words.selectable', { dir: 'auto', 'aria-live': 'polite' });
-  let at = views ? views.indexOf(view) : -1;
-  const show = (next) => {
-    words.textContent = viewWords(next);
-    picture.update(next);
-  };
-  const step = (by) => {
-    if (!views || !views[at + by]) return;
-    at += by;
-    show(views[at]);
-    arrows();
-  };
-  const many = !!views && views.length > 1;
-  const arrow = (name, tip, by) => h('button.icon-btn', { type: 'button', dataset: { tip, tipSide: 'top' }, onclick: () => step(by) }, icon(name));
-  const back = arrow('arrow-left', 'The one before', -1);
-  const on = arrow('arrow-right', 'The next one', 1);
-  const arrows = () => {
-    back.disabled = at <= 0;
-    on.disabled = !many || at >= views.length - 1;
-  };
-  arrows();
-  const dialog = openDialog({
-    label: 'What Meccha sees',
-    className: 'view-large',
-    body: [picture.el, h('div.view-foot', words, h('span.grow'), many ? [back, on] : null, h('button.btn', { type: 'button', autofocus: true, onclick: () => dialog.closeWith() }, 'Close'))],
-    onClose: () => (large = null),
-  });
-  large = { follow, show };
-  if (many) dialog.addEventListener('keydown', (ev) => ({ ArrowLeft: () => step(-1), ArrowRight: () => step(1) })[ev.key]?.());
-  show(view);
-}
-
-/** A newer picture has come. */
-export const followView = (view) => large && large.follow && large.show(view);
-
-/** The small one, a button that opens the large. */
-export function viewEl(view, { views = null, follow = false, size = 640 } = {}) {
+/** The picture of a view in its own shape, as a button. What a click does is for the place it stands in to say. */
+export function viewEl(view, { onclick, label = 'Show it large', size = 640 } = {}) {
   const picture = viewPicture({ size });
-  let now = view;
-  const el = h('button.view-small', { type: 'button', onclick: () => openView(now, { views, follow }) }, picture.el);
+  const el = h('button.view-small', { type: 'button', onclick: () => onclick(el, view) }, picture.el);
   el.update = (next) => {
-    now = next;
-    el.setAttribute('aria-label', `${viewWords(next)}. Show it large`);
+    view = next;
+    el.setAttribute('aria-label', `${viewWords(next)}. ${label}`);
     picture.update(next);
   };
   el.update(view);

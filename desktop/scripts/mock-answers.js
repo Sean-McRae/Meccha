@@ -28,12 +28,15 @@ const settings = [
   set('questions', 'Questions', 'Work', 'wait 15 minutes', 'How long a mission\'s question waits for you before advisers decide it', ['wait 5 minutes', 'wait 15 minutes', 'wait an hour', 'do not wait', 'wait a minute']),
   set('advisers', 'Advisers', 'Work', '3', 'How many independent advisers Meccha hears before it decides a question you did not answer in time', ['3', '4', '5'], { from: 'default' }),
   set('sandbox', 'Sandbox', 'Safety', 'off', 'Commands run as you would run them', ['off', 'write here only', 'read only'], { from: 'this folder' }),
+  set('autonomy', 'Autonomy', 'Computer', 'Ask me', 'Work in programs and in the browser without asking', ['Ask me', 'Full autonomy'], { from: 'default' }),
   set('own-cursor', 'Own cursor', 'Computer', 'on', 'Show where Meccha points and clicks', ['on', 'off'], { from: 'default' }),
   set('shared-mouse', 'Shared mouse', 'Computer', 'ask me', 'When a program only listens to the real mouse', ['ask me', 'when I am idle', 'never'], { from: 'default' }),
   set('prompt-polish', 'Prompt polish', 'Input', 'off', 'Turn what you type into a clear prompt before it is sent', ['on', 'ask me', 'off'], { from: 'default' }),
   set('notify-me', 'Notify me', 'Notices', 'when I am away', 'When something needs you or is done, through this terminal', ['when I am away', 'always', 'never'], { from: 'default' }),
   set('on-the-desktop-too', 'On the desktop too', 'Notices', 'off', 'Also as a notification of your system', ['off', 'on'], { from: 'default' }),
   set('keep-what-worked', 'Keep what worked', 'Memory', 'on', 'When a check proves a result, note the steps for similar work', ['on', 'off'], { from: 'default' }),
+  set('remember-by-itself', 'Remember by itself', 'Memory', 'off', 'While you are quiet, keep what goes on holding of what you wrote, for later chats', ['off', 'on'], { from: 'default' }),
+  set('merge-what-is-twice', 'Merge what is twice', 'Memory', 'off', 'While you are quiet, make one of what is remembered twice, also in other words', ['off', 'on'], { from: 'default' }),
   set('recheck-notes', 'Recheck notes', 'Memory', 'on', 'While idle in the background, check notes that became doubtful', ['on', 'off'], { from: 'default' }),
 ];
 

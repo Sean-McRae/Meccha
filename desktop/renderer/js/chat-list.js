@@ -45,6 +45,28 @@ export function fullTime(at) {
   return `${DAYS[when.getDay()]} ${when.getDate()} ${month} ${when.getFullYear()}, ${when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
 }
 
+let realKeys = new Map();
+
+/** `names`: folders and what the system calls them, [[path, real], …]. */
+export function nameFolders(names) {
+  realKeys = new Map((names || []).map(([path, real]) => [plainKey(path), plainKey(real)]));
+}
+
+/** One name for a folder however it is written: C:\\Code\\ and c:/code are the same, and so is a link to it. */
+export const folderKey = (path) => realKeys.get(plainKey(path)) || plainKey(path);
+
+/** Folders by their real names, each once: the first of those that are the same. */
+export function eachOnce(workspaces) {
+  const keys = new Set();
+  return workspaces.filter((ws) => !keys.has(folderKey(ws.path)) && keys.add(folderKey(ws.path)));
+}
+
+function plainKey(path) {
+  let text = String(path || '').replace(/^\\\\\?\\(?=[a-z]:)/i, '');
+  if (/^([a-z]:|\\\\)/i.test(text)) text = text.replace(/\//g, '\\').toLowerCase();
+  return text.length > 1 ? text.replace(/[\\/]+$/, '') : text;
+}
+
 export const PAGE = 5;
 
 /** How many rows a folder shows after "Show more": 5, 10, 20, 40… */
@@ -77,29 +99,46 @@ export function cutEntries(entries, limit, keepKey = null) {
 
 /**
  * Everything the list shows: { pinned: [entry], folders: [{ ws, entries,
- * shown, more, open }] }. Pinned chats are only under "Pinned"; chats of a
- * folder that was taken off the list are not shown.
+ * shown, more, open }], others: [the same] }. Pinned chats are only under
+ * "Pinned". `others`: folders nobody opened here that have chats, the last
+ * used one first; not those that were taken off the list (`removed`).
+ * `workspaceOf` gives such a folder its lasting object.
  */
-export function listModel({ workspaces, chats, sessionsIn, hidden = [], limits = new Map(), currentId = null }) {
-  const byFolder = new Map(workspaces.map((ws) => [ws.path, []]));
+export function listModel({ workspaces, chats, sessionsIn, sessionFolders = [], removed = [], workspaceOf = (path) => ({ path, collapsed: true }), hidden = [], limits = new Map(), currentId = null }) {
+  const byFolder = new Map(workspaces.map((ws) => [folderKey(ws.path), []]));
+  const off = new Set(removed.map(folderKey));
+  const others = new Map();
+  const meet = (path) => {
+    const key = folderKey(path);
+    if (byFolder.has(key) || off.has(key)) return;
+    byFolder.set(key, []);
+    others.set(key, path);
+  };
   const pinned = [];
   for (const chat of Object.values(chats)) {
-    const folder = byFolder.get(chat.workspace);
+    if (!chat.workspace) continue;
+    meet(chat.workspace);
+    const folder = byFolder.get(folderKey(chat.workspace));
     if (!folder) continue;
     if (chat.pinned) pinned.push(chatEntry(chat));
     else folder.push(chat);
   }
+  sessionFolders.forEach(meet);
   pinned.sort((a, b) => (b.chat.pinnedAt || 0) - (a.chat.pinnedAt || 0) || newestFirst(a, b));
-  const folders = workspaces.map((ws) => {
-    const entries = mergeEntries(byFolder.get(ws.path), sessionsIn(ws.path), ws.path, hidden);
+  const part = (ws) => {
+    const entries = mergeEntries(byFolder.get(folderKey(ws.path)), sessionsIn(ws.path), ws.path, hidden);
     return { ws, entries, open: !ws.collapsed, ...cutEntries(entries, limits.get(ws.path) || PAGE, currentId) };
-  });
-  return { pinned, folders };
+  };
+  return {
+    pinned,
+    folders: eachOnce(workspaces).map(part),
+    others: [...others.values()].map((path) => part(workspaceOf(path))).filter((f) => f.entries.length).sort((a, b) => newestFirst(a.entries[0], b.entries[0])),
+  };
 }
 
 /** The chats in the order they are on screen, for "next chat". */
 export function chatOrder(model) {
-  return [...model.pinned, ...model.folders.flatMap((f) => (f.open ? f.shown : []))].filter((e) => e.kind === 'chat').map((e) => e.id);
+  return [...model.pinned, ...[...model.folders, ...model.others].flatMap((f) => (f.open ? f.shown : []))].filter((e) => e.kind === 'chat').map((e) => e.id);
 }
 
 export function neighbour(order, id, by) {

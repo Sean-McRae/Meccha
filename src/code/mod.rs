@@ -116,6 +116,7 @@ pub fn authorize_run(ctx: &ToolContext, command: &str) -> Result<(), String> {
     match ctx.permissions.check("Bash", &input) {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => Err(format!("`{command}` is not allowed: {reason}")),
+        Decision::Ask(reason) if ctx.permissions.full_autonomy() => Err(ctx.state.account.not_done("Bash", command, &reason)),
         Decision::Ask(reason) => {
             if !ctx.interactive {
                 return Err(format!("`{command}` needs approval ({reason}) and this session cannot ask"));
@@ -124,7 +125,8 @@ pub fn authorize_run(ctx: &ToolContext, command: &str) -> Result<(), String> {
                 crate::dictate::wait_until_finished();
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
             }
-            let choice = ctx.prompter.ask_permission("Bash", &input, &reason);
+            let runs = ctx.permissions.runs_if_free("Bash", &input);
+            let choice = ctx.prompter.permission_now(crate::ui::PermissionAsk { asker: Default::default(), tool: "Bash", input: &input, reason: &reason, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) });
             if let Some(tx) = &ctx.event_tx {
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(false));
             }
@@ -134,6 +136,7 @@ pub fn authorize_run(ctx: &ToolContext, command: &str) -> Result<(), String> {
                     ctx.permissions.remember_session("Bash", &input);
                     Ok(())
                 }
+                PermissionChoice::Freed => authorize_run(ctx, command),
                 _ => Err(format!("the user declined `{command}`")),
             }
         }
@@ -290,11 +293,24 @@ pub fn is_source_language(lang: &str) -> bool {
 /// regular file (a FIFO, a device) is an error instead of a read that never
 /// ends or never stops growing.
 pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
-    let path = path.as_ref();
-    if !std::fs::metadata(path)?.is_file() {
+    regular(path.as_ref())?;
+    std::fs::read_to_string(path)
+}
+
+/// The same for bytes.
+pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    regular(path.as_ref())?;
+    std::fs::read(path)
+}
+
+/// Its size, when it is a regular file. Whatever looks at a file that a call
+/// names, also before the call runs, asks here first.
+pub fn regular(path: &Path) -> std::io::Result<u64> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is not a regular file", path.display())));
     }
-    std::fs::read_to_string(path)
+    Ok(meta.len())
 }
 
 /// One file's new state, written through [`apply_changes`].

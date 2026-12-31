@@ -145,7 +145,7 @@ pub fn strip_preamble(tag: &str, body: &str) -> String {
 }
 
 /// The acknowledgement Meccha adds after a compaction summary.
-const SUMMARY_ACK: &str = "Understood. I will continue from this summary.";
+pub(crate) const SUMMARY_ACK: &str = "Understood. I will continue from this summary.";
 
 /// Pull `[agent_id: X]` out of an Agent tool result.
 pub fn agent_id_in(result: &str) -> Option<String> {

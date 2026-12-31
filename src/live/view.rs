@@ -1,8 +1,7 @@
 //! What Meccha sees of a screen or a page, for whoever looks on.
 //!
-//! A tool says it with [`ToolContext::look`]; a call of the Computer or
-//! Browser tool that brought a picture and said nothing is shown by
-//! [`after`]. Nothing is kept or sent where nobody looks on.
+//! A tool says it with [`ToolContext::look`]; a call that brought a picture
+//! and said nothing is shown by [`after`]. Nothing is kept or sent where nobody looks on.
 
 use super::lock;
 use crate::agent::AgentEvent;
@@ -10,7 +9,8 @@ use crate::provider::Block;
 use crate::tools::{ToolContext, ToolOutcome};
 use serde::Serialize;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// The calls that have shown something themselves.
@@ -40,9 +40,13 @@ pub struct Look<'a> {
 /// The same as an event: the `view` of docs/LIVE.md.
 #[derive(Clone, Debug, Serialize)]
 pub struct View {
-    /// `computer` or `browser`.
+    /// `computer`, `browser`, or `step` for a picture any other step brought.
     pub source: String,
     pub tool_use_id: String,
+    /// The helper that sees it, and the step of the session itself that sent
+    /// it out.
+    pub agent_id: Option<String>,
+    pub in_call: Option<String>,
     /// The picture, as a file of the session.
     pub path: Option<PathBuf>,
     pub width: u32,
@@ -61,9 +65,36 @@ pub struct Point {
     pub y: i32,
 }
 
+/// Which call sent out which helper: its session, and what that one belongs to.
+static SENT: Mutex<Option<HashMap<String, (String, String)>>> = Mutex::new(None);
+
+/// A helper begins: `ctx` is of the call that sends it out.
+pub(crate) fn sent_out(helper: &str, ctx: &ToolContext) {
+    if super::on() {
+        lock(&SENT).get_or_insert_with(HashMap::new).insert(helper.to_string(), (ctx.session_id.clone(), ctx.call.clone()));
+    }
+}
+
+/// The helper this call belongs to, and the step of the session itself all
+/// of it comes from; nothing for a step of the session's own.
+pub(super) fn whose(ctx: &ToolContext) -> (Option<String>, Option<String>) {
+    let sent = lock(&SENT);
+    let Some(sent) = sent.as_ref() else { return (None, None) };
+    let (mut session, mut step) = (&ctx.session_id, None);
+    while let Some((parent, call)) = sent.get(session) {
+        step = Some(call.clone());
+        // A helper is never its own.
+        if parent == session {
+            break;
+        }
+        session = parent;
+    }
+    (step.is_some().then(|| ctx.session_id.clone()), step.filter(|call| !call.is_empty()))
+}
+
 impl ToolContext {
-    /// Show what this call sees and where it acts. `source` is `computer`
-    /// or `browser`.
+    /// Show what this call sees and where it acts. `source` is as in
+    /// [`View::source`].
     pub fn look(&self, source: &str, look: Look) {
         if !super::on() {
             return;
@@ -82,12 +113,15 @@ impl ToolContext {
             }
         }
         let (path, width, height) = match look.picture {
-            Some(Block::Image { media_type, data, width, height, .. }) => (keep(self, media_type, data), *width, *height),
+            Some(Block::Image { media_type, data, width, height, .. }) => (keep(&self.session_dir, media_type, data), *width, *height),
             _ => (None, 0, 0),
         };
+        let (agent_id, in_call) = whose(self);
         let _ = tx.send(AgentEvent::View(Box::new(View {
             source: source.to_string(),
             tool_use_id: self.call.clone(),
+            agent_id,
+            in_call,
             path,
             width,
             height,
@@ -98,6 +132,14 @@ impl ToolContext {
             window: (look.window != 0).then_some(look.window),
             wait: look.wait.map(str::to_string),
         })));
+    }
+}
+
+/// The whole desktop is watched from now on, or no longer: whoever leads the
+/// session shows it as long as it lasts.
+pub(crate) fn watching(source: &str, on: bool) {
+    if super::on() {
+        super::emit(serde_json::json!({"type": "watching", "source": source, "on": on}));
     }
 }
 
@@ -125,7 +167,7 @@ pub(super) fn show_window(id: Value, window: &Value) {
 }
 
 /// The picture as a file of the session; the same picture is one file.
-fn keep(ctx: &ToolContext, media_type: &str, data: &str) -> Option<PathBuf> {
+pub(crate) fn keep(files: &Path, media_type: &str, data: &str) -> Option<PathBuf> {
     use std::hash::{Hash as _, Hasher as _};
     let bytes = crate::tools::picture::decoded(data)?;
     let mut name = std::collections::hash_map::DefaultHasher::new();
@@ -134,7 +176,7 @@ fn keep(ctx: &ToolContext, media_type: &str, data: &str) -> Option<PathBuf> {
         "image/jpeg" => "jpg",
         other => other.strip_prefix("image/").unwrap_or("png"),
     };
-    let dir = ctx.session_dir.join("views");
+    let dir = files.join("views");
     let path = dir.join(format!("{:016x}.{kind}", name.finish()));
     if !path.exists() {
         std::fs::create_dir_all(&dir).ok()?;
@@ -151,7 +193,7 @@ pub(crate) fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &Tool
     let source = match name {
         "Computer" => "computer",
         "Browser" => "browser",
-        _ => return,
+        _ => "step",
     };
     let itself = {
         let mut shown = lock(&SHOWN);
@@ -160,6 +202,16 @@ pub(crate) fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &Tool
         shown.len() != before
     };
     if itself || outcome.image.is_none() {
+        return;
+    }
+    if source == "step" {
+        // Nothing comes after it that belongs to it: the work goes on while
+        // the file is written.
+        let (ctx, picture) = (ctx.clone(), outcome.image.clone());
+        tokio::task::spawn_blocking(move || {
+            ctx.look("step", Look { picture: picture.as_ref(), ..Look::default() });
+            lock(&SHOWN).retain(|call| *call != ctx.call);
+        });
         return;
     }
     let at = |key: &str| input[key].as_i64().and_then(|n| i32::try_from(n).ok());
@@ -181,6 +233,8 @@ mod tests {
         let view = View {
             source: "computer".into(),
             tool_use_id: "toolu_1".into(),
+            agent_id: None,
+            in_call: None,
             path: None,
             width: 0,
             height: 0,

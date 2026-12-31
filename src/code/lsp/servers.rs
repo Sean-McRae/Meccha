@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A user's server entry in settings (`"code": {"lsp": {"name": {...}}}`).
-/// Accepts the shapes Crush (`command` + `args`, `filetypes`,
-/// `root_markers`, `init_options`) and OpenCode (`command` as an array,
-/// `extensions`, `initialization`) use. An entry named like a built-in
+/// Takes both common shapes: `command` + `args`, `filetypes`,
+/// `root_markers`, `init_options`; or `command` as an array, `extensions`,
+/// `initialization`. An entry named like a built-in
 /// server overrides it; `{"disabled": true}` turns one off.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -242,7 +242,7 @@ pub async fn resolve(settings: &CodeSettings, cwd: &Path, file: &Path) -> Resolu
             hint.get_or_insert_with(|| format!("{} is not installed ({})", spec.name, spec.install));
             continue;
         };
-        let root = root.unwrap_or_else(|| if file.starts_with(cwd) { cwd.to_path_buf() } else { file.parent().unwrap_or(cwd).to_path_buf() });
+        let root = root.unwrap_or_else(|| if file.starts_with(cwd) { crate::around::project(cwd, &[file.to_path_buf()]) } else { file.parent().unwrap_or(cwd).to_path_buf() });
         return Resolution::Server { spec: Box::new(spec.clone()), program, root };
     }
     match hint {

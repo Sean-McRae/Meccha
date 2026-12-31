@@ -14,6 +14,12 @@
 //! not when it was written over in place. Folders git ignores are kept that
 //! way too while they are small. Whatever cannot be brought back is a
 //! checkpoint that says so (`lost`), and is named when the person rewinds.
+//!
+//! A command waits for this, so it ends after a second, with what the command
+//! names first; the next command goes on where it ended. In the home folder,
+//! where all the person owns lies and every program writes, only what the
+//! command names is kept. Of keys, passwords and browser profiles there is
+//! never a copy.
 
 use crate::tools::{Checkpoint, ToolContext};
 use serde_json::Value;
@@ -36,6 +42,9 @@ const MAX_LARGE_BYTES: u64 = 1024 * 1024 * 1024;
 /// something a program makes again), and the longest a look at them takes.
 const MAX_IGNORED: usize = 2_000;
 const IGNORED_TIME: Duration = Duration::from_millis(60);
+/// How long a command waits for its snapshot. What it names itself is kept
+/// all the same.
+const TIME: Duration = Duration::from_millis(900);
 /// Second names of files too large to read are in folders called this, and
 /// are themselves called `<device>-<inode>-<modified>-<length>`.
 const LINKS: &str = "links-";
@@ -82,9 +91,21 @@ struct Snapshot {
     files: HashMap<PathBuf, Seen>,
     dirs: HashSet<PathBuf>,
     ignored: Vec<Ignored>,
-    /// There are more files than were looked at.
+    /// Not all there is was looked at.
     cut: bool,
+    /// What undoing does not cover, in words.
+    rest: Vec<String>,
+    /// Only these were looked at, not the whole folder.
+    only: Option<Vec<PathBuf>>,
     at: SystemTime,
+}
+
+/// The longest a look takes now.
+fn time() -> Duration {
+    #[cfg(test)]
+    return tests::TIME.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    TIME
 }
 
 /// The last snapshot per workspace, so the next one only reads changes.
@@ -107,7 +128,7 @@ fn file_at(path: &Path) -> Option<Metadata> {
     std::fs::symlink_metadata(path).ok().filter(|m| m.is_file() || m.is_symlink())
 }
 
-fn size(len: u64) -> String {
+pub(crate) fn size(len: u64) -> String {
     match len {
         0..=999_999 => format!("{} KB", len.div_ceil(1000)),
         1_000_000..=999_999_999 => format!("{} MB", len / 1_000_000),
@@ -128,58 +149,168 @@ fn take_room(ctx: &ToolContext, len: u64) -> bool {
     fits
 }
 
+#[derive(Default)]
 struct Walk {
     files: Vec<(PathBuf, Metadata)>,
     dirs: HashSet<PathBuf>,
     /// Folders git ignores.
     ignored: Vec<PathBuf>,
+    seen: HashSet<PathBuf>,
+    /// There are more files than are looked at.
     cut: bool,
+    /// The time was over first.
+    late: bool,
+    /// It was to go through the home folder.
+    home: bool,
 }
 
-/// What a snapshot covers: the workspace, minus `.git` and Meccha's own
-/// session and config directories.
-fn walk(ctx: &ToolContext) -> Walk {
-    let mut out = Walk { files: Vec::new(), dirs: HashSet::new(), ignored: Vec::new(), cut: false };
-    let own = [ctx.session_dir.clone(), ctx.config_dir.clone()];
-    let skipped = |path: &Path| own.iter().any(|d| path.starts_with(d)) || path.file_name().is_some_and(|n| n == ".git");
-    let not = own.clone();
-    let walker = ignore::WalkBuilder::new(&ctx.cwd)
-        .hidden(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .parents(true)
-        .follow_links(false)
-        .filter_entry(move |e| e.file_name() != ".git" && !not.iter().any(|d| e.path().starts_with(d)))
-        .build();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    for entry in walker.filter_map(Result::ok) {
-        let path = entry.into_path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if meta.is_dir() {
-            out.dirs.insert(path);
-        } else if meta.is_file() || meta.is_symlink() {
-            if out.files.len() >= MAX_FILES {
-                out.cut = true;
-                return out;
-            }
-            seen.insert(path.clone());
-            out.files.push((path, meta));
+/// Meccha's own folders are not the person's work.
+fn own(ctx: &ToolContext) -> [PathBuf; 2] {
+    [ctx.session_dir.clone(), ctx.config_dir.clone()]
+}
+
+impl Walk {
+    fn file(&mut self, path: PathBuf, meta: Metadata) {
+        if self.seen.insert(path.clone()) {
+            self.files.push((path, meta));
         }
     }
-    // What the walk passed over is what git ignores.
-    for dir in &out.dirs {
-        for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
-            if seen.contains(&path) || out.dirs.contains(&path) || skipped(&path) {
-                continue;
+
+    /// All below `root`, minus `.git` and Meccha's own folders.
+    fn below(&mut self, root: &Path, own: &[PathBuf; 2], until: Instant) {
+        if crate::config::is_home_or_above(root) {
+            self.home = true;
+            return;
+        }
+        let skipped = |path: &Path| own.iter().any(|d| path.starts_with(d)) || path.file_name().is_some_and(|n| n == ".git");
+        let not = own.clone();
+        let walker = ignore::WalkBuilder::new(root)
+            .hidden(false)
+            .git_ignore(true)
+            .git_exclude(true)
+            .parents(true)
+            .follow_links(false)
+            .filter_entry(move |e| e.file_name() != ".git" && !not.iter().any(|d| e.path().starts_with(d)))
+            .build();
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for entry in walker.filter_map(Result::ok) {
+            if Instant::now() > until {
+                self.late = true;
+                return;
             }
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => out.ignored.push(path),
-                Ok(meta) if meta.is_file() || meta.is_symlink() => out.files.push((path, meta)),
-                _ => {}
+            let path = entry.into_path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.is_dir() {
+                self.dirs.insert(path.clone());
+                dirs.push(path);
+            } else if meta.is_file() || meta.is_symlink() {
+                if self.files.len() >= MAX_FILES {
+                    self.cut = true;
+                    return;
+                }
+                self.file(path, meta);
             }
         }
+        // What the walk passed over is what git ignores.
+        for dir in &dirs {
+            for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+                if Instant::now() > until {
+                    self.late = true;
+                    return;
+                }
+                if self.seen.contains(&path) || self.dirs.contains(&path) || skipped(&path) {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.is_dir() => self.ignored.push(path),
+                    Ok(meta) if meta.is_file() || meta.is_symlink() => self.file(path, meta),
+                    _ => {}
+                }
+            }
+        }
+        self.ignored.sort();
+        self.ignored.dedup();
     }
-    out.ignored.sort();
+
+    /// One place a command names: a file, or a folder with what is in it.
+    fn place(&mut self, path: &Path, own: &[PathBuf; 2], until: Instant) {
+        if own.iter().any(|d| path.starts_with(d)) {
+            return;
+        }
+        // The folders around it are the person's, whatever comes into them.
+        for dir in path.ancestors().skip(1).filter(|d| d.is_dir()) {
+            self.dirs.insert(dir.to_path_buf());
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => self.below(path, own, until),
+            Ok(meta) if meta.is_file() || meta.is_symlink() => self.file(path.to_path_buf(), meta),
+            _ => {}
+        }
+    }
+
+    /// What was not looked at, in words.
+    fn rest(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.cut {
+            out.push(format!("anything beyond the first {MAX_FILES} files here, and what git ignores: that was not looked at"));
+        }
+        if self.late {
+            out.push("what could not be looked at within a second, as this folder is large or its disk slow".to_string());
+        }
+        out
+    }
+}
+
+/// What a command names of what it changes.
+#[derive(Default)]
+struct Named {
+    places: Vec<PathBuf>,
+    /// It changes nothing else.
+    all: bool,
+}
+
+fn named(command: &str, cwd: &Path) -> Named {
+    use crate::shell::reach::Act;
+    let reach = crate::shell::reach::reach(command, cwd);
+    // As the walk spells it: a place comes with its links followed.
+    let real = meccha_sys::path::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let spelled = |path: &Path| path.strip_prefix(&real).map_or_else(|_| path.to_path_buf(), |rel| if rel.as_os_str().is_empty() { cwd.to_path_buf() } else { cwd.join(rel) });
+    let mut out = Named { places: Vec::new(), all: !reach.cut };
+    for step in &reach.steps {
+        let words = step.certain();
+        let touches: Vec<_> = step.touches().into_iter().filter(|(act, _)| *act != Act::Read).collect();
+        let reads = touches.is_empty() && words.as_ref().is_some_and(|w| crate::shell::is_read_only(&crate::shell::quoted(w)));
+        let moves = matches!(step.program.as_str(), "mv" | "cp") && words.as_ref().is_some_and(|w| !w.iter().any(|w| w.starts_with("--"))) && touches.iter().all(|(_, place)| place.sure && place.contents.is_empty());
+        let says_all = reads || moves || step.plain();
+        out.all &= says_all;
+        for (act, place) in &touches {
+            for path in place.paths.iter().chain(&place.contents) {
+                // A folder that is there and keeps what is in it: `mkdir -p`
+                // on it, `rm` without its option, and `cp a Downloads/`,
+                // where the file in it is named too.
+                let stays = match step.program.as_str() {
+                    "mkdir" | "touch" | "rm" | "rmdir" | "unlink" => *act != Act::DeleteTree,
+                    _ => *act == Act::Write && touches.iter().any(|(_, p)| p.paths.iter().any(|q| q.parent() == Some(path.as_path()))),
+                };
+                if !(stays && path.is_dir()) {
+                    out.places.push(spelled(path));
+                }
+            }
+        }
+        // Removing or moving a link is about the link, not what it leads to.
+        if matches!(step.program.as_str(), "rm" | "mv" | "unlink") {
+            for word in words.iter().flatten().skip(1).filter(|w| !w.starts_with('-')) {
+                let links = step.dirs.paths.iter().map(|dir| crate::config::resolve_user_path(word, dir));
+                out.places.extend(links.filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink())));
+            }
+        }
+        // Any other program works in the folder it was started in.
+        if !says_all {
+            out.places.extend(step.dirs.paths.iter().map(|dir| spelled(dir)));
+        }
+    }
+    out.places.sort();
+    out.places.dedup();
     out
 }
 
@@ -280,20 +411,54 @@ pub fn before_bash(ctx: &ToolContext, input: &Value) {
     if std::fs::create_dir_all(&blobs).is_err() {
         return;
     }
+    crate::daemon::janitor::copies::hold(&ctx.session_dir);
     let links = links_dir(ctx);
     let at = SystemTime::now();
-    let mut cache = cache().lock().unwrap_or_else(|p| p.into_inner());
-    let previous = cache.remove(&ctx.cwd).unwrap_or_default();
+    // Not held while files are read: a helper's command would wait for it.
+    let previous = cache().lock().unwrap_or_else(|p| p.into_inner()).get(&ctx.cwd).cloned().unwrap_or_default();
     let mut now: HashMap<PathBuf, Seen> = HashMap::new();
     let mut new_bytes = 0u64;
-    let Walk { mut files, dirs, ignored, cut } = walk(ctx);
-    // Small ones first: they are what a rewind is mostly about.
-    files.sort_by_key(|(_, meta)| meta.len());
+    let (began, own) = (Instant::now(), own(ctx));
+    let until = began + time();
+    let Named { places, all } = named(command, &ctx.cwd);
+    let mut walk = Walk::default();
+    let home = crate::config::is_home_or_above(&ctx.cwd);
+    let only = home.then(|| places.clone());
+    if home {
+        places.iter().for_each(|place| walk.place(place, &own, until));
+    } else {
+        // The rest of the time is for reading what it finds.
+        walk.below(&ctx.cwd, &own, began + time() * 3 / 4);
+        if walk.cut || walk.late {
+            for path in places.iter().filter(|p| p.starts_with(&ctx.cwd) && !own.iter().any(|d| p.starts_with(d))) {
+                if let Some(meta) = file_at(path).filter(|_| !walk.ignored.iter().any(|d| path.starts_with(d))) {
+                    walk.file(path.clone(), meta);
+                }
+            }
+        }
+    }
+    let mut rest = walk.rest();
+    if home && (!all || walk.home) {
+        rest.push("what else a command changes here: this is the home folder, where every program writes, so only the files and folders a command names are kept".to_string());
+    }
+    let Walk { mut files, dirs, ignored, cut, late, .. } = walk;
+    // What the command names, then small ones first: they are what a rewind
+    // is mostly about.
+    let places_named: HashSet<&PathBuf> = places.iter().collect();
+    files.sort_by_key(|(path, meta)| (!places_named.contains(path), meta.len()));
     for (path, meta) in files {
         let len = meta.len();
         let fits = new_bytes + len <= MAX_NEW_BYTES;
+        if super::egress::private_place(&path.to_string_lossy()) {
+            now.insert(path, Seen::new(&meta, Err("it holds keys, passwords or a browser's data, and no copy is made of those".to_string())));
+            continue;
+        }
         if let Some(seen) = previous.get(&path).filter(|s| s.is(&meta) && s.blob.as_ref().is_ok_and(|b| holds(b))) {
             now.insert(path, seen.clone());
+            continue;
+        }
+        if !places_named.contains(&path) && Instant::now() > until {
+            now.insert(path, Seen::new(&meta, Err("there was no time to copy it before the command".to_string())));
             continue;
         }
         let mut read = || {
@@ -330,8 +495,8 @@ pub fn before_bash(ctx: &ToolContext, input: &Value) {
     }
     let (mut left, until) = (MAX_IGNORED, Instant::now() + IGNORED_TIME);
     let ignored = ignored.into_iter().map(|folder| ignored_folder(folder, &links, &mut left, until)).collect();
-    cache.insert(ctx.cwd.clone(), now.clone());
-    pending().lock().unwrap_or_else(|p| p.into_inner()).insert(key(ctx), Snapshot { files: now, dirs, ignored, cut, at });
+    cache().lock().unwrap_or_else(|p| p.into_inner()).insert(ctx.cwd.clone(), now.clone());
+    pending().lock().unwrap_or_else(|p| p.into_inner()).insert(key(ctx), Snapshot { files: now, dirs, ignored, cut: cut || late, rest, only, at });
 }
 
 fn ignored_folder(folder: PathBuf, links: &Path, left: &mut usize, until: Instant) -> Ignored {
@@ -346,8 +511,8 @@ fn ignored_folder(folder: PathBuf, links: &Path, left: &mut usize, until: Instan
     // The first that cannot be linked (another disk) speaks for the rest.
     let mut can = true;
     let files = files.into_iter().map(|(path, meta)| {
-        let blob = if can && meta.is_file() { second_name(&path, &meta, links) } else { None };
-        can &= blob.is_some() || !meta.is_file();
+        let blob = if can && meta.is_file() && !super::egress::private_place(&path.to_string_lossy()) { second_name(&path, &meta, links) } else { None };
+        can &= blob.is_some() || !meta.is_file() || super::egress::private_place(&path.to_string_lossy());
         let seen = Seen::new(&meta, blob.ok_or_else(|| "git ignores it, and there was no copy of it".to_string()));
         (path, seen)
     });
@@ -434,7 +599,14 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
             _ => {}
         }
     }
-    let after = walk(ctx);
+    let (own, until) = (own(ctx), Instant::now() + time());
+    let mut after = Walk::default();
+    match &before.only {
+        Some(places) => places.iter().for_each(|place| after.place(place, &own, until)),
+        None => after.below(&ctx.cwd, &own, until),
+    }
+    let mut rest = before.rest.clone();
+    rest.extend(after.rest().into_iter().filter(|why| !before.rest.contains(why)));
     let mut created: Vec<(PathBuf, Metadata)> = after.files.into_iter().filter(|(path, _)| !before.files.contains_key(path)).collect();
     created.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, meta) in created {
@@ -453,9 +625,7 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
     for dir in empty {
         changes.push(Checkpoint { path: dir.clone(), created_at: at.clone(), after: Some(crate::tools::fingerprint(dir)), during_command: true, made_dir: came_with(dir), ..Default::default() });
     }
-    if before.cut {
-        asides.push(aside(&ctx.cwd, format!("anything beyond the first {MAX_FILES} files here, and what git ignores: that was not looked at")));
-    }
+    asides.extend(rest.into_iter().map(|why| aside(&ctx.cwd, why)));
     // Changed files are read again next time.
     if let Some(cached) = cache().lock().unwrap_or_else(|p| p.into_inner()).get_mut(&ctx.cwd) {
         for change in &changes {
@@ -475,6 +645,11 @@ pub fn after_bash(ctx: &ToolContext) -> usize {
     count
 }
 
+/// What deleting `blob` gives back.
+pub(crate) fn frees(blob: &Path) -> u64 {
+    if is_link(blob) { only_here(blob) } else { file_at(blob).map_or(0, |m| m.len()) }
+}
+
 /// The bytes that `blob` alone keeps from being freed.
 fn only_here(blob: &Path) -> u64 {
     if !is_link(blob) {
@@ -486,6 +661,13 @@ fn only_here(blob: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        /// Long enough for a slow test machine, where a test does not say.
+        pub(super) static TIME: Cell<Duration> = const { Cell::new(Duration::from_secs(30)) };
+    }
 
     // Nothing says who wrote a file while a command ran: undoing one always
     // leaves a copy, so what the person saved meanwhile is never lost.
@@ -676,6 +858,110 @@ mod tests {
         assert_eq!(std::fs::read_to_string(ws.join("a")).unwrap(), "whole");
         // The person wrote into the file since: that is not what was kept.
         assert!(!super::holds(&link));
+    }
+
+    /// Every file Meccha keeps of a session, read.
+    fn copies(ctx: &crate::tools::ToolContext) -> Vec<String> {
+        let kept = walkdir::WalkDir::new(ctx.session_dir.join("rewind")).into_iter().flatten().filter(|e| e.file_type().is_file());
+        kept.map(|e| String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).into_owned()).collect()
+    }
+
+    // The person's whole home is the working folder, and other programs write
+    // in it: a command starts at once, what it names can be undone, nobody
+    // else's change is taken for its own, and nothing private is copied.
+    #[tokio::test]
+    async fn in_a_home_folder_only_what_a_command_names_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        crate::config::stands_for_home(ws);
+        for n in 0..3_000 {
+            write(&ws.join(format!("Documents/d{}/f{n}.txt", n % 40)), format!("private letter {n}").as_bytes());
+        }
+        write(&ws.join(".ssh/id_ed25519"), b"PRIVATE KEY");
+        write(&ws.join(".netrc"), b"PRIVATE LOGIN");
+        write(&ws.join("notes.txt"), b"milk\n");
+        write(&ws.join("a.txt"), b"a\n");
+        write(&ws.join("work/shop/cart.js"), b"old\n");
+        write(&ws.join("work/shop/build.sh"), b"echo new > cart.js; echo made > made.js\n");
+        let ctx = crate::tools::tests::test_context(ws);
+        let (stop, others) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), ws.join("Documents"));
+        let done = stop.clone();
+        let program = std::thread::spawn(move || {
+            for n in 0.. {
+                if done.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let _ = std::fs::write(others.join("d1/f1.txt"), format!("private letter, changed {n}"));
+                let _ = std::fs::write(others.join(format!("other-{}.html", n % 50)), "x");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let began = Instant::now();
+        super::before_bash(&ctx, &json!({"command": "open-a-program chrome"}));
+        super::after_bash(&ctx);
+        println!("a command in a home folder waits {:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_millis(500), "{:?}", began.elapsed());
+        assert!(copies(&ctx).is_empty());
+        let asides = ctx.state.checkpoints.lock().unwrap().clone();
+        assert!(asides.len() == 1 && asides[0].aside && asides[0].lost.as_ref().unwrap().contains("home folder"), "{asides:?}");
+        ctx.state.checkpoints.lock().unwrap().clear();
+        // All it does is named: undone whole, with nothing left to say.
+        bash(&ctx, "rm notes.txt && mv a.txt b.txt && mkdir -p new/deep && echo x > new/deep/f.txt").await;
+        let undone = crate::tools::rewind_checkpoints(&ctx, 99).unwrap();
+        assert!(undone.lost().is_empty(), "{undone}");
+        assert_eq!((std::fs::read_to_string(ws.join("notes.txt")).unwrap(), std::fs::read_to_string(ws.join("a.txt")).unwrap()), ("milk\n".into(), "a\n".into()));
+        assert!(!ws.join("b.txt").exists() && !ws.join("new").exists() && ws.join("Documents/d1").exists());
+        // A project in it is covered like any other.
+        bash(&ctx, "cd work/shop && sh build.sh").await;
+        assert_eq!(std::fs::read_to_string(ws.join("work/shop/cart.js")).unwrap(), "new\n");
+        crate::tools::rewind_checkpoints(&ctx, 99).unwrap();
+        assert!(std::fs::read_to_string(ws.join("work/shop/cart.js")).unwrap() == "old\n" && !ws.join("work/shop/made.js").exists() && ws.join("work/shop/build.sh").exists());
+        // A key is not copied, not even when it is named, and that is said.
+        ctx.state.checkpoints.lock().unwrap().clear();
+        bash(&ctx, "rm .ssh/id_ed25519 .netrc").await;
+        let undone = crate::tools::rewind_checkpoints(&ctx, 99).unwrap();
+        assert!(undone.lost().len() == 2 && undone.lost().iter().all(|(_, why)| why.contains("no copy is made of those")), "{undone}");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        program.join().unwrap();
+        let kept = copies(&ctx);
+        assert!(kept.len() < 10 && !kept.iter().any(|text| text.contains("private") || text.contains("PRIVATE")), "{kept:?}");
+    }
+
+    #[tokio::test]
+    async fn no_folder_has_its_keys_copied_and_a_project_keeps_its_own_values() {
+        let (dir, ctx) = workspace();
+        let ws = dir.path();
+        write(&ws.join(".aws/credentials"), b"PRIVATE");
+        write(&ws.join("AppData/Local/Google/Chrome/User Data/Default/Cookies"), b"PRIVATE");
+        write(&ws.join("src/google/chrome/tab.js"), b"tab\n");
+        write(&ws.join(".env"), b"MODE=dev\n");
+        bash(&ctx, "rm -r .aws AppData src .env").await;
+        let undone = crate::tools::rewind_checkpoints(&ctx, 99).unwrap();
+        assert!(ws.join("src/google/chrome/tab.js").exists() && ws.join(".env").exists());
+        assert_eq!(undone.lost().len(), 2, "{undone}");
+        assert!(!copies(&ctx).iter().any(|text| text.contains("PRIVATE")));
+    }
+
+    // A large project on a slow disk: the time is over before anything is
+    // read. What the command names is kept, the rest is said.
+    #[tokio::test]
+    async fn a_command_does_not_wait_for_a_slow_folder() {
+        assert!(super::TIME <= Duration::from_secs(1));
+        let (dir, ctx) = workspace();
+        let ws = dir.path();
+        for name in ["a.txt", "b.txt", "sub/c.txt"] {
+            write(&ws.join(name), b"old\n");
+        }
+        TIME.set(Duration::ZERO);
+        bash(&ctx, "rm a.txt; echo new > sub/c.txt; sh -c 'echo new > b.txt'").await;
+        let undone = crate::tools::rewind_checkpoints(&ctx, 99).unwrap();
+        assert_eq!((std::fs::read_to_string(ws.join("a.txt")).unwrap(), std::fs::read_to_string(ws.join("sub/c.txt")).unwrap()), ("old\n".into(), "old\n".into()));
+        assert!(undone.lost().iter().any(|(_, why)| why.contains("within a second")), "{undone}");
+        // With time again all of it is looked at.
+        TIME.set(Duration::from_secs(30));
+        ctx.state.checkpoints.lock().unwrap().clear();
+        bash(&ctx, "sh -c 'echo newer > b.txt'").await;
+        assert!(crate::tools::rewind_checkpoints(&ctx, 99).unwrap().lost().is_empty());
     }
 
     // Nothing holds on to a large file that is not part of an undo.

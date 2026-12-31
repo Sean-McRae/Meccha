@@ -1,20 +1,22 @@
 // The message box. One element for the home screen and for a chat: it keeps a
 // draft for each of them, and everything that can go with a message.
 import * as engine from './chat/engine.js';
+import { afterAnswer } from './chat/working.js';
 import { state, currentChat, prefs, setPref, baseName } from './state.js';
-import { on } from './bus.js';
+import { on, emit } from './bus.js';
 import { action, runAction } from './actions.js';
 import { $, h } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { IS_MAC, keyParts } from './ui/keys.js';
 import { menuIsOpen } from './ui/menu.js';
+import { dialogIsOpen } from './ui/dialog.js';
 import { toast } from './ui/toast.js';
 import { voice, startVoice, stopVoice, cancelVoice, setVoiceBox } from './voice.js';
 import { draftKey, homeKey, moveDraft, readDraft, writeDraft } from './composer/drafts.js';
 import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
 import { createAsks } from './composer/ask-view.js';
-import { createControlLine, createListenLine } from './composer/control-line.js';
+import { createControlLine, createElsewhereLine, createListenLine } from './composer/control-line.js';
 import { controlOf } from './activity.js';
 import { countUse, knownCommands, loadCommands } from './composer/commands.js';
 import { installHelp } from './composer/help.js';
@@ -23,9 +25,17 @@ import { createEditor } from './composer/editor.js';
 import { createQueue } from './composer/queue.js';
 import { filesGiven, isLongPaste, missingMarks, withMarks, withoutMarks, withPastes } from './composer/words.js';
 import { openInTerminal } from './chat/own-terminal.js';
+import { chatIdIn } from './chat-id.js';
+import { findById } from './sessions.js';
+import { goToId } from './chat-actions.js';
+import { createContextRing } from './composer/context-ring.js';
 import { modeChip, modelChip, nextMode } from './composer/pickers.js';
+import { autonomyChip } from './autonomy.js';
+import { crewChip } from './crew.js';
+import { looking } from './look.js';
 import { openEarlier } from './composer/earlier.js';
 import { createListening, createMic, createVoiceCard } from './composer/voice-view.js';
+import { talkButton, talkSign } from './talk-view.js';
 
 let key = ''; // the draft on screen
 let input = null;
@@ -43,7 +53,8 @@ function toEnd() {
 }
 
 export function focusComposer() {
-  if (input) input.focus();
+  if (looking()) emit('look', 'focus'); // the box is not there: what is looked at has a line of its own
+  else if (input) input.focus();
 }
 
 /** Change a piece of the text the way typing does, so Ctrl+Z takes it back. */
@@ -136,6 +147,14 @@ let asWritten = false; // the person said: this is a message, whatever its first
 /** What Enter will make of what is written. With files it is always a message. */
 const lineNow = () => (asWritten || files.list().length ? { kind: 'message' } : lineKind(withoutMarks(input.value), knownCommands()));
 
+/** The box holds only the id of a chat, or the command that goes on with it in a terminal. */
+function chatNamed() {
+  if (asWritten || files.list().length) return null;
+  const named = chatIdIn(withoutMarks(input.value));
+  const found = named && findById(named.id);
+  return found || (named && named.sure ? named : null);
+}
+
 /** when: 'now' goes into the work that is running, 'next' waits for its end. */
 async function submit(when = 'now') {
   if (voice.active) {
@@ -148,6 +167,12 @@ async function submit(when = 'now') {
   if (key !== at || !hasContent()) return;
   const text = withoutMarks(input.value);
   const line = lineNow();
+  const chat = chatNamed();
+  if (chat) {
+    if (await goToId(chat.id)) writeDraft(at, { text: '' });
+    if (key === at) show();
+    return;
+  }
   if (line.kind === 'shell' && line.terminal && !runHere) {
     if (await openInTerminal(line.args, (currentChat() || {}).workspace || state.activeWorkspace) && key === at) replaceText(0, input.value.length, '');
     return;
@@ -229,7 +254,7 @@ function hintText() {
   const full = hasContent();
   const sendKeys = keyParts(prefs().sendKey).join(IS_MAC ? '' : '+');
   if (voice.tone === 'info' && full) return `${voice.text}. ${sendKeys} sends.`;
-  if (full && replying() && lineNow().kind === 'message' && ((prefs().hintsSeen || {}).steer || 0) < 4) return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
+  if (full && replying() && lineNow().kind === 'message' && !afterAnswer(currentChat().messages.at(-1)) && ((prefs().hintsSeen || {}).steer || 0) < 4) return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
   if (input.value.trim() && prefs().sendKey === 'mod+enter') return `${sendKeys} sends`;
   return '';
 }
@@ -295,6 +320,7 @@ export function installComposer() {
     changed: () => redraw(),
   });
   const mode = modeChip(focusComposer);
+  const autonomy = autonomyChip(focusComposer);
   const model = modelChip(focusComposer);
   const mic = createMic(focusComposer);
   const listening = createListening();
@@ -302,10 +328,11 @@ export function installComposer() {
   const asks = createAsks({ input, type: (text) => replaceText(input.selectionStart, input.selectionEnd, text) });
   const control = createControlLine();
   const listen = createListenLine();
+  const elsewhere = createElsewhereLine();
   const queue = createQueue({ edit: (text, attachments) => fillComposer(text, attachments.length || files.list().length ? attachments : null) });
   const buttons = sendButtons();
   const attach = h('button.icon-btn', { type: 'button', dataset: { tip: 'Attach files or pictures', tipSide: 'top' }, onclick: () => runAction('composer.attach') }, icon('paperclip'));
-  const tools = h('div.composer-tools', attach, mode.el, h('span.grow'), editor.button, model.el, mic.el, ...buttons.nodes);
+  const tools = h('div.composer-tools', attach, mode.el, autonomy.el, crewChip(currentChat).el, h('span.grow'), editor.button, createContextRing().el, model.el, mic.el, talkButton(), ...buttons.nodes);
   // What the first sign makes of the line: a command, the shell, a lesson.
   const lineMark = h('span.line-mark');
   const lineText = h('span.line-text.truncate');
@@ -314,7 +341,7 @@ export function installComposer() {
   const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), here, h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
   const box = h('div.composer-box', line, editor.el, files.el, input, tools, listening.el);
   const hint = h('div.composer-hint', { role: 'status' });
-  $('composer').append(h('div.composer-above', card.el, control.el, listen.el, asks.el, queue.el), box, hint);
+  $('composer').append(h('div.composer-above', talkSign(), card.el, elsewhere.el, control.el, listen.el, asks.el, queue.el), box, hint);
 
   installHelp((text) => fillComposer(text));
 
@@ -327,7 +354,8 @@ export function installComposer() {
     const now = lineNow();
     // Its list is read when the first "/" is there, wherever that came from.
     if (now.kind === 'command' && now.known === null) loadCommands();
-    const words = lineWords(now, baseName((currentChat() || {}).workspace || state.activeWorkspace));
+    const chat = chatNamed();
+    const words = chat ? { icon: 'history', text: chat.title ? `Opens “\u2068${chat.title}\u2069”, in ${baseName(chat.cwd)}` : 'Opens the chat with this id' } : lineWords(now, baseName((currentChat() || {}).workspace || state.activeWorkspace));
     const show = !!words && !voice.active;
     const next = show ? JSON.stringify([words, now.kind]) : '';
     if (next === drawnLine) return;
@@ -403,8 +431,14 @@ export function installComposer() {
       stop();
       return;
     }
-    if (ev.key !== 'Enter' || ev.shiftKey) return;
     const mod = IS_MAC ? ev.metaKey : ev.ctrlKey;
+    if (ev.key === 'Enter' && ev.shiftKey && mod) {
+      ev.preventDefault();
+      if (hasContent()) submit('first');
+      else queue.first();
+      return;
+    }
+    if (ev.key !== 'Enter' || ev.shiftKey) return;
     if (prefs().sendKey === 'mod+enter' && !mod && !ev.altKey) return;
     ev.preventDefault();
     submit(ev.altKey ? 'next' : 'now');
@@ -415,7 +449,7 @@ export function installComposer() {
     'keydown',
     (ev) => {
       if (ev.key !== 'Escape' || ev.isComposing || !voice.active) return;
-      if (menuIsOpen() || mention.isOpen() || document.querySelector('dialog[open]')) return;
+      if (menuIsOpen() || mention.isOpen() || dialogIsOpen()) return;
       ev.preventDefault();
       ev.stopPropagation();
       cancelVoice();
@@ -423,7 +457,7 @@ export function installComposer() {
     true
   );
   document.addEventListener('keydown', (ev) => {
-    if (ev.defaultPrevented || ev.isComposing || menuIsOpen() || document.querySelector('dialog[open]')) return;
+    if (ev.defaultPrevented || ev.isComposing || menuIsOpen() || dialogIsOpen()) return;
     // While it works on this computer, Esc anywhere in this window ends it.
     // Only what lies open above the page, or a field that is typed in, closes first.
     if (ev.key === 'Escape' && controlOf(currentChat()) && !document.documentElement.hasAttribute('data-sidebar-over') && !(ev.target instanceof Element && ev.target.closest('input, textarea'))) {
@@ -455,7 +489,7 @@ export function installComposer() {
   document.addEventListener('keydown', (ev) => (pasteAsIs = ev.shiftKey), true);
   document.addEventListener('pointerdown', () => (pasteAsIs = false), true);
   document.addEventListener('paste', (ev) => {
-    if (voice.active || document.querySelector('dialog[open]')) return;
+    if (voice.active || looking() || dialogIsOpen()) return;
     const target = ev.target instanceof Element ? ev.target : null;
     if (target && target !== input && target.closest('input, textarea, [contenteditable="true"]')) return;
     const data = ev.clipboardData;
@@ -484,6 +518,7 @@ export function installComposer() {
     }
   });
   installDrop($('chat-view'), (data) => {
+    if (looking()) return;
     files.addTransfer(data);
     focusComposer();
   });

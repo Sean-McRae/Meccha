@@ -1,20 +1,30 @@
 // The conversation. Each message has a view that is told to update and only
 // touches what changed; a reply that streams is drawn once per frame. Of a
 // long chat only the messages in sight and near it are built.
-import { state, currentChat, prefs, persist } from '../state.js';
+import { state, currentChat, prefs, persist, setPlace, setPref } from '../state.js';
+import { atWork } from '../activity.js';
+import { crewButton } from '../crew.js';
+import { looking, pageChat } from '../look.js';
 import { on, emit } from '../bus.js';
 import { action, getAction, runAction } from '../actions.js';
 import { $, h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
 import { focusHome, keepFocus } from '../ui/focus.js';
-import { foxWorking } from '../brand.js';
+import { workingFox } from '../fox.js';
 import { fillComposer, focusComposer } from '../composer.js';
 import * as engine from './engine.js';
 import { markdownView, plainText } from './markdown.js';
+import { accountOf } from './account.js';
+import { basisEl, basisOf } from './basis.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
+import { worksElsewhere } from '../sessions.js';
+import { foxDoes, workLine } from './working.js';
+import { aloudButton } from '../aloud.js';
+import { isEcho, isPlain, simplerWords } from './describe.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
+import { chatPictures } from './pictures.js';
 import { commandText, commandView } from './command.js';
 
 let scroller;
@@ -30,8 +40,8 @@ let lastTop = 0;
 let lastFrame = 0;
 let frameAsked = false;
 let ticker = null;
-const places = new Map(); // chat id → { index, offset }, only when not at the end
 const dismissed = new Set(); // chats whose folder notice was put away
+const helperPlaces = new Map(); // where a helper's session was scrolled to: not saved
 const openGroups = new WeakSet(); // first block of a run of work that is open
 
 const smooth = () => document.documentElement.dataset.motion !== 'reduced';
@@ -102,8 +112,9 @@ function saidEls({ text = '', attachments = [] }) {
 /** What was sent beside the person's own words, when Meccha made them clearer (/polish). */
 const clearerEl = ({ clearer }) => (clearer ? h('p.said-clearer.selectable', { dir: 'auto' }, h('span', 'Also sent in clearer words: '), clearer) : null);
 
-function userView(msg) {
-  const el = h('article.msg.user', { 'aria-label': 'You' });
+function userView(msg, chat) {
+  const brief = !!msg.brief;
+  const el = h('article.msg.user', { 'aria-label': brief ? 'What it was asked' : 'You' }, brief ? h('p.said-by', 'What it was asked') : null);
   const clearer = h('div');
   return {
     el,
@@ -121,7 +132,7 @@ function userView(msg) {
           'div.msg-foot',
           timeEl(msg.at),
           text ? copyButton(() => text, { tip: 'Copy message' }) : null,
-          text ? h('button.icon-btn.sm', { type: 'button', dataset: { tip: 'Edit and send again' }, onclick: () => fillComposer(text, { attachments: files }) }, icon('pencil', 14)) : null
+          text && !chat.helper ? h('button.icon-btn.sm', { type: 'button', dataset: { tip: 'Edit and send again' }, onclick: () => fillComposer(text, { attachments: files }) }, icon('pencil', 14)) : null
         )
       );
     },
@@ -135,16 +146,22 @@ function userView(msg) {
 
 // ── What Meccha answered ─────────────────────────────────────────────────
 
-const replyText = (msg) => (msg.blocks || []).filter((b) => b.type === 'text').map((b) => b.text.trim()).filter(Boolean).join('\n\n');
+const replyText = (msg) => (msg.blocks || []).filter((b, i, all) => b.type === 'text' && !isEcho(all, i)).map((b) => b.text.trim()).filter(Boolean).join('\n\n');
 
-/** Blocks → runs: a text on its own, something the person put in, or everything done between them. */
-export function segments(blocks, { thinking = true } = {}) {
+/** How the person wants to see what the model thinks: not at all, behind a line, or open. */
+export const thoughts = () => ({ thinking: prefs().showThinking, open: prefs().openThoughts });
+
+/** Blocks → runs: a text on its own, something the person put in, a thought that is shown open, or everything done between them. */
+export function segments(blocks, { thinking = true, open = false } = {}) {
   const out = [];
-  for (const block of blocks || []) {
+  for (const [i, block] of (blocks || []).entries()) {
     if (block.type === 'text') {
-      if (block.text && block.text.trim()) out.push({ type: 'text', block });
+      if (block.text && block.text.trim() && !isEcho(blocks, i)) out.push({ type: 'text', block });
     } else if (block.type === 'user') out.push({ type: 'said', block });
-    else if (block.type === 'tool' || (block.type === 'thinking' && thinking && block.text)) {
+    else if (block.type === 'summary') out.push({ type: 'summary', block });
+    else if (block.type === 'thinking' && thinking && open) {
+      if (block.text && block.text.trim()) out.push({ type: 'thought', block });
+    } else if (block.type === 'tool' || (block.type === 'thinking' && thinking && block.text)) {
       const last = out[out.length - 1];
       if (last && last.type === 'work') last.blocks.push(block);
       else out.push({ type: 'work', blocks: [block] });
@@ -188,7 +205,7 @@ function saidPart({ block }) {
   return {
     type: 'said',
     block,
-    el: h('div.said', { role: 'group', 'aria-label': 'You, while Meccha worked' }, saidEls(block), clearer, h('span.said-note', 'Added while Meccha worked')),
+    el: h('div.said', { role: 'group', 'aria-label': block.note || 'You, while Meccha worked' }, saidEls(block), clearer, h('span.said-note', block.note || 'Added while Meccha worked')),
     update() {
       if (block.clearer && !clearer.firstChild) clearer.append(clearerEl(block));
       return false;
@@ -197,22 +214,82 @@ function saidPart({ block }) {
   };
 }
 
-function workPart(first, root) {
+const LONG_THOUGHT = 700;
+
+/** What the model thinks, open to be read: its last lines while it thinks, its beginning after. */
+function thoughtPart({ block }) {
+  const label = h('span');
+  const text = document.createTextNode('');
+  const words = h('div.thought-words.selectable', { dir: 'auto' }, h('div', text));
+  const more = h('button.unfold', { type: 'button', 'aria-expanded': 'false', hidden: true }, 'Show all');
+  const el = h('div.thought', { role: 'group', 'aria-label': 'What it thought' }, h('div.thought-label', label), words, more);
+  more.addEventListener('click', () => {
+    const folded = el.classList.toggle('folded');
+    more.textContent = folded ? 'Show all' : 'Show less';
+    more.setAttribute('aria-expanded', String(!folded));
+  });
+  let ended = false;
+  return {
+    type: 'thought',
+    block,
+    el,
+    update(part, { live }) {
+      const now = block.text.trimStart();
+      if (now.startsWith(text.data)) text.appendData(now.slice(text.data.length));
+      else text.data = now;
+      el.classList.toggle('thinks', live);
+      const took = block.endedAt - block.startedAt;
+      const said = live ? 'Thinking' : took >= 1000 ? `Thought for ${formatDuration(took)}` : 'Thought';
+      if (label.textContent !== said) label.textContent = said;
+      if (live || ended) return false;
+      ended = true;
+      const long = now.length > LONG_THOUGHT || now.split('\n').length > 9;
+      more.hidden = !long;
+      el.classList.toggle('folded', long);
+      return false;
+    },
+    tick() {},
+  };
+}
+
+export const SUMMED_UP = 'Meccha summed up the chat so far';
+
+/** Meccha made room: what stands above is still here to read, and this is what it goes on with. */
+function summaryPart({ block }) {
+  return {
+    type: 'summary',
+    block,
+    el: h('div.summed-up', { role: 'note' }, block.text ? disclosure(SUMMED_UP, () => h('pre.reply-notes.selectable', { dir: 'auto' }, block.text)) : h('span', SUMMED_UP)),
+    update: () => false,
+    tick() {},
+  };
+}
+
+function workPart(first, chat, fox) {
   const group = workGroup({
-    root,
+    root: chat.workspace,
+    fox,
+    pictures: () => chatPictures(chat),
     open: openGroups.has(first),
     onToggle: (open) => (open ? openGroups.add(first) : openGroups.delete(first)),
   });
   return {
     type: 'work',
     el: group.el,
-    update(part, { live, agents }) {
-      group.update(part.blocks, { live, agents });
+    update(part, { live, waits, agents, crew }) {
+      group.update(part.blocks, { live, waits, agents, crew });
       return false;
     },
     tick: (now) => group.tick(now),
   };
 }
+
+/** What the line under a reply that runs offers, by workLine's `act`. A helper has its Stop in the bar above. */
+const ACTS = {
+  skip: { label: 'Skip the check', tip: 'Keep the answer as it is', run: engine.stop },
+  stop: { label: 'Stop', tip: 'What is written stays', run: engine.stop },
+  force: { label: 'End it by force', tip: 'Ends the step and what it started. What is written stays.', run: engine.endByForce },
+};
 
 function replyView(msg, chat) {
   const body = h('div.reply-body');
@@ -224,11 +301,15 @@ function replyView(msg, chat) {
   let footKey = '';
   let changedAt = Date.now();
   let changeKey = '';
+  // One fox for all of the reply: it runs from line to line, and nods at the end.
+  const fox = msg.done ? null : workingFox();
+  let foxAt = '';
+  const crew = msg.done ? null : crewButton('btn quiet sm');
 
-  const working = (fox, words) => {
-    const key = `w:${fox}:${words}`;
+  const working = (here, words, act = '') => {
+    const key = `w:${here}:${act}:${words}`;
     if (key === footKey) return;
-    const same = footKey.startsWith(`w:${fox}:`) && foot.querySelector('.work-words');
+    const same = footKey.startsWith(`w:${here}:${act}:`) && foot.querySelector('.work-words');
     footKey = key;
     // Only the words: the fox goes on as it was.
     if (same) {
@@ -236,7 +317,7 @@ function replyView(msg, chat) {
       return;
     }
     foot.className = 'reply-foot working tnum';
-    clear(foot).append(h('span.work-mark', fox ? foxWorking(18) : ''), h('span.work-words', words));
+    clear(foot).append(h('span.work-mark', here ? fox.el : ''), h('span.work-words', words), crew.el, ACTS[act] && !chat.helper ? h('button.btn.sm', { type: 'button', dataset: { tip: ACTS[act].tip, tipSide: 'top' }, onclick: () => ACTS[act].run(chat.id) }, ACTS[act].label) : '');
   };
 
   return {
@@ -251,17 +332,25 @@ function replyView(msg, chat) {
     /** Returns true when it wants the next frame too. */
     update(dt = 0) {
       const live = !msg.done;
-      const list = segments(msg.blocks, { thinking: prefs().showThinking });
+      const list = segments(msg.blocks, thoughts());
       let more = false;
+      const end = list[list.length - 1];
+      const inLine = !!end && end.type === 'work';
+      const place = !live ? '' : inLine ? `line ${list.length}` : 'foot';
+      const waits = live && (chat.asks || []).length > 0;
+      const runs = live && !!foxAt && place !== foxAt;
+      if (runs) fox.leaves();
+      foxAt = place;
       list.forEach((part, i) => {
         const last = i === list.length - 1;
-        if (parts[i] && (parts[i].type !== part.type || (part.type === 'said' && parts[i].block !== part.block))) for (const old of parts.splice(i)) old.el.remove();
+        if (parts[i] && (parts[i].type !== part.type || (['said', 'summary', 'thought'].includes(part.type) && parts[i].block !== part.block))) for (const old of parts.splice(i)) old.el.remove();
         if (!parts[i]) {
-          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : workPart(part.blocks[0], chat.workspace);
+          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : part.type === 'summary' ? summaryPart(part) : part.type === 'thought' ? thoughtPart(part) : workPart(part.blocks[0], chat, fox);
           body.append(parts[i].el);
         }
         if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last, dt }) || more;
-        else if (part.type === 'work') parts[i].update(part, { live: live && last, agents: msg.agents });
+        else if (part.type === 'thought') parts[i].update(part, { live: live && last && !!part.block.live });
+        else if (part.type === 'work') parts[i].update(part, { live: live && last, waits, agents: msg.agents, crew: live && !chat.helper ? atWork(chat.live).helpers : 0 });
       });
       for (const old of parts.splice(list.length)) old.el.remove();
       el.classList.toggle('live', live);
@@ -273,25 +362,31 @@ function replyView(msg, chat) {
           changeKey = key;
           changedAt = Date.now();
         }
-        const inLine = !!last && last.type === 'work';
         const quiet = Date.now() - changedAt > 2500;
-        working(!inLine, msg.status || (!last || (quiet && !inLine) ? 'Thinking' : ''));
+        const line = workLine(msg, { empty: !last, inLine, quiet, waits, agents: chat.live.agents, time: clock });
+        fox.does(foxDoes(line, { waits, thinks: !!last && (last.type === 'thought' || (inLine && last.blocks.at(-1).type === 'thinking')) }));
+        working(!inLine, line.words, line.act);
+        crew.draw(chat.live);
+        if (runs) fox.arrives();
       } else if (!more) this.end();
       return more;
     },
     /** What stands under a finished reply. */
     end() {
       const last = isLast(msg);
-      const key = [last, msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, !!msg.meta].join('|');
+      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, !!msg.meta, !!msg.restsOn].join('|');
       if (key === endKey) return;
       endKey = key;
       footKey = '';
       const text = replyText(msg);
+      const nods = fox && last && !msg.stopped && !msg.error && !msg.failure;
+      if (nods) fox.does('done');
       keepFocus(el, () => {
-        clear(extras).append(...[...endingEls(msg, chat, last)].filter(Boolean));
+        clear(extras).append(...[...endingEls(msg, chat, last && !chat.helper)].filter(Boolean));
         foot.className = 'reply-foot msg-foot';
         foot.classList.toggle('last', last);
-        clear(foot).append(...[text ? copyButton(() => text, { tip: 'Copy reply' }) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
+        foot.classList.toggle('ended', !!nods);
+        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy reply' }) : null, text ? aloudButton(msg, el) : null, msg.meta || msg.model ? infoButton(msg) : null, text && !isPlain(text) && !chat.helper && !worksElsewhere(chat) ? simplerButton(chat, msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
       });
     },
     tick(now) {
@@ -301,6 +396,14 @@ function replyView(msg, chat) {
     },
   };
 }
+
+/** The answer once more in simpler words, below. The first one stays: it may be needed again. */
+async function saySimpler(chat, msg) {
+  const res = await engine.send(simplerWords(isLast(msg) ? '' : replyText({ blocks: msg.blocks.filter((b, i, all) => b.type === 'text' && b.text.trim() && !isEcho(all, i)).slice(-1) })), { chatId: chat.id, plain: true });
+  if (res.error) toast(res.error, { tone: 'error' });
+}
+
+const simplerButton = (chat, msg) => h('button.btn.quiet.sm.simpler', { type: 'button', dataset: { tip: 'The same again in plain words, below this one', tipSide: 'top' }, onclick: () => saySimpler(chat, msg) }, 'Say it simpler');
 
 function infoButton(msg) {
   const button = h('button.icon-btn.sm', { type: 'button', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', dataset: { tip: 'About this reply' } }, icon('info', 14));
@@ -364,13 +467,20 @@ function* endingEls(msg, chat, last) {
   // What the person said no to themselves is not news to them.
   const answered = new Set(msg.blocks.filter((b) => b.decision).map((b) => b.id));
   const denials = (msg.denials || []).filter((d) => !answered.has(d.toolUseId));
+  const account = accountOf(msg.account);
+  if (account.length) yield accountEl(account);
+  const basis = basisOf(msg.restsOn);
+  if (basis) yield basisEl(basis, (id) => chat.messages.flatMap((m) => m.blocks || []).find((b) => b.type === 'tool' && b.id === id), chat.workspace);
   if (denials.length && last) yield denialsEl(denials, chat);
-  if (msg.stopped) {
+  // One that a terminal works on has not stopped: the line over the message box says so.
+  if (msg.stopped && !(last && worksElsewhere(chat))) {
+    // What was asked is in the session, also when nothing of the answer is yet.
+    const kept = msg.blocks.length || chat.sessionId;
     yield h(
       'div.reply-stopped',
       icon('circle-stop', 14),
       h('span', msg.blocks.length ? 'Stopped before it was finished' : 'Stopped before it began'),
-      last ? h('button.btn.quiet.sm', { type: 'button', onclick: () => (msg.blocks.length ? goOn(chat) : tryAgain(msg, chat)) }, msg.blocks.length ? 'Continue' : 'Try again') : null
+      last ? h('button.btn.sm', { type: 'button', onclick: () => (kept ? goOn(chat) : tryAgain(msg, chat)) }, kept ? 'Continue' : 'Try again') : null
     );
   }
   const notes = (msg.notes || []).filter((line) => line && line.trim());
@@ -420,11 +530,17 @@ function failureEl(failure, msg, chat, last) {
       ? h(
           'div.failure-actions',
           known ? h('button.btn.sm', { type: 'button', onclick: () => runAction(known.id, ...(wanted.arg == null ? [] : [wanted.arg])) }, wanted.label || known.title) : null,
-          h('button.btn.sm', { type: 'button', onclick: () => tryAgain(msg, chat) }, 'Try again')
+          msg.blocks.length ? h('button.btn.sm', { type: 'button', onclick: () => goOn(chat) }, 'Continue') : h('button.btn.sm', { type: 'button', onclick: () => tryAgain(msg, chat) }, 'Try again')
         )
       : null
   );
 }
+
+const accountEl = (groups) =>
+  h('section.account', { 'aria-label': 'What Meccha did by itself' }, groups.map(({ title, rows }) => [
+    h('h4', title),
+    h('ul.selectable', rows.map((r) => h('li', icon(r.icon, 14), h('div', r.did ? h('span.account-did', `${r.did} `) : null, h('span', { dir: 'auto' }, r.what), r.more ? h('span.account-more', { dir: 'auto' }, r.more) : null)))),
+  ]));
 
 const REFUSED = { command: 'Run', edit: 'Edit', create: 'Write', read: 'Read', page: 'Open', web: 'Search the web for', search: 'Search for', find: 'Look for', agent: 'Start a helper:', skill: 'Use the skill' };
 
@@ -531,17 +647,17 @@ function drawJump() {
   jump.inert = !show;
 }
 
+const placeOf = (chat) => (chat.helper ? helperPlaces.get(chat.id) : state.places[chat.id]);
+const keepPlace = (id, place) => (shown.helper ? (place ? helperPlaces.set(id, place) : helperPlaces.delete(id)) : setPlace(id, place));
+
 let placeTimer = null;
 function rememberPlace() {
   clearTimeout(placeTimer);
   if (!shown || !scroller.clientHeight) return;
-  if (following) {
-    places.delete(shown.id);
-    return;
-  }
+  if (following) return void keepPlace(shown.id, null);
   const top = scroller.getBoundingClientRect().top;
   const low = firstBelow(top);
-  if (views[low]) places.set(shown.id, { index: low, offset: top - views[low].el.getBoundingClientRect().top });
+  if (views[low]) keepPlace(shown.id, { index: low, offset: Math.round(top - views[low].el.getBoundingClientRect().top) });
 }
 
 function onScroll() {
@@ -612,7 +728,7 @@ function guess(msg) {
   const lines = (text) => String(text || '').split('\n').reduce((sum, l) => sum + 1 + Math.floor(l.length / 95), 0);
   if (msg.role === 'command') return 90 + Math.min(20, lines(commandText(msg))) * 22;
   if (msg.role === 'user') return 60 + Math.min(12, lines(msg.text)) * 24 + ((msg.attachments || []).length ? 90 : 0);
-  return 70 + segments(msg.blocks).reduce((sum, s) => sum + (s.type === 'text' ? lines(s.block.text) * 25 : 34), 0);
+  return 70 + segments(msg.blocks, thoughts()).reduce((sum, s) => sum + (s.type === 'text' ? lines(s.block.text) * 25 : s.type === 'thought' ? 40 + Math.min(9, lines(s.block.text)) * 21 : 34), 0);
 }
 
 // Only what is on the screen and near it is built, however long the chat. The
@@ -718,15 +834,7 @@ function tidy() {
   }
 }
 
-const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg) : msg.role === 'command' ? commandView(msg, chat) : replyView(msg, chat));
-
-/** Messages on their own, for a helper's conversation: all of them, drawn once. */
-export const drawMessages = (messages, chat) =>
-  messages.map((msg) => {
-    const view = makeView(msg, chat);
-    view.fill();
-    return view.el;
-  });
+const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg, chat) : msg.role === 'command' ? commandView(msg, chat) : replyView(msg, chat));
 
 function show(chat) {
   if (shown) rememberPlace();
@@ -743,7 +851,7 @@ function show(chat) {
   if (!chat) return;
 
   views = chat.messages.map((msg) => makeView(msg, chat));
-  const place = places.get(chat.id);
+  const place = placeOf(chat);
   const at = place && views[place.index] ? place.index : views.length - 1;
   following = !place;
 
@@ -858,6 +966,8 @@ export const page = {
 
 export function installTranscript() {
   trustBar = h('div.trust-bar', { hidden: true });
+  // What is said for a moment (toast) comes under the band, not over its words.
+  new ResizeObserver(() => document.documentElement.style.setProperty('--band', `${trustBar.offsetHeight && trustBar.offsetHeight + 8}px`)).observe(trustBar);
   column = h('div.transcript-column');
   scroller = h('div.transcript-scroll', { tabindex: '0', role: 'region', 'aria-label': 'Chat' }, column);
   jump = h('button.btn.jump', { type: 'button', inert: true }, icon('arrow-down', 14), 'Jump to latest');
@@ -911,6 +1021,25 @@ export function installTranscript() {
 
   action({ id: 'folder.trust', title: 'Trust this folder', group: 'Folder', icon: 'shield-check', when: () => Object.values(state.chats).some((c) => c.untrusted && c.workspace === state.activeWorkspace), run: trustFolder });
   action({
+    id: 'thoughts.toggle',
+    title: 'Show or hide thoughts',
+    group: 'View',
+    icon: 'brain',
+    run: () => {
+      const on = !(prefs().showThinking && prefs().openThoughts);
+      if (on) setPref('showThinking', true);
+      setPref('openThoughts', on);
+    },
+  });
+  action({
+    id: 'reply.simpler',
+    title: 'Say the last answer simpler',
+    group: 'Chat',
+    icon: 'message-square',
+    when: () => !!shown && !shown.helper && !engine.isRunning(shown.id) && !worksElsewhere(shown) && !!shown.messages.length && !!replyText(shown.messages.at(-1)),
+    run: () => saySimpler(shown, shown.messages.at(-1)),
+  });
+  action({
     id: 'reply.copy',
     title: 'Copy the last reply',
     group: 'Chat',
@@ -925,16 +1054,42 @@ export function installTranscript() {
 
   // Once every part has added its actions: what a failed reply offers depends on them.
   queueMicrotask(() => (shown && shown === currentChat() ? null : show(currentChat())));
-  on('chat', (chat) => {
+  on('chat', () => {
+    const chat = pageChat();
     if (chat && shown === chat) sync();
     else show(chat);
   });
   on('message', onMessage);
+  // Another session comes on the page, or all of its messages did.
+  on('look', (what) => {
+    const chat = pageChat();
+    $('transcript').classList.toggle('behind', !!(looking() || {}).out);
+    if (chat !== shown || (what === 'whole' && chat.helper)) show(chat);
+    else if (chat && chat.helper) touch(views[views.length - 1]);
+  });
+  on('look-message', ({ chat, msg }) => shown === chat && onMessage({ chatId: chat.id, msg }));
+  on('sessions', () => touch(views[views.length - 1])); // a terminal began to work on it, or is done
+  on('ask', (chatId) => shown && shown.id === chatId && views.length && touch(views[views.length - 1])); // the fox looks up
+  // Messages came in front or behind: the person stays where they were reading.
+  on('joined', ({ chatId, before }) => {
+    if (!shown || shown.id !== chatId) return;
+    rememberPlace();
+    const place = state.places[chatId];
+    if (place) setPlace(chatId, { ...place, index: Math.max(0, place.index + before) });
+    const chat = shown;
+    shown = null; // its place is known, and the views are of the old list
+    show(chat);
+  });
+  window.addEventListener('beforeunload', rememberPlace, { capture: true });
   on('trust', (chatId) => {
     if (shown && shown.id === chatId) drawTrust();
   });
   on('prefs', ({ key }) => {
-    if (key === 'showThinking') show(shown);
+    if (key !== 'showThinking' && key !== 'openThoughts') return;
+    rememberPlace();
+    const chat = shown;
+    shown = null;
+    show(chat);
   });
   on('finished', ({ chatId, msg }) => {
     if (!shown || shown.id !== chatId) return;

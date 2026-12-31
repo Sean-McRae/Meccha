@@ -26,9 +26,15 @@
 //! checking doubtful notes against the log while the daemon is idle
 //! (`verify`).
 
+pub mod asked;
 pub mod codemap;
+pub mod codes;
 pub mod consolidate;
 pub mod credit;
+pub mod edit;
+pub mod entries;
+pub mod graph;
+pub mod reach;
 pub mod episodes;
 pub mod history;
 pub mod jit;
@@ -39,10 +45,13 @@ pub mod own;
 pub mod pointers;
 pub mod recall;
 pub mod registers;
+pub mod heard;
+pub mod same;
 pub mod search;
 pub mod skills;
 #[cfg(test)]
 mod tenure_tests;
+pub mod tidy;
 pub mod tool;
 pub mod usage;
 pub mod verify;
@@ -117,6 +126,14 @@ pub struct MemorySettings {
     /// Extract up to three verified learnings at compaction (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consolidate_at_compaction: Option<bool>,
+    /// Draw together what was put down twice while nobody waits (default
+    /// [`tidy::MERGES`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tidy: Option<bool>,
+    /// Keep by itself what goes on holding of what the person wrote (default
+    /// [`tidy::REMEMBERS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember: Option<bool>,
     /// Notes outside INDEX.md shown in the loaded view, by activation
     /// (default 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,7 +212,9 @@ impl MemorySettings {
             skill_dormant_sessions,
             dormant_after_days,
             verify_when_idle,
-            keep_methods
+            keep_methods,
+            tidy,
+            remember
         );
     }
 
@@ -368,7 +387,7 @@ pub struct NoteProbe;
 
 impl crate::evidence::Probe for NoteProbe {
     fn file_sha256(&mut self, path: &str) -> Option<String> {
-        std::fs::read(path).ok().map(|bytes| content_hash(&bytes))
+        crate::code::read(path).ok().map(|bytes| content_hash(&bytes))
     }
 }
 
@@ -460,6 +479,13 @@ pub fn store_base(root: &Path, scope: Scope) -> PathBuf {
     }
 }
 
+/// A measured figure: into the log also when the test passes.
+#[cfg(test)]
+pub(crate) fn figure(text: String) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "FIGURE {text}");
+}
+
 /// Per-session memory bookkeeping, kept in `AppState`.
 #[derive(Default)]
 pub struct SessionMemory {
@@ -478,6 +504,8 @@ struct SessionInner {
     commands: HashMap<String, (bool, String)>,
     /// Background tasks whose exit was already recorded.
     background_done: HashSet<String>,
+    /// A command that had failed went through just now.
+    mended: bool,
     /// The agent has acted (used a tool) since the session began, so a
     /// further user message reacts to its work.
     acted: bool,
@@ -494,9 +522,20 @@ struct SessionInner {
     /// Whether the history this process started from is known to hold no
     /// third-party content (`None` until the first turn).
     clean_start: Option<bool>,
+    /// Lessons that changed while a turn ran: before and after.
+    later: Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)>,
 }
 
 impl SessionMemory {
+    /// The open chat's prompt takes this over before its next turn.
+    pub fn later(&self, old: Option<crate::evolve::Lesson>, new: Option<crate::evolve::Lesson>) {
+        self.inner.lock().unwrap().later.push((old, new));
+    }
+
+    pub fn take_later(&self) -> Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)> {
+        std::mem::take(&mut self.inner.lock().unwrap().later)
+    }
+
     pub fn taint(&self) {
         self.inner.lock().unwrap().tainted = true;
     }
@@ -538,12 +577,23 @@ impl SessionMemory {
         }
     }
 
+    pub(crate) fn take_mended(&self) -> bool {
+        std::mem::take(&mut self.inner.lock().unwrap().mended)
+    }
+
     pub(crate) fn take_outcomes(&self) -> BTreeMap<String, (bool, String)> {
         std::mem::take(&mut self.inner.lock().unwrap().outcomes)
     }
 
     fn mark_acted(&self) {
         self.inner.lock().unwrap().acted = true;
+    }
+
+    /// Whether what the person writes now comes after an answer. Calls alone
+    /// do not tell: a chat may be taken up in a new process, and a look at
+    /// the folder comes before the first answer.
+    pub fn follows(&self, answered: bool) {
+        self.inner.lock().unwrap().acted = answered;
     }
 
     pub fn acted(&self) -> bool {
@@ -743,6 +793,7 @@ fn record_command(ctx: &crate::tools::ToolContext, command: &str, ok: bool, exit
                 transition.trust = Trust::Untrusted;
             }
             episodes::append(ctx, transition);
+            mem.inner.lock().unwrap().mended = true;
         }
     }
     mem.inner.lock().unwrap().commands.insert(key, (ok, id));

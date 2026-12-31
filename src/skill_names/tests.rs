@@ -39,7 +39,7 @@ async fn install(ctx: &ToolContext, from: &Path) -> String {
 fn games(root: &Path) -> PathBuf {
     let at = root.join("games");
     put(&at, &[
-        (".claude-plugin/plugin.json", r#"{"name": "games"}"#),
+        (".meccha-plugin/plugin.json", r#"{"name": "games"}"#),
         ("skills/game-making/SKILL.md", &skill("game-making", "For the browser go to game-making/web-games.")),
         ("skills/game-making/web-games/SKILL.md", &skill("web-games", "In the browser.")),
         ("skills/look/SKILL.md", &skill("look", "Colours come from palette-maker, then use light.")),
@@ -78,7 +78,7 @@ async fn names_open_as_people_write_them_and_a_wrong_one_is_answered() {
     let dir = tempfile::tempdir().unwrap();
     let studio = dir.path().join("studio");
     put(&studio, &[
-        (".claude-plugin/plugin.json", r#"{"name": "studio"}"#),
+        (".meccha-plugin/plugin.json", r#"{"name": "studio"}"#),
         ("skills/a/SKILL.md", &skill("clay-stoneware-throwing", "Hard.")),
         ("skills/b/SKILL.md", &skill("clay-glazing-finishing", "Lit.")),
         ("skills/c/SKILL.md", &skill("clay-animation", "Moves.")),
@@ -122,8 +122,8 @@ async fn what_is_installed_meanwhile_opens_by_its_plugin_and_the_model_hears_of_
     install(&ctx, &from).await;
     let (well, text) = open(&ctx, "games").await;
     assert!(well && text.contains("- look: What look is for") && text.contains("- light: "), "{text}");
-    let told = crate::plugins::came(&ctx.runtime, &["games".to_string()]);
-    assert!(told.contains("- games: ") && told.contains("game-making, light, look") && told.contains("Skill tool"), "{told}");
+    let told = crate::abilities::news(&ctx.runtime, 0, &|_| true, 200_000).unwrap();
+    assert!(told.contains("\n- games (plugin): ") && told.contains("\n  - light: What light is for\n") && told.contains("Skill tool"), "{told}");
     // The list and the search say that it is here and how it is used.
     for (action, query) in [("list", ""), ("find", "game making look"), ("find", "")] {
         let done = execute_tool(&ctx, "Plugins", &json!({"action": action, "query": query})).await;
@@ -156,7 +156,7 @@ async fn what_a_plugin_was_made_for_and_is_not_here_is_said_when_it_opens() {
     let dir = tempfile::tempdir().unwrap();
     let at = dir.path().join("studio");
     put(&at, &[
-        (".claude-plugin/plugin.json", r#"{"name": "studio", "engines": {"no-such-program-here": ">=5.2", "git": ">=99.1", "sh": "*"}}"#),
+        (".meccha-plugin/plugin.json", r#"{"name": "studio", "engines": {"no-such-program-here": ">=5.2", "git": ">=99.1", "sh": "*"}}"#),
         ("skills/a/SKILL.md", "---\nname: a\ndescription: b\ncompatibility: Needs a model with eyes\n---\nGo."),
         ("skills/b/SKILL.md", &skill("b", "Go.")),
     ]);

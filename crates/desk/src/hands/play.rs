@@ -22,7 +22,7 @@ const LOOK: f64 = 1.0;
 const IDLE: Duration = Duration::from_millis(1_500);
 /// How often the windows are looked over while an order runs.
 const ROUNDS: Duration = Duration::from_millis(100);
-/// How old a look at the window's controls may be when a key is pressed.
+/// How old a look at the window's controls may be when a key goes down.
 const FENCE: Duration = Duration::from_millis(250);
 /// So long after an order began a game with a key or a click its whole picture
 /// may change.
@@ -32,6 +32,12 @@ const STARTS: Duration = Duration::from_millis(2_000);
 const SPAN: Duration = Duration::from_millis(160);
 const MOST_SPAN: Duration = Duration::from_millis(280);
 const APART: f64 = 0.04;
+/// What changed once, right after an act of Meccha's own, and then stayed for
+/// this long was that act's doing and no motion.
+const ONCE: Duration = Duration::from_millis(70);
+/// Longer than this from one change to the next, in seconds, is a pause and no
+/// slow picture.
+const PAUSE: f64 = 0.7;
 /// A picture for the sheet every so many seconds, that wide at most.
 const FILM: f64 = 0.12;
 const THUMB: usize = 420;
@@ -41,12 +47,13 @@ const HOW: &str = r##"play gives your hands one short order; they follow it at e
 1. At once, before it starts, from what you know. "start" (a key, or [x,y] in the picture) begins the game, and what is named may still be out of sight; the code waits for it:
 {"action":"play","order":"catch the fish, let the stones fall","start":"space","see":{"basket":"teal","fish*":"orange","stone*":"grey"},"keys":"left right","code":"gather(basket, fish, stone, 'left', 'right')"}
 2. {"action":"play"} again: how it goes, what came of each thing, and what else moves. Then a better order while this one runs, with the colors it tells: it takes over without a gap and state stays.
-3. {"action":"play","stop":true}, or it ends by itself when a thing you named is gone, another window or screen comes up (sudden:true: the picture may change as a whole), its acts have no effect, or you have not looked for "seconds" (30).
+3. When all that moved stands still you are told at once: a round is over, perhaps. {"action":"play","start":"space"} begins the next with the same order; "again":true in an order lets it do that by itself each time.
+4. {"action":"play","stop":true}, or it ends by itself when a thing you named is gone, another window or screen comes up (sudden:true: the picture may change as a whole), its acts have no effect, or you have not looked for "seconds" (30).
 region [x,y,w,h]: where the game is in the picture. Without it the window's frame and its letters count too, and they have colors as well.
 see: each thing by a color ("orange", "#ff8c1a") or by its place [x,y,w,h] in the picture you have; "name?" may go out of sight, "name*" is a list of all of that kind; {} if all is told by sound. keys, clicks:true: all the order may use.
 code: JavaScript, run for every new picture. Each thing is null or {name, x, y (its middle), left, top, w, h, vx, vy (a second), grow (by which part of its size a second: it comes nearer; missing while it touches another or is partly covered, as nobody knows it then)}, in a list, oldest first, also id, which stays with it; t: seconds so far; state: an object that stays.
 Hands: hold(key) release(key) press(key, ms) click(x, y) move(x, y) moveBy(dx, dy).
-Words: gather(me, good, bad, less, more) meets the good ones and keeps clear of the bad; follow(me, it, less, more, slack) away(me, it, less, more, reach) within(value, low, high, less, more) ahead(it, seconds). first(list, me): the one that reaches me first, first(list): the one that comes nearest first as it grows, so ask it once about all that comes, good and bad: first([...a, ...b]), and go by its name; its in and out are the seconds until it is there and until it is past, from when a key pressed now takes effect, missing while that is not known. less and more are the keys for left and right, or up and down.
+Words: gather(me, good, bad, less, more) meets the good ones and keeps clear of the bad; follow(me, it, less, more, slack) away(me, it, less, more, reach) within(value, low, high, less, more) ahead(it, seconds). first(list, me): the one that reaches me first, first(list): the one that comes nearest first as it grows, so ask it once about all that comes, good and bad: first([...a, ...b]), and go by its name; its in and out are the seconds until it is there and until it is past, from when a key pressed now takes effect, missing while that is not known. due(it, 0.15): act now to do it 0.15 s before it is there, however few pictures come. less and more are the keys for left and right, or up and down.
 Eyes: find(color or place, {in, near, least}) findAll(...) color(x, y) changed(place) moving(place) slid(place). Ears, while listen is on: heard("beep"), heard("left") is null or {what, side, hz, ago}.
 For you: log(...), tell(...) calls you at once, done(why), stop(why)."##;
 
@@ -54,23 +61,28 @@ For you: log(...), tell(...) calls you at once, done(why), stop(why)."##;
 #[derive(Clone, Debug)]
 pub struct Event {
     pub session: String,
-    pub at: Instant,
+    /// The program it runs in.
+    pub program: String,
+    /// What the hands were to do.
+    pub order: String,
     pub what: String,
     /// The order is over with this.
     pub over: bool,
 }
 
-static HEARD: std::sync::Mutex<Vec<std::sync::mpsc::Sender<Event>>> = std::sync::Mutex::new(Vec::new());
+type Hears = Box<dyn Fn(&Event) + Send + Sync>;
 
-/// Everything orders tell from now on.
-pub fn events() -> std::sync::mpsc::Receiver<Event> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    HEARD.lock().unwrap_or_else(|p| p.into_inner()).push(tx);
-    rx
+static HEARD: std::sync::Mutex<Vec<Hears>> = std::sync::Mutex::new(Vec::new());
+
+/// Everything orders tell from now on goes to `hears`, before the hands do
+/// anything else: it may not take long.
+pub fn on_events(hears: impl Fn(&Event) + Send + Sync + 'static) {
+    HEARD.lock().unwrap_or_else(|p| p.into_inner()).push(Box::new(hears));
 }
 
-fn tell(session: &str, what: &str, over: bool) {
-    HEARD.lock().unwrap_or_else(|p| p.into_inner()).retain(|tx| tx.send(Event { session: session.into(), at: Instant::now(), what: what.into(), over }).is_ok());
+fn tell(p: &Playing, what: &str, over: bool) {
+    let event = Event { session: p.session.clone(), program: p.window.program.clone(), order: cap(&p.what, 80), what: what.into(), over };
+    HEARD.lock().unwrap_or_else(|p| p.into_inner()).iter().for_each(|hears| hears(&event));
 }
 
 /// What each session hears while it listens, and on which side the last of it
@@ -139,6 +151,13 @@ pub(super) struct Playing {
     /// What begins the game, and when it did.
     start: Option<Do>,
     started: Option<Instant>,
+    /// What began it last, and whether it may begin the next round with that
+    /// by itself: the model said so in the order.
+    begins: Option<Do>,
+    again: bool,
+    /// How long each round went on, and the last moments of the newest.
+    lasted: Vec<f64>,
+    fell: Option<Picture>,
     /// The last pictures, for what moves that has no name.
     ring: Vec<(f64, Picture)>,
     /// What came of the order this one took over from, and how long the hands
@@ -161,8 +180,10 @@ pub(super) struct Playing {
     due: Vec<(Instant, Step)>,
     held: Vec<(String, Instant)>,
     rounds: Instant,
-    /// When the window's controls were last looked over.
-    fenced: Instant,
+    /// When the window's controls were last looked over, how long that took,
+    /// and which of them had the keyboard then.
+    fenced: Option<(Instant, Duration)>,
+    keyed: Option<String>,
     covered: bool,
     known: HashSet<u64>,
     /// Since when acts have shown no effect.
@@ -172,9 +193,26 @@ pub(super) struct Playing {
     sudden: bool,
     tally: BTreeMap<String, (u32, f64)>,
     frames: u32,
+    /// When the picture last changed, and how long and how often it took from
+    /// one change to the next while something went on.
+    changed: Option<Instant>,
+    pace: (f64, u32),
     eye: Laps,
     mind: Laps,
     hand: Laps,
+    /// From when a picture was drawn until it was read, and from the decision
+    /// until its act was sent.
+    way: Laps,
+    sent: Laps,
+    /// Whether it is told when a picture was drawn. Else it counts from when it
+    /// was asked for, and what is new may be older by the time since the look
+    /// before: when that was, and how long.
+    told: bool,
+    asked: Option<Instant>,
+    older: Laps,
+    /// The acts since the last answer: when, and how long after the picture was
+    /// drawn it was read, decided on, and the act sent.
+    acts: VecDeque<(f64, [f64; 3])>,
     /// Looking once more before a click: at the controls, and at the picture.
     fence: Laps,
     aim: Laps,
@@ -222,11 +260,12 @@ impl Playing {
         if all.is_empty() { "nothing".into() } else { all.join(", ") }
     }
 
-    /// The pictures of the last moments as one sheet, each with its time.
-    fn sheet(&self, most: usize) -> Option<Picture> {
-        let n = self.film.len();
+    /// The pictures of the last moments until then as one sheet, each with its
+    /// time.
+    fn sheet(&self, most: usize, until: f64) -> Option<Picture> {
+        let n = self.film.iter().filter(|f| f.0 <= until).count();
         // Up to the end, as close together as they are.
-        let frames: Vec<(f64, image::RgbImage)> = self.film.iter().skip(n.saturating_sub(most)).filter_map(|(t, p)| Some((*t, image::RgbImage::from_raw(p.w, p.h, p.rgb.clone())?))).collect();
+        let frames: Vec<(f64, image::RgbImage)> = self.film.iter().take(n).skip(n.saturating_sub(most)).filter_map(|(t, p)| Some((*t, image::RgbImage::from_raw(p.w, p.h, p.rgb.clone())?))).collect();
         Picture::read(&meccha_watch::film(frames).ok()?).ok()
     }
 }
@@ -245,22 +284,6 @@ fn thumb(p: &Picture, k: usize) -> Picture {
         }
     }
     Picture { w: w as u32, h: h as u32, rgb }
-}
-
-/// Exactly this size, without smoothing: quick.
-fn sized(p: Picture, w: u32, h: u32) -> Picture {
-    if (p.w, p.h) == (w, h) || p.w == 0 || p.h == 0 {
-        return p;
-    }
-    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
-    let across: Vec<usize> = (0..w as usize).map(|x| x * p.w as usize / w as usize * 3).collect();
-    for y in 0..h as usize {
-        let row = y * p.h as usize / h as usize * p.w as usize * 3;
-        for x in &across {
-            rgb.extend_from_slice(&p.rgb[row + x..row + x + 3]);
-        }
-    }
-    Picture { w, h, rgb }
 }
 
 /// Controls that send, buy, delete, confirm or are written in: each of them is
@@ -313,6 +336,11 @@ fn in_the_way(order: &Order, nodes: &[Node], start: Option<&Do>) -> Option<Strin
     Some(format!("the keys would go to {}: click into the game first. An order is only for what moves, not for writing or pressing controls", called(n)))
 }
 
+/// The control that has the keyboard, the innermost of them.
+fn holder(nodes: &[Node]) -> Option<String> {
+    nodes.iter().rev().find(|n| n.focused && n.role != "window").map(|n| n.id.clone())
+}
+
 impl Hands {
     /// `play`: give an order, look at the one that runs, change or end it.
     pub(super) fn play(&mut self, run: &mut Run, step: &Value) -> Reply {
@@ -331,11 +359,14 @@ impl Hands {
         } else if let Some(p) = self.playing.as_mut() {
             p.looked = Instant::now();
             failed = get(step, &["state"]).and_then(|s| p.order.set(s).err());
+            if failed.is_none() && get(step, &["start"]).is_some() {
+                failed = self.next_round(run, step).err();
+            }
         }
         if let Some(e) = failed {
             // One that ran before goes on or has ended: that is told too.
             let rest = if own { self.report(run, false).0 } else { String::new() };
-            return Reply { text: format!("{}\n{rest}{how}", sentence(&e)), error: true, quotes: true, shown: Shown { what, ..Shown::default() } };
+            return Reply { text: format!("{}\n{rest}{how}", sentence(&e)), error: true, quotes: true, shown: Shown { what, ..Shown::default() }, ..Reply::default() };
         }
         // The hands go on while the model waits for the answer, and after it.
         let away = self.playing.as_ref().map_or(0.0, |p| p.away.as_secs_f64());
@@ -356,10 +387,51 @@ impl Hands {
         if let Some(p) = &mut self.playing {
             p.looked = Instant::now();
         }
-        let text = and(text, &self.told(&session));
+        // What happened elsewhere; the order itself tells of its window.
+        let within = self.playing.as_ref().map(|p| (p.window.id, p.began));
+        let (before, now) = self.heard(run, within);
+        let text = and(text, &format!("{before}{now}"));
         let shown = Shown { what, picture, app: run.program.clone(), window: run.window, ..Shown::default() };
         run.watch.shown(&shown);
-        Reply { text, error: false, shown, quotes: true }
+        Reply { text, error: false, shown, quotes: true, ..Reply::default() }
+    }
+
+    /// Begin the next round with the order that runs.
+    fn next_round(&mut self, run: &mut Run, step: &Value) -> Result<()> {
+        let start = start_of(step)?;
+        let Some(window) = self.playing.as_ref().filter(|p| p.over.is_none()).map(|p| p.window.clone()) else { return Err("the order has ended: give it again as a whole, with start".into()) };
+        if let Some(why) = guard::persons(&window) {
+            return Err(why);
+        }
+        self.foreseen(run, &window, step)?;
+        may(run, if window.shell { DESKTOP } else { &window.program }, step, false)?;
+        if let Some(p) = self.playing.as_mut() {
+            (p.start, p.begins) = (start.clone(), start);
+        }
+        Ok(())
+    }
+
+    /// All that moved stands still: a round is over, perhaps. The model hears
+    /// of it at once, or has said beforehand that the next may begin.
+    fn stands_still(&self, p: &mut Playing, from: f64, since: f64) {
+        let went = since - from;
+        p.lasted.push(went);
+        p.fell = p.sheet(9, since + FILM);
+        p.order.anew();
+        match &p.begins {
+            Some(start) if p.again => {
+                p.start = Some(start.clone());
+                p.log.push(format!("{since:.2} s  all stood still after {went:.1} s, and it began again"));
+            }
+            begins => {
+                let how = match begins {
+                    Some(Do::Press(key, _)) => format!(r#" {{"action":"play","start":"{key}"}} begins the next with the same order"#),
+                    Some(Do::Click(x, y)) => format!(r#" {{"action":"play","start":[{x:.0},{y:.0}]}} begins the next with the same order"#),
+                    _ => " If something begins the next, give it as start".into(),
+                };
+                p.order.says(format!("all that moved stands still since {since:.1} s, after it went on for {went:.1} s: a round is over, perhaps.{how}"));
+            }
+        }
     }
 
     /// Take an order: everything it may do is settled before it begins.
@@ -422,8 +494,11 @@ impl Hands {
         let there = region_of(&order, area, inner);
         // An order that may do no more than the one before has been looked at.
         let known = self.playing.as_ref().filter(|_| running).is_some_and(|p| start.is_none() && !order.clicks() && order.keys().iter().all(|k| p.order.keys().contains(k)));
+        let (mut fenced, mut keyed) = (None, None);
         if !known {
+            let looks = Instant::now();
             let nodes = self.desk.tree(window.id, MOST).map(|t| t.nodes).unwrap_or_default();
+            (fenced, keyed) = (Some((Instant::now(), looks.elapsed())), holder(&nodes));
             if let Some(why) = in_the_way(&order, &nodes, start.as_ref()) {
                 return Err(why);
             }
@@ -479,6 +554,10 @@ impl Hands {
             area,
             inner,
             around,
+            begins: start.clone(),
+            again: yes(step, "again"),
+            lasted: Vec::new(),
+            fell: None,
             start,
             started: None,
             ring: Vec::new(),
@@ -497,16 +576,25 @@ impl Hands {
             due: Vec::new(),
             held: Vec::new(),
             rounds: now,
-            fenced: now,
+            fenced,
+            keyed,
             known: all.iter().filter(|w| w.pid == window.pid).map(|w| w.id).collect(),
             vain: None,
             stir: 0.05,
             sudden: yes(step, "sudden"),
             tally: BTreeMap::new(),
             frames: 0,
+            changed: None,
+            pace: (0.0, 0),
             eye: Laps::default(),
             mind: Laps::default(),
             hand: Laps::default(),
+            way: Laps::default(),
+            sent: Laps::default(),
+            told: false,
+            asked: None,
+            older: Laps::default(),
+            acts: VecDeque::new(),
             fence: Laps::default(),
             aim: Laps::default(),
             back: 0,
@@ -528,6 +616,7 @@ impl Hands {
             }
             old => {
                 self.playing = old;
+                self.gives_way(&new.session);
                 self.over(false, "another order was given");
             }
         }
@@ -560,7 +649,11 @@ impl Hands {
         }
         (new.began, new.frames, new.stir, new.started) = (old.began, old.frames, old.stir, old.started);
         (new.eye, new.mind, new.hand, new.fence, new.aim) = (old.eye, old.mind, old.hand, old.fence, old.aim);
+        (new.way, new.sent, new.told, new.asked, new.older, new.acts) = (old.way, old.sent, old.told, old.asked, old.older, old.acts);
         new.back = old.back;
+        (new.lasted, new.fell) = (old.lasted, old.fell);
+        (new.changed, new.pace) = (old.changed, old.pace);
+        new.begins = new.begins.take().or(old.begins);
         if same {
             (new.film, new.last, new.ring) = (old.film, old.last, old.ring);
         }
@@ -585,7 +678,6 @@ impl Hands {
             }
             p.over = Some((meant, why.to_string()));
             p.ended = Some(Instant::now());
-            tell(&p.session, why, true);
         }
         self.playing = Some(p);
     }
@@ -651,6 +743,7 @@ impl Hands {
 
     fn hand_out(&mut self, p: &mut Playing, steps: &[Step]) -> Result<()> {
         if p.shared {
+            self.unmixed(steps)?;
             self.ours = Some(Instant::now());
             let done = self.desk.input(steps);
             self.ours = Some(Instant::now());
@@ -688,17 +781,9 @@ impl Hands {
                 return Ok(());
             }
         }
-        // A control may have the keyboard now.
-        let presses = match &what {
-            Do::Hold(key) | Do::Press(key, _) => matches!(key.as_str(), "enter" | "space" | "delete"),
-            _ => false,
-        };
-        if presses && p.fenced.elapsed() > FENCE {
-            let nodes = self.desk.tree(p.window.id, MOST)?.nodes;
-            if let Some(why) = in_the_way(&p.order, &nodes, None) {
-                return Err(why);
-            }
-            p.fenced = Instant::now();
+        if let Do::Hold(key) | Do::Press(key, _) = &what {
+            let presses = matches!(key.as_str(), "enter" | "space" | "delete");
+            self.still_free(p, &what, presses)?;
         }
         let now = Instant::now();
         // A press that is still down ends before the next of the same.
@@ -750,6 +835,39 @@ impl Hands {
         Ok(())
     }
 
+    /// Before a key goes down: a control may have the keyboard now, and would
+    /// be pressed or written in. While the one that had it has it still,
+    /// asking that one will do; where none is known to have it, all are
+    /// looked at.
+    fn still_free(&mut self, p: &mut Playing, what: &Do, presses: bool) -> Result<()> {
+        let began = Instant::now();
+        let still = match &p.keyed {
+            Some(id) => self.desk.node(id).ok().flatten().is_some_and(|n| n.focused),
+            None => false,
+        };
+        let known = match (presses, p.fenced) {
+            (_, None) => false,
+            // What presses may not be taken back.
+            (true, Some((at, _))) => still && at.elapsed() <= FENCE,
+            // Where a look takes long, the game would stand still for it.
+            (false, Some((at, took))) => still || p.keyed.is_none() && at.elapsed() <= FENCE.max(took * 10),
+        };
+        if !known {
+            let nodes = match self.desk.tree(p.window.id, MOST) {
+                Ok(t) => t.nodes,
+                Err(e) if presses => return Err(e),
+                Err(_) => Vec::new(),
+            };
+            if let Some(why) = in_the_way(&p.order, &nodes, Some(what)) {
+                return Err(why);
+            }
+            p.keyed = holder(&nodes);
+            p.fenced = Some((Instant::now(), began.elapsed()));
+        }
+        p.fence.add(began.elapsed().as_secs_f64() * 1_000.0);
+        Ok(())
+    }
+
     /// Whether what a click goes to is there still; it goes along with that.
     fn still_aims(&mut self, p: &mut Playing, what: &mut Do) -> Result<bool> {
         let Do::Click(x, y) = *what else { return Ok(true) };
@@ -777,13 +895,13 @@ impl Hands {
         let (x, y) = (place.x - p.inner.x, place.y - p.inner.y);
         if p.covered {
             if let Some(all) = self.desk.portrait(p.window.id)?.filter(|s| !s.plain()) {
-                return Ok(sized(all, w as u32, h as u32).cut(Rect::new(x, y, place.w, place.h)));
+                return Ok(all.sized(w as u32, h as u32).cut(Rect::new(x, y, place.w, place.h)));
             }
         }
         let on = |v: i32, long: i32, size: i32| (v as f64 * long as f64 / size as f64).round() as i32;
         let (l, t) = (on(x, p.area.w, w), on(y, p.area.h, h));
         let area = Rect::new(p.area.x + l, p.area.y + t, on(x + place.w, p.area.w, w) - l, on(y + place.h, p.area.h, h) - t);
-        Ok(sized(self.desk.capture(area)?, place.w as u32, place.h as u32))
+        Ok(self.desk.capture(area)?.sized(place.w as u32, place.h as u32))
     }
 
     fn pointed(&mut self, p: &Playing, x: i32, y: i32) {
@@ -804,16 +922,20 @@ impl Hands {
         }
         let came = self.beat_of(&mut p);
         self.playing = Some(p);
-        match came {
-            Ok(Ok(nap)) => nap,
-            Ok(Err((meant, why))) => {
-                self.over(meant, &why);
-                ROUNDS
-            }
-            Err(e) => {
-                self.over(false, &e);
-                ROUNDS
-            }
+        let (meant, why) = match came {
+            Ok(Ok(nap)) => return nap,
+            Ok(Err(over)) => over,
+            Err(e) => (false, e),
+        };
+        self.ends(meant, &why);
+        ROUNDS
+    }
+
+    /// [`Hands::over`] by no word of the model's: it does not know yet.
+    pub(super) fn ends(&mut self, meant: bool, why: &str) {
+        self.over(meant, why);
+        if let Some(p) = &self.playing {
+            tell(p, why, true);
         }
     }
 
@@ -832,7 +954,11 @@ impl Hands {
             Some(s) => s,
             None => self.desk.capture(p.area)?,
         };
-        let shot = sized(shot, p.inner.w as u32, p.inner.h as u32);
+        let drawn = self.desk.taken().filter(|_| !p.covered);
+        p.told = drawn.is_some();
+        let drawn = drawn.unwrap_or(began).min(Instant::now());
+        let before = p.asked.replace(began);
+        let shot = shot.sized(p.inner.w as u32, p.inner.h as u32);
         let heard = sounds(&p.session);
         let rings = heard.as_ref().is_some_and(|h| !h.is_empty());
         let eye = began.elapsed().as_secs_f64() * 1_000.0;
@@ -851,6 +977,9 @@ impl Hands {
         } else {
             p.vain = None;
             p.frames += 1;
+            if let Some(took) = p.changed.replace(Instant::now()).map(|c| c.elapsed().as_secs_f64()).filter(|s| *s < PAUSE) {
+                p.pace = (p.pace.0 + took, p.pace.1 + 1);
+            }
             // All at once another picture: a dialog, a menu, the next level.
             if let Some(was) = &p.last {
                 let (a, b) = (was.coarse(), shot.coarse());
@@ -868,7 +997,7 @@ impl Hands {
         }
         p.last = Some(shot.clone());
         p.ran = Some(Instant::now());
-        let t = p.time();
+        let (t, read) = (p.time(), Instant::now());
         p.order.hears(heard);
         let seen = p.placed(&shot);
         if p.ring.last().is_none_or(|r| t - r.0 >= APART) {
@@ -877,7 +1006,8 @@ impl Hands {
             }
             p.ring.push((t, shot));
         }
-        let Came { wants, end, saw, thought } = p.order.step(seen, t);
+        let Came { wants, end, saw, thought } = p.order.look(seen, drawn.saturating_duration_since(p.began).as_secs_f64().min(t), t);
+        let decided = Instant::now();
         // It has seen how things stand: now the game may begin.
         if let Some(start) = p.start.take().filter(|_| end.is_none()) {
             self.does(p, start)?;
@@ -891,11 +1021,24 @@ impl Hands {
         for w in wants {
             self.does(p, w)?;
         }
+        let after = |at: Instant| at.saturating_duration_since(drawn).as_secs_f64() * 1_000.0;
+        if acts {
+            let all = [after(read), after(decided), after(Instant::now())];
+            p.sent.add(all[2] - all[1]);
+            if p.acts.len() >= 8 {
+                p.acts.pop_front();
+            }
+            p.acts.push_back((t, all));
+        }
         if !same {
+            p.way.add(after(read));
+            if let Some(before) = before.filter(|_| !p.told) {
+                p.older.add(began.saturating_duration_since(before).as_secs_f64() * 1_000.0);
+            }
             p.eye.add(eye);
             p.mind.add(saw + thought);
             if acts {
-                p.hand.add(began.elapsed().as_secs_f64() * 1_000.0);
+                p.hand.add(drawn.elapsed().as_secs_f64() * 1_000.0);
             }
         }
         for line in p.order.log() {
@@ -907,8 +1050,12 @@ impl Hands {
         if let Some((meant, why)) = end {
             return Ok(Err((meant, if why.is_empty() { if meant { "it is done".into() } else { "it stopped itself".into() } } else { why })));
         }
-        if p.order.has_news() && !std::mem::replace(&mut p.rang, true) {
-            tell(&p.session, "the order tells something", false);
+        if let Some((from, since)) = p.order.rests() {
+            self.stands_still(p, from, since);
+        }
+        if let Some(line) = p.order.newest().filter(|_| !p.rang) {
+            p.rang = true;
+            tell(p, &line, false);
         }
         Ok(Ok(Duration::from_millis(1)))
     }
@@ -955,13 +1102,27 @@ impl Hands {
             out.push_str(&format!("At {t:.2} s it tells: {line}\n"));
         }
         out.push_str(&format!("Seen: {}.\nDone: {}{}.\n", p.order.seen(), p.done(), if p.shared { ", with the person's mouse and keyboard" } else { "" }));
-        if p.frames > 0 {
-            out.push_str(&format!("Speed: {:.0} new pictures a second; from a picture to the act {}, of it taking the picture {}, looking and deciding {}.\n", p.frames as f64 / time.max(0.05), p.hand.said(), p.eye.said(), p.mind.said()));
+        if !p.lasted.is_empty() {
+            let last: Vec<String> = p.lasted.iter().rev().take(8).rev().map(|s| format!("{s:.1}")).collect();
+            out.push_str(&format!("Rounds that are over: {}; the last went on for {} s.\n", p.lasted.len(), last.join(", ")));
+        }
+        if p.pace.1 > 0 {
+            out.push_str(&format!("Speed: while something went on the picture changed {:.0} times a second; from a change to the act {}, of it taking the picture {}, looking and deciding {}, sending {}.\n", p.pace.1 as f64 / p.pace.0.max(0.001), p.hand.said(), p.eye.said(), p.mind.said(), p.sent.said()));
+            let way = p.way.said();
+            out.push_str(&if p.told {
+                format!("A picture was read {way} after it was drawn, as the browser tells.\n")
+            } else {
+                format!("A picture was read {way} after it was asked for: when it was drawn is not told here. What was new in it may have been there {} longer.\n", p.older.said())
+            });
+        }
+        if !p.acts.is_empty() {
+            let all: Vec<String> = p.acts.drain(..).map(|(t, [read, decided, sent])| format!("at {t:.2} s read {read:.0}, decided {decided:.0}, sent {sent:.0}")).collect();
+            out.push_str(&format!("The last acts, in ms after their picture was {}: {}.\n", if p.told { "drawn" } else { "asked for" }, all.join("; ")));
         }
         if p.aim.0.len() + p.fence.0.len() > 0 {
             let back = std::mem::take(&mut p.back);
             let back = if back > 0 { format!(" {back} clicks were not made, as something else lay there.") } else { String::new() };
-            out.push_str(&format!("Before each click it looks once more: at the controls {}, at the picture {}.{back}\n", p.fence.said(), p.aim.said()));
+            out.push_str(&format!("Before each click or key it looks once more: at the controls {}, at the picture {}.{back}\n", p.fence.said(), p.aim.said()));
         }
         let log = std::mem::take(&mut p.log);
         if !log.is_empty() {
@@ -976,10 +1137,13 @@ impl Hands {
         let mut picture = None;
         if look && run.ask.sees {
             if p.over.is_some() {
-                picture = p.sheet(9);
+                picture = p.sheet(9, f64::MAX);
                 if picture.is_some() {
                     out.push_str("The sheet shows its last moments with the times below; what it took for its things is framed. screenshot shows how it is now.\n");
                 }
+            } else if let Some(fell) = p.fell.take() {
+                out.push_str("The sheet shows the last moments of the round that is over, with the times below; what it took for its things is framed. screenshot shows how it is now.\n");
+                picture = Some(fell);
             } else if let Some(now) = p.last.clone() {
                 let seen = p.placed(&now);
                 let now = match &p.around {
@@ -1016,20 +1180,30 @@ impl Hands {
 
     /// What moves, out of a few pictures taken within some moments, the first
     /// of them already. Gives the newest with it; `fit` makes them as the model
-    /// sees them.
-    pub(super) fn motion(&mut self, run: &Run, (began, first): (Instant, Picture), fit: impl Fn(Picture) -> Picture, next: &mut dyn FnMut(&mut Self) -> Result<Picture>) -> Result<(Picture, Moves)> {
+    /// sees them. `then`: the second one, where it was taken already. `once`:
+    /// what was seen to change may be over with that.
+    pub(super) fn motion(&mut self, run: &Run, (began, first): (Instant, Picture), then: Option<(Instant, Picture)>, once: bool, fit: impl Fn(Picture) -> Picture, next: &mut dyn FnMut(&mut Self) -> Result<Picture>) -> Result<(Picture, Moves)> {
         let mut last = first.clone();
         let mut all = vec![(0.0, fit(first))];
-        let mut fresh = 1;
+        let (mut fresh, mut changed) = (1, began);
+        if let Some((at, p)) = then {
+            all.push(((at - began).as_secs_f64(), fit(p.clone())));
+            (last, fresh, changed) = (p, 2, at);
+        }
         while began.elapsed() < SPAN || fresh < 3 && began.elapsed() < MOST_SPAN {
             if run.ask.stop.load(Ordering::Relaxed) {
                 return Err(STOPPED.into());
             }
             std::thread::sleep(Duration::from_millis(30));
             self.desk.next(Duration::from_millis(8));
-            let t = began.elapsed().as_secs_f64();
+            let at = Instant::now();
+            let t = (at - began).as_secs_f64();
             let now = next(self)?;
-            fresh += (now != last) as u32;
+            if now != last {
+                (fresh, changed) = (fresh + 1, at);
+            } else if once && fresh == 2 && at - changed >= ONCE {
+                return Ok((last, Moves::default()));
+            }
             last = now;
             all.push((t, fit(last.clone())));
         }
@@ -1042,6 +1216,10 @@ impl Hands {
     /// pictures and in words.
     pub(super) fn film(&mut self, run: &mut Run, step: &Value) -> Result<(String, Option<Picture>)> {
         let session = run.ask.session.clone();
+        if let Some(back) = num(step, "since") {
+            let window = get(step, &["window"]).map(|w| self.named(&session, w)).transpose()?;
+            return self.past(run, back, window, num(step, "from").unwrap_or(0.0).max(0.0) as usize);
+        }
         let window = match get(step, &["window"]) {
             Some(w) => self.named(&session, w)?,
             None => self.current(&session)?,
@@ -1076,7 +1254,7 @@ impl Hands {
             let all = self.desk.windows()?;
             let Some(w) = all.iter().find(|w| w.id == window.id) else { break };
             let (now, _) = self.window_picture(w, &all)?;
-            let now = sized(now, size.0, size.1).cut(region);
+            let now = now.sized(size.0, size.1).cut(region);
             let t = began.elapsed().as_secs_f64();
             looks += 1;
             let parts = now.changes(&last);
@@ -1099,8 +1277,12 @@ impl Hands {
         if spans.is_empty() {
             out.push_str("Nothing moved.\n");
         }
-        for (a, b, r) in spans.iter().take(12) {
+        let from = num(step, "from").unwrap_or(0.0).max(0.0) as usize;
+        for (a, b, r) in spans.iter().skip(from).take(40) {
             out.push_str(&format!("{a:.2} to {b:.2} s: changes in [{},{},{},{}]\n", r.x + region.x, r.y + region.y, r.w, r.h));
+        }
+        if spans.len() > from + 40 {
+            out.push_str(&format!("… {} more: watch fewer seconds, or a part of the window (region)\n", spans.len() - from - 40));
         }
         // As many as can be read, spread over all that moved.
         let most = 16.min(film.len());
@@ -1113,12 +1295,12 @@ impl Hands {
     }
 
     /// Whether an order runs.
-    pub(super) fn playing_on(&self) -> bool {
+    pub fn playing_on(&self) -> bool {
         self.playing.as_ref().is_some_and(|p| p.over.is_none())
     }
 
     /// That an order ended and why, once, for whatever is asked next.
-    pub(super) fn ended(&mut self, session: &str) -> Option<String> {
+    pub fn ended(&mut self, session: &str) -> Option<String> {
         let p = self.playing.as_mut().filter(|p| p.session == session)?;
         let (_, why) = p.over.as_ref()?;
         if std::mem::replace(&mut p.noted, true) {
@@ -1127,10 +1309,23 @@ impl Hands {
         Some(format!("Your order \"{}\" has ended: {why}. {{\"action\":\"play\"}} tells what it did.\n", cap(&p.what, 80)))
     }
 
+    /// How many pictures this session was given: the number of the last.
+    pub fn pictures(&mut self, session: &str) -> u32 {
+        self.session(session).count
+    }
+
     /// Let go of everything, whatever was going on.
     pub fn drop_all(&mut self) {
         self.over(false, "Meccha ended or something went wrong inside");
         self.desk.release();
+    }
+
+    /// The hands go to the agent of this session. Whoever had them hears of
+    /// it now: it did not end its order, and would think that it runs.
+    pub fn gives_way(&mut self, to: &str) {
+        if self.playing_on() && self.playing.as_ref().is_some_and(|p| p.session != to) {
+            self.ends(false, "another agent gave an order of its own, and only one runs at a time");
+        }
     }
 
     /// The agent of this session no longer follows its order.

@@ -3,6 +3,7 @@
 //! `crate::research` and are tested there without a network.
 
 use super::{ToolContext, ToolOutcome};
+use crate::live::web::{self as shown_live, Web};
 use crate::research::backends::{self, BackendKind, Method, Outcome};
 use crate::research::chain::{self, Pace, Report};
 use crate::research::cache::{self, PageDecision, PageEntry, SearchEntry};
@@ -559,7 +560,11 @@ fn string_list(input: &Value, key: &str) -> Vec<String> {
 
 pub fn web_search<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(async move {
-        let (found, engines) = bounded_search(ctx, input).await;
+        let web = Web::search(ctx, input["query"].as_str().unwrap_or("").trim());
+        let (found, engines) = shown_live::watched(web.clone(), bounded_search(ctx, input)).await;
+        if let Some(web) = web {
+            web.over(&found);
+        }
         if input.get("pictures").and_then(Value::as_bool) != Some(true) || (found.is_error && engines) {
             return found;
         }
@@ -589,7 +594,7 @@ impl<T> Drop for Ends<T> {
 async fn bounded_search(ctx: &ToolContext, input: &Value) -> (ToolOutcome, bool) {
     let so_far = SoFar::default();
     let (own, asked, found) = (ctx.clone(), input.clone(), so_far.clone());
-    let mut task = Ends(tokio::spawn(async move { web_search_unboxed(&own, &asked, &found).await }));
+    let mut task = Ends(tokio::spawn(shown_live::watched(shown_live::now(), async move { web_search_unboxed(&own, &asked, &found).await })));
     match tokio::time::timeout(WHOLE_SEARCH, &mut task.0).await {
         Ok(Ok(answer)) => answer,
         ended => {
@@ -664,6 +669,7 @@ async fn web_search_unboxed(ctx: &ToolContext, input: &Value, so_far: &SoFar) ->
             entry.fetched_at.chars().take(16).collect::<String>().replace('T', " ")
         );
         let shown: Vec<Ranked> = results.iter().take(SEARCH_LIMIT).cloned().collect();
+        shown_live::answered(&shown);
         citations::record_seen(&ctx.session_id, shown.iter().map(|r| r.url.as_str()));
         let output = format_search_output(
             query,
@@ -729,6 +735,7 @@ async fn web_search_unboxed(ctx: &ToolContext, input: &Value, so_far: &SoFar) ->
         sources.push_str(&grouped(&chain.problems));
     }
     let shown: Vec<Ranked> = results.iter().take(SEARCH_LIMIT).cloned().collect();
+    shown_live::answered(&shown);
     citations::record_seen(&ctx.session_id, shown.iter().map(|r| r.url.as_str()));
     let mut output = format_search_output(query, &shown, &sources, registry_block.as_deref(), None, results.len().saturating_sub(SEARCH_LIMIT));
     let off_topic = chain.good == 0 && !results.is_empty();
@@ -1056,14 +1063,22 @@ async fn fetch_page(
 /// (or the start of the page). Always ends with a footer saying what was
 /// shown and how to get more.
 pub fn present_page(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>) -> String {
+    page_shown(text, prompt, offset, limit, usize::MAX, &mut Vec::new())
+}
+
+/// The same within `room` chars, as more would be cut out of the middle for a
+/// small context window, and in `given` which parts of the page these are, in
+/// chars.
+fn page_shown(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>, room: usize, given: &mut Vec<(usize, usize)>) -> String {
     let total = text.chars().count();
     let total_label = research::group_digits(total);
     let headings = chunks::headings_from_markdown(text);
     if offset.is_some() || limit.is_some() {
         let start = offset.unwrap_or(0).min(total);
-        let len = limit.unwrap_or(READ_WINDOW).clamp(200, MAX_READ);
+        let len = limit.unwrap_or(READ_WINDOW).clamp(200, MAX_READ).min(room);
         let end = (start + len).min(total);
         let body = chunks::slice_chars(text, start, end - start);
+        given.push((start, end));
         let footer = if end >= total {
             format!("[Showed chars {}–{} of {total_label}: the end of the page.]", research::group_digits(start), research::group_digits(end))
         } else {
@@ -1075,18 +1090,23 @@ pub fn present_page(text: &str, prompt: &str, offset: Option<usize>, limit: Opti
         };
         return format!("{body}\n\n{footer}");
     }
-    if total <= WHOLE_PAGE {
+    if total <= WHOLE_PAGE.min(room) {
+        given.push((0, total));
         return text.to_string();
     }
-    let outline = chunks::outline(&headings, 40);
+    // Of little room the outline takes little.
+    let outline = chunks::outline(&headings, (room / 200).clamp(5, 40));
     let outline_block = if outline.is_empty() { String::new() } else { format!("Outline (offsets are char positions):\n{outline}\n") };
     if !prompt.trim().is_empty() {
         let all = chunks::chunk_text(text, &headings, CHUNK_TARGET);
-        let best = chunks::best_chunks(&all, prompt, CHUNK_BUDGET);
+        // Beside the outline, the footer and the line above each section.
+        let left = room.saturating_sub(outline_block.chars().count() + 600);
+        let best = chunks::best_chunks(&all, prompt, CHUNK_BUDGET.min(left / 5 * 4));
         if !best.is_empty() {
             let shown: usize = best.iter().map(|c| c.end - c.start).sum();
             let mut out = outline_block;
             out.push_str(&format!("Sections that best match the prompt ({} of {}):\n\n", best.len(), all.len()));
+            given.extend(best.iter().map(|c| (c.start, c.end)));
             for c in &best {
                 let under = c.heading.as_deref().map(|h| format!(" · under \"{h}\"")).unwrap_or_default();
                 out.push_str(&format!("[chars {}–{}{under}]\n{}\n\n", c.start, c.end, c.text.trim()));
@@ -1100,12 +1120,14 @@ pub fn present_page(text: &str, prompt: &str, offset: Option<usize>, limit: Opti
             return out;
         }
     }
-    let body = chunks::slice_chars(text, 0, READ_WINDOW);
+    let window = READ_WINDOW.min(room.saturating_sub(outline_block.chars().count() + 200).max(500)).min(total);
+    given.push((0, window));
+    let body = chunks::slice_chars(text, 0, window);
     let mut out = outline_block;
     out.push_str(&body);
     out.push_str(&format!(
-        "\n\n[Showed chars 0–{} of {total_label}. Continue with offset={READ_WINDOW}, or give a prompt to get the sections that best match it.]",
-        research::group_digits(READ_WINDOW)
+        "\n\n[Showed chars 0–{} of {total_label}. Continue with offset={window}, or give a prompt to get the sections that best match it.]",
+        research::group_digits(window)
     ));
     out
 }
@@ -1192,12 +1214,12 @@ fn listings_elsewhere(text: &str, shown: &[chunks::Chunk]) -> String {
 }
 
 /// A program is read from its start on, in long pieces that end with a line.
-fn present_program(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>) -> String {
+fn present_program(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>, room: usize, given: &mut Vec<(usize, usize)>) -> String {
     let total = text.chars().count();
     let start = offset.unwrap_or(0).min(total);
     // A rest that is short is not worth another read.
     let piece = if total - start <= MAX_READ * 3 / 2 { MAX_READ * 3 / 2 } else { MAX_READ };
-    let mut body = chunks::slice_chars(text, start, limit.map_or(piece, |l| l.clamp(200, MAX_READ)));
+    let mut body = chunks::slice_chars(text, start, limit.map_or(piece, |l| l.clamp(200, MAX_READ)).min(room));
     let mut end = start + body.chars().count();
     if end < total {
         if let Some(line) = body.rfind('\n') {
@@ -1205,6 +1227,7 @@ fn present_program(text: &str, prompt: &str, offset: Option<usize>, limit: Optio
             end = start + body.chars().count();
         }
     }
+    given.push((start, end));
     if start == 0 && end >= total {
         return body;
     }
@@ -1251,7 +1274,11 @@ async fn llms_note(client: &reqwest::Client, url: &str, prompt: &str) -> Option<
 pub fn web_fetch<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(async move {
         let url = input.get("url").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        let mut found = web_fetch_unboxed(ctx, input).await;
+        let web = Web::page(ctx, url, input["prompt"].as_str().or_else(|| input["query"].as_str()).unwrap_or("").trim());
+        let mut found = shown_live::watched(web.clone(), web_fetch_unboxed(ctx, input)).await;
+        if let Some(web) = web {
+            web.over(&found);
+        }
         let is_picture = found.is_error && found.output.contains(" is image/");
         if !is_picture && input.get("pictures").and_then(Value::as_bool) != Some(true) {
             return found;
@@ -1343,10 +1370,16 @@ async fn web_fetch_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         out.push_str(&format!("Prompt: {}\n", research::shorten(&prompt, 200)));
     }
     out.push('\n');
+    let mut given = Vec::new();
+    // Beside what stands above and below it.
+    let room = super::fs_tools::output_budget(ctx, usize::MAX).saturating_sub(900).max(1_000);
     if is_program(&entry.content_type, &entry.final_url) || offset.is_none() && limit.is_none() && mostly_listings(&text) {
-        out.push_str(&present_program(&text, &prompt, offset, limit));
+        out.push_str(&present_program(&text, &prompt, offset, limit, room, &mut given));
     } else {
-        out.push_str(&present_page(&text, &prompt, offset, limit));
+        out.push_str(&page_shown(&text, &prompt, offset, limit, room, &mut given));
+    }
+    if let Some(web) = shown_live::now() {
+        web.read(entry.title.clone(), entry.final_url.clone(), text, given);
     }
     if entry.content_type.contains("html") && offset.is_none() {
         if let Some(note) = llms_note(&client, &entry.final_url, &prompt).await {
@@ -1360,6 +1393,41 @@ async fn web_fetch_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn present_program(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>) -> String {
+        super::present_program(text, prompt, offset, limit, usize::MAX, &mut Vec::new())
+    }
+
+    #[test]
+    fn what_was_given_of_a_page_is_known_by_its_place() {
+        let given = |text: &str, prompt: &str, offset| {
+            let mut given = Vec::new();
+            page_shown(text, prompt, offset, None, usize::MAX, &mut given);
+            given
+        };
+        assert_eq!(given("short page", "", None), [(0, 10)]);
+        let long = format!("{}\n\n# Plums\n\n{}", "Words of prose.\n\n".repeat(1_500), "Plums ripen late.\n\n".repeat(20));
+        assert_eq!(given(&long, "", None), [(0, READ_WINDOW)]);
+        assert_eq!(given(&long, "", Some(200)), [(200, 200 + READ_WINDOW)]);
+        let best = given(&long, "when do plums ripen", None);
+        assert!(best.iter().any(|(start, end)| chunks::slice_chars(&long, *start, end - start).contains("ripen late")), "{best:?}");
+    }
+
+    #[test]
+    fn a_small_window_gets_the_part_that_was_asked_for() {
+        let page: String = (0..60).map(|i| format!("## Pier {i}\n\n{}\n\n", if i == 40 { "The harbor opens at nine on public holidays.".to_string() } else { format!("Boats of pier {i} are painted in spring. ").repeat(6) })).collect();
+        assert!(page.chars().count() < WHOLE_PAGE);
+        for room in [2_700, 5_200, 11_800] {
+            let mut given = Vec::new();
+            let shown = page_shown(&page, "when does the harbor open on public holidays", None, None, room, &mut given);
+            assert!(shown.chars().count() <= room && shown.contains("opens at nine"), "{room}: {} {shown}", shown.chars().count());
+            assert!(given.iter().any(|(start, end)| chunks::slice_chars(&page, *start, end - start).contains("opens at nine")));
+            // Without a question it is the start, and where to go on.
+            let start = page_shown(&page, "", None, None, room, &mut Vec::new());
+            assert!(start.chars().count() <= room && start.contains("Continue with offset="), "{room}: {}", start.chars().count());
+        }
+        assert_eq!(page_shown(&page, "", None, None, 20_000, &mut Vec::new()), page);
+    }
 
     #[test]
     fn a_404_names_the_close_link_a_fetched_page_has() {

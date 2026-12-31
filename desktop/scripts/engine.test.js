@@ -11,14 +11,15 @@ const calls = []; // [name, payload] of everything the bridge was asked
 const saves = [];
 let answer = {};
 let run = 1;
+let takeBack = async ({ ids }) => ({ ok: true, free: ids, taken: [] });
 let stored = null;
 const hear = (name) => (cb) => { listeners[name] = cb; };
-const live = (name) => async (p) => { calls.push([name, p]); return { ok: true, run, full: true, ...answer }; };
+const live = (name) => async (p) => { calls.push([name, p]); if (name === 'liveTakeBack') return takeBack(p); return { ok: true, run, full: true, ...answer }; };
 globalThis.window = {
   addEventListener() {},
   meccha: {
     initial: { platform: 'linux', prefs: {} },
-    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveUnqueue', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, live(name)])),
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveUnqueue', 'liveTakeBack', 'liveInterrupt', 'liveAnswer', 'liveCommand', 'liveSet', 'liveGet', 'liveStopTask', 'liveClose'].map((name) => [name, live(name)])),
     onLiveEvent: hear('event'),
     onLiveStderr: hear('stderr'),
     onLiveClosed: hear('closed'),
@@ -68,7 +69,147 @@ test('the first content of the box is told to a session that runs, the letters a
   assert.strictEqual(asked('liveAhead').length, 0);
   engine.startAhead(true);
   assert.deepStrictEqual(asked('liveAhead').map((p) => [p.chat, p.first]), [[chat.id, true]]);
-  assert.deepStrictEqual(Object.keys(asked('liveAhead')[0]).sort(), ['chat', 'cwd', 'effort', 'first', 'mode', 'model', 'sessionId']);
+  assert.deepStrictEqual(Object.keys(asked('liveAhead')[0]).sort(), ['autonomy', 'chat', 'copy', 'cwd', 'effort', 'first', 'mode', 'model', 'sessionId']);
+});
+
+test('full autonomy: for one chat, told to its session, and shown as that session says', async () => {
+  const { store, engine } = await parts;
+  const autonomy = await import('../renderer/js/autonomy.js');
+  const on = () => autonomy.autonomyHere().on;
+  // Before there is a chat it waits for the one that is begun, and only for that.
+  store.setChatAutonomy(null, 'full');
+  assert.ok(on());
+  const chat = store.createChat();
+  assert.strictEqual(store.chatAutonomy(null), null);
+  await engine.send('go', { chatId: chat.id });
+  assert.strictEqual(asked('liveSend')[0].autonomy, 'full');
+  assert.strictEqual(asked('liveSend')[0].mode, 'acceptEdits', 'the mode is the one that was chosen');
+  assert.strictEqual(store.state.permissionMode, 'bypassPermissions', 'the window shows that nothing asks');
+  event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', autonomy: 'full' });
+  assert.ok(on());
+  // Off, in the middle of the reply.
+  store.setChatAutonomy(chat, null);
+  engine.pushAutonomy();
+  assert.deepStrictEqual(asked('liveSet'), [{ chat: chat.id, autonomy: null }], 'the mode was never another one');
+  assert.strictEqual(store.state.permissionMode, 'acceptEdits');
+  assert.ok(!on());
+  event(chat, { type: 'state', autonomy: 'ask' });
+  // A session may refuse: then it is not on, and is not wished again.
+  store.setChatAutonomy(chat, 'full');
+  engine.pushAutonomy();
+  assert.ok(on());
+  await tick(1600);
+  assert.ok(!on());
+  assert.strictEqual(store.chatAutonomy(chat), null);
+  // On for every chat: those without a choice of their own read it again.
+  calls.length = 0;
+  autonomy.everywhereIs(true);
+  assert.deepStrictEqual(asked('liveSet'), [{ chat: chat.id, autonomy: null }]);
+  assert.deepStrictEqual(autonomy.autonomyHere(), { on: true, chat: false, everywhere: true });
+  event(chat, { type: 'state', autonomy: 'full' }, result({ account: { did: [{ kind: 'sent', what: 'Hello', to: 'Robin' }], left: [] } }));
+  assert.strictEqual(chat.messages.at(-1).account.did[0].what, 'Hello');
+  autonomy.everywhereIs(false);
+  assert.ok(!on());
+  // Whoever chooses a mode that asks is asked; one that only plans holds it back.
+  store.setChatAutonomy(chat, 'full');
+  engine.pushAutonomy();
+  store.setPermissionMode('plan');
+  assert.deepStrictEqual([on(), store.state.permissionMode, asked('liveSet').at(-1).mode], [true, 'plan', 'plan']);
+  store.setPermissionMode('default');
+  engine.pushAutonomy();
+  assert.deepStrictEqual([on(), store.state.permissionMode, store.chatAutonomy(chat)], [false, 'default', 'ask']);
+  assert.strictEqual(asked('liveSet').at(-1).mode, 'default');
+  store.setPermissionMode('acceptEdits');
+  assert.strictEqual(store.createChat().settings, undefined, 'the next chat does not take it over');
+});
+
+test('with full autonomy a mode that asks is sent only when the person picks one', async () => {
+  const { store, engine } = await parts;
+  const autonomy = await import('../renderer/js/autonomy.js');
+  const chat = store.createChat();
+  await engine.send('go', { chatId: chat.id });
+  event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', mode: 'acceptEdits', autonomy: 'ask' });
+  store.setChatAutonomy(chat, 'full');
+  engine.pushAutonomy();
+  event(chat, { type: 'state', mode: 'acceptEdits', autonomy: 'full' });
+  // Another model, and a plan that was agreed to, which leaves the session in a mode that asks.
+  store.setModel({ model: 'other' });
+  store.setPermissionMode('plan');
+  event(chat, { type: 'state', mode: 'plan', autonomy: 'full' }, { type: 'state', mode: 'default', autonomy: 'full' });
+  await tick(1600);
+  assert.deepStrictEqual(asked('liveSet').map((p) => p.mode).filter(Boolean), ['plan']);
+  assert.deepStrictEqual([autonomy.autonomyHere().on, chat.settings.mode, store.state.permissionMode], [true, 'default', 'bypassPermissions']);
+  store.setPermissionMode('acceptEdits');
+  engine.pushAutonomy();
+  assert.deepStrictEqual([autonomy.autonomyHere().on, asked('liveSet').at(-1).mode || asked('liveSet').at(-2).mode], [false, 'acceptEdits']);
+});
+
+test('full autonomy that a session ended itself does not come back, and can be switched on again', async () => {
+  const { store, engine } = await parts;
+  const autonomy = await import('../renderer/js/autonomy.js');
+  const chat = store.createChat();
+  store.setChatAutonomy(chat, 'full');
+  await engine.send('go', { chatId: chat.id });
+  event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', mode: 'acceptEdits', autonomy: 'ask' }, { type: 'state', mode: 'acceptEdits', autonomy: 'full' });
+  assert.strictEqual(store.chatAutonomy(chat), 'full', 'its first line is from before it was told');
+  event(chat, { type: 'state', mode: 'default', autonomy: 'ask' });
+  assert.deepStrictEqual([autonomy.autonomyHere().on, store.chatAutonomy(chat), store.state.permissionMode], [false, 'ask', 'default']);
+  assert.deepStrictEqual(asked('liveSet'), []);
+  store.setChatAutonomy(chat, 'full');
+  engine.pushAutonomy();
+  assert.deepStrictEqual(asked('liveSet'), [{ chat: chat.id, autonomy: 'full' }]);
+});
+
+test('what is settled with full autonomy is told for each open ask', async () => {
+  const { store, engine } = await parts;
+  const { settledWith } = await import('../renderer/js/autonomy.js');
+  const chat = store.createChat();
+  await engine.send('go', { chatId: chat.id });
+  const open = (id, fields) => event(chat, { type: 'ask', id, kind: 'permission', tool: 'Bash', tool_use_id: `t${id}`, title: 'Run a command', input: { command: `npm run ${id}` }, ...fields });
+  event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', mode: 'acceptEdits', autonomy: 'ask' }, use('ta4', 'Bash', { command: 'npm run a4' }));
+  open('a1', { autonomy: 'waits' });
+  open('a2'); // an older program
+  assert.deepStrictEqual(settledWith(), []);
+  open('a3', { kind: 'question', title: '', questions: [{ question: 'Which color?', options: [] }], autonomy: 'decided' });
+  open('a4', { autonomy: 'runs' });
+  open('a5', { autonomy: 'left' });
+  const words = [
+    'The open question goes ahead too: Run a command: npm run a4.',
+    'The open question is not done, one of your rules or a safety check holds it: Run a command: npm run a5.',
+    'Meccha answers its open question itself: Which color?',
+  ];
+  assert.deepStrictEqual(settledWith().map((l) => l.text), words);
+  // Another chat on the screen: only "every chat" reaches this one, and names it.
+  const other = store.createChat();
+  assert.deepStrictEqual([settledWith().length, settledWith({ every: true }).length], [0, 3]);
+  assert.match(settledWith({ every: true })[0].text, /^The open question in “.+” goes ahead too: /);
+  store.setChatAutonomy(chat, 'ask');
+  assert.deepStrictEqual(settledWith({ every: true, chat: other }), [], 'a choice of its own holds');
+  store.setChatAutonomy(chat, null);
+  // A mode changes what becomes of one: it is said again, and is the same ask in the same place.
+  const [first] = chat.asks;
+  chat.unread = false;
+  open('a1', { autonomy: 'runs' });
+  assert.deepStrictEqual([chat.asks[0] === first, chat.asks.length, chat.unread], [true, 5, false]);
+  assert.match(settledWith({ chat })[0].text, /npm run a1\.$/);
+  open('a1', { autonomy: 'waits' });
+  assert.ok(!settledWith({ chat }).some((l) => l.text.includes('a1')));
+  // Closed by it, a yes that was on its way was none.
+  engine.answer(chat.id, 'a4', { choice: 'allow' });
+  open('a4', { autonomy: 'runs' });
+  assert.ok(!settledWith({ chat }).some((l) => l.text.includes('a4')), 'it is answered already, also when it is said again');
+  event(chat, { type: 'ask_closed', id: 'a4', why: 'autonomy' });
+  const tool = chat.messages.flatMap((m) => m.blocks || []).find((b) => b.id === 'ta4');
+  assert.strictEqual(tool.decision, undefined);
+});
+
+test('what was done without asking is listed in words, also a kind nobody named', async () => {
+  const { accountOf } = await import('../renderer/js/chat/account.js');
+  assert.deepStrictEqual(accountOf(undefined), []);
+  assert.deepStrictEqual(accountOf({ did: 'x', left: [null, {}] }), []);
+  const [done, decided, left] = accountOf({ did: [{ kind: 'sent', what: 'Hello', where: 'Mail', to: 'Robin' }, { kind: 'moved', what: 'a.txt' }], decided: [{ question: 'A or B?' }], left: [{ what: 'Sign in', why: 'needs your password' }] });
+  assert.deepStrictEqual(done.rows.map((r) => [r.did, r.what, r.more]), [['Sent', 'Hello', 'to Robin, in Mail'], ['Moved', 'a.txt', '']]);
+  assert.deepStrictEqual([decided.rows[0].what, left.rows[0].more], ['A or B?', 'needs your password']);
 });
 
 test('two chats answer at the same time without mixing', async () => {
@@ -133,6 +274,121 @@ test('a message that waits becomes a turn; one dropped after a stop stays for th
   await engine.sendQueued(chat.id, three);
   assert.strictEqual(asked('liveSend')[4].text, 'three');
   assert.strictEqual(asked('liveUnqueue').length, 0, 'nobody else has it');
+});
+
+test('one waiting message ends the reply and goes first, the others follow in their order', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('one', { chatId: chat.id });
+  await engine.send('two', { chatId: chat.id });
+  await engine.send('three', { chatId: chat.id, when: 'next' });
+  await engine.send('four', { chatId: chat.id, when: 'next' });
+  const [, two, three, four] = asked('liveSend').map((p) => p.id);
+  event(chat, delta('So far'), { type: 'queue', ids: [two, three, four] });
+  await Promise.all([engine.interruptWith(chat.id, four), engine.interruptWith(chat.id, four)]);
+  assert.deepStrictEqual(asked('liveTakeBack'), [{ chat: chat.id, ids: [four, two, three] }]);
+  assert.strictEqual(asked('liveInterrupt').length, 1, 'two clicks are one');
+  assert.strictEqual(asked('liveSend').length, 4, 'nothing goes before the reply has ended');
+  await engine.send('five', { chatId: chat.id });
+  assert.strictEqual(asked('liveSend').length, 4, 'also not what is written meanwhile');
+  event(chat, { type: 'queue', ids: [] }, result({ subtype: 'interrupted', result: '' }));
+  await tick();
+  assert.deepStrictEqual([chat.messages[1].stopped, chat.messages[1].blocks[0].text], [true, 'So far']);
+  assert.deepStrictEqual(asked('liveSend').slice(4).map((p) => [p.id, p.text]), [[four, 'four']]);
+  event(chat, { type: 'turn', id: four });
+  await tick(20);
+  assert.deepStrictEqual(asked('liveSend').slice(5).map((p) => [p.text, p.when]), [['two', 'next'], ['three', 'next'], ['five', 'next']]);
+  assert.deepStrictEqual(engine.queued(chat.id).map((q) => q.text), ['two', 'three', 'five']);
+  event(chat, result());
+});
+
+test('a message the reply takes in at that moment is not sent twice, and the reply goes on', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('one', { chatId: chat.id });
+  await engine.send('two', { chatId: chat.id });
+  const { id } = asked('liveSend')[1];
+  const usual = takeBack;
+  takeBack = async () => {
+    event(chat, { type: 'steered', id });
+    return { ok: true, free: [], taken: [id] };
+  };
+  await engine.interruptWith(chat.id, id);
+  takeBack = usual;
+  assert.deepStrictEqual([asked('liveInterrupt').length, engine.queued(chat.id).length], [0, 0]);
+  event(chat, result());
+  await tick();
+  assert.strictEqual(asked('liveSend').length, 2);
+});
+
+test('the program ended meanwhile, or does not answer: the message still goes, once', async () => {
+  const { store, engine } = await parts;
+  const usual = takeBack;
+  for (const how of ['ended', 'silent']) {
+    const chat = store.createChat();
+    calls.length = 0;
+    await engine.send('one', { chatId: chat.id });
+    await engine.send('two', { chatId: chat.id, when: 'next' });
+    const { id } = asked('liveSend')[1];
+    takeBack = async () => (how === 'ended' ? { error: 'Nothing is running in this chat.' } : { ok: true });
+    await engine.interruptWith(chat.id, id);
+    assert.strictEqual(asked('liveInterrupt').length, 1);
+    takeBack = usual;
+    if (how === 'ended') closed(chat);
+    else event(chat, result({ subtype: 'interrupted' }));
+    await tick(20);
+    assert.deepStrictEqual(asked('liveSend').map((p) => p.text), ['one', 'two', 'two'], how);
+    assert.deepStrictEqual(chat.messages.map((m) => m.text), ['one', undefined, 'two', undefined]);
+    assert.strictEqual(engine.queued(chat.id).length, 0);
+    event(chat, result());
+  }
+});
+
+test('after the answer: what goes on is said, can be skipped, and a new message does not wait', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  const checking = { type: 'system', subtype: 'status', status: 'notice', checking: true, message: 'Checking the result before you see it · independent critic (round 1 of 2)' };
+  const answered = { type: 'assistant', message: { content: [{ type: 'text', text: 'Here it is.' }] } };
+  await engine.send('one', { chatId: chat.id });
+  event(chat, answered, checking);
+  const [, reply] = chat.messages;
+  assert.deepStrictEqual([reply.checking.what, reply.notes], ['Checking the result: a helper looks at it', []]);
+  event(chat, delta('It was '));
+  assert.ok(!reply.checking && !reply.answeredAt, 'it works on what was found');
+  event(chat, answered, checking);
+  engine.stop(chat.id);
+  assert.strictEqual(reply.status, 'Keeping the answer');
+  event(chat, result({ subtype: 'interrupted', result: '' }));
+  assert.deepStrictEqual([reply.done, reply.stopped, reply.error, reply.notes], [true, false, false, ['The check was skipped.']]);
+  await engine.send('two', { chatId: chat.id });
+  event(chat, answered, checking);
+  await engine.send('three', { chatId: chat.id });
+  assert.deepStrictEqual([asked('liveInterrupt').length, asked('liveSend').length], [2, 2]);
+  event(chat, result({ subtype: 'interrupted', result: '' }));
+  await tick();
+  assert.deepStrictEqual([chat.messages[3].stopped, chat.messages[4].text, asked('liveSend').at(-1).text], [false, 'three', 'three']);
+  event(chat, result());
+});
+
+test('the line under a reply: thinking is only the model, silence has a time', async () => {
+  const { workLine, checkWords, foxDoes } = await import('../renderer/js/chat/working.js');
+  assert.deepStrictEqual([foxDoes({ words: 'Thinking', act: '' }), foxDoes({ words: '', act: '' }), foxDoes({ words: '', act: '' }, { waits: true }), foxDoes({ words: 'Nothing new since 10:00', act: 'stop' })], ['think', 'use', 'wait', 'wait']);
+  const time = () => '14:03';
+  const now = 1e6;
+  const at = (fields, more) => workLine({ heardAt: now, ...fields }, { now, time, quiet: true, ...more });
+  assert.deepStrictEqual(at({}, { empty: true }), { words: 'Thinking', act: '' });
+  assert.deepStrictEqual(at({}, { inLine: true }), { words: '', act: '' });
+  assert.deepStrictEqual(at({ answeredAt: now }), { words: 'Finishing', act: '' });
+  assert.deepStrictEqual(at({ answeredAt: now }, { quiet: false }).words, '');
+  assert.match(at({ answeredAt: now }, { agents: [{ running: true, description: 'Read the diff' }] }).words, /A helper goes on: Read the diff/);
+  assert.deepStrictEqual(at({ answeredAt: now, checking: { what: 'Checking', at: now } }), { words: 'Checking', act: 'skip' });
+  assert.deepStrictEqual(at({ answeredAt: now, checking: { what: 'Checking', at: now - 61000 } }).words, 'Checking, since 14:03');
+  assert.deepStrictEqual(at({ slow: true, status: 'Stopping' }).act, 'force');
+  assert.deepStrictEqual(at({ heardAt: now - 61000 }), { words: 'Waiting for the model, nothing new since 14:03', act: 'stop' });
+  assert.deepStrictEqual(at({ heardAt: now - 61000 }, { inLine: true }), { words: 'Nothing new since 14:03', act: 'stop' });
+  assert.deepStrictEqual(at({ heardAt: now - 61000 }, { waits: true, inLine: true }), { words: '', act: '' });
+  assert.strictEqual(checkWords('Checking the goal is met · independent audit'), 'Checking that the goal is met: a helper looks at it');
+  assert.strictEqual(checkWords('Re-running cargo test before the audit'), 'Checking the result: cargo test runs again');
 });
 
 test('taking a message back, also when it was just begun with', async () => {
@@ -219,6 +475,21 @@ test('commands are entries of the chat, with what they print', async () => {
   const before = chat.messages.length;
   event(chat, { type: 'output', id, markdown: '', done: true, ok: true }, { type: 'turn', id }, delta('Here'));
   assert.deepStrictEqual(chat.messages.slice(before).map((m) => m.role), ['assistant']);
+});
+
+test('how a background command ended stays with its step when the program is gone', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  const start = (id, command) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command, run_in_background: true } }] } });
+  const answer = (toolId, content) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: toolId, content }] } });
+  const task = (id, command, status) => ({ id, command, status, started_at: '2026-03-04T10:00:00Z', ended_at: status === 'running' ? null : '2026-03-04T10:00:05Z', tail: '' });
+  event(chat, { type: 'ready', protocol: 1, session_id: 's' }, start('a', 'one'), answer('a', 'Started in the background: bg_1'), start('b', 'two'), answer('b', 'Started in the background: bg_2'));
+  event(chat, { type: 'state', tasks: [task('bg_1', 'one', 'exited 2'), task('bg_2', 'two', 'running')] });
+  const jobs = () => chat.messages.at(-1).blocks.filter((b) => b.type === 'tool').map((b) => (b.job ? [b.job.status, b.job.exit, b.job.ms] : null));
+  assert.deepStrictEqual(jobs(), [['error', 2, 5000], null]);
+  closed(chat);
+  assert.deepStrictEqual(jobs(), [['error', 2, 5000], ['ended', null, null]]);
 });
 
 test('state: what the session says of itself, and what the person chose', async () => {
@@ -317,7 +588,7 @@ test('nothing said yet: no session to go on with; /clear begins another', async 
 
 test('a notice stands under the reply; a helper shows what it does and did', async () => {
   const { store, engine } = await parts;
-  const { messagesFromCli } = await import('../renderer/js/sessions.js');
+  const { messagesFromCli } = await import('../renderer/js/chat/saved.js');
   const chat = store.createChat();
   await engine.send('hi', { chatId: chat.id });
   event(chat, result(), { type: 'system', subtype: 'status', status: 'notice', message: 'The mode is unchanged' });
@@ -465,7 +736,7 @@ test('only helpers that still work are counted', async () => {
   const answer = (toolId, content) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: toolId, content }] } });
   event(chat, call('a', 'Agent'), state('s-sub-1', 'running'), state('s-sub-1-sub-7', 'running'), state('s-sub-2', 'queued'), state('s-sub-3', 'running'), state('s-sub-10', 'running'));
   assert.strictEqual(Object.keys(msg.agents).length, 5);
-  event(chat, answer('a', 'The report.\n\n[agent_id: s-sub-1]'));
+  event(chat, answer('a', 'The report.\n\n[agent_id: s-sub-1]\n[took 8 s]'));
   assert.deepStrictEqual(Object.keys(msg.agents), ['s-sub-2', 's-sub-3', 's-sub-10'], 'with its own helpers, and none that only looks alike');
   event(chat, call('b', 'Agent'), answer('b', 'Started background agent s-sub-2 (x). Its report will arrive as an <agent-report id="s-sub-2"> message.\n\n[agent_id: s-sub-2]'));
   assert.ok('s-sub-2' in msg.agents);
@@ -605,6 +876,19 @@ test('a look says where Meccha works; what a later line leaves out is as before'
   assert.deepStrictEqual(views.map((v) => [v.path, v.width, v.app, v.window, v.click, v.wait]), [['/p/1.png', 800, 'Calendar', 'w7', true, ''], ['/p/1.png', 800, 'Calendar', 'w7', false, 'window'], ['/p/1.png', 800, 'Calendar', 'w7', false, '']]);
   event(chat, { type: 'ask', id: 'a1', kind: 'permission', about: 'mouse', app: 'Calendar', reason: 'To drag it' });
   assert.deepStrictEqual([chat.asks[0].about, chat.asks[0].app, chat.asks[0].reason], ['mouse', 'Calendar', 'To drag it']);
+});
+
+test('a search that is told of before its step is there once, with its results', async () => {
+  const { store, engine } = await parts;
+  const { webOf } = await import('../renderer/js/chat/web.js');
+  answer = {};
+  const { chatId } = await engine.send('look it up');
+  const chat = store.state.chats[chatId];
+  const web = (state, fields = {}) => ({ type: 'web', id: 'w1', tool_use_id: 'look', kind: 'search', query: 'harbor hours', state, ...fields });
+  event(chat, web('asked'));
+  assert.deepStrictEqual(webOf(chat).items.map((it) => [it.id, it.live]), [['w1', true]], 'it is seen at once');
+  event(chat, use('look', 'WebSearch'), web('found', { place: 'A', results: [{ title: 'Hours', url: 'https://example.org/1', text: 'nine' }] }), web('done', { results: null }));
+  assert.deepStrictEqual(webOf(chat).items.map((it) => [it.id, it.state, it.results.length]), [['w1', 'done', 1]]);
 });
 
 test('what waits is counted once, although every session tells of all of it', async () => {

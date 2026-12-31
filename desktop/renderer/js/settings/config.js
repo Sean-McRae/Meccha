@@ -32,24 +32,25 @@ export function configControl(one, put, label = one.label) {
   return control;
 }
 
-/** The settings of a page, read and kept. `draw(settings, put)`; `put(one, label, back)` changes one. */
+/** The settings of a page, read and kept. `draw(settings, put)`; `put(one, label, back)` changes one and answers whether it did. */
 export function configPlace(ctx, draw, name = (one) => one.label) {
   const said = h('div', { role: 'status' });
   async function put(one, value, back) {
     const option = one.options.find((o) => o.label === value);
-    if (!option) return;
+    if (!option) return false;
     const res = await runLine(option.line);
-    if (!ctx.alive()) return;
+    if (!ctx.alive()) return res.ok;
     clear(said);
     if (!res.ok) {
       said.append(trouble(res, `“${name(one)}” was not changed.`));
       back();
-      return;
+      return false;
     }
     one.value = option.label;
     chatsAnew();
     // It may say more than yes: that there is no sandbox here, say.
     if (/⚠|but /.test(res.markdown)) said.append(words(res));
+    return true;
   }
   const list = place({ ctx, label: 'Reading the settings', load: () => runLine('/config'), title: 'The settings could not be read.', draw: (res) => {
     const known = facts(res, 'config');

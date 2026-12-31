@@ -15,7 +15,7 @@
 //! deferred by default; dispatch, input validation, the permission engine,
 //! ToolSearch and the tool list all pick it up from there. Any other tool
 //! (built-in or MCP) is moved out of the prompt with [`register_deferred`];
-//! [`search`] is ToolSearch's ranking.
+//! what ToolSearch finds is in [`super::find`].
 
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
@@ -125,7 +125,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: "Plugins",
-        summary: "add a capability that is missing here: find and install plugins, skills and tool servers for programs (3D, game engines, video, sound and more)",
+        summary: "add a capability that is missing here: find and install plugins, skills and tool servers for programs (3D, game engines, video, sound and more), or connect a tool server you wrote yourself",
         def: crate::plugins::tool_def,
         run: crate::plugins::run,
         access: crate::plugins::access,
@@ -646,7 +646,7 @@ pub fn settings(ctx: &ToolContext) -> &ToolSettings {
     &ctx.runtime.loaded.settings.tools
 }
 
-fn catalog_line(def: &ToolDef) -> String {
+pub(super) fn catalog_line(def: &ToolDef) -> String {
     if let Some(tool) = find(&def.name) {
         return tool.summary.to_string();
     }
@@ -713,53 +713,11 @@ pub fn catalog(ctx: &ToolContext) -> Vec<ToolDef> {
     all
 }
 
-/// Rank `catalog` against a ToolSearch query: `select:A,B` picks by exact
-/// name; other words score by name (high) and description (low) matches.
-/// Returns at most `max_results`, best first.
-pub fn search(catalog: Vec<ToolDef>, query: &str, max_results: usize) -> Vec<ToolDef> {
-    let query = query.trim();
-    let lower = query.to_ascii_lowercase();
-    let direct: Vec<&str> = query.strip_prefix("select:").map(|rest| rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
-    let terms: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').filter(|s| !s.is_empty()).collect();
-    // The catalog's line says in plain words what a tool is for.
-    let texts: Vec<(String, String)> = catalog.iter().map(|def| (def.name.to_ascii_lowercase(), format!("{} {}", catalog_line(def), def.description).to_ascii_lowercase())).collect();
-    // A word of one or two letters is in the middle of many others.
-    let has = |text: &str, term: &str| if term.len() < 3 { text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == term) } else { text.contains(term) };
-    // The fewer tools a word is in, the more it says: of "work a desktop
-    // program" that is "desktop".
-    let says: Vec<(&str, f64)> = terms
-        .iter()
-        .map(|term| {
-            let tools = texts.iter().filter(|(name, description)| has(name, term) || has(description, term)).count();
-            (*term, (1.0 + texts.len() as f64 / tools.max(1) as f64).ln())
-        })
-        .collect();
-    let mut scored: Vec<(f64, ToolDef)> = Vec::new();
-    for (def, (name, description)) in catalog.into_iter().zip(&texts) {
-        let mut score = 0.0;
-        if direct.iter().any(|want| *want == def.name || want.eq_ignore_ascii_case(&def.name)) {
-            score += 1000.0;
-        }
-        if *name == lower {
-            score += 500.0;
-        }
-        if name.contains(&lower) {
-            score += 100.0;
-        }
-        for (term, weight) in &says {
-            if has(name, term) {
-                score += 12.0 * weight;
-            }
-            if has(description, term) {
-                score += 3.0 * weight;
-            }
-        }
-        if score > 0.0 {
-            scored.push((score, def));
-        }
-    }
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    scored.into_iter().take(max_results).map(|(_, def)| def).collect()
+/// The native tools that wait behind ToolSearch, each with what it is for.
+pub fn waiting(ctx: &ToolContext) -> Vec<(String, String)> {
+    let profile = profile_for(settings(ctx), &ctx.runtime.provider.models, &ctx.runtime.model);
+    let spec = &ctx.runtime.plan.tier.spec;
+    super::builtin_tools().iter().filter(|d| profile.offered(&d.name) && profile.deferred(d, spec, 0)).map(|d| (d.name.clone(), catalog_line(d))).collect()
 }
 
 fn first_sentence(text: &str) -> String {
@@ -1028,7 +986,7 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             leaving = Some(ask);
         }
         let bypassed = matches!(decision, Decision::Allow) && ctx.permissions.current_mode() == crate::config::PermissionMode::BypassPermissions;
-        if live && (alone || bypassed) {
+        if live && (alone || bypassed) && !ctx.permissions.nothing_waits() {
             let placed = crate::tools::browser::placed(&ctx.session_id, name, &input);
             if let Some(effect) = crate::permissions::external_effect(name, &placed, &ctx.cwd, &|p| ctx.permissions.within_workspace(p)) {
                 return ToolOutcome::err(format!("Not done from in here: it {effect}, and that waits for the person's word. Call {name} for it directly: it is held for them, and the work goes on around it."));
@@ -1038,6 +996,7 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     match decision {
         Decision::Allow => {}
         Decision::Deny(reason) => return ToolOutcome::err(crate::ui::rule_denial_message(&reason)),
+        Decision::Ask(reason) if ctx.permissions.full_autonomy() => return ToolOutcome::err(ctx.state.account.not_done(name, &crate::permissions::permission_target(name, &input), &reason)),
         Decision::Ask(reason) => {
             if !ctx.interactive {
                 return ToolOutcome::err(crate::ui::unattended_denial_message(name, &reason, ""));
@@ -1050,7 +1009,9 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             if let Some(ask) = &leaving {
                 crate::security::prepare_grant(name, &shown, ask);
             }
-            let choice = ctx.prompter.ask_permission(name, &shown, &reason);
+            let placed = crate::tools::browser::placed(&ctx.session_id, name, &input);
+            let runs = ctx.permissions.runs_if_free(name, &placed) && leaving.as_ref().is_none_or(|ask| !ask.stays(name, &ctx.state));
+            let choice = ctx.prompter.permission_now(crate::ui::PermissionAsk { asker: Default::default(), tool: name, input: &shown, reason: &reason, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) });
             if let Some(tx) = &ctx.event_tx {
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(false));
             }
@@ -1059,6 +1020,17 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             }
             match choice {
                 PermissionChoice::Allow => {}
+                PermissionChoice::Freed => {
+                    let anew = match crate::security::egress_gate(&ctx.permissions, &ctx.state, name, &input, false).await {
+                        Some(ask) => Decision::Ask(ask.reason),
+                        None => ctx.permissions.check(name, &placed),
+                    };
+                    match anew {
+                        Decision::Allow => {}
+                        Decision::Deny(reason) => return ToolOutcome::err(crate::ui::rule_denial_message(&reason)),
+                        Decision::Ask(reason) => return ToolOutcome::err(ctx.state.account.not_done(name, &crate::permissions::permission_target(name, &input), &reason)),
+                    }
+                }
                 // The host alone was granted then.
                 PermissionChoice::AllowAlways if leaving.is_some() => {}
                 PermissionChoice::AllowAlways => ctx.permissions.remember_session(name, &shown),
@@ -1067,8 +1039,13 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             }
         }
     }
+    let account = &ctx.state.account;
+    if ctx.permissions.nothing_waits() {
+        account.begins(&id, name, &crate::tools::browser::placed(&ctx.session_id, name, &input));
+    }
     // Whoever called needs the result, however long it takes.
     let outcome = super::execute_tool(&ToolContext { long_goes_on: false, ..ctx.clone() }, name, &input).await;
+    account.ends(&id, outcome.is_error.then_some(outcome.output.as_str()));
     let event = if outcome.is_error { "PostToolUseFailure" } else { "PostToolUse" };
     let payload = json!({
         "tool_name": name,
@@ -1133,16 +1110,6 @@ mod tests {
         // Without ToolSearch nothing can be loaded, so nothing is deferred.
         let blind = offered_defs(defs(), &settings.resolve("any-model"), &tier("minimal"), &HashSet::new(), false, false);
         assert!(blind.iter().any(|d| d.name == "Terminal") && blind.iter().any(|d| d.name == "TaskCreate"));
-    }
-
-    /// A plain sentence finds the tool by the word that says something, not
-    /// by its little words.
-    #[test]
-    fn a_plain_sentence_finds_its_tool() {
-        for (query, tool) in [("work a desktop program", "Computer"), ("take a look at the desktop", "Computer"), ("open a website in a browser", "Browser")] {
-            let found: Vec<String> = search(crate::tools::builtin_tool_defs(), query, 3).into_iter().map(|d| d.name).collect();
-            assert!(found.iter().any(|n| n == tool), "{query}: {found:?}");
-        }
     }
 
     #[test]
@@ -1240,13 +1207,6 @@ mod tests {
         // A profile's load wins over the registration.
         let load: ToolSettings = serde_json::from_value(json!({"load": ["RegistryTestHeavy"]})).unwrap();
         assert!(offer(all.clone(), &load, "m", &HashSet::new()).iter().any(|d| d.name == "RegistryTestHeavy"));
-        // ToolSearch ranking: exact select first, then name and description words.
-        let found = search(all.clone(), "select:RegistryTestHeavy,Terminal", 5);
-        let mut top: Vec<&str> = found.iter().take(2).map(|d| d.name.as_str()).collect();
-        top.sort();
-        assert_eq!(top, ["RegistryTestHeavy", "Terminal"]);
-        let pty = search(all, "pty session interactive", 3);
-        assert_eq!(pty.first().map(|d| d.name.as_str()), Some("Terminal"));
     }
 
     #[test]

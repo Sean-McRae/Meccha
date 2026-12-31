@@ -1,5 +1,85 @@
 /* Work Meccha did: the quiet line, its steps, what each step was, diffs. */
 
+.work-head,
+.work-step-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  min-width: 0;
+}
+
+/* The small picture beside a row, in room of its own: nothing moves when it is there. */
+.pic {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+  height: 28px;
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.pic[hidden] {
+  display: none;
+}
+
+.pic:hover {
+  color: var(--text);
+}
+
+.pic-box {
+  display: grid;
+  place-items: center;
+  position: relative;
+  width: 44px;
+  height: 26px;
+  border-radius: 4px;
+  background: var(--sunken);
+  color: var(--text-3);
+  overflow: hidden;
+}
+
+.pic.line > .pic-box {
+  width: 60px;
+  height: 36px;
+  margin: -4px 0; /* it reaches into the space around the line, which stays as high as it is */
+  border-radius: var(--r-xs);
+}
+
+/* The edge lies over the picture: it is there also where the picture is as white as the page. */
+.pic-box::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: inherit;
+  transition: border-color var(--t-fast) var(--ease);
+}
+
+.pic:hover > .pic-box::after {
+  border-color: var(--text-3);
+}
+
+.pic-box > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.pic-more:empty {
+  display: none;
+}
+
+/* With a picture beside it a row ends where its words end. */
+.work-step-head:has(> .pic:not([hidden])) > .work-step-main {
+  width: auto;
+}
+
 .work-line {
   display: flex;
   align-items: center;
@@ -29,6 +109,16 @@
   height: 18px;
   color: var(--text-3);
   flex: none;
+}
+
+/* The fox went on to the next line: what was done comes in quietly. */
+.work-mark.left > svg {
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+/* The fox is larger than an icon and has the room between the words. */
+.work-mark > svg.fox-busy {
+  margin: -2px 0 -2px -6px;
 }
 
 .work-words {
@@ -796,49 +886,156 @@
   display: none;
 }
 
-.dialog.view-large {
-  width: min(1280px, calc(100vw - 48px));
-  max-width: none;
-}
-
-.view-large .dialog-body {
-  padding: 12px 12px 0;
-}
-
-.view-large .view-picture {
-  max-width: 100%;
-  max-height: calc(100vh - 150px);
-  margin: 0 auto;
-  border-radius: var(--r-sm);
-  overflow: hidden;
-}
-
-.view-foot {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 10px 4px 12px 6px;
-}
-
-.view-foot > .grow {
-  flex: 1;
-}
-
-.view-words {
-  color: var(--text-2);
-  overflow-wrap: anywhere;
-}
-
-.view-large .view-pointer {
+.large-sheet .view-pointer {
   width: 24px;
 }
 
-.view-large .view-fox {
+.large-sheet .view-fox {
   top: 20px;
   left: 22px;
 }
 
-.view-large .view-mark.left > .view-fox {
+.large-sheet .view-mark.left > .view-fox {
   right: 8px;
   left: auto;
+}
+
+/* ── One picture large, over the chat ─────────────────────────────────── */
+
+dialog.dialog.large {
+  width: 100vw;
+  max-width: none;
+  height: 100vh;
+  max-height: none;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+dialog.dialog.large[open] {
+  animation: none;
+}
+
+.large > .dialog-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+dialog.dialog.large::backdrop {
+  background: color-mix(in srgb, var(--canvas) 86%, transparent);
+  backdrop-filter: blur(14px);
+}
+
+dialog.dialog.large.leaving::backdrop {
+  background: transparent;
+  backdrop-filter: none;
+  transition: background 190ms var(--ease), backdrop-filter 190ms var(--ease);
+}
+
+.large.leaving .large-bar {
+  opacity: 0;
+}
+
+.large-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  cursor: zoom-out;
+  touch-action: none;
+}
+
+.large-stage.near {
+  cursor: grab;
+}
+
+.large-stage.held {
+  cursor: grabbing;
+}
+
+.large-sheet {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+  box-shadow: 0 0 0 1px var(--line), var(--shadow-3);
+}
+
+.large-sheet > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+
+.large-sheet > img.pixels {
+  image-rendering: pixelated;
+}
+
+.large-gone {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--text-2);
+}
+
+.large-gone[hidden] {
+  display: none;
+}
+
+.large-bar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: var(--s4);
+  min-height: 52px;
+  padding: var(--s2) var(--s4) var(--s2) var(--s6);
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+  transition: opacity var(--t-fast) var(--ease);
+}
+
+.large-said {
+  display: flex;
+  flex: 1;
+  gap: var(--s3);
+  min-width: 0;
+}
+
+.large-time {
+  flex: none;
+  color: var(--text-3);
+}
+
+.large-words {
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.large-tools {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: var(--s1);
+}
+
+.large-count {
+  margin-right: var(--s1);
+  color: var(--text-3);
+}
+
+.large-tools > .btn {
+  margin: 0 var(--s1);
+}
+
+.large-tools [aria-disabled='true'] {
+  opacity: 0.4;
 }

@@ -8,12 +8,13 @@
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { keepFocus } from '../ui/focus.js';
-import { foxWorking } from '../brand.js';
+import { workingFox } from '../fox.js';
 import { markdownView, renderMarkdown } from './markdown.js';
 import { codeBlock, copyButton, highlightLines, languageOf, tokenNodes } from './highlight.js';
 import { diffLines, diffView, giveWay, parseUnified, countChanges } from './diff.js';
-import { duration } from '../activity.js';
-import { viewEl } from './view.js';
+import { duration, reportText, withoutCost } from '../activity.js';
+import { viewEl, viewWords } from './view.js';
+import { isPicture, picturesOf, thumb } from './pictures.js';
 
 // ── Words ────────────────────────────────────────────────────────────────
 
@@ -136,6 +137,7 @@ export function describeStep(block, root = '') {
     const { server, tool } = connectorOf(block.name);
     return { ...step, live: `Using ${server}:`, done: `Used ${server}:`, target: tool, many: server };
   }
+  const act = (kind === 'browser' || kind === 'computer') && (block.views || []).findLast((v) => v.what && !v.helper);
   if (kind === 'read' || kind === 'edit' || kind === 'create') {
     step.path = pathOf(input);
     step.target = relPath(step.path, root) || flat(block.summary);
@@ -152,12 +154,13 @@ export function describeStep(block, root = '') {
     step.mono = true;
   } else if (kind === 'page') step.target = hostOf(input.url || block.summary);
   else if (kind === 'web') step.target = flat(input.query || block.summary);
-  else if (kind === 'browser') {
+  else if (kind === 'browser' && !act) {
     const to = input.url || (input.params && input.params.url);
     const action = flat(input.action).replace(/_/g, ' ');
     if (to) step.target = `at ${hostOf(to)}`;
     else if (action) step.target = `to ${action}`;
-  } else if (kind === 'agent') step.target = flat(input.description || block.summary || input.prompt);
+  } else if (act) [, step.done, step.target] = /^(\S+) ?(.*)$/.exec(viewWords(act)); // it said itself what it did
+  else if (kind === 'agent') step.target = flat(input.description || block.summary || input.prompt);
   else if (kind === 'skill') step.target = flat(input.skill || block.summary);
   else if (kind === 'ask') {
     const first = Array.isArray(input.questions) ? input.questions[0] : input;
@@ -266,15 +269,16 @@ const triedWords = (step, status) => {
   return verb ? `Tried to ${verb}` : step.done;
 };
 
-/** What is going on right now. */
-export function liveWords(blocks, root = '', agents = null) {
+/** What is going on right now. `crew`: how many helpers work for the chat, theirs too (atWork); else those of these steps are counted. */
+export function liveWords(blocks, root = '', agents = null, crew = 0) {
   const running = blocks.filter((b) => b.type === 'tool' && b.status === 'running');
   if (!running.length) return { lead: 'Thinking', target: '', mono: false, since: null };
   const since = Math.min(...running.map((b) => b.startedAt || Date.now()));
   const working = running.filter((b) => kindOf(b) === 'agent');
   if (working.length > 1) {
     const waiting = Object.values(agents || {}).filter((s) => s === 'queued').length;
-    return { lead: waiting && waiting < working.length ? `${plural(working.length - waiting, 'helper')} at work, ${waiting} waiting for a turn` : `${plural(working.length, 'helper')} at work`, target: '', mono: false, since };
+    const all = Math.max(crew, working.length);
+    return { lead: waiting && waiting < all ? `${plural(all - waiting, 'helper')} at work, ${waiting} waiting for a turn` : `${plural(all, 'helper')} at work`, target: '', mono: false, since };
   }
   const steps = running.map((b) => describeStep(b, root));
   const same = steps.length > 1 && steps.every((s) => s.kind === steps[0].kind);
@@ -355,7 +359,7 @@ export function numberedLines(result) {
 
 /** A command's result → its output, its errors and its exit code. */
 export function shellResult(result) {
-  let text = String(result || '');
+  let text = withoutCost(String(result || ''));
   let code = null;
   text = text.replace(/\n*Exit code: (-?\d+)\s*$/, (_, c) => {
     code = +c;
@@ -464,8 +468,6 @@ function resultEl(text, { md = false } = {}) {
   return textBox(value, { max: 14, cls: 'wrap' });
 }
 
-const IMAGE = /\.(png|jpe?g|gif|webp|bmp)$/i;
-
 function picture(path) {
   const img = h('img.work-step-picture', { alt: fileName(path) });
   window.meccha
@@ -486,8 +488,9 @@ export function stepDetail(block, root) {
   const el = detail(block, root);
   const { decision } = block;
   if (decision && DECIDED[decision.choice]) el.prepend(h('div.work-step-note.selectable', `${DECIDED[decision.choice]}${decision.note ? `: ${decision.note}` : ''}`));
-  const views = block.views || [];
-  if (views.length) el.append(viewEl(views[views.length - 1], { views }));
+  // The step's own picture is in its detail already.
+  const last = kindOf(block) === 'read' ? null : picturesOf(block, root).pop();
+  if (last) el.append(viewEl(last, { label: 'Open the file', onclick: (at, view) => openFile(at, view.file) }));
   return el;
 }
 
@@ -525,7 +528,7 @@ function detail(block, root) {
   if (step.kind === 'read') {
     add(file);
     const found = bad ? null : numberedLines(block.result);
-    if (IMAGE.test(step.path) && !bad) add(picture(step.path));
+    if (isPicture(step.path) && !bad) add(picture(step.path));
     else if (found) {
       add(listing(found.lines.join('\n'), step.path, found.first));
       if (found.more) add(h('div.work-step-note', `${plural(found.more, 'more line')} in the file`));
@@ -577,7 +580,7 @@ function detail(block, root) {
     const type = flat(input.subagent_type || input.subagentType);
     if (type || input.run_in_background) add(h('div.work-step-note', [type && `${upper(spaced(type))} helper`, input.run_in_background && 'in the background'].filter(Boolean).join(', ')));
     if (input.prompt) add(label('Task'), textBox(input.prompt, { max: 5, cls: 'wrap prose' }));
-    if (block.result) add(label(bad ? 'What went wrong' : 'Report'), bad ? textBox(block.result, { cls: 'wrap bad' }) : resultEl(block.result, { md: true }));
+    if (block.result) add(label(bad ? 'What went wrong' : 'Report'), bad ? textBox(block.result, { cls: 'wrap bad' }) : resultEl(reportText(withoutCost(block.result)), { md: true }));
     return el;
   }
   if (step.kind === 'ask') {
@@ -654,14 +657,15 @@ function thoughtBody() {
   return view;
 }
 
-function stepRow(root) {
+function stepRow(root, all) {
   const mark = h('span.work-step-mark');
   const words = h('span.work-step-words');
   const side = h('span.work-step-side');
   const time = h('span.work-step-time.tnum');
   const main = h('button.work-step-main', { type: 'button', 'aria-expanded': 'false' }, mark, words, side, time, h('span.work-step-chevron', icon('chevron-right', 14)));
+  const pic = thumb({ all });
   const body = h('div.work-step-body', { hidden: true });
-  const el = h('li.work-step', main, body);
+  const el = h('li.work-step', h('div.work-step-head', main, pic.el), body);
   let block = null;
   let key = '';
   let drawn = '';
@@ -705,6 +709,7 @@ function stepRow(root) {
       side.replaceChildren(STATUS_WORDS[block.status] ? h('span.flag', { class: block.status }, STATUS_WORDS[block.status]) : factEl(block, step) || '');
       const took = block.endedAt && block.startedAt ? block.endedAt - block.startedAt : 0;
       time.textContent = !running && took >= 1000 && (step.kind === 'command' || step.kind === 'agent' || took >= 5000) ? formatDuration(took) : '';
+      pic.update(picturesOf(block, root));
       drawBody();
     },
     tick(now) {
@@ -715,10 +720,11 @@ function stepRow(root) {
 
 /**
  * The line and what is behind it. options: root (the chat's folder), open,
- * onToggle(open). update(blocks, { live, agents }), and tick(now) once a
+ * onToggle(open), fox (the one of the reply, to stand in the line while it is
+ * live), pictures() (all of the chat, for the large view). update(blocks, { live, waits, agents, crew }), and tick(now) once a
  * second while it is live.
  */
-export function workGroup({ root = '', open = false, onToggle = () => {} } = {}) {
+export function workGroup({ root = '', open = false, onToggle = () => {}, fox = null, pictures = null } = {}) {
   const mark = h('span.work-mark');
   const words = h('span.work-words');
   const flags = h('span.work-flags');
@@ -727,9 +733,10 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
   const crew = h('ul.crew', { hidden: true });
   const tail = h('pre.work-tail', { hidden: true, 'aria-hidden': 'true', dir: 'ltr' });
   const body = h('div.work-body', { hidden: true });
-  const el = h('div.work', line, crew, tail, body);
+  const pic = thumb({ all: pictures, large: true });
+  const el = h('div.work', h('div.work-head', line, pic.el), crew, tail, body);
   let blocks = [];
-  let state = { live: false, agents: null };
+  let state = { live: false, agents: null, crew: 0 };
   let key = '';
   let lineKey = '';
   let markKey = '';
@@ -741,6 +748,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
 
   const setMark = (next, make) => {
     if (markKey === next) return;
+    mark.classList.toggle('left', markKey === 'fox');
     markKey = next;
     mark.replaceChildren(make());
   };
@@ -780,7 +788,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
     while (steps.length > blocks.length) steps.pop().el.remove();
     blocks.forEach((block, i) => {
       if (!steps[i]) {
-        steps[i] = stepRow(root);
+        steps[i] = stepRow(root, pictures);
         ul.append(steps[i].el);
       }
       steps[i].update(block);
@@ -803,7 +811,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
     clearTimeout(later);
     el.classList.toggle('live', state.live);
     if (state.live) {
-      const now = liveWords(blocks, root, state.agents);
+      const now = state.waits ? { lead: 'Waiting for you' } : liveWords(blocks, root, state.agents, state.crew);
       const next = `live:${now.lead}:${now.target}`;
       if (next !== lineKey) {
         // Quick steps would make the words flicker: each stays a moment.
@@ -819,7 +827,12 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
         flags.replaceChildren();
         time.textContent = '';
       }
-      setMark('fox', () => foxWorking(18));
+      setMark('fox', () => {
+        if (fox) return fox.el;
+        const own = workingFox();
+        own.does('use');
+        return own.el;
+      });
     } else {
       const sum = summarize(blocks, root);
       const took = blocks.length === 1 && blocks[0].endedAt && blocks[0].startedAt ? blocks[0].endedAt - blocks[0].startedAt : 0;
@@ -867,12 +880,13 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
     },
     update(nextBlocks, nextState) {
       const live = !!nextState.live;
-      const nextKey = `${live}|${nextBlocks.map(stamp).join()}|${nextState.agents ? Object.values(nextState.agents).join() : ''}`;
+      const nextKey = `${live}${!!nextState.waits}|${nextBlocks.map(stamp).join()}|${nextState.agents ? Object.values(nextState.agents).join() : ''}|${nextState.crew || 0}`;
       if (nextKey === key) return;
       if (live && !state.live) since = Date.now();
       key = nextKey;
       blocks = nextBlocks;
-      state = { live, agents: nextState.agents || null };
+      state = { live, waits: !!nextState.waits, agents: nextState.agents || null, crew: nextState.crew || 0 };
+      pic.update(blocks.flatMap((b) => picturesOf(b, root)));
       drawLine();
       drawCrew();
       drawTail();

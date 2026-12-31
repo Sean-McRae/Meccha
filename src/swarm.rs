@@ -24,6 +24,8 @@
 //! short streams) and keeps the k with the best aggregate tokens/s; results
 //! are cached per endpoint and model in `<config dir>/swarm.json`.
 
+pub mod order;
+
 use crate::agent::{AgentEvent, SubagentState};
 use crate::config::ProviderConfig;
 use crate::provider::{ChatRequest, Delta, Message, ProviderClient};
@@ -348,6 +350,14 @@ impl Pool {
         Permit { pool: self.clone(), since: Instant::now() }
     }
 
+    /// One more than there are, if need be.
+    fn take(self: &Arc<Self>) -> Permit {
+        let mut inner = self.inner.lock().unwrap();
+        inner.in_use += 1;
+        inner.grants += 1;
+        Permit { pool: self.clone(), since: Instant::now() }
+    }
+
     fn release_one(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.in_use = inner.in_use.saturating_sub(1);
@@ -438,6 +448,16 @@ impl AgentSlot {
 
     pub fn held(&self) -> bool {
         self.permit.lock().unwrap().is_some()
+    }
+
+    /// Have a slot at once, also where all are taken: the person waits. What
+    /// goes out at the same time is put in order at the server ([`order`]).
+    pub fn first(&self) {
+        let mut held = self.permit.lock().unwrap();
+        if held.is_none() {
+            *held = Some(self.pool.take());
+            self.asked.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Wait for a slot unless one is already held.
@@ -801,7 +821,7 @@ fn delta_tokens(delta: &Delta) -> u64 {
         Delta::Text(t) | Delta::Thinking(t) => t.chars().count(),
         Delta::ToolInput(chars) => *chars,
         // Counted while it came.
-        Delta::Call(_) | Delta::Writing(_) => return 0,
+        Delta::Arguments(..) | Delta::Call(_) | Delta::Writing(_) => return 0,
     };
     ((chars as u64) / 4).max(1)
 }
@@ -817,8 +837,12 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
         last: Option<Instant>,
         /// Output tokens as the server counted them.
         counted: u64,
+        /// One of them is through.
+        ended: bool,
+        /// One began only then: it had stood in line.
+        in_line: bool,
     }
-    let tally = Mutex::new(Tally { tokens: 0, first: None, last: None, counted: 0 });
+    let tally = Mutex::new(Tally { tokens: 0, first: None, last: None, counted: 0, ended: false, in_line: false });
     let failed = AtomicU64::new(0);
     let started = Instant::now();
     let futures = (0..k).map(|i| {
@@ -835,12 +859,14 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
         let tally = &tally;
         let failed = &failed;
         async move {
+            let began = AtomicBool::new(false);
             let count = |d: Delta| {
                 if matches!(d, Delta::Reading(..)) {
                     return;
                 }
                 let now = Instant::now();
                 let mut t = tally.lock().unwrap();
+                t.in_line |= !began.swap(true, Ordering::Relaxed) && t.ended;
                 t.tokens += delta_tokens(&d);
                 t.first.get_or_insert(now);
                 t.last = Some(now);
@@ -849,6 +875,7 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
                 Ok(response) => {
                     let mut t = tally.lock().unwrap();
                     t.counted += response.usage.output_tokens;
+                    t.ended = true;
                     t.last = Some(Instant::now());
                 }
                 Err(_) => {
@@ -877,6 +904,10 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
         return None;
     }
     let t = tally.lock().unwrap();
+    // It answers fewer than that at once, however fast it is.
+    if t.in_line {
+        return None;
+    }
     let (Some(first), Some(last)) = (t.first, t.last) else {
         return None;
     };
@@ -936,7 +967,7 @@ pub fn is_local_endpoint(base_url: &str) -> bool {
 
 fn cache_key(base_url: &str, model: &str) -> String {
     // The version retires measurements made under an older probe policy.
-    format!("v2|{}|{}", base_url.trim_end_matches('/'), model)
+    format!("v3|{}|{}", base_url.trim_end_matches('/'), model)
 }
 
 fn cache_path() -> PathBuf {
@@ -1060,6 +1091,26 @@ pub fn prepare(config: &ProviderConfig, model: &str) {
     } else {
         apply_auto(&control);
     }
+}
+
+/// How many requests this server answers at once, for the order they go out
+/// in. `None` for a hosted service: it runs many, and says itself when they
+/// are too many.
+pub fn room(config: &ProviderConfig, model: &str) -> Option<order::Room> {
+    if !is_local_endpoint(&config.base_url) {
+        return None;
+    }
+    let key = cache_key(&config.base_url, model);
+    let streams = {
+        let control = control().lock().unwrap();
+        match control.limit {
+            Limit::Fixed(n) => Some(n),
+            _ if control.key.as_deref() == Some(key.as_str()) => Some(pool().stats().capacity),
+            _ => None,
+        }
+    };
+    let streams = streams.unwrap_or_else(|| load_cache().entries.get(&key).map_or(UNMEASURED, |measured| measured.k));
+    Some(order::Room { streams: streams.max(1), spare: order::is_spare() })
 }
 
 /// Whether it was measured that a second answer beside the first hardly

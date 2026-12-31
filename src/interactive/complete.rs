@@ -33,6 +33,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Session", "/rename <name>", "Name this session"),
     ("Session", "/copy [n|all]", "Copy the last answer or one of its code blocks"),
     ("Session", "/export [path]", "Save this session as Markdown"),
+    ("Session", "/talk [key]", "Talk with Meccha and hear it answer, with everything it can do; again to end"),
     ("Session", "/voice [settings|off]", "Speak instead of typing; recognized on this machine"),
     ("Session", "/exit", "Leave Meccha"),
     ("Session", "/transcript", "Read the whole session, full screen (ctrl+o)"),
@@ -57,13 +58,14 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
     ("Setup", "/appearance [name|light|dark|auto|motion …]", "Theme, light or dark, background and motion, with a live preview"),
     ("Setup", "/polish [on|preview|off|plain]", "Turn what you type into a clear prompt"),
     ("Setup", "/browser [private|keep|forget]", "The logins the browser keeps: none for now, or delete them"),
-    ("Setup", "/skills", "What Meccha knows how to do"),
+    ("Setup", "/skills [edit|remove|keep|back]", "What Meccha knows how to do, and what it made for itself"),
     ("Setup", "/agents", "The kinds of agents it can call on"),
     ("Setup", "/plugins [search|add|remove|update|market]", "Add what Meccha cannot do yet: find and install plugins"),
     ("Setup", "/mcp", "Connected tool servers"),
     ("Setup", "/doctor", "Check that everything works"),
     ("Setup", "/security [trust|secrets|audit]", "Folder trust, untrusted content, granted hosts, secrets"),
     ("Setup", "/notify [test]", "How Meccha tells you that something needs you"),
+    ("Setup", "/tidy", "Delete old copies for undoing that no session needs, after asking you"),
     ("Setup", "/swarm [N|auto|bench]", "How many agents work at once"),
     ("Setup", "/hooks", "Commands of yours that run at set moments"),
     ("Setup", "/learn <lesson>", "Remember one thing, like # does"),
@@ -74,7 +76,7 @@ pub(crate) const BUILTIN_COMMANDS: &[(&str, &str, &str)] = &[
 /// or leads to them. Typing or searching finds them, and `/help all`.
 const QUIET: &[&str] = &[
     "/verify", "/spec", "/ux", "/checkpoints", "/workflow", "/transcript", "/sessions", "/context", "/cost", "/rules", "/quick", "/answer", "/digest", "/org",
-    "/pause all", "/resume all", "/security", "/notify", "/swarm", "/browser", "/hooks", "/learn", "/evolve",
+    "/pause all", "/resume all", "/security", "/notify", "/tidy", "/swarm", "/browser", "/hooks", "/learn", "/evolve",
 ];
 
 pub(crate) type Subcommands = &'static [(&'static str, &'static str)];
@@ -88,12 +90,29 @@ pub(crate) struct SlashEntry {
     pub(crate) subcommands: Subcommands,
 }
 
+/// What a built-in command (`/undo`) does, in a line.
+pub(crate) fn about(command: &str) -> Option<&'static str> {
+    BUILTIN_COMMANDS.iter().find(|(_, usage, _)| usage.split_whitespace().next() == Some(command)).map(|(_, _, about)| *about)
+}
+
+/// The names of all built-in commands, without the slash.
+#[cfg(test)]
+pub(crate) fn command_names() -> impl Iterator<Item = &'static str> {
+    BUILTIN_COMMANDS.iter().filter_map(|(_, usage, _)| usage.split_whitespace().next()).map(|name| name.trim_start_matches('/')).collect::<std::collections::BTreeSet<_>>().into_iter()
+}
+
 /// A top-level command with this name is built in (`/inbox`).
 pub(crate) fn command_exists(name: &str) -> bool {
     BUILTIN_COMMANDS.iter().any(|(_, usage, _)| usage.split_whitespace().next() == Some(name))
 }
 
 const DIFF_SUBCOMMANDS: Subcommands = &[("mission", "The current or last mission's changes since its base commit"), ("since <ref>", "Changes since a commit, grouped by directory")];
+const SKILLS_SUBCOMMANDS: Subcommands = &[
+    ("edit <name>", "Open one of your skills in your editor"),
+    ("remove <name>", "Take a skill, or a tool server Meccha made here, away; its files are kept"),
+    ("keep <name>", "Confirm a skill Meccha wrote with the web in view"),
+    ("back <name>", "Have a skill say again what it said before it was changed"),
+];
 const PAUSE_SUBCOMMANDS: Subcommands = &[("all", "Every mission, here and in the daemon")];
 
 /// Other names for built-in commands. The menu, `/help` and the dispatcher
@@ -119,7 +138,6 @@ const ALIASES: &[(&str, &str)] = &[
     ("background", "appearance"),
     ("bg", "appearance"),
     ("goal", "mission"),
-    ("talk", "inbox"),
     ("commit", "ship"),
     ("notifications", "notify"),
     ("usage", "cost"),
@@ -152,11 +170,13 @@ pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
     match command {
         "/diff" => DIFF_SUBCOMMANDS,
         "/pause" | "/resume" => PAUSE_SUBCOMMANDS,
+        "/skills" => SKILLS_SUBCOMMANDS,
         "/mission" => super::missions::SUBCOMMANDS,
         "/org" => super::org::SUBCOMMANDS,
         "/inbox" => super::inbox::SUBCOMMANDS,
         "/polish" => super::polish_ui::SUBCOMMANDS,
         "/voice" => super::voice_ui::SUBCOMMANDS,
+        "/talk" => super::talk_ui::SUBCOMMANDS,
         "/config" => super::config_page::SUBCOMMANDS,
         "/browser" => super::browser_ui::SUBCOMMANDS,
         "/memory" => super::commands::MEMORY_SUBCOMMANDS,
@@ -213,9 +233,8 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
             subcommands: builtin_subcommands(name.split_whitespace().next().unwrap_or("")),
         })
         .collect();
-    let mut custom: Vec<SlashEntry> = agent
-        .runtime
-        .loaded
+    let now = agent.runtime.now();
+    let mut custom: Vec<SlashEntry> = now
         .commands
         .values()
         .map(|command| SlashEntry {
@@ -231,9 +250,7 @@ pub(crate) fn all_slash_entries(agent: &Agent) -> Vec<SlashEntry> {
         .collect();
     custom.sort_by(|a, b| a.name.cmp(&b.name));
     entries.extend(custom);
-    let mut skills: Vec<SlashEntry> = agent
-        .runtime
-        .loaded
+    let mut skills: Vec<SlashEntry> = now
         .skills
         .values()
         .filter(|skill| skill.user_invocable)
@@ -278,6 +295,8 @@ pub(crate) fn is_suggestable_file(path: &str) -> bool {
 /// `.gitignore`, skips hidden, cache, and binary files.
 pub(crate) fn collect_project_files(cwd: &Path, most: usize) -> Vec<String> {
     let mut out = Vec::new();
+    // In a home folder there is no end to it: what is found in a moment.
+    let until = crate::config::is_home_or_above(cwd).then(|| std::time::Instant::now() + crate::around::LONGEST);
     let walker = ignore::WalkBuilder::new(cwd)
         .hidden(true)
         .git_ignore(true)
@@ -288,6 +307,9 @@ pub(crate) fn collect_project_files(cwd: &Path, most: usize) -> Vec<String> {
         })
         .build();
     for entry in walker.flatten() {
+        if until.is_some_and(|until| std::time::Instant::now() > until) {
+            break;
+        }
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
         }
@@ -549,6 +571,21 @@ pub(crate) fn publish_files(files: &[String]) {
     FILES_SEEN.fetch_add(1, Ordering::SeqCst);
 }
 
+/// A home folder, whose files are looked for once `@` asks for them.
+static WHEN_ASKED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+pub(crate) fn files_when_asked(cwd: &Path) {
+    *WHEN_ASKED.lock().unwrap() = Some(cwd.to_path_buf());
+}
+
+fn asked_for_files() {
+    let Some(cwd) = WHEN_ASKED.lock().unwrap().take() else { return };
+    std::thread::spawn(move || {
+        publish_files(&collect_project_files(&cwd, MOST_FILES));
+        crate::composer::redraw();
+    });
+}
+
 pub(crate) fn files_seen() -> u64 {
     FILES_SEEN.load(Ordering::SeqCst)
 }
@@ -562,6 +599,7 @@ pub(crate) fn menu_at(line: &str, cursor: usize) -> Option<Menu> {
         }
     }
     let (at, query) = at_token(&line[..cursor])?;
+    asked_for_files();
     let files = FILES.lock().unwrap();
     // A directory continues completing inside it; a file ends the mention
     // with a space. One with spaces in its name is quoted.
@@ -1272,7 +1310,7 @@ mod tests {
         assert_eq!(labels(&pa), ["pause"]);
         assert_eq!(pa.items[0].replacement, "/mission pause");
         assert_eq!(labels(&slash_menu(&e, "/goal st").unwrap())[..2], ["status", "stop"]);
-        assert_eq!(labels(&slash_menu(&e, "/memory s").unwrap()), ["search <words>"]);
+        assert_eq!(labels(&slash_menu(&e, "/memory s").unwrap()), ["search <words>", "sort"]);
         // A complete subcommand, free text, a second word, a command without
         // subcommands, or a newline: no menu.
         for line in ["/mission pause", "/mission deploy", "/mission edit goal", "/model x", "/mi\nx", "/review @ap"] {
@@ -1331,7 +1369,7 @@ mod tests {
     fn subcommand_tables_match_usage_and_signatures() {
         assert_eq!(
             subcommand_usage("/memory", super::super::commands::MEMORY_SUBCOMMANDS),
-            "/memory [index|open|search <words>|consolidate|inbox|accept <id|all>|leave <id|all>|read <id>|change <id> <words>|move <id>|forget <id>|undo|credit|adopt <skill>]"
+            "/memory [index|open|search <words>|consolidate|inbox|accept <id|all>|leave <id|all>|add <words>|read <id>|change <id> <words>|reach <id> <everywhere|folder>|forget <id|words>|link <id> <id>|unlink <id> <id>|join <id> <id> <words>|tidy|apart <id>|keep <id>|sort|graph [all|chat]|brain [<id>]|undo|credit|adopt <skill>]"
         );
         // Every literal in a registry signature's `a|b|c` list has a row in
         // the dispatcher's table, so the two cannot drift apart.
@@ -1393,13 +1431,13 @@ mod tests {
     fn files_include_directories_and_fuzzy_matches() {
         let files: Vec<String> = (0..60)
             .map(|i| format!("notes/n{i:02}.md"))
-            .chain(["src/interactive/views.rs".to_string(), "docs/DESIGN.md".to_string()])
+            .chain(["src/interactive/views.rs".to_string(), "docs/testing.md".to_string()])
             .collect();
         // Every match counts, not a capped first page.
         assert_eq!(find(&files, "").len(), files.len() + 4);
         let hits = find(&files, "doc");
         assert_eq!(hits[0], "docs/");
-        assert!(hits.contains(&"docs/DESIGN.md".to_string()));
+        assert!(hits.contains(&"docs/testing.md".to_string()));
         // Typing a directory lists what is inside, not the directory itself.
         let inside = find(&files, "src/");
         assert_eq!(inside[0], "src/interactive/");

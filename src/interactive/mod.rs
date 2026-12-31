@@ -33,6 +33,7 @@ pub(crate) fn write_out(text: &str) {
 mod commands;
 mod config_page;
 mod look_ui;
+pub(crate) mod memory_entries;
 mod memory_page;
 mod status;
 mod provider_setup;
@@ -42,6 +43,7 @@ mod views;
 mod missions;
 pub(crate) mod allow;
 mod inbox;
+pub(crate) mod talk_ui;
 mod inbox_page;
 mod mission_page;
 pub(crate) mod overlay;
@@ -143,10 +145,16 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
             }
         }
         drop(run);
+        if interrupted {
+            agent.state.account.broken_off();
+        }
         if let Some(ends) = ends {
             // The last word of the turn, should it not have come to it. One
             // counts.
-            let end = end.unwrap_or_else(|| crate::agent::TurnResult::new(&crate::live::session(), "interrupted", false));
+            let end = end.unwrap_or_else(|| {
+                let account = agent.state.account.take();
+                crate::agent::TurnResult { account, ..crate::agent::TurnResult::new(&crate::live::session(), "interrupted", false) }
+            });
             let _ = ends.send(AgentEvent::Result(end));
         }
         drop(maybe_tx);
@@ -235,7 +243,7 @@ pub(crate) async fn run_one_interactive_turn_with(
 /// Shift+Tab changes it.
 fn publish_mode(agent: &Agent) {
     let bypass_allowed = agent.runtime.initial_permission_mode == PermissionMode::BypassPermissions
-        || agent.permissions.current_mode() == PermissionMode::BypassPermissions;
+        || agent.permissions.chosen_mode() == PermissionMode::BypassPermissions;
     crate::input::set_turn_mode(agent.permissions.clone(), bypass_allowed, mode_label);
     if crate::live::on() {
         crate::live::state::watch(agent);
@@ -570,6 +578,8 @@ struct Repl {
     /// The person stopped the last turn: what they had queued waits for
     /// them.
     stopped: bool,
+    /// Tells of old copies for undoing, once somebody has looked.
+    old_copies: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 /// Run the interactive session. `initial` (the prompt from the command line,
@@ -602,6 +612,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
         theme::open_session(saved);
     }
     crate::dictate::configure(saved);
+    crate::voice_mode::runs_here();
     crate::tools::browser::keep_logins(saved.browser.as_ref());
     crate::context::exclude_private_dir_from_git(&agent.runtime.cwd);
     let mut fox = if crate::live::on() {
@@ -629,6 +640,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
         }
     }
     tell_unreachable(&agent, color);
+    agent.hear_what_was_left();
     if let Some(text) = cut_off_mission(&agent) {
         if crate::live::on() {
             crate::live::notice(text);
@@ -647,6 +659,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
         watched: Vec::new(),
         vocabulary_due: true,
         stopped: false,
+        old_copies: None,
     };
     repl.run(initial.filter(|line| !line.trim().is_empty()), fox).await;
     crate::composer::show(false);
@@ -655,6 +668,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
     agent.state.review.forget(&agent.session_id);
     // Leaving closes the microphone, whoever was speaking.
     crate::composer::lock(&crate::composer::session()).voice = None;
+    crate::voice_mode::stop();
     let end = agent
         .runtime
         .hooks
@@ -706,6 +720,7 @@ impl Repl {
             // prints the same resume hint as a normal exit.
             crate::input::set_exit_note(session_saved_line(&self.agent, false, color));
             self.tell_ended_commands();
+            self.tell_old_copies();
             // Back after a while, and long-running work changed.
             // (The ledger is cloned first: building the rows reads attention,
             // which takes the mission lock.)
@@ -748,6 +763,10 @@ impl Repl {
                     if self.submit(&line, true).await {
                         return;
                     }
+                    continue;
+                }
+                Some(Asked::Said(words)) => {
+                    self.send(&words, false).await;
                     continue;
                 }
                 Some(Asked::ClearScreen) => {
@@ -843,6 +862,23 @@ impl Repl {
             write_out(&format!("\n{}\n", review_line(&note, composer_width(), self.color)));
         }
         self.watched = running_background(&self.agent).into_iter().map(|t| t.id).collect();
+    }
+
+    /// Old copies nobody needs, said once ever, after an answer. A line and
+    /// no question: whoever types on must not answer it by that.
+    fn tell_old_copies(&mut self) {
+        use crate::daemon::janitor::copies;
+        if self.turn == 0 {
+            return;
+        }
+        let state_dir = crate::daemon::state_dir();
+        let looked = self.old_copies.get_or_insert_with(|| copies::look_beside(state_dir.clone(), crate::sessions::sessions_root()));
+        let Some(text) = looked.try_recv().ok().filter(|_| copies::say_once(&state_dir)) else { return };
+        if live::on() {
+            live::notice(&text);
+        } else {
+            out_note(&text, self.color);
+        }
     }
 
     /// What the prompt offers and says when it opens.
@@ -1027,8 +1063,13 @@ impl Repl {
 
 /// The project's files for the `@` menu, gathered in the background each
 /// time the prompt opens. Returns what is known now: the new list if it
-/// comes at once, else the last one.
+/// comes at once, else the last one. A home folder is not gone through
+/// before somebody types `@`.
 fn gather_files(cwd: &Path) -> Vec<String> {
+    if crate::config::is_home_or_above(cwd) {
+        files_when_asked(cwd);
+        return Vec::new();
+    }
     static GATHERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static LAST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let known = || LAST.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -1078,11 +1119,8 @@ fn remember(agent: &mut Agent, lesson: &str, echo: bool, color: bool) {
         out_result("Type a lesson after #, e.g. # run tests with cargo nextest", false, color);
         return;
     }
-    match evolve::record_lesson_in(&agent.runtime.cwd, lesson, &agent.session_id, &agent.state.memory) {
-        Ok(_) => {
-            agent
-                .system_prompt
-                .push_str(&format!("\n- Learned lesson: {lesson}\n"));
+    match memory_entries::remember(agent, lesson, None) {
+        Ok(()) => {
             if live::on() {
                 return page::status(theme::glyph::CHECK, "Remembered", "kept for this folder · /memory shows it");
             }
@@ -1126,6 +1164,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
         .current_dir(&ctx.cwd)
         .env("MECCHA", "1")
         .env("MECCHA_SESSION_ID", &ctx.session_id)
+        .envs([crate::security::daemon_guard::rights(&ctx.session_id, ctx.permissions.current_mode())])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

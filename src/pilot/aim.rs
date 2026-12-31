@@ -20,7 +20,15 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-const FIND_JS: &str = include_str!("find.js");
+/// What the last search found stays known until the next one, also where the
+/// page has drawn it anew since.
+const FOUND: &str = "meccha-found";
+
+/// `find.js` with what it takes from `who.js`.
+fn find_js() -> &'static str {
+    static ALL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| include_str!("find.js").replacen("WHO", crate::browser::input::heard::who_js(), 1))
+}
 /// How long a described target is waited for.
 const APPEAR: Duration = Duration::from_millis(2_500);
 
@@ -76,6 +84,16 @@ const ROLE_PHRASES: &[(&str, &str)] = &[
     ("menu item", "menuitem"),
     ("toggle switch", "switch"),
 ];
+
+impl Want {
+    fn takes(self, n: &EnhancedNode) -> bool {
+        match self {
+            Want::Any => true,
+            Want::Field => is_field(n),
+            Want::File => n.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("file")),
+        }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Picked {
@@ -253,13 +271,15 @@ pub(super) struct Seen {
     with: String,
 }
 
-/// Something [`FIND_JS`] found.
+/// Something [`find_js`] found.
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub rank: i64,
     pub control: bool,
     pub about: String,
     pub node: EnhancedNode,
+    /// What it was when it was found, as the listener keeps it.
+    pub is: Value,
 }
 
 impl Drive<'_> {
@@ -314,17 +334,66 @@ impl Drive<'_> {
         }
         for nth in 0..5 {
             let seen = self.seen(index);
+            if nth > 0 {
+                if let Some(index) = self.live(v.as_str().unwrap_or(""), want, &seen).await {
+                    // It was drawn anew twice within this one call.
+                    self.at_once(true);
+                    return Ok(index);
+                }
+            }
             // One behind something, or scrolled out, is in no list yet.
             if !self.dom().is_synthetic(index) && self.dom().engine_node(index).is_err() {
                 index = self.known(index, &seen).await?.unwrap_or(index);
             }
-            if self.still(index, &seen, nth > 0).await {
+            if let Some(index) = self.still(index, &seen, nth > 0).await {
                 return Ok(index);
             }
             self.look().await?;
             index = self.meant(v, want).await?;
         }
         Err(format!("{MOVED}done: it draws itself anew all the time. A script of yours in the page (js) can wait for the right moment"))
+    }
+
+    /// The one thing `q` describes on the page as it is at this moment. It is
+    /// found and looked at in one step in the page, and what it is goes along:
+    /// by that the action finds it again and compares it in the same step in
+    /// which it acts, however often the page has drawn itself anew by then.
+    /// `was`: what a view called it. None where two would do, and for a field
+    /// that needs its place in the tree.
+    async fn live(&self, q: &str, want: Want, was: &Seen) -> Option<u64> {
+        let q = q.trim();
+        let w = wanted(q);
+        for words in [&w.full, &w.bare] {
+            let words = if q.starts_with(['#', '.', '[']) { q } else { words };
+            let (_, hits) = self.search(words, 12).await.ok()?;
+            let mut hits = hits.into_iter().filter(|h| want.takes(&h.node)).peekable();
+            let Some(top) = hits.peek().map(|h| (h.rank, h.control)) else { continue };
+            let mut best = hits.filter(|h| (h.rank, h.control) == top);
+            let (Some(one), None) = (best.next(), best.next()) else { return None };
+            let name = was.line.as_ref().map(|l| low(&l.name)).unwrap_or_default();
+            let named = low(&one.about).contains(&name.chars().take(80).collect::<String>());
+            if !named || !one.is.is_object() || is_field(&one.node) && !written_in(&one.node) {
+                return None;
+            }
+            let id = one.node.backend_node_id;
+            self.state.ext::<Meant>().put(id, one.is);
+            self.goes_on(id as u64, one.node, was);
+            return Some(id as u64);
+        }
+        None
+    }
+
+    /// Gives a node its number as the index of what a view had as `was`.
+    fn goes_on(&self, index: u64, node: EnhancedNode, was: &Seen) {
+        self.dom().adopt(index, node.clone());
+        self.found.lock().unwrap().push((index, node));
+        if let (Some(line), Some(t)) = (was.line.clone(), self.inst.focused_target()) {
+            let line = Line { index: Some(index), ..line };
+            self.update(&t, |tab| {
+                std::sync::Arc::make_mut(&mut tab.seen).insert(index, line);
+                std::sync::Arc::make_mut(&mut tab.with).insert(index, was.with.clone());
+            });
+        }
     }
 
     /// Gives a live element that is in no list its index.
@@ -335,7 +404,7 @@ impl Drive<'_> {
         }
         let about = seen.line.as_ref().map(|l| l.name.clone()).unwrap_or_default();
         let node = self.node(&page, page.session_id(), json!({"backendNodeId": index}), &about).await?;
-        self.adopt(&Hit { rank: 0, control: true, about, node }).await.map(Some)
+        self.adopt(&Hit { rank: 0, control: true, about, node, is: Value::Null }).await.map(Some)
     }
 
     /// An index as the last view has it.
@@ -388,7 +457,15 @@ impl Drive<'_> {
         // What the agent last saw may be behind the page.
         let mut view = match self.view().await {
             Ok(v) => match v.pick(q, want) {
-                Picked::One(i) if self.alive(i).await => return Ok(i),
+                Picked::One(i) => {
+                    if self.alive(i).await {
+                        return Ok(i);
+                    }
+                    if let Some(i) = self.live(q, want, &self.seen(i)).await {
+                        return Ok(i);
+                    }
+                    self.look().await?.0
+                }
                 // Not on screen when last seen: the search below covers the
                 // whole live page, without another capture.
                 Picked::None => v,
@@ -421,12 +498,7 @@ impl Drive<'_> {
             for words in [&w.full, &w.bare] {
                 let words = if q.starts_with(['#', '.', '[']) { q } else { words };
                 let hits = self.search(words, 12).await.map(|(_, h)| h).unwrap_or_default();
-                let fits = |h: &&Hit| match want {
-                    Want::Any => true,
-                    Want::Field => is_field(&h.node),
-                    Want::File => h.node.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("file")),
-                };
-                let mut hits: Vec<&Hit> = hits.iter().filter(fits).collect();
+                let mut hits: Vec<&Hit> = hits.iter().filter(|h| want.takes(&h.node)).collect();
                 let Some(top) = hits.first().map(|h| (h.rank, h.control)) else { continue };
                 hits.retain(|h| (h.rank, h.control) == top);
                 if let [one] = hits.as_slice() {
@@ -486,37 +558,51 @@ impl Drive<'_> {
     /// texts: a page may use an element again for its next row. What it is
     /// goes along to the press. `follow`: also where the page has drawn it
     /// anew by now, as one does that never rests; the action follows it there.
-    async fn still(&self, index: u64, was: &Seen, follow: bool) -> bool {
+    /// The index it has: another, where the page has thrown the element away.
+    async fn still(&self, index: u64, was: &Seen, follow: bool) -> Option<u64> {
         let dom = self.dom();
         if dom.is_synthetic(index) {
-            return dom.synthetic(index).is_some();
+            return dom.synthetic(index).map(|_| index);
         }
-        let (Ok(node), Ok(page)) = (dom.engine_node(index), self.focused().await) else { return false };
+        let (Ok(node), Ok(page)) = (dom.engine_node(index), self.focused().await) else { return None };
         let sid = crate::browser::input::targeting::session_for_node(&page, &node).await;
-        let want = was.line.as_ref().map_or(Value::Null, |l| {
-            let lines: Vec<&str> = was.with.lines().collect();
-            json!({"name": l.name, "lines": lines[lines.len().saturating_sub(3)..]})
-        });
-        let is = match fits(self.inst.cdp(), &self.inst, &sid, node.backend_node_id, &want, follow).await {
-            Fits::Yes(is) => is,
-            Fits::Gone => return false,
-            Fits::Unsaid => return self.alive(index).await,
+        // One that was just found is compared with what it was then.
+        let found = self.state.ext::<Meant>().take(node.backend_node_id);
+        let want = match (&was.line, found) {
+            (_, Some(is)) => json!({"is": is}),
+            (Some(l), None) => {
+                let lines: Vec<&str> = was.with.lines().collect();
+                json!({"name": l.name, "lines": lines[lines.len().saturating_sub(3)..]})
+            }
+            (None, None) => Value::Null,
+        };
+        let follow = follow || want["is"].is_object();
+        let is = match fits(self.inst.cdp(), &self.inst, &sid, &node, &want, follow).await {
+            Fits::Yes(is, None) => is,
+            Fits::Yes(is, Some(now)) => {
+                self.state.ext::<Meant>().put(now, is);
+                self.goes_on(now as u64, EnhancedNode { backend_node_id: now, ..node }, was);
+                self.at_once(true);
+                return Some(now as u64);
+            }
+            Fits::Gone => return None,
+            Fits::Unsaid => return self.alive(index).await.then_some(index),
             // In other words than the view has, or another thing: the view
             // itself tells.
             Fits::No(is) => {
                 if self.look().await.is_err() {
-                    return false;
+                    return None;
                 }
                 let now = self.seen(index);
                 let same = matches!((&was.line, &now.line), (Some(a), Some(b)) if a.same_control(b)) && was.with == now.with;
                 if !same || !self.alive(index).await {
-                    return false;
+                    return None;
                 }
                 is
             }
         };
         self.state.ext::<Meant>().put(node.backend_node_id, is);
-        true
+        Some(index)
     }
 
     /// The index to act on for one the agent gave.
@@ -525,19 +611,19 @@ impl Drive<'_> {
         let tab = self.tab(page.target_id());
         let seen = self.seen(index);
         let judged = self.judged.lock().unwrap().entry(index).or_insert(seen).clone();
-        if self.still(index, &judged, false).await {
+        if self.still(index, &judged, false).await.is_some() {
             return Ok(index);
         }
         let known = judged.line.clone();
         // Alive, but scrolled out of the last capture (or found by `find`).
         if let Some(i) = self.known(index, &judged).await? {
-            if self.still(i, &judged, false).await {
+            if self.still(i, &judged, false).await.is_some() {
                 return Ok(i);
             }
         }
         let view = self.look().await?.0;
         let Some(was) = known else {
-            if self.still(index, &judged, false).await {
+            if self.still(index, &judged, false).await.is_some() {
                 return Ok(index);
             }
             return Err(format!("[{index}] is not an element of this page; the page is as state shows it"));
@@ -566,9 +652,9 @@ impl Drive<'_> {
         match now.as_slice() {
             [l] => {
                 let i = l.index.unwrap_or(0);
-                if !self.still(i, &self.seen(i), true).await {
+                let Some(i) = self.still(i, &self.seen(i), true).await else {
                     return Err(format!("{MOVED}done: {} is not where it was. Look at the page as it is now", cap(&was.text, 100)));
-                }
+                };
                 if i == index {
                     return Ok(i);
                 }
@@ -607,6 +693,9 @@ impl Drive<'_> {
     async fn adopt(&self, h: &Hit) -> Result<u64, String> {
         let id = h.node.backend_node_id;
         let page = self.focused().await?;
+        if h.is.is_object() {
+            self.state.ext::<Meant>().put(id, h.is.clone());
+        }
         let of = |d: &crate::browser::dom::selector_map::DomState| {
             d.engine_items().into_iter().find(|(_, n)| n.backend_node_id == id && n.session_id == h.node.session_id).map(|(i, _)| i)
         };
@@ -631,6 +720,7 @@ impl Drive<'_> {
     pub(super) async fn search(&self, q: &str, limit: usize) -> Result<(usize, Vec<Hit>), String> {
         let page = self.focused().await?;
         let e = |e: crate::browser::BrowserError| e.to_string();
+        let _ = page.send("Runtime.releaseObjectGroup", json!({"objectGroup": FOUND})).await;
         let world = page
             .send("Page.createIsolatedWorld", json!({"frameId": page.target_id(), "worldName": "meccha"}))
             .await
@@ -638,7 +728,7 @@ impl Drive<'_> {
         let found = page
             .send(
                 "Runtime.evaluate",
-                json!({"expression": format!("({FIND_JS})({},{limit})", json!(q)), "contextId": world["executionContextId"]}),
+                json!({"expression": format!("({})({},{limit})", find_js(), json!(q)), "contextId": world["executionContextId"], "objectGroup": FOUND}),
             )
             .await
             .map_err(e)?;
@@ -657,14 +747,14 @@ impl Drive<'_> {
         let values: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
         let total = values.first().and_then(|v| v["value"].as_u64()).unwrap_or(0) as usize;
         let mut hits = Vec::new();
-        for c in values.get(1..).unwrap_or_default().chunks(4) {
-            let [rank, control, about, el] = c else { break };
+        for c in values.get(1..).unwrap_or_default().chunks(5) {
+            let [rank, control, about, el, is] = c else { break };
             let Some(oid) = el["objectId"].as_str() else { continue };
             let about = about["value"].as_str().unwrap_or("").to_string();
             let node = self.node(&page, page.session_id(), json!({"objectId": oid}), &about).await?;
-            hits.push(Hit { rank: rank["value"].as_i64().unwrap_or(9), control: control["value"].as_bool().unwrap_or(false), about, node });
+            let is = is["value"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            hits.push(Hit { rank: rank["value"].as_i64().unwrap_or(9), control: control["value"].as_bool().unwrap_or(false), about, node, is });
         }
-        let _ = page.send("Runtime.releaseObject", json!({"objectId": list})).await;
         Ok((total, hits))
     }
 
@@ -743,6 +833,16 @@ impl Drive<'_> {
                 o
             }
         }
+    }
+}
+
+/// A plain field: nothing beside it is needed to write in it.
+fn written_in(n: &EnhancedNode) -> bool {
+    let of = |k: &str| n.attr(k).unwrap_or("").to_ascii_lowercase();
+    match n.tag.as_str() {
+        "textarea" => true,
+        "input" => matches!(of("type").as_str(), "" | "text" | "search" | "email" | "url" | "tel" | "number" | "password") && of("role").is_empty() && of("list").is_empty(),
+        _ => false,
     }
 }
 

@@ -109,10 +109,23 @@ fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static
         return Some("CI or git hooks run it by themselves");
     }
     // What other coding tools load and run on their own.
-    if (below(".claude") || below(".codex") || below(".cursor") || below(".gemini") || below(".opencode")) && !name.ends_with(".md") {
+    if meccha_plugins::formats::OTHER_SETTINGS.iter().any(|folder| below(folder)) && !name.ends_with(".md") {
         return Some("another coding tool runs the commands it names");
     }
     None
+}
+
+/// What Meccha itself is allowed and what it starts: its settings, not the
+/// skills, agents, commands and rules beside them, which are work like other.
+/// Full autonomy holds by these, so it does not reach them.
+pub fn own_settings(path: &Path) -> bool {
+    let path = crate::config::normalize_path(path);
+    if let Some(rel) = inside(&path, &crate::config::config_dir()) {
+        return !rel.ends_with(".md") && !matches!(rel.split('/').next(), Some("projects" | "daemon" | "skills" | "agents" | "commands" | "rules"));
+    }
+    let path = path.to_string_lossy().replace('\\', "/");
+    let path = if meccha_sys::path::ANY_CASE { path.to_lowercase() } else { path };
+    path.rsplit_once("/.meccha/").is_some_and(|(_, name)| name == "mcp.json" || name.starts_with("settings") && name.ends_with(".json"))
 }
 
 /// A protected file that runs, or that names what runs, without anyone
@@ -183,8 +196,10 @@ mod tests {
             "sub/.cargo/config.toml",
             "sub/.meccha/settings.json",
             ".husky/pre-commit",
-            ".claude/settings.json",
         ] {
+            assert!(reason(&cwd.join(rel), &cwd).is_some(), "{rel}");
+        }
+        for rel in meccha_plugins::formats::OTHER_SETTING_FILES {
             assert!(reason(&cwd.join(rel), &cwd).is_some(), "{rel}");
         }
         for rel in ["src/main.rs", "README.md", ".gitignore", ".meccha/memory/notes/a.md", "docs/env.md", ".github/ISSUE_TEMPLATE.md", ".git/index", ".git/refs/heads/x", "src/config.toml", "hooks/use.ts", ".github/dependabot.yml"] {

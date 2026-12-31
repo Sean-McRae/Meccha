@@ -105,6 +105,14 @@ impl Ahead {
         }
     }
 
+    /// The rest of the reply is not wanted any more: what runs comes to its
+    /// end, and nothing else begins.
+    pub async fn settle(&mut self) {
+        if self.done.is_none() {
+            self.done = Some((&mut self.work).await);
+        }
+    }
+
     fn show(&mut self) {
         while let Ok(event) = self.events.try_recv() {
             event_tx(&self.tx, event);
@@ -191,6 +199,11 @@ impl Mending {
         self.state.loaded_tools.lock().unwrap().extend(unwrapped);
         if let Block::ToolUse { name, input, .. } = block {
             if let Some(def) = self.usable.iter().find(|t| &t.name == name) {
+                // One that came later was called straight: it goes back to
+                // the server the way the list it was sent allows.
+                if crate::mcp::McpManager::is_mcp_tool(name) && !self.offered.contains(name) {
+                    self.state.loaded_tools.lock().unwrap().insert(name.clone());
+                }
                 crate::tools::coerce_to_schema(input, &def.input_schema);
             }
         }
@@ -262,6 +275,7 @@ impl Agent {
             asked_at: self.asked_at,
             listed_tools: self.listed_tools.clone(),
             late_listed: self.late_listed.clone(),
+            knows_since: self.knows_since,
             prompter: self.prompter.clone(),
             interactive: self.interactive,
             depth: self.depth,
@@ -274,6 +288,7 @@ impl Agent {
             output_schema: None,
             agent_label: self.agent_label.clone(),
             slot: self.slot.clone(),
+            their_words: false,
             sent_init: true,
             event_tx,
             prompt_states: Vec::new(),
@@ -292,6 +307,7 @@ impl Agent {
             wanted_again: 1.0,
             streamed_reply: self.streamed_reply.clone(),
             last_word: None,
+            moments: self.moments.clone(),
             state_notice: None,
             agent_tool_note: self.agent_tool_note.clone(),
             opening: None,
@@ -321,7 +337,7 @@ impl Agent {
                 let looks = whole && !hooked && only_reads(name, input, &agent.runtime.cwd) && !waits_first(name, input);
                 // One before it could not be begun, so neither can this. A
                 // message of the person's is told once, for all that wait.
-                let waits = !looks && !(at == 0 && writes_a_file(name)) && agent.message_waits();
+                let waits = !looks && agent.message_waits();
                 if end != End::On || before != at || waits || STAY.contains(&name.as_str()) {
                     waiting.clear();
                     calls.close();
@@ -351,7 +367,7 @@ impl Agent {
                 waiting.pop_front();
                 agent.note_begun(reply);
                 alone = !looks;
-                running.push(async move { (at, agent.run_calls(tx, &call, at == 0, true).await) });
+                running.push(async move { (at, agent.run_calls(tx, &call, true).await) });
             }
             if running.is_empty() && !open {
                 break;

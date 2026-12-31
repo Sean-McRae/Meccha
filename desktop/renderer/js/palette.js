@@ -4,18 +4,19 @@ import { state, prefs, setPref, currentChat, baseName, shortPath } from './state
 import { on } from './bus.js';
 import { action, allActions, everyAction, getAction, runAction } from './actions.js';
 import { commandPlaces, lineKind, placeOf } from './composer/lines.js';
-import { allSessionsIn, sessionsIn, refreshSessions } from './sessions.js';
+import { chatIdIn } from './chat-id.js';
+import { findById, refreshSessions, sessionsEverywhere } from './sessions.js';
 import { isRunning } from './chat/engine.js';
-import { chatEntry, sessionEntry, shortTime } from './chat-list.js';
+import { chatEntry, eachOnce, sessionEntry, shortTime } from './chat-list.js';
 import { createContentIndex, rank, pieces } from './palette-search.js';
-import { goToChat, goToSession, newChatIn, hiddenSessions, folderName } from './chat-actions.js';
+import { goToChat, goToId, goToSession, newChatIn, hiddenSessions, folderName } from './chat-actions.js';
 import { openDialog } from './ui/dialog.js';
 import { matches, keysEl, IS_MAC } from './ui/keys.js';
 import { icon } from './ui/icon.js';
 import { h } from './ui/dom.js';
 
 const FIRST_ACTIONS = ['chat.new', 'folder.open', 'panel.toggle', 'model.pick', 'settings.open', 'shortcuts.show'];
-const LIMIT = { chats: 7, actions: 5, folders: 4, said: 8 };
+const LIMIT = { removed: 4, chats: 7, actions: 5, folders: 4, said: 8 };
 
 const index = createContentIndex();
 let palette = null; // the open one
@@ -26,7 +27,13 @@ const chatItems = () => Object.values(state.chats).map(chatEntry);
 
 const sessionItems = () => {
   const hidden = new Set(hiddenSessions());
-  return state.workspaces.flatMap((ws) => sessionsIn(ws.path).filter((s) => !hidden.has(s.id)).map((s) => sessionEntry(s, ws.path)));
+  return sessionsEverywhere().filter((s) => !hidden.has(s.id)).map((s) => sessionEntry(s, s.cwd));
+};
+
+/** Those that were taken off the list: to choose one brings it back. */
+const removedItems = () => {
+  const hidden = new Set(hiddenSessions());
+  return sessionsEverywhere().filter((s) => hidden.has(s.id)).map((s) => ({ ...sessionEntry(s, s.cwd), byId: true, removed: true }));
 };
 
 const actionItems = () =>
@@ -44,13 +51,18 @@ const placeItems = () =>
     .filter((p) => p.place.args.length && getAction(p.place.action))
     .map((p) => ({ kind: 'action', key: p.line, id: p.line, title: p.title, words: p.words, icon: p.place.action === 'settings.open' ? 'settings' : getAction(p.place.action).icon || 'command', run: () => runAction(p.place.action, ...p.place.args) }));
 
-const folderItems = () => state.workspaces.map((ws) => ({ kind: 'folder', key: `folder:${ws.path}`, title: ws.name || baseName(ws.path), path: ws.path }));
+const folderItems = () => eachOnce(state.workspaces).map((ws) => ({ kind: 'folder', key: `folder:${ws.path}`, title: ws.name || baseName(ws.path), path: ws.path }));
 
 const used = () => prefs().paletteUsed || [];
 
 function sections(query, scope) {
   const plain = (items) => items.map((item) => ({ item, ranges: [] }));
   const all = scope === 'all';
+  const removed = removedItems();
+  if (scope === 'removed') {
+    const rows = query.trim() ? rank(query, removed, { limit: 200 }) : plain(removed.sort((a, b) => b.at - a.at));
+    return rows.length ? [{ title: 'Removed chats', rows }] : [];
+  }
   const entries = [...chatItems(), ...sessionItems()];
   if (!query.trim()) {
     const open = (currentChat() || {}).id;
@@ -63,6 +75,9 @@ function sections(query, scope) {
       { title: 'Actions', rows: plain(often) },
     ].filter((s) => s.rows.length);
   }
+  const named = chatIdIn(query);
+  const byId = named && findById(named.id);
+  if (byId) return [{ title: 'Chat with this id', rows: plain([{ kind: 'session', key: `id:${byId.id}`, id: byId.id, title: byId.title, at: byId.chat ? byId.chat.updatedAt : Date.parse(byId.session.updated_at || '') || 0, path: byId.cwd, byId: true }]) }];
   const boost = new Map(used().map((id, i) => [id, 8 - i]));
   const found = [{ title: 'Chats', rows: rank(query, entries, { limit: all ? LIMIT.chats : 40 }) }];
   if (all) {
@@ -70,7 +85,9 @@ function sections(query, scope) {
     found.push({ title: 'Folders', rows: rank(query, folderItems(), { limit: LIMIT.folders }) });
   }
   // The section with the best hit is on top: Enter takes the first row.
-  return found.filter((s) => s.rows.length).sort((a, b) => b.rows[0].score - a.rows[0].score);
+  const best = found.filter((s) => s.rows.length).sort((a, b) => b.rows[0].score - a.rows[0].score);
+  const gone = rank(query, removed, { limit: LIMIT.removed });
+  return gone.length ? [...best, { title: 'Removed chats', rows: gone }] : best;
 }
 
 function said(query, above, limit) {
@@ -107,7 +124,7 @@ function rowEl(row, id) {
   let end = null;
   if (item.kind === 'action') end = item.keys ? keysEl(item.keys) : null;
   else if (item.kind === 'folder') end = h('span.palette-hint', 'New chat here');
-  else end = [h('span.palette-hint.truncate', { dir: 'auto' }, folderName(item.path)), h('span.palette-time.tnum', shortTime(item.at))];
+  else end = [item.removed ? h('span.palette-hint', 'Bring back') : null, h('span.palette-hint.truncate', { dir: 'auto' }, folderName(item.path)), h('span.palette-time.tnum', shortTime(item.at))];
   return h(
     'div.palette-row',
     { id, role: 'option', 'aria-selected': 'false', class: row.snippet ? 'two' : '' },
@@ -173,7 +190,7 @@ function openPalette(scope = 'all') {
     const query = field.value;
     const was = keep && rows[active] ? rows[active].row.item.key : null;
     const found = sections(query, scope);
-    const more = query.trim().length > 1 ? said(query, found, scope === 'all' ? LIMIT.said : 30) : null;
+    const more = query.trim().length > 1 && scope !== 'removed' ? said(query, found, scope === 'all' ? LIMIT.said : 30) : null;
     if (more) found.push(more);
     rows = [];
     const parts = found.map((section) => {
@@ -192,8 +209,12 @@ function openPalette(scope = 'all') {
     if (!parts.length) {
       parts.push(
         query.trim()
-          ? h('div.palette-none', icon('search', 20), h('p', 'Nothing found for ', h('strong', `“${query.trim()}”`)), h('p.palette-none-more', scope === 'all' ? 'Try fewer or other words. Titles, folders, actions and everything said in your chats are searched.' : 'Try fewer or other words. Titles and everything said in your chats are searched.'))
-          : h('div.palette-none', icon('message-square', 20), h('p', 'No other chats yet'), h('p.palette-none-more', 'What you ask Meccha shows up here.'))
+          ? chatIdIn(query)
+            ? h('div.palette-none', icon('search', 20), h('p', 'No chat with this id is saved on this computer'), h('p.palette-none-more', 'It was removed, or it belongs to another computer or user.'))
+            : h('div.palette-none', icon('search', 20), h('p', 'Nothing found for ', h('strong', `“${query.trim()}”`)), h('p.palette-none-more', scope === 'all' ? 'Try fewer or other words. Titles, folders, actions and everything said in your chats are searched.' : 'Try fewer or other words. Titles and everything said in your chats are searched.'))
+          : scope === 'removed'
+            ? h('div.palette-none', icon('history', 20), h('p', 'No removed chats'), h('p.palette-none-more', 'What you take off the list stands here, and can be brought back.'))
+            : h('div.palette-none', icon('message-square', 20), h('p', 'No other chats yet'), h('p.palette-none-more', 'What you ask Meccha shows up here.'))
       );
     }
     list.replaceChildren(...parts);
@@ -209,8 +230,9 @@ function openPalette(scope = 'all') {
 
   const setScope = (next) => {
     scope = next;
+    chip.firstChild.data = scope === 'removed' ? 'Removed chats' : 'Chats';
     chip.classList.toggle('hidden', scope === 'all');
-    field.placeholder = scope === 'all' ? 'Search chats, folders and actions' : 'Search chats';
+    field.placeholder = { all: 'Search chats, folders and actions', removed: 'Choose one to bring it back' }[scope] || 'Search chats';
     draw();
   };
 
@@ -260,7 +282,7 @@ function openPalette(scope = 'all') {
     else return;
     ev.preventDefault();
   });
-  // Sessions of folders nobody opened yet arrive while the palette is up.
+  // What a terminal saved meanwhile arrives while the palette is up.
   const off = on('sessions', () => {
     clearTimeout(timer);
     timer = setTimeout(() => draw({ keep: true }), 80);
@@ -273,6 +295,7 @@ function openPalette(scope = 'all') {
 
 function open(item) {
   if (item.kind === 'chat') goToChat(item.id);
+  else if (item.byId) goToId(item.id);
   else if (item.kind === 'session') goToSession(item.id, item.path);
   else if (item.kind === 'folder') newChatIn(item.path);
   else {
@@ -289,12 +312,7 @@ function readAhead() {
     if (!index.fill(Object.values(state.chats))) setTimeout(turn, 4);
   };
   setTimeout(turn, 30);
-  (async () => {
-    for (const ws of state.workspaces) {
-      if (!palette) return;
-      if (!allSessionsIn(ws.path).length) await refreshSessions(ws.path).catch(() => {});
-    }
-  })();
+  refreshSessions();
 }
 
 // ── Shortcuts ────────────────────────────────────────────────────────────
@@ -308,11 +326,12 @@ function shortcutGroups() {
   const newline = prefs().sendKey === 'mod+enter' ? 'enter' : 'shift+enter';
   add('Writing', 'Send the message', prefs().sendKey === 'mod+enter' ? 'mod+enter' : 'enter');
   add('Writing', 'New line', newline);
+  add('Writing', 'Interrupt and send', 'mod+shift+enter');
   for (const a of everyAction()) if (a.keys) add(/^composer|^mode|^model/.test(a.id) ? 'Writing' : a.group || 'More', a.title, a.keys);
   add('List of chats', 'Move', ['up', 'down']);
   add('List of chats', 'Open', 'enter');
   add('List of chats', 'Rename', 'F2');
-  add('List of chats', 'Delete', IS_MAC ? 'backspace' : 'Del');
+  add('List of chats', 'Remove from list', IS_MAC ? 'backspace' : 'Del');
   return groups;
 }
 
@@ -339,5 +358,6 @@ function showShortcuts() {
 export function installPalette() {
   action({ id: 'palette.open', title: 'Search and commands', group: 'View', icon: 'search', keys: 'mod+k', hidden: true, run: () => openPalette('all') });
   action({ id: 'chat.search', title: 'Search chats', group: 'Chat', icon: 'search', run: () => openPalette('chats') });
+  action({ id: 'chat.removed', title: 'Removed chats', group: 'Chat', icon: 'history', when: () => hiddenSessions().length > 0, run: () => openPalette('removed') });
   action({ id: 'shortcuts.show', title: 'Keyboard shortcuts', group: 'View', icon: 'keyboard', keys: 'mod+slash', run: showShortcuts });
 }

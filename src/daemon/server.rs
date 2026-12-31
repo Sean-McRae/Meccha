@@ -292,7 +292,7 @@ impl Daemon {
         let mut record = MissionRecord::new(&spec);
         if by_user {
             let bypass = spec.permission_mode == Some(crate::config::PermissionMode::BypassPermissions);
-            crate::mission::chosen::seal(&mut record, &self.state_dir, bypass, spec.allow_commands);
+            crate::mission::chosen::seal(&mut record, &self.state_dir, bypass, spec.allow_commands, spec.full_autonomy == Some(true));
         }
         record.event("submitted", record.goal.clone());
         mission::save(&self.state_dir, &record)?;
@@ -516,7 +516,16 @@ impl Daemon {
     }
 
     async fn run_activation(self: Arc<Self>, id: String, activation: Activation, root: Arc<Mutex<SubagentRecord>>) -> Outcome {
-        let Some(record) = self.mission(&id) else { return Outcome::NeedsHuman("the mission record is gone".into()) };
+        let Some(mut record) = self.mission(&id) else { return Outcome::NeedsHuman("the mission record is gone".into()) };
+        // The person may be at work in the mission's session: they go first,
+        // and the mission goes on with what was said there.
+        let working = match record.session_dir.as_deref().filter(|_| record.session_id.is_some() && !record.cold_restart) {
+            Some(dir) => Some(crate::sessions::held::when_free(&dir.with_extension("jsonl")).await),
+            None => None,
+        };
+        if working.is_some() {
+            record = self.mission(&id).unwrap_or(record);
+        }
         let runtime = match (self.factory)(record.cwd.clone(), record.clone()).await {
             Ok(r) => r,
             Err(err) => return Outcome::Crash(format!("could not set up the agent: {err:#}")),
@@ -1269,6 +1278,9 @@ impl Daemon {
                         if spec.permission_mode == Some(crate::config::PermissionMode::BypassPermissions) {
                             crate::security::audit::record("bypass-mission", "submit", &peer.describe(), &spec.goal);
                         }
+                        if spec.full_autonomy == Some(true) {
+                            crate::security::audit::record("autonomy-mission", "submit", &peer.describe(), &spec.goal);
+                        }
                         match self.submit_as(spec, peer.agent_session.is_none()) {
                             Ok(record) => json!({"ok": true, "mission": record}),
                             Err(e) => err(e),
@@ -1489,7 +1501,7 @@ async fn serve_lock(socket: &Path) -> Result<std::fs::File> {
 pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonConfig) -> Result<Arc<Runtime>> {
     use crate::context::{build_system_prompt, load_context, LoadOptions, PromptContext, SettingSources};
     let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
-    let app = crate::config::load_app_config().unwrap_or_default();
+    let app = crate::security::agreed::app_config().unwrap_or_default();
     let mut loaded = load_context(&LoadOptions {
         cwd: cwd.to_path_buf(),
         add_dirs: Vec::new(),
@@ -1506,8 +1518,13 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         log::warn!("{} is not trusted: its {} are ignored (meccha trust {})", cwd.display(), loaded.restricted.join(", "), cwd.display());
         crate::security::audit::record("restricted", "daemon", &cwd.display().to_string(), &loaded.restricted.join(", "));
     }
+    // Nobody to ask here: it stays out, and the log and the mission say so.
+    if let Some(line) = crate::security::agreed::line(&crate::security::agreed::strangers(&crate::config::config_dir()), "start meccha in a terminal to decide") {
+        log::warn!("{line}");
+        loaded.warnings.push(line);
+    }
     let mcp = Arc::new(crate::mcp::McpManager::connect_all(&loaded.mcp_servers, cwd).await);
-    loaded.warnings.extend(mcp.warnings.clone());
+    loaded.warnings.extend(mcp.warnings());
     // The configured model; the record's pin is applied by the caller.
     let model = loaded.settings.model.clone().unwrap_or_else(|| resolved.config.model.clone());
     let auto_verify = loaded.settings.auto_verify.or(app.auto_verify).unwrap_or(true);
@@ -1538,6 +1555,11 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
     if users {
         permissions.set_users_mode(mode);
     }
+    if crate::mission::chosen::autonomy(record, &super::state_dir()) {
+        permissions.put_full_autonomy(true, "for this mission, when they started it");
+    } else if !record.autonomy_off && crate::tools::computer::full_autonomy(&app) {
+        permissions.put_full_autonomy(true, "in their settings");
+    }
     let _ = crate::tools::sandbox::configure(&permissions, &loaded.settings.sandbox, cwd, &[]);
     let hooks = Arc::new(crate::hooks::HookEngine::new(loaded.settings.hooks.clone(), cwd.to_path_buf(), false));
     let mut provider = crate::provider::ProviderClient::new(resolved.config.clone())?;
@@ -1564,6 +1586,7 @@ pub async fn build_runtime(cwd: &Path, record: &MissionRecord, config: &DaemonCo
         cwd: cwd.to_path_buf(),
         config_dir: crate::config::config_dir(),
         loaded,
+        abilities: Default::default(),
         system_prompt: start.system_prompt,
         permissions,
         hooks,
@@ -1590,8 +1613,9 @@ pub async fn serve() -> Result<i32> {
     std::fs::create_dir_all(&state_dir)?;
     // Only this user can reach the socket and the missions' records (U13).
     crate::security::paths::make_private(&state_dir);
+    crate::security::daemon_guard::serves_missions();
     crate::security::init(&crate::config::config_dir());
-    let app = crate::config::load_app_config().unwrap_or_default();
+    let app = crate::security::agreed::app_config().unwrap_or_default();
     let resolved = crate::config::resolve_provider(&crate::config::ProviderOverrides::default())?;
     crate::swarm::prepare(&resolved.config, &resolved.config.model);
     let config = DaemonConfig::from_app(&app, &resolved.config);
@@ -1870,6 +1894,34 @@ mod tests {
         assert!(sent.contains("effects are unknown"), "the command is reported as unknown: {sent}");
         assert!(sent.contains("never started"), "the call with no intent never ran: {sent}");
         assert!(sent.contains("restarted you after a crash"), "{sent}");
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn a_mission_waits_for_the_person_who_is_at_work_in_its_session() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let session_id = format!("shared-{}", uuid::Uuid::new_v4().simple());
+        let mut store = SessionStore::create(work.path(), "test", Some(session_id.clone()), None, None).unwrap();
+        store.append_message(&Message::user_text("Clean up the build")).unwrap();
+        let mut record = MissionRecord::new(&spec(work.path()));
+        record.status = Status::Running;
+        record.session_id = Some(session_id);
+        record.session_dir = Some(store.files_dir());
+        mission::save(state.path(), &record).unwrap();
+        // Another open file has the lock, as another process would.
+        let person = std::fs::File::options().create(true).truncate(false).write(true).open(store.path.with_extension("working")).unwrap();
+        meccha_sys::fs::try_lock(&person).unwrap();
+        let server = MockServer::start(vec![Reply::Text("cleaned up".into())]).await;
+        let daemon = Daemon::new(state.path().into(), test_config(), factory(server.url.clone()), crate::swarm::Pool::new(1));
+        daemon.recover_after_restart();
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(server.bodies.lock().unwrap().is_empty(), "it does not work beside the person");
+        assert!(daemon.mission(&record.id).unwrap().attention.is_none(), "nor ask them for anything");
+        drop(person);
+        let done = until(&daemon, &record.id, Status::Done, 30).await;
+        assert!(done.last_result.contains("cleaned up"), "{}", done.last_result);
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 

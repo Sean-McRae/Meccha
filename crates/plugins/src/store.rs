@@ -11,7 +11,8 @@
 
 use crate::bundled;
 use crate::git::{self, Place};
-use crate::market::{self, Entry, Market, Source, MARKETS};
+use crate::formats::MARKETS;
+use crate::market::{self, Entry, Market, Source};
 use crate::plugin::{self, Plugin};
 use crate::search;
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 /// program, so the list is there offline and grows without a release.
 pub const OWN: &str = "meccha";
 const OWN_PLACE: &str = "https://github.com/Sean-McRae/Meccha.git";
-const OWN_LIST: &str = include_str!("../../../.claude-plugin/marketplace.json");
+const OWN_LIST: &str = include_str!("../../../.meccha-plugin/marketplace.json");
 /// The market of a plugin installed straight from its own address.
 const DIRECT: &str = "direct";
 

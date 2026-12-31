@@ -47,6 +47,9 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 
+pub mod moments;
+pub mod unbacked;
+
 pub const OPEN: &str = "<first_look>";
 /// How long the start of the work waits for the first sight of the real
 /// thing. Most have it by then; else it comes with the next step.
@@ -105,11 +108,11 @@ Reply with only JSON:
 /// Asked with the first list in sight: a model that has just named what came
 /// to mind first sees what is missing from it, part by part.
 const MORE: &str = "You are the best there is in the field of the request below. An able colleague listed what will set the result apart. Go through the finished work in your mind part by part, near and far, at rest and in motion (or, for something found out, step by step), and say what is still missing: what the real thing or the best one does there, that nobody would get from this list. Name each by the exact term the field uses. Reply with only JSON: {\"methods\": [{\"gives\": \"what the person will notice\", \"method\": \"its name in the field\", \"search\": \"a few search words for how it is done\"}]}";
-/// Where skills are installed, the form asks for them like for the rest: what
-/// only stands beside the form is left out of a short answer.
+/// The form asks for what is ready here like for the rest: what only stands
+/// beside the form is left out of a short answer.
 const PAIRS: &str = "\"hard\": false, \"skills\": [{\"skill\": \"its name\", \"for\": \"the part of the work it is for\"}]";
 /// Added to [`SYSTEM`] then, with their list.
-const PAIR: &str = "Skills are installed here: each tells whoever does the work how experts do one kind of it, step by step. Say which of them this request needs, by what has to be done, not by the subject alone. \"skills\" in the JSON: each by its name, with the part of the work it is \"for\" in the words whoever is at that part would use, in the order the work gets to them. One is enough for a part. \"skills\": [] when none of them teaches what has to be done, which is so for most requests.\nThe installed skills:\n";
+const PAIR: &str = "This is ready here for whoever does the work: skills, each of which tells how experts do one kind of work, step by step, and tools and tool servers they have at hand. Say what of it this request needs, by what has to be done, not by the subject alone. \"skills\" in the JSON: each by its name, of whatever kind it is, with the part of the work it is \"for\" in the words whoever is at that part would use, in the order the work gets to them. One is enough for a part. \"skills\": [] when nothing of it helps with what has to be done, which is so for most requests.\nWhat is ready:\n";
 /// The same where the web may not be asked without the person's word.
 const PAIR_ONLY: &str = "Somebody is about to do the request below. Reply with only JSON: {\"hard\": false}. Answer right away: they are waiting.";
 const CHOOSE: &str = "The numbered sheets (A, B, C) show pictures found for a request, and under them are the pages the searches named. Say which pictures are the very thing the result will be held against, in its own original form: finished pieces by whoever makes them best, as many of one kind as there are.
@@ -242,6 +245,10 @@ pub struct Look {
     pub pictures: bool,
     /// Of the finds kept from earlier looks, the one that shows it, from 1.
     pub kept: usize,
+    /// Pages to open before any that a search names: whoever says it first.
+    pub open: Vec<String>,
+    /// The usual pages did not do before: elsewhere from the start.
+    pub wide: bool,
 }
 
 /// The looks in a model's reply, however it wrapped the JSON.
@@ -282,10 +289,15 @@ fn looks(value: &Value) -> Vec<Look> {
             }
         }
         originals.truncate(3);
-        out.push(Look { what: text("for"), alone: text("alone"), search, originals, pictures, kept: item["kept"].as_u64().map(|n| n as usize).or_else(|| item["kept"].as_str()?.trim().parse().ok()).unwrap_or(0) });
+        out.push(Look { what: text("for"), alone: text("alone"), search, originals, pictures, kept: item["kept"].as_u64().map(|n| n as usize).or_else(|| item["kept"].as_str()?.trim().parse().ok()).unwrap_or(0), open: addresses(&item["open"]), wide: item["wide"] == true });
     }
     out.truncate(MAX_LOOKS);
     out
+}
+
+/// Addresses in a list of an answer.
+fn addresses(value: &Value) -> Vec<String> {
+    value.as_array().into_iter().flatten().filter_map(Value::as_str).filter(|url| url.starts_with("https://")).map(str::to_string).collect()
 }
 
 /// The search for how such a thing is made now, in the same reply.
@@ -369,6 +381,12 @@ pub(crate) async fn sorted(ctx: &ToolContext, request: ChatRequest) -> Option<St
     if !ctx.runtime.provider.at_once(&request.model) {
         let off = ctx.runtime.provider.profile(&request.model).profile.effort.patch(Effort::Off).is_some();
         options = CallOptions { no_thought: true, effort: if off { Some(Effort::Off) } else { options.effort }, ..options };
+        // Behind the work's own beginning. Some models are told their effort
+        // before everything else: another one would begin another way.
+        if !request.tools.is_empty() {
+            let own = ctx.runtime.provider.models.resolve(&request.model).profile.effort.step(true);
+            options = CallOptions { effort: if off { options.effort } else { own }, no_thought: true, ..CallOptions::lane(crate::models::Lane::SideShared) };
+        }
     }
     asked(ctx, request, options, None).await.ok().flatten()
 }
@@ -415,7 +433,7 @@ async fn asked(ctx: &ToolContext, mut request: ChatRequest, mut options: CallOpt
             }
         }
         request.max_tokens *= 2;
-        options = CallOptions::default();
+        options = CallOptions::lane(options.lane);
     }
     last
 }
@@ -614,27 +632,59 @@ fn passages(text: &str, wanted: &str, room: usize) -> String {
     clip(&out, room + 200)
 }
 
+/// Where to look when the pages of a search do not hold the answer: what was
+/// made, with its source and its faults, what others asked, what was found
+/// out, and what is known.
+const PLACES: &[&str] = &["github.com", "stackoverflow.com", "arxiv.org", "en.wikipedia.org", "archive.org"];
+/// The share of what was asked for that a page has to speak of to count as
+/// an answer.
+const ANSWERS: f64 = 0.6;
+
+/// The page of each of [`PLACES`] that speaks most of what is looked for.
+async fn other_places(ctx: &ToolContext, search: &str, terms: &[String], known: &[(String, String)]) -> Vec<(String, String)> {
+    let found = join_all(PLACES.iter().map(|place| call(ctx, "WebSearch", json!({"query": search, "allowed_domains": [place]})))).await;
+    let mut out: Vec<(f64, (String, String))> = found.iter().filter(|f| !f.is_error).filter_map(|f| {
+        let texts = entries(&f.output, usize::MAX, 300);
+        pages(&f.output).into_iter().zip(texts).filter(|((_, url), _)| !known.iter().any(|(_, k)| k == url)).map(|(page, text)| (crate::research::rank::coverage(&text.to_lowercase(), terms), page)).max_by(|a, b| a.0.total_cmp(&b.0))
+    }).filter(|(about, _)| *about > 0.0).collect();
+    out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out.into_iter().map(|(_, page)| page).take(READ).collect()
+}
+
 /// How many pages are opened side by side, and of how many it is told.
 const OPENED: usize = 5;
 const READ: usize = 3;
 
 /// The words of a search that name something: written with a capital, a digit
 /// or a point within. A page without them is about something else, however
-/// many of the common words it has.
+/// many of the common words it has. Of what kind an error is (`TypeError`)
+/// names nothing: many a page about it leaves that out.
 fn names_in(search: &str) -> Vec<String> {
-    let names = |word: &&str| word.chars().any(|c| c.is_uppercase() || c.is_numeric()) || word.trim_matches('.').contains('.');
+    let kind = |word: &str| !word.contains('.') && ["Error", "Exception", "Warning"].iter().any(|k| word.ends_with(k));
+    let names = |word: &&str| !kind(word.trim_end_matches([':', ','])) && (word.chars().any(|c| c.is_uppercase() || c.is_numeric()) || word.trim_matches('.').contains('.'));
     crate::research::rank::content_terms(&search.split_whitespace().filter(names).collect::<Vec<_>>().join(" "))
 }
 
 /// Search, open the best pages, and tell what they say; what was found and
 /// not opened is named, for the work to open when it needs it.
-async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, best: &Best<'_>) {
+///
+/// Where these pages do not hold it, the next look goes elsewhere by itself:
+/// to the places that keep what was made and what was asked ([`PLACES`]).
+/// `first` are opened before all others.
+async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, first: &[String], wide: bool, best: &Best<'_>) {
     use crate::research::rank::coverage;
-    let found = call(ctx, "WebSearch", json!({"query": search})).await;
+    let given = first.len();
+    let mut found = call(ctx, "WebSearch", json!({"query": search})).await;
+    let mut elsewhere = !wide;
     if found.is_error {
-        return;
+        if first.is_empty() && !wide {
+            return;
+        }
+        found.output.clear();
     }
-    best.meanwhile(clip(&results(&found.output, 6, 300), best.room()), None);
+    if !found.output.is_empty() {
+        best.meanwhile(clip(&results(&found.output, 6, 300), best.room()), None);
+    }
     let wanted = format!("{wanted} {search}");
     let terms = crate::research::rank::content_terms(&wanted);
     // Those about the thing itself first, else in the order of the search: a
@@ -644,11 +694,15 @@ async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, best: &Best<'_>)
     let most = about.iter().copied().fold(0.0, f64::max);
     let mut named: Vec<_> = pages(&found.output).into_iter().zip(about).collect();
     named.sort_by_key(|(_, about)| *about < most * 0.5);
-    let named: Vec<_> = named.into_iter().map(|(page, _)| page).collect();
+    let mut named: Vec<_> = first.iter().map(|url| (place(url), url.clone())).chain(named.into_iter().map(|(page, _)| page)).collect();
+    if wide {
+        named.extend(other_places(ctx, search, &terms, &named).await);
+    }
     let cache = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
-    let mut opening: FuturesUnordered<_> = named.iter().take(OPENED).enumerate().map(|(at, (_, url))| {
+    let open = |at: usize, url: String| {
         let (wanted, cache) = (&wanted, &cache);
         async move {
+            let url = &url;
             let page = call(ctx, "WebFetch", json!({"url": url, "prompt": wanted})).await;
             if page.is_error {
                 return (at, String::new());
@@ -658,21 +712,37 @@ async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, best: &Best<'_>)
             let whole = crate::research::citations::fetched_page(&ctx.session_id, url, cache).map(|entry| entry.text).filter(|text| !text.trim().is_empty());
             (at, crate::tools::web::without_programs(&whole.unwrap_or_else(|| said_there(&page.output))).to_string())
         }
-    }).collect();
+    };
+    let several = given + if wide { 2 * OPENED } else { OPENED };
+    let mut opening: FuturesUnordered<_> = named.iter().take(several).enumerate().map(|(at, (_, url))| open(at, url.clone())).collect();
     let mut read: Vec<(usize, [f64; 2], String)> = Vec::new();
+    // A search is worded like the page that answers it.
+    let (asked, mut answered) = (crate::research::rank::content_terms(search), false);
     // Each page is told as it comes: nobody waits for the slowest.
-    while let Some((at, text)) = opening.next().await {
+    loop {
+        let Some((at, text)) = opening.next().await else {
+            if answered || !std::mem::replace(&mut elsewhere, false) {
+                break;
+            }
+            let more = other_places(ctx, search, &terms, &named).await;
+            for page in more {
+                opening.push(open(named.len(), page.1.clone()));
+                named.push(page);
+            }
+            continue;
+        };
         if text.trim().is_empty() {
             continue;
         }
         let says = passages(&text, &wanted, 3_000).to_lowercase();
+        answered |= coverage(&says, &names) >= ANSWERS && coverage(&says, &asked) >= ANSWERS;
         let says = [coverage(&says, &names), coverage(&says, &terms)];
         read.push((at, says, text));
         read.sort_by_key(|r| r.0);
         let most = [0, 1].map(|n| read.iter().map(|r| r.1[n]).fold(0.0, f64::max));
         // Those that say the most of what was asked, and none that is about
         // something else; of two that say as much, the one named earlier.
-        let mut good: Vec<&(usize, [f64; 2], String)> = read.iter().filter(|r| r.1[0] >= most[0] * 0.5 && r.1[1] >= most[1] * 0.6).collect();
+        let mut good: Vec<&(usize, [f64; 2], String)> = read.iter().filter(|r| r.0 < given || (r.1[0] >= most[0] * 0.5 && r.1[1] >= most[1] * 0.6)).collect();
         good.sort_by(|a, b| b.1[0].total_cmp(&a.1[0]).then(b.1[1].total_cmp(&a.1[1])));
         good.truncate(READ);
         good.sort_by_key(|g| g.0);
@@ -886,9 +956,9 @@ fn sights(output: &str) -> String {
     format!("Pictures, numbered as on the sheet, in {}:\n{}", meccha_sys::path::shown(dir), list.join("\n"))
 }
 
-/// The request as both questions are asked about it.
+/// A question about the request in what it stands in. All of `prompt` is shown.
 pub(crate) fn question(ctx: &ToolContext, model: &str, system: &str, prompt: &str, recent: &[Message]) -> ChatRequest {
-    asking(model, system, prompt, &Around::of(ctx, prompt, recent))
+    asking_whole(model, system, prompt, &Around::of(ctx, prompt, recent))
 }
 
 /// What a request stands in, gathered once for all that is asked about it.
@@ -912,8 +982,11 @@ impl Around {
 }
 
 fn asking(model: &str, system: &str, prompt: &str, around: &Around) -> ChatRequest {
-    let clipped: String = prompt.chars().take(6_000).collect();
-    let user = format!("<context>\nToday is {}.\n{}{}{}</context>\n<request>\n{clipped}\n</request>", chrono::Local::now().format("%Y-%m-%d"), around.folder, around.known, around.talk);
+    asking_whole(model, system, &prompt.chars().take(6_000).collect::<String>(), around)
+}
+
+fn asking_whole(model: &str, system: &str, prompt: &str, around: &Around) -> ChatRequest {
+    let user = format!("<context>\nToday is {}.\n{}{}{}</context>\n<request>\n{prompt}\n</request>", chrono::Local::now().format("%Y-%m-%d"), around.folder, around.known, around.talk);
     // Room to think and still finish: an answer cut off costs a second one.
     ChatRequest::new(model, system, vec![Message::user_text(user)], Vec::new(), 16_000)
 }
@@ -1003,7 +1076,7 @@ async fn makers(ctx: &ToolContext, best: Best<'_>) {
 /// How the people who are best at it make such a thing now: what a search
 /// says, and the first pages that open.
 async fn practice(ctx: &ToolContext, search: String, best: Best<'_>) {
-    read_up(ctx, &search, "the way of working step by step: which programs, models and materials, what each step is given, what is checked, what goes wrong", &best).await;
+    read_up(ctx, &search, "the way of working step by step: which programs, models and materials, what each step is given, what is checked, what goes wrong", &[], false, &best).await;
 }
 
 /// The tools a look may load for working with what it found.
@@ -1449,6 +1522,9 @@ struct Board {
     whole: usize,
     /// What earlier looks found, in the order the side question lists it.
     kept: Vec<PathBuf>,
+    /// Not the look at the request itself, but one for a moment of its work:
+    /// what is known of the person's affairs stays as it is.
+    beside: bool,
     began: Instant,
     since: SystemTime,
 }
@@ -1465,6 +1541,7 @@ impl Board {
             // more than is read before starting: three thousand tokens.
             whole: (window * 4 / 10).clamp(3_000, 12_000),
             kept,
+            beside: false,
             began: Instant::now(),
             since: SystemTime::now(),
         }
@@ -1657,7 +1734,10 @@ async fn look(ctx: &ToolContext, board: &Board, prompt: &str, look: Look, nth: u
         examples(ctx, board, prompt, &look, nth, found, false, &keep).await;
         return;
     }
-    read_up(ctx, &look.search, if look.what.is_empty() { &look.search } else { &look.what }, &best).await;
+    // Addresses only from Meccha itself: they are not held against what is
+    // the person's, as a search is.
+    let first = if board.beside && !board.asks { look.open.as_slice() } else { &[] };
+    read_up(ctx, &look.search, if look.what.is_empty() { &look.search } else { &look.what }, first, look.wide, &best).await;
 }
 
 /// What was already begun, of all an answer may name.
@@ -1680,8 +1760,8 @@ fn pair(ctx: &ToolContext, board: &Board, value: &Value, begun: &mut Begun) {
         if name.is_empty() {
             continue;
         }
-        if let Some(skill) = ctx.runtime.find_skill(&name).filter(|s| !s.builtin) {
-            crate::skill_due::add(ctx, skill.name, part);
+        if let Some(name) = ctx.runtime.find_skill(&name).map(|s| s.name).or_else(|| crate::skill_list::tool_named(ctx, &name)) {
+            crate::skill_due::add(ctx, name, part);
             board.change(|s| s.paired = true);
         }
     }
@@ -1716,7 +1796,11 @@ fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Va
     let listed = value["own"].as_array().into_iter().flatten().filter_map(|o| Some(o.as_str()?.to_string())).collect();
     if let Some(own) = ctx.state.own.lock().unwrap().as_mut() {
         let needed = found.iter().flat_map(|l| std::iter::once(&l.search).chain(&l.originals)).chain(&made).cloned().collect();
-        own.judged(personal, listed, needed);
+        if board.beside {
+            own.also(personal, listed, needed);
+        } else {
+            own.judged(personal, listed, needed);
+        }
     }
     let pictures = found.iter().any(|l| l.pictures);
     let wanted = value["hard"].as_bool().unwrap_or(whole && (made.is_some() || !found.is_empty()));
@@ -1821,6 +1905,9 @@ pub struct Looking {
     /// The question about methods, where the web may not be asked.
     waiting: Option<(ToolContext, ChatRequest)>,
     events: UnboundedReceiver<AgentEvent>,
+    /// What it did so far, for whoever watches the session.
+    id: String,
+    lines: Vec<(String, String)>,
     prompt: String,
     /// To open a skill with, as the work itself would.
     ctx: ToolContext,
@@ -1871,27 +1958,28 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
             all.insert_str(0, &text);
         }
     }
-    // Which installed skill is for which part of the work is chosen before
-    // it: whoever is at work does not stop to fetch one. The list stands at
-    // the end of what is the same every time.
-    let installed = crate::skill_list::installed(&ctx.runtime.loaded, &ctx.cwd, window);
+    // What of all there is is for which part of the work is chosen before it:
+    // whoever is at work does not stop to fetch it. The list stands at the
+    // end of what is the same every time, what depends on the request with it.
+    let ready = crate::skill_list::ready(ctx, prompt, window);
     crate::pace::mark("skills");
-    if let Some(list) = &installed {
-        what.system = format!("{}\n\n{PAIR}{list}", if web { SYSTEM } else { PAIR_ONLY }.replacen("\"hard\": false", PAIRS, 1));
+    what.system = format!("{}\n\n{PAIR}{}", if web { SYSTEM } else { PAIR_ONLY }.replacen("\"hard\": false", PAIRS, 1), ready.all);
+    if let Some(Block::Text { text: all }) = what.messages.last_mut().and_then(|m| m.content.last_mut()).filter(|_| !ready.near.is_empty()) {
+        all.insert_str(0, &format!("<ready>\nOf what is ready here, more about what has words of the request; the list has the rest.\n{}</ready>\n", ready.near));
     }
-    let board = Arc::new(Board::new(model, true, window, kept, !web && installed.is_none()));
+    let board = Arc::new(Board::new(model, true, window, kept, !web && !ready.added));
     let (tx, events) = unbounded_channel();
     let mut own = ctx.clone();
     own.event_tx = Some(tx);
-    let mut looking = Looking { board, task: None, waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole: None };
+    let mut looking = Looking { board, task: None, waiting: None, events, id: look_id(), lines: Vec::new(), prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole: None };
     if web {
-        let (shared, asked, skills) = (looking.board.clone(), prompt.to_string(), installed.is_some());
+        let (shared, asked, skills) = (looking.board.clone(), prompt.to_string(), ready.added);
         looking.task = Some(tokio::spawn(async move {
             run(&own, &shared, &asked, What::Ask { question: what, skills }, Some(method)).await;
             shared.change(|s| s.over = true);
         }));
     } else {
-        if installed.is_some() {
+        if ready.added {
             let (shared, own) = (looking.board.clone(), own.clone());
             looking.task = Some(tokio::spawn(async move {
                 let value = answered(&own, what.clone(), None).await.as_deref().and_then(object).unwrap_or_default();
@@ -1913,7 +2001,7 @@ pub const TOOL: &str = "LookUp";
 /// Goes with a request the agent itself decides about, as the last thing it
 /// reads: a model that feels sure does not look, unless it has just been asked
 /// whether it should.
-pub const DECIDE: &str = "<before_you_start>\nDecide first: does this rest on something out in the world that you have not opened in this session (a real thing it has to look, sound or work like, the best work of its kind, facts that may have changed, what is known or disputed)? What you remember of it is a guess that feels like knowledge. If so, or if the person says how long this may take, your first step is LookUp, before a word to them. If an installed skill is for this kind of work, open it in the same step. If all it needs is here, go straight on.\n</before_you_start>";
+pub const DECIDE: &str = "<before_you_start>\nDecide first: does this rest on something out in the world that you have not opened in this session (a real thing it has to look, sound or work like, the best work of its kind, facts that may have changed, what is known or disputed)? What you remember of it is a guess that feels like knowledge. If so, or if the person says how long this may take, your first step is LookUp, before a word to them. If a skill or a tool that waits behind ToolSearch is for this kind of work, open it in the same step. If all it needs is here, go straight on.\n</before_you_start>";
 
 pub fn tool_def() -> ToolDef {
     let rests_on = SYSTEM.split_once("Look up the real thing the result will be held against:\n").and_then(|(_, rest)| rest.split_once("\n\nReply with only JSON")).map_or("", |(text, _)| text);
@@ -1922,7 +2010,7 @@ pub fn tool_def() -> ToolDef {
     // stand in every request, and a long form is thought about at length.
     ToolDef::new(
         TOOL,
-        &format!("Opens the real things a request rests on before you work or answer, because what a model remembers is a guess that feels like knowledge. You name them; Meccha searches, opens the best pages and pictures side by side, and shows you what they say before your next step. Once for a request, as its first step; look further with WebSearch and WebFetch.\n\nWhat has to be looked up:\n{rests_on}"),
+        &format!("Opens the real things a request rests on before you work or answer. You name them; Meccha searches, opens the best pages and pictures side by side, and shows you what they say before your next step. For each new thing the work gets to; look further with WebSearch and WebFetch.\n\nWhat has to be looked up:\n{rests_on}"),
         json!({
             "type": "object",
             "properties": {
@@ -2009,6 +2097,15 @@ fn doing(event: &AgentEvent, lines: &mut Vec<(String, String)>) -> bool {
     true
 }
 
+fn look_id() -> String {
+    format!("look_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// What a look is at, for whoever watches the session.
+fn looking(id: &str, why: &str, what: &str, lines: &[(String, String)], over: bool) -> AgentEvent {
+    AgentEvent::Looking { id: id.into(), why: why.into(), what: what.into(), lines: lines.iter().rev().take(SHOWN).rev().map(|(_, line)| line.clone()).collect(), over }
+}
+
 /// A page's address as people say it.
 fn place(url: &str) -> String {
     let bare = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -2031,7 +2128,7 @@ fn asked_for(ctx: &ToolContext, about: &About, value: Value) -> Looking {
         run(&own, &shared, &asked, What::Said(value), None).await;
         shared.change(|s| s.over = true);
     });
-    let mut look = Looking { board, task: Some(task), waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole };
+    let mut look = Looking { board, task: Some(task), waiting: None, events, id: look_id(), lines: Vec::new(), prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole };
     look.asked_as(typed);
     look
 }
@@ -2114,6 +2211,9 @@ impl Looking {
                 AgentEvent::ToolStart { id, name, .. } => running.push((id.clone(), name.clone())),
                 AgentEvent::ToolResult { tool_use_id, .. } => running.retain(|(id, _)| id != tool_use_id),
                 _ => {}
+            }
+            if doing(&event, &mut self.lines) {
+                show(looking(&self.id, "request", &clip(&self.prompt, 160).replace('\n', " "), &self.lines, false));
             }
             show(event);
         };
@@ -2213,9 +2313,17 @@ impl Looking {
     /// with how to do what its last `step` was at.
     pub fn news(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, step: &str) -> Option<Message> {
         while let Ok(event) = self.events.try_recv() {
-            if let (AgentEvent::Notice(_), Some(tx)) = (&event, tx) {
+            let Some(tx) = tx else { continue };
+            if self.whole.is_none() && doing(&event, &mut self.lines) {
+                let _ = tx.send(looking(&self.id, "request", &clip(&self.prompt, 160).replace('\n', " "), &self.lines, false));
+            }
+            if matches!(event, AgentEvent::Notice(_)) {
                 let _ = tx.send(event);
             }
+        }
+        if let Some(tx) = tx.as_ref().filter(|_| !self.lines.is_empty() && self.board.state.lock().unwrap().over) {
+            let lines = std::mem::take(&mut self.lines);
+            let _ = tx.send(looking(&self.id, "request", &clip(&self.prompt, 160).replace('\n', " "), &lines, true));
         }
         let hand = self.board.state.lock().unwrap().in_hand(step);
         let told = self.tell();
@@ -2326,7 +2434,7 @@ pub(crate) mod tests {
         let ctx = ctx_at(dir.path(), "http://127.0.0.1:9");
         let board = Board::new("m", false, 200_000, Vec::new(), true);
         let at = board.part(LOOKS, "", "");
-        read_up(&ctx, "Quernstone latest release version changelog", "the newest version of Quernstone", &at).await;
+        read_up(&ctx, "Quernstone latest release version changelog", "the newest version of Quernstone", &[], false, &at).await;
         let told = board.state.lock().unwrap().parts[0].now.clone().unwrap().0;
         assert!(told.contains("It grinds finer") && !told.contains("latest.release()") && !told.contains("version of a tool"), "{told}");
     }
@@ -2359,7 +2467,7 @@ pub(crate) mod tests {
         }));
         let ctx = ctx_at(dir.path(), "http://127.0.0.1:9");
         let board = Board::new("m", false, 200_000, Vec::new(), true);
-        let look = Look { what: "the lamp".into(), alone: String::new(), search: "lamps".into(), originals: vec!["a lamp archive".into(), "lamp wiki".into()], pictures: true, kept: 0 };
+        let look = Look { what: "the lamp".into(), alone: String::new(), search: "lamps".into(), originals: vec!["a lamp archive".into(), "lamp wiki".into()], pictures: true, kept: 0, open: Vec::new(), wide: false };
         let best = board.part(LOOKS, "", "");
         let now = || { let s = board.state.lock().unwrap(); let p = &s.parts[0]; (p.now.clone().map(|n| (n.0, n.2.is_some())).unwrap_or_default(), p.seen) };
         let told = async {
@@ -2405,6 +2513,7 @@ pub(crate) mod tests {
     fn what_a_search_names_is_told_from_its_common_words() {
         assert_eq!(names_in("Node.js latest release version changelog"), ["node.js"]);
         assert_eq!(names_in("why does bread go stale"), [""; 0]);
+        assert_eq!(names_in("TypeError: marked is not a function in Node.js"), ["node.js"]);
         assert_eq!(names_in("the EU and AI Act chatbot rules"), ["eu", "ai", "act"]);
     }
 
@@ -2448,7 +2557,7 @@ pub(crate) mod tests {
     fn looks_are_read_from_any_wrapping() {
         let looks = parse("<think>hm {x}</think>```json\n{\"look\": [{\"for\": \"the lamp\", \"search\": \" Akari  lamp \", \"originals\": \"lamp archive\", \"pictures\": true}, {\"search\": \"akari lamp\"}, {\"search\": \"\"}, {\"search\": \"b\"}, {\"search\": \"c\"}, {\"search\": \"d\"}]}\n```");
         assert_eq!(looks.len(), 4);
-        assert_eq!(looks[0], Look { what: "the lamp".into(), alone: String::new(), search: "Akari lamp".into(), originals: vec!["lamp archive".into()], pictures: true, kept: 0 });
+        assert_eq!(looks[0], Look { what: "the lamp".into(), alone: String::new(), search: "Akari lamp".into(), originals: vec!["lamp archive".into()], pictures: true, kept: 0, open: Vec::new(), wide: false });
         assert!(parse("{\"look\": [{\"search\": \"a\", \"pictures\": \"True\"}]}")[0].pictures && parse("{\"look\": [{\"search\": \"a\", \"originals\": [\"b\"]}]}")[0].pictures && !looks[1].pictures);
         assert!(parse("{\"look\": []}").is_empty() && parse("nothing to look up").is_empty() && parse("}{").is_empty());
     }
@@ -2555,7 +2664,7 @@ pub(crate) mod tests {
     pub(crate) fn asks(body: &Value) -> &'static str {
         let system = body["system"].to_string();
         let is = |text: &str| system.contains(text);
-        if is("decide what has to be looked up") { "what" } else if is("You are the expert in its field") { "method" } else if is("An able colleague listed") { "more" } else if is("The numbered sheets") { "choose" } else { "work" }
+        if is("decide what has to be looked up") { "what" } else if is("You are the expert in its field") { "method" } else if is("An able colleague listed") { "more" } else if is("The numbered sheets") { "choose" } else if is("the part named last begins now") { "part" } else { "work" }
     }
 
     #[test]
@@ -2907,7 +3016,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_skills_are_open_before_the_work() {
         let dir = tempfile::tempdir().unwrap();
-        let pairs = [("no-such-skill", "the wires"), ("lamp-frame", "bending the frame"), ("lamp-finish", "varnish and polish"), ("expert", "tassel")];
+        let pairs = [("no-such-skill", "the wires"), ("lamp-frame", "bending the frame"), ("lamp-finish", "varnish and polish"), ("paint", "the shade"), ("expert", "tassel")];
         let (server, _ctx, mut look) = with_skills(dir.path(), LARGE - 1, crate::mock_server::Reply::Text("{}".into()), &pairs).await;
         let (tx, mut seen) = unbounded_channel();
         let tx = Some(tx);
@@ -2919,12 +3028,14 @@ pub(crate) mod tests {
         while let Ok(event) = seen.try_recv() {
             if let AgentEvent::Notice(text) = event { lines.push(text) }
         }
-        assert_eq!(lines, ["Opened the skill lamp-frame for this part of the work: bending the frame", "Opened the skill lamp-finish for this part of the work: varnish and polish"]);
+        assert_eq!(lines, ["Opened the skill lamp-frame for this part of the work: bending the frame", "Opened the skill lamp-finish for this part of the work: varnish and polish", "Got Paint ready for this part of the work: the shade", "Opened the skill expert for this part of the work: tassel"]);
+        assert!(opening.contains("The tool Paint is there for this part of the work: the shade.") && opening.contains("## Paint"), "{opening}");
         // They count as open: a summing-up brings them back.
-        assert_eq!(crate::compaction::skills_used(&[Message::user_text(opening)]), ["lamp-frame", "lamp-finish"]);
+        assert_eq!(crate::compaction::skills_used(&[Message::user_text(opening)]), ["lamp-frame", "lamp-finish", "expert"]);
         // Asked with the first question and with no other.
         for body in server.bodies.lock().unwrap().iter() {
             assert_eq!(body["system"].to_string().contains("- lamp-finish: all about lamp-finish"), asks(body) == "what", "{body}");
+            assert_eq!(body["system"].to_string().contains("- Paint (tool): make a picture"), asks(body) == "what", "{body}");
         }
 
         // What is open already is not opened again.

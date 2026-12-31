@@ -19,6 +19,8 @@ const { handle, send, text, errorText } = require('./ipc.js');
 
 const timing = {
   frame: 16, // ms between two messages to the window while text streams
+  force: 500, // one that is ended by force may save what it has
+  fence: 3000, // it says in this time what of the waiting messages it still has
   grace: 5000, // a process has to stop its commands and save its session
   interrupt: 12000, // a turn has to end after it was told to stop
   idle: 30 * 60000, // nothing asked, said or running: the process may go
@@ -29,6 +31,7 @@ const timing = {
 const sessions = new Map();
 const opening = new Map(); // chat id -> promise
 let runs = 0;
+const AUTONOMY = ['ask', 'full']; // in programs and in the browser
 
 // ── The program ────────────────────────────────────────────────────────────
 
@@ -53,13 +56,13 @@ async function program() {
 }
 
 /** What every way of starting takes. */
-function commonArgs({ cwd, sessionId, mode, model, effort }) {
+function commonArgs({ cwd, sessionId, copy, mode, model, effort }) {
   const args = [];
   if (cli.MODES.has(mode)) args.push(`--permission-mode=${mode}`);
   if (typeof model === 'string' && model.trim()) args.push(`--model=${model.trim()}`);
   if (cli.EFFORTS.has(effort)) args.push(`--effort=${effort}`);
   args.push(`--cwd=${cwd}`);
-  if (typeof sessionId === 'string' && /^[\w-]+$/.test(sessionId)) args.push(`--resume=${sessionId}`);
+  if (typeof sessionId === 'string' && /^[\w-]+$/.test(sessionId)) args.push(`--resume=${sessionId}`, ...(copy ? ['--fork-session'] : []));
   return args;
 }
 
@@ -71,20 +74,27 @@ const withFiles = (words, files) => [words, files.map((f) => `@${/\s/.test(f) ? 
 
 const failed = (title, detail, action) => ({ error: `${title}. ${detail}`, failure: { title, detail, action } });
 
-/** Text that arrived within one frame becomes one event. */
+/** Text that arrived within one frame becomes one event, also that of a helper. */
 function joinDeltas(events) {
   const out = [];
+  const inner = (event) => (event.type === 'helper' ? event.event || {} : event);
+  const deltaOf = (event) => inner(event).type === 'stream_event' && inner(event).event && inner(event).event.delta;
   for (const event of events) {
-    const delta = event.type === 'stream_event' && event.event && event.event.delta;
+    const delta = deltaOf(event);
     const last = out[out.length - 1];
-    const before = last && last.type === 'stream_event' && last.event && last.event.delta;
+    const before = last && last.type === event.type && last.agent_id === event.agent_id && deltaOf(last);
     const key = delta && (delta.type === 'text_delta' ? 'text' : delta.type === 'thinking_delta' ? 'thinking' : null);
     if (key && before && before.type === delta.type) {
-      out[out.length - 1] = { ...last, event: { ...last.event, delta: { ...before, [key]: before[key] + delta[key] } } };
+      const line = inner(last);
+      const joined = { ...line, event: { ...line.event, delta: { ...before, [key]: before[key] + delta[key] } } };
+      out[out.length - 1] = last.type === 'helper' ? { ...last, event: joined } : joined;
     } else out.push(event);
   }
   return out;
 }
+
+/** Comes many times a second, and may wait for the next frame. */
+const flows = (event) => ['stream_event', 'progress', 'job'].includes(event.type) || (event.type === 'agent' && event.kind === 'activity') || (event.type === 'helper' && !!event.event && flows(event.event));
 
 // ── Starting and ending ────────────────────────────────────────────────────
 
@@ -110,7 +120,7 @@ async function open(opts) {
 // While the person writes, the program starts already: out of sight, under this
 // name, for the one chat they write in. It does nothing until it is sent to.
 const AHEAD = 'the next one';
-const sameStart = (a, b) => ['cwd', 'sessionId', 'mode', 'model', 'effort'].every((name) => (a[name] || null) === (b[name] || null));
+const sameStart = (a, b) => ['cwd', 'sessionId', 'copy', 'mode', 'model', 'effort', 'autonomy'].every((name) => (a[name] || null) === (b[name] || null));
 
 /** The person begins to write (`typing` in docs/LIVE.md). What they write is not told. */
 const typing = (s) => s && s.full && !s.closing && write(s, { type: 'typing' });
@@ -164,7 +174,7 @@ async function takeOver(chat, opts) {
   return { session: s };
 }
 
-async function begin(chat, { cwd, sessionId, mode, model, effort }, { quiet = false } = {}) {
+async function begin(chat, { cwd, sessionId, copy, mode, model, effort, autonomy }, { quiet = false } = {}) {
   if (!standIn && !cli.binaryFound().found) {
     return failed('A part of Meccha is missing', 'Security software may have removed it. Install Meccha again. Your chats stay.');
   }
@@ -178,8 +188,8 @@ async function begin(chat, { cwd, sessionId, mode, model, effort }, { quiet = fa
   if (ending) return { error: 'Meccha is closing.' };
   runs += 1;
   const s = {
-    chat, run: runs, proc: null, file, args, full, quiet, opts: { cwd, sessionId, mode, model, effort },
-    turn: false, asks: new Map(), commands: new Set(), gets: new Map(), state: {}, queue: [],
+    chat, run: runs, proc: null, file, args, full, quiet, opts: { cwd, sessionId, copy: !!copy, mode, model, effort, autonomy: AUTONOMY.includes(autonomy) ? autonomy : null },
+    turn: false, asks: new Map(), commands: new Set(), gets: new Map(), state: {}, queue: [], taken: new Set(),
     connection: provider.connection(), closing: null, stale: false, last: Date.now(), stopTimer: null, killing: null, later: [], unheard: [], out: batch(chat, runs, quiet),
   };
   s.gone = new Promise((resolve) => { s.over = resolve; });
@@ -196,6 +206,8 @@ async function begin(chat, { cwd, sessionId, mode, model, effort }, { quiet = fa
     });
   }
   sessions.set(chat, s);
+  // The first line it reads: before any message, whoever sends that.
+  if (full && s.opts.autonomy) write(s, { type: 'set', autonomy: s.opts.autonomy });
   if (!full) s.out.add({ type: 'ready', protocol: 0, session_id: sessionId || null });
   return { session: s };
 }
@@ -221,7 +233,7 @@ function batch(chat, run, quiet) {
     add(event) {
       pending.push(event);
       // The first word goes at once; what follows it closely goes together.
-      if ((event.type !== 'stream_event' && event.type !== 'progress') || performance.now() - last > timing.frame) flush();
+      if (!flows(event) || performance.now() - last > timing.frame) flush();
       else if (!timer) timer = setTimeout(flush, timing.frame);
     },
     stderr(line) {
@@ -276,8 +288,10 @@ function heard(s, event) {
     if (s.stale && !needed(s)) close(s, 'idle');
     return;
   }
+  if (event.type === 'talk' && event.id === s.talk && /^(ended|needs_model|error)$/.test((event.event || {}).type)) s.talk = null;
   // Said before anybody listened: told when a chat takes it over.
   if (s.quiet) s.unheard = [...s.unheard.filter((e) => e.type !== event.type || e.type !== 'state'), event];
+  if ((event.type === 'turn' || event.type === 'steered') && event.id) s.taken.add(event.id);
   if (event.type === 'turn') s.turn = true;
   else if (event.type === 'result') {
     s.turn = false;
@@ -355,14 +369,16 @@ function killGroups(pid) {
   }
 }
 
+const taskkill = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`;
+const wholeTree = (proc) => ['/pid', String(proc.pid), '/T', '/F'];
+
 function killTree(proc) {
   if (!proc.pid || proc.exitCode !== null || proc.signalCode !== null) return;
   if (process.platform !== 'win32') {
     killGroups(proc.pid);
     return;
   }
-  const taskkill = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`;
-  spawn(taskkill, ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => {
+  spawn(taskkill, wholeTree(proc), { windowsHide: true, stdio: 'ignore' }).on('error', () => {
     try { proc.kill(); } catch {}
   });
 }
@@ -382,7 +398,7 @@ function working(s) {
 }
 
 /** It has something to do, listens to a program, or has something open with the person: a question, or their voice. */
-const needed = (s) => working(s) || s.asks.size > 0 || !!s.dictation || (Array.isArray(s.state.listening) && s.state.listening.length > 0);
+const needed = (s) => working(s) || s.asks.size > 0 || !!s.dictation || !!s.talk || (Array.isArray(s.state.listening) && s.state.listening.length > 0);
 
 /** Long idle ones go. A mission goes on by itself, and a question waits for the person. */
 function closeIdle(now = Date.now()) {
@@ -446,7 +462,7 @@ function once(s, message) {
   listen(s.proc, {
     event: (event) => {
       if (deaf()) return;
-      if (event.type === 'system' && event.subtype === 'init' && event.session_id) s.opts.sessionId = event.session_id;
+      if (event.type === 'system' && event.subtype === 'init' && event.session_id) Object.assign(s.opts, { sessionId: event.session_id, copy: false });
       if (event.type === 'result') result = event.is_error ? 'error' : 'ok';
       s.last = Date.now();
       s.out.add(event);
@@ -496,6 +512,7 @@ async function sendMessage(opts) {
   else {
     s.turn = true; // it will be: nothing may close it in between
     s.held = false;
+    s.taken.delete(id); // one that was taken back comes again under its id
     write(s, { type: 'user', id, text: words, files, when: opts.when === 'next' ? 'next' : 'now' });
   }
   return outcome(opened);
@@ -559,6 +576,28 @@ async function dictate(opts, id, { tell, over }) {
   };
 }
 
+/**
+ * Voice mode: { talk, do, hands }, `talk` is its id. The session of the chat
+ * listens and speaks; what happens comes with its other lines.
+ */
+async function talk(opts) {
+  const id = chatId(opts.talk);
+  const word = ['start', 'stop', 'mute', 'unmute', 'hush', 'press', 'release'].find((w) => w === opts.do);
+  if (!id || !word) return { error: 'There is nothing to do.' };
+  const line = { type: 'talk', id, do: word };
+  if (word !== 'start') {
+    const s = running(opts.chat);
+    return s && s.full ? write(s, line) : NOT_RUNNING;
+  }
+  const opened = await open(opts);
+  const s = opened.session;
+  if (!s) return opened;
+  if (!s.full) return { error: 'This version of the Meccha program cannot do this. Update it to talk with it.' };
+  s.talk = id;
+  write(s, { ...line, hands: opts.hands === 'key' ? 'key' : 'free' });
+  return outcome(opened);
+}
+
 function interrupt({ chat }) {
   const s = running(chat);
   if (!s) return NOT_RUNNING;
@@ -569,7 +608,7 @@ function interrupt({ chat }) {
   write(s, { type: 'interrupt' });
   clearTimeout(s.stopTimer);
   // It does not listen any more: the next message starts it again.
-  s.stopTimer = setTimeout(() => s.turn && close(s, 'stopped'), timing.interrupt);
+  if (s.turn) s.stopTimer = setTimeout(() => s.turn && close(s, 'stopped'), timing.interrupt);
   return { ok: true };
 }
 
@@ -607,8 +646,8 @@ function answer({ chat, run, id, choice, note, answers, text: typed }) {
   return write(s, line);
 }
 
-/** null as a model or an effort means that of Meccha's own configuration. */
-function set({ chat, mode, model, effort }) {
+/** null as a model, an effort or an autonomy means that of Meccha's own configuration. */
+function set({ chat, mode, model, effort, autonomy }) {
   const s = running(chat);
   if (!s) return NOT_RUNNING;
   const line = { type: 'set' };
@@ -616,7 +655,9 @@ function set({ chat, mode, model, effort }) {
   if (typeof model === 'string' && model.trim()) line.model = model.trim();
   if (model === null) line.model = null;
   if (effort === null || cli.EFFORTS.has(effort)) line.effort = effort;
+  if (autonomy === null || AUTONOMY.includes(autonomy)) line.autonomy = autonomy;
   // For the next start too.
+  if (line.autonomy !== undefined) s.opts.autonomy = autonomy;
   if (line.mode) s.opts.mode = line.mode;
   if (model === null || line.model) s.opts.model = model;
   if (effort === null || line.effort) s.opts.effort = effort;
@@ -627,12 +668,12 @@ function set({ chat, mode, model, effort }) {
 const lists = new Map(); // folder -> { at, answer }: the commands, for the home screen
 
 /** A line that a `got` answers; null when none came in time. */
-async function got(s, line) {
+async function got(s, line, ms = timing.answer) {
   runs += 1;
   const id = `g${runs}`;
   const event = await new Promise((resolve) => {
     s.gets.set(id, resolve);
-    setTimeout(resolve, timing.answer, null).unref();
+    setTimeout(resolve, ms, null).unref();
     write(s, { ...line, id });
   });
   s.gets.delete(id);
@@ -649,9 +690,42 @@ async function showWindow({ chat, window }) {
   return event && !event.error ? { ok: true } : { ok: false, error: event ? text(event.error, 1000) : 'Meccha gave no answer.' };
 }
 
-async function get({ chat, cwd, what, agent }) {
-  if (!['commands', 'state', 'models', 'agent'].includes(what)) return { ok: false, error: 'Meccha does not know this.' };
+/** What the files of a session have of its helpers, when it does not run: all of them, or all one did. */
+async function saved(session, cwd, agent) {
+  if (typeof session !== 'string' || !/^[\w-]+$/.test(session)) return { ok: false, ...NOT_RUNNING };
+  const res = await cli.cliJson(['sessions', 'show', session, '--json', ...(agent ? [`--helper=${agent}`] : ['--helpers']), '--cwd', cli.existingDir(cwd)], 60000);
+  // An older program does not know the words.
+  return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.code === 2 ? 'This version of the Meccha program cannot say.' : res.error };
+}
+
+/**
+ * Follow what a helper does or a background command prints: `helper` and `job`
+ * lines tell it. `whole` instead, when only the files are left of it.
+ */
+async function watch({ chat, session, cwd, agent, task, on }) {
+  const s = running(chat);
+  const line = { type: 'watch', ...(agent ? { agent_id: text(agent, 300) } : { task_id: text(task, 200) }), ...(on === false ? { on: false } : {}) };
+  if (s && s.full) return write(s, line);
+  if (on === false) return { ok: true };
+  if (!agent) return { ok: false, ...NOT_RUNNING };
+  const res = await saved(session, cwd, text(agent, 300));
+  return res.ok ? { ok: true, whole: res.data } : res;
+}
+
+/** The person says something to a helper that works. */
+async function tell({ chat, agent, text: words }) {
+  const s = running(chat);
+  if (!s || !s.full) return { ok: false, ...NOT_RUNNING };
+  if (typeof words !== 'string' || !words.trim()) return { ok: false, error: 'There is nothing to send.' };
+  const event = await got(s, { type: 'tell', agent_id: text(agent, 300), text: words });
+  if (event && !event.error) return { ok: true };
+  return { ok: false, error: event ? text(event.error, 1000) : 'This version of the Meccha program cannot do this.' };
+}
+
+async function get({ chat, session, cwd, what, agent, task, before }) {
+  if (!['commands', 'state', 'models', 'agent', 'agents', 'output'].includes(what)) return { ok: false, error: 'Meccha does not know this.' };
   let s = running(chat);
+  if (!s && what === 'agents') return saved(session, cwd);
   let own = false;
   const next = sessions.get(AHEAD);
   if (!s && what === 'commands' && next && !next.closing && next.opts.cwd === cwd) s = next;
@@ -668,12 +742,35 @@ async function get({ chat, cwd, what, agent }) {
     if (own) close(s, 'idle');
     return { ok: false, error: 'This version of the Meccha program cannot say.' };
   }
-  const event = await got(s, { type: 'get', what, ...(what === 'agent' ? { agent_id: text(agent, 200) } : {}) });
+  const event = await got(s, { type: 'get', what, ...(what === 'agent' ? { agent_id: text(agent, 300) } : {}), ...(what === 'output' ? { task_id: text(task, 200), ...(Number.isSafeInteger(before) ? { before } : {}) } : {}) });
   if (own) close(s, 'idle');
   if (!event || event.error) return { ok: false, error: event ? text(event.error, 1000) : 'Meccha gave no answer.' };
   const result = { ok: true, data: event.value };
   if (own) lists.set(cwd, { at: Date.now(), answer: result });
   return result;
+}
+
+/**
+ * Take back messages that wait: { free: those the session has no more, taken:
+ * those it has begun with or takes in now }. It does what it is told in order,
+ * so its answer to a question asked after them settles it.
+ */
+async function takeBack({ chat, ids }) {
+  const s = running(chat);
+  if (!s) return NOT_RUNNING;
+  const these = (Array.isArray(ids) ? ids : []).map((id) => text(id, 100)).filter(Boolean);
+  if (!s.full) {
+    const free = these.filter((id) => s.later.some((m) => m.id === id));
+    s.later = s.later.filter((m) => !free.includes(m.id));
+    s.queue = s.queue.filter((id) => !free.includes(id));
+    return { ok: true, free, taken: these.filter((id) => !free.includes(id)) };
+  }
+  for (const id of these) write(s, { type: 'unqueue', id });
+  const answered = await got(s, { type: 'get', what: 'state' }, timing.fence);
+  if (!answered || s.closing) return { ok: true };
+  s.out.flush();
+  const taken = these.filter((id) => s.taken.has(id) || s.queue.includes(id));
+  return { ok: true, free: these.filter((id) => !taken.includes(id)), taken };
 }
 
 /** One line to a running session. An older program has nothing but the messages that wait. */
@@ -716,9 +813,13 @@ function installChat() {
   handle('live:send', sendMessage);
   handle('live:command', runCommand);
   handle('live:interrupt', interrupt);
+  handle('live:talk', talk);
+  handle('live:takeBack', takeBack);
   handle('live:answer', answer);
   handle('live:set', set);
   handle('live:get', get);
+  handle('live:watch', watch);
+  handle('live:tell', tell);
   handle('live:unqueue', simple(({ id }) => ({ type: 'unqueue', id: text(id, 100) })));
   handle('live:stopTask', simple(({ id }) => ({ type: 'stop', task_id: text(id, 200) })));
   handle('live:showWindow', showWindow);
@@ -726,9 +827,10 @@ function installChat() {
     refresh(typeof cwd === 'string' && cwd ? cwd : null, chatId(except) || null);
     return { ok: true };
   });
-  handle('live:close', ({ chat }) => {
-    const s = running(chat);
+  handle('live:close', ({ chat, force }) => {
+    const s = sessions.get(chatId(chat)); // also one that is closing and takes its time
     if (s) close(s, 'stopped');
+    if (s && force) setTimeout(() => s.proc && killTree(s.proc), timing.force);
     return { ok: true };
   });
 }
@@ -744,7 +846,12 @@ module.exports = {
   working: () => [...sessions.values()].filter((s) => !s.closing && !s.quiet && working(s)).length,
   running: () => sessions.size,
   /** For the playtest: the process of a chat is gone from one moment to the next. */
-  breakDown: (chat) => { killTree(sessions.get(chat).proc); },
+  breakDown: (chat) => {
+    const { proc } = sessions.get(chat);
+    // Windows takes its time with it, and the program would go on meanwhile.
+    if (process.platform === 'win32') spawnSync(taskkill, wholeTree(proc), { windowsHide: true, stdio: 'ignore' });
+    else killTree(proc);
+  },
   /** Nothing is started any more: the app ends. */
   end: () => { ending = true; },
   useStandIn: (program) => { standIn = program; },

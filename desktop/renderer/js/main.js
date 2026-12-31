@@ -1,4 +1,5 @@
 // Starts the window: loads what was saved, then lets each part build itself.
+import { foxesAway } from './fox.js';
 import { state, appInfo, fitModesTo, loadState, currentChat, baseName, startNewChat } from './state.js';
 import { on, emit } from './bus.js';
 import { action, installShortcuts, runAction } from './actions.js';
@@ -13,15 +14,21 @@ import { installSidebar } from './sidebar.js';
 import { installTopbar } from './topbar.js';
 import { installPalette } from './palette.js';
 import { installHome } from './home.js';
+import { installAutonomy } from './autonomy.js';
 import { installComposer, focusComposer } from './composer.js';
 import { installPanel } from './panel.js';
+import { installLook } from './look.js';
+import { installLookView } from './look-view.js';
 import { installForms } from './forms/form.js';
 import { installSettings } from './settings.js';
+import { installMemory } from './memory.js';
 import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
 import { installVoice, refreshMicrophones } from './voice.js';
+import { installAloud } from './aloud.js';
+import { installTalk } from './talk-view.js';
 import { installNotify } from './notify.js';
-import { refreshSessions, refreshSessionsSoon } from './sessions.js';
+import { catchUp, refreshSessions, refreshSessionsSoon } from './sessions.js';
 import { installTestHooks } from './testhooks.js';
 
 function installCoreActions() {
@@ -39,6 +46,12 @@ function windowTitle() {
   window.meccha.setTitle(title).catch(() => {});
 }
 
+/** When the window shows what was built, or soon after where nobody looks at it. */
+const drawn = () => new Promise((resolve) => {
+  setTimeout(resolve, 1500);
+  new PerformanceObserver((list) => list.getEntriesByName('first-contentful-paint').length && resolve()).observe({ type: 'paint', buffered: true });
+});
+
 async function init() {
   const query = new URLSearchParams(location.search);
   try {
@@ -54,6 +67,7 @@ async function init() {
   installClipboardShortcuts();
   installCoreActions();
   installEngine();
+  installLook();
   installVoice();
   installUpdates();
   installTopbar();
@@ -61,10 +75,15 @@ async function init() {
   installHome();
   installTranscript();
   installFind();
+  installAutonomy();
   installComposer();
+  installAloud();
+  installTalk();
   installPanel();
+  installLookView();
   installForms();
   installSettings();
+  installMemory();
   installPalette();
   installOnboarding();
   installShortcuts();
@@ -73,14 +92,21 @@ async function init() {
 
   windowTitle();
   for (const name of ['chat', 'chats', 'workspace']) on(name, windowTitle);
-  on('workspace', (path) => refreshSessions(path));
-  on('finished', ({ chatId }) => refreshSessionsSoon((state.chats[chatId] || {}).workspace));
+  on('finished', refreshSessionsSoon);
+  on('chat', () => catchUp());
+  // Written by one of our own: read when its reply is there.
+  window.meccha.onSessionsChanged?.(({ ids }) => {
+    const ours = new Set(runningChats().map((id) => (state.chats[id] || {}).sessionId));
+    if (ids.some((id) => !ours.has(id))) refreshSessions();
+  });
+  window.addEventListener('focus', () => refreshSessions());
   on('busy', () => window.meccha.setBusy({ running: runningChats().length }).catch(() => {}));
   window.meccha.onAccessibility?.((enabled) => {
     appInfo.accessibility = enabled;
   });
   window.meccha.onMenu(({ id }) => runAction(id));
-  window.meccha.onWindowState(({ fullscreen, maximized, focused }) => {
+  window.meccha.onWindowState(({ fullscreen, maximized, focused, away }) => {
+    foxesAway(!!away);
     const root = document.documentElement;
     root.toggleAttribute('data-fullscreen', !!fullscreen);
     root.toggleAttribute('data-maximized', !!maximized);
@@ -88,10 +114,14 @@ async function init() {
   });
 
   focusComposer();
+  document.documentElement.dataset.ready = '';
+  performance.mark('ready');
+  // Each of these starts a program, which holds up the first picture.
+  await drawn();
+  window.meccha.drawn().catch(() => {});
   refreshSessions();
   refreshMicrophones();
   setTimeout(checkForUpdates, 1500);
-  document.documentElement.dataset.ready = '';
 }
 
 init().catch((err) => {

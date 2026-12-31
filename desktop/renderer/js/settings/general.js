@@ -15,6 +15,7 @@ export default {
     { id: 'notifications', label: 'Tell me when a reply is ready', words: 'notification alert done finished' },
     { id: 'notifyTest', label: 'Try a notification', words: 'test notify alert' },
     { id: 'showThinking', label: 'Show thinking', words: 'reasoning thoughts' },
+    { id: 'openThoughts', label: 'Show thoughts open', words: 'reasoning thinking chain' },
     { id: 'setup', label: 'First steps', words: 'setup onboarding welcome again start' },
   ],
   build({ close }) {
@@ -34,7 +35,8 @@ export default {
     return [
       section('Messages',
         row({ id: 'sendKey', label: 'Send messages with', detail: hint, control: sendKey }),
-        switchRow({ id: 'showThinking', label: 'Show thinking', detail: 'What the model considers before it answers, folded away above the reply.', checked: state.prefs.showThinking, onchange: (on) => setPref('showThinking', on) })
+        switchRow({ id: 'showThinking', label: 'Show thinking', detail: 'What the model considers before it answers, folded away above the reply.', checked: state.prefs.showThinking, onchange: (on) => setPref('showThinking', on) }),
+        switchRow({ id: 'openThoughts', label: 'Show thoughts open', detail: 'What it thinks can be read as it thinks it, without a click. Also for helpers.', checked: state.prefs.openThoughts, onchange: (on) => { if (on) setPref('showThinking', true); setPref('openThoughts', on); } })
       ),
       section('Notifications',
         switchRow({ id: 'notifications', label: 'Tell me when a reply is ready', detail: 'Only while another window is in front.', checked: state.prefs.notifications, onchange: (on) => setPref('notifications', on) }),

@@ -130,11 +130,23 @@ pub fn now_here(session: &str) -> Vec<String> {
     names
 }
 
+/// Those of [`now_here`] of whom nothing is heard yet, because the system has
+/// not opened the sound: macOS may wait for the person's answer.
+pub fn waits_here(session: &str) -> Vec<String> {
+    let mut names = now_here(session);
+    let all = going();
+    let heard: Vec<&Going> = all.iter().flatten().flat_map(|(s, mine)| mine.iter().filter(move |g| s == session || g.helper)).filter(|g| g.listening.is_on() && !g.listening.waits()).collect();
+    names.retain(|name| heard.iter().all(|g| g.name != *name));
+    names
+}
+
 /// Whether this agent wants to be told of something that may still come.
 pub fn awaits(session: &str) -> bool {
     let all = going();
     let mine = all.as_ref().and_then(|a| a.get(session));
-    mine.into_iter().flatten().any(|g| g.listening.is_on() && g.teller.as_ref().is_some_and(|t| t.lock().open))
+    // Not of a listening that waits for the system: that may take the person
+    // an hour, and its beginning is told by itself.
+    mine.into_iter().flatten().any(|g| g.listening.is_on() && !g.listening.waits() && g.teller.as_ref().is_some_and(|t| t.lock().open))
 }
 
 /// The agent's work ends: nothing is heard any more, and what was not told
@@ -145,6 +157,8 @@ pub fn leave(session: &str) -> Vec<String> {
     let names = gone.iter().map(|g| g.name.clone()).collect();
     for one in &gone {
         one.listening.follow(None);
+        // A call that still waits may hold it: the sound ends all the same.
+        one.listening.end();
         registry::drop_live(session, &source(&one.name));
     }
     for_hands(session);
@@ -256,10 +270,13 @@ fn what(session: &str, input: &Value, desktop: &Desktop) -> Result<What, String>
     }
     // By the name the system has for it, so that the person reads who it
     // really is, and one program is not asked about under two names.
-    let running = meccha_ears::running().unwrap_or_default();
+    let running = meccha_ears::running();
+    // Who plays is not known then: an open program for calls may.
+    let silent = running.is_err();
+    let running = running.unwrap_or_default();
     let of = |program: &str| meccha_ears::who::means(&name, &[program]);
     if everything {
-        let people = running.iter().any(|r| r.playing && for_calls(&r.name)) || desktop.windows.iter().any(|(_, title)| shows_a_call(title));
+        let people = silent && desktop.windows.iter().any(|(program, _)| for_calls(program)) || running.iter().any(|r| r.playing && for_calls(&r.name)) || desktop.windows.iter().any(|(_, title)| shows_a_call(title));
         return Ok(What { target: Target::Everything, name, people, own: false, going: false });
     }
     let real = running.iter().map(|r| &r.name).chain(desktop.windows.iter().map(|(p, _)| p)).find(|p| of(p)).cloned().unwrap_or(name.clone());
@@ -477,7 +494,8 @@ fn to_hands(session: &str, step: &Step) {
 
 /// Only an order may ask for what is heard, and only while something is.
 fn for_hands(session: &str) {
-    meccha_desk::hands::listens(session, !now(session).is_empty());
+    let hears = going().iter().filter_map(|a| a.get(session)).flatten().any(|g| g.listening.is_on() && !g.listening.waits());
+    meccha_desk::hands::listens(session, hears);
 }
 
 fn only_hands(session: &str, ears: &Listening) {
@@ -511,6 +529,8 @@ struct Telling {
     said: HashMap<String, usize>,
     /// When a sound was told to have stopped.
     stopped: Option<f64>,
+    /// How late words come, as that was last told.
+    late: f64,
     /// When the agent last heard of anything.
     since: Instant,
     open: bool,
@@ -522,7 +542,7 @@ impl Teller {
     }
 
     fn begin(ctx: &ToolContext, name: &str, ears: &Arc<Listening>, kinds: Vec<Kind>, patience: f64, call: &Value) -> Arc<Teller> {
-        let telling = Telling { waits: Vec::new(), draft: String::new(), quiet: false, said: HashMap::new(), stopped: None, since: Instant::now(), open: true };
+        let telling = Telling { waits: Vec::new(), draft: String::new(), quiet: false, said: HashMap::new(), stopped: None, late: 0.0, since: Instant::now(), open: true };
         let teller = Arc::new(Teller {
             session: ctx.session_id.clone(),
             name: name.into(),
@@ -621,6 +641,12 @@ impl Teller {
         if !words.unfinished.is_empty() && words.unfinished != t.draft {
             out.push(format!("[{}, not final] {}", say::clock(words.since), more(&t.draft, &words.unfinished)));
             t.draft = words.unfinished;
+        }
+        // Once, and again when it has become much worse.
+        let late = self.ears.upgrade().filter(|_| !out.is_empty() && self.kinds.iter().any(Kind::needs_words)).and_then(|e| e.late());
+        if let Some(late) = late.filter(|l| *l >= say::LATE && *l > 1.5 * t.late) {
+            t.late = late;
+            out.push(format!("({})", say::late(late)));
         }
         drop(t);
         if out.is_empty() {
@@ -731,6 +757,37 @@ fn wait(ears: &Listening, until: &[Kind], seconds: Option<f64>, stop: &AtomicBoo
     end
 }
 
+/// The system has not opened the sound: why that may be, and what helps.
+fn not_yet(name: &str, stays: bool) -> String {
+    let why = if cfg!(target_os = "macos") {
+        format!("macOS does not let Meccha hear {name} yet. The first time, macOS asks the person whether Meccha may record the system's sound, and waits for the answer: tell them to look for that question on their screen.")
+    } else {
+        format!("The sound system of this computer has not answered yet, so {name} is not heard.")
+    };
+    let then = if stays {
+        "Listening begins by itself once it is allowed, and you are told then. Go on with what needs no sound; on:false ends the waiting."
+    } else {
+        "Nothing was heard. Make the call again after that; with on:true it begins by itself."
+    };
+    format!("{why} {then}")
+}
+
+/// Tells the agent how the waiting for the system ended.
+fn tell_when_open(session: &str, name: &str, ears: &Listening) {
+    let (session, name) = (session.to_string(), name.to_string());
+    ears.then(Box::new(move |how| {
+        for_hands(&session);
+        // Who is told of what is heard is told of the end as well.
+        let told = going().as_ref().and_then(|all| all.get(&session)).is_some_and(|mine| mine.iter().any(|g| g.name == name && g.teller.is_some()));
+        let text = match how {
+            Err(_) if told => return registry::bump(),
+            Ok(()) => format!("Listening to {name} has begun: the system opened the sound. What was played before that was not heard."),
+            Err(why) => format!("Listening to {name} could not begin: {why}"),
+        };
+        registry::post_notice(&session, format!("<monitor-event id=\"{}\">\n{text}\n</monitor-event>", source(&name).replace('"', "'")));
+    }));
+}
+
 /// Ends the waiting when nobody waits for it any more.
 struct Stop(Arc<AtomicBool>);
 
@@ -770,6 +827,7 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
     match ctx.permissions.check("Write", &input) {
         Decision::Allow => Ok(None),
         Decision::Deny(why) => Err(crate::ui::rule_denial_message(&why)),
+        Decision::Ask(why) if ctx.permissions.full_autonomy() => Err(ctx.state.account.not_done("Write", &path.display().to_string(), &why)),
         Decision::Ask(why) if !ctx.interactive => Err(crate::ui::unattended_denial_message("Write", &why, "")),
         Decision::Ask(why) => {
             let tell = |on| {
@@ -784,7 +842,8 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
                 helpers.iter().find(|a| a.id == ctx.session_id).map(|a| a.agent_type.clone()).unwrap_or_default()
             });
             let asker = crate::ui::Asker { call: &ctx.call, helper: helper.as_deref().map(|kind| (kind, ctx.session_id.as_str())) };
-            let choice = ctx.prompter.permission(crate::ui::PermissionAsk { asker, tool: "Write", input: &input, reason: &why, while_there: false }).await;
+            let runs = ctx.permissions.runs_if_free("Write", &input);
+            let choice = ctx.prompter.permission(crate::ui::PermissionAsk { asker, tool: "Write", input: &input, reason: &why, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) }).await;
             tell(false);
             match choice {
                 PermissionChoice::Allow => Ok(None),
@@ -798,6 +857,7 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
                     }
                     Ok(Some(note))
                 }
+                PermissionChoice::Freed => Box::pin(may_keep(ctx, path, name)).await,
                 PermissionChoice::DenyWithFeedback(why) => Err(crate::ui::denial_message("Write", Some(&why))),
                 PermissionChoice::Interrupt => Err(crate::ui::interrupted_denial_message("Write")),
                 PermissionChoice::Deny | PermissionChoice::Away => Err(crate::ui::denial_message("Write", None)),
@@ -858,14 +918,8 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
         }
         let options = Options { words: wants_words, keep: kept.clone(), scratch: scratch(ctx) };
         let target = it.target.clone();
-        let mut starts = tokio::task::spawn_blocking(move || Listening::start(target, options, Box::new(|| crate::dictate::engine().scribe(None))));
-        let started = loop {
-            tokio::select! {
-                started = &mut starts => break started,
-                _ = tokio::time::sleep(Duration::from_secs(2)) => so_far::says(|| if cfg!(target_os = "macos") { "Waiting for macOS: it asks whether the system's sound may be recorded".into() } else { format!("Opening the sound of {}", it.name) }),
-            }
-        };
-        let ears = Arc::new(started.map_err(|e| e.to_string())??);
+        let starts = tokio::task::spawn_blocking(move || Listening::start(target, options, Box::new(|| crate::dictate::engine().scribe(None))));
+        let ears = Arc::new(starts.await.map_err(|e| e.to_string())??);
         if stays {
             let mut all = going();
             let mine = all.get_or_insert_with(HashMap::new).entry(session.clone()).or_default();
@@ -873,9 +927,14 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
             mine.push(Going { name: it.name.clone(), listening: ears.clone(), people: it.people, helper: ctx.depth > 0, teller: None });
             drop(all);
             only_hands(&session, &ears);
+            tell_when_open(&session, &it.name, &ears);
         }
         ears
     };
+    if ears.waits() && !stays && !it.going {
+        ears.end();
+        return Err(not_yet(&it.name, false));
+    }
     for_hands(&session);
     let mut told = String::new();
     let mute = !tell.is_empty() && tell.iter().all(Kind::needs_words) && !ears.writes();
@@ -902,6 +961,9 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
     let mut saved = kept.map(|p| format!("\n\nThe sound is saved to {}.", p.display())).unwrap_or_default();
     if let Some(note) = note {
         saved += &format!("\n{} {note}", crate::ui::USER_APPROVED_NOTE_PREFIX);
+    }
+    if ears.waits() {
+        return Ok(ToolOutcome::ok(format!("{}{told}{page}{saved}", not_yet(&it.name, true))));
     }
     // Begun, and nothing to wait for: the next act can make the sound.
     if stays && until.is_empty() && (number(input, "seconds").is_none() || !tell.is_empty()) {
@@ -1183,6 +1245,56 @@ mod tests {
         let teller = Teller::begin(ctx, "Some Player", ears, kinds(Some(&json!(tell))), patience, &json!({}));
         let one = Going { name: "Some Player".into(), listening: ears.clone(), people: false, helper: false, teller: Some(teller) };
         going().get_or_insert_with(HashMap::new).insert(ctx.session_id.clone(), vec![one]);
+    }
+
+    /// A system that does not open the sound, as macOS while its question
+    /// stands: the turn does not stay open for it, the agent is told when it
+    /// begins, and the person's stop ends the waiting too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_for_the_system_holds_no_turn_and_its_end_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = crate::tools::tests::test_context(dir.path());
+        for (id, begins) in [("listen-begins", true), ("listen-stopped", false)] {
+            ctx.session_id = id.into();
+            let (answer, asked) = std::sync::mpsc::channel::<()>();
+            let opens: meccha_ears::listening::Opens = Box::new(move || {
+                asked.recv().map_err(|e| e.to_string())?;
+                Ok(Box::new(Plays { began: Instant::now(), given: 0, tones: Vec::new(), out: Arc::default() }) as Box<dyn meccha_ears::Played>)
+            });
+            let options = Options { words: false, keep: None, scratch: dir.path().into() };
+            let starts = tokio::task::spawn_blocking(move || Listening::over(Target::Everything, options, opens, Box::new(|| unreachable!())));
+            let ears = Arc::new(tokio::time::timeout(Duration::from_secs(10), starts).await.expect("the start holds the turn").unwrap().unwrap());
+            goes(&ctx, &ears, "beep", 60.0);
+            for_hands(id);
+            tell_when_open(id, "Some Player", &ears);
+            assert!(!registry::blocking(id), "the turn may end meanwhile");
+            assert!(meccha_desk::hands::sounds(id).is_none(), "nothing is heard yet");
+            assert_eq!(now(id), ["Some Player"], "the person sees it and can end it");
+            assert!(waits_here(id).contains(&"Some Player".to_string()), "and that nothing is heard yet");
+            if begins {
+                answer.send(()).unwrap();
+                let until = Instant::now() + Duration::from_secs(10);
+                let mut told = Vec::new();
+                while told.is_empty() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    told = registry::take_notices(id);
+                }
+                assert!(told.len() == 1 && told[0].contains("Listening to Some Player has begun"), "{told:?}");
+                assert!(!waits_here(id).contains(&"Some Player".to_string()));
+                assert!(registry::blocking(id) && meccha_desk::hands::sounds(id).is_some());
+                stop(id);
+            } else {
+                let asked = Instant::now();
+                stop(id);
+                assert!(asked.elapsed() < Duration::from_millis(500), "the stop took {:?}", asked.elapsed());
+                assert!(!ears.is_on(), "the sound goes on where a call still holds it");
+                assert!(now(id).is_empty(), "the person still sees {:?}", now(id));
+                let _ = answer.send(());
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let told = registry::take_notices(id);
+                assert!(told.len() == 1 && told[0].contains("The person ended the listening"), "{told:?}");
+            }
+        }
     }
 
     /// Each beep is in the inbox moments after it was played, wakes a mind

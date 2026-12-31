@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="320" viewBox="0 0 1000 320" role="img" aria-labelledby="title desc">
   <title id="title">Meccha architecture</title>
-  <desc id="desc">A flow diagram: terminal or headless client, Meccha agent loop, tools and context layers, provider protocols.</desc>
+  <desc id="desc">A terminal, a script or the desktop app leads the agent loop, which uses tools, project context and a model server.</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#070b13"/>
@@ -28,13 +28,13 @@
   <rect x="1" y="1" width="998" height="318" rx="17" fill="none" stroke="#94a3b8" stroke-opacity="0.2"/>
 
   <text x="34" y="44" class="sans" font-size="17" font-weight="800" fill="#f8fafc">Architecture at a glance</text>
-  <text x="34" y="66" class="mono" font-size="12" fill="#94a3b8">one Rust binary · no daemon · your config and sessions stay local</text>
+  <text x="34" y="66" class="mono" font-size="12" fill="#94a3b8">one Rust program · settings, chats and memory stay on your machine</text>
 
   <g class="sans">
     <rect x="34" y="102" width="176" height="82" rx="14" fill="url(#card)" stroke="#2dd4bf" stroke-opacity="0.55"/>
     <text x="122" y="134" text-anchor="middle" font-size="14" font-weight="800" fill="#ccfbf1">CLIENT</text>
-    <text x="122" y="156" text-anchor="middle" font-size="11.5" fill="#94a3b8">REPL · -p · JSON</text>
-    <text x="122" y="172" text-anchor="middle" font-size="11.5" fill="#94a3b8">stream-JSON</text>
+    <text x="122" y="156" text-anchor="middle" font-size="11.5" fill="#94a3b8">terminal · desktop app</text>
+    <text x="122" y="172" text-anchor="middle" font-size="11.5" fill="#94a3b8">scripts · daemon</text>
 
     <rect x="250" y="102" width="202" height="82" rx="14" fill="url(#card)" stroke="#38bdf8" stroke-opacity="0.6"/>
     <text x="351" y="132" text-anchor="middle" font-size="14" font-weight="800" fill="#bae6fd">AGENT LOOP</text>
@@ -42,8 +42,8 @@
     <text x="351" y="169" text-anchor="middle" font-size="11.5" fill="#94a3b8">permissions · hooks · compact</text>
 
     <rect x="492" y="84" width="210" height="52" rx="12" fill="url(#card)" stroke="#fbbf24" stroke-opacity="0.5"/>
-    <text x="597" y="106" text-anchor="middle" font-size="12.5" font-weight="700" fill="#fde68a">23 built-in tools</text>
-    <text x="597" y="122" text-anchor="middle" font-size="10.5" fill="#94a3b8">files · shell · web · tasks · agents</text>
+    <text x="597" y="106" text-anchor="middle" font-size="12.5" font-weight="700" fill="#fde68a">built-in tools</text>
+    <text x="597" y="122" text-anchor="middle" font-size="10.5" fill="#94a3b8">files · shell · web · desktop · agents</text>
 
     <rect x="492" y="144" width="210" height="52" rx="12" fill="url(#card)" stroke="#a78bfa" stroke-opacity="0.5"/>
     <text x="597" y="166" text-anchor="middle" font-size="12.5" font-weight="700" fill="#ddd6fe">MCP servers</text>

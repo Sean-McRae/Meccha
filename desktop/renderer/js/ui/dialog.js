@@ -20,6 +20,9 @@ function tellMore(el, body) {
   for (const part of [body, ...body.children]) seen.observe(part);
 }
 
+/** Whether one lies over the page. One that fades out no longer does: Esc is meant for what is below it. */
+export const dialogIsOpen = () => !!document.querySelector('dialog[open]:not(.leaving)');
+
 /**
  * openDialog({ title, body, className, actions, onClose }) → the <dialog>.
  * `body` is a node, a string or an array of them. An action is

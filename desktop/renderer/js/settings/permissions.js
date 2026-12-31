@@ -1,4 +1,5 @@
 import { state, appInfo, PERMISSION_MODES, setPermissionMode } from '../state.js';
+import { runAction } from '../actions.js';
 import { h, clear } from '../ui/dom.js';
 import { section, row, choices, notice } from './kit.js';
 import { fold } from './facts.js';
@@ -11,7 +12,7 @@ const HONEST = {
   sandbox: 'Changes files like Accept edits, and runs commands without asking. The operating system holds them back: they can write only in this folder and have no network.',
   plan: 'Reads and thinks, then tells you what it would do. It changes nothing.',
   dontAsk: 'Reads freely. Whatever would need your yes is refused, and Meccha works around it.',
-  bypassPermissions: 'Changes any file and runs any command without asking. Mistakes happen before you see them.',
+  bypassPermissions: 'Changes any file and runs any command without asking. It covers your programs and the browser too: there Meccha sends, buys and deletes without asking. Mistakes happen before you see them.',
 };
 
 export default {
@@ -19,7 +20,7 @@ export default {
   title: 'Permissions',
   icon: 'shield-check',
   entries: [
-    ...PERMISSION_MODES.map((m) => ({ id: m.value, label: m.label, words: `permission mode ask allow approve safe ${m.detail}` })),
+    ...PERMISSION_MODES.map((m) => ({ id: m.value, label: m.label, words: `permission mode ask allow approve safe ${m.value === 'bypassPermissions' ? 'bypass permissions autonomy autonomous unattended never ask computer' : ''} ${m.detail}` })),
     { id: 'hold-back', label: 'Hold commands back', words: 'sandbox read only write here network folder safe' },
   ],
   build(ctx) {
@@ -53,6 +54,10 @@ export default {
         if (!sandbox) return h('p.set-text', 'This version of the Meccha program does not have this setting.');
         return row({ label: 'Commands are held back', detail: sandbox.from === 'this folder' ? 'Set by this folder.' : 'With “Write here only” they have no network either.', control: configControl(sandbox, put, 'Commands are held back') });
       }, () => 'Hold commands back')) })),
+      section('In programs and in the browser',
+        h('p.set-text', 'There Meccha asks before it sends, buys, shares or deletes something. With Full access it does not. Full autonomy asks nothing at all, here or there, for one chat or for every one.'),
+        h('div.set-act', h('button.btn', { type: 'button', onclick: () => runAction('settings.open', 'computer', 'autonomy') }, 'Open Computer'))
+      ),
       section('How asking works',
         h('p.set-text', 'Meccha stops and asks above the message box: what it wants to do, and the whole of it. It goes on when you have answered, in every chat on its own.'),
         h('p.set-text', 'The button “Yes, and don’t ask again” says what it covers. A message you write is never taken for an answer.')

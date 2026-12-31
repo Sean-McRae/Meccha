@@ -1,6 +1,7 @@
 // What the window remembers: folders, chats, preferences. The main process
 // keeps it in one file (desktop-state.json); see ARCHITECTURE.md for the shape.
 import { emit, on } from './bus.js';
+import { folderKey } from './chat-list.js';
 
 const OLD_STORE_KEY = 'meccha.desktop.v1'; // localStorage, before the file store
 
@@ -10,7 +11,7 @@ export const PERMISSION_MODES = [
   { value: 'sandbox', label: 'Sandbox', detail: 'Runs commands closed off: writes only here, no network.', icon: 'box' },
   { value: 'plan', label: 'Plan only', detail: 'Reads and thinks, changes nothing.', icon: 'notebook-pen' },
   { value: 'dontAsk', label: 'Refuse, don’t ask', detail: 'Reads freely. Whatever would need your yes is refused.', icon: 'shield' },
-  { value: 'bypassPermissions', label: 'Full access', detail: 'Changes and runs anything without asking.', icon: 'shield-off', warn: true },
+  { value: 'bypassPermissions', label: 'Full access', detail: 'Changes and runs anything without asking, also in programs and in the browser.', icon: 'shield-off', warn: true },
 ];
 /** Without a sandbox in the system the CLI works as in Accept edits. */
 export function fitModesTo({ platform, sandbox }) {
@@ -26,9 +27,13 @@ export const DEFAULT_PREFS = {
   sendKey: 'enter', // enter | mod+enter
   notifications: true, // tell me when a reply is ready and the window is not in front
   showThinking: true,
+  openThoughts: false, // each thought to be read without a click
   sidebarWidth: 272,
   sidebarCollapsed: false,
   panelWidth: 380,
+  aloudSpeed: 1, // how fast texts are read aloud
+  talkHands: 'free', // voice mode listens all the time, or while a key is held: 'key'
+  aloudVoices: {}, // language -> the voice chosen for it
   onboarded: false,
 };
 
@@ -38,6 +43,8 @@ const defaults = () => ({
   activeWorkspace: null,
   chats: {},
   activeChat: {}, // folder path -> chat id
+  removedFolders: [], // taken off the list by the person; their chats are found by searching
+  places: {}, // chat id -> { index, offset }: where it was scrolled to, unless at the end
   // What the pickers show: those of the chat on screen, else the last ones chosen.
   permissionMode: 'acceptEdits',
   model: null, // null: the model in Meccha's own configuration
@@ -83,6 +90,8 @@ export function migrate(saved, home = '/') {
   for (const [id, chat] of Object.entries(from.chats || {})) {
     if (chat && typeof chat === 'object') next.chats[id] = migrateChat(id, chat, next.activeWorkspace);
   }
+  next.places = {};
+  for (const [id, place] of Object.entries(from.places || {})) if (next.chats[id] && place && place.index >= 0) next.places[id] = place;
   next.activeChat = {};
   for (const [path, id] of Object.entries(from.activeChat || {})) if (next.chats[id]) next.activeChat[path] = id;
   // Someone who already has chats does not need the first-run screens.
@@ -119,13 +128,13 @@ function migrateChat(id, chat, workspace) {
     }
   }
   // What waited was with a process that is gone: the person sends it again.
-  const queue = (Array.isArray(chat.queue) ? chat.queue : []).filter((q) => q && q.id).map(({ allowedTools, next, ...q }) => ({ when: 'next', ...q, sent: false }));
+  const queue = (Array.isArray(chat.queue) ? chat.queue : []).filter((q) => q && q.id).map(({ allowedTools, next, first, again, ...q }) => ({ when: 'next', ...q, sent: false }));
   return { title: 'New chat', sessionId: null, model: null, untrusted: false, pinned: false, unread: false, draft: '', ...chat, id, workspace: chat.workspace || workspace, messages, queue, ...unsaved() };
 }
 
 /** What a chat has only while its process runs. */
 const unsaved = () => ({ asks: [], live: noLive() });
-export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, context: null, todos: [], tasks: [], agents: [], mission: null, trust: null, needs: 0, listening: [] });
+export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, autonomy: null, context: null, todos: [], tasks: [], agents: [], mission: null, brain: null, trust: null, needs: 0, listening: [] });
 const saved = ({ asks, live, run, ...chat }) => JSON.stringify(chat);
 
 export async function loadState({ fresh = false } = {}) {
@@ -156,6 +165,7 @@ export async function loadState({ fresh = false } = {}) {
 
 const stamps = new Map(); // chat id -> its stamp when it was last sent
 const touched = new Set();
+let light = true; // nothing but a scroll place changed since the last save
 let saveTimer = null;
 let sending = false;
 let cost = 0; // ms the last save took here
@@ -170,17 +180,19 @@ export function changes() {
   const sent = {};
   for (const [id, chat] of Object.entries(chats)) {
     const stamp = stampOf(chat);
-    if (stamps.get(id) === stamp && !touched.has(id) && chat !== open) continue;
+    if (stamps.get(id) === stamp && !touched.has(id) && (light || chat !== open)) continue;
     sent[id] = saved(chat);
     stamps.set(id, stamp);
   }
   touched.clear();
+  light = true;
   for (const id of stamps.keys()) if (!chats[id]) stamps.delete(id);
   return { base: JSON.stringify(rest), ids: Object.keys(chats), chats: sent };
 }
 
 /** Save soon. Calls close together become one write. */
 export function persist(chatId) {
+  light = false;
   if (chatId) touched.add(chatId);
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(flush, 350);
@@ -188,8 +200,18 @@ export function persist(chatId) {
 
 /** While a reply streams: at most one write a second, none postponed forever. A long chat is saved less often. */
 export function persistSoon(chatId) {
+  light = false;
   if (chatId) touched.add(chatId);
   if (!saveTimer) saveTimer = setTimeout(flush, Math.max(1000, cost * 40));
+}
+
+/** Where a chat is scrolled to; null: at its end. The chats themselves are not written for it. */
+export function setPlace(chatId, place) {
+  const was = state.places[chatId];
+  if (place ? was && was.index === place.index && was.offset === place.offset : !was) return;
+  if (place) state.places[chatId] = place;
+  else delete state.places[chatId];
+  if (!saveTimer) saveTimer = setTimeout(flush, 3000);
 }
 
 /** What became of a save: said once when it goes wrong, and once when it is well again. */
@@ -249,7 +271,11 @@ export function setPref(key, value) {
 
 export function setPermissionMode(mode) {
   if (!PERMISSION_MODES.some((m) => m.value === mode) || state.permissionMode === mode) return;
+  // Whoever picks a mode that asks wants to be asked.
+  const ends = autonomyFull(currentChat()) && asks(mode);
+  if (ends) setChatAutonomy(currentChat(), 'ask');
   choose({ mode });
+  if (ends) emit('autonomy-ends');
 }
 
 /** The chat on screen gets it, and every new one. */
@@ -266,6 +292,42 @@ function choose(fields) {
 /** { mode, model, effort } a chat works with. */
 export const settingsOf = (chat) => ({ ...state.chosen, ...(chat && chat.settings) });
 
+// Full autonomy of one chat (autonomy.js): never taken over by the next one.
+// What is chosen before there is a chat goes to the one that is then begun.
+let forNext = null;
+export const chatAutonomy = (chat) => (chat ? (chat.settings && chat.settings.autonomy) || null : forNext);
+export function setChatAutonomy(chat, value) {
+  if (!chat) {
+    forNext = value;
+    return;
+  }
+  chat.settings = { ...settingsOf(chat), autonomy: value };
+  persist(chat.id);
+}
+
+// Whether it is on in every chat, as Meccha's own configuration says.
+let everywhere = false;
+export const autonomyEverywhere = () => everywhere;
+export const setAutonomyEverywhere = (full) => (everywhere = full);
+
+/** Is it on in this chat, or in the new one? A session that runs knows best. */
+export function autonomyFull(chat) {
+  const own = chatAutonomy(chat);
+  const live = chat?.live?.status === 'ready' ? chat.live.autonomy : null;
+  return live ? live === 'full' : own ? own === 'full' : everywhere;
+}
+
+/** Nothing is done in them that would have to ask: full autonomy rests there. */
+export const holdsBack = (mode) => mode === 'plan' || mode === 'dontAsk';
+/** The others, but for the one that lets everything through. A session that is given one of these ends its full autonomy. */
+export const asks = (mode) => !holdsBack(mode) && mode !== 'bypassPermissions';
+
+/** The mode the window shows: with full autonomy nothing asks, whatever was chosen. The session is told only what was chosen. */
+function shownMode(chat) {
+  const { mode } = settingsOf(chat);
+  return autonomyFull(chat) && asks(mode) ? 'bypassPermissions' : mode;
+}
+
 /** A running session changed them itself, by a command or an approved plan. */
 export function takeSettings(chat, fields) {
   chat.settings = { ...settingsOf(chat), ...fields };
@@ -275,13 +337,16 @@ export function takeSettings(chat, fields) {
 
 /** The pickers show the chat on screen. */
 function showSettings() {
-  const { mode, model, effort } = settingsOf(currentChat());
+  const { model, effort } = settingsOf(currentChat());
+  const mode = shownMode(currentChat());
   const [a, b] = [state.permissionMode !== mode, state.model !== model || state.effort !== effort];
   Object.assign(state, { permissionMode: mode, model, effort });
   if (a) emit('mode', mode);
   if (b) emit('model');
 }
 on('chat', showSettings);
+on('autonomy', showSettings);
+on('live', (id) => id === (currentChat() || {}).id && showSettings());
 
 /** model or effort for the next messages; null goes back to the default. */
 export function setModel({ model, effort }) {
@@ -302,10 +367,17 @@ export function shortPath(p) {
   return home && text.toLowerCase().startsWith(home.toLowerCase()) ? `~${text.slice(home.length)}` : text;
 }
 
+/** In the list from now on. */
+function listFolder(path) {
+  if (state.workspaces.some((w) => w.path === path)) return;
+  state.workspaces.push({ path, name: baseName(path) });
+  state.removedFolders = state.removedFolders.filter((p) => folderKey(p) !== folderKey(path));
+}
+
 /** Add a folder if it is new, and make it the current one. */
 export function openWorkspace(path) {
   if (!path) return;
-  if (!state.workspaces.some((w) => w.path === path)) state.workspaces.push({ path, name: baseName(path) });
+  listFolder(path);
   const changed = state.activeWorkspace !== path;
   state.activeWorkspace = path;
   persist();
@@ -317,13 +389,14 @@ export function openWorkspace(path) {
 }
 
 export function removeWorkspace(path) {
-  state.workspaces = state.workspaces.filter((w) => w.path !== path);
+  const key = folderKey(path); // also under its other names
+  state.workspaces = state.workspaces.filter((w) => folderKey(w.path) !== key);
   if (!state.workspaces.length) {
     const home = appInfo.home || '/';
     state.workspaces.push({ path: home, name: baseName(home) || home });
   }
   persist();
-  if (state.activeWorkspace === path) openWorkspace(state.workspaces[state.workspaces.length - 1].path);
+  if (folderKey(state.activeWorkspace) === key) openWorkspace(state.workspaces[state.workspaces.length - 1].path);
   else emit('chats');
 }
 
@@ -339,7 +412,7 @@ export function currentChat() {
 
 export function chatsIn(path) {
   return Object.values(state.chats)
-    .filter((c) => c.workspace === path)
+    .filter((c) => folderKey(c.workspace) === folderKey(path))
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
@@ -360,8 +433,10 @@ export function createChat(fields = {}) {
     updatedAt: now,
     queue: [],
     ...unsaved(),
+    ...(forNext ? { settings: { ...state.chosen, autonomy: forNext } } : {}),
     ...fields,
   };
+  forNext = null;
   state.chats[chat.id] = chat;
   state.activeChat[chat.workspace] = chat.id;
   persist();
@@ -387,7 +462,7 @@ export function openChat(id) {
   const chat = state.chats[id];
   if (!chat) return;
   const moved = state.activeWorkspace !== chat.workspace;
-  if (!state.workspaces.some((w) => w.path === chat.workspace)) state.workspaces.push({ path: chat.workspace, name: baseName(chat.workspace) });
+  listFolder(chat.workspace);
   state.activeWorkspace = chat.workspace;
   state.activeChat[chat.workspace] = id;
   chat.unread = false;
@@ -410,6 +485,7 @@ export function removeChat(id) {
   const chat = state.chats[id];
   if (!chat) return;
   delete state.chats[id];
+  delete state.places[id];
   const wasOpen = state.activeChat[chat.workspace] === id;
   if (wasOpen) state.activeChat[chat.workspace] = null;
   persist();

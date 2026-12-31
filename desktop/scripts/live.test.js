@@ -100,6 +100,18 @@ test('one process holds a chat, and each chat has its own', async () => {
   await until(() => events('two', 'result').length === 1);
 });
 
+test('full autonomy is said to a session before its first message, and again when it starts anew', async () => {
+  await say('alone', 'hello', { autonomy: 'full' });
+  await until(() => events('alone', 'result').length === 1);
+  const lines = events('alone');
+  const at = lines.findIndex((e) => e.type === 'state' && e.autonomy === 'full');
+  assert.ok(at >= 0 && at < lines.findIndex((e) => e.type === 'turn'));
+  assert.ok((await ask('live:set', { chat: 'alone', autonomy: 'everything' })).ok); // no such thing: nothing is told
+  assert.ok((await ask('live:set', { chat: 'alone', autonomy: null })).ok);
+  await until(() => events('alone', 'state').at(-1).autonomy === 'ask');
+  assert.ok(!events('one', 'state').some((e) => e.autonomy), 'the other chats hear nothing of it');
+});
+
 test('two messages at once start one process', async () => {
   const [a, b] = await Promise.all([say('both', 'a'), say('both', 'b')]);
   assert.strictEqual(a.run, b.run);
@@ -119,6 +131,16 @@ test('only the process that asked is answered, once, with what it offered', asyn
   assert.match((await ask('live:answer', good)).error, /no longer open/);
   const { result } = await until(() => events('asks', 'result')[0]);
   assert.strictEqual(result, 'Then: yes-it-ran\n\nExit code: 0');
+});
+
+test('full autonomy settles the question that is open, and the chosen mode stays', async () => {
+  script = ({ results }) => (results.length ? [{ text: 'Done.' }] : [{ tool: 'Bash', input: { command: 'echo there' } }]);
+  await say('settles', 'go', { autonomy: 'ask' });
+  assert.strictEqual((await until(() => events('settles', 'ask')[0])).autonomy, 'runs');
+  assert.ok((await ask('live:set', { chat: 'settles', autonomy: 'full' })).ok);
+  await until(() => events('settles', 'result').length === 1);
+  assert.strictEqual(events('settles', 'ask_closed')[0].why, 'autonomy');
+  assert.deepStrictEqual([events('settles', 'state').at(-1).mode, events('settles', 'state').at(-1).autonomy], ['default', 'full']);
 });
 
 test('questions: every one answered, from the options or in own words', async () => {
@@ -172,6 +194,23 @@ test('a message goes into the running reply, another waits, one is taken back', 
   assert.ok(!JSON.stringify(model.requests).includes('never'));
 });
 
+test('what waits is given back in one go, and what was taken in is not', async () => {
+  script = ({ ask: words, results }) => (words === 'start' && !results.length ? [{ tool: 'Bash', input: { command: 'node -e "setTimeout(()=>{},500)"' } }] : [{ text: `${words} `.repeat(30), pace: 30 }]);
+  await say('back', 'start', { mode: 'bypassPermissions' });
+  await until(() => events('back', 'assistant').length);
+  await ask('live:send', { chat: 'back', id: 'in', text: 'in', cwd: dir, when: 'now' });
+  await until(() => events('back', 'steered').length);
+  ask('live:send', { chat: 'back', id: 'b1', text: 'one', cwd: dir, when: 'next' });
+  await ask('live:send', { chat: 'back', id: 'b2', text: 'two', cwd: dir, when: 'next' });
+  assert.deepStrictEqual(await ask('live:takeBack', { chat: 'back', ids: ['in', 'b2', 'b1'] }), { ok: true, free: ['b2', 'b1'], taken: ['in'] });
+  await ask('live:send', { chat: 'back', id: 'b1', text: 'one', cwd: dir, when: 'next' });
+  assert.deepStrictEqual((await ask('live:takeBack', { chat: 'back', ids: ['b1'] })).free, ['b1']);
+  await until(() => events('back', 'result').length);
+  await wait(150);
+  assert.strictEqual(events('back', 'turn').length, 1);
+  assert.ok((await ask('live:takeBack', { chat: 'nobody', ids: ['x'] })).error);
+});
+
 test('stop ends the turn and what it ran; the process stays', async () => {
   fs.writeFileSync(path.join(dir, 'beat.js'), "setInterval(() => require('fs').appendFileSync('beat.txt', '.'), 50); setTimeout(() => process.exit(), 30000);");
   const beats = () => (fs.existsSync(path.join(dir, 'beat.txt')) ? fs.statSync(path.join(dir, 'beat.txt')).size : 0);
@@ -222,6 +261,41 @@ test('commands answer, run in the shell, and ask for a key', async () => {
   await ask('live:open', { chat: 'gets', cwd: dir });
   assert.match((await ask('live:get', { chat: 'gets', what: 'agent', agent: 'nobody' })).error, /no helper/);
   assert.ok(!(await ask('live:get', { chat: 'commands', what: 'secrets' })).ok);
+});
+
+test('the session of a helper is followed, and it hears what is said to it', async () => {
+  script = ({ ask: words, results }) => {
+    if (words !== 'Look around') return results.length ? [{ text: 'All seen.' }] : [{ tool: 'Agent', input: { description: 'Look', prompt: 'Look around' } }];
+    return results.length < 2 ? [{ tool: 'Bash', input: { command: 'node -e "setTimeout(() => console.log(1), 700)"' } }] : [{ text: 'Two steps.' }];
+  };
+  await say('helped', 'send one', { mode: 'bypassPermissions' });
+  const { id } = await until(() => events('helped', 'agent').find((e) => e.kind === 'start'));
+  assert.ok((await ask('live:watch', { chat: 'helped', agent: id })).ok);
+  const { whole } = await until(() => events('helped', 'helper').find((e) => e.whole));
+  assert.deepStrictEqual([whole.prompt, whole.messages[0].said], ['Look around', 'Look around']);
+  assert.deepStrictEqual(await ask('live:tell', { chat: 'helped', agent: id, text: 'Also the cellar' }), { ok: true });
+  assert.ok(!(await ask('live:tell', { chat: 'helped', agent: id, text: '  ' })).ok);
+  await until(() => events('helped', 'result').length === 1);
+  const own = events('helped', 'helper').filter((e) => e.event).map((e) => e.event.message);
+  assert.ok(own.some((m) => m.said === 'Also the cellar' && m.steer), 'it heard it between two steps');
+  assert.strictEqual(own.at(-1).content[0].text, 'Two steps.');
+  assert.match((await ask('live:tell', { chat: 'helped', agent: id, text: 'Late' })).error, /done/);
+  assert.deepStrictEqual((await ask('live:get', { chat: 'helped', what: 'agents' })).data.map((a) => a.id), [id]);
+  // Nobody looks any more: nothing comes.
+  await ask('live:watch', { chat: 'helped', agent: id, on: false });
+  await ask('live:watch', { chat: 'helped', agent: 'nobody' });
+  assert.match((await until(() => events('helped', 'helper').find((e) => e.error))).error, /no helper/);
+});
+
+test('the output of a background command is told whole, then as it comes', async () => {
+  script = ({ results }) => (results.length ? [{ text: 'It runs.' }] : [{ tool: 'Bash', input: { command: 'node -e "console.log(1); setTimeout(() => console.log(2), 900)"', run_in_background: true } }]);
+  await say('printed', 'start it', { mode: 'bypassPermissions' });
+  const task = (await until(() => events('printed', 'state').find((e) => (e.tasks || []).length))).tasks[0].id;
+  assert.ok((await ask('live:watch', { chat: 'printed', task })).ok);
+  await until(() => events('printed', 'job').some((e) => e.status !== 'running'));
+  const parts = events('printed', 'job');
+  assert.strictEqual(parts.map((e) => e.text).join('').replace(/\r/g, ''), '1\n2\n');
+  assert.ok(parts.every((e, i) => !i || e.from === parts[i - 1].to), 'each goes on where the last ended');
 });
 
 test('the commands of a folder are known without a chat', async () => {

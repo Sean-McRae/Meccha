@@ -9,6 +9,9 @@ const str = (v) => (typeof v === 'string' ? v : '');
 const oneLine = (v) => str(v).replace(/\s+/g, ' ').trim();
 const firstLine = (v) => str(v).split('\n').map((l) => l.trim()).find(Boolean) || '';
 
+/** A result without what the program adds to a long step for the model, "[took 8 s]": the window has a clock of its own. */
+export const withoutCost = (text) => str(text).replace(/\n+\[took \d[^\]\n]*\](?=(?:\n\[[^\n]*\])*\s*$)/, '');
+
 /** Every tool call of a chat in order. A call made through ToolSearch counts as the tool it calls. */
 export function toolCalls(messages) {
   const calls = [];
@@ -22,7 +25,7 @@ export function toolCalls(messages) {
         id: block.id,
         name: through ? input.tool : str(block.name),
         input: through ? input.input : input,
-        result: str(block.result),
+        result: withoutCost(block.result),
         status: block.status,
         startedAt: block.startedAt || 0,
         endedAt: block.endedAt || 0,
@@ -40,7 +43,7 @@ export function activitySignature(messages) {
   for (const msg of messages || []) {
     if (msg.role !== 'assistant') continue;
     out += msg.done ? '|' : '~';
-    for (const b of msg.blocks || []) if (b.type === 'tool') out += `${b.id}${str(b.status)[0]}`;
+    for (const b of msg.blocks || []) if (b.type === 'tool') out += `${b.id}${str(b.status)[0]}${b.job ? b.job.status : ''}`;
     if (!msg.done && msg.agents) out += JSON.stringify(msg.agents);
   }
   return out;
@@ -443,6 +446,10 @@ export function commandsOf(calls) {
     const bg = (/\bbg_\d+\b/.exec(result) || [])[0];
     if (bg && call.status === 'ok' && (input.run_in_background || /still running/i.test(result))) {
       cmd.status = 'background';
+      cmd.job = bg;
+      cmd.over = !!call.msg.done;
+      // How it ended, as long as the program could still say so (engine.js).
+      if (call.block.job) Object.assign(cmd, call.block.job);
       background.set(bg, cmd);
     }
     commands.push(cmd);
@@ -453,7 +460,7 @@ export function commandsOf(calls) {
 // ── Agents ───────────────────────────────────────────────────────────────
 
 const agentId = (result) => (/\[agent_id: ([^\]\s]+)\]\s*$/.exec(result) || /\b(\S+-sub-[\w-]+)/.exec(result) || [])[1] || '';
-const reportText = (result) => result.replace(/\n*\[agent_id: [^\]]*\]\s*$/, '').trim();
+export const reportText = (result) => result.replace(/\n*\[agent_id: [^\]]*\]\s*$/, '').trim();
 
 /** Helpers: those still working first, then the latest. */
 export function agentsOf(calls) {
@@ -482,8 +489,9 @@ export function agentsOf(calls) {
       startedAt: call.startedAt,
       ms: call.endedAt && call.startedAt ? call.endedAt - call.startedAt : null,
       report: reportText(result),
+      session: agentId(result),
     };
-    const id = agentId(result);
+    const id = agent.session;
     if (id) byId.set(id, agent);
     if (call.status === 'ok' && /^(?:Started|Queued) background agent|^Still at work after|^The person wrote to you while/.test(result)) {
       // Background helpers end with the reply that started them.
@@ -531,6 +539,7 @@ export function sourcesOf(calls) {
       host: hostOf(url),
       title: title || (known && known.title) || '',
       status: call.status,
+      note: failed(call) ? str(call.result) : '',
       at: (order += 1),
     });
   };
@@ -622,6 +631,50 @@ export function contextOf(live) {
   return { used: c.used, window: c.window, share: Math.min(1, c.used / c.window) };
 }
 
+// What fills the window, in the order of the bar.
+const PARTS = [
+  ['messages', 'Messages'],
+  ['tool_results', 'What its steps found', 'result', 'results'],
+  ['pictures', 'Pictures', 'picture', 'pictures'],
+  ['memory', 'Memory', 'note', 'notes'],
+  ['tools', 'Tools', 'tool', 'tools'],
+  ['servers', 'Tools of connected servers', 'tool', 'tools'],
+  ['skills', 'Skills and plugins', 'skill', 'skills'],
+  ['own', 'Meccha’s own instructions'],
+];
+const size = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+
+/**
+ * All that is known of the window of a chat: { used, window, share, level,
+ * parts, rows: [{ name, label, tokens, count }], at (where the older part is
+ * summed up), left, times, last, old }, or null. `old`: no session runs that
+ * would say it is so now.
+ */
+export function contextFacts(chat) {
+  const now = chat && contextOf(chat.live);
+  const all = now || contextOf({ context: chat && chat.context });
+  if (!all) return null;
+  const c = now ? chat.live.context : chat.context;
+  const told = (Array.isArray(c.parts) ? c.parts : []).filter((p) => p && size(p.tokens));
+  const named = [...PARTS.map(([name]) => told.find((p) => p.name === name)).filter(Boolean), ...told.filter((p) => !PARTS.some(([name]) => name === p.name))];
+  const rows = named.map((p) => {
+    const [, label, one, many] = PARTS.find(([name]) => name === p.name) || ['', oneLine(p.name).replace(/_/g, ' ') || 'Something else'];
+    return { name: PARTS.some(([name]) => name === p.name) ? p.name : 'other', label, tokens: p.tokens, count: one && size(p.count) ? `${p.count.toLocaleString('en')} ${p.count === 1 ? one : many}` : '' };
+  });
+  const answer = size(c.answer);
+  const rest = all.used - rows.reduce((sum, r) => sum + r.tokens, 0);
+  // What the parts leave open is said, not spread over them.
+  if (rows.length && rest > all.window * 0.005) rows.push({ name: 'other', label: 'Not told apart', tokens: rest, count: '' });
+  if (!rows.length && all.used) rows.push({ name: 'messages', label: 'In use', tokens: all.used, count: '' });
+  const free = all.window - Math.max(all.used, rows.reduce((sum, r) => sum + r.tokens, 0)) - answer;
+  if (free > 0) rows.push({ name: 'free', label: 'Free', tokens: free, count: '' });
+  if (answer) rows.push({ name: 'answer', label: 'Kept free for the answer', tokens: answer, count: '' });
+  const at = size(c.compacts_at) <= all.window ? size(c.compacts_at) : 0;
+  const { times = 0, last = null } = c.compacted || {};
+  const full = all.used / (at || all.window);
+  return { ...all, level: all.share >= 0.95 || full >= 1 ? 'full' : full >= 0.85 ? 'near' : 'calm', parts: named.length > 0, rows, at, left: at ? at - all.used : 0, times: size(times), last: (typeof last === 'number' ? (last < 1e12 ? last * 1000 : last) : Date.parse(last)) || null, old: !now };
+}
+
 /** 950 → '950', 12400 → '12k', 1250000 → '1.3M' */
 export function tokens(n) {
   if (!(n >= 1000)) return String(Math.round(n || 0));
@@ -631,52 +684,149 @@ export function tokens(n) {
 
 const GOING = /^(running|started|starting|active)$/i;
 
-/** Commands that go on in the background: running ones first. */
+/** Commands that go on in the background: running ones first, then the last to end. */
 export function tasksOf(live) {
   const tasks = ((live && live.tasks) || []).map((t) => {
     const state = str(t.status) || 'running';
-    const exit = /(-?\d+)/.exec(state);
+    const code = +(/-?\d+/.exec(state) || [0])[0];
+    const from = Date.parse(t.started_at) || 0;
+    const to = Date.parse(t.ended_at) || 0;
     return {
       id: str(t.id),
       code: str(t.command),
       title: oneLine(t.command) || 'Command',
-      status: GOING.test(state) ? 'running' : /stop|kill/i.test(state) ? 'stopped' : /fail|error/i.test(state) || (exit && +exit[1] !== 0) ? 'error' : 'ok',
+      about: oneLine(t.description),
+      status: GOING.test(state) ? 'running' : /stop|kill/i.test(state) ? 'stopped' : /fail|error/i.test(state) || code ? 'error' : 'ok',
+      exit: code || null,
       tail: (Array.isArray(t.tail) ? t.tail : str(t.tail).split('\n')).filter((l) => typeof l === 'string'),
+      startedAt: from,
+      ms: from && to ? to - from : null,
+      at: to,
     };
   });
-  return tasks.sort((a, b) => (b.status === 'running') - (a.status === 'running'));
+  return tasks.sort((a, b) => (b.status === 'running') - (a.status === 'running') || b.at - a.at);
 }
 
-/** Helpers as the session knows them, with what the messages tell of those it no longer lists. */
-export function helpersOf(live, fromMessages) {
+/** Whether a background command is the one a step started. A later program gives the same ids anew, so the command counts too. */
+const sameJob = (task, id, code) => task.id === id && task.code.trim() === code;
+
+/**
+ * The commands that do not stand among the background ones already. One that
+ * was started in a reply that is over, and that the program does not know any
+ * more, goes on no longer; unless the chat is at work `elsewhere`.
+ */
+export const notInBackground = (commands, tasks, elsewhere = false) =>
+  commands.filter((c) => !tasks.some((t) => sameJob(t, c.job, c.code))).map((c) => (c.status === 'background' && c.over && !elsewhere ? { ...c, status: 'ended' } : c));
+
+/** The step that started a background command, the latest that fits, or null. */
+export function jobStep(messages, task) {
+  for (const msg of [...(messages || [])].reverse()) {
+    for (const block of msg.role === 'assistant' ? msg.blocks || [] : []) {
+      if (block.type !== 'tool' || (/\bbg_\d+\b/.exec(str(block.result)) || [])[0] !== task.id) continue;
+      if (sameJob(task, task.id, str((block.input || {}).command || (block.input || {}).code).trim())) return block;
+    }
+  }
+  return null;
+}
+
+/** The sources that do not stand under "On the web" already, where more is said of them. `web` is what webOf gives. */
+export function notOnTheWeb(sources, web) {
+  const bare = (url) => str(url).replace(/#.*$/, '').replace(/\/$/, '');
+  const there = new Set(((web && web.items) || []).flatMap((it) => (it.kind === 'page' ? [`page:${bare(it.url)}`] : [`search:${oneLine(it.query)}`])));
+  return sources.filter((s) => !there.has(s.kind === 'page' ? `page:${bare(s.url)}` : `search:${oneLine(s.query)}`));
+}
+
+/** How many helpers and background commands are at work. */
+export const atWork = (live) => ({
+  helpers: ((live && live.agents) || []).filter((a) => a.running).length,
+  jobs: ((live && live.tasks) || []).filter((t) => GOING.test(str(t.status) || 'running')).length,
+});
+
+/** "3 helpers, 1 job"; '' when nobody is at work. */
+export const crewWords = ({ helpers, jobs }) => [helpers && count(helpers, 'helper'), jobs && count(jobs, 'job')].filter(Boolean).join(', ');
+
+/**
+ * Helpers as the session knows them, with what the messages tell of those it
+ * no longer lists. Each stands under the one that started it (`depth`, `by`),
+ * what failed comes first, and then what still works. `asks`: what waits for
+ * the person.
+ */
+export function helpersOf(live, fromMessages, asks = []) {
+  const waits = new Set(asks.map((a) => a.agent_id));
   const now = ((live && live.agents) || []).map((a) => ({
     id: str(a.id),
     session: str(a.id),
+    parent: str(a.parentId),
     title: oneLine(a.description) || oneLine(a.type) || 'Helper',
     type: str(a.type),
     model: str(a.model),
-    depth: a.parentId ? 1 : 0,
+    depth: 0,
+    by: '',
     doing: oneLine(a.doing),
+    step: a.step || null,
+    asks: waits.has(a.id),
+    waits: str(a.waits),
     tokens: a.tokens || 0,
+    steps: a.steps || 0,
     task: '',
     report: str(a.summary),
-    status: a.running ? 'running' : a.ok === false ? 'error' : 'ok',
+    status: a.running ? (a.waits === 'queued' ? 'queued' : 'running') : a.ended || (a.ok === false ? 'error' : 'ok'),
     startedAt: a.startedAt || 0,
     ms: a.durationMs || null,
+    old: !!a.old,
   }));
   if (!now.length) return fromMessages;
+  const byId = new Map(now.map((a) => [a.id, a]));
   const rest = [];
   for (const old of fromMessages) {
-    const same = now.find((a) => !a.task && a.title === old.title);
+    const same = (old.session && byId.get(old.session)) || (!old.session && now.find((a) => !a.task && a.title === old.title));
     if (!same) rest.push(old);
     else {
       same.task = old.task || ' ';
       same.report = old.report || same.report;
-      if (old.status === 'error' || old.status === 'stopped') same.status = old.status;
+      if (['running', 'queued'].includes(same.status)) continue;
+      // One that was stopped comes back to the reply as an error; it did not fail.
+      if (same.status === 'ok' && (old.status === 'error' || old.status === 'stopped')) same.status = old.status;
     }
   }
-  for (const a of now) a.task = a.task.trim();
-  return [...now.sort((a, b) => (b.status === 'running') - (a.status === 'running')), ...rest];
+  const going = (a) => a.status === 'running' || a.status === 'queued';
+  const under = new Map();
+  for (const a of now) {
+    a.task = a.task.trim();
+    const parent = a.parent !== a.id && byId.get(a.parent);
+    if (parent) a.by = parent.title;
+    const key = parent ? parent.id : '';
+    under.set(key, [...(under.get(key) || []), a]);
+  }
+  const busy = new Map();
+  const isBusy = (a) => {
+    if (!busy.has(a)) {
+      busy.set(a, going(a)); // before its own helpers: lines that name each other must not go round
+      if ((under.get(a.id) || []).filter(isBusy).length) busy.set(a, true);
+    }
+    return busy.get(a);
+  };
+  // One that failed is not lost among many: it comes first, unless that was long ago.
+  const ranks = new Map();
+  const rank = (a) => {
+    if (!ranks.has(a)) {
+      ranks.set(a, 0); // for two that name each other
+      const own = under.get(a.id) || [];
+      ranks.set(a, a.status === 'error' && !a.old ? 3 : own.some((b) => rank(b) > 1) ? 2 : isBusy(a) ? 1 : 0);
+    }
+    return ranks.get(a);
+  };
+  const out = [];
+  const put = (list, depth) => {
+    for (const a of [...list].sort((x, y) => rank(y) - rank(x) || (rank(x) === 1 ? x.startedAt - y.startedAt : y.startedAt - x.startedAt))) {
+      if (out.includes(a)) continue;
+      out.push(Object.assign(a, { depth, busy: isBusy(a) }));
+      put(under.get(a.id) || [], depth + 1);
+    }
+  };
+  put(under.get('') || [], 0);
+  put(now.filter((a) => !out.includes(a)), 0);
+  return [...out, ...rest];
 }
 
 const DONE = /^(met|done|passed|pass|complete|completed|verified|ok|true)$/i;

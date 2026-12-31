@@ -56,6 +56,9 @@ const CLIPBOARD: &str = include_str!("clipboard.js");
 const COPIES: &str = include_str!("copies.js");
 /// How long the extension may take for one answer.
 const ANSWER: Duration = Duration::from_secs(3);
+/// How long it may take to load, once. A busy computer can lose the answer
+/// to one of the steps, and the wait for that would be a minute.
+const LOADS: Duration = Duration::from_secs(15);
 
 /// What pages may do in a place of the browser. With a window the clipboard
 /// and the messages on the screen are the person's: there pages get neither.
@@ -90,6 +93,8 @@ pub(crate) async fn permit(inst: &BrowserInstance, place: Option<&str>) -> Resul
 pub struct Met {
     pub here: bool,
     pub been: bool,
+    /// Nobody could say it just now: `here` is only to be on the safe side.
+    pub unsure: bool,
 }
 
 #[derive(Default)]
@@ -98,9 +103,12 @@ enum Worker {
     NotAsked,
     /// The session to it.
     There(String),
-    /// This Chrome loads none.
-    Never,
+    /// It did not start, so many times. After [`TRIES`] this Chrome loads
+    /// none; before that the computer may only have been slow.
+    Failed(u8),
 }
+
+const TRIES: u8 = 3;
 
 /// What a browser with a window has for this.
 pub struct Beside {
@@ -137,14 +145,28 @@ impl Beside {
         Beside { pid, dir: profile.join("meccha-tabs"), worker: Default::default(), opening: Default::default(), stand }
     }
 
-    async fn load(&self, inst: &BrowserInstance) -> Result<String, String> {
+    /// The session to the extension; else why not, and whether this Chrome
+    /// refused it, which it would again.
+    async fn begin(&self, inst: &BrowserInstance) -> Result<String, (String, bool)> {
+        let mut refused = false;
+        let loaded = tokio::time::timeout(LOADS, self.load(inst, &mut refused)).await;
+        match loaded {
+            Ok(done) => done.map_err(|e| (e, refused)),
+            Err(_) => Err((format!("no answer in {LOADS:?}"), false)),
+        }
+    }
+
+    async fn load(&self, inst: &BrowserInstance, refused: &mut bool) -> Result<String, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let files = [("manifest.json", MANIFEST), ("worker.js", WORKER), ("resting.html", RESTING), ("links.js", LINKS), ("clipboard.js", CLIPBOARD), ("copies.js", COPIES)];
         for (name, text) in files {
             std::fs::write(self.dir.join(name), text).map_err(|e| e.to_string())?;
         }
         let cdp = inst.cdp();
-        let loaded = cdp.send("Extensions.loadUnpacked", json!({"path": self.dir.to_string_lossy(), "enableInIncognito": true}), None).await.map_err(|e| e.to_string())?;
+        let loaded = cdp.send("Extensions.loadUnpacked", json!({"path": self.dir.to_string_lossy(), "enableInIncognito": true}), None).await.map_err(|e| {
+            *refused = matches!(e, CdpError::Protocol { .. });
+            e.to_string()
+        })?;
         let at = format!("chrome-extension://{}/", loaded.get("id").and_then(Value::as_str).unwrap_or_default());
         for _ in 0..60 {
             let all = cdp.send("Target.getTargets", json!({"filter": [{"type": "service_worker"}]}), None).await.map_err(|e| e.to_string())?;
@@ -167,12 +189,17 @@ impl Beside {
         for _ in 0..2 {
             let session = {
                 let mut worker = self.worker.lock().await;
-                if matches!(*worker, Worker::NotAsked) {
-                    *worker = match self.load(inst).await {
+                let failed = match &*worker {
+                    Worker::NotAsked => Some(0),
+                    Worker::Failed(n) => Some(*n).filter(|n| *n < TRIES),
+                    Worker::There(_) => None,
+                };
+                if let Some(failed) = failed {
+                    *worker = match self.begin(inst).await {
                         Ok(session) => Worker::There(session),
-                        Err(e) => {
+                        Err((e, refused)) => {
                             log::warn!("browser: tabs cannot be picked behind other windows: {e}");
-                            Worker::Never
+                            Worker::Failed(if refused { TRIES } else { failed + 1 })
                         }
                     };
                 }
@@ -233,9 +260,34 @@ impl Beside {
             let told = inst.cdp().send("Target.getTargetInfo", json!({"targetId": target}), None).await.unwrap_or_default();
             name = told.pointer("/targetInfo/title").cloned().unwrap_or_default();
         }
-        let met = self.ask(inst, &format!("met({}, {seen}, {front}, {name})", json!(target))).await.unwrap_or_default();
-        Met { here: met["here"] == true, been: met["been"] == true }
+        let met = self.ask(inst, &format!("met({}, {seen}, {front}, {name})", json!(target))).await;
+        match met.filter(Value::is_object) {
+            Some(met) => Met { here: met["here"] == true, been: met["been"] == true, unsure: false },
+            None => self.unanswered(inst, target, &front).await,
+        }
     }
+
+    /// The extension does not say it: no answer is not a no.
+    async fn unanswered(&self, inst: &BrowserInstance, target: &str, front: &Value) -> Met {
+        let here = match front {
+            Value::Null => Some(false),
+            Value::String(window) => {
+                let told = inst.cdp().send("Target.getTargetInfo", json!({"targetId": target}), None).await.unwrap_or_default();
+                let of = |k: &str| told.pointer(&format!("/targetInfo/{k}")).and_then(Value::as_str).unwrap_or_default().to_string();
+                shows(window, &of("title"), &of("url"))
+            }
+            // Where neither the system nor an extension ever says it, the
+            // work goes on.
+            _ => matches!(&*self.worker.lock().await, Worker::Failed(n) if *n >= TRIES).then_some(false),
+        };
+        Met { here: here.unwrap_or(true), been: false, unsure: here.is_none() }
+    }
+}
+
+/// Whether the window with this title shows the tab, by the tab's title. None
+/// where that has none of its own: the window is called by the address then.
+fn shows(window: &str, title: &str, url: &str) -> Option<bool> {
+    (!title.is_empty() && !url.contains(title)).then(|| window.starts_with(title))
 }
 
 /// Windows puts a new window over the others, active or not; the window
@@ -300,7 +352,9 @@ pub async fn theirs(inst: &BrowserInstance, action: &str, params: &Value) -> Opt
         None => inst.focused_target()?,
     };
     let met = inst.met(&target, false).await?;
-    if met.here {
+    if met.unsure {
+        Some("it cannot be told just now whether the person is in this tab, so it is left alone; nothing done. Try again in a moment, or go on in another (navigate {url, new_tab: true})".into())
+    } else if met.here {
         Some("the person is in this tab now, so it is left to them; nothing done. Go on in another (navigate {url, new_tab: true}) or with other work, and look again later".into())
     } else if met.been {
         Some("the person was in this tab since you last looked; nothing done. See what it is now (state), then go on".into())

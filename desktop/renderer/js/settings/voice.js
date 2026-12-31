@@ -5,6 +5,9 @@ import { icon } from '../ui/icon.js';
 import { showMenu } from '../ui/menu.js';
 import { keysEl } from '../ui/keys.js';
 import { getAction } from '../actions.js';
+import { prefs, setPref } from '../state.js';
+import { setSpeed } from '../aloud.js';
+import { SPEEDS, readyVoices, systemVoices, languageOf, voiceFor, chooseVoice, speak, hush } from '../aloud/voices.js';
 import { section, row, select, notice, waiting, errorText } from './kit.js';
 import { runLine, facts } from './session.js';
 import { trouble, words } from './facts.js';
@@ -14,6 +17,70 @@ const megabytes = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : 
 // Whoever started the download: this page or the message box.
 const downloading = () => voice.model === 'downloading' || voice.model === 'checking';
 
+const SAMPLES = {
+  ar: 'مرحبا، هكذا أقرأ لك.',
+  de: 'Hallo, so lese ich dir vor.',
+  el: 'Γεια σου, έτσι διαβάζω.',
+  en: 'Hello, this is how I read to you.',
+  es: 'Hola, así te leo.',
+  fr: 'Bonjour, voici comment je vous lis un texte.',
+  it: 'Ciao, ecco come leggo per te.',
+  ja: 'こんにちは。このように読み上げます。',
+  ko: '안녕하세요. 이렇게 읽어 드립니다.',
+  nl: 'Hallo, zo lees ik voor.',
+  pl: 'Cześć, tak czytam na głos.',
+  pt: 'Olá, é assim que eu leio para você.',
+  vi: 'Xin chào, tôi đọc cho bạn nghe như thế này.',
+  zh: '你好，我就是这样朗读的。',
+};
+
+/** Which voice reads, how fast, and what it sounds like. */
+function readingAloud(ctx) {
+  const box = h('div', waiting('Looking for voices'));
+  let playing = null;
+  ctx.on('aloud', () => { playing = null; });
+  const nameOf = (language) => new Intl.DisplayNames(['en'], { type: 'language' }).of(language);
+  readyVoices().then((voices) => {
+    if (!ctx.alive()) return;
+    if (!voices.length) {
+      clear(box).append(notice('warn', 'volume-2', 'This computer has no voice of its own. Add one in the settings of the system, under language or speech.'));
+      return;
+    }
+    const languages = [...new Set(voices.map(languageOf))].filter((l) => SAMPLES[l]).sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+    const home = (navigator.language || 'en').split('-')[0];
+    let language = languages.includes(home) ? home : languages.includes('en') ? 'en' : languages[0];
+    if (!language) {
+      clear(box);
+      return;
+    }
+    const options = () => systemVoices().filter((v) => languageOf(v) === language).map((v) => ({ value: v.voiceURI, label: v.name, detail: v.lang }));
+    const current = () => (voiceFor(language) || {}).voiceURI;
+    const who = select({ label: 'Voice', value: current(), options: options(), width: 320, onchange: (uri) => { chooseVoice(language, uri); listen(); } });
+    const which = select({ label: 'Language', value: language, options: languages.map((l) => ({ value: l, label: nameOf(l) })), onchange: (l) => { language = l; who.set(current(), options()); } });
+    const listen = () => {
+      hush();
+      playing = speak({ say: SAMPLES[language], voice: voiceFor(language), speed: prefs().aloudSpeed || 1, started() {}, done() { playing = null; } });
+    };
+    const sample = h('button.btn', { type: 'button', onclick: () => (playing ? (hush(), (playing = null)) : listen()) }, icon('volume-2', 14), 'Listen');
+    clear(box).append(
+      row({ id: 'aloud', label: 'Voice', detail: 'One for each language. The language of a text is found by itself.', control: h('div.set-group', which, who, sample) }),
+      row({ label: 'Speed', control: select({ label: 'Speed', value: prefs().aloudSpeed || 1, options: SPEEDS.map((s) => ({ value: s, label: `${s}×` })), onchange: setSpeed }) })
+    );
+  });
+  return section('Reading aloud', h('p.set-detail', 'The speaker under a reply reads it to you, and so does the one beside text you have marked. The voices are those of this computer, and no text leaves it. Space or Esc stops.'), box);
+}
+
+const HANDS = [
+  { value: 'free', label: 'All the time', detail: 'You speak, and it answers when you are done' },
+  { value: 'key', label: 'While I hold Space', detail: 'Or the button with the microphone' },
+];
+
+function voiceMode() {
+  const hands = select({ label: 'It listens', value: prefs().talkHands, options: HANDS, width: 300, onchange: (value) => setPref('talkHands', value) });
+  return section('Voice mode', h('p.set-detail', 'A conversation: you speak, Meccha works and answers aloud. The microphone is open only while voice mode is on.'),
+    row({ id: 'talk', label: 'It listens', detail: 'Counts from the next time you begin.', control: hands }));
+}
+
 export default {
   id: 'voice',
   title: 'Voice',
@@ -22,6 +89,8 @@ export default {
     { id: 'speech', label: 'Speech model', words: 'voice dictation download recognition' },
     { id: 'microphone', label: 'Microphone', words: 'voice input headset sound device' },
     { id: 'language', label: 'Spoken language', words: 'voice speech english detect' },
+    { id: 'talk', label: 'Voice mode', words: 'talk conversation hands free hold key push to talk' },
+    { id: 'aloud', label: 'Reading aloud', words: 'text to speech voice speaker listen speed fast slow' },
   ],
   build(ctx) {
     const ready = h('div.speech-state', { dataset: { setting: 'speech' } }, waiting('Checking voice'));
@@ -143,12 +212,14 @@ export default {
     if (downloading()) drawProgress();
     else check();
 
-    const dictate = getAction('composer.voice');
+    const keys = [['Start and stop speaking', 'composer.voice'], ['Voice mode', 'talk.start'], ['Read aloud what is marked, or the last reply', 'aloud.read']].map(([label, id]) => [label, (getAction(id) || {}).keys]).filter(([, k]) => k);
     return [
       h('p.set-lead', 'Say a message instead of typing it. Your words land in the message box, and nothing is sent until you send it.'),
       section('Speech', ready, row({ id: 'microphone', label: 'Microphone', control: h('div.set-group', again, microphone) }), muted, problem,
         row({ id: 'language', label: 'Spoken language', detail: 'Meccha hears by itself which language you speak. Choose one when it gets that wrong.', control: language }), said),
-      dictate && dictate.keys ? section('Shortcut', row({ label: 'Start and stop speaking', control: keysEl(dictate.keys) })) : null,
+      voiceMode(),
+      readingAloud(ctx),
+      keys.length ? section('Shortcuts', keys.map(([label, k]) => row({ label, control: keysEl(k) }))) : null,
     ];
   },
 };

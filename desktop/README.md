@@ -8,7 +8,7 @@ The app is a window around the real `meccha` program, not a second product. It u
 
 - **Chat.** Replies as prose, tables and highlighted code, written live. Work shows as one quiet line that opens into its steps: commands with their output, changes as diffs, searches with their hits. Several chats can work at the same time, in the same folder or in others.
 - **Commands.** Everything the program can do is in the chat: `/` lists the commands and skills, `!` runs one for the shell, `#` notes a lesson. Their answers stand in the chat.
-- **Activity** (Ctrl+J). The plan, the changed files with their diffs, the commands, the helpers and the sources of the chat on screen.
+- **Activity** (Ctrl+J). The plan, the changed files with their diffs, the commands and the sources of the chat on screen, and who works for it: every helper with what it does right now, and every background command. A click opens a helper's whole session, live, with its thoughts and steps, to follow, talk to or stop; or all a command printed, to search and copy.
 - **Search** (Ctrl+K) over chats and commands, and find in the open chat (Ctrl+F).
 - **Settings** (Ctrl+,). Look, model connection, permissions, voice, skills, helpers and connectors, shortcuts, updates. The first start asks for a model and a folder and tests the connection before it saves it.
 - **The message box.** `@` names a file, `/` picks a command or a skill, files and pictures can be attached, dropped or pasted. A message written while Meccha works goes into the work at its next step, or waits for its end if you say so.
@@ -20,6 +20,8 @@ On macOS the shortcuts use Cmd. Ctrl+/ lists them all.
 The button in the message box says what Meccha may do without asking: **Ask first**, **Accept edits**, **Sandbox**, **Plan only**, **Refuse, don't ask** and **Full access**. Each chat has its own choice, and it can change while Meccha works.
 
 Meccha asks in the chat before an action that needs a yes, with the whole command or change, and waits for your answer: once, always for exactly this, or no. When the window is not in front, a notification says that it waits. There is no sandbox on Windows; that choice then works like Accept edits.
+
+**Full autonomy**, in the same menu and under Settings > Computer, lets Meccha work from start to finish and ask nothing: it changes files and runs commands, uses programs and the browser, and also sends, buys, shares and deletes there. It is on for one chat or for every chat, the top of the window and the message box show it, and one click there turns it off. Then the mode chosen before is back. A question that is open when you turn it on is settled with it, and Meccha says beforehand how. Meccha's own settings are not changed in it. At its end a reply lists what was done without asking and what was left for you. Full access covers programs and the browser too.
 
 A folder that is new to Meccha is not trusted yet: its settings, skills, helpers and connectors stay off until you press **Trust folder**.
 

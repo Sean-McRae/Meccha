@@ -278,7 +278,8 @@ dialog:is(.settings, .first-run) > .menu {
 
 .set-section + .set-section,
 .choices + div:not(:empty) + .set-section,
-.choices + div + .set-section {
+.choices + div + .set-section,
+.set-section + div > .set-section {
   margin-top: var(--s8);
 }
 
@@ -297,6 +298,10 @@ dialog:is(.settings, .first-run) > .menu {
 
 .set-text + .set-text {
   margin-top: 6px;
+}
+
+.set-act {
+  margin-top: 10px;
 }
 
 .set-text + .choices {
@@ -951,6 +956,10 @@ dialog:is(.settings, .first-run) > .menu {
   gap: var(--s2) var(--s3);
 }
 
+.state-line + .state-line {
+  margin-top: var(--s3);
+}
+
 .state-line > .grow {
   flex: 1 1 min(180px, calc(100% - 32px));
   min-width: 0;
@@ -1521,4 +1530,23 @@ dialog.reading {
 
 dialog.reading .dialog-body {
   overflow-y: auto;
+}
+
+/* ── Full autonomy ────────────────────────────────────────────────────── */
+
+.autonomy-covers {
+  margin-top: 14px;
+}
+
+.autonomy-covers h4 {
+  font-size: var(--fs-ui);
+  font-weight: 500;
+}
+
+.autonomy-only {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
 }

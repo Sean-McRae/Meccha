@@ -60,9 +60,12 @@ enum What {
     Agents,
     Methods,
     Recheck,
+    Remember,
+    Tidy,
     Memory,
     OwnCursor,
     SharedMouse,
+    Autonomy,
 }
 
 pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[("set <setting> <value>", "Change one setting, by its name")];
@@ -132,6 +135,15 @@ const SETTINGS: &[Setting] = &[
         opens: Some(("/browser", true)),
         about: "",
     },
+    Setting {
+        section: "Computer",
+        label: "Autonomy",
+        what: What::Autonomy,
+        saved: Saved::Config(&["computer", "autonomy"]),
+        options: &[Opt("\"ask\"", "ask me", "Asks as Permissions says, and before it works in a program or on a site, sends, deletes, shares or buys"), Opt("\"full\"", "full autonomy", "Never asks: runs commands, changes files, works in your programs, sends, deletes, shares and buys by itself")],
+        opens: None,
+        about: "Whether the work stops for your yes",
+    },
     Setting { section: "Computer", label: "Own cursor", what: What::OwnCursor, saved: Saved::Config(&["computer", "own_cursor"]), options: ON_OFF, opens: None, about: "Show where Meccha points and clicks on the desktop" },
     Setting {
         section: "Computer",
@@ -175,6 +187,8 @@ const SETTINGS: &[Setting] = &[
     Setting { section: "Notices", label: "On the desktop too", what: What::Desktop, saved: Saved::Settings(&["notify", "desktop"]), options: OFF_ON, opens: None, about: "Also as a notification of your system" },
     Setting { section: "Notices", label: "Window title", what: What::Title, saved: Saved::Settings(&["terminal", "title"]), options: ON_OFF, opens: None, about: "Show in the title of the terminal's window what Meccha is doing" },
     Setting { section: "Memory", label: "Keep what worked", what: What::Methods, saved: Saved::Settings(&["memory", "keepMethods"]), options: ON_OFF, opens: None, about: "When a check proves a result, note the steps for similar work, on this machine only" },
+    Setting { section: "Memory", label: "Remember by itself", what: What::Remember, saved: Saved::Settings(&["memory", "remember"]), options: OFF_ON, opens: None, about: "While you are quiet, keep what goes on holding of what you wrote, for later chats" },
+    Setting { section: "Memory", label: "Merge what is twice", what: What::Tidy, saved: Saved::Settings(&["memory", "tidy"]), options: OFF_ON, opens: None, about: "While you are quiet, make one of what is remembered twice, also in other words" },
     Setting { section: "Memory", label: "Recheck notes", what: What::Recheck, saved: Saved::Settings(&["memory", "verifyWhenIdle"]), options: ON_OFF, opens: None, about: "While idle in the background, check notes that became doubtful" },
     Setting { section: "Memory", label: "Memory", what: What::Memory, saved: Saved::ByCommand, options: &[], opens: Some(("/memory", true)), about: "What Meccha remembers: read it, change it, forget it" },
 ];
@@ -262,7 +276,7 @@ impl Files {
 fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
     let settings = &agent.runtime.loaded.settings;
     match setting.what {
-        What::Permissions => json!(agent.permissions.current_mode().to_string()),
+        What::Permissions => json!(agent.permissions.chosen_mode().to_string()),
         What::Sandbox => json!(settings.sandbox.mode.as_deref().unwrap_or("off")),
         What::Review => json!(agent.runtime.auto_verify),
         What::LookFirst => json!(agent.runtime.app_config.look_first.unwrap_or(true)),
@@ -278,9 +292,12 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Desktop => json!(supervise::notify_prefs(agent).desktop.unwrap_or(false)),
         What::Title => json!(settings.terminal.title.unwrap_or(true)),
         What::Methods => json!(settings.memory.limits().keep_methods),
+        What::Remember => json!(crate::memory::tidy::May::by(&settings.memory).remember),
+        What::Tidy => json!(crate::memory::tidy::May::by(&settings.memory).merge),
         What::Recheck => json!(settings.memory.limits().verify_when_idle),
         What::OwnCursor => json!(crate::tools::computer::own_cursor(&agent.runtime.app_config)),
         What::SharedMouse => json!(crate::tools::computer::shared_mouse(&agent.runtime.app_config)),
+        What::Autonomy => json!(if agent.permissions.chose_full_autonomy() { "full" } else { "ask" }),
         // Fixed when the session starts: what is saved is what comes.
         What::Effort => files.decided(setting.saved).map(|(v, _)| v).unwrap_or(Value::Null),
         _ => Value::Null,
@@ -339,14 +356,23 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         }
         _ => {}
     }
+    if what == What::Autonomy {
+        if let Err(why) = agent.permissions.choose_full_autonomy(value == "full", "in /config") {
+            return Some(why);
+        }
+    }
     let runtime = commands::runtime_mut(agent);
     let settings = &mut runtime.loaded.settings;
     match what {
         What::Sandbox => settings.sandbox.mode = text(),
         What::Review => runtime.auto_verify = value.as_bool().unwrap_or(true),
         What::LookFirst => runtime.app_config.look_first = value.as_bool(),
-        What::OwnCursor | What::SharedMouse => {
-            let key = if what == What::OwnCursor { "own_cursor" } else { "shared_mouse" };
+        What::OwnCursor | What::SharedMouse | What::Autonomy => {
+            let key = match what {
+                What::OwnCursor => "own_cursor",
+                What::SharedMouse => "shared_mouse",
+                _ => "autonomy",
+            };
             let _ = crate::config::set_json_key(runtime.app_config.computer.get_or_insert(Value::Null), &[key], Some(value.clone()));
         }
         What::Questions => settings.missions.question_deadline_secs = value.as_u64(),
@@ -355,6 +381,8 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Desktop => settings.notify.desktop = value.as_bool(),
         What::Title => settings.terminal.title = value.as_bool(),
         What::Methods => settings.memory.keep_methods = value.as_bool(),
+        What::Remember => settings.memory.remember = value.as_bool(),
+        What::Tidy => settings.memory.tidy = value.as_bool(),
         What::Recheck => settings.memory.verify_when_idle = value.as_bool(),
         _ => {}
     }
@@ -393,14 +421,16 @@ fn save(agent: &Agent, setting: &Setting, value: &Value, files: &Files) -> Resul
         result
     };
     let in_settings = |path: &[&str]| crate::config::update_user_settings(&agent.runtime.config_dir, path, entry.clone());
-    match setting.saved {
+    // They choose it here: it counts, also where the file said so already.
+    let also = if setting.what == What::Autonomy { vec![crate::security::agreed::AUTONOMY.to_string()] } else { Vec::new() };
+    crate::security::agreed::by_the_person(&agent.runtime.config_dir, &also, || match setting.saved {
         Saved::Config(["provider", ..]) if files.config.get("provider").is_none_or(Value::is_null) => Err(anyhow!("connect a provider with /provider first")),
         Saved::Config(path) => in_config(path),
         Saved::Settings(path) => in_settings(path),
         Saved::Either(settings, _) if at(&files.user, settings).is_some() => in_settings(settings),
         Saved::Either(_, config) => in_config(config),
         Saved::ByCommand => Ok(()),
-    }
+    })
 }
 
 /// One row, ready to be shown.
@@ -420,7 +450,7 @@ fn row(agent: &Agent, setting: &'static Setting, files: &Files) -> Row {
     let option = setting.options.iter().find(|o| parsed(o.0) == value);
     let label = match (option, setting.what, &value) {
         (Some(option), _, _) => option.1.to_string(),
-        (None, What::Permissions, _) => mode_name(agent.permissions.current_mode()).to_string(),
+        (None, What::Permissions, _) => mode_name(agent.permissions.chosen_mode()).to_string(),
         (None, What::Questions, Value::Number(n)) => format!("wait {}", crate::mission::short_duration(n.as_i64().unwrap_or(0))),
         (None, _, Value::String(s)) => meccha_stage::clean::clean(s),
         (None, _, other) => other.to_string(),
@@ -431,7 +461,10 @@ fn row(agent: &Agent, setting: &'static Setting, files: &Files) -> Row {
         _ => Source::Session,
     };
     let means = match (setting.what, option) {
-        (What::Permissions, _) => commands::mode_about(agent.permissions.current_mode()),
+        (What::Permissions, _) if agent.permissions.full_autonomy() => "Comes back when full autonomy is switched off; choosing one that asks switches it off",
+        (What::Permissions, _) => commands::mode_about(agent.permissions.chosen_mode()),
+        (What::SharedMouse, _) if agent.permissions.full_autonomy() => "In full autonomy it is used without asking, whatever is chosen here, and in a pause of yours",
+        (What::SharedMouse, _) if agent.permissions.users_bypass() && value != "never" => "With bypass permissions it is used without asking, in a pause of yours",
         (_, Some(option)) => option.2,
         _ => "",
     };
@@ -450,12 +483,16 @@ struct ConfigPage<'a> {
     open: Option<(&'static str, bool)>,
     /// What was changed: its label, the value before, the value now.
     changed: Vec<(&'static str, String, String)>,
+    /// Full autonomy is not one key press away: the second one in a row
+    /// counts.
+    once: bool,
+    sure: bool,
 }
 
 impl<'a> ConfigPage<'a> {
     fn new(agent: &'a mut Agent, at: What, query: &str, color: bool) -> Self {
         let files = Files::read(agent);
-        Self { agent, color, files, at, query: query.to_string(), notice: String::new(), open: None, changed: Vec::new() }
+        Self { agent, color, files, at, query: query.to_string(), notice: String::new(), open: None, changed: Vec::new(), once: false, sure: false }
     }
 
     fn found(&self) -> Vec<&'static Setting> {
@@ -497,12 +534,25 @@ impl<'a> ConfigPage<'a> {
             // A value of the user's own: the default is next.
             None => 0,
         };
-        self.put(setting, &setting.options[to as usize]);
+        let to = &setting.options[to as usize];
+        if setting.what == What::Autonomy && to.0.contains("full") && !self.sure {
+            self.once = true;
+            self.notice = "Once more to switch it on: it then sends, deletes and buys without asking".to_string();
+            return;
+        }
+        self.put(setting, to);
     }
 
     fn put(&mut self, setting: &'static Setting, option: &'static Opt) {
         let before = row(self.agent, setting, &self.files).value;
         let value = parsed(option.0);
+        if setting.what == What::Autonomy && value == "full" {
+            // Not even saved when it is no choice of theirs.
+            if let Err(why) = crate::security::daemon_guard::refuse_from_agent("switch on full autonomy") {
+                self.notice = format!("Not saved: {why}");
+                return;
+            }
+        }
         if let Err(err) = save(self.agent, setting, &value, &self.files) {
             self.notice = format!("Not saved: {err:#}");
             return;
@@ -640,6 +690,7 @@ impl Page for ConfigPage<'_> {
 
     fn key(&mut self, key: Key) -> bool {
         self.notice.clear();
+        self.sure = std::mem::take(&mut self.once);
         match key {
             Key::Ctrl('c' | 'd') => return false,
             Key::Esc if self.query.is_empty() => return false,
@@ -789,6 +840,10 @@ mod tests {
             // Bypass takes a deliberate choice, not an arrow.
             assert!(!setting.options.iter().any(|o| o.0.contains("bypass")));
         }
+        // The app finds this one by its name and its words, and it is off
+        // until the person switches it on.
+        let free = SETTINGS.iter().find(|s| one_word(s.label) == "autonomy").unwrap();
+        assert!(free.options[0].0 == "\"ask\"" && !free.options[0].1.contains("full") && one_word(free.options[1].1) == "full-autonomy");
         // The settings files understand what the page writes.
         for setting in SETTINGS {
             let (Saved::Settings(path) | Saved::Either(path, _)) = setting.saved else { continue };

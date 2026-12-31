@@ -32,7 +32,7 @@ fn worker(backend: &Backend) -> Result<Sender<Job>> {
         .name("desk".into())
         .spawn(move || {
             let mut hands = match crate::open(&which) {
-                Ok(d) => Hands::new(d),
+                Ok(d) => watched(Hands::new(d), &which),
                 Err(e) => {
                     let _ = ready.send(Err(e));
                     return;
@@ -78,6 +78,23 @@ fn worker(backend: &Backend) -> Result<Sender<Job>> {
     is_ready.recv().map_err(|_| "the desktop could not be opened".to_string())??;
     open.insert(backend.clone(), tx.clone());
     Ok(tx)
+}
+
+/// With an eye that watches the whole desktop between the calls: on a
+/// connection of its own where a second one costs little.
+fn watched(hands: Hands, which: &Backend) -> Hands {
+    // To measure what the eye costs the hands.
+    if std::env::var_os("MECCHA_DESK_TEST_BLIND").is_some() {
+        return hands;
+    }
+    match which {
+        Backend::Wayland => hands.unwatched("Wayland shows no program what others do, so what happens elsewhere is only seen with screenshot or state"),
+        Backend::Windows if !cfg!(windows) || std::env::var_os("MECCHA_DESK_HELPER").is_some() => hands.watching(None),
+        _ => {
+            let which = which.clone();
+            hands.watching(Some(Box::new(move || crate::open(&which))))
+        }
+    }
 }
 
 /// Do a call; blocks until it is done.
@@ -168,6 +185,10 @@ pub fn let_go(session: &str) {
     let open = OPEN.lock().unwrap_or_else(|p| p.into_inner());
     for tx in open.iter().flatten().map(|(_, tx)| tx) {
         let session = session.to_string();
-        let _ = tx.send(Box::new(move |hands| hands.let_go(&session, "the person stopped you")));
+        let _ = tx.send(Box::new(move |hands| {
+            hands.let_go(&session, "the person stopped you");
+            hands.put_down(&session, "the person stopped you");
+            hands.close_eye(&session);
+        }));
     }
 }

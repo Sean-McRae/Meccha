@@ -290,9 +290,9 @@ async fn investigations_get_one_falsification_round_decided_by_the_checks_meccha
     let falsifier = bodies_for(&seen, "Assigned task: Falsifier 2 of 2");
     assert!(falsifier.iter().any(|b| b.contains("P1: the lexer has a slow loop")));
     assert!(!falsifier.iter().any(|b| b.contains("ADVOCATE-CASE-TWO") || b.contains("ADVOCATE-CASE-ONE")));
-    // The refuted hypothesis is a dead end, kept for later.
-    let dead = crate::memory::registers::dead_ends(&crate::memory::project_root(root));
-    assert!(dead.iter().any(|d| d.tried.contains("H-BETA")), "{dead:?}");
+    // The refuted hypothesis is kept for later, in the brain of the mission.
+    let brain = agent.state.brain.brain().expect("a mission has a brain");
+    assert!(brain.entries.iter().any(|e| e.state == "refuted" && e.text.contains("H-BETA")), "{:?}", brain.entries);
     let org = org_of(&agent);
     assert!(std::fs::read_to_string(org.path().join("refuted.jsonl")).unwrap().contains("H-BETA"));
     let track = crate::org::track::load(root);
@@ -838,4 +838,44 @@ async fn nothing_is_asked_after_the_answer() {
         assert_eq!(agent.run_turn("How many trips are in trips.csv and missing.csv?", &None).await.result, ANSWER);
         assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), steps + 1);
     }
+}
+
+/// The person's whole home is the working folder and other programs write
+/// pages and pictures into it. A program is opened: one command, one answer,
+/// and nothing goes on behind it.
+#[tokio::test]
+async fn opening_a_program_in_a_home_folder_ends_with_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::config::stands_for_home(dir.path());
+    for n in 0..2_000 {
+        let folder = dir.path().join(format!("Documents/d{}", n % 40));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("letter{n}.html")), "<p>private</p>").unwrap();
+    }
+    let answer = "Chrome is open.";
+    let server = MockServer::start(vec![tool("Bash", json!({"command": "echo started; sh -c 'exit 0'"})), text(answer), text("There is more to do."), text("No difference that matters")]).await;
+    let mut agent = steward_with(dir.path(), &server.url, |rt| rt.auto_verify = true);
+    let (stop, folder) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), dir.path().to_path_buf());
+    let done = stop.clone();
+    let others = std::thread::spawn(move || {
+        let mut n = 0;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            for place in ["report.html", "Documents/page.html", "Documents/d1/photo.png"] {
+                let _ = std::fs::write(folder.join(place), format!("{n}"));
+            }
+            n += 1;
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    });
+    let began = std::time::Instant::now();
+    let result = agent.run_turn("can you open chrome?", &None).await;
+    let took = began.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    others.join().unwrap();
+    println!("opening a program in a home folder: the whole turn took {took:?}");
+    assert_eq!(result.result, answer);
+    assert_eq!(server.bodies.lock().unwrap().len(), 2, "nothing is asked after the answer");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    let changes: Vec<PathBuf> = agent.tool_context().state.checkpoints.lock().unwrap().iter().filter(|c| !c.aside).map(|c| c.path.clone()).collect();
+    assert!(changes.is_empty(), "what other programs changed is not the command's: {changes:?}");
 }

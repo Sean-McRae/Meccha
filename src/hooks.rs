@@ -441,8 +441,8 @@ mod tests {
         let action = HookAction {
             // No shell in between: the words arrive as they are.
             command: Some("python3".into()),
-            args: Some(vec!["-c".into(), "import os,sys; sys.stderr.write(sys.argv[1] + os.environ['CLAUDE_PLUGIN_ROOT']); sys.exit(2)".into(), "$HOME at ".into()]),
-            env: HashMap::from([("CLAUDE_PLUGIN_ROOT".into(), "/p".into())]),
+            args: Some(vec!["-c".into(), "import os,sys; sys.stderr.write(sys.argv[1] + os.environ['MECCHA_PLUGIN_ROOT']); sys.exit(2)".into(), "$HOME at ".into()]),
+            env: HashMap::from([("MECCHA_PLUGIN_ROOT".into(), "/p".into())]),
             only: Some("Bash(git *)".into()),
             ..Default::default()
         };

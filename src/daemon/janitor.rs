@@ -2,10 +2,14 @@
 //! recorded: worktrees in `worktrees.jsonl`, processes in job records (by PID
 //! and start time, so a reused PID is never signalled), and its own logs.
 //! It also warns when the disk holding the state is getting full.
+//!
+//! What only the person may decide is in [`copies`].
 
 use super::mission::{MissionRecord, Status};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+pub mod copies;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WorktreeEntry {

@@ -101,6 +101,12 @@ impl Teller {
             Some(Event::Notice(notice)) => {
                 (json!({ "type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone()) }), None)
             }
+            Some(Event::SoFar(text)) => (json!({ "type": "halt", "text": text }), None),
+            Some(Event::Deaf(why)) => (json!({ "type": "deaf", "deaf": why.is_some() }), None),
+            Some(Event::Said(transcript, _)) => {
+                self.live = LiveText::default();
+                (json!({ "type": "said", "text": transcript.text }), None)
+            }
             Some(Event::Final(transcript)) => {
                 let text = transcript.text.trim();
                 let doubts = crate::dictate::doubts(text, &transcript.words);
@@ -274,6 +280,9 @@ async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
         language: args.language.clone().or(settings.language),
         vocabulary: Vec::new(),
         stop_after_silence: silence,
+        goes_on: None,
+        played: None,
+        own: None,
     });
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;
@@ -313,7 +322,43 @@ async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
     }
 }
 
+/// `{"type":"read","id":…,"blocks":[…],"language":"de","chosen":true}`: a text
+/// as it is shown. Answered by its sentences, each with the words a voice says
+/// for it and the part of the block that is marked meanwhile.
+fn sentences(line: &str) -> Value {
+    #[derive(serde::Deserialize)]
+    struct Read {
+        #[serde(default)]
+        id: Value,
+        blocks: Vec<crate::voice::aloud::Block>,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        chosen: bool,
+    }
+    match serde_json::from_str::<Read>(line) {
+        Ok(Read { id, blocks, language, chosen }) => {
+            json!({ "type": "sentences", "id": id, "sentences": crate::voice::aloud::sentences(&blocks, language.as_deref(), chosen) })
+        }
+        Err(error) => json!({ "type": "error", "message": format!("This is no text to read aloud ({error})"), "fix": "" }),
+    }
+}
+
+/// Answers until stdin closes: whoever reads much aloud starts this once.
+async fn aloud() -> i32 {
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if !line.trim().is_empty() {
+            emit(sentences(&line));
+        }
+    }
+    0
+}
+
 pub async fn run(args: VoiceArgs) -> anyhow::Result<i32> {
+    if args.aloud {
+        return Ok(aloud().await);
+    }
     crate::dictate::reload_settings();
     let engine = crate::dictate::engine();
     if args.status {
@@ -326,4 +371,20 @@ pub async fn run(args: VoiceArgs) -> anyhow::Result<i32> {
         return Ok(download(&engine, &args).await);
     }
     Ok(dictate(&engine, &args).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_as_the_app_shows_it_comes_back_as_sentences() {
+        let line = r#"{"type":"read","id":"r1","blocks":[{"kind":"heading","runs":[{"text":"Done"}]},{"kind":"text","runs":[{"text":"See "},{"text":"src/app.rs","code":true},{"text":" first. It is not long, and it has what you need."}]},{"kind":"code","code":"rs","runs":[{"text":"fn a() {}\nfn b() {}\n"}]},{"kind":"row","row":{"heads":["Name","Time"],"at":0,"of":1},"runs":[{"text":"Lamp"},{"text":"5","cell":1}]}]}"#;
+        let answer = sentences(line);
+        assert_eq!((&answer["type"], &answer["id"]), (&json!("sentences"), &json!("r1")));
+        let said: Vec<&str> = answer["sentences"].as_array().unwrap().iter().map(|s| s["say"].as_str().unwrap()).collect();
+        assert_eq!(said, ["Done.", "See app dot R S first.", "It is not long, and it has what you need.", "Rust code on the screen, 2 lines.", "Lamp, Time: 5."]);
+        assert_eq!(answer["sentences"][1], json!({"block": 1, "from": 0, "to": 21, "say": "See app dot R S first.", "language": "en"}));
+        assert_eq!(sentences("{}")["type"], "error");
+    }
 }
