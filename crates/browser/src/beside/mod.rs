@@ -56,6 +56,9 @@ const CLIPBOARD: &str = include_str!("clipboard.js");
 const COPIES: &str = include_str!("copies.js");
 /// How long the extension may take for one answer.
 const ANSWER: Duration = Duration::from_secs(3);
+/// How long it may take to load, once. A busy computer can lose the answer
+/// to one of the steps, and the wait for that would be a minute.
+const LOADS: Duration = Duration::from_secs(15);
 
 /// What pages may do in a place of the browser. With a window the clipboard
 /// and the messages on the screen are the person's: there pages get neither.
@@ -142,14 +145,28 @@ impl Beside {
         Beside { pid, dir: profile.join("meccha-tabs"), worker: Default::default(), opening: Default::default(), stand }
     }
 
-    async fn load(&self, inst: &BrowserInstance) -> Result<String, String> {
+    /// The session to the extension; else why not, and whether this Chrome
+    /// refused it, which it would again.
+    async fn begin(&self, inst: &BrowserInstance) -> Result<String, (String, bool)> {
+        let mut refused = false;
+        let loaded = tokio::time::timeout(LOADS, self.load(inst, &mut refused)).await;
+        match loaded {
+            Ok(done) => done.map_err(|e| (e, refused)),
+            Err(_) => Err((format!("no answer in {LOADS:?}"), false)),
+        }
+    }
+
+    async fn load(&self, inst: &BrowserInstance, refused: &mut bool) -> Result<String, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let files = [("manifest.json", MANIFEST), ("worker.js", WORKER), ("resting.html", RESTING), ("links.js", LINKS), ("clipboard.js", CLIPBOARD), ("copies.js", COPIES)];
         for (name, text) in files {
             std::fs::write(self.dir.join(name), text).map_err(|e| e.to_string())?;
         }
         let cdp = inst.cdp();
-        let loaded = cdp.send("Extensions.loadUnpacked", json!({"path": self.dir.to_string_lossy(), "enableInIncognito": true}), None).await.map_err(|e| e.to_string())?;
+        let loaded = cdp.send("Extensions.loadUnpacked", json!({"path": self.dir.to_string_lossy(), "enableInIncognito": true}), None).await.map_err(|e| {
+            *refused = matches!(e, CdpError::Protocol { .. });
+            e.to_string()
+        })?;
         let at = format!("chrome-extension://{}/", loaded.get("id").and_then(Value::as_str).unwrap_or_default());
         for _ in 0..60 {
             let all = cdp.send("Target.getTargets", json!({"filter": [{"type": "service_worker"}]}), None).await.map_err(|e| e.to_string())?;
@@ -178,11 +195,11 @@ impl Beside {
                     Worker::There(_) => None,
                 };
                 if let Some(failed) = failed {
-                    *worker = match self.load(inst).await {
+                    *worker = match self.begin(inst).await {
                         Ok(session) => Worker::There(session),
-                        Err(e) => {
+                        Err((e, refused)) => {
                             log::warn!("browser: tabs cannot be picked behind other windows: {e}");
-                            Worker::Failed(failed + 1)
+                            Worker::Failed(if refused { TRIES } else { failed + 1 })
                         }
                     };
                 }
