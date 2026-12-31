@@ -61,6 +61,7 @@ function installApp() {
       ...terminal.info(),
       isPackaged: app.isPackaged,
       sandbox: await sandboxWorks(),
+      accessibility: app.accessibilitySupportEnabled,
       userName,
       userData: app.getPath('userData'),
     };
@@ -97,6 +98,8 @@ async function start() {
   cli.syncAtStart();
   const win = createWindow({ prefs: readPrefs(), running: chat.working, onGone: stopChildren });
   powerMonitor.on('resume', () => send('app:wake'));
+  // A screen reader was started or closed.
+  app.on('accessibility-support-changed', (_event, enabled) => send('app:accessibility', enabled));
   if (playtest) win.webContents.once('did-finish-load', () => playtest.run(win));
 }
 

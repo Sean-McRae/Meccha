@@ -127,13 +127,17 @@ module.exports = [
     await shot('not-saved');
   } }),
   settings('model-other', 'model', { async act({ js, shot, wait, click }) {
-    await js(press('Another serverAny address'));
-    await wait(150);
     await shot();
     await click('.preset[data-preset="lmstudio"]');
     await wait(150);
     await shot('known');
-    await js(`window.__meccha.runAction('settings.open', 'model'); 1`);
+    await click('.preset:not([data-preset])');
+    await wait(150);
+    if (!(await js(`document.activeElement.id.endsWith('-address')`))) throw new Error('Another server goes to the address');
+    await shot('back');
+    await js(`document.querySelector('[id$="-model"]').focus(); document.querySelector('.provider-form').requestSubmit(); 1`);
+    await wait(60);
+    if (!(await js(`document.activeElement.id.endsWith('-model') && document.activeElement.readOnly`))) throw new Error('The test took the focus away');
   } }),
   settings('model-override', 'model', { fields: { model: 'etude-code-32b', effort: 'high' }, async act({ js, shot, click, wait }) { await shot(); await js(bottom); await click('.set-select'); await wait(250); await shot('effort'); } }),
   settings('model-unreadable', 'model', { answers: { providerGet: { ok: false, error: 'config.json is not valid JSON: expected a comma at line 7.' } } }),

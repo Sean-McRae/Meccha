@@ -103,6 +103,7 @@ contextBridge.exposeInMainWorld('meccha', {
   onNotifyClick: on('app:notifyClick'),
   setBusy: answer('setBusy', true),
   onWake: on('app:wake'),
+  onAccessibility: on('app:accessibility'),
 
   pickFolder: answer('pickFolder', 'C:\\code\\harbor'),
   pickFiles: answer('pickFiles', ['C:\\code\\atlas\\docs\\import-format.md', 'C:\\Users\\Robin\\Pictures\\error.png']),

@@ -44,7 +44,10 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
   const view = () => ({ phase, dirty: started && dirty(), saved, started });
   const setPhase = (next) => {
     phase = next;
-    fields.disabled = phase === 'working';
+    // Not `disabled`: that would throw the keyboard's place away.
+    const busy = phase === 'working';
+    fields.setAttribute('aria-disabled', String(busy));
+    for (const control of fields.querySelectorAll('input')) control.readOnly = busy;
     onview(view());
   };
 
@@ -166,6 +169,16 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
   const replaces = h('div.form-help.replaces');
   const report = h('div.form-report', { 'aria-live': 'polite' });
   const fields = h('fieldset.form-fields', presets, first ? other : null, rest);
+  // While it is tried, nothing in the form changes; moving through it and copying go on.
+  const hold = (ev) => {
+    if (phase !== 'working') return;
+    const typing = ev.target instanceof HTMLInputElement;
+    if (ev.type === 'click' ? typing : ['Tab', 'Escape'].includes(ev.key) || ev.ctrlKey || ev.metaKey || (typing && ev.key !== 'ArrowDown')) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  };
+  fields.addEventListener('click', hold, true);
+  fields.addEventListener('keydown', hold, true);
   // Enter in a field submits, and the CSP forbids a real submission anyway.
   const el = h('form.provider-form', { novalidate: true, autocomplete: 'off', onsubmit: (ev) => { ev.preventDefault(); submit(); } }, fields, replaces, report, h('button.sr-only', { type: 'submit', tabindex: '-1', 'aria-hidden': 'true' }));
 
