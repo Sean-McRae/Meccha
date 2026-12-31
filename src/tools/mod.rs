@@ -1244,11 +1244,16 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     // real values in tools that act, and secrets in the output replaced by
     // stand-ins before anyone sees it.
     let run = crate::security::before_tool(ctx, name, &value);
+    let writing = crate::abilities::before(ctx, name, &run);
     crate::input::hold_if_exiting().await;
     let mut outcome = dispatch_tool(ctx, name, &run).await;
     crate::input::hold_if_exiting().await;
     if name == "Bash" {
         crate::security::rewind::after_bash(ctx);
+        outcome.output.extend(crate::abilities::strangers(ctx));
+    }
+    if let Some(writing) = writing.filter(|_| !outcome.is_error) {
+        outcome.output.push_str(&writing.done(ctx));
     }
     crate::security::after_tool(&mut outcome);
     if !unknown.is_empty() {
@@ -1258,6 +1263,9 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     // (worked out before the call is recorded, so recall never cites it).
     let attached = crate::memory::jit::attachments(ctx, name, &value, &outcome);
     crate::memory::observe_tool(ctx, name, &value, &outcome);
+    if ctx.state.memory.take_mended() {
+        outcome.output.extend(crate::abilities::mended(&ctx.runtime));
+    }
     if let Some(text) = attached {
         outcome.output.push_str(&text);
     }
@@ -1376,7 +1384,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         other if crate::mcp::McpManager::is_mcp_tool(other) => {
             match ctx.runtime.mcp.call_tool(other, &value, &ctx.session_dir.join("tool-output")).await {
                 Ok(outcome) => outcome,
-                Err(err) => ToolOutcome::err(format!("MCP tool error: {err:#}")),
+                Err(err) => ToolOutcome::err(format!("{err:#}")),
             }
         }
         other => ToolOutcome::err(unknown_tool(ctx, other).unwrap_or_else(|| format!("Tool '{other}' cannot run here."))),
@@ -1389,6 +1397,9 @@ pub fn unknown_tool(ctx: &ToolContext, name: &str) -> Option<String> {
     let known = builtin_tools().iter().any(|def| def.name == name)
         || registry::find(name).is_some()
         || (crate::mcp::McpManager::is_mcp_tool(name) && ctx.runtime.mcp.has_tool(name));
+    if !known && crate::mcp::McpManager::is_mcp_tool(name) {
+        return Some(ctx.runtime.mcp.why_not(name));
+    }
     (!known).then(|| {
         format!(
             "Unknown tool '{name}'. Call one of the tools in your tool list by its exact name; MCP tools that are not loaded yet can be found with ToolSearch."
@@ -1477,12 +1488,17 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         .max(1) as usize;
     if query.is_empty() {
         if let Some(tool) = input.get("tool").and_then(Value::as_str) {
+            if crate::mcp::McpManager::is_mcp_tool(tool) && !ctx.runtime.mcp.has_tool(tool) {
+                return ToolOutcome::err(ctx.runtime.mcp.why_not(tool));
+            }
             return ToolOutcome::err(format!("'{tool}' is not a tool you can use. Search with 'query' to see what there is."));
         }
         return ToolOutcome::err("ToolSearch requires a non-empty 'query' (or 'tool' and 'input' to call a loaded tool).");
     }
     let mut found = registry::search(registry::catalog(ctx), &query, usize::MAX);
-    let further: Vec<String> = found.split_off(found.len().min(max_results)).into_iter().map(|def| def.name).collect();
+    let by_name = |def: &ToolDef| query.strip_prefix("select:").is_some_and(|names| names.split(',').any(|n| n.trim().eq_ignore_ascii_case(&def.name)));
+    let room = if found.iter().all(by_name) { found.len() } else { max_results };
+    let further: Vec<String> = found.split_off(found.len().min(room)).into_iter().map(|def| def.name).collect();
     if found.is_empty() {
         let (of_servers, own): (Vec<String>, Vec<String>) = registry::catalog(ctx).into_iter().map(|def| def.name).partition(|name| name.starts_with("mcp__"));
         let servers = if of_servers.is_empty() { String::new() } else { format!(", and {} of MCP servers", of_servers.len()) };
@@ -1500,7 +1516,7 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             serde_json::to_string_pretty(&def.input_schema).unwrap_or_default()
         ));
     }
-    if !further.is_empty() && !query.starts_with("select:") {
+    if !further.is_empty() {
         out.push_str(&format!("Matched as well, less closely, and not loaded: {}", further.join(", ")));
     }
     ToolOutcome::ok(format!(
@@ -1964,18 +1980,16 @@ async fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let name = name.trim().trim_start_matches('/');
     let args = input.get("args").and_then(|v| v.as_str()).unwrap_or("");
-    let loaded = &ctx.runtime.loaded;
+    let now = ctx.runtime.now();
     let hit = crate::skill_names::find(&ctx.runtime, name);
     if !matches!(&hit, Hit::Skill(s) if s.name == name) {
         // A plugin's own name shows what it brings; its commands open as skills do.
-        if let Some(command) = loaded.commands.get(name).filter(|c| c.plugin.is_some()) {
+        if let Some(command) = now.commands.get(name).filter(|c| c.plugin.is_some()) {
             return ToolOutcome::ok(crate::skill_text::command(ctx, command, args).await);
         }
-        let contents = loaded.plugins.iter().find(|p| p.name == name && p.pack.root.is_dir()).and_then(|_| crate::context::plugin_contents(loaded, name));
-        if let Some(mut text) = contents.or_else(|| crate::skill_names::contents(&ctx.runtime, name)) {
-            if let Some(pack) = crate::skill_names::packs(&ctx.runtime).iter().rev().find(|p| p.name == name) {
-                text.extend(crate::plugins::lacks(&ctx.config_dir, pack).await.into_iter().map(|l| format!("\n{l}")));
-            }
+        if let Some(plugin) = now.plugins.iter().rev().find(|p| p.name == name && p.pack.root.is_dir()) {
+            let mut text = crate::context::plugin_contents(&now, plugin);
+            text.extend(crate::plugins::lacks(&ctx.config_dir, &plugin.pack).await.into_iter().map(|l| format!("\n{l}")));
             return ToolOutcome::ok(text);
         }
     }
@@ -1985,6 +1999,10 @@ async fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Hit::None => return ToolOutcome::err(crate::skill_names::unknown(&ctx.runtime, name)),
     };
     let mut out = crate::skill_text::skill(ctx, &skill, args).await;
+    if let Some(caution) = crate::skill_record::caution(ctx, &skill) {
+        out.insert_str(0, &caution);
+    }
+    crate::abilities::opened(&ctx.runtime, &skill);
     // The skill a plugin is named after stands for all of it.
     let others: Vec<String> = crate::skill_names::of(&ctx.runtime, &skill.name).into_iter().map(|s| s.name).filter(|n| *n != skill.name).collect();
     if !others.is_empty() {
@@ -2226,7 +2244,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "TodoWrite",
-            "Replace the session todo list. Use for planning and progress tracking; keep exactly one item in_progress when working. Each item has content, status (pending|in_progress|completed), and activeForm.",
+            "Replace the session todo list. Keep exactly one item in_progress when working. Meccha looks up each item's search before the step begins.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2237,9 +2255,10 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "properties": {
                                 "content": {"type": "string"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
-                                "activeForm": {"type": "string"}
+                                "activeForm": {"type": "string"},
+                                "search": {"type": "string", "description": "Search words: how the best do this, what goes wrong; \"\" if it makes nothing"}
                             },
-                            "required": ["content", "status", "activeForm"]
+                            "required": ["content", "status", "activeForm", "search"]
                         }
                     }
                 },
@@ -2649,6 +2668,7 @@ pub(crate) mod tests {
             warnings: vec![],
             gone: vec![],
             restricted: vec![],
+            found: Default::default(),
         };
         let permissions = Arc::new(PermissionEngine::new(
             cwd.to_path_buf(),
@@ -2671,6 +2691,7 @@ pub(crate) mod tests {
             cwd: cwd.to_path_buf(),
             config_dir: cwd.join(".meccha-test"),
             loaded,
+            abilities: Default::default(),
             system_prompt: "test".to_string(),
             permissions: permissions.clone(),
             hooks: Arc::new(HookEngine::default()),

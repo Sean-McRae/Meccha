@@ -710,7 +710,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
                 _ => {}
             },
-            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) | AgentEvent::Reading(_) | AgentEvent::View(_) => {}
+            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) | AgentEvent::Reading(_) | AgentEvent::View(_) | AgentEvent::Looking { .. } => {}
             AgentEvent::Retrying { attempt, max_retries, delay_ms, reason, error, status, discarded_partial } => {
                 match opts.format {
                     // Always shown: otherwise a print run waiting out an
@@ -5115,7 +5115,7 @@ impl InteractiveUi {
             }
             AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
             // Drawn by a program that leads the session, not here.
-            AgentEvent::View(_) => {}
+            AgentEvent::View(_) | AgentEvent::Looking { .. } => {}
             AgentEvent::Reading(far) => {
                 self.last_activity = self.now();
                 self.reading = Some(far);

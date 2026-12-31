@@ -53,6 +53,7 @@ turn used; one that was stopped is no error. And:
 | `{"type":"output","id":"c1","markdown":"…","data":{…},"done":false}` | What a command says, see below. |
 | `{"type":"progress","tool_use_id":"…","tail":["…"]}` | Last lines of a running command, or what a running `LookUp` is at (each search and each page it opens, the newest last); with `id` in place of `tool_use_id` for the person's own `!command`, at most 5 a second. |
 | `{"type":"reading","read":12000,"of":15600}` | The model has said nothing yet to what it was sent. `read` of `of` tokens are read; both null where the server does not tell. Comes once with null as a turn's first request goes out, then as often as the server tells, also between the steps. Over with the first word, thought or call; `read` equal to `of` means that it is read and the model thinks. |
+| `{"type":"looking","id":"look_…","why":"request\|part\|version\|error","what":"…","lines":["…"],"over":false}` | Meccha looks something up by itself, beside the work: what for (`what`), and the last five things it searched for or opened, the newest last. Comes again with the same `id` whenever a line is new; `over` with the last. What a `LookUp` of the agent is at comes as `progress`. |
 | `{"type":"agent","id":"…","parent_id":"…","kind":"start\|activity\|end", …}` | Helpers: type, description, model, what it does now, tokens, summary, duration. |
 | `{"type":"view","source":"computer\|browser","tool_use_id":"…","path":"…","width":0,"height":0,"pointer":[x,y],"click":{"x":0,"y":0},"what":"Click “Save”","app":"Mail","window":7,"wait":null}` | What Meccha sees of the screen or page, as a picture file of the session, with where it acts, in pixels of the picture. An act without a new picture has `path` null. `click` is there when it pressed a button at `pointer`. `app` and `window` are where it works; `window` is only handed back, in `show_window`. `wait` while it waits for the person: `pause`, until they pause, or `window`, until they have left this window. What is not known is null. |
 | `{"type":"dictation","id":"d1","event":{…}}` | What is heard, see below. |
@@ -211,7 +212,7 @@ The microphone closes with `stop`, `cancel` and the end of the session.
 | `memory_inbox` | `/memory inbox` | `proposals` of helpers. None is kept by itself: only when the person says so (`/memory accept ID` or `all`; `/memory leave ID` sets one aside), or the agent, which names each one it takes. `/memory consolidate` begins a turn for that |
 | `skill_proposal` | `/evolve` | `name`, `path` |
 | `rules` | `/rules` | `rules`: number, text |
-| `mcp`, `hooks`, `skills`, `agents` | the command of that name | `servers` with their `tool_names`; `hooks`, and as a `list`: event, matcher, what runs and `from` which file; `skills`; `agents` |
+| `mcp`, `hooks`, `skills`, `agents` | the command of that name | `servers` with their `tool_names`; `hooks`, and as a `list`: event, matcher, what runs and `from` which file; `skills`, with how one that Meccha made stands as `made`, and as `servers` the tool servers it made; `agents` |
 | `plugins` | `/plugins [search …]` | `title`, `plugins`: name, fact, about |
 | `status`, `context`, `usage` | `/status`, `/context`, `/cost` | session, model, server, mode, folder; `used`, `window` and its parts; tokens |
 | `doctor` | `/doctor` | `checks`: name, said, ok; `warnings` |

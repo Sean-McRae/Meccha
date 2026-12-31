@@ -111,6 +111,57 @@ they bring as untrusted data.
   the first subject: what people look at hardest.
 - `lookFirst: false` in the config turns it off.
 
+**The moments after it (`src/first_look/moments.rs`, `unbacked.rs`).** The
+first look depends on the request, once. Work that goes on for hours gets to
+parts nobody thought of then. So five more moments are seen from outside, by
+what the messages show and never by how sure the model feels:
+
+- *A part of the work begins.* Each item of the step list has `search`: the
+  agent's own words for how this step is done best. Where it left them out, a
+  short question goes beside the work, and on a server that does one thing at
+  a time the names in the step are searched if nothing opened spoke of them.
+  The search begins while the part before is still being made, so mostly
+  nobody waits; a part that begins waits 30 s at most. What was found is told
+  as the part begins. Of its sentences up to three (those that speak most of
+  the part, and say what must or must not be) go into the notes with their
+  page, or in a mission into its facts, as quoted text of the web and not as
+  proved. Only sentences that say how a thing has to be: one that tells its
+  reader to do something is left out, and of a page that gives orders to an
+  assistant nothing is kept.
+- *A version written from memory* is held against its registry and what
+  changed since; when it is of the newest line, nothing is said.
+- *An error* is searched beside the work and holds nobody up: its line,
+  without paths, addresses and quoted data. A slip of the agent's own hand (a
+  name not defined, a file not there) is not, the first time. The second time
+  the look goes wider. One whose command went well meanwhile is dropped.
+- *Figures, rules, years and names written from memory* are told to the agent
+  with its next step: look it up or leave it out. In an answer the person has
+  the answer at once and sees what is being checked, and the same reply ends
+  with what came of it. When the person writes meanwhile, the check gives
+  way to them, as long as nothing of it was said, and goes on afterwards.
+  Before something is sent, bought or published the person is asked anyway:
+  the question names what was not checked, in the call itself and in what was
+  typed there before, and holds nothing up. Where nobody is asked, the agent
+  hears it once instead of the call.
+- *The end without what was asked for*: steps open, the last command failed,
+  or the answer says that it cannot be, and nothing was opened. Facts count
+  before words.
+
+A thing made over again without a look, in one turn or when the person comes
+back to it, is said too. All go through the first look's own machinery, with
+the same guard (`Own::also` adds to it and never loosens it), each thing once.
+Where the pages of a search do not hold what was asked, `read_up` goes on by
+itself to where things are made, asked, found out and kept (GitHub, Stack
+Overflow, arXiv, Wikipedia, the Internet Archive).
+
+What is unbacked is found by rules, not by a model: held against 698 recorded
+sessions, 62 of 68 finds were claims about the world and 96 in 100 sessions
+had none. The rules were fitted to those sessions; on unseen ones, before the
+last mending, it was 23 of 71 and 6 of 12. So nothing is searched for on such
+a find alone: the agent judges. `scripts/instinct.mjs` runs seventeen requests
+in ten fields and counts whether it looked, in time, and whether what was
+found shows in the result.
+
 **One thing at a time (`ProviderClient::at_once`).** A service answers many
 calls at once, and a question beside the answer costs the person nothing. On
 one graphics card nothing is beside, everything is in line: with a real model
@@ -221,9 +272,8 @@ the ones that failed and what proved the result. No model is asked. The
 closest one is given once with similar work later, for any model, and is
 settled by the checks of that turn. Local files, secrets replaced.
 
-Beyond that no gate enforces any of this: the harness adds no research triggers,
-detectors or nudges. Every subagent's prompt gets one line of the same
-method (`context::SUBAGENT_RESEARCH_NOTE`), which reaches
+Beyond that and the moments above no gate enforces any of this. Every
+subagent's prompt gets one line of the same method (`context::SUBAGENT_RESEARCH_NOTE`), which reaches
 org workers, brainstorm generators and investigators. The researcher
 subagent runs the loop on one question and returns the answer, the plan step
 it changes, findings as `claim — "quote" — URL`, where prior work left off

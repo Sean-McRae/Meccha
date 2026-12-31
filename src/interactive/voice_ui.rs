@@ -14,8 +14,8 @@ pub(crate) fn refresh_vocabulary(agent: &Agent, files: &[String]) {
     const MESSAGES: usize = 40;
     let mut names: Vec<String> = Vec::new();
     names.extend(git_branch(&agent.runtime.cwd));
-    names.extend(agent.runtime.agents.keys().cloned());
-    names.extend(agent.runtime.loaded.skills.keys().cloned());
+    names.extend(agent.runtime.kinds().into_keys());
+    names.extend(agent.runtime.now().skills.keys().cloned());
     names.extend(all_slash_entries(agent).iter().map(|entry| entry.command_plain().to_string()));
     dictate::vocabulary::refresh(dictate::vocabulary::Sources {
         cwd: agent.runtime.cwd.clone(),

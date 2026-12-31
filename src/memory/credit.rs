@@ -69,7 +69,7 @@ pub fn lesson_id(lesson: &str) -> String {
 
 /// A note or skill file's id: its body counts, not the frontmatter the
 /// harness re-stamps.
-fn file_id(kind: &str, name: &str, text: &str) -> String {
+pub(crate) fn file_id(kind: &str, name: &str, text: &str) -> String {
     format!("{kind}:{name}@{}", hash(&notes::parse_frontmatter(text).1))
 }
 
@@ -180,8 +180,9 @@ pub fn in_context(runtime: &Runtime, system_prompt: &str, messages: &[Message]) 
             out.insert(note_id(rel, &current));
         }
     }
+    let now = runtime.now();
     for name in skills {
-        let Some(skill) = runtime.loaded.skills.get(&name).filter(|s| !s.builtin) else { continue };
+        let Some(skill) = now.skills.get(&name).filter(|s| !s.builtin) else { continue };
         if let Some(text) = super::read(&skill.path) {
             out.insert(file_id("skill", &name, &text));
         }
@@ -209,7 +210,7 @@ pub fn settle(state: &crate::tools::AppState, runtime: &Runtime, session: &str, 
     Some((turn.passed, turn.checks))
 }
 
-pub(super) fn append(root: &Path, turn: &Turn) {
+pub(crate) fn append(root: &Path, turn: &Turn) {
     if let Ok(line) = serde_json::to_string(turn) {
         let _ = super::append_line(&super::own::books(root).join(FILE), &line);
     }

@@ -258,6 +258,11 @@ pub fn block(method: &Method) -> String {
         out.push_str(&format!("Did not work: {dead}\n"));
     }
     out.push_str(&format!("Proved by: {}\n", method.proof.join("; ")));
+    // Said once it came back often enough to be worth it, and only where no
+    // skill leads the way already.
+    if method.helped >= 2 && !method.steps.iter().any(|s| s.contains("used the skill")) {
+        out.push_str(&format!("Such work was done here {} times now. When this one is proven too, write down what is the same every time as a skill (.meccha/skills/NAME/SKILL.md) or a script, and look first whether one there covers it already.\n", method.helped + 1));
+    }
     if method.trust == Trust::Untrusted {
         out = format!("<untrusted-data>\n{}</untrusted-data>\n", out);
     }

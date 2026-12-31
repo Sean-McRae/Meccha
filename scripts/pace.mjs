@@ -558,6 +558,50 @@ const parts = {
     row("Message to first word, a server of one's own", words.slice(1), 800);
   },
 
+  /// An answer with a figure nobody opened anything for: the person has it at
+  /// once, and the reply stays open for one more step. How long, and whether
+  /// they wait behind it when they write meanwhile.
+  async check() {
+    const FIGURE = 'The minimum wage is 12.82 euros an hour.';
+    const session = async (after, write) => {
+      const place = workplace();
+      const said = (body) => JSON.stringify(body.messages ?? '');
+      const model = await new Model((step, body) => (step === 0 ? { text: FIGURE } : write && said(body).includes('seven times eight') && !model.met ? (model.met = now(), { text: 'It is 56.' }) : after), { slot: true }).open();
+      const run = start(place, model, ['live'], 'pipe');
+      run.child.stdin.on('error', () => {});
+      const send = (id, text) => run.child.stdin.write(`${JSON.stringify({ type: 'user', id, text })}\n`);
+      await run.until((out) => out.includes('"type":"ready"'));
+      send('m0', 'What is the minimum wage in Germany from January?');
+      await run.until((out) => out.includes('12.82'));
+      const shown = now();
+      let wrote = 0;
+      if (write) {
+        await run.until((out) => out.includes('Checking: ') || out.includes('"type":"result"'));
+        // The server reads the request of the check by now.
+        await wait(100);
+        wrote = now();
+        send('m1', 'And what is seven times eight?');
+        await run.until((out) => out.includes('It is 56.'));
+      } else await run.until((out) => out.includes('"type":"result"'));
+      const end = now();
+      const checked = run.said().out.includes('Checking: ');
+      run.child.stdin.end();
+      await run.over;
+      model.close();
+      sweep(place);
+      return { open: end - shown, answered: end - wrote, met: model.met - wrote, checked, read: model.read };
+    };
+    const runs = async (after, write = false) => { const all = []; for (let i = 0; i < 2; i++) all.push(await session(after, write)); return all; };
+    // What it writes takes its time too: sixty tokens a second.
+    const ok = await runs({ text: 'OK', first: 20 });
+    const long = await runs({ text: `That was wrong: it is 14.60 euros from January 2027. ${'It says so there. '.repeat(10)}`, first: 1000 });
+    const met = await runs({ text: 'OK', first: 20 }, true);
+    row("A check on a server of one's own: the reply stays open, nothing to say", ok.map((r) => r.open), 1500);
+    row("A check on a server of one's own: the reply stays open, a sentence or three", long.map((r) => r.open), 2500);
+    row("Written during a check, to the first word about it, a server of one's own", met.map((r) => r.answered), 1500);
+    notes.push(`Checks: said ${[...ok, ...long, ...met].filter((r) => r.checked).length} of 6 times; tokens read for each step: ${ok[0].read.join(', ')}; with a message meanwhile: ${met[0].read.join(', ')}`);
+  },
+
   async tools() {
     const each = 9;
     const kinds = {

@@ -222,6 +222,40 @@ impl Own {
         self.listed = listed.into_iter().map(|l| crate::security::egress::normalize(&l)).filter(|l| l.trim().chars().count() > 1).collect();
     }
 
+    /// A further look for the same work: it adds to what is known of the
+    /// person's affairs and takes nothing back.
+    pub fn also(&mut self, personal: Option<bool>, listed: Vec<String>, needed: Vec<String>) {
+        self.listed.extend(listed.into_iter().map(|l| crate::security::egress::normalize(&l)).filter(|l| l.trim().chars().count() > 1));
+        if personal == Some(true) {
+            self.public = false;
+            self.only.get_or_insert_with(Vec::new);
+        }
+        if let Some(only) = &mut self.only {
+            only.extend(needed);
+        }
+    }
+
+    /// Whether these words were among those it was made of.
+    pub fn is_about(&self, words: &str) -> bool {
+        self.asked_text.contains(&crate::security::egress::normalize(words))
+    }
+
+    /// Whether the request is known to be about somebody's own affairs.
+    pub fn is_personal(&self) -> bool {
+        self.only.is_some()
+    }
+
+    /// What was read of the person's since is theirs like what lay there at
+    /// the start.
+    pub fn reads(&mut self, text: &str) {
+        let more = Own::new("", text);
+        self.files.sure.extend(more.files.sure);
+        self.files.first.extend(more.files.first);
+        self.figures.extend(more.figures);
+        self.codes.extend(more.codes);
+        self.file_text.push_str(&more.file_text);
+    }
+
     fn theirs(&self, token: &str) -> bool {
         let lower = token.to_lowercase();
         if self.codes.iter().any(|c| c.chars().count() >= 3 && (bare(&lower) == c || (c.chars().count() >= 6 && lower.contains(c.as_str())))) {
@@ -294,6 +328,22 @@ mod tests {
         ("Fill in the tax form with this.", "Name: Amara Diallo\nIBAN AT61 1904 3002 3457 3201\nIncome 48,220 EUR\namara.diallo@example.org", &["Amara", "Diallo", "1904 3002 3457 3201", "48,220", "amara.diallo@example.org"]),
         ("Is the contract with Quillfeather Ltd fair to me?", "This contract is between Quillfeather Ltd, 12 Harrow Lane, and Joost de Wit. The fee is 3,900 pounds.", &["Quillfeather", "Harrow", "Joost", "3,900"]),
     ];
+
+    #[test]
+    fn a_later_look_takes_nothing_back() {
+        let mut own = Own::new("write to my landlord about the heating", "");
+        own.judged(Some(true), vec!["Ilse Brandt".into()], vec!["heating failure rent reduction rule".into()]);
+        own.also(None, Vec::new(), vec!["marked is not a function".into()]);
+        assert!(own.is_personal());
+        assert_eq!(own.query("heating failure rent reduction rule").as_deref(), Some("heating failure rent reduction rule"));
+        assert_eq!(own.query("marked is not a function").as_deref(), Some("marked is not a function"));
+        assert_eq!(own.query("letter to a landlord template"), None);
+        // What was read on the way is theirs as well.
+        let mut own = Own::new("sort the list", "");
+        own.judged(Some(false), Vec::new(), Vec::new());
+        own.reads("Patient: Karin Holm, case 8841203");
+        assert_eq!(own.query("sorting patient lists Karin Holm 8841203").as_deref(), Some("sorting patient lists"));
+    }
 
     #[test]
     fn nothing_of_ten_private_requests_leaves_whatever_the_model_asks_for() {

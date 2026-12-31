@@ -253,7 +253,8 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         "unmerge" => unmerge(ctx, &s(input, "id")),
         "adopt_skill" => {
             let path = super::skills::adopt(&ctx.cwd, &s(input, "name"), false)?;
-            Ok(format!("Adopted: {} · it loads from the next session", crate::tools::fs_tools::rel_display(&ctx.cwd, &path)))
+            crate::abilities::take_up(&ctx.runtime, &path);
+            Ok(format!("Adopted: {} · it is in use from now on", crate::tools::fs_tools::rel_display(&ctx.cwd, &path)))
         }
         "list" => Ok(list(&root)),
         "propose" => Err(anyhow::anyhow!(

@@ -4,6 +4,18 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Agent
+- **Meccha looks things up by itself while it works, not only at the start.** When long work gets to a new part, it looks first for how those who do exactly this best do it and what goes wrong, and keeps the few things worth knowing with their source. A version written from memory is held against who publishes it, and an error it has not met is searched beside the work.
+- **What it only remembers is checked.** You have the answer at once, see what is being checked, and the same reply ends with "confirmed", what was wrong, or that it could not be checked. What you write meanwhile goes first. Before something is sent or bought, the question to you names what was not checked.
+- **It does not give up without having looked**, and what was not right twice is not tried a third time from memory.
+- **Where a search does not hold the answer, it looks elsewhere by itself**: source code and issues, forums, papers, encyclopedias and archives.
+- **What it is missing it makes, and uses in the same task.** Meccha writes a skill or a tool server, connects it, calls it, and when it fails reads its own error text and mends it. No restart in between. A server starts under the same question as any command, and one that worked is there again the next time you work in that folder.
+- **What it made for itself gets better or goes.** When something fails and then works with a skill open, what was wrong goes into the skill. A change that made it worse is taken back, a skill that work goes better without leaves the list, and one that covers the same as another is not made twice. `/skills` shows all of it with how checks went, to edit, confirm or remove.
+- **What you install or connect while it works is there at once**, also for helpers that are already at work: skills, tool servers, commands and agents of a plugin. Before, a tool server came only with the next session.
+- **It knows everything it has when it begins.** The first look chooses from skills, tool servers and the tools that wait, not only from installed skills, and has them open when the work gets to that part.
+- **A tool server that does not run says why**, in the words of the program, in `/mcp`, `meccha mcp list` and to the agent.
+- **A skill file that comes with a download instructs nobody.** Only what you installed, what lies in a folder you trust from the start, or what Meccha wrote itself is used.
+
 ### Reading aloud
 - **A speaker under every reply reads it to you**, and one appears beside text you mark in a chat. The sentence being read is marked; pause, speed and stop stand above the message box, and Space or Esc makes it silent. File names, addresses and commands are said as a person would say them, and long code or a long table is named and passed over, unless you marked it. The voices are those of your computer, chosen per language in the settings under Voice, and no text leaves it.
 
