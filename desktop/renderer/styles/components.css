@@ -484,6 +484,10 @@ dialog.dialog::backdrop {
   overflow-y: auto;
 }
 
+.dialog-body p + p {
+  margin-top: 8px;
+}
+
 .dialog-foot {
   display: flex;
   justify-content: flex-end;
@@ -496,8 +500,9 @@ dialog.dialog::backdrop {
 #toasts {
   position: fixed;
   z-index: var(--z-toast);
-  right: 18px;
-  bottom: 18px;
+  /* Top right, under the bar: nothing people type in or press lives there. */
+  right: 16px;
+  top: calc(var(--topbar) + 10px);
   display: flex;
   flex-direction: column;
   align-items: flex-end;

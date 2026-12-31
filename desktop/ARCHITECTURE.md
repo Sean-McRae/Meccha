@@ -63,11 +63,14 @@ scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preloa
 
 `state` is saved as `desktop-state.json` (see `defaults()` and
 `DEFAULT_PREFS` in `state.js`). `state.hiddenSessions` holds ids of CLI
-sessions whose chat was deleted here; `prefs.paletteUsed` counts chosen actions. Files written by older versions load.
+sessions whose chat was deleted here; `prefs.paletteUsed` counts chosen actions,
+`state.homeDrafts` keeps what was typed on each folder's home screen, and
+`prefs.fullAccessExplained` that full access was explained once.
+`#home-below` is added by home.js after `#composer`. Files written by older versions load.
 
 ```
 chat    { id, workspace, title, sessionId, model, messages[], queue[], untrusted, pinned, pinnedAt?,
-          unread, draft, fromCli?, createdAt, updatedAt }
+          unread, draft, draftFiles[], fromCli?, createdAt, updatedAt }
 user    { role: 'user', text, attachments: [{ path, name, kind: image|file|folder }], at }
 reply   { role: 'assistant', blocks[], done, error, stopped, status, notes[], model, agents?,
           failure?: { title, detail }, denials?: [{ tool, input, reason, summary, toolUseId }],
