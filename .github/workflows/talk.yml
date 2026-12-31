@@ -53,7 +53,8 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: desktop/package-lock.json
-      - run: npm ci
+      # Electron no longer fetches its program by itself.
+      - run: npm ci && node node_modules/electron/install.js
         working-directory: desktop
       - name: Install Rust
         run: |
@@ -136,7 +137,8 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: desktop/package-lock.json
-      - run: npm ci
+      # Electron no longer fetches its program by itself.
+      - run: npm ci && node node_modules/electron/install.js
         working-directory: desktop
       - name: Install Rust
         run: |
