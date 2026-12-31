@@ -407,11 +407,12 @@ fn tail(text: &str, most: usize) -> String {
 }
 
 /// Whether a file may be made here; asks the person where that is needed.
-fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Result<(), String> {
+/// Gives what they said with their yes.
+async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Result<Option<String>, String> {
     use crate::ui::PermissionChoice;
     let input = json!({"file_path": path.display().to_string(), "content": format!("(the sound of {name}, as it is heard)")});
     match ctx.permissions.check("Write", &input) {
-        Decision::Allow => Ok(()),
+        Decision::Allow => Ok(None),
         Decision::Deny(why) => Err(crate::ui::rule_denial_message(&why)),
         Decision::Ask(why) if !ctx.interactive => Err(crate::ui::unattended_denial_message("Write", &why, "")),
         Decision::Ask(why) => {
@@ -422,16 +423,28 @@ fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Result<(),
             };
             crate::dictate::wait_until_finished();
             tell(true);
-            let choice = ctx.prompter.ask_permission("Write", &input, &why);
+            let helper = (ctx.depth > 0).then(|| {
+                let helpers = ctx.state.subagents.lock().unwrap_or_else(|p| p.into_inner());
+                helpers.iter().find(|a| a.id == ctx.session_id).map(|a| a.agent_type.clone()).unwrap_or_default()
+            });
+            let asker = crate::ui::Asker { call: &ctx.call, helper: helper.as_deref().map(|kind| (kind, ctx.session_id.as_str())) };
+            let choice = ctx.prompter.permission(crate::ui::PermissionAsk { asker, tool: "Write", input: &input, reason: &why, while_there: false }).await;
             tell(false);
             match choice {
-                PermissionChoice::Allow => Ok(()),
+                PermissionChoice::Allow => Ok(None),
                 PermissionChoice::AllowAlways => {
                     ctx.permissions.remember_session("Write", &input);
-                    Ok(())
+                    Ok(None)
+                }
+                PermissionChoice::AllowWithNote { note, always } => {
+                    if always {
+                        ctx.permissions.remember_session("Write", &input);
+                    }
+                    Ok(Some(note))
                 }
                 PermissionChoice::DenyWithFeedback(why) => Err(crate::ui::denial_message("Write", Some(&why))),
-                _ => Err(crate::ui::denial_message("Write", None)),
+                PermissionChoice::Interrupt => Err(crate::ui::interrupted_denial_message("Write")),
+                PermissionChoice::Deny | PermissionChoice::Away => Err(crate::ui::denial_message("Write", None)),
             }
         }
     }
@@ -484,14 +497,14 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
     let stays = input.get("on") == Some(&json!(true));
     let wants_words = input.get("words") != Some(&json!(false)) || matches!(until, Until::Words(_));
     let page = if it.own { page(&session).await } else { String::new() };
-    let mut kept = None;
+    let (mut kept, mut note) = (None, None);
     let ears = if it.going {
         on(&session, Some(&it.name)).map(|(_, l, _)| l).ok_or("The listening has just ended. Make the call again")?
     } else {
         if let Some(path) = input.get("keep").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()) {
             let path = crate::config::resolve_user_path(path, &ctx.cwd);
             let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) { path } else { path.with_extension("wav") };
-            may_keep(ctx, &path, &it.name)?;
+            note = may_keep(ctx, &path, &it.name).await?;
             kept = Some(path);
         }
         let options = Options { words: wants_words, keep: kept.clone(), scratch: scratch(ctx) };
@@ -512,7 +525,10 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
         }
         ears
     };
-    let saved = kept.map(|p| format!("\n\nThe sound is saved to {}.", p.display())).unwrap_or_default();
+    let mut saved = kept.map(|p| format!("\n\nThe sound is saved to {}.", p.display())).unwrap_or_default();
+    if let Some(note) = note {
+        saved += &format!("\n{} {note}", crate::ui::USER_APPROVED_NOTE_PREFIX);
+    }
     // Begun, and nothing to wait for: the next act can make the sound.
     if stays && matches!(until, Until::Time) && number(input, "seconds").is_none() {
         let from = if it.going { "Still listening" } else { "Listening" };
