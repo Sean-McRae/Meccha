@@ -32,7 +32,7 @@ async fn goes_on(a: &Agent, seconds: f64) -> String {
     while number(a, "on").await == 1.0 && number(a, "clock").await < until && from.elapsed() < Duration::from_secs(45) {
         told = a.call("play", json!({"look": 1})).await.output;
     }
-    println!("{}\nthe page: {}", told.lines().filter(|l| ["Seen", "Done", "Speed", "Rounds"].iter().any(|w| l.starts_with(w))).collect::<Vec<_>>().join("\n"), value(a, "did.join(' | ')").await);
+    println!("{}\nthe page: {}", told.lines().filter(|l| ["Seen", "Done", "Speed", "A picture was read", "The last acts", "Rounds"].iter().any(|w| l.starts_with(w))).collect::<Vec<_>>().join("\n"), value(a, "did.join(' | ')").await);
     told
 }
 
@@ -108,7 +108,7 @@ async fn an_order_runs_while_the_agent_thinks_and_ends_with_it() {
     let order = json!({"action": "play", "order": "jump over what comes", "start": "space", "see": {"rock*": "#535353"}, "region": [x + 74, y + 60, 526, 66], "keys": "space", "sudden": true, "seconds": 90,
         "code": format!("const me = {{x: {}, y: {}, w: 30, h: 40}}; const n = first(rock, me); if (due(n)) press('space')", x + 55, y + 107)});
     let told = send(&a, &order).await;
-    assert!(told.contains("runs,") && told.contains("Speed:"), "{told}");
+    assert!(told.contains("runs,") && told.contains("Speed:") && told.contains("after it was drawn, as the browser tells"), "{told}");
     // Nobody asks anything of it; the page is looked at meanwhile.
     waits(&a, 2.2).await;
     let before = value(&a, "n").await;

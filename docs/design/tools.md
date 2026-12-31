@@ -397,10 +397,23 @@ command to run; never ask for secrets in chat.
   pace at which new pictures really come. The first ready call of a page uses it.
 - A thing is where it was when its picture was drawn, not when that was read: a
   picture is on its way for 20 to 90 ms, each for another time. In a page the
-  browser tells when it drew it; elsewhere it is the moment the picture was
-  asked for. A picture that is looked at again tells nothing new until the next
+  browser tells when it drew it, on all systems. A picture that is looked at again tells nothing new until the next
   one is overdue, or a slow page would seem to stand still between two pictures.
   `due` counts on the longest of the last eight waits for a picture.
+- For programs outside the browser the moment a picture was asked for is taken
+  instead. What is new in it came after the look before, so it may be older by
+  the time between the two looks, and by the time the system took to bring the
+  program's drawing to the screen, which nobody measures. The answer to `play`
+  names the first as measured in this order, and for its last acts when each
+  picture was read, decided on, and the act sent. By system:
+  - Windows: a copy of the screen, or of the one window when it is covered. For
+    the whole screen Windows would tell when it last changed, anywhere on it;
+    that is not used yet.
+  - macOS: the call that takes the picture tells no time.
+  - Linux with X11: the same. With Wayland a program of its own takes each
+    picture, which is slower; what it shows may also be newer than the asking,
+    by as long as the taking lasted. That holds for the others too, but there
+    the taking is short.
 - `play` says of each kind how many went without an act because `due` never said
   it was time, with where and how long before, and for how many it came too late.
 - Something went on in the order's place and has stood still for 0.7 s, or all
