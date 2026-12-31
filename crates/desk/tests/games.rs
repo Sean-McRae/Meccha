@@ -42,11 +42,12 @@ impl Played {
     }
 }
 
-/// Where the red thing is in a picture.
+/// Where the red thing is in a picture. The button that closes a window on
+/// macOS is a paler red, and no target.
 fn red(p: &Picture) -> Option<(i32, i32)> {
     let (mut n, mut sx, mut sy) = (0i64, 0i64, 0i64);
     for (i, c) in p.rgb.chunks_exact(3).enumerate() {
-        if c[0] > 200 && c[1] < 110 && c[2] < 110 {
+        if c[0] > 200 && c[1] < 80 && c[2] < 80 {
             (n, sx, sy) = (n + 1, sx + (i as i64 % p.w as i64), sy + (i as i64 / p.w as i64));
         }
     }
