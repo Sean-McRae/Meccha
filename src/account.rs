@@ -88,7 +88,19 @@ pub fn acts_of(tool: &str, placed: &Value) -> Vec<Did> {
             ADMITS => "shared",
             other => other,
         };
-        out.push(Did { kind: kind.into(), what: line(&pressed), place: line(&place), to: String::new() });
+        // Each step of a list that does it, by its own control and row.
+        let word = |of: &str, key: &str| put.and_then(|p| p.get(of)?.get(key)?.as_str()).unwrap_or("");
+        let steps: Vec<String> = put
+            .and_then(|p| p.get("steps")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|s| s["acts"].as_array().is_some_and(|all| all.iter().any(|a| a.as_str() == Some(effect.as_str()))))
+            .filter_map(|s| s["key"].as_str())
+            .map(|key| if word("of", key).is_empty() { word("names", key).to_string() } else { format!("{} ({})", word("names", key), word("of", key)) })
+            .collect();
+        for what in if steps.is_empty() { vec![pressed.clone()] } else { steps } {
+            out.push(Did { kind: kind.into(), what: line(&what), place: line(&place), to: String::new() });
+        }
     }
     out
 }
@@ -222,6 +234,8 @@ mod tests {
         assert_eq!(acts_of("Computer", &mail), [Did { kind: "sent".into(), what: "See you at eight".into(), place: "Mail".into(), to: "Anna".into() }]);
         let shop = json!({"action": "click", "index": 3, "@page": {"sites": ["shop.example"], "acts": [SPENDS], "names": {"index": "Place order"}}});
         assert_eq!(acts_of("Browser", &shop), [Did { kind: "bought".into(), what: "Place order".into(), place: "shop.example".into(), to: String::new() }]);
+        let list = json!({"action": "batch", "steps": ["click 12", "click 4"], "program": "Mail", "@desk": {"acts": [DELETES], "names": {"12": "Next", "4": "Delete"}, "of": {"4": "Request 39"}, "steps": [{"at": 2, "key": "4", "acts": [DELETES]}]}});
+        assert_eq!(acts_of("Computer", &list), [Did { kind: "deleted".into(), what: "Delete (Request 39)".into(), place: "Mail".into(), to: String::new() }]);
         assert!(acts_of("Browser", &json!({"action": "click", "index": 3, "@page": {"sites": ["shop.example"]}})).is_empty());
         assert!(acts_of("Bash", &json!({"command": "git push"})).is_empty());
     }
