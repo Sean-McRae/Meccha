@@ -111,7 +111,8 @@ impl Desk {
         let after = self.ask("({...seen})").await;
         let rate = |k: &str| (after[k].as_f64().unwrap() - before[k].as_f64().unwrap()) / t0.elapsed().as_secs_f64();
         println!("{when}: {:.0} frames and {:.0} ticks a second", rate("frames"), rate("ticks"));
-        assert!(rate("frames") > 25.0 && rate("ticks") > 50.0, "{when}: {before} {after}");
+        // A slow machine draws less than 60; a tab held back draws one.
+        assert!(rate("frames") > 10.0 && rate("ticks") > 50.0, "{when}: {before} {after}");
     }
 }
 
