@@ -79,17 +79,28 @@ pub struct Chosen {
     who: String,
 }
 
-impl Mouth for Chosen {
-    fn say(&mut self, text: &str, language: &str, emit: Emit) -> Result<(), VoiceError> {
-        // Read each time: another choice counts from the next sentence on.
+impl Chosen {
+    /// This voice at this speed, whatever is set.
+    pub fn of(voice: &str, speed: f32) -> Chosen {
+        Chosen { voice: Some(voice.into()), speed: Some(speed), ..Chosen::default() }
+    }
+
+    /// Read each time: another choice counts from the next sentence on.
+    fn settings(&self) -> Settings {
         let mut settings = Settings::load().unwrap_or_default();
         settings.speaks_as = self.voice.clone().or(settings.speaks_as);
         settings.speed = self.speed.or(settings.speed);
-        say_as(&settings, &mut self.system, &mut self.who, text, language, emit)
+        settings
+    }
+}
+
+impl Mouth for Chosen {
+    fn say(&mut self, text: &str, language: &str, emit: Emit) -> Result<(), VoiceError> {
+        say_as(&self.settings(), &mut self.system, &mut self.who, text, language, emit)
     }
 
     fn warm_up(&mut self) {
-        let settings = Settings::load().unwrap_or_default();
+        let settings = self.settings();
         let theirs = settings.language.as_deref();
         let natural = speaker(&settings).filter(|_| theirs.is_none_or(|l| l == natural::LANGUAGE) && natural::installed());
         if let Some(speaker) = natural {

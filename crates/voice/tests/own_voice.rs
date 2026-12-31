@@ -119,7 +119,7 @@ fn listen(voice: &Voice, folder: &Path) -> ((usize, usize), f64) {
     std::fs::create_dir_all(folder).unwrap();
     let mut ears = voice.scribe(Some("en".into())).unwrap_or_else(|why| panic!("{why:?}"));
     let began = Instant::now();
-    let mut own = Chosen { voice: Some(natural::DEFAULT.into()), speed: Some(1.0), ..Chosen::default() };
+    let mut own = Chosen::of(natural::DEFAULT, 1.0);
     own.warm_up();
     println!("ready after {} ms", began.elapsed().as_millis());
     let mut all = Vec::new();
@@ -158,7 +158,7 @@ fn listen(voice: &Voice, folder: &Path) -> ((usize, usize), f64) {
     cut.extend(vec![0.0; 24_000]);
     cut.extend(say(&mut own, "As I was saying, the second one counts the visitors twice.").sound);
     std::fs::write(folder.join("Everly-cut.wav"), as_wave(24_000, &cut)).unwrap();
-    let mut fast = Chosen { voice: Some(natural::DEFAULT.into()), speed: Some(1.4), ..Chosen::default() };
+    let mut fast = Chosen::of(natural::DEFAULT, 1.4);
     let said = say(&mut fast, TEXTS[2].1);
     std::fs::write(folder.join("Everly-faster.wav"), as_wave(said.rate, &said.sound)).unwrap();
     let heard = hear(&mut ears, said.rate, &said.sound);
