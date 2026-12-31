@@ -752,6 +752,9 @@ impl LlmResponse {
 
 #[derive(Clone, Debug)]
 pub enum Delta {
+    /// How much of the request the server has read, of how much, in tokens:
+    /// a sign of life before the first word, and no part of the reply.
+    Reading(u64, u64),
     Text(String),
     Thinking(String),
     /// Characters of a tool call's arguments streamed so far in this piece
@@ -1310,6 +1313,9 @@ impl ProviderClient {
         let mut gone = 0;
         let resolved = self.profile(&req.model);
         self.reach.begin();
+        if opts.lane == Lane::Main {
+            self.reach.read_out().await;
+        }
         let _out = self.reach.takes(opts.lane);
         loop {
             let emitted = AtomicBool::new(false);
@@ -1323,6 +1329,7 @@ impl ProviderClient {
             let called = AtomicBool::new(false);
             let wrapped = |delta: Delta| {
                 let delta = match delta {
+                    Delta::Reading(..) => return on_delta(delta),
                     Delta::Call(_) | Delta::Writing(_) if !opts.goes_on => return,
                     Delta::Call(so_far) if inline_on => Delta::Call(think::split_inline(so_far, inline_tags)),
                     Delta::Writing(so_far) if inline_on => Delta::Writing(think::split_inline(so_far, inline_tags)),
@@ -1959,7 +1966,9 @@ impl ProviderClient {
         watch.signs.longest_ms = watch.signs.longest_ms.max(attempt.waited.load(Ordering::SeqCst));
         let wrote = AtomicBool::new(false);
         let on_delta = &|delta: Delta| {
-            wrote.store(true, Ordering::SeqCst);
+            if !matches!(delta, Delta::Reading(..)) {
+                wrote.store(true, Ordering::SeqCst);
+            }
             on_delta(delta)
         };
         let broke = loop {

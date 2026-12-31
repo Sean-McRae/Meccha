@@ -797,6 +797,7 @@ const PROBE_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(180);
 /// chunkier streams are estimated at four characters per token.
 fn delta_tokens(delta: &Delta) -> u64 {
     let chars = match delta {
+        Delta::Reading(..) => return 0,
         Delta::Text(t) | Delta::Thinking(t) => t.chars().count(),
         Delta::ToolInput(chars) => *chars,
         // Counted while it came.
@@ -835,6 +836,9 @@ async fn measure_streams(client: &ProviderClient, model: &str, k: usize) -> Opti
         let failed = &failed;
         async move {
             let count = |d: Delta| {
+                if matches!(d, Delta::Reading(..)) {
+                    return;
+                }
                 let now = Instant::now();
                 let mut t = tally.lock().unwrap();
                 t.tokens += delta_tokens(&d);

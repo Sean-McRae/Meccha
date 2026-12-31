@@ -1844,8 +1844,14 @@ alone:
 
 - The agent decides itself what its request rests on. It is asked so at the
   end of the message, and says it with `LookUp`, whose fields are those of the
-  side question (one text serves both). Meccha then does the same look, and
-  the agent waits for all of it, as nothing else needs the model meanwhile.
+  side question, said shorter. The look then asks the model nothing:
+  it searches and opens pages side by side, takes out of each the passages
+  that say the most of what was asked (by their words, one page of each place
+  first), and shows the sheets of pictures. Which pictures are the real thing
+  and what sets the best apart, a side question elsewhere, is for the agent to
+  judge: the ones it measures together are what its work is held against. It
+  goes on some seconds after each thing asked for has something to show; what
+  is slower follows with its next step.
 - Whose target it is (`src/scope.rs`) is asked when a call comes that could
   try something. That call waits for the answer, as everywhere.
 - A loosely worded message is read by the agent, not reworded before it.
@@ -1853,7 +1859,19 @@ alone:
   the model, and are dropped and asked anew when it does (`provider::Reach`).
 - While the person types, the server reads what the next request begins with
   (`src/agent/warming.rs`). For that the start of the prompt is the same in
-  every session and folder: paths stand in `<turn_context>`.
+  every session and folder: paths stand in `<turn_context>`. Other programs
+  at that server come first: it waits until none is served (`/slots`) and
+  stops when one waits (`/metrics`). Where the server does not tell both, it
+  reads only once, as the person begins to type. A message sent meanwhile
+  waits for what is being read and goes on from there: it begins with just
+  that, and a server that is stopped may forget it. Keeping several
+  beginnings beside each other is the server's own work, not Meccha's:
+  llama.cpp puts what it has read aside in memory (`--cache-ram`, on by
+  default) or on disk (`--cache-disk`, also over a restart) and takes back
+  what fits a request best.
+- The LookUp call lasts as long as its look and says each search and page as
+  it comes, and before the first word it is shown how far the server has read
+  (`return_progress`), where it tells.
 
 `scripts/pace.mjs --only own` holds this with a stand-in that does one thing
 at a time and reads and writes at the speed of such a machine.

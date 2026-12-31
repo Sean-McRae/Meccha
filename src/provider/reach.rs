@@ -70,6 +70,8 @@ pub struct Reach {
     /// When the server last answered.
     heard: std::sync::Mutex<Option<Instant>>,
     line: watch::Sender<Line>,
+    /// How many readings ahead are under way.
+    ahead: watch::Sender<usize>,
     /// For tests: a server that does one thing at a time.
     pub in_line: std::sync::atomic::AtomicBool,
 }
@@ -97,6 +99,89 @@ impl Drop for Out {
     }
 }
 
+/// How often a server is looked at while others use it, and how long it has to
+/// be left alone before they count as gone: a program at work asks again and
+/// again, with short pauses.
+const GLANCE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
+const LEFT: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 5_000 });
+
+/// What a server says of itself when it is asked.
+enum Said {
+    This(String),
+    /// Nothing in time: it is busy.
+    Late,
+    Unknown,
+}
+
+/// Work that only saves time later gives way to every other program that uses
+/// the server. llama.cpp tells who is served (`/slots`) and, where it was
+/// started with `--metrics`, who waits; most others tell nothing.
+impl super::ProviderClient {
+    async fn tells(&self, path: &str) -> Said {
+        let Ok(headers) = self.headers() else { return Said::Unknown };
+        let url = format!("{}{path}", super::probe::server_root(&self.config.base_url));
+        match self.client.get(url).headers(headers).timeout(FIRST).send().await {
+            Ok(said) if said.status().is_success() => said.text().await.map_or(Said::Unknown, Said::This),
+            Err(late) if late.is_timeout() && !late.is_connect() => Said::Late,
+            _ => Said::Unknown,
+        }
+    }
+
+    /// Whether anybody is served there; `None` where that is not known.
+    async fn is_serving(&self) -> Option<bool> {
+        match self.tells("/slots").await {
+            Said::Late => Some(true),
+            Said::Unknown => None,
+            Said::This(said) => {
+                let slots: Vec<serde_json::Value> = serde_json::from_str(&said).ok()?;
+                slots.iter().map(|slot| slot["is_processing"].as_bool()).try_fold(false, |any, one| Some(any || one?))
+            }
+        }
+    }
+
+    /// Whether anybody has to wait there; `None` where that is not known.
+    async fn keeps_waiting(&self) -> Option<bool> {
+        match self.tells("/metrics").await {
+            Said::Late => Some(false),
+            Said::Unknown => None,
+            Said::This(said) => {
+                let waiting = said.lines().find_map(|line| line.strip_prefix("llamacpp:requests_deferred "))?;
+                Some(waiting.trim().parse::<f64>().ok()? > 0.0)
+            }
+        }
+    }
+
+    /// Whether it would be seen that another program needs the server.
+    pub async fn tells_of_others(&self) -> bool {
+        self.is_serving().await.is_some() && self.keeps_waiting().await.is_some()
+    }
+
+    /// Until no other program is served there, as far as that is known.
+    pub async fn left_alone(&self) {
+        let mut since: Option<Instant> = None;
+        let mut met = false;
+        while let Some(busy) = self.is_serving().await {
+            if busy {
+                (since, met) = (None, true);
+            } else if !met || since.get_or_insert_with(Instant::now).elapsed() >= LEFT {
+                return;
+            }
+            tokio::time::sleep(GLANCE).await;
+        }
+    }
+
+    /// Until somebody has to wait there; never where that is not known.
+    pub async fn others_wait(&self) {
+        while let Some(waiting) = self.keeps_waiting().await {
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(GLANCE).await;
+        }
+        std::future::pending().await
+    }
+}
+
 impl super::ProviderClient {
     /// Whether a question of Meccha's own beside the person's work costs that
     /// work nothing. A service does many things at once. On one graphics card
@@ -107,6 +192,10 @@ impl super::ProviderClient {
         if cfg!(test) {
             return !self.reach.in_line.load(Ordering::SeqCst);
         }
+        self.takes_many(model)
+    }
+
+    fn takes_many(&self, model: &str) -> bool {
         let one = self.models.probe_report().and_then(|p| p.props.as_ref()?.total_slots) == Some(1);
         !one && (!crate::swarm::is_local_endpoint(&self.config.base_url) || crate::swarm::free_beside(&self.config, model))
     }
@@ -114,7 +203,16 @@ impl super::ProviderClient {
 
 impl Default for Reach {
     fn default() -> Self {
-        Self { now: watch::channel(None).0, slow: AtomicU32::new(0), out: watch::channel(0).0, heard: Default::default(), line: watch::channel(Line::default()).0, in_line: Default::default() }
+        Self { now: watch::channel(None).0, slow: AtomicU32::new(0), out: watch::channel(0).0, heard: Default::default(), line: watch::channel(Line::default()).0, ahead: watch::channel(0).0, in_line: Default::default() }
+    }
+}
+
+/// See [`Reach::reads_ahead`].
+pub struct Ahead(Arc<Reach>);
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.0.ahead.send_modify(|n| *n -= 1);
     }
 }
 
@@ -152,6 +250,19 @@ impl Reach {
 
     pub fn went_out(&self) {
         self.out.send_modify(|n| *n += 1);
+    }
+
+    /// The start of the next request is being read ahead, until this is dropped.
+    pub fn reads_ahead(self: &Arc<Self>) -> Ahead {
+        self.ahead.send_modify(|n| *n += 1);
+        Ahead(self.clone())
+    }
+
+    /// Until nothing is read ahead any more. The work's own request begins
+    /// with just that: a server that is let finish goes on from there, and
+    /// one that is stopped may forget it all.
+    pub async fn read_out(&self) {
+        let _ = self.ahead.subscribe().wait_for(|n| *n == 0).await;
     }
 
     /// A call goes out.
@@ -410,6 +521,72 @@ mod tests {
         assert!(reach.cold().now_or_never().is_some());
         drop(reach.takes(Lane::SideShared));
         assert!(reach.cold().now_or_never().is_none());
+        let ahead = reach.reads_ahead();
+        assert!(reach.read_out().now_or_never().is_none());
+        drop(ahead);
+        assert!(reach.read_out().now_or_never().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_only_saves_time_later_gives_way_to_other_programs_at_the_server() {
+        use crate::mock_server::{MockServer, Reply};
+        use serde_json::json;
+        let server = MockServer::start(vec![Reply::Text("unused".into())]).await;
+        let config = crate::config::ProviderConfig { base_url: format!("{}/v1", server.url), auth: Some("none".into()), ..Default::default() };
+        let provider = super::super::ProviderClient::new(config).unwrap();
+        let soon = Duration::from_millis(400);
+        let tells = |path: &str, said: String| { server.routes.lock().unwrap().insert(path.into(), (200, said)); };
+        // One that does not tell is not waited for, nor given up for others.
+        tells("/slots", "{}".into());
+        tells("/metrics", "# other".into());
+        tokio::time::timeout(soon, provider.left_alone()).await.unwrap();
+        assert!(tokio::time::timeout(soon, provider.others_wait()).await.is_err());
+        assert!(!provider.tells_of_others().await);
+        // Nobody is there: at once.
+        server.route("/slots", json!([{"is_processing": false}]));
+        tokio::time::timeout(soon, provider.left_alone()).await.unwrap();
+        // Somebody is, and pauses between two questions.
+        server.route("/slots", json!([{"is_processing": false}, {"is_processing": true}]));
+        assert!(tokio::time::timeout(soon, provider.left_alone()).await.is_err());
+        let free = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            server.route("/slots", json!([{"is_processing": false}, {"is_processing": false}]));
+            Instant::now()
+        };
+        let (freed, over) = tokio::join!(free, async { provider.left_alone().await; Instant::now() });
+        assert!(over.duration_since(freed) >= LEFT, "{:?}", over.duration_since(freed));
+        assert!(!provider.tells_of_others().await, "who waits is not known");
+        tells("/metrics", "# HELP x\nllamacpp:requests_deferred 0\n".into());
+        assert!(provider.tells_of_others().await);
+        assert!(tokio::time::timeout(soon, provider.others_wait()).await.is_err());
+        tells("/metrics", "# HELP x\nllamacpp:requests_deferred 1\n".into());
+        tokio::time::timeout(soon, provider.others_wait()).await.unwrap();
+    }
+
+    /// A front of its own before a model on the person's machine: it knows the
+    /// models and little else, and answers `/metrics` with nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_of_ones_own_that_tells_nothing_does_one_thing_at_a_time_and_may_have_others() {
+        use crate::mock_server::{MockServer, Reply};
+        let server = MockServer::start(vec![Reply::Text("unused".into())]).await;
+        for (path, status, said) in [
+            ("/v1/models", 200, r#"{"data": [{"id": "m", "owned_by": "arcane"}]}"#),
+            ("/health", 200, r#"{"status": "ok", "sessions": 2, "context": 524288}"#),
+            ("/metrics", 200, ""),
+            ("/props", 404, ""),
+            ("/slots", 404, ""),
+            ("/version", 404, ""),
+        ] {
+            server.routes.lock().unwrap().insert(path.into(), (status, said.into()));
+        }
+        let config = crate::config::ProviderConfig { base_url: server.url.clone(), auth: Some("none".into()), model: "m".into(), ..Default::default() };
+        let provider = super::super::ProviderClient::new(config).unwrap();
+        provider.start_session("m", false).await;
+        assert!(!provider.takes_many("m"));
+        assert!(!provider.tells_of_others().await);
+        let soon = Duration::from_millis(400);
+        tokio::time::timeout(soon, provider.left_alone()).await.unwrap();
+        assert!(tokio::time::timeout(soon, provider.others_wait()).await.is_err());
     }
 
     #[test]

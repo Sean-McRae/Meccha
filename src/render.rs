@@ -704,7 +704,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
                 _ => {}
             },
-            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) | AgentEvent::View(_) => {}
+            AgentEvent::SubagentTokens { .. } | AgentEvent::ToolProgress { .. } | AgentEvent::ToolInputDelta(_) | AgentEvent::Reading(_) | AgentEvent::View(_) => {}
             AgentEvent::Retrying { attempt, max_retries, delay_ms, reason, error, status, discarded_partial } => {
                 match opts.format {
                     // Always shown: otherwise a print run waiting out an
@@ -964,6 +964,16 @@ fn compacted_text(summarized: usize) -> String {
         "Conversation compacted · {} summarized (ctrl+o for history)",
         plural(summarized, "earlier message", "earlier messages")
     )
+}
+
+/// What is said until the model does (see `AgentEvent::Reading`).
+fn reading_words(far: Option<(u64, u64)>) -> String {
+    let count = |n: u64| crate::tools::thousands(n as usize);
+    match far {
+        None => "Reading your question".to_string(),
+        Some((read, of)) if read < of => format!("The server is reading ({} of {})", count(read), count(of)),
+        _ => "Thinking".to_string(),
+    }
 }
 
 /// `54s`, `4m 12s`, `2h 05m`, `3d 4h`: two units at most, so the times of
@@ -3696,6 +3706,9 @@ struct InteractiveUi {
     trail: crate::trail::Watch,
     /// What Meccha is at while it checks a finished goal.
     checking: Option<String>,
+    /// The model has said nothing yet to what it was sent (see
+    /// `AgentEvent::Reading`).
+    reading: Option<Option<(u64, u64)>>,
 }
 
 /// A laid-out preview and exactly what it was laid out from.
@@ -3766,6 +3779,7 @@ impl InteractiveUi {
             preview_cache: None,
             trail: Default::default(),
             checking: None,
+            reading: None,
         }
     }
 
@@ -4671,6 +4685,7 @@ impl InteractiveUi {
             [] if agents == 1 => "Working with 1 agent".to_string(),
             [] if agents > 1 => format!("Working with {agents} agents"),
             [] if self.md.is_some() => "Writing".to_string(),
+            [] if self.reading.is_some() => reading_words(self.reading.flatten()),
             [] => "Thinking".to_string(),
             [verb] => verb.clone(),
             _ => format!("Running {running} tools"),
@@ -5003,6 +5018,7 @@ impl InteractiveUi {
                 | AgentEvent::SubagentEnd { .. }
         ) {
             self.last_activity = self.now();
+            self.reading = None;
         }
         if self.stream_started.is_none()
             && matches!(event, AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::ToolInputDelta(_))
@@ -5092,10 +5108,16 @@ impl InteractiveUi {
             AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
             // Drawn by a program that leads the session, not here.
             AgentEvent::View(_) => {}
-            AgentEvent::ToolProgress { tail, .. } => {
-                // Such calls run one at a time: the newest running one owns
-                // the tail.
-                if let Some(tool) = self.tools.iter_mut().rev().find(|t| matches!(t.name.as_str(), "Bash" | "Browser")) {
+            AgentEvent::Reading(far) => {
+                self.last_activity = self.now();
+                self.reading = Some(far);
+            }
+            AgentEvent::ToolProgress { call, tail } => {
+                // By its call; what names none belongs to the newest of those
+                // that run one at a time.
+                let of_it = self.tools.iter().rposition(|t| !call.is_empty() && t.id == call && t.name == crate::first_look::TOOL);
+                let at = of_it.or_else(|| self.tools.iter().rposition(|t| matches!(t.name.as_str(), "Bash" | "Browser")));
+                if let Some(tool) = at.map(|at| &mut self.tools[at]) {
                     tool.tail = tail;
                 }
             }
@@ -5892,6 +5914,22 @@ mod tests {
         ui.last_todos = Some(serde_json::json!([{"status": "completed"}, {"status": "in_progress"}, {"status": "pending"}, {"status": "pending"}]));
         assert!(says(&ui, 160).contains("1 of 4 done"));
         assert!(matches!(ui.working().1, line::State::Filled { to, .. } if to == 0.25));
+    }
+
+    #[test]
+    fn before_the_first_word_the_status_says_how_far_the_server_has_read() {
+        let mut ui = test_ui();
+        ui.sink = Sink::Buffer { rows: Vec::new(), seq: 0, width: 80 };
+        for (event, what) in [
+            (AgentEvent::Reading(None), "Reading your question"),
+            (AgentEvent::Reading(Some((12_000, 15_600))), "The server is reading (12,000 of 15,600)"),
+            (AgentEvent::Reading(Some((15_600, 15_600))), "Thinking"),
+            (AgentEvent::Reading(Some((900, 1_600))), "The server is reading (900 of 1,600)"),
+            (AgentEvent::ThinkingDelta("So".into()), "Thinking"),
+        ] {
+            ui.handle_event(event);
+            assert_eq!(ui.working().0.label, what);
+        }
     }
 
     #[test]
