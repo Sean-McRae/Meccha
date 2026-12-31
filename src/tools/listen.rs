@@ -34,11 +34,7 @@ const SECONDS: f64 = 10.0;
 /// How long it waits for something to begin at all, or for words.
 const PATIENCE: f64 = 60.0;
 
-/// What `Computer`'s description says about it.
-pub const ABOUT: &str = "listen (program or window, \"browser\" for Meccha's own, default all; seconds; until: \"quiet\", \"sound\" or words to wait for): what is played, as timed words and facts, never the microphone.\n\
-     listen with on:true goes on beside other actions; listen again gives what was heard since, on:false ends it. keep: a WAV file.";
-
-/// Its parameters, as `Computer`'s table takes them.
+/// The parameters it adds, as `Computer`'s table takes them.
 pub const SAID: &[(&str, &str, &str)] = &[
     ("program", "string", "listen: whose sound, e.g. \"Firefox\"."),
     ("until", "string", "listen: \"quiet\", \"sound\", or words that are said."),
