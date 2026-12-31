@@ -195,6 +195,9 @@ async fn an_order_presses_no_control() {
     let at = value(&a, "Math.round(b.getBoundingClientRect().x + 8) + ', ' + Math.round(b.getBoundingClientRect().y + 8)").await;
     let clicks = json!({"order": "click", "see": {"box": "#cc0000"}, "clicks": true, "code": format!("click({})", at), "look": 1});
     value(&a, "b.blur()").await;
+    // The ring around it goes with the next picture: before that the button
+    // does change under the click, and it is rightly held back.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let r = a.call("play", clicks).await;
     assert!(r.output.contains("would have pressed") && r.output.contains("Send it"), "{}", r.output);
     // It takes the keyboard while an order runs.
