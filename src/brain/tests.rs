@@ -760,3 +760,36 @@ fn two_that_say_the_same_become_one_and_can_be_parted() {
     let brain = facts::seen(&ctx).unwrap();
     assert_eq!((brain.live().count(), brain.entries[1].text.as_str(), brain.find("E2", "")), (4, "The river is 41 metres wide at the old mill", Some(1)));
 }
+
+/// What the brain costs one step, for small work and for a year of it: the
+/// state every request is compared with, and one entry put down.
+#[test]
+fn what_a_step_costs() {
+    for count in [0usize, 40, 300, 2_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        use_brain(&ctx, json!({"name": "Work", "goal": "something"}));
+        let path = ctx.state.brain.path().unwrap();
+        change(&path, "main", |draft| {
+            for n in 1..=count {
+                draft.put(Entry { text: format!("Result {n} of series {} at {} degrees", n % 40, n % 7), kind: "result".into(), state: "holds".into(), ..Default::default() });
+                if n > 1 {
+                    draft.link(&format!("E{n}"), RESTS, &format!("E{}", n / 2), "", false);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let brain = facts::seen(&ctx).unwrap();
+        let start = std::time::Instant::now();
+        let aside = look::aside(&brain, "series 12", 6_000, &|_| false);
+        let chosen = start.elapsed();
+        let start = std::time::Instant::now();
+        let state = tool::state_lines(&ctx, &aside);
+        let built = start.elapsed();
+        let start = std::time::Instant::now();
+        use_brain(&ctx, json!({"text": "The oven door does not close at high heat", "state": "holds"}));
+        println!("{count} entries: chosen in {chosen:?} (once a compaction), state of {} characters in {built:?} (each request), one put down in {:?}", state.chars().count(), start.elapsed());
+        assert!(built < std::time::Duration::from_secs(2));
+    }
+}
