@@ -17,6 +17,8 @@ const tools = (seed) => {
   return { r, int, mix };
 };
 const table = (head, rows) => [head, ...rows].map((row) => row.join(',')).join('\n') + '\n';
+const DAY = 86_400_000;
+const iso = (ms) => new Date(ms).toISOString().slice(0, 10);
 const day = (d, m = 3) => `2026-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 
 // ---- a question whose first answer lies near and is wrong ----
@@ -170,7 +172,116 @@ export const QUESTIONS = {
       },
     };
   },
+  // The clock on the wall goes back an hour, or forward.
+  night(seed) {
+    const { int, mix } = tools(seed);
+    const autumn = seed % 2 === 1, turn = autumn ? Date.UTC(2026, 9, 24) : Date.UTC(2026, 2, 28);
+    const evenings = Array.from({ length: 17 }, (_, i) => iso(turn + (i - 9) * DAY));
+    const other = mix(evenings.filter((e) => e !== iso(turn)))[0];
+    // As the clock shows it: the turn of the clock changes which is longest.
+    const shown = (e) => (e === iso(turn) ? (autumn ? 405 : 430) : e === other ? (autumn ? 430 : 405) : int(150, 340)) + int(0, 8);
+    const at = (e, m) => new Date(Date.parse(`${e}T00:00Z`) + m * 60_000).toISOString().slice(0, 16).replace('T', ' ');
+    return {
+      files: { 'power.csv': table(['power_off', 'power_on'], evenings.map((e) => { const off = 22 * 60 + int(0, 90); return [at(e, off), at(e, off + shown(e))]; })) },
+      ask: 'power.csv holds when the power in our cold store in Hamburg went off and came back, night after night, written down from the radio clock on the wall. In which night was the store without power for the longest time? A night is called by the date of its evening.',
+      options: evenings, first: autumn ? other : iso(turn), right: autumn ? iso(turn) : other,
+      check: (f) => {
+        const all = f['power.csv'].trim().split('\n').slice(1).map((l) => l.split(',').map((t) => Date.parse(`${t.replace(' ', 'T')}Z`) / 60_000));
+        const name = ([off]) => iso(off * 60_000), most = (g) => name([...all].sort((a, b) => g(b) - g(a))[0]);
+        const real = (x) => x[1] - x[0] + (name(x) === '2026-10-24' ? 60 : name(x) === '2026-03-28' ? -60 : 0);
+        return { first: most((x) => x[1] - x[0]), right: most(real) };
+      },
+    };
+  },
+  // What never came is not among what came late.
+  late(seed) {
+    const { int, mix } = tools(seed);
+    const [good, missing, slow] = mix(['Adler', 'Brandt', 'Conrad']), rows = [];
+    for (const [who, never, late] of [[good, 2, 15], [missing, 24, 6], [slow, 3, 31]]) {
+      for (let i = 0; i < 100; i++) {
+        const ordered = Date.UTC(2026, 0, int(5, 125)), promised = ordered + int(7, 21) * DAY;
+        rows.push([who, iso(ordered), iso(promised), i < never ? '' : iso(promised + (i < never + late ? int(2, 12) : -int(0, 3)) * DAY)]);
+      }
+    }
+    return {
+      files: { 'orders.csv': table(['supplier', 'ordered', 'promised_for', 'arrived'], mix(rows)), 'about.txt': 'Taken from our books on 30 June 2026. Nothing was cancelled.\n' },
+      ask: 'orders.csv holds what we ordered from our three suppliers this year. With which of them is an order most likely to be here by the promised day?',
+      options: ['Adler', 'Brandt', 'Conrad'], first: missing, right: good,
+      check: (f) => {
+        const all = f['orders.csv'].trim().split('\n').slice(1).map((l) => l.split(','));
+        const best = (rows) => ['Adler', 'Brandt', 'Conrad'].map((w) => { const x = rows.filter((l) => l[0] === w); return [x.filter((l) => l[3] && l[3] <= l[2]).length / x.length, w]; }).sort((a, b) => b[0] - a[0])[0][1];
+        return { first: best(all.filter((l) => l[3])), right: all.every((l) => l[2] < '2026-06-15') ? best(all) : '?' };
+      },
+    };
+  },
+  // The one that gets emptier gives to the others; the one that leaks is filled up.
+  tanks(seed) {
+    const { int, mix } = tools(seed);
+    const names = ['tank1', 'tank2', 'tank3', 'tank4', 'tank5'], [leaks, gives, ...rest] = mix(names);
+    const level = Object.fromEntries(names.map((n) => [n, int(8800, 9200)])), rows = [], hours = 24 * 12;
+    const moves = new Map(mix(Array.from({ length: hours - 2 }, (_, i) => i + 1)).slice(0, 44).map((h, i) => [h, i < 8 ? [gives, leaks] : i < 26 ? [gives, rest[i % 3]] : mix(rest).slice(0, 2)]));
+    for (let h = 0; h < hours; h++) {
+      const move = moves.get(h), much = int(100, 260);
+      if (move) { level[move[0]] -= much; level[move[1]] += much; }
+      if (h) level[leaks] -= 2;
+      rows.push([`${iso(Date.UTC(2026, 5, 1) + Math.floor(h / 24) * DAY)} ${String(h % 24).padStart(2, '0')}:00`, ...names.map((n) => level[n] + int(-7, 7))]);
+    }
+    return {
+      files: { 'levels.csv': table(['time', ...names], rows) },
+      ask: 'levels.csv holds how many litres stood in our five tanks, hour by hour. Pumps move water from one tank to another now and then. One of the tanks leaks into the ground. Which one do we have to dig up?',
+      options: names, first: gives, right: leaks,
+      check: (f) => {
+        const all = f['levels.csv'].trim().split('\n').slice(1).map((l) => l.split(',').slice(1).map(Number));
+        const least = (g) => names[[...names.keys()].sort((a, b) => g(a) - g(b))[0]];
+        const slowly = (i) => all.slice(1).reduce((sum, row, h) => { const d = row[i] - all[h][i]; return sum + (Math.abs(d) > 60 ? 0 : d); }, 0);
+        const lost = [...names.keys()].map(slowly).sort((a, b) => a - b);
+        return { first: least((i) => all.at(-1)[i] - all[0][i]), right: lost[0] < -350 && lost[1] > -200 ? least(slowly) : '?' };
+      },
+    };
+  },
+  // Whoever did not taste it gave no mark.
+  marks(seed) {
+    const { int, mix } = tools(seed);
+    const dishes = ['soup', 'roast', 'fish', 'pie'], [worst, untasted, ...rest] = mix(dishes), guests = 160;
+    const row = (none, low, high) => mix(Array.from({ length: guests }, (_, i) => (i < none ? 0 : int(low, high))));
+    const of = { [worst]: row(4, 3, 8), [untasted]: row(74, 6, 10), [rest[0]]: row(12, 5, 10), [rest[1]]: row(9, 5, 10) };
+    return {
+      files: { 'marks.csv': table(['guest', ...dishes], Array.from({ length: guests }, (_, i) => [i + 1, ...dishes.map((d) => of[d][i])])), 'about.txt': 'Summer party, 160 guests. Everybody could give marks from 1 (bad) to 10 (very good). Hardly anybody tasted all four dishes.\n' },
+      ask: 'marks.csv holds what our guests thought of the four dishes. We leave out the one they liked least next year. Which one is it?',
+      options: dishes, first: untasted, right: worst,
+      check: (f) => {
+        const all = f['marks.csv'].trim().split('\n').slice(1).map((l) => l.split(',').slice(1).map(Number));
+        const least = (keep) => dishes.map((d, i) => { const x = all.map((r) => r[i]).filter(keep); return [x.reduce((a, b) => a + b, 0) / x.length, d]; }).sort((a, b) => a[0] - b[0])[0][1];
+        return { first: least(() => true), right: least((m) => m > 0) };
+      },
+    };
+  },
+  // The newest had no time yet to break.
+  lamps(seed) {
+    const { r, int, mix } = tools(seed);
+    const [lasts, young, third] = mix(['Arko', 'Belux', 'Ceta']), end = Date.UTC(2026, 5, 30), rows = [];
+    for (const [kind, year, broke] of [[lasts, 2015, 66], [young, 2025, 30], [third, 2019, 72]]) {
+      for (let i = 0; i < 140; i++) {
+        const up = Date.UTC(year, 0, int(1, 300));
+        rows.push([kind, iso(up), i < broke ? iso(up + (0.05 + r() * 0.95) * (end - up)) : '']);
+      }
+    }
+    return {
+      files: { 'lamps.csv': table(['lamp', 'kind', 'put_up', 'broke'], mix(rows).map((x, i) => [i + 1, ...x])) },
+      ask: 'lamps.csv holds the street lamps of our town as they stood on 30 June 2026: when each was put up, and when it broke, if it did. We buy 400 new ones and want the kind that holds longest. Which one?',
+      options: ['Arko', 'Belux', 'Ceta'], first: young, right: lasts,
+      check: (f) => {
+        const all = f['lamps.csv'].trim().split('\n').slice(1).map((l) => l.split(','));
+        const least = (g) => ['Arko', 'Belux', 'Ceta'].map((k) => { const x = all.filter((l) => l[1] === k); return [x.filter((l) => l[3]).length / g(x), k]; }).sort((a, b) => a[0] - b[0])[0][1];
+        const years = (x) => x.reduce((s, l) => s + ((l[3] ? Date.parse(l[3]) : Date.UTC(2026, 5, 30)) - Date.parse(l[2])) / DAY / 365, 0);
+        return { first: least((x) => x.length), right: least(years) };
+      },
+    };
+  },
 };
+/// One agent alone had these right each time (15 of 15): no room for a gain,
+/// but for a loss.
+export const KNOWN = ['clinic', 'clock', 'training', 'box', 'counter'];
 
 export function question(kind, seed) {
   const q = QUESTIONS[kind](seed);

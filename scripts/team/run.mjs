@@ -4,10 +4,11 @@
 // it is, which may use helpers and is not told to.
 //
 //   node run.mjs --check                          the tasks themselves, no model
-//   node run.mjs MECCHA first|fit|one|two|small --config FILE [--seeds 1,2]
+//   node run.mjs MECCHA first|known|fit|one|two|small --config FILE [--seeds 1,2]
 //                [--alone] [--unasked] [--words N] [--json FILE]
 //
 //   first   six kinds of question whose nearest answer is wrong
+//   known   five more that one agent alone gets right: nothing may be lost there
 //   fit     a server and a client that have to fit each other
 //   one     a game for two, both players in one page
 //   two     the same game, each player at a page of their own
@@ -25,7 +26,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
-import { QUESTIONS, SMALL, fit, question } from './tasks.mjs';
+import { KNOWN, QUESTIONS, SMALL, fit, question } from './tasks.mjs';
 import { serve, solve } from './two.mjs';
 
 const args = process.argv.slice(2);
@@ -40,7 +41,7 @@ const AGAIN = 'Go over it once more from the beginning, as if somebody else had 
 const STARTS = ['Agent', 'BestOf'], SAYS = ['Talk', 'Tell'];
 
 function tasksOf(kind) {
-  if (kind === 'first') return Object.keys(QUESTIONS).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...question(k, s) })));
+  if (kind === 'first' || kind === 'known') return Object.keys(QUESTIONS).filter((k) => KNOWN.includes(k) === (kind === 'known')).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...question(k, s) })));
   if (kind === 'small') return Object.keys(SMALL).flatMap((k) => seeds.map((s) => ({ name: `${k} ${s}`, ...SMALL[k](s) })));
   if (kind === 'fit') return seeds.map((s) => ({ name: `fit ${s}`, ...fit(s, alone ? 'alone' : unasked ? 'unasked' : 'told') }));
   if (kind === 'one' || kind === 'two') return seeds.map((s) => ({ name: `${kind} ${s}`, limit: 900, files: {}, game: s }));
