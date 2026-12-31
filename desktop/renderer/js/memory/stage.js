@@ -40,7 +40,9 @@ export function stage({ onpick, onhover, label }) {
   let vis = new Float32Array(0); // how much each is there: 1, or faint
   let want = new Float32Array(0);
   let screen = new Float32Array(0); // x, y, radius, depth
-  let order = [];
+  let order = new Int32Array(0); // from far to near
+  let chain = order;
+  let deep = new Float32Array(0); // how much of its colour the distance leaves
   let points = new Float32Array(0);
   let lines = new Float32Array(0);
   let leave = null; // Set of nodes a search left
@@ -75,6 +77,7 @@ export function stage({ onpick, onhover, label }) {
       settling = data.moving;
       goal = data.positions;
       if (isCalm() && settling) return;
+      if (follows && !drag) fit();
       wake();
     };
     worker.onerror = (ev) => {
@@ -129,17 +132,19 @@ export function stage({ onpick, onhover, label }) {
   }
 
   // ── Camera ──
+  let follows = true; // the picture grows with the layout until the person moves it
   /** So that these are all in sight. */
   function fit(nodes = null, now = false) {
+    follows = !nodes;
     const list = nodes || (leave && leave.size ? [...leave] : model.nodes);
     const from = goal && goal.length === pos.length ? goal : pos;
     if (!list.length || !width) return;
-    const mid = [0, 0, 0];
-    // The goal of a brain stays in the middle.
-    if (nodes || !model.rings) for (const n of list) for (let d = 0; d < 3; d += 1) mid[d] += from[n.at * 3 + d] / list.length;
+    // The middle between the outermost, but for a few that stand far off.
+    const cut = list.length > 60 ? Math.floor(list.length * 0.004) : 0;
+    const mid = [0, 1, 2].map((d) => { const v = list.map((n) => from[n.at * 3 + d]).sort((a, b) => a - b); return (v[cut] + v[v.length - 1 - cut]) / 2; });
     const away = list.map((n) => Math.hypot(...mid.map((m, d) => from[n.at * 3 + d] - m))).sort((a, b) => a - b);
-    // A few far out do not make all the others small.
-    const radius = Math.max(60, away[Math.floor((away.length - 1) * (away.length > 60 ? 0.995 : 1))] + 26);
+    // What is near the eye looks larger.
+    const radius = Math.max(60, away[away.length - 1 - cut] * (flat() || model.rings ? 1 : 1.12) + 26);
     [to.x, to.y, to.z] = mid;
     to.zoom = Math.min(2.6, (Math.min(width / dpr, height / dpr - FOOT) / 2 - 22) / radius);
     if (now) Object.assign(cam, to);
@@ -188,50 +193,78 @@ export function stage({ onpick, onhover, label }) {
     theme = { tones: model.groups.map((g) => read(`--mem-${g.tone}`)), line: read('--mem-line'), chosen: read('--text'), warn: read('--warn'), goal: read('--mem-goal'), against: read('--mem-dead'), css: model.islands.map((g) => css.getPropertyValue(g.tone ? `--mem-${g.tone}` : '--text').trim()), accent: read('--accent'), bg: css.getPropertyValue('--bg').trim(), text: css.getPropertyValue('--text').trim(), quiet: css.getPropertyValue('--text-2').trim(), font: css.fontFamily };
   }
 
+  /** The farthest first, in one pass: a full sort for every picture would cost more than the drawing. */
+  const STEPS = 512;
+  const heads = new Int32Array(STEPS);
+  function sortByDepth(n, reach) {
+    heads.fill(-1);
+    for (let i = 0; i < n; i += 1) {
+      const step = Math.min(STEPS - 1, Math.max(0, Math.floor(((screen[i * 4 + 3] / reach + 1) / 2) * STEPS)));
+      chain[i] = heads[step];
+      heads[step] = i;
+    }
+    let at = 0;
+    for (let step = STEPS - 1; step >= 0; step -= 1) for (let i = heads[step]; i >= 0; i = chain[i]) { order[at] = i; at += 1; }
+  }
+
   function paint() {
     const n = model.nodes.length;
-    const groups = groupIndex;
-    order.sort((a, b) => screen[b * 4 + 3] - screen[a * 4 + 3]);
     let reach = 1;
     for (let i = 0; i < n; i += 1) reach = Math.max(reach, Math.abs(screen[i * 4 + 3]));
-    const depth = (i) => (flat() ? 1 : 0.74 - (0.26 * screen[i * 4 + 3]) / reach);
-    let c = 0;
-    const point = (x, y, r, color, a, hollow) => {
-      points.set([x, y, r, color[0], color[1], color[2], a, hollow ? 1 : 0], c * POINT);
-      c += 1;
-    };
-    let l = 0;
-    const many = Math.max(0.3, Math.min(1, 500 / Math.max(1, model.links.length)));
+    sortByDepth(n, reach);
+    const level = flat();
+    for (let i = 0; i < n; i += 1) deep[i] = level ? 1 : 0.74 - (0.26 * screen[i * 4 + 3]) / reach;
+    const toneOf = (i) => (model.nodes[i].group === 'goal' ? theme.goal : theme.tones[groupIndex[i]] || theme.line);
+    let k = 0;
+    let count = 0;
+    const main = chosen || hover;
+    const mainAt = main ? main.at : -1;
+    // The more there are, the thinner each: together they still show which islands belong together.
+    const firm = 0.35 + 0.65 * Math.max(0.2, Math.min(1, 500 / Math.max(1, model.links.length)));
+    const wide = Math.max(0.12, Math.min(0.6, 260 / Math.max(1, model.links.length)));
+    const base = theme.line[3];
     for (const link of model.links) {
       const a = link.from.at, b = link.to.at;
-      const broken = !!model.rings && isBroken(link);
-      const own = chosen && (link.from === chosen || link.to === chosen) || hover && (link.from === hover || link.to === hover);
+      const own = a === mainAt || b === mainAt;
       const seen = Math.min(vis[a], vis[b]);
-      const alpha = own ? 0.85 : theme.line[3] * (0.35 + 0.65 * many) * (across(link) ? 0.6 : 1) * seen * seen * (depth(a) + depth(b)) / 2 * (link.loose ? 0.55 : 1);
-      if (alpha < 0.012) continue;
-      const color = broken ? theme.warn : link.kind === 'speaks against' ? theme.against : own ? theme.tones[groups[(link.from === (chosen || hover) ? b : a)]] || theme.line : theme.line;
+      const broken = !!model.rings && isBroken(link);
+      const alpha = own ? 0.85 : ((base * (link.from.island === link.to.island ? firm : wide) * seen * seen * (deep[a] + deep[b])) / 2) * (link.loose ? 0.55 : 1);
+      if (alpha < 0.008) continue;
+      const color = broken ? theme.warn : link.kind === 'speaks against' ? theme.against : own ? toneOf(a === mainAt ? b : a) : theme.line;
+      const ax = screen[a * 4], ay = screen[a * 4 + 1], bx = screen[b * 4], by = screen[b * 4 + 1];
       const dash = link.loose || broken;
-      const dx = screen[b * 4] - screen[a * 4], dy = screen[b * 4 + 1] - screen[a * 4 + 1];
-      const long = dash ? Math.hypot(dx, dy) / dpr : -1;
-      lines.set([screen[a * 4], screen[a * 4 + 1], color[0], color[1], color[2], alpha, dash ? 0 : -1, screen[b * 4], screen[b * 4 + 1], color[0], color[1], color[2], alpha, long], l * 2 * LINE);
-      l += 1;
+      for (let end = 0; end < 2; end += 1) {
+        lines[k] = end ? bx : ax; lines[k + 1] = end ? by : ay;
+        lines[k + 2] = color[0]; lines[k + 3] = color[1]; lines[k + 4] = color[2]; lines[k + 5] = alpha;
+        lines[k + 6] = !dash ? -1 : end ? Math.hypot(bx - ax, by - ay) / dpr : 0;
+        k += LINE;
+      }
+      count += 1;
     }
+    let c = 0;
+    const point = (x, y, size, color, a, hollow) => {
+      const p = c * POINT;
+      points[p] = x; points[p + 1] = y; points[p + 2] = size;
+      points[p + 3] = color[0]; points[p + 4] = color[1]; points[p + 5] = color[2]; points[p + 6] = a; points[p + 7] = hollow;
+      c += 1;
+    };
     const now = performance.now();
-    for (const i of order) {
+    for (let at = 0; at < n; at += 1) {
+      const i = order[at];
       const node = model.nodes[i];
-      const color = node.group === 'goal' ? theme.goal : theme.tones[groups[i]] || theme.line;
-      const k = i * 4;
-      const x = screen[k], y = screen[k + 1], r = screen[k + 2];
+      const x = screen[i * 4], y = screen[i * 4 + 1], size = screen[i * 4 + 2];
       // What fell is faded, and what is doubtful is only half there, with a ring.
-      const a = vis[i] * depth(i) * (node.state === 'refuted' ? 0.5 : model.rings && node.doubtful ? 0.45 : 1);
-      if (node === chosen) point(x, y, r + 6 * dpr, theme.chosen, 0.9, true);
-      if (node.doubtful && node.state !== 'refuted' && vis[i] > 0.3) point(x, y, r + 3 * dpr, theme.warn, 0.85 * vis[i], true);
-      const age = born.has(node) ? (now - born.get(node)) / 1400 : 1;
-      if (age < 1) point(x, y, r + (4 + age * 22) * dpr, theme.accent, (1 - age) * 0.8, true);
-      else if (born.size) born.delete(node);
-      point(x, y, r * (isPlace(node) ? 0.82 : 1), color, Math.min(1, a), !!node.gone);
+      const a = vis[i] * deep[i] * (node.state === 'refuted' ? 0.5 : model.rings && node.doubtful ? 0.45 : 1);
+      if (node === chosen) point(x, y, size + 6 * dpr, theme.chosen, 0.9, 1);
+      if (node.doubtful && node.state !== 'refuted' && vis[i] > 0.3) point(x, y, size + 3 * dpr, theme.warn, 0.85 * vis[i], 1);
+      if (born.size && born.has(node)) {
+        const age = (now - born.get(node)) / 1400;
+        if (age < 1) point(x, y, size + (4 + age * 22) * dpr, theme.accent, (1 - age) * 0.8, 1);
+        else born.delete(node);
+      }
+      point(x, y, size * (isPlace(node) && node.group !== 'goal' ? 0.82 : 1), toneOf(i), Math.min(1, a), node.gone ? 1 : 0);
     }
-    pen.paint({ width, height, points, pointCount: c, lines, lineCount: l });
+    pen.paint({ width, height, points, pointCount: c, lines, lineCount: count });
   }
   let groupIndex = new Uint8Array(0);
   let grain = 1; // of many, each is drawn smaller
@@ -316,11 +349,24 @@ export function stage({ onpick, onhover, label }) {
         if (`${lines[lines.length - 1]} ${word}`.length > 30) lines.push(word);
         else lines[lines.length - 1] = `${lines[lines.length - 1]} ${word}`.trim();
       }
-      const k = goal.at * 4;
-      lines.forEach((line, i) => put(line, `600 ${13 * dpr}px ${theme.font}`, 13 * dpr, theme.text, vis[goal.at], (w) => [[screen[k] - w / 2, screen[k + 1] + screen[k + 2] + (16 + i * 19) * dpr]], true));
+      const [x, y] = [screen[goal.at * 4], screen[goal.at * 4 + 1] + screen[goal.at * 4 + 2] + 16 * dpr];
+      text.font = `600 ${13 * dpr}px ${theme.font}`;
+      const half = Math.max(...lines.map((line) => text.measureText(line).width)) / 2 + 6 * dpr;
+      const [top, bottom] = [y - 10 * dpr, y + ((lines.length - 1) * 18 + 10) * dpr];
+      mark(x - half, top, x + half, bottom, 2);
+      text.globalAlpha = 0.84 * vis[goal.at];
+      text.fillStyle = theme.bg;
+      text.beginPath();
+      text.roundRect(x - half, top, half * 2, bottom - top, 5 * dpr);
+      text.fill();
+      text.globalAlpha = vis[goal.at];
+      text.fillStyle = theme.text;
+      text.textAlign = 'center';
+      lines.forEach((line, i) => text.fillText(line, x, y + i * 18 * dpr));
+      text.textAlign = 'left';
     }
     for (const n of new Set([chosen, hover])) if (n && n !== goal && inside(n)) name(n, 60, true);
-    if (!few && !chosen) {
+    if (!few && !chosen && moves()) {
       const boxes = model.islands.map(() => [Infinity, Infinity, -Infinity, -Infinity, 0, 0]);
       for (const n of model.nodes) if (vis[n.at] > 0.3) {
         const b = boxes[n.island];
@@ -364,6 +410,7 @@ export function stage({ onpick, onhover, label }) {
       goal = own.positions;
       settling = going;
       if (!going) { goal = Float32Array.from(own.positions); own = null; }
+      if (follows && !drag) fit();
       busy = true;
     }
     if (goal && goal.length === pos.length && !(calm && settling)) {
@@ -454,6 +501,7 @@ export function stage({ onpick, onhover, label }) {
     el.setPointerCapture(ev.pointerId);
     drag = { x: ev.clientX, y: ev.clientY, far: 0, node: ev.button === 0 ? under(ev) : null, slide: flat() || ev.shiftKey || ev.button === 1, at: performance.now(), dx: 0 };
     spin = 0;
+    if (ev.button === 0 && !drag.node) follows = follows && !flat();
   });
   el.addEventListener('pointermove', (ev) => {
     if (!drag) return point(under(ev));
@@ -461,6 +509,7 @@ export function stage({ onpick, onhover, label }) {
     Object.assign(drag, { x: ev.clientX, y: ev.clientY, dx, far: drag.far + Math.abs(dx) + Math.abs(dy) });
     if (drag.far < 4) return undefined;
     if (drag.node && moves()) {
+      follows = false;
       // Across the screen, at the depth where it stands.
       const i = drag.node.at * 3;
       const s = cam.zoom;
@@ -479,8 +528,7 @@ export function stage({ onpick, onhover, label }) {
         own.pin(...pin);
       }
       drag.held = true;
-    } else if (drag.slide || drag.node) slide(-dx / cam.zoom, -dy / cam.zoom);
-    else {
+    } else if (drag.slide || drag.node) { follows = false; slide(-dx / cam.zoom, -dy / cam.zoom); } else {
       to.yaw -= dx * 0.0062;
       to.pitch = Math.max(-1.45, Math.min(1.45, to.pitch + dy * 0.0062));
     }
@@ -523,6 +571,7 @@ export function stage({ onpick, onhover, label }) {
     const x = ev.clientX - box.left - box.width / 2, y = ev.clientY - box.top - (box.height - FOOT) / 2;
     slide(x / to.zoom - x / next, y / to.zoom - y / next);
     to.zoom = next;
+    follows = false;
     wake();
   }, { passive: false });
   el.addEventListener('keydown', (ev) => {
@@ -536,6 +585,7 @@ export function stage({ onpick, onhover, label }) {
     else if (ev.key === '-') to.zoom = Math.max(0.12, to.zoom / 1.25);
     else if (ev.key === '0') fit();
     else return;
+    if (ev.key !== '0' && !(turn && !flat())) follows = false;
     ev.preventDefault();
     wake();
   });
@@ -563,9 +613,9 @@ export function stage({ onpick, onhover, label }) {
       grain = Math.max(0.58, Math.min(1.45, (400 / Math.max(1, n)) ** 0.2 * (n > 90 ? 0.9 : 0.8)));
       heavy = [...model.nodes].filter((node) => !isPlace(node)).sort((a, b) => b.size - a.size).slice(0, 160);
       [vis, want, screen] = [new Float32Array(n).fill(1), new Float32Array(n).fill(1), new Float32Array(n * 4)];
-      points = new Float32Array((n * 3 + 8) * POINT); // each may have two rings
+      points = new Float32Array((n * 4 + 8) * POINT); // each may have three rings
       lines = new Float32Array((model.links.length + 1) * 2 * LINE);
-      order = [...Array(n).keys()];
+      [order, chain, deep] = [new Int32Array(n), new Int32Array(n), new Float32Array(n)];
       theme = null;
       born = new Map();
       hover = null;
@@ -608,7 +658,7 @@ export function stage({ onpick, onhover, label }) {
       fit();
     },
     fit,
-    zoom(by) { to.zoom = Math.max(0.12, Math.min(9, to.zoom * by)); wake(); },
+    zoom(by) { follows = false; to.zoom = Math.max(0.12, Math.min(9, to.zoom * by)); wake(); },
     turn(on) { turning = on; wake(); },
     get turning() { return turning; },
     recolor() { theme = null; wake(); },

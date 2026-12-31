@@ -58,7 +58,7 @@ export function groupOf(node, scope) {
 }
 
 /** How far from the goal an entry stands: what holds is near, what is open at the edge, what fell beyond it. */
-const RINGS = { goal: 0, holds: 96, none: 132, 'under test': 146, open: 186, dormant: 206, refuted: 228, gone: 256 };
+const RINGS = { goal: 0, holds: 126, none: 152, 'under test': 164, open: 200, dormant: 216, refuted: 236, gone: 262 };
 
 /** What gathers in one place: a kind of entry, or, where all folders are shown, a folder. */
 function islands(answer, scope, nodes) {
