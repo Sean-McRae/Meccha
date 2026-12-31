@@ -2,7 +2,7 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.25.0 (2026-12-31)
 
 ### Agent
 - **Meccha looks things up by itself while it works, not only at the start.** When long work gets to a new part, it looks first for how those who do exactly this best do it and what goes wrong, and keeps the few things worth knowing with their source. A version written from memory is held against who publishes it, and an error it has not met is searched beside the work.
