@@ -146,7 +146,15 @@ fn two_work_at_one_desk() {
     #[cfg(target_os = "macos")]
     println!("OWN CURSOR is drawn at {:?}", meccha_desk::mac::cursor::seen());
     attempt(&mut s, &mut rows, "tick a box", on(json!({"action": "set", "target": "Loud", "value": true})), "Loud on");
-    attempt(&mut s, &mut rows, "choose from a list", on(json!({"action": "set", "target": "Color", "value": "Blue"})), "Color Blue");
+    let choose = on(json!({"action": "set", "target": "Color", "value": "Blue"}));
+    if cfg!(target_os = "macos") {
+        // An open menu takes everybody's keys there: it waits for a pause,
+        // which this person never makes.
+        let r = s.call(choose.clone());
+        assert!(r.error && r.text.contains("takes the keyboard for a moment"), "{}", r.text);
+    } else {
+        attempt(&mut s, &mut rows, "choose from a list", choose.clone(), "Color Blue");
+    }
     attempt(&mut s, &mut rows, "take a row", on(json!({"action": "click", "target": "Banana"})), "Took Banana");
     attempt(&mut s, &mut rows, "scroll", on(json!({"action": "scroll", "target": "Cherry", "amount": 5})), "Scrolled");
     attempt(&mut s, &mut rows, "a row out of view", on(json!({"action": "click", "target": "Fruit 33"})), "Took Fruit 33");
@@ -166,6 +174,11 @@ fn two_work_at_one_desk() {
 
     stop.store(true, Ordering::Relaxed);
     let told = hand.join().unwrap();
+    if cfg!(target_os = "macos") {
+        attempt(&mut s, &mut rows, "choose, once they pause", choose, "Color Blue");
+        let theirs = window(s.0.desk(), "Person").id;
+        assert_eq!(s.0.desk().person().unwrap().window, theirs, "their window has the keyboard again");
+    }
     println!("\nBESIDE {} ({})", std::env::consts::OS, s.0.desk().kind());
     for r in &rows {
         println!("| {:<28} | {} | {:<6} | {:>5} ms | {}", r.what, if r.ok { "yes" } else { "NO " }, r.way, r.ms, r.said);

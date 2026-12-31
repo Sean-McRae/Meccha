@@ -707,7 +707,8 @@ impl Hands {
         }
         let ours = front.is_some_and(|f| Some(f.pid) == pid(run.window) || run.opened.contains(&f.pid) || run.known.as_ref().is_some_and(|k| !k.contains(&f.id)));
         let p = self.desk.pointer()?;
-        let clicked = front.is_some_and(|f| f.rect.holds(p.x, p.y)) && self.person()?.1.is_some_and(|i| i < 400);
+        // They clicked into it themselves, or are only typing elsewhere.
+        let clicked = front.is_some_and(|f| f.rect.holds(p.x, p.y)) && self.person()?.1.is_some_and(|i| i < now.pressed.map_or(400, |_| 1_000)) && now.pressed.is_none_or(|ms| ms < 1_000);
         if ours && there && run.theirs != 0 && !clicked {
             self.desk.window(run.theirs, WindowDo::Focus)?;
             self.ours = Some(Instant::now());
@@ -925,6 +926,23 @@ impl Hands {
             let order: Vec<&Window> = all.iter().filter(|w| !w.popup && !w.shell && !w.minimised).collect();
             let under = order.iter().position(|w| w.id == run.window).and_then(|i| i.checked_sub(1)).map(|i| order[i].id);
             run.turn = Some(Turn { pointer: self.desk.pointer()?, front: run.theirs, window: run.window, under, since: Instant::now() });
+        }
+        Ok(())
+    }
+
+    /// Wait until the person does not type or point for a moment, for what is
+    /// done beside them but would swallow a letter of theirs.
+    fn lull(&mut self, run: &mut Run, why: &str) -> Result<()> {
+        let began = Instant::now();
+        let mut told = false;
+        while self.person()?.1.is_some_and(|i| i < STILL) {
+            if began.elapsed() > TURN {
+                return Err(format!("{why}, and the person is using theirs. Nothing was done: go on with other work and try it again later"));
+            }
+            if !std::mem::replace(&mut told, true) {
+                run.watch.shown(&Shown { what: said(&run.ask.input), app: run.program.clone(), window: run.window, wait: Some("pause"), ..Shown::default() });
+            }
+            self.pause(run, 30)?;
         }
         Ok(())
     }
@@ -1550,6 +1568,9 @@ impl Hands {
                 return Ok(format!("{} holds these entries; click one of them, the menu need not open:\n{}\n", self.brief(&line), below.join("\n")));
             }
         }
+        if button == Button::Left && !run.shared && self.desk.grabs(&line.node)? && self.desk.node(&line.node)?.is_some_and(|n| n.open != Some(true)) {
+            return Err(format!("{} takes the person's keyboard while it is open, so it is not left open: choose with {{\"action\":\"set\",\"target\":\"{}\",\"value\":\"the entry\"}}; a value it does not have tells which there are", self.brief(&line), cap(&squash(&line.name), 60)));
+        }
         // The control does it by itself where it can: no aim, nothing in the way.
         if button == Button::Left && times == 1 && with.is_empty() && word(step, "by").is_none() {
             let row = matches!(line.role.as_str(), "row" | "list item" | "tree item" | "tab" | "radio button");
@@ -1988,6 +2009,9 @@ impl Hands {
         let session = run.ask.session.clone();
         let line = place.line.clone().unwrap_or_default();
         self.front(run, &place.window)?;
+        if !run.shared && self.desk.grabs(&line.node)? {
+            self.lull(run, &format!("{} takes the keyboard for a moment to be chosen from", self.brief(&line)))?;
+        }
         if run.shared {
             // Without the keyboard in it an opened list takes no choice.
             self.desk.act(&line.node, &Act::Focus)?;
@@ -3190,7 +3214,7 @@ mod tests {
         }
         fn person(&mut self) -> Result<Person> {
             let s = self.0.borrow();
-            Ok(Person { window: s.windows.iter().find(|w| w.front).map_or(0, |w| w.id), idle: s.idle, stop: s.stop })
+            Ok(Person { window: s.windows.iter().find(|w| w.front).map_or(0, |w| w.id), idle: s.idle, stop: s.stop, ..Person::default() })
         }
         fn takes(&mut self, _: u64, _: Option<&str>, _: &Step) -> Result<Sent> {
             Ok(self.0.borrow().takes.unwrap_or(Sent::No))

@@ -14,6 +14,8 @@ const NAME: &str = "Meccha";
 pub(super) struct Heard {
     base: Instant,
     last: Arc<AtomicU64>,
+    /// The same for a mouse button.
+    pressed: Arc<AtomicU64>,
     /// The two devices of Meccha's own, which do not count.
     ours: Arc<AtomicU32>,
     works: Arc<AtomicBool>,
@@ -166,8 +168,8 @@ impl Second {
 
 impl Heard {
     pub(super) fn listen(display: &str) -> Heard {
-        let h = Heard { base: Instant::now(), last: Arc::default(), ours: Arc::default(), works: Arc::default() };
-        let (base, last, ours, works, display) = (h.base, h.last.clone(), h.ours.clone(), h.works.clone(), display.to_string());
+        let h = Heard { base: Instant::now(), last: Arc::default(), pressed: Arc::default(), ours: Arc::default(), works: Arc::default() };
+        let (base, last, pressed, ours, works, display) = (h.base, h.last.clone(), h.pressed.clone(), h.ours.clone(), h.works.clone(), display.to_string());
         let _ = std::thread::Builder::new().name("desk-person".into()).spawn(move || {
             let begin = || -> Result<Conn> {
                 let mut c = Conn::open(&display)?;
@@ -193,7 +195,12 @@ impl Heard {
                     }
                     let (who, ours) = (le16(&e, 10) as u32, ours.load(Ordering::Relaxed));
                     if who != ours & 0xffff && who != ours >> 16 {
-                        last.store(base.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        let now = base.elapsed().as_millis() as u64;
+                        last.store(now, Ordering::Relaxed);
+                        // Not the wheel, whose notches are buttons too.
+                        if le16(&e, 8) == 15 && le32(&e, 16) <= 3 {
+                            pressed.store(now, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -201,8 +208,10 @@ impl Heard {
         h
     }
 
-    fn idle(&self) -> Option<u64> {
-        self.works.load(Ordering::Relaxed).then(|| (self.base.elapsed().as_millis() as u64).saturating_sub(self.last.load(Ordering::Relaxed)))
+    /// For how long nothing was touched, and no button was pressed.
+    fn idle(&self) -> Option<(u64, u64)> {
+        let since = |t: &AtomicU64| (self.base.elapsed().as_millis() as u64).saturating_sub(t.load(Ordering::Relaxed));
+        self.works.load(Ordering::Relaxed).then(|| (since(&self.last), since(&self.pressed)))
     }
 }
 
@@ -218,7 +227,8 @@ impl X11 {
         let keys = self.c.ask(44, 0, &[])?;
         let down = |sym: u32| self.map.iter().any(|(c, s)| s.first() == Some(&sym) && keys[8 + *c as usize / 8] >> (c % 8) & 1 == 1);
         let either = |a: u32| down(a) || down(a + 1);
-        Ok(Person { window, idle: self.heard.as_ref().and_then(Heard::idle), stop: down(0xff1b) && either(0xffe3) && (either(0xffe9) || either(0xffe7)) && either(0xffe1) })
+        let still = self.heard.as_ref().and_then(Heard::idle);
+        Ok(Person { window, idle: still.map(|s| s.0), pressed: still.map(|s| s.1), stop: down(0xff1b) && either(0xffe3) && (either(0xffe9) || either(0xffe7)) && either(0xffe1) })
     }
 
     fn second(&mut self) -> Result<&mut Second> {
@@ -383,7 +393,7 @@ impl X11 {
     /// From now on, and for a moment, the window manager and the program of
     /// this window take the second pointer for the person's: whatever they
     /// give the keyboard to does not get theirs.
-    pub(super) fn lend(&mut self, window: u32) -> Result<()> {
+    pub(super) fn lend_own(&mut self, window: u32) -> Result<()> {
         self.second()?;
         let root = self.c.root;
         let manager = self.c.numbers(root, "_NET_SUPPORTING_WM_CHECK").first().copied();
@@ -435,7 +445,7 @@ impl X11 {
         }
         let root = self.c.root;
         let before = self.c.numbers(root, "_NET_CLIENT_LIST_STACKING");
-        self.lend(w)?;
+        self.lend_own(w)?;
         self.as_second(step)?;
         // It hears of the click before the window does.
         std::thread::sleep(Duration::from_millis(12));

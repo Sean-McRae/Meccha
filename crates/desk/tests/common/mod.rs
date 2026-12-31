@@ -74,6 +74,7 @@ timed! {
     at(x: i32, y: i32) -> Got<Option<u64>>;
     pointer() -> Got<Pointer>;
     person() -> Got<Person>;
+    grabs(id: &str) -> Got<bool>;
     takes(window: u64, node: Option<&str>, step: &Step) -> Got<Sent>;
     deliver(window: u64, node: Option<&str>, steps: &[Step]) -> Got<()>;
     cursor(at: Option<(i32, i32)>, window: u64) -> ();

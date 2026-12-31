@@ -126,7 +126,7 @@ impl Windows {
         let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
         let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
         let front = unsafe { GetForegroundWindow() };
-        Person { window: front.0 as usize as u64, idle: known.then(|| unsafe { GetTickCount() }.wrapping_sub(last.dwTime) as u64), stop: down(0x1b) && down(0x11) && down(0x12) && down(0x10) }
+        Person { window: front.0 as usize as u64, idle: known.then(|| unsafe { GetTickCount() }.wrapping_sub(last.dwTime) as u64), pressed: None, stop: down(0x1b) && down(0x11) && down(0x12) && down(0x10) }
     }
 
     /// The control keys go to, and what it makes of them.
