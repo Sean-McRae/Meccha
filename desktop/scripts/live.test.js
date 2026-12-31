@@ -133,6 +133,16 @@ test('only the process that asked is answered, once, with what it offered', asyn
   assert.strictEqual(result, 'Then: yes-it-ran\n\nExit code: 0');
 });
 
+test('full autonomy settles the question that is open, and the chosen mode stays', async () => {
+  script = ({ results }) => (results.length ? [{ text: 'Done.' }] : [{ tool: 'Bash', input: { command: 'echo there' } }]);
+  await say('settles', 'go', { autonomy: 'ask' });
+  assert.strictEqual((await until(() => events('settles', 'ask')[0])).autonomy, 'runs');
+  assert.ok((await ask('live:set', { chat: 'settles', autonomy: 'full' })).ok);
+  await until(() => events('settles', 'result').length === 1);
+  assert.strictEqual(events('settles', 'ask_closed')[0].why, 'autonomy');
+  assert.deepStrictEqual([events('settles', 'state').at(-1).mode, events('settles', 'state').at(-1).autonomy], ['default', 'full']);
+});
+
 test('questions: every one answered, from the options or in own words', async () => {
   const questions = [{ header: 'Boat', question: 'Which boat?', multi: false, options: [{ label: 'Red' }, { label: 'Blue' }] }, { header: 'Day', question: 'When?', multi: true, options: [{ label: 'Mon' }, { label: 'Tue' }] }];
   script = ({ results }) => (results.length ? [{ text: results[0] }] : [{ tool: 'AskUserQuestion', input: { questions } }]);

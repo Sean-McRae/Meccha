@@ -29,6 +29,25 @@ const BOX = '.composer-tools .autonomy-chip';
 const pick = (value) => `document.querySelector('.settings-page .choice input[value="${value}"]').click(); 1`;
 const open = `window.__meccha.runAction('settings.open', 'computer'); 1`;
 
+// What is open when it is switched on, with what becomes of it.
+const ask = (id, autonomy, fields) => ({ type: 'ask', id, kind: 'permission', tool: 'Bash', title: 'Run a command', warnings: [], always: null, ...(autonomy ? { autonomy } : {}), ...fields });
+const MAIL = ask('m1', 'runs', { tool: 'Computer', title: 'Click [3] “Send” · Mail', warnings: ['Sends “The room is booked for Monday” to Anna'], input: { action: 'click', target: 3, program: 'Mail', '@desk': { names: { 3: 'Send' }, acts: ['sends or publishes something'], alone: true, sends: [{ to: 'Anna', what: 'The room is booked for Monday, 10 to 12.', place: 'Mail' }] } } });
+const PUSH = ask('p1', 'left', { input: { command: 'git push origin main' }, reason: 'ask rule `Bash(git push:*)`' });
+const COLOR = ask('q1', 'decided', { kind: 'question', tool: '', title: '', questions: [{ header: 'Color', question: 'Which color should the sign have?', options: [{ label: 'Blue', description: '' }, { label: 'Green', description: '' }], multi: false }] });
+const MORE = [ask('b1', 'runs', { input: { command: 'npm install' } }), ask('b2', 'runs', { input: { command: 'npm run build' } })];
+const STAYS = ask('w1', 'waits', { input: { command: 'npm run wait' } });
+const OLD = ask('o1', '', { input: { command: 'npm run old' } });
+const lines = `[...document.querySelectorAll('#autonomy-open li')].map((li) => li.textContent)`;
+const asksOpen = `window.__meccha.state.chats.x1.asks.map((a) => a.id).join(' ')`;
+const switchOn = async ({ js, wait }) => {
+  // In a low window an open ask has the place of the button; then it is found by its name.
+  await js(`window.__meccha.runAction('mode.pick'); 1`);
+  await wait(200);
+  await js(must('the menu is at the message box', `document.querySelector('.menu').getBoundingClientRect().left >= document.querySelector('#composer').getBoundingClientRect().left`));
+  await js(press('Full autonomy in this chat'));
+  await wait(250);
+};
+
 const page = (name, extra = {}) => ({
   name: `autonomy-page${name}`, state: chat(), sessions, ...extra,
   async run({ js, wait, shot, key }) {
@@ -127,6 +146,89 @@ module.exports = [
       await wait(600);
       await js(must('it is off everywhere', `!(${shows(TOP)})`));
       await shot('3-off');
+    },
+  },
+  ...[['', {}], ...Object.entries(SMALL).map(([name, size]) => [`-${name}`, { size }])].map(([name, extra]) => ({
+    // It was explained before; what is open is said all the same.
+    name: `autonomy-open${name}`, state: chat(), sessions, prefs: { autonomyExplained: true }, live: { x1: [MAIL, PUSH, COLOR, STAYS, OLD] }, ...extra,
+    async run(t) {
+      const { js, wait, shot } = t;
+      await wait(300);
+      await js(`window.__meccha.runAction('mode.pick'); 1`);
+      await wait(200);
+      await shot('0-menu');
+      await js(`window.__meccha.closeMenu(); 1`);
+      await switchOn(t);
+      await js(must('each line, with what goes ahead first', `${lines}.join('|') === 'The open question goes ahead too: Send this to Anna in Mail.|The open question is not done, one of your rules or a safety check holds it: Run a command: git push origin main.|Meccha answers its open question itself: Which color should the sign have?'`));
+      await js(must('it is not explained again', `!document.querySelector('dialog[open]').textContent.includes('your own mouse')`));
+      await shot('1-three');
+      await js(press('Turn on full autonomy'));
+      await wait(300);
+      await js(must('only those stay that were not named', `${asksOpen} === 'w1 o1'`));
+      await js(must('it is on', shows(TOP)));
+      await shot('2-on');
+    },
+  })),
+  {
+    name: 'autonomy-open-many', state: chat(), sessions, live: { x1: [PUSH, COLOR, MAIL, ...MORE] },
+    async run(t) {
+      const { js, wait, shot, key } = t;
+      await wait(300);
+      await switchOn(t);
+      await js(must('three, and how many more', `${lines}.length === 4 && ${lines}[0].includes('Anna') && ${lines}[3] === 'And 2 more.'`));
+      await shot('1-first-time');
+      await key('Escape');
+      await wait(200);
+      await js(must('nothing is settled', `${asksOpen} === 'p1 q1 m1 b1 b2' && !(${shows(TOP)})`));
+    },
+  },
+  {
+    // An ask opens and closes while the question is up.
+    name: 'autonomy-open-changes', state: chat(), sessions, prefs: { autonomyExplained: true }, live: { x1: [COLOR] }, script: [{ ask: { ...MAIL, id: undefined } }, { text: 'Sent.' }],
+    async run(t) {
+      const { js, wait, shot, key } = t;
+      await wait(300);
+      await switchOn(t);
+      await js(must('one line', `${lines}.length === 1`));
+      await js(`window.__meccha.engine.send('Tell Anna', { chatId: 'x1' }); 1`);
+      await t.waitFor(`${lines}.length === 2`);
+      await js(must('the new one comes first', `${lines}[0].includes('Anna')`));
+      await js(press('Turn on full autonomy'));
+      await wait(100);
+      await js(must('a yes before it could be read is none', `!!document.querySelector('dialog[open]') && !(${shows(TOP)})`));
+      await shot();
+      await wait(800);
+      await js(press('Turn on full autonomy'));
+      await wait(900);
+      await js(must('it goes on without the person', `${asksOpen} === '' && ${shows(TOP)} && document.querySelector('.transcript, #transcript').textContent.includes('Sent.')`));
+      await key('Escape');
+    },
+  },
+  {
+    // An older program says nothing of its asks: nothing is settled there, and nothing is claimed.
+    name: 'autonomy-open-older', state: chat(), sessions, prefs: { autonomyExplained: true }, live: { x1: [OLD] },
+    async run(t) {
+      const { js, wait, shot } = t;
+      await wait(300);
+      await switchOn(t);
+      await js(must('it is on, and the ask is still open', `!document.querySelector('dialog[open]') && ${shows(TOP)} && ${asksOpen} === 'o1'`));
+      await shot();
+    },
+  },
+  {
+    // A mode chosen in the session itself ends it, and it does not come back.
+    name: 'autonomy-ended', state: chat(), sessions, prefs: { autonomyExplained: true }, live: { x1: [] }, script: [{ state: { mode: 'default', autonomy: 'ask' } }, { text: 'Asking again.' }],
+    async run(t) {
+      const { js, wait } = t;
+      await wait(200);
+      await switchOn(t);
+      await js(must('it is on', shows(TOP)));
+      await wait(1700);
+      await js(`window.__meccha.engine.send('Ask me again', { chatId: 'x1' }); 1`);
+      await wait(900);
+      await js(must('it is off, and is not kept for the next start', `!(${shows(TOP)}) && window.__meccha.state.chats.x1.settings.autonomy === null`));
+      await js(mode('default'));
+      await t.shot();
     },
   },
   {

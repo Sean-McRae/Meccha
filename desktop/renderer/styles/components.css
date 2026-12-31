@@ -787,3 +787,13 @@ dialog.dialog::backdrop {
   margin-top: 2px;
   color: var(--text-3);
 }
+
+/* What is open now, and what the switch does with it. */
+#autonomy-open li {
+  color: var(--text);
+}
+
+#autonomy-open span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
