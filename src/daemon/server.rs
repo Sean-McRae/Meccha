@@ -1395,7 +1395,7 @@ impl Daemon {
         let mut ticks = 0u64;
         let mut attention = String::new();
         loop {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
             ticks += 1;
             if self.subscribers.lock().unwrap().is_empty() {
                 continue;
@@ -1403,7 +1403,7 @@ impl Daemon {
             let now = self.version.load(Ordering::SeqCst);
             // Questions and held actions live in the ledgers: look about
             // once a second even when no record changed.
-            if now == seen && ticks % 3 != 0 {
+            if now == seen && ticks % 9 != 0 {
                 continue;
             }
             let items = serde_json::to_value(self.attention()).unwrap_or(Value::Null);

@@ -1236,6 +1236,7 @@ dependencies = [
  "lsp-types",
  "meccha-browser",
  "meccha-compare",
+ "meccha-desk",
  "meccha-ears",
  "meccha-instrument",
  "meccha-office",
@@ -1313,6 +1314,21 @@ dependencies = [
  "image",
  "serde_json",
  "similar",
+]
+
+[[package]]
+name = "meccha-desk"
+version = "0.23.0"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "libc",
+ "meccha-watch",
+ "png",
+ "rquickjs",
+ "serde",
+ "serde_json",
+ "windows",
 ]
 
 [[package]]

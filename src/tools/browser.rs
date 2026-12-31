@@ -837,6 +837,9 @@ fn sites_of(call: &Call, here: Option<String>) -> Vec<String> {
 /// `input` with the sites it is for and what it does there that cannot be
 /// taken back, as the permission engine and the approval box take it. Whatever a caller wrote there itself is dropped.
 pub fn placed(session_id: &str, tool: &str, input: &Value) -> Value {
+    if tool == "Computer" {
+        return super::computer::placed(session_id, input);
+    }
     let mut out = input.clone();
     let (true, Some(o)) = (tool == TOOL_NAME, out.as_object_mut()) else { return out };
     o.shift_remove(PAGE);

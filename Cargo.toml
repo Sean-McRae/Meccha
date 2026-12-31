@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/browser", "crates/compare", "crates/ears", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
-default-members = [".", "crates/browser", "crates/compare", "crates/ears", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
+members = ["crates/browser", "crates/compare", "crates/desk", "crates/ears", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
+default-members = [".", "crates/browser", "crates/compare", "crates/desk", "crates/ears", "crates/instrument", "crates/office", "crates/paint", "crates/pixels", "crates/plugins", "crates/stage", "crates/sys", "crates/things", "crates/voice", "crates/watch"]
 # Worktrees kept inside the checkout are checkouts of their own.
 exclude = [".claude", ".meccha"]
 
@@ -37,6 +37,7 @@ embeddings = []
 [dependencies]
 meccha-browser = { path = "crates/browser" }
 meccha-compare = { path = "crates/compare" }
+meccha-desk = { path = "crates/desk" }
 meccha-ears = { path = "crates/ears" }
 meccha-instrument = { path = "crates/instrument" }
 meccha-office = { path = "crates/office" }
@@ -113,6 +114,9 @@ meccha-browser = { path = "crates/browser", features = ["testkit"] }
 # Measuring pictures and sound is arithmetic over every pixel: optimized in
 # debug builds too, or a check that takes a moment takes many seconds.
 [profile.dev.package.meccha-compare]
+opt-level = 2
+
+[profile.dev.package.meccha-desk]
 opt-level = 2
 
 [profile.dev.package.meccha-ears]

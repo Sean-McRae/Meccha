@@ -113,6 +113,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         .collect();
 
     let mut resolved = resolve_provider(&provider_overrides(cli))?;
+    crate::pace::mark("settings");
     let mut effort_now = None;
     if let Some(effort) = &cli.effort {
         let Some(level) = crate::models::Effort::parse(effort) else {
@@ -161,7 +162,15 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
     // Nobody hears a live session yet: it says that the folder is restricted,
     // and `/security trust` asks.
     options.trust = decide_trust(cli, &cwd, interactive && start_session && !crate::live::on());
+    if start_session && !cli.continue_session && cli.resume.is_none() {
+        crate::envsnap::begin(&cwd);
+    }
+    if start_session {
+        crate::polish::look_around(&cwd);
+    }
+    crate::pace::mark("security");
     let mut loaded = load_context(&options);
+    crate::pace::mark("context");
     if !loaded.restricted.is_empty() {
         // The remedy names the command that works where the user is: the
         // slash command in a session, `meccha trust` (this folder) outside.
@@ -193,6 +202,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         }
     });
     let mcp = Arc::new(mcp);
+    crate::pace::mark("servers");
     loaded.warnings.extend(mcp.warnings.clone());
     let small_model = cli
         .small_model
@@ -375,6 +385,7 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
             hook_context = Some(session_start.additional_context.join("\n\n"));
         }
     }
+    crate::pace::mark("session");
     let system_prompt = build_system_prompt(&PromptContext {
         loaded: &loaded,
         cwd: &cwd,
@@ -2205,7 +2216,14 @@ pub fn main() {
     crate::tools::sandbox::maybe_run_helper();
     #[cfg(windows)]
     meccha_sys::proc::run_helper();
+    #[cfg(windows)]
+    meccha_sys::keyboard::run_helper();
+    // The hands on this desktop of a Meccha inside WSL, or Meccha's own
+    // pointer on macOS.
+    #[cfg(any(windows, target_os = "macos"))]
+    crate::tools::computer::maybe_run_helper();
     meccha_sys::term::prepare_output();
+    crate::pace::mark("program");
     // Before any project settings change this process's environment.
     crate::voice::env::remember();
     async_main();
@@ -2330,6 +2348,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
     let probe_model = start_session || matches!(command, Some(CliCommand::Doctor { .. }));
     let _listening = (start_session && runs_interactive(&cli) && !crate::live::on()).then(theme::backdrop::ask);
     let prepared = prepare(&cli, start_session, probe_model).await?;
+    crate::pace::mark("prepared");
 
     if let Some(command) = command {
         return match command {

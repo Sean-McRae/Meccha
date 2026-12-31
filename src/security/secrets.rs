@@ -137,6 +137,10 @@ pub fn secret_value(value: &str) -> bool {
     if v.starts_with('/') || v.starts_with("~/") || v.starts_with("./") || v.starts_with("http://") || v.starts_with("https://") && !v.contains('@') {
         return false;
     }
+    // A Windows folder written with slashes, as PWD often is.
+    if v.get(1..3) == Some(":/") && v.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return false;
+    }
     let lower = v.to_ascii_lowercase();
     const PLACEHOLDERS: &[&str] = &["changeme", "change-me", "your-", "your_", "xxxxxx", "example", "placeholder", "<", "redacted", "dummy", "notset", "none", "null"];
     if PLACEHOLDERS.iter().any(|p| lower.contains(p)) || v.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') {

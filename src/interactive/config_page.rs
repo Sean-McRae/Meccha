@@ -61,6 +61,8 @@ enum What {
     Methods,
     Recheck,
     Memory,
+    OwnCursor,
+    SharedMouse,
 }
 
 pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[("set <setting> <value>", "Change one setting, by its name")];
@@ -98,9 +100,9 @@ const SETTINGS: &[Setting] = &[
         saved: Saved::Settings(&["missions", "questionDeadlineSecs"]),
         options: &[Opt("300", "wait 5 minutes", ""), Opt("900", "wait 15 minutes", ""), Opt("3600", "wait an hour", ""), Opt("0", "do not wait", "Decided at once, and you can overrule it"), Opt("60", "wait a minute", "")],
         opens: None,
-        about: "How long a mission's question waits for you before advisers decide it",
+        about: "How long a mission's question waits for you before Meccha decides it",
     },
-    Setting { section: "Work", label: "Advisers", what: What::Advisers, saved: Saved::Settings(&["missions", "collectiveSize"]), options: &[Opt("3", "3", ""), Opt("4", "4", ""), Opt("5", "5", "")], opens: None, about: "How many decide a question that you did not answer in time" },
+    Setting { section: "Work", label: "Advisers", what: What::Advisers, saved: Saved::Settings(&["missions", "collectiveSize"]), options: &[Opt("3", "3", ""), Opt("4", "4", ""), Opt("5", "5", "")], opens: None, about: "How many independent advisers Meccha hears before it decides a question you did not answer in time" },
     Setting {
         section: "Safety",
         label: "Permissions",
@@ -130,6 +132,16 @@ const SETTINGS: &[Setting] = &[
         opens: Some(("/browser", true)),
         about: "",
     },
+    Setting { section: "Computer", label: "Own cursor", what: What::OwnCursor, saved: Saved::Config(&["computer", "own_cursor"]), options: ON_OFF, opens: None, about: "Show where Meccha points and clicks on the desktop" },
+    Setting {
+        section: "Computer",
+        label: "Shared mouse",
+        what: What::SharedMouse,
+        saved: Saved::Config(&["computer", "shared_mouse"]),
+        options: &[Opt("\"ask\"", "ask me", ""), Opt("\"idle\"", "when I am idle", "In a pause of yours, for a moment"), Opt("\"never\"", "never", "Meccha says what it could not do")],
+        opens: None,
+        about: "Use my mouse and keyboard when a program listens to nothing else",
+    },
     Setting { section: "Look", label: "Theme", what: What::Theme, saved: Saved::ByCommand, options: &[], opens: Some(("/appearance", true)), about: "Colours, light or dark, and the background, with a live preview" },
     Setting {
         section: "Look",
@@ -158,10 +170,10 @@ const SETTINGS: &[Setting] = &[
         saved: Saved::Settings(&["notify", "when"]),
         options: &[Opt("\"away\"", "when I am away", ""), Opt("\"always\"", "always", ""), Opt("\"never\"", "never", "")],
         opens: Some(("/notify", false)),
-        about: "When something needs you or is done, through this terminal",
+        about: "Tell you when something needs you or is done",
     },
     Setting { section: "Notices", label: "On the desktop too", what: What::Desktop, saved: Saved::Settings(&["notify", "desktop"]), options: OFF_ON, opens: None, about: "Also as a notification of your system" },
-    Setting { section: "Notices", label: "Window title", what: What::Title, saved: Saved::Settings(&["terminal", "title"]), options: ON_OFF, opens: None, about: "Show in the title of this window what Meccha is doing" },
+    Setting { section: "Notices", label: "Window title", what: What::Title, saved: Saved::Settings(&["terminal", "title"]), options: ON_OFF, opens: None, about: "Show in the title of the terminal's window what Meccha is doing" },
     Setting { section: "Memory", label: "Keep what worked", what: What::Methods, saved: Saved::Settings(&["memory", "keepMethods"]), options: ON_OFF, opens: None, about: "When a check proves a result, note the steps for similar work, on this machine only" },
     Setting { section: "Memory", label: "Recheck notes", what: What::Recheck, saved: Saved::Settings(&["memory", "verifyWhenIdle"]), options: ON_OFF, opens: None, about: "While idle in the background, check notes that became doubtful" },
     Setting { section: "Memory", label: "Memory", what: What::Memory, saved: Saved::ByCommand, options: &[], opens: Some(("/memory", true)), about: "What Meccha remembers: read it, change it, forget it" },
@@ -267,6 +279,8 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Title => json!(settings.terminal.title.unwrap_or(true)),
         What::Methods => json!(settings.memory.limits().keep_methods),
         What::Recheck => json!(settings.memory.limits().verify_when_idle),
+        What::OwnCursor => json!(crate::tools::computer::own_cursor(&agent.runtime.app_config)),
+        What::SharedMouse => json!(crate::tools::computer::shared_mouse(&agent.runtime.app_config)),
         // Fixed when the session starts: what is saved is what comes.
         What::Effort => files.decided(setting.saved).map(|(v, _)| v).unwrap_or(Value::Null),
         _ => Value::Null,
@@ -331,6 +345,10 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Sandbox => settings.sandbox.mode = text(),
         What::Review => runtime.auto_verify = value.as_bool().unwrap_or(true),
         What::LookFirst => runtime.app_config.look_first = value.as_bool(),
+        What::OwnCursor | What::SharedMouse => {
+            let key = if what == What::OwnCursor { "own_cursor" } else { "shared_mouse" };
+            let _ = crate::config::set_json_key(runtime.app_config.computer.get_or_insert(Value::Null), &[key], Some(value.clone()));
+        }
         What::Questions => settings.missions.question_deadline_secs = value.as_u64(),
         What::Advisers => settings.missions.collective_size = value.as_u64().map(|n| n as usize),
         What::Notify => settings.notify.when = text(),

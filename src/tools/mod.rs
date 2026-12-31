@@ -16,6 +16,7 @@ mod office;
 pub mod pages;
 pub mod picture;
 pub mod readers;
+pub mod ready;
 pub mod registry;
 pub mod repl;
 pub mod running;
@@ -352,6 +353,8 @@ pub struct AppState {
     pub clock: crate::clock::Clock,
     /// How earlier runs of a command went.
     pub runs: crate::again::Runs,
+    /// Shells that wait for the next command.
+    pub ready: Mutex<Vec<ready::Ready>>,
     /// Something is to be made: what works on this machine is worth telling.
     pub making: std::sync::atomic::AtomicBool,
     /// Subagents started with `run_in_background` and their unread reports.
@@ -401,6 +404,7 @@ impl Default for AppState {
             so_far: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
+            ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
             review: Default::default(),
@@ -730,9 +734,13 @@ pub struct ToolContext {
     /// The model itself made this call: one that takes long may go on in the
     /// background. A program or another tool that called needs the result.
     pub long_goes_on: bool,
+    /// What follows of a call that runs while it is written.
+    pub steps: Option<Steps>,
     /// The id of the model's call that runs; empty outside one.
     pub call: String,
 }
+
+pub type Steps = Arc<Mutex<Option<std::sync::mpsc::Receiver<meccha_desk::hands::Next>>>>;
 
 impl ToolContext {
     /// A live mission nobody is attending.
@@ -1612,6 +1620,16 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     let input = &input;
+    // Questions nobody answered that the agent decides here: checked before
+    // anything of this update is applied.
+    let verdicts = {
+        let mission = ctx.state.mission.lock().unwrap();
+        crate::mission::decide::read(mission.as_ref(), input, ctx.depth)
+    };
+    let verdicts = match verdicts {
+        Ok(verdicts) => verdicts,
+        Err(err) => return ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
+    };
     let wanted = {
         let mission = ctx.state.mission.lock().unwrap();
         harness::checks_to_run(&mission, input)
@@ -1678,6 +1696,12 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
         result
     };
+    let result = result.map(|mut report| {
+        for line in crate::mission::decide::apply(ctx, verdicts) {
+            report.push_str(&format!("\n{line}"));
+        }
+        report
+    });
     // The agent promoted the request to a mission itself: one line, once.
     let announcement = ctx.state.mission.lock().unwrap().as_mut().and_then(crate::mission::take_announcement);
     if let (Some(line), Some(tx)) = (announcement, &ctx.event_tx) {
@@ -1826,8 +1850,9 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         && task.status.lock().unwrap().as_str() == "running"
         // What the person writes goes before what is waited for.
         && !agent::person_waits(ctx)
+        && !registry::urgent(&ctx.session_id)
     {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        registry::stir(std::time::Duration::from_millis(50)).await;
     }
     let status = watched.end(&task);
     let total = size(&task.output_path);
@@ -2250,6 +2275,21 @@ fn core_tool_defs() -> Vec<ToolDef> {
                     },
                     "lines": {"type": "array", "items": {"type": "object"}, "description": "Lines of work, upserted by name: {\"name\", \"prediction\", \"budget\", \"kill\": \"<when to drop it>\", \"status\": \"active|killed|done\", \"reason\"}. Killing one needs the reason."},
                     "best": {"type": "string", "description": "The best result so far (open-ended goals): what it is and where, with its measured value."},
+                    "decide": {
+                        "type": "array",
+                        "description": "Settle questions the user did not answer in time, once you are told so. Each: which question, your answer, why, and how it is undone; or leave: true when only the user may decide it (money, sending, deleting for good, permissions).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": {"type": "string", "description": "Its id (Q1)."},
+                                "answer": {"type": "string", "description": "One of its options, or your own."},
+                                "why": {"type": "string"},
+                                "undo": {"type": "string", "description": "How it is undone if the user wants it otherwise."},
+                                "leave": {"type": "boolean"}
+                            },
+                            "required": ["question"]
+                        }
+                    },
                     "replanReason": {"type": "string", "description": "Why the criteria's dependencies changed (recorded in the decision log)."},
                     "oracles": {"type": "array", "items": {"type": "object"}, "description": "Known-good oracles, named once at charter time ([] if none): {\"kind\": \"differential\" (the pre-mission code vs now on the same command) | \"reference\" (an external tool, exit 0 passes) | \"golden\" (output must match a file), \"command\", \"golden\": \"<file>\"}. Meccha validates each by running it."},
                     "attempt": {"type": "object", "description": "Your current attempt, for its summary if a check later fails: {\"hypothesis\", \"approach\", \"untried\": [...]}."}
@@ -2291,7 +2331,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "AskUserQuestion",
-            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation (explore first). One decision per question: split compound questions. Give each a default (the option to use if unanswered) and its impact; benign ones are never asked, only logged. It waits a few minutes; if nobody answers, independent advisers decide what can be undone and the work goes on (what cannot stays with the user). During a mission it returns at once and they decide at the deadline; keep working on what it does not block.",
+            "Ask the user one to four multiple-choice questions when requirements are ambiguous and cannot be resolved by investigation (explore first). One decision per question: split compound questions. Give each its impact, and as default the option you lean to; benign ones are never asked, only logged. It waits a few minutes; if nobody answers you are told what independent advisers say, and you decide what can be undone (what cannot stays with the user). During a mission it returns at once and you are told at the deadline; keep working on what it does not block.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2317,9 +2357,9 @@ fn core_tool_defs() -> Vec<ToolDef> {
                                         "required": ["label", "description"]
                                     }
                                 },
-                                "default": {"type": "string", "description": "Label of the option to use if no one answers (default: the first)."},
+                                "default": {"type": "string", "description": "Label of the option you lean to. It never takes effect by itself: if no one answers, you decide."},
                                 "impact": {"type": "string", "enum": ["critical", "divergent", "benign"], "description": "critical: the task fails without the right answer; divergent: outcomes differ by answer; benign: you can infer it (logged as an assumption, never asked)."},
-                                "reversible": {"type": "boolean", "description": "Can a wrong answer be undone later? (default true)"},
+                                "reversible": {"type": "boolean", "description": "Can a wrong answer be undone later? (default true). Say false for money, sending or publishing, deleting for good and permissions: those wait for the user."},
                                 "blocks": {"type": "array", "items": {"type": "string"}, "description": "Criterion ids (C2) that cannot progress until it is answered."},
                                 "blast_radius": {"type": "string", "description": "What a wrong answer would touch, in a word: file, module, project, data or users."}
                             },
@@ -2490,6 +2530,7 @@ pub(crate) mod tests {
             interactive: false,
             event_tx: None,
             long_goes_on: false,
+            steps: None,
             call: String::new(),
         }
     }

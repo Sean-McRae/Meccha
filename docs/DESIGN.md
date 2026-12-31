@@ -1381,9 +1381,14 @@ Inside a store:
   renamed `lessons.jsonl.migrated`.
 - `rollups/YYYY-MM.md`: monthly digests written by idle upkeep;
   searchable, never listed in the view.
-- `inbox/`: subagents' Memory calls (and their note proposals) land here;
-  the root merges them (`Memory action=merge_inbox`, `/memory accept`,
-  consolidation); `/memory leave` sets one aside under `inbox/left/`. A claim that disagrees with the recorded value becomes an
+- `inbox/`: subagents' Memory calls (and their note proposals) land here
+  and wait on disk until somebody decides; nothing takes them by itself. The
+  agent does with `Memory action=merge_inbox`: without `ids` it lists each
+  with its id, who proposes it, on what evidence and what it contradicts;
+  `ids` takes those, `leave` with `why` turns those down (a `proposal_left`
+  episode). The person does with `/memory accept` and `/memory leave`. What
+  is turned down lies under `inbox/left/`. How many wait stands in the memory
+  view and once, in a line, after a compaction. A claim that disagrees with the recorded value becomes an
   open `CONFLICT` entry, never last-write-wins. Every merge is a `merge`
   episode with its inputs, outputs and rule; `Memory action=unmerge
   id=ep:…` reverses one by appending (old claim value back or the key
@@ -1460,8 +1465,8 @@ that cites it. Near matches use shingle similarity at
 advises.
 
 Consolidation: at compaction (root only, `memory.consolidateAtCompaction`,
-default on) and `/memory consolidate`. It merges the inbox, then asks the
-model for at most three learnings only when there are unconsolidated
+default on) and `/memory consolidate`, which afterwards has the agent decide
+about the inbox and say what it kept. The step itself asks the model for at most three learnings only when there are unconsolidated
 verified outcomes (a prompt or steer after the agent acted, or a
 fail→pass); each learning must cite one of them and goes to
 `notes/learnings.md`. Nothing new means no model call. The prompt skips
@@ -2358,7 +2363,7 @@ killing one requires a reason.
 | `/mission overrule <D1> <answer>` | Roll back to its checkpoint and redo with your answer |
 | `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; after an approval Meccha looks again and does it itself, once; always also allows calls like it for this mission |
 | `/mission commands on\|off` | Whether commands inside this project run without asking while you are away |
-| `/mission config` | Question deadlines and the collective |
+| `/mission config` | Question deadlines and the advisers |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
 | `/inbox` | Everything waiting for you, by mission and by what you do (see [`/inbox`](#inbox)) |
 | `/quick <request>` · `/btw <request>` | A side request: handled now, then the work goes on |
@@ -2426,30 +2431,40 @@ the answer before the approval.
 **Questions outside a mission (`tools/ask.rs`).** The dialog waits five
 minutes (`missions.questionDeadlineSecs`), and longer while keys are being
 pressed or were in the last two minutes (`presence::nobody_answers`). Then it
-closes and the work goes on: answers already given stand, a benign question
-takes its default, one that cannot be undone is left for the person, and the
-rest goes to the collective below, whose advisers are given what the person
-asked for. The result names each choice and why, and asks for them to be told
-at the end. What was half typed moves to the composer. A message sent
+closes and the work goes on: answers already given stand, one that cannot be
+undone is left for the person, and the rest is the agent's to decide, told
+what the advisers below say (they are given what the person asked for). No
+option takes effect by itself. The agent tells the person at the end what it
+chose, why and how it is undone. What was half typed moves to the composer. A message sent
 meanwhile stops the advisers and counts as the answer. Consent never comes
 from silence: permission prompts, keys and installs treat no answer as no.
 
 **Questions.** `AskUserQuestion` during a live mission never waits. One
 decision per question (a compound question is refused: split it), 2+
-options, each with an optional `reversible`, plus `default` (first option
-if omitted), `impact` (critical, divergent, benign), `reversible` and
+options, each with an optional `reversible`, plus `default` (the option the
+agent leans to; none is taken for it), `impact` (critical, divergent, benign), `reversible` and
 `blocks` (criterion ids). Questions are batched; each gets `Q<n>`.
-Benign ones take their default at once (logged as an assumption).
-Critical irreversible ones wait for the human only. Others wait until the
-deadline: 5 minutes attended, 0 (immediate) unattended (`meccha -p`,
+Benign ones are not asked: the agent's own choice is logged. Ones that
+cannot be undone wait for the human only, whatever their impact. Others wait
+until the deadline: 5 minutes attended, 0 (immediate) unattended (`meccha -p`,
 the daemon, or a charter with `unattended`). The tool returns at once; the
 question becomes a `#mission` thread waiting on `@you` (`blast_radius`, a
 word for what a wrong answer touches, rides along), `daemon::notify`
 notifies, and the answer (a reply in that thread, from `/inbox`, `/answer`
 or `meccha talk`) arrives later as a `<question-answer>` message.
 
-**The collective** (`mission::collective`). When a question's deadline
-passes:
+**Nobody answered** (`mission::decide`). When the deadline passes the
+question's status becomes `with_agent` and the agent is woken with
+`<question-unanswered>`: the question, the option it leaned to, what the
+checks and advisers say and come to, and that nobody answered. It decides
+with `GoalUpdate` `decide: [{question, answer, why, undo}]`, in its own words
+if none of the options fits, or hands the question back with `leave: true`
+when only the person may decide it (money, sending, deleting for good,
+permissions). Meccha refuses a decision on a question or option marked as not
+to be undone, on one still inside its time, and from a helper. Until the
+agent decides, nothing has been decided, and the person can still answer.
+
+**The advice** (`mission::collective`) is gathered first:
 
 1. *Evidence first.* When the options were prepared in their own
    worktrees, the shared probe matrix (`org::readout::select`) runs the
@@ -2461,7 +2476,7 @@ passes:
    each propose one command whose outcome would differ between them, and
    which outcome is better; Meccha runs the ones the permission layer
    allows without asking and that have no external effect. An option
-   nothing beat decides the question (`method: evidence`) and no adviser
+   nothing beat is the advice and no adviser
    runs. A check with the same outcome everywhere is shown as dropped.
 2. *Lens-partitioned advisers.* Otherwise 3 (3–5) read-only `Explore`
    advisers each read the real state mainly through a different lens (the
@@ -2473,33 +2488,33 @@ passes:
    carries no weight. Their models are drawn from `collectiveModels` by
    track record (Thompson sampling; with one model, always it); one after
    another when the pool has 1–2 slots.
-3. *Divergence audit.* If the advisers agree, that is the decision.
+3. *Divergence audit.* If the advisers agree, that is the advice.
    Otherwise the confirmed claims on which the groups differ (no
    near-duplicate in another group) go to one fresh auditor (the consult
    model when one is configured) with no labels and no counts: it never
    sees who made a claim, what it argues for or how anyone voted, and
    finds each true or false with evidence Meccha re-checks. The choice
-   whose contested claims survive wins. The auditor is a trait
+   whose contested claims survive leads. The auditor is a trait
    (`collective::Auditor`), so a stronger audit can replace the built-in
    one.
 4. *Measured weights.* If the audit does not separate them, votes are
    weighted by each adviser model's track record against later ground
    truth (the human confirming or overruling decisions), `(s+2)/(n+4)`,
    so equal while there is little history; a weighted strict majority
-   wins.
+   leads.
 5. *Residue.* A tie left after that is recombined by recursive
    self-aggregation over the advisers' answers
-   (`missions.aggregateTies`, default on), then the most reversible
-   option wins, then the asker's default. No judge reads the votes.
+   (`missions.aggregateTies`, default on). A tie that stays is said as one,
+   with the option easiest to undo. No judge reads the votes.
 
-Right before the decision is delivered, `snapshot::take` checkpoints the
+Right before the agent's decision is recorded, `snapshot::take` checkpoints the
 workspace in a shadow git repo (`<session>/snapshots.git`, its own index,
 `.git` and `.meccha` excluded; the project's repo is never touched). The
 record (question, options, the probe matrix, each adviser's model, lens,
-choice, reasoning and checked claims, the audit's findings, decision,
-checkpoint, each rejected option with why, `one-way` or `two-way` door,
+choice, reasoning and checked claims, the audit's findings, what they came
+to, the decision, why, how it is undone, checkpoint, each rejected option with why, `one-way` or `two-way` door,
 blast radius) is in the ledger, in the decision register
-(`decisions/` in the memory store, by `collective`, with `Door`, `Blast radius`
+(`decisions/` in the memory store, by `agent`, with `Door`, `Blast radius`
 and `## Rejected`), and in the question's thread with a `[Keep]` action and
 one `[Overrule → option]` per other option, for the user only. An answer
 from the user
@@ -2507,9 +2522,9 @@ after the decision overrules it: the workspace is restored to the
 checkpoint, files created since are removed, evidence is re-checked, and
 the agent is told to redo the work with the user's answer. Confirming or
 overruling is recorded in the track record of every adviser (and the
-auditor when the audit decided).
+auditor when the audit settled the advice).
 
-**The authority line.** The collective decides only reversible matters
+**The authority line.** The agent decides only reversible matters
 inside the project. Irreversible or external actions are classified by
 program, not wording (`permissions::external_effect`): `git push`,
 `git send-email`, `gh` writes, package publishing, container pushes,
@@ -2523,8 +2538,8 @@ call is not run (nor in a bypass mode the user did not choose, see below): it go
 told it is queued, and keeps working. A press from anywhere (the REPL, the
 CLI, another terminal) runs or drops it once; the root applies presses
 made outside its process at its next step. With the user present the normal
-permission dialog decides. Permission prompts are never decided by the
-collective; the daemon holds unattended permission asks itself. A dialog
+permission dialog decides. Permission prompts are never decided for
+the person; the daemon holds unattended permission asks itself. A dialog
 nobody answers for the away limit moves to the held queue too, and the
 mission carries on. Open dialogs are published (`attention::prompts`), so
 `meccha inbox` lists them from any terminal.
@@ -2736,8 +2751,8 @@ built from harness records; no surface makes a model call.
 
 - A question asked while you are present gets `questionDeadlineSecs`
   (300) with its countdown; asked while you are away it follows the
-  unattended rule at once (the collective decides reversible ones;
-  critical irreversible ones still wait). A daemon mission asking while
+  unattended rule at once (the agent decides, told what its advisers say;
+  what cannot be undone still waits). A daemon mission asking while
   someone sits at an attached REPL gets the attended window (clients
   report `{"op":"presence","state":…}` on their subscription).
 
@@ -3164,7 +3179,7 @@ each in each candidate's working directory, cheap and preferred ones
 first, only across candidates nothing has beaten yet, and stops when one
 is left unbeaten. Ranking is Pareto dominance over the probes that
 discriminated; what stays tied is left to opinion. Probes cost commands,
-not tokens. Used by collective decisions over option worktrees,
+not tokens. Used by the advice over option worktrees,
 investigations (hypotheses ranked by surviving predictions) and the
 digest's best lines.
 
@@ -3373,8 +3388,8 @@ when it resumes.
 
 Messages are short markdown with typed data validated in Rust and never
 parsed from text: `ask` (a mission question with its options, default,
-deadline, door and blast radius), `answer`, `decision` (the collective's
-record), `held` (an action waiting for approval), `handoff`, `proposal`,
+deadline, door and blast radius), `answer`, `decision` (the agent's,
+with the advice behind it), `held` (an action waiting for approval), `handoff`, `proposal`,
 `steer`, `failure` and `nudge` (both written by the harness, never by a
 model), `finding`, `resolved`. Actions (approve, deny, keep, overrule,
 promote, dismiss) render from that data only, name who may press them,
@@ -3412,8 +3427,8 @@ and are pressed once.
 - **Asks between agents** are bounded: an owner (the addressee), one
   concrete question, and an end (the reply closes it). Decisions stay
   independent: the collective's advisers never read a thread, and a
-  question an agent cannot settle goes to the user as an `ask` with a
-  default, decided by the collective if nobody answers in time.
+  question an agent cannot settle goes to the user as an `ask`; if nobody
+  answers in time, the main agent decides it.
 
 ### Delivery and waking
 
@@ -4601,11 +4616,16 @@ command to run; never ask for secrets in chat.
   lines), `socket` (`tcp://host:port`, `unix:/path`; link-local and cloud
   metadata addresses refused) or `task_id` (a background Bash task's new
   output, ending with the task).
-- Lines pass `filter` (regex), are batched for `coalesce_ms` (default 500)
-  and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
+- Lines pass `filter` (regex), are gathered until a burst is over (20 ms
+  without a new one, 500 ms at most; or for `coalesce_ms`) and delivered as `<monitor-event id="mon_1" source="…" lines="2">` before
   the agent's next model call, the way `<agent-report>` messages are. The
   last one carries `ended="until matched"` (or the timeout, `max_events`,
-  the source closing).
+  the source closing). What a source says before the agent has read the last
+  of it joins that event, and `seen="2.4s ago"` tells how old the newest line
+  is where it waited.
+- `cut_in`: the agent wants to know at once. Such an event ends a thought
+  that was begun without it (never a text or a call that is being written),
+  and the wait for a running command; the next reply is thought to its end.
 - `until` ends the watch at its first match, and keeps the agent's turn
   open until then (or `timeout_ms`, default 5 min, max 30): "start the dev
   server and tell me when it listens" takes one tool call and no polling.
@@ -4700,19 +4720,49 @@ command to run; never ask for secrets in chat.
   none passes, every worktree is kept and each attempt's check output is
   shown.
 
-### Computer (`src/tools/computer.rs`)
+### Computer (`src/tools/computer.rs`, `crates/desk`)
 
-- Desktop control, wherever there is one: `screenshot`, `click`, `move`, `drag`, `scroll`,
-  `type`, `key`, `cursor`. Screenshots are scaled to at most 1568 px on the
-  longest side; coordinates are the screenshot's pixels and are scaled back.
-  Actions return a fresh screenshot unless `screenshot_after=false`.
-- Backends: X11 by speaking the protocol over the display socket (GetImage,
-  XTEST, the Xauthority cookie; no tools needed); Wayland via `grim`,
-  `ydotool`, `wtype`; Windows and WSL via PowerShell (System.Drawing,
-  user32, SendKeys; WSL picks the Windows desktop); macOS via
-  `screencapture` and `cliclick`. A missing helper is named in the error.
-- Screenshots and the cursor position only read; every input action needs
-  approval.
+- Desktop control, wherever there is a desktop. `state` and `find` read windows and controls as
+  short lines with an `[index]`; `click`, `double`, `right`, `hover`,
+  `drag`, `scroll`, `type`, `set`, `key`, `hold`, `open`, `window`,
+  `clipboard` act by index, by words or by a point of the latest picture;
+  `wait` and `batch` join them. `screenshot` shows the screen, a window or
+  a region in full detail. Pictures are at most 1568 px long; points are
+  scaled back and follow a window that has moved.
+- `crates/desk`: the trait `Desk` has few plain primitives, one backend per
+  system; everything clever is in `hands.rs` and the same everywhere: a
+  control is found again when it moved, does its work through its own
+  pattern where it has one and by mouse otherwise, and each act ends with
+  what changed. One thread per desktop (`worker.rs`).
+- Backends: Windows by Win32 and UI Automation; WSL through one lasting
+  helper (`meccha.exe --desk-helper wsl`, else one PowerShell with
+  `helper.ps1`), newline-separated JSON both ways; macOS by CoreGraphics
+  and the Accessibility API; X11 by its protocol; Wayland by `grim`,
+  `ydotool`, `wtype`; on both of these the controls come over AT-SPI.
+- Looking only reads. Acting asks, per program: `placed` names the programs
+  a call acts in, a grant is `Computer(Notepad)`, and at each step the
+  program really acted in is checked again. Text for a terminal is judged as
+  a command too.
+- Password fields, password managers, the system's security questions,
+  Meccha's own windows and its terminal are never acted on.
+- Meccha works beside the person. An act is done the first way that shows an
+  effect: by the control itself; by input handed to that window alone, also
+  where it is covered (posted messages, a second pointer on X11, events for
+  one process on macOS); last, and only with the person's yes, by their own
+  mouse and keyboard in a pause of theirs, after which pointer, focus and
+  order of the windows are put back. A window they are working in is left
+  alone until they leave it. Its own pointer is a small window that is in no
+  picture; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
+  stops it from anywhere. Held keys are always let go.
+- Steps written ahead go on only while the screen is as the model knows it:
+  a window that came up unseen ends them.
+- `play` is an order the model gives its hands about what it has just seen,
+  never a player of its own: it names its things, keys and place, runs a few
+  lines of script in QuickJS for every new picture (`order.rs`, no files, no
+  network), and ends when a thing is gone, another screen comes up, its acts
+  have no effect or the model has not looked for a few seconds. `watch` shows
+  a stretch of time as one sheet of pictures.
+- What the screen says marks the session as a web page does.
 
 ### ContextStatus and Handoff (`src/tools/context_tools.rs`)
 

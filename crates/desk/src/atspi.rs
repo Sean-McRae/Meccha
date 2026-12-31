@@ -1,0 +1,508 @@
+//! The controls of Linux programs, from the service that screen readers use
+//! (AT-SPI, on a bus of its own).
+
+use crate::bus::{Bus, Call, V};
+use crate::{Act, Can, Node, Rect, Result, Tree};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+const ON: &str = "org.a11y.atspi.Accessible";
+const ACTION: &str = "org.a11y.atspi.Action";
+const COMPONENT: &str = "org.a11y.atspi.Component";
+const TEXT: &str = "org.a11y.atspi.Text";
+const EDIT: &str = "org.a11y.atspi.EditableText";
+const VALUE: &str = "org.a11y.atspi.Value";
+const SELECTION: &str = "org.a11y.atspi.Selection";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
+/// How long a window may take to be read.
+const LONGEST: Duration = Duration::from_millis(2_500);
+/// Of a list with thousands of entries, so many are read.
+const KIDS: usize = 300;
+
+/// One object: the program's name on the bus and the path in it.
+type Ref = (String, String);
+
+/// A window as its program knows it.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub at: Ref,
+    pub pid: u32,
+    pub program: String,
+    pub title: String,
+    pub rect: Rect,
+    pub active: bool,
+    pub modal: bool,
+    pub minimised: bool,
+    pub role: String,
+}
+
+pub struct Atspi {
+    bus: Bus,
+    pids: HashMap<String, u32>,
+    /// What holds a control, for what only that can do (choosing in a list).
+    parents: HashMap<String, Ref>,
+    /// The pane a control scrolls in.
+    panes: HashMap<String, Rect>,
+}
+
+fn id(r: &Ref) -> String {
+    format!("{}|{}", r.0, r.1)
+}
+
+fn of(id: &str) -> Option<Ref> {
+    id.split_once('|').map(|(a, b)| (a.to_string(), b.to_string()))
+}
+
+fn refs(v: &V) -> Vec<Ref> {
+    v.list().iter().filter_map(|r| if let [a, b] = r.list() { Some((a.text().to_string(), b.text().to_string())) } else { None }).filter(|r| !r.0.is_empty() && !r.1.ends_with("/null")).collect()
+}
+
+fn role(n: u32) -> &'static str {
+    match n {
+        5 => "calendar",
+        7 => "checkbox",
+        8 => "menu item",
+        10 | 57 => "column header",
+        11 => "combo box",
+        13 | 26 => "icon",
+        14 => "pane",
+        15 | 51 => "slider",
+        2 | 16 | 17 | 19 | 22 | 9 | 101 => "dialog",
+        23 | 28 | 69 => "window",
+        27 => "image",
+        29 => "label",
+        31 | 98 => "list",
+        32 => "list item",
+        33 | 41 => "menu",
+        34 => "menu bar",
+        35 | 45 | 59 => "menu item",
+        37 => "tab",
+        38 => "tab list",
+        40 => "password box",
+        42 | 103 => "progress bar",
+        43 | 129 => "button",
+        44 => "radio button",
+        48 => "scroll bar",
+        49 => "scroll area",
+        50 => "separator",
+        52 => "spinner",
+        54 => "status bar",
+        55 | 66 => "table",
+        56 => "cell",
+        58 | 47 => "cell",
+        60 | 82 | 92..=96 => "document",
+        61 => "text",
+        62 => "toggle button",
+        63 => "tool bar",
+        64 => "tooltip",
+        65 => "tree",
+        77 | 79 | 76 => "text box",
+        73 | 105 => "paragraph",
+        83 => "heading",
+        87 | 99 => "group",
+        88 => "link",
+        90 => "row",
+        91 => "tree item",
+        104 => "title bar",
+        116 => "text",
+        130 => "switch",
+        _ => "pane",
+    }
+}
+
+/// The set of states, by number.
+struct States(u64);
+
+impl States {
+    fn read(v: &V) -> States {
+        let n = |i: usize| v.list().get(i).and_then(V::number).unwrap_or(0.0) as u64;
+        States(n(0) | n(1) << 32)
+    }
+    fn has(&self, n: u32) -> bool {
+        self.0 >> n & 1 == 1
+    }
+}
+
+const ACTIVE: u32 = 1;
+const CHECKED: u32 = 4;
+const EDITABLE: u32 = 7;
+const ENABLED: u32 = 8;
+const EXPANDABLE: u32 = 9;
+const EXPANDED: u32 = 10;
+const FOCUSED: u32 = 12;
+const ICONIFIED: u32 = 15;
+const MODAL: u32 = 16;
+const MULTI_LINE: u32 = 17;
+const PRESSED: u32 = 20;
+const SELECTABLE: u32 = 22;
+const SELECTED: u32 = 23;
+const SENSITIVE: u32 = 24;
+const SHOWING: u32 = 25;
+const MANAGES: u32 = 31;
+const MIXED: u32 = 32;
+
+fn rect(v: &V) -> Rect {
+    let n: Vec<i32> = v.list().iter().filter_map(V::number).map(|n| n as i32).collect();
+    match n[..] {
+        // What is not on the screen has no place, or an absurd one.
+        [x, y, w, h] if w > 0 && h > 0 && x > -100_000 && y > -100_000 => Rect::new(x, y, w, h),
+        _ => Rect::default(),
+    }
+}
+
+/// Whether people read `a` before `b`: further left in one row, or above.
+fn before(a: &Rect, b: &Rect) -> bool {
+    let shared = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    if shared * 2 > a.h.min(b.h) { a.x < b.x } else { a.y < b.y }
+}
+
+impl Atspi {
+    pub fn open() -> Result<Atspi> {
+        let mut session = Bus::session()?;
+        // Programs of some toolkits speak only when somebody listens.
+        let _ = session.ask(Call::new("org.a11y.Bus", "/org/a11y/bus", PROPERTIES, "Set").with("ssv", vec![V::Str("org.a11y.Status".into()), V::Str("IsEnabled".into()), V::Any("b".into(), Box::new(V::Bool(true)))]));
+        let mut address = session.ask(Call::new("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress"));
+        if address.is_err() {
+            // It is started by asking for it by name.
+            let _ = session.ask(Call::new("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "StartServiceByName").with("su", vec![V::Str("org.a11y.Bus".into()), V::U32(0)]));
+            address = session.ask(Call::new("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress"));
+        }
+        let address = address.map_err(|e| format!("the service that names controls (AT-SPI, package at-spi2-core) is not here: {e}"))?;
+        Ok(Atspi { bus: Bus::open(address.text())?, pids: HashMap::new(), parents: HashMap::new(), panes: HashMap::new() })
+    }
+
+    fn call(r: &Ref, on: &'static str, what: &'static str) -> Call {
+        Call::new(&r.0, &r.1, on, what)
+    }
+
+    fn pid(&mut self, name: &str) -> u32 {
+        if let Some(p) = self.pids.get(name) {
+            return *p;
+        }
+        let p = self.bus.ask(Call::new("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID").with("s", vec![V::Str(name.into())])).ok().and_then(|v| v.number()).unwrap_or(0.0) as u32;
+        self.pids.insert(name.into(), p);
+        p
+    }
+
+    /// Every window of every program, or of one.
+    pub fn frames(&mut self, pid: Option<u32>) -> Vec<Frame> {
+        let root = ("org.a11y.atspi.Registry".to_string(), "/org/a11y/atspi/accessible/root".to_string());
+        let Ok(apps) = self.bus.ask(Self::call(&root, ON, "GetChildren")) else { return Vec::new() };
+        let mut apps = refs(&apps);
+        apps.retain(|a| pid.is_none_or(|p| self.pid(&a.0) == p));
+        let within = Duration::from_millis(600);
+        let asked: Vec<Call> = apps.iter().flat_map(|a| [Self::call(a, ON, "GetChildren"), Call::property(&a.0, &a.1, ON, "Name")]).collect();
+        let told = self.bus.all(&asked, within);
+        let mut out = Vec::new();
+        for (app, r) in apps.iter().zip(told.chunks(2)) {
+            let program = r[1].as_ref().map(|n| n.text().to_string()).unwrap_or_default();
+            let kids = r[0].as_ref().map(refs).unwrap_or_default();
+            let asked: Vec<Call> = kids.iter().flat_map(|k| [Call::property(&k.0, &k.1, ON, "Name"), Self::call(k, ON, "GetState"), Self::call(k, COMPONENT, "GetExtents").with("u", vec![V::U32(0)]), Self::call(k, ON, "GetRole")]).collect();
+            let told = self.bus.all(&asked, within);
+            for (k, r) in kids.into_iter().zip(told.chunks(4)) {
+                let Ok(state) = r[1].as_ref().map(States::read) else { continue };
+                if !state.has(SHOWING) && !state.has(ICONIFIED) {
+                    continue;
+                }
+                let title = r[0].as_ref().map(|n| n.text().to_string()).unwrap_or_default();
+                let place = r[2].as_ref().map(rect).unwrap_or_default();
+                let what = r[3].as_ref().ok().and_then(V::number).map_or("window", |n| role(n as u32));
+                let pid = self.pid(&app.0);
+                out.push(Frame { at: k, pid, program: program.clone(), title, rect: place, active: state.has(ACTIVE), modal: state.has(MODAL), minimised: state.has(ICONIFIED), role: what.into() });
+            }
+        }
+        out
+    }
+
+    /// The frame a window of the display is.
+    pub fn frame(&mut self, pid: u32, title: &str, place: Rect) -> Option<Ref> {
+        let all = self.frames(Some(pid));
+        let near = |f: &Frame| f.rect.meet(&place).area() * 2 > f.rect.area().max(place.area());
+        let hit = all.iter().find(|f| !title.is_empty() && f.title == title && near(f)).or_else(|| all.iter().find(|f| near(f))).or_else(|| all.iter().find(|f| !title.is_empty() && f.title == title)).or_else(|| all.iter().find(|_| !title.is_empty() && all.len() == 1));
+        hit.map(|f| f.at.clone())
+    }
+
+    fn questions(r: &Ref) -> [Call; 6] {
+        [
+            Call::property(&r.0, &r.1, ON, "Name"),
+            Self::call(r, ON, "GetRole"),
+            Self::call(r, ON, "GetState"),
+            Self::call(r, ON, "GetInterfaces"),
+            Self::call(r, COMPONENT, "GetExtents").with("u", vec![V::U32(0)]),
+            Call::property(&r.0, &r.1, ON, "ChildCount"),
+        ]
+    }
+
+    fn make(r: &Ref, depth: usize, told: &[Result<V>], choosing: bool) -> (Node, usize, bool, bool) {
+        let get = |i: usize| told.get(i).and_then(|t| t.as_ref().ok());
+        let state = get(2).map_or(States(0), States::read);
+        let faces: HashSet<&str> = get(3).map(|v| v.list().iter().map(V::text).collect()).unwrap_or_default();
+        let number = get(1).and_then(V::number).unwrap_or(67.0) as u32;
+        let mut n = Node { id: id(r), depth, name: get(0).map(|v| v.text().to_string()).unwrap_or_default(), role: role(number).into(), rect: get(4).map(rect).unwrap_or_default(), ..Node::default() };
+        if number == 61 && state.has(EDITABLE) {
+            n.role = if state.has(MULTI_LINE) { "document".into() } else { "text box".into() };
+        }
+        n.focused = state.has(FOCUSED);
+        n.disabled = !state.has(ENABLED) && !state.has(SENSITIVE);
+        n.secret = number == 40;
+        n.away = !state.has(SHOWING);
+        let acts = faces.contains(ACTION);
+        match n.role.as_str() {
+            "checkbox" | "switch" => (n.checked, n.mixed) = (Some(state.has(CHECKED)), state.has(MIXED)),
+            "radio button" => n.checked = Some(state.has(CHECKED)),
+            "toggle button" => n.checked = Some(state.has(PRESSED) || state.has(CHECKED)),
+            "menu item" if number != 35 => n.checked = Some(state.has(CHECKED)),
+            _ => {}
+        }
+        if acts {
+            match n.role.as_str() {
+                "checkbox" | "switch" | "toggle button" => n.can.push(Can::Toggle),
+                "combo box" => {
+                    n.can.push(Can::Open);
+                    n.open = Some(state.has(EXPANDED));
+                }
+                "button" | "radio button" | "menu item" | "menu" | "link" | "icon" | "tab" => n.can.push(Can::Press),
+                _ => {}
+            }
+        }
+        if state.has(EXPANDABLE) && n.role != "combo box" {
+            n.open = Some(state.has(EXPANDED));
+            if acts {
+                n.can.push(Can::Open);
+            }
+        }
+        if state.has(SELECTABLE) && matches!(n.role.as_str(), "list item" | "tab" | "row" | "tree item" | "cell" | "icon") {
+            n.selected = Some(state.has(SELECTED));
+            if choosing {
+                n.can.push(Can::Select);
+            }
+        }
+        if state.has(EDITABLE) && faces.contains(EDIT) || matches!(n.role.as_str(), "slider" | "spinner") && faces.contains(VALUE) {
+            n.can.push(Can::Set);
+        }
+        if faces.contains(COMPONENT) {
+            n.can.push(Can::Show);
+        }
+        n.fixed = matches!(n.role.as_str(), "text box" | "document") && !state.has(EDITABLE);
+        let kids = get(5).and_then(V::number).unwrap_or(0.0).max(0.0) as usize;
+        (n, kids, faces.contains(TEXT), state.has(MANAGES))
+    }
+
+    /// What a field holds.
+    fn values(&mut self, nodes: &mut [(Node, bool)], within: Duration) {
+        let mut asked = Vec::new();
+        let mut who = Vec::new();
+        for (i, (n, text)) in nodes.iter().enumerate() {
+            let Some(r) = of(&n.id) else { continue };
+            if n.secret {
+                asked.push(Call::property(&r.0, &r.1, TEXT, "CharacterCount"));
+                who.push(i);
+            } else if *text && matches!(n.role.as_str(), "text box" | "document" | "combo box" | "spinner") || *text && n.name.is_empty() && matches!(n.role.as_str(), "text" | "label" | "paragraph" | "link" | "heading") {
+                asked.push(Self::call(&r, TEXT, "GetText").with("ii", vec![V::I32(0), V::I32(-1)]));
+                who.push(i);
+            } else if matches!(n.role.as_str(), "slider" | "spinner" | "progress bar") {
+                asked.push(Call::property(&r.0, &r.1, VALUE, "CurrentValue"));
+                who.push(i);
+            }
+        }
+        for (i, told) in who.into_iter().zip(self.bus.all(&asked, within)) {
+            let n = &mut nodes[i].0;
+            let Ok(v) = told else { continue };
+            if n.secret {
+                n.value = Some(if v.number().unwrap_or(0.0) > 0.0 { "*".into() } else { String::new() });
+            } else if let Some(f) = v.number() {
+                n.value = Some(if f.fract() == 0.0 { format!("{f:.0}") } else { format!("{f:.3}") });
+            } else if matches!(n.role.as_str(), "text box" | "document" | "combo box" | "spinner") {
+                n.value = Some(v.text().to_string());
+            } else {
+                n.name = v.text().replace('\u{fffc}', "").to_string();
+            }
+        }
+    }
+
+    /// Level by level, all questions of a level at once.
+    pub fn tree(&mut self, root: &Ref, most: usize) -> Tree {
+        struct Piece {
+            node: Node,
+            text: bool,
+            kids: Vec<usize>,
+        }
+        let end = Instant::now() + LONGEST;
+        let left = || end.saturating_duration_since(Instant::now());
+        let mut all: Vec<Piece> = Vec::new();
+        let mut seen: HashSet<Ref> = HashSet::from([root.clone()]);
+        let mut cut = false;
+        // (what, its parent, whether that chooses among its parts, shown)
+        let mut level: Vec<(Ref, Option<usize>, bool, bool)> = vec![(root.clone(), None, false, true)];
+        while !level.is_empty() {
+            if all.len() + level.len() > most || left().is_zero() {
+                cut = true;
+                level.truncate(most.saturating_sub(all.len()));
+            }
+            let asked: Vec<Call> = level.iter().flat_map(|(r, ..)| Self::questions(r)).collect();
+            let told = self.bus.all(&asked, left());
+            let mut ask = Vec::new();
+            for ((r, parent, choosing, shown), t) in level.iter().zip(told.chunks(6)) {
+                if t.iter().all(std::result::Result::is_err) {
+                    continue;
+                }
+                let (node, kids, text, manages) = Self::make(r, 0, t, *choosing);
+                let chooses = t[3].as_ref().is_ok_and(|f| f.list().iter().any(|f| f.text() == SELECTION));
+                let at = all.len();
+                if let Some(p) = parent {
+                    let p: &mut Piece = &mut all[*p];
+                    p.kids.push(at);
+                }
+                // A page that is not shown is not read, but the entries of a
+                // closed list are: they can be chosen.
+                let closed = node.away && !matches!(node.role.as_str(), "combo box" | "menu" | "list" | "tree" | "table" | "row" | "list item" | "menu item" | "window");
+                if kids > 0 && !(closed && !*shown) && node.role != "scroll bar" {
+                    ask.push((at, r.clone(), kids, chooses, !node.away, manages));
+                }
+                all.push(Piece { node, text, kids: Vec::new() });
+            }
+            let mut asked = Vec::new();
+            for (_, r, kids, _, _, manages) in &ask {
+                if *kids > KIDS || *manages {
+                    cut |= *kids > KIDS;
+                    asked.extend((0..(*kids).min(KIDS)).map(|i| Self::call(r, ON, "GetChildAtIndex").with("i", vec![V::I32(i as i32)])));
+                } else {
+                    asked.push(Self::call(r, ON, "GetChildren"));
+                }
+            }
+            let mut told = self.bus.all(&asked, left()).into_iter();
+            level.clear();
+            for (at, r, kids, chooses, shown, manages) in ask {
+                let below: Vec<Ref> = if kids > KIDS || manages {
+                    let some: Vec<V> = (0..kids.min(KIDS)).filter_map(|_| told.next()?.ok()).collect();
+                    refs(&V::List(some))
+                } else {
+                    told.next().and_then(std::result::Result::ok).map(|v| refs(&v)).unwrap_or_default()
+                };
+                for k in below {
+                    if seen.insert(k.clone()) {
+                        self.parents.insert(id(&k), r.clone());
+                        level.push((k, Some(at), chooses, shown));
+                    }
+                }
+            }
+        }
+        // In the order they are read, parents first.
+        let mut nodes: Vec<(Node, bool)> = Vec::with_capacity(all.len());
+        let mut stack = if all.is_empty() { Vec::new() } else { vec![(0usize, 0usize, None)] };
+        while let Some((i, depth, pane)) = stack.pop() {
+            let mut n = std::mem::take(&mut all[i].node);
+            n.depth = depth;
+            Self::clip(&mut n, pane);
+            if let Some(p) = pane {
+                self.panes.insert(n.id.clone(), p);
+            }
+            let pane = if n.role == "scroll area" && !n.rect.empty() { Some(pane.map_or(n.rect, |p: Rect| p.meet(&n.rect))) } else { pane };
+            nodes.push((n, all[i].text));
+            // Some programs name what they hold from the last to the first.
+            let mut kids = all[i].kids.clone();
+            let places: Vec<Rect> = kids.iter().map(|k| all[*k].node.rect).filter(|r| !r.empty()).collect();
+            if places.len() > 1 && places.windows(2).all(|w| before(&w[1], &w[0])) {
+                kids.reverse();
+            }
+            stack.extend(kids.iter().rev().map(|k| (*k, depth + 1, pane)));
+        }
+        self.values(&mut nodes, left().max(Duration::from_millis(300)));
+        Tree { nodes: nodes.into_iter().map(|n| n.0).collect(), cut }
+    }
+
+    /// What lies outside the pane it scrolls in is not to be seen, whatever
+    /// its program says.
+    fn clip(n: &mut Node, pane: Option<Rect>) {
+        n.within = pane;
+        // Without a place it is not drawn at all.
+        n.away |= pane.is_some() && n.rect.empty();
+        if let Some(p) = pane.filter(|p| !p.empty() && !n.rect.empty()) {
+            let seen = n.rect.meet(&p);
+            n.away |= seen.w < n.rect.w.min(8) || seen.h < n.rect.h.min(p.h) / 2;
+        }
+    }
+
+    pub fn node(&mut self, id: &str) -> Option<Node> {
+        let r = of(id)?;
+        let told = self.bus.all(&Self::questions(&r), Duration::from_millis(800));
+        if told[1].is_err() || told[2].is_err() {
+            return None;
+        }
+        let (mut node, _, text, _) = Self::make(&r, 0, &told, self.parents.contains_key(id));
+        Self::clip(&mut node, self.panes.get(id).copied());
+        let mut one = [(node, text)];
+        self.values(&mut one, Duration::from_millis(500));
+        let [(node, _)] = one;
+        Some(node)
+    }
+
+    pub fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
+        let Some(r) = of(id) else { return Ok(false) };
+        let mut ask = |c: Call| -> bool {
+            match self.bus.ask(c) {
+                Ok(V::Bool(b)) => b,
+                Ok(_) => true,
+                // It is showing a dialog and answers when that is closed.
+                Err(e) => e == "no answer",
+            }
+        };
+        Ok(match act {
+            Act::Press | Act::Toggle => ask(Self::call(&r, ACTION, "DoAction").with("i", vec![V::I32(0)])),
+            Act::Open(_) => {
+                // One by one: some versions of the toolkits' bridge end their
+                // program when all are asked for at once (GetActions).
+                let many = self.bus.ask(Call::property(&r.0, &r.1, ACTION, "NActions")).ok().and_then(|v| v.number()).unwrap_or(0.0) as i32;
+                let asked: Vec<Call> = (0..many.min(20)).map(|i| Self::call(&r, ACTION, "GetName").with("i", vec![V::I32(i)])).collect();
+                let names: Vec<String> = self.bus.all(&asked, Duration::from_millis(500)).into_iter().map(|n| n.map(|n| n.text().to_string()).unwrap_or_default()).collect();
+                let at = names.iter().position(|n| n.contains("expand") || n.contains("press") || n.contains("open") || n.contains("popup")).unwrap_or(0);
+                self.bus.ask(Self::call(&r, ACTION, "DoAction").with("i", vec![V::I32(at as i32)])).is_ok_and(|v| v.yes())
+            }
+            Act::Select => {
+                let Some(parent) = self.parents.get(id).cloned() else { return Ok(false) };
+                let Some(at) = self.bus.ask(Self::call(&r, ON, "GetIndexInParent")).ok().and_then(|v| v.number()).filter(|n| *n >= 0.0) else { return Ok(false) };
+                let _ = self.bus.ask(Self::call(&parent, SELECTION, "ClearSelection"));
+                self.bus.ask(Self::call(&parent, SELECTION, "SelectChild").with("i", vec![V::I32(at as i32)])).is_ok_and(|v| v.yes())
+            }
+            Act::Set(text) => {
+                if ask(Self::call(&r, EDIT, "SetTextContents").with("s", vec![V::Str(text.clone())])) {
+                    return Ok(true);
+                }
+                match text.trim().parse::<f64>() {
+                    Ok(n) => ask(Self::call(&r, PROPERTIES, "Set").with("ssv", vec![V::Str(VALUE.into()), V::Str("CurrentValue".into()), V::Any("d".into(), Box::new(V::F64(n)))])),
+                    Err(_) => false,
+                }
+            }
+            // Anywhere in view.
+            Act::Show => ask(Self::call(&r, COMPONENT, "ScrollTo").with("u", vec![V::U32(6)])),
+            Act::Focus => ask(Self::call(&r, COMPONENT, "GrabFocus")),
+            // It has no word for this: the wheel does it.
+            Act::Scroll { .. } => false,
+        })
+    }
+
+    /// Whether the screen is locked, as far as the desktop tells.
+    pub fn locked() -> bool {
+        let Ok(mut session) = Bus::session() else { return false };
+        [("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver"), ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver")].into_iter().any(|(to, path, on)| session.ask(Call::new(to, path, on, "GetActive")).is_ok_and(|v| v.yes()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn states_and_roles_are_read() {
+        let s = States::read(&V::List(vec![V::U32(1 << 25 | 1 << 8), V::U32(1 << 9)]));
+        assert!(s.has(SHOWING) && s.has(ENABLED) && s.has(41) && !s.has(FOCUSED));
+        assert_eq!((role(43), role(79), role(23)), ("button", "text box", "window"));
+        assert_eq!(rect(&V::List(vec![V::I32(1), V::I32(2), V::I32(-1), V::I32(4)])), Rect::default());
+        assert!(before(&Rect::new(0, 0, 10, 10), &Rect::new(20, 2, 10, 10)) && before(&Rect::new(50, 0, 10, 10), &Rect::new(0, 20, 10, 10)));
+        let mut low = Node { rect: Rect::new(0, 95, 50, 20), ..Node::default() };
+        Atspi::clip(&mut low, Some(Rect::new(0, 0, 100, 100)));
+        assert!(low.away, "less than half of it shows");
+        assert_eq!(of(&id(&(":1.4".into(), "/a/b".into()))), Some((":1.4".into(), "/a/b".into())));
+    }
+}

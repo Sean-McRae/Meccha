@@ -58,7 +58,7 @@ pub(crate) enum Next {
 impl Waiting {
     fn item(&mut self, id: Option<String>, text: &str) -> Item {
         self.count += 1;
-        Item { at: self.count, id, text: text.to_string(), fresh: self.busy.is_none() || (self.busy == Some(Busy::Message) && !super::turn_open()) }
+        Item { at: self.count, id, text: text.to_string(), fresh: self.busy.is_none() || (self.busy == Some(Busy::Message) && super::result_said()) }
     }
 
     /// Say what waits, when that changed.
@@ -173,9 +173,21 @@ pub(crate) fn taken_in(messages: &[String]) {
     for text in messages {
         if let Some(Item { id: Some(id), .. }) = take(&mut waiting.now, text) {
             super::emit(json!({"type": "steered", "id": id}));
+            lock(&STEERED).push(text.clone());
         }
     }
     waiting.tell(false);
+}
+
+/// Messages whose `steered` went out, until the turn repeats their words.
+static STEERED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether `notice` is the turn repeating a message whose `steered` went out.
+pub(crate) fn steered(notice: &str) -> bool {
+    let Some(words) = notice.strip_prefix("Steer ▸ ") else { return false };
+    let mut steered = lock(&STEERED);
+    let at = steered.iter().position(|text| text.trim().ends_with(words.trim()));
+    at.map(|at| steered.remove(at)).is_some()
 }
 
 /// The id a command that is about to run came with.

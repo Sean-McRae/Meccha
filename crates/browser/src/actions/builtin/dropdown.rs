@@ -194,9 +194,20 @@ async fn aria_combobox_options(
     let was_expanded = info.get("isExpanded").is_some_and(truthy);
     if !was_expanded {
         s.call_on(oid, js::EXPAND_DROPDOWN, &[], true).await?;
-        tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let data = s.call_value(oid, js::EXTRACT_OPTIONS, std::slice::from_ref(&controls)).await?;
+    let mut data = s.call_value(oid, js::EXTRACT_OPTIONS, std::slice::from_ref(&controls)).await?;
+    // Its options may still be on their way: until there are several and no
+    // more come. One alone may be a word that they are loading.
+    let until = tokio::time::Instant::now() + Duration::from_millis(500);
+    while !was_expanded && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now = s.call_value(oid, js::EXTRACT_OPTIONS, std::slice::from_ref(&controls)).await?;
+        let rest = now == data && now.get("options").and_then(Value::as_array).is_some_and(|o| o.len() > 1);
+        data = now;
+        if rest {
+            break;
+        }
+    }
     if !was_expanded {
         s.call_on(oid, js::COLLAPSE_DROPDOWN, &[], true).await?;
     }
@@ -345,8 +356,15 @@ async fn select_inner(s: &CdpSession, oid: &str, node: &EnhancedNode, idx: i64, 
                     json!({"functionDeclaration": "function() { this.focus(); }", "objectId": oid}),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            result = as_dict(s.call_value(oid, js::SELECT_OPTION, &[json!(text)]).await?)?;
+            // Filled in once it has the focus.
+            let until = tokio::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                result = as_dict(s.call_value(oid, js::SELECT_OPTION, &[json!(text)]).await?)?;
+                if result.get("success").is_some_and(truthy) || tokio::time::Instant::now() >= until {
+                    break;
+                }
+            }
         }
     }
     if result.get("selectionReverted").is_some_and(truthy) {

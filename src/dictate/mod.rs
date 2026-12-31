@@ -37,7 +37,7 @@ pub(crate) const TALK: char = 't';
 /// How often a field ticks and redraws while a dictation runs.
 pub(crate) const FRAME: Duration = Duration::from_millis(50);
 /// Listening with nobody speaking ends after this long.
-const SILENCE: Duration = Duration::from_secs(60);
+pub(crate) const SILENCE: Duration = Duration::from_secs(60);
 /// A key let go sooner than this was tapped, not held.
 const HELD: Duration = Duration::from_millis(400);
 /// A held key repeats at least this fast (terminals that cannot tell a
@@ -133,6 +133,23 @@ pub(crate) fn save(key: &str, value: serde_json::Value) -> anyhow::Result<()> {
 
 fn used_file() -> std::path::PathBuf {
     crate::config::config_dir().join("voice-used")
+}
+
+/// They talk to Meccha these days.
+pub(crate) fn note_use() {
+    let _ = std::fs::write(used_file(), "");
+}
+
+/// How to listen to this person.
+pub(crate) fn listen(settings: &Settings) -> Listen {
+    Listen { microphone: settings.microphone.clone(), language: settings.language.clone(), vocabulary: vocabulary::terms(), stop_after_silence: None }
+}
+
+/// Where in `text` the words stand that the engine was unsure of, counted as
+/// JavaScript counts.
+pub(crate) fn doubts(text: &str, words: &[voice::Word]) -> Vec<[usize; 2]> {
+    let count = |to: usize| text[..to].encode_utf16().count();
+    words::doubtful(text, words, DOUBT_BELOW).into_iter().map(|range| [count(range.start), count(range.end)]).collect()
 }
 
 fn used_lately() -> bool {
@@ -389,22 +406,14 @@ impl Dictation {
             Readiness::Unavailable(error) => return Err(Note::problem(&error)),
         }
         let settings = settings();
-        let listen = Listen {
-            microphone: settings.microphone.clone(),
-            language: settings.language.clone(),
-            vocabulary: vocabulary::terms(),
-            stop_after_silence: None,
-        };
-        let mut dictation = Self::with(engine.start(listen), settings, pressed, now);
+        let mut dictation = Self::with(engine.start(listen(&settings)), settings, pressed, now);
         dictation.global = true;
         RUNNING.fetch_add(1, Ordering::SeqCst);
         clear_note();
         if !KEYS_ON.swap(true, Ordering::SeqCst) {
             crate::input::write_stdout_raw(KEYS_PUSH);
         }
-        std::thread::spawn(|| {
-            let _ = std::fs::write(used_file(), "");
-        });
+        std::thread::spawn(note_use);
         Ok(dictation)
     }
 

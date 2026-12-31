@@ -11,6 +11,8 @@
 
 pub(crate) mod asks;
 pub(crate) mod beside;
+pub(crate) mod command;
+pub(crate) mod dictation;
 pub(crate) mod events;
 pub(crate) mod page;
 pub(crate) mod prompter;
@@ -197,7 +199,7 @@ fn heard(line: &str) {
     let text = |key: &str| said[key].as_str().unwrap_or("");
     let kind = text("type");
     // Whoever sends one of these is there.
-    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "set" | "stop" | "show_window") {
+    if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "set" | "stop" | "show_window") {
         crate::presence::note_key();
     }
     match kind {
@@ -213,6 +215,7 @@ fn heard(line: &str) {
         "interrupt" => interrupt(),
         "answer" => asks::answer(id.as_deref().unwrap_or(""), &said),
         "command" => waiting::command(id, text("line").trim()),
+        "dictate" => dictation::heard(id, &said),
         "set" => state::set(&said),
         "get" => state::get(said["id"].clone(), text("what"), text("agent_id")),
         "stop" => state::stop(text("task_id")),
@@ -255,6 +258,8 @@ pub(crate) fn close() {
     if CLOSED.swap(true, Ordering::SeqCst) {
         return;
     }
+    // First of all the microphone.
+    dictation::cancel();
     waiting::stop();
     if let Some(session) = crate::input::active_session() {
         session.request_interrupt();
@@ -310,6 +315,13 @@ pub(crate) fn command_done(id: &str, ok: bool) {
     emit(json!({"type": "output", "id": id, "markdown": "", "done": true, "ok": ok}));
 }
 
+/// The end of what the person's own command has printed so far.
+pub(crate) fn command_prints(tail: &[String]) {
+    if let Some(id) = lock(&RUNNING).as_ref().and_then(|running| running.id.clone()) {
+        emit(json!({"type": "progress", "id": id, "tail": tail}));
+    }
+}
+
 /// The command that runs did not do what was asked.
 pub(crate) fn command_failed() {
     beside::failed();
@@ -332,6 +344,9 @@ pub(crate) fn draft(text: &str) {
 
 /// A turn was announced and its `result` is still to come.
 static TURN: AtomicBool = AtomicBool::new(false);
+/// The turn's `result` goes out or is out, and no other turn was announced.
+/// Whoever reads it may answer before the turn is marked as over.
+static RESULT: AtomicBool = AtomicBool::new(false);
 static TURN_OVER: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub(crate) fn turn_open() -> bool {
@@ -343,6 +358,7 @@ pub(crate) fn turn(id: Option<&str>, why: &str) {
     if TURN.swap(true, Ordering::SeqCst) {
         return;
     }
+    RESULT.store(false, Ordering::SeqCst);
     let mut event = json!({"type": "turn", "id": id});
     if id.is_none() {
         event["why"] = json!(why);
@@ -357,10 +373,34 @@ pub(crate) fn turn_begins() {
     turn(id.as_deref(), "Meccha goes on with what was decided");
 }
 
-/// The turn's `result` went out.
-pub(crate) fn turn_ended() {
+/// The turn has said its last word: a message that comes now is for the next.
+pub(crate) fn result_said() -> bool {
+    RESULT.load(Ordering::SeqCst)
+}
+
+/// Say the turn's `result`, which ends it.
+pub(crate) fn say_result(result: &Value) {
+    held_at("before");
+    RESULT.store(true, Ordering::SeqCst);
+    emit_ref(result);
+    held_at("after");
     TURN.store(false, Ordering::SeqCst);
     TURN_OVER.notify_waiters();
+}
+
+/// A test that made the file `point` in `MECCHA_TEST_RESULT` holds the turn
+/// there: the file is `point.held` until the test takes it away.
+fn held_at(point: &str) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let Some(folder) = std::env::var_os("MECCHA_TEST_RESULT").map(std::path::PathBuf::from) else { return };
+    let held = folder.join(format!("{point}.held"));
+    if std::fs::rename(folder.join(point), &held).is_ok() {
+        while held.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 /// Until the turn's `result` went out: everything of the turn is before it.
@@ -384,7 +424,6 @@ pub(crate) async fn turn_told() {
 /// Close a turn in which the model did nothing.
 pub(crate) fn end_turn(subtype: &str) {
     if turn_open() {
-        emit(serde_json::to_value(crate::agent::TurnResult::new(&session(), subtype, false)).unwrap_or_default());
-        turn_ended();
+        say_result(&serde_json::to_value(crate::agent::TurnResult::new(&session(), subtype, false)).unwrap_or_default());
     }
 }
