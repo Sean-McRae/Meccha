@@ -1292,7 +1292,29 @@ impl ProviderClient {
         on_delta: DeltaCallback<'a>,
         on_retry: RetryCallback<'a>,
     ) -> BoxFuture<'a, Result<LlmResponse>> {
-        Box::pin(self.stream_with_options_unboxed(req, opts, on_delta, on_retry))
+        use crate::swarm::order::{self, Need};
+        Box::pin(async move {
+            // Many at once: nobody stands in anybody's way.
+            let room = || crate::swarm::room(&self.config, &req.model);
+            if room().is_none() {
+                return self.stream_with_options_unboxed(req, opts, on_delta, on_retry).await;
+            }
+            let (order, need) = (order::at(&self.config.base_url), opts.need());
+            loop {
+                let ticket = if opts.ticket == 0 { order::ticket() } else { opts.ticket };
+                let place = order.enter(ticket, need, opts.firm, || room().unwrap_or(order::Room::MANY)).await;
+                tokio::select! {
+                    biased;
+                    reply = self.stream_with_options_unboxed(req, CallOptions { ticket, ..opts }, on_delta, on_retry) => return reply,
+                    _ = order.given_up(ticket), if opts.ticket == 0 => {}
+                }
+                // The connection is closed: the server has the place again.
+                drop(place);
+                if need == Need::Look {
+                    return Err(anyhow::Error::new(order::MadeWay));
+                }
+            }
+        })
     }
 
     async fn stream_with_options_unboxed(
@@ -1344,7 +1366,9 @@ impl ProviderClient {
                     delta => delta,
                 };
                 if matches!(delta, Delta::Call(_) | Delta::Writing(_)) {
-                    called.store(true, Ordering::SeqCst);
+                    if !called.swap(true, Ordering::SeqCst) && opts.ticket != 0 {
+                        crate::swarm::order::at(&self.config.base_url).holds(opts.ticket);
+                    }
                     on_delta(delta);
                     return;
                 }

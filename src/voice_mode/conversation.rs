@@ -145,6 +145,8 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
     }
     dictate::note_use();
     let (tell, told) = unbounded_channel();
+    // What the person says finds the model free.
+    let _spare = crate::swarm::order::spare();
     let (mouth, opens) = voice();
     let mut talk = Talk {
         port,

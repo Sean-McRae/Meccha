@@ -372,6 +372,8 @@ pub struct Agent {
     pub agent_label: Option<String>,
     /// This agent's handle on the swarm's slot pool (see `swarm`).
     pub slot: Option<Arc<swarm::AgentSlot>>,
+    /// The next reply answers what the person has just said.
+    their_words: bool,
     sent_init: bool,
     event_tx: Option<UnboundedSender<AgentEvent>>,
     /// The mission, todos and tasks as they stood when each prompt was sent,
@@ -1076,6 +1078,7 @@ impl Agent {
             output_schema: None,
             agent_label: None,
             slot: None,
+            their_words: false,
             sent_init: false,
             event_tx: None,
             prompt_states: Vec::new(),
@@ -1725,6 +1728,7 @@ impl Agent {
             self.push_harness_message(tx, trimmed.to_string());
             return;
         }
+        self.their_words = true;
         // An answer to what a blocked mission needs quotes the mission: only
         // the answer is the user's own.
         let answer = crate::mission::answered_need(trimmed);
@@ -2042,7 +2046,7 @@ impl Agent {
         let request = self.build_request();
         self.messages.pop();
         let effort = self.runtime.provider.models.resolve(&self.model).profile.effort.step(false);
-        let options = crate::models::CallOptions { effort, goes_on: true, ..crate::models::CallOptions::lane(crate::models::Lane::Main) };
+        let options = crate::models::CallOptions { effort, goes_on: true, need: self.with_person().then_some(swarm::order::Need::Answer), ..crate::models::CallOptions::lane(crate::models::Lane::Main) };
         Some(Early::begin(self.runtime.clone(), request, options, first))
     }
 
@@ -4668,7 +4672,11 @@ impl Agent {
             state: self.state.clone(),
             parent: self.session_id.clone(),
         };
+        self.their_words = self.with_person();
         if let Some(slot) = &self.slot {
+            if self.their_words {
+                slot.first();
+            }
             slot.acquire(self.depth == 0).await;
         }
 
@@ -4738,6 +4746,9 @@ impl Agent {
         let mut barren_told = 0usize;
         // The last reply was cut off by an event.
         let mut cut_in = false;
+        // It ended for what the person said to the main agent: the next one
+        // is let finish.
+        let mut made_way = false;
         let lane = if self.depth == 0 { crate::models::Lane::Main } else { crate::models::Lane::Agent };
 
         let mut stopped = false;
@@ -4795,7 +4806,11 @@ impl Agent {
             // Others that wait for the slot may go first; a lend a steer cut
             // short ends here. What comes in meanwhile is read below.
             if let Some(slot) = &self.slot {
-                slot.take_turn(self.person_waits(), self.reading_speed()).await;
+                tokio::select! {
+                    biased;
+                    _ = written_to(&self.session_id, true, || self.message_waits()), if self.with_person() => slot.first(),
+                    _ = slot.take_turn(self.person_waits(), self.reading_speed()) => {}
+                }
             }
             self.inject_agent_reports(tx);
             // Whose target it is, once that is known.
@@ -5019,6 +5034,11 @@ impl Agent {
             let after_a_result = self.messages.last().is_some_and(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { .. })));
             let effort = if only_thought.0 > 0 { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
             let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), goes_on: true, ..crate::models::CallOptions::lane(lane) };
+            let options = match self.depth {
+                0 => crate::models::CallOptions { need: self.their_words.then_some(swarm::order::Need::Answer), ..options },
+                _ => crate::models::CallOptions { ticket: swarm::order::ticket(), firm: made_way, ..options },
+            };
+            let order = swarm::order::at(&self.runtime.provider.config.base_url);
             let early = early.take().filter(|e| e.messages == request.messages.len() && e.model == request.model);
             crate::tools::computer::has_read(&self.session_id, &request.messages);
             let ask = async {
@@ -5028,10 +5048,12 @@ impl Agent {
                 }
             };
             let mut they_wrote = false;
+            made_way = false;
             let response = {
                 let (over, way, words) = (self.state.clock.work_over(), standing.makes_way(self.with_person()), self.words_come(&standing, checking));
                 let sent = tokio::task::yield_now();
-                tokio::pin!(ask, over, way, words, sent);
+                let given_up = order.given_up(options.ticket);
+                tokio::pin!(ask, over, way, words, sent, given_up);
                 let mut measured = false;
                 loop {
                     tokio::select! {
@@ -5045,6 +5067,12 @@ impl Agent {
                         // without it.
                         _ = &mut words, if !time_up => {
                             they_wrote = true;
+                            break None;
+                        }
+                        // They said something to the main agent, and the server
+                        // has no place left for the answer.
+                        _ = &mut given_up, if options.ticket != 0 && !made_way => {
+                            made_way = true;
                             break None;
                         }
                         // Once the request is on its way.
@@ -5074,15 +5102,15 @@ impl Agent {
             drop(on_delta);
             drop(on_retry);
             let Some(response) = response.filter(|r| r.is_ok() || self.begun.lock().unwrap().is_empty()) else {
-                if they_wrote {
+                if they_wrote || made_way {
                     if let Some(ahead) = ahead.as_mut() {
                         ahead.settle().await;
                     }
                     let held = markup_filter.lock().unwrap().finish();
                     let unsaid = std::mem::take(&mut *unsaid.lock().unwrap());
+                    let (came, ran) = self.break_off(tx, ahead.take(), unsaid, &held, they_wrote);
                     // The answer to them is not the end of work that had begun.
-                    let (came, ran) = self.break_off(tx, ahead.take(), unsaid, &held);
-                    came_between |= came || turns > 0;
+                    came_between |= they_wrote && (came || turns > 0);
                     turns += usize::from(ran);
                     continue;
                 }
@@ -5092,6 +5120,7 @@ impl Agent {
                 continue;
             };
             cut_in = false;
+            self.their_words = false;
             api_ms += api_started.elapsed().as_millis() as u64;
             self.state.clock.note_step(api_started.elapsed());
             self.state.memory.note_request();

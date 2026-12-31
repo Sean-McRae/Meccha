@@ -3,11 +3,7 @@
 name: Voices
 
 on:
-  push:
-    branches: ["try/**"]
-    paths:
-      - "scripts/voices/**"
-      - ".github/workflows/voices.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
