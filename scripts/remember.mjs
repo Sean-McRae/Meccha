@@ -126,7 +126,7 @@ const same = (a, b) => a.group === b.group && !/[~!]/.test(a.mark + b.mark);
 
 /// Reads as well as one can: names what is said once, and nothing else.
 function readsWell(question) {
-  if (/compare notes/.test(question)) {
+  if (/These are pairs of notes/.test(question)) {
     const of = (mark) => question.split('\n').filter((l) => l.startsWith(`${mark}: `)).map((l) => ofSet.get(l.slice(3)));
     const b = of('B');
     return of('A').map((a, i) => `${i + 1} | - | ${!a || !b[i] ? 'different' : same(a, b[i]) ? 'same' : a.group === b[i].group && /!/.test(a.mark + b[i].mark) ? 'against' : 'different'}`).join('\n');

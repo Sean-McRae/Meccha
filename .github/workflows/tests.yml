@@ -62,10 +62,12 @@ jobs:
       # is said twice, and 200 entries of which 60 are there twice.
       - if: matrix.part == 'build'
         run: |
-          node scripts/remember.mjs target/release/meccha --once --flat
-          node scripts/remember.mjs target/release/meccha --once
-          node scripts/remember.mjs target/release/meccha --once --at-once
-          node scripts/remember.mjs target/release/meccha --doubles
+          bad=0
+          node scripts/remember.mjs target/release/meccha --once --flat || bad=1
+          node scripts/remember.mjs target/release/meccha --once || bad=1
+          node scripts/remember.mjs target/release/meccha --once --at-once || bad=1
+          node scripts/remember.mjs target/release/meccha --doubles || bad=1
+          exit $bad
 
   # A browser with a window, and a person typing in another beside it.
   beside:
