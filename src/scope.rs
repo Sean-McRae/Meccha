@@ -944,13 +944,23 @@ pub async fn searchable(ctx: &ToolContext, query: &str) -> Option<String> {
     without_addresses(query, &ctx.state.scope.tested())
 }
 
-/// Node.js, package.json: a bare word that ends as files and programs do and
-/// as no address on the web can, there being no such top-level domain. Those
-/// that are one as well (.net, .rs, .py, .sh, .md, .zip) stay addresses.
+/// A bare word that reads as an address and is none:
+/// - Node.js, package.json: it ends as files and programs do and as no address
+///   on the web can, there being no such top-level domain. Those that are one
+///   as well (.net, .rs, .py, .sh, .md, .zip) stay addresses.
+/// - 95, 2026, 26.15.1: a number or a version. An address is written in four
+///   parts, or as one number from 1.0.0.0 on.
 fn names_a_thing(word: &str) -> bool {
     const ENDS: &[&str] = &["js", "mjs", "jsx", "tsx", "json", "css", "html", "yaml", "toml", "cpp", "csv", "xml", "txt", "exe", "dll"];
     let word = word.trim_matches(|c: char| !c.is_alphanumeric());
-    !word.contains([':', '/', '@']) && word.rsplit_once('.').is_some_and(|(_, end)| ENDS.iter().any(|e| end.eq_ignore_ascii_case(e)))
+    if word.contains([':', '/', '@']) {
+        return false;
+    }
+    let number = word.bytes().all(|b| b.is_ascii_digit() || b == b'.') && match word.matches('.').count() {
+        0 => word.parse::<u32>().is_ok_and(|n| n < 1 << 24),
+        dots => dots < 3,
+    };
+    number || word.rsplit_once('.').is_some_and(|(_, end)| ENDS.iter().any(|e| end.eq_ignore_ascii_case(e)))
 }
 
 /// A search tells an outside service what is being worked on: never the
