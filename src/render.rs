@@ -5050,7 +5050,7 @@ impl InteractiveUi {
             }
             AgentEvent::ToolResult { tool_use_id, name, output, is_error } => {
                 let input = self.tools.iter().find(|t| t.id == tool_use_id).map(|t| &t.input);
-                let hands = |input: &serde_json::Value| name == "Computer" || (name == "Browser" && !crate::tools::browser::is_read_only(input)) || (crate::look::works(&name) && !crate::agent::only_reads(&name, input, &self.cwd()));
+                let hands = |input: &serde_json::Value| (name == "Computer" && !crate::tools::computer::only_looks(input)) || (name == "Browser" && !crate::tools::browser::is_read_only(input)) || (crate::look::works(&name) && !crate::agent::only_reads(&name, input, &self.cwd()));
                 let acts = !is_error && input.is_none_or(hands);
                 self.acted |= acts;
                 self.tool_result(&tool_use_id, &name, &output, is_error)

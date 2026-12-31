@@ -217,19 +217,12 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: "Computer",
-        summary: "desktop control: screenshots, mouse and keyboard (X11, Wayland, WSL, macOS)",
+        summary: "desktop control: windows and their controls by name, screenshots, mouse and keyboard, any program (Windows, WSL, macOS, X11, Wayland)",
         def: super::computer::tool_def,
         run: super::computer::run,
         access: super::computer::access,
         parallel: false,
-        label: |i| {
-            let action = field(i, "action");
-            let at = match (i.get("x").and_then(|v| v.as_i64()), i.get("y").and_then(|v| v.as_i64())) {
-                (Some(x), Some(y)) => format!("{x}, {y}"),
-                _ => String::new(),
-            };
-            ("Computer".into(), joined(&[action, at, first_line(&field(i, "text")), field(i, "keys")]))
-        },
+        label: |i| ("Computer".into(), super::computer::call_label(i)),
     },
     // Code intelligence (src/code): access by `crate::code::access`.
     ExtTool {

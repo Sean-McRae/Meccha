@@ -138,6 +138,10 @@ impl Rule {
     fn covers_sites(&self, tool: &str, input: &Value) -> bool {
         match self.specifier.as_deref().and_then(|s| s.strip_prefix("domain:")) {
             Some(domain) if tool == "Browser" => crate::tools::browser::sites(input).iter().all(|s| site_matches(s, domain)),
+            None if tool == "Computer" => self.specifier.as_deref().is_none_or(|spec| {
+                let programs = crate::tools::computer::programs(input);
+                !programs.is_empty() && programs.iter().all(|p| program_matches(spec, p))
+            }),
             _ => true,
         }
     }
@@ -205,6 +209,8 @@ impl Rule {
                 Some(domain) => crate::tools::browser::sites(input).iter().any(|s| site_matches(s, domain)),
                 None => wildcard_match(spec, &crate::tools::browser::unplaced(input).to_string()),
             },
+            // One of the programs the call acts in; to allow, all of them.
+            "Computer" => crate::tools::computer::programs(input).iter().any(|p| program_matches(spec, p)),
             "Agent" => {
                 let agent = input
                     .get("subagent_type")
@@ -223,6 +229,11 @@ impl Rule {
             }
         }
     }
+}
+
+/// Whether a rule's words, `Computer(Notepad)`, mean this program.
+fn program_matches(spec: &str, program: &str) -> bool {
+    wildcard_match(&spec.to_lowercase(), &program.to_lowercase())
 }
 
 /// Whether `site` (a host, with its port where that is not the usual one)
@@ -739,6 +750,7 @@ fn target_as_written(tool: &str, input: &Value) -> String {
         "WebFetch" => input.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         "WebSearch" => input.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         "Browser" => crate::tools::browser::call_label(input),
+        "Computer" => crate::tools::computer::call_label(input),
         "Agent" => format!(
             "{}: {}",
             input.get("subagent_type").and_then(|v| v.as_str()).unwrap_or("general-purpose"),
@@ -1260,6 +1272,7 @@ impl PermissionEngine {
         let each = match grant {
             SessionGrant::BashPrefixes(prefixes) => prefixes.into_iter().map(SessionGrant::BashPrefix).collect(),
             SessionGrant::Sites(sites) => sites.into_iter().map(|s| SessionGrant::Sites(vec![s])).collect(),
+            SessionGrant::Programs(programs) => programs.into_iter().map(|p| SessionGrant::Programs(vec![p])).collect(),
             // The answer was about a host; the call it came up in was seen
             // too, and is covered as it stands.
             grant @ SessionGrant::Domain(_) if tool != "WebFetch" => vec![grant, as_shown(tool, input, &self.cwd)],
@@ -1288,6 +1301,7 @@ impl PermissionEngine {
                     }
             }
             SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
+            SessionGrant::Programs(programs) => programs.into_iter().all(|p| grants.contains(&SessionGrant::Programs(vec![p]))),
             grant => grants.contains(&grant),
         }
     }
@@ -1721,6 +1735,8 @@ pub enum SessionGrant {
     Domain(String),
     /// Everything the browser does on these sites, remembered one by one.
     Sites(Vec<String>),
+    /// Mouse and keyboard in these programs of the desktop, one by one.
+    Programs(Vec<String>),
     /// Every call to this tool.
     Tool(String),
     /// Spawning subagents of this type.
@@ -1784,6 +1800,7 @@ impl SessionGrant {
             SessionGrant::WorkspaceEdits => "Edit(**)".to_string(),
             SessionGrant::Domain(host) => format!("WebFetch(domain:{host})"),
             SessionGrant::Sites(sites) => sites.iter().map(|s| format!("Browser(domain:{s})")).collect::<Vec<_>>().join(", "),
+            SessionGrant::Programs(programs) => programs.iter().map(|p| format!("Computer({p})")).collect::<Vec<_>>().join(", "),
             SessionGrant::Tool(tool) => tool.clone(),
             SessionGrant::Subagent(kind) => format!("Agent({kind})"),
         }
@@ -1812,7 +1829,7 @@ impl SessionGrant {
                 "Read" | "Glob" | "Grep" => format!("reads of {target}"),
                 "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => format!("edits to {target}"),
                 "Skill" => format!("the {target} skill"),
-                "Browser" => "this exact step".to_string(),
+                "Browser" | "Computer" => "this exact step".to_string(),
                 _ => format!("this {tool} call"),
             },
             SessionGrant::WorkspaceEdits => "edits in this directory".to_string(),
@@ -1824,6 +1841,14 @@ impl SessionGrant {
                 None => format!("requests to {host}, also ones that send data"),
             },
             SessionGrant::Sites(sites) => format!("the browser on {}", listed(&named(sites))),
+            // Meccha's own mouse and keyboard, in these programs; the person's
+            // own are asked for by themselves.
+            SessionGrant::Programs(programs) => {
+                let (own, there): (Vec<String>, Vec<String>) = programs.iter().cloned().partition(|p| p == meccha_desk::hands::MOUSE);
+                let there = (!there.is_empty()).then(|| format!("mouse and keyboard in {}", listed(&there)));
+                let own = (!own.is_empty()).then(|| format!("{} when you pause", meccha_desk::hands::MOUSE));
+                format!("{} in this session", [there, own].into_iter().flatten().collect::<Vec<_>>().join(", and "))
+            }
             SessionGrant::Tool(tool) => match tool.as_str() {
                 "WebSearch" => "web searches".to_string(),
                 name => match name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
@@ -2180,6 +2205,10 @@ fn usual_grant(tool: &str, input: &Value, cwd: &Path, scratch: Option<&Path>) ->
                 SessionGrant::Sites(sites)
             }
         }
+        "Computer" => match crate::tools::computer::programs(input) {
+            programs if programs.is_empty() => SessionGrant::Exact { tool: tool.to_string(), target: input.to_string() },
+            programs => SessionGrant::Programs(programs),
+        },
         "Agent" => {
             let kind = input
                 .get("subagent_type")
