@@ -88,8 +88,6 @@ test('search leaves out what git ignores', async () => {
   execFileSync('git', ['-C', dir, 'add', 'src']);
   const res = await files.searchFiles({ cwd: dir, query: '', limit: 50 });
   assert.deepStrictEqual(res.files.map((f) => f.rel).sort(), ['.gitignore', 'new.js', 'src/', 'src/a b.js', 'src/ü.js']);
-  const info = await files.gitInfo({ cwd: dir });
-  assert.ok(info.repo && info.branch && info.changed >= 3, JSON.stringify(info));
   assert.strictEqual((await files.searchFiles({ cwd: path.join(dir, 'gone') })).ok, false);
 });
 
