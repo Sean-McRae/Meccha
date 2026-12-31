@@ -372,6 +372,9 @@ fn two_missions_in_one_brain_never_share_a_number() {
     assert_eq!(mission.facts[1].derived_from, [mission.facts[0].id.clone()]);
     assert_ne!(mission.facts[0].id, "F1");
     assert_eq!(brain.links.len(), 1);
+    // The number given anew is not one the mission's other facts have.
+    let ids: std::collections::HashSet<&str> = brain.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!((ids.len(), mission.facts[1].id.as_str(), mission.facts[0].id.as_str()), (3, "F2", "F3"));
 }
 
 #[test]
