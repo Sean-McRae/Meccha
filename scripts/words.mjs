@@ -189,7 +189,7 @@ async function turn(work, server, words, when) {
   const model = await new Model(work, folder, server).open();
   if (!server.slot) {
     const known = { k: 8, tok_s: 400, samples: [[1, 50], [2, 100], [8, 400]], measured_at: '2026-01-01' };
-    fs.writeFileSync(path.join(config, 'swarm.json'), JSON.stringify({ entries: { [`v2|${model.url}|m`]: known } }));
+    fs.writeFileSync(path.join(config, 'swarm.json'), JSON.stringify({ entries: { [`v3|${model.url}|m`]: known } }));
   }
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/^(ANTHROPIC|OPENAI|MECCHA|CLAUDE)/i.test(key)) delete env[key];

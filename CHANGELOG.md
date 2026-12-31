@@ -2,13 +2,14 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.25.0 (2026-12-31)
 
 ### Agent
 - **Meccha looks things up by itself while it works, not only at the start.** When long work gets to a new part, it looks first for how those who do exactly this best do it and what goes wrong, and keeps the few things worth knowing with their source. A version written from memory is held against who publishes it, and an error it has not met is searched beside the work.
 - **What it only remembers is checked.** You have the answer at once, see what is being checked, and the same reply ends with "confirmed", what was wrong, or that it could not be checked. What you write meanwhile goes first. Before something is sent or bought, the question to you names what was not checked.
 - **"Every Monday" also holds when the computer was off.** Background missions go on when Meccha is opened again, and what was missed is done once and named as late. If you want, they come back by themselves when you sign in; Meccha asks you once, and `meccha daemon at-login off` takes it back.
 - **No made-up phone number on your page.** A number, mail address, street or opening hour that you did not give and that Meccha did not read anywhere is noticed while it writes. It asks, looks it up, or leaves a gap you can see and tells you what is missing.
+- **It tries first and studies later.** What can be tried without harm is tried at once, and each result shapes the next try.
 - **It does not give up without having looked**, and what was not right twice is not tried a third time from memory.
 - **Where a search does not hold the answer, it looks elsewhere by itself**: source code and issues, forums, papers, encyclopedias and archives.
 - **What it is missing it makes, and uses in the same task.** Meccha writes a skill or a tool server, connects it, calls it, and when it fails reads its own error text and mends it. No restart in between. A server starts under the same question as any command, and one that worked is there again the next time you work in that folder. What you install or add yourself is there for the very next thing you ask.
@@ -22,6 +23,20 @@ All notable changes to Meccha, newest first.
 - **A skill file that comes with a download instructs nobody.** Only what you installed, what lies in a folder you trust from the start, or what Meccha wrote itself is used.
 - **A model with a small window gets the part of a page it asked for.** A page a little too long for it was cut in the middle, also where the answer stood. Now Meccha picks the parts that fit the question and the window, and the app marks exactly those.
 
+### Voice mode
+- **Talk with Meccha and it talks back**, with the same session, model, tools, permissions, helpers and memory as in writing. In the app: Ctrl+Shift+J or the button with the sound lines, a calm view with the fox that listens, works and speaks. In the terminal: `/talk`. What was said and answered stands in the chat, and you can type at any moment, also in the middle of a turn.
+- **It speaks while the answer is still being written, and you can cut in.** It falls silent at once, knows how far you heard it, and goes on from what you said. A "mhm" does not stop it. "Stop" stops the work, "quiet" only the voice.
+- **Its questions are asked aloud and answered by voice.** A permission is given by a "yes" after the question, once; what deletes, sends or leaves the project only by the words Meccha names ("push it"). It does not count while the computer plays something, and what is too long to be said is answered on the screen. A "no" always counts. With full autonomy nothing is asked.
+- **The microphone is open only while voice mode is on, and that is always to be seen**: in the app above the message box of every chat and, while another program is in front, on a small sign above it with Mute and End; in the terminal over the prompt. Speech becomes text on this computer; it speaks with the voices of your system.
+- **You can talk while a film or a call plays on the loudspeaker.** Meccha knows what the computer plays and takes it out of what the microphone hears, so nobody in the film gives it orders, and neither does its own voice. When you speak at the same moment you have to be louder than the loudspeaker, or words of yours are lost; a headset avoids that. On a Mac it needs your permission to hear what the computer plays, and says so when it has none. What another device plays, or somebody else in the room says, it cannot tell from you.
+- **What you say goes first at your own server.** A server at home answers one or two requests at once and lets the others stand in line. Now work that nobody waits for makes way at once and is done later, helpers wait for a place, and while you talk one place stays free for you. If all are taken all the same, a helper stops in the middle, keeps what it had written, and goes on after your answer. Several chats open at the same time do not know of each other's requests yet. For hosted models nothing changes.
+- **Voice mode is new.** Shown so far, with recorded speech: on Windows Meccha hears a question over a virtual cable and answers it aloud. Not shown yet: the whole way in the desktop app, a real microphone in a real room, and a Mac. Taking a film or a call out of what the microphone hears was tried in a computed room only; there, words of yours were lost when the film was as loud as you, so use a headset for that. If you stop to think in the middle of a sentence for about a second, it can take that for the end and begin to answer; go on speaking and it listens again. The answer is still too slow for a real conversation: on an ordinary computer without a graphics card about 2.5 seconds passed from the end of a question to the first sound, beside the model's own time. Its own short phrases and its questions about permission are in English.
+- `/talk` was another name of `/inbox` in the terminal. It is voice mode now; `/inbox` stays as it was.
+
+### Permissions
+- **Your settings hold what you agreed to.** Allow rules, hooks, tool servers, the mode a session begins in and full autonomy count when you set them in Meccha or say yes to them. If something else wrote them there, an agent or a script, they are left out and named, and the next session at your terminal asks you once. What you have today stays as it is. `/security settings` shows what is left out.
+- **A Meccha that an agent starts in its shell may do no more than that agent.**
+
 ### Reading aloud
 - **A speaker under every reply reads it to you**, and one appears beside text you mark in a chat. The sentence being read is marked; pause, speed and stop stand above the message box, and Space or Esc makes it silent. File names, addresses and commands are said as a person would say them, and long code or a long table is named and passed over, unless you marked it. The voices are those of your computer, chosen per language in the settings under Voice, and no text leaves it.
 
@@ -31,14 +46,18 @@ All notable changes to Meccha, newest first.
 - **You see Meccha on the web.** The activity panel shows each search as it is asked, the results as they come in, and the page it reads, with what it takes from it marked. Several go side by side when you make it large.
 - **The window no longer waits for the program behind it.** After an update Windows checks that program before it runs, and the window stood still meanwhile. Now it is there first and can be written in.
 - **A folder shows its saved chats under every name it has**: opened through a link, or by the short name Windows gives long ones. Before, they were missing there. Open under several names, it stands in the list once.
+- **Helpers and background jobs are counted the same everywhere**: in the message box, in the running reply and in the sidebar, helpers and jobs apart, and the helpers of helpers too.
+- **A command in the background says how it ended**, also when the chat is opened again later. Before, it said "In background" for good.
+- A command that took longer than five seconds shows its exit code again, and a helper's report no longer ends with a long number.
 
 ### Memory
-- **What you say once is there in the next chat.** A wish, a correction, a name or a fact about you, said in passing, is kept in your own words even when the agent did not think of it, and helpers have it too. A new chat that begins right after has your last messages. When you change your mind, the newest word counts.
-- **What is remembered twice becomes one.** While you are quiet, Meccha draws together what says the same in other words, and keeps each wording with its date and source. Other numbers, other names or a "not" never become one, contradictions are marked, and `/memory undo` takes it back. `/memory tidy` does it now.
+- **Meccha can keep what you say in passing.** Switch on "Remember by itself" in the settings, and a wish, a correction, a name or a fact about you is kept in your own words for later chats, even when you did not ask for it, and helpers have it too. A new chat that begins right after has your last messages. When you change your mind, the newest word counts. It is off until you switch it on.
+- **A code or a password said in passing stays in its chat.** Until now a sentence like "the code for the door is 4417" could stand in what a later chat in the same folder was given from earlier ones. Now it is left out there, and found only when you ask for it.
+- **`/memory tidy` makes one of what is remembered twice**, also in other words, and keeps each wording with its date and source. Other numbers, other names or a "not" never become one, contradictions are marked, and `/memory undo` takes it back. With "Merge what is twice" on in the settings it does so while you are quiet; that is off until you switch it on.
 - **Helpers work in the same brain.** They start from what bears on their order, write down what they find at once, and what nobody has checked yet is shown as such. When a finding falls, everyone who built on it hears of it.
 - **Long work gets a brain.** Meccha keeps ideas, experiments, results, dead ends and decisions of one piece of work as a web: what rests on what, what supports it, what speaks against it. It looks at that web before it chooses the next step. When something is refuted, everything that rests on it turns doubtful at once, through all steps, and Meccha is told which. A mission gets a brain without being asked, and you open it by its name in any later chat and any folder.
 - **Nobody has to ask for the brain.** Work that has grown long begins one by itself, a part that is over is put down, attempts that failed a check are kept in it, and a new chat that goes on from earlier work opens its brain first. Small tasks see nothing of it.
-- **What you say about yourself holds in every folder.** "I always want metric units", said in passing, is kept for all your work and no longer only for the folder you said it in.
+- **What is remembered about you holds in every folder.** "I always want metric units" is kept for all your work, and no longer only for the folder you said it in.
 
 ### Computer
 - **It sees the whole desktop all the time while it uses the computer**, not only the window it works in. Every answer begins with what happened anywhere since the last one, also while the model was thinking: a message in the corner, a dialog of another program, a change in a covered window, with a small picture of the whole desktop. `watch` with `since` shows the last seconds once more, `wait` can wait for anything in any window, `screenshot` with `"screen": "all"` gives each screen by itself in full detail, and lists that are cut say how to get the rest. Pictures of it are kept in memory for up to three minutes, never on disk. You see "watching the desktop" as long as it lasts; Stop ends it, and so do five minutes without use. On Wayland this is not possible: Meccha says so.
@@ -63,10 +82,7 @@ All notable changes to Meccha, newest first.
 - **A page that moves by itself says so at the first look.** The answer names what moves, how fast and where, and gives one call that begins to do something about it: for a game an order with its key, for a live chart a few pictures over time. Before, the agent was told only that there is a canvas, and went on to read the page's code.
 - **Orders work in the browser too.** `play` takes the same short order there as it does for programs: the hands follow it at every new picture while the agent thinks, a better one takes over without a gap, and the last moments are shown when a round is over. It presses no button and writes in no field, and it ends when the agent does something else there.
 - **The end of a round reaches the agent at once.** When all that moved stands still, it is told, with how long the round went on and pictures of its last moments, also while it thinks about something else. One word begins the next round with the same order, and an order may be told beforehand to do that by itself. Before, what an order told was heard only at the next look.
-- **Hands keep time on a slow computer.** An order can act "when it is due" by the pace at which pictures really come, where a fixed number of tenths of a second was too late with seven pictures a second.
-
-### Agent
-- **It tries first and studies later.** What can be tried without harm is tried at once, and each result shapes the next try.
+- **Hands keep time on a slow computer.** An order can act "when it is due" by the pace at which pictures really come, where a fixed number of tenths of a second was too late with seven pictures a second. Where things are goes by when the page drew its picture, and an order says when it let something pass or acted too late.
 
 ### Speed
 - **You can see where the time of each step goes.** With `--verbose` every step says how long the model took to begin, to think and to write, how much it read anew, how many pictures went along and how long the tools took. `/cost` sums it up.
@@ -86,6 +102,15 @@ All notable changes to Meccha, newest first.
 
 ### Voice
 - **Windows: what you say is taken down in order.** On a busy machine a short piece of sound could come before an older one. Listing the microphones no longer opens one for a moment.
+
+### Known limits
+- **Games in the browser are still played badly.** On a very slow computer an order given in the middle of a round acts too late about one time in twelve.
+- **One order at a time.** When several agents want to play or work with keys at once, the newest order takes the hands. The one that has to give way is told now, but two cannot play side by side yet.
+- **"Remember by itself" and "Merge what is twice" are off.** They were shown with a stand-in for a model, not yet with real ones.
+- **A page that redraws itself several times a second** can win against the browser: a text may not go in, or a press is not made. Look at the field after typing.
+- **In a game, a button that looks just like the target** and comes up in the moment of a click can still be pressed.
+- **macOS** builds are tested by machines only, not by hand. Working with programs on a Mac is the least proven part. On **Linux with Wayland** working beside you is not proven, and with X11 Meccha's own pointer is not drawn on the desktop.
+- **The installers are not signed yet**, so Windows and macOS warn before the first start.
 
 ## v0.24.0 (2026-12-31)
 

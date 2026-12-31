@@ -20,6 +20,7 @@
 //! - [`provenance`]: advisory provenance tags on tool results (U14).
 //! - [`broker`]: the credential broker interface for the egress proxy (U4).
 
+pub mod agreed;
 pub mod audit;
 pub mod broker;
 pub mod daemon_guard;
@@ -105,6 +106,10 @@ pub fn load_user_settings(config_dir: &Path) -> SecuritySettings {
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|v| v.get("security").cloned())
+        .map(|mut v| {
+            agreed::sift_security(&agreed::Book::open(config_dir), &mut v);
+            v
+        })
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default()
 }
@@ -117,9 +122,10 @@ pub fn init(config_dir: &Path) {
     if DONE.set(()).is_err() {
         return;
     }
-    set_settings(load_user_settings(config_dir));
     paths::migrate_private(config_dir);
     audit::enable(&config_dir.join("audit"));
+    agreed::begin(config_dir);
+    set_settings(load_user_settings(config_dir));
     mcp_pin::enable(&config_dir.join("security"));
     secrets::init_from_env();
     if settings().canary_on() {

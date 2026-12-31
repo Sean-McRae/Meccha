@@ -26,6 +26,7 @@ const chat = require('./main/chat.js');
 const voice = require('./main/voice.js');
 const { handle, handleSync, send } = require('./main/ipc.js');
 const { createWindow, installWindow, focusWindow } = require('./main/window.js');
+const { installSign, followWindow, signGone } = require('./main/sign.js');
 const { installMenu } = require('./main/menu.js');
 const { installStore, readPrefs, flushNow } = require('./main/store.js');
 const { installFiles } = require('./main/files.js');
@@ -40,6 +41,7 @@ const { displayName } = require('./main/person.js');
 const { sandboxWorks } = require('./main/sandbox.js');
 
 function stopChildren() {
+  signGone();
   voice.stopAll();
   chat.stopAll();
 }
@@ -101,6 +103,7 @@ async function start() {
   installNotifications();
   chat.installChat();
   voice.installVoice();
+  installSign({ focusWindow });
   installUpdates({
     stop: async () => {
       stopChildren();
@@ -108,6 +111,7 @@ async function start() {
     },
   });
   const win = createWindow({ prefs: readPrefs(), running: chat.working, onGone: stopChildren });
+  followWindow(win);
   powerMonitor.on('resume', () => send('app:wake'));
   // A screen reader was started or closed.
   app.on('accessibility-support-changed', (_event, enabled) => send('app:accessibility', enabled));

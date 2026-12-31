@@ -794,6 +794,7 @@ impl SessionState {
     /// Stop the turn. The draft and what waits in the queue stay where they
     /// are.
     fn request_interrupt(&self) {
+        crate::voice_mode::hush();
         self.interrupted.store(true, Ordering::SeqCst);
         // Whoever waits now, and whoever comes to it a moment later.
         self.interrupts.notify_waiters();
@@ -885,6 +886,11 @@ impl SessionState {
                 self.with_composer(|_| {});
             }
             Asked::Send(message) => self.send(message),
+            Asked::Said(words) => {
+                sent(&words);
+                self.composer().messages.push_back(words);
+                self.steers_notify.notify_waiters();
+            }
             Asked::Exit | Asked::Agents | Asked::CatchUp => {}
         }
     }

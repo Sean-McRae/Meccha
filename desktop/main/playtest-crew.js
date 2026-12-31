@@ -38,7 +38,7 @@ async function crew({ win, js, call, get, until, shot, check, wait, project, num
   await call('engine.send', 'PLAY: crew');
   check('the message box counts them', await until(`/^4 helpers, 1 job$/.test((document.querySelector('#composer .crew-count') || {}).textContent)`, 30000), [await text('#composer .crew-count'), await get('chat.live')]);
   numbers.crewCountedMs = Date.now() - begun;
-  check('and the sidebar', await until(`/^5/.test(([...document.querySelectorAll('.side-crew')].find((el) => el.getClientRects().length) || {}).textContent)`, 5000), await text('.side-crew'));
+  check('and the sidebar', await until(`/^41/.test(([...document.querySelectorAll('.side-crew')].find((el) => el.getClientRects().length) || {}).textContent)`, 5000), await text('.side-crew'));
   await press(`document.querySelector('#composer .crew-count')`);
   check('a click shows who works', await until(`!!${row('Look at the harbor')} && !!${row('Count the boats')} && !!${row('Watch the tide')}`, 8000), await panel());
   check('one stands under the one that started it', await js(`(() => { const all = [...document.querySelectorAll('#panel .act-item.two')]; const at = all.indexOf(${row('Look at the harbor')}); const under = ${row('Measure the pier')}; return !!under && all[at + 1] === under && under.getBoundingClientRect().height > 0 && parseFloat(getComputedStyle(under).paddingLeft) > parseFloat(getComputedStyle(all[at]).paddingLeft); })()`), await panel());
@@ -99,6 +99,8 @@ async function crew({ win, js, call, get, until, shot, check, wait, project, num
   await until(`!!chat && ${page}.includes('CREW-BACK')`);
   await js(`window.__meccha.runAction('panel.show', 'agents'); 1`);
   check('later they are all there still', await until(`['Look at the harbor', 'Measure the pier', 'Count the boats', 'Watch the tide'].every((t) => [...document.querySelectorAll('#panel .act-title')].some((el) => el.textContent === t))`, 15000), await panel());
+  check('no number of the program stands with a report', !(await panel()).includes('agent_id'), await panel());
+  check('and the command says how it ended', /Print the tide\s+Stopped/.test(await panel()), await panel());
   await open('Count the boats');
   check('with the whole session, read from the files', await until(`${title('Count the boats')} && ${page}.includes('BOATS-3 AND-RED')`, 10000), await js(page));
   check('as it was: the order, what was said, one answer', JSON.stringify(await js(bubbles)) === JSON.stringify(['PLAY: crew boats', 'Count the red ones too']) && (await js(page)).split('BOATS-3 AND-RED').length === 2, [await js(bubbles), await js(page)]);

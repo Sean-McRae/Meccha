@@ -116,3 +116,60 @@ fn nothing_is_too_long_for_one_breath_and_nothing_is_lost() {
     assert_eq!(sentences(&[block(Kind::Text, vec![plain(&solid)])], None, false).iter().map(|s| s.say.chars().count()).sum::<usize>(), 700);
     assert!(say(vec![plain(" \n — … ✅")]).is_empty());
 }
+
+const REPLY: &str = "# The result
+
+The **tests** are green again. I changed `src/app.rs`, see [the page](https://example.com/a).
+It took 3 * 4 minutes.
+
+- First the _parser_ is right.
+- Then nothing.
+
+```rust
+fn main() {}
+let a = 1;
+```
+
+| Lamp | Time |
+| --- | --- |
+| A | 5 ms |
+
+That is all";
+
+#[test]
+fn markdown_is_said_without_its_marks() {
+    let said: Vec<String> = sentences(&markdown::blocks(REPLY), Some("en"), false).into_iter().map(|s| s.say).collect();
+    assert_eq!(
+        said,
+        [
+            "The result.",
+            "The tests are green again.",
+            "I changed app dot R S, see the page.",
+            "It took 3 × 4 minutes.",
+            "First the parser is right.",
+            "Then nothing.",
+            "Rust code on the screen, 2 lines.",
+            "A, Time: 5 ms.",
+            "That is all.",
+        ]
+    );
+}
+
+/// Letter by letter or in pieces, each sentence comes once and is the same.
+#[test]
+fn a_reply_is_said_while_it_is_written() {
+    let whole: Vec<String> = sentences(&markdown::blocks(REPLY), Some("en"), false).into_iter().map(|s| s.say).collect();
+    for size in [1, 3, 7, 40, 1000] {
+        let letters: Vec<char> = REPLY.chars().collect();
+        let mut reading = markdown::Reading::default();
+        let mut said: Vec<String> = Vec::new();
+        let mut early = 0;
+        for part in letters.chunks(size) {
+            said.extend(reading.more(&part.iter().collect::<String>()).into_iter().map(|s| s.say));
+            early = said.len();
+        }
+        said.extend(reading.end().into_iter().map(|s| s.say));
+        assert_eq!(said, whole, "in pieces of {size}");
+        assert_eq!(early, whole.len() - 1, "only the last one waits for the end");
+    }
+}

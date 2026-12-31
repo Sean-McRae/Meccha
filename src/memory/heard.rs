@@ -4,12 +4,14 @@
 //! read it, and in the quiet a model names the sentences that go on holding.
 //! They are kept in the person's own words, never in the model's, and only
 //! when they stand in what the person wrote. A chat that begins before that
-//! is given the last messages as they are.
+//! is given the last messages as they are. What a chat was closed on is read
+//! when the next one opens, whichever folder that is in.
 
 use super::edit::Did;
 use super::registers::{self, Claim};
 use super::same::Said;
 use super::Trust;
+use crate::tools::AppState;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -32,8 +34,8 @@ struct Row {
     text: String,
 }
 
-fn file(cwd: &Path) -> PathBuf {
-    super::own::written(cwd)[0].join(FILE)
+fn store(cwd: &Path) -> PathBuf {
+    super::own::written(cwd)[0].clone()
 }
 
 fn one_line(text: &str) -> String {
@@ -63,15 +65,25 @@ pub fn hear(cwd: &Path, session: &str, text: &str) {
     }
     let row = Row { ts: chrono::Utc::now().to_rfc3339(), session: session.to_string(), text: super::entries::short(&super::codes::without(text), PIECE) };
     let Ok(line) = serde_json::to_string(&row) else { return };
-    let path = file(cwd);
+    let path = store(cwd).join(FILE);
     let _ = std::fs::create_dir_all(path.parent().unwrap_or(cwd));
     if let Ok(_lock) = crate::config::lock_beside(&path) {
         let _ = crate::durable::append_line(&path, &crate::security::secrets::redact_persisted(&line), false);
     }
 }
 
-fn rows(cwd: &Path) -> Vec<Row> {
-    std::fs::read_to_string(file(cwd)).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+fn rows(store: &Path) -> Vec<Row> {
+    std::fs::read_to_string(store.join(FILE)).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+/// The stores in which something waits, this folder's first.
+pub fn unread(cwd: &Path) -> Vec<PathBuf> {
+    let own = store(cwd);
+    // projects/<folder>/notes-<hash>/memory
+    let inside = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let mut others: Vec<PathBuf> = own.ancestors().nth(3).map(inside).unwrap_or_default().iter().flat_map(|folder| inside(folder)).map(|notes| notes.join("memory")).filter(|s| *s != own).collect();
+    others.sort();
+    std::iter::once(own).chain(others).filter(|s| !rows(s).is_empty()).collect()
 }
 
 /// What was written in other chats and nobody has read since, for the first
@@ -79,7 +91,7 @@ fn rows(cwd: &Path) -> Vec<Row> {
 pub fn waiting(cwd: &Path, session: &str) -> Option<String> {
     let mut used = 0;
     let mut lines: Vec<String> = Vec::new();
-    for row in rows(cwd).iter().rev().filter(|r| r.session != session) {
+    for row in rows(&store(cwd)).iter().rev().filter(|r| r.session != session) {
         let line = format!("- {}: {}", row.ts.get(..10).unwrap_or(""), super::entries::short(&one_line(&row.text), 400));
         used += line.len();
         if used > WAITING {
@@ -99,7 +111,7 @@ pub fn waiting(cwd: &Path, session: &str) -> Option<String> {
 /// The key under which this sentence of theirs is kept, here or everywhere;
 /// empty when it only waits, and so stands in [`waiting`] for this chat.
 pub fn told_already(config_dir: &Path, cwd: &Path, session: &str, sentence: &str) -> Option<String> {
-    let (own, global) = (super::own::written(cwd)[0].clone(), super::global_root(config_dir));
+    let (own, global) = (store(cwd), super::global_root(config_dir));
     let quote = one_line(sentence);
     let said = Said::read(&quote);
     let same = |text: &str| text.contains(&quote) || Said::read(text).is(&said);
@@ -155,17 +167,63 @@ fn kept(stores: [&Path; 2]) -> BTreeMap<String, String> {
     stores.into_iter().flat_map(registers::told).map(|(c, _)| (c.key, one_line(c.said.as_deref().unwrap_or(&c.value)))).collect()
 }
 
-/// Read what waits. Gives what was kept, each with its way back.
+/// What was kept by itself of their words, for `cwd` and everywhere.
+fn by_itself(config_dir: &Path, cwd: &Path) -> Vec<Claim> {
+    [store(cwd), super::global_root(config_dir)].iter().flat_map(|s| registers::told(s)).map(|(claim, _)| claim).filter(|c| c.by == BY).collect()
+}
+
+fn mark(claim: &Claim) -> String {
+    format!("said:{}:{}", claim.key, claim.value)
+}
+
+/// A chat opens: what is kept by now, it has loaded.
+pub fn opens(state: &AppState, config_dir: &Path, cwd: &Path) {
+    let kept = by_itself(config_dir, cwd);
+    state.memory.inner.lock().unwrap().delivered.extend(kept.iter().map(|c| (String::new(), mark(c))));
+}
+
+/// What was kept since this chat opened and it cannot know, each once.
+pub fn since(state: &AppState, config_dir: &Path, cwd: &Path, session: &str, loaded: &str) -> Option<String> {
+    let theirs = one_line(&state.security.user_text());
+    let kept = by_itself(config_dir, cwd);
+    let mut memory = state.memory.inner.lock().unwrap();
+    let mut lines = Vec::new();
+    for claim in kept.iter().filter(|c| !loaded.contains(&c.value) && !theirs.contains(&c.value)) {
+        if !memory.delivered.contains(&(String::new(), mark(claim))) && memory.delivered.insert((session.to_string(), mark(claim))) {
+            lines.push(format!("- {}", claim.value.replace("</kept_since>", "")));
+        }
+    }
+    (!lines.is_empty()).then(|| format!("<kept_since>\nWhat the person said in an earlier chat and what goes on holding, here too, without being said again; the message above wins over it.\n{}\n</kept_since>", lines.join("\n")))
+}
+
+/// Read what waits, also what other folders' chats were closed on. Gives what
+/// was kept, each with its way back.
 pub async fn read<F, Fut>(config_dir: &Path, cwd: &Path, ask: &F) -> Vec<Did>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Option<String>>,
 {
-    let (own, global) = (super::own::written(cwd)[0].clone(), super::global_root(config_dir));
     let mut out = Vec::new();
+    for own in unread(cwd) {
+        // One reader at a time: another window may be at it.
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(own.join(".reading.lock")).ok();
+        let Some(_reading) = lock.filter(|f| meccha_sys::fs::try_lock(f).is_ok()) else { continue };
+        if !read_store(&own, &super::global_root(config_dir), ask, &mut out).await {
+            break;
+        }
+    }
+    out
+}
+
+/// False when nobody answered.
+async fn read_store<F, Fut>(own: &Path, global: &Path, ask: &F, out: &mut Vec<Did>) -> bool
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
     loop {
         let mut room = PIECE;
-        let piece: Vec<Row> = rows(cwd)
+        let piece: Vec<Row> = rows(own)
             .into_iter()
             .enumerate()
             .take_while(|(i, r)| {
@@ -176,14 +234,14 @@ where
             .map(|(_, r)| r)
             .collect();
         if piece.is_empty() {
-            return out;
+            return true;
         }
-        let known: Vec<(String, String)> = kept([&own, &global]).into_iter().collect();
-        let Some(reply) = ask(question(&piece, &known)).await else { return out };
+        let known: Vec<(String, String)> = kept([own, global]).into_iter().collect();
+        let Some(reply) = ask(question(&piece, &known)).await else { return false };
         let named = lines(&reply);
         // An answer in no form at all is none: they wait for the next time.
         if named.is_empty() && !reply.to_lowercase().contains("none") {
-            return out;
+            return false;
         }
         for line in named {
             let quote = one_line(&line.sentence);
@@ -192,12 +250,12 @@ where
             if !SENTENCE.contains(&quote.chars().count()) || quote.ends_with('?') || secret {
                 continue;
             }
-            if let Ok(Some(did)) = keep(&own, &global, line, quote, row) {
+            if let Ok(Some(did)) = keep(own, global, line, quote, row) {
                 out.push(did);
             }
         }
-        if done_with(cwd, &piece).is_err() {
-            return out;
+        if done_with(own, &piece).is_err() {
+            return false;
         }
     }
 }
@@ -226,10 +284,10 @@ fn keep(own: &Path, global: &Path, line: Line, quote: String, row: &Row) -> Resu
 }
 
 /// Those were read; what came in meanwhile stays.
-fn done_with(cwd: &Path, read: &[Row]) -> Result<()> {
-    let path = file(cwd);
+fn done_with(store: &Path, read: &[Row]) -> Result<()> {
+    let path = store.join(FILE);
     let _lock = crate::config::lock_beside(&path)?;
-    let left: String = rows(cwd).iter().filter(|r| !read.contains(r)).filter_map(|r| serde_json::to_string(r).ok()).map(|l| l + "\n").collect();
+    let left: String = rows(store).iter().filter(|r| !read.contains(r)).filter_map(|r| serde_json::to_string(r).ok()).map(|l| l + "\n").collect();
     crate::durable::write_atomic(&path, left.as_bytes(), Some(0o600))?;
     Ok(())
 }
@@ -282,6 +340,32 @@ mod tests {
         registers::claim(&own, Claim { key: "week".into(), value: "Thursday to Wednesday".into(), said: Some("Our week begins on Thursday. It ends on Wednesday.".into()), from_user: true, ..Default::default() }, false).unwrap();
         hear(cwd.path(), "two", "Our week begins on Thursday.");
         assert!(read(config.path(), cwd.path(), &|_| ready(Some("folder | week.start | Our week begins on Thursday. | -".to_string()))).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_a_chat_was_closed_on_in_another_folder_is_read_when_the_next_opens() {
+        let (config, here) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // Another folder's store lies beside this one's.
+        let other = store(here.path()).ancestors().nth(3).unwrap().join("mill/notes-1/memory");
+        std::fs::create_dir_all(&other).unwrap();
+        let row = Row { ts: "2026-12-30T10:00:00Z".into(), session: "one".into(), text: "I always want metric units. The big pump is called Berta.".into() };
+        std::fs::write(other.join(FILE), serde_json::to_string(&row).unwrap() + "\n").unwrap();
+        assert_eq!(unread(here.path()), [other.clone()]);
+        let ctx = crate::tools::tests::test_context(here.path());
+        opens(&ctx.state, config.path(), here.path());
+        let reply = "person | units | I always want metric units. | -\nfolder | pump.name | The big pump is called Berta. | -";
+        assert_eq!(read(config.path(), here.path(), &|_| ready(Some(reply.to_string()))).await.len(), 2);
+        assert!(unread(here.path()).is_empty());
+        // The chat that is open hears it once, and not what belongs to the other folder.
+        let news = |session: &str, loaded: &str| since(&ctx.state, config.path(), here.path(), session, loaded);
+        let first = news("two", "").unwrap();
+        assert!(first.contains("metric units") && !first.contains("Berta"), "{first}");
+        assert_eq!(news("two", ""), None);
+        assert_eq!(news("three", "units: I always want metric units."), None);
+        assert!(registers::told(&other).iter().any(|(c, _)| c.key == "pump.name"));
+        // A chat that opens after it has it in its memory.
+        opens(&ctx.state, config.path(), here.path());
+        assert_eq!(news("four", ""), None);
     }
 
     #[tokio::test]

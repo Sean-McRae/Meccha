@@ -75,6 +75,22 @@ pub fn types(now: bool) {
     TYPING.send_if_modified(|was| std::mem::replace(was, now) != now);
 }
 
+static SAYS: std::sync::LazyLock<tokio::sync::watch::Sender<Option<String>>> = std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(None));
+
+/// What the person has said when it may be all they wanted to say; none once
+/// they go on, and when it was sent.
+pub fn says(words: Option<String>) {
+    SAYS.send_if_modified(|was| {
+        let new = *was != words;
+        *was = words;
+        new
+    });
+}
+
+pub fn says_what() -> tokio::sync::watch::Receiver<Option<String>> {
+    SAYS.subscribe()
+}
+
 /// Until one is.
 pub async fn typing() {
     let _ = TYPING.subscribe().wait_for(|typing| *typing).await;

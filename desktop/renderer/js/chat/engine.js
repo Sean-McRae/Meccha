@@ -4,6 +4,7 @@
 // DOM; the parts listen to 'message', 'ask', 'live' and 'view'.
 import { state, noLive, persist, persistSoon, createChat, currentChat, newId, settingsOf, takeSettings, chatAutonomy, setChatAutonomy, autonomyFull, asks } from '../state.js';
 import { emit, on } from '../bus.js';
+import { jobStep, tasksOf, withoutCost } from '../activity.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
 import { afterAnswer, checkWords } from './working.js';
@@ -19,10 +20,11 @@ const turns = new Map();
 // set back to the configuration, runs: which process has a message or command,
 // closed: the last one that ended, errors, gone: messages taken back, sending:
 // the last message on its way there, jumping: waiting messages are being taken
-// back so that one can go first, jumped: that one's id }
+// back so that one can go first, jumped: that one's id, ends: the background
+// commands whose end stands with their step }
 const lives = new Map();
 const lifeOf = (chatId) => {
-  if (!lives.has(chatId)) lives.set(chatId, { chat: null, sent: {}, reset: new Set(), session: null, first: true, check: null, runs: new Map(), closed: null, errors: [], gone: new Map(), title: null, missing: null, sending: null, jumping: false, jumped: null });
+  if (!lives.has(chatId)) lives.set(chatId, { chat: null, sent: {}, reset: new Set(), session: null, first: true, check: null, runs: new Map(), closed: null, errors: [], gone: new Map(), title: null, missing: null, sending: null, jumping: false, jumped: null, ends: new Set() });
   return lives.get(chatId);
 };
 
@@ -662,6 +664,16 @@ const LIVE_LINES = {
     entry.tail = [`Downloading the speech model: ${Math.floor(event.done / 1e6)} of ${megabytes(event.total)}`];
     emit('message', { chatId: chat.id, msg: entry });
   },
+  /** Voice mode. What was said is a message of theirs that is on its way; the rest is for its view. */
+  talk(chat, { id, event }) {
+    if (!event) return;
+    if (event.type === 'said' && event.message) {
+      chat.queue = [...queued(chat.id), { id: event.message, text: String(event.text || ''), attachments: [], when: 'now', sent: true }];
+      persist(chat.id);
+      emit('queue', chat.id);
+    }
+    emit('talk-event', { chatId: chat.id, id, event });
+  },
   /** The model says nothing yet: it reads what it was sent, for minutes on a slow computer. The first word ends it. */
   reading(chat, { read, of }) {
     const ctx = turns.get(chat.id);
@@ -798,7 +810,10 @@ function takeState(chat, event) {
   if (has('brain')) live.brain = event.brain || null;
   if (has('listening')) live.listening = (Array.isArray(event.listening) ? event.listening : []).filter((name) => typeof name === 'string' && name);
   live.needs = needs;
-  if (Array.isArray(event.tasks)) live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));
+  if (Array.isArray(event.tasks)) {
+    live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));
+    keepEnds(chat);
+  }
   if (Array.isArray(event.agents)) {
     const listed = new Set(event.agents.map((a) => a.id));
     live.agents = [...live.agents.filter((a) => !listed.has(a.id)), ...event.agents.map((a) => agentOf(ofSession(chat, a), live.agents.find((b) => b.id === a.id)))];
@@ -820,6 +835,24 @@ function takeState(chat, event) {
   if (has('trust')) setUntrusted(chat, event.trust === false || (!!event.trust && event.trust.trusted === false) || /^(restricted|untrusted)/i.test(String(event.trust)));
   if (waits) emit('chats');
   emit('live', chat.id);
+}
+
+/** The program forgets its background commands when it ends: how each ended stays with the step that started it. */
+function keepEnds(chat, gone = false) {
+  // The life of a deleted chat is over: it must not begin again here.
+  const { ends } = lives.get(chat.id) || { ends: new Set() };
+  let kept = false;
+  for (const task of tasksOf(chat.live)) {
+    const key = `${task.id} ${task.startedAt} ${task.code}`;
+    const running = task.status === 'running';
+    if (ends.has(key) || (running && !gone)) continue;
+    const block = jobStep(chat.messages, task);
+    if (!block) continue;
+    ends.add(key);
+    block.job = { status: running ? 'ended' : task.status, exit: task.exit, ms: task.ms };
+    kept = true;
+  }
+  if (kept) persist(chat.id);
 }
 
 function setUntrusted(chat, untrusted) {
@@ -903,7 +936,7 @@ export function write(ctx, chat, event) {
       const tool = msg.blocks.find((b) => b.type === 'tool' && b.id === block.tool_use_id);
       if (!tool) continue;
       tool.status = block.is_error ? (tool.decision && /^(deny|stop)$/.test(tool.decision.choice) ? 'denied' : 'error') : 'ok';
-      tool.result = resultText(block.content);
+      tool.result = withoutCost(resultText(block.content));
       tool.endedAt = Date.now();
       delete tool.tail;
       if (/^(Agent|Task|AgentWait)$/.test(tool.name)) dropAgents(ctx, endedAgents(tool.result));
@@ -1061,6 +1094,7 @@ function letGo(chat, { lost = () => true, text = '' } = {}) {
     life.gone.clear();
   }
   for (const entry of openCommands(chat)) if (lost(entry.id)) endCommand(chat, entry, { ok: false, markdown: text });
+  keepEnds(chat, true);
   chat.live = { ...chat.live, status: 'closed', needs: 0, tasks: [], agents: chat.live.agents.map((a) => ({ ...a, running: false, doing: '' })) };
   if (chat.asks.length) {
     chat.asks = [];

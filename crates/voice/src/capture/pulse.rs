@@ -39,6 +39,7 @@ const PACKET_MS: u32 = 20;
 pub mod command {
     pub const ERROR: u32 = 0;
     pub const REPLY: u32 = 2;
+    pub const CREATE_PLAYBACK_STREAM: u32 = 3;
     pub const CREATE_RECORD_STREAM: u32 = 5;
     pub const AUTH: u32 = 8;
     pub const SET_CLIENT_NAME: u32 = 9;
@@ -48,6 +49,10 @@ pub mod command {
     pub const DELETE_RECORD_STREAM: u32 = 6;
     pub const GET_SINK_INPUT_INFO_LIST: u32 = 30;
     pub const SUBSCRIBE: u32 = 35;
+    pub const FLUSH_PLAYBACK_STREAM: u32 = 42;
+    /// The server wants sound to play.
+    pub const REQUEST: u32 = 61;
+    pub const PLAYBACK_STREAM_KILLED: u32 = 64;
     pub const RECORD_STREAM_KILLED: u32 = 65;
     pub const SUBSCRIBE_EVENT: u32 = 66;
     pub const RECORD_STREAM_SUSPENDED: u32 = 77;
@@ -80,6 +85,10 @@ impl Writer {
     #[cfg(test)]
     pub fn usec(self, value: u64) -> Writer {
         self.tag(b'U', &value.to_be_bytes())
+    }
+
+    pub fn u8(self, value: u8) -> Writer {
+        self.tag(b'B', &[value])
     }
 
     pub fn bool(self, value: bool) -> Writer {
@@ -129,7 +138,6 @@ impl Writer {
         self.tag(b'V', &value.to_be_bytes())
     }
 
-    #[cfg(test)]
     pub fn volumes(self, values: &[u32]) -> Writer {
         let mut w = self.tag(b'v', &[values.len() as u8]);
         values.iter().for_each(|v| w.0.extend_from_slice(&v.to_be_bytes()));
@@ -460,6 +468,19 @@ impl Connection {
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// The next thing it said, also what came while an answer was awaited.
+    pub fn next(&mut self, until: Instant) -> io::Result<Option<Message>> {
+        match self.waiting.pop_front() {
+            Some(message) => Ok(Some(message)),
+            None => self.receive(until),
+        }
+    }
+
+    /// Sound for a stream of ours that plays.
+    pub fn sound(&mut self, channel: u32, bytes: &[u8]) -> io::Result<()> {
+        self.socket.write_all(&[&header(channel, bytes.len())[..], bytes].concat())
     }
 
     /// Sends a request and waits for its answer (without the request number).

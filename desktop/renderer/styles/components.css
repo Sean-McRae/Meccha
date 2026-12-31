@@ -571,7 +571,7 @@ dialog.dialog::backdrop {
   z-index: var(--z-toast);
   /* Top right, under the bar: nothing people type in or press lives there. */
   right: 16px;
-  top: calc(var(--topbar) + 10px);
+  top: calc(var(--topbar) + 10px + var(--band, 0px));
   display: flex;
   flex-direction: column;
   align-items: flex-end;

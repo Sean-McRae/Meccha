@@ -556,12 +556,18 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
         let ask = |title: &str, runs: &[String]| {
             let question = format!("{title}:\n{}\nInstall it?", runs.join("\n"));
             let asked = json!([{"header": "Plugin", "question": question, "options": [{"label": "Install", "description": "It may start these."}, {"label": "Leave it", "description": "Nothing is installed.", "closes": true}]}]);
-            ctx.interactive && crate::tools::ask_person(ctx, &asked).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == "Install"))
+            ctx.interactive && !crate::security::daemon_guard::held_back() && crate::tools::ask_person(ctx, &asked).is_ok_and(|a| a.rsplit("Answer: ").next().is_some_and(|a| a.trim() == "Install"))
         };
         let install = matches!(what, Act::Add { .. });
         let finding = matches!(&what, Act::Search { words } if !words.is_empty());
+        // Where the person is asked, their yes to it is also a yes to what it
+        // starts. Where nothing is asked, that holds for this session.
+        let change = (install && !ctx.permissions.nothing_waits()).then(|| crate::security::agreed::Change::of_plugins(&ctx.config_dir));
         match act(&ctx.config_dir, &ctx.cwd, what, &ask).await {
             Ok(mut done) if install => {
+                if let Some(change) = change {
+                    change.done(&ctx.config_dir);
+                }
                 done.notes.extend(crate::abilities::settle(&ctx.runtime).await);
                 as_opened(&ctx.runtime, &mut done);
                 let open = if done.rows.is_empty() { "" } else { "\nLoad a skill with the Skill tool, by its name, before you use it." };

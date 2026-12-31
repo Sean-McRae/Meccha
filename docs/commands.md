@@ -41,7 +41,7 @@ Mistyped a command (`meccha doctr`)? In a terminal Meccha asks whether you meant
 | `/ux [FOCUS]` | Audit interface UX with an isolated `ux-reviewer` subagent |
 | `/workflow` | Show optional workflow stations and when to use them |
 | `/mission [GOAL\|STATUS\|CLEAR]` | Set or inspect a persistent long-horizon mission; `clear` removes it (alias `/goal`) |
-| `/inbox` | What waits for you, by mission: allow, allow for the mission, deny, answer. Opens at any time, during a turn too; `h` shows every message (alias `/talk`) |
+| `/inbox` | What waits for you, by mission: allow, allow for the mission, deny, answer. Opens at any time, during a turn too; `h` shows every message |
 | `/answer [Q1 ANSWER]` | Answer the questions a mission is waiting on |
 | `/quick <REQUEST>` | A side request; a running mission resumes after it (alias `/btw`) |
 | `/rules [remove N]` | What you want kept to for as long as the work goes on, in your own words; strike what no longer holds |
@@ -51,6 +51,7 @@ Mistyped a command (`meccha doctr`)? In a terminal Meccha asks whether you meant
 | `/notify [test]` | How Meccha tells you something needs you |
 | `/spec [TASK]` | Write a concise spec to `.meccha/specs/` with assumptions, non-goals, acceptance criteria, and test plan |
 | `/research <QUESTION>` | Investigate a question with the built-in research playbook (prior art, primary sources, replicate then extend), then report with citations |
+| `/talk [key]` | Voice mode: speak with Meccha and hear it answer while it works, with all it can do. `/talk` again ends it; ctrl+t mutes, Esc makes it silent. With `key` it listens only between ctrl+t and ctrl+t |
 | `/voice [settings\|off]` | Speak instead of typing; `settings` picks the microphone and language |
 | `/browser [private\|keep\|forget]` | Whether the browser keeps your logins between sessions; `forget` deletes them |
 | `/polish [on\|preview\|off\|plain]` | Prompt polish mode; `plain` rewrites the last answer in plain words |

@@ -106,3 +106,4 @@ pub mod last_word;
 pub mod update;
 pub mod viewer;
 pub mod voice_cli;
+pub(crate) mod voice_mode;

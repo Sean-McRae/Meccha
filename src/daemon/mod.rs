@@ -293,7 +293,7 @@ impl DaemonConfig {
 
     /// The mode a mission gets when none is asked for.
     pub fn configured_mode() -> crate::config::PermissionMode {
-        let app = crate::config::load_app_config().unwrap_or_default();
+        let app = crate::security::agreed::app_config().unwrap_or_default();
         Self::from_app(&app, &crate::config::ProviderConfig::default()).permission_mode
     }
 

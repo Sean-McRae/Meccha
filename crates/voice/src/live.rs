@@ -252,6 +252,11 @@ impl<L: Listener> Dictation<L> {
         self.heard = self.heard.saturating_sub(count);
     }
 
+    /// Whether [`Self::shown`] holds all that was said.
+    pub fn heard_all(&self) -> bool {
+        self.up_to_date(self.speech.len())
+    }
+
     /// Whether the last pass heard everything said before `end`, and enough
     /// after it to be sure of the last word.
     fn up_to_date(&self, end: usize) -> bool {

@@ -2,6 +2,7 @@
 //! Everything lives under `.meccha/`, `MECCHA.md`, or the user's Meccha config.
 
 use crate::config::{config_dir, home_dir, PermissionMode};
+use crate::security::agreed;
 use anyhow::Result;
 use meccha_plugins::formats;
 use serde::{Deserialize, Serialize};
@@ -648,7 +649,11 @@ pub fn load_settings(options: &LoadOptions, trusted: bool) -> (Settings, Vec<Str
 
     let _ = &home;
     if options.sources.user {
-        merge_settings_file(&mut settings, &cfg_dir.join("settings.json"), &mut files, &mut warnings);
+        // Theirs, as far as they agreed to it (`security::agreed`).
+        let mut own = Settings::default();
+        merge_settings_file(&mut own, &cfg_dir.join("settings.json"), &mut files, &mut warnings);
+        agreed::sift(&agreed::Book::open(&cfg_dir), &mut own);
+        settings.merge(own);
     }
     // A folder's `settings.local.json` is a file in the folder like any
     // other: trusted, or restricted, with its `settings.json`.
@@ -660,16 +665,18 @@ pub fn load_settings(options: &LoadOptions, trusted: bool) -> (Settings, Vec<Str
     }
     if let Some(override_value) = &options.settings_override {
         let trimmed = override_value.trim();
+        // From the shell of an agent that asks, they widen nothing.
+        let held_back = crate::security::daemon_guard::held_back();
         if trimmed.starts_with('{') {
             match serde_json::from_str::<Settings>(trimmed) {
                 Ok(parsed) => {
-                    settings.merge(parsed);
+                    settings.merge(if held_back { restrict_project_settings(parsed, false, &mut ignored) } else { parsed });
                     files.push("--settings (inline)".to_string());
                 }
                 Err(err) => warnings.push(format!("ignored invalid inline --settings: {err}")),
             }
         } else {
-            merge_settings_file(&mut settings, Path::new(trimmed), &mut files, &mut warnings);
+            merge_settings_file_as(&mut settings, Path::new(trimmed), &mut files, &mut warnings, held_back.then_some((false, &mut ignored)));
         }
     }
     (settings, files, warnings, ignored)
@@ -1057,6 +1064,31 @@ pub fn servers_in(path: &Path) -> std::result::Result<BTreeMap<String, McpServer
     Ok(servers)
 }
 
+/// The person's own agents, as their files say.
+pub(crate) fn own_agents(config_dir: &Path) -> Vec<AgentDef> {
+    collect_markdown_files(&config_dir.join("agents"), None, ".md").iter().filter_map(|path| agent_from_file(path)).collect()
+}
+
+/// The servers in the person's own `mcp.json` as they are written there: a
+/// variable keeps its name, whatever its value is today.
+pub(crate) fn own_servers_as_written(config_dir: &Path) -> BTreeMap<String, McpServerConfig> {
+    #[derive(Deserialize)]
+    struct Written {
+        #[serde(default, rename = "mcpServers")]
+        servers: BTreeMap<String, McpServerConfig>,
+    }
+    read_text(&config_dir.join("mcp.json")).and_then(|text| serde_json::from_str::<Written>(&text).ok()).map(|w| w.servers).unwrap_or_default()
+}
+
+/// Which of them the person did not agree to, by name.
+pub(crate) fn servers_not_agreed(config_dir: &Path) -> HashSet<String> {
+    let mut theirs = own_servers_as_written(config_dir);
+    let mut names: HashSet<String> = theirs.keys().cloned().collect();
+    agreed::sift_servers(&agreed::Book::open(config_dir), &mut theirs);
+    names.retain(|name| !theirs.contains_key(name));
+    names
+}
+
 /// The servers in the person's own `mcp.json`.
 pub fn own_servers(config_dir: &Path) -> std::result::Result<BTreeMap<String, McpServerConfig>, String> {
     servers_in(&config_dir.join("mcp.json"))
@@ -1288,6 +1320,7 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         restricted.remove(at);
         warnings.push(format!("This folder's settings allow sending, deleting or giving access without asking; such rules count only in your own settings ({})", cfg_dir.join("settings.json").display()));
     }
+    let book = agreed::Book::open(&cfg_dir);
     // ---- Plugin hooks and MCP config (plugin dirs are local plugin roots) ----
     let store = meccha_plugins::Store::new(cfg_dir.join("plugins"));
     let mut plugins: Vec<meccha_plugins::Plugin> = options.plugin_dirs.iter().map(|dir| meccha_plugins::read(dir, None, &store.dir().join("data/local"))).collect();
@@ -1296,7 +1329,10 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
     // in every folder, and a folder cannot add to it.
     if !options.bare && options.sources.user {
         match store.plugins() {
-            Ok(installed) => plugins.extend(installed),
+            Ok(installed) => plugins.extend(installed.into_iter().map(|mut one| {
+                agreed::sift_plugin(&book, &mut one);
+                one
+            })),
             Err(why) => warnings.push(format!("installed plugins are not in use: {why}")),
         }
         for one in store.gone().unwrap_or_default() {
@@ -1381,11 +1417,17 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
         }
     }
     for path in mcp_paths {
+        let mut servers = BTreeMap::new();
         if let Some(text) = read_text(&path) {
-            if let Err(err) = apply_mcp_config_text(&text, &mut mcp_servers) {
+            if let Err(err) = apply_mcp_config_text(&text, &mut servers) {
                 warnings.push(format!("ignored invalid MCP config {}: {err}", path.display()));
             }
         }
+        if path == cfg_dir.join("mcp.json") {
+            let not = servers_not_agreed(&cfg_dir);
+            servers.retain(|name, _| !not.contains(name));
+        }
+        mcp_servers.extend(servers);
     }
 
     // ---- Built-in agents ----
@@ -1426,6 +1468,9 @@ pub fn load_context(options: &LoadOptions) -> LoadedContext {
             continue;
         }
         if let Some(mut agent) = agent_from_file(&path) {
+            if from_user {
+                agreed::sift_agent(&book, &mut agent);
+            }
             // `--agent NAME` puts the session in the agent's mode, and no
             // folder chooses bypass for the user.
             if !from_user && agent.permission_mode == Some(PermissionMode::BypassPermissions) {

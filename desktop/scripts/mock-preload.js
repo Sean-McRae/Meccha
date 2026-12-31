@@ -72,6 +72,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const chats = new Map(); // chat id -> { run, turn, waiting, asks }
 const speed = Number(scene.speed || 1);
 let downloading = false; // the speech model
+let talking = null; // voice mode: { chat, id }
 let everywhere = (scene.answers && scene.answers.autonomyGet && scene.answers.autonomyGet.autonomy) || 'ask';
 let runs = 0;
 let steps = 0;
@@ -239,6 +240,18 @@ const live = {
     queue$(chat);
     return { ok: true, free, taken: ids.filter((id) => !free.includes(id)) };
   },
+  // Voice mode is led by the scene: `window.mock.talk(event)`.
+  liveTalk: async (opts) => {
+    if (opts.do === 'start') {
+      open(opts);
+      talking = { chat: opts.chat, id: opts.talk };
+      setTimeout(() => say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'state', state: 'listening' } }), 30);
+    } else if (opts.do === 'stop') say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'ended' } });
+    else if (/mute$/.test(opts.do)) say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'state', state: opts.do === 'mute' ? 'muted' : 'listening' } });
+    return { ok: true, full: true };
+  },
+  talkSign: async (shows) => { fire('mock:sign', shows); return true; },
+  onTalkAct: on('talk:act'),
   liveInterrupt: async ({ chat }) => {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };
@@ -517,5 +530,8 @@ contextBridge.exposeInMainWorld('mock', {
   say: (chat, ...lines) => say(chat, ...lines),
   read: (file) => fs.readFileSync(path.resolve(file), 'utf8'),
   /** Answers too large to travel with the scene. */
+  /** What happens in voice mode; { message, text } begins a turn with it as well. */
+  talk: (event) => say(talking.chat, { type: 'talk', id: talking.id, event }),
+  line: (event) => say(talking.chat, event),
   commands: (more) => { scene.commands = { ...scene.commands, ...more }; },
 });
