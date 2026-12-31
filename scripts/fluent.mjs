@@ -28,6 +28,7 @@
 // other skills beside, as a person collects them.
 //
 // `--reach` tries every way a new ability can come against every moment after.
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -35,6 +36,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 
+const HERE = fileURLToPath(import.meta.url);
 const args = process.argv.slice(2);
 const flag = (name) => { const at = args.indexOf(name); return at < 0 ? null : args.splice(at, 2)[1]; };
 const has = (name) => { const at = args.indexOf(name); return at >= 0 && !!args.splice(at, 1); };
@@ -315,7 +317,7 @@ function noted(dir, cfg) {
   for (const byte of Buffer.from(dir)) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
   return path.join(cfg, 'projects', dir.replace(/[^A-Za-z0-9]/g, '-'), `notes-${hash.toString(16).padStart(16, '0').slice(0, 12)}`, 'memory');
 }
-const starts = (name) => ({ command: process.execPath, args: [import.meta.filename, '--serve', name] });
+const starts = (name) => ({ command: process.execPath, args: [HERE, '--serve', name] });
 const serverList = (names) => JSON.stringify({ mcpServers: Object.fromEntries(names.map((n) => [n, starts(n)])) }, null, 1);
 
 /// A session of the real program: `say` ends when the reply does.
@@ -450,8 +452,8 @@ async function tryReach() {
     'a server, by a plugin': { bring: (_, __, live, pack) => { put(pack, { '.mcp.json': serverList(['hammer']) }); return live.command(`/plugins add ${pack} --yes`); }, use: ['TOOL', { times: 2 }], name: 'strike' },
     'a server, written into mcp.json': { bring: (_, cfg) => fs.writeFileSync(path.join(cfg, 'mcp.json'), serverList(['office', 'hammer'])), use: ['TOOL', { times: 2 }], name: 'strike' },
     'a skill, written into the project': { bring: (dir) => put(dir, { '.meccha/skills/drum-loops/SKILL.md': skillText('drum-loops') }), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
-    'a skill Meccha writes': { bring: (_, __, live) => live.say(`DO ${JSON.stringify(['Write', { file_path: '.meccha/skills/drum-loops/SKILL.md', content: skillText('drum-loops') }])}`), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
-    'a server Meccha connects': { bring: (_, __, live) => { const { command, args } = JSON.parse(serverList(['hammer'])).mcpServers.hammer; return live.say(`DO ${JSON.stringify(['ToolSearch', { tool: 'Plugins', input: { action: 'connect', name: 'hammer', command, args } }])}`); }, use: ['TOOL', { times: 2 }], name: 'strike' },
+    'a skill Meccha writes': { own: true, bring: (_, __, live) => live.say(`DO ${JSON.stringify(['Write', { file_path: '.meccha/skills/drum-loops/SKILL.md', content: skillText('drum-loops') }])}`), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
+    'a server Meccha connects': { own: true, bring: (_, __, live) => { const { command, args } = JSON.parse(serverList(['hammer'])).mcpServers.hammer; return live.say(`DO ${JSON.stringify(['ToolSearch', { tool: 'Plugins', input: { action: 'connect', name: 'hammer', command, args } }])}`); }, use: ['TOOL', { times: 2 }], name: 'strike' },
     'a skill, written into the own folder': { bring: (_, cfg) => put(cfg, { 'skills/drum-loops/SKILL.md': skillText('drum-loops') }), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
   };
   const moments = ['told', 'after /compact', 'opens', 'helper', 'next session'];
@@ -464,7 +466,7 @@ async function tryReach() {
     fs.writeFileSync(path.join(cfg, 'mcp.json'), serverList(['office']));
     const tell = (o) => `DO ${JSON.stringify(o)}`;
     // What Meccha says, not the orders given here and what came of them.
-    const told = (b) => ({ ...b, messages: (b?.messages ?? []).map((m) => ({ role: m.role, content: said(m).filter((x) => x.type === 'text').map((x) => ({ type: 'text', text: x.text.replace(/DO \[[^\n]*|[^\n]*→ failed:[^\n]*/g, '') })) })) });
+    const told = (b) => ({ ...b, messages: (b?.messages ?? []).map((m) => ({ role: m.role, content: said(m).filter((x) => x.type === 'text' || (way.own && x.type === 'tool_result')).map((x) => ({ type: 'text', text: (x.text ?? JSON.stringify(x.content)).replace(/DO \[[^\n]*|[^\n]*→ failed:[^\n]*/g, '') })) })) });
     const toolName = () => JSON.stringify(told(seenBy.at(-1))).match(/mcp__[\w-]*?__strike/)?.[0] ?? 'mcp__hammer__strike';
     const order = () => (way.use[0] === 'TOOL' ? [toolName(), way.use[1]] : way.use);
     const good = (steps) => { const call = steps.filter((s) => s.kind === 'call' && s.name !== 'Agent' && s.name !== 'ToolSearch').at(-1); return call ? !call.bad : false; };
