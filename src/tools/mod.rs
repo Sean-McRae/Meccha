@@ -386,6 +386,8 @@ pub struct AppState {
     pub security: crate::security::SessionSecurity,
     /// What the person wants kept to, for every agent of the session.
     pub rules: crate::rules::Register,
+    /// The web of what this work knows (`crate::brain`).
+    pub brain: crate::brain::facts::Open,
     /// What may be attacked in this session (`crate::scope`).
     pub scope: crate::scope::Scopes,
 }
@@ -430,6 +432,7 @@ impl Default for AppState {
             daemon: crate::daemon::AgentHooks::default(),
             org: crate::org::OrgHooks::default(),
             security: crate::security::SessionSecurity::default(),
+            brain: Default::default(),
             rules: Default::default(),
             scope: Default::default(),
         }
@@ -1620,6 +1623,7 @@ pub fn capture_state(ctx: &ToolContext) -> SessionState {
 }
 
 pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
+    crate::brain::facts::keep(ctx);
     capture_state(ctx).save(&ctx.session_dir)
 }
 
@@ -1630,7 +1634,7 @@ pub(crate) fn keep_facts(ctx: &ToolContext, input: &Value) -> usize {
         let outside = |path: &Path| !ctx.permissions.within_workspace(path);
         let cache_root = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
         let pages = |url: &str, quote: &str| crate::research::citations::quote_status(&ctx.session_id, url, quote, &cache_root);
-        let grounding = harness::Grounding { log: &log, harness_runs: &[], cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages };
+        let grounding = harness::Grounding { log: &log, harness_runs: &[], cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages, taken: crate::brain::facts::taken(ctx) };
         harness::keep_facts(&mut ctx.state.mission.lock().unwrap(), input, &grounding)
     };
     if kept > 0 {
@@ -1703,7 +1707,7 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         let pages = |url: &str, quote: &str| {
             crate::research::citations::quote_status(&ctx.session_id, url, quote, &cache_root)
         };
-        let grounding = harness::Grounding { log: &log, harness_runs: &runs, cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages };
+        let grounding = harness::Grounding { log: &log, harness_runs: &runs, cwd: &ctx.cwd, outside: &outside, tainted: ctx.state.memory.tainted(), pages: &pages, taken: crate::brain::facts::taken(ctx) };
         let mut mission = ctx.state.mission.lock().unwrap();
         let met = |m: &Option<harness::Mission>| -> Vec<String> { m.iter().flat_map(|m| &m.criteria).filter(|c| c.is_met()).map(|c| c.text.clone()).collect() };
         let met_before = met(&mission);
@@ -1774,6 +1778,9 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     match result {
         Ok(mut report) => {
+            for line in crate::brain::facts::keep(ctx) {
+                report.push_str(&format!("\n{line}"));
+            }
             let mut saved = persist_state(ctx);
             if saved.is_ok() && !sends.is_empty() {
                 report.push_str(&format!("\n{}", ask::may_send(ctx, &sends).await));

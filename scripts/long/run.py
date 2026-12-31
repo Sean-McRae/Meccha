@@ -71,6 +71,13 @@ try:
         except ValueError:
             continue
         packed += e.get("subtype") == "compact_boundary"
+        if os.environ.get("SHOW"):
+            # Where the time goes: summing up, or the model's own thinking.
+            if e.get("status") == "compacting" or e.get("subtype") == "compact_boundary":
+                print(at(), "SUMS UP" if e.get("status") else "SUMMED UP", json.dumps(e.get("compact_metadata") or {}), flush=True)
+            one = (e.get("message") or {}).get("usage") if isinstance(e.get("message"), dict) else None
+            if e.get("type") == "assistant" and one:
+                print(at(), "USED", one.get("input_tokens", 0) + (one.get("cache_read_input_tokens") or 0) + (one.get("cache_creation_input_tokens") or 0), "in,", one.get("output_tokens"), "out", flush=True)
         content = (e.get("message") or {}).get("content") if isinstance(e.get("message"), dict) else None
         for b in content if isinstance(content, list) else []:
             if b.get("type") == "tool_use":

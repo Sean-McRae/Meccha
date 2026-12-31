@@ -108,7 +108,7 @@ pub(super) fn memory_kind(path: &Path, cwd: &Path) -> &'static str {
 
 /// Plain text from the memory module, one wrapped line at a time:
 /// `##`/`###` lines as bold headings, `>` quotes muted.
-fn out_memory_text(text: &str, color: bool) {
+pub(super) fn out_memory_text(text: &str, color: bool) {
     if live::on() {
         return page::prose(text, true);
     }
@@ -167,10 +167,18 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("inbox", "What helpers propose to remember; nothing of it is kept before you say so"),
     ("accept <id|all>", "Keep a proposal of the inbox"),
     ("leave <id|all>", "Set a proposal of the inbox aside"),
+    ("add <words>", "Remember something for good; begin with everywhere to have it hold in every folder"),
     ("read <id>", "Read one thing that is remembered"),
-    ("change <id> <words>", "Say something you asked for anew"),
-    ("move <id>", "Keep it for this project only, or everywhere"),
-    ("forget <id>", "Forget it"),
+    ("change <id> <words>", "Say it anew; what it said before is kept"),
+    ("reach <id> <everywhere|folder>", "Let it hold in every folder, or only in this one"),
+    ("forget <id|words>", "Forget it"),
+    ("link <id> <id>", "Link two things"),
+    ("unlink <id> <id>", "Take that link away"),
+    ("join <id> <id> <words>", "Make one of two"),
+    ("keep <id>", "Remember for good what only this chat knows"),
+    ("sort", "Find what you said that is about you and not about this folder"),
+    ("graph [all|chat]", "All of it with its links, for a program that draws it"),
+    ("brain [<id>]", "The brains of long work"),
     ("undo", "Take the last change back"),
     ("credit", "How checks went with each lesson, skill and note"),
     ("adopt <skill>", "Adopt a learned-skill proposal"),
@@ -320,7 +328,10 @@ async fn memory_subcommand(agent: &mut Agent, line: &str, args: &str, verbose: b
     let root = memory::project_root(&cwd);
     match sub.to_ascii_lowercase().as_str() {
         "" => memory_page::memory_command(agent, color),
-        act @ ("read" | "forget" | "move" | "change" | "undo") => memory_page::memory_act(agent, act, rest, color),
+        "graph" => memory_entries::show(agent, rest, color),
+        "brain" => memory_entries::brain_act(agent, rest, color),
+        "sort" => memory_entries::sort(agent, color).await,
+        act @ ("add" | "read" | "forget" | "reach" | "move" | "change" | "link" | "unlink" | "join" | "keep" | "undo") => memory_entries::act(agent, act, rest, color),
         "index" | "view" => {
             let limits = agent.runtime.loaded.settings.memory.limits();
             let now = chrono::Utc::now();
@@ -1006,7 +1017,7 @@ pub(super) fn format_cost(usd: f64) -> String {
 /// Run a slow command step under a live `● Label… (12s · esc to cancel)`
 /// row that is erased when it ends (never left in scrollback). `None` when
 /// Esc cancelled it.
-async fn with_live_row<T>(label: &str, work: impl std::future::Future<Output = T>) -> Option<T> {
+pub(super) async fn with_live_row<T>(label: &str, work: impl std::future::Future<Output = T>) -> Option<T> {
     while_working(work, Working::new(label, "esc to cancel"), |_| {}).await
 }
 
@@ -2156,10 +2167,7 @@ pub(crate) async fn handle_slash(
             if args.trim().is_empty() {
                 out_usage("/learn <lesson>", color);
             } else {
-                evolve::record_lesson_in(&agent.runtime.cwd, args, &agent.session_id, &agent.state.memory)?;
-                agent
-                    .system_prompt
-                    .push_str(&format!("\n- Learned lesson: {}\n", args.trim()));
+                memory_entries::remember(agent, args, None)?;
                 out_ok("Remembered · kept for this folder · /memory shows it", color);
             }
         }

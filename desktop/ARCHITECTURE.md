@@ -19,8 +19,9 @@ renderer/js/actions.js  everything a person can do, with its shortcut
 renderer/js/ui/       component kit: dom, icon, menu, dialog, toast, tooltip, keys
 renderer/js/chat/     engine (running replies), transcript, tools, markdown, describe
 renderer/js/*.js      one file per part: sidebar, topbar, palette, home, composer, panel,
-                      settings, onboarding, updates, voice, sessions, theme, brand
+                      settings, onboarding, updates, voice, aloud, sessions, theme, brand
                       chat-list, chat-actions, chat-export, palette-search: helpers of the sidebar and palette
+renderer/js/aloud/     reading aloud: pieces (the page as blocks, and a sentence back to its place), voices (those of the system)
 scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preload.js)
 scripts/fake-live.js  speaks the contract of `meccha live` from a script, for tests and the playtest
 scripts/record-live.js  leads the real program through sessions and keeps what it said, in scripts/fixtures/live
@@ -78,6 +79,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
+| `aloud` | `aloud` (js/aloud.js) | reading aloud began, went on to a sentence, paused or ended |
 | `sessions` | | the CLI's saved sessions were read, of all folders at once, or could not be (`reading` in sessions.js) |
 | `joined` | `{ chatId, before }` | a chat got messages only the program had; `before` of them stand in front |
 | `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |

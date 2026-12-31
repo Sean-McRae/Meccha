@@ -1,0 +1,754 @@
+//! `Memory` action `brain`: put entries down together with how they hang
+//! together, open and begin brains, and look at them. Also where questions,
+//! dead ends and decisions go while a brain is open: they are entries of it.
+
+use super::{facts, look, Brain, Draft, Entry, Moved, AGAINST, RESTS, STATES};
+use crate::evidence::{self, Evidence, Trust};
+use crate::memory::registers::{list_of, Proposal};
+use crate::memory::search::Doc;
+use crate::tools::{ToolContext, ToolOutcome};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Characters of a brain told when it is opened.
+const OPENED: usize = 8_000;
+/// Kinds that are open until something settles them, when nobody says how
+/// they stand.
+const ASKS: [&str; 6] = ["idea", "question", "theory", "hypothesis", "guess", "plan"];
+
+fn s(input: &Value, key: &str) -> String {
+    input.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string()
+}
+
+/// What the Memory tool says of its action `brain`. Without links it invites
+/// just as much; only what the links do is left out.
+pub fn describe() -> &'static str {
+    if super::flat() {
+        return " Action brain is all that this work knows, for anything long (research, invention, a hard proof, a game): entries, each with how it stands. Put down ideas, experiments, results, places as they come, several in one call, and say so when one is refuted. Look at it with do before you choose the next step. It is there again after a compaction and in later chats. name with goal begins one, name alone opens one, a mission has its own.";
+    }
+    " Action brain is the web of what this work knows, for anything long (research, invention, a hard proof, a game): entries, and links that say what rests on what. Put down ideas, experiments, results, places as they come, several in one call with their links, and say so when one is refuted: what rests on it turns doubtful by itself, through all steps. Look at it with do before you choose the next step. It is there again after a compaction and in later chats. name with goal begins one, name alone opens one, a mission has its own."
+}
+
+/// The fields of that action.
+pub fn fields() -> serde_json::Map<String, Value> {
+    let mut entry = json!({
+        "id": {"type": "string", "description": "E3 to change it; for a new one any name, for links in this call."},
+        "text": {"type": "string"},
+        "kind": {"type": "string", "description": "Any word: idea, experiment, result, source, place, rule, goal."},
+        "state": {"type": "string", "enum": ["open", "under test", "holds", "refuted", "dormant", "struck"]},
+        "why": {"type": "string"},
+        "proof": {"type": "array", "items": {"type": "object"}, "description": "As in GoalUpdate: {call}, {command}, {file} or {url, quote}."}
+    });
+    let mut looks = json!(["open", "beside", "rename", "merge", "close", "list", "ends", "since"]);
+    let mut out = json!({
+        "goal": {"type": "string", "description": "brain: what a new one is for."},
+        "since": {"type": "string", "description": "brain, do=since: 2h, 3d or a date."}
+    });
+    if !super::flat() {
+        entry["links"] = json!({"type": "array", "items": {"type": "string"}, "description": "\"rests on E3: why\", \"supports E3\", \"speaks against E3\", \"part of E3\", \"replaces E3\", or your own words (\"north of E3\"). \"no longer rests on E3\" ends one."});
+        looks = json!(["open", "beside", "rename", "merge", "close", "list", "around", "way", "rests", "against", "ends", "since"]);
+        out["links"] = json!({"type": "array", "items": {"type": "string"}, "description": "brain: links between entries there are: \"E4 supports E3: why\"."});
+        out["to"] = json!({"type": "string", "description": "brain, do=way: the other entry."});
+        out["steps"] = json!({"type": "integer", "minimum": 1, "maximum": 3});
+    }
+    let means = if super::flat() { "brain: ends is what is open or doubtful." } else { "brain: around id, way from id to another, rests (all that falls with id), against id, ends (open, untried, contested, unlinked), since." };
+    out["do"] = json!({"type": "string", "enum": looks, "description": means});
+    out["entries"] = json!({"type": "array", "description": "brain: to put down, or to change by id.", "items": {"type": "object", "properties": entry}});
+    match out {
+        Value::Object(fields) => fields,
+        _ => Default::default(),
+    }
+}
+
+pub fn who(ctx: &ToolContext) -> String {
+    if ctx.depth == 0 { "main".into() } else { format!("subagent {}", ctx.session_id) }
+}
+
+/// The task of the helper `ctx` belongs to; empty for the main agent.
+pub fn task(ctx: &ToolContext) -> String {
+    if ctx.depth == 0 {
+        return String::new();
+    }
+    ctx.state.subagents.lock().unwrap().iter().find(|a| a.id == ctx.session_id).map(|a| a.description.clone()).unwrap_or_default()
+}
+
+// ── What is asked for ───────────────────────────────────────────────────
+
+/// Entries and links as a call gave them, with their proof looked up.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Ask {
+    #[serde(default)]
+    entries: Vec<AskEntry>,
+    #[serde(default)]
+    links: Vec<AskLink>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AskEntry {
+    /// An entry to change, or the name this call has for a new one.
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    why: String,
+    #[serde(default)]
+    evidence: Vec<Evidence>,
+    /// Ids and records named as the ground.
+    #[serde(default)]
+    grounds: Vec<String>,
+    #[serde(default)]
+    trust: Trust,
+    #[serde(default)]
+    links: Vec<AskLink>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct AskLink {
+    #[serde(default)]
+    from: String,
+    /// `rests on E3: because …`, where it is not given in parts.
+    #[serde(default)]
+    said: String,
+    #[serde(default)]
+    how: String,
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    why: String,
+    #[serde(default)]
+    gone: bool,
+}
+
+fn ask_link(value: &Value, from: &str) -> AskLink {
+    match value {
+        Value::String(said) => AskLink { from: from.into(), said: said.trim().into(), ..Default::default() },
+        _ => {
+            let own = s(value, "from");
+            AskLink { from: if own.is_empty() { from.into() } else { own }, said: s(value, "text"), how: s(value, "how"), to: s(value, "to"), why: s(value, "why"), gone: value["gone"].as_bool().unwrap_or(false) }
+        }
+    }
+}
+
+fn items<'a>(input: &'a Value, key: &str) -> Vec<&'a Value> {
+    match input.get(key) {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(Value::Null) | None => Vec::new(),
+        Some(one) => vec![one],
+    }
+}
+
+/// Confirm proof the way the ledger does: only what this session saw counts.
+fn ground(ctx: &ToolContext, proof: &[&Value], text: &str) -> (Vec<Evidence>, Vec<String>, Trust, Vec<String>) {
+    let (mut refs, mut grounds, mut problems) = (evidence::refs_in_text(text, &ctx.state.observations.lock().unwrap()), Vec::new(), Vec::new());
+    for one in proof {
+        match one {
+            Value::String(raw) => match crate::memory::EvidenceRef::parse(raw) {
+                crate::memory::EvidenceRef::File { path, .. } => refs.push(evidence::EvidenceRef::File(path)),
+                crate::memory::EvidenceRef::Command { text, .. } => refs.push(evidence::EvidenceRef::Command(text)),
+                _ => match raw.trim().strip_prefix("call:") {
+                    Some(id) => refs.push(evidence::EvidenceRef::Call(id.to_string())),
+                    None if !raw.trim().is_empty() => grounds.push(raw.trim().to_string()),
+                    None => {}
+                },
+            },
+            other => match evidence::parse_refs(other) {
+                Ok(more) => refs.extend(more),
+                Err(problem) => problems.push(problem),
+            },
+        }
+    }
+    let log = ctx.state.observations.lock().unwrap();
+    let outside = |path: &Path| !ctx.permissions.within_workspace(path);
+    let cache = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
+    let pages = |url: &str, quote: &str| crate::research::citations::quote_status(&ctx.session_id, url, quote, &cache);
+    let found = evidence::resolve(&refs, &log, &[], &ctx.cwd, &outside, &pages);
+    problems.extend(found.problems);
+    // As for a fact: said without a proof of its own while foreign text is in
+    // sight, it may come from there.
+    let own = !found.evidence.is_empty() && !found.untrusted;
+    let trust = if found.untrusted || !own && ctx.state.memory.tainted() { Trust::Untrusted } else { Trust::Trusted };
+    (found.evidence, grounds, trust, problems)
+}
+
+fn read(ctx: &ToolContext, input: &Value) -> (Ask, Vec<String>) {
+    let mut problems = Vec::new();
+    let mut entry = |value: &Value| {
+        let text = value.as_str().map(|t| t.trim().to_string()).unwrap_or_else(|| s(value, "text"));
+        let mut proof = items(value, "proof");
+        proof.extend(items(value, "evidence"));
+        let why = s(value, "why");
+        let (evidence, mut grounds, trust, wrong) = ground(ctx, &proof, &format!("{text}\n{why}"));
+        let id = ["id", "as"].iter().map(|key| s(value, key)).find(|id| !id.is_empty()).unwrap_or_default();
+        grounds.extend(list_of(value, "derivedFrom"));
+        problems.extend(wrong.into_iter().map(|p| format!("not counted as proof: {p}")));
+        let links = items(value, "links").into_iter().map(|link| ask_link(link, &id)).collect();
+        AskEntry { id, text, kind: s(value, "kind").to_lowercase(), state: s(value, "state"), why, evidence, grounds, trust, links }
+    };
+    let mut ask = Ask { entries: items(input, "entries").into_iter().map(&mut entry).collect(), links: Vec::new() };
+    let says = |key: &str| input.get(key).is_some_and(|v| !v.is_null());
+    let single = !s(input, "text").is_empty() || !s(input, "id").is_empty() && ["state", "why", "kind", "proof", "evidence", "links"].into_iter().any(says);
+    if single {
+        ask.entries.push(entry(input));
+    } else {
+        ask.links = items(input, "links").into_iter().map(|link| ask_link(link, "")).collect();
+    }
+    (ask, problems)
+}
+
+/// A link said in words: `rests on E3: because …`, `no longer supports E3`.
+/// `known` tells the ids and the names of this call.
+fn in_words(said: &str, known: &dyn Fn(&str) -> bool) -> Option<AskLink> {
+    let at = |token: &str| token.as_ptr() as usize - said.as_ptr() as usize;
+    let bare = |token: &str| token.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let tokens: Vec<&str> = said.split_whitespace().skip(1).filter(|token| known(&bare(token))).collect();
+    // An id before a word that happens to be a name too.
+    let to = tokens.iter().find(|t| t.contains(|c: char| c.is_ascii_digit())).or(tokens.first())?;
+    let before = said[..at(to)].trim().trim_end_matches([':', '-', '→', '(', ' ']);
+    let why = said[at(to) + to.len()..].trim_start_matches([':', ',', '.', '-', '–', '—', '(', ' ']).trim_end_matches(')').trim();
+    let (gone, how) = match before.to_lowercase().strip_prefix("no longer ") {
+        Some(how) => (true, how.to_string()),
+        None => (false, before.to_string()),
+    };
+    Some(AskLink { how, to: bare(to), why: why.strip_prefix("because ").unwrap_or(why).to_string(), gone, ..Default::default() })
+}
+
+// ── Putting it down ─────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct Wrote {
+    /// Ids, and whether each is new.
+    put: Vec<(String, bool)>,
+    links: Vec<(String, String, String)>,
+    problems: Vec<String>,
+}
+
+fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
+    let mut out = Wrote::default();
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut ids: Vec<Option<String>> = Vec::new();
+    for entry in &ask.entries {
+        // `e1` with a text is this call's own name for something new; `E1` is
+        // the entry there is.
+        let own_name = !entry.text.is_empty() && entry.id.starts_with(char::is_lowercase);
+        let known = draft.brain.find(&entry.id, session).filter(|_| !entry.id.is_empty() && !own_name);
+        let same = |i: &usize| !entry.text.is_empty() && draft.brain.entries[*i].text.eq_ignore_ascii_case(&entry.text);
+        let there = known.or_else(|| draft.brain.live().find(same));
+        if there.is_none() && entry.text.is_empty() {
+            out.problems.push(format!("{} is not in this brain, and a new entry needs text", if entry.id.is_empty() { "an entry" } else { &entry.id }));
+            ids.push(None);
+            continue;
+        }
+        let mut now = there.map(|i| draft.brain.entries[i].clone()).unwrap_or_else(|| Entry { trust: entry.trust, task: task.to_string(), ..Default::default() });
+        let new = there.is_none();
+        if !entry.text.is_empty() && now.text != entry.text {
+            now.text.clone_from(&entry.text);
+            now.trust = entry.trust;
+        }
+        if !entry.kind.is_empty() {
+            now.kind.clone_from(&entry.kind);
+        }
+        if !entry.evidence.is_empty() {
+            for evidence in &entry.evidence {
+                if !now.evidence.contains(evidence) {
+                    now.evidence.push(evidence.clone());
+                }
+            }
+            now.broken.clear();
+            now.trust = entry.trust;
+        }
+        let stood = now.state.clone();
+        let struck = matches!(entry.state.to_lowercase().as_str(), "struck" | "gone");
+        match super::state(&entry.state) {
+            Some(state) => (now.state, now.gone) = (state.to_string(), false),
+            None if struck => now.gone = true,
+            None => {
+                if !entry.state.is_empty() {
+                    out.problems.push(format!("“{}” is no state ({}, struck)", entry.state, STATES.join(", ")));
+                }
+                if new {
+                    now.state = if !now.evidence.is_empty() { "holds" } else if ASKS.contains(&now.kind.as_str()) { "open" } else { "" }.to_string();
+                }
+            }
+        }
+        // Why it stood as it did says nothing of how it stands now.
+        if !entry.why.is_empty() || now.state != stood {
+            now.why.clone_from(&entry.why);
+        }
+        for ground in &entry.grounds {
+            let of_this_call = ask.entries.iter().any(|e| e.id == *ground);
+            if !of_this_call && draft.brain.find(ground, session).is_none() && !now.cites.contains(ground) {
+                now.cites.push(ground.clone());
+            }
+        }
+        let before = draft.rows.len();
+        let id = draft.put(now);
+        if !entry.id.is_empty() {
+            names.insert(entry.id.clone(), id.clone());
+        }
+        if draft.rows.len() > before {
+            out.put.push((id.clone(), new));
+        }
+        ids.push(Some(id));
+    }
+    for (entry, id) in ask.entries.iter().zip(&ids).filter_map(|(entry, id)| Some((entry, id.as_ref()?))) {
+        for ground in &entry.grounds {
+            // The name may be of another entry of this very call.
+            if let Some(to) = resolve(&draft.brain, &names, ground, session) {
+                if draft.link(id, RESTS, &to, "", false) {
+                    out.links.push((id.clone(), RESTS.into(), to));
+                }
+            }
+        }
+        for link in &entry.links {
+            join(draft, &AskLink { from: if link.from == entry.id { id.clone() } else { link.from.clone() }, ..link.clone() }, &names, session, &mut out);
+        }
+    }
+    for link in &ask.links {
+        join(draft, link, &names, session, &mut out);
+    }
+    for (id, _) in &out.put {
+        let Some(i) = draft.brain.at(id) else { continue };
+        let entry = &draft.brain.entries[i];
+        let spoken_against = draft.brain.links.iter().any(|l| !l.gone && l.how == AGAINST && l.to == *id);
+        if entry.state == "refuted" && !entry.gone && entry.why.is_empty() && entry.evidence.is_empty() && entry.cites.is_empty() && !spoken_against {
+            out.problems.push(format!("{id} is refuted, but nothing says by what: give why, proof, or an entry that speaks against it"));
+        }
+    }
+    out
+}
+
+fn resolve(brain: &Brain, names: &HashMap<String, String>, name: &str, session: &str) -> Option<String> {
+    names.get(name).cloned().or_else(|| brain.find(name, session).map(|i| brain.entries[i].id.clone()))
+}
+
+fn join(draft: &mut Draft, link: &AskLink, names: &HashMap<String, String>, session: &str, out: &mut Wrote) {
+    let mut link = link.clone();
+    if link.to.is_empty() {
+        let known = |name: &str| resolve(&draft.brain, names, name, session).is_some();
+        // `E4 supports E3` where no entry is given it starts from.
+        if link.from.is_empty() {
+            if let Some((first, rest)) = link.said.trim().split_once(char::is_whitespace).filter(|(first, _)| known(first)) {
+                (link.from, link.said) = (first.to_string(), rest.to_string());
+            }
+        }
+        match in_words(&link.said, &known) {
+            Some(read) => link = AskLink { from: link.from, ..read },
+            None => return out.problems.push(format!("“{}” names no entry of this brain; a link reads “rests on E3: why”", link.said)),
+        }
+    }
+    let ends = (resolve(&draft.brain, names, &link.from, session), resolve(&draft.brain, names, &link.to, session));
+    let (Some(from), Some(to)) = ends else {
+        return out.problems.push(format!("no link {} {} {}: one of the two is not in this brain", link.from, link.how, link.to));
+    };
+    if super::how(&link.how).is_empty() {
+        return out.problems.push(format!("the link from {from} to {to} does not say how they hang together"));
+    }
+    if draft.link(&from, &link.how, &to, &link.why, link.gone) {
+        out.links.push((from, super::how(&link.how), to));
+    }
+}
+
+/// What was put down, for whoever did it.
+fn told(brain: &Brain, wrote: &Wrote, moved: &Moved) -> String {
+    let mut lines = Vec::new();
+    let entry = |(id, new): &(String, bool)| {
+        let Some(i) = brain.at(id) else { return id.clone() };
+        let e = &brain.entries[i];
+        let state = if e.gone { "struck" } else { &e.state };
+        format!("{id}{}{}", if *new { "" } else { " changed" }, if state.is_empty() { String::new() } else { format!(" [{state}]") })
+    };
+    if !wrote.put.is_empty() {
+        lines.push(format!("In “{}”: {}", brain.about.name, wrote.put.iter().map(entry).collect::<Vec<_>>().join(", ")));
+    }
+    if !wrote.links.is_empty() {
+        lines.push(format!("Linked: {}", wrote.links.iter().map(|(from, how, to)| format!("{from} {how} {to}")).collect::<Vec<_>>().join("; ")));
+    }
+    lines.extend(moved.lines(&|_| false));
+    for (id, _) in wrote.put.iter().filter(|(_, new)| *new) {
+        let Some(i) = brain.at(id).filter(|i| brain.out[*i].is_empty() && brain.into[*i].is_empty()) else { continue };
+        let close = look::close_to(brain, i);
+        if !close.is_empty() && !super::flat() {
+            lines.push(format!("{id} is linked with nothing; close to it in words: {close}"));
+        }
+    }
+    lines.extend(wrote.problems.iter().map(|p| format!("! {p}")));
+    if lines.is_empty() {
+        lines.push("Nothing new: it stands there like that already.".into());
+    }
+    lines.join("\n")
+}
+
+/// The brain to write into, begun when a mission runs and has none.
+fn to_write(ctx: &ToolContext) -> Option<PathBuf> {
+    let mission = ctx.state.mission.lock().unwrap();
+    facts::of_mission(ctx, mission.as_ref())
+}
+
+fn write(ctx: &ToolContext, path: &Path, ask: &Ask, by: &str, task: &str, problems: Vec<String>) -> Result<(String, Wrote)> {
+    let (mut wrote, moved) = super::change(path, by, |draft| Ok(put_down(draft, ask, &ctx.session_id, task)))?;
+    wrote.problems.extend(problems);
+    // The ledger's facts follow.
+    facts::keep(ctx);
+    let brain = super::load(path).context("the brain is gone")?;
+    let text = told(&brain, &wrote, &moved);
+    let mut event = crate::memory::episodes::Event::new("brain", format!("“{}”: {}", brain.about.name, crate::tools::truncate_text(&text, 600)));
+    event.data = json!({"brain": brain.about.id, "entries": wrote.put.iter().map(|(id, _)| id).collect::<Vec<_>>()});
+    event.trust = ctx.state.memory.trust();
+    crate::memory::episodes::append(ctx, event);
+    Ok((text, wrote))
+}
+
+// ── The action ──────────────────────────────────────────────────────────
+
+pub fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    if ctx.depth > 0 && ctx.state.org.is_blind(&ctx.session_id) {
+        return ToolOutcome::err("You judge without what the others found: no brain is shown to you.");
+    }
+    match act(ctx, input) {
+        Ok(text) => ToolOutcome::ok(text),
+        Err(err) => ToolOutcome::err(format!("{err:#}")),
+    }
+}
+
+fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
+    let root = super::root(&ctx.config_dir);
+    let (action, name, goal) = (s(input, "do").to_lowercase(), s(input, "name"), s(input, "goal"));
+    let mut said = Vec::new();
+    let looks = matches!(action.as_str(), "around" | "way" | "rests" | "against" | "ends" | "since" | "list");
+    match action.as_str() {
+        "list" => return Ok(look::list(&super::all(&root), ctx.state.brain.brain().map(|b| b.about.id.clone()).as_deref())),
+        "rename" | "merge" | "close" | "beside" | "begin" if ctx.depth > 0 => bail!("only the main agent opens, renames, merges and closes a brain"),
+        "rename" => {
+            let path = to_write(ctx).context("no brain is open")?;
+            let old = rename(&path, &name, &who(ctx))?;
+            said.push(format!("“{old}” is “{name}” now."));
+        }
+        "merge" => {
+            let path = to_write(ctx).context("no brain is open to merge into")?;
+            let other = super::named(&root, &name).with_context(|| unknown(&root, &name))?;
+            let came = super::merge(&path, &other.path, &who(ctx))?;
+            ctx.state.brain.put_away(&ctx.session_dir, &other.path);
+            facts::keep(ctx);
+            said.push(format!("{came} entries of “{}” came with their links; it is closed.", other.about.name));
+        }
+        "close" => {
+            let path = ctx.state.brain.path().context("no brain is open")?;
+            if ctx.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
+                bail!("the mission still works with this brain; it can be closed once the mission is done");
+            }
+            close(&path, &who(ctx))?;
+            ctx.state.brain.set(&ctx.session_dir, None, "");
+            said.push("Closed. It is kept, and its name opens it again.".into());
+        }
+        "beside" => {
+            let other = super::named(&root, &name).with_context(|| unknown(&root, &name))?;
+            ctx.state.brain.read_beside(&ctx.session_dir, other.path.clone());
+            said.push(format!("“{}” can be read beside (give its name with a look):\n{}", other.about.name, opened(&other)));
+        }
+        "" | "open" | "begin" if !name.is_empty() && ctx.depth == 0 => said.push(open(ctx, &name, &goal, "main")?),
+        "" | "open" | "begin" | "around" | "way" | "rests" | "against" | "ends" | "since" => {}
+        other => bail!("the brain has no “{other}”; do is one of open, beside, rename, merge, close, list, around, way, rests, against, ends, since"),
+    }
+    let (mut ask, problems) = if looks && s(input, "text").is_empty() && s(input, "state").is_empty() { read(ctx, &json!({"entries": input["entries"], "links": input["links"]})) } else { read(ctx, input) };
+    ask.entries.retain(|e| !(looks && e.text.is_empty() && e.state.is_empty()));
+    if !ask.entries.is_empty() || !ask.links.is_empty() {
+        if ctx.depth > 0 {
+            said.push(propose(ctx, &ask, &problems)?);
+        } else {
+            let path = to_write(ctx).context("no brain is open: give name and goal to begin one, or the name of one there is (do=list)")?;
+            said.push(write(ctx, &path, &ask, "main", "", problems)?.0);
+        }
+    }
+    if looks {
+        said.push(looked(ctx, &root, &action, &name, input)?);
+    }
+    if said.is_empty() {
+        let brain = facts::seen(ctx).with_context(|| format!("No brain is open: give name and goal to begin one, or the name of one there is.\n{}", look::list(&super::all(&root), None)))?;
+        said.push(opened(&brain));
+    }
+    Ok(said.join("\n\n"))
+}
+
+fn unknown(root: &Path, name: &str) -> String {
+    format!("there is no brain “{name}”. Those there are:\n{}", look::list(&super::all(root), None))
+}
+
+/// The whole of a small brain, of a large one what counts most.
+fn opened(brain: &Brain) -> String {
+    let none = |_: &Entry| false;
+    look::block(brain, &look::aside(brain, &brain.about.goal, OPENED, &none), &none, false)
+}
+
+/// Open the brain of this name, or begin it when a goal is given.
+pub fn open(ctx: &ToolContext, name: &str, goal: &str, by: &str) -> Result<String> {
+    let root = super::root(&ctx.config_dir);
+    let before = ctx.state.brain.path();
+    let (path, how) = match super::named(&root, name) {
+        Some(brain) => (brain.path.clone(), "Open"),
+        None if goal.is_empty() => bail!("{}\nGive a goal too to begin a new one", unknown(&root, name)),
+        None => (super::begin(&root, name, goal, by, &ctx.cwd)?, "Begun"),
+    };
+    if before.as_ref() != Some(&path) {
+        let here = ctx.cwd.display().to_string();
+        super::change(&path, by, |draft| {
+            let mut about = draft.brain.about.clone();
+            about.closed = false;
+            if !about.folders.contains(&here) {
+                about.folders.push(here);
+            }
+            draft.about(about);
+            Ok(())
+        })?;
+        super::recheck(&path, &ctx.cwd);
+        ctx.state.brain.set(&ctx.session_dir, Some(path.clone()), "");
+        if let Some(before) = before {
+            ctx.state.brain.read_beside(&ctx.session_dir, before);
+        }
+        facts::keep(ctx);
+    }
+    let brain = super::load(&path).context("the brain is gone")?;
+    Ok(format!("{how}: {}", opened(&brain).trim_start_matches("# ")))
+}
+
+/// Its name before.
+pub fn rename(path: &Path, name: &str, by: &str) -> Result<String> {
+    if name.trim().is_empty() {
+        bail!("give the new name in name");
+    }
+    let (old, _) = super::change(path, by, |draft| {
+        let mut about = draft.brain.about.clone();
+        let old = std::mem::replace(&mut about.name, name.trim().to_string());
+        draft.about(about);
+        Ok(old)
+    })?;
+    Ok(old)
+}
+
+pub fn close(path: &Path, by: &str) -> Result<()> {
+    super::change(path, by, |draft| {
+        let about = super::About { closed: true, ..draft.brain.about.clone() };
+        draft.about(about);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn looked(ctx: &ToolContext, root: &Path, action: &str, name: &str, input: &Value) -> Result<String> {
+    let brain = if name.is_empty() { facts::seen(ctx).context("no brain is open; name says which one to look at (do=list)")? } else { super::named(root, name).with_context(|| unknown(root, name))? };
+    let entry = |key: &str| {
+        let id = s(input, key);
+        if id.is_empty() {
+            bail!("do={action} needs {key}, the id of an entry");
+        }
+        brain.find(&id, &ctx.session_id).with_context(|| format!("there is no {id} in “{}”; MemorySearch finds an entry by its words", brain.about.name))
+    };
+    Ok(match action {
+        "around" => look::around(&brain, entry("id")?, input["steps"].as_u64().unwrap_or(1) as usize),
+        "way" => look::way(&brain, entry("id")?, entry("to")?),
+        "rests" => look::rests(&brain, entry("id")?),
+        "against" => look::against(&brain, entry("id")?),
+        "since" => {
+            let text = s(input, "since");
+            let at = look::moment(if text.is_empty() { "1d" } else { &text }, chrono::Utc::now()).with_context(|| format!("“{text}” is no time: 2h, 3d or a date"))?;
+            look::since(&brain, &at)
+        }
+        _ => look::ends(&brain),
+    })
+}
+
+// ── What helpers found ──────────────────────────────────────────────────
+
+fn propose(ctx: &ToolContext, ask: &Ask, problems: &[String]) -> Result<String> {
+    let brain = ctx.state.brain.brain().context("no brain is open that this could go into; put it in your report")?;
+    let texts: Vec<&str> = ask.entries.iter().map(|e| if e.text.is_empty() { e.id.as_str() } else { e.text.as_str() }).collect();
+    let input = json!({"brain": brain.about.id, "task": task(ctx), "ask": ask, "session": ctx.session_id, "text": texts.join(" · ")});
+    let proposal = Proposal { by: who(ctx), ts: chrono::Utc::now().to_rfc3339(), action: "brain".into(), input, trust: ctx.state.memory.trust() };
+    crate::memory::registers::propose(&crate::memory::project_root(&ctx.cwd), &proposal)?;
+    let mut out = "Proposed to the main agent, which decides what goes into the brain. Mention the finding in your report too.".to_string();
+    for problem in problems {
+        out.push_str(&format!("\n! {problem}"));
+    }
+    Ok(out)
+}
+
+/// Whether a helper's proposal belongs in a brain.
+pub fn takes(ctx: &ToolContext, proposal: &Proposal) -> bool {
+    proposal.action == "brain" || matches!(proposal.action.as_str(), "question" | "dead_end") && ctx.state.brain.path().is_some()
+}
+
+/// A proposal lies in the project's folder, where anyone may have written it:
+/// it names a brain by its id, never by a file.
+fn by_id(ctx: &ToolContext, id: &str) -> Result<PathBuf> {
+    let known = super::all(&super::root(&ctx.config_dir)).into_iter().find(|b| b.about.id == id);
+    Ok(known.with_context(|| format!("the brain {id} is not there"))?.path.clone())
+}
+
+/// Put a proposal into its brain: what was written, and how to take it back.
+pub fn accept(ctx: &ToolContext, proposal: &Proposal) -> Result<(String, Value)> {
+    let input = &proposal.input;
+    let session = s(input, "session");
+    let (path, ask): (PathBuf, Ask) = if proposal.action == "brain" {
+        (by_id(ctx, &s(input, "brain"))?, serde_json::from_value(input["ask"].clone())?)
+    } else {
+        (ctx.state.brain.path().context("no brain is open")?, Ask { entries: vec![register_entry(ctx, &proposal.action, input, Some(proposal.trust)).0], links: Vec::new() })
+    };
+    // Its ids are those of the helper's session, its writer the helper.
+    let session = if session.is_empty() { ctx.session_id.clone() } else { session };
+    let (wrote, moved) = super::change(&path, &proposal.by, |draft| Ok(put_down(draft, &ask, &session, &s(input, "task"))))?;
+    facts::keep(ctx);
+    let brain = super::load(&path).context("the brain is gone")?;
+    let new: Vec<&String> = wrote.put.iter().filter(|(_, new)| *new).map(|(id, _)| id).collect();
+    Ok((told(&brain, &wrote, &moved).replace('\n', " · "), json!({"kind": "brain", "brain": brain.about.id, "entries": new, "links": wrote.links})))
+}
+
+/// Take back what [`accept`] wrote.
+pub fn withdraw(ctx: &ToolContext, output: &Value, by: &str) -> Result<String> {
+    let path = by_id(ctx, &s(output, "brain"))?;
+    let (ids, _) = super::change(&path, by, |draft| {
+        for link in output["links"].as_array().into_iter().flatten() {
+            if let (Some(from), Some(how), Some(to)) = (link[0].as_str(), link[1].as_str(), link[2].as_str()) {
+                draft.link(from, how, to, "", true);
+            }
+        }
+        let ids = list_of(output, "entries");
+        for id in &ids {
+            if let Some(i) = draft.brain.at(id) {
+                let entry = Entry { gone: true, ..draft.brain.entries[i].clone() };
+                draft.put(entry);
+            }
+        }
+        Ok(ids)
+    })?;
+    Ok(format!("taken out of the brain: {}", if ids.is_empty() { "the links it had".into() } else { ids.join(", ") }))
+}
+
+// ── Questions, dead ends and decisions ──────────────────────────────────
+
+/// A question or dead end in the words of its own action, as an entry.
+fn register_entry(ctx: &ToolContext, action: &str, input: &Value, trust: Option<Trust>) -> (AskEntry, Vec<String>) {
+    let proof = items(input, "evidence");
+    let (text, kind, state, why) = if action == "dead_end" { (s(input, "tried"), "dead end", "refuted".to_string(), s(input, "why")) } else { (s(input, "text"), "question", s(input, "state"), String::new()) };
+    let (evidence, grounds, own, problems) = ground(ctx, &proof, &why);
+    let id = if action == "dead_end" { String::new() } else { s(input, "id") };
+    // An existing entry keeps its kind.
+    let kind = if id.is_empty() { kind } else { "" };
+    (AskEntry { id, text, kind: kind.into(), state, why, evidence, grounds, trust: trust.unwrap_or(own), links: Vec::new() }, problems)
+}
+
+/// Record a question or a dead end in the brain. `None` when none is open, or
+/// the id is one of the folder's register.
+pub fn register(ctx: &ToolContext, action: &str, input: &Value) -> Option<Result<String>> {
+    let path = to_write(ctx)?;
+    let brain = super::load(&path)?;
+    let id = s(input, "id");
+    if !id.is_empty() && brain.find(&id, &ctx.session_id).is_none() {
+        return None;
+    }
+    if action == "dead_end" && (s(input, "tried").is_empty() || s(input, "why").is_empty()) {
+        return Some(Err(anyhow::anyhow!("a dead end needs `tried` (what was attempted) and `why` (why it failed)")));
+    }
+    let (entry, problems) = register_entry(ctx, action, input, None);
+    let ask = Ask { entries: vec![entry], links: items(input, "links").into_iter().map(|link| ask_link(link, "")).collect() };
+    Some(write(ctx, &path, &ask, "main", "", problems).map(|(text, _)| text))
+}
+
+/// A decision record stays with its folder; the brain points at it.
+pub fn decided(ctx: &ToolContext, number: u32, title: &str, instead_of: Option<u32>, trust: Trust) {
+    let Some(path) = to_write(ctx) else { return };
+    let _ = super::change(&path, "main", |draft| {
+        let cite = |n: u32| format!("adr:{n:04}");
+        let id = draft.put(Entry { text: title.to_string(), kind: "decision".into(), state: "holds".into(), cites: vec![cite(number)], trust, ..Default::default() });
+        if let Some(old) = instead_of {
+            let old = draft.brain.live().find(|i| draft.brain.entries[*i].cites.contains(&cite(old))).map(|i| draft.brain.entries[i].id.clone());
+            if let Some(old) = old {
+                draft.link(&id, super::REPLACES, &old, "", false);
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Something found elsewhere in Meccha that is an entry of the open brain:
+/// its id, or `None` when none is open.
+pub fn note(ctx: &ToolContext, kind: &str, text: &str, state: &str, why: &str, evidence: Vec<Evidence>, trust: Trust) -> Option<String> {
+    let path = to_write(ctx)?;
+    let put = |draft: &mut Draft| {
+        let there = draft.brain.live().find(|i| draft.brain.entries[*i].text == text).map(|i| draft.brain.entries[i].clone());
+        let entry = Entry { text: text.into(), kind: kind.into(), state: state.into(), why: why.into(), evidence, trust, ..there.unwrap_or_default() };
+        Ok(draft.put(entry))
+    };
+    super::change(&path, "main", put).ok().map(|(id, _)| id)
+}
+
+/// What failed, with the runs it cites, for recognising the same error.
+pub fn dead_ends(ctx: &ToolContext) -> Vec<crate::memory::registers::DeadEnd> {
+    let Some(brain) = facts::seen(ctx) else { return Vec::new() };
+    let failed = brain.live().map(|i| &brain.entries[i]).filter(|e| e.state == "refuted" && !e.cites.is_empty());
+    failed.map(|e| crate::memory::registers::DeadEnd { id: e.id.clone(), ts: e.updated.clone(), tried: e.text.clone(), why: e.why.clone(), evidence: e.cites.clone(), by: e.by.clone(), trust: e.trust, retracted: String::new() }).collect()
+}
+
+// ── Before the agent ────────────────────────────────────────────────────
+
+/// What the ledger or this session's own notes tell already.
+pub fn told_elsewhere(facts: &[crate::evidence::Belief], session: &str) -> impl Fn(&Entry) -> bool {
+    let facts: HashSet<String> = facts.iter().map(|f| f.id.clone()).collect();
+    let own = format!("{session}:");
+    move |entry: &Entry| facts.contains(&entry.id) || entry.also.iter().any(|name| name.starts_with(&own))
+}
+
+/// The open brain and the names of others, for the live state. Empty when
+/// there is nothing to say.
+pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
+    let (goal, facts, live) = {
+        let mission = ctx.state.mission.lock().unwrap();
+        mission.as_ref().map(|m| (m.goal.clone(), m.facts.clone(), m.is_live())).unwrap_or_default()
+    };
+    let blind = ctx.depth > 0 && ctx.state.org.is_blind(&ctx.session_id);
+    if blind {
+        return String::new();
+    }
+    let root = super::root(&ctx.config_dir);
+    let Some(brain) = facts::seen(ctx) else {
+        if live && ctx.depth == 0 {
+            let links = if super::flat() { "" } else { ", and how they hang together" };
+            return format!("The brain of this mission begins with its first entry: ideas, experiments, results, what failed{links} (Memory action=brain). It outlives this conversation.");
+        }
+        // Only those of this folder: a chat elsewhere is about something else.
+        let here = ctx.cwd.display().to_string();
+        let of_here: Vec<String> = super::all(&root).iter().filter(|b| b.about.into.is_empty() && b.about.folders.contains(&here) && b.live().count() > 2).take(3).map(|b| format!("“{}”", b.about.name)).collect();
+        return if of_here.is_empty() { String::new() } else { format!("Brains of earlier work here, to open by name when this goes on from it (Memory action=brain): {}", of_here.join(", ")) };
+    };
+    let skip = told_elsewhere(&facts, &ctx.session_id);
+    let mut out = look::block(&brain, aside, &skip, goal == brain.about.goal);
+    let beside: Vec<String> = ctx.state.brain.beside().iter().map(|b| format!("“{}”", b.about.name)).collect();
+    if !beside.is_empty() {
+        out.push_str(&format!("Brains to read beside it (give name with a look): {}\n", beside.join(", ")));
+    }
+    out
+}
+
+/// The entries `MemorySearch` looks through: the open brain's, those beside
+/// it and those of earlier work in this folder.
+pub fn documents(ctx: &ToolContext, facts: &[crate::evidence::Belief]) -> Vec<Doc> {
+    let open = facts::seen(ctx);
+    let skip = told_elsewhere(facts, &ctx.session_id);
+    let mut out = open.as_ref().map(|b| look::documents(b, "", &skip)).unwrap_or_default();
+    let here = ctx.cwd.display().to_string();
+    let others: Vec<Arc<Brain>> = super::all(&super::root(&ctx.config_dir)).into_iter().filter(|b| b.about.into.is_empty() && b.about.folders.contains(&here)).collect();
+    let mut seen: HashSet<PathBuf> = open.iter().map(|b| b.path.clone()).collect();
+    for brain in ctx.state.brain.beside().into_iter().chain(others) {
+        if seen.insert(brain.path.clone()) {
+            out.extend(look::documents(&brain, &format!("{}/", brain.about.name), &|_| false));
+        }
+    }
+    out
+}

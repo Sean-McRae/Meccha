@@ -174,7 +174,64 @@ async function setMicrophone({ id }) {
   return { ok: false, error: res.error || 'The microphone could not be saved.' };
 }
 
+// ── Reading aloud ────────────────────────────────────────────────────────
+
+// One process answers all questions of how a text is spoken; it goes when
+// nothing has been read for a while.
+const REST = 5 * 60e3;
+let reader = null; // { proc, asked: request id -> answer function, timer }
+let asks = 0;
+
+function endReader() {
+  const one = reader;
+  reader = null;
+  if (!one) return;
+  clearTimeout(one.timer);
+  try { one.proc.kill(); } catch {}
+}
+
+function startReader() {
+  const one = { proc: startCli(['voice', '--aloud'], 'pipe'), asked: new Map(), timer: null };
+  const over = (error) => {
+    if (reader === one) reader = null;
+    clearTimeout(one.timer);
+    for (const answer of one.asked.values()) answer({ error });
+    one.asked.clear();
+  };
+  cli.eachLine(one.proc.stdout, (line) => {
+    let said;
+    try {
+      said = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const answer = one.asked.get(said.id);
+    one.asked.delete(said.id);
+    if (answer) answer(said);
+  });
+  let errOut = '';
+  cli.eachLine(one.proc.stderr, (line) => { errOut = line || errOut; });
+  one.proc.stdin.on('error', () => {});
+  one.proc.on('error', (err) => over(errorText(err)));
+  one.proc.on('close', () => over(errOut || 'The program that reads ended.'));
+  return one;
+}
+
+/** { blocks, chosen } as js/aloud/pieces.js finds them → { sentences } or { error } */
+async function sentences({ blocks, chosen }) {
+  reader = reader || startReader();
+  const one = reader;
+  clearTimeout(one.timer);
+  one.timer = setTimeout(() => reader === one && endReader(), REST);
+  const id = (asks += 1);
+  return new Promise((resolve) => {
+    one.asked.set(id, resolve);
+    one.proc.stdin.write(`${JSON.stringify({ type: 'read', id, blocks, chosen: !!chosen })}\n`);
+  });
+}
+
 function installVoice() {
+  handle('voice:sentences', sentences);
   handle('voice:status', status);
   handle('voice:download', download);
   handle('voice:downloadCancel', cancelDownload);
@@ -185,6 +242,7 @@ function installVoice() {
 }
 
 function stopAll() {
+  endReader();
   for (const one of voices.values()) {
     try { one.stop(); } catch {}
   }

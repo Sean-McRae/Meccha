@@ -17,6 +17,7 @@ import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
 import { worksElsewhere } from '../sessions.js';
 import { foxDoes, workLine } from './working.js';
+import { aloudButton } from '../aloud.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
 import { commandText, commandView } from './command.js';
 
@@ -330,7 +331,7 @@ function replyView(msg, chat) {
         foot.className = 'reply-foot msg-foot';
         foot.classList.toggle('last', last);
         foot.classList.toggle('ended', !!nods);
-        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy reply' }) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
+        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy reply' }) : null, text ? aloudButton(msg, el) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
       });
     },
     tick(now) {

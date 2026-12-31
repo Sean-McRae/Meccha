@@ -1212,10 +1212,12 @@ impl Agent {
             body.push_str(&crate::context::places(&self.runtime.cwd));
         }
         let state = self.seen_state();
-        let block = state.prompt_block_without(&self.facts_aside(&state));
-        if !block.trim().is_empty() {
-            body.push_str("\n\n");
-            body.push_str(block.trim());
+        let aside = self.facts_aside(&state);
+        for block in [state.prompt_block_without(&aside), crate::brain::tool::state_lines(&self.tool_context(), &aside)] {
+            if !block.trim().is_empty() {
+                body.push_str("\n\n");
+                body.push_str(block.trim());
+            }
         }
         if let Some(pace) = crate::daemon::turn_context_lines(&self.state) {
             body.push_str("\n\n");
@@ -1268,16 +1270,43 @@ impl Agent {
     /// compaction and stays until the next, so that nothing the server has
     /// read changes; here for an agent that had none yet.
     fn facts_aside(&self, state: &SessionState) -> std::collections::HashSet<String> {
-        let Some(mission) = &state.mission else { return Default::default() };
-        if let Some(aside) = crate::in_view::aside_for(&self.session_id, &mission.goal) {
-            return aside;
+        let facts = state.mission.as_ref().map(|m| m.facts.as_slice()).unwrap_or_default();
+        let brain = crate::brain::facts::seen(&self.tool_context());
+        if state.mission.is_none() && brain.is_none() {
+            return Default::default();
+        }
+        let about = Self::aside_key(state, brain.as_deref());
+        if let Some(aside) = crate::in_view::aside_for(&self.session_id, &about) {
+            // What changed since is news, in view or not.
+            return match &brain {
+                Some(brain) => aside.ids.into_iter().filter(|id| brain.at(id).is_none_or(|i| brain.entries[i].updated <= aside.at)).collect(),
+                None => aside.ids,
+            };
         }
         let room = crate::compaction::notes_room(self.window().max(8_000), self.runtime.provider.models.token_ratio(&self.model));
         let summary = self.messages.iter().find(|m| crate::compaction::is_summary(m)).map_or(0, |m| crate::compaction::carried_chars(&m.text()));
         let left = room.saturating_sub(summary + Self::ledger_chars(state)).max(room / 5);
-        let hidden = crate::in_view::facts_aside(&mission.facts, &self.words_of_work(state), left);
-        crate::in_view::set_aside(&self.session_id, &mission.goal, &mission.facts, hidden.clone(), None);
+        let hidden = self.settle_aside(state, brain.as_deref(), &self.words_of_work(state), left);
+        crate::in_view::set_aside(&self.session_id, &about, facts, hidden.clone(), None);
         hidden
+    }
+
+    /// What the ids set aside belong to: this mission with this brain.
+    fn aside_key(state: &SessionState, brain: Option<&crate::brain::Brain>) -> String {
+        format!("{}\n{}", state.mission.as_ref().map_or("", |m| m.goal.as_str()), brain.map_or("", |b| b.about.id.as_str()))
+    }
+
+    /// The facts and entries that are out of view when `room` characters
+    /// hold them all: in a brain by their links too.
+    fn settle_aside(&self, state: &SessionState, brain: Option<&crate::brain::Brain>, work: &str, room: usize) -> std::collections::HashSet<String> {
+        let facts = state.mission.as_ref().map(|m| m.facts.as_slice()).unwrap_or_default();
+        match brain {
+            Some(brain) => {
+                let own = crate::brain::tool::told_elsewhere(&[], &self.session_id);
+                crate::brain::look::aside(brain, work, room, &own)
+            }
+            None => crate::in_view::facts_aside(facts, work, room),
+        }
     }
 
     /// The characters of the ledger beside its facts.
@@ -1379,6 +1408,7 @@ impl Agent {
         if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
             mission.note_progress();
         }
+        crate::brain::facts::keep(&self.tool_context());
         self.harness_state().save(&self.session_dir)
     }
 
@@ -1386,6 +1416,8 @@ impl Agent {
         let (state, notice) = SessionState::load_reporting(&self.session_dir);
         self.state_notice = notice;
         self.apply_harness_state(state);
+        self.state.brain.restore(&self.session_dir);
+        crate::brain::facts::keep(&self.tool_context());
     }
 
     /// Make `state` the live mission, todos and tasks.
@@ -1403,6 +1435,7 @@ impl Agent {
         self.state.todos.lock().unwrap().clear();
         self.state.tasks.lock().unwrap().clear();
         self.state.next_task_id.store(1, Ordering::SeqCst);
+        self.state.brain.restore(&self.session_dir);
     }
 
     pub fn set_mission_goal(&mut self, goal: &str) -> Result<()> {
@@ -1620,6 +1653,7 @@ impl Agent {
     /// Follow the session's list of what the person wants kept to. A session
     /// from before there was one has all their messages read for it.
     pub fn open_rules(&self) {
+        self.state.brain.follow(&self.session_dir);
         if !self.state.rules.open(&self.session_dir) {
             self.messages.iter().filter_map(Message::person_said).for_each(|said| self.state.rules.hear(&said));
         }
@@ -2335,9 +2369,11 @@ impl Agent {
         let more = crate::in_view::more("note", "notes", &unseen.iter().map(|(note, _)| note.1.as_str()).collect::<Vec<_>>());
         let noted = cmp::notes_section(&seen, more);
         left = left.saturating_sub(noted.as_ref().map_or(0, |block| block.chars().count()));
-        let hidden = crate::in_view::facts_aside(facts, &work, left);
-        let others = unseen.iter().map(|((n, note), _)| format!("N{n} {note}")).chain(tried.lines.iter().filter(|(n, _)| !failed_shown.contains(n)).map(|(n, line)| format!("W{n} {line}"))).collect();
-        crate::in_view::set_aside(&self.session_id, state.mission.as_ref().map_or("", |m| m.goal.as_str()), facts, hidden, Some(others));
+        let brain = crate::brain::facts::seen(&self.tool_context());
+        let hidden = self.settle_aside(&state, brain.as_deref(), &work, left);
+        let entries = brain.iter().flat_map(|b| b.live().map(move |i| (b, i))).filter(|(b, i)| hidden.contains(&b.entries[*i].id) && b.entries[*i].kind != crate::brain::facts::FACT).map(|(b, i)| crate::brain::look::line(b, i, 600));
+        let others = unseen.iter().map(|((n, note), _)| format!("N{n} {note}")).chain(tried.lines.iter().filter(|(n, _)| !failed_shown.contains(n)).map(|(n, line)| format!("W{n} {line}"))).chain(entries).collect();
+        crate::in_view::set_aside(&self.session_id, &Self::aside_key(&state, brain.as_deref()), facts, hidden, Some(others));
         if let Some(Block::Text { text }) = summary_message.content.first_mut() {
             for block in [done, failed, noted].into_iter().flatten() {
                 text.push_str("\n\n");
@@ -2346,6 +2382,7 @@ impl Agent {
         }
         (kept.notes, kept.failed) = (notes, tried.lines);
         kept.save(&self.session_dir);
+        crate::brain::facts::take_notes(&self.tool_context(), &kept);
         // Put back, once, what the summarized part was working with: the
         // files it read or edited, skills it invoked, instructions loaded on
         // demand, and a small code map of them.
@@ -2591,6 +2628,9 @@ impl Agent {
         }
         let mut state = self.harness_state();
         let mut ground = crate::shift::begin(&mut state, &self.runtime.cwd);
+        if let Some(path) = self.state.brain.path() {
+            ground.rechecked.extend(crate::brain::recheck(&path, &self.runtime.cwd));
+        }
         // The ledger goes out with the next message, and what failed stands
         // in the summary.
         ground = ground.beside_the_ledger();
@@ -4351,6 +4391,9 @@ impl Agent {
             }
             self.state.security.note_user(request);
             self.open_rules();
+            for (old, new) in self.state.memory.take_later() {
+                crate::memory::edit::in_prompt(&mut self.system_prompt, old.as_ref(), new.as_ref());
+            }
             self.state.rules.hear(&said);
         }
         let mut effective_prompt = request.to_string();
