@@ -23,6 +23,8 @@ renderer/js/*.js      one file per part: sidebar, topbar, palette, home, compose
                       chat-list, chat-actions, chat-export, palette-search: helpers of the sidebar and palette
 scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preload.js)
 scripts/fake-live.js  speaks the contract of `meccha live` from a script, for tests and the playtest
+scripts/record-live.js  leads the real program through sessions and keeps what it said, in scripts/fixtures/live
+main/playtest*.js     the real app led by a script (talk, walk, measure) with a small model server
 ```
 
 ## The main process (`main/`)
@@ -30,6 +32,7 @@ scripts/fake-live.js  speaks the contract of `meccha live` from a script, for te
 | File | What it holds |
 | --- | --- |
 | `chat.js` | the live sessions, one per chat; `cli.js` finds and starts the program |
+| | Its start ahead: while the person writes, `live:ahead` starts the program unseen, and the first message takes that session over when folder, session, mode, model and effort are the same |
 | `trust.js` | which folders the person trusted. Read from the program's own `trust.json` and never written; whoever would start something of a folder asks here first |
 | `git.js` | `git` and `findRepo`. Git runs only in a trusted folder, because a repository can name programs git then starts; elsewhere the branch is read from the files |
 | `gitignore.js` | what `.gitignore` files say, for folders where git is not started. No regular expressions: the patterns come from strangers |
@@ -201,7 +204,8 @@ kind; their `actions` are lines to run. Where a command has no `data`, its words
 are shown as they are. `inChat` asks the session of the chat on screen, for what
 only that one knows. What the program asks on the way (install this? trust
 that?) is a dialog of `settings/ask.js`: only a press on an answer answers it.
-`scripts/mock-answers.js` holds what the pictures show.
+`scripts/mock-answers.js` holds what the pictures show; `fixtures.test.js` lets
+it show only facts the program gives.
 
 `settings/config.js` draws what `/config` names: a page takes the settings it
 wants and changes one with `put(one, label)`. The Computer page takes the
@@ -278,3 +282,23 @@ The rest (sessions, trust, updates, voice) is as it was.
 `npm run shots -- --only=NAME[,NAME*] --theme=light,dark --size=1320x860 --out=DIR`
 draws scenes from `scripts/scenes/*.js` with the mock engine, in seconds, and
 fails on console errors. Each part keeps its scenes in its own file there.
+
+## What the real program says
+
+The stand-in may say nothing the real `meccha live` does not. When the program
+changes, record it again and mend what then fails:
+
+    node scripts/record-live.js <meccha program> [session names]
+    node --test scripts/fixtures.test.js
+
+The recorder leads the program through the sessions in `SESSIONS`, with the
+model of the playtest, in folders of its own, and takes out paths, ids, times
+and what belongs to this computer. The test then plays every recording into the
+engine, leads the stand-in through the same sessions, and compares both what
+happens and the fields of each line.
+
+`npm run playtest` with `MECCHA_BIN=<meccha program>` leads the whole app with
+that program; `--part=talk`, `walk` or `measure` runs one part. `measure` puts
+into `report.json` (`numbers`) the time from Enter to the first sign of work,
+to the model and from its first word to the screen, how long a long chat takes
+to open, and the memory before and after it.
