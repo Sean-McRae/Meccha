@@ -92,7 +92,7 @@ command { role: 'command', id, line, text, done, ok, needsTerminal?, at, endedAt
           `line` as typed (`/memory`, `!dir`, `#lesson`), `text` what it printed so far, with ANSI
           colours, 100 columns wide; needsTerminal: a full-screen page, offer the drawer
 reply   { role: 'assistant', blocks[], done, error, stopped, status, notes[], model, why?,
-          failure?: { title, detail }, denials?: [{ tool, input, reason, summary, toolUseId }],
+          failure?: { title, detail }, denials?: [{ tool, input, reason, summary, toolUseId, decided? }],
           meta?: { durationMs, turns, usage, subtype, costUsd }, startedAt, endedAt }
           `why`: Meccha began this turn itself (a helper reported, a mission goes on)
 block   { type: 'text' | 'thinking', text, live? }

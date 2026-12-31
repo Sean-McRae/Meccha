@@ -1,8 +1,9 @@
-// Says that a reply is ready while the person is elsewhere: once per reply,
-// and only when it is worth coming back for.
+// Says that a reply is ready, or that a question waits, while the person is
+// elsewhere: once each, and only when it is worth coming back for.
 import { state, openChat } from './state.js';
 import { on } from './bus.js';
 import { isRunning } from './chat/engine.js';
+import { describeTool } from './chat/describe.js';
 import { toast } from './ui/toast.js';
 import { openDialog } from './ui/dialog.js';
 import { h } from './ui/dom.js';
@@ -25,10 +26,18 @@ export function noticeFor(chat, msg) {
   if (!chat || !msg || msg.stopped) return null;
   const title = chat.title || 'Meccha';
   if (msg.failure) return { title, body: `${msg.failure.title}. ${plain(msg.failure.detail, 120)}` };
-  const denied = (msg.denials || []).length;
-  if (denied) return { title, body: denied === 1 ? `Needs your yes: ${msg.denials[0].summary || msg.denials[0].tool}` : `Needs your yes for ${denied} actions` };
+  const denied = (msg.denials || []).filter((d) => !d.decided);
+  if (denied.length) return { title, body: denied.length === 1 ? `Needs your yes: ${denied[0].summary || denied[0].tool}` : `Needs your yes for ${denied.length} actions` };
   const texts = (msg.blocks || []).filter((b) => b.type === 'text' && b.text.trim());
   return { title, body: plain(texts.length ? texts[texts.length - 1].text : '') || 'The reply is ready.' };
+}
+
+/** { title, body } for a question that waits. */
+export function noticeForAsk(chat, ask) {
+  const title = chat.title || 'Meccha';
+  if (ask.kind === 'question') return { title, body: plain((ask.questions[0] || {}).question) || 'Has a question for you' };
+  if (ask.kind === 'plan') return { title, body: 'Has a plan for you to read' };
+  return { title, body: `Needs your yes: ${plain(ask.said || describeTool(ask.tool, ask.input) || ask.title || ask.tool, 120)}` };
 }
 
 let installed = false;
@@ -45,6 +54,23 @@ export function installNotify() {
       // The main process drops it when the window is in front.
       if (notice) window.meccha.notify({ ...notice, chatId }).catch(() => {});
     }, 0);
+  });
+  const told = new Set(); // questions, by process and id
+  on('ask', (chatId) => {
+    const chat = state.chats[chatId];
+    if (!chat || !state.prefs.notifications) return;
+    for (const ask of chat.asks) {
+      const key = `${ask.run} ${ask.id}`;
+      if (told.has(key) || ask.answering) continue;
+      told.add(key);
+      window.meccha.notify({ ...noticeForAsk(chat, ask), chatId }).catch(() => {});
+    }
+  });
+  // It came while the window was in front, and the person went away without answering.
+  window.meccha.onWindowState(({ focused }) => {
+    if (focused !== false || !state.prefs.notifications) return;
+    const waiting = Object.values(state.chats).filter((c) => c.asks.some((a) => !a.answering));
+    for (const chat of waiting) window.meccha.notify({ ...noticeForAsk(chat, chat.asks.find((a) => !a.answering)), chatId: chat.id }).catch(() => {});
   });
   window.meccha.onNotifyClick(({ chatId }) => openChat(chatId));
   Promise.resolve(window.meccha.storeAside?.()).then((path) => {
