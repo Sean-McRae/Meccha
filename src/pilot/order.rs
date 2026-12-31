@@ -227,7 +227,7 @@ impl Desk for Tab {
             let n = |k: &str| c.get(k).and_then(Value::as_f64).unwrap_or(0.0).round() as i32;
             Some(Node { role: c["role"].as_str()?.into(), name: c["name"].as_str().unwrap_or("").into(), rect: Rect::new(n("x"), n("y"), n("w"), n("h")), focused: c["focused"] == true, secret: c["role"] == "password box", ..Node::default() })
         });
-        Ok(Tree { nodes: nodes.collect(), cut: false })
+        Ok(Tree { nodes: nodes.collect(), ..Tree::default() })
     }
 
     fn node(&mut self, _: &str) -> Done<Option<Node>> {

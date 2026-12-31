@@ -1,13 +1,15 @@
 //! Windows, by its own interfaces: Win32 for windows, pictures, mouse and
 //! keyboard, UI Automation for what is in the windows.
 
-mod again;
 mod beside;
 mod cursor;
 mod eyes;
 mod heard;
+mod joined;
 mod menus;
+mod reads;
 
+use crate::sweep::{Sweep, SOON};
 use crate::view::squash;
 use crate::{Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Stirred, Tree, Window, WindowDo};
 use std::collections::{HashMap, HashSet};
@@ -39,8 +41,8 @@ windows::core::link!("user32.dll" "system" fn PrintWindow(hwnd: HWND, hdc: HDC, 
 
 /// How long one question to another program may take.
 const ANSWER: u32 = 3_000;
-/// How long a window that cannot be read at once is read piece by piece.
-const PIECES: Duration = Duration::from_millis(2_500);
+/// The same while somebody waits for a look at a window.
+const QUICK: u32 = 500;
 
 /// Marks what Meccha sends, for whoever watches the input.
 const MARK: usize = 0x6d65_6363;
@@ -64,13 +66,24 @@ fn words_in(text: &str) -> VARIANT {
 
 pub struct Windows {
     uia: IUIAutomation,
-    /// Everything of a control and all below it; the same of one alone.
-    whole: IUIAutomationCacheRequest,
+    /// The same, where it lets itself be told how long to wait.
+    two: Option<IUIAutomation2>,
+    /// Everything of a control.
     one: IUIAutomationCacheRequest,
     /// The controls handed out, by id.
     els: HashMap<String, IUIAutomationElement>,
-    /// Windows that take long to read, as they were at the last reading.
-    kept: HashMap<u64, again::Kept>,
+    /// The windows as far as they were read; the one that is read now, and
+    /// the small windows in it.
+    sweeps: HashMap<u64, Sweep<reads::At>>,
+    reading: HWND,
+    stands: reads::Stands,
+    stood: Instant,
+    loose: HashMap<isize, (Instant, reads::Loose)>,
+    /// How long it waits for an answer now.
+    waits: std::cell::Cell<u32>,
+    chains: HashMap<String, reads::Chain>,
+    bare: HashSet<String>,
+    short: bool,
     programs: HashMap<u32, Program>,
     own: Vec<u32>,
     raised: bool,
@@ -82,7 +95,7 @@ pub struct Windows {
     handed: beside::Handed,
     cursor: Option<cursor::Cursor>,
     /// Browser windows that have been asked for their page before.
-    woken: Vec<u64>,
+    woken: HashMap<u64, u8>,
     /// The entries of menus handed out: what leads there, by id.
     entries: HashMap<String, String>,
     /// It is asked what is new: how the windows stood then, and when that was.
@@ -245,7 +258,10 @@ fn node(el: &IUIAutomationElement, id: String, depth: usize) -> Node {
         n.secret = el.CachedIsPassword().is_ok_and(|b| b.as_bool());
         n.away = el.CachedIsOffscreen().is_ok_and(|b| b.as_bool());
     }
-    n.own = text(el, UIA_AutomationIdPropertyId).unwrap_or_default();
+    // Some programs give the number of the window here, or nothing: it says
+    // nothing about the control.
+    let number = unsafe { el.CachedNativeWindowHandle() }.map(|w| (w.0 as isize).to_string()).unwrap_or_default();
+    n.own = text(el, UIA_AutomationIdPropertyId).filter(|own| *own != number).unwrap_or_default();
     n.help = text(el, UIA_HelpTextPropertyId).unwrap_or_default();
     n.keys = text(el, UIA_AcceleratorKeyPropertyId).unwrap_or_default();
     let fixed = flag(el, UIA_ValueIsReadOnlyPropertyId);
@@ -319,18 +335,6 @@ fn pid(w: HWND) -> u32 {
     pid
 }
 
-/// Whether a drop-down list of the old kind is open in this window's program.
-fn dropped(w: HWND) -> bool {
-    let mut last = None;
-    while let Ok(l) = unsafe { FindWindowExW(None, last, windows::core::w!("ComboLBox"), PCWSTR::null()) } {
-        if unsafe { IsWindowVisible(l) }.as_bool() && pid(l) == pid(w) {
-            return true;
-        }
-        last = Some(l);
-    }
-    false
-}
-
 /// The words of a document that gives them only as text.
 fn words(el: &IUIAutomationElement) -> Option<String> {
     unsafe {
@@ -362,24 +366,37 @@ impl Windows {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)).map_err(bad("UI Automation does not start"))?;
-            if let Ok(two) = uia.cast::<IUIAutomation2>() {
+            let two = uia.cast::<IUIAutomation2>().ok();
+            if let Some(two) = &two {
                 let _ = two.SetAutoSetFocus(false);
                 let _ = two.SetConnectionTimeout(ANSWER);
                 let _ = two.SetTransactionTimeout(ANSWER);
             }
-            let request = |scope: TreeScope| -> windows::core::Result<IUIAutomationCacheRequest> {
+            let request = || -> windows::core::Result<IUIAutomationCacheRequest> {
                 let r = uia.CreateCacheRequest()?;
                 for p in PROPERTIES {
                     r.AddProperty(*p)?;
                 }
-                r.SetTreeScope(scope)?;
+                r.SetTreeScope(TreeScope_Element)?;
                 r.SetTreeFilter(&uia.ControlViewCondition()?)?;
                 r.SetAutomationElementMode(AutomationElementMode_Full)?;
                 Ok(r)
             };
-            let whole = request(TreeScope_Subtree).map_err(bad("UI Automation"))?;
-            let one = request(TreeScope_Element).map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, whole, one, els: HashMap::new(), kept: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), watches: None, last: Default::default(), hints: Vec::new() })
+            let one = request().map_err(bad("UI Automation"))?;
+            Ok(Windows { uia, two, one, els: HashMap::new(), sweeps: HashMap::new(), reading: HWND::default(), stands: Default::default(), stood: Instant::now(), loose: HashMap::new(), waits: Default::default(), chains: HashMap::new(), bare: HashSet::new(), short: false, programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), mine: Default::default(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: HashMap::new(), watches: None, last: Default::default(), hints: Vec::new() })
+        }
+    }
+
+    /// How long one question may take from here on.
+    fn patient(&self, ms: u32) {
+        if self.waits.replace(ms) == ms {
+            return;
+        }
+        if let Some(two) = &self.two {
+            unsafe {
+                let _ = two.SetTransactionTimeout(ms);
+                let _ = two.SetConnectionTimeout(ms);
+            }
         }
     }
 
@@ -420,80 +437,6 @@ impl Windows {
             }
         }
         (pid, name, file, raised)
-    }
-
-    fn collect(&mut self, el: &IUIAutomationElement, root: HWND, depth: usize, most: usize, out: &mut Tree) {
-        if out.nodes.len() >= most {
-            out.cut = true;
-            return;
-        }
-        let id = runtime_id(el).unwrap_or_else(|| format!("at.{}", out.nodes.len()));
-        let mut n = node(el, id.clone(), depth);
-        if n.value.is_none() && n.role == "document" && !n.secret && flag(el, UIA_IsTextPatternAvailablePropertyId) == Some(true) {
-            n.value = words(el);
-        }
-        self.els.insert(id, el.clone());
-        let skip = matches!(n.role.as_str(), "scroll bar" | "title bar");
-        out.nodes.push(n);
-        if skip {
-            return;
-        }
-        if let Ok(all) = unsafe { el.GetCachedChildren() } {
-            for i in 0..unsafe { all.Length() }.unwrap_or(0) {
-                if let Some(c) = unsafe { all.GetElement(i) }.ok().filter(|c| !foreign(c, root)) {
-                    self.collect(&c, root, depth + 1, most, out);
-                }
-            }
-        }
-    }
-
-    /// Piece by piece, for as long as there is time: what a window that is too
-    /// large or too slow gives.
-    fn pieces(&mut self, w: HWND, root: IUIAutomationElement, most: usize) -> Result<Tree> {
-        let end = Instant::now() + PIECES;
-        let all = unsafe { self.uia.ControlViewCondition() }.map_err(bad("UI Automation"))?;
-        struct Piece {
-            node: Node,
-            below: Vec<usize>,
-        }
-        let mut pieces: Vec<Piece> = Vec::new();
-        let mut seen: HashSet<String> = runtime_id(&root).into_iter().collect();
-        let mut els = vec![root];
-        let mut parents = vec![None];
-        let mut cut = false;
-        let mut at = 0;
-        while at < els.len() {
-            let el = els[at].clone();
-            let id = runtime_id(&el).unwrap_or_else(|| format!("at.{at}"));
-            self.els.insert(id.clone(), el.clone());
-            pieces.push(Piece { node: node(&el, id, 0), below: Vec::new() });
-            if let Some(p) = parents[at] {
-                let p: usize = p;
-                pieces[p].below.push(at);
-            }
-            if els.len() < most && Instant::now() < end {
-                if let Ok(below) = unsafe { el.FindAllBuildCache(TreeScope_Children, &all, &self.one) } {
-                    for i in 0..unsafe { below.Length() }.unwrap_or(0) {
-                        if let Some(c) = unsafe { below.GetElement(i) }.ok().filter(|c| !foreign(c, w) && runtime_id(c).is_none_or(|id| seen.insert(id))) {
-                            els.push(c);
-                            parents.push(Some(at));
-                        }
-                    }
-                }
-            } else {
-                cut = true;
-            }
-            at += 1;
-        }
-        let mut out = Tree { nodes: Vec::with_capacity(pieces.len()), cut };
-        let mut stack = vec![(0usize, 0usize)];
-        while let Some((i, depth)) = stack.pop() {
-            let mut n = std::mem::take(&mut pieces[i].node);
-            n.depth = depth;
-            out.nodes.push(n);
-            stack.extend(pieces[i].below.iter().rev().map(|b| (*b, depth + 1)));
-        }
-        Ok(out)
     }
 
     /// The part of a window it is hit in, as large as it looks.
@@ -1036,32 +979,55 @@ impl Desk for Windows {
 
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree> {
         let w = hwnd(window);
-        if unsafe { IsHungAppWindow(w) }.as_bool() {
-            return Err("this program does not answer just now: wait, or close it".into());
-        }
-        if self.els.len() > 60_000 {
+        // Then it is not asked, and what Windows knows of it is told.
+        let hung = unsafe { IsHungAppWindow(w) }.as_bool() || !reads::answers(w, 60);
+        if self.els.len() > 60_000 || self.sweeps.len() > 12 {
             self.els.clear();
+            self.sweeps.clear();
+            self.loose.clear();
+            self.chains.clear();
+            self.bare.clear();
         }
-        let browser = class(w).starts_with("Chrome_WidgetWin") && !self.woken.contains(&window);
-        let mut tries = 0;
+        let browser = class(w).starts_with("Chrome_WidgetWin") && self.woken.get(&window).is_none_or(|n| *n < 4);
+        let mut sweep = self.sweeps.remove(&window).unwrap_or_else(|| Sweep::new(reads::name_of(w.0 as isize), reads::At::Window(w.0 as isize)));
+        let first = Instant::now();
         loop {
-            let (first, began) = (again::stands(w), Instant::now());
-            let mut out = Tree::default();
-            let whole = if dropped(w) { None } else { unsafe { self.uia.ElementFromHandleBuildCache(w, &self.whole) }.ok() };
-            match whole {
-                Some(root) => self.collect(&root, w, 0, most, &mut out),
-                None => {
-                    let root = unsafe { self.uia.ElementFromHandleBuildCache(w, &self.one) }.map_err(bad("the window does not say what is in it"))?;
-                    out = self.pieces(w, root, most)?;
+            (self.reading, self.stands, self.stood) = (w, reads::stands(w), Instant::now());
+            self.patient(QUICK);
+            let began = Instant::now();
+            let is = sweep.look(self, Self::frame(w), if hung { began } else { began + SOON });
+            let looked = began.elapsed();
+            self.patient(ANSWER);
+            if !is {
+                return Err(if unsafe { IsWindow(Some(w)) }.as_bool() { "this program does not say what is in the window just now: look with screenshot, or try again in a moment" } else { "that window is closed" }.into());
+            }
+            let mut out = sweep.tree(self, most);
+            if hung && out.nodes.len() < 2 {
+                return Err("this program does not answer just now: wait, or close it".into());
+            }
+            // Where all of it is by now, at one moment.
+            if began.elapsed() > Duration::from_millis(30) {
+                let (now, frame) = (reads::stands(w), Self::frame(w));
+                for n in &mut out.nodes {
+                    if let Some(r) = now.place(&n.id) {
+                        n.rect = r;
+                        n.away |= r.meet(&frame).empty();
+                    }
                 }
             }
+            if began.elapsed() > SOON && std::env::var_os("MECCHA_DESK_TEST").is_some() {
+                println!("    tree: {} ms before it, look {} ms, all {} ms, {} controls, busy: {hung}", (began - self.stood).as_millis(), looked.as_millis(), began.elapsed().as_millis(), out.nodes.len());
+            }
             // A browser makes its page readable only when it is first asked.
-            tries += 1;
-            if !browser || tries > 5 || out.nodes.iter().any(|n| n.role == "document") && out.nodes.len() > 25 {
+            let page = out.nodes.windows(2).any(|p| p[0].role == "document" && p[1].depth > p[0].depth);
+            let told = !browser || page && (out.nodes.len() + out.rest > 25 || first.elapsed() > Duration::from_millis(300));
+            if told || hung || first.elapsed() > Duration::from_millis(500) {
+                out.cut |= !told;
                 if browser {
-                    self.woken.push(window);
+                    // One that never does is not waited for at every look.
+                    *self.woken.entry(window).or_default() += if told { 4 } else { 1 };
                 }
-                self.note_tree(w, &out, first, began.elapsed());
+                self.sweeps.insert(window, sweep);
                 self.menus(w, &mut out);
                 return Ok(out);
             }
@@ -1069,15 +1035,35 @@ impl Desk for Windows {
         }
     }
 
-    fn again(&mut self, window: u64, most: usize) -> Result<Option<Tree>> {
-        Ok(self.read_again(hwnd(window), most))
+    fn more(&mut self, window: u64, most: Duration) -> Result<usize> {
+        let end = Instant::now() + most;
+        let w = hwnd(window);
+        if unsafe { IsHungAppWindow(w) }.as_bool() {
+            return Err("this program does not answer just now".into());
+        }
+        let Some(mut sweep) = self.sweeps.remove(&window) else { return Ok(0) };
+        // A busy one is not given more to do.
+        if !reads::answers(w, 30) {
+            let left = sweep.left();
+            self.sweeps.insert(window, sweep);
+            return Ok(left);
+        }
+        // Many at once: where they are is not asked every few milliseconds.
+        if self.reading != w || self.stood.elapsed() > Duration::from_millis(500) {
+            (self.reading, self.stands, self.stood) = (w, reads::stands(w), Instant::now());
+        }
+        self.patient(QUICK);
+        let left = sweep.more(self, end);
+        self.patient(ANSWER);
+        self.sweeps.insert(window, sweep);
+        Ok(left)
     }
 
     fn node(&mut self, id: &str) -> Result<Option<Node>> {
         if id.starts_with(menus::MARK) {
             return Ok(self.entry(id));
         }
-        let Some(el) = self.els.get(id) else { return Ok(None) };
+        let Some(el) = self.els.get(id).cloned().or_else(|| self.from_window(id)) else { return Ok(None) };
         match unsafe { el.BuildUpdatedCache(&self.one) } {
             Ok(new) => {
                 let mut n = node(&new, id.to_string(), 0);
@@ -1357,7 +1343,12 @@ impl Desk for Windows {
             match what {
                 WindowDo::Focus => {
                     if IsIconic(w).as_bool() {
-                        let _ = ShowWindow(w, SW_RESTORE);
+                        // Not waited for longer: its program may not answer.
+                        let _ = ShowWindowAsync(w, SW_RESTORE);
+                        let end = Instant::now() + Duration::from_millis(500);
+                        while IsIconic(w).as_bool() && Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
                     }
                     let front = || GetForegroundWindow() == w;
                     let _ = SetForegroundWindow(w);
@@ -1367,15 +1358,10 @@ impl Desk for Windows {
                         let _ = SetForegroundWindow(w);
                     }
                     if !front() {
-                        let (me, other) = (GetCurrentThreadId(), GetWindowThreadProcessId(GetForegroundWindow(), None));
-                        if other != 0 && other != me && AttachThreadInput(me, other, true).as_bool() {
-                            let _ = BringWindowToTop(w);
-                            let _ = SetForegroundWindow(w);
-                            let _ = AttachThreadInput(me, other, false);
-                        }
-                    }
-                    if !front() {
                         // What the system does for Alt+Tab: Alt lifts the lock.
+                        // Joining the input of the window in front would do it
+                        // too, but whoever shares a queue may have to wait for
+                        // the others in it, and that one is the person's.
                         let alt = [self.keys("alt", false)?, self.keys("alt", true)?].concat();
                         let _ = self.send(&alt);
                         let _ = SetForegroundWindow(w);

@@ -39,8 +39,18 @@ use same::{For, ONE_MOMENT};
 const WHOLE: usize = 16_000;
 const FRESH: usize = 8_000;
 const CHANGED: usize = 4_000;
-/// Controls read of one window.
-const MOST: usize = 4_000;
+/// Controls of one window that are held at a time: more than any has that
+/// people work with.
+const MOST: usize = 40_000;
+/// So long at most until a window is told, so long at a time it is read on
+/// between the calls, so long at most where an act needs what was not read
+/// yet, and so long where something is searched for and not found so far.
+const AT_WORST: Duration = Duration::from_millis(280);
+const READ_ON: Duration = Duration::from_millis(25);
+const READ_ALL: Duration = Duration::from_millis(600);
+/// The same where without it the person's keyboard would be needed.
+const READ_SHUT: Duration = Duration::from_millis(2_000);
+const SEARCH: Duration = Duration::from_secs(6);
 /// Longest side of a picture that is given out, as models take them.
 const SIDE: u32 = 1_568;
 const RESTLESS: &str = "the window keeps changing under it, so nothing was done. Wait until it rests (wait with \"still\":true), or stop what changes it, and look again";
@@ -442,8 +452,8 @@ pub struct Hands {
     lively: HashSet<u64>,
     /// The window went on while it was last read.
     went: bool,
-    /// Only what may have changed was asked at that reading.
-    partly: bool,
+    /// The window that was read last, while more of it can be read.
+    unread: Option<u64>,
     /// Windows that name another control at a place than lies there.
     odd: HashSet<u64>,
     /// Which windows go on by themselves, and how.
@@ -725,7 +735,7 @@ fn is_document(name: &str) -> bool {
 
 impl Hands {
     pub fn new(desk: Box<dyn Desk>) -> Hands {
-        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, hung: None, later: Vec::new(), acted: false, own: (0, 0), drawn: None, moved: false, halted: false, last: None, began: Instant::now(), sight: eye::Sight::default(), wrote: None, lively: HashSet::new(), went: false, partly: false, odd: HashSet::new(), paces: HashMap::new(), did: None, alive: None, quick: None, needed: Default::default(), playing: None }
+        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, hung: None, later: Vec::new(), acted: false, own: (0, 0), drawn: None, moved: false, halted: false, last: None, began: Instant::now(), sight: eye::Sight::default(), wrote: None, lively: HashSet::new(), went: false, unread: None, odd: HashSet::new(), paces: HashMap::new(), did: None, alive: None, quick: None, needed: Default::default(), playing: None }
     }
 
     pub fn desk(&mut self) -> &mut dyn Desk {
@@ -849,12 +859,6 @@ impl Hands {
 
     /// Its controls and those of its menus, unless it is the person's own.
     fn read(&mut self, w: &Window) -> Result<Tree> {
-        self.reads(w, false)
-    }
-
-    /// `again`: what the window was before is known, and only what may be
-    /// different since is asked, where that is quicker.
-    fn reads(&mut self, w: &Window, again: bool) -> Result<Tree> {
         if let Some(why) = guard::persons(w) {
             return Err(why);
         }
@@ -863,15 +867,13 @@ impl Hands {
         }
         let popups: Vec<u64> = self.desk.windows()?.iter().filter(|p| p.popup && p.pid == w.pid && p.id != w.id).map(|p| p.id).collect();
         let began = Instant::now();
-        let quick = if again { self.desk.again(w.id, MOST).ok().flatten() } else { None };
-        self.partly = quick.is_some();
-        let mut main = match quick {
-            Some(tree) => tree,
-            None => self.desk.tree(w.id, MOST)?,
-        };
-        self.went = began.elapsed() > ONE_MOMENT && self.of_one_moment(&mut main.nodes)?;
+        let mut main = self.desk.tree(w.id, MOST)?;
+        // What was not in view is read on between the calls.
+        self.unread = Some(w.id);
+        // One that could not even say all of it is not asked for more.
+        self.went = !main.cut && main.old == 0 && began.elapsed() > ONE_MOMENT && self.of_one_moment(&mut main.nodes, began + AT_WORST)?;
         let mut had: HashSet<String> = main.nodes.iter().map(|n| n.id.clone()).collect();
-        let mut tree = Tree { nodes: Vec::new(), cut: main.cut };
+        let mut tree = Tree { nodes: Vec::new(), cut: main.cut, old: main.old, went: self.went || main.went, mute: main.mute, rest: main.rest };
         for p in popups {
             if let Ok(t) = self.desk.tree(p, MOST) {
                 tree.nodes.extend(t.nodes.into_iter().filter(|n| had.insert(n.id.clone())));
@@ -881,18 +883,35 @@ impl Hands {
         Ok(tree)
     }
 
+    /// Read on in a window until all of it is known, for so long at most.
+    /// Whether it is.
+    fn finish(&mut self, run: &Run, w: &Window, most: Duration) -> bool {
+        let end = Instant::now() + most;
+        while !run.ask.stop.load(Ordering::Relaxed) && !run.ask.hold.load(Ordering::Relaxed) && Instant::now() < end {
+            match self.desk.more(w.id, Duration::from_millis(60)) {
+                Ok(0) => return true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        false
+    }
+
+    /// The same as `look`, and with what is out of view: entries of a shut
+    /// list or menu are, and which list one belongs to is known only then.
+    fn look_far(&mut self, run: &Run, w: &Window, most: Duration) -> Result<View> {
+        let session = run.ask.session.clone();
+        let view = self.look(&session, w)?;
+        if view.rest == 0 {
+            return Ok(view);
+        }
+        self.finish(run, w, most);
+        self.look(&session, w)
+    }
+
     /// Read a window: its controls, those of its open menus first.
     fn look(&mut self, session: &str, w: &Window) -> Result<View> {
-        self.looks(session, w, false)
-    }
-
-    /// The same of a window that was read before.
-    fn look_again(&mut self, session: &str, w: &Window) -> Result<View> {
-        self.looks(session, w, true)
-    }
-
-    fn looks(&mut self, session: &str, w: &Window, again: bool) -> Result<View> {
-        let tree = self.reads(w, again)?;
+        let tree = self.read(w)?;
         let s = self.session(session);
         let mut next = s.numbers.len() as u32;
         let numbers = &mut s.numbers;
@@ -1356,7 +1375,22 @@ impl Hands {
                 self.ours = Some(Instant::now());
             }
         }
-        Some(Duration::from_millis(80))
+        Some(self.read_on().unwrap_or(Duration::from_millis(80)))
+    }
+
+    /// Go on with the part of the window read last that was not in view, a
+    /// little at a time: its program gets twice as long for itself. When to
+    /// do so again; none: all is read.
+    fn read_on(&mut self) -> Option<Duration> {
+        let w = self.unread?;
+        let began = Instant::now();
+        match self.desk.more(w, READ_ON) {
+            Ok(left) if left > 0 => Some((began.elapsed() * 2).clamp(Duration::from_millis(5), Duration::from_millis(80))),
+            _ => {
+                self.unread = None;
+                None
+            }
+        }
     }
 
     /// Meccha's own pointer goes there.
@@ -1689,17 +1723,25 @@ impl Hands {
         };
         // What was read last may be behind the window.
         if let Some(view) = self.session(&session).view.clone().filter(|v| v.window == w.id) {
-            if let Picked::One(l) = view.pick(&q, want) {
+            if let Picked::One(l) = view.pick(&q, want).sure(&view, &q) {
                 if let Some(n) = self.stands(l)?.filter(|n| squash(&n.name) == l.name || l.name.is_empty()) {
                     return Ok((w, Line { rect: n.rect, disabled: n.disabled, away: n.away, ..l.clone() }));
                 }
             }
         }
-        let end = Instant::now() + APPEAR;
-        let (mut asked, mut unfolded) = (false, HashSet::new());
+        let mut end = Instant::now() + APPEAR;
+        let (mut asked, mut unfolded, mut read) = (false, HashSet::new(), false);
         loop {
             let view = self.look(&session, &w)?;
-            match view.pick(&q, want) {
+            // One that fits better may be among what was not read yet.
+            if view.rest > 0 && !read && view.pick(&q, want).sure(&view, &q) == Picked::None {
+                let began = Instant::now();
+                read = true;
+                self.finish(run, &w, READ_ALL);
+                end += began.elapsed();
+                continue;
+            }
+            match view.pick(&q, want).sure(&view, &q) {
                 Picked::One(l) => return Ok((w, l.clone())),
                 Picked::Many(ls) => {
                     let list: Vec<String> = ls
@@ -1715,9 +1757,14 @@ impl Hands {
                 }
                 Picked::None if Instant::now() > end => {
                     let close: Vec<String> = view.find(q.split(' ').max_by_key(|x| x.len()).unwrap_or(&q)).into_iter().take(6).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
+                    if view.rest > 0 {
+                        run.missed = true;
+                        return Err(format!("nothing in {} is called \"{q}\" so far, and {} more of its controls are still being read. Nothing was done: use an [index], scroll to it, or try again in a moment.{}", self.label(&session, &w), view.rest, if close.is_empty() { String::new() } else { format!(" Close to it:\n{}", close.join("\n")) }));
+                    }
                     let near = if close.is_empty() { format!("The window has:\n{}", view.show(0, CHANGED)) } else { format!("Close to it:\n{}", close.join("\n")) };
+                    let near = if view.mute > 0 { format!("{}{near}", view.mutes()) } else { near };
                     run.missed = true;
-                    return Err(format!("nothing in {} matches \"{q}\". {near}", self.label(&session, &w)));
+                    return Err(format!("nothing in {} matches \"{q}\", and nothing was done. Look for it with find, or scroll to it and use its [index]. {near}", self.label(&session, &w)));
                 }
                 Picked::None => {
                     if self.unfolded(run, step, &w, &view, &q, &mut unfolded)? {
@@ -2216,10 +2263,10 @@ impl Hands {
         let grabs = menu && self.desk.grabs(&line.node)?;
         let folded = line.role == "menu item" && button == Button::Left && line.away && self.desk.unfold(&line.node)?;
         if folded || menu && (grabs || !line.away) {
-            let shut = folded || self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(false) || grabs && n.open.is_none());
+            let shut = folded || self.desk.node(&line.node)?.map_or(grabs, |n| n.open == Some(false) || grabs && n.open.is_none());
             if shut {
                 let lead = format!("{} > ", line.name);
-                let view = self.look(&run.ask.session.clone(), &place.window)?;
+                let view = self.look_far(run, &place.window, if grabs { READ_SHUT } else { READ_ALL })?;
                 let inside = if grabs { self.inside(&place.window, &line.node) } else { HashSet::new() };
                 let below: Vec<String> = view.lines.iter().chain(&view.away).filter(|l| matches!(l.role.as_str(), "menu item" | "menu") && (l.away && l.name.starts_with(&lead) || inside.contains(&l.node))).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
                 if !below.is_empty() {
@@ -2228,8 +2275,12 @@ impl Hands {
                 if folded {
                     return Err(format!("{} holds no entries now", self.brief(&line)));
                 }
-                // Its entries come only when it opens.
+                // Its entries come only when it opens, and it stays open after
+                // that: a short pause of theirs is not enough.
                 if grabs {
+                    if self.person()?.1.is_some_and(|i| i < LEFT) {
+                        return Err(format!("{} was not opened: its entries could not be read while it is shut, and the person is using their keyboard or mouse, so what they type would go into it. Nothing was done. Its entries may be read by now: click it again in a moment, or go on elsewhere. If it must be open, \"by\":\"shared\" opens it in a pause of theirs", self.brief(&line)));
+                    }
                     return Err(SHARED.into());
                 }
             }
@@ -2723,20 +2774,37 @@ impl Hands {
         // On or off.
         if node.checked.is_some() || node.can(Can::Toggle) {
             let want = on_off(&value).ok_or_else(|| format!("{brief} is on or off: set it to true or false"))?;
-            for _ in 0..3 {
+            let word = if want { "checked" } else { "not checked" };
+            // One with three states may need two steps.
+            for turn in 0..4 {
                 let now = self.desk.node(&line.node)?.ok_or_else(|| format!("{brief} is gone"))?;
                 if now.checked == Some(want) && !now.mixed {
                     self.took(run, &line, None)?;
-                    return Ok(format!("{brief} is {}", if want { "checked" } else { "not checked" }));
+                    return Ok(format!("{brief} is {word}"));
+                }
+                if turn == 3 {
+                    break;
                 }
                 let act = if now.can(Can::Toggle) { Act::Toggle } else if now.can(Can::Select) { Act::Select } else { Act::Press };
                 if !self.tell(&line.node, &act)? {
                     let (x, y) = self.reach(run, &mut place)?;
                     self.click_at(run, x, y, Button::Left, 1, &[])?;
                 }
-                self.pause(run, 80)?;
+                // A slow program shows it only after a while. Done again before
+                // that, it would be turned back.
+                let end = Instant::now() + Duration::from_millis(2_000);
+                loop {
+                    self.pause(run, 80)?;
+                    let is = self.desk.node(&line.node)?.ok_or_else(|| format!("{brief} is gone"))?;
+                    if (is.checked, is.mixed) != (now.checked, now.mixed) {
+                        break;
+                    }
+                    if Instant::now() >= end {
+                        return Err(format!("{brief} was pressed once, and it is not known whether it changed: after 2 s it does not say that it is {word}. Its program may be slow, and a second press could turn it back: look with state in a moment before you do it again"));
+                    }
+                }
             }
-            return Err(format!("{brief} does not stay {}", if want { "checked" } else { "unchecked" }));
+            return Err(format!("{brief} does not stay {word}"));
         }
         let got = |hands: &mut Self| -> Result<Option<String>> { Ok(hands.desk.node(&line.node)?.and_then(|n| n.value)) };
         // Whether the program holds it now, not only shows it; none where
@@ -2842,8 +2910,10 @@ impl Hands {
         let (mut had, named) = shows(self)?;
         // Entries of other lists are none of this one's, whatever their name.
         let open = self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(true));
-        let before = if open { View::default() } else { self.look(&session, &place.window)? };
         let grabs = !run.shared && self.desk.grabs(&line.node)?;
+        let before = if open { View::default() } else { self.look_far(run, &place.window, if grabs { READ_SHUT } else { READ_ALL })? };
+        // One out of view may have been there all along, in another list.
+        let unread = before.rest > 0;
         // Where an open list would take the person's keys and its entries are
         // known while it is shut, it is chosen from without opening it.
         if grabs && !open {
@@ -2877,15 +2947,22 @@ impl Hands {
             let (x, y) = self.reach(run, place)?;
             self.click_at(run, x, y, Button::Left, 1, &[])?;
         }
-        let end = Instant::now() + Duration::from_millis(1_500);
+        let (mut end, mut read) = (Instant::now() + Duration::from_millis(1_500), false);
         let want = squash(text).to_lowercase();
         let nothing = Value::Null;
         loop {
             self.pause(run, 80)?;
             let view = self.look(&session, &place.window)?;
             let inside = self.inside(&place.window, &line.node);
-            let came = |l: &Line| inside.contains(&l.node) || !seen.contains(&l.node) && !(l.away && hidden.contains(&l.node));
+            let came = |l: &Line| inside.contains(&l.node) || !seen.contains(&l.node) && !(l.away && (unread || hidden.contains(&l.node)));
             let options: Vec<&Line> = view.lines.iter().chain(&view.away).filter(|l| entry(l) && l.node != line.node && came(l)).collect();
+            // A long list, not all of it read: one that fits better may come.
+            if view.rest > 0 && !options.is_empty() && !options.iter().any(|o| squash(&o.name).to_lowercase() == want) && !std::mem::replace(&mut read, true) {
+                let began = Instant::now();
+                self.finish(run, &place.window, READ_ALL);
+                end += began.elapsed();
+                continue;
+            }
             if let Some(hit) = called(&options, text) {
                 if named && !options.iter().any(|o| squash(&o.name) == had) {
                     had.clear();
@@ -3791,7 +3868,7 @@ impl Hands {
         }
         let mut left: Vec<String> = Vec::new();
         let mut shut: Vec<String> = Vec::new();
-        let mut out = String::new();
+        let (mut out, mut unread) = (String::new(), String::new());
         let mut found = first.id;
         let began = Instant::now();
         for (i, w) in look.iter().enumerate() {
@@ -3803,11 +3880,40 @@ impl Hands {
                 left.push(self.label(&session, w));
                 continue;
             }
-            let Ok(view) = self.look(&session, w) else {
+            let Ok(mut view) = self.look(&session, w) else {
                 left.push(self.label(&session, w));
                 continue;
             };
+            // Whoever searches wants all there is, not what is in view.
+            // It is over with the first ones: the others are said to be coming.
+            let end = Instant::now() + SEARCH;
+            while view.rest > 0 && view.find(&q).is_empty() && Instant::now() < end {
+                let all = self.finish(run, w, READ_ALL);
+                view = self.look(&session, w).unwrap_or(view);
+                if all || run.ask.stop.load(Ordering::Relaxed) || run.ask.hold.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            if view.rest > 0 {
+                unread.push_str(&format!("{} more controls of {} are still being read: find again in a moment for those.\n", view.rest, self.label(&session, w)));
+            }
+            if view.mute > 0 {
+                unread.push_str(&view.mutes());
+            }
             let hits = view.find(&q);
+            // Of a single one all is told, however long it is.
+            if let [l] = hits.as_slice() {
+                if let Some(all) = &l.whole {
+                    found = w.id;
+                    let more = all.chars().count().saturating_sub(from + WHOLE);
+                    let part: String = all.chars().skip(from).take(WHOLE).collect();
+                    out.push_str(&format!("In {}:\n{}all of its text:\n{part}\n", self.label(&session, w), l.index.map_or(String::new(), |i| format!("[{i}] {}, ", l.role))));
+                    if more > 0 {
+                        out.push_str(&format!("… {more} more characters: find with \"from\":{}\n", from + WHOLE));
+                    }
+                    continue;
+                }
+            }
             if hits.is_empty() {
                 let read = |l: &Line| view.away.iter().any(|o| o.name.starts_with(&format!("{} > ", l.name)));
                 shut.extend(view.away.iter().filter(|l| l.role == "menu item" && l.name.contains(" > ") && l.text.ends_with(" closed") && !read(l)).map(|l| Line { depth: 0, ..l.clone() }.show()));
@@ -3828,11 +3934,14 @@ impl Hands {
         if out.is_empty() {
             let shut = if shut.is_empty() { String::new() } else { format!("\nThese submenus were not looked into; click tells what one holds:\n{}", shut.join("\n")) };
             if !left.is_empty() {
-                return Err(format!("nothing found so far that matches \"{q}\". Not looked into: {}. find with \"window\" looks into one of them; what names no controls is seen with screenshot{shut}", left.join(", ")));
+                return Err(format!("nothing found so far that matches \"{q}\". {unread}Not looked into: {}. find with \"window\" looks into one of them; what names no controls is seen with screenshot{shut}", left.join(", ")));
+            }
+            if !unread.is_empty() {
+                return Err(format!("nothing found so far that matches \"{q}\". {}{shut}", unread.trim_end()));
             }
             return Err(format!("nothing on the screen matches \"{q}\". A program that draws everything itself names no controls: look with screenshot{shut}"));
         }
-        Ok(out)
+        Ok(out + &unread)
     }
 
     /// What is different on the desktop since `before`.
@@ -3862,20 +3971,14 @@ impl Hands {
         }
         // It was read a moment ago, and nothing was done since.
         let known = if run.just_read { self.session(&session).view.clone().filter(|v| v.window == now.id) } else { None };
-        let mut view = match known.map_or_else(|| self.look_again(&session, &now), Ok) {
+        let view = match known.map_or_else(|| self.look(&session, &now), Ok) {
             Ok(v) => v,
             Err(e) => {
                 out.push_str(&format!("{e}\n"));
                 return Ok((out, Some(now)));
             }
         };
-        // The picture changed and no control that was asked did: then all is
-        // read.
-        let old = before.view.as_ref().filter(|v| v.window == now.id);
-        if self.partly && old.is_some_and(|old| view.since(old, CHANGED).is_none()) && before.window == Some(now.id) && differing(&before.glimpse, &self.glance(&now)) > 2 {
-            view = self.look(&session, &now)?;
-        }
-        match old {
+        match before.view.as_ref().filter(|v| v.window == now.id) {
             Some(old) => match view.since(old, CHANGED) {
                 Some(changes) => out.push_str(&changes),
                 None if quiet => {
@@ -4502,6 +4605,10 @@ mod tests {
         stop: bool,
         /// The person holds a key.
         key: bool,
+        /// A box shows only after so many ms that it was turned; and those
+        /// that are still to show it.
+        slow: u64,
+        turned: Vec<(Instant, String)>,
         /// A click handed to a window is heeded.
         heeds: bool,
         /// Nobody tells whether what was handed over got there.
@@ -4536,6 +4643,8 @@ mod tests {
         tells: bool,
         /// A row comes at the bottom in the middle of this reading from now.
         comes: usize,
+        /// Below the view, and not read yet: one more is with every question.
+        unread: Vec<Node>,
         /// The person writes after so many pieces of text, or moves of a drag.
         holds: Option<(usize, Arc<AtomicBool>)>,
         /// The screens, where there is not just one.
@@ -4602,15 +4711,24 @@ mod tests {
                     s.nodes.extend(row(60, 80));
                 }
                 s.comes = s.comes.saturating_sub(1);
-                return Ok(Tree { nodes, cut: false });
+                return Ok(Tree { nodes, ..Tree::default() });
             }
             if let Some(nodes) = self.0.borrow().torn.clone().filter(|_| window == 1) {
                 std::thread::sleep(ONE_MOMENT * 2);
-                return Ok(Tree { nodes, cut: false });
+                return Ok(Tree { nodes, ..Tree::default() });
             }
             let s = self.0.borrow();
             let said = s.says.get(&window).map(|t| Node { id: format!("says {window}"), role: "text".into(), name: t.clone(), ..Node::default() });
-            Ok(Tree { nodes: if window == 1 { s.nodes.clone() } else { said.into_iter().collect() }, cut: false })
+            let rest = if window == 1 { s.unread.len() } else { 0 };
+            Ok(Tree { nodes: if window == 1 { s.nodes.clone() } else { said.into_iter().collect() }, rest, ..Tree::default() })
+        }
+        fn more(&mut self, window: u64, _: Duration) -> Result<usize> {
+            let mut s = self.0.borrow_mut();
+            if window == 1 && !s.unread.is_empty() {
+                let one = s.unread.remove(0);
+                s.nodes.push(one);
+            }
+            Ok(s.unread.len())
         }
         fn notices(&mut self) -> Result<Vec<Window>> {
             Ok(self.0.borrow().hints.clone())
@@ -4659,6 +4777,10 @@ mod tests {
                 return Ok(true);
             }
             match act {
+                Act::Toggle => {
+                    let at = Instant::now() + Duration::from_millis(s.slow);
+                    s.turned.push((at, id.into()));
+                }
                 Act::Focus => s.nodes.iter_mut().for_each(|n| n.focused = n.id == id),
                 Act::Set(t) if s.nodes.iter().any(|n| n.id == id && (n.role != "combo box" || n.can(Can::Set))) => s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.value = Some(t.clone())),
                 Act::Press if s.next.is_some() => s.nodes = s.next.take().unwrap_or_default(),
@@ -4979,6 +5101,24 @@ mod tests {
     }
 
     #[test]
+    fn a_box_that_is_slow_to_show_it_is_not_turned_back() {
+        // The last one shows it only after nobody waits any more.
+        for (slow, there) in [(0, true), (400, true), (3_000, false)] {
+            let (mut h, d) = desk();
+            d.0.borrow_mut().slow = slow;
+            d.0.borrow_mut().nodes.push(Node { id: "t".into(), depth: 1, role: "checkbox".into(), name: "Loud".into(), checked: Some(false), can: vec![Can::Toggle], rect: Rect::new(10, 160, 100, 20), ..Node::default() });
+            let r = call(&mut h, json!({"action": "set", "target": "Loud", "value": true}));
+            assert_eq!(d.0.borrow().acts.iter().filter(|a| *a == "t Toggle").count(), 1, "{slow}: {}", r.text);
+            assert!(r.error != there && r.text.contains(if there { "is checked" } else { "not known whether it changed" }), "{slow}: {}", r.text);
+            std::thread::sleep(Duration::from_millis(if there { 0 } else { 1_200 }));
+            // It is as it was wanted, and stays so when it is asked for again.
+            let r = call(&mut h, json!({"action": "set", "target": "Loud", "value": true}));
+            assert!(!r.error && r.text.contains("is checked"), "{slow}: {}", r.text);
+            assert_eq!(d.0.borrow().acts.iter().filter(|a| *a == "t Toggle").count(), 1, "{slow}: {}", r.text);
+        }
+    }
+
+    #[test]
     fn nothing_is_pressed_with_their_keyboard_while_they_hold_a_key() {
         let (mut h, d) = desk();
         d.0.borrow_mut().key = true;
@@ -5058,6 +5198,15 @@ mod tests {
 
     impl Fake {
         fn goes_on(&self) {
+            {
+                let mut s = self.0.borrow_mut();
+                let (now, all) = (Instant::now(), std::mem::take(&mut s.turned));
+                let (due, wait): (Vec<_>, Vec<_>) = all.into_iter().partition(|t| t.0 <= now);
+                s.turned = wait;
+                for (_, id) in due {
+                    s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.checked = n.checked.map(|c| !c));
+                }
+            }
             let Some((since, ms, had)) = self.0.borrow().beat else { return };
             let now = (since.elapsed().as_millis() as u64 / ms) as i32;
             if now != had {
@@ -5390,6 +5539,60 @@ mod tests {
         let s = d.0.borrow();
         assert!(s.acts.contains(&"c2 Press".to_string()) && s.acts.contains(&"m1 Press".to_string()), "{:?}", s.acts);
         assert!(!s.acts.iter().any(|a| a.contains("Open") || a == "m Press"), "{:?}", s.acts);
+    }
+
+    /// What is out of view may not be read yet when it is needed.
+    #[test]
+    fn entries_that_were_not_read_yet_are_known_before_a_list_is_opened() {
+        let entry = |id: String, role: &str, name: &str, depth: usize, away: bool| Node { id, depth, role: role.into(), name: name.into(), away, can: vec![Can::Press], rect: if away { Rect::default() } else { Rect::new(10, 400, 80, 20) }, ..Node::default() };
+        let list = || Node { value: Some("Red".into()), can: vec![Can::Open], open: Some(false), ..entry("c".into(), "combo box", "Color", 1, false) };
+        let many = || (0..60).map(|i| entry(format!("s{i}"), "menu item", &format!("Shade {i}"), 2, true));
+
+        // It would take the person's keys, and they type all the while.
+        let (mut h, d) = desk();
+        {
+            let mut s = d.0.borrow_mut();
+            (s.greedy, s.idle) = (true, Some(0));
+            s.nodes.push(list());
+            s.unread = many().chain([entry("c2".into(), "menu item", "Blue", 2, true)]).collect();
+            let mut next: Vec<Node> = s.nodes.iter().chain(&s.unread).cloned().collect();
+            next.iter_mut().filter(|n| n.id == "c").for_each(|n| n.value = Some("Blue".into()));
+            s.next = Some(next);
+        }
+        call(&mut h, json!({"action": "state"}));
+        assert!(!d.0.borrow().unread.is_empty(), "a look does not wait for what is out of view");
+        d.0.borrow_mut().windows.iter_mut().for_each(|w| w.front = w.id == 2);
+        let r = call(&mut h, json!({"action": "set", "target": "Color", "value": "Blue"}));
+        assert!(!r.error && r.text.contains("Chose \"Blue\""), "{}", r.text);
+        assert!(!d.0.borrow().acts.iter().any(|a| a.contains("Open")), "{:?}", d.0.borrow().acts);
+
+        // Entries that cannot be known without opening it stay unknown while
+        // they type: what they write would go into the menu. A short pause
+        // changes nothing in that.
+        for idle in [0, 1_500] {
+            let (mut h, d) = desk();
+            {
+                let mut s = d.0.borrow_mut();
+                (s.greedy, s.idle) = (true, Some(idle));
+                s.nodes.push(Node { open: Some(false), ..entry("m".into(), "menu item", "Tools", 1, false) });
+                s.windows.iter_mut().for_each(|w| w.front = w.id == 2);
+            }
+            let r = call(&mut h, json!({"action": "click", "target": "Tools"}));
+            assert!(r.error && r.text.contains("was not opened: its entries could not be read"), "{}", r.text);
+            let s = d.0.borrow();
+            assert!(!s.acts.iter().any(|a| a.starts_with("m ")) && s.steps.is_empty(), "{:?}", s.acts);
+        }
+
+        // Another list's entry that is read late is not one of this list.
+        let (mut h, d) = desk();
+        {
+            let mut s = d.0.borrow_mut();
+            s.nodes.push(list());
+            let other = entry("l2".into(), "list", "Others", 1, true);
+            s.unread = many().chain([other, entry("o1".into(), "list item", "Blue", 2, true)]).collect();
+        }
+        let r = call(&mut h, json!({"action": "set", "target": "Color", "value": "Blue"}));
+        assert!(r.error && !d.0.borrow().acts.iter().any(|a| a.starts_with("o1")), "{}: {:?}", r.text, d.0.borrow().acts);
     }
 
     #[test]
@@ -6031,6 +6234,30 @@ mod tests {
         assert!(!call(&mut h, json!({"action": "state"})).text.contains("went by"), "said once");
     }
 
+    /// A look does not wait for what is below the view, and says how much of
+    /// it is not read yet; whoever needs it gets it.
+    #[test]
+    fn what_is_out_of_view_is_read_afterwards() {
+        let (mut h, fake) = desk();
+        let far = |n: usize, name: &str| Node { id: format!("far {n}"), depth: 1, role: "button".into(), name: name.into(), rect: Rect::new(10, 4_000 + 30 * n as i32, 80, 20), can: vec![Can::Press], away: true, ..Node::default() };
+        fake.0.borrow_mut().unread = vec![far(1, "Send all"), far(2, "Archive the old ones"), far(3, "Archive")];
+        let r = call(&mut h, json!({"action": "state", "window": "Letter"}));
+        assert!(r.text.contains("at least 3 more are out of view"), "{}", r.text);
+        // Between the calls it goes on by itself.
+        h.tick();
+        assert_eq!(fake.0.borrow().unread.len(), 2);
+        // One that only begins like it is not taken for it while the right one
+        // may still come.
+        let r = call(&mut h, json!({"action": "click", "target": "Archive", "window": "Letter"}));
+        assert!(!r.error, "{}", r.text);
+        assert!(fake.0.borrow().acts.contains(&"far 3 Press".to_string()), "{:?}", fake.0.borrow().acts);
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().unread = vec![far(1, "Send all"), far(2, "Archive the old ones")];
+        let r = call(&mut h, json!({"action": "find", "query": "archive", "window": "Letter"}));
+        assert!(!r.error && r.text.contains("Archive the old ones") && r.text.contains("out of view"), "{}", r.text);
+        assert!(!call(&mut h, json!({"action": "state", "window": "Letter"})).text.contains("out of view and being read"));
+    }
+
     #[test]
     fn one_change_after_an_act_is_not_waited_for_as_if_it_were_motion() {
         let look = |acted: bool| {
@@ -6044,11 +6271,14 @@ mod tests {
             assert!(!r.error && !r.text.contains("Moving") && r.shown.picture.unwrap().rgb.contains(&200), "the new picture is given: {}", r.text);
             began.elapsed()
         };
-        let took = look(true);
-        assert!(took < Duration::from_millis(250), "{took:?}");
+        // The machine may be busy with something else for a moment, or slow:
+        // both are measured on it, and the best of each counts.
+        let best = |acted: bool| (0..4).map(|_| look(acted)).min().unwrap();
         // Nobody did it: something may be about to move, slowly.
-        let took = look(false);
-        assert!(took >= Duration::from_millis(280), "{took:?}");
+        let (took, waited) = (best(true), best(false));
+        println!("one change after an act: {took:?}; waited for as motion: {waited:?}");
+        assert!(waited >= Duration::from_millis(280), "{waited:?}");
+        assert!(took * 5 < waited * 4, "{took:?} against {waited:?}");
         // What goes on after the act is told as ever.
         let (mut h, fake) = desk();
         fake.0.borrow_mut().game = Some((400, 100));

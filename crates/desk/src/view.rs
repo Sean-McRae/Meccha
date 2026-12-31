@@ -5,9 +5,12 @@
 use crate::{Can, Node, Rect, Tree};
 use std::collections::HashMap;
 
-/// Longest name, value or text printed for one control.
+/// Longest name or value printed for one control that is out of view.
 const NAME: usize = 140;
-/// Of the field being worked in, more is shown.
+/// What is in view is told whole: a text or a name longer than this does not
+/// fit on a screen. What is cut says so, and `find` tells all of it.
+const TEXT: usize = 4_000;
+/// Of what is written in a field, which may go on far below what is seen.
 const VALUE: usize = 1_200;
 /// More lines than this, and the new view is easier to read than the changes.
 const CHANGES: usize = 40;
@@ -36,6 +39,8 @@ pub struct Line {
     pub head: String,
     /// Others in the window are called the same.
     pub alike: bool,
+    /// All it says, where `text` has only a part of it.
+    pub whole: Option<String>,
 }
 
 impl Line {
@@ -60,8 +65,18 @@ pub struct View {
     pub lines: Vec<Line>,
     /// What is there but not in view.
     pub away: Vec<Line>,
-    /// There was more than could be read in time.
+    /// Not even all that is in view could be read in time.
     pub cut: bool,
+    pub old: usize,
+    /// So many more are there, at least, and were not read yet.
+    pub rest: usize,
+    /// What is in view moved while it was read.
+    pub went: bool,
+    /// So many are there that never said what they are.
+    pub mute: usize,
+    /// There is a page of which nothing is told: a browser names what it holds
+    /// some time after it shows it.
+    pub blank: bool,
 }
 
 /// What it is, whatever it can do: listed with an index.
@@ -92,6 +107,9 @@ pub fn cap(s: &str, most: usize) -> String {
     }
 }
 
+/// Where a text is cut: how to get all of it.
+const ALL: &str = ": find with words of it tells all)";
+
 /// `"text"` on one line, line breaks visible.
 fn quoted(s: &str, most: usize) -> String {
     let flat: String = s.trim_end_matches(['\r', '\n']).replace("\r\n", "\n").chars().map(|c| if c == '\n' || c == '\r' { '⏎' } else { c }).filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')).collect();
@@ -101,7 +119,7 @@ fn quoted(s: &str, most: usize) -> String {
     }
     // The end is where typing goes on.
     let (head, tail) = (most * 2 / 3, most / 3);
-    format!("\"{}\" … \"{}\" ({n} characters)", flat.chars().take(head).collect::<String>(), flat.chars().skip(n - tail).collect::<String>())
+    format!("\"{}\" … \"{}\" ({n} characters{ALL}", flat.chars().take(head).collect::<String>(), flat.chars().skip(n - tail).collect::<String>())
 }
 
 fn state(n: &Node) -> String {
@@ -136,6 +154,11 @@ fn state(n: &Node) -> String {
     out
 }
 
+/// How much of a name is told, and of what is written in it.
+fn room(n: &Node) -> (usize, usize) {
+    if n.away { (NAME, NAME) } else { (TEXT, VALUE) }
+}
+
 fn describe(n: &Node, name: &str, cells: &[String]) -> String {
     let mut out = n.role.clone();
     if n.secret {
@@ -148,13 +171,13 @@ fn describe(n: &Node, name: &str, cells: &[String]) -> String {
         }
         parts.extend(cells.iter().cloned());
         out.push(' ');
-        out.push_str(&quoted(&parts.join(" | "), NAME * if cells.is_empty() { 1 } else { 2 }));
+        out.push_str(&quoted(&parts.join(" | "), if cells.is_empty() { room(n).0 } else { room(n).0.max(NAME * 2) }));
     }
     if n.secret {
         out.push_str(if n.value.as_deref().unwrap_or("").is_empty() { "" } else { " (filled)" });
     } else if let Some(v) = n.value.as_deref().filter(|v| !v.is_empty() && squash(v) != name && !cells.iter().any(|c| c == v)) {
         out.push_str(" = ");
-        out.push_str(&quoted(v, if n.focused { VALUE } else { NAME }));
+        out.push_str(&quoted(v, if n.focused { VALUE } else { room(n).1 }));
         if let Some((low, high)) = n.range.filter(|(l, h)| h > l) {
             out.push_str(&format!(" of {low} to {high}"));
         }
@@ -281,7 +304,7 @@ impl View {
     /// `number` gives a control the index it had before, or a new one.
     pub fn of(window: u64, tree: &Tree, number: &mut dyn FnMut(&Node) -> u32) -> View {
         let nodes = &tree.nodes;
-        let mut view = View { window, cut: tree.cut, ..View::default() };
+        let mut view = View { window, cut: tree.cut, old: tree.old, went: tree.went, mute: tree.mute, rest: tree.rest, ..View::default() };
         let around = Around::new(nodes);
         // (depth in the tree, depth as shown, its name)
         let mut above: Vec<(usize, usize, String)> = Vec::new();
@@ -290,6 +313,8 @@ impl View {
         while i < nodes.len() {
             let n = &nodes[i];
             let end = (i + 1..nodes.len()).find(|&j| nodes[j].depth <= n.depth).unwrap_or(nodes.len());
+            let empty = |v: &str| v.trim().is_empty() || v.contains("://");
+            view.blank |= n.role == "document" && !n.away && !n.can(Can::Set) && end == i + 1 && n.value.as_deref().is_none_or(empty);
             if LEFT_OUT.contains(&n.role.as_str()) {
                 i = end;
                 continue;
@@ -315,6 +340,10 @@ impl View {
             let mut cells = Vec::new();
             if works {
                 let row = ROWS.contains(&n.role.as_str());
+                // What a page holds are lines of their own, unless all of its
+                // text is told with it.
+                let page = n.role == "document";
+                let whole = n.value.as_deref().filter(|v| page && v.chars().count() <= room(n).1).map(squash).unwrap_or_default();
                 for j in i..end {
                     let c = &nodes[j];
                     let words = TEXTS.contains(&c.role.as_str());
@@ -322,8 +351,11 @@ impl View {
                         continue;
                     }
                     let own = squash(c.value.as_deref().filter(|v| !v.is_empty() && !words).unwrap_or(&c.name));
-                    said[j] = true;
-                    if !own.is_empty() && !name.contains(&own) && !cells.contains(&own) && cells.len() < 12 {
+                    said[j] = !page || whole.contains(&own);
+                    if page {
+                        continue;
+                    }
+                    if !own.is_empty() && !name.contains(&own) && !cells.contains(&own) {
                         cells.push(own);
                     }
                 }
@@ -345,7 +377,8 @@ impl View {
             let line = Line {
                 index: works.then(|| number(n)),
                 depth,
-                text: if works || !text { describe(n, &name, &cells) } else { quoted(&name, NAME * 4).trim_matches('"').to_string() },
+                text: if works || !text { describe(n, &name, &cells) } else { quoted(&name, room(n).0.max(NAME * 4)).trim_matches('"').to_string() },
+                whole: None,
                 role: if n.secret { "password box".into() } else { n.role.clone() },
                 also: [n.help.as_str(), n.own.as_str()].iter().map(|s| squash(s)).chain(cells.iter().cloned()).chain((!cells.is_empty()).then(|| cells.join(" "))).filter(|s| !s.is_empty() && *s != name).collect(),
                 name: name.clone(),
@@ -358,6 +391,8 @@ impl View {
                 head,
                 alike: false,
             };
+            let long = line.text.ends_with(ALL) || line.text.contains(&format!("{ALL} "));
+            let line = Line { whole: (long && !n.secret).then(|| std::iter::once(name.clone()).chain(cells.iter().cloned()).chain(n.value.clone()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")), ..line };
             if n.away {
                 view.away.push(Line { depth: 0, ..line });
                 continue;
@@ -393,14 +428,43 @@ impl View {
             out.push('\n');
         }
         let hidden = self.away.iter().filter(|l| l.index.is_some()).count();
-        if hidden > 0 {
+        let texts = self.away.len() - hidden;
+        if hidden > 0 && texts == 0 {
             out.push_str(&format!("({hidden} more controls are out of view: find names them, and acting on one brings it into view)\n"));
+        } else if texts > 0 {
+            let controls = if hidden > 0 { format!("{hidden} more controls and ") } else { String::new() };
+            out.push_str(&format!("({controls}{texts} more texts are out of view: find looks through them, scroll shows them, and acting on a control brings it into view)\n"));
+        }
+        out.push_str(&self.lacks());
+        if self.rest > 0 {
+            out.push_str(&format!("(at least {} more are out of view and being read: find looks through all of them)\n", self.rest));
+        }
+        if self.lines.is_empty() && hidden == 0 && self.rest == 0 && !self.cut {
+            out.push_str("(this window names no controls: look with screenshot and act by point)\n");
+        }
+        out
+    }
+
+    pub fn mutes(&self) -> String {
+        format!("({} controls are there that do not say what they are: their program did not answer for them. Look with screenshot)\n", self.mute)
+    }
+
+    /// What may be wrong with this view, in a line each.
+    fn lacks(&self) -> String {
+        let mut out = String::new();
+        if self.old > 0 {
+            out.push_str(&format!("({} of these are from the look before: this program answers slowly. Acting on one asks it anew first)\n", self.old));
         }
         if self.cut {
-            out.push_str("(this window has more controls than could be read in time)\n");
+            out.push_str("(some of what is in view may be missing here: this program answers slowly. Look with screenshot, or state again in a moment)\n");
+        } else if self.went {
+            out.push_str("(this was changing while it was read: what came or moved meanwhile may be missing here. state reads it anew)\n");
         }
-        if self.lines.is_empty() && hidden == 0 {
-            out.push_str("(this window names no controls: look with screenshot and act by point)\n");
+        if self.mute > 0 {
+            out.push_str(&self.mutes());
+        }
+        if self.blank {
+            out.push_str("(the page in it does not say yet what it holds: look with screenshot, or state again in a moment)\n");
         }
         out
     }
@@ -424,14 +488,15 @@ impl View {
                 _ => out.push(format!("+ {}", Line { depth: 0, ..l.clone() }.show())),
             }
         }
-        for l in &before.lines {
+        // What a look may have missed is not said to be gone.
+        for l in before.lines.iter().filter(|_| !self.cut) {
             if let Some((n, _)) = old.get_mut(&key(l)).filter(|(n, _)| *n > 0) {
                 *n -= 1;
                 out.push(format!("- {}", Line { depth: 0, ..l.clone() }.show()));
             }
         }
         if out.is_empty() {
-            return None;
+            return (self.cut || self.blank && !before.blank).then(|| self.lacks());
         }
         if out.len() > CHANGES && out.len() * 2 > self.lines.len() {
             return Some(format!("The window as it now is:\n{}", self.show(0, budget * 2)));
@@ -445,7 +510,7 @@ impl View {
             text.push_str(l);
             text.push('\n');
         }
-        Some(text)
+        Some(text + &self.lacks())
     }
 }
 
@@ -608,6 +673,27 @@ fn score(l: &Line, near: &str, label: &str, w: &Wanted) -> Option<u8> {
     None
 }
 
+impl<'a> Picked<'a> {
+    /// None where one that was not read yet could fit better: it is called
+    /// just so, and this one only begins like that or has it somewhere.
+    pub fn sure(self, view: &View, q: &str) -> Picked<'a> {
+        let part = |l: &Line| {
+            let (w, name) = (wanted(q), low(&l.name));
+            let is = |s: &str| s == w.full || s == w.bare;
+            // Several words, each of them said by it or beside it.
+            let all = || w.bare.contains(' ') && !name.contains(&w.bare) && !l.also.iter().any(|a| low(a).contains(&w.bare));
+            l.away || !(is(&name) || l.also.iter().any(|a| is(&low(a))) || l.field && name.is_empty() || all())
+        };
+        let open = view.rest > 0
+            && match &self {
+                Picked::One(l) => part(l),
+                Picked::Many(ls) => ls.iter().any(|l| part(l)),
+                Picked::None => false,
+            };
+        if open { Picked::None } else { self }
+    }
+}
+
 impl View {
     /// The control `q` describes: one in view before one that is not, a
     /// control before mere text.
@@ -656,7 +742,7 @@ impl View {
         let (mut near, mut label) = (String::new(), String::new());
         let mut hits: Vec<(u8, usize, &Line)> = Vec::new();
         for (at, l) in self.lines.iter().chain(&self.away).enumerate() {
-            let found = score(l, &near, &label, &w).or_else(|| (!w.bare.is_empty() && low(&l.text).contains(&w.bare)).then_some(7)).or_else(|| (w.roles.contains(&l.role.as_str()) && w.bare == w.full).then_some(8));
+            let found = score(l, &near, &label, &w).or_else(|| (!w.bare.is_empty() && low(l.whole.as_ref().unwrap_or(&l.text)).contains(&w.bare)).then_some(7)).or_else(|| (w.roles.contains(&l.role.as_str()) && w.bare == w.full).then_some(8));
             if let Some(s) = found {
                 hits.push((s, at, l));
             }
@@ -679,7 +765,7 @@ impl View {
     /// Whether the window says this somewhere.
     pub fn says(&self, text: &str) -> bool {
         let t = squash(text).to_lowercase();
-        self.lines.iter().any(|l| squash(&l.text).to_lowercase().contains(&t) || l.also.iter().any(|a| a.to_lowercase().contains(&t)))
+        self.lines.iter().any(|l| squash(l.whole.as_ref().unwrap_or(&l.text)).to_lowercase().contains(&t) || l.also.iter().any(|a| a.to_lowercase().contains(&t)))
     }
 
     /// The text before a control: what tells it from others of its name.
@@ -714,7 +800,7 @@ pub(crate) mod tests {
             seen.push(n.id.clone());
             seen.len() as u32
         };
-        View::of(1, &Tree { nodes, cut: false }, &mut number)
+        View::of(1, &Tree { nodes, ..Tree::default() }, &mut number)
     }
 
     fn dialog() -> Vec<Node> {
@@ -813,10 +899,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_page_tells_every_text_it_holds() {
+        let mut all = vec![Node { value: Some("file:///list.html".into()), ..node(0, "document", "List") }];
+        for i in 0..30 {
+            all.push(node(1, "text", &format!("Request {i}")));
+            all.push(node(1, "button", "Accept"));
+        }
+        let shown = view(all).show(0, 16_000);
+        for i in 0..30 {
+            assert!(shown.lines().any(|l| l.trim() == format!("Request {i}")), "{i}: {shown}");
+        }
+        // A paragraph is told whole, one out of view is counted.
+        let long = "Some words of an article. ".repeat(60);
+        let v = view(vec![node(0, "document", "Paper"), node(1, "text", &long), Node { away: true, ..node(1, "text", "Below") }]);
+        assert!(v.show(0, 16_000).contains(long.trim()) && v.show(0, 16_000).contains("(1 more texts are out of view: find"), "{}", v.show(0, 16_000));
+        // Where a page's own text is cut, what is in view is not cut with it.
+        let v = view(vec![Node { value: Some(long.clone() + "Now."), ..node(0, "document", "Paper") }, node(1, "text", "Now.")]);
+        assert_eq!(v.lines.len(), 2);
+        // One that names nothing yet is not taken for empty.
+        let v = view(vec![node(0, "window", "News"), node(1, "document", "")]);
+        assert!(v.show(0, 5_000).contains("does not say yet what it holds"), "{}", v.show(0, 5_000));
+        // One that is written in tells its text itself, and once.
+        let v = view(vec![Node { value: Some("Dear Ada, all is well".into()), ..node(0, "document", "Letter") }, node(1, "text", "Dear Ada, all is well")]);
+        assert_eq!(v.lines.len(), 1);
+    }
+
+    #[test]
+    fn a_look_that_may_lack_something_says_so() {
+        let before = view(dialog());
+        let mut fewer = dialog();
+        fewer.remove(9);
+        let cut = View { cut: true, ..view(fewer.clone()) };
+        let told = cut.since(&before, 1_000).unwrap();
+        assert!(!told.contains("- [") && told.contains("may be missing here"), "{told}");
+        let went = View { went: true, ..view(fewer) };
+        assert!(went.show(0, 5_000).contains("changing while it was read"));
+        let told = went.since(&before, 1_000).unwrap();
+        assert!(told.contains("- [4]") && told.contains("changing while it was read"), "{told}");
+    }
+
+    #[test]
     fn long_text_keeps_its_end() {
         let long = "x".repeat(3_000) + "END";
         let v = view(vec![Node { value: Some(long), ..node(0, "document", "Text") }]);
         let shown = v.show(0, 9_000);
-        assert!(shown.contains("END\" (3003 characters)") && shown.len() < 400, "{shown}");
+        assert!(shown.contains("END\" (3003 characters: find") && shown.len() < 1_400, "{shown}");
+        // Cut or not, all of it can be found and told.
+        assert_eq!(v.find("xxEND")[0].whole.as_ref().map(|w| w.len()), Some(3_008));
     }
 }

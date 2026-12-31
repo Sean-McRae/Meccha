@@ -2,6 +2,7 @@
 //! (AT-SPI, on a bus of its own).
 
 use crate::bus::{Bus, Call, V};
+use crate::sweep::{Ask, Is, Kid, Sweep, SOON};
 use crate::{Act, Can, Node, Rect, Result, Tree};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -15,10 +16,18 @@ const VALUE: &str = "org.a11y.atspi.Value";
 const SELECTION: &str = "org.a11y.atspi.Selection";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
-/// How long a window may take to be read.
-const LONGEST: Duration = Duration::from_millis(2_500);
-/// Of a list with thousands of entries, so many are read.
+/// Of a list that makes up its entries only as they are asked for, and may
+/// have millions, so many are read.
 const KIDS: usize = 300;
+
+/// What is known of a control besides what it is.
+#[derive(Clone, Copy, Default)]
+struct Facts {
+    kids: usize,
+    manages: bool,
+    /// It chooses among its parts.
+    chooses: bool,
+}
 
 /// One object: the program's name on the bus and the path in it.
 type Ref = (String, String);
@@ -46,6 +55,13 @@ pub struct Atspi {
     panes: HashMap<String, Rect>,
     /// What each program draws its controls with.
     kits: HashMap<String, String>,
+    /// The windows as far as they were read.
+    sweeps: HashMap<Ref, Sweep<Ref>>,
+    facts: HashMap<String, Facts>,
+    /// Labels whose words are the name of what they belong to.
+    used: HashSet<String>,
+    /// Something was not said in time.
+    short: bool,
 }
 
 fn id(r: &Ref) -> String {
@@ -168,12 +184,6 @@ fn labelled_by(v: &V) -> Option<Ref> {
     })
 }
 
-/// Whether people read `a` before `b`: further left in one row, or above.
-fn before(a: &Rect, b: &Rect) -> bool {
-    let shared = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
-    if shared * 2 > a.h.min(b.h) { a.x < b.x } else { a.y < b.y }
-}
-
 impl Atspi {
     pub fn open() -> Result<Atspi> {
         let mut session = Bus::session()?;
@@ -186,7 +196,7 @@ impl Atspi {
             address = session.ask(Call::new("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress"));
         }
         let address = address.map_err(|e| format!("the service that names controls (AT-SPI, package at-spi2-core) is not here: {e}"))?;
-        Ok(Atspi { bus: Bus::open(address.text())?, pids: HashMap::new(), parents: HashMap::new(), panes: HashMap::new(), kits: HashMap::new() })
+        Ok(Atspi { bus: Bus::open(address.text())?, pids: HashMap::new(), parents: HashMap::new(), panes: HashMap::new(), kits: HashMap::new(), sweeps: HashMap::new(), facts: HashMap::new(), used: HashSet::new(), short: false })
     }
 
     fn call(r: &Ref, on: &'static str, what: &'static str) -> Call {
@@ -426,99 +436,38 @@ impl Atspi {
         }
     }
 
-    /// Level by level, all questions of a level at once.
+    /// What is in view of a window, and what is known of the rest.
     pub fn tree(&mut self, root: &Ref, most: usize) -> Tree {
-        struct Piece {
-            node: Node,
-            text: bool,
-            kids: Vec<usize>,
+        if self.sweeps.len() > 12 {
+            self.sweeps.clear();
+            self.facts.clear();
         }
-        let end = Instant::now() + LONGEST;
-        let left = || end.saturating_duration_since(Instant::now());
-        let mut all: Vec<Piece> = Vec::new();
-        let mut seen: HashSet<Ref> = HashSet::from([root.clone()]);
-        let mut cut = false;
-        // (what, its parent, whether that chooses among its parts, shown)
-        let mut level: Vec<(Ref, Option<usize>, bool, bool)> = vec![(root.clone(), None, false, true)];
-        while !level.is_empty() {
-            if all.len() + level.len() > most || left().is_zero() {
-                cut = true;
-                level.truncate(most.saturating_sub(all.len()));
-            }
-            let asked: Vec<Call> = level.iter().flat_map(|(r, ..)| Self::questions(r)).collect();
-            let told = self.bus.all(&asked, left());
-            let mut ask = Vec::new();
-            for ((r, parent, choosing, shown), t) in level.iter().zip(told.chunks(6)) {
-                if t.iter().all(std::result::Result::is_err) {
-                    continue;
-                }
-                let (node, kids, text, manages) = Self::make(r, 0, t, *choosing);
-                let chooses = t[3].as_ref().is_ok_and(|f| f.list().iter().any(|f| f.text() == SELECTION));
-                let at = all.len();
-                if let Some(p) = parent {
-                    let p: &mut Piece = &mut all[*p];
-                    p.kids.push(at);
-                }
-                // A page that is not shown is not read, but the entries of a
-                // closed list are: they can be chosen.
-                let closed = node.away && !matches!(node.role.as_str(), "combo box" | "menu" | "list" | "tree" | "table" | "row" | "list item" | "menu item" | "window");
-                if kids > 0 && !(closed && !*shown) && node.role != "scroll bar" {
-                    ask.push((at, r.clone(), kids, chooses, !node.away, manages));
-                }
-                all.push(Piece { node, text, kids: Vec::new() });
-            }
-            let mut asked = Vec::new();
-            for (_, r, kids, _, _, manages) in &ask {
-                if *kids > KIDS || *manages {
-                    cut |= *kids > KIDS;
-                    asked.extend((0..(*kids).min(KIDS)).map(|i| Self::call(r, ON, "GetChildAtIndex").with("i", vec![V::I32(i as i32)])));
-                } else {
-                    asked.push(Self::call(r, ON, "GetChildren"));
-                }
-            }
-            let mut told = self.bus.all(&asked, left()).into_iter();
-            level.clear();
-            for (at, r, kids, chooses, shown, manages) in ask {
-                let below: Vec<Ref> = if kids > KIDS || manages {
-                    let some: Vec<V> = (0..kids.min(KIDS)).filter_map(|_| told.next()?.ok()).collect();
-                    refs(&V::List(some))
-                } else {
-                    told.next().and_then(std::result::Result::ok).map(|v| refs(&v)).unwrap_or_default()
-                };
-                for k in below {
-                    if seen.insert(k.clone()) {
-                        self.parents.insert(id(&k), r.clone());
-                        level.push((k, Some(at), chooses, shown));
-                    }
-                }
-            }
+        let mut s = self.sweeps.remove(root).unwrap_or_else(|| Sweep::new(id(root), root.clone()));
+        if !s.look(self, Rect::default(), Instant::now() + SOON) {
+            return Tree { cut: true, ..Tree::default() };
         }
-        // In the order they are read, parents first.
-        let mut nodes: Vec<(Node, bool)> = Vec::with_capacity(all.len());
-        let mut stack = if all.is_empty() { Vec::new() } else { vec![(0usize, 0usize, None)] };
-        while let Some((i, depth, pane)) = stack.pop() {
-            let mut n = std::mem::take(&mut all[i].node);
-            n.depth = depth;
-            Self::clip(&mut n, pane);
-            if let Some(p) = pane {
+        let mut out = s.tree(self, most);
+        self.sweeps.insert(root.clone(), s);
+        for n in &out.nodes {
+            if let Some(p) = n.within {
                 self.panes.insert(n.id.clone(), p);
             }
-            // A list may scroll without anything around it that says so.
-            let scrolls = matches!(n.role.as_str(), "scroll area" | "list" | "table" | "tree");
-            let pane = if scrolls && !n.rect.empty() { Some(pane.map_or(n.rect, |p: Rect| p.meet(&n.rect))) } else { pane };
-            nodes.push((n, all[i].text));
-            // Some programs name what they hold from the last to the first.
-            let mut kids = all[i].kids.clone();
-            let places: Vec<Rect> = kids.iter().map(|k| all[*k].node.rect).filter(|r| !r.empty()).collect();
-            if places.len() > 1 && places.windows(2).all(|w| before(&w[1], &w[0])) {
-                kids.reverse();
-            }
-            stack.extend(kids.iter().rev().map(|k| (*k, depth + 1, pane)));
+            // Of what makes up its entries as they are looked at, more than
+            // these are not asked for.
+            out.rest += self.facts.get(&n.id).filter(|f| f.manages).map_or(0, |f| f.kids.saturating_sub(KIDS));
         }
-        self.values(&mut nodes, left().max(Duration::from_millis(300)));
-        let used = self.labels(&mut nodes, left().max(Duration::from_millis(300)));
-        self.chosen(&mut nodes, left().max(Duration::from_millis(300)));
-        Tree { nodes: nodes.into_iter().map(|n| n.0).filter(|n| !(matches!(n.role.as_str(), "label" | "text") && used.contains(&n.id))).collect(), cut }
+        out.nodes.retain(|n| !(matches!(n.role.as_str(), "label" | "text") && self.used.contains(&n.id)));
+        out
+    }
+
+    /// Read on in a window for about so long; how much is left.
+    pub fn more(&mut self, root: &Ref, most: Duration) -> usize {
+        let Some(mut s) = self.sweeps.remove(root) else { return 0 };
+        let end = Instant::now() + most;
+        // One that is busy is not given more and more to answer.
+        let left = if self.bus.behind(&root.0, most) { s.left() } else { s.more(self, end) };
+        self.sweeps.insert(root.clone(), s);
+        left
     }
 
     /// What lies outside the pane it scrolls in is not to be seen, whatever
@@ -638,9 +587,114 @@ impl Atspi {
     }
 }
 
+/// Every level is one round of questions, all of them at once.
+impl Ask for Atspi {
+    type El = Ref;
+
+    fn each(&mut self, els: &[Ref], until: Instant) -> Vec<Option<Node>> {
+        if Instant::now() >= until {
+            return els.iter().map(|_| None).collect();
+        }
+        let left = || until.saturating_duration_since(Instant::now()).max(Duration::from_millis(40));
+        let asked: Vec<Call> = els.iter().flat_map(Self::questions).collect();
+        let told = self.bus.all(&asked, left());
+        let mut out: Vec<Option<Node>> = els.iter().map(|_| None).collect();
+        let (mut who, mut nodes) = (Vec::new(), Vec::new());
+        for (i, (r, t)) in els.iter().zip(told.chunks(6)).enumerate() {
+            if t.iter().all(std::result::Result::is_err) {
+                continue;
+            }
+            let choosing = self.parents.get(&id(r)).and_then(|p| self.facts.get(&id(p))).is_some_and(|f| f.chooses);
+            let (node, kids, text, manages) = Self::make(r, 0, t, choosing);
+            let chooses = t[3].as_ref().is_ok_and(|f| f.list().iter().any(|f| f.text() == SELECTION));
+            self.facts.insert(node.id.clone(), Facts { kids, manages, chooses });
+            who.push(i);
+            nodes.push((node, text));
+        }
+        self.values(&mut nodes, left());
+        let used = self.labels(&mut nodes, left());
+        self.used.extend(used);
+        self.chosen(&mut nodes, left());
+        for (i, (n, _)) in who.into_iter().zip(nodes) {
+            out[i] = Some(n);
+        }
+        self.short |= Instant::now() >= until;
+        out
+    }
+
+    fn below(&mut self, of: &[(Ref, Node)], until: Instant) -> Vec<Option<Vec<Kid<Ref>>>> {
+        if Instant::now() >= until {
+            return of.iter().map(|_| None).collect();
+        }
+        let facts: Vec<Facts> = of.iter().map(|(r, _)| self.facts.get(&id(r)).copied().unwrap_or_default()).collect();
+        let mut asked = Vec::new();
+        for ((r, _), f) in of.iter().zip(&facts) {
+            if f.manages {
+                asked.extend((0..f.kids.min(KIDS)).map(|i| Self::call(r, ON, "GetChildAtIndex").with("i", vec![V::I32(i as i32)])));
+            } else if f.kids > 0 {
+                asked.push(Self::call(r, ON, "GetChildren"));
+            }
+        }
+        let mut lost = false;
+        let mut told = self.bus.all(&asked, until.saturating_duration_since(Instant::now()).max(Duration::from_millis(40))).into_iter();
+        let out = of
+            .iter()
+            .zip(&facts)
+            .map(|((r, _), f)| {
+                let below: Vec<Ref> = if f.manages {
+                    let some: Vec<V> = (0..f.kids.min(KIDS)).filter_map(|_| told.next()?.ok()).collect();
+                    lost |= some.len() < f.kids.min(KIDS);
+                    refs(&V::List(some))
+                } else if f.kids > 0 {
+                    refs(&told.next()?.ok()?)
+                } else {
+                    Vec::new()
+                };
+                Some(
+                    below
+                        .into_iter()
+                        .map(|k| {
+                            let name = id(&k);
+                            self.parents.insert(name.clone(), r.clone());
+                            Kid { id: name, el: k, is: Is::There }
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        self.short |= lost;
+        out
+    }
+
+    fn short(&mut self) -> bool {
+        std::mem::take(&mut self.short)
+    }
+
+    /// A page that is not shown is not read, but the entries of a closed list
+    /// are: they can be chosen.
+    fn shut(&self, n: &Node, hidden: bool) -> bool {
+        let closed = n.away && !matches!(n.role.as_str(), "combo box" | "menu" | "list" | "tree" | "table" | "row" | "list item" | "menu item" | "window");
+        n.role == "scroll bar" || closed && hidden || self.facts.get(&n.id).is_some_and(|f| f.kids == 0)
+    }
+
+    /// A list may scroll without anything around it that says so.
+    fn clips(&self, n: &Node) -> bool {
+        matches!(n.role.as_str(), "scroll area" | "list" | "table" | "tree")
+    }
+
+    fn fit(&self, n: &mut Node, _: Option<&Node>, pane: Option<Rect>) {
+        Self::clip(n, pane);
+    }
+
+    fn turned(&self) -> bool {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sweep::before;
 
     #[test]
     fn states_and_roles_are_read() {

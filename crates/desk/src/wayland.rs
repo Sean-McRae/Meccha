@@ -6,6 +6,7 @@
 use crate::atspi::Atspi;
 use crate::{nix, run_in, run_out, which, Act, Button, Desk, Focus, Node, Picture, Pointer, Rect, Result, Screen, Step, Tree, Window, WindowDo};
 use std::process::Command;
+use std::time::Duration;
 
 pub struct Wayland {
     at: Option<Atspi>,
@@ -177,13 +178,18 @@ impl Desk for Wayland {
         Ok(self.at()?.tree(&frame, most))
     }
 
+    fn more(&mut self, window: u64, most: Duration) -> Result<usize> {
+        let Some(frame) = self.frames.iter().find(|(id, _)| *id == window).map(|f| f.1.clone()) else { return Ok(0) };
+        Ok(self.at()?.more(&frame, most))
+    }
+
     fn node(&mut self, id: &str) -> Result<Option<Node>> {
         Ok(self.at()?.node(id))
     }
 
     fn focus(&mut self) -> Result<Focus> {
         let window = self.windows()?.into_iter().find(|w| w.front).map_or(0, |w| w.id);
-        let node = self.tree(window, 2_000).ok().and_then(|t| t.nodes.into_iter().rev().find(|n| n.focused && n.role != "window"));
+        let node = crate::sweep::focused(self, window);
         Ok(Focus { window, secret: node.as_ref().is_some_and(|n| n.secret), node })
     }
 

@@ -123,7 +123,7 @@ impl Hands {
     /// were and its lower ones as they are, and between them a place where
     /// nothing seems to be. A few are asked again; when they have moved, all
     /// that are in view are, each by itself, which takes less time.
-    pub(super) fn of_one_moment(&mut self, nodes: &mut [Node]) -> Result<bool> {
+    pub(super) fn of_one_moment(&mut self, nodes: &mut [Node], until: Instant) -> Result<bool> {
         let seen: Vec<usize> = (0..nodes.len()).filter(|i| !nodes[*i].away && !nodes[*i].rect.empty()).collect();
         let mut went = false;
         for _ in 0..3 {
@@ -131,6 +131,9 @@ impl Hands {
             // Those read first are the oldest: a change right after them shows
             // nowhere else.
             for i in seen.iter().take(12).chain(seen.iter().skip(12).step_by((seen.len() / 12).max(1))) {
+                if other || Instant::now() > until {
+                    break;
+                }
                 other |= self.desk.node(&nodes[*i].id)?.is_some_and(|n| n.rect != nodes[*i].rect);
             }
             if !other {
@@ -138,6 +141,9 @@ impl Hands {
             }
             went = true;
             for i in &seen {
+                if Instant::now() > until {
+                    return Ok(true);
+                }
                 if let Some(n) = self.desk.node(&nodes[*i].id)? {
                     nodes[*i] = Node { depth: nodes[*i].depth, ..n };
                 }
@@ -528,7 +534,7 @@ impl Hands {
             return Ok(now);
         }
         let session = run.ask.session.clone();
-        let view = self.look_again(&session, w)?;
+        let view = self.look(&session, w)?;
         let Some(now) = resolve(l, &view) else {
             let there = view.lines.iter().find(|o| o.node == l.node && !tells(o).is_empty()).map(|o| format!(", and \"{}\" stands there now", cap(tells(o), 60))).unwrap_or_default();
             return Err(format!("{} is gone{there}: nothing was done. The window now:\n{}", self.brief(&Line { alike: true, ..l.clone() }), view.show(0, CHANGED)));
@@ -635,7 +641,7 @@ impl Hands {
         self.pause(run, 200)?;
         let Some(w) = self.desk.windows()?.into_iter().find(|o| o.id == w) else { return Ok(None) };
         let session = run.ask.session.clone();
-        let view = self.look_again(&session, &w)?;
+        let view = self.look(&session, &w)?;
         let is = |words: &str| view.lines.iter().any(|l| tells(l) == words);
         let gone = |words: &str| !is(words) && rows.iter().rposition(|l| tells(l) == words).is_some_and(|i| rows[i + 1..].iter().any(|l| tells(l) != words && !tells(l).is_empty() && is(tells(l))));
         Ok(match (gone(&meant), gone(there)) {

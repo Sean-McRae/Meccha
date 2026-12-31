@@ -257,7 +257,7 @@ function start(place, model, options, stdin = 'ignore') {
       else child.kill();
     } catch { /* it ended by itself */ }
   };
-  const kill = setTimeout(end, 60_000);
+  const kill = setTimeout(end, place.most ?? 60_000);
   over.then(() => clearTimeout(kill));
   return { child, began, over, end, said: () => ({ out, err }), until: (test) => new Promise((r) => { const f = () => { if (test(out)) { heard.delete(f); r(); } }; heard.add(f); f(); over.then(r); }) };
 }
@@ -705,6 +705,62 @@ const parts = {
     }
   },
 
+  /// A small everyday task in a program with a long list: look, write into a
+  /// field, press a button, look again (crates/desk/tests/many.*). The whole
+  /// time of each step but the model's.
+  async task() {
+    const own = path.join(import.meta.dirname, '..', 'crates', 'desk', 'tests');
+    const page = path.join(own, 'many.html').replaceAll('\\', '/');
+    const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+    const kinds = process.platform === 'win32'
+      ? [['WinForms', 'forms'], ['WPF', 'wpf']].map(([name, of]) => [name, (n) => ['powershell', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', path.join(own, 'many.ps1'), of, String(n), '0']]])
+      : process.platform === 'linux' ? [['GTK', (n) => ['python3', [path.join(own, 'many.py'), String(n), '0']]]]
+      // The program made of many.swift.
+      : process.env.PACE_MANY ? [['AppKit', (n) => [process.env.PACE_MANY, [String(n), '0']]]] : [];
+    if (fs.existsSync(edge)) kinds.push(['a browser', (n, place) => [edge, [`--app=file:///${page}#${n},0`, `--user-data-dir=${path.join(place.work, 'web')}`, '--no-first-run', '--no-default-browser-check', '--window-position=120,90', '--window-size=640,600']]]);
+    const names = ['look', 'write into a field', 'press a button', 'look again'];
+    for (const n of [12, 100, 1000]) {
+      for (const [kind, open] of kinds) {
+        const took = names.map(() => []);
+        const [whole, failed] = [[], []];
+        for (let i = 0; i < (n > 500 ? 3 : 7); i++) {
+          const place = workplace();
+          place.most = 200_000;
+          const [program, line] = open(n, place);
+          const app = spawn(program, line, { stdio: 'ignore' });
+          await wait(n > 500 ? 15_000 : 8_000);
+          const window = 'Desk many';
+          const steps = [
+            { action: 'state', window },
+            { action: 'set', target: `Note Request ${n - 1}`, value: 'seen', window },
+            { action: 'click', target: `Accept Request ${n - 2}`, window },
+            { action: 'state', window },
+          ];
+          const told = [];
+          try {
+            const { model } = await once((step, body) => {
+              if (step) told.push(newest(body).text);
+              return step < steps.length ? { calls: [['Computer', steps[step]]] } : null;
+            }, { place, keep: true, loose: true });
+            const each = gaps(model);
+            each.forEach((t, k) => took[k]?.push(t));
+            if (each.length === steps.length) whole.push(each.reduce((a, b) => a + b, 0));
+            const right = told.length === steps.length && told[3].includes(`accepted ${n - 2}`) && told[3].includes('seen');
+            if (!right) failed.push(told.map((t) => t.replace(/\s+/g, ' ').slice(0, 260)).join(' ⏎ '));
+          } finally {
+            app.kill();
+            await wait(1000);
+            sweep(place);
+          }
+        }
+        names.forEach((what, k) => row(`${kind}, ${n} rows: ${what}`, took[k], 1000));
+        row(`${kind}, ${n} rows: the whole task`, whole, 3000);
+        row(`${kind}, ${n} rows: not done as asked`, [failed.length], 0, 'count');
+        failed.slice(0, 1).forEach((f) => notes.push(`${kind}, ${n} rows, what it was told: ${f}`));
+      }
+    }
+  },
+
   /// The person's home is the working folder, with 200,000 files below it.
   /// Nothing before the first message, before the first request, around a
   /// command or after the answer may grow with that.
@@ -812,7 +868,7 @@ const notes = [];
 const began = now();
 for (const [name, part] of Object.entries(parts)) {
   // With a real window: only where it is asked for.
-  if (only ? only !== name : ['aim', 'talk'].includes(name)) continue;
+  if (only ? only !== name : ['aim', 'task', 'talk'].includes(name)) continue;
   await part();
 }
 const ms = (v) => (Number.isFinite(v) ? (v < 10 ? v.toFixed(1) : v.toFixed(0)) : '–');
