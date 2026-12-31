@@ -62,9 +62,9 @@ jobs:
           exe=target/release/meccha
           [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
           if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- bash -c 'openbox & sleep 1; node scripts/pace.mjs "$0" --only aim' "$exe"
+            xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- bash -c 'openbox & sleep 1; node scripts/pace.mjs "$0" --only aim --check' "$exe"
           else
-            node scripts/pace.mjs "$exe" --only aim
+            node scripts/pace.mjs "$exe" --only aim --check
           fi
       - if: always()
         uses: actions/upload-artifact@v7.0.2
