@@ -47,6 +47,9 @@ jobs:
           flite -voice slt -t "$MECCHA_EARS_TEXT" -o "$RUNNER_TEMP/whole.wav"
           n=0
           while read -r line; do n=$((n+1)); flite -voice slt -t "$line" -o "$RUNNER_TEMP/speech/$n.wav"; done < tests/spoken/questions.txt
+          # Somebody who stops to think: each part is a file, the test puts the silence between.
+          mkdir "$RUNNER_TEMP/halts"; n=0
+          while IFS='|' read -r one two; do n=$((n+1)); flite -voice slt -t "$one" -o "$RUNNER_TEMP/halts/$n-1.wav"; flite -voice slt -t "$two" -o "$RUNNER_TEMP/halts/$n-2.wav"; done < tests/spoken/halts.txt
           flite -voice slt -t "Stop." -o "$RUNNER_TEMP/stop.wav"
       - uses: actions/setup-node@v7.2.0
         with:
@@ -71,6 +74,7 @@ jobs:
         env:
           MECCHA_VOICE_TEST: speaker_booth
           MECCHA_TALK_SPEECH: ${{ runner.temp }}/speech
+          MECCHA_TALK_HALTS: ${{ runner.temp }}/halts
           MECCHA_EARS_SPEECH: ${{ runner.temp }}/whole.wav
           MECCHA_TALK_STOP: ${{ runner.temp }}/stop.wav
         run: |
@@ -84,6 +88,7 @@ jobs:
           pactl set-default-source speaker_booth
           cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
           cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture || failed=1
+          cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture || failed=1
           export MECCHA_BIN="$PWD/target/debug/meccha"
           cd desktop
           xvfb-run -a node_modules/electron/dist/electron . --no-sandbox --playtest="$PWD/playtest-out" --part=voice || failed=1
@@ -125,12 +130,19 @@ jobs:
               $s.SetOutputToWaveFile("$env:RUNNER_TEMP\speech\$n.wav")
               $s.Speak($line)
             }
+            mkdir "$env:RUNNER_TEMP\halts" | Out-Null
+            $n = 0
+            foreach ($line in Get-Content tests\spoken\halts.txt) {
+              $n++; $k = 0
+              foreach ($part in $line.Split('|')) { $k++; $s.SetOutputToWaveFile("$env:RUNNER_TEMP\halts\$n-$k.wav"); $s.Speak($part) }
+            }
             $s.SetOutputToWaveFile("$env:RUNNER_TEMP\stop.wav")
             $s.Speak("Stop.")
             $s.Dispose()
           }
           "MECCHA_EARS_SPEECH=$env:RUNNER_TEMP\whole.wav" >> $env:GITHUB_ENV
           "MECCHA_TALK_SPEECH=$env:RUNNER_TEMP\speech" >> $env:GITHUB_ENV
+          "MECCHA_TALK_HALTS=$env:RUNNER_TEMP\halts" >> $env:GITHUB_ENV
           "MECCHA_TALK_STOP=$env:RUNNER_TEMP\stop.wav" >> $env:GITHUB_ENV
       - uses: actions/setup-node@v7.2.0
         with:
@@ -152,6 +164,7 @@ jobs:
       - run: cargo test --locked -p meccha --test live_cli --no-run
       - run: cargo test --locked -p meccha-voice --test whole_way -- --nocapture
       - run: cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture
+      - run: cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture
       - name: The whole app
         if: ${{ !cancelled() }}
         shell: bash

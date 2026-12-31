@@ -5,6 +5,7 @@
 use serde_json::{json, Value};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -1275,6 +1276,104 @@ impl Recording {
     }
 }
 
+/// The folder `speech` names, where the system's default microphone is the
+/// made-up one that `MECCHA_VOICE_TEST` names.
+fn with_made_up_microphone(speech: &str) -> Option<String> {
+    let (Ok(wanted), Ok(speech)) = (std::env::var("MECCHA_VOICE_TEST"), std::env::var(speech)) else {
+        println!("not run: MECCHA_VOICE_TEST is not set");
+        return None;
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let voice = meccha_voice::Voice::new();
+    assert_eq!(voice.readiness(), meccha_voice::Readiness::Ready, "whole_way.rs has fetched the speech model");
+    let found = runtime.block_on(voice.microphones()).unwrap();
+    let ours = found.iter().find(|m| m.is_default).expect("a default microphone");
+    assert!(!wanted.trim().is_empty() && (ours.name.contains(&wanted) || ours.id.contains(&wanted)), "the default is not the made-up microphone: {found:?}");
+    Some(speech)
+}
+
+/// The program that plays a sound file into it.
+fn plays(file: &Path) -> std::process::Child {
+    if cfg!(windows) {
+        Command::new("powershell").args(["-NoProfile", "-Command", &format!("(New-Object Media.SoundPlayer '{}').PlaySync()", file.display())]).spawn().unwrap()
+    } else {
+        Command::new("paplay").arg(file).spawn().unwrap()
+    }
+}
+
+/// Two sound files as one, with so much silence between the last sound of the
+/// first and the first of the second.
+fn with_halt(one: &Path, two: &Path, halt: Duration, to: &Path) {
+    let read = |path: &Path| {
+        let bytes = std::fs::read(path).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let (channels, rate, bits) = (u16::from_le_bytes([bytes[22], bytes[23]]), u32::from_le_bytes(bytes[24..28].try_into().unwrap()), u16::from_le_bytes([bytes[34], bytes[35]]));
+        assert_eq!((channels, bits), (1, 16), "{}", path.display());
+        let sound: Vec<i16> = bytes[at..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
+        (rate, sound)
+    };
+    let ((rate, mut sound), (_, second)) = (read(one), read(two));
+    let loud = |s: &i16| s.unsigned_abs() > 200;
+    sound.truncate(sound.iter().rposition(loud).unwrap() + 1);
+    sound.extend(std::iter::repeat_n(0, (rate as f64 * halt.as_secs_f64()) as usize));
+    sound.extend(&second[second.iter().position(loud).unwrap()..]);
+    let size = sound.len() as u32 * 2;
+    let mut out = Vec::from(*b"RIFF");
+    out.extend((36 + size).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend([1u16, 1].iter().flat_map(|n| n.to_le_bytes()));
+    out.extend([rate, rate * 2].iter().flat_map(|n| n.to_le_bytes()));
+    out.extend([2u16, 16].iter().flat_map(|n| n.to_le_bytes()));
+    out.extend(b"data");
+    out.extend(size.to_le_bytes());
+    out.extend(sound.iter().flat_map(|s| s.to_le_bytes()));
+    std::fs::write(to, out).unwrap();
+}
+
+/// How often somebody is cut off who stops to think in the middle of a
+/// sentence. Whatever shortens the wait for an answer is held against this.
+#[test]
+fn who_stops_to_think_is_not_cut_off() {
+    let Some(parts) = with_made_up_microphone("MECCHA_TALK_HALTS") else { return };
+    let parts = Path::new(&parts);
+    let sentences = std::fs::read_dir(parts).unwrap().count() / 2;
+    assert!(sentences > 0);
+    let (url, _) = model(vec![text("Good.")]);
+    let folders = folders(&url);
+    let mut talk = Talks(Live::start(&folders, &[]));
+    talk.0.send(json!({"type": "talk", "id": "t1", "do": "start", "hands": "free"}));
+    talk.0.until(|e| e["type"] == "talk" && (e["event"]["state"] == "listening" || e["event"]["type"] == "error"));
+    std::thread::sleep(Duration::from_secs(4));
+    let whole = folders.config.path().join("whole.wav");
+    let mut table = String::from("| halt in the middle | cut off | what was heard then |\n|---|---|---|\n");
+    let mut cut_soon = 0;
+    for halt in [700, 1200, 2000] {
+        let mut cut = Vec::new();
+        for n in 1..=sentences {
+            with_halt(&parts.join(format!("{n}-1.wav")), &parts.join(format!("{n}-2.wav")), Duration::from_millis(halt), &whole);
+            let before = talk.all("said").len();
+            plays(&whole).wait().unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            talk.0.get("state");
+            let said: Vec<String> = talk.all("said")[before..].iter().map(|s| s["text"].as_str().unwrap().to_string()).collect();
+            assert!(!said.is_empty(), "sentence {n} was not heard");
+            if said.len() > 1 {
+                cut.push(said.join(" / "));
+            }
+        }
+        cut_soon += if halt == 700 { cut.len() } else { 0 };
+        table += &format!("| {halt} ms | {} of {sentences} | {} |\n", cut.len(), cut.join("; "));
+    }
+    println!("{table}");
+    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
+        writeln!(file, "### Who stops to think, {}\n\n{table}", std::env::consts::OS).unwrap();
+    }
+    talk.end();
+    assert!(cut_soon * 4 <= sentences, "{table}");
+}
+
 /// From the last sound of a question to the first sound of its answer, on a
 /// made-up loudspeaker and microphone. The model answers at once: what is
 /// measured is Meccha's own share of the wait, and where it goes. Only where
@@ -1282,14 +1381,7 @@ impl Recording {
 /// default (`.github/workflows/ears.yml`); no other is ever opened.
 #[test]
 fn a_spoken_question_is_answered_aloud_soon() {
-    let (Ok(wanted), Ok(speech)) = (std::env::var("MECCHA_VOICE_TEST"), std::env::var("MECCHA_TALK_SPEECH")) else { return println!("not run: MECCHA_VOICE_TEST is not set") };
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-    let voice = meccha_voice::Voice::new();
-    assert_eq!(voice.readiness(), meccha_voice::Readiness::Ready, "whole_way.rs has fetched the speech model");
-    let found = runtime.block_on(voice.microphones()).unwrap();
-    let ours = found.iter().find(|m| m.is_default).expect("a default microphone");
-    assert!(!wanted.trim().is_empty() && (ours.name.contains(&wanted) || ours.id.contains(&wanted)), "the default is not the made-up microphone: {found:?}");
-
+    let Some(speech) = with_made_up_microphone("MECCHA_TALK_SPEECH") else { return };
     let mut questions: Vec<std::path::PathBuf> = std::fs::read_dir(speech).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "wav")).collect();
     questions.sort();
     assert!(!questions.is_empty());
@@ -1305,11 +1397,7 @@ fn a_spoken_question_is_answered_aloud_soon() {
     std::thread::sleep(Duration::from_secs(4));
     let mut heard = Vec::new();
     for question in &questions {
-        let mut player = if cfg!(windows) {
-            Command::new("powershell").args(["-NoProfile", "-Command", &format!("(New-Object Media.SoundPlayer '{}').PlaySync()", question.display())]).spawn().unwrap()
-        } else {
-            Command::new("paplay").arg(question).spawn().unwrap()
-        };
+        let mut player = plays(question);
         heard.push(talk.of("said")["text"].as_str().unwrap().to_string());
         // Both sentences to their end.
         talk.of("spoken");
