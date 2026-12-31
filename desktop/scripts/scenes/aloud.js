@@ -29,6 +29,7 @@ const silent = `(() => {
 })()`;
 
 const scene = (name, run) => ({ name: `aloud-${name}`, state: withChat([user('Why are the dates one day off?'), reply([text(answer)])]), sessions, run });
+const long = Array.from({ length: 60 }, (_, i) => [user(`And what about harbor ${i}?`), reply([text(`${answer}\n\n${`Harbor ${i} is open. `.repeat(60)}`)])]).flat();
 const reads = `CSS.highlights.get('aloud') && [...CSS.highlights.get('aloud')][0].toString()`;
 
 module.exports = [
@@ -49,6 +50,31 @@ module.exports = [
     await waitFor(`document.querySelector('.aloud-bar').hidden && !CSS.highlights.get('aloud')`);
     console.log(`  said: ${JSON.stringify(await js('said'))}`);
   }),
+  // Far from the screen a reply is taken down, and built anew when the person comes back to it.
+  {
+    ...scene('away', async ({ js, wait, waitFor }) => {
+      const first = `document.querySelector('.transcript-column .msg.reply')`;
+      const to = (y) => js(`document.querySelector('.transcript-scroll').scrollTop = ${y}; 1`);
+      const wrong = (what) => js(`console.error(${JSON.stringify(what)})`);
+      await js(silent);
+      await to(0);
+      await waitFor(`!!${first}.querySelector('.aloud-btn')`);
+      await js(`window.was = ${first}; was.querySelector('.aloud-btn').click()`);
+      await waitFor(`/import/.test(${reads})`);
+      await to(1e6);
+      await waitFor(`!was.isConnected`);
+      await js('next()');
+      await wait(150);
+      if (await js(`document.querySelector('.aloud-bar').hidden || said.length < 2`)) await wrong('The reading ended with the reply off the screen');
+      if (await js(`!!(${reads})`)) await wrong('Something is marked that is not on the screen');
+      await to(0);
+      await waitFor(`!!${first}.querySelector('.aloud-btn')`);
+      await js('next()');
+      await waitFor(`!!(${reads})`);
+      if (await js(`${first} === was || !${first}.contains([...CSS.highlights.get('aloud')][0].startContainer)`)) await wrong('The mark is not in the reply built anew');
+    }),
+    state: withChat(long),
+  },
   scene('marked', async ({ js, shot, click, waitFor }) => {
     await js(silent);
     await js(`(() => { const at = document.querySelector('.md li').childNodes[1]; getSelection().setBaseAndExtent(at, 5, document.querySelectorAll('.md li')[1].childNodes[1], 6); })()`);

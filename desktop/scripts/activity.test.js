@@ -196,6 +196,16 @@ test('a command in the background goes on until its end is seen', async () => {
 
 // ── Agents ───────────────────────────────────────────────────────────────
 
+test('a command in the background stands in the panel once', async () => {
+  const a = await import('../renderer/js/activity.js');
+  const { commands } = await read([tool('Bash', { command: 'npm run dev', run_in_background: true }, 'Started in the background: bg_1'), tool('Bash', { command: 'npm test' }, 'ok')]);
+  const job = (command) => a.tasksOf({ tasks: [{ id: 'bg_1', command, status: 'running' }] });
+  assert.deepEqual(a.notInBackground(commands, job('npm run dev')).map((c) => c.code), ['npm test']);
+  // Another program began to count anew: that is another command.
+  assert.equal(a.notInBackground(commands, job('npm run docs')).length, 2);
+  assert.equal(a.notInBackground(commands, []).length, 2);
+});
+
 test('helpers: report without its trailer, background ones by their report', async () => {
   const id = 's1-sub-1-abc123';
   const start = tool('Agent', { description: 'Check the importer', subagent_type: 'Explore', prompt: 'Look', run_in_background: true }, `Started background agent ${id} (Check). It works on its own.\n\n[agent_id: ${id}]`);
