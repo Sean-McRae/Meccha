@@ -443,6 +443,7 @@ async fn a_link_tells_where_it_came_from() {
                 // one that worker knows.
                 inst.met(from.target_id(), true).await.unwrap();
                 println!("the extension answers after {} ms", t0.elapsed().as_millis());
+                assert!(t0.elapsed() < Duration::from_secs(5), "the extension stands still");
                 from.navigate(&url).await.unwrap();
                 let t0 = Instant::now();
                 while !from.evaluate("document.readyState + typeof seen").await.is_ok_and(|s| s == "completeobject") {
