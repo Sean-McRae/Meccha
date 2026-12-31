@@ -336,6 +336,7 @@ impl<P: Parts> Engine<P> {
                 return;
             }
         };
+        dictation.answers = options.goes_on.is_some();
         let mut samples = 0;
         let mut said = Said::default();
         // The last speech before the halt that was told.
@@ -358,7 +359,10 @@ impl<P: Parts> Engine<P> {
             let mut worked = dictation.work();
             let quiet = said.quiet();
             if let (Some(pause), Some(quiet), Ok(new)) = (options.goes_on, quiet, &worked) {
-                if quiet >= pause(&dictation.shown().text()) {
+                // Words that were not heard yet say nothing about the end; a
+                // server hears them only when it is there.
+                let known = dictation.heard_all() || !dictation.listener.live();
+                if known && quiet >= pause(&dictation.shown().text()) {
                     if *new {
                         out.send(Event::Text(dictation.shown().clone()));
                     }

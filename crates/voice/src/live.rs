@@ -55,6 +55,9 @@ const fn frames(milliseconds: usize) -> usize {
 pub const SPEECH: f32 = 0.3;
 /// A gap this long after speech is worth a pass of its own.
 const BREATH: usize = frames(250);
+/// The same where somebody waits for an answer: the end of what was said is
+/// heard while it is still open whether it is the end.
+const SOON: usize = frames(130);
 /// Sound kept on both sides of the detected speech; soft consonants at the
 /// edges of words are easily missed.
 const MARGIN: usize = frames(500);
@@ -144,6 +147,9 @@ pub struct Dictation<L> {
     pub listener: L,
     /// Somebody reads along.
     pub along: Option<Along>,
+    /// The person waits for an answer after they have spoken, so what counts
+    /// is how soon their last word is written, not the ones before it.
+    pub answers: bool,
     /// The open stretch: its sound, and whether each [`FRAME`] is speech.
     sound: Vec<f32>,
     speech: Vec<bool>,
@@ -206,6 +212,7 @@ impl<L: Listener> Dictation<L> {
         Dictation {
             listener,
             along: None,
+            answers: false,
             sound: Vec::new(),
             speech: Vec::new(),
             heard: 0,
@@ -257,11 +264,24 @@ impl<L: Listener> Dictation<L> {
         self.up_to_date(self.speech.len())
     }
 
+    /// A gap this long is worth a pass of its own.
+    fn breath(&self) -> usize {
+        if self.answers { SOON } else { BREATH }
+    }
+
+    /// The least new sound for another pass. A pass that runs when the last
+    /// word is said has to end before that word is heard: where somebody
+    /// waits for an answer, the machine rests for as long as it works.
+    fn step(&self) -> usize {
+        let step = self.along.map_or(STEP, |a| a.step);
+        if self.answers { step.max((self.took * 2.0 * RATE as f64) as usize / FRAME) } else { step }
+    }
+
     /// Whether the last pass heard everything said before `end`, and enough
     /// after it to be sure of the last word.
     fn up_to_date(&self, end: usize) -> bool {
         let last = self.speech[..end].iter().rposition(|s| *s);
-        last.is_none_or(|last| self.heard >= end.min(last + 1 + BREATH))
+        last.is_none_or(|last| self.heard >= end.min(last + 1 + self.breath()))
     }
 
     /// Does the most useful thing there is to do now, at most one pass over
@@ -271,17 +291,18 @@ impl<L: Listener> Dictation<L> {
         let gap = self.speech.len() - 1 - last;
         let before = self.shown.clone();
         let said = last + 1 - self.first_speech().unwrap_or(last);
-        let (step, opening) = self.along.map_or((STEP, OPENING), |a| (a.step, a.opening));
-        let grown = said >= opening && self.speech.len() - self.heard >= step;
+        let opening = self.along.map_or(OPENING, |a| a.opening);
+        let grown = said >= opening && self.speech.len() - self.heard >= self.step();
+        let breath = self.breath();
         if let Some(cut) = self.cut() {
             self.close(cut)?;
-        } else if self.listener.live() && !self.up_to_date(self.speech.len()) && (gap >= BREATH || grown) {
+        } else if self.listener.live() && !self.up_to_date(self.speech.len()) && (gap >= breath || grown) {
             let end = self.speech.len().min(last + 1 + MARGIN);
             match self.along {
                 Some(along) => self.glance(end, along)?,
                 None => self.pass(end)?,
             }
-            self.show(gap >= BREATH);
+            self.show(gap >= breath);
         }
         Ok(self.shown != before)
     }
@@ -435,7 +456,7 @@ impl<L: Listener> Dictation<L> {
     /// Hears from frame `first` to `end`; the first `kept` words were said
     /// before that and stay.
     fn hear(&mut self, first: usize, end: usize, kept: usize) -> Result<(), Error> {
-        self.listener.hurry(self.along.is_some());
+        self.listener.hurry(self.along.is_some() || self.answers);
         let began = Instant::now();
         let new = self.listener.transcribe(&self.sound[first * FRAME..end * FRAME], &self.speech[first..end])?;
         let took = began.elapsed().as_secs_f64();
@@ -704,6 +725,40 @@ mod tests {
             half
         };
         assert!(shown(0.0) && !shown(f64::INFINITY));
+    }
+
+    /// Where somebody waits for an answer the last word is heard after a
+    /// shorter gap, and a slow machine is free when it is said.
+    #[test]
+    fn who_waits_for_an_answer_is_heard_to_the_end_sooner() {
+        let heard_after = |answers: bool| {
+            let mut dictation = Dictation::new(Numbers { passes: Vec::new(), live: true });
+            dictation.answers = answers;
+            dictation.add(&[1.0; 30 * FRAME], &[true; 30]);
+            dictation.work().unwrap();
+            dictation.add(&[2.0; 5 * FRAME], &[true; 5]);
+            (1..40)
+                .find(|_| {
+                    dictation.add(&[0.0; FRAME], &[false]);
+                    dictation.work().unwrap();
+                    dictation.heard_all()
+                })
+                .unwrap()
+        };
+        assert_eq!((heard_after(false), heard_after(true)), (BREATH, SOON));
+
+        // After a pass of a second it rests for one.
+        let passes = |took: f64| {
+            let mut dictation = Dictation::new(Numbers { passes: Vec::new(), live: true });
+            dictation.answers = true;
+            for n in 0..300 {
+                dictation.took = took;
+                dictation.add(&[(n / 10 + 1) as f32; FRAME], &[true]);
+                dictation.work().unwrap();
+            }
+            dictation.listener.passes.len()
+        };
+        assert!(passes(1.0) <= 6 && passes(0.0) > 15, "{} and {}", passes(1.0), passes(0.0));
     }
 
     #[test]
