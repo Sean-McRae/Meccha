@@ -174,6 +174,8 @@ Auxiliary paths such as `--add-dir`, `--plugin-dir`, and `--mcp-config` resolve 
 
 Cannot combine `--resume` with `--continue`. `--session-id` with `--resume` requires `--fork-session`. Empty sessions are hidden from listings and from `--continue`/latest lookups.
 
+A session may be open in several windows and terminals; one works in it at a time. A message sent while another works in it ends at once with the `subtype` `in_use`, and nothing is written. Each turn begins with what the others added. `sessions list --json` has `"working": true` on a session that another process works in now.
+
 ## Subcommands
 
 ```text

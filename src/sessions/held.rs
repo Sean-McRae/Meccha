@@ -56,6 +56,18 @@ fn taken(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::WouldBlock || (cfg!(windows) && err.raw_os_error() == Some(LOCK_VIOLATION))
 }
 
+/// The lock, also when a list of the sessions holds it for the moment in
+/// which it looks (`elsewhere`): only one that stays taken is at work.
+fn lock_soon(file: &File) -> std::io::Result<()> {
+    for _ in 0..20 {
+        match meccha_sys::fs::try_lock(file) {
+            Err(err) if taken(&err) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            done => return done,
+        }
+    }
+    meccha_sys::fs::try_lock(file)
+}
+
 /// Does another process work in this session now?
 pub(crate) fn elsewhere(log: &Path) -> bool {
     let mark = mark(log);
@@ -84,7 +96,7 @@ impl Working {
             return Some(Self { log, file: None, inner: true });
         }
         let file = File::options().create(true).truncate(false).write(true).open(mark(&log)).ok();
-        let file = match file.map(|file| (meccha_sys::fs::try_lock(&file), file)) {
+        let file = match file.map(|file| (lock_soon(&file), file)) {
             Some((Err(err), _)) if taken(&err) => return None,
             Some((Ok(()), file)) => Some(file),
             _ => None,
@@ -137,6 +149,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(!went_on(&dir.path().join("unknown.jsonl")));
         assert!(!elsewhere(&dir.path().join("unknown.jsonl")));
+    }
+
+    #[test]
+    fn a_look_at_the_list_does_not_refuse_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("s.jsonl");
+        let look = File::options().create(true).truncate(false).write(true).open(mark(&log)).unwrap();
+        meccha_sys::fs::try_lock(&look).unwrap();
+        let looks = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            drop(look);
+        });
+        assert!(Working::begin(&log).is_some());
+        looks.join().unwrap();
     }
 
     #[test]
