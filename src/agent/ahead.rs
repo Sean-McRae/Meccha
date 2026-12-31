@@ -288,6 +288,7 @@ impl Agent {
             output_schema: None,
             agent_label: self.agent_label.clone(),
             slot: self.slot.clone(),
+            their_words: false,
             sent_init: true,
             event_tx,
             prompt_states: Vec::new(),
