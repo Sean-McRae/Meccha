@@ -304,7 +304,7 @@ fn in_use(chat: &Path) -> Option<HashSet<String>> {
         let mut file = std::fs::File::open(path).ok()?;
         let mut piece: Vec<u8> = Vec::new();
         loop {
-            let more = file.by_ref().take(1 << 20).read_to_end(&mut piece).ok()?;
+            let more = std::io::Read::by_ref(&mut file).take(1 << 20).read_to_end(&mut piece).ok()?;
             for dot in NAME..piece.len() {
                 if piece[dot] == b'.' && piece[dot - NAME..dot].iter().all(u8::is_ascii_hexdigit) {
                     let kind = piece[dot + 1..].iter().take(KIND).take_while(|c| c.is_ascii_alphanumeric()).count();
