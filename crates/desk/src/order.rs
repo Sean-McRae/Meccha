@@ -417,6 +417,10 @@ const SETTLED: f64 = 0.3;
 const DRAWN: f64 = 0.05;
 /// As far as a thing may go from the picture to the click.
 const AROUND: i32 = 48;
+/// All that moved standing still for so long is no pause between two pictures.
+const RESTS: f64 = 0.7;
+/// So many new pictures in a row are something that goes on.
+const GOES_ON: u32 = 5;
 
 /// Since when a thing is as it is: it has just come, it became all at once as
 /// it never was before, or neither.
@@ -449,6 +453,28 @@ struct World {
     sounds: Option<Vec<Sound>>,
     /// Its lines ask for sounds.
     hears: bool,
+    goes: Goes,
+}
+
+/// Whether anything goes on in the order's place, since [`Order::anew`].
+#[derive(Default)]
+struct Goes {
+    /// How many pictures were new, and when the first and the last of them came.
+    new: u32,
+    first: f64,
+    last: f64,
+    /// Since when all of its kinds that had moved stand where they are.
+    stand: Option<f64>,
+}
+
+/// Whether two pictures are the same in this place.
+fn same_in(a: &Picture, b: &Picture, r: Rect) -> bool {
+    let r = r.meet(&whole(a));
+    let row = |p: &Picture, y: i32| {
+        let from = (y as usize * p.w as usize + r.x as usize) * 3;
+        from..from + r.w as usize * 3
+    };
+    (a.w, a.h) == (b.w, b.h) && (r.empty() || (r.y..r.y + r.h).all(|y| a.rgb[row(a, y)] == b.rgb[row(b, y)]))
 }
 
 /// An order the hands can follow.
@@ -608,7 +634,10 @@ const PRELUDE: &str = r#"
     return target;
   };
   G.__kept = () => JSON.stringify(G.state);
-  G.__make = (names, code) => { const f = new Function("t", ...names, code); G.__step = (t, things) => { if (before !== null) every = every * 0.8 + Math.min(0.1, Math.max(0.005, t - before)) * 0.2; before = t; f(t, ...JSON.parse(things)); }; };
+  // Whether to act now so as to act `lead` seconds before it is there: at the
+  // next picture, however long that takes here, it would be too late.
+  G.due = (it, lead) => !!it && it.in !== undefined && it.in - every < (lead === undefined ? 0.15 : lead);
+  G.__make = (names, code) => { const f = new Function("t", ...names, code); G.__step = (t, things, fresh) => { if (fresh) { if (before !== null) every = every * 0.8 + Math.min(0.25, Math.max(0.005, t - before)) * 0.2; before = t; } f(t, ...JSON.parse(things)); }; };
   G.__set = (o) => { Object.assign(G.state, JSON.parse(o)); };
 })();
 "#;
@@ -629,7 +658,7 @@ pub fn place(v: &Value) -> Option<Rect> {
 
 /// A name the lines can use, and no word they already have.
 fn is_name(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !s.starts_with(|c: char| c.is_ascii_digit()) && !["t", "state", "find", "color", "hold", "press", "click", "move", "stop", "done", "log", "tell", "follow", "away", "within", "ahead", "gather", "first", "heard"].contains(&s)
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !s.starts_with(|c: char| c.is_ascii_digit()) && !["t", "state", "find", "color", "hold", "press", "click", "move", "stop", "done", "log", "tell", "follow", "away", "within", "ahead", "gather", "first", "due", "heard"].contains(&s)
 }
 
 fn look(v: &Value, base: &Picture, near: u8) -> Result<Look> {
@@ -958,6 +987,7 @@ impl Order {
             end: None,
             sounds: None,
             hears: false,
+            goes: Goes::default(),
         }));
         let bad = |e: rquickjs::Error| format!("could not start the order: {e}");
         let runtime = Runtime::new().map_err(bad)?;
@@ -1043,10 +1073,19 @@ impl Order {
     pub fn step(&self, picture: Picture, t: f64) -> Came {
         let mut came = Came::default();
         let began = Instant::now();
-        let things = {
+        let (things, new) = {
             let mut w = self.world.borrow_mut();
             w.t = t;
             w.was = std::mem::replace(&mut w.now, picture);
+            let new = !same_in(&w.now, &w.was, w.region);
+            if new {
+                // What changed once, long before, was not the beginning of it.
+                if w.goes.new == 0 || t - w.goes.last >= RESTS {
+                    (w.goes.new, w.goes.first) = (0, t);
+                }
+                w.goes.new += 1;
+                w.goes.last = t;
+            }
             w.given.clear();
             if w.clicks {
                 if w.before.back().is_none_or(|b| t - b.0 >= 0.04) {
@@ -1058,6 +1097,8 @@ impl Order {
                 }
             }
             w.see();
+            let there: Vec<bool> = w.named.iter().flat_map(|n| n.all.iter()).filter(|i| i.moved && i.seen == t).map(|i| speed_of(&i.track)).map(|(x, y)| x.hypot(y) < 15.0).collect();
+            w.goes.stand = (!there.is_empty() && there.iter().all(|s| *s)).then(|| w.goes.stand.unwrap_or(t));
             let gone = w.named.iter().find(|n| n.must && !n.many && n.at.is_none() && n.seen.is_some_and(|s| t - s > GONE)).map(|n| format!("{} is not to be seen since {:.1} s", n.name, n.seen.unwrap_or(0.0)));
             if let Some(gone) = gone {
                 came.end = Some((false, gone));
@@ -1076,14 +1117,14 @@ impl Order {
                 v["age"] = json!(i.track.front().zip(i.track.back()).map_or(0.0, |(a, b)| b.0 - a.0));
                 v
             };
-            Value::Array(w.named.iter().map(|n| if n.many { n.all.iter().filter(|i| i.seen == t).map(|i| each(n, i)).collect() } else { one(n) }).collect()).to_string()
+            (Value::Array(w.named.iter().map(|n| if n.many { n.all.iter().filter(|i| i.seen == t).map(|i| each(n, i)).collect() } else { one(n) }).collect()).to_string(), new)
         };
         came.saw = began.elapsed().as_secs_f64() * 1_000.0;
         let began = Instant::now();
         self.until.set(began + LONGEST);
         let ran = self.context.with(|ctx| -> Result<()> {
             let step: Function = ctx.globals().get("__step").map_err(|e| e.to_string())?;
-            step.call::<_, ()>((t, things)).catch(&ctx).map_err(|e| e.to_string())
+            step.call::<_, ()>((t, things, new)).catch(&ctx).map_err(|e| e.to_string())
         });
         came.thought = began.elapsed().as_secs_f64() * 1_000.0;
         let mut w = self.world.borrow_mut();
@@ -1166,6 +1207,19 @@ impl Order {
         Err("what lies there came up only now, and it is nothing the order names. Name what to click, or click where the picture stays the same".into())
     }
 
+    /// Something went on in its place and stands still now: when it began, and
+    /// since when it stands.
+    pub fn rests(&self) -> Option<(f64, f64)> {
+        let w = self.world.borrow();
+        let since = w.goes.stand.map_or(w.goes.last, |s| s.min(w.goes.last));
+        (w.goes.new >= GOES_ON && !w.hears && w.t - since >= RESTS).then_some((w.goes.first, since))
+    }
+
+    /// From now on it is looked at anew whether something goes on.
+    pub fn anew(&self) {
+        self.world.borrow_mut().goes = Goes::default();
+    }
+
     /// The model hears of this at once.
     pub fn says(&self, line: String) {
         let mut w = self.world.borrow_mut();
@@ -1241,6 +1295,11 @@ impl Order {
     /// What it was to tell the model at once.
     pub fn news(&self) -> Vec<(f64, String)> {
         std::mem::take(&mut self.world.borrow_mut().news)
+    }
+
+    /// The last of it, which stays until [`Order::news`] takes it.
+    pub fn newest(&self) -> Option<String> {
+        self.world.borrow().news.last().map(|n| n.1.clone())
     }
 
     pub fn has_news(&self) -> bool {
@@ -1569,6 +1628,47 @@ mod tests {
         // Its lower edge is at 200, the basket's upper one at 280: 0.40 s from
         // the picture, 0.35 from when a key takes effect.
         assert!(o.log().pop().unwrap().ends_with("185 0.35 0.44"));
+    }
+
+    /// The same words act in time at sixty pictures a second and at seven.
+    #[test]
+    fn what_comes_is_due_by_the_pace_of_the_pictures() {
+        for every in [0.016, 0.05, 0.14] {
+            let o = catches("const n = first(stone, basket); if (due(n) && !state.did) { state.did = 1; hold('left') }");
+            let there = 1.25;
+            let acted = (0..200).map(|i| i as f64 * every).take_while(|t| *t < there).find(|t| !o.step(falls(&[], &[(180, 20 + (200.0 * t) as i32)], 170), *t).wants.is_empty());
+            let left = there - acted.unwrap_or_else(|| panic!("never at {every}"));
+            println!("a picture every {every} s: {left:.2} s before it is there");
+            assert!((0.12..0.45).contains(&left), "{left} at {every}");
+        }
+    }
+
+    /// Something went on and stands still: not before it began, not between two
+    /// pictures, and also where a word blinks beside it.
+    #[test]
+    fn what_went_on_and_stands_still_is_known() {
+        let o = catches("log");
+        let stone = |i: i32| falls(&[], &[(180, 20 + 10 * i)], 170);
+        for i in 0..20 {
+            o.step(stone(0), i as f64 * 0.05);
+        }
+        assert_eq!(o.rests(), None, "nothing went on yet");
+        for i in 0..10 {
+            o.step(stone(i), 1.0 + i as f64 * 0.05);
+            assert_eq!(o.rests(), None);
+        }
+        let mut told = None;
+        for i in 0..30 {
+            let t = 1.5 + i as f64 * 0.05;
+            let mut p = stone(9);
+            paint(&mut p, Rect::new(10, 10, 20, 8), if i % 4 < 2 { [0, 0, 250] } else { [0, 0, 0] });
+            o.step(p, t);
+            told = told.or(o.rests().map(|r| (t, r)));
+        }
+        let (at, (first, since)) = told.expect("it stands still");
+        assert!((2.1..2.6).contains(&at) && (1.0..1.1).contains(&first) && (1.4..1.75).contains(&since), "{at} {first} {since}");
+        o.anew();
+        assert_eq!(o.rests(), None);
     }
 
     /// A line of text that grows with its number moves nothing.

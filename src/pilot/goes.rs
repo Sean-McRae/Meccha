@@ -108,7 +108,7 @@ fn first_order(m: &Moves, (w, h): (i32, i32), keys: &[&str], start: Option<&str>
             return None;
         }
         json!({"action": "play", "order": format!("press {key} once for each that comes, just before it is here"), "see": {"it*": color}, "region": [to.x, to.y, to.w, to.h], "keys": key,
-            "code": format!("const me = {{x:{}, y:{}, w:{}, h:{}}}; const n = first({comes}, me); if (n && n.in < 0.2 && state.did !== n.id) {{ state.did = n.id; press(\"{key}\") }}", me.center().0, me.center().1, me.w, me.h)})
+            "code": format!("const me = {{x:{}, y:{}, w:{}, h:{}}}; const n = first({comes}, me); if (due(n) && state.did !== n.id) {{ state.did = n.id; press(\"{key}\") }}", me.center().0, me.center().1, me.w, me.h)})
     } else {
         json!({"action": "play", "order": "be where the next one comes", "see": {"me?": [me.x, me.y, me.w, me.h], "it*": color}, "keys": "left right",
             "code": format!("follow(me, first({comes}, me), \"left\", \"right\")")})
