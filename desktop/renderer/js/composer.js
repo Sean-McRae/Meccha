@@ -16,8 +16,8 @@ import { draftKey, homeKey, moveDraft, readDraft, writeDraft } from './composer/
 import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
 import { createAsks } from './composer/ask-view.js';
-import { createControlLine, createElsewhereLine, createListenLine } from './composer/control-line.js';
-import { controlOf } from './activity.js';
+import { createControlLine, createElsewhereLine, createListenLine, createWatchLine } from './composer/control-line.js';
+import { controlOf, isAlong } from './activity.js';
 import { countUse, knownCommands, loadCommands } from './composer/commands.js';
 import { installHelp } from './composer/help.js';
 import { lineKind, lineWords, placeOf } from './composer/lines.js';
@@ -36,6 +36,7 @@ import { looking } from './look.js';
 import { openEarlier } from './composer/earlier.js';
 import { createListening, createMic, createVoiceCard } from './composer/voice-view.js';
 import { talkButton, talkSign } from './talk-view.js';
+import { createCameraLine } from './camera.js';
 
 let key = ''; // the draft on screen
 let input = null;
@@ -141,6 +142,9 @@ const runningHere = () => engine.isRunning((currentChat() || {}).id);
 /** A reply is being written; not only a command that runs. */
 const replying = () => runningHere() && ((currentChat() || {}).messages || []).some((m) => m.role === 'assistant' && !m.done);
 const stop = () => engine.stop();
+/** What Esc ends: the reply, and what is heard or watched along, also when no reply runs. */
+const stopsHere = () => runningHere() || isAlong(currentChat());
+const stopAll = () => engine.stopListening(currentChat().id);
 
 let runHere = false; // the person said: here, although it wants a terminal
 let asWritten = false; // the person said: this is a message, whatever its first sign
@@ -341,7 +345,7 @@ export function installComposer() {
   const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), here, h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
   const box = h('div.composer-box', line, editor.el, files.el, input, tools, listening.el);
   const hint = h('div.composer-hint', { role: 'status' });
-  $('composer').append(h('div.composer-above', talkSign(), card.el, elsewhere.el, control.el, listen.el, asks.el, queue.el), box, hint);
+  $('composer').append(h('div.composer-above', talkSign(), createCameraLine().el, card.el, elsewhere.el, control.el, listen.el, createWatchLine().el, asks.el, queue.el), box, hint);
 
   installHelp((text) => fillComposer(text));
 
@@ -426,9 +430,9 @@ export function installComposer() {
       nextMode();
       return;
     }
-    if (ev.key === 'Escape' && runningHere()) {
+    if (ev.key === 'Escape' && stopsHere()) {
       ev.preventDefault();
-      stop();
+      stopAll();
       return;
     }
     const mod = IS_MAC ? ev.metaKey : ev.ctrlKey;
@@ -458,11 +462,11 @@ export function installComposer() {
   );
   document.addEventListener('keydown', (ev) => {
     if (ev.defaultPrevented || ev.isComposing || menuIsOpen() || dialogIsOpen()) return;
-    // While it works on this computer, Esc anywhere in this window ends it.
+    // While it works on this computer, hears it or watches along, Esc anywhere in this window ends it.
     // Only what lies open above the page, or a field that is typed in, closes first.
-    if (ev.key === 'Escape' && controlOf(currentChat()) && !document.documentElement.hasAttribute('data-sidebar-over') && !(ev.target instanceof Element && ev.target.closest('input, textarea'))) {
+    if (ev.key === 'Escape' && (controlOf(currentChat()) || isAlong(currentChat())) && !document.documentElement.hasAttribute('data-sidebar-over') && !(ev.target instanceof Element && ev.target.closest('input, textarea'))) {
       ev.preventDefault();
-      stop();
+      stopAll();
       return;
     }
     const free = document.activeElement === document.body;

@@ -14,7 +14,7 @@ globalThis.window = {
   addEventListener() {},
   meccha: {
     initial: { platform: 'linux', prefs: {} },
-    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveTalk', 'liveUnqueue', 'liveClose'].map((name) => [name, async (p) => { calls.push([name, p]); return { ok: true, run: 1, full: true, ...answer }; }])),
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveInterrupt', 'liveTalk', 'liveCamera', 'liveUnqueue', 'liveClose'].map((name) => [name, async (p) => { calls.push([name, p]); return { ok: true, run: 1, full: true, ...answer }; }])),
     onLiveEvent: hear('event'),
     onLiveStderr: hear('stderr'),
     onLiveClosed: hear('closed'),
@@ -88,6 +88,50 @@ test('its states, words and questions are known, another talk is not listened to
   assert.strictEqual(talk.on, true);
   say({ type: 'ended' });
   assert.deepStrictEqual([talk.on, talk.question], [false, null]);
+});
+
+test('the camera opens at a click only, and an open one is known in every chat', async () => {
+  const { chat, say, store } = await talking();
+  const { cameraChat } = await import('../renderer/js/camera.js');
+  const { setCamera } = await import('../renderer/js/chat/engine.js');
+  const clicks = () => calls.filter(([n]) => n === 'liveCamera').map(([, p]) => [p.chat, p.on]);
+  assert.strictEqual(chat.live.camera, null, 'a program without one shows no button');
+  tells(chat, { type: 'state', camera: { on: false, allowed: false, asked: false } });
+  assert.strictEqual(cameraChat(), null);
+  say({ type: 'said', message: 'said-1', text: 'Open the camera and look' });
+  tells(chat, { type: 'state', camera: { on: false, allowed: false, asked: true } });
+  assert.strictEqual(cameraChat(), chat, 'it waits for the click');
+  assert.deepStrictEqual(clicks(), [], 'what was said opened nothing');
+  await setCamera(chat.id, true);
+  assert.deepStrictEqual(clicks(), [[chat.id, true]]);
+  tells(chat, { type: 'state', camera: { on: true, allowed: true, asked: false }, watching: [{ name: 'the camera', camera: true, to: 'api.example.com' }] });
+  const { watchingOf } = await import('../renderer/js/activity.js');
+  tells(chat, { type: 'state', watching: [{ name: 'the camera', camera: true, to: 'api.example.com' }, { name: 'a film', unseen: 'its window is minimized', tokens_a_minute: 9000 }] });
+  assert.deepStrictEqual(watchingOf(chat, true), { names: ['the camera'], what: 'Small pictures go to api.example.com' });
+  assert.deepStrictEqual(watchingOf(chat), { names: ['a film'], what: 'Its window is minimized · about 9,000 tokens a minute' });
+  store.createChat();
+  assert.strictEqual(cameraChat(), chat, 'also while another chat is on the screen');
+  listeners.closed({ chat: chat.id, run: 1, why: 'crash', code: 1, signal: null, error: null });
+  assert.strictEqual(cameraChat(), null, 'it went with its program');
+});
+
+test('what is watched along ends at a stop also when no reply runs', async () => {
+  const { chat, engine } = await talking();
+  const { isAlong } = await import('../renderer/js/activity.js');
+  const stops = () => calls.filter(([n]) => n === 'liveInterrupt').map(([, p]) => p.chat);
+  assert.strictEqual(isAlong(chat), false);
+  for (const now of [{ watching: [{ name: 'a film' }] }, { watching: [{ name: 'the camera', camera: true }] }, { listening: ['this computer'], watching: [] }]) {
+    tells(chat, { type: 'state', ...now });
+    assert.strictEqual(isAlong(chat), true, JSON.stringify(now));
+  }
+  assert.strictEqual(engine.isRunning(chat.id), false);
+  engine.stop(chat.id);
+  assert.deepStrictEqual(stops(), [], 'only a reply is meant by that');
+  engine.stopListening(chat.id);
+  assert.deepStrictEqual(stops(), [chat.id]);
+  tells(chat, { type: 'state', listening: [], watching: [] });
+  assert.strictEqual(isAlong(chat), false);
+  assert.strictEqual(isAlong(null), false);
 });
 
 test('while it speaks or the computer plays, the view says that nothing is heard', async () => {

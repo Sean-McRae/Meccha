@@ -67,7 +67,7 @@ fn model_for_each(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> St
                 let (kind, body) = if asked.starts_with("GET ") {
                     ("application/json", json!({"data": [{"id": "test"}, {"id": "other"}]}).to_string())
                 } else {
-                    let beside = if asked.contains(HASTY) { CLEAR } else { "{}" };
+                    let beside = if asked.contains(HASTY) { CLEAR } else if asked.contains("Do they want their camera to be opened now?") { "yes" } else { "{}" };
                     // Read ahead while nobody has asked anything yet.
                     let work = asked.contains("\"tools\":[{") && !asked.contains("(The person is still typing.)");
                     ("text/event-stream", if work { answer(&asked) } else { text(beside) })
@@ -1015,6 +1015,156 @@ fn files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         }
     }
     found
+}
+
+/// The files under `dir` with one of these pictures in them, as it is or as
+/// base64 text. Any other JPEG counts too: it may be a smaller one of them.
+#[cfg(debug_assertions)]
+fn with_pictures(dir: &std::path::Path, sent: &[String]) -> Vec<String> {
+    use base64::Engine as _;
+    let mut marks: Vec<Vec<u8>> = vec![b"/9j/4AAQ".to_vec(), b"\xff\xd8\xff\xe0\x00\x10JFIF".to_vec()];
+    for picture in sent {
+        // From the middle, at a place where three bytes begin.
+        let at = picture.len() / 8 * 4;
+        let part = &picture[at..at + 64];
+        marks.push(part.as_bytes().to_vec());
+        marks.push(base64::engine::general_purpose::STANDARD.decode(part).unwrap());
+    }
+    let has = |bytes: &[u8]| marks.iter().any(|mark| bytes.windows(mark.len()).any(|w| w == mark));
+    files(dir).into_iter().filter(|(_, bytes)| has(bytes)).map(|(path, _)| path).collect()
+}
+
+/// What the camera shows goes to the model, and into no file: after a turn,
+/// a stop in the middle, a sum-up, an export, a kill and the end.
+#[test]
+#[cfg(debug_assertions)]
+fn a_camera_picture_is_sent_and_never_written() {
+    let sent: Asked = Asked::default();
+    let seen = sent.clone();
+    let requests: Asked = Asked::default();
+    let all = requests.clone();
+    let url = model_for_each(move |request| {
+        all.lock().unwrap().push(request.to_string());
+        seen.lock().unwrap().extend(request.split("\"data\":\"").skip(1).map(|rest| rest.split('"').next().unwrap().to_string()).filter(|data| data.starts_with("/9j/")));
+        let look = json!({"live": "camera"});
+        let opens = json!({"live": "camera", "for": [{"name": "wave", "when": "a person waves", "say": "hello"}]});
+        let wants = [("heron opens the camera", vec![("Watch", opens)]), ("heron looks again", vec![("Watch", look.clone())]), ("heron works on", vec![("Watch", look), ("Bash", json!({"command": LONG}))]), ("heron rests", vec![])];
+        let latest = wants.iter().filter_map(|(words, calls)| Some((request.rfind(words)?, calls))).max_by_key(|(at, _)| *at);
+        match latest {
+            Some((at, calls)) if !calls.is_empty() && !request[at..].contains("\"tool_result\"") => tools(calls),
+            _ => text("The heron has seen it."),
+        }
+    });
+    let folders = folders(&url);
+    let config = folders.config.path().join("config.json");
+    let mut chosen: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    chosen["camera"] = json!(true);
+    std::fs::write(&config, chosen.to_string()).unwrap();
+    let film = tempfile::tempdir().unwrap();
+    let film = film.path().join("room.png");
+    // Every place looks different, so that a part of it is known again.
+    image::RgbImage::from_fn(640, 480, |x, y| image::Rgb([(x * y / 97) as u8, (x * 3 + y * y / 31) as u8, (y * 5 + x * x / 53) as u8])).save(&film).unwrap();
+    let passing = folders.config.path().join("passing");
+    std::fs::create_dir(&passing).unwrap();
+    let env = [("MECCHA_CAMERA_FILM", film.to_str().unwrap()), ("TMPDIR", passing.to_str().unwrap()), ("TEMP", passing.to_str().unwrap()), ("TMP", passing.to_str().unwrap())];
+    let none = |when: &str| {
+        let found = with_pictures(folders.config.path(), &sent.lock().unwrap());
+        assert!(found.is_empty(), "{when}, the camera's picture is in {found:?}");
+        let found = with_pictures(folders.work.path(), &sent.lock().unwrap());
+        assert!(found.is_empty(), "{when}, the camera's picture is in {found:?}");
+    };
+
+    let mut live = Live::with(&folders, FREE, &env);
+    let id = live.get("state")["session_id"].as_str().unwrap().to_string();
+    live.user("m1", "heron opens the camera");
+    assert_eq!(live.of("result")["result"], "The heron has seen it.");
+    let first = sent.lock().unwrap().len();
+    assert!(first > 0, "the model got no picture: {}", last(&requests));
+    // The search finds what it is for.
+    let picture = sent.lock().unwrap()[0].clone();
+    let planted = folders.config.path().join("planted");
+    use base64::Engine as _;
+    for bytes in [picture.as_bytes()[20..].to_vec(), base64::engine::general_purpose::STANDARD.decode(&picture).unwrap()[20..].to_vec()] {
+        std::fs::write(&planted, bytes).unwrap();
+        assert_eq!(with_pictures(folders.config.path(), &sent.lock().unwrap()).len(), 1);
+    }
+    std::fs::remove_file(&planted).unwrap();
+    none("after a turn");
+    live.user("m2", "heron looks again");
+    live.of("result");
+    assert!(sent.lock().unwrap().len() > first);
+    none("after another look");
+    // Killed: nothing is tidied up.
+    drop(live);
+    none("after it was killed");
+    // The chat's file has the line; another file of that name has only what
+    // the person said.
+    let written: Vec<String> = files(folders.config.path()).into_iter().filter(|(path, _)| path.ends_with(&format!("{id}.jsonl"))).map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned()).collect();
+    assert!(written.iter().any(|w| w.contains("a camera picture, ") && w.contains(", not kept")), "{written:?}");
+
+    // Later there is only the line.
+    let mut live = Live::with(&folders, &["--resume", &id, FREE[0]], &env);
+    let before = sent.lock().unwrap().len();
+    live.user("m3", "heron rests");
+    live.of("result");
+    assert_eq!(sent.lock().unwrap().len(), before);
+    assert!(last(&requests).contains(", not kept]"), "{}", last(&requests));
+    live.user("m4", "heron opens the camera");
+    live.of("result");
+    live.user("m5", "heron works on");
+    live.until(|e| e["type"] == "assistant" && e.to_string().contains("\"Bash\""));
+    live.send(json!({"type": "interrupt"}));
+    assert_eq!(live.of("result")["subtype"], "interrupted");
+    none("after a stop in the middle");
+    live.user("m6", "heron opens the camera");
+    live.of("result");
+    let (said, done) = live.command("c1", "/compact");
+    assert_eq!(done["ok"], true, "{said}");
+    none("after a sum-up");
+    let (said, done) = live.command("c2", "/export heron.md");
+    assert_eq!(done["ok"], true, "{said}");
+    none("after an export");
+    live.user("m7", "heron looks again");
+    live.of("result");
+    live.close();
+    none("after the end");
+}
+
+/// Watching goes on between replies, and so does the person's Esc: it ends
+/// it without a turn that runs, and at once.
+#[test]
+#[cfg(debug_assertions)]
+fn esc_ends_the_watching_when_no_reply_runs() {
+    let url = model_for_each(|request| {
+        if request.contains("robin opens the camera") && !request.contains("\"tool_result\"") {
+            tools(&[("Watch", json!({"live": "camera", "for": [{"name": "wave", "when": "a person waves", "say": "hello"}]}))])
+        } else {
+            text("The robin has seen it.")
+        }
+    });
+    let folders = folders(&url);
+    let config = folders.config.path().join("config.json");
+    let mut chosen: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    chosen["camera"] = json!(true);
+    std::fs::write(&config, chosen.to_string()).unwrap();
+    let film = tempfile::tempdir().unwrap();
+    let film = film.path().join("room.png");
+    image::RgbImage::from_pixel(640, 480, image::Rgb([90, 120, 60])).save(&film).unwrap();
+
+    let mut live = Live::with(&folders, FREE, &[("MECCHA_CAMERA_FILM", film.to_str().unwrap())]);
+    let on = |e: &Value| e["type"] == "state" && e["camera"]["on"] == true && e["watching"].as_array().is_some_and(|w| !w.is_empty());
+    live.user("m1", "robin opens the camera");
+    live.of("result");
+    if !live.said.iter().any(on) {
+        live.until(on);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let pressed = Instant::now();
+    live.send(json!({"type": "interrupt"}));
+    live.until(|e| e["type"] == "state" && e["camera"]["on"] == false && e["watching"] == json!([]));
+    println!("Esc ended the watching after {:?}", pressed.elapsed());
+    assert!(pressed.elapsed() < Duration::from_secs(2));
+    live.close();
 }
 
 #[test]

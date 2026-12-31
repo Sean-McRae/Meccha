@@ -134,6 +134,12 @@ export function installTalkEvents() {
     talk.question = null;
     changed();
   });
+  // They clicked: "Click the camera" is done, however long the program takes to open it.
+  on('camera-click', (chatId) => {
+    if (!talk.on || chatId !== talk.chatId) return;
+    talk.own = '';
+    changed();
+  });
   // Its process is gone, or the chat.
   on('live', (chatId) => {
     if (talk.on && chatId === talk.chatId && ((state.chats[chatId] || {}).live || { status: 'closed' }).status === 'closed') over();

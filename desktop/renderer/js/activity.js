@@ -624,6 +624,26 @@ export function listeningOf(chat) {
   return names.length ? { names, what: what || '' } : null;
 }
 
+/**
+ * What Meccha watches along just now: { names, what }, else null. The camera
+ * has a sign of its own (camera.js), so it is asked for by itself.
+ */
+export function watchingOf(chat, camera = false) {
+  const all = ((chat && chat.live && chat.live.watching) || []).filter((w) => !!w.camera === camera);
+  if (!all.length) return null;
+  const once = (list) => [...new Set(list.map(oneLine).filter(Boolean))];
+  const cost = all.reduce((sum, w) => sum + (Number(w.tokens_a_minute) || 0), 0);
+  const to = once(all.map((w) => w.to));
+  const unseen = all.filter((w) => w.unseen).map((w) => (all.length > 1 ? `${w.name}: ${w.unseen}` : w.unseen));
+  return {
+    names: once(all.map((w) => w.name)),
+    what: [...once(unseen), to.length && `Small pictures go to ${to.join(', ')}`, cost && `about ${cost.toLocaleString('en-US')} tokens a minute`].filter(Boolean).join(' · ').replace(/^./, (c) => c.toUpperCase()),
+  };
+}
+
+/** Meccha hears or sees something along: this goes on between replies too. */
+export const isAlong = (chat) => !!(listeningOf(chat) || watchingOf(chat) || watchingOf(chat, true));
+
 /** { share: 0..1, used, window } or null. */
 export function contextOf(live) {
   const c = live && live.context;

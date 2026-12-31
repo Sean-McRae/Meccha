@@ -253,6 +253,9 @@ export function stop(chatId = (currentChat() || {}).id) {
 /** Hear no more of what the computer plays. It goes on between replies, and ends with the one that runs. */
 export const stopListening = (chatId) => (isRunning(chatId) ? stop(chatId) : call('liveInterrupt', { chat: chatId }));
 
+/** The person's own click, and nothing else: it opens their camera, or closes it. */
+export const setCamera = (chatId, on) => call('liveCamera', { chat: chatId, on: !!on });
+
 export const stopTask = (chatId, taskId) => call('liveStopTask', { chat: chatId, id: taskId });
 
 /** What a session can tell: 'commands' (also without a chat, for a folder), 'state', 'models', 'agent', 'output' of a background command. */
@@ -815,6 +818,8 @@ function takeState(chat, event) {
   const waits = needs !== live.needs;
   if (has('brain')) live.brain = event.brain || null;
   if (has('listening')) live.listening = (Array.isArray(event.listening) ? event.listening : []).filter((name) => typeof name === 'string' && name);
+  if (has('watching')) live.watching = (Array.isArray(event.watching) ? event.watching : []).filter((w) => w && typeof w === 'object');
+  if (has('camera')) live.camera = event.camera ? { on: event.camera.on === true, asked: event.camera.asked === true } : null;
   live.needs = needs;
   if (Array.isArray(event.tasks)) {
     live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));
@@ -1101,7 +1106,7 @@ function letGo(chat, { lost = () => true, text = '' } = {}) {
   }
   for (const entry of openCommands(chat)) if (lost(entry.id)) endCommand(chat, entry, { ok: false, markdown: text });
   keepEnds(chat, true);
-  chat.live = { ...chat.live, status: 'closed', needs: 0, tasks: [], agents: chat.live.agents.map((a) => ({ ...a, running: false, doing: '' })) };
+  chat.live = { ...chat.live, status: 'closed', needs: 0, tasks: [], listening: [], watching: [], camera: null, agents: chat.live.agents.map((a) => ({ ...a, running: false, doing: '' })) };
   if (chat.asks.length) {
     chat.asks = [];
     emit('ask', chat.id);

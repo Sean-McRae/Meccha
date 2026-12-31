@@ -130,6 +130,11 @@ pub fn now_here(session: &str) -> Vec<String> {
     names
 }
 
+/// The last words `session` hears of what is played, if it listens.
+pub(super) fn latest(session: &str) -> Option<String> {
+    on(session, None).filter(|(_, listening, _)| listening.is_on()).and_then(|(_, listening, _)| listening.latest())
+}
+
 /// Those of [`now_here`] of whom nothing is heard yet, because the system has
 /// not opened the sound: macOS may wait for the person's answer.
 pub fn waits_here(session: &str) -> Vec<String> {
@@ -866,7 +871,7 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
     }
 }
 
-fn scratch(ctx: &ToolContext) -> PathBuf {
+pub(super) fn scratch(ctx: &ToolContext) -> PathBuf {
     crate::permissions::scratch_dir().unwrap_or(&ctx.session_dir).join("sound")
 }
 

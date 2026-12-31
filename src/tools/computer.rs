@@ -170,7 +170,7 @@ fn is_wsl() -> bool {
     cfg!(target_os = "linux") && std::fs::read_to_string("/proc/sys/kernel/osrelease").map(|r| r.to_ascii_lowercase().contains("microsoft")).unwrap_or(false)
 }
 
-fn pick(input: &Value) -> Result<Backend, String> {
+pub(super) fn pick(input: &Value) -> Result<Backend, String> {
     let display = || input.get("display").and_then(Value::as_str).map(str::to_string).or_else(|| std::env::var("DISPLAY").ok()).unwrap_or_default();
     match input.get("backend").and_then(Value::as_str).unwrap_or("auto") {
         "x11" => Ok(Backend::X11(display())),
@@ -970,6 +970,7 @@ pub fn forget(session_id: &str) {
 
 /// Meccha ends: every key and button is let go.
 pub fn release_all() {
+    super::watch::close_all();
     super::listen::close_all();
     worker::close();
 }

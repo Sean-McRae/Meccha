@@ -2,6 +2,15 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Watching along
+- **Meccha watches with you, as it happens**: your camera, a window, the screen, a film or a stream. "Open my webcam and greet me when I wave", "tell me when he scores", or "watch this with me and say what you think of it". It answers what you wait for in about a second and a half, keeps quiet while nothing happens, and goes on with other work beside it. Say something else to look for and it does, without opening anything anew.
+- **The camera is new, and off until you switch it on**: in the app under Settings, Way of working, in the terminal with `/config`. In two runs of a drawn film with a model at home, 7 of 8 moments were told in time, one return was missed for a while, and one hand at the head was greeted as a wave.
+- **Your camera opens only on your own word or click**, never because a page or a film says so, and not in full autonomy by its own idea. You see that it is on for as long as it is, and "stop watching", Stop or Esc ends it at once. No picture of it is kept anywhere, not in the chat's file either; say "keep this picture" and that one is saved where you want it. When your model is not on your own network, Meccha names the server the small pictures go to.
+- In voice mode what it sees and says is spoken, when nobody else has the word. While a film can be heard it does not hear you, and says so: Stop, Esc or a written "stop watching" ends it. A voice alone does not open the camera, for it may come from a loudspeaker: one click does, or in the terminal one written word.
+- The camera needs nothing installed. Films and streams need ffmpeg; a film that is open in a window can be watched without it.
+
 ## v0.25.0 (2026-12-31)
 
 ### Agent

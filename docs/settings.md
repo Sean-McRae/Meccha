@@ -66,6 +66,7 @@ More keys, all optional:
 | --- | --- |
 | `fallback_model` | The model to switch to once if the first one fails during a turn |
 | `polish` | [Prompt polish](terminal.md#prompt-polish): a mode, or an object with `mode`, `model` and `timeoutSecs` |
+| `camera` | `true` lets Meccha open your camera when you ask for it (new, off until you choose it) |
 | `lookFirst` | `false` turns off [looking before the work starts](tools.md#looking-first-comparing-and-keeping-what-worked) |
 | `standingRules` | `false` stops Meccha from picking out what you want kept to for as long as the work goes on (`/rules` lists it) |
 | `research` | Which search services are asked (`backends`) and keys for them |

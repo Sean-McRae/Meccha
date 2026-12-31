@@ -23,6 +23,7 @@ const set = (name, label, section, value, about, options, extra = {}) => ({ name
 const settings = [
   { name: 'model', label: 'Model', section: 'Model', value: 'sonata-large', about: '', actions: [act('More', '/model')] },
   set('look-first', 'Look first', 'Work', 'on', 'Look at the real thing on the web before starting work that rests on it', ['on', 'off'], { from: 'default' }),
+  set('camera', 'Camera', 'Work', 'off', 'New: see you through your camera when you ask for it. Small pictures go to your model\'s server, and none is kept unless you say so', ['off', 'on'], { from: 'default' }),
   set('second-opinion', 'Second opinion', 'Work', 'on', 'Have larger changes reviewed by a separate agent', ['on', 'off'], { from: 'default' }),
   set('agents-at-once', 'Agents at once', 'Work', 'automatic', 'How many agents may work side by side', ['automatic', '1', '2', '4', '8', '16'], { from: 'default' }),
   set('questions', 'Questions', 'Work', 'wait 15 minutes', 'How long a mission\'s question waits for you before advisers decide it', ['wait 5 minutes', 'wait 15 minutes', 'wait an hour', 'do not wait', 'wait a minute']),
