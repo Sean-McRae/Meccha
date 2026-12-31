@@ -367,6 +367,7 @@ pub struct Mac {
     hidden: (Option<Instant>, Vec<Window>),
     down: Vec<(Button, u8)>,
     held: Vec<String>,
+    /// The keys among it, and those let go of last.
     mine: crate::keys::Mine,
     /// Who lets go of it if Meccha is killed, once something was held.
     keeper: Option<Option<crate::keeper::Keeper>>,
@@ -1304,7 +1305,7 @@ impl Desk for Mac {
         let [idle, pressed] = self.heard.map(|h| Some(h.map_or(86_400_000, |h| h.elapsed().as_millis() as u64)));
         let down = |key: u16| unsafe { CGEventSourceKeyState(1, key) };
         // Neither Caps Lock nor fn. What is posted is known a while later.
-        let key = (0..127u16).filter(|k| !matches!(k, 57 | 63)).any(|k| down(k) && !self.mine.holds(k, late));
+        let key = Some(self.mine.other((0..127).filter(|k| !matches!(k, 57 | 63)), late, down));
         Ok(Person { window, idle, pressed, key, stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
     }
 

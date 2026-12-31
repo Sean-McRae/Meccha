@@ -176,28 +176,35 @@ fn a_key_of_the_persons_is_told_from_mecchas() {
     let w = window(mine.as_mut(), "Desk test").id;
     mine.window(w, meccha_desk::WindowDo::Focus).unwrap();
     let mut theirs = meccha_desk::open(&backend()).unwrap();
+    let pressed = |d: &mut Box<dyn meccha_desk::Desk>| d.person().unwrap().key.expect("this system tells");
     let rest = || std::thread::sleep(Duration::from_millis(700));
     let (press, letgo) = (|k: &str| [Step::Press { key: k.into() }], |k: &str| [Step::Let { key: k.into() }]);
     rest();
-    assert!(!mine.person().unwrap().key, "nobody holds a key");
+    assert!(!pressed(&mut mine), "nobody holds a key");
     for key in ["shift", "right", "b"] {
         mine.input(&press(key)).unwrap();
-        assert!(!mine.person().unwrap().key, "{key} is Meccha's");
+        assert!(!pressed(&mut mine), "{key} is Meccha's");
         rest();
-        assert!(!mine.person().unwrap().key, "{key} still is");
-        assert!(theirs.person().unwrap().key, "for another program {key} is not its own");
+        assert!(!pressed(&mut mine), "{key} still is");
+        assert!(pressed(&mut theirs), "for another program {key} is not its own");
         theirs.input(&press("down")).unwrap();
         let began = Instant::now();
-        while !mine.person().unwrap().key {
+        while !pressed(&mut mine) {
             assert!(began.elapsed().as_secs() < 2, "a key of somebody else is not noticed beside {key}");
         }
         println!("KEY of the person beside {key}: known after {:.1} ms", began.elapsed().as_secs_f64() * 1e3);
         theirs.input(&letgo("down")).unwrap();
         rest();
-        assert!(!mine.person().unwrap().key);
+        assert!(!pressed(&mut mine));
+        // The very key that Meccha holds.
+        theirs.input(&press(key)).unwrap();
+        theirs.input(&letgo(key)).unwrap();
+        rest();
+        println!("KEY of the person, the same as Meccha's ({key}): {}", if pressed(&mut mine) { "known" } else { "not known" });
+        assert!(pressed(&mut mine) || cfg!(target_os = "linux"), "they pressed the {key} that Meccha holds");
         mine.input(&letgo(key)).unwrap();
         for _ in 0..20 {
-            assert!(!mine.person().unwrap().key, "{key} was Meccha's a moment ago");
+            assert!(!pressed(&mut mine), "{key} was Meccha's a moment ago");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

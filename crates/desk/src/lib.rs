@@ -246,9 +246,10 @@ pub struct Person {
     pub pressed: Option<u64>,
     /// [`STOP`] is held down.
     pub stop: bool,
-    /// A key is held down that [`Desk::input`] does not hold.
+    /// They press a key: one is down that [`Desk::input`] does not hold, or
+    /// one that it holds is up. None where the system does not tell.
     #[serde(default)]
-    pub key: bool,
+    pub key: Option<bool>,
 }
 
 /// Whether a window takes input that is handed to it alone.

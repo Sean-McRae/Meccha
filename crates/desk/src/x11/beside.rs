@@ -348,7 +348,7 @@ impl X11 {
         let lock = |code: u8| self.map.iter().any(|(c, s)| *c == code && matches!(s.first(), Some(0xff7f | 0xff14 | 0xffe5 | 0xffe6)));
         let key = (8..=255u8).any(|c| keys[8 + c as usize / 8] >> (c % 8) & 1 == 1 && !self.held.iter().any(|h| h.1.contains(&c)) && !lock(c));
         let still = self.heard.as_ref().and_then(Heard::idle);
-        Ok(Person { window, idle: still.map(|s| s.0), pressed: still.map(|s| s.1), stop: down(0xff1b) && either(0xffe3) && (either(0xffe9) || either(0xffe7)) && either(0xffe1), key })
+        Ok(Person { window, idle: still.map(|s| s.0), pressed: still.map(|s| s.1), stop: down(0xff1b) && either(0xffe3) && (either(0xffe9) || either(0xffe7)) && either(0xffe1), key: Some(key) })
     }
 
     fn second(&mut self) -> Result<&mut Second> {

@@ -138,8 +138,8 @@ impl Windows {
         // Not the mouse, the locks, what stands for a key on the left or the
         // right, and what an input method or a program only reports.
         let real = |vk: &u16| !matches!(vk, 0x10..=0x12 | 0x14..=0x1a | 0x1c..=0x1f | 0x90 | 0x91 | 0xe5 | 0xe7);
-        let key = (0x08..0xff).filter(real).any(|vk| down(vk as i32) && !self.mine.holds(vk, Duration::from_millis(100)));
-        Person { window: front.0 as usize as u64, idle: known.then(|| unsafe { GetTickCount() }.wrapping_sub(last.dwTime) as u64), pressed: None, stop: down(0x1b) && down(0x11) && down(0x12) && down(0x10), key }
+        let key = self.mine.borrow_mut().other((0x08..0xff).filter(real), Duration::from_millis(100), |vk| down(vk as i32));
+        Person { window: front.0 as usize as u64, idle: known.then(|| unsafe { GetTickCount() }.wrapping_sub(last.dwTime) as u64), pressed: None, stop: down(0x1b) && down(0x11) && down(0x12) && down(0x10), key: Some(key) }
     }
 
     /// The control keys go to, and what it makes of them.

@@ -71,7 +71,8 @@ pub struct Windows {
     own: Vec<u32>,
     raised: bool,
     held: Vec<Step>,
-    mine: crate::keys::Mine,
+    /// The keys among it, and those let go of last.
+    mine: std::cell::RefCell<crate::keys::Mine>,
     /// Who lets go of it if Meccha is killed, once something was held.
     keeper: Option<Option<crate::keeper::Keeper>>,
     handed: beside::Handed,
@@ -499,8 +500,30 @@ impl Windows {
         if inputs.is_empty() {
             return Ok(());
         }
+        self.note(inputs);
         let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if n as usize == inputs.len() { Ok(()) } else { Err("Windows did not let the input through: the window in front may run as administrator, or the screen is locked".into()) }
+    }
+
+    /// Which keys are Meccha's own from now on.
+    fn note(&self, inputs: &[INPUT]) {
+        let mut mine = self.mine.borrow_mut();
+        for i in inputs.iter().filter(|i| i.r#type == INPUT_KEYBOARD) {
+            // SAFETY: it is one of a keyboard.
+            let k = unsafe { i.Anonymous.ki };
+            // The left one where a code stands for either.
+            let code = match k.wVk.0 {
+                0 => continue,
+                0x10 => 0xa0,
+                0x11 => 0xa2,
+                0x12 => 0xa4,
+                code => code,
+            };
+            // AltGr brings Ctrl along, on some layouts.
+            for code in [Some(code), (code == 0xa5).then_some(0xa2)].into_iter().flatten() {
+                if k.dwFlags.contains(KEYEVENTF_KEYUP) { mine.up(code) } else { mine.down(code) }
+            }
+        }
     }
 
     fn mouse(&self, x: i32, y: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
@@ -548,21 +571,6 @@ impl Windows {
         }
         Ok(units.iter().map(|u| unicode(*u, up)).collect())
     }
-}
-
-/// The keys that go down or up with this, as the left ones where a code
-/// stands for either. AltGr brings Ctrl along.
-fn codes(keys: &[INPUT]) -> impl Iterator<Item = u16> + '_ {
-    keys.iter().flat_map(|i| {
-        // SAFETY: made by `keys`, which makes only those of a keyboard.
-        let one = match unsafe { i.Anonymous.ki.wVk.0 } {
-            0x10 => 0xa0,
-            0x11 => 0xa2,
-            0x12 => 0xa4,
-            vk => vk,
-        };
-        [Some(one), (one == 0xa5).then_some(0xa2)].into_iter().flatten()
-    })
 }
 
 fn unicode(unit: u16, up: bool) -> INPUT {
@@ -1240,14 +1248,12 @@ impl Desk for Windows {
                     let keys = self.keys(key, false)?;
                     self.held.push(s.clone());
                     self.owe();
-                    codes(&keys).for_each(|k| self.mine.down(k));
                     self.send(&keys)?;
                 }
                 Step::Let { key } => {
                     let keys = self.keys(key, true)?;
                     self.held.retain(|h| !matches!(h, Step::Press { key: k } if k == key));
                     self.send(&keys)?;
-                    codes(&keys).for_each(|k| self.mine.up(k));
                     self.owe();
                 }
                 Step::Text { text } => {
