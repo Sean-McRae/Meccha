@@ -258,6 +258,7 @@ async function model(request) {
       return await res.json();
     } catch (err) {
       if (turn && turn.stopped) return [];
+      if (attempt > 10) return [{ status: 0, body: String(err.message) }];
       say({ type: 'system', subtype: 'api_retry', attempt, max_retries: 10, error: `network error: connection refused (os error 10061) for url (${address}/v1/messages)`, session_id: session });
       for (let i = 0; i < 20 && turn && !turn.stopped; i += 1) await wait(50);
     }
@@ -295,9 +296,9 @@ async function run(message) {
   while (!outcome) {
     rounds += 1;
     const steps = await model({ ask, results });
-    const refusal = steps.find((s) => s.status);
+    const refusal = steps.find((s) => s.status !== undefined);
     if (refusal) {
-      outcome = end('error_during_execution', `[Provider error: HTTP ${refusal.status}: ${refusal.body}]`);
+      outcome = end('error_during_execution', `[Provider error: ${refusal.status ? `HTTP ${refusal.status}: ` : ''}${refusal.body}]`);
       break;
     }
     const content = [];

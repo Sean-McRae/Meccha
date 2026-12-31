@@ -5,6 +5,8 @@
 // that answers from a script (playtest-server.js), with a configuration of its
 // own, so the run needs no model, touches none of the person's chats and says
 // the same every time. `--real-model` talks to the configured model instead.
+// A program that has no `meccha live` yet is stood in for by
+// scripts/fake-live.js, which asks the same server.
 
 const { app } = require('electron');
 const path = require('node:path');
@@ -14,11 +16,13 @@ const http = require('node:http');
 
 const { playtestDir, realModel } = require('./flags.js');
 const { startModelServer } = require('./playtest-server.js');
+const chat = require('./chat.js');
 
 let work = null; // everything this run writes, removed at the end
 let model = null;
 let updates = null;
 let copied = '';
+let standIn = false; // for `meccha live`
 
 const clipboard = { writeText: (text) => { copied = text; }, readText: () => copied };
 const project = () => path.join(work, 'project');
@@ -31,10 +35,6 @@ const LONG = Array.from({ length: 400 }, (_, i) => `Line ${i + 1} of a long repl
 
 function answer({ ask, results }) {
   const said = (name) => ask.includes(`PLAY: ${name}`);
-  if (/I allow th/.test(ask)) {
-    if (!results.length) return [{ tool: 'Bash', input: { command: 'node make.js made-by-playtest' } }, { tool: 'Bash', input: { command: 'node make.js not-allowed' } }];
-    return [{ text: `ALLOWED-DONE after ${results.length} results.` }];
-  }
   if (/Read the file word\.txt/.test(ask)) return results.length ? [{ text: `It says ${/harbor-\w+/.exec(results[0])}.` }] : [{ tool: 'Read', input: { file_path: 'word.txt' } }];
   if (said('hello')) return [{ think: 'A greeting. Short is right.' }, { text: 'HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two' }];
   if (said('long prompt')) return [{ text: `LENGTH-${ask.length}-${ask.trimEnd().endsWith('END') ? 'WHOLE' : 'CUT'}` }];
@@ -45,8 +45,15 @@ function answer({ ask, results }) {
   }
   if (said('needs a yes')) {
     if (!results.length) return [{ text: 'This needs a folder.' }, { tool: 'Bash', input: { command: 'node make.js made-by-playtest', description: 'Make a folder' } }];
-    return [{ text: 'NEEDS-YES: I was not allowed to make the folder.' }];
+    return [{ text: /said no|not allowed|denied/i.test(results[0]) ? 'WAS-REFUSED' : 'WAS-ALLOWED' }];
   }
+  if (said('question')) {
+    if (results.length) return [{ text: `CHOSEN: ${/(Red|Blue|The old one)/.exec(results[0])[1]}` }];
+    return [{ tool: 'AskUserQuestion', input: { questions: [{ header: 'Boat', question: 'Which boat goes first?', multiSelect: false, options: [{ label: 'Red', description: 'The fast one' }, { label: 'Blue', description: 'The big one' }] }] } }];
+  }
+  if (said('steered')) return [{ text: 'STEERED-OK' }];
+  if (said('next one')) return [{ text: 'NEXT-OK' }];
+  if (said('crash')) return [{ text: 'CRASH-START and then' }, { crash: 9 }];
   if (said('helper')) {
     if (!results.length) return [{ tool: 'Agent', input: { description: 'Count the boats', prompt: 'PLAY: slow HELP', subagent_type: 'general-purpose' } }];
     return [{ text: `HELPER-BACK ${'and so on '.repeat(20)}`, pace: 60 }];
@@ -110,6 +117,10 @@ function configure(provider) {
 const scripted = (fields = {}) => ({ protocol: 'anthropic', base_url: model.url, model: 'play-large', small_model: 'play-small', auth: 'x-api-key', api_key: 'play-key-0001', ...fields });
 
 async function servers() {
+  if (!realModel && !(await chat.hasLive())) {
+    standIn = true;
+    chat.useStandIn({ file: process.execPath, args: [path.join(__dirname, '..', 'scripts', 'fake-live.js')], env: { ELECTRON_RUN_AS_NODE: '1' } });
+  }
   if (!realModel) {
     model = await startModelServer(answer);
     configure(scripted());
@@ -233,8 +244,7 @@ async function run(win) {
   const seconds = Math.round((Date.now() - started) / 1000);
   fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify({ checks, seconds, realModel, at: new Date().toISOString(), platform: process.platform }, null, 2));
   const failed = checks.filter((c) => !c.ok).length;
-  console.log(`${checks.length - failed} of ${checks.length} checks passed in ${seconds} s. Report and pictures: ${dir}`);
-  const chat = require('./chat.js');
+  console.log(`${checks.length - failed} of ${checks.length} checks passed in ${seconds} s${standIn ? ', with the stand-in for `meccha live`' : ''}. Report and pictures: ${dir}`);
   require('./terminal.js').stopAll();
   chat.stopAll();
   await chat.settled();
@@ -312,24 +322,48 @@ async function withScriptedModel(t) {
   check('it reads and writes files', (await until(`last.done && m.replyText().includes('WORK-DONE')`)) && fs.existsSync(path.join(dir, 'answer.txt')), await get('last'));
   await shot('03-tools');
 
-  // Refused, allowed once, refused again.
+  // Meccha asks before it acts.
+  const made = path.join(dir, 'made-by-playtest');
+  const asking = () => until('chat.asks.length === 1 && !chat.asks[0].answering', 10000);
+  const answerIt = async (given) => call('engine.answer', await get('chat.id'), await get('chat.asks[0].id'), given);
   await call('engine.send', 'PLAY: needs a yes');
-  await until('last.done');
-  const denials = await get('last.denials');
-  check('a command is refused and named', denials && denials.length === 1 && denials[0].input.command === 'node make.js made-by-playtest' && !fs.existsSync(path.join(dir, 'made-by-playtest')), await get('last'));
-  await shot('04-refused');
-  const rule = await call('engine.ruleFor', denials[0]);
-  check('it can be allowed exactly', rule === 'Bash(node make.js made-by-playtest)', String(rule));
-  check('"Allow and continue" can be clicked', await click('Allow and continue'));
-  await until(`last.done && m.replyText().includes('ALLOWED-DONE')`);
-  check('allow and continue runs that command', fs.existsSync(path.join(dir, 'made-by-playtest')), await get('last'));
-  check('and a different one in the same reply is still refused', !fs.existsSync(path.join(dir, 'not-allowed')) && (await get('last.denials.map((d) => d.input.command).join()')) === 'node make.js not-allowed', await get('last'));
+  check('a command waits for a yes', (await asking()) && !fs.existsSync(made) && (await get('chat.asks[0].input.command')) === 'node make.js made-by-playtest', await get('chat.asks'));
+  await shot('04-asks');
+  check('an answer that was not offered counts for nothing', !!(await answerIt({ choice: 'sure' })).error && (await get('chat.asks.length')) === 1);
+  await answerIt({ choice: 'deny', note: 'Not now' });
+  check('no means no', (await until(`last.done && m.replyText().includes('WAS-REFUSED')`)) && !fs.existsSync(made) && (await get('chat.asks.length')) === 0, await get('last'));
+  await call('engine.send', 'PLAY: needs a yes');
+  await asking();
+  await answerIt({ choice: 'allow' });
+  check('yes lets it happen', (await until(`last.done && m.replyText().includes('WAS-ALLOWED')`)) && fs.existsSync(made), await get('last'));
   await shot('05-allowed');
-  fs.rmdirSync(path.join(dir, 'made-by-playtest'));
+  fs.rmdirSync(made);
   await call('engine.send', 'PLAY: needs a yes');
-  await until('last.done');
-  check('the permission ended with that message', !fs.existsSync(path.join(dir, 'made-by-playtest')) && (await get('last.denials.length')) === 1, await get('last'));
-  check('and it is asked again', await until(`[...document.querySelectorAll('#transcript button')].filter((b) => b.textContent.trim() === 'Allow and continue' && !b.disabled).length > 0`, 3000), await js(`document.getElementById('transcript').innerText.slice(-600)`));
+  check('and the yes was for once', await asking(), await get('last'));
+  await call('engine.stop');
+  check('stop ends a question too', await until('last.done && last.stopped && chat.asks.length === 0', 8000), await get('last'));
+  await call('engine.send', 'PLAY: question');
+  await asking();
+  check('a question has its options', (await get(`chat.asks[0].kind === 'question' && chat.asks[0].questions[0].options.map((o) => o.label).join()`)) === 'Red,Blue', await get('chat.asks'));
+  await answerIt({ answers: [{ labels: ['Blue'] }] });
+  check('and the answer arrives', await until(`last.done && m.replyText().includes('CHOSEN: Blue')`), await get('last'));
+
+  // Commands, as in the terminal.
+  await call('engine.send', '/memory');
+  check('a command prints into the chat', await until(`last.role === 'command' && last.done && last.ok && last.text.length > 5`), await get('last'));
+  await call('engine.send', '!echo SHELL-$((40 + 2))-OK');
+  check('and one for the shell', await until(`last.role === 'command' && last.done && last.text.includes('SHELL-')`), await get('last'));
+  const known = await call('engine.get', null, 'commands', { cwd: dir });
+  check('the commands are known', known.ok && known.data.some((c) => (c.name || c) === 'memory'), known);
+
+  // Writing while it works.
+  await call('createChat');
+  await call('engine.send', 'PLAY: slow STEER');
+  await until(`m.replyText().includes('STEER-START')`);
+  await call('engine.send', 'PLAY: steered');
+  await call('engine.send', 'PLAY: next one', { when: 'next' });
+  check('one goes into the reply, one waits', await get(`chat.queue.map((q) => q.when).join() === 'now,next'`), await get('chat.queue'));
+  check('and each comes where it belongs', (await until(`m.idle() && m.replyText().includes('NEXT-OK')`)) && (await get(`chat.messages.length === 4 && chat.messages[1].blocks.some((b) => b.type === 'user' && b.text === 'PLAY: steered') && chat.queue.length === 0`)), await get('chat.messages'));
 
   // Two chats at once.
   const one = await call('createChat').then((c) => c.id);
@@ -347,6 +381,17 @@ async function withScriptedModel(t) {
   check('the one that was not on screen is marked unread', await get(`m.state.chats['${one}'].unread === true && !m.state.chats['${two}'].unread`));
   const { told } = require('./notify.js');
   check('a notification says that it is ready', win.isFocused() || told.some((n) => n.chatId === one && /ONE-/.test(n.body)), told);
+
+  if (standIn) {
+    // The program breaks down in the middle of a reply.
+    await call('createChat');
+    await call('engine.send', 'PLAY: crash');
+    check('a crash is said in the reply', (await until('last.done', 8000)) && (await get('last.failure.title')) === 'Meccha stopped unexpectedly' && (await get(`m.replyText().includes('CRASH-START')`)), await get('last'));
+    await call('engine.send', 'PLAY: hello');
+    check('and the next message goes on', await until(`last.done && !last.error && m.replyText().includes('HELLO-OK')`), await get('last'));
+    const resumed = model.requests.filter((r) => r.ask.includes('PLAY: hello')).pop();
+    check('with what was said before', resumed.all.includes('PLAY: crash'), resumed.all.slice(0, 800));
+  }
 
   // Stop: the command ends, the session keeps what was said.
   await call('setPermissionMode', 'bypassPermissions');
@@ -448,8 +493,12 @@ async function withScriptedModel(t) {
   check('a session opens as a chat', await get(`chat && chat.fromCli && m.replyText().includes('HELLO-OK')`), await get('chat'));
   await trustFlow(t, 'PLAY: hello', 'HELLO-OK');
   await call('openWorkspace', dir);
+  await call('engine.send', 'PLAY: hello');
+  await until('last.done');
 
   await terminalFlow(t);
+  await call('engine.send', 'PLAY: hello');
+  check('the next message is answered there again', await until(`last.done && !last.error && m.replyText().includes('HELLO-OK')`), await get('last'));
 
   // Both themes, the smallest window, and what the disk and a reload keep.
   for (const theme of ['light', 'dark']) {
@@ -503,25 +552,28 @@ async function trustFlow({ js, call, get, until, shot, check }, prompt, expected
   if (realModel) await require('./cli.js').runCli(['trust', '--revoke', '--cwd', dir], 8000);
 }
 
-async function terminalFlow({ call, get, until, shot, check }) {
-  const text = 'm.terminal.activeTerminalText()';
-  await call('setView', 'terminal');
-  await until(`${text}.length > 20`);
+/** The complete terminal interface on the chat's session, and back. Through the bridge: how the drawer looks is not its matter. */
+async function terminalFlow({ js, call, get, until, check }) {
+  const options = await get('({ chat: chat.id, sessionId: chat.sessionId, cwd: chat.workspace, cols: 110, rows: 32, permissionMode: chat.settings && chat.settings.mode })');
+  await js(`window.__screen = ''; window.meccha.onTermData(({ data }) => { window.__screen += data; }); 0`);
+  // Letters without colors and moves of the cursor.
+  const text = `window.__screen.replace(/\\u001b\\[[0-9;?]*[ -/]*[@-~]/g, ' ')`;
+  const drawer = await js(`window.meccha.termCreate(${JSON.stringify(options)}).then((r) => (window.__drawer = r))`);
+  check('the terminal takes over the session of the chat', !!drawer.id && drawer.args.includes(`--resume=${options.sessionId}`) && (await until('chat.inTerminal === true', 6000)), drawer);
+  check('nobody else writes there meanwhile', !!(await call('engine.send', 'PLAY: hello')).error && (await get('chat.live.status')) === 'closed');
+  const type = (data) => js(`window.meccha.termWrite(window.__drawer.id, ${JSON.stringify(data)})`);
+  await until(`${text}.length > 200`);
   await wait(1500);
-  if ((await get(text)).includes('Trust this folder')) {
-    await call('terminal.typeInTerminal', 't');
-    await wait(700);
-    if ((await get(text)).includes('Trust this folder')) await call('terminal.typeInTerminal', '\r');
+  if (/Trust\s+this\s+folder/.test(await js(text))) {
+    await type('t');
     await wait(1500);
   }
-  await call('terminal.typeInTerminal', '!echo TERMINAL-$((40 + 2))\r');
-  check('the terminal runs a command', await until(`${text}.includes('TERMINAL-42')`), (await get(text)).slice(-800));
-  await shot('10-terminal');
-  await call('setView', 'chat');
-  await wait(200);
-  await call('setView', 'terminal');
-  check('it is still there after a look at the chat', (await get(text)).includes('TERMINAL-42'));
-  await call('setView', 'chat');
+  await type('!echo TERMINAL-$((40 + 2))\r');
+  check('it runs a command', await until(`${text}.includes('TERMINAL-42')`), (await js(text)).slice(-800));
+  const before = await get('chat.messages.length');
+  await js('window.meccha.termKill(window.__drawer.id)');
+  check('closed, the chat goes on in the window', await until(`!chat.inTerminal && chat.live.status === 'ready'`, 10000), await get('({ live: chat.live, inTerminal: chat.inTerminal })'));
+  check('and has lost nothing', (await get('chat.messages.length')) >= before);
 }
 
 async function withRealModel(t) {

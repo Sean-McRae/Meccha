@@ -24,7 +24,7 @@ const timing = {
   answer: 15000, // `get`
 };
 
-// chat id -> { chat, run, proc, full, quiet, opts, turn, asks, commands, gets, state, queue, closing, stale, last, gone }
+// chat id -> { chat, run, proc, full, quiet, opts, turn, asks, commands, gets, state, queue, connection, closing, stale, last, gone }
 const sessions = new Map();
 const opening = new Map(); // chat id -> promise
 const inTerminal = new Set(); // chats whose session the terminal has
@@ -97,6 +97,8 @@ async function open(opts) {
   if (inTerminal.has(chat)) return { error: 'This chat is open in the terminal. Close the terminal to go on here.', inTerminal: true };
   if (opening.has(chat)) return opening.get(chat);
   const now = sessions.get(chat);
+  // Changed in the terminal, or by hand: nobody told this window.
+  if (now && now.connection !== provider.connection()) now.stale = true;
   if (now && !now.closing && !(now.stale && !working(now) && !now.asks.size)) return { session: now };
   const starting = (async () => {
     if (now) await close(now, 'idle');
@@ -122,7 +124,7 @@ async function begin(chat, { cwd, sessionId, mode, model, effort }, { quiet = fa
   const s = {
     chat, run: runs, proc: null, file, args, full, quiet, opts: { cwd, sessionId, mode, model, effort },
     turn: false, asks: new Map(), commands: new Set(), gets: new Map(), state: {}, queue: [],
-    closing: null, stale: false, last: Date.now(), stopTimer: null, killing: null, later: [], out: batch(chat, runs, quiet),
+    connection: provider.connection(), closing: null, stale: false, last: Date.now(), stopTimer: null, killing: null, later: [], out: batch(chat, runs, quiet),
   };
   s.gone = new Promise((resolve) => { s.over = resolve; });
   if (full) {
