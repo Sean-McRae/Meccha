@@ -493,7 +493,7 @@ fn watch_task(
 pub const MOVED: &str = "Still running, now in the background: the person wrote to you while it ran";
 
 /// A command about to end is not moved to the background for a message.
-const STEER_GRACE: Duration = Duration::from_millis(300);
+pub(super) const STEER_GRACE: Duration = Duration::from_millis(300);
 
 /// Has a shell held ready once a command is over.
 struct HoldNext<'a>(&'a ToolContext, &'a std::path::Path);

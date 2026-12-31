@@ -934,6 +934,11 @@ pub(crate) fn only_reads(name: &str, input: &Value, cwd: &Path) -> bool {
         && crate::shell::with_cwd(cwd, || crate::shell::is_read_only(command))
 }
 
+/// The answer comes from somebody else's server, whenever that will be.
+fn asks_afar(name: &str) -> bool {
+    matches!(name, "WebSearch" | "WebFetch") || name.starts_with("mcp__")
+}
+
 /// The call lets time pass (`sleep`, waiting for a background command): what
 /// follows it is meant for afterwards.
 fn waits_first(name: &str, input: &Value) -> bool {
@@ -3466,7 +3471,9 @@ impl Agent {
         // A call that never ran (refused, held, invalid) returned Meccha's
         // own words, not third-party content: they are to be followed, and
         // they taint nothing.
-        let ran = prepared.pre_outcome.is_none();
+        // The same for a search that goes on behind: what it brings is marked
+        // when it comes (`behind::Foreign`).
+        let ran = prepared.pre_outcome.is_none() && !(asks_afar(&prepared.name) && outcome.output.starts_with(crate::tools::behind::LONG));
         observation.untrusted &= ran;
         {
             let mut guard = self.state.mission.lock().unwrap();
@@ -3863,7 +3870,15 @@ impl Agent {
                         None if self.taken_back(may_send, &name, &input) => ToolOutcome::err("Not run: just now the person took back that this mission sends without asking. If it is still right, make the call again; they are asked then."),
                         None => {
                             let (began, at, acts) = (Instant::now(), std::time::SystemTime::now(), ctx.state.runs.acts());
-                            let outcome = crate::daemon::journal::run_journaled(&ctx, &id, &name, &input).await;
+                            let outcome = if asks_afar(&name) && only_reads(&name, &input, &ctx.cwd) {
+                                let (own, id, name, input) = (ctx.clone(), id.clone(), name.clone(), input.clone());
+                                let what = format!("{name} {}", permission_target(&name, &input));
+                                let source = crate::security::source_label(&name, &input, input["url"].as_str().unwrap_or(""));
+                                let from = crate::tools::behind::Foreign { source, call: id.clone() };
+                                crate::tools::behind::unless_told(&ctx, &what, from, async move { crate::daemon::journal::run_journaled(&own, &id, &name, &input).await }).await
+                            } else {
+                                crate::daemon::journal::run_journaled(&ctx, &id, &name, &input).await
+                            };
                             crate::live::view::after(&ctx, &name, &input, &outcome);
                             // What it cost, for the choice of the next step.
                             if name != "AskUserQuestion" && !outcome.output.starts_with(crate::tools::behind::LONG) {
