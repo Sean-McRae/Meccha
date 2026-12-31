@@ -43,6 +43,7 @@ pub mod own;
 pub mod pointers;
 pub mod recall;
 pub mod registers;
+pub mod heard;
 pub mod same;
 pub mod search;
 pub mod skills;

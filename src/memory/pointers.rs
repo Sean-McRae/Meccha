@@ -86,7 +86,7 @@ fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, lim
 /// they asked or settled then and what was found out, not each command run.
 /// What loads anyway (`told`) is left out, and so is what no longer holds.
 fn earlier(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str) -> Vec<String> {
-    let told: std::collections::HashSet<String> = super::registers::told(&super::own::written(cwd)[0]).into_iter().map(|(c, _)| format!("claim:{}", c.key)).collect();
+    let told: std::collections::HashSet<String> = super::view::told_shown(&super::own::written(cwd)[0]).1.into_iter().map(|key| format!("claim:{key}")).collect();
     matching(cwd, config_dir, text, MEMORY_HITS, |doc| {
         let kept = doc.kind != "episode" || ["user ", "steer ", "decision ", "learning ", "lesson "].iter().any(|k| doc.text.starts_with(k));
         kept && !doc.superseded && !being_worked_on(doc, text) && !told.contains(&doc.id)

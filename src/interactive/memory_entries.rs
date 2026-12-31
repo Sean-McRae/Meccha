@@ -434,7 +434,7 @@ pub(super) async fn tidy(agent: &mut Agent, color: bool) {
     let Some(done) = with_live_row("Comparing what is remembered", crate::memory::tidy::now(&ctx, &model)).await else {
         return out_note("Stopped · what was done so far stays", color);
     };
-    let facts = json!({"same": done.same, "against": done.against, "rows": done.rows, "compared": done.compared});
+    let facts = json!({"kept": done.kept, "same": done.same, "against": done.against, "rows": done.rows, "compared": done.compared});
     match done.said() {
         Some(said) => {
             out_ok_hint(&said, BACK, color);

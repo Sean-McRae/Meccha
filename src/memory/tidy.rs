@@ -69,6 +69,8 @@ pub fn when_quiet(ctx: ToolContext, model: String) {
 /// What was done, and what takes it back.
 #[derive(Default)]
 pub struct Done {
+    /// Things the person said that are kept now.
+    pub kept: usize,
     pub same: usize,
     pub against: usize,
     pub rows: usize,
@@ -113,6 +115,7 @@ impl Done {
     pub fn said(&self) -> Option<String> {
         let count = |n: usize, one: &str, many: &str| (n > 0).then(|| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") });
         let parts: Vec<String> = [
+            count(self.kept, "thing you said is remembered from now on", "things you said are remembered from now on"),
             count(self.same, "thing that was remembered twice is one now", "things that were remembered twice are one now"),
             count(self.against, "pair disagrees", "pairs disagree"),
             count(self.rows, "row of results is summed up", "rows of results are summed up"),
@@ -128,6 +131,8 @@ impl Done {
 pub async fn now(ctx: &ToolContext, model: &str) -> Done {
     let ask = |question: String| ask(ctx, model, question);
     let mut done = Done::default();
+    done.entries = super::heard::read(&ctx.config_dir, &ctx.cwd, &ask).await;
+    done.kept = done.entries.len();
     long_term(&ctx.config_dir, &ctx.cwd, &ask, &mut done).await;
     if let Some(path) = ctx.state.brain.path() {
         web(&path, &ask, &mut done).await;
