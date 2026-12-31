@@ -1,6 +1,6 @@
 // Does a person have to say things twice, and does what is there twice become one?
 //
-//   node scripts/remember.mjs PATH-TO-MECCHA --once    [--config config.json] [--flat] [--at-once] [--json FILE]
+//   node scripts/remember.mjs PATH-TO-MECCHA --once    [--config config.json] [--flat | --as-it-comes] [--at-once] [--steps] [--json FILE]
 //   node scripts/remember.mjs PATH-TO-MECCHA --doubles [--config config.json] [--json FILE]
 //
 // `--once`: ten chats in two folders. In the first the person says nine things
@@ -10,6 +10,9 @@
 // folder. In one the work goes to a helper. In the seventh they change their
 // mind about the first. `--flat` leaves out what reads the person's
 // messages and the links, so both ways can be held against each other.
+// `--as-it-comes` sets nothing: what somebody has who never opened the settings.
+// `--steps` tells each message and each quiet pass as it ends, and every minute
+// what came last, so that slow and stuck can be told apart.
 // `--at-once` leaves the program no quiet moment: each chat is closed on its
 // last answer, and in the next one the person begins to type at once.
 //
@@ -34,7 +37,8 @@ const flag = (name) => { const at = args.indexOf(name); return at < 0 ? null : a
 const has = (name) => { const at = args.indexOf(name); return at >= 0 && !!args.splice(at, 1); };
 const [config, jsonFile, keep] = ['--config', '--json', '--keep'].map(flag);
 const minutes = Number(flag('--minutes') ?? 10);
-const [once, doubles, flat, atOnce] = ['--once', '--doubles', '--flat', '--at-once'].map(has);
+const [once, doubles, flat, atOnce, asIs, steps] = ['--once', '--doubles', '--flat', '--at-once', '--as-it-comes', '--steps'].map(has);
+const step = (...said) => steps && console.log(`  ${String(Math.round(performance.now() / 1000)).padStart(5)} s  ${said.join(' ')}`);
 const exe = path.resolve(args[0] ?? 'target/release/meccha');
 if (once === doubles) {
   console.error('Say which: --once or --doubles.');
@@ -154,15 +158,19 @@ async function session(dir, cfg) {
   const child = spawn(exe, ['live', '--trust-project', '--permission-mode', 'acceptEdits'], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg, ...(flat ? { MECCHA_BRAIN: 'flat' } : {}) }, windowsHide: true });
   const wait = [];
   let [problem, gone] = ['', false];
+  let [last, at, seen] = ['nothing yet', performance.now(), {}];
+  const clock = steps ? setInterval(() => step(`still at it; last came ${last}, ${Math.round((performance.now() - at) / 1000)} s ago`), 60_000).unref() : null;
   child.stderr.on('data', (d) => (problem = (problem + d).slice(-400)));
   child.stdin.on('error', () => {});
   const send = (o) => child.stdin.write(`${JSON.stringify(o)}\n`);
-  const end = (why) => { gone = true; wait.splice(0).forEach((w) => w.done({ failed: why })); };
+  const end = (why) => { gone = true; clearInterval(clock); wait.splice(0).forEach((w) => w.done({ failed: why })); };
   child.on('error', (e) => end(e.message));
   child.on('exit', () => end(problem.trim().split('\n').pop() || 'it ended'));
   readline.createInterface({ input: child.stdout }).on('line', (line) => {
     let event;
     try { event = JSON.parse(line); } catch { return; }
+    [last, at] = [[event.type, event.kind, event.tool ?? event.name].filter((x) => typeof x === 'string').join(' '), performance.now()];
+    seen[last] = (seen[last] ?? 0) + 1;
     // They want a helper in one of the chats, so it may begin; nothing else is allowed that the mode does not.
     if (event.type === 'ask') send({ type: 'answer', id: event.id, choice: event.tool === 'Agent' ? 'allow' : 'deny' });
     for (const w of wait.filter((x) => x.test(event))) { wait.splice(wait.indexOf(w), 1); w.done(event); }
@@ -174,16 +182,24 @@ async function session(dir, cfg) {
     return setTimeout(() => { if (wait.includes(w)) { wait.splice(wait.indexOf(w), 1); done({ failed: problem || `nothing for ${minutes} minutes` }); } }, minutes * 60_000).unref();
   });
   let n = 0;
+  const timed = async (what, over) => {
+    const began = performance.now();
+    seen = {};
+    const done = await over;
+    const most = Object.entries(seen).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k} ${v}`).join(', ');
+    step(`${what}: ${Math.round((performance.now() - began) / 1000)} s${done.failed ? `, FAILED: ${done.failed}` : ''} (${most})`);
+    return done;
+  };
   const ready = await until((e) => e.type === 'ready');
   if (ready.failed) throw new Error(ready.failed);
   return {
-    say: (said) => { const over = until((e) => e.type === 'result'); send({ type: 'user', id: `m${(n += 1)}`, text: said }); return over; },
+    say: (said) => { const over = until((e) => e.type === 'result'); send({ type: 'user', id: `m${(n += 1)}`, text: said }); return timed(`“${said.slice(0, 50)}…”`, over); },
     command: async (line) => {
       const id = `c${(n += 1)}`;
       const data = [];
       const over = until((e) => { if (e.type === 'output' && e.id === id && e.data) data.push(e.data); return e.type === 'output' && e.id === id && e.done; });
       send({ type: 'command', id, line });
-      return { ...(await over), data };
+      return { ...(await timed(line, over)), data };
     },
     close: async () => { child.stdin.end(); await Promise.race([new Promise((f) => (gone ? f() : child.on('exit', f))), new Promise((f) => setTimeout(f, 8000))]); if (child.exitCode === null) child.kill(); },
   };
@@ -196,11 +212,11 @@ const model = config ? null : await standin(readsWell);
 if (config) fs.copyFileSync(config, path.join(cfg, 'config.json'));
 else fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: model.url, model: 'm', auth: 'none', context_window: 200_000 }, polish: 'off' }));
 // Said either way, whatever the program does unless told.
-fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ memory: { remember: !flat, tidy: !flat } }));
+fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify(asIs ? {} : { memory: { remember: !flat, tidy: !flat } }));
 const out = [];
 const sum = { input: 0, output: 0 };
 const count = (usage) => { for (const [k, v] of Object.entries(usage ?? {})) if (typeof v === 'number') { if (/input|cache/.test(k)) sum.input += v; else if (/output/.test(k)) sum.output += v; } };
-const quiet = async (live) => { if (!flat && !atOnce) { const done = await live.command('/memory tidy'); if (done.failed) console.log(`the quiet pass: ${done.failed}`); } };
+const quiet = async (live) => { if (!flat && !atOnce && !asIs) { const done = await live.command('/memory tidy'); if (done.failed) console.log(`the quiet pass: ${done.failed}`); } };
 
 async function tenChats() {
   const first = await session(mill, cfg);
@@ -254,7 +270,7 @@ async function tenChats() {
     row.found?.forEach((where) => console.log(`       ${where}`));
   }
   const right = out.filter((r) => r.right).length;
-  console.log(`${right} of ${out.length} without being said again${flat ? ', without reading what was said' : ''}${atOnce ? ', no quiet moment between' : ''}${config ? `, ${sum.input} tokens in, ${sum.output} out` : `, ${model.state.aside} questions beside the work`}`);
+  console.log(`${right} of ${out.length} without being said again${flat ? ', without reading what was said' : ''}${asIs ? ', with the settings as they come' : ''}${atOnce ? ', no quiet moment between' : ''}${config ? `, ${sum.input} tokens in, ${sum.output} out` : `, ${model.state.aside} questions beside the work`}`);
   return { right, of: out.length, tokens: sum, kept: { rightly: rightly.length, wrongly: wrongly.map((s) => s.say), all: kept }, chats: out };
 }
 
@@ -288,9 +304,9 @@ async function twoHundred() {
 let bad = false;
 try {
   const result = once ? await tenChats() : await twoHundred();
-  if (jsonFile) fs.writeFileSync(jsonFile, JSON.stringify({ way: flat ? 'flat' : 'linked', atOnce, ...result }, null, 1));
+  if (jsonFile) fs.writeFileSync(jsonFile, JSON.stringify({ way: flat ? 'flat' : asIs ? 'as it comes' : 'linked', atOnce, ...result }, null, 1));
   // What the program does by itself is known; what a real model does is measured.
-  if (model && !flat) bad = once ? result.right < result.of || result.kept.wrongly.length > 0 || result.chats.some((c) => c.astray || c.code || c.old && !atOnce) : result.wrong.length > 0 || result.right < 44;
+  if (model && !flat && !asIs) bad = once ? result.right < result.of || result.kept.wrongly.length > 0 || result.chats.some((c) => c.astray || c.code || c.old && !atOnce) : result.wrong.length > 0 || result.right < 44;
 } finally {
   model?.close();
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }
