@@ -247,7 +247,7 @@ pub struct Look {
     pub kept: usize,
     /// Pages to open before any that a search names: whoever says it first.
     pub open: Vec<String>,
-    /// The usual pages did not do before: elsewhere from the start.
+    /// The usual pages did not do before: more of them from the start.
     pub wide: bool,
 }
 
@@ -644,25 +644,6 @@ fn passages(text: &str, wanted: &str, room: usize) -> String {
     clip(&out, room + 200)
 }
 
-/// Where to look when the pages of a search do not hold the answer: what was
-/// made, with its source and its faults, what others asked, what was found
-/// out, and what is known.
-const PLACES: &[&str] = &["github.com", "stackoverflow.com", "arxiv.org", "en.wikipedia.org", "archive.org"];
-/// The share of what was asked for that a page has to speak of to count as
-/// an answer.
-const ANSWERS: f64 = 0.6;
-
-/// The page of each of [`PLACES`] that speaks most of what is looked for.
-async fn other_places(ctx: &ToolContext, search: &str, terms: &[String], known: &[(String, String)]) -> Vec<(String, String)> {
-    let found = join_all(PLACES.iter().map(|place| call(ctx, "WebSearch", json!({"query": search, "allowed_domains": [place]})))).await;
-    let mut out: Vec<(f64, (String, String))> = found.iter().filter(|f| !f.is_error).filter_map(|f| {
-        let texts = entries(&f.output, usize::MAX, 300);
-        pages(&f.output).into_iter().zip(texts).filter(|((_, url), _)| !known.iter().any(|(_, k)| k == url)).map(|(page, text)| (crate::research::rank::coverage(&text.to_lowercase(), terms), page)).max_by(|a, b| a.0.total_cmp(&b.0))
-    }).filter(|(about, _)| *about > 0.0).collect();
-    out.sort_by(|a, b| b.0.total_cmp(&a.0));
-    out.into_iter().map(|(_, page)| page).take(READ).collect()
-}
-
 /// How many pages are opened side by side, and of how many it is told.
 const OPENED: usize = 5;
 const READ: usize = 3;
@@ -679,17 +660,13 @@ fn names_in(search: &str) -> Vec<String> {
 
 /// Search, open the best pages, and tell what they say; what was found and
 /// not opened is named, for the work to open when it needs it.
-///
-/// Where these pages do not hold it, the next look goes elsewhere by itself:
-/// to the places that keep what was made and what was asked ([`PLACES`]).
-/// `first` are opened before all others.
+/// `first` are opened before all others; `wide` opens more of them.
 async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, first: &[String], wide: bool, best: &Best<'_>) {
     use crate::research::rank::coverage;
     let given = first.len();
     let mut found = call(ctx, "WebSearch", json!({"query": search})).await;
-    let mut elsewhere = !wide;
     if found.is_error {
-        if first.is_empty() && !wide {
+        if first.is_empty() {
             return;
         }
         found.output.clear();
@@ -706,10 +683,7 @@ async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, first: &[String]
     let most = about.iter().copied().fold(0.0, f64::max);
     let mut named: Vec<_> = pages(&found.output).into_iter().zip(about).collect();
     named.sort_by_key(|(_, about)| *about < most * 0.5);
-    let mut named: Vec<_> = first.iter().map(|url| (place(url), url.clone())).chain(named.into_iter().map(|(page, _)| page)).collect();
-    if wide {
-        named.extend(other_places(ctx, search, &terms, &named).await);
-    }
+    let named: Vec<_> = first.iter().map(|url| (place(url), url.clone())).chain(named.into_iter().map(|(page, _)| page)).collect();
     let cache = crate::research::cache::cache_root(&ctx.cwd, &ctx.session_dir);
     let open = |at: usize, url: String| {
         let (wanted, cache) = (&wanted, &cache);
@@ -728,26 +702,12 @@ async fn read_up(ctx: &ToolContext, search: &str, wanted: &str, first: &[String]
     let several = given + if wide { 2 * OPENED } else { OPENED };
     let mut opening: FuturesUnordered<_> = named.iter().take(several).enumerate().map(|(at, (_, url))| open(at, url.clone())).collect();
     let mut read: Vec<(usize, [f64; 2], String)> = Vec::new();
-    // A search is worded like the page that answers it.
-    let (asked, mut answered) = (crate::research::rank::content_terms(search), false);
     // Each page is told as it comes: nobody waits for the slowest.
-    loop {
-        let Some((at, text)) = opening.next().await else {
-            if answered || !std::mem::replace(&mut elsewhere, false) {
-                break;
-            }
-            let more = other_places(ctx, search, &terms, &named).await;
-            for page in more {
-                opening.push(open(named.len(), page.1.clone()));
-                named.push(page);
-            }
-            continue;
-        };
+    while let Some((at, text)) = opening.next().await {
         if text.trim().is_empty() {
             continue;
         }
         let says = passages(&text, &wanted, 3_000).to_lowercase();
-        answered |= coverage(&says, &names) >= ANSWERS && coverage(&says, &asked) >= ANSWERS;
         let says = [coverage(&says, &names), coverage(&says, &terms)];
         read.push((at, says, text));
         read.sort_by_key(|r| r.0);
