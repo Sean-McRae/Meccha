@@ -1826,7 +1826,7 @@ pub(crate) fn looks_only(call: &Call) -> bool {
         | "scroll" | "mouse_wheel" | "mouse_move" | "switch" => true,
         "memory" => !["value", "append", "delete"].iter().any(|k| call.params.contains_key(*k)),
         // How an order goes, or its end.
-        "play" => !["code", "state"].iter().any(|k| call.params.contains_key(*k)),
+        "play" => !["code", "state", "start"].iter().any(|k| call.params.contains_key(*k)),
         // As good as what they run.
         "act" => call.params.get("action").is_some_and(Value::is_string) && inner(call).is_some_and(|c| c.action != "act" && looks_only(&c)),
         "batch" => match call.params.get("steps").and_then(Value::as_array) {

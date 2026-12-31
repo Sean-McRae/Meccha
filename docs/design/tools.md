@@ -343,7 +343,9 @@ command to run; never ask for secrets in chat.
   never a player of its own: it names its things, keys and place, runs a few
   lines of script in QuickJS for every new picture (`order.rs`, no files, no
   network), and ends when a thing is gone, another screen comes up, its acts
-  have no effect or the model has not looked for `seconds` (30). `watch` shows
+  have no effect or the model has not looked for `seconds` (30). What it tells
+  and that it has ended go to the agent's inbox and are read at once, also in
+  the middle of a thought (`src/tools/order_news.rs`). `watch` shows
   a stretch of time as one sheet of pictures.
 - A game does not wait for a model that thinks, so the way to an order is
   short. An act or a look after which something moves is answered with what
@@ -390,6 +392,16 @@ command to run; never ask for secrets in chat.
 - The code runs once everything with a plain name has been seen, so it need not
   ask whether a thing is there. `name?` and `name*` it has to ask about.
   In a list each keeps its `id`, so that an order does a thing once.
+- How soon to act is no fixed number: `due(it, 0.15)` is true at the last
+  picture from which acting 0.15 s before it is there can still succeed, by the
+  pace at which new pictures really come. The first ready call of a page uses it.
+- Something went on in the order's place and has stood still for 0.7 s, or all
+  things of its lists that had moved stand (a word may blink beside them): the
+  agent is told at once that a round is over, perhaps, with how long it went on
+  and a sheet of its last moments. `{"action":"play","start":"space"}` begins
+  the next with the same order. With `"again":true` in the order that happens
+  by itself, by the agent's word given beforehand; no ready call contains it.
+  Each start goes through the same looks as any key or click of an order.
 - While `listen` is on, an order hears what `tell` would tell, by the same
   words and with its side, at once and not at the next picture. An order that
   goes by sound may name nothing to see, and its acts need no effect in the
