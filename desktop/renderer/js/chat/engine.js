@@ -7,12 +7,13 @@ import { emit, on } from '../bus.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
 import { messagesFromCli } from './saved.js';
+import { afterAnswer, checkWords } from './working.js';
 import { megabytes } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
 
 // chat id -> the turn that runs: { id, chatId, msg, subagents, stopping, begun,
-// slow: the clock after a stop }
+// slow: the clock after a stop, skipping: only a check is stopped, the answer stands }
 const turns = new Map();
 // chat id -> what is known of its process: { sent: settings it has, reset: those
 // set back to the configuration, runs: which process has a message or command,
@@ -137,9 +138,9 @@ export async function send(text, options = {}) {
   const files = attachments.map((a) => a.path);
   const turn = turns.get(chat.id);
   if (turn) {
-    // Before one that is to go first the session does not get it: here is
-    // known when it begins.
-    const jumps = options.when === 'first';
+    // Before one that is to go first, or after an answer that is only checked,
+    // the session does not get it: here is known when it begins.
+    const jumps = options.when === 'first' || (options.when !== 'next' && afterAnswer(turn.msg));
     if (jumps || queued(chat.id).some((q) => q.first || q.again)) {
       chat.queue = [...queued(chat.id), { id, text: prompt, attachments, when: 'next', sent: false, ...(jumps ? {} : { again: true }) }];
       persist(chat.id);
@@ -224,6 +225,7 @@ export async function answer(chatId, askId, given) {
   return { error: res.error };
 }
 
+const stopWords = (turn) => (turn.skipping ? 'Keeping the answer' : 'Stopping');
 const SLOW = 4000; // a step that has not ended by then is spoken of
 
 /** End the turn, or the command that runs. The session stays. */
@@ -232,7 +234,8 @@ export function stop(chatId = (currentChat() || {}).id) {
   const turn = turns.get(chatId);
   if (turn && !turn.stopping) {
     turn.stopping = true;
-    turn.msg.status = 'Stopping';
+    turn.skipping = afterAnswer(turn.msg);
+    turn.msg.status = stopWords(turn);
     turn.slow = setTimeout(() => {
       turn.msg.slow = true;
       emit('message', { chatId, msg: turn.msg });
@@ -391,7 +394,7 @@ function beginTurn(chat, said, { id = said && said.id, why = null } = {}) {
     if (chat.title === 'New chat') nameIt(chat, titleOf(said.text || said.attachments[0].name));
     chat.messages.push({ role: 'user', id: said.id, text: said.text, attachments: said.attachments || [], at: now });
   }
-  const msg = { role: 'assistant', blocks: [], done: false, error: false, notes: [], meta: null, status: '', startedAt: now, ...(why ? { why } : {}) };
+  const msg = { role: 'assistant', blocks: [], done: false, error: false, notes: [], meta: null, status: '', startedAt: now, heardAt: now, ...(why ? { why } : {}) };
   chat.messages.push(msg);
   chat.updatedAt = now;
   const ctx = { id, chatId: chat.id, msg, run: 0, subagents: {}, stopping: false, begun: false };
@@ -428,11 +431,12 @@ function finish(chatId, { failed = false, stopped = false } = {}) {
   clearTimeout(ctx.slow);
   const chat = state.chats[chatId];
   const { msg } = ctx;
-  delete msg.slow;
+  if (ctx.skipping && msg.checking) msg.notes.push('The check was skipped.');
+  for (const name of ['slow', 'checking', 'answeredAt', 'heardAt']) delete msg[name];
   msg.done = true;
   msg.status = '';
   msg.endedAt = Date.now();
-  msg.stopped = ctx.stopping;
+  msg.stopped = ctx.stopping && !ctx.skipping;
   delete msg.agents; // what goes on is in chat.live.agents
   for (const block of msg.blocks) {
     endThought(block);
@@ -776,7 +780,8 @@ function handleAll({ chat: chatId, run, events }) {
     changed = turns.get(chatId) || changed;
   }
   if (!changed || changed.msg.done) return;
-  if (changed.stopping) changed.msg.status = 'Stopping';
+  changed.msg.heardAt = Date.now();
+  if (changed.stopping) changed.msg.status = stopWords(changed);
   chat.updatedAt = Date.now();
   persistSoon(chatId);
   emit('message', { chatId, msg: changed.msg });
@@ -791,6 +796,12 @@ function handle(chat, event) {
   }
   const { msg } = ctx;
   if (event.type === 'assistant' && event.message && event.message.model) msg.model = event.message.model;
+  if (['stream_event', 'assistant', 'user'].includes(event.type)) {
+    // It works on: with what the check found, or with what the person said.
+    delete msg.checking;
+    delete msg.answeredAt;
+    ctx.skipping = false;
+  }
   if (event.type === 'system') handleSystem(ctx, chat, msg, event);
   else if (event.type === 'stream_event') {
     const delta = event.event && event.event.delta;
@@ -811,6 +822,7 @@ function handle(chat, event) {
       } else if (block.type === 'tool_use') blocks.push(toolBlock(block, 'running'));
     }
     msg.blocks.splice(at, 0, ...blocks);
+    if (blocks.some((b) => b.type === 'text') && !blocks.some((b) => b.type === 'tool')) msg.answeredAt = Date.now();
   } else if (event.type === 'user') {
     for (const block of (event.message && event.message.content) || []) {
       if (block && block.type === 'text' && typeof block.text === 'string') dropAgents(ctx, endedAgents(block.text));
@@ -904,6 +916,7 @@ function handleSystem(ctx, chat, msg, event) {
     msg.status = `${why.title === 'The reply ended early' ? 'The model server is not answering' : why.title}. Trying again (${event.attempt || 1}${event.max_retries ? ` of ${event.max_retries}` : ''})`;
   } else if (event.subtype === 'status') {
     if (event.status === 'compacting') msg.status = 'Making room: summarizing the chat so far';
+    else if (event.status === 'notice' && (event.checking || /^Checking the (result|goal)\b/.test(event.message))) msg.checking = { what: checkWords(event.message), at: Date.now() };
     else if (event.status === 'notice') addNote(chat, event.message);
     else if (event.message) msg.status = String(event.message);
   } else if (event.subtype === 'compact_boundary') {

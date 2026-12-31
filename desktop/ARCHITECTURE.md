@@ -325,7 +325,7 @@ too long or a place stays empty.
 
 `jump` sends waiting messages at once: past a command, a helper, an open question,
 a step that does not stop and a program that ended, and at every moment around
-the end of a step.
+the end of a step; with the stand-in also what goes on after the answer.
 
 `first` (run with `--part=first` only) starts with nothing saved and an empty
 home folder, and goes from the welcome to the first permission.

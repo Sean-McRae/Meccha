@@ -230,6 +230,8 @@ function workPart(first, root) {
 
 /** What the line under a reply that runs offers, by workLine's `act`. */
 const ACTS = {
+  skip: { label: 'Skip the check', tip: 'Keep the answer as it is', run: engine.stop },
+  stop: { label: 'Stop', tip: 'What is written stays', run: engine.stop },
   force: { label: 'End it by force', tip: 'Ends the step and what it started. What is written stays.', run: engine.endByForce },
 };
 
@@ -294,7 +296,7 @@ function replyView(msg, chat) {
         }
         const inLine = !!last && last.type === 'work';
         const quiet = Date.now() - changedAt > 2500;
-        const { words, act } = workLine(msg, { empty: !last, inLine, quiet });
+        const { words, act } = workLine(msg, { empty: !last, inLine, quiet, waits: (chat.asks || []).length > 0, agents: chat.live.agents, time: clock });
         working(!inLine, words, act);
       } else if (!more) this.end();
       return more;

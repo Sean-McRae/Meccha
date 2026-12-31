@@ -204,6 +204,52 @@ test('the program ended meanwhile, or does not answer: the message still goes, o
   }
 });
 
+test('after the answer: what goes on is said, can be skipped, and a new message does not wait', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  const checking = { type: 'system', subtype: 'status', status: 'notice', checking: true, message: 'Checking the result before you see it · independent critic (round 1 of 2)' };
+  const answered = { type: 'assistant', message: { content: [{ type: 'text', text: 'Here it is.' }] } };
+  await engine.send('one', { chatId: chat.id });
+  event(chat, answered, checking);
+  const [, reply] = chat.messages;
+  assert.deepStrictEqual([reply.checking.what, reply.notes], ['Checking the result: a helper looks at it', []]);
+  event(chat, delta('It was '));
+  assert.ok(!reply.checking && !reply.answeredAt, 'it works on what was found');
+  event(chat, answered, checking);
+  engine.stop(chat.id);
+  assert.strictEqual(reply.status, 'Keeping the answer');
+  event(chat, result({ subtype: 'interrupted', result: '' }));
+  assert.deepStrictEqual([reply.done, reply.stopped, reply.error, reply.notes], [true, false, false, ['The check was skipped.']]);
+  await engine.send('two', { chatId: chat.id });
+  event(chat, answered, checking);
+  await engine.send('three', { chatId: chat.id });
+  assert.deepStrictEqual([asked('liveInterrupt').length, asked('liveSend').length], [2, 2]);
+  event(chat, result({ subtype: 'interrupted', result: '' }));
+  await tick();
+  assert.deepStrictEqual([chat.messages[3].stopped, chat.messages[4].text, asked('liveSend').at(-1).text], [false, 'three', 'three']);
+  event(chat, result());
+});
+
+test('the line under a reply: thinking is only the model, silence has a time', async () => {
+  const { workLine, checkWords } = await import('../renderer/js/chat/working.js');
+  const time = () => '14:03';
+  const now = 1e6;
+  const at = (fields, more) => workLine({ heardAt: now, ...fields }, { now, time, quiet: true, ...more });
+  assert.deepStrictEqual(at({}, { empty: true }), { words: 'Thinking', act: '' });
+  assert.deepStrictEqual(at({}, { inLine: true }), { words: '', act: '' });
+  assert.deepStrictEqual(at({ answeredAt: now }), { words: 'Finishing', act: '' });
+  assert.deepStrictEqual(at({ answeredAt: now }, { quiet: false }).words, '');
+  assert.match(at({ answeredAt: now }, { agents: [{ running: true, description: 'Read the diff' }] }).words, /A helper goes on: Read the diff/);
+  assert.deepStrictEqual(at({ answeredAt: now, checking: { what: 'Checking', at: now } }), { words: 'Checking', act: 'skip' });
+  assert.deepStrictEqual(at({ answeredAt: now, checking: { what: 'Checking', at: now - 61000 } }).words, 'Checking, since 14:03');
+  assert.deepStrictEqual(at({ slow: true, status: 'Stopping' }).act, 'force');
+  assert.deepStrictEqual(at({ heardAt: now - 61000 }), { words: 'Waiting for the model, nothing new since 14:03', act: 'stop' });
+  assert.deepStrictEqual(at({ heardAt: now - 61000 }, { inLine: true }), { words: 'Nothing new since 14:03', act: 'stop' });
+  assert.deepStrictEqual(at({ heardAt: now - 61000 }, { waits: true, inLine: true }), { words: '', act: '' });
+  assert.strictEqual(checkWords('Checking the goal is met · independent audit'), 'Checking that the goal is met: a helper looks at it');
+  assert.strictEqual(checkWords('Re-running cargo test before the audit'), 'Checking the result: cargo test runs again');
+});
+
 test('taking a message back, also when it was just begun with', async () => {
   const { store, engine } = await parts;
   const chat = store.createChat();

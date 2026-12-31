@@ -491,6 +491,15 @@ async function run(message) {
       break;
     }
     steers.forEach(steerBy);
+    // The answer is there, and a helper looks at it: for so many ms, or until it is stopped.
+    const check = steps.find((s) => s.check);
+    if (check && !steers.length && !uses.length) {
+      await lookAt(check.check, now);
+      if (now.stopped) {
+        outcome = resultOf('interrupted', last);
+        break;
+      }
+    }
     if (!steers.length && !uses.length) outcome = resultOf('success', more.mission && more.mission.phase === 'done' ? `${last}\n\nMission report · goal met, confirmed by an independent audit` : last);
   }
   turn = null;
@@ -502,6 +511,19 @@ async function run(message) {
     tellQueue();
     run(next);
   }
+}
+
+async function lookAt(ms, now) {
+  say({ type: 'system', subtype: 'status', status: 'notice', checking: true, message: 'Checking the result before you see it · independent critic (round 1 of 2)', session_id: session });
+  const id = `${session}-sub-${agents.size + 1}-${randomUUID().slice(0, 6)}`;
+  const about = { agent_type: 'critic', description: 'Look at the result', model: options.model };
+  agents.set(id, { id, parent_id: session, ...about, status: 'running', started_at: new Date().toISOString() });
+  say({ type: 'agent', id, parent_id: session, kind: 'start', ...about });
+  state();
+  for (const end = Date.now() + ms; Date.now() < end && !now.stopped; ) await wait(40);
+  agents.get(id).status = 'done';
+  say({ type: 'agent', id, parent_id: session, kind: 'end', ...about, status: now.stopped ? 'stopped' : 'done', summary: '', duration_ms: ms, turns: 1, tool_calls: 0 });
+  state();
 }
 
 let held = false; // after a stop messages wait until the person writes again

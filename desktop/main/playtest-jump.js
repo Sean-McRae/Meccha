@@ -1,7 +1,7 @@
 'use strict';
 
 // The seventh part of the playtest: a waiting message that is to go now, with
-// everything that can be in its way.
+// everything that can be in its way, and what goes on after the answer.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -102,6 +102,25 @@ async function jump({ win, js, call, get, until, shot, check, wait, project, mod
   await js(`${act('End it by force')}.click(); 1`);
   check('by force it ends, and the message goes', (await until(`m.idle() && !chat.queue.length && m.replyText().includes('HELLO-OK')`, 6000)) && (await times('PLAY: hello')) === 1, await get('chat'));
   numbers.byForceMs = Date.now() - forced;
+
+  // The answer is there, and a helper still looks at it.
+  await call('createChat');
+  await send('PLAY: checked');
+  check('after the answer it says what goes on', await until(`${foot}.startsWith('Checking the result: a helper looks at it') && !!${act('Skip the check')}`, 8000), await js(foot));
+  await wait(3500);
+  check('and never that it thinks', !/Thinking/.test(await js(foot)) && /CHECKED-ANSWER/.test(await get('m.replyText()')), await js(foot));
+  await shot('jump-4-checking');
+  const skipped = Date.now();
+  await js(`${act('Skip the check')}.click(); 1`);
+  check('one click skips it and keeps the answer', (await until(`last.done && !last.stopped && !last.error && !chat.live.agents.some((a) => a.running)`, 5000)) && /CHECKED-ANSWER/.test(await get('m.replyText()')), await get('chat'));
+  numbers.skipMs = Date.now() - skipped;
+  await shot('jump-5-skipped');
+  await send('PLAY: checked again');
+  await until(`${foot}.startsWith('Checking the result')`, 8000);
+  const written = Date.now();
+  await send('PLAY: hello', 'now');
+  check('a new message goes at once', (await until(`m.idle() && chat.messages.length === 6 && m.replyText().includes('HELLO-OK')`, 5000)) && (await get(`!chat.messages[3].stopped && chat.messages[3].done`)), await get('chat'));
+  numbers.afterAnswerMs = Date.now() - written;
 }
 
 module.exports = { jump };
