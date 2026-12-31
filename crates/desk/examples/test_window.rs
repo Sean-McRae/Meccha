@@ -86,6 +86,8 @@ mod app {
         let _ = unsafe { SetWindowTextW(item(w, SAID), &HSTRING::from(s)) };
     }
 
+    const LOCK: u32 = WM_APP + 7;
+
     unsafe extern "system" fn proc(w: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_COMMAND => {
@@ -115,6 +117,9 @@ mod app {
                 }
                 LRESULT(0)
             }
+            // Windows then refuses all others who want a window in front.
+            // Only the program in front may ask for that.
+            LOCK => LRESULT(unsafe { LockSetForegroundWindow(LSFW_LOCK) }.is_ok() as isize),
             WM_DESTROY => {
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)

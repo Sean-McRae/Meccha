@@ -22,6 +22,8 @@ const STALL: Duration = Duration::from_millis(3_000);
 /// The test window's fields (examples/test_window.rs).
 const NAME: i32 = 10;
 const NOTES: i32 = 18;
+/// Its program has Windows refuse whoever wants another window in front.
+const LOCK: u32 = WM_APP + 7;
 
 /// A program that does not answer, until this is dropped.
 struct Stalled(u32);
@@ -90,22 +92,40 @@ fn in_front(top: u64) -> bool {
     unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) == hwnd(top) }
 }
 
+/// Whether just this letter came to it, wherever: a click into a field puts
+/// the next one there.
+fn more(had: &str, c: char, now: &str) -> bool {
+    let sorted = |s: &str| {
+        let mut all: Vec<char> = s.chars().collect();
+        all.sort_unstable();
+        all
+    };
+    sorted(&format!("{had}{c}")) == sorted(now)
+}
+
 /// The person at their keyboard. When another window has come before theirs
 /// they click into theirs again.
 struct Typing {
     stop: Arc<AtomicBool>,
-    hand: std::thread::JoinHandle<(u128, usize, usize, bool)>,
+    hand: std::thread::JoinHandle<(u128, usize, usize, Vec<String>)>,
 }
 
 impl Typing {
     fn begins(top: u64) -> Typing {
+        Typing::with(top, false)
+    }
+
+    /// `locked`: Windows refuses to put another window before theirs.
+    fn with(top: u64, locked: bool) -> Typing {
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let hand = std::thread::spawn(move || {
             let mut desk = meccha_desk::open(&backend()).unwrap();
             let desk = desk.as_mut();
             let notes = field(top, NOTES);
-            let (mut worst, mut letters, mut taken, mut right) = (0, 0, 0, true);
+            let (mut worst, mut letters, mut sent, mut locks, mut taken, mut wrong) = (0, 0, 0usize, 0, 0, Vec::new());
+            // Sent just as another window came: it may still arrive, or never.
+            let mut on_its_way = None;
             while !s.load(Ordering::Relaxed) {
                 let began = Instant::now();
                 if !in_front(top) {
@@ -117,18 +137,33 @@ impl Typing {
                     worst = worst.max(began.elapsed().as_millis());
                     std::thread::sleep(Duration::from_millis(30));
                 }
-                let c = b"abcdefgh"[letters % 8] as char;
-                let (had, began) = (text(notes), Instant::now());
+                if locked {
+                    let mut is = 0usize;
+                    unsafe { SendMessageTimeoutW(hwnd(top), LOCK, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 500, Some(&mut is)) };
+                    locks += is;
+                }
+                // Another one each time, also after one that did not arrive.
+                let c = b"abcdefgh"[sent % 8] as char;
+                sent += 1;
+                let (mut had, began) = (text(notes), Instant::now());
                 key(desk, c);
                 loop {
                     let now = text(notes);
+                    if on_its_way.is_some_and(|late| more(&had, late, &now)) {
+                        had = now.clone();
+                        on_its_way = None;
+                    }
                     if now.len() > had.len() {
-                        right &= now == format!("{had}{c}");
+                        if !more(&had, c, &now) {
+                            wrong.push(format!("{c:?} in {had:?} gave {now:?}"));
+                        }
+                        on_its_way = None;
                         letters += 1;
                         break;
                     }
                     // Sent to the window that has just come before theirs.
                     if !in_front(top) && began.elapsed() > Duration::from_millis(50) || began.elapsed() > Duration::from_secs(8) {
+                        on_its_way = Some(c);
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(2));
@@ -136,7 +171,10 @@ impl Typing {
                 worst = worst.max(began.elapsed().as_millis());
                 std::thread::sleep(Duration::from_millis(20));
             }
-            (worst, letters, taken, right)
+            if locked {
+                println!("STILL Windows was to refuse others, and said yes {locks} times of {sent}");
+            }
+            (worst, letters, taken, wrong)
         });
         Typing { stop, hand }
     }
@@ -144,10 +182,10 @@ impl Typing {
     /// The longest a letter or a click of theirs took, in ms.
     fn ends(self, during: &str) -> u128 {
         self.stop.store(true, Ordering::Relaxed);
-        let (worst, letters, taken, right) = self.hand.join().unwrap();
+        let (worst, letters, taken, wrong) = self.hand.join().unwrap();
         println!("STILL {during}: {worst} ms at most, {letters} letters, {taken} times another window came before theirs");
         assert!(letters > 10, "{during}: they had time to type");
-        assert!(right, "{during}: a letter became another");
+        assert!(wrong.is_empty(), "{during}: a letter became another: {wrong:?}");
         worst
     }
 }
@@ -167,7 +205,15 @@ fn two(desk: &mut dyn Desk) -> (App, App, u64, (u64, u32)) {
 }
 
 fn name_of(desk: &mut dyn Desk, w: u64) -> String {
-    desk.tree(w, 4_000).unwrap().nodes.into_iter().find(|n| n.role == "text box" && n.name.contains("Name")).expect("the field Name").id
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let all = desk.tree(w, 4_000).unwrap().nodes;
+        if let Some(n) = all.iter().find(|n| n.role == "text box" && n.name.contains("Name")) {
+            return n.id.clone();
+        }
+        assert!(Instant::now() < end, "the field Name: {all:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 /// Handing keys to one window alone is for Meccha on Windows itself.
@@ -209,12 +255,14 @@ fn a_program_that_stalls_while_ctrl_is_held_in_it() {
     let began = Instant::now();
     let _ = desk.ready(w, &name);
     let got = g(desk);
-    println!("STILL made ready and pressed in while it stalls: {} ms, {got:?}", began.elapsed().as_millis());
+    let waited = began.elapsed();
+    println!("STILL made ready and pressed in while it stalls: {} ms, {got:?}", waited.as_millis());
     std::thread::sleep(STALL.saturating_sub(began.elapsed()));
     drop(still);
     let pressed = typing.ends("keys for a program that stalls");
     desk.release();
     assert!(calm < STILL && held < STILL && pressed < STILL, "calm {calm}, held {held}, pressed {pressed} ms");
+    assert!(waited < Duration::from_millis(2_000) && got.is_err_and(|e| e.to_string().contains("does not answer now")), "Meccha itself does not wait for it, and says why: {waited:?}");
 }
 
 /// Meccha's own thread is held up right after Ctrl went down, and the person
@@ -251,8 +299,10 @@ fn meccha_held_up_while_ctrl_is_held() {
     assert!(x.is_err() && text(field(w, NAME)) == "hello", "{x:?}: {:?}", text(field(w, NAME)));
 }
 
-/// Brought forward while it answers nobody and the person types: with the
-/// lock on the window in front held, as it is while they type.
+/// Brought forward while it answers nobody and the person types, and Windows
+/// refuses it when it is only asked. It passed before as well, when the window
+/// in front could be joined for it: a move of the mouse was enough, and nobody
+/// got as far as that.
 #[test]
 fn a_window_that_stalls_is_brought_forward() {
     if !asked() {
@@ -261,26 +311,43 @@ fn a_window_that_stalls_is_brought_forward() {
     let mut desk = meccha_desk::open(&backend()).unwrap();
     let desk = desk.as_mut();
     let (_a, _b, theirs, (w, pid)) = two(desk);
-    let typing = Typing::begins(theirs);
+    let typing = Typing::with(theirs, true);
     std::thread::sleep(Duration::from_millis(500));
     let still = Stalled::now(pid);
     // From a thread of its own: it may never come back.
     let (done, heard) = std::sync::mpsc::channel();
+    let (says, who) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut desk = meccha_desk::open(&backend()).unwrap();
+        let _ = says.send(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
         for _ in 0..5 {
+            // Whether Windows does refuse it, asked twice as Meccha does.
+            let asked = [(); 2].map(|()| unsafe {
+                let _ = SetForegroundWindow(hwnd(w));
+                in_front(w)
+            });
+            println!("STILL asked of Windows twice, in front after it: {asked:?}");
             let began = Instant::now();
             let _ = desk.window(w, WindowDo::Focus);
             let _ = done.send(began.elapsed().as_millis());
             std::thread::sleep(Duration::from_millis(300));
         }
     });
-    std::thread::sleep(STALL);
+    // Whether it is in the person's input queue: then it has their window.
+    let bringer = who.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (mut joined, began) = (0, Instant::now());
+    while began.elapsed() < STALL {
+        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        joined += (unsafe { GetGUIThreadInfo(bringer, &mut info) }.is_ok() && !info.hwndActive.is_invalid()) as u32;
+        std::thread::yield_now();
+    }
     drop(still);
+    println!("STILL seen in an input queue with windows {joined} times");
     let took: Vec<u128> = heard.try_iter().collect();
     let worst = typing.ends("a window that stalls is brought forward");
     println!("STILL each time it was brought forward: {took:?} ms");
     assert!(worst < STILL, "{worst} ms");
+    assert_eq!(joined, 0, "it never shares the input of a window");
     assert!(!took.is_empty() && took.iter().all(|t| *t < 1_500), "{took:?}");
 }
 
