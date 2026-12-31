@@ -398,6 +398,8 @@ pub struct Mac {
     /// Programs that did not answer: they show a question of
     /// their own and say nothing before it is answered.
     deaf: HashSet<u32>,
+    /// When macOS last took long and did not say which program is in front.
+    unsaid: Option<Instant>,
     /// The program in front that last let itself be waited for, and when.
     slow: Option<(u32, Instant)>,
     /// Programs that did not say which windows they have, and when.
@@ -600,7 +602,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), slow: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), unsaid: None, slow: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -753,10 +755,15 @@ impl Mac {
         }
     }
 
+    /// Whether a program did not answer just now.
+    fn hangs(&self, pid: u32) -> bool {
+        self.deaf.contains(&pid) || self.mute.get(&pid).is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+    }
+
     /// The windows a program names. One that hangs is not waited for at every
     /// look at the desktop.
     fn named(&mut self, pid: u32) -> Vec<Cf> {
-        if self.deaf.contains(&pid) || self.mute.get(&pid).is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+        if self.hangs(pid) {
             return Vec::new();
         }
         let Some(a) = app(pid) else { return Vec::new() };
@@ -1052,7 +1059,15 @@ impl Mac {
 
     fn front(&mut self) -> (u32, Option<u64>) {
         let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) else { return (0, None) };
-        let Some(app) = attribute(&all, "AXFocusedApplication") else { return (0, None) };
+        // While the one in front hangs, macOS itself may wait for it: the
+        // uppermost window counts, until it is asked again.
+        if self.unsaid.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+            return (0, None);
+        }
+        let began = Instant::now();
+        let app = attribute(&all, "AXFocusedApplication");
+        self.unsaid = (app.is_none() && began.elapsed() > Duration::from_millis(400)).then(Instant::now);
+        let Some(app) = app else { return (0, None) };
         let mut pid = 0;
         unsafe { AXUIElementGetPid(app.0, &mut pid) };
         let pid = pid as u32;
@@ -1098,9 +1113,11 @@ impl Desk for Mac {
     }
 
     fn windows(&mut self) -> Result<Vec<Window>> {
+        let began = Instant::now();
         // On the screen, without the desktop's own.
         let all = Cf::own(unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) }).ok_or("macOS does not list its windows")?;
         let (front_pid, front_window) = self.front();
+        let fronted = began.elapsed();
         self.hints.clear();
         let mut out: Vec<Window> = Vec::new();
         let mut titles: HashMap<u32, HashMap<u64, String>> = HashMap::new();
@@ -1175,11 +1192,17 @@ impl Desk for Mac {
             }
         }
         if self.hidden.0.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            let looks = Instant::now();
             let mut away = Vec::new();
             let mut pids: Vec<(u32, String)> = Cf::own(unsafe { CGWindowListCopyWindowInfo(0, 0) }).map(|l| l.list().iter().filter(|d| d.at("kCGWindowLayer").and_then(|v| v.real()) == Some(0.0)).filter_map(|d| Some((d.at("kCGWindowOwnerPID")?.real()? as u32, d.at("kCGWindowOwnerName")?.text()?))).collect()).unwrap_or_default();
             pids.sort();
             pids.dedup();
             for (pid, program) in pids {
+                // Of one that hangs, what was known.
+                if self.hangs(pid) {
+                    away.extend(self.hidden.1.iter().filter(|w| w.pid == pid).cloned());
+                    continue;
+                }
                 let Some(app) = app(pid) else { continue };
                 unsafe { AXUIElementSetMessagingTimeout(app.0, 0.2) };
                 for w in attribute(&app, "AXWindows").map(|l| l.list()).unwrap_or_default() {
@@ -1191,7 +1214,11 @@ impl Desk for Mac {
                     }
                 }
             }
-            self.hidden = (Some(Instant::now()), away);
+            // Where that takes long it is done less often.
+            self.hidden = (Some(Instant::now() + looks.elapsed() * 10), away);
+        }
+        if began.elapsed() > Duration::from_millis(400) && std::env::var_os("MECCHA_DESK_TEST").is_some() {
+            println!("    . the list of windows took {} ms, of it who is in front {}", began.elapsed().as_millis(), fronted.as_millis());
         }
         let more: Vec<Window> = self.hidden.1.iter().filter(|h| !out.iter().any(|w| w.id == h.id)).cloned().collect();
         out.extend(more);

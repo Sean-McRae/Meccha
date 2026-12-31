@@ -206,6 +206,9 @@ jobs:
           MECCHA_DESK_TEST: "1"
         run: |
           export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
+          # The machine's icon service hangs at times, and whoever asks it for
+          # a picture hangs with it (Terminal did): it begins afresh.
+          sudo -n killall iconservicesagent iconservicesd || true
           # What it waits for, while it answers nobody.
           (sleep 30; for p in $(pgrep -x "Google Chrome"); do echo "WAITING, Chrome $p"; sudo -n /usr/bin/sample "$p" 2 -mayDie -file /dev/stdout | head -160; done) &
           cargo test --locked -p meccha-desk --test kinds -- --nocapture --test-threads=1 browser
@@ -225,6 +228,7 @@ jobs:
         run: |
           export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
           export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer" MECCHA_DESK_KEEPER="$PWD/target/debug/examples/keeper"
+          sudo -n killall iconservicesagent iconservicesd || true
           cargo test --locked -p meccha-desk --test theirs -- --nocapture --test-threads=1 --skip browser
       - name: The own pointer
         if: ${{ !cancelled() }}
