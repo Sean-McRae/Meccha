@@ -157,14 +157,21 @@ function remarks(cfg) {
   return out;
 }
 
+/// What a chat cost: [read anew, read from the cache, written].
+function used(out) {
+  let usage = {};
+  try { usage = JSON.parse(out.slice(out.indexOf('{'))).usage ?? {}; } catch { /* it ended early */ }
+  return [(usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0), usage.cache_read_input_tokens ?? 0, usage.output_tokens ?? 0];
+}
+
 const talk = (dir, env, text) => new Promise((done) => {
-  const child = spawn(exe, ['-p', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions', text], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const child = spawn(exe, ['-p', '--output-format', 'json', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions', text], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let [out, problem] = ['', ''];
   child.stdout.on('data', (d) => (out += d));
   child.stderr.on('data', (d) => (problem = (problem + d).slice(-300)));
   const late = setTimeout(() => { problem = `not finished after ${minutes} minutes`; child.kill(); }, minutes * 60_000);
-  child.on('error', (e) => { clearTimeout(late); done({ out, problem: e.message }); });
-  child.on('exit', (code) => { clearTimeout(late); done({ out, problem: code ? problem || `ended with ${code}` : '' }); });
+  child.on('error', (e) => { clearTimeout(late); done({ usage: used(out), problem: e.message }); });
+  child.on('exit', (code) => { clearTimeout(late); done({ usage: used(out), problem: code ? problem || `ended with ${code}` : '' }); });
 });
 
 async function run(task, nth) {
@@ -179,19 +186,22 @@ async function run(task, nth) {
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k)))), MECCHA_CONFIG_DIR: cfg, ...(without ? { MECCHA_NO_REMARK: 'reason,stuck' } : {}) };
   const began = performance.now();
   let problem = '';
+  const tokens = [0, 0, 0];
   for (const [text, plan, end] of task.talks) {
     model?.say(plan, end);
-    problem ||= (await talk(dir, env, text)).problem;
+    const said = await talk(dir, env, text);
+    problem ||= said.problem;
+    said.usage.forEach((n, i) => (tokens[i] += n));
   }
   model?.close();
   const heard = remarks(cfg);
-  const out = { id: task.id, field: task.field, without, right: problem ? false : task.right(dir), heard, ms: Math.round(performance.now() - began), problem, files: Object.fromEntries(fs.readdirSync(dir).filter((f) => fs.statSync(path.join(dir, f)).isFile()).map((f) => [f, read(dir, f).slice(0, 20_000)])) };
+  const out = { id: task.id, field: task.field, without, right: problem ? false : task.right(dir), heard, ms: Math.round(performance.now() - began), tokens, problem, files: Object.fromEntries(fs.readdirSync(dir).filter((f) => fs.statSync(path.join(dir, f)).isFile()).map((f) => [f, read(dir, f).slice(0, 20_000)])) };
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }
   return out;
 }
 
 const results = [];
-console.log(`${without ? 'Without' : 'With'} the remark\n${['request', 'remarks', standIn ? 'as it should' : 'right', 'time'].map((t) => t.padEnd(14)).join('')}`);
+console.log(`${without ? 'Without' : 'With'} the remark\n${['request', 'remarks', standIn ? 'as it should' : 'right', 'time', 'new', 'cached', 'written'].map((t) => t.padEnd(14)).join('')}`);
 for (const task of SET.filter((t) => (only ? only.split(',').includes(t.id) : !t.writing))) {
   for (let nth = 1; nth <= times; nth += 1) {
     const r = await run(task, nth);
@@ -199,10 +209,12 @@ for (const task of SET.filter((t) => (only ? only.split(',').includes(t.id) : !t
     // The scripted model takes out whatever it hears: there only the remark counts.
     r.fits = task.remark === null ? null : r.heard.length > 0 === (task.remark && !without);
     const verdict = standIn ? r.fits : r.right;
-    console.log([r.id, String(r.heard.length), verdict === null ? '-' : verdict ? 'yes' : 'NO', `${(r.ms / 1000).toFixed(1)} s`].map((t) => t.padEnd(14)).join('') + r.problem.trim().split('\n').pop());
+    console.log([r.id, String(r.heard.length), verdict === null ? '-' : verdict ? 'yes' : 'NO', `${(r.ms / 1000).toFixed(1)} s`, ...r.tokens.map(String)].map((t) => t.padEnd(14)).join('') + r.problem.trim().split('\n').pop());
     if (standIn || keep) for (const text of r.heard) console.log(`              ${text}`);
     if (jsonFile) fs.writeFileSync(jsonFile, JSON.stringify(results, null, 1));
   }
 }
 const judged = results.filter((r) => (standIn ? r.fits : r.right) !== null);
 console.log(`\n${standIn ? 'As it should' : 'Right'}: ${judged.filter((r) => (standIn ? r.fits : r.right)).length} of ${judged.length}`);
+const middle = (list) => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)] ?? 0;
+if (results.length) console.log(`Middle of all: ${(middle(results.map((r) => r.ms)) / 1000).toFixed(1)} s; tokens read anew ${middle(results.map((r) => r.tokens[0]))}, from the cache ${middle(results.map((r) => r.tokens[1]))}, written ${middle(results.map((r) => r.tokens[2]))}.`);
