@@ -9,7 +9,9 @@
 //! matches a request, what the person had to add last time, how similar work
 //! went, what helped against an error, why a line stands there, what is
 //! learned from the log, and what Meccha itself writes into a brain. What
-//! somebody put down to be remembered is theirs and stays whole.
+//! somebody put down to be remembered is theirs and stays whole. When the
+//! agent puts one down with its Memory tool, that is asked once: did the
+//! person want it?
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -212,6 +214,12 @@ fn ranges(text: &str) -> Vec<Range<usize>> {
     out.retain(|r| !(text[..r.start].ends_with('(') && text[r.start..].starts_with(LEFT_OUT.trim_matches(['(', ')']))));
     out.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
     out
+}
+
+/// The codes and passwords somebody says in `text`. The stand-in of a key is
+/// none: it gives nothing away.
+pub fn said_in(text: &str) -> Vec<String> {
+    ranges(text).into_iter().map(|r| text[r].to_string()).filter(|code| !code.contains("‹secret:")).collect()
 }
 
 /// `text` without the codes and passwords somebody says in it.

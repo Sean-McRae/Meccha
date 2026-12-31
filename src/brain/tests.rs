@@ -807,10 +807,16 @@ fn elsewhere(dir: &Path, name: &str) -> ToolContext {
 
 const CODE: &str = "4417-9026";
 
+/// A code is asked about the first time, and goes in with the second.
+fn use_code(ctx: &ToolContext, input: Value) -> String {
+    assert!(refused(ctx, input.clone()).starts_with("Nothing was put down yet"));
+    use_brain(ctx, input)
+}
+
 /// A brain begun in `dir` with a code, a rule and a person in it.
 fn lock(dir: &Path) -> ToolContext {
     let home = context(dir);
-    let told = use_brain(&home, json!({"name": "Lock of the mill", "goal": "Open the old lock of the mill", "entries": [
+    let told = use_code(&home, json!({"name": "Lock of the mill", "goal": "Open the old lock of the mill", "entries": [
         {"text": format!("The code for the mill door is {CODE}"), "kind": "result", "state": "holds"},
         {"text": "Oil the lock before it is turned", "kind": "rule", "state": "holds"},
         {"text": "Mrs. Vance pays late", "kind": "person"}
@@ -861,7 +867,7 @@ fn a_brain_is_whole_where_it_was_begun_and_says_elsewhere_what_is_left_out() {
 fn a_list_and_a_wrong_name_go_through_the_same_gate() {
     let dir = tempfile::tempdir().unwrap();
     let home = context(dir.path());
-    use_brain(&home, json!({"name": "Safe", "goal": format!("Open the safe, the code is {CODE}"), "text": format!("The code for the safe is {CODE}"), "kind": "result", "state": "holds"}));
+    use_code(&home, json!({"name": "Safe", "goal": format!("Open the safe, the code is {CODE}"), "text": format!("The code for the safe is {CODE}"), "kind": "result", "state": "holds"}));
     assert!(use_brain(&home, json!({"do": "list"})).contains(CODE));
     let there = elsewhere(dir.path(), "there");
     for told in [use_brain(&there, json!({"do": "list"})), refused(&there, json!({"name": "Sofa"}))] {

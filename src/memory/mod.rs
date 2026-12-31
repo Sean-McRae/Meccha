@@ -522,6 +522,9 @@ struct SessionInner {
     /// Whether the history this process started from is known to hold no
     /// third-party content (`None` until the first turn).
     clean_start: Option<bool>,
+    /// Codes and passwords the agent was asked about when it first wanted to
+    /// put them down.
+    asked_about: HashSet<String>,
     /// Lessons that changed while a turn ran: before and after.
     later: Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)>,
 }
@@ -534,6 +537,12 @@ impl SessionMemory {
 
     pub fn take_later(&self) -> Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)> {
         std::mem::take(&mut self.inner.lock().unwrap().later)
+    }
+
+    /// Whether one of `codes` was not asked about yet; from now on all were.
+    pub fn first_asked(&self, codes: Vec<String>) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        codes.into_iter().fold(false, |first, code| inner.asked_about.insert(code) || first)
     }
 
     pub fn taint(&self) {

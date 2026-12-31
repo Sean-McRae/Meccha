@@ -34,7 +34,7 @@ fn memory_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "Memory",
-            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; what the user asks you to remember or tells you about themselves or their work, also in passing (\"I always want metric units\"), is a claim with from_user, and is at hand in every later session: about=person when it is about them, their taste, way of working or computer and so holds in every folder; a different value from a subagent becomes a CONFLICT entry), forget (key), resolve (id of a conflict, value, evidence), merge_inbox (what subagents proposed: without ids it lists them; ids takes those, leave with why turns those down), unmerge (id=ep:…), adopt_skill (name), list. Subagents write into the open brain like you; their other writes go to the inbox as proposals; propose (text, sources) suggests a note.",
+            "Record structured memory that outlives the session. Actions: question (open one with text, or update by id: state open|under_test|supported|refuted|dormant; supported/refuted need evidence ids), dead_end (tried, why, evidence), decide (a decision record: title, context, decision, consequences; supersedes=N replaces decision N), claim (key, value, sources; what the user asks you to remember or tells you about themselves or their work, also in passing (\"I always want metric units\"), is a claim with from_user, and is at hand in every later session: about=person when it is about them, their taste, way of working or computer and so holds in every folder; what holds only for now or for a while, a maybe and what somebody else wrote are none; a different value from a subagent becomes a CONFLICT entry), forget (key), resolve (id of a conflict, value, evidence), merge_inbox (what subagents proposed: without ids it lists them; ids takes those, leave with why turns those down), unmerge (id=ep:…), adopt_skill (name), list. Subagents write into the open brain like you; their other writes go to the inbox as proposals; propose (text, sources) suggests a note.",
             json!({
                 "type": "object",
                 "properties": {
@@ -122,8 +122,36 @@ fn log(ctx: &ToolContext, kind: &str, text: String, evidence: &[String], trust: 
     episodes::append(ctx, event);
 }
 
+/// The codes and passwords that a call would put down.
+fn codes_in(input: &Value) -> Vec<String> {
+    const WORDS: [&str; 9] = ["text", "value", "why", "tried", "title", "context", "decision", "consequences", "goal"];
+    let mut out: Vec<String> = Vec::new();
+    for (field, value) in input.as_object().into_iter().flatten() {
+        match value {
+            Value::String(text) if WORDS.contains(&field.as_str()) => out.extend(super::codes::said_in(text)),
+            Value::Array(items) if matches!(field.as_str(), "entries" | "links") => {
+                for item in items {
+                    out.extend(item.as_str().map(super::codes::said_in).unwrap_or_else(|| codes_in(item)));
+                }
+            }
+            _ => {}
+        }
+    }
+    // The key says what the value is: `door.code`, `4417`.
+    let key = s(input, "key").replace(['.', '_', '-', '/'], " ");
+    if !key.is_empty() {
+        out.extend(super::codes::said_in(&format!("{key}: {}", s(input, "value"))));
+    }
+    out
+}
+
 pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let action = s(input, "action");
+    // What was only said in passing is not for every later chat. Asked once
+    // for each; the agent decides.
+    if ctx.state.memory.first_asked(codes_in(input)) {
+        return ToolOutcome::err("Nothing was put down yet: there is a code or a password in it. Did the person want it remembered, or does later work need it? Then make the same call again and it is put down. If it was only said in passing, leave it out: it stays in this chat.");
+    }
     if action == "brain" {
         return crate::brain::tool::run(ctx, input);
     }
@@ -205,7 +233,9 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             let (key, value) = (claim.key.clone(), claim.value.clone());
             // Their own words speak for themselves. The model's word that
             // the user said it counts while nothing else could have.
-            claim.said = persons_words(&ctx.state.security.user_text(), &value);
+            // A code in a sentence beside it was not asked about.
+            let whole = !codes_in(input).is_empty();
+            claim.said = persons_words(&ctx.state.security.user_text(), &value).map(|said| if whole { said } else { super::codes::for_another_chat(&said).into_owned() });
             let marked = input.get("from_user").and_then(Value::as_bool).unwrap_or(false);
             claim.from_user = claim.said.is_some() || marked && trust == Trust::Trusted;
             // What the person said is theirs, not for a store a team commits;
@@ -472,6 +502,54 @@ pub fn list(root: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use crate::tools::execute_tool;
+
+    #[test]
+    fn a_code_or_a_password_is_asked_about_once_before_it_is_put_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        // The folder's store, and that for the person's own words.
+        let stores = [project_root(&ctx.cwd), super::super::own::written(&ctx.cwd)[0].clone()];
+        let empty = || stores.iter().all(|s| registers::claims(s).is_empty() && registers::questions(s).is_empty());
+        let call = |input: Value| memory_tool(&ctx, &input);
+        for (n, input) in [
+            json!({"action": "claim", "key": "door", "value": "The user's door code is 4417.", "from_user": true}),
+            // Only the key says what it is.
+            json!({"action": "claim", "key": "alarm.code", "value": "5528"}),
+            json!({"action": "question", "text": "The password for the pump is horse battery. Does it still hold?"}),
+            json!({"action": "brain", "name": "Doors", "goal": "All the doors", "entries": [{"text": "The code for the cellar is 6639", "kind": "result"}]}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let first = call(input.clone());
+            assert!(first.is_error && first.output.starts_with("Nothing was put down yet"), "{n}: {}", first.output);
+            assert!(empty() && ctx.state.brain.path().is_none(), "{n}");
+            // The same call again is the answer.
+            let second = call(input.clone());
+            assert!(!second.is_error, "{n}: {}", second.output);
+            assert!(!empty() || ctx.state.brain.path().is_some(), "{n}");
+            for (store, file) in stores.iter().flat_map(|s| [(s, registers::CLAIMS), (s, registers::QUESTIONS)]) {
+                let _ = std::fs::remove_file(store.join(file));
+            }
+        }
+        // Not a second time for the same one, in whatever words.
+        assert!(!call(json!({"action": "claim", "key": "cellar", "value": "The cellar code is 6639"})).is_error);
+        // Numbers that are no secret go straight in.
+        for value in ["The zip code is 10115", "The exit code is 137", "The door is 4417 millimetres wide"] {
+            assert!(!call(json!({"action": "claim", "key": "size", "value": value})).is_error, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_code_said_beside_what_is_remembered_does_not_come_along() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        ctx.state.security.note_user("The door of the shop has the code 4417 and opens at nine.");
+        assert!(!memory_tool(&ctx, &json!({"action": "claim", "key": "shop.hours", "value": "the door of the shop opens at nine"})).is_error);
+        let limits = crate::memory::MemorySettings::default().limits();
+        let view = super::super::view::render(&super::super::own::written(&ctx.cwd)[0], super::super::Scope::Project, &limits, chrono::Utc::now()).unwrap_or_default();
+        assert!(!view.contains("4417"), "{view}");
+    }
 
     #[tokio::test]
     async fn what_the_person_said_is_at_hand_in_every_later_session() {
