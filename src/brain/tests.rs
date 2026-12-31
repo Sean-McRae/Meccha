@@ -593,7 +593,7 @@ fn an_attempt_that_ended_is_an_entry_until_its_goal_is_proven() {
         assert!(entry.why.contains("ran out of memory") && entry.why.contains("untried: read in parts"), "{}", entry.why);
     }
     let evidence = vec![Evidence::Command { command: "bench".into(), exit_code: Some(0), excerpt: String::new(), call_id: "t1".into(), by_harness: true }];
-    let proven = crate::harness::Criterion { id: "C1".into(), status: "done".into(), belief: Belief { evidence, ..Default::default() }, ..crate::harness::Criterion::new("It takes a second") };
+    let proven = crate::harness::Criterion { id: "C1".into(), status: "done".into(), belief: Belief { kind: crate::evidence::BeliefKind::Observed, evidence, ..Default::default() }, ..crate::harness::Criterion::new("It takes a second") };
     assert!(proven.is_met());
     ctx.state.mission.lock().unwrap().as_mut().unwrap().criteria.push(proven);
     facts::keep(&ctx);

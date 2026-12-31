@@ -705,11 +705,16 @@ pub fn told_elsewhere(facts: &[crate::evidence::Belief], session: &str) -> impl 
     move |entry: &Entry| facts.contains(&entry.id) || entry.also.iter().any(|name| name.starts_with(&own))
 }
 
+/// It found something out: one dead end is worth more than three questions.
+fn knows(brain: &Brain) -> bool {
+    brain.live().count() > 2 || brain.live().any(|i| matches!(brain.entries[i].state.as_str(), "holds" | "refuted"))
+}
+
 /// The brains of earlier work in this folder: a chat elsewhere is about
 /// something else.
 pub fn of_here(ctx: &ToolContext) -> Vec<Arc<Brain>> {
     let here = ctx.cwd.display().to_string();
-    super::all(&super::root(&ctx.config_dir)).into_iter().filter(|b| b.about.into.is_empty() && b.about.folders.contains(&here) && b.live().count() > 2).collect()
+    super::all(&super::root(&ctx.config_dir)).into_iter().filter(|b| b.about.into.is_empty() && b.about.folders.contains(&here) && knows(b)).collect()
 }
 
 /// The open brain and the names of others, for the live state. Empty when

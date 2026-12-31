@@ -1987,7 +1987,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Supply the field's standards and terms wherever the person has not. Deliver what they want to end up with (an answer, an approach, a decision, a change, a finished thing), however it is worded. The expert skill has the playbook for big work.
 - Novel work starts from the closest solved instance: find where that work left off, then extend, combine or adapt it. Search before calling anything new. The research skill has the full playbook.
 - A claim counts once a real check backs it: a test, a measurement, a page you fetched. Cite only pages you fetched, each claim with a short verbatim quote and its URL; WebFetch with quote checks one. Back what matters with two independent sources, the original first, dated. Say what is evidence and what is inference.
-- Record what a later session could reuse (methods, tools, gotchas, key sources) with FieldNotes, once the result has shown that it holds. If neither you nor a tool has a capability, get it (Plugins finds and installs ready ones) or build it: a script, a tool server that Plugins connects at once, or a skill in .meccha/skills/NAME/SKILL.md, in use as soon as it is written.
+- Record what a later session could reuse (methods, tools, traps, sources) with FieldNotes, once the result shows it holds. If a capability is missing, get it (Plugins finds and installs ready ones) or build it: a script, a tool server (Plugins connects it), or a skill (.meccha/skills/NAME/SKILL.md). Both work at once.
 
 # Match effort to the task
 - Simple questions and small changes: answer or do them directly and stop. No plan, todos, mission, or subagents.
@@ -2363,7 +2363,7 @@ mod tests {
             "A claim counts once a real check backs it",
             "Search before calling anything new",
             "FieldNotes",
-            "build it: a script, a tool server that Plugins connects at once, or a skill",
+            "build it: a script, a tool server (Plugins connects it), or a skill",
             "The expert skill has the playbook",
             "The research skill has the full playbook",
         ] {

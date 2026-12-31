@@ -630,7 +630,7 @@ mod tests {
         // Its server does not start, and says why; the rest is there.
         let said = crate::abilities::settle(&ctx.runtime).await.join("\n");
         assert!(said.starts_with("The tool server cam does not run: ") && said.contains("was not found on this computer"), "{said}");
-        let critic = || ctx.runtime.kinds().values().any(|a| a.description == "Says what is wrong");
+        let critic = || ctx.runtime.now().agents.values().any(|a| a.description.contains("Says what is wrong"));
         assert!(critic() && ctx.runtime.now().commands.contains_key("go"));
         // Ready in the session that installed it.
         let used = crate::tools::execute_tool(&ctx, "Skill", &json!({"skill": "film"})).await;

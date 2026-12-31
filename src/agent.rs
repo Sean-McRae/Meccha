@@ -4529,6 +4529,7 @@ impl Agent {
         crate::pace::mark("snapshot");
         if self.depth == 0 {
             crate::judge::Held::next_request(&mut self.state.held.lock().unwrap());
+            crate::abilities::meet(&self.runtime).await;
         }
         let mut method_used = None;
         let mut early: Option<Early> = None;
@@ -5392,8 +5393,9 @@ impl Agent {
                     continue;
                 }
                 if std::mem::take(&mut came_between) && !response.cut_off() {
-                    // What they were told belongs to the way there.
-                    heard = told_them(so_far);
+                    // What they were told belongs to the way there. Where only
+                    // a check is left, it is an answer beside the first.
+                    heard = if checking { crate::last_word::Said::answer(so_far) } else { told_them(so_far) };
                     said.clear();
                     self.push_harness_message(tx, format!("{GO_ON_OPEN}\nThe person has your answer to what they wrote in between. The work it came into was not finished at that moment: go on with it now, from the next step. If it is finished, or they ended or replaced it, reply with only OK.\n</work_goes_on>"));
                     continue;

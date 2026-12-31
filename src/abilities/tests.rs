@@ -93,6 +93,28 @@ async fn a_server_written_in_the_task_is_used_breaks_says_why_and_is_mended() {
     assert!(whole.contains("- shout (tool server): does not run: "), "{whole}");
 }
 
+/// What the person added and then asked for is there with the first request;
+/// one that takes long to start holds nobody up.
+#[tokio::test]
+async fn a_server_added_just_before_the_request_is_there_with_it() {
+    for (slow, there) in [("", true), ("import time; time.sleep(20)\n", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![Reply::Text("done".into())]).await;
+        let mut runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
+        Arc::get_mut(&mut runtime).expect("nobody else has it yet").loaded.found.own = true;
+        std::fs::write(dir.path().join("shout.py"), format!("{slow}{SHOUT}")).unwrap();
+        std::fs::create_dir_all(&runtime.config_dir).unwrap();
+        std::fs::write(runtime.config_dir.join("mcp.json"), json!({"mcpServers": {"shout": {"command": "python3", "args": ["shout.py"]}}}).to_string()).unwrap();
+        let mut agent = crate::agent::test_agent(runtime, dir.path(), "added-test");
+        let began = std::time::Instant::now();
+        agent.run_turn("Say it loudly.", &None).await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(15), "{:?}", began.elapsed());
+        let first = server.bodies.lock().unwrap()[0].to_string();
+        assert!(first.contains("shout (tool server): "), "{first}");
+        assert_eq!(first.contains("mcp__shout__say"), there, "{first}");
+    }
+}
+
 /// The next session in the folder has it again: by itself where its command
 /// would run without a question, else as an offer.
 #[tokio::test]
