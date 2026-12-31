@@ -402,6 +402,8 @@ pub struct Hands {
     lively: HashSet<u64>,
     /// The window went on while it was last read.
     went: bool,
+    /// Only what may have changed was asked at that reading.
+    partly: bool,
     /// Windows that name another control at a place than lies there.
     odd: HashSet<u64>,
     /// Which windows go on by themselves, and how.
@@ -681,7 +683,7 @@ fn is_document(name: &str) -> bool {
 
 impl Hands {
     pub fn new(desk: Box<dyn Desk>) -> Hands {
-        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, hung: None, later: Vec::new(), acted: false, own: (0, 0), drawn: None, moved: false, halted: false, last: None, began: Instant::now(), sight: eye::Sight::default(), wrote: None, lively: HashSet::new(), went: false, odd: HashSet::new(), paces: HashMap::new(), did: None, quick: None, needed: Default::default(), playing: None }
+        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, hung: None, later: Vec::new(), acted: false, own: (0, 0), drawn: None, moved: false, halted: false, last: None, began: Instant::now(), sight: eye::Sight::default(), wrote: None, lively: HashSet::new(), went: false, partly: false, odd: HashSet::new(), paces: HashMap::new(), did: None, quick: None, needed: Default::default(), playing: None }
     }
 
     pub fn desk(&mut self) -> &mut dyn Desk {
@@ -805,6 +807,12 @@ impl Hands {
 
     /// Its controls and those of its menus, unless it is the person's own.
     fn read(&mut self, w: &Window) -> Result<Tree> {
+        self.reads(w, false)
+    }
+
+    /// `again`: what the window was before is known, and only what may be
+    /// different since is asked, where that is quicker.
+    fn reads(&mut self, w: &Window, again: bool) -> Result<Tree> {
         if let Some(why) = guard::persons(w) {
             return Err(why);
         }
@@ -813,7 +821,12 @@ impl Hands {
         }
         let popups: Vec<u64> = self.desk.windows()?.iter().filter(|p| p.popup && p.pid == w.pid && p.id != w.id).map(|p| p.id).collect();
         let began = Instant::now();
-        let mut main = self.desk.tree(w.id, MOST)?;
+        let quick = if again { self.desk.again(w.id, MOST).ok().flatten() } else { None };
+        self.partly = quick.is_some();
+        let mut main = match quick {
+            Some(tree) => tree,
+            None => self.desk.tree(w.id, MOST)?,
+        };
         self.went = began.elapsed() > ONE_MOMENT && self.of_one_moment(&mut main.nodes)?;
         let mut had: HashSet<String> = main.nodes.iter().map(|n| n.id.clone()).collect();
         let mut tree = Tree { nodes: Vec::new(), cut: main.cut };
@@ -828,7 +841,16 @@ impl Hands {
 
     /// Read a window: its controls, those of its open menus first.
     fn look(&mut self, session: &str, w: &Window) -> Result<View> {
-        let tree = self.read(w)?;
+        self.looks(session, w, false)
+    }
+
+    /// The same of a window that was read before.
+    fn look_again(&mut self, session: &str, w: &Window) -> Result<View> {
+        self.looks(session, w, true)
+    }
+
+    fn looks(&mut self, session: &str, w: &Window, again: bool) -> Result<View> {
+        let tree = self.reads(w, again)?;
         let s = self.session(session);
         let mut next = s.numbers.len() as u32;
         let numbers = &mut s.numbers;
@@ -3744,14 +3766,20 @@ impl Hands {
         }
         // It was read a moment ago, and nothing was done since.
         let known = if run.just_read { self.session(&session).view.clone().filter(|v| v.window == now.id) } else { None };
-        let view = match known.map_or_else(|| self.look(&session, &now), Ok) {
+        let mut view = match known.map_or_else(|| self.look_again(&session, &now), Ok) {
             Ok(v) => v,
             Err(e) => {
                 out.push_str(&format!("{e}\n"));
                 return Ok((out, Some(now)));
             }
         };
-        match before.view.as_ref().filter(|v| v.window == now.id) {
+        // The picture changed and no control that was asked did: then all is
+        // read.
+        let old = before.view.as_ref().filter(|v| v.window == now.id);
+        if self.partly && old.is_some_and(|old| view.since(old, CHANGED).is_none()) && before.window == Some(now.id) && differing(&before.glimpse, &self.glance(&now)) > 2 {
+            view = self.look(&session, &now)?;
+        }
+        match old {
             Some(old) => match view.since(old, CHANGED) {
                 Some(changes) => out.push_str(&changes),
                 None if quiet => {

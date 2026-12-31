@@ -362,6 +362,12 @@ pub trait Desk {
     fn windows(&mut self) -> Result<Vec<Window>>;
     /// The controls of a window, at most about `most`.
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree>;
+    /// The same as `tree` once a window was read, by asking only for what may
+    /// be different since. None: it has to be read, or that is as quick.
+    fn again(&mut self, window: u64, most: usize) -> Result<Option<Tree>> {
+        let _ = (window, most);
+        Ok(None)
+    }
     /// One control as it is now; `None` when it is gone.
     fn node(&mut self, id: &str) -> Result<Option<Node>>;
     /// What lies at a place of a window at this moment, asked for that one

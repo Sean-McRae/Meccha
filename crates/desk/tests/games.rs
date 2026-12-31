@@ -97,9 +97,8 @@ fn the_agent_aims_call_by_call() {
         if r.text.contains("not known whether it arrived") {
             by = Some((x as i32, y as i32));
         }
-        if r.error || acts.len() <= 4 {
-            println!("Red at {x}, {y}. {}", r.text);
-        }
+        // Every one: twice at the same place is a click on an old picture.
+        println!("Red at {x}, {y}, looked for {} ms. {}", looks.last().unwrap_or(&0), if r.error || acts.len() <= 4 { r.text.trim() } else { r.text.lines().next().unwrap_or("") });
     }
     (looks.sort_unstable(), acts.sort_unstable());
     let mid = |v: &[u128]| v.get(v.len() / 2).copied().unwrap_or(0);
