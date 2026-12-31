@@ -3,13 +3,14 @@
 // are found by the names the program uses, and what can be done about a row
 // stands in its `actions` ({ label, line }). A kind nobody thought of here
 // still shows. No page in the first half: scripts/facts.test.js checks it.
+import { yesWord } from '../composer/ask-rules.js';
 
 const str = (v) => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '').trim();
 const first = (row, keys) => keys.map((k) => str(row[k])).find(Boolean) || '';
 
 const HEADINGS = {
   background: 'Commands', tasks: 'Tasks', needs_you: 'Needs you', review: 'To look at', items: 'Waits for you', people: 'Who is there', prompts: 'By message', at_risk: 'May not work out', changed: 'What changed', timeline: 'In order',
-  held: 'Waits for your yes', decisions: 'Decided without you', questions: 'Questions', proof: 'Proof so far', missions: 'Missions', threads: 'Messages', files: 'Files', agents: 'Helpers', subagents: 'Helpers',
+  held: 'May Meccha do this?', decisions: 'Decided without you', questions: 'Questions', proof: 'Proof so far', missions: 'Missions', threads: 'Messages', files: 'Files', agents: 'Helpers', subagents: 'Helpers',
 };
 const NAMES = ['goal', 'question', 'action', 'title', 'prompt', 'name', 'label', 'command', 'target', 'path', 'mission', 'text', 'description', 'thread', 'id'];
 const CODE = new Set(['command', 'target', 'path']);
@@ -47,6 +48,14 @@ export function factRow(row) {
   };
 }
 
+// What was held for the person is answered with the words of every other question.
+const ANSWERS = [
+  [/^\/mission approve \S/, (row) => yesWord([row.reason])],
+  [/^\/mission always \S/, () => 'Yes, and don’t ask again in this mission'],
+  [/^\/mission deny \S/, () => 'No'],
+];
+const labelOf = (row, { label, line }) => (ANSWERS.find(([is]) => is.test(str(line))) || [0, () => str(label).replace(/^Overrule:\s*/, 'Instead: ')])[1](row);
+
 // The beginning of a line that the person's own words end.
 const TYPED = { answer: 'In your words', reply: 'Reply', ask: 'Write', change: 'Change' };
 
@@ -59,7 +68,7 @@ export function typedOf(it) {
   return other ? { label: 'Something else', line: other[0] } : null;
 }
 
-export const actionsOf = (it) => (Array.isArray(it && it.actions) ? it.actions : []).filter((a) => a && str(a.label) && /^\/\S/.test(str(a.line))).map((a) => ({ label: str(a.label).replace(/^Overrule:\s*/, 'Instead: '), line: str(a.line) }));
+export const actionsOf = (it) => (Array.isArray(it && it.actions) ? it.actions : []).filter((a) => a && str(a.label) && /^\/\S/.test(str(a.line))).map((a) => ({ label: labelOf(it, a), line: str(a.line) }));
 
 /** What cannot be put back asks once more. */
 export const isFinal = (line) => /^\/\S+\s+(clear|forget|unseal|remove|delete)\b/i.test(line);

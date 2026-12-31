@@ -113,7 +113,7 @@ module.exports = [
     await shot('markets');
   } }),
   settings('plugins-asks', 'capabilities', {
-    commands: { '/plugins add': { markdown: '✓ **Installed map-maker** · 1 skill, 1 tool server', ask: { kind: 'question', title: 'map-maker starts programs on this computer by itself', text: 'node C:\\Users\\Robin\\map-maker\\server.js', questions: [{ header: 'Plugin', question: 'Install it?', other: false, options: [{ label: 'Install', description: 'It may start these.' }, { label: 'Leave it', description: 'Nothing is installed.' }] }] } } },
+    commands: { '/plugins add': { markdown: '✓ **Installed map-maker** · 1 skill, 1 tool server', ask: { kind: 'question', title: 'map-maker starts programs on this computer by itself', text: 'node C:\\Users\\Robin\\map-maker\\server.js', questions: [{ header: 'Plugin', question: 'Install it?', other: false, options: [{ label: 'Install', description: 'It may start these.' }, { label: 'Leave it', description: 'Nothing is installed.', closes: true }] }] } } },
     async act({ js, wait, shot }) {
       await js(press('Plugins'));
       await wait(300);
@@ -124,7 +124,9 @@ module.exports = [
       await js(`[...document.querySelectorAll('dialog:last-of-type .btn.primary')].pop().click(); 1`);
       await wait(400);
       await shot();
-      await js(`[...document.querySelectorAll('.q-choice')][0].click(); 1`);
+      const ways = await js(`[...document.querySelectorAll('dialog.set-ask button')].filter((b) => b.offsetParent).map((b) => b.textContent.trim() || b.getAttribute('aria-label')).join()`);
+      if (!ways.endsWith('Cancel,Install')) throw new Error(`One way out: ${ways}`);
+      await js(`document.querySelector('dialog.set-ask .btn.primary').click(); 1`);
       await wait(600);
       await shot('done');
     },
@@ -132,7 +134,7 @@ module.exports = [
   settings('hooks', 'capabilities', { async act({ js, wait, shot }) { await js(press('Hooks')); await wait(350); await shot(); } }),
   settings('security-restricted', 'security', {
     trust: 'restricted',
-    commands: { '/security trust': { markdown: '✓ **Trusted this folder** · its own setup loads from the next session', ask: { kind: 'question', title: 'Trust this folder?', text: 'It brings its own setup, which can act without asking you:\n\nruns npm test at the end of every turn\nstarts the tool server issues', questions: [{ header: '', question: '', other: false, options: [{ label: 'Open without it', description: 'Nothing above takes effect' }, { label: 'Trust it', description: 'Asks again when these files change' }] }] } } },
+    commands: { '/security trust': { markdown: '✓ **Trusted this folder** · its own setup loads from the next session', ask: { kind: 'question', title: 'Trust this folder?', text: 'It brings its own setup, which can act without asking you:\n\nruns npm test at the end of every turn\nstarts the tool server issues', questions: [{ header: '', question: '', other: false, options: [{ label: 'Open without it', description: 'Nothing above takes effect', closes: true }, { label: 'Trust it', description: 'Asks again when these files change' }] }] } } },
     async act({ js, wait, shot }) {
       await shot();
       await js(press('See what it brings'));
@@ -213,9 +215,9 @@ module.exports = [
     await js(press('Test and save'));
     await wait(200);
     await shot('missing-key');
-    await click('.show-all');
+    await click('.more-button');
     await shot('all');
-    await js(press('Environment variable'));
+    await js(press('In an environment variable'));
     await js(`document.querySelector('[id$="-env"]').select(); 1`);
     await type('sk-or-v1-0000000000');
     await js(press('Test and save'));
@@ -249,6 +251,18 @@ module.exports = [
     await js(`document.querySelector('[id$="-model"]').focus(); document.querySelector('.provider-form').requestSubmit(); 1`);
     await wait(60);
     if (!(await js(`document.activeElement.id.endsWith('-model') && document.activeElement.readOnly`))) throw new Error('The test took the focus away');
+  } }),
+  settings('model-own-fails', 'model', { answers: { ...answers.none, modelsList: { ok: true, models: [{ id: 'sonata-large' }] }, providerTest: { ok: false, checks: [{ name: 'Server answers', ok: true }], error: 'HTTP 404: not found' } }, async act({ js, shot, wait, waitFor, click, type }) {
+    await click('.preset:not([data-preset])');
+    await type('http://10.0.0.5:8000');
+    await shot();
+    const seen = (await js(`[...document.querySelectorAll('.form-rest .set-label')].filter((l) => l.offsetParent).map((l) => l.textContent).join()`));
+    if (seen !== 'Address,Key,Model') throw new Error(`Address, key and model first, the rest under More: ${seen}`);
+    await js(`document.querySelector('.provider-form').requestSubmit(); 1`);
+    await waitFor(`!!document.querySelector('.form-problem')`);
+    await wait(200);
+    if (!(await js(`document.querySelector('.more-button').getAttribute('aria-expanded') === 'true'`))) throw new Error('What the test failed on is not in sight');
+    await shot('opened');
   } }),
   settings('model-override', 'model', { fields: { model: 'etude-code-32b', effort: 'high' }, async act({ js, shot, click, wait }) { await shot(); await js(bottom); await click('.set-select'); await wait(250); await shot('effort'); } }),
   settings('model-unreadable', 'model', { answers: { providerGet: { ok: false, error: 'config.json is not valid JSON: expected a comma at line 7.' } } }),

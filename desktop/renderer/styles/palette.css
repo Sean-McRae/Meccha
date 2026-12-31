@@ -322,6 +322,12 @@ dialog.help {
   font-weight: 400;
 }
 
+.help-example {
+  display: block;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
 .help-what,
 .help-none {
   color: var(--text-2);

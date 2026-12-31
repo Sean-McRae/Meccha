@@ -42,6 +42,29 @@ test('"don’t ask again" is offered only where Meccha offers it', async () => {
   assert.deepEqual(say({ kind: 'permission', always: null }), ['y allow: Yes', 'n deny: No']);
   assert.deepEqual(say({ kind: 'permission', always: "Yes, and don't ask again for `npm test` commands" }), ['y allow: Yes', "a always: Yes, and don't ask again for `npm test` commands", 'n deny: No']);
   assert.equal(say({ kind: 'plan', always: 'Yes, and accept its edits without asking' })[0], 'a always: Yes, and accept its edits without asking');
+  assert.deepEqual(say({ kind: 'plan', always: null }), ['y allow: Yes', 'n deny: No']);
+});
+
+test('what is bought, sent or deleted is named on the button', async () => {
+  const { yesWord, askWords, choicesOf } = await load();
+  assert.equal(yesWord(['Spends money or places an order']), 'Buy');
+  assert.equal(yesWord(['Sends or publishes something', 'Runs outside the sandbox: it can change any file']), 'Send');
+  assert.equal(yesWord(['Deletes files outside the project']), 'Delete');
+  assert.equal(yesWord(['Pushes to a remote repository', 'Deletes files outside the project']), 'Yes', 'two acts have no one name');
+  assert.equal(yesWord(['Changes a cluster']), 'Yes');
+  assert.equal(yesWord(null), 'Yes');
+  assert.equal(choicesOf({ kind: 'permission', warnings: ['Sends email'] })[0].label, 'Send');
+  assert.equal(askWords({ kind: 'permission', title: 'Run a command' }).title, 'Run a command?');
+  assert.equal(askWords({ kind: 'plan', title: 'Start on this plan?' }).title, 'Start on this plan?');
+  assert.equal(askWords({ kind: 'question', title: 'Connect a provider' }).title, 'Connect a provider');
+});
+
+test('an option that only closes the question is no second way out', async () => {
+  const { optionsOf } = await load();
+  const q = { options: [{ label: 'Install' }, { label: 'Leave it', closes: true }] };
+  assert.deepEqual(optionsOf({ kind: 'question' }, q).map((o) => o.label), ['Install']);
+  // In the middle of its work closing would stop it: there the option stays.
+  assert.equal(optionsOf({ kind: 'question', toolUseId: 't' }, q).length, 2);
 });
 
 test('the reason is said once, and only when it says something', async () => {

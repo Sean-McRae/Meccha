@@ -13,7 +13,7 @@ const playtestDir = value('playtest') || (process.argv.includes('--playtest') ? 
 /** `--real-model`: the playtest talks to the configured model, not to its own small server. */
 const realModel = process.argv.includes('--real-model');
 
-/** `--part=talk|walk|measure|long`: one part of the playtest instead of all of it. */
+/** `--part=talk|walk|measure|long`: one part of the playtest instead of all of it; `first`, the first start, is only run by its name. */
 const playtestPart = value('part');
 
 module.exports = { playtestDir, realModel, playtestPart };

@@ -56,16 +56,13 @@ export function createMic(done) {
   });
 
   const draw = () => {
-    const checking = voice.busy && !voice.active;
-    button.replaceChildren(checking ? h('span.spin', icon('loader-circle')) : icon('mic'));
-    button.dataset.tip = checking ? 'Checking voice' : 'Speak instead of typing';
-    button.dataset.tipSide = 'top';
-    if (!checking) button.dataset.keys = 'mod+shift+m';
+    button.replaceChildren(icon('mic'));
+    Object.assign(button.dataset, { tip: 'Speak instead of typing', tipSide: 'top', keys: 'mod+shift+m' });
     more.classList.toggle('hidden', !voice.microphones.length);
   };
   let drawn = '';
   on('voice', () => {
-    const now = `${voice.busy}${voice.active}${voice.microphones.length}`;
+    const now = `${voice.active}${voice.microphones.length}`;
     if (now === drawn) return;
     drawn = now;
     draw();
@@ -121,6 +118,7 @@ export function createListening() {
       wave.speaking(now === 'speech');
       wave.run(now === 'listening' || now === 'speech');
     }
+    wave.fromWords(!voice.levels);
     const words = String(voice.live || '').length;
     if (words !== length) {
       wave.heard(words - length);
@@ -128,6 +126,7 @@ export function createListening() {
     }
   };
   on('voice', draw);
+  on('voice-levels', (levels) => on_ && wave.loud(levels));
   on('theme', () => on_ && wave.repaint());
   return { el };
 }

@@ -6,7 +6,7 @@ import { emit } from './bus.js';
 
 export const voice = {
   active: false, // the microphone is open (or opening)
-  busy: false, // checking before it can open
+  levels: false, // it says how loud it is
   stopping: false,
   phase: '', // preparing | listening | speech | finishing
   since: 0, // when it began to listen
@@ -31,11 +31,11 @@ export const voice = {
   lastError: '',
 };
 let statusTimer = null;
-let given = false; // the person changed their mind while voice was being checked
 
-// read() → { key, value, start, end }; write(key, value, start, end);
-// focus(); discarded({ key, value, end }) after a cancel that threw words away.
-let box = { read: () => ({ key: '', value: '', start: 0, end: 0 }), write() {}, focus() {}, discarded() {} };
+// read() → { key, value, start, end, session }; write(key, value, start, end);
+// focus(); discarded({ key, value, end }) after a cancel that threw words away;
+// send(key) when the person set voice to send what was said.
+let box = { read: () => ({ key: '', value: '', start: 0, end: 0, session: {} }), write() {}, focus() {}, discarded() {}, send() {} };
 export function setVoiceBox(next) {
   box = next;
 }
@@ -210,74 +210,59 @@ export async function startVoice() {
     stopVoice();
     return;
   }
-  if (voice.busy || voice.model === 'downloading' || voice.model === 'checking') return;
-  voice.busy = true;
-  given = false;
-  voice.lastError = '';
-  voice.problem = null;
-  if (voice.model !== 'offer') voice.model = '';
-  setVoiceStatus('Checking voice…');
+  if (voice.model === 'downloading' || voice.model === 'checking') return;
+  const now = box.read();
+  const id = `voice-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  Object.assign(voice, {
+    active: true,
+    id,
+    key: now.key,
+    original: { value: now.value, start: now.start, end: now.end },
+    before: now.value.slice(0, now.start),
+    after: now.value.slice(now.end),
+    live: '',
+    lastError: '',
+    problem: null,
+    model: '',
+    stopping: false,
+    phase: 'preparing',
+    since: 0,
+    notice: '',
+    levels: false,
+  });
+  setVoiceStatus('Opening the microphone…');
+  box.focus(voice.key);
+  // Whether it can listen, the program says itself: nothing is asked before.
+  let res;
   try {
-    const status = await window.meccha.voiceStatus();
-    if (given) {
-      setVoiceStatus('');
-      return;
-    }
-    setMicrophones(status);
-    if (status && status.state === 'needs_model') {
-      offerModel(status.offer);
-      return;
-    }
-    if (!status || status.state === 'unavailable' || !status.ready) {
-      fail(status && status.error, 'Voice is not available on this computer.');
-      return;
-    }
-    voice.model = '';
-    const now = box.read();
-    voice.key = now.key;
-    voice.original = { value: now.value, start: now.start, end: now.end };
-    voice.before = now.value.slice(0, now.start);
-    voice.after = now.value.slice(now.end);
-    voice.live = '';
-    voice.stopping = false;
-    voice.phase = 'preparing';
-    voice.since = 0;
-    voice.notice = '';
-    const id = `voice-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-    voice.id = id;
-    voice.active = true;
-    setVoiceStatus('Opening the microphone…');
-    box.focus(voice.key);
-    // Chat voice stays open until the person stops it: a short pause must not
-    // close the microphone in the middle of a thought.
-    const res = await window.meccha.voiceStart({ id, silence: 0, microphone: status.microphone || undefined });
-    if (!res || res.error) {
-      closed();
-      fail(res && res.error, 'Voice could not start.');
-    }
+    res = await window.meccha.voiceStart({ ...now.session, id });
   } catch (err) {
-    closed();
-    fail(String((err && err.message) || err));
-  } finally {
-    voice.busy = false;
-    updateVoiceUi();
+    res = { error: String((err && err.message) || err) };
   }
+  if (id !== voice.id) return;
+  if (!res || res.error) {
+    closed();
+    fail(res && res.error, 'Voice could not start.');
+    return;
+  }
+  voice.levels = !!res.levels;
+  updateVoiceUi();
+  if (!voice.microphones.length) refreshMicrophones();
 }
 
 export function stopVoice() {
-  if (!voice.active || !voice.id || voice.stopping) return;
+  if (!voice.active || voice.stopping) return;
   voice.stopping = true;
   setVoiceStatus('Finishing…');
   window.meccha.voiceStop(voice.id).catch(() => {});
 }
 
 export function cancelVoice() {
-  if (!voice.active || !voice.id) {
-    given = true;
-    return;
-  }
-  window.meccha.voiceCancel(voice.id).catch(() => {});
+  if (voice.active) window.meccha.voiceCancel(voice.id).catch(() => {});
 }
+
+/** The words the program was unsure of, each once: places in `text`. */
+export const doubted = (text, doubts) => [...new Set((Array.isArray(doubts) ? doubts : []).map((at) => (Array.isArray(at) ? text.slice(at[0], at[1]).trim() : '')).filter(Boolean))];
 
 function handle(event) {
   switch (event.type) {
@@ -291,6 +276,9 @@ function handle(event) {
       setVoiceStatus(label);
       break;
     }
+    case 'levels':
+      emit('voice-levels', Array.isArray(event.levels) ? event.levels : []);
+      break;
     case 'text':
       applyVoiceLive(event.text != null ? event.text : `${event.settled || ''}${event.changing || ''}`);
       updateVoiceUi();
@@ -303,6 +291,7 @@ function handle(event) {
       closed();
       putBack();
       offerModel(event.offer);
+      refreshMicrophones(); // and where the sound would go
       break;
     case 'final': {
       // Words the person has seen stay, even when the last pass finds none.
@@ -312,15 +301,18 @@ function handle(event) {
       const count = words.split(/\s+/).filter(Boolean).length;
       const key = voice.key;
       closed();
-      if (count) setVoiceStatus(`${count} word${count === 1 ? '' : 's'} added`, 'info');
+      const unsure = doubted(String(event.text || ''), event.doubts);
+      if (count) setVoiceStatus(`${count} word${count === 1 ? '' : 's'} added${unsure.length ? `, please check ${unsure.map((w) => `“${w}”`).join(', ')}` : ''}`, 'info');
       else {
         voice.problem = { tone: 'warn', message: 'No words were heard.', fix: 'Check that the right microphone is chosen and not muted.', microphone: true };
         setVoiceStatus('');
       }
       box.focus(key);
+      if (count && event.send === true) box.send(key);
       break;
     }
     case 'cancelled': {
+      if (event.text && !String(voice.live || '').trim()) voice.live = event.text;
       const lost = String(voice.live || '').trim() ? { key: voice.key, ...composeSpoken(voice.before, voice.live, voice.after) } : null;
       putBack();
       voice.live = '';
