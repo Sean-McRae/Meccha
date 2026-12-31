@@ -12,6 +12,7 @@ All notable changes to Meccha, newest first.
 - **The answer after a press in a long list comes sooner on Windows.** In programs of the older kinds the whole window was gone through each time. Now only what may have changed is asked, and all is read again when the agent asks for the state.
 - **A picture right after a quick click shows what came of it.** On Windows it could still be the screen from before the click, and the agent clicked the same place again. When nothing has changed there, the answer says so.
 - **A look right after a click is quick again.** What the click changed was taken for something that moves and watched for up to 0.3 s. Now it is over as soon as the picture stays the same; what does move is still told with its speed.
+- **A program that hangs no longer slows Meccha down on macOS.** With one in front, every look at the desktop waited three seconds for it. The answer also no longer claims that such a program waits for an answer: it may only be busy.
 
 ## v0.24.0 (2026-12-31)
 
