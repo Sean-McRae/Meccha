@@ -15,19 +15,21 @@
 //! by index, description or point, waiting until the screen is at rest, and
 //! an answer that says what changed.
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub mod atspi;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod bus;
 pub mod guard;
 pub mod hands;
 pub mod keys;
 #[cfg(target_os = "macos")]
 pub mod mac;
+#[cfg(unix)]
+mod nix;
 pub mod picture;
 pub mod remote;
 pub mod view;
-#[cfg(target_os = "linux")]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub mod wayland;
 #[cfg(windows)]
 pub mod win;
@@ -327,7 +329,7 @@ pub fn open(backend: &Backend) -> Result<Box<dyn Desk>> {
         Backend::MacOs => Ok(Box::new(mac::Mac::open()?)),
         #[cfg(unix)]
         Backend::X11(display) => Ok(Box::new(x11::X11::open(display)?)),
-        #[cfg(target_os = "linux")]
+        #[cfg(all(unix, not(target_os = "macos")))]
         Backend::Wayland => Ok(Box::new(wayland::Wayland::open()?)),
         #[allow(unreachable_patterns)]
         other => Err(format!("{other:?} is not a desktop this system has.")),
@@ -340,6 +342,7 @@ pub(crate) fn which(name: &str) -> Option<std::path::PathBuf> {
 }
 
 /// Run a program and take what it prints.
+#[allow(dead_code)]
 pub(crate) fn run_out(cmd: &mut std::process::Command) -> Result<Vec<u8>> {
     let out = cmd.output().map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
     if out.status.success() {

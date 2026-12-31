@@ -39,6 +39,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo test --locked -p meccha-desk --no-run
       - run: cargo test --locked -p meccha-desk --lib
+      - run: cargo build --locked -p meccha-desk --example test_window
       - name: A real window
         shell: bash
         env:

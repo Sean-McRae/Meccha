@@ -63,8 +63,7 @@ impl Drop for App {
 
 fn app() -> App {
     let line = std::env::var("MECCHA_DESK_APP").unwrap_or_else(|_| {
-        let me = std::env::current_exe().unwrap();
-        me.parent().unwrap().parent().unwrap().join("examples").join("test_window.exe").to_string_lossy().into_owned()
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/examples/test_window.exe").to_string_lossy().into_owned()
     });
     let mut parts = line.split('|');
     App(std::process::Command::new(parts.next().unwrap()).args(parts).spawn().unwrap_or_else(|e| panic!("{line}: {e}")))

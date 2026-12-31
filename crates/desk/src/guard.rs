@@ -54,7 +54,8 @@ pub fn same_program(a: &str, b: &str) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    let (few, many) = if a.len() <= b.len() { (&a, &b) } else { (&b, &a) };
+    let size = |w: &[String]| (w.len(), w.iter().map(String::len).sum::<usize>());
+    let (few, many) = if size(&a) <= size(&b) { (&a, &b) } else { (&b, &a) };
     // Whole words of the longer name, the last of them possibly begun only.
     few == many || few.concat() == many.concat() || few.iter().map(String::len).sum::<usize>() >= 3 && many.windows(few.len()).any(|w| w == few.as_slice()) || few.len() == 1 && few[0].len() >= 4 && many[0].starts_with(few[0].as_str())
 }
