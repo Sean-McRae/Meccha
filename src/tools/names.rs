@@ -49,6 +49,7 @@ pub const BESIDE: &[(&str, &str, &str)] = &[
     ("Browser", "element", "target"),
     ("Browser", "ref", "target"),
     ("Browser", "from", ""),
+    ("Browser", "does", ""),
     ("Browser", "value", "text"),
     ("Browser", "option", "text"),
     ("Browser", "script", "code"),

@@ -612,6 +612,7 @@ const EVALUATE_CDP_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 /// character cut, the 10000 character memory rule) is browser-use's.
 pub async fn evaluate(ctx: &ActionCtx, code: &str) -> Result<ActionResult, ActionError> {
     let validated = validate_and_fix_javascript(code);
+    super::press::script(&ctx.instance, ctx.page.session_id(), &validated).await.map_err(ActionError::value)?;
     // No CDP-level deadline of its own (an awaited promise may take long):
     // the dispatcher's action timeout bounds it, as in the contract.
     let run = |code: &str| {

@@ -295,6 +295,7 @@ pub async fn mouse_drag(
     let (ex, ey, _) = reach(ctx, &cdp, &sid, to, end.cx, end.cy, 0, mods).await?;
     move_to(ctx, &cdp, &sid, sx, sy, 0, straight, mods).await?;
     let (sx, sy, ear) = reach(ctx, &cdp, &sid, from, sx, sy, 0, mods).await?;
+    let _along = cdp.gates().takes_along((ex.f() - sx.f()).hypot(ey.f() - sy.f()));
     let mut hold = Hold::arm(&cdp, &sid, mods).await?;
     let body = async {
         mouse_event(
@@ -416,6 +417,7 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
     let (ex, ey, _) = reach(ctx, &cdp, &sid, to, end.cx, end.cy, 0, 0).await?;
     let (sx, sy, ear) = reach(ctx, &cdp, &sid, from, start.cx, start.cy, 0, 0).await?;
     let steps = steps.max(2);
+    let _along = cdp.gates().takes_along((ex.f() - sx.f()).hypot(ey.f() - sy.f()));
     let mut drags = cdp.subscribe(super::super::cdp::EventFilter::method("Input.dragIntercepted").session(sid.clone()));
     let mut own = false;
     send(&cdp, "Input.setInterceptDrags", json!({"enabled": true}), Some(&sid)).await?;

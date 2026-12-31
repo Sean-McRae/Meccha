@@ -162,6 +162,8 @@ pub async fn on_type_text(
     }
     match input_text_element_node_impl(ctx, node, text, clear || text.is_empty()).await {
         Ok(m) => Ok(m),
+        // Its text is there; only the press after it was not made.
+        Err(e) if crate::input::press::is_refused(e.message()) => Err(e),
         Err(_) => {
             let _ = tokio::time::timeout(Duration::from_secs(10), click_element_node_impl(ctx, node)).await;
             type_to_page(ctx, text).await?;

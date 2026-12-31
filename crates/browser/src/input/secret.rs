@@ -35,7 +35,7 @@ pub const IS_SECRET_JS: &str = "((e) => !!e && (e.type === 'password' || \
 
 /// The element with the keyboard focus, through open shadow roots and frames
 /// of the same origin.
-const FOCUSED_JS: &str = "(() => { let e = document.activeElement; for (let i = 0; e && i < 12; i++) { \
+pub(crate) const FOCUSED_JS: &str = "(() => { let e = document.activeElement; for (let i = 0; e && i < 12; i++) { \
 let in_ = null; try { in_ = (e.shadowRoot && e.shadowRoot.activeElement) || (e.contentDocument && e.contentDocument.activeElement); } catch (_) {} \
 if (!in_) break; e = in_; } return e; })()";
 

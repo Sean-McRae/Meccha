@@ -36,6 +36,7 @@
 //! filter event streams by session with [`EventFilter::session`].
 
 use super::cursor::Cursor;
+use super::input::press::Gates;
 use futures_util::Stream;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -73,6 +74,9 @@ pub enum CdpError {
     /// The connection is gone: the browser exited, crashed or was closed.
     #[error("browser connection closed: {0}")]
     Closed(String),
+    /// Not sent: a press the gate did not let through, and why.
+    #[error("{0}")]
+    Refused(String),
 }
 
 impl CdpError {
@@ -81,6 +85,9 @@ impl CdpError {
     }
     pub fn is_closed(&self) -> bool {
         matches!(self, CdpError::Closed(_))
+    }
+    pub fn is_refused(&self) -> bool {
+        matches!(self, CdpError::Refused(_))
     }
 }
 
@@ -209,6 +216,8 @@ struct Inner {
     cursor: OnceLock<Weak<Cursor>>,
     /// Told of all that is done in a browser with a window.
     acts: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Looks at what is pressed before it is.
+    gates: Arc<Gates>,
 }
 
 impl Inner {
@@ -390,6 +399,7 @@ impl CdpClient {
             exit_note: Mutex::new(None),
             cursor: OnceLock::new(),
             acts: OnceLock::new(),
+            gates: Arc::default(),
         });
         let reader_task = tokio::spawn(read_loop(reader, Arc::downgrade(&inner)));
         let writer_task = tokio::spawn(write_loop(writer, out_rx, Arc::downgrade(&inner)));
@@ -427,6 +437,9 @@ impl CdpClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, CdpError> {
+        if method.starts_with("Input.dispatch") {
+            self.inner.gates.before(self, method, &params, session_id).await.map_err(CdpError::Refused)?;
+        }
         // A visible window's cursor follows the input and is not in pictures.
         let _covered = match self.cursor() {
             Some(c) => c.before(method, &params, session_id).await,
@@ -482,6 +495,10 @@ impl CdpClient {
     /// Called from here on before each input that is sent.
     pub(crate) fn on_input(&self, acts: impl Fn() + Send + Sync + 'static) {
         let _ = self.inner.acts.set(Box::new(acts));
+    }
+
+    pub(crate) fn gates(&self) -> Arc<Gates> {
+        self.inner.gates.clone()
     }
 
     pub(crate) fn set_cursor(&self, cursor: &Arc<Cursor>) {

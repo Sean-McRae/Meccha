@@ -119,7 +119,7 @@ impl From<Elapsed> for HandlerError {
 /// The Python exception class cdp_use raises for a failed call.
 pub fn cdp_exception_name(e: &CdpError) -> &'static str {
     match e {
-        CdpError::Protocol { .. } => "RuntimeError",
+        CdpError::Protocol { .. } | CdpError::Refused(_) => "RuntimeError",
         CdpError::Timeout { .. } => "TimeoutError",
         CdpError::Closed(_) => "ConnectionError",
     }

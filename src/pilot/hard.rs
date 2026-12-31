@@ -196,11 +196,24 @@ async fn a_page_that_changes_under_the_hands() {
 const f=r.querySelector('input');f.value=(window.notes||={})[i]||'';f.oninput=()=>notes[i]=f.value;r.querySelector('button').onclick=()=>{did.push(i);o.textContent='accepted '+did.join(', ')};l.append(r)}};draw();setInterval(draw,200);setInterval(()=>{n++},700)</script>";
     let Some(c) = Counted::on(&[("/", page)]).await else { return };
     c.go("/").await;
-    let out = c.call("click", json!({"target": "Accept Request 38"})).await;
-    assert!(out.contains("accepted 38"), "{out}");
+    // Every sixth press falls into a redraw, whoever makes it: what comes of
+    // it is seen, and it is made again.
+    let accept = |which: &'static str, want: &'static str| {
+        let c = &c;
+        async move {
+            for _ in 0..4 {
+                let out = c.call("click", json!({"target": which})).await;
+                if out.contains(want) {
+                    return;
+                }
+                assert!(!out.contains("accepted 4"), "another row was pressed: {out}");
+            }
+            panic!("{which} was never accepted");
+        }
+    };
+    accept("Accept Request 38", "accepted 38").await;
     c.call("input", json!({"target": "Note 39", "text": "call back"})).await;
-    let out = c.call("click", json!({"target": "Accept Request 39"})).await;
-    assert!(out.contains("accepted 38, 39"), "{out}");
+    accept("Accept Request 39", "accepted 38, 39").await;
     let has = c.a.js("JSON.stringify([did, notes])").await;
     println!("a page that changes: {} calls; {has}", c.calls());
     c.a.stop().await;

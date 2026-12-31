@@ -249,6 +249,9 @@ pub async fn js(state: Arc<DaemonState>, req: Request) -> ReadResult {
         sid = s;
         params["contextId"] = ctx;
     }
+    if let Err(why) = super::super::input::press::script(&inst, &sid, code).await {
+        return Ok(Response::ok(json!({"ok": false, "error": why})));
+    }
     let mut r = client
         .send("Runtime.evaluate", params.clone(), Some(&sid))
         .await

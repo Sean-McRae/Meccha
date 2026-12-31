@@ -23,6 +23,7 @@ mod chooser;
 mod film;
 pub mod hide;
 pub mod page;
+pub mod press;
 pub mod steps;
 pub mod watch;
 

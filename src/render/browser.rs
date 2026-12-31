@@ -93,7 +93,10 @@ pub fn action_phrase(input: &Value) -> String {
     let on = s("target")
         .map(words)
         .or_else(|| n("index").map(|i| named(&i).unwrap_or_else(|| format!("[{i}]"))))
-        .or_else(|| Some(format!("({}, {})", n("x")?, n("y")?)));
+        .or_else(|| {
+            let (x, y) = (n("x")?, n("y")?);
+            Some(named(&format!("{x}, {y}")).unwrap_or_else(|| format!("({x}, {y})")))
+        });
     let between = [n("x1"), n("y1"), n("x2"), n("y2")].into_iter().collect::<Option<Vec<_>>>().map(|v| format!("from ({}, {}) to ({}, {})", v[0], v[1], v[2], v[3]));
     let with = |verb: &str, what: Option<String>| what.map_or_else(|| verb.to_string(), |w| format!("{verb} {w}"));
     let quoted = |k: &str| s(k).map(|t| format!("\"{}\"", short(t, 50)));

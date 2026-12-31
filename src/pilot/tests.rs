@@ -103,17 +103,30 @@ pub(super) async fn serve(pages: &[(&str, &str)]) -> String {
 }
 
 pub(super) struct Agent {
-    hub: Arc<Hub>,
-    me: Client,
+    pub(super) hub: Arc<Hub>,
+    pub(super) me: Client,
     pub(super) base: String,
     _data: tempfile::TempDir,
 }
 
 impl Agent {
     pub(super) async fn on(pages: &[(&str, &str)]) -> Option<Agent> {
+        Self::with(pages, &[]).await
+    }
+
+    /// Its pages are those of another host.
+    pub(super) async fn away(pages: &[(&str, &str)]) -> Option<Agent> {
+        let mut a = Self::with(pages, &["--host-resolver-rules=MAP shop.example 127.0.0.1"]).await?;
+        a.base = a.base.replace("127.0.0.1", "shop.example");
+        Some(a)
+    }
+
+    async fn with(pages: &[(&str, &str)], args: &[&str]) -> Option<Agent> {
         let chrome = chrome()?;
         let data = tempfile::tempdir().unwrap();
-        let hub = Hub::with_daemon(daemon(config(&chrome, data.path()), ProfileNaming::Process));
+        let mut config = config(&chrome, data.path());
+        config.extra_args.extend(args.iter().map(|a| a.to_string()));
+        let hub = Hub::with_daemon(daemon(config, ProfileNaming::Process));
         Some(Agent { hub, me: Client::for_session("pilot"), base: serve(pages).await, _data: data })
     }
 
@@ -148,6 +161,11 @@ impl Agent {
     pub(super) async fn stop(&self) {
         let _ = self.call("stop", json!({})).await;
     }
+}
+
+/// May open these files and press everything.
+fn may_open(files: crate::browser::net::files::MayOpen) -> crate::tools::browser::Rights {
+    crate::tools::browser::Rights { files, acts: Arc::new(|_| true) }
 }
 
 fn index_of(out: &str, what: &str) -> u64 {
@@ -834,7 +852,7 @@ async fn only_the_folders_own_files_open() {
         let call = json!({"action": action, "params": params});
         let files = files.clone();
         let a = &a;
-        async move { a.hub.call_with(&a.me, &call, Some(files)).await }
+        async move { a.hub.call_with(&a.me, &call, Some(may_open(files))).await }
     };
     let index = json!({"url": format!("file://{}/index.html", work.display())});
     let r = call("navigate", index.clone()).await;
@@ -875,7 +893,7 @@ async fn what_the_browser_refused_comes_with_its_reason() {
         Arc::new(move |p| p.starts_with(&work))
     };
     let call = json!({"action": "navigate", "params": {"url": format!("file://{}{}/index.html", if cfg!(windows) { "/" } else { "" }, meccha_sys::path::shown(&work))}});
-    let out = a.hub.call_with(&a.me, &call, Some(files)).await.output;
+    let out = a.hub.call_with(&a.me, &call, Some(may_open(files))).await.output;
     assert!(out.contains("one.js failed: net::ERR_FAILED (Access to script from origin 'null' has been blocked by CORS policy: "), "{out}");
     assert!(out.contains("two.js failed: net::ERR_FAILED\n") && out.matches("CORS policy").count() == 1, "the same reason once: {out}");
     assert!(out.contains("gone.js failed: net::ERR_FILE_NOT_FOUND\n"), "{out}");

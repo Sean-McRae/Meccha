@@ -452,6 +452,7 @@ async fn js_click(s: &CdpSession, backend_node_id: i64, assert_msg: &str) -> BuR
         .resolve_node(backend_node_id)
         .await?
         .ok_or_else(|| BuError::py("AssertionError", assert_msg))?;
+    crate::input::press::by_script(&s.cdp, &s.session_id, backend_node_id).await.map_err(BuError::exception)?;
     s.send("Runtime.callFunctionOn", json!({"functionDeclaration": CLICK_JS, "objectId": oid}))
         .await?;
     Ok(())
