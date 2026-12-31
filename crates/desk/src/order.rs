@@ -225,6 +225,13 @@ impl Size {
         self.grew |= self.grow().is_some_and(|g| g > 0.05);
     }
 
+    /// It was still as large then.
+    fn still(&mut self, t: f64) {
+        if let Some(last) = &mut self.last {
+            last.0 = last.0.max(t);
+        }
+    }
+
     fn hidden(&self) -> bool {
         self.cut || self.joined
     }
@@ -451,8 +458,13 @@ struct World {
     t: f64,
     /// When it is looked at.
     clock: f64,
-    /// The last waits for a new picture; none before the first look.
-    waits: Option<VecDeque<f64>>,
+    looked: bool,
+    /// When the last new picture was drawn, and the last waits from one to the
+    /// next.
+    fresh: f64,
+    waits: VecDeque<f64>,
+    /// When a picture told something last: a new one, or that all still stood.
+    told: f64,
     named: Vec<Named>,
     /// What its lines found by themselves in this picture, and by which look.
     given: Vec<(Look, Found)>,
@@ -742,7 +754,7 @@ fn thing(f: &Found, speed: (f64, f64)) -> Value {
 impl World {
     /// Whether it became, a moment ago and all at once, as it never was before.
     fn strange(&self, s: &Size) -> bool {
-        !s.joined && s.strange.is_some_and(|at| self.t - at < SETTLED)
+        !s.joined && s.strange.is_some_and(|at| self.clock - at < SETTLED)
     }
 
     /// The thing at a place in this picture, of those it named or found: its
@@ -1011,9 +1023,12 @@ impl Order {
             was: base.clone(),
             base: base.clone(),
             region,
-            t: 0.0,
+            t: -1.0,
             clock: 0.0,
-            waits: None,
+            looked: false,
+            fresh: -1.0,
+            waits: VecDeque::new(),
+            told: 0.0,
             named,
             given: Vec::new(),
             before: VecDeque::new(),
@@ -1079,6 +1094,8 @@ impl Order {
         }
         let (mut new, mut old) = (self.world.borrow_mut(), old.world.borrow_mut());
         new.held = held.to_vec();
+        // The same picture may be the first it looks at.
+        (new.t, new.fresh, new.waits) = (old.t, old.fresh, std::mem::take(&mut old.waits));
         if same {
             new.before = std::mem::take(&mut old.before);
         }
@@ -1123,26 +1140,31 @@ impl Order {
         let (things, new, age) = {
             let mut w = self.world.borrow_mut();
             let new = !same_in(&picture, &w.now, w.region);
-            let longest = w.waits.iter().flatten().copied().fold(0.0, f64::max);
-            let again = !new && w.waits.is_some() && now - w.t < (longest * 2.0).clamp(OVERDUE.0, OVERDUE.1);
-            let t = match w.waits {
-                _ if again => w.t,
+            let longest = w.waits.iter().copied().fold(0.0, f64::max);
+            let again = !new && w.looked && now - w.told < (longest * 2.0).clamp(OVERDUE.0, OVERDUE.1);
+            let t = if again {
+                w.t
+            } else if new || !w.looked {
                 // Time goes on, also where two are told of at once.
-                Some(_) if new => drawn.max(w.t + 0.001),
-                Some(_) => now,
-                None => drawn,
+                drawn.max(w.t + 0.001)
+            } else {
+                // It still stood so, as long before now as a picture takes.
+                now - (w.told - w.t)
             };
-            if new && t - w.t < 0.6 {
-                let wait = t - w.t;
-                if let Some(waits) = &mut w.waits {
-                    waits.push_back(wait);
-                    if waits.len() > 8 {
-                        waits.pop_front();
+            if new || !w.looked {
+                let wait = t - w.fresh;
+                if w.looked && wait < 0.6 {
+                    w.waits.push_back(wait);
+                    if w.waits.len() > 8 {
+                        w.waits.pop_front();
                     }
                 }
+                w.fresh = t;
             }
-            w.waits.get_or_insert_default();
-            (w.t, w.clock) = (t, now);
+            if !again {
+                w.told = now;
+            }
+            (w.looked, w.t, w.clock) = (true, t, now);
             w.was = std::mem::replace(&mut w.now, picture);
             if new {
                 // What changed once, long before, was not the beginning of it.
@@ -1162,12 +1184,22 @@ impl Order {
                     w.before.pop_front();
                 }
             }
-            if !again {
+            if again {
+                // What is another size next time became so since this look.
+                let (t, at) = (w.t, now - (w.told - w.t));
+                for n in w.named.iter_mut() {
+                    if n.at.is_some() {
+                        n.size.still(at);
+                    }
+                    n.all.iter_mut().filter(|i| i.seen == t).for_each(|i| i.size.still(at));
+                }
+            } else {
                 w.see();
             }
             let there: Vec<bool> = w.named.iter().flat_map(|n| n.all.iter()).filter(|i| i.moved && i.seen == t).map(|i| speed_of(&i.track)).map(|(x, y)| x.hypot(y) < 15.0).collect();
             w.goes.stand = (!there.is_empty() && there.iter().all(|s| *s)).then(|| w.goes.stand.unwrap_or(t));
-            let gone = w.named.iter().find(|n| n.must && !n.many && n.at.is_none() && n.seen.is_some_and(|s| t - s > GONE)).map(|n| format!("{} is not to be seen since {:.1} s", n.name, n.seen.unwrap_or(0.0)));
+            // By the clock: it stays gone while the picture stays the same.
+            let gone = w.named.iter().find(|n| n.must && !n.many && n.at.is_none() && n.seen.is_some_and(|s| now - s > GONE)).map(|n| format!("{} is not to be seen since {:.1} s", n.name, n.seen.unwrap_or(0.0)));
             if let Some(gone) = gone {
                 came.end = Some((false, gone));
                 return came;
@@ -1280,7 +1312,7 @@ impl Order {
     pub fn rests(&self) -> Option<(f64, f64)> {
         let w = self.world.borrow();
         let since = w.goes.stand.map_or(w.goes.last, |s| s.min(w.goes.last));
-        (w.goes.new >= GOES_ON && !w.hears && w.t - since >= RESTS).then_some((w.goes.first, since))
+        (w.goes.new >= GOES_ON && !w.hears && w.clock - since >= RESTS).then_some((w.goes.first, since))
     }
 
     /// From now on it is looked at anew whether something goes on.
@@ -1684,6 +1716,12 @@ mod tests {
         // Poses it has been seen in are its own.
         o.step(there.clone(), 0.52);
         assert!(now(&o, x, y, &there).is_ok());
+        // Also when the picture before it was only looked at again.
+        let o = clicks("0");
+        o.step(there.clone(), 0.0);
+        o.step(there.clone(), 0.09);
+        o.step(larger.clone(), 0.1);
+        assert!(now(&o, x, y, &larger).unwrap_err().contains("not as it was a moment ago"));
 
         // A place that is no thing has to look the same for a while.
         let o = clicks("0");
@@ -1756,8 +1794,8 @@ mod tests {
                 o.look(falls(&[], &[(180, 20 + (200.0 * drawn) as i32)], 170), drawn, now);
             }
         }
-        // Its lower edge, 20 lower than its upper one, meets the basket's upper
-        // one at 280, that is 1.2 s after the beginning. A key takes a little
+        // Its lower edge, at 30 in the beginning, meets the basket's upper one
+        // at 280, that is 1.25 s after the beginning. A key takes a little
         // time, and so does the next picture.
         let said = o.log();
         assert!(said.len() > 8, "{said:?}");
@@ -1767,25 +1805,55 @@ mod tests {
         }
     }
 
+    /// Seven pictures a second, each looked at again until the next: it does not
+    /// stand still in between.
+    #[test]
+    fn a_slow_page_does_not_seem_to_stand_still() {
+        let o = catches("if (stone[0] && t > 0.6) log(stone[0].vy)");
+        for i in 0..8 {
+            let drawn = i as f64 * 0.14;
+            for k in 1..8 {
+                o.look(falls(&[], &[(180, 20 + 28 * i)], 170), drawn, drawn + k as f64 * 0.02);
+            }
+        }
+        let said = o.log();
+        assert!(said.len() > 20 && said.iter().all(|l| l.ends_with("  200")), "{said:#?}");
+        assert_eq!(o.rests(), None);
+    }
+
+    /// Better lines take over while the picture stays the same.
+    #[test]
+    fn the_next_order_may_begin_with_the_same_picture() {
+        let old = catches("log(1)");
+        for i in 0..5 {
+            old.step(falls(&[(200, 100 + i * 10)], &[], 170), i as f64 * 0.05);
+        }
+        let new = catches("log(fish.length, fish[0].vy)");
+        new.takes_over(&old, &[], true).unwrap();
+        new.look(falls(&[(200, 140)], &[], 170), 0.2, 0.22);
+        let said = new.log().pop().unwrap();
+        assert!(said.contains("s  1 ") && new.seen().contains("so far 1 came"), "{said}; {}", new.seen());
+    }
+
     /// What goes by without an act is told, and so is an act that came too late.
     #[test]
     fn what_the_lines_let_pass_is_told() {
-        let run = |code: &str, from: f64| {
+        let run = |code: &str| {
             let o = catches(code);
             for i in 0..60 {
                 let t = i as f64 * 0.05;
                 let y = 20 + (200.0 * t) as i32;
-                let there = if t >= from && y < 330 { vec![(180, y)] } else { vec![] };
+                let there = if y < 290 { vec![(180, y)] } else { vec![] };
                 o.step(falls(&[], &there, 170), t);
             }
             o.seen()
         };
-        let never = run("due(first(stone, basket), -9)", 0.0);
+        let never = run("due(first(stone, basket), -9)");
         assert!(never.contains("; 1 went without an act, as due(...) never said it was time (the last at 1"), "{never}");
-        // It comes into sight where it is as good as here.
-        let late = run("due(first(stone, basket))", 1.2);
+        // Its lines want to act only when it is as good as here.
+        let late = run("due(first(stone, basket), -0.04)");
         assert!(late.contains("for 1 the act came too late"), "{late}");
-        let right = run("due(first(stone, basket))", 0.0);
+        let right = run("due(first(stone, basket))");
         assert!(!right.contains("without an act") && !right.contains("too late"), "{right}");
     }
 
