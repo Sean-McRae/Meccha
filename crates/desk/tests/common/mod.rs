@@ -69,6 +69,13 @@ fn presses(steps: &[Step]) -> bool {
 /// When the last picture was begun and done.
 pub static TAKEN: Mutex<Option<(Instant, Instant)>> = Mutex::new(None);
 
+/// When something was last done to a program.
+pub static HANDED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn handed() {
+    *HANDED.lock().unwrap() = Some(Instant::now());
+}
+
 /// A desktop that is timed.
 pub struct Timed(Box<dyn Desk>);
 
@@ -90,6 +97,7 @@ macro_rules! timed {
                 }
                 let began = Instant::now();
                 let out = self.0.act(id, act);
+                handed();
                 println!("    . {act:?} on {id}: {out:?}, {} ms", began.elapsed().as_millis());
                 out
             }
@@ -99,6 +107,7 @@ macro_rules! timed {
                 }
                 let began = Instant::now();
                 let out = self.0.deliver(window, node, steps);
+                handed();
                 lap("deliver", began);
                 out
             }
@@ -108,6 +117,7 @@ macro_rules! timed {
                 }
                 let began = Instant::now();
                 let out = self.0.input(steps);
+                handed();
                 lap("input", began);
                 out
             }
