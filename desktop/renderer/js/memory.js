@@ -167,6 +167,10 @@ function build(first) {
       which.append(chip(b.name, (ev) => showMenu(ev.currentTarget, known.map((k) => ({ label: k.name, detail: [`${k.entries} entries`, k.ends ? `${k.ends} open` : '', k.doubtful ? `${k.doubtful} doubtful` : '', k.closed ? 'closed' : k.open ? 'this chat works with it' : ''].filter(Boolean).join(', '), checked: k.id === brain, run: () => { brain = k.id; choose(null); reset(); load(); } })), { width: 300, label: 'Brains' })));
       if (b.goal && b.goal !== b.name) which.append(h('p.mem-quiet.selectable', { dir: 'auto' }, b.goal));
       if (!b.open && model.do && currentChat()) which.append(h('button.btn.sm', { type: 'button', onclick: () => run(lineOf(model, 'open'), { after: again }) }, 'Work with it in this chat'));
+      if ((model.do || {}).here) {
+        const tip = b.stays ? 'Other folders find what it learned again, without codes and passwords' : 'No other folder finds it or is offered it';
+        which.append(h('button.btn.sm', { type: 'button', dataset: { tip }, onclick: () => run(lineOf(model, b.stays ? 'everywhere' : 'here'), { after: again }) }, b.stays ? 'Let other folders find it' : 'Keep it in its folder'));
+      }
     }
     add.hidden = scope === 'chat' || (scope === 'brain' && !known.length);
   }

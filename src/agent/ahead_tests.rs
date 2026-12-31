@@ -535,3 +535,20 @@ async fn nobody_is_asked_about_a_step_planned_without_their_words() {
     assert!(asked.lock().unwrap().is_empty() && log_of(dir.path()).is_empty());
     assert!(result_of(&agent.messages, "a").starts_with(HELD_BACK) && HELD_BACK.starts_with(THEY_WROTE_FIRST));
 }
+
+/// Whether a code is to be remembered is asked, and a second call of the same
+/// reply is no answer: it was written before the question.
+#[tokio::test]
+async fn a_code_in_two_calls_of_one_reply_is_put_down_by_neither() {
+    let dir = tempfile::tempdir().unwrap();
+    let claim = json!({"action": "claim", "key": "shop.door", "value": "The code for the shop door is 4417"});
+    let question = json!({"action": "question", "text": "Is the code for the shop door still 4417?"});
+    let both = |a: &str, b: &str| breaks_off(&[head(), calls(0, a, "Memory", claim.clone()), calls(1, b, "Memory", question.clone()), tail()]);
+    let server = MockServer::start(vec![both("a", "b"), both("c", "d"), Reply::Text("Done.".into())]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    tokio::time::timeout(LONG, agent.run_turn("remember the code for the door", &None)).await.unwrap();
+    whole(&agent.messages);
+    let asked = |id: &str| result_of(&agent.messages, id).contains("Nothing was put down yet");
+    assert!(asked("a") && asked("b"), "{:?}", agent.messages);
+    assert!(!asked("c") && !asked("d"), "{:?}", agent.messages);
+}

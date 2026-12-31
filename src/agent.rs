@@ -5166,6 +5166,7 @@ impl Agent {
                 early => early,
             };
             crate::tools::computer::has_read(&self.session_id, &request.messages);
+            self.state.memory.has_read(&self.session_id, &request.messages);
             let ask = async {
                 match early {
                     Some(early) => early.listen(&on_delta, &on_retry).await,
