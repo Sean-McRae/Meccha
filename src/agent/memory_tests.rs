@@ -88,6 +88,27 @@ fn strip_tail_blocks(message: &Value) -> Value {
     message
 }
 
+/// A chat is cleared: it stays to be read, and the next request, which works
+/// as any other, has nothing of what was said before.
+#[tokio::test]
+async fn a_cleared_chat_begins_afresh_and_stays_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("noted".into()), Reply::Text("new again".into())]).await;
+    let mut agent = session_agent(dir.path(), &server.url, 100_000);
+    agent.run_turn("the pump is called Berta", &None).await;
+    let log = agent.session.as_ref().unwrap().path.clone();
+    let wish = crate::memory::clear::Wish::of("chat").unwrap();
+    let done = crate::memory::clear::run(&agent.runtime.config_dir, dir.path(), &wish, Some(&log)).unwrap();
+    assert_eq!((done.gone.chats, done.left.len()), (1, 0), "{done:?}");
+    let result = agent.run_turn("what now", &None).await;
+    assert_eq!(result.result, "new again");
+    let asked = server.bodies.lock().unwrap().iter().map(Value::to_string).filter(|body| body.contains("what now")).collect::<Vec<_>>();
+    assert!(!asked.is_empty() && asked.iter().all(|body| !body.contains("Berta")), "{asked:?}");
+    let said = std::fs::read_to_string(&log).unwrap();
+    assert!(said.contains("Berta") && said.contains("what now"));
+    assert_eq!(crate::sessions::whole::whole(&log).unwrap().len(), 4);
+}
+
 /// A handoff compaction carries two things the model did not have to
 /// write: what the harness saw the calls do (with the ids that recover
 /// them) and notes the model wrote for itself.

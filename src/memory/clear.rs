@@ -175,9 +175,11 @@ fn mark(config_dir: &Path) -> Option<Mark> {
     serde_json::from_slice(&std::fs::read(config_dir.join(MARK)).ok()?).ok()
 }
 
-/// Whether anything a session in `cwd` has before it was cleared since `at`.
-pub fn since(config_dir: &Path, cwd: &Path, at: i64) -> bool {
-    mark(config_dir).is_some_and(|mark| at <= mark.at(None, Some(&entries::folder_key(cwd))))
+/// The kinds a session in `cwd` has before it that were cleared since `at`.
+pub fn since(config_dir: &Path, cwd: &Path, at: i64) -> Vec<What> {
+    let Some(mark) = mark(config_dir) else { return Vec::new() };
+    let key = entries::folder_key(cwd);
+    KINDS.into_iter().filter(|kind| at <= mark.at(Some(*kind), Some(&key))).collect()
 }
 
 /// Per config folder: how many pieces of work run in this process, and when
@@ -260,11 +262,6 @@ fn over(path: &Path) -> Option<Over> {
     let project = there.parent()?;
     let config = own::dir(project).ancestors().nth(3)?.to_path_buf();
     Some(Over { mark: mark(&config)?, config, kind: of_place(&text(path.strip_prefix(there).ok()?)), folder: Some(entries::folder_key(project)) })
-}
-
-/// Whether the kind of memory in `path` was cleared since `at`.
-pub fn cleared(path: &Path, at: i64) -> bool {
-    over(path).is_some_and(|over| at <= over.mark.at(over.kind, over.folder.as_deref()))
 }
 
 /// Refuse to write memory to `path` for work that began before the person
@@ -579,7 +576,7 @@ pub fn look(config_dir: &Path, cwd: &Path, chat: Option<&Path>) -> Value {
             }
         }
         if !here {
-            left.splice(0..0, found.left);
+            left.extend(found.left);
         }
         let mut facts = json!(of);
         facts["folders"] = json!(found.folders);
@@ -671,7 +668,8 @@ fn rows(text: &str, each: impl Fn(Value) -> Option<Value>) -> String {
 /// there, not what.
 fn unname(value: &mut Value, kinds: &BTreeSet<What>) {
     match value {
-        Value::String(text) if of_name(text).is_some_and(|kind| kinds.contains(&kind)) => {
+        // A name has no blanks; what somebody wrote does.
+        Value::String(text) if !text.contains(char::is_whitespace) && of_name(text).is_some_and(|kind| kinds.contains(&kind)) => {
             let kind = text.split(':').next().unwrap_or_default();
             *text = format!("{kind}:(cleared)");
         }
@@ -693,12 +691,13 @@ fn sift_store(root: &Path, kinds: &BTreeSet<What>, left: &mut Vec<Left>) {
         if used.is_empty() { String::new() } else { serde_json::to_string_pretty(&used).unwrap_or_default() }
     });
     sift(&root.join(CREDIT), first, left, |text| rows(text, |mut turn| {
-        let ids = turn["entries"].as_array_mut()?;
+        let ids = turn.get_mut("entries")?.as_array_mut()?;
         ids.retain(|id| !goes(id.as_str().and_then(of_name)));
         let none = ids.is_empty();
         if work {
             // The commands of the work are its log.
-            (turn["checks"], turn["failed"]) = (json!([]), json!([]));
+            turn["checks"] = json!([]);
+            turn["failed"] = json!([]);
         }
         (!work || !none).then_some(turn)
     }));
@@ -721,9 +720,9 @@ fn sift_store(root: &Path, kinds: &BTreeSet<What>, left: &mut Vec<Left>) {
         match kind {
             "brain" => Some(What::Brains),
             "skill" | "skill_adopted" => Some(What::Skills),
-            "memory_check" | "maintenance" => Some(What::Notes),
-            "edit" if text.contains("/skills/") => Some(What::Skills),
-            "edit" if text.contains("/memory") || text.contains(crate::fieldnotes::DIR) => Some(What::Notes),
+            "memory_check" | "maintenance" | "learning" | "consolidation" => Some(What::Notes),
+            "edit" if text.contains("/SKILL.md") => Some(What::Skills),
+            "edit" if ["memory/notes/", ".meccha/memory", "memory/fieldnotes/"].iter().any(|place| text.contains(place)) => Some(What::Notes),
             _ => None,
         }
     };
@@ -734,6 +733,27 @@ fn sift_store(root: &Path, kinds: &BTreeSet<What>, left: &mut Vec<Left>) {
             (!goes(of_log(&row))).then_some(row)
         }));
     }
+}
+
+/// What [`look`] found, to be read: a line for each kind, or for those of a
+/// wish.
+pub fn told(look: &Value, wish: &Wish) -> Vec<String> {
+    let of = &look[if wish.here { "here" } else { "all" }];
+    let wanted = |kind: What| wish.is_empty() || wish.kinds.contains(&kind);
+    let count = |key: &str| of[key].as_u64().unwrap_or(0);
+    let about = |kind: What| match kind {
+        What::Entries => "what you asked for and told Meccha, facts, decisions, what worked and what did not, the log of its work",
+        What::Notes => "notes on folders and fields, pages it read, its map of the code",
+        What::Brains => "the memory of long work",
+        What::Skills => "skills Meccha wrote itself, and those it proposes",
+        What::Short => "chats begin afresh: what they hold for their work goes, and you can still read them",
+    };
+    let mut lines: Vec<String> = KINDS.into_iter().filter(|kind| wanted(*kind)).map(|kind| format!("{} {} · {}", count(if kind == What::Short { "chats" } else { kind.name() }), kind.name(), about(kind))).collect();
+    lines.extend(wish.brains.iter().map(|name| format!("the brain {name}")));
+    if wish.chat && !wish.kinds.contains(&What::Short) {
+        lines.push("this chat begins afresh, and you can still read it".into());
+    }
+    lines
 }
 
 /// Take from a chat what it holds for its work. The caller sees to it that
@@ -764,7 +784,7 @@ pub fn waits(files: &Path) -> bool {
 /// Whether the log was cleared by somebody else since this process read it:
 /// what it still has of the chat is not to be kept.
 pub fn overtaken(log: &Path) -> bool {
-    held::went_on(log) && sessions::begins_empty(log)
+    held::went_on(log) && sessions::just_cleared(log)
 }
 
 fn clear_chat(log: &Path, left: &mut Vec<Left>) -> bool {
@@ -787,6 +807,8 @@ fn clear_chat(log: &Path, left: &mut Vec<Left>) -> bool {
 #[derive(Debug, Default)]
 pub struct Done {
     pub gone: Count,
+    /// Files went, also where nothing in them counts by itself.
+    pub files: usize,
     pub left: Vec<Left>,
     pub running: usize,
 }
@@ -807,9 +829,15 @@ impl Done {
         let what = what.into_iter().chain(soon).reduce(|a, b| format!("{a}, and {b}"));
         match (what, self.left.len() - later) {
             (Some(what), 0) => format!("Cleared: {what}."),
+            (None, 0) if self.files > 0 => "Cleared.".into(),
             (None, 0) => "There was nothing to clear.".into(),
             (what, n) => format!("Not everything could be cleared: {n} {}.{}", if n == 1 { "thing stays" } else { "things stay" }, what.map(|what| format!(" Gone: {what}.")).unwrap_or_default()),
         }
+    }
+
+    /// What stays though it was meant, and why.
+    pub fn lines(&self) -> Vec<String> {
+        self.left.iter().map(|left| format!("{}: {}", left.name, left.why)).collect()
     }
 
     pub fn facts(&self, wish: &Wish) -> Value {
@@ -821,6 +849,7 @@ impl Done {
 /// a brain is named that there is not.
 pub fn run(config_dir: &Path, cwd: &Path, wish: &Wish, chat: Option<&Path>) -> Result<Done> {
     ensure!(!wish.is_empty(), "Say what to clear: {WORDS}");
+    ensure!(chat.is_some() || !wish.chat || wish.kinds.contains(&What::Short), "No chat is open here");
     let mut done = Done::default();
     let missions = missions(config_dir);
     done.running = chats(config_dir, None).iter().filter(|log| missions.contains(&id_of(log)) || held::works(log)).count();
@@ -883,6 +912,7 @@ fn clear_long(config_dir: &Path, cwd: &Path, kinds: &BTreeSet<What>, here: bool,
             goes.push((*kind, path.clone()));
         }
     }
+    done.files = goes.len();
     let counted = count(&listed, &goes, here);
     (done.gone.entries, done.gone.notes) = (counted.entries, counted.notes);
     for store in &found.mixed {
@@ -924,6 +954,10 @@ fn clear_brains(config_dir: &Path, brains: Vec<Arc<Brain>>, done: &mut Done) {
     for brain in brains {
         if !ids.contains(&brain.about.id) && delete(What::Brains, &brain.path, &mut done.left) {
             done.gone.brains += 1;
+            // Its lock has its name.
+            if let (Some(dir), Some(name)) = (brain.path.parent(), brain.path.file_name()) {
+                let _ = std::fs::remove_file(dir.join(format!(".{}.lock", name.to_string_lossy())));
+            }
             ids.insert(brain.about.id.clone());
         }
     }

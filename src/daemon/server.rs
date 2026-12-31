@@ -974,6 +974,7 @@ impl Daemon {
             if super::breaker::gate_open(&runtime.provider.config.base_url) || !self.quiet(in_use) {
                 return None;
             }
+            let _remembers = crate::memory::clear::begins(&runtime.config_dir);
             let (report, spend) = verify::run(&runtime, checks, &|| self.quiet(in_use)).await;
             if report.calls > 0 {
                 verify::mark_checked(&self.state_dir, &cwd, &today);

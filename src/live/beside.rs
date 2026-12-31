@@ -49,7 +49,7 @@ fn only_looks(command: &str, args: &str) -> bool {
     // What is done to memory by hand changes files, each under its own guard,
     // and the open chat takes it over before its next turn: nobody waits
     // hours for a long turn to have something forgotten.
-    let by_hand = ["graph", "brain", "add", "forget", "reach", "move", "change", "link", "unlink", "join", "apart", "keep", "undo"];
+    let by_hand = ["graph", "brain", "add", "forget", "reach", "move", "change", "link", "unlink", "join", "apart", "keep", "undo", "clear"];
     if command == "memory" && by_hand.contains(&first.as_str()) {
         return true;
     }
@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn what_changes_something_waits_for_the_turn() {
-        for (command, args) in [("status", ""), ("help", "mission"), ("tasks", ""), ("memory", "search port"), ("memory", "graph all"), ("memory", "forget 1a2b"), ("mission", "status"), ("config", "voice"), ("inbox", "who")] {
+        for (command, args) in [("status", ""), ("help", "mission"), ("tasks", ""), ("memory", "search port"), ("memory", "graph all"), ("memory", "forget 1a2b"), ("memory", "clear now notes here"), ("mission", "status"), ("config", "voice"), ("inbox", "who")] {
             assert!(only_looks(command, args), "/{command} {args}");
         }
         for (command, args) in [

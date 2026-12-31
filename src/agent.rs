@@ -1474,7 +1474,60 @@ impl Agent {
         }
     }
 
+    /// The chat's short-term memory goes: it stays to be read, and the model
+    /// begins afresh from here.
+    fn begin_afresh(&mut self) {
+        let Some(log) = self.session.as_ref().map(|session| session.path.clone()) else { return };
+        for left in crate::memory::clear::afresh(&log) {
+            log::warn!("short-term memory is still there: {}: {}", left.name, left.why);
+        }
+        self.state.review.forget(&self.session_id);
+        self.messages.clear();
+        if let Some(session) = self.session.as_mut() {
+            session.not_logged = 0;
+            session.resumed_mid_turn = false;
+        }
+        self.last_word = None;
+        self.state.rules.forget();
+        self.state.memory.begin_afresh(&self.session_id);
+        self.history_rewritten();
+        self.restore_harness_state();
+    }
+
+    /// The person cleared memory, here or in another window: this session
+    /// goes on without it. Says which kinds of what lasts went since it was
+    /// read.
+    pub fn take_in_clearing(&mut self) -> Vec<crate::memory::clear::What> {
+        use crate::memory::clear;
+        if let Some(log) = self.session.as_ref().filter(|_| self.unsaved.is_none()).map(|session| session.path.clone()) {
+            if clear::waits(&self.session_dir) || (!self.messages.is_empty() && crate::sessions::just_cleared(&log)) {
+                self.begin_afresh();
+            }
+        }
+        let gone = clear::since(&self.runtime.config_dir, &self.runtime.cwd, self.runtime.loaded.read_at);
+        if !gone.is_empty() {
+            self.settle();
+            // What is waiting to be taken over is on disk already.
+            self.state.memory.take_later();
+            let mut runtime = self.runtime.with_cwd(self.runtime.cwd.clone(), Vec::new());
+            runtime.loaded.remember_anew();
+            let (planned, old, new) = (&self.runtime.system_prompt, &self.runtime.loaded.memory, &runtime.loaded.memory);
+            if let Some(prompt) = crate::context::with_memory(&self.system_prompt, planned, old, new) {
+                self.system_prompt = prompt;
+            }
+            if let Some(prompt) = crate::context::with_memory(planned, planned, old, new) {
+                runtime.system_prompt = prompt;
+            }
+            self.runtime = Arc::new(runtime);
+        }
+        gone
+    }
+
     pub fn persist_harness_state(&self) -> Result<()> {
+        // Cleared in another window: what this one still has is not kept.
+        if self.session.as_ref().is_some_and(|session| crate::memory::clear::overtaken(&session.path)) {
+            return Ok(());
+        }
         if let Some(mission) = self.state.mission.lock().unwrap().as_mut() {
             mission.note_progress();
         }
@@ -4511,6 +4564,10 @@ impl Agent {
         if crate::sessions::held::went_on(&log) && self.unsaved.is_none() {
             if let Ok((store, messages)) = SessionStore::open(&self.runtime.cwd, &id) {
                 self.load_session(store, messages);
+                if self.messages.is_empty() {
+                    self.state.rules.forget();
+                    self.state.memory.begin_afresh(&self.session_id);
+                }
                 self.emit_tx(tx, AgentEvent::Notice("This conversation went on in another window · it is read again".to_string()));
             }
         }
@@ -4554,6 +4611,13 @@ impl Agent {
                 return result;
             }
         };
+        let _remembers = crate::memory::clear::begins(&self.runtime.config_dir);
+        if self.depth == 0 {
+            let gone = self.take_in_clearing();
+            if !gone.is_empty() && crate::live::on() {
+                crate::live::emit(json!({"type": "memory_cleared", "what": gone}));
+            }
+        }
         let mut api_ms = 0u64;
         let mut turns = 0usize;
         let mut model_usage: BTreeMap<String, Value> = BTreeMap::new();
@@ -6120,6 +6184,9 @@ impl Agent {
         // prints `Interrupted · What should Meccha do instead?`.
         if subtype != "interrupted" {
             self.emit_tx(tx, AgentEvent::Result(result.clone()));
+        }
+        if self.depth == 0 && self.session.is_some() && crate::memory::clear::waits(&self.session_dir) {
+            self.begin_afresh();
         }
         self.event_tx = None;
         if let Some(job) = review_job {

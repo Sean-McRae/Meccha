@@ -182,6 +182,7 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("graph [all|chat]", "All of it with its links, for a program that draws it"),
     ("brain [<id>]", "The brains of long work"),
     ("undo", "Take the last change back"),
+    ("clear [<what>] [here]", "Clear all of it, or only entries, notes, brains, skills or what chats have in mind"),
     ("credit", "How checks went with each lesson, skill and note"),
     ("adopt <skill>", "Adopt a learned-skill proposal"),
 ];
@@ -361,7 +362,9 @@ async fn memory_subcommand(agent: &mut Agent, line: &str, args: &str, verbose: b
     let cwd = agent.runtime.cwd.clone();
     let config_dir = agent.tool_context().config_dir;
     let root = memory::project_root(&cwd);
+    let _remembers = memory::clear::begins(&config_dir);
     match sub.to_ascii_lowercase().as_str() {
+        "clear" => memory_entries::clear(agent, rest, color),
         "" => memory_page::memory_command(agent, color),
         "graph" => memory_entries::show(agent, rest, color),
         "brain" => memory_entries::brain_act(agent, rest, color),

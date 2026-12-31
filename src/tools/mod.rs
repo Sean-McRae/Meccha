@@ -2682,6 +2682,8 @@ pub(crate) mod tests {
             settings: Default::default(),
             memory: String::new(),
             theirs: String::new(),
+            parts: vec![],
+            read_at: crate::memory::clear::now(),
             memory_files: vec![],
             skills: BTreeMap::new(),
             commands: BTreeMap::new(),

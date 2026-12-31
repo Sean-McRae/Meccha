@@ -286,6 +286,11 @@ pub enum CliCommand {
         #[command(subcommand)]
         action: Option<ConfigAction>,
     },
+    /// Clear what Meccha remembers
+    Memory {
+        #[command(subcommand)]
+        action: MemoryAction,
+    },
     /// List, show, and export saved sessions
     Sessions {
         #[command(subcommand)]
@@ -485,6 +490,22 @@ pub enum DaemonAction {
     /// The daemon process itself (started by the watchdog)
     #[command(hide = true)]
     Serve,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MemoryAction {
+    /// Clear all of it, or only some kinds; without a word it says what there is
+    Clear {
+        /// all, long, entries, notes, brains, brain NAME, skills or short; here for this folder only
+        #[arg(value_name = "WHAT")]
+        what: Vec<String>,
+        /// Do not ask
+        #[arg(long)]
+        yes: bool,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
