@@ -1296,6 +1296,11 @@ impl Desk for Mac {
         if !native && matches!(step, Step::Down { .. } | Step::Up { .. }) && self.front().0 != w.pid {
             return Ok(Sent::No);
         }
+        // A view may do the same: by itself it takes no click in a window that
+        // is not in use (`acceptsFirstMouse`).
+        if matches!(step, Step::Down { .. }) && self.front().0 != w.pid {
+            return Ok(Sent::Perhaps);
+        }
         if matches!(step, Step::Move { .. } | Step::Down { .. } | Step::Up { .. } | Step::Wheel { .. }) {
             return Ok(kind);
         }
