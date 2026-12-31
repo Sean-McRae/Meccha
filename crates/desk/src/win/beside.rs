@@ -91,6 +91,15 @@ fn aim(top: HWND, x: i32, y: i32) -> HWND {
     w
 }
 
+/// The window the person is in. The system at times names a control of it.
+pub(super) fn front() -> HWND {
+    unsafe {
+        let w = GetForegroundWindow();
+        let root = GetAncestor(w, GA_ROOT);
+        if root.is_invalid() { w } else { root }
+    }
+}
+
 /// The control that has the keyboard as far as the window's own program knows.
 fn focused(top: HWND) -> HWND {
     let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
@@ -125,7 +134,7 @@ impl Windows {
         let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
         let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
         let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
-        let front = unsafe { GetForegroundWindow() };
+        let front = front();
         Person { window: front.0 as usize as u64, idle: known.then(|| unsafe { GetTickCount() }.wrapping_sub(last.dwTime) as u64), pressed: None, stop: down(0x1b) && down(0x11) && down(0x12) && down(0x10) }
     }
 

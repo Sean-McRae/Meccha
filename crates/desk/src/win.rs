@@ -882,7 +882,7 @@ impl Desk for Windows {
         }
         let mut all: Vec<HWND> = Vec::new();
         unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize)) }.map_err(bad("the windows cannot be listed"))?;
-        let front = unsafe { GetForegroundWindow() };
+        let front = beside::front();
         let mut out = Vec::new();
         for w in all {
             if !unsafe { IsWindowVisible(w) }.as_bool() {
@@ -977,7 +977,7 @@ impl Desk for Windows {
     }
 
     fn focus(&mut self) -> Result<Focus> {
-        let front = unsafe { GetForegroundWindow() };
+        let front = beside::front();
         let node = unsafe { self.uia.GetFocusedElementBuildCache(&self.one) }.ok().map(|el| {
             let id = runtime_id(&el).unwrap_or_else(|| "focus".into());
             let mut n = node(&el, id.clone(), 0);

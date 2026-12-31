@@ -1120,6 +1120,7 @@ impl Desk for X11 {
             self.swap();
             self.let_all_go();
             self.swap();
+            self.mend_all();
         }
     }
 }

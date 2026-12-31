@@ -270,7 +270,8 @@ impl Hands {
         run.program = window.program.clone();
         // Beside the person where the window takes that, else with their yes.
         let first = order.keys().first().map(|k| Step::Press { key: k.clone() });
-        let mouse = order.clicks().then(|| Step::Down { button: Button::Left, count: 1 });
+        // Asked of the middle of where it plays: it has clicked nowhere yet.
+        let mouse = order.clicks().then(|| there.center()).map(|(x, y)| Step::Move { x, y });
         let mut shared = word(step, "by").as_deref() == Some("shared") || get(step, &["code"]).is_some_and(|c| text_of(c).contains("moveBy"));
         for (kind, s) in [("keys", first), ("mouse", mouse)] {
             if let Some(s) = s.filter(|_| !shared) {
