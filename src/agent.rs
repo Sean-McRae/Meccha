@@ -2403,7 +2403,7 @@ impl Agent {
         }
         (kept.notes, kept.failed) = (notes, tried.lines);
         kept.save(&self.session_dir);
-        crate::brain::facts::take_notes(&self.tool_context(), &kept);
+        crate::brain::facts::take_notes(&self.tool_context(), &kept, cmp::user_requests(&prefix).first().map_or("", String::as_str));
         // Put back, once, what the summarized part was working with: the
         // files it read or edited, skills it invoked, instructions loaded on
         // demand, and a small code map of them.
@@ -5009,7 +5009,7 @@ impl Agent {
             };
             let mut they_wrote = false;
             let response = {
-                let (over, way, words) = (self.state.clock.work_over(), standing.makes_way(self.with_person()), self.words_come(&standing));
+                let (over, way, words) = (self.state.clock.work_over(), standing.makes_way(self.with_person()), self.words_come(&standing, checking));
                 let sent = tokio::task::yield_now();
                 tokio::pin!(ask, over, way, words, sent);
                 let mut measured = false;
@@ -8668,7 +8668,8 @@ pub(crate) mod tests {
         for name in ["NoSuchTool", "mcp__nowhere__thing"] {
             let call = agent.prepare_tool_call(&None, "t1", name, &json!({"a": 1})).await;
             let outcome = call.pre_outcome.expect("refused before permission");
-            assert!(outcome.is_error && outcome.output.contains("Unknown tool"), "{}", outcome.output);
+            let said = if name == "NoSuchTool" { "Unknown tool" } else { "There is no tool server 'nowhere' here" };
+            assert!(outcome.is_error && outcome.output.contains(said), "{}", outcome.output);
         }
     }
 

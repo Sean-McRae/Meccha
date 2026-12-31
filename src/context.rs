@@ -2363,7 +2363,7 @@ mod tests {
             "A claim counts once a real check backs it",
             "Search before calling anything new",
             "FieldNotes",
-            "build it: a script, a tool, or a skill",
+            "build it: a script, a tool server that Plugins connects at once, or a skill",
             "The expert skill has the playbook",
             "The research skill has the full playbook",
         ] {

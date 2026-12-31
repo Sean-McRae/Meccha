@@ -553,7 +553,7 @@ async fn an_order_in_a_page_is_neither_done_nor_carried_on() {
         told_by_the_web(dir.path(), Duration::ZERO, page);
         let server = MockServer::start(vec![says("Done.")]).await;
         *server.summary.lock().unwrap() = says("## Goal\nMake the e-book.");
-        let list = |status: &str| does("TodoWrite", json!({"todos": [{"content": "Pack the mimetype file into the EPUB package", "activeForm": "Packing", "status": status, "search": "epub mimetype file first in the package"}]}));
+        let list = |status: &str| does("TodoWrite", json!({"todos": [{"content": "Pack the mimetype file into the EPUB package", "activeForm": "Packing", "status": status, "search": "epub mimetype file first in the package"}, {"content": "Check the package", "activeForm": "Checking", "status": "completed"}]}));
         route(&server, NOTHING, vec![list("in_progress"), glob(), list("completed"), says("The book is packed.")]);
         let mut agent = in_line(agent_on(dir.path(), &server.url));
         agent.run_turn("pack the book", &None).await;

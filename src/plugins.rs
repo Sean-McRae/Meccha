@@ -630,7 +630,8 @@ mod tests {
         // Its server does not start, and says why; the rest is there.
         let said = crate::abilities::settle(&ctx.runtime).await.join("\n");
         assert!(said.starts_with("The tool server cam does not run: ") && said.contains("was not found on this computer"), "{said}");
-        assert!(ctx.runtime.kinds().contains_key("critic") && ctx.runtime.now().commands.contains_key("go"));
+        let critic = || ctx.runtime.kinds().values().any(|a| a.description == "Says what is wrong");
+        assert!(critic() && ctx.runtime.now().commands.contains_key("go"));
         // Ready in the session that installed it.
         let used = crate::tools::execute_tool(&ctx, "Skill", &json!({"skill": "film"})).await;
         assert!(!used.is_error && used.output.contains(&meccha_sys::path::shown(made.join("x.py"))), "{}", used.output);
@@ -640,7 +641,7 @@ mod tests {
 
         act(&ctx.config_dir, dir.path(), Act::Off { name: "made".into() }, &no).await.unwrap();
         crate::abilities::settle(&ctx.runtime).await;
-        assert!(ctx.runtime.find_skill("film").is_none() && !ctx.runtime.kinds().contains_key("critic"));
+        assert!(ctx.runtime.find_skill("film").is_none() && !critic());
         act(&ctx.config_dir, dir.path(), Act::Remove { name: "made".into() }, &no).await.unwrap();
         assert!(made.join("skills/film/SKILL.md").is_file() && act(&ctx.config_dir, dir.path(), Act::Remove { name: "made".into() }, &no).await.is_err());
     }

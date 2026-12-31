@@ -93,7 +93,10 @@ fn value(text: &str) -> f64 {
 fn numbers(text: &str) -> Vec<f64> {
     let mut out = Vec::new();
     for found in re!(r"\d+(?:[.,'\x{202f}\x{a0} ]\d{3})*(?:[.,]\d+)?").find_iter(text) {
-        out.push(value(found.as_str()));
+        let whole = found.as_str();
+        out.push(value(whole));
+        // `16,951.75` in a table may be 16 and 951.75.
+        out.extend(whole.match_indices(|c: char| !c.is_ascii_digit()).map(|(at, sign)| value(&whole[at + sign.len()..])));
         out.extend(found.as_str().split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).filter_map(|p| p.parse::<f64>().ok()));
     }
     out.retain(|n| *n >= 0.0 && n.is_finite());

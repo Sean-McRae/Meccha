@@ -494,7 +494,10 @@ impl Beside {
                 if on.ctx.depth == 0 && kept.as_ref().is_some_and(|own| !own.is_about(on.prompt)) {
                     *kept = None;
                 }
-                let own = kept.get_or_insert_with(|| super::own(on.prompt, on.recent, &Around::of(&on.ctx, on.prompt, on.recent)));
+                // What the agent ran since, and what a program said to it, is
+                // not the person's; what it read of theirs comes below.
+                let theirs = on.recent.iter().rposition(|m| m.person_said().is_some()).map_or(0, |at| at + 1);
+                let own = kept.get_or_insert_with(|| super::own(on.prompt, &on.recent[..theirs], &Around::of(&on.ctx, on.prompt, &on.recent[..theirs])));
                 if !known.theirs.is_empty() {
                     own.reads(&std::mem::take(&mut known.theirs));
                 }
