@@ -7,6 +7,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 
 const cli = require('./cli.js');
@@ -149,6 +150,15 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
   await press(`document.querySelector('.reply-stopped button')`);
   check('and goes on', (await until(`last.done && !last.error && !last.stopped && chat.messages.length === 4`)) && !(await js(`${buttons}.length`)), await get('chat'));
 
+  // A copy: knows all of it, and leaves the first one as it is.
+  const first = await get('chat.id');
+  await js(`window.__meccha.runAction('chat.copy'); 1`);
+  await until(`chat && chat.id !== ${JSON.stringify(first)}`);
+  await call('engine.send', 'PLAY: hello in the copy');
+  check('a copy goes on in a session of its own', (await until(`last.done && !last.error && chat.messages.length === 6 && !!chat.sessionId && chat.sessionId !== ${JSON.stringify(cut)}`)) && heard().includes('hello after a crash'), await get('chat'));
+  check('and the first one stays as it was', await get(`m.state.chats[${JSON.stringify(first)}].messages.length === 4`));
+  await call('openChat', first);
+
   // Gone on with in a terminal while it is on the screen.
   if (whole) {
     const there = await cli.runCli(['-p', 'PLAY: hello from outside', '--resume', cut, '--cwd', project()], 40000);
@@ -160,10 +170,23 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
     await shot('saved-5-elsewhere');
     await call('engine.send', 'PLAY: hello meanwhile');
     check('and is not written into twice', await until(`last.done && last.failure && last.failure.title === 'This chat is at work elsewhere'`, 8000), await get('last'));
+    await press(`[...document.querySelectorAll('.failure-actions button')].find((b) => b.textContent === 'Go on in a copy')`);
+    check('nobody has to wait for it: a copy takes the message', await until(`chat.id !== ${JSON.stringify(first)} && last.done && !last.error && m.replyText().includes('HELLO-OK')`, 8000), await get('last'));
+    await call('openChat', first);
     await long;
     check('when it is done there, the line goes', await until(`!${line}`, 8000));
     await call('engine.send', 'PLAY: hello afterwards');
     check('and it goes on here with all of it', (await until(`last.done && !last.error && m.replyText().includes('HELLO-OK')`, 15000)) && heard().includes('HANGS-END'), heard().slice(-600));
+
+    // Killed hard in the middle of a reply there: nobody is held up, and nothing of it is lost.
+    const there2 = spawn(cli.binaryToStart(), ['-p', 'PLAY: hangs', '--resume', cut, '--cwd', project()], { env: cli.childEnv(), stdio: 'ignore', windowsHide: true });
+    await until(line, 8000);
+    await wait(1500);
+    there2.kill('SIGKILL');
+    check('killed there, the line goes and the reply offers to go on', await until(`!${line} && ${buttons}.join() === 'Continue' && m.replyText().includes('HANGS-START')`, 8000), await js(`document.querySelector('.transcript-column').innerText.slice(-600)`));
+    await shot('saved-6-killed');
+    await press(`document.querySelector('.reply-stopped button')`);
+    check('and it goes on here with what was said until then', (await until(`last.done && !last.error && !last.stopped`, 15000)) && model.requests[model.requests.length - 1].all.includes('HANGS-START'), await get('last'));
   }
 
   // Taken off the list: the chats stay findable.

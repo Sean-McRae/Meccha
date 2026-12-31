@@ -49,12 +49,15 @@ export function titleOf(text) {
   return `${(space > 20 ? cut.slice(0, space) : cut).replace(/[\s,;:.]+$/, '')}…`;
 }
 
+/** A copy has no session of its own until its first message: it begins with what the other holds. */
+const sessionFor = (chat) => (chat && !chat.sessionId && chat.copyOf ? { sessionId: chat.copyOf, copy: true } : { sessionId: chat ? chat.sessionId : null, copy: false });
+
 /** What the main process needs to start the chat's session, or to start it again. */
 function startOf(chat) {
   if (!chat.settings) chat.settings = settingsOf(chat);
   const { model, effort } = chat.settings;
   const mode = workingMode(chat);
-  return { chat: chat.id, cwd: chat.workspace, sessionId: chat.sessionId, mode, model, effort, autonomy: chatAutonomy(chat) };
+  return { chat: chat.id, cwd: chat.workspace, ...sessionFor(chat), mode, model, effort, autonomy: chatAutonomy(chat) };
 }
 
 const FULL = 'bypassPermissions';
@@ -75,7 +78,7 @@ export function sessionHere() {
   const chat = currentChat();
   const { model, effort } = settingsOf(chat);
   const mode = workingMode(chat);
-  return { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, sessionId: chat ? chat.sessionId : null, mode, model, effort, autonomy: chatAutonomy(chat) };
+  return { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, ...sessionFor(chat), mode, model, effort, autonomy: chatAutonomy(chat) };
 }
 
 /**
@@ -452,7 +455,7 @@ function finish(chatId, { failed = false, stopped = false } = {}) {
     msg.error = true;
     if (!msg.failure) msg.failure = explainFailure('');
     // The CLI no longer knows this conversation: the next message starts one.
-    if (chat && /^session .*was not found/i.test(msg.failure.raw || '')) chat.sessionId = null;
+    if (chat && /^session .*was not found/i.test(msg.failure.raw || '')) chat.sessionId = chat.copyOf = null;
   }
   if (!chat) {
     // Deleted while it was writing.
@@ -958,7 +961,7 @@ function closed(gone) {
       finish(chatId, { failed: true });
     } else finish(chatId, { stopped: true });
   }
-  if (/session .*was not found/i.test(said)) chat.sessionId = null;
+  if (/session .*was not found/i.test(said)) chat.sessionId = chat.copyOf = null;
   letGo(chat, { lost, text: crashed ? said || 'Meccha stopped unexpectedly.' : '' });
   emit('live', chatId);
 }

@@ -1,10 +1,10 @@
 // What can be done to a chat, a saved session or a folder. The sidebar,
 // the top bar and the palette offer the same things through these.
-import { state, appInfo, persist, currentChat, updateChat, removeChat, restoreChat, removeWorkspace, openWorkspace, openChat, startNewChat, baseName, shortPath } from './state.js';
+import { state, appInfo, persist, currentChat, updateChat, removeChat, restoreChat, createChat, removeWorkspace, openWorkspace, openChat, startNewChat, baseName, shortPath } from './state.js';
 import { emit, on } from './bus.js';
 import { getAction, runAction } from './actions.js';
 import { focusComposer } from './composer.js';
-import { isRunning, stop } from './chat/engine.js';
+import { isRunning, send, stop } from './chat/engine.js';
 import { findById, knownIds, openSession, reading, refreshSessions } from './sessions.js';
 import { terminalCommand } from './chat-id.js';
 import { chatToMarkdown, exportName } from './chat-export.js';
@@ -101,6 +101,25 @@ function hideSession(id) {
 
 function unhideSession(id) {
   state.hiddenSessions = hiddenSessions().filter((x) => x !== id);
+}
+
+/**
+ * The same chat a second time, with all that was said: for one that is busy in
+ * a terminal, or to try something else. What could not be sent goes with it.
+ */
+export function goOnInCopy(id) {
+  const chat = state.chats[id];
+  if (!chat || !chat.sessionId || isRunning(id)) return;
+  const messages = structuredClone(chat.messages);
+  const failed = messages[messages.length - 1];
+  const refused = failed && failed.failure && !failed.blocks.length ? messages.splice(-2)[0] : null;
+  const copy = createChat({ workspace: chat.workspace, title: chat.title, settings: { ...chat.settings }, messages, copyOf: chat.sessionId, untrusted: chat.untrusted });
+  if (refused) {
+    chat.messages.splice(-2);
+    persist(chat.id);
+    send(refused.text, { chatId: copy.id, attachments: refused.attachments || [] });
+  }
+  focusComposer();
 }
 
 /** A chat that was taken off the list stands in it again. */
