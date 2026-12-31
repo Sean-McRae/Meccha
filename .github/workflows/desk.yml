@@ -90,6 +90,14 @@ jobs:
           dotnet build crates/desk/tests/winui/form.csproj -c Release -p:Platform=x64 -o "$RUNNER_TEMP/winui" -v quiet
           export MECCHA_DESK_WINUI="$RUNNER_TEMP/winui/DeskForm.exe"
           cargo test --locked -p meccha-desk --test kinds -- --nocapture --test-threads=1 winui
+      - name: The person's own programs
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          export MECCHA_DESK_KEEPER="$PWD/target/debug/examples/keeper.exe" MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/electron.exe" MECCHA_DESK_WINUI="$RUNNER_TEMP/winui/DeskForm.exe"
+          cargo test --locked -p meccha-desk --test theirs -- --nocapture --test-threads=1
       - name: The own pointer
         if: ${{ !cancelled() }}
         shell: bash
@@ -171,6 +179,14 @@ jobs:
           export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
           export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
           cargo test --locked -p meccha-desk --test kinds -- --nocapture --test-threads=1 electron
+      - name: The person's own programs
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+          export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer" MECCHA_DESK_KEEPER="$PWD/target/debug/examples/keeper"
+          cargo test --locked -p meccha-desk --test theirs -- --nocapture --test-threads=1 --skip browser
       - name: The own pointer
         if: ${{ !cancelled() }}
         env:
@@ -216,7 +232,7 @@ jobs:
       - name: A desktop
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq --no-install-recommends xvfb openbox x11-xserver-utils xinput xclip dbus-x11 at-spi2-core python3-gi python3-gi-cairo python3-pyqt5 gir1.2-gtk-3.0 fonts-dejavu-core
+          sudo apt-get install -yq --no-install-recommends xvfb openbox x11-xserver-utils xinput xterm xclip dbus-x11 at-spi2-core python3-gi python3-gi-cairo python3-pyqt5 gir1.2-gtk-3.0 fonts-dejavu-core
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -263,3 +279,10 @@ jobs:
           npm install --silent --prefix "$RUNNER_TEMP/electron" electron@38.2.0
           export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/electron"
           xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture electron
+      - name: The person's own programs
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/electron"
+          xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test theirs -- --nocapture
