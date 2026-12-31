@@ -115,7 +115,7 @@ fn changed_sources(base: &Path, text: &str) -> Vec<(String, String)> {
         .filter_map(|s| {
             let raw = s.strip_prefix("file:").unwrap_or(s);
             let (path, hash) = raw.rsplit_once('@').unwrap_or((raw, ""));
-            let now = std::fs::read(crate::config::resolve_user_path(path, base)).map(|b| super::content_hash(&b)).unwrap_or_else(|_| "gone".into());
+            let now = crate::code::read(crate::config::resolve_user_path(path, base)).map(|b| super::content_hash(&b)).unwrap_or_else(|_| "gone".into());
             (now != hash).then(|| (path.to_string(), now))
         })
         .collect()
@@ -232,7 +232,7 @@ fn attach_sources(check: &mut Check, cwd: &Path, may_read: &(dyn Fn(&Path) -> bo
         if !real.starts_with(&project) || real.starts_with(project.join(".meccha")) || real.starts_with(crate::config::config_dir()) || !may_read(&real) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&real) else { continue };
+        let Ok(text) = crate::code::read_to_string(&real) else { continue };
         let lines: Vec<&str> = text.lines().collect();
         let score: Vec<usize> = lines.iter().map(|l| search::tokenize(l).iter().filter(|w| words.contains(*w)).count()).collect();
         let mut order: Vec<usize> = (0..lines.len()).filter(|i| score[*i] > 0).collect();

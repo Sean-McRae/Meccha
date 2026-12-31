@@ -100,7 +100,7 @@ fn hash_sources(base: &Path, sources: &[String]) -> Vec<String> {
             }
             let path = source.strip_prefix("file:").unwrap_or(source);
             let path = path.rsplit_once('@').map(|(p, _)| p).unwrap_or(path);
-            match std::fs::read(resolve_source(base, path)) {
+            match crate::code::read(resolve_source(base, path)) {
                 Ok(bytes) => format!("{path}@{}", content_hash(&bytes)),
                 Err(_) => path.to_string(),
             }
@@ -248,7 +248,7 @@ pub fn inspect(base: &Path, rel: &str, text: &str, mtime_fallback: Option<DateTi
             stale |= matches!(crate::evidence::recheck(&mut belief, &mut super::NoteProbe), crate::evidence::Recheck::Failed(_));
             continue;
         }
-        match std::fs::read(&resolved) {
+        match crate::code::read(&resolved) {
             Err(_) => stale = true,
             Ok(_) => {
                 let modified = std::fs::metadata(&resolved).and_then(|m| m.modified()).ok().map(DateTime::<Utc>::from);
@@ -413,6 +413,13 @@ pub fn guard_write(writer: &Writer<'_>, path: &Path, old: Option<&str>, new: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A note may name anything; a device never ends, a pipe never begins.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_is_no_file_is_not_read() {
+        assert_eq!(hash_sources(Path::new("/"), &["/dev/zero".to_string()]), ["/dev/zero"]);
+    }
 
     fn writer(dir: &Path) -> Writer<'_> {
         Writer { config_dir: dir, depth: 0, trust: Trust::Trusted, limits: Limits::default() }
