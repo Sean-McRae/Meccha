@@ -268,6 +268,9 @@ pub struct Listen {
     /// Meccha's own voice, where it speaks while this listens: it is told
     /// apart from the person, and until that works, the same.
     pub own: Option<Arc<talk::own_voice::OwnVoice>>,
+    /// Where it is kept how that voice sounds in this room: numbers of the
+    /// loudspeaker and the walls, nothing that was said.
+    pub room: Option<std::path::PathBuf>,
 }
 
 /// What it takes to write down a sound that comes from no microphone (what

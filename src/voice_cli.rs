@@ -284,6 +284,7 @@ async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
         goes_on: None,
         played: None,
         own: None,
+        room: None,
     });
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;

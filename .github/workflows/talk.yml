@@ -100,7 +100,7 @@ jobs:
           pactl load-module module-loopback source=booth.monitor sink=room latency_msec=20 source_dont_move=true sink_dont_move=true
           pactl list short source-outputs; pactl list short sink-inputs; pactl list short sources
           timeout -k 10 600 cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
-          timeout -k 10 900 cargo test --locked -p meccha-voice --lib in_every_room -- --nocapture || failed=1
+          timeout -k 10 1500 cargo test --locked -p meccha-voice --lib in_every_room -- --nocapture || failed=1
           timeout -k 10 600 cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture || failed=1
           timeout -k 10 1200 cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture || failed=1
           export MECCHA_BIN="$PWD/target/debug/meccha"

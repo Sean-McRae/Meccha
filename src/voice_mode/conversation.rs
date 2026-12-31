@@ -266,7 +266,7 @@ impl Talk<'_> {
         // the person (`.github/workflows/talk.yml`).
         let alone = cfg!(debug_assertions) && std::env::var_os("MECCHA_VOICE_ALONE").is_some();
         let played: Option<Played> = (!alone).then_some(played);
-        self.session = Some(dictate::engine().start(Listen { goes_on, played, own: Some(self.own.clone()), ..dictate::listen(&self.settings) }));
+        self.session = Some(dictate::engine().start(Listen { goes_on, played, own: Some(self.own.clone()), room: Some(crate::config::config_dir().join("voice-room")), ..dictate::listen(&self.settings) }));
     }
 
     /// Dropping the session closes the microphone and forgets what was said.

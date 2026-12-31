@@ -142,7 +142,7 @@ pub(crate) fn note_use() {
 
 /// How to listen to this person.
 pub(crate) fn listen(settings: &Settings) -> Listen {
-    Listen { microphone: settings.microphone.clone(), language: settings.language.clone(), vocabulary: vocabulary::terms(), stop_after_silence: None, goes_on: None, played: None, own: None }
+    Listen { microphone: settings.microphone.clone(), language: settings.language.clone(), vocabulary: vocabulary::terms(), stop_after_silence: None, goes_on: None, played: None, own: None, room: None }
 }
 
 /// Where in `text` the words stand that the engine was unsure of, counted as

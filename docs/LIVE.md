@@ -231,7 +231,11 @@ not beside a `dictate`: there is one microphone.
 
 - They can speak while Meccha does. It knows its own voice sample by sample, works
   out what the room makes of it, and takes that away. When somebody else is left, it
-  falls silent in the middle of the word (`spoken` with `heard` below 1). A message or
+  falls silent in the middle of the word (`spoken` with `heard` below 1). Where it is
+  not sure yet, its voice becomes quieter for a moment and it listens again; nothing is
+  sent for that. What it learned of the room stays for the next conversation with the
+  same microphone (`voice-room` in the settings folder: numbers, nothing that was said).
+  A message or
   an answer ends what it was saying, and the model is told how far that was heard;
   "mhm", or nothing at all, and it goes on (`speaks` with the same `n`). After being
   wrong three times it listens only when it is silent (`deaf`), until it has spoken

@@ -207,11 +207,14 @@ impl Now {
 const LETTERS: f64 = 14.0;
 /// So far back, in milliseconds, a word has begun.
 const WORD: u32 = 600;
+/// So loud is it while somebody may be speaking: 12 dB less.
+pub(super) const SOFT: f32 = 0.25;
 
 fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnVoice) {
     let mut speaker: Option<(u32, Box<dyn Speaker>)> = None;
     let mut now: Option<Now> = None;
     let mut busy = false;
+    let mut loudness = 1.0;
     // Since when there is nothing to say.
     let mut idle = Instant::now();
     loop {
@@ -223,6 +226,7 @@ fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnV
                 speaker.silence();
             }
             own.is_silenced();
+            own.softer(false);
             let _ = told.send(Told::Cut { id: cut.id, heard: cut.heard() });
         }
         if state.closed {
@@ -234,6 +238,7 @@ fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnV
                     speaker.silence();
                 }
                 own.is_silenced();
+                own.softer(false);
                 let _ = told.send(Told::Halts { id: this.id, heard: this.heard() });
                 let back = this.takes_back();
                 state.ready += back.len() as f64 / f64::from(this.rate.max(1));
@@ -299,10 +304,12 @@ fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnV
                     if !std::mem::replace(&mut this.begun, true) {
                         let _ = told.send(Told::Begins(this.id));
                     }
+                    let sound = turned(part, &mut loudness, own.is_soft());
                     // Before it can be heard, and after: to hand it on may take long.
                     own.sounds();
-                    own.says(rate, part);
-                    let played = open.play(part);
+                    own.turns(loudness < 1.0);
+                    own.says(rate, &sound);
+                    let played = open.play(&sound);
                     own.sounds();
                     if let Err(error) = played {
                         speaker = None;
@@ -346,6 +353,13 @@ fn fail(shared: &Shared, now: &mut Option<Now>, round: u64, told: &UnboundedSend
     }
     drop(state);
     let _ = told.send(Told::Failed(this.id, error));
+}
+
+/// A piece of its voice, quieter or not; from one to the other without a jump.
+pub(super) fn turned(part: &[f32], loudness: &mut f32, soft: bool) -> Vec<f32> {
+    let from = std::mem::replace(loudness, if soft { SOFT } else { 1.0 });
+    let step = (*loudness - from) / part.len().max(1) as f32;
+    part.iter().enumerate().map(|(n, s)| s * (from + step * (n + 1) as f32)).collect()
 }
 
 /// For the eye: loudness on the scale the microphone's levels use.

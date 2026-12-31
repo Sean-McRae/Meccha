@@ -272,7 +272,7 @@ impl<P: Parts> Engine<P> {
         // Why the person was told that nothing counts.
         let mut told = None;
         // With a key held it is silent anyway.
-        let mut apart = options.own.as_ref().and(options.goes_on).map(|_| Apart::new());
+        let mut apart = options.own.as_ref().and(options.goes_on).map(|_| Apart::new(source.name(), options.room.clone()));
         let mut theirs: Option<Theirs> = None;
         // When the detector last heard speech, counted or not.
         let mut voice: Option<Instant> = None;
@@ -310,7 +310,7 @@ impl<P: Parts> Engine<P> {
                     resampler = Resampler::new(source.rate());
                     channel = OneChannel::default();
                     if let Some(apart) = &mut apart {
-                        apart.moved();
+                        apart.moved(source.name());
                     }
                     condition.happened(&Heard::Moved(source.name().to_string()), Instant::now());
                     rest
@@ -333,6 +333,7 @@ impl<P: Parts> Engine<P> {
             };
             let mut new = new;
             if let (Some(own), Some(apart)) = (&options.own, &mut apart) {
+                apart.heeds = own.doubts() < DOUBTS && other.is_none() && theirs.is_none();
                 let clean = apart.hear(&new, own);
                 match beside {
                     Beside::Sounds if !own.is_near_by(FADED) => other = Some(Instant::now()),

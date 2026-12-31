@@ -4,7 +4,7 @@
 //! from the person ([`super::apart`]).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,8 @@ struct Line {
     /// The number of the sample after the last.
     end: i64,
     change: Option<(u32, Resampler)>,
+    /// From which sample on it was quieter, and from which on no longer.
+    soft: VecDeque<(i64, bool)>,
 }
 
 /// Meccha's own voice, as the loudspeaker is given it.
@@ -45,11 +47,13 @@ pub struct OwnVoice {
     /// how much it has said since then.
     doubts: AtomicU32,
     since: AtomicU32,
+    /// Somebody may be speaking: it is to be quieter.
+    soft: AtomicBool,
 }
 
 impl Default for OwnVoice {
     fn default() -> OwnVoice {
-        OwnVoice { heard: Mutex::default(), line: Mutex::default(), zero: Instant::now(), doubts: AtomicU32::new(0), since: AtomicU32::new(0) }
+        OwnVoice { heard: Mutex::default(), line: Mutex::default(), zero: Instant::now(), doubts: AtomicU32::new(0), since: AtomicU32::new(0), soft: AtomicBool::new(false) }
     }
 }
 
@@ -67,7 +71,7 @@ impl OwnVoice {
 
     pub(crate) fn says_at(&self, now: i64, rate: u32, sound: &[f32]) {
         let mut line = self.line();
-        let Line { sound: kept, end, change } = &mut *line;
+        let Line { sound: kept, end, change, .. } = &mut *line;
         if now > *end + GAP {
             let gap = (now - *end).min(KEPT) as usize;
             kept.extend(std::iter::repeat_n(0.0, gap));
@@ -86,6 +90,30 @@ impl OwnVoice {
         kept.extend(sound);
         let old = kept.len().saturating_sub(KEPT as usize);
         kept.drain(..old);
+    }
+
+    /// It is to be quieter from now on, or as loud as before.
+    pub(crate) fn softer(&self, soft: bool) {
+        self.soft.store(soft, SeqCst);
+    }
+
+    pub(crate) fn is_soft(&self) -> bool {
+        self.soft.load(SeqCst)
+    }
+
+    /// What it says from here on is quieter, or no longer.
+    pub(crate) fn turns(&self, soft: bool) {
+        let line = &mut *self.line();
+        if line.soft.back().is_some_and(|(_, was)| *was) != soft {
+            line.soft.push_back((line.end, soft));
+            let old = line.soft.len().saturating_sub(16);
+            line.soft.drain(..old);
+        }
+    }
+
+    /// Whether it was quieter at that sample.
+    pub(crate) fn was_soft(&self, at: i64) -> bool {
+        self.line().soft.iter().rev().find(|(from, _)| *from <= at).is_some_and(|(_, soft)| *soft)
     }
 
     /// The number of the sample that is due at this moment.
