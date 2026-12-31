@@ -41,8 +41,8 @@ async function init() {
   const query = new URLSearchParams(location.search);
   try {
     Object.assign(appInfo, await window.meccha.info());
-  } catch (err) {
-    Object.assign(appInfo, { binaryFound: false, pty: false, ptyError: String(err) });
+  } catch {
+    appInfo.binaryFound = false;
   }
   fitModesTo(appInfo);
   await loadState({ fresh: query.has('playtest') });

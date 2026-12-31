@@ -1,6 +1,6 @@
 // What can be done to a chat, a saved session or a folder. The sidebar,
 // the top bar and the palette offer the same things through these.
-import { state, appInfo, persist, currentChat, updateChat, removeChat, restoreChat, removeWorkspace, openWorkspace, openChat, startNewChat, setView, baseName, shortPath } from './state.js';
+import { state, appInfo, persist, currentChat, updateChat, removeChat, restoreChat, removeWorkspace, openWorkspace, openChat, startNewChat, baseName, shortPath } from './state.js';
 import { emit, on } from './bus.js';
 import { getAction, runAction } from './actions.js';
 import { focusComposer } from './composer.js';
@@ -197,7 +197,6 @@ export async function openFolder() {
   const known = folderOf(path);
   if (known) known.collapsed = false;
   openWorkspace(path);
-  setView('chat');
   focusComposer();
   return path;
 }

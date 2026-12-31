@@ -381,7 +381,6 @@ export function startNewChat(path = state.activeWorkspace) {
     emit('chats');
     emit('chat', null);
   }
-  setView('chat');
 }
 
 export function openChat(id) {
@@ -396,7 +395,6 @@ export function openChat(id) {
   if (moved) emit('workspace', chat.workspace);
   emit('chats');
   emit('chat', chat);
-  setView('chat');
 }
 
 /** Change a chat's title, pinned, draft... and tell the list. */
