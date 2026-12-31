@@ -13,7 +13,7 @@ fn words(s: &str) -> Vec<String> {
 }
 
 /// What tells it from the others: a row's own name, else what stands with it.
-fn tells(l: &Line) -> &str {
+pub(super) fn tells(l: &Line) -> &str {
     if ROWS.contains(&l.role.as_str()) { &l.name } else { l.with.first().map_or("", String::as_str) }
 }
 
@@ -49,13 +49,15 @@ pub(super) fn resolve(l: &Line, view: &View) -> Option<Line> {
 pub(super) struct Pace {
     /// The controls that others are called like, at the last look, where the
     /// window was then, and when that was.
-    rows: Vec<Line>,
+    pub(super) rows: Vec<Line>,
     from: (i32, i32),
     read: Option<Instant>,
     /// When it last went on. None: it is at rest.
     last: Option<Instant>,
     /// That was seen as it happened, not found out later.
     live: bool,
+    /// An older picture was seen to show it otherwise.
+    pub(super) shifted: bool,
     /// From one change to the next, as far as both were seen.
     gaps: VecDeque<Duration>,
 }
@@ -88,7 +90,7 @@ const WHOLE: Duration = Duration::from_millis(15);
 const ROOM: u32 = 10;
 
 /// Whether it can be read anew which of several alike this is.
-fn row_known(l: &Line) -> bool {
+pub(super) fn row_known(l: &Line) -> bool {
     l.alike && !tells(l).is_empty() && (!l.head.is_empty() || ROWS.contains(&l.role.as_str()))
 }
 
@@ -214,6 +216,7 @@ impl Hands {
             let mut now = l.clone();
             let n = self.aim(run, w, &mut now, For::Mouse)?;
             if now.node != l.node || !n.lies(x, y) || self.gone_on(&run.ask.session, step, w, l)? {
+                self.found_going(&run.ask.session, step, w);
                 return Err(MOVED.into());
             }
         }
@@ -268,6 +271,19 @@ impl Hands {
             if p.last.is_none() && p.from == (w.rect.x, w.rect.y) && p.read.is_some_and(|r| did.is_none_or(|d| d < r)) {
                 (p.last, p.live) = (Some(Instant::now()), false);
             }
+        }
+    }
+
+    /// It is not as a picture shows it any more, by itself or by what was
+    /// done to it since.
+    pub(super) fn found_going(&mut self, session: &str, step: &Value, w: &Window) {
+        let number = self.base(session, step).ok().flatten().map(|b| b.0);
+        let taken = self.session(session).shots.iter().find(|s| Some(s.number) == number).map(|s| s.at);
+        let own = self.did.zip(taken).is_some_and(|(d, t)| d > t);
+        let p = self.paces.entry(w.id).or_default();
+        p.shifted = true;
+        if p.last.is_none() && !own {
+            (p.last, p.live) = (Some(Instant::now()), false);
         }
     }
 

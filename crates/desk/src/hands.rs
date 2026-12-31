@@ -21,11 +21,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod meant;
 mod play;
 mod press;
 mod same;
 pub use play::{events, heard, listens, sounds, Event};
 pub use press::{judged_by, Press};
+use meant::Meant;
 use press::At;
 use same::{For, ONE_MOMENT};
 
@@ -159,6 +161,17 @@ pub struct Reply {
     pub quotes: bool,
 }
 
+/// The pixel of a picture that a step names: {"to":[10,20]},
+/// {"to":{"x":10,"y":20}}, {"coordinate":[10,20]}, {"x":10,"y":20}.
+fn pixel(step: &Value, slot: (&[&str], &str, &str)) -> Option<(f64, f64)> {
+    let pair = get(step, slot.0).or_else(|| if slot.1 == "x" { get(step, &["coordinate", "point", "position"]) } else { None });
+    match pair {
+        Some(Value::Array(a)) if a.len() >= 2 => number(&a[0]).zip(number(&a[1])),
+        Some(o @ Value::Object(_)) => num(o, "x").zip(num(o, "y")),
+        _ => num(step, slot.1).zip(num(step, slot.2)),
+    }
+}
+
 /// A small part is shown larger, so that it can be read.
 fn legible(p: Picture) -> Picture {
     let long = p.w.max(p.h).max(1);
@@ -246,6 +259,8 @@ struct Session {
 struct Shot {
     number: u32,
     picture: Picture,
+    /// Every pixel of it, where it was made smaller.
+    whole: Option<Picture>,
     frame: Frame,
     at: Instant,
 }
@@ -1772,14 +1787,7 @@ impl Hands {
 
     /// The point a step names, and the window it is in.
     fn point_of(&mut self, session: &str, step: &Value, slot: (&[&str], &str, &str)) -> Result<Option<Place>> {
-        // {"to":[10,20]}, {"to":{"x":10,"y":20}}, {"coordinate":[10,20]}.
-        let pair = get(step, slot.0).or_else(|| if slot.1 == "x" { get(step, &["coordinate", "point", "position"]) } else { None });
-        let xy = match pair {
-            Some(Value::Array(a)) if a.len() >= 2 => number(&a[0]).zip(number(&a[1])),
-            Some(o @ Value::Object(_)) => num(o, "x").zip(num(o, "y")),
-            _ => num(step, slot.1).zip(num(step, slot.2)),
-        };
-        let Some((x, y)) = xy else { return Ok(None) };
+        let Some((x, y)) = pixel(step, slot) else { return Ok(None) };
         let (px, py) = self.on_screen(session, step, x, y)?;
         // Where no window is, there is the desktop itself.
         let of = self.base(session, step)?.and_then(|f| f.1.window).map(|w| w.0);
@@ -1986,27 +1994,63 @@ impl Hands {
             (_, 3) => "Triple-clicked",
             _ => "Clicked",
         };
+        // It is known already that the window is not as the picture shows it.
+        let known_to_go = self.goes_on(&place.window) || self.paces.get(&place.window.id).is_some_and(|p| p.shifted);
+        if place.line.is_none() {
+            // The thing that was at that place of the picture, wherever it is.
+            if let Meant::Line(l) = self.means(run, step, &place.window.clone())? {
+                (place.line, place.point) = (Some(*l), None);
+            }
+        }
         let Some(mut line) = place.line.clone() else {
-            let (x, y) = self.reach(run, &mut place)?;
-            let (what, known) = self.lies_now(run, &place.window, x, y)?;
+            let (mut x, mut y) = self.reach(run, &mut place)?;
+            let (mut what, mut known) = match self.lies_now(run, &place.window, x, y) {
+                // It goes on, which nobody knew: then its rows are looked for.
+                Err(e) if e == RESTLESS && !self.goes_on(&place.window) => {
+                    self.found_going(&run.ask.session, step, &place.window);
+                    return Err(MOVED.into());
+                }
+                found => found?,
+            };
+            let mut spot = None;
+            if let Some(l) = what.as_ref().filter(|l| l.role != "document") {
+                if self.gone_on(&run.ask.session, step, &place.window, l)? {
+                    if known_to_go {
+                        run.surprised = true;
+                        return Err(format!("the window went on since the picture you saw: at that place is {} now. Nothing was pressed. Take the one you mean by its [index], or by a new picture", self.brief(l)));
+                    }
+                    self.found_going(&run.ask.session, step, &place.window);
+                    return Err(MOVED.into());
+                }
+            } else if let Meant::Spot(s) = self.by_sight(run, step, &place.window.clone())? {
+                place.point = Some(s.at);
+                (x, y) = self.reach(run, &mut place)?;
+                (what, known) = self.lies_now(run, &place.window, x, y)?;
+                spot = Some(s);
+            }
             if button == Button::Left {
                 self.pressing_seen(run, &place.window, step, At::Point(x, y), true, known)?;
-            }
-            if let Some(l) = &what {
-                if self.gone_on(&run.ask.session, step, &place.window, l)? {
-                    run.surprised = true;
-                    return Err(format!("the window went on since the picture you saw: at that place is {} now. Nothing was pressed. Take the one you mean by its [index], or by the new picture", self.brief(l)));
-                }
             }
             self.glide(run, x, y, 6, 2)?;
             self.pause(run, if run.shared { 8 } else { 0 })?;
             let looked_up = self.aim_at(run, step, &place.window, (x, y), what.as_ref())?;
+            // As it was found by its look, so it is looked at last.
+            if let Some(s) = &spot {
+                if !self.yet_seen(&place.window, s)? {
+                    return Err(MOVED.into());
+                }
+            }
             let looked = Instant::now();
             self.click_here(run, button, times, &with)?;
+            if let Some(s) = &spot {
+                if !self.yet_seen(&place.window, s)? {
+                    run.notes.push("right after it that line looks different or is elsewhere: look at what came of it".into());
+                }
+            }
             if let Some(l) = &what {
                 self.needed(l, For::Mouse, looked.elapsed());
                 self.took(run, l, Some((x, y)))?;
-            } else if self.goes_on(&place.window) && self.is_there(&place.window, x, y, None) == Some(false) {
+            } else if spot.is_none() && self.goes_on(&place.window) && self.is_there(&place.window, x, y, None) == Some(false) {
                 run.notes.push("nothing was at that place right before, but the window goes on by itself and a control is there now: it may have got this. Look at what came of it".into());
             }
             return Ok(match what {
@@ -3268,15 +3312,23 @@ impl Hands {
     /// Give a picture out: from now on places are said in its pixels. Its
     /// number is the session's `count`.
     fn give(&mut self, session: &str, picture: Picture, area: Rect, window: Option<&Window>) -> Picture {
+        let whole = (picture.w.max(picture.h) > SIDE).then(|| picture.clone());
         let small = picture.within(SIDE);
         let s = self.session(session);
         let frame = Frame { area, w: small.w, h: small.h, window: window.map(|w| (w.id, w.rect)) };
         s.count += 1;
-        s.shots.push_back(Shot { number: s.count, picture: small.clone(), frame: frame.clone(), at: Instant::now() });
+        s.shots.push_back(Shot { number: s.count, picture: small.clone(), whole, frame: frame.clone(), at: Instant::now() });
         // Whoever looks often still means one of half a minute ago.
-        let mut size: usize = s.shots.iter().map(|o| o.picture.rgb.len()).sum();
+        let bytes = |o: &Shot| o.picture.rgb.len() + o.whole.as_ref().map_or(0, |p| p.rgb.len());
+        let mut size: usize = s.shots.iter().map(bytes).sum();
+        // The large ones of long ago go first.
+        for o in s.shots.iter_mut().rev().skip(1).rev() {
+            if size > 160_000_000 {
+                size -= o.whole.take().map_or(0, |p| p.rgb.len());
+            }
+        }
         while s.shots.len() > 6 && (size > 160_000_000 || s.shots[0].at.elapsed() > Duration::from_secs(30)) {
-            size -= s.shots.pop_front().map_or(0, |o| o.picture.rgb.len());
+            size -= s.shots.pop_front().map_or(0, |o| bytes(&o));
         }
         s.frames.push_back((s.count, frame));
         if s.frames.len() > 200 {
@@ -4165,6 +4217,8 @@ mod tests {
         tells: bool,
         /// A row comes at the bottom in the middle of this reading from now.
         comes: usize,
+        /// What is painted on the desktop.
+        paint: Vec<(Rect, [u8; 3])>,
     }
 
     #[derive(Clone, Default)]
@@ -4274,13 +4328,23 @@ mod tests {
             let clicks = |all: &[Step]| all.iter().filter(|s| matches!(s, Step::Up { .. })).count();
             let n = clicks(&s.steps) + if s.heeds { clicks(&s.handed) } else { 0 };
             p.rgb.iter_mut().take(n * 300).for_each(|b| *b = 255);
+            for (r, c) in &s.paint {
+                let r = Rect::new(r.x - area.x, r.y - area.y, r.w, r.h).meet(&Rect::new(0, 0, area.w, area.h));
+                for y in r.y..r.y + r.h {
+                    for x in r.x..r.x + r.w {
+                        let at = (y * area.w + x) as usize * 3;
+                        p.rgb[at..at + 3].copy_from_slice(c);
+                    }
+                }
+            }
             // Of the eighty rows each looks different.
             for t in s.nodes.iter().filter(|n| s.crowd.is_some() && n.id.starts_with('t')) {
-                let color = (t.id[1..].parse::<u32>().unwrap() * 37 % 192 + 64) as u8;
+                let n = t.id[1..].parse::<u32>().unwrap();
+                let color = [60 + n % 8 * 24, 60 + n / 8 % 8 * 24, 60 + n / 64 % 8 * 24].map(|c| c as u8);
                 let r = Rect::new(t.rect.x - area.x, t.rect.y - area.y, t.rect.w, t.rect.h).meet(&Rect::new(0, 0, area.w, area.h));
                 for y in r.y..r.y + r.h {
                     let at = (y * area.w + r.x) as usize * 3;
-                    p.rgb[at..at + r.w as usize * 3].fill(color);
+                    p.rgb[at..at + r.w as usize * 3].chunks_mut(3).for_each(|p| p.copy_from_slice(&color));
                 }
             }
             Ok(p)
@@ -4694,6 +4758,72 @@ mod tests {
         call(&mut h, json!({"action": "screenshot", "window": "Letter", "marks": true}));
         let r = call(&mut h, json!({"action": "click", "x": 440, "y": 81}));
         assert!(!r.error && r.text.contains("(Request 137)") && d.0.borrow().rows.len() == 3, "{}", r.text);
+    }
+
+    /// What a picture showed at a place is pressed where it is now, not what
+    /// lies there now; what is gone is not replaced by another.
+    #[test]
+    fn a_place_means_what_the_picture_showed_there() {
+        for tells in [false, true] {
+            let (mut h, d) = desk();
+            crowd(&d, 140);
+            {
+                let mut s = d.0.borrow_mut();
+                (s.crowd, s.tells, s.beat) = (Some(0), tells, Some((Instant::now(), 3_600_000, 0)));
+            }
+            call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+            crowd(&d, 143);
+            let r = call(&mut h, json!({"action": "click", "x": 440, "y": 69}));
+            assert!(!r.error && r.text.contains("(Request 139)") && r.text.contains("it is 18 px further down now"), "{}", r.text);
+            assert_eq!(d.0.borrow().rows, ["Request 139"]);
+            // By an older picture, in a window that has been read since.
+            crowd(&d, 150);
+            let r = call(&mut h, json!({"action": "click", "x": 440, "y": 63, "picture": 1}));
+            assert!(!r.error && r.text.contains("(Request 140)") && d.0.borrow().rows.len() == 2, "{}", r.text);
+            // Gone: a picture of what was there, and no press.
+            crowd(&d, 400);
+            let r = call(&mut h, json!({"action": "click", "x": 440, "y": 69, "picture": 1}));
+            assert!(r.error && r.text.contains("not in view any more") && d.0.borrow().rows.len() == 2, "{}", r.text);
+        }
+    }
+
+    /// The same where the program names nothing, by the look of the lines.
+    #[test]
+    fn a_line_without_a_name_is_pressed_where_it_is_now() {
+        let lines = |d: &Fake, all: &[u8]| {
+            let line = |(i, n): (usize, &u8)| (Rect::new(300, 200 + i as i32 * 20, 60, 12), [*n, 255 - *n, 90]);
+            d.0.borrow_mut().paint = all.iter().enumerate().map(line).collect();
+        };
+        let pressed = |d: &Fake| {
+            let s = d.0.borrow();
+            let down = s.steps.iter().rposition(|s| matches!(s, Step::Down { .. }))?;
+            s.steps[..down].iter().rev().find_map(|s| if let Step::Move { x, y } = s { Some((*x, *y)) } else { None })
+        };
+        let shades: Vec<u8> = (0..10).map(|i| i * 24 + 10).collect();
+        let (mut h, d) = desk();
+        lines(&d, &shades[2..]);
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        lines(&d, &shades);
+        let r = call(&mut h, json!({"action": "click", "x": 330, "y": 266}));
+        assert!(!r.error && r.text.contains("it is 40 px further down now"), "{}", r.text);
+        assert_eq!(pressed(&d), Some((330, 306)));
+        // Twice: nobody knows which.
+        let had = d.0.borrow().steps.len();
+        let twice: Vec<u8> = shades.iter().copied().chain([shades[5]]).collect();
+        lines(&d, &twice);
+        let r = call(&mut h, json!({"action": "click", "x": 330, "y": 266, "picture": 1}));
+        assert!(r.error && r.text.contains("2 times") && d.0.borrow().steps.len() == had, "{}", r.text);
+        // Gone, while the others are there.
+        let without: Vec<u8> = shades.iter().copied().filter(|s| *s != shades[5]).collect();
+        lines(&d, &without);
+        let r = call(&mut h, json!({"action": "click", "x": 330, "y": 266, "picture": 1}));
+        assert!(r.error && r.text.contains("not in view any more") && d.0.borrow().steps.len() == had, "{}", r.text);
+        // A ball that flies is no list: the place counts.
+        lines(&d, &shades[4..5]);
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        d.0.borrow_mut().paint[0].0.y += 33;
+        let r = call(&mut h, json!({"action": "click", "x": 330, "y": 206}));
+        assert!(!r.error && pressed(&d) == Some((330, 206)), "{}", r.text);
     }
 
     #[test]
