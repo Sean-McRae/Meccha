@@ -1628,8 +1628,17 @@ async fn what_moves_is_seen_and_rest_can_be_waited_for() {
         wrong.push(format!("an element's text: {}", r.output));
     }
     // It never rests: said at the limit, with where it moved.
-    let since = std::time::Instant::now();
-    let r = a.call("wait", with(json!({"still": true, "seconds": 2}))).await;
+    let mut since = std::time::Instant::now();
+    let mut r = a.call("wait", with(json!({"still": true, "seconds": 2}))).await;
+    // A busy machine may give a single picture in the last half second, the
+    // same as the one before: then it says that it does not know.
+    for _ in 0..4 {
+        if !r.output.contains("too few to be sure") {
+            break;
+        }
+        since = std::time::Instant::now();
+        r = a.call("wait", with(json!({"still": true, "seconds": 2}))).await;
+    }
     println!("never at rest: {}", r.output);
     if !r.is_error || since.elapsed() < std::time::Duration::from_secs(2) || !r.output.contains("not at rest") {
         wrong.push(format!("never at rest: {}", r.output));

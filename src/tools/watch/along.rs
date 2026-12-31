@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
@@ -37,6 +37,10 @@ const WIDE: u32 = 160;
 const FRESH: Duration = Duration::from_secs(6);
 /// A look that takes longer is about something that is over.
 const LONGEST: Duration = Duration::from_secs(12);
+/// So long the end of a film waits for what is still being looked at: what
+/// happens in its last second is told before it. What comes later is told
+/// after it.
+const LAST: Duration = Duration::from_secs(3);
 /// How long a source may take until its first picture.
 const FIRST: Duration = Duration::from_secs(12);
 /// The most the agent reads at once; the whole is in a file then.
@@ -511,6 +515,8 @@ pub(super) struct Along {
     spent: Mutex<VecDeque<(Instant, u64)>>,
     ears: Mutex<Option<Arc<Listening>>>,
     heard: Mutex<VecDeque<(Instant, String)>>,
+    /// A look has come back, or all is over.
+    back: (Mutex<()>, Condvar),
     /// Keeps a place at the server for looks.
     spare: Mutex<Option<order::Spare>>,
 }
@@ -543,6 +549,32 @@ impl Along {
         }
         self.forget();
         lock(&self.spare).take();
+        self.is_back();
+    }
+
+    fn is_back(&self) {
+        drop(lock(&self.back.0));
+        self.back.1.notify_all();
+    }
+
+    /// Until fewer looks than this are out for what is waited for; false: not
+    /// by then, or the person ended it.
+    fn has_fewer(&self, than: usize, until: Instant) -> bool {
+        let mut held = lock(&self.back.0);
+        while self.is_on() && self.out[Lane::Events as usize].load(Ordering::SeqCst) >= than {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            held = self.back.1.wait_timeout(held, left).unwrap_or_else(|p| p.into_inner()).0;
+        }
+        self.is_on()
+    }
+
+    /// Whether what a look saw still matters: until the person ends it, also
+    /// where the source itself has ended meanwhile.
+    fn counts(&self) -> bool {
+        self.is_on() || lock(&self.over).is_some()
     }
 
     /// Nobody waits for it any more. What there is to tell of its end is told
@@ -685,7 +717,7 @@ impl Along {
     }
 
     fn picture_is_same(&self, mark: &Mark) -> bool {
-        self.is_on() && !lock(&self.sees).eye.another_since(mark)
+        self.counts() && !lock(&self.sees).eye.another_since(mark)
     }
 
     /// Whether something has begun to move since a picture in which all
@@ -735,7 +767,10 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
                 }
                 continue;
             }
-            Look::Gone(why) => return it.gone(why),
+            Look::Gone(why) => {
+                closes(it, &paces[0], firsts[0], version, jobs, most);
+                return it.gone(why);
+            }
         };
         let wish = {
             let wish = lock(&it.wish);
@@ -777,21 +812,14 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
             if !first && (sent || !paces[i].is_due(now, &lock(&it.sees).eye) || !has_place()) {
                 continue;
             }
-            let sees = lock(&it.sees);
-            let Some(turn) = paces[i].due(now, &sees.eye) else { continue };
+            let Some(turn) = paces[i].due(now, &lock(&it.sees).eye) else { continue };
             // Where nothing changes nothing can have happened, and nobody
             // wants to be talked to. The eye goes on seeing every picture.
             if turn.why == Why::Quiet {
                 continue;
             }
-            let frames = sees.reel.pick(turn.from, turn.to, FRAMES);
-            let (Ok(sheet), Some(mark)) = (leaf(&frames, WIDE, None), sees.eye.mark()) else { continue };
-            let last = frames.last().and_then(|f| leaf(&[*f], WIDE, None).ok());
-            let measured = sees.eye.words(turn.from, turn.to);
-            let rests = sees.eye.still_for(turn.to) >= RESTS.min(turn.to - turn.from);
-            drop(sees);
-            step(&it.name, || format!("{:.2} a look of {lane:?} at {:.2} to {:.2} begins", it.at(Instant::now()), turn.from, turn.to));
-            let job = Job { lane, turn, first: std::mem::take(&mut firsts[i]), sheet, last, measured, heard: it.just_heard(), mark, rests, wish: wish.clone() };
+            let Some(job) = job(it, lane, turn, firsts[i], &wish) else { continue };
+            firsts[i] = false;
             it.out[i].fetch_add(1, Ordering::SeqCst);
             if jobs.send(job).is_err() {
                 return;
@@ -799,6 +827,40 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
             sent = true;
         }
     }
+}
+
+/// One look at this time.
+fn job(it: &Along, lane: Lane, turn: Turn, first: bool, wish: &Wish) -> Option<Job> {
+    let sees = lock(&it.sees);
+    let frames = sees.reel.pick(turn.from, turn.to, FRAMES);
+    let (sheet, mark) = (leaf(&frames, WIDE, None).ok()?, sees.eye.mark()?);
+    let last = frames.last().and_then(|f| leaf(&[*f], WIDE, None).ok());
+    let measured = sees.eye.words(turn.from, turn.to);
+    let rests = sees.eye.still_for(turn.to) >= RESTS.min(turn.to - turn.from);
+    drop(sees);
+    step(&it.name, || format!("{:.2} a look of {lane:?} at {:.2} to {:.2} begins", it.at(Instant::now()), turn.from, turn.to));
+    Some(Job { lane, turn, first, sheet, last, measured, heard: it.just_heard(), mark, rests, wish: wish.clone() })
+}
+
+/// The source has ended: what nobody has looked at yet is looked at, and
+/// what is still out may come back, within [`LAST`].
+fn closes(it: &Along, pace: &Pace, first: bool, version: u64, jobs: &UnboundedSender<Job>, most: usize) {
+    let until = Instant::now() + LAST;
+    let (now, wish) = lock(&it.wish).clone();
+    if !wish.events.iter().any(|e| e.still.is_none()) || !it.has_fewer(most, until) {
+        return;
+    }
+    // Nothing was looked at yet for a wish that has just come.
+    let new = Pace::new(true);
+    let pace = if now == version { pace } else { &new };
+    let turn = pace.last(it.at(Instant::now()), &lock(&it.sees).eye);
+    if let Some(job) = turn.and_then(|turn| job(it, Lane::Events, turn, first || now != version, &wish)) {
+        it.out[Lane::Events as usize].fetch_add(1, Ordering::SeqCst);
+        if jobs.send(job).is_err() {
+            return;
+        }
+    }
+    it.has_fewer(1, until);
 }
 
 /// Every look on its own: one that takes long holds up no other.
@@ -813,6 +875,7 @@ async fn looks(it: Arc<Along>, by: By, mut jobs: UnboundedReceiver<Job>) {
                 Lane::Company => keeps_company(&it, &by, &job).await,
             };
             it.out[lane].fetch_sub(1, Ordering::SeqCst);
+            it.is_back();
             let failed = {
                 let mut notes = lock(&it.notes);
                 match looked {
@@ -893,7 +956,7 @@ fn requests(asked: Vec<&Awaited>) -> Vec<Vec<&Awaited>> {
 async fn looks_for(it: &Arc<Along>, by: &By, job: &Job) -> Result<(), Lost> {
     let asked: Vec<Awaited> = lock(&it.notes).standing.asked(&job.wish).into_iter().cloned().collect();
     for together in requests(asked.iter().collect()) {
-        if it.is_on() {
+        if it.counts() {
             asks_about(it, by, job, &together).await?;
         }
     }
@@ -916,7 +979,7 @@ async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> 
                 continue;
             }
             lock(&done).insert(e.name.clone());
-            if !it.is_on() || !lock(&it.notes).standing.yes(&job.wish, e, job.turn.to, job.first) {
+            if !it.counts() || !lock(&it.notes).standing.yes(&job.wish, e, job.turn.to, job.first) {
                 continue;
             }
             lock(&news).insert(e.name.clone());
@@ -1380,6 +1443,7 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
         spent: Mutex::default(),
         ears: Mutex::default(),
         heard: Mutex::default(),
+        back: Default::default(),
         spare: Mutex::new(Some(order::spare())),
     });
     lock(&GOING).push(one.clone());
@@ -1826,6 +1890,37 @@ pub(super) mod tests {
             assert!(late.contains(&format!("has just ended: {why}. So nothing is watched")), "{late}");
         }
         assert_eq!(said("Watching it has ended: the film is over."), 4);
+    }
+
+    /// What happens in the last moment of a film is told before its end; if
+    /// the look takes too long the end does not wait for it, and it is told
+    /// after it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_moment_of_a_film_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        for (session, takes) in [("along-last", 0.6), ("along-late", 5.0)] {
+            let (began, ends) = (Instant::now(), 4.0);
+            // Too short to be looked at while it runs.
+            let comes = ends - 0.4;
+            let (ctx, _server) = at(dir.path(), session, move |_| {
+                let there = began.elapsed().as_secs_f64() > comes;
+                answer(Duration::from_secs_f64(if there { takes } else { 0.1 }), if there { "Line 1: A goal.\nLine 2: yes" } else { "Line 1: A field.\nLine 2: no" })
+            }).await;
+            over(&ctx, "match.mp4", session.into(), false, None, drawn(began, move |t| (t < ends).then(|| room(t, Some(comes)))), wish(&json!({"for": [{"name": "goal", "when": "the ball is in the goal"}]})).unwrap()).await.unwrap();
+            assert!(until(20.0, || !awaits(session)).await);
+            let after = began.elapsed().as_secs_f64() - ends;
+            let told = registry::take_notices(session).join("");
+            println!("a look of {takes} s at the last moment: the end is told {after:.2} s after it");
+            let end = told.find("it is over: the film is over").unwrap_or_else(|| panic!("{told}"));
+            if takes < 1.0 {
+                assert!(told.find("goal: the ball is in the goal").is_some_and(|goal| goal < end), "{told}");
+                assert!(after < 2.5, "{after}");
+            } else {
+                assert!(!told.contains("goal: ") && after < 4.5, "{after}: {told}");
+                assert!(until(10.0, || registry::urgent(session)).await, "it was lost");
+                assert!(registry::take_notices(session).join("").contains("goal: the ball is in the goal"));
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

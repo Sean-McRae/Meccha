@@ -90,7 +90,9 @@ the film can be: voice mode hears nothing as long as this computer plays
 something, and says so.
 An end is told before anybody can see that nothing is waited for any more, also
 the end of what was never to be seen and of what failed on its way; a wish that
-comes too late is answered with it.
+comes too late is answered with it. What happens in the last second of a film is
+still looked at, and the end waits up to three seconds for it; a look that takes
+longer is told after the end.
 
 **The camera itself.** On Windows it is read with the system's own Media
 Foundation (`camera_win.rs`), looked for only when a camera is wanted, since

@@ -431,6 +431,18 @@ impl Pace {
         Some(turn)
     }
 
+    /// Nothing more will come: what has happened since the last look, however
+    /// short it was.
+    pub fn last(&self, now: f64, eye: &Eye) -> Option<Turn> {
+        let began = eye.began?;
+        let looked = self.looked.unwrap_or(f64::NEG_INFINITY);
+        if eye.scene > looked {
+            return Some(Turn { from: eye.scene.max(now - Reel::LONGEST), to: now, why: Why::NewScene });
+        }
+        let news = self.again || eye.moved.is_some_and(|moved| moved > looked);
+        news.then(|| Turn { from: (looked - 0.15).max(now - 1.5).max(began), to: now, why: Why::Settled })
+    }
+
     fn turn(&self, now: f64, eye: &Eye) -> Option<Turn> {
         let began = eye.began?;
         let turn = |from: f64, why| Some(Turn { from: from.max(now - Reel::LONGEST).max(began), to: now, why });
