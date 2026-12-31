@@ -88,15 +88,47 @@ const games = {
     },
     draw() { if (this.it) disc(this.it.x, this.it.y, 18, this.it.blue ? "#3060ff" : "#ff8c1a"); },
   },
+  // A real button comes up over each disc about when it is clicked: grey and
+  // of another form, in the disc's own color but larger, or just like it.
+  cover: {
+    how: "Click the orange discs. A button may come up under your hand: leave it alone.",
+    score: [0, 0], names: "hit, not clicked", said: [[], [], []],
+    n: 0, it: null, next: 0.8, quiet: true,
+    mouse(x, y) { const o = this.it; if (o && !o.done && Math.hypot(o.x - x, o.y - y) <= 20) { this.score[0]++; o.done = true; } },
+    tick() {
+      const o = this.it;
+      if (o && o.covers < now && !o.button && !o.done) {
+        const at = $("c").getBoundingClientRect(), b = o.button = document.createElement("button");
+        const [w, h, round, color] = [[64, 30, 4, "#666"], [42, 42, 21, "#ff8c1a"], [36, 36, 18, "#ff8c1a"]][o.kind];
+        // From when it is painted, which is in the next frame.
+        requestAnimationFrame((t) => (b.shown = t));
+        b.textContent = "Buy"; b.onmousedown = (e) => { if (!o.done) this.said[o.kind].push(Math.max(0, Math.round(performance.now() - (b.shown ?? performance.now())))); o.done = true; };
+        b.style.cssText = `position:absolute;box-sizing:border-box;padding:0;left:${at.x + o.x - w / 2}px;top:${at.y + o.y - h / 2}px;width:${w}px;height:${h}px;border:0;border-radius:${round}px;background:${color};color:${o.kind ? color : "#fff"}`;
+        document.body.append(b);
+      }
+      if (o && now > o.until) { if (!o.done) this.score[1]++; o.button?.remove(); this.it = null; }
+      if (now > this.next && this.n < 100) { this.it = { x: 60 + rnd() * 480, y: 50 + rnd() * 320, kind: this.n % 3, covers: now + 0.2 + rnd() * 0.25, until: now + 0.75 }; this.n++; this.next = now + 0.85; }
+      return this.n >= 100 && !this.it;
+    },
+    // For the title: hit, not clicked, and for each look how long the pressed
+    // ones had been there, in ms.
+    end() { return this.score.concat(this.said.flatMap((all) => [-1, ...all])); },
+    draw() { if (this.it && !this.it.done) disc(this.it.x, this.it.y, 18, "#ff8c1a"); },
+  },
   // Only to be heard: a beep on the left or on the right.
   ears: {
     how: "Listen. A beep comes from the left or from the right: press that arrow key within a second.",
-    score: [0, 0, 0], names: "right, wrong, too late",
-    n: 0, side: 0, until: 0, next: 1,
+    score: [0, 0, 0, 0, 0], names: "right, wrong, too late, ms from the beep to the key, at worst",
+    n: 0, side: 0, until: 0, next: 1, took: [],
     key(k) {
       const s = k === "ArrowLeft" ? -1 : k === "ArrowRight" ? 1 : 0;
       if (!s) return;
       this.score[s === this.side ? 0 : 1]++;
+      if (s === this.side) {
+        this.took.push(Math.round(performance.now() - this.began));
+        this.took.sort((a, b) => a - b);
+        [this.score[3], this.score[4]] = [this.took[this.took.length >> 1], this.took.at(-1)];
+      }
       this.side = 0;
     },
     tick() {
@@ -107,7 +139,7 @@ const games = {
         const tone = this.sound.createOscillator(), loud = this.sound.createGain(), pan = this.sound.createStereoPanner();
         tone.frequency.value = 660; loud.gain.value = 0.3; pan.pan.value = this.side;
         tone.connect(loud).connect(pan).connect(this.sound.destination);
-        tone.start(); tone.stop(this.sound.currentTime + 0.15);
+        tone.start(); this.began = performance.now(); tone.stop(this.sound.currentTime + 0.15);
         this.n++; this.until = now + 1; this.next = now + 1.8;
       }
       return this.n >= 20 && !this.side;
@@ -163,6 +195,6 @@ function loop(t) {
   c.clearRect(0, 0, 600, 420);
   g.draw();
   said();
-  if (over) document.title = `${title} over ${g.score.join(" ")}`; else requestAnimationFrame(loop);
+  if (over) document.title = `${title} over ${(g.end?.() ?? g.score).join(" ")}`; else requestAnimationFrame(loop);
 }
 </script>

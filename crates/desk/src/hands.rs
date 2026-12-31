@@ -701,7 +701,8 @@ impl Hands {
         let all = self.windows(session)?;
         let said = squash(&text_of(v));
         let digits = said.strip_prefix(['w', 'W']).unwrap_or(&said);
-        if let Ok(n) = digits.parse::<usize>() {
+        let title = all.iter().any(|w| !w.popup && w.title.trim() == said);
+        if let Some(n) = digits.parse::<usize>().ok().filter(|n| !title || *n >= 1 && *n <= self.session(session).order.len()) {
             let id = self.session(session).order.get(n.wrapping_sub(1)).copied();
             return match id.and_then(|id| all.iter().find(|w| w.id == id)) {
                 Some(w) => Ok(w.clone()),
@@ -4119,6 +4120,8 @@ mod tests {
         vague: bool,
         /// Where a ball is, and a paddle that goes by the arrow keys.
         game: Option<(i32, i32)>,
+        /// What came up in the game's picture and is no control yet.
+        new: Option<Rect>,
         /// How far the list is rolled down that holds only what it shows.
         rolled: i32,
         /// A window that comes up when the list was asked for this often.
@@ -4233,8 +4236,10 @@ mod tests {
                 }) == Some(true);
                 let paddle = paddle + 10 * (down("right") as i32 - down("left") as i32);
                 s.game = Some((ball, paddle));
-                for (r, c) in [(Rect::new(ball, 300, 12, 12), [255, 0, 0]), (Rect::new(paddle, 500, 80, 10), [0, 200, 0])] {
-                    for y in r.y..r.y + r.h {
+                let new = s.new.map(|r| (r, [90, 90, 90]));
+                for (r, c) in [(Rect::new(ball, 300, 12, 12), [255, 0, 0]), (Rect::new(paddle, 500, 80, 10), [0, 200, 0])].into_iter().chain(new) {
+                    let r = Rect::new(r.x - area.x, r.y - area.y, r.w, r.h);
+                    for y in r.y.max(0)..(r.y + r.h).min(area.h) {
                         for x in r.x.max(0)..(r.x + r.w).min(area.w) {
                             let at = (y * area.w + x) as usize * 3;
                             p.rgb[at..at + 3].copy_from_slice(&c);
@@ -5075,6 +5080,49 @@ mod tests {
         assert!(r.text.contains("its click at 50, 110 would have pressed button \"Save\""), "{}", r.text);
         let s = fake.0.borrow();
         assert!(s.handed.contains(&Step::Move { x: 500, y: 400 }) && !s.handed.contains(&Step::Move { x: 50, y: 110 }), "{:?}", s.handed);
+    }
+
+    /// A game may be called "2048": a number is the number of a window only
+    /// where there is one of that number.
+    #[test]
+    fn a_window_whose_title_is_a_number_is_found_by_it() {
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().windows.push(Window { id: 9, pid: 9, title: "2048".into(), program: "Browser".into(), rect: Rect::new(900, 0, 400, 400), ..Window::default() });
+        let r = call(&mut h, json!({"action": "wait", "window": "2048", "seconds": 1}));
+        assert!(!r.error && r.text.contains("\"2048\" is there"), "{}", r.text);
+        assert!(call(&mut h, json!({"action": "wait", "window": "77", "seconds": 0.1})).error);
+    }
+
+    /// What comes up under the aim at this very moment is not pressed, with a
+    /// name or without; nor is a window that lies there now.
+    #[test]
+    fn a_button_that_comes_up_under_the_aim_is_not_pressed() {
+        for (role, name, says) in [("button", "Buy now", "pressed button \"Buy now\""), ("button", "", "a button without a name"), ("link", "Ad", "link \"Ad\""), ("menu item", "Close", "menu item \"Close\""), ("title bar", "", "a title bar without a name")] {
+            let (mut h, fake) = desk();
+            fake.0.borrow_mut().takes = Some(Sent::Yes);
+            fake.0.borrow_mut().game = Some((400, 300));
+            call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+            let r = call(&mut h, order(json!({"clicks": true, "code": "click(500, 400)", "look": 0.05})));
+            assert!(!r.error && r.text.contains(" runs, "), "{}", r.text);
+            let clicks = || fake.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count();
+            let before = clicks();
+            fake.0.borrow_mut().nodes.push(Node { id: "new".into(), depth: 1, role: role.into(), name: name.into(), rect: Rect::new(480, 380, 60, 40), ..Node::default() });
+            let r = call(&mut h, json!({"action": "play", "look": 1}));
+            assert!(before > 0 && r.text.contains(says), "{}", r.text);
+            assert_eq!(clicks(), before, "{role}");
+        }
+        // It shows before the program tells of it.
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().takes = Some(Sent::Yes);
+        fake.0.borrow_mut().game = Some((400, 300));
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        call(&mut h, order(json!({"clicks": true, "code": "click(500, 400)", "look": 0.05})));
+        let clicks = || fake.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count();
+        let before = clicks();
+        fake.0.borrow_mut().new = Some(Rect::new(480, 380, 60, 40));
+        let r = call(&mut h, json!({"action": "play", "look": 0.2}));
+        assert!(before > 0 && r.text.contains("its click at 500, 400 was not made: what lies there came up only now") && r.text.contains("Before each click it looks once more"), "{}", r.text);
+        assert_eq!(clicks(), before);
     }
 
     #[test]
