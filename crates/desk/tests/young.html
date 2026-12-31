@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Desk young</title>
+<style>
+  body { margin: 0; background: #fff }
+  button { position: absolute; left: 60px; top: 80px; width: 220px; height: 90px; border: 0; background: #000; color: #333 }
+</style>
+<body>
+<script>
+  // A button that comes, stays a while and goes, each time a new one.
+  let n = 0;
+  const some = (from, to) => from + Math.random() * (to - from);
+  function come() {
+    const b = document.createElement("button");
+    b.textContent = "Young " + ++n;
+    document.body.append(b);
+    setTimeout(() => { b.remove(); setTimeout(come, some(700, 1000)); }, some(900, 1300));
+  }
+  setTimeout(come, 1000);
+</script>

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # The five games of five.html in a desktop window (GTK 3 and cairo), drawn by
 # themselves: nothing in them has a name for others.
-#   five.py KIND SCORE_FILE
+#   five.py KIND SCORE_FILE [SEED]
 import ctypes as C, json, math, os, random, struct, subprocess, sys, tempfile, time, wave
 g = C.CDLL('libgtk-3.so.0'); k = C.CDLL('libcairo.so.2'); P = C.c_void_p; S = C.c_char_p; I = C.c_int; D = C.c_double
 
@@ -11,7 +11,7 @@ def f(l, n, r, *a):
 
 
 kind, out = sys.argv[1], sys.argv[2]
-random.seed('11')
+random.seed(sys.argv[3] if len(sys.argv) > 3 else '11'); missed = []
 rgb = f(k, 'cairo_set_source_rgb', None, P, D, D, D); arc = f(k, 'cairo_arc', None, P, D, D, D, D, D)
 rect = f(k, 'cairo_rectangle', None, P, D, D, D, D); fill = f(k, 'cairo_fill', None, P); stroke = f(k, 'cairo_stroke', None, P)
 wide = f(k, 'cairo_set_line_width', None, P, D); mv = f(k, 'cairo_move_to', None, P, D, D)
@@ -54,7 +54,9 @@ class Rings:
                 keep.append(o); continue
             off = math.hypot(o['x'] - s.x, o['y'] - s.y)
             if o['red']: s.score[2] += off < o['r']
-            else: s.score[0 if off < o['r'] - 8 else 1] += 1
+            else:
+                s.score[0 if off < o['r'] - 8 else 1] += 1
+                if off >= o['r'] - 8: missed.append(dict(at=round(now, 2), ring=[round(o[v]) for v in 'xyr'], me=[round(s.x), round(s.y)]))
         s.all = keep
         return s.n >= 32 and not keep
 
@@ -123,11 +125,11 @@ class Aim:
 
 class Ears:
     how = 'Listen. A beep comes from the left or from the right: press that arrow key.'
-    names = 'right, wrong, too late'
+    names = 'right, wrong, too late, ms from the beep to the key, at worst'
     quiet = True
 
     def __init__(s):
-        s.score = [0, 0, 0]; s.n = s.side = 0; s.until = 0; s.next = 1
+        s.score = [0, 0, 0, 0, 0]; s.took = []; s.n = s.side = 0; s.until = 0; s.next = 1
         s.files = {}
         for side in (-1, 1):
             name = os.path.join(tempfile.gettempdir(), 'desk-five-%d-%d.wav' % (os.getpid(), side)); s.files[side] = name
@@ -138,12 +140,14 @@ class Ears:
 
     def key(s, v):
         side = {LEFT: -1, RIGHT: 1}.get(v, 0)
+        if side and side == s.side:
+            s.took = sorted(s.took + [round((time.time() - s.began) * 1000)]); s.score[3:] = [s.took[len(s.took) // 2], s.took[-1]]
         if side: s.score[0 if side == s.side else 1] += 1; s.side = 0
 
     def tick(s, now, d):
         if s.side and now > s.until: s.score[2] += 1; s.side = 0
         if now > s.next and s.n < 20:
-            s.side = random.choice((-1, 1)); subprocess.Popen(['paplay', '--client-name=Desk five', s.files[s.side]])
+            s.side = random.choice((-1, 1)); s.began = time.time(); subprocess.Popen(['paplay', '--client-name=Desk five', s.files[s.side]])
             s.n += 1; s.until = now + 1; s.next = now + 1.8
         return s.n >= 20 and not s.side
 
@@ -199,6 +203,7 @@ def tick(_):
     t = time.time(); d = min(.05, t - st['last']); st['last'] = t
     if st['began'] and not st['over'] and game.tick(t - st['began'], d):
         st['over'] = True
+        with open(out + '.missed', 'w') as o: json.dump(missed, o)
         with open(out + '.new', 'w') as o: json.dump(game.score, o)
         os.replace(out + '.new', out)
     redraw(area); return 1

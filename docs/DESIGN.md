@@ -4966,8 +4966,11 @@ command to run; never ask for secrets in chat.
   them, not only its own identity, since some programs hand their controls on
   from row to row. An index means the control the model saw when it wrote the
   call. Right before a press or a letter both are asked for once more; if the
-  row has moved it is found again, if it is gone nothing is done, and a place
-  in a picture whose row has changed since is not pressed. Between that look
+  row has moved it is found again, if it is gone nothing is done. A place in a
+  picture is not judged by the list as it was read, which may be older than a
+  row that came since: the system is asked what lies at that one point
+  (`Desk::under`), right before the press and right after, and the words of
+  that row have to look as they did in the picture. Between that last look
   and the act nothing can be stopped: `tests/moving.rs` prints how long it is,
   and the answer says so when the window moved in just that time.
 - `crates/desk`: the trait `Desk` has few plain primitives, one backend per
@@ -5020,8 +5023,8 @@ command to run; never ask for secrets in chat.
   Meccha's own windows and its terminal are never acted on.
 - Meccha works beside the person. An act is done the first way that shows an
   effect: by the control itself; by input handed to that window alone, also
-  where it is covered (posted messages, a second pointer on X11, events for
-  one process on macOS); last, and only with the person's yes, by their own
+  where it is covered (posted messages on Windows, events for one process on
+  macOS); last, and only with the person's yes, by their own
   mouse and keyboard in a pause of theirs, after which pointer, focus and
   order of the windows are put back. A window they are working in is left
   alone until they leave it. Its own pointer is a small window that is in no
@@ -5030,11 +5033,32 @@ command to run; never ask for secrets in chat.
   stops it from anywhere. Held keys are always let go.
 - Killed in the middle of something, Meccha leaves nothing held down: a small
   process that outlives it knows what is owed, told before each act, and pays
-  it (`keeper.rs`; on X11 `x11/keeper.rs`). On X11 the second pointer itself
-  stays, unseen and in the last corner, and the next Meccha takes it up: a
-  program that has just seen a pointer asks the server about it, and GTK ends
-  the program when it is gone. Its pictures stand still, since X servers fall
-  over the timer of a moving one.
+  it (`keeper.rs`; on X11 `x11/keeper.rs`).
+- On X11 Meccha has no pointer and keyboard of its own (`Desk::beside`), and
+  shows none: what the controls do themselves works beside the person, for
+  the rest they are asked for theirs. The server can give a second pair, and
+  `x11/beside.rs` knows how to use it, but Chromium before the end of 2026
+  (Chrome, Electron) heeds only the keyboard made last, so the person could
+  no longer write there; and once it is taken away, GTK ends its programs.
+  The question to the person says so (`computer::why_the_mouse`).
+  Beside the person there, as measured: read, pictures of covered windows,
+  press buttons, tick, choose from lists and menus (while they stay shut: an
+  open one takes every key), dialogs, rows, also those out of view, and
+  writing into fields of GTK and Qt programs. With the person's mouse and
+  keyboard, after asking: writing in Chrome and Electron, key combinations,
+  scrolling, aiming at a place, drawing; in Qt also rows and lists.
+- Which of several alike: a press goes to the control itself where that can
+  be, and its row is read right before and right after. A list that goes on
+  by itself (`hands/same.rs`, `aim`) is watched, and pressed in right after it
+  went on, when the next time is furthest away; with less than ten times the
+  room a press has needed, nothing is pressed and the model hears what else
+  there is.
+- Open: an X display of Meccha's own for the programs it opens itself. It
+  would work there without asking. It needs an X server and a window manager
+  that few desktops have installed, more memory, and a view of it for the
+  person. What would not work: a browser profile that is open on the person's
+  desktop, programs that run only once, and the graphics card for 3D as a
+  rule; the clipboard has to be carried across. Estimated, not tried.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.
 - `play` is an order the model gives its hands about what it has just seen,
@@ -5053,14 +5077,35 @@ command to run; never ask for secrets in chat.
   answer says what came of each kind of thing (`fish: 12 came, 11 went at
   basket`), never what that is worth. `gather` meets what the model calls good
   and keeps clear of what it calls bad.
-- An order may click anywhere in its place but on a control: each click is
-  looked up where it goes, and one that would press a button ends the order.
+- An order may click anywhere in its place but on a control: the controls are
+  read anew for each click, after the picture it was decided on, and one that
+  would press a button, a link, a menu or the window's own frame ends the
+  order, also when that came up under the aim just then or has no name. With
+  the person's mouse another window lying there ends it too.
+  A program tells of a new control later than it shows it (a browser on
+  Windows by more than a tenth of a second), so last of all, right before the
+  press, a small picture of the place is taken: a thing that was named or found
+  has to be there still in its size and form, and the click goes where it is by
+  then; any other place has to look as it did 0.3 s ago, but for what was named and has come there. A thing that became
+  another size all at once, as it never was before, is not clicked for that
+  long. What does not hold is not pressed, and the model hears of it at once.
+  What has only just come may have been drawn in part: it may still become
+  whole. Nobody can tell a button that looks just like the thing, or one that is drawn
+  in the very frame of the press.
   `region` keeps the window's frame and letters out of what it sees.
 - What comes straight on goes nowhere in a picture, it grows: `grow` is the part
   of its size it gains in a second, and at an even pace it is there after
   1 / `grow`, however large it looks. `first(list, me)` and `first(list)` say
   which one is there first, with the seconds until then and until it is past,
-  counted from when a key pressed now takes effect.
+  counted from when a key pressed now takes effect. One over the size of what
+  comes at an even pace falls evenly; a size that does not follow that, or that
+  was seen while the thing touches another, is partly covered or lies at the
+  edge of the place, says nothing: then `grow`, `in` and `out` are missing and
+  the answer says "not known". Such a one is ranked by its size beside the
+  others. A size that changed only because something moved away from in front
+  of it made small discs far off look close, and cost more than it gave.
+- The code runs once everything with a plain name has been seen, so it need not
+  ask whether a thing is there. `name?` and `name*` it has to ask about.
   In a list each keeps its `id`, so that an order does a thing once.
 - While `listen` is on, an order hears what `tell` would tell, by the same
   words and with its side, at once and not at the next picture. An order that
@@ -5201,9 +5246,70 @@ wherever an index goes: the name, optionally with its role, or with a word
 from its row (`Delete Invoice 47`). An exact name beats a prefix, which beats
 a part; two equal matches are never guessed between, they are listed. What is
 not in the last view is looked for in the whole live document, open shadow
-roots and same-origin frames included. An index whose element was rendered
-anew is resolved by role and name if exactly one element has them, and the
-reply says so.
+roots and same-origin frames included. An index stands for its element beside
+the texts it was shown with. Where the page has rendered it anew, or put the
+same element to use for another row, the one with that role and name beside
+those texts is taken, and the reply says so; if none stands with them, nothing
+is done.
+
+**Who gets it** (`permissions/acts/whom.rs`, `press.js`). The recipients are
+compared as a set, whole: names and addresses, apart at commas, semicolons and
+line ends, from To, Cc and Bcc alike, also from a field that is not shown and
+from the pieces a page makes of them (chips, with the address in their
+attributes). An address counts before the name. At the press they must be
+those that were allowed, or fewer of them; one more, another address behind the
+same name, or "Anna" where "Annabel" was is a new question. A yes for the
+session is compared the same way; a `send:` rule is for a site or a program,
+and covers whomever is written to there. Where nobody can be read, the title of
+the page or window stands for them, with its numbers except counts in brackets.
+Not seen: a field of type `hidden`, ticked names in a list, a site's own number
+behind a name without an address, those behind "+2", and recipients a page
+shows with no field beside them.
+
+**What a question says of a press** (`@page`, written by Meccha alone):
+`names` what each thing the call points at is called, `of` what it stands with
+where others are called the same ("Request 39"), `acts` what the call does that
+is asked about, `steps` which step of a batch does it (`at`, from 0, `key` as in
+`names`, `acts`), and `sends` what goes where, to whom, and `what`: the text as
+it is written there, whole. Only beyond 100,000 characters is it cut, and then
+`cut` says so. Not in it: what is written in another frame than the button's,
+pictures and attached files. A yes that comes later is for the same words, the
+same row and the same recipients.
+
+**Another row under the pointer** (`who.js`, `heard.js`). Chrome presses a
+place, and a row pushed in above puts another "Accept" there. What is meant is
+therefore marked when the action begins: its kind, its words, and what it
+stands with (the texts of its row, card or group; the largest box around it
+that holds no other like it). A listener in an isolated world, set up in every
+document before the page's own scripts, compares that at the event itself. If
+another thing lies there, `pointerdown`, `mousedown`, `mouseup` and `click` are
+stopped before the page gets them, and the answer is "the page moved, nothing
+was pressed: "Accept" (Request 40) is there now, not "Accept" (Request 39)". The
+same for every letter of `input` and `fill`: one that would go to another field
+goes nowhere, also where the page moved between the key and its letter. One that
+is drawn anew before the press is followed in the page itself, where exactly one
+has the same kind, words and texts beside it. The keyboard may move on where the
+typing itself led it: from a box that is full, into an editor a key opened. Where
+the call named the element, it is looked for again for 2.5 s, since nothing was
+done, and a text that was interrupted goes into a plain field in one turn of the
+page (`put`), so that a page that never rests has no moment to come between; a
+place is the agent's to look at again. Texts that change several times within a third of a
+second (a clock) do not count. Looking costs well under a millisecond in the
+page and three short questions to Chrome per press.
+
+What stays open: a page that was open before Meccha came to it, or that has
+called `document.open`, may have listeners of its own that hear a press first
+(the answer says so for the first). For taps `touchstart` is only listened to
+while one is made, so a page's own window listener for it comes first there;
+the mouse events that follow are stopped all the same. In a frame of another
+site the listener is there too; a frame that slides in between the look and the
+press gets it unseen, and so does one in a page that turns or scales its
+frames. Two rows with exactly the same texts are the same to it. Between an
+agent's screenshot and its call by coordinates nothing is compared: what lies
+there when the call begins counts. Where a dragged thing is let go is looked at
+right before, not at the event, unless it is let go where it was pressed. Dates, colours, sliders, native lists and files
+are set by script, a millisecond or so after the last look. `send_keys` and the
+raw key actions go to whatever has the keyboard.
 
 **Whether a click lands** (`ready.js`). Before a click: scrolled into view,
 the same box over two frames, enabled, and hit at one of several points, for

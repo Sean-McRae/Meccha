@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 trait Stream: Read + Write + Send + AsRawFd {}
@@ -33,6 +34,8 @@ struct Conn {
     names: HashMap<u32, String>,
     /// Events that came while an answer was awaited.
     events: Vec<[u8; 32]>,
+    /// Told of what is sent as the person's mouse and keyboard.
+    sent: Option<Arc<beside::Ours>>,
 }
 
 fn le16(b: &[u8], at: usize) -> u16 {
@@ -118,7 +121,7 @@ impl Conn {
         } else {
             Box::new(std::net::TcpStream::connect((host.as_str(), 6000 + number as u16)).map_err(|e| format!("cannot connect to X display {display}: {e}"))?)
         };
-        let mut conn = Conn { stream, seq: 0, root: 0, width: 0, height: 0, depth: 0, bpp: 32, masks: (0xff0000, 0xff00, 0xff), min_keycode: 8, max_keycode: 255, ids: 0, atoms: HashMap::new(), names: HashMap::new(), events: Vec::new() };
+        let mut conn = Conn { stream, seq: 0, root: 0, width: 0, height: 0, depth: 0, bpp: 32, masks: (0xff0000, 0xff00, 0xff), min_keycode: 8, max_keycode: 255, ids: 0, atoms: HashMap::new(), names: HashMap::new(), events: Vec::new(), sent: None };
         conn.setup(number)?;
         Ok(conn)
     }
@@ -378,6 +381,9 @@ impl Conn {
     /// pointer.
     fn fake(&mut self, op: u8, kind: u8, detail: u8, x: i16, y: i16) -> Result<()> {
         let root = if kind == 6 { self.root } else { 0 };
+        if let Some(s) = &self.sent {
+            s.sends(kind, detail);
+        }
         self.send(&faked(op, kind, detail, x, y, root)).map(|_| ())
     }
 
@@ -605,7 +611,7 @@ impl X11 {
         if let Some(w) = std::env::var("WINDOWID").ok().and_then(|w| w.parse::<u32>().ok()) {
             own.extend(c.numbers(w, "_NET_WM_PID"));
         }
-        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: None, heard: None, composite, shape, apart: Vec::new(), turned: false, keeper: None })
+        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: Some(beside::NONE.into()), heard: None, composite, shape, apart: Vec::new(), turned: false, keeper: None })
     }
 
     fn let_all_go(&mut self) {
@@ -911,6 +917,11 @@ impl Desk for X11 {
         Ok(self.at().ok().and_then(|a| a.node(id)))
     }
 
+    fn under(&mut self, window: u64, x: i32, y: i32, until: &str) -> Result<Option<Vec<Node>>> {
+        let Some(frame) = self.frames.get(&window).cloned() else { return Ok(None) };
+        Ok(self.at().ok().and_then(|a| a.under(&frame, x, y, until)))
+    }
+
     fn focus(&mut self) -> Result<Focus> {
         let window = self.active() as u64;
         if std::env::var_os("MECCHA_DESK_TEST").is_some() {
@@ -1175,6 +1186,16 @@ impl Desk for X11 {
             self.lock = (Some(Instant::now()), Atspi::locked());
         }
         self.lock.1.then(|| "the screen is locked".into())
+    }
+
+    fn beside(&self) -> bool {
+        self.alone.is_none()
+    }
+
+    /// While a menu or a list is open here, every key goes to it. One that a
+    /// second keyboard opens takes only that one's.
+    fn grabs(&mut self, id: &str) -> Result<bool> {
+        Ok(self.alone.is_some() && self.node(id)?.is_some_and(|n| matches!(n.role.as_str(), "combo box" | "menu") || n.role == "menu item" && n.open.is_some()))
     }
 
     fn release(&mut self) {

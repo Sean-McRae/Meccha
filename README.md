@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/single-native-binary-2dd4bf?style=for-the-badge" alt="Single native binary" />
   <img src="https://img.shields.io/badge/local--first-no_telemetry-38bdf8?style=for-the-badge" alt="Local-first, no telemetry" />
   <img src="https://img.shields.io/badge/license-Apache--2.0-f59e0b?style=for-the-badge" alt="Apache-2.0 license" />
-  <img src="https://img.shields.io/badge/version-v0.23.0-a78bfa?style=for-the-badge" alt="Version 0.23.0" />
+  <img src="https://img.shields.io/badge/version-v0.24.0-a78bfa?style=for-the-badge" alt="Version 0.24.0" />
 </p>
 
 <h1 align="center">Meccha</h1>
@@ -144,8 +144,8 @@ If there is no build for the platform, the machine is offline, or the rate limit
 Release binaries come from `.github/workflows/release.yml`, which runs on every pushed `v*` tag (and when a release is published, or by hand for an existing tag). It builds for x86_64 and aarch64 Linux (glibc 2.35+, plus a static x86_64 musl build), x86_64 and aarch64 macOS, and x86_64 Windows, then uploads each archive and its `.sha256` file to the tag's release. It creates the release if it is missing and never changes existing release notes. To give a release cut from this machine a binary for it before CI finishes:
 
 ```bash
-git checkout v0.23.0 && cargo build --release
-scripts/upload-release-asset.sh v0.23.0    # needs gh, logged in; the release must exist
+git checkout v0.24.0 && cargo build --release
+scripts/upload-release-asset.sh v0.24.0    # needs gh, logged in; the release must exist
 ```
 
 Run the unit tests:
@@ -1079,7 +1079,7 @@ or `/evolve my-workflow` in the REPL. Meccha sends a compact transcript to the m
 - How many tools load up front depends on the context window: `meccha doctor --model` shows the chosen tier. The rest are listed in `ToolSearch` and load in one step.
 - A plugin installed in a running session gives its skills at once; its tool servers, hooks, commands, agents and language servers are there from the next start. Plugins that come as an npm package or an archive are not fetched yet, and output styles, workflows, themes, channels and monitors of a plugin are not used, nor hooks that are a prompt or an agent, or for events Meccha does not have. What is left out is named when you install. A skill's `allowed-tools` does not spare you a question here, and `context: fork`, `paths` and hooks written into a skill are not followed.
 - Fallback model switching happens once per turn after the primary model's retries fail. SDK-style programmatic custom tool callbacks are not exposed.
-- On Windows there is no sandbox yet: `sandbox` mode is not offered, and commands ask as in the other modes. Voice input does not work there yet either. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
+- On Windows there is no sandbox yet: `sandbox` mode is not offered, and commands ask as in the other modes. The macOS builds have had no hands-on testing: CI starts the Intel one, and cross-compiles the Apple Silicon one without starting it.
 - Subagent transcripts are appended to `transcript.jsonl` under the session directory as they run, so a crashed subagent can be resumed; its in-memory activity trace (the live view) keeps only the recent part.
 
 ## Testing and changes

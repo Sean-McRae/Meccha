@@ -311,8 +311,8 @@ Gotchas:
   Use element_bounds / click{index} — CDP-level geometry, immune to the tamper.
 - native <select>: use dropdown_options + select_dropdown; popup menus ignore synthetic clicks.
 - Some sites reject JS .click() — use raw mouse_click. Canvas games need touch_swipe/touch_tap.
-- An element rendered anew has a new index. The old one is followed when exactly one element has its
-  role and name, and the reply says which was used; otherwise it is an error and nothing is done.
+- An element rendered anew has a new index. The old one is followed when one element has its role,
+  its name and the texts it stood with, and the reply says which was used; otherwise nothing is done.
 
 Timing & reasoning discipline (capability-benchmark findings, not tool gaps —
 no primitive fixes these; only changing how you approach the task does):

@@ -141,6 +141,10 @@ impl Desk for Wayland {
         "Wayland"
     }
 
+    fn beside(&self) -> bool {
+        false
+    }
+
     fn screens(&mut self) -> Result<Vec<Screen>> {
         if self.size.empty() {
             self.shot()?;

@@ -2,7 +2,17 @@
 
 All notable changes to Meccha, newest first.
 
-## Unreleased
+## v0.24.0 (2026-12-31)
+
+### Desktop
+- **One view that can do everything.** Chat and terminal are one now, in the look of the chat. Every command of the program has its place there, with a form or a page of its own, and answers like a reply. The terminal view is gone.
+- **Each open chat is one live session.** What you write while Meccha works reaches it at its next step, questions stand above the message box with the act by its name, and missions, helpers, the plan and what it sees are there while it works.
+- **Meccha works beside you.** It has its own pointer in your windows, the app shows in which program it is at work, and it asks when it needs your mouse.
+- **Every question shows what will happen before its answers**: to whom something goes, what is deleted, what it costs, and the whole text that is sent.
+- **Settings** for memory, rules, security, plugins, hooks, the way of working and a check-up, each with its own page.
+- **The first start** says what each choice is and where to get a missing program.
+- **Voice** uses the chat's own session, shows how loud you are and marks the words it was unsure of.
+- **Long chats stay quick**: only what is near the screen is built.
 
 ### Speed
 - **Your words count the moment you send them.** Write while Meccha thinks, writes or works, and it holds at once and goes on with what you said, not only after the step it was in. What it had thought and written so far is not lost: it is handed back to the model, and a half-written file is kept. A thought is lost only where the server does not show it.
@@ -33,9 +43,12 @@ All notable changes to Meccha, newest first.
 ### Computer
 - **Games that do not wait.** The agent hears at once what moves on the screen, in which color, where and how fast. It can give its hands an order before a game starts, let the order start it, and replace it with a better one while the hands go on. The answer says what came of it: how many were caught, lost or never seen.
 - **Hands that hear.** While the agent listens to a program, an order can act on a beep at once, and knows whether it came from the left or the right. A game that is only heard can be played too.
-- **What comes nearer is told as such.** The answer says what grows and how fast, and an order knows which thing is there first and in how many seconds.
+- **What comes nearer is told as such.** The answer says what grows and how fast, and an order knows which thing is there first and in how many seconds. While things touch or cover each other it says that this is not known, instead of a wrong number.
+- **An order clicks only what it aims at.** Right before each click Meccha looks once more: at the controls, and at the place itself. If a dialog, a link or an ad came up there in that moment, nothing is pressed and the agent hears of it.
+- **A window whose title is a number, like "2048", is found by it.**
 - **Places in one reply are all of the picture seen before it.** Several calls in one reply no longer read their numbers in each other's new pictures; `"picture": 5` names another one.
-- **The right row, also in a list that moves.** Where several buttons or fields have the same name, Meccha tells them by their row: it looks once more right before it presses or types, follows the row when a new one came in above it, and names it in the answer: Clicked "Accept" (Request 39). When the row is gone, nothing is pressed.
+- **The right row, also in a list that moves.** Where several buttons or fields have the same name, Meccha tells them by their row: it looks once more right before it presses or types, follows the row when a new one came in above it, and names it in the answer: Clicked "Accept" (Request 39). When the row is gone, nothing is pressed. In a list that gets new rows by itself it presses right after one came in, when the next is furthest away, and looks at the row again afterwards; a place in an older picture is pressed only when the same row still lies there; where the rows come too quickly to be sure, it presses nothing and says so.
+- **Linux with X11: what works beside you, and what needs your mouse.** Beside you: reading, pictures, buttons, ticks, lists, menus, dialogs, rows, and writing into fields of GTK and Qt programs. After asking you: writing in Chrome and Electron programs, key combinations, scrolling, aiming and drawing. The question says why.
 - **A list is chosen from its own entries only**, not from those of another list in the window.
 - **Enter in a field no longer presses the button used last** in classic Windows programs.
 
@@ -55,6 +68,9 @@ All notable changes to Meccha, newest first.
 - **What a page asks is no longer answered by itself.** Questions such as "Delete all?" or "Leave this page?" wait for the agent, and saying OK to one that deletes, buys or sends is asked about like pressing such a button.
 - **Every press is judged by what lies there.** A click by coordinates, a tap, a drop, Enter or Space on a focused button and a script that clicks are asked about like a click on that button by its name. Just before the press Meccha looks again: is something else there by then, nothing is pressed and the agent is told. Where a page names nothing, as in a drawing or a game, the agent says what a press does, and the question says that the name is not known.
 - **"Clicked" means that the page took it.** On a page that draws a button anew while it is pressed, a click could be lost and was still called done. Now the page is listened to, and what it did not take is told.
+- **Whoever is added to the recipients after your yes is asked about.** To, Cc and Bcc are compared whole at the press, by name and address: "Anna, Eve", "Annabel" or another address behind "Anna" is a new question, fewer recipients is not.
+- **You are shown all that is sent**, not its first 200 characters, and which of several things with the same name is meant. A yes you give later is for those words, that row and those recipients; if one of them has changed, you are asked anew.
+- **A press or a text never lands on the neighbour.** When a page pushes in a new row at the last moment, another "Accept" lies under the pointer. Meccha compares the button and its row at the press itself; if it is another, the page gets nothing and the agent is told. The answer names the row: Clicked "Accept" (Request 39). The same for text that would go into another field.
 - **A script that sends by itself is asked about like the button**: requests that change something, forms it sends off, and functions of the page such as `buyNow()`, by where it sends to.
 - **Several steps in one call stop at a surprise**, such as a page that went somewhere else by itself.
 - **Cookie banners are the agent's to answer.** The extension that answers cookie banners by itself is off; `"cookie_banners": true` under `browser` turns it on.
@@ -65,6 +81,15 @@ All notable changes to Meccha, newest first.
 ### Long missions
 - **What you said early still counts late.** After 300 entries in a mission's log the oldest were dropped, your own directions among them, and the audit at the end no longer went by them. Yours are kept now. "What happened since" shows new entries beyond the 300th too.
 - **No attempt is forgotten.** After 40 attempts the oldest were dropped and new ones shared one name.
+
+### Known limits
+- **A page that redraws itself several times a second** can win against the browser: a text may not go in, or a press is not made. It never went to another row in the tests; look at the field after typing.
+- **Lists on the desktop that change all the time:** by name the right row was pressed in every test; a place in a picture some seconds old is nearly always held back, and in lists that change ten times a second a press often is too. Pausing or filtering the list first helps.
+- **Real games in the browser are still played badly.** Practice games that do not wait are played well; Chrome's dinosaur and Clumsy Bird are not. That is being worked on.
+- **In a game, a button that looks just like the target** and comes up in the moment of a click can still be pressed.
+- **If Meccha itself is killed while it holds a key** in one window on macOS or Windows, that key can stay down there until it is pressed once.
+- **On the shared keyboard** a key that you and Meccha hold at the same moment is let go for both.
+- **macOS** builds are tested by machines only, not by hand. On **Linux with Wayland** working beside you is not proven.
 
 ## v0.23.0 (2026-12-30)
 

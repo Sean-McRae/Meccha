@@ -686,7 +686,44 @@ fn max_nesting(frame: &[u8], max: usize) -> usize {
     deepest
 }
 
+/// Pages hold halves of characters: an emoji cut in two by their scripts, or
+/// by one of ours. Chrome sends such a half as it is (`\ud83d`), which no
+/// JSON text may hold, and the whole answer would be lost. Each becomes the
+/// sign for an unknown character. `None`: there are none.
+fn halves_mended(frame: &[u8]) -> Option<Vec<u8>> {
+    let unit = |at: usize| -> Option<u16> {
+        let hex = frame.get(at..at + 6)?.strip_prefix(b"\\u")?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let (mut out, mut at, mut mended) = (Vec::with_capacity(frame.len()), 0, false);
+    while at < frame.len() {
+        let len = match (frame[at], unit(at)) {
+            (b'\\', Some(0xd800..=0xdbff)) if matches!(unit(at + 6), Some(0xdc00..=0xdfff)) => 12,
+            (b'\\', Some(0xd800..=0xdfff)) => {
+                out.extend_from_slice(b"\\ufffd");
+                mended = true;
+                at += 6;
+                continue;
+            }
+            // Also one that only makes the next sign a plain one.
+            (b'\\', _) => 2,
+            _ => 1,
+        };
+        let end = (at + len).min(frame.len());
+        out.extend_from_slice(&frame[at..end]);
+        at = end;
+    }
+    mended.then_some(out)
+}
+
 fn parse_unbounded(frame: &[u8]) -> Result<Value, String> {
+    match parse_as_it_is(frame) {
+        Err(e) => halves_mended(frame).map_or(Err(e), |frame| parse_as_it_is(&frame)),
+        ok => ok,
+    }
+}
+
+fn parse_as_it_is(frame: &[u8]) -> Result<Value, String> {
     use serde::Deserialize as _;
     let mut de = serde_json::Deserializer::from_slice(frame);
     de.disable_recursion_limit();
@@ -855,6 +892,15 @@ mod tests {
         let s = format!("{{\"a\": \"{}\\\"\"}}", "[".repeat(5000));
         assert!(parse_frame(s.as_bytes()).is_ok());
         assert!(parse_frame(b"{} x").is_err());
+    }
+
+    #[test]
+    fn half_a_character_does_not_lose_the_answer() {
+        let value = |frame: &str| parse_frame(frame.as_bytes()).unwrap()["v"].as_str().unwrap().to_string();
+        assert_eq!(value(r#"{"v":"ab\ud83d"}"#), "ab\u{fffd}");
+        assert_eq!(value(r#"{"v":"\ude00\ud83d\ud83d\ude00\n"}"#), "\u{fffd}\u{fffd}\u{1f600}\n");
+        assert_eq!(value(r#"{"v":"\\ud83d \ud83d"}"#), "\\ud83d \u{fffd}");
+        assert!(parse_frame(br#"{"v":"\ud83d"#).is_err() && parse_frame(br#"{"v":"\u"}"#).is_err());
     }
 
     #[test]

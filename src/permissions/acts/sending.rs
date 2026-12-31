@@ -2,7 +2,7 @@
 //! program is none to sending there. That is asked for by itself, once for
 //! every place, and somebody else to send to is another place.
 
-use super::{plain, POSTS};
+use super::{plain, whom::{each, known, shown}, POSTS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -21,15 +21,27 @@ pub struct Sending {
     /// What the page or the window is called then: a chat's often says it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub title: String,
+    /// All that is written there, up to [`WHOLE`] characters.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub what: String,
+    /// `what` is only the beginning of it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
+
+/// So much of a text is handed on to whoever is asked. A part is never
+/// handed on as if it were all.
+const WHOLE: usize = 100_000;
 
 /// A field that only looks for something.
 const SEEKS: &[&str] = &["search", "searching", "find", "filter", "query", "suche", "suchen", "suchbegriff", "filtern", "rechercher", "recherche", "filtrer", "buscar", "búsqueda", "filtrar", "cerca", "ricerca", "filtra", "zoeken", "pesquisar", "搜索", "查找", "検索", "검색"];
 
 /// A field that holds who gets it.
-const RECEIVES: &[&str] = &["to", "cc", "bcc", "recipient", "recipients", "an", "empfänger", "à", "destinataire", "destinataires", "para", "destinatario", "destinatarios", "a", "destinatari", "aan", "ontvanger", "ontvangers", "收件人", "抄送", "宛先", "받는", "사람"];
+const RECEIVES: &[&str] = &["to", "cc", "bcc", "recipient", "recipients", "an", "empfänger", "kopie", "blindkopie", "à", "destinataire", "destinataires", "copie", "cci", "cco", "ccn", "para", "destinatario", "destinatarios", "a", "destinatari", "aan", "ontvanger", "ontvangers", "收件人", "抄送", "宛先", "받는", "사람"];
+
+/// These too, whatever else their name says of what is to be written there.
+const SURELY: &[&str] = &["cc", "bcc", "recipient", "recipients", "empfänger", "destinataire", "destinataires", "destinatario", "destinatarios", "destinatari", "ontvanger", "ontvangers"];
+const KINDS: &[&str] = &["email", "e", "mail", "address", "addresses", "adresse", "adressen", "name", "names", "add"];
 
 /// How a control begins that sends to somebody; the others put it up for
 /// whoever comes by.
@@ -83,7 +95,26 @@ fn to_somebody(name: &str) -> bool {
 
 fn receives(field: &str) -> bool {
     let name = plain(field);
-    !name.is_empty() && name.split(' ').all(|w| RECEIVES.contains(&w))
+    let sure = name.split(' ').any(|w| SURELY.contains(&w));
+    !name.is_empty() && name.split(' ').all(|w| RECEIVES.contains(&w) || sure && KINDS.contains(&w))
+}
+
+/// Recipients that stand in a field as pieces of their own: its name, those,
+/// and what is typed beside them where the field's text holds both.
+pub type Pieces = (String, String, Option<String>);
+
+/// The text of such fields without the pieces.
+pub fn typed_beside(fields: &mut [(String, String)], pieces: &[Pieces]) {
+    for (name, _, typed) in pieces.iter().filter(|(name, ..)| receives(name)) {
+        if let (Some(typed), Some(had)) = (typed, fields.iter_mut().find(|(n, _)| n == name)) {
+            had.1 = typed.clone();
+        }
+    }
+}
+
+/// The pieces, put to what is typed.
+pub fn put_pieces(fields: &mut Vec<(String, String)>, pieces: &[Pieces]) {
+    fields.extend(pieces.iter().filter(|(name, text, _)| receives(name) && !text.trim().is_empty()).map(|(name, text, _)| (name.clone(), text.clone())));
 }
 
 fn cap(text: &str, most: usize) -> String {
@@ -99,7 +130,7 @@ fn whom(field: &str) -> Option<String> {
     let rest = WRITES_TO.iter().find_map(|w| from(low.find(w)? + w.len())).or_else(|| low.starts_with("message ").then(|| from("message ".len())).flatten())?;
     let name = rest.trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '…' | ':' | '*' | '(' | ')' | '"'));
     let said = plain(name);
-    (!said.is_empty() && !said.split(' ').all(|w| NOBODY.contains(&w))).then(|| cap(name, 80))
+    (!said.is_empty() && !said.split(' ').all(|w| NOBODY.contains(&w))).then(|| name.to_string())
 }
 
 /// A title without the program's or the site's own name, and without what
@@ -111,11 +142,12 @@ fn titled(title: &str, place: &str) -> String {
         text = text.replace(sign, "\n");
     }
     let parts = text.split('\n').map(|part| {
-        let words = part.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| w.chars().any(char::is_alphabetic));
+        let counts = |w: &&str| w.starts_with(['(', '[']) && !w.chars().any(char::is_alphabetic);
+        let words = part.split_whitespace().filter(|w| !counts(w)).map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '#' | '@'))).filter(|w| w.chars().any(char::is_alphanumeric));
         words.collect::<Vec<_>>().join(" ")
     });
     let own = |part: &String| plain(part).split(' ').all(|w| place.split(' ').any(|p| p == w));
-    cap(&parts.filter(|p| !p.is_empty() && !own(p)).collect::<Vec<_>>().join(" – "), 80)
+    parts.filter(|p| !p.is_empty() && !own(p)).collect::<Vec<_>>().join(" – ")
 }
 
 /// What the control called `name` sends from a page or window called `title`
@@ -123,11 +155,15 @@ fn titled(title: &str, place: &str) -> String {
 /// the fields' names.
 pub fn sending(name: &str, place: &str, title: &str, near: &[(&str, &str)], fields: &[(String, String)]) -> Sending {
     let filled = || fields.iter().filter(|(_, value)| !value.trim().is_empty());
-    let mut to: Vec<&str> = Vec::new();
-    filled().filter(|(name, _)| receives(name)).map(|(_, value)| value.trim()).for_each(|v| if !to.contains(&v) { to.push(v) });
-    let mut out = Sending { place: place.into(), to: cap(&to.join(", "), 200), ..Sending::default() };
-    let written: Vec<&str> = filled().filter(|(name, _)| !receives(name) && !seeks(name)).map(|(_, value)| value.as_str()).collect();
-    out.what = cap(&written.join(" · "), 200);
+    // All of them, each once: they are compared by this.
+    let mut to: Vec<String> = Vec::new();
+    filled().filter(|(name, _)| receives(name)).flat_map(|(_, value)| each(value)).for_each(|one| if !to.iter().any(|had| known(had) == known(&one)) { to.push(one) });
+    let mut out = Sending { place: place.into(), to: to.join(", "), ..Sending::default() };
+    let written: Vec<&str> = filled().filter(|(name, _)| !receives(name) && !seeks(name)).map(|(_, value)| value.trim()).collect();
+    let written = written.join(" · ");
+    let mut text = written.chars();
+    out.what = text.by_ref().take(WHOLE).collect();
+    out.cut = text.next().is_some();
     if out.to.is_empty() && (name.is_empty() || to_somebody(name)) {
         // The field it is written in may say it, else perhaps the title.
         match near.iter().find(|(role, _)| writes(role)).and_then(|(_, field)| whom(field)) {
@@ -154,12 +190,12 @@ impl Sending {
         let place = crate::tools::browser::site_name(&self.place);
         let place = if place.is_empty() { "a place Meccha does not know".to_string() } else { place.to_string() };
         let at = if place.contains('.') || place.contains(':') { "on" } else { "in" };
-        let what = if self.what.is_empty() { String::new() } else { format!(": “{}”", self.what) };
+        let what = if self.what.is_empty() { String::new() } else { format!(": “{}”", cap(&self.what, 200)) };
         match (self.to.is_empty(), self.unsure, self.title.is_empty()) {
             // A web hook: whose it is stands in its path.
             (false, ..) if self.to.starts_with('/') => format!("Sends to {place}{}{what}", self.to),
-            (false, ..) => format!("Sends to {} {at} {place}{what}", self.to),
-            (true, true, false) => format!("Sends something {at} {place}. Meccha cannot read to whom, only what is open there: “{}”{what}", self.title),
+            (false, ..) => format!("Sends to {} {at} {place}{what}", shown(&self.to)),
+            (true, true, false) => format!("Sends something {at} {place}. Meccha cannot read to whom, only what is open there: “{}”{what}", cap(&self.title, 300)),
             (true, true, true) => format!("Sends something {at} {place}. Meccha cannot read to whom{what}"),
             _ => format!("Sends or publishes something {at} {place}{what}"),
         }
@@ -231,6 +267,13 @@ mod tests {
         let s = sending("Send", "Mail", "", &[], &fields(&[("To", "anna@x.example"), ("Search", "x"), ("Subject", "Lunch"), ("Body", "At one?")]));
         assert_eq!(s.what, "Lunch · At one?");
         assert_eq!(s.sentence(), "Sends to anna@x.example in Mail: “Lunch · At one?”");
+        // All of it is handed on, with its lines; what is left out is said.
+        let long = |n: usize| sending("Send", "Mail", "", &[], &fields(&[("To", "anna@x.example"), ("Body", &format!("Hi\n\n{}\n", "ü".repeat(n - 4)))]));
+        let s = long(100_000);
+        assert!(s.what.starts_with("Hi\n\nü") && s.what.chars().count() == 100_000 && !s.cut);
+        assert!(serde_json::to_value(&s).unwrap().get("cut").is_none() && s.sentence().chars().count() < 300, "{}", s.sentence());
+        let s = long(100_001);
+        assert!(s.what.chars().count() == 100_000 && serde_json::to_value(&s).unwrap()["cut"] == true);
         assert!(sending("Send", "Mail", "Mail", &[], &[]).sentence().contains("cannot read to whom"));
         assert_eq!(sending("Submit", "forms.example", "Step 1", &[], &[]).sentence(), "Sends or publishes something on forms.example");
     }

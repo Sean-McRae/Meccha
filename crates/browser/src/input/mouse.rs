@@ -8,7 +8,7 @@
 
 use super::super::pyfmt::{py_json, py_repr_str, py_round, truthy};
 use super::super::traits::{ActionCtx, ActionError, ActionResult};
-use super::heard::{Heard, UNANSWERED};
+use super::heard::{after, listen, listening, on_page, Heard};
 use super::frames::{deepest_frame_at, frame_world, py_type};
 use super::num::PyNum;
 use super::reach::{pressed, reach};
@@ -195,11 +195,11 @@ pub async fn mouse_click(
     let (cx, cy) = (tgt.cx, tgt.cy);
     let bit = button_bit(button)?;
     let mods = combined_mods(ctx, modifiers)?;
+    on_page(&cdp, &sid, cx.f(), cy.f()).await.map_err(ActionError::value)?;
+    let heard = listen(ctx, &cdp, &sid, t, cx.f(), cy.f(), false).await;
     move_to(ctx, &cdp, &sid, cx, cy, 0, straight, mods).await?;
     let (cx, cy, ear) = reach(ctx, &cdp, &sid, t, cx, cy, 0, mods).await?;
     let (x, y) = (cx.to_json(), cy.to_json());
-    // A frame of another site is asked by its own ear.
-    let heard = if ear.is_none() { Heard::page(&cdp, &ctx.instance, &sid).await } else { None };
     for n in 1..=clicks.max(1) {
         mouse_event(
             &cdp,
@@ -215,13 +215,19 @@ pub async fn mouse_click(
         )
         .await?;
     }
+    let after = after(heard).await.map_err(ActionError::value)?;
     pressed(&ear, cx, cy).await?;
-    let answered = match heard {
-        Some(h) => h.taken(true).await.map_err(ActionError::value)?,
-        None => true,
-    };
-    let after = if answered { "" } else { UNANSWERED };
     Ok(ActionResult::content(format!("mouse {button} click x{clicks} at ({cx},{cy}){after}")))
+}
+
+/// Whether the button that is down now was taken by what was meant. If not,
+/// it is let go again, of which the page hears as little.
+async fn came(cdp: &super::super::cdp::CdpClient, sid: &str, heard: &Option<Heard>, button: &str, x: PyNum, y: PyNum) -> Result<(), ActionError> {
+    let Some(h) = heard else { return Ok(()) };
+    let Err(why) = h.arrived().await else { return Ok(()) };
+    let up = json!({"type": "mouseReleased", "x": x.to_json(), "y": y.to_json(), "button": button, "buttons": 0, "clickCount": 1});
+    mouse_event(cdp, sid, up).await?;
+    Err(ActionError::value(why))
 }
 
 /// Approach, press, leave held.
@@ -237,6 +243,8 @@ pub async fn mouse_down(
     let (cx, cy) = (tgt.cx, tgt.cy);
     let bit = button_bit(button)?;
     let mods = combined_mods(ctx, modifiers)?;
+    on_page(&cdp, &sid, cx.f(), cy.f()).await.map_err(ActionError::value)?;
+    let heard = listen(ctx, &cdp, &sid, t, cx.f(), cy.f(), true).await;
     move_to(ctx, &cdp, &sid, cx, cy, 0, straight, mods).await?;
     let (cx, cy, ear) = reach(ctx, &cdp, &sid, t, cx, cy, 0, mods).await?;
     mouse_event(
@@ -245,7 +253,10 @@ pub async fn mouse_down(
         json!({"type": "mousePressed", "x": cx.to_json(), "y": cy.to_json(), "button": button, "buttons": bit, "clickCount": 1, "modifiers": mods}),
     )
     .await?;
+    came(&cdp, &sid, &heard, button, cx, cy).await?;
     pressed(&ear, cx, cy).await?;
+    // Whether it was a whole click is seen when it is let go.
+    listening(&ctx.state, heard);
     Ok(ActionResult::content(format!("mouse {button} down at ({cx},{cy})")))
 }
 
@@ -270,7 +281,8 @@ pub async fn mouse_up(
         json!({"type": "mouseReleased", "x": cx.to_json(), "y": cy.to_json(), "button": button, "buttons": 0, "clickCount": 1, "modifiers": mods}),
     )
     .await?;
-    Ok(ActionResult::content(format!("mouse {button} up at ({cx},{cy})")))
+    let after = after(listening(&ctx.state, None)).await.map_err(ActionError::value)?;
+    Ok(ActionResult::content(format!("mouse {button} up at ({cx},{cy}){after}")))
 }
 
 /// `a + (b - a) * i / steps` with Python's typing (and ZeroDivisionError).
@@ -297,6 +309,7 @@ pub async fn mouse_drag(
     let end = to.resolve(ctx).await?;
     let (sx, sy) = (start.cx, start.cy);
     let mods = combined_mods(ctx, modifiers)?;
+    let heard = listen(ctx, &cdp, &sid, from, sx.f(), sy.f(), true).await;
     // The end first: with the button down it is too late to wait for it.
     let (ex, ey, _) = reach(ctx, &cdp, &sid, to, end.cx, end.cy, 0, mods).await?;
     move_to(ctx, &cdp, &sid, sx, sy, 0, straight, mods).await?;
@@ -310,6 +323,7 @@ pub async fn mouse_drag(
             json!({"type": "mousePressed", "x": sx.to_json(), "y": sy.to_json(), "button": "left", "buttons": 1, "clickCount": 1, "modifiers": mods}),
         )
         .await?;
+        came(&cdp, &sid, &heard, "left", sx, sy).await?;
         if straight {
             for i in 1..=steps.max(2) {
                 hold.to(lerp(sx, ex, i, steps)?.to_json(), lerp(sy, ey, i, steps)?.to_json()).await?;
@@ -420,6 +434,7 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
     let (cdp, sid) = cdp_for(ctx).await;
     let start = from.resolve(ctx).await?;
     let end = to.resolve(ctx).await?;
+    let heard = listen(ctx, &cdp, &sid, from, start.cx.f(), start.cy.f(), true).await;
     let (ex, ey, _) = reach(ctx, &cdp, &sid, to, end.cx, end.cy, 0, 0).await?;
     let (sx, sy, ear) = reach(ctx, &cdp, &sid, from, start.cx, start.cy, 0, 0).await?;
     let steps = steps.max(2);
@@ -440,6 +455,7 @@ pub async fn drag_native(ctx: &ActionCtx, from: &TargetArgs, to: &TargetArgs, st
             json!({"type": "mousePressed", "x": sx.to_json(), "y": sy.to_json(), "button": "left", "buttons": 1, "clickCount": 1, "modifiers": 0}),
         )
         .await?;
+        came(&cdp, &sid, &heard, "left", sx, sy).await?;
         let dirx = if ex.f() >= sx.f() { 1 } else { -1 };
         let diry = if ey.f() >= sy.f() { 1 } else { -1 };
         let (mx, my) = (sx.py_add(PyNum::Int(dirx * 15)), sy.py_add(PyNum::Int(diry * 15)));
@@ -528,6 +544,8 @@ pub async fn mouse_hold(
     let (cx, cy) = (tgt.cx, tgt.cy);
     let bit = button_bit(button)?;
     let mods = combined_mods(ctx, modifiers)?;
+    on_page(&cdp, &sid, cx.f(), cy.f()).await.map_err(ActionError::value)?;
+    let heard = listen(ctx, &cdp, &sid, t, cx.f(), cy.f(), false).await;
     move_to(ctx, &cdp, &sid, cx, cy, 0, straight, mods).await?;
     let (cx, cy, ear) = reach(ctx, &cdp, &sid, t, cx, cy, 0, mods).await?;
     mouse_event(
@@ -547,6 +565,10 @@ pub async fn mouse_hold(
         json!({"type": "mouseReleased", "x": cx.to_json(), "y": cy.to_json(), "button": button, "buttons": 0, "clickCount": 1, "modifiers": mods}),
     )
     .await?;
+    // What is held may well be drawn anew meanwhile.
+    if let Some(h) = &heard {
+        h.arrived().await.map_err(ActionError::value)?;
+    }
     pressed(&ear, cx, cy).await?;
     Ok(ActionResult::content(py_json(&json!({
         "held": py_round(held, 3),

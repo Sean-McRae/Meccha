@@ -1,8 +1,9 @@
 //! Which element a call means: by `[index]`, or by description.
 //!
-//! An index the agent read stays good while its element lives, wherever the
-//! page has scrolled to. When the page has rendered the element anew, the
-//! one control with the same role and name takes its place, and the reply
+//! An index the agent read stays good while its element lives and still
+//! stands with what it stood with, wherever the page has scrolled to. When the
+//! page has rendered it anew, or put it to another use, the one control with
+//! the same role and name beside the same texts takes its place, and the reply
 //! says so. A description (`target: "Save"`, `target: "Email field"`,
 //! `target: "Delete Invoice 47"`) is matched against the controls' names on
 //! the page view first and the whole document after that. More than one
@@ -10,6 +11,7 @@
 
 use super::page::{cap, squash, Line, View};
 use super::{Drive, Outcome};
+use crate::browser::input::heard::{fits, Fits, Meant, MOVED};
 use crate::browser::input::targeting::node_connected;
 use crate::browser::session::Page;
 use crate::browser::traits::{EnhancedNode, IndexSource};
@@ -208,23 +210,20 @@ impl View {
         }
     }
 
-    /// The texts each control stands with: those before it, up to a control
-    /// that is before them.
+    /// The texts each control stands with: the last ones before it, texts and
+    /// links, up to another of the same role and name.
     pub(super) fn company(&self) -> BTreeMap<u64, String> {
-        let (mut texts, mut ended, mut out) = (Vec::new(), false, BTreeMap::new());
-        for l in &self.lines {
-            match l.index {
-                Some(index) => {
-                    ended = true;
-                    out.insert(index, texts.join("\n"));
-                }
-                None => {
-                    if std::mem::take(&mut ended) {
-                        texts.clear();
-                    }
-                    texts.push(l.text.as_str());
-                }
-            }
+        const NEAR: usize = 4;
+        let mut out = BTreeMap::new();
+        for (at, l) in self.lines.iter().enumerate() {
+            let Some(index) = l.index else { continue };
+            let before = self.lines[..at].iter().rev().take(40).take_while(|b| b.index.is_none() || !b.same_control(l));
+            let mut texts: Vec<&str> = before.filter_map(|b| match b.index {
+                None => Some(b.text.as_str()),
+                Some(_) => Some(b.name.as_str()).filter(|n| b.role == "link" && !n.is_empty()),
+            }).take(NEAR).collect();
+            texts.reverse();
+            out.insert(index, texts.join("\n"));
         }
         out
     }
@@ -245,6 +244,13 @@ impl View {
         }
         cap(near, 60)
     }
+}
+
+/// A control as a view had it, and the texts it stood with.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Seen {
+    line: Option<Line>,
+    with: String,
 }
 
 /// Something [`FIND_JS`] found.
@@ -277,18 +283,65 @@ impl Drive<'_> {
             "upload_file" => Want::File,
             _ => Want::Any,
         };
+        self.state.ext::<Meant>().clear();
+        let mut found: Vec<&str> = Vec::new();
         for (word, slot) in slots {
             let Some(v) = call.params.shift_remove(*word) else { continue };
-            let index = self.meant(&v, want).await?;
+            let index = self.now(&v, want).await?;
+            if as_index(&v).is_none() {
+                found.push(slot);
+            }
             call.params.insert((*slot).into(), json!(index));
         }
         for slot in ["index", "index1", "index2", "clip_index"] {
+            if found.contains(&slot) {
+                continue;
+            }
             let Some(i) = call.params.get(slot).and_then(as_index) else { continue };
             if i > 0 {
                 call.params.insert(slot.into(), json!(self.sure(i, notes).await?));
             }
         }
         Ok(())
+    }
+
+    /// [`Self::meant`], and a description holds for the page as it is now, not
+    /// only for the view it was found in.
+    pub(super) async fn now(&self, v: &Value, want: Want) -> Result<u64, String> {
+        let mut index = self.meant(v, want).await?;
+        if as_index(v).is_some() {
+            return Ok(index);
+        }
+        for nth in 0..5 {
+            let seen = self.seen(index);
+            // One behind something, or scrolled out, is in no list yet.
+            if !self.dom().is_synthetic(index) && self.dom().engine_node(index).is_err() {
+                index = self.known(index, &seen).await?.unwrap_or(index);
+            }
+            if self.still(index, &seen, nth > 0).await {
+                return Ok(index);
+            }
+            self.look().await?;
+            index = self.meant(v, want).await?;
+        }
+        Err(format!("{MOVED}done: it draws itself anew all the time. A script of yours in the page (js) can wait for the right moment"))
+    }
+
+    /// Gives a live element that is in no list its index.
+    async fn known(&self, index: u64, seen: &Seen) -> Result<Option<u64>, String> {
+        let page = self.focused().await?;
+        if !node_connected(self.inst.cdp(), page.session_id(), index as i64).await {
+            return Ok(None);
+        }
+        let about = seen.line.as_ref().map(|l| l.name.clone()).unwrap_or_default();
+        let node = self.node(&page, page.session_id(), json!({"backendNodeId": index}), &about).await?;
+        self.adopt(&Hit { rank: 0, control: true, about, node }).await.map(Some)
+    }
+
+    /// An index as the last view has it.
+    fn seen(&self, index: u64) -> Seen {
+        let tab = self.inst.focused_target().map(|t| self.tab(&t)).unwrap_or_default();
+        Seen { line: tab.seen.get(&index).cloned(), with: tab.with.get(&index).cloned().unwrap_or_default() }
     }
 
     /// The file field meant when none is named: the one the page has asked
@@ -429,25 +482,64 @@ impl Drive<'_> {
         node_connected(self.inst.cdp(), &sid, node.backend_node_id).await
     }
 
+    /// Whether an index stands for the same thing as it did, beside the same
+    /// texts: a page may use an element again for its next row. What it is
+    /// goes along to the press. `follow`: also where the page has drawn it
+    /// anew by now, as one does that never rests; the action follows it there.
+    async fn still(&self, index: u64, was: &Seen, follow: bool) -> bool {
+        let dom = self.dom();
+        if dom.is_synthetic(index) {
+            return dom.synthetic(index).is_some();
+        }
+        let (Ok(node), Ok(page)) = (dom.engine_node(index), self.focused().await) else { return false };
+        let sid = crate::browser::input::targeting::session_for_node(&page, &node).await;
+        let want = was.line.as_ref().map_or(Value::Null, |l| {
+            let lines: Vec<&str> = was.with.lines().collect();
+            json!({"name": l.name, "lines": lines[lines.len().saturating_sub(3)..]})
+        });
+        let is = match fits(self.inst.cdp(), &self.inst, &sid, node.backend_node_id, &want, follow).await {
+            Fits::Yes(is) => is,
+            Fits::Gone => return false,
+            Fits::Unsaid => return self.alive(index).await,
+            // In other words than the view has, or another thing: the view
+            // itself tells.
+            Fits::No(is) => {
+                if self.look().await.is_err() {
+                    return false;
+                }
+                let now = self.seen(index);
+                let same = matches!((&was.line, &now.line), (Some(a), Some(b)) if a.same_control(b)) && was.with == now.with;
+                if !same || !self.alive(index).await {
+                    return false;
+                }
+                is
+            }
+        };
+        self.state.ext::<Meant>().put(node.backend_node_id, is);
+        true
+    }
+
     /// The index to act on for one the agent gave.
     async fn sure(&self, index: u64, notes: &mut Vec<String>) -> Result<u64, String> {
-        if self.alive(index).await {
-            return Ok(index);
-        }
         let page = self.focused().await?;
         let tab = self.tab(page.target_id());
-        let known = tab.seen.get(&index).cloned();
-        // Alive, but scrolled out of the last capture (or found by `find`).
-        if node_connected(self.inst.cdp(), page.session_id(), index as i64).await {
-            let about = known.as_ref().map(|l| l.name.clone()).unwrap_or_default();
-            let node = self.node(&page, page.session_id(), json!({"backendNodeId": index}), &about).await?;
-            return self.adopt(&Hit { rank: 0, control: true, about, node }).await;
-        }
-        let view = self.look().await?.0;
-        if self.alive(index).await {
+        let seen = self.seen(index);
+        let judged = self.judged.lock().unwrap().entry(index).or_insert(seen).clone();
+        if self.still(index, &judged, false).await {
             return Ok(index);
         }
+        let known = judged.line.clone();
+        // Alive, but scrolled out of the last capture (or found by `find`).
+        if let Some(i) = self.known(index, &judged).await? {
+            if self.still(i, &judged, false).await {
+                return Ok(i);
+            }
+        }
+        let view = self.look().await?.0;
         let Some(was) = known else {
+            if self.still(index, &judged, false).await {
+                return Ok(index);
+            }
             return Err(format!("[{index}] is not an element of this page; the page is as state shows it"));
         };
         // What has the same name on another page is another thing.
@@ -455,17 +547,31 @@ impl Drive<'_> {
             return Err(format!("[{index}] {} was on the page before this one; nothing done", cap(&was.text, 100)));
         }
         let mut now: Vec<&Line> = view.lines.iter().chain(&view.cells).filter(|l| l.index.is_some() && l.same_control(&was)).collect();
-        // Of several rows, the one with the texts it stood with.
-        if let Some(texts) = tab.with.get(&index).filter(|t| now.len() > 1 && !t.is_empty()) {
+        // The one that shares most of the texts it stood with, if any.
+        if let Some(texts) = Some(&judged.with).filter(|t| !t.is_empty()) {
             let with = view.company();
-            let beside: Vec<&Line> = now.iter().copied().filter(|l| l.index.and_then(|i| with.get(&i)) == Some(texts)).collect();
-            if beside.len() == 1 {
-                now = beside;
+            let shared = |l: &Line| {
+                let now = l.index.and_then(|i| with.get(&i)).map(String::as_str).unwrap_or("");
+                let both: Vec<usize> = texts.lines().enumerate().filter(|(_, t)| now.lines().any(|n| n == *t)).map(|(at, _)| at + 1).collect();
+                // Of as many, the nearer one counts more.
+                (both.len(), both.last().copied().unwrap_or(0))
+            };
+            let most = now.iter().map(|l| shared(l)).max().unwrap_or_default();
+            if most.0 == 0 && !now.is_empty() {
+                let list: Vec<String> = now.iter().take(8).map(|l| { let b = view.beside(l.index.unwrap_or(0)); format!("{} (after \"{b}\")", Line { depth: 0, ..(*l).clone() }.show()) }).collect();
+                return Err(format!("[{index}] {} stood with \"{}\", and none does now; nothing done. If one of these is meant, name it:\n{}", cap(&was.text, 100), cap(texts.lines().last().unwrap_or(""), 60), list.join("\n")));
             }
+            now.retain(|l| shared(l) == most);
         }
         match now.as_slice() {
             [l] => {
                 let i = l.index.unwrap_or(0);
+                if !self.still(i, &self.seen(i), true).await {
+                    return Err(format!("{MOVED}done: {} is not where it was. Look at the page as it is now", cap(&was.text, 100)));
+                }
+                if i == index {
+                    return Ok(i);
+                }
                 notes.push(format!("[{index}] was rendered anew: used [{i}] {}", cap(&l.text, 100)));
                 Ok(i)
             }
