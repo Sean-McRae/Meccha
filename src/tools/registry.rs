@@ -718,34 +718,44 @@ pub fn search(catalog: Vec<ToolDef>, query: &str, max_results: usize) -> Vec<Too
     let lower = query.to_ascii_lowercase();
     let direct: Vec<&str> = query.strip_prefix("select:").map(|rest| rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
     let terms: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').filter(|s| !s.is_empty()).collect();
-    let mut scored: Vec<(usize, ToolDef)> = Vec::new();
-    for def in catalog {
-        let name = def.name.to_ascii_lowercase();
-        // The catalog's line says in plain words what a tool is for.
-        let description = format!("{} {}", catalog_line(&def), def.description).to_ascii_lowercase();
-        let mut score = 0usize;
+    // The catalog's line says in plain words what a tool is for.
+    let texts: Vec<(String, String)> = catalog.iter().map(|def| (def.name.to_ascii_lowercase(), format!("{} {}", catalog_line(def), def.description).to_ascii_lowercase())).collect();
+    // A word of one or two letters is in the middle of many others.
+    let has = |text: &str, term: &str| if term.len() < 3 { text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == term) } else { text.contains(term) };
+    // The fewer tools a word is in, the more it says: of "work a desktop
+    // program" that is "desktop".
+    let says: Vec<(&str, f64)> = terms
+        .iter()
+        .map(|term| {
+            let tools = texts.iter().filter(|(name, description)| has(name, term) || has(description, term)).count();
+            (*term, (1.0 + texts.len() as f64 / tools.max(1) as f64).ln())
+        })
+        .collect();
+    let mut scored: Vec<(f64, ToolDef)> = Vec::new();
+    for (def, (name, description)) in catalog.into_iter().zip(&texts) {
+        let mut score = 0.0;
         if direct.iter().any(|want| *want == def.name || want.eq_ignore_ascii_case(&def.name)) {
-            score += 1000;
+            score += 1000.0;
         }
-        if name == lower {
-            score += 500;
+        if *name == lower {
+            score += 500.0;
         }
         if name.contains(&lower) {
-            score += 100;
+            score += 100.0;
         }
-        for term in &terms {
-            if name.contains(term) {
-                score += 12;
+        for (term, weight) in &says {
+            if has(name, term) {
+                score += 12.0 * weight;
             }
-            if description.contains(term) {
-                score += 3;
+            if has(description, term) {
+                score += 3.0 * weight;
             }
         }
-        if score > 0 {
+        if score > 0.0 {
             scored.push((score, def));
         }
     }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     scored.into_iter().take(max_results).map(|(_, def)| def).collect()
 }
 
@@ -956,6 +966,16 @@ mod tests {
         // Without ToolSearch nothing can be loaded, so nothing is deferred.
         let blind = offered_defs(defs(), &settings.resolve("any-model"), &tier("minimal"), &HashSet::new(), false, false);
         assert!(blind.iter().any(|d| d.name == "Terminal") && blind.iter().any(|d| d.name == "TaskCreate"));
+    }
+
+    /// A plain sentence finds the tool by the word that says something, not
+    /// by its little words.
+    #[test]
+    fn a_plain_sentence_finds_its_tool() {
+        for (query, tool) in [("work a desktop program", "Computer"), ("take a look at the desktop", "Computer"), ("open a website in a browser", "Browser")] {
+            let found: Vec<String> = search(crate::tools::builtin_tool_defs(), query, 3).into_iter().map(|d| d.name).collect();
+            assert!(found.iter().any(|n| n == tool), "{query}: {found:?}");
+        }
     }
 
     #[test]
