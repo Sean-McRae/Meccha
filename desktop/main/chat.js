@@ -281,6 +281,7 @@ function heard(s, event) {
     if (s.stale && !needed(s)) close(s, 'idle');
     return;
   }
+  if (event.type === 'talk' && event.id === s.talk && /^(ended|needs_model|error)$/.test((event.event || {}).type)) s.talk = null;
   // Said before anybody listened: told when a chat takes it over.
   if (s.quiet) s.unheard = [...s.unheard.filter((e) => e.type !== event.type || e.type !== 'state'), event];
   if ((event.type === 'turn' || event.type === 'steered') && event.id) s.taken.add(event.id);
@@ -388,7 +389,7 @@ function working(s) {
 }
 
 /** It has something to do, listens to a program, or has something open with the person: a question, or their voice. */
-const needed = (s) => working(s) || s.asks.size > 0 || !!s.dictation || (Array.isArray(s.state.listening) && s.state.listening.length > 0);
+const needed = (s) => working(s) || s.asks.size > 0 || !!s.dictation || !!s.talk || (Array.isArray(s.state.listening) && s.state.listening.length > 0);
 
 /** Long idle ones go. A mission goes on by itself, and a question waits for the person. */
 function closeIdle(now = Date.now()) {
@@ -564,6 +565,28 @@ async function dictate(opts, id, { tell, over }) {
       end();
     },
   };
+}
+
+/**
+ * Voice mode: { talk, do, hands }, `talk` is its id. The session of the chat
+ * listens and speaks; what happens comes with its other lines.
+ */
+async function talk(opts) {
+  const id = chatId(opts.talk);
+  const word = ['start', 'stop', 'mute', 'unmute', 'hush', 'press', 'release'].find((w) => w === opts.do);
+  if (!id || !word) return { error: 'There is nothing to do.' };
+  const line = { type: 'talk', id, do: word };
+  if (word !== 'start') {
+    const s = running(opts.chat);
+    return s && s.full ? write(s, line) : NOT_RUNNING;
+  }
+  const opened = await open(opts);
+  const s = opened.session;
+  if (!s) return opened;
+  if (!s.full) return { error: 'This version of the Meccha program cannot do this. Update it to talk with it.' };
+  s.talk = id;
+  write(s, { ...line, hands: opts.hands === 'key' ? 'key' : 'free' });
+  return outcome(opened);
 }
 
 function interrupt({ chat }) {
@@ -748,6 +771,7 @@ function installChat() {
   handle('live:send', sendMessage);
   handle('live:command', runCommand);
   handle('live:interrupt', interrupt);
+  handle('live:talk', talk);
   handle('live:takeBack', takeBack);
   handle('live:answer', answer);
   handle('live:set', set);

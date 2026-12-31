@@ -32,6 +32,7 @@ import { modeChip, modelChip, nextMode } from './composer/pickers.js';
 import { autonomyChip } from './autonomy.js';
 import { openEarlier } from './composer/earlier.js';
 import { createListening, createMic, createVoiceCard } from './composer/voice-view.js';
+import { talkButton, talkSign } from './talk-view.js';
 
 let key = ''; // the draft on screen
 let input = null;
@@ -327,7 +328,7 @@ export function installComposer() {
   const queue = createQueue({ edit: (text, attachments) => fillComposer(text, attachments.length || files.list().length ? attachments : null) });
   const buttons = sendButtons();
   const attach = h('button.icon-btn', { type: 'button', dataset: { tip: 'Attach files or pictures', tipSide: 'top' }, onclick: () => runAction('composer.attach') }, icon('paperclip'));
-  const tools = h('div.composer-tools', attach, mode.el, autonomy.el, h('span.grow'), editor.button, createContextRing().el, model.el, mic.el, ...buttons.nodes);
+  const tools = h('div.composer-tools', attach, mode.el, autonomy.el, h('span.grow'), editor.button, createContextRing().el, model.el, mic.el, talkButton(), ...buttons.nodes);
   // What the first sign makes of the line: a command, the shell, a lesson.
   const lineMark = h('span.line-mark');
   const lineText = h('span.line-text.truncate');
@@ -336,7 +337,7 @@ export function installComposer() {
   const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), here, h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
   const box = h('div.composer-box', line, editor.el, files.el, input, tools, listening.el);
   const hint = h('div.composer-hint', { role: 'status' });
-  $('composer').append(h('div.composer-above', card.el, elsewhere.el, control.el, listen.el, asks.el, queue.el), box, hint);
+  $('composer').append(h('div.composer-above', talkSign(), card.el, elsewhere.el, control.el, listen.el, asks.el, queue.el), box, hint);
 
   installHelp((text) => fillComposer(text));
 

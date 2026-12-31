@@ -24,6 +24,7 @@ import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
 import { installVoice, refreshMicrophones } from './voice.js';
 import { installAloud } from './aloud.js';
+import { installTalk } from './talk-view.js';
 import { installNotify } from './notify.js';
 import { catchUp, refreshSessions, refreshSessionsSoon } from './sessions.js';
 import { installTestHooks } from './testhooks.js';
@@ -68,6 +69,7 @@ async function init() {
   installAutonomy();
   installComposer();
   installAloud();
+  installTalk();
   installPanel();
   installForms();
   installSettings();

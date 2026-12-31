@@ -88,6 +88,7 @@ contextBridge.exposeInMainWorld('meccha', {
   liveCommand: call('live:command'),
   liveSet: call('live:set'),
   liveGet: call('live:get'),
+  liveTalk: call('live:talk'),
   liveStopTask: call('live:stopTask'),
   liveShowWindow: call('live:showWindow'),
   liveClose: call('live:close'),

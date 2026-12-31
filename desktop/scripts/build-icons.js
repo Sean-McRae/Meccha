@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const names = `
-activity alert-triangle app-window archive arrow-down arrow-left arrow-right arrow-up at-sign bell blocks book-open bot box
+activity alert-triangle app-window archive arrow-down arrow-left arrow-right arrow-up at-sign audio-lines bell blocks book-open bot box
 brain bug calendar camera check check-check chevron-down chevron-left chevron-right chevron-up chevrons-up-down circle
 circle-alert circle-check circle-dashed circle-dot circle-help circle-stop circle-user circle-x clipboard clipboard-paste clock cloud
 code columns-2 command copy corner-down-left cpu download ellipsis ellipsis-vertical external-link eye eye-off file

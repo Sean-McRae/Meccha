@@ -1,0 +1,171 @@
+/* Voice mode: one calm view over the chat. The fox in the middle, what was
+   said last by both, what it is doing, and what Meccha sees beside it. */
+
+#talk {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  outline: none;
+  animation: fade-in var(--t-base) var(--ease);
+}
+
+#talk.hidden {
+  display: none;
+}
+
+/* What lies under it is neither seen nor reached. */
+#chat-view.talks > :not(#talk) {
+  visibility: hidden;
+}
+
+.talk-main {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: safe center;
+  gap: var(--s10);
+  min-height: 0;
+  padding: var(--s6) var(--s8);
+  overflow-y: auto;
+}
+
+.talk-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s3);
+  width: min(100%, 620px);
+  max-height: 100%;
+  text-align: center;
+}
+
+.talk-fox {
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xl);
+  background: none;
+  color: inherit;
+}
+
+.talk-fox:enabled {
+  cursor: pointer;
+}
+
+.talk-state {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+}
+
+.talk-notice {
+  margin: 0;
+  color: var(--warn);
+  font-size: var(--fs-ui);
+}
+
+.talk-notice:empty,
+.talk-doing:empty,
+.talk-theirs:empty,
+.talk-own:empty {
+  display: none;
+}
+
+/* Two lines each, so that the fox stays where it is while words come. */
+.talk-words {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  width: 100%;
+  min-height: 116px;
+}
+
+.talk-theirs,
+.talk-own {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.talk-theirs {
+  color: var(--text-2);
+  font-size: var(--fs-body);
+}
+
+.talk-theirs.live {
+  color: var(--text);
+  font-size: var(--fs-heading);
+  line-height: 1.4;
+}
+
+.talk-own {
+  font-size: var(--fs-heading);
+  line-height: 1.4;
+}
+
+.talk-doing {
+  max-width: 100%;
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+}
+
+.talk-ask {
+  align-self: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--raised);
+}
+
+.talk-ask.hidden {
+  display: none;
+}
+
+.talk-ask p {
+  margin: 0;
+}
+
+.talk-hint {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.talk-screen {
+  flex: 0 1 460px;
+  min-width: 0;
+}
+
+.talk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4) var(--s5);
+}
+
+.talk-sign .wave {
+  flex: 0 1 90px;
+  height: 20px;
+  color: var(--accent);
+}
+
+@container (max-width: 760px) {
+  .talk-main {
+    flex-direction: column;
+    justify-content: safe center;
+    gap: var(--s4);
+  }
+
+  .talk-screen {
+    flex: none;
+    width: min(100%, 420px);
+  }
+}

@@ -19,9 +19,10 @@ renderer/js/actions.js  everything a person can do, with its shortcut
 renderer/js/ui/       component kit: dom, icon, menu, dialog, toast, tooltip, keys
 renderer/js/chat/     engine (running replies), transcript, tools, markdown, describe
 renderer/js/*.js      one file per part: sidebar, topbar, palette, home, composer, panel,
-                      settings, onboarding, updates, voice, aloud, sessions, theme, brand
+                      settings, onboarding, updates, voice, aloud, talk, sessions, theme, brand
                       chat-list, chat-actions, chat-export, palette-search: helpers of the sidebar and palette
 renderer/js/aloud/     reading aloud: pieces (the page as blocks, and a sentence back to its place), voices (those of the system)
+renderer/js/talk.js   voice mode: what the session tells of it; talk-view.js: its view over the chat, its sign above the message box
 scripts/shots.js      pictures of scenes with a mock engine (scripts/mock-preload.js)
 scripts/fake-live.js  speaks the contract of `meccha live` from a script, for tests and the playtest
 scripts/record-live.js  leads the real program through sessions and keeps what it said, in scripts/fixtures/live
@@ -80,6 +81,10 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
 | `aloud` | `aloud` (js/aloud.js) | reading aloud began, went on to a sentence, paused or ended |
+| `talk` | `talk` (js/talk.js) | voice mode began, went on or ended |
+| `talk-levels` | `{ levels, voice }` | how loud the person and Meccha's own voice are, 0 to 1 |
+| `talk-event` | `{ chatId, id, event }` | a `talk` line of docs/LIVE.md, for js/talk.js |
+| `talk-failed` | `{ message, lost }` | voice mode broke off; `lost`: what was heard and not sent |
 | `sessions` | | the CLI's saved sessions were read, of all folders at once, or could not be (`reading` in sessions.js) |
 | `joined` | `{ chatId, before }` | a chat got messages only the program had; `before` of them stand in front |
 | `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |
@@ -174,6 +179,7 @@ its own with exactly these ids, which other parts call:
 | `folder.open` | sidebar | mod+o |
 | `shortcuts.show` | palette | mod+slash |
 | `composer.focus`, `composer.attach`, `composer.voice`, `mode.pick`, `model.pick` | composer | composer.voice: mod+shift+m |
+| `talk.start`, `talk.mute`, `talk.end` | talk | talk.start: mod+shift+j |
 | `composer.earlier`, `composer.editor` | composer | mod+r, mod+shift+e |
 | `panel.toggle`, `panel.show` (argument: section) | panel | mod+j |
 | `needs.show`, `mission.show`, `changes.show`, `team.show`, `context.show` (argument: tab), `rewind.show`, `help.show` | forms | needs.show: mod+shift+n |
@@ -323,6 +329,7 @@ something that can happen in normal use.
 | `folderTrusted()`, `folderRevoke(dir)` | `{ ok, folders: [{ folder, at }] }`, `{ ok, error? }`: out of `meccha trust` |
 | `auditLog({ lines })` | `{ ok, events: [{ ts, kind, subject, target, detail }], whole, problem }`, newest first; `whole` is null when nobody could check |
 | `checkUp({ cwd, full })` | `meccha doctor` as `{ ok, server, model, chat, tools, connectors, counts, warnings }`; `full` also asks the model something |
+| `liveTalk({ chat, cwd, …, talk, do, hands })` | voice mode in the session of that chat, `talk` in docs/LIVE.md. `talk` is its id, `do` start (starts the session too), stop, mute, unmute, hush, press or release |
 | `liveGet({ chat, cwd, what, agent })` | `{ ok, data }` |
 | `onLiveEvent({ chat, run, events })` | lines of `docs/LIVE.md`, those of one frame together |
 | `onLiveStderr({ chat, run, line })`, `onLiveClosed({ chat, run, why, code, signal, error })` | why: idle, stopped, crash |
