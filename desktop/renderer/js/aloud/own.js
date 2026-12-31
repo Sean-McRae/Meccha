@@ -2,7 +2,6 @@
 // program makes the sound of a sentence, this page plays it. It is fetched
 // once, when the person wants it, and nothing it says leaves the computer.
 import { emit } from '../bus.js';
-import { prefs, setPref } from '../state.js';
 import { confirmDialog } from '../ui/dialog.js';
 import { toast } from '../ui/toast.js';
 
@@ -77,16 +76,17 @@ export const cancelOwn = () => window.meccha.voiceDownloadCancel({ what: 'voice'
 
 /** Asked a single time, when it would have spoken: do they want it? */
 export async function offerOnce() {
-  if (prefs().askedVoice) return;
+  if (own.known && (own.asked || own.downloaded)) return;
   await lookUp();
   if (!own.known || own.downloaded || own.asked || own.loading || own.voice === 'system') return;
-  setPref('askedVoice', true);
+  own.asked = true;
   const yes = await confirmDialog({
     title: 'Download a voice that sounds like a person?',
     body: ['Meccha then speaks English with it, on this computer and without the internet. Until then, and in every other language, this computer’s own voice speaks.', `${offerFacts()}.`],
     confirm: `Download ${megabytes(own.offer.bytes - (own.offer.done || 0))}`,
     cancel: 'Not now',
   });
+  setOwn({ voice: own.voice }); // the program knows by it that they were asked, also in the terminal
   if (!yes) return;
   toast('The voice is being downloaded. You can go on meanwhile.');
   downloadOwn().then((ok) => {

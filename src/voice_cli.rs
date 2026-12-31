@@ -258,7 +258,11 @@ fn failed(error: &VoiceError, json_mode: bool) -> i32 {
 
 fn set_voice(name: &str, json_mode: bool) -> i32 {
     match natural::speaker(name).map(|v| v.name).or(name.trim().eq_ignore_ascii_case(SYSTEM).then_some(SYSTEM)) {
-        Some(name) => set("Voice", "speaks_as", json!(name), json_mode),
+        Some(name) => {
+            // Who chose a voice need not be asked any more whether they want one.
+            let _ = crate::dictate::save("asked_voice", json!(true));
+            set("Voice", "speaks_as", json!(name), json_mode)
+        }
         None => {
             let names = natural::VOICES.iter().map(|v| v.name).collect::<Vec<_>>().join(", ");
             failed(&VoiceError::new(ErrorKind::Settings, format!("There is no voice {}", name.trim()), format!("Choose {SYSTEM} or one of: {names}")), json_mode)
