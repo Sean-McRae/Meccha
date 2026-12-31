@@ -4571,6 +4571,7 @@ impl Agent {
             let effort = if only_thought.0 > 0 { Some(crate::models::Effort::Low) } else { self.runtime.provider.models.resolve(&self.model).profile.effort.step(after_a_result) };
             let options = crate::models::CallOptions { effort, no_thought: only_thought.0 > usize::from(only_thought.1), goes_on: true, ..crate::models::CallOptions::lane(lane) };
             let early = early.take().filter(|e| e.messages == request.messages.len() && e.model == request.model);
+            crate::tools::computer::has_read(&self.session_id, &request.messages);
             let ask = async {
                 match early {
                     Some(early) => early.listen(&on_delta, &on_retry).await,

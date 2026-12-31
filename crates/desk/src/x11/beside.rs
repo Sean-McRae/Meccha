@@ -606,6 +606,19 @@ impl X11 {
         Ok(())
     }
 
+    /// The second keyboard goes nowhere. A window it is in is told of no other
+    /// that comes: neither the window manager nor the program would know that
+    /// the person's is there, and some programs drop its keys then.
+    pub(super) fn leave(&mut self) -> Result<()> {
+        if let Some(s) = self.second.as_mut().filter(|s| s.focus != 0) {
+            s.focus = 0;
+            s.c.words(s.xinput, 49, &[0, 0, s.keyboard as u32])?;
+            // Where that window has closed, the server did it already.
+            let _ = s.c.sync();
+        }
+        Ok(())
+    }
+
     fn as_second(&mut self, step: &Step) -> Result<()> {
         self.swap();
         let done = self.input(std::slice::from_ref(step));

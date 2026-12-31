@@ -19,6 +19,10 @@ All notable changes to Meccha, newest first.
 - **What helpers propose to remember is no longer merged into project memory by itself.** The agent sees each proposal with its evidence and keeps the ones it names, or you do with `/memory accept`. The others wait.
 - **A command after `!` can ask you in the app** for a line or a password, and shows what it prints while it runs. A password stays between you and the program.
 
+### Computer
+- **Places in one reply are all of the picture seen before it.** Several calls in one reply no longer read their numbers in each other's new pictures; `"picture": 5` names another one.
+- **Enter in a field no longer presses the button used last** in classic Windows programs.
+
 ### Permissions
 - **Allowing a tool no longer allows what it sends, deletes or shares.** Up to 0.23.0 a rule for the whole tool (`Browser`, `Computer`, in your settings or after `--allowed-tools`) or for a site or program also covered pressing "Send", "Delete all" or "Invite" there. Now such a rule is for working there. **What you will notice:** runs without you leave these steps undone and name the rule that is missing. Allow on purpose what you want: `Browser(send:example.com)`, `Computer(send:Mail)` or `send:*` for sending, `Computer(delete:Mail)` for deleting for good and `Browser(share:example.com)` for giving access, each for one named place. These count only from your own settings or the command line, never from a folder's. Paying is asked each time.
 

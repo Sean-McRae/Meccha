@@ -328,6 +328,7 @@ impl Hands {
 
     /// What a call presses, as far as that is known before it begins.
     pub fn presses(&mut self, session: &str, input: &Value) -> Vec<Press> {
+        self.catch_up(session);
         let steps = if action(input) == "batch" { steps_of(input) } else { vec![input.clone()] };
         let (mut out, mut known) = (Vec::new(), None);
         // In a program that the call itself opens nothing is known yet.
