@@ -3484,7 +3484,9 @@ impl Hands {
         }
         let pic = self.give(&session, pic, area, window.as_ref());
         if let (Some(clean), Some(shot)) = (clean, self.session(&session).shots.back_mut()) {
-            shot.picture = legible(clean).within(SIDE);
+            let clean = legible(clean);
+            shot.whole = (clean.w.max(clean.h) > SIDE).then(|| clean.clone());
+            shot.picture = clean.within(SIDE);
         }
         let n = self.session(&session).count;
         let shown = if (pic.w as i32, pic.h as i32) == size { String::new() } else { format!(", shown at {}x{}", pic.w, pic.h) };
