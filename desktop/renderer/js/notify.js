@@ -37,7 +37,7 @@ export function noticeForAsk(chat, ask) {
   const title = chat.title || 'Meccha';
   if (ask.kind === 'question') return { title, body: plain((ask.questions[0] || {}).question) || 'Has a question for you' };
   if (ask.kind === 'plan') return { title, body: 'Has a plan for you to read' };
-  return { title, body: `Needs your yes: ${plain(ask.said || describeTool(ask.tool, ask.input) || ask.title || ask.tool, 120)}` };
+  return { title, body: `Needs your yes: ${plain(describeTool(ask.tool, ask.input) || ask.said || ask.title || ask.tool, 120)}` };
 }
 
 let installed = false;
@@ -55,22 +55,22 @@ export function installNotify() {
       if (notice) window.meccha.notify({ ...notice, chatId }).catch(() => {});
     }, 0);
   });
-  const told = new Set(); // questions, by process and id
-  on('ask', (chatId) => {
-    const chat = state.chats[chatId];
+  // Questions the person was told of, by process and id. One that came while
+  // the window was in front is told when the person goes away without an answer.
+  const told = new Set();
+  const tell = async (chat) => {
     if (!chat || !state.prefs.notifications) return;
     for (const ask of chat.asks) {
       const key = `${ask.run} ${ask.id}`;
       if (told.has(key) || ask.answering) continue;
       told.add(key);
-      window.meccha.notify({ ...noticeForAsk(chat, ask), chatId }).catch(() => {});
+      const res = await window.meccha.notify({ ...noticeForAsk(chat, ask), chatId: chat.id }).catch(() => null);
+      if (!res || !res.shown) told.delete(key);
     }
-  });
-  // It came while the window was in front, and the person went away without answering.
+  };
+  on('ask', (chatId) => tell(state.chats[chatId]));
   window.meccha.onWindowState(({ focused }) => {
-    if (focused !== false || !state.prefs.notifications) return;
-    const waiting = Object.values(state.chats).filter((c) => c.asks.some((a) => !a.answering));
-    for (const chat of waiting) window.meccha.notify({ ...noticeForAsk(chat, chat.asks.find((a) => !a.answering)), chatId: chat.id }).catch(() => {});
+    if (focused === false) for (const chat of Object.values(state.chats)) tell(chat);
   });
   window.meccha.onNotifyClick(({ chatId }) => openChat(chatId));
   Promise.resolve(window.meccha.storeAside?.()).then((path) => {
