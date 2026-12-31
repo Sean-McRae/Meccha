@@ -790,33 +790,33 @@ dialog:is(.settings, .first-run) > .menu {
   margin-left: var(--s1);
 }
 
-.steps {
+.check-steps {
   display: grid;
   gap: 6px;
   padding: 0;
   list-style: none;
 }
 
-.step {
+.check-step {
   display: flex;
   gap: var(--s2);
   color: var(--text-2);
 }
 
-.step-mark {
+.check-step-mark {
   padding-top: 1px;
   color: var(--text-3);
 }
 
-.step.ok .step-mark {
+.check-step.ok .check-step-mark {
   color: var(--ok);
 }
 
-.step.bad .step-mark {
+.check-step.bad .check-step-mark {
   color: var(--danger);
 }
 
-.step-detail {
+.check-step-detail {
   margin-left: 6px;
   color: var(--text-3);
 }
@@ -828,7 +828,7 @@ dialog:is(.settings, .first-run) > .menu {
 }
 
 /* Scrolled to, a result brings the button under it along. */
-.step,
+.check-step,
 .form-report > * {
   scroll-margin-bottom: 72px;
 }

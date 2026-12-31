@@ -9,12 +9,6 @@ const row = (title) => `[...document.querySelectorAll('.chat-row')].find((r) => 
 const tag = (js, title, name) => js(`${row(title)}.id = ${JSON.stringify(name)}`);
 const act = (js, id, arg) => js(`void window.__meccha.runAction(${JSON.stringify(id)}${arg ? `, ${JSON.stringify(arg)}` : ''})`);
 
-/** Focus rings need a page that thinks it has the keyboard. */
-const focused = async (win) => {
-  win.webContents.debugger.attach('1.3');
-  await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
-};
-
 const TOPICS = ['Bookings land on the wrong day', 'Why is the nightly import so slow?', 'Add a filter for cancelled trips', 'Translate the emails into Portuguese', 'Find the leak in the image worker', 'Upgrade to the new payment API', 'Write tests for the refund rules', 'Tidy the logging', 'Explain how seats are held', 'Make the map load faster', 'A report of last month by country', 'Rename customer to traveller everywhere', 'Rate limits for the public API', 'Why did the deploy fail on Friday?', 'Undo for deleted bookings'];
 const LOREM = ['The importer reads each file twice, once to count the rows and once to write them.', 'Cancelled trips keep their seats until the nightly job runs, so the count is off by a few until then.', 'I moved the check into one place and the three routes now share it.', 'The slow part is the lookup of the currency for every row. With a small cache it takes 40 seconds instead of nine minutes.'];
 
@@ -145,7 +139,6 @@ module.exports = [
   { name: 'side-no-model', state: base(), sessions, answers: { providerGet: { ok: true, configured: false } }, async run({ shot, wait }) { await wait(900); await shot(); } },
   { name: 'side-keys', state: withChat(fixedDates), sessions, async run({ js, shot, wait, key, win }) {
     await wait(900);
-    await focused(win);
     await js(`document.querySelector('.side-list [tabindex="0"]').focus()`);
     await key('Down');
     await key('Down');
@@ -201,7 +194,6 @@ module.exports = [
   // Not for the pictures: does it do what it should? A failure is a problem.
   { name: 'side-acts', state: withChat(fixedDates), sessions, speed: 0.2, async run({ js, wait, waitFor, key, type, click, win }) {
     await wait(900);
-    await focused(win);
     const is = async (what, code) => {
       const got = await js(`(() => { const m = window.__meccha; const s = m.state; return ${code}; })()`);
       if (got !== true) await js(`console.error(${JSON.stringify(`expected: ${what}; got `)} + ${JSON.stringify(JSON.stringify(got))})`);

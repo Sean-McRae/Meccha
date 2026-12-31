@@ -136,8 +136,42 @@ export function unqueue(chatId, queueId) {
 
 function appendLive(msg, type, text) {
   const last = msg.blocks[msg.blocks.length - 1];
-  if (last && last.type === type && last.live) last.text += text;
-  else msg.blocks.push({ type, text, live: true });
+  if (last && last.type === type && last.live) {
+    last.text += text;
+    return;
+  }
+  endThought(last);
+  msg.blocks.push({ type, text, live: true, ...(type === 'thinking' ? { startedAt: Date.now() } : {}) });
+}
+
+function endThought(block) {
+  if (block && block.type === 'thinking' && block.startedAt && !block.endedAt) block.endedAt = Date.now();
+}
+
+/** Take away what was written live; the whole message follows, or the server starts over. */
+function takeLive(msg) {
+  const live = [];
+  while (msg.blocks.length && msg.blocks[msg.blocks.length - 1].live) live.unshift(msg.blocks.pop());
+  endThought(live[live.length - 1]);
+  return live;
+}
+
+/**
+ * Ids of helpers that a text of the CLI says have ended: their report, or the
+ * result of a helper that was waited for. One that was only started goes on.
+ */
+export function endedAgents(text) {
+  const ended = [...text.matchAll(/<agent-report id="([^"]+)"[^>]*\bstatus="/g)].map((m) => m[1]);
+  const last = /\[agent_id: ([^\]\s]+)\]\s*$/.exec(text);
+  if (last && !/^(Started|Queued) background agent/.test(text)) ended.push(last[1]);
+  return ended;
+}
+
+/** A helper's own helpers carry its id in front, and end with it. */
+function dropAgents(ctx, ids) {
+  if (!ids.length || !ctx.msg.agents) return;
+  for (const id of Object.keys(ctx.subagents)) if (ids.some((e) => id === e || id.startsWith(`${e}-sub-`))) delete ctx.subagents[id];
+  ctx.msg.agents = { ...ctx.subagents };
 }
 
 export const resultText = (content) =>
@@ -183,21 +217,27 @@ function handle(ctx, chat, event) {
     else if (delta && delta.type === 'thinking_delta' && delta.thinking) appendLive(msg, 'thinking', delta.thinking);
     if (msg.status) msg.status = '';
   } else if (event.type === 'assistant') {
-    while (msg.blocks.length && msg.blocks[msg.blocks.length - 1].live) msg.blocks.pop();
+    const thoughts = takeLive(msg).filter((b) => b.type === 'thinking');
     for (const block of (event.message && event.message.content) || []) {
       if (!block) continue;
       if (block.type === 'text' && block.text) msg.blocks.push({ type: 'text', text: block.text });
-      else if (block.type === 'thinking' && block.thinking) msg.blocks.push({ type: 'thinking', text: block.thinking });
+      else if (block.type === 'thinking' && block.thinking) {
+        const { startedAt, endedAt } = thoughts.shift() || {};
+        msg.blocks.push({ type: 'thinking', text: block.thinking, ...(startedAt ? { startedAt, endedAt } : {}) });
+      }
       else if (block.type === 'tool_use') msg.blocks.push(toolBlock(block, 'running'));
     }
   } else if (event.type === 'user') {
     for (const block of (event.message && event.message.content) || []) {
+      if (block && block.type === 'text' && typeof block.text === 'string') dropAgents(ctx, endedAgents(block.text));
       if (!block || block.type !== 'tool_result') continue;
       const tool = msg.blocks.find((b) => b.type === 'tool' && b.id === block.tool_use_id);
       if (!tool) continue;
       tool.status = block.is_error ? 'error' : 'ok';
       tool.result = resultText(block.content);
       tool.endedAt = Date.now();
+      if (/^(Agent|Task|AgentWait)$/.test(tool.name)) dropAgents(ctx, endedAgents(tool.result));
+      else if (tool.name === 'TaskStop' && tool.status === 'ok' && tool.input) dropAgents(ctx, [tool.input.task_id]);
     }
   } else if (event.type === 'result') {
     msg.status = '';
@@ -234,6 +274,7 @@ function handleSystem(ctx, chat, msg, event) {
       msg.model = event.model;
     }
   } else if (event.subtype === 'api_retry') {
+    if (event.discarded_partial) takeLive(msg);
     const why = explainFailure(`${event.error_status ? `HTTP ${event.error_status}: ` : ''}${event.error || ''}`);
     msg.status = `${why.title === 'The reply ended early' ? 'The model server is not answering' : why.title}. Trying again (${event.attempt || 1}${event.max_retries ? ` of ${event.max_retries}` : ''})`;
   } else if (event.subtype === 'status') {
@@ -258,7 +299,9 @@ function finish(id, { code = 0, signal = null, failed = false } = {}) {
   msg.status = '';
   msg.endedAt = Date.now();
   msg.stopped = ctx.stopping;
+  delete msg.agents; // helpers end with the reply
   for (const block of msg.blocks) {
+    endThought(block);
     block.live = false;
     if (block.type === 'tool' && block.status === 'running') block.status = 'stopped';
   }

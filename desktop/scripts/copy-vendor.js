@@ -40,4 +40,12 @@ for (const pkg of ['@fontsource-variable/geist', '@fontsource-variable/jetbrains
 }
 fs.writeFileSync(path.join(out, 'fonts.css'), css);
 
+// Their licences travel with them, in the package too.
+const parts = ['@xterm/xterm', '@highlightjs/cdn-assets', '@fontsource-variable/geist', '@fontsource-variable/jetbrains-mono', 'lucide-static'];
+const licences = parts.map((pkg) => {
+  const { version } = JSON.parse(fs.readFileSync(path.join(modules, pkg, 'package.json'), 'utf8'));
+  return `${pkg} ${version}\n${'='.repeat(60)}\n\n${fs.readFileSync(path.join(modules, pkg, 'LICENSE'), 'utf8').trim()}\n`;
+});
+fs.writeFileSync(path.join(out, 'LICENSES.txt'), licences.join('\n\n'));
+
 console.log(`renderer/vendor: ${copies.length} scripts and styles, ${fs.readdirSync(path.join(out, 'fonts')).length} font files`);

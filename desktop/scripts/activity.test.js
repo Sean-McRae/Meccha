@@ -1,0 +1,228 @@
+'use strict';
+
+// What the activity panel reads out of a chat's messages.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const load = () => import('../renderer/js/activity.js');
+const CWD = 'C:\\code\\atlas';
+let n = 0;
+const tool = (name, input, result = '', extra = {}) => ({ type: 'tool', id: `t${(n += 1)}`, name, input, result, status: 'ok', startedAt: 1000, endedAt: 3000, ...extra });
+const reply = (blocks, extra = {}) => ({ role: 'assistant', blocks, done: true, ...extra });
+const read = async (blocks, extra) => (await load()).activityOf([{ role: 'user', text: 'go' }, reply(blocks, extra)], { cwd: CWD });
+
+test('a chat of words alone has no activity', async () => {
+  const { activityOf } = await load();
+  assert.equal(activityOf([]).empty, true);
+  assert.equal(activityOf(undefined).empty, true);
+  assert.equal((await read([{ type: 'text', text: 'Hello' }, tool('Read', { file_path: 'a' }, 'x')])).empty, true);
+});
+
+test('odd blocks do no harm', async () => {
+  const a = await read([tool('Edit', null), tool('Write', {}), tool('TodoWrite', { todos: 'x' }), tool('TodoWrite', { todos: [null] }), tool('Bash', { command: 5 }), tool('WebFetch', { url: 'about:blank' }), tool('ApplyPatch', {}), tool('Agent', {}), tool(undefined, {})]);
+  assert.deepEqual([a.files.length, a.commands.length, a.sources.length, a.plan], [0, 0, 0, null]);
+});
+
+// ── Plan ─────────────────────────────────────────────────────────────────
+
+test('the plan is the latest list, and a refused one does not count', async () => {
+  const todo = (...s) => ({ todos: s.map((status, i) => ({ content: `step ${i}`, status, activeForm: `doing ${i}` })) });
+  const { plan } = await read([tool('TodoWrite', todo('in_progress', 'pending')), tool('TodoWrite', todo('completed', 'in_progress', 'pending')), tool('TodoWrite', todo('pending'), 'bad', { status: 'error' })]);
+  assert.deepEqual([plan.done, plan.total], [1, 3]);
+  assert.deepEqual(plan.steps[1], { text: 'step 1', active: 'doing 1', status: 'in_progress' });
+});
+
+test('tasks are made, renamed, finished and dropped', async () => {
+  const { plan } = await read([
+    tool('TaskCreate', { subject: 'Read the data' }, 'Created task T1: Read the data\n{}'),
+    tool('TaskCreate', { subject: 'Draw it', activeForm: 'Drawing it' }, 'Created task T2: Draw it\n{}'),
+    tool('TaskUpdate', { taskId: 'T1', status: 'completed' }),
+    tool('TaskUpdate', { taskId: 'T2', subject: 'Draw the map', status: 'in_progress' }),
+    tool('TaskUpdate', { taskId: 'T7', status: 'pending' }, 'Updated task T7.\n{\n  "id": "T7",\n  "subject": "Say \\"hi\\"" }'),
+    tool('TaskStop', { task_id: 'T7' }),
+  ]);
+  assert.deepEqual(plan.steps.map((s) => [s.text, s.status]), [['Read the data', 'completed'], ['Draw the map', 'in_progress'], ['Say "hi"', 'stopped']]);
+});
+
+test('of todos and tasks the one touched last is the plan', async () => {
+  const todos = tool('TodoWrite', { todos: [{ content: 'todo', status: 'pending' }] });
+  const task = tool('TaskCreate', { subject: 'task' }, 'Created task T1: task');
+  assert.equal((await read([todos, task])).plan.steps[0].text, 'task');
+  assert.equal((await read([task, todos])).plan.steps[0].text, 'todo');
+});
+
+// ── Diffs ────────────────────────────────────────────────────────────────
+
+test('lineOps finds the change between two texts', async () => {
+  const { lineOps } = await load();
+  const show = (a, b) => lineOps(a, b).map((o) => ({ same: ' ', add: '+', del: '-' })[o.kind] + o.text);
+  assert.deepEqual(show('a\nb\nc', 'a\nx\nc'), [' a', '-b', '+x', ' c']);
+  assert.deepEqual(show('', 'a\nb\n'), ['+a', '+b']);
+  assert.deepEqual(show('a\r\nb', 'a\nb'), [' a', ' b']);
+  assert.deepEqual(show('a\nb\nc\nd', 'b\nc\ne\nd'), ['-a', ' b', ' c', '+e', ' d']);
+  const long = Array.from({ length: 5000 }, (_, i) => `line ${i}`);
+  const ops = lineOps(long.join('\n'), long.map((l, i) => (i % 2 ? l : `${l}!`)).join('\n'));
+  assert.equal(ops.filter((o) => o.kind === 'add').length >= 2500, true);
+});
+
+test('hunks of an answer are read by their counts, notes after them are not', async () => {
+  const { readHunks } = await load();
+  const { hunks, cut } = readHunks('Updated a.\n--- before\n+++ after\n@@ -4,3 +4,4 @@\n a\n-b\n+x\n+y\n c\nMemory note: - not a line');
+  assert.equal(cut, false);
+  assert.deepEqual(hunks, [{ old: 'a\nb\nc', new: 'a\nx\ny\nc', line: 4 }]);
+  assert.equal(readHunks('@@ -1,9 +1,9 @@\n a\n\n[... 9000 chars total; 3000 chars omitted ...]\n\n b').cut, true);
+  assert.deepEqual(readHunks('nothing'), { hunks: [], cut: false });
+});
+
+// ── Files ────────────────────────────────────────────────────────────────
+
+test('one file under several names is one file', async () => {
+  const { pathInfo } = await load();
+  const key = pathInfo('src/dates.ts', CWD).key;
+  for (const p of ['C:\\code\\atlas\\src\\dates.ts', 'c:/code/atlas/src/dates.ts', './src/dates.ts', 'src\\api\\..\\dates.ts', 'SRC/Dates.ts']) assert.equal(pathInfo(p, CWD).key, key, p);
+  assert.deepEqual(pathInfo('src/a.ts', '/home/robin/x'), { key: '/home/robin/x/src/a.ts', path: '/home/robin/x/src/a.ts', name: 'a.ts', dir: 'src' });
+  assert.notEqual(pathInfo('/a/B', '/a').key, pathInfo('/a/b', '/a').key);
+  assert.equal(pathInfo('D:\\other\\a.ts', CWD).dir, 'D:/other');
+  assert.equal(pathInfo('src/a.ts', CWD).path, 'C:\\code\\atlas\\src\\a.ts');
+});
+
+test('edits are counted, the latest file comes first', async () => {
+  const { files } = await read([
+    tool('Edit', { file_path: 'a.ts', old_string: 'one\ntwo', new_string: 'one\n2\n3' }),
+    tool('MultiEdit', { file_path: 'b.ts', edits: [{ old_string: 'x', new_string: 'y' }, { old_string: 'p', new_string: '' }] }),
+    tool('Edit', { file_path: `${CWD}\\a.ts`, old_string: 'k', new_string: 'k\nl' }),
+  ]);
+  assert.deepEqual(files.map((f) => [f.name, f.kind, f.add, f.del, f.changes.length]), [['a.ts', 'changed', 3, 1, 2], ['b.ts', 'changed', 1, 2, 1]]);
+});
+
+test('the answer of an edit knows more than its input', async () => {
+  const input = { file_path: 'a.ts', old_string: 'x', new_string: 'y', replace_all: true };
+  const answer = 'Replaced all 2 occurrences in a.ts.\n--- before\n+++ after\n@@ -1,1 +1,1 @@\n-x\n+y\n@@ -9,1 +9,1 @@\n-x\n+y';
+  const [file] = (await read([tool('Edit', input, answer)])).files;
+  assert.deepEqual([file.add, file.del, file.changes[0].parts[1].line], [2, 2, 9]);
+  const [cut] = (await read([tool('Edit', input, `${answer}\n@@ -20,8 +20,8 @@\n a\n[... 9 chars total ...]`)])).files;
+  assert.deepEqual([cut.add, cut.changes[0].partial], [1, false], 'a cut answer is worth less than the input');
+});
+
+test('what failed, was refused or was stopped changed nothing', async () => {
+  const input = { file_path: 'a.ts', old_string: 'x', new_string: 'y' };
+  for (const status of ['error', 'denied', 'stopped']) assert.equal((await read([tool('Edit', input, '', { status })])).files.length, 0, status);
+});
+
+test('a new file edited afterwards is one new file with its latest text', async () => {
+  const { files } = await read([
+    tool('Write', { file_path: 'n.ts', content: 'a\nb\n' }, 'Created n.ts (4 bytes).'),
+    tool('Edit', { file_path: 'n.ts', old_string: 'b', new_string: 'b$&\nc' }),
+  ]);
+  assert.equal(files[0].kind, 'created');
+  assert.deepEqual([files[0].add, files[0].del, files[0].changes.length], [3, 0, 1]);
+  assert.equal(files[0].changes[0].parts[0].new, 'a\nb$&\nc\n');
+});
+
+test('writing over a file shows what the answer kept', async () => {
+  const [file] = (await read([tool('Write', { file_path: 'a.md', content: 'new' }, 'Overwrote a.md (3 bytes).\n--- before\n+++ after\n@@ -1,2 +1,1 @@\n-old\n-older\n+new')])).files;
+  assert.deepEqual([file.kind, file.add, file.del], ['changed', 1, 2]);
+});
+
+test('a patch may touch, move and delete several files', async () => {
+  const patch = '*** Begin Patch\n*** Update File: a.py\n*** Move to: b.py\n@@ def f():\n x\n-y\n+z\n*** Add File: n.txt\n+one\n+two\n*** Delete File: old.txt\n*** End Patch';
+  const { files } = await read([tool('Write', { file_path: 'old.txt', content: 'x' }, 'Created'), tool('ApplyPatch', { patch })]);
+  const by = Object.fromEntries(files.map((f) => [f.name, [f.kind, f.add, f.del]]));
+  assert.deepEqual(by, { 'b.py': ['changed', 1, 1], 'n.txt': ['created', 2, 0], 'old.txt': ['deleted', 0, 0] });
+});
+
+test('a file being written shows at once', async () => {
+  const { files } = await read([tool('Write', { file_path: 'a.ts', content: 'x' }, '', { status: 'running', endedAt: 0 })], { done: false });
+  assert.deepEqual([files.length, files[0].running, files[0].changes.length], [1, true, 0]);
+});
+
+test('notebooks, whole symbols and pictures are files too', async () => {
+  const { files } = await read([tool('NotebookEdit', { notebook_path: 'n.ipynb', new_source: 'a\nb' }), tool('SymbolEdit', { file_path: 's.rs', symbol: 'f', action: 'replace', text: 'fn f() {}' }), tool('Paint', { to: 'fox.png' })]);
+  assert.deepEqual(files.map((f) => [f.name, f.add]), [['fox.png', 0], ['s.rs', 1], ['n.ipynb', 2]]);
+  assert.equal(files[0].image, true);
+});
+
+// ── Commands ─────────────────────────────────────────────────────────────
+
+test('commands: latest first, exit code taken out of the output', async () => {
+  const { commands } = await read([
+    tool('Bash', { command: 'npm test', description: 'Run the tests' }, '\x1b[31mFAIL\x1b[0m\n\nExit code: 1', { status: 'error' }),
+    tool('Script', { code: '\n// look\nread()' }, 'ok'),
+    tool('Repl', { action: 'list' }, ''),
+    tool('Bash', { command: 'sleep 1' }, '', { status: 'running', endedAt: 0 }),
+  ]);
+  assert.deepEqual(commands.map((c) => c.title), ['sleep 1', '// look', 'Run the tests']);
+  assert.deepEqual([commands[2].output, commands[2].exit, commands[2].ms], ['FAIL', 1, 2000]);
+  assert.equal(commands[0].ms, null);
+});
+
+test('a command in the background goes on until its end is seen', async () => {
+  const start = tool('Bash', { command: 'npm run dev', run_in_background: true }, 'Started in the background: bg_1');
+  const look = (state, text) => tool('BashOutput', { task_id: 'bg_1' }, `Task bg_1 [${state} · 0m 05s elapsed · 9 B output]\nCommand: x\nOutput file: y\n\nNew output:\n${text}`);
+  assert.equal((await read([start])).commands[0].status, 'background');
+  const [ended] = (await read([start, look('running', 'ready'), look('exited 2', 'boom')])).commands;
+  assert.deepEqual([ended.status, ended.exit], ['error', 2]);
+  assert.match(ended.output, /ready\nboom$/);
+  assert.equal((await read([start, tool('TaskStop', { task_id: 'bg_1' })])).commands[0].status, 'stopped');
+});
+
+// ── Agents ───────────────────────────────────────────────────────────────
+
+test('helpers: report without its trailer, background ones by their report', async () => {
+  const id = 's1-sub-1-abc123';
+  const start = tool('Agent', { description: 'Check the importer', subagent_type: 'Explore', prompt: 'Look', run_in_background: true }, `Started background agent ${id} (Check). It works on its own.\n\n[agent_id: ${id}]`);
+  const plain = tool('Agent', { description: 'Count', subagent_type: 'general-purpose', prompt: 'Count' }, 'There are 4.\n\n[agent_id: s1-sub-2-x]');
+  const live = await read([start, plain], { done: false });
+  assert.deepEqual(live.agents.map((a) => [a.title, a.status, a.report]), [['Check the importer', 'running', ''], ['Count', 'ok', 'There are 4.']]);
+  assert.equal((await read([start], { done: false, agents: { [id]: 'queued' } })).agents[0].status, 'queued');
+  const [done] = (await read([start, tool('AgentWait', {}, `<agent-report id="${id}" description="Check" status="done">\nAll well.\n</agent-report>`)], { done: false })).agents;
+  assert.deepEqual([done.status, done.report], ['ok', 'All well.']);
+  assert.equal((await read([start], { stopped: true })).agents[0].status, 'stopped');
+});
+
+// ── Sources ──────────────────────────────────────────────────────────────
+
+test('sources: pages once, with a title, and searches with their results', async () => {
+  const { sources } = await read([
+    tool('WebSearch', { query: 'plain dates' }, 'Search results for: plain dates\n\n1. Dates in JS\n   https://www.example.com/dates\n   Snippet\n   via x\n\n2. Zones\n   https://zones.example.org/a\n'),
+    tool('WebFetch', { url: 'https://docs.example.com/x#top' }, 'URL: https://docs.example.com/x\nContent-Type: text/html\nTitle: The X page\n\nText'),
+    tool('WebFetch', { url: 'https://docs.example.com/x' }, 'URL: https://docs.example.com/x\n'),
+    tool('Browser', { action: 'batch', steps: [{ action: 'navigate', url: 'https://www.example.com/dates' }, { action: 'click', index: 1 }] }),
+    tool('Browser', { action: 'navigate', params: { url: 'https://shop.example' } }),
+  ]);
+  assert.deepEqual(sources.map((s) => s.title || s.query || s.host), ['shop.example', 'Dates in JS', 'The X page', 'plain dates']);
+  assert.equal(sources[3].results.length, 2);
+});
+
+// ── The rest ─────────────────────────────────────────────────────────────
+
+test('a call made through ToolSearch counts as the tool it calls', async () => {
+  assert.equal((await read([tool('ToolSearch', { tool: 'Write', input: { file_path: 'a.ts', content: 'x' } }, 'Created')])).files.length, 1);
+});
+
+test('the signature changes with what happens and not with words', async () => {
+  const { activitySignature } = await load();
+  const block = tool('Bash', { command: 'x' }, '', { status: 'running' });
+  const msg = reply([{ type: 'text', text: 'a' }, block], { done: false });
+  const before = activitySignature([msg]);
+  msg.blocks[0].text += ' more';
+  assert.equal(activitySignature([msg]), before);
+  block.status = 'ok';
+  assert.notEqual(activitySignature([msg]), before);
+});
+
+test('words for time and numbers', async () => {
+  const { duration, summaryOf } = await load();
+  assert.deepEqual([0, 420, 1000, 48200, 60000, 125000, 3600000, 3900000].map(duration), ['0.1 s', '0.4 s', '1 s', '48 s', '1 min', '2 min 5 s', '1 h', '1 h 5 min']);
+  assert.equal(summaryOf({ files: [1], commands: [1, 2], agents: [], sources: [] }), '1 file · 2 commands');
+});
+
+test('a long chat is read quickly', async () => {
+  const { activityOf } = await load();
+  const messages = Array.from({ length: 200 }, (_, m) => reply([0, 1, 2, 3, 4].flatMap((i) => [tool('Edit', { file_path: `f${(m * 5 + i) % 300}.ts`, old_string: 'a\nb', new_string: 'a\nc' }), tool('Bash', { command: `echo ${i}` }, 'x')])));
+  activityOf(messages, { cwd: CWD });
+  const began = performance.now();
+  activityOf(messages, { cwd: CWD });
+  assert.ok(performance.now() - began < 60);
+});

@@ -172,6 +172,52 @@ test('the CLI speaks to a terminal: those lines do not reach the reply', async (
   listeners.done({ id: sent[0].id, code: 0 });
 });
 
+test('thinking knows how long it took, also after the whole message came', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  const { id } = sent[0];
+  const think = (thinking) => ({ type: 'stream_event', event: { delta: { type: 'thinking_delta', thinking } } });
+  event(id, think('Hm'));
+  const msg = chat.messages[1];
+  assert.ok(msg.blocks[0].startedAt && !msg.blocks[0].endedAt);
+  await new Promise((r) => setTimeout(r, 30));
+  event(id, think(' so'), delta('Yes'));
+  const took = msg.blocks[0].endedAt - msg.blocks[0].startedAt;
+  assert.ok(took >= 25, `${took} ms`);
+  event(id, { type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'Hm so' }, { type: 'text', text: 'Yes' }] } });
+  assert.deepStrictEqual(msg.blocks.map((b) => [b.type, !!b.live]), [['thinking', false], ['text', false]]);
+  assert.strictEqual(msg.blocks[0].endedAt - msg.blocks[0].startedAt, took);
+  // The connection broke in the middle: the answer starts over.
+  event(id, think('Again'), delta('Half'), { type: 'system', subtype: 'api_retry', attempt: 1, error: 'x', discarded_partial: true }, think('Anew'));
+  assert.strictEqual(msg.blocks.length, 3);
+  assert.strictEqual(msg.blocks[2].text, 'Anew');
+  listeners.done({ id, code: 0 });
+  assert.ok(msg.blocks[2].endedAt);
+});
+
+test('only helpers that still work are counted', async () => {
+  const { store, engine } = await parts;
+  const chat = store.createChat();
+  await engine.send('hi', { chatId: chat.id });
+  const { id } = sent[0];
+  const msg = chat.messages[1];
+  const state = (agent_id, name) => ({ type: 'system', subtype: 'subagent_state', agent_id, state: name, position: 1 });
+  const call = (toolId, name, input = {}) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id: toolId, name, input }] } });
+  const answer = (toolId, content) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: toolId, content }] } });
+  event(id, call('a', 'Agent'), state('s-sub-1', 'running'), state('s-sub-1-sub-7', 'running'), state('s-sub-2', 'queued'), state('s-sub-3', 'running'), state('s-sub-10', 'running'));
+  assert.strictEqual(Object.keys(msg.agents).length, 5);
+  event(id, answer('a', 'The report.\n\n[agent_id: s-sub-1]'));
+  assert.deepStrictEqual(Object.keys(msg.agents), ['s-sub-2', 's-sub-3', 's-sub-10'], 'with its own helpers, and none that only looks alike');
+  event(id, call('b', 'Agent'), answer('b', 'Started background agent s-sub-2 (x). Its report will arrive as an <agent-report id="s-sub-2"> message.\n\n[agent_id: s-sub-2]'));
+  assert.ok('s-sub-2' in msg.agents);
+  event(id, call('c', 'AgentWait'), answer('c', '<agent-report id="s-sub-2" type="x" status="done">\nok\n</agent-report>'));
+  event(id, call('d', 'TaskStop', { task_id: 's-sub-3' }), answer('d', 'Stopped'));
+  assert.deepStrictEqual(Object.keys(msg.agents), ['s-sub-10']);
+  listeners.done({ id, code: 0 });
+  assert.ok(!msg.agents);
+});
+
 // What 0.22.5 wrote.
 const OLD = {
   workspaces: [{ path: '/work/atlas', name: 'atlas' }, null, { path: '/work/harbor' }],
