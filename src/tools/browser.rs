@@ -1537,6 +1537,9 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let keep = crate::kept::asked(&mut given);
     let input = &given;
     crate::kept::begin(ctx);
+    if !parse_call(input).is_ok_and(|c| looks_only(&c)) {
+        super::record::acts(&ctx.session_id);
+    }
     let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(Rights { files: openable(ctx), acts: may_act(ctx) }))).await;
     note_provenance(ctx, input, &reply);
     let (picture, failed) = (reply.image_path.clone(), reply.is_error);

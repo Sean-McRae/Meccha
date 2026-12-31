@@ -469,6 +469,11 @@ pub fn find(session_dir: &Path, name: &str) -> Option<Result<(Shown, PathBuf), S
     Some(Ok((shown, path)))
 }
 
+/// The newest one this agent was shown that `fits`.
+pub fn newest(session_dir: &Path, fits: impl Fn(&Shown) -> bool) -> Option<Shown> {
+    list(&dir(session_dir)).into_iter().rev().find(fits)
+}
+
 /// The last ones of the chat, for whoever asks for one that is not there.
 pub fn latest(session_dir: &Path, count: usize) -> String {
     let mut all: Vec<(usize, Shown)> = row(&chat_of(session_dir)).iter().flat_map(|d| list(d).into_iter().enumerate()).collect();

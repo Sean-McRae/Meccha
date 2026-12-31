@@ -1546,6 +1546,9 @@ impl Hands {
     fn glide(&mut self, run: &mut Run, x: i32, y: i32, steps: i32, ms: u64) -> Result<()> {
         let from = if run.shared { self.desk.pointer().map(|p| (p.x, p.y))? } else { self.own };
         let steps = if from == (x, y) || !run.shared && !run.dragging { 1 } else { steps.max(1) };
+        if run.shared && !run.dragging {
+            run.watch.at(x, y, false);
+        }
         for i in 1..=steps {
             // Slow at both ends.
             let t = i as f64 / steps as f64;
@@ -1554,6 +1557,9 @@ impl Hands {
             self.send(run, &[Step::Move { x: to.0, y: to.1 }])?;
             if run.shared {
                 run.at = Some(to);
+                if run.dragging {
+                    run.watch.at(to.0, to.1, true);
+                }
             } else {
                 self.point(run, to.0, to.1);
             }
@@ -2269,6 +2275,11 @@ impl Hands {
                 }
                 self.aim(run, &place.window, &mut line, if act == Act::Press { For::Press } else { For::Change })?;
                 (what, place.line) = (format!("{how} {}", self.brief(&line)), Some(line.clone()));
+                if !n.rect.empty() {
+                    // Before it happens: a film shows first where.
+                    let (x, y) = n.rect.center();
+                    run.watch.at(x, y, false);
+                }
                 let looked = Instant::now();
                 let done = self.tell(&line.node, &act)?;
                 self.needed(&line, For::Press, looked.elapsed());

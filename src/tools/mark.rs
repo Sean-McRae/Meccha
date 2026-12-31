@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 pub const NAME: &str = "Mark";
 
-const KINDS: &[(&str, Kind)] = &[
+pub(super) const KINDS: &[(&str, Kind)] = &[
     ("box", Kind::Box),
     ("circle", Kind::Circle),
     ("arrow", Kind::Arrow),
@@ -163,9 +163,29 @@ fn color(said: &str) -> Result<[u8; 3], String> {
     }
 }
 
+/// One place, in the pixels of the picture as it was seen.
+pub(super) fn place(at: &Value, shown: Option<&Shown>) -> Result<[f32; 4], String> {
+    let place = match numbers(at) {
+        Some(n) => match n[..] {
+            [x, y, w, h] => [x, y, w, h],
+            // A point: enough around it to be seen.
+            [x, y] => [x - 6.0, y - 6.0, 12.0, 12.0],
+            _ => return Err("at is [x, y, width, height]".into()),
+        },
+        None => match at.as_str().filter(|s| !s.trim().is_empty()) {
+            Some(words) => by_words(words, shown)?,
+            None => return Err("at is missing: [x, y, width, height], or the words on a control".into()),
+        },
+    };
+    if place[2] <= 0.0 || place[3] <= 0.0 {
+        return Err(format!("{place:?} has no size: at is [x, y, width, height]"));
+    }
+    Ok(place)
+}
+
 /// What is asked for, in the pixels of the file. `scale` is what a pixel as
 /// seen is there.
-fn marks(input: &Value, shown: Option<&Shown>, scale: (f32, f32)) -> Result<Vec<Mark>, String> {
+pub(super) fn marks(input: &Value, shown: Option<&Shown>, scale: (f32, f32)) -> Result<Vec<Mark>, String> {
     let given = match &input["marks"] {
         Value::Null => return Ok(Vec::new()),
         Value::Array(all) => all.clone(),
@@ -189,22 +209,7 @@ fn marks(input: &Value, shown: Option<&Shown>, scale: (f32, f32)) -> Result<Vec<
         let Some((_, kind)) = KINDS.iter().find(|(n, _)| *n == known) else {
             return Err(bad(format!("do is one of {}", KINDS.iter().map(|k| k.0).collect::<Vec<_>>().join(", "))));
         };
-        let at = if m["at"].is_null() { m } else { &m["at"] };
-        let place = match numbers(at) {
-            Some(n) => match n[..] {
-                [x, y, w, h] => [x, y, w, h],
-                // A point: enough around it to be seen.
-                [x, y] => [x - 6.0, y - 6.0, 12.0, 12.0],
-                _ => return Err(bad("at is [x, y, width, height]".into())),
-            },
-            None => match at.as_str().filter(|s| !s.trim().is_empty()) {
-                Some(words) => by_words(words, shown).map_err(bad)?,
-                None => return Err(bad("at is missing: [x, y, width, height], or the words on a control".into())),
-            },
-        };
-        if place[2] <= 0.0 || place[3] <= 0.0 {
-            return Err(bad(format!("{place:?} has no size: at is [x, y, width, height]")));
-        }
+        let place = place(if m["at"].is_null() { m } else { &m["at"] }, shown).map_err(bad)?;
         let mut text = match &m["text"] {
             Value::String(s) => s.trim().to_string(),
             Value::Number(n) => n.to_string(),

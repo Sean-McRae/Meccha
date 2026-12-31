@@ -12,6 +12,7 @@
 use ab_glyph::{point, Font, FontRef, FontVec, GlyphId, PxScale, ScaleFont};
 use image::{imageops, DynamicImage, Rgb, RgbImage};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 /// A place in the picture, in its pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -35,7 +36,7 @@ impl Place {
         self.y + self.h
     }
 
-    fn middle(&self) -> (f32, f32) {
+    pub fn middle(&self) -> (f32, f32) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }
 
@@ -69,7 +70,7 @@ pub enum Kind {
     Cover,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Mark {
     pub kind: Kind,
     pub at: Place,
@@ -432,9 +433,13 @@ pub fn strip(text: &str, w: u32, h: u32) -> Result<RgbImage, String> {
 }
 
 /// The fonts that together have every letter that is needed.
+#[derive(Clone)]
 struct Letters {
-    fonts: Vec<FontVec>,
+    fonts: Arc<Vec<FontVec>>,
 }
+
+/// Those that were needed last: a film writes the same words many times.
+static LAST: Mutex<Option<(Vec<char>, Letters)>> = Mutex::new(None);
 
 /// The letters of these are joined or run from right to left: set one beside
 /// the other they would be wrong.
@@ -462,6 +467,10 @@ impl Letters {
         if !joined.is_empty() {
             return Err(format!("words in this script cannot be written on a picture here ({}): mark the place with a number and say what it means in the text beside the picture", listed(&joined)));
         }
+        if let Some((_, last)) = LAST.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(of, _)| *of == need) {
+            return Ok(last.clone());
+        }
+        let all = need.clone();
         let mut fonts = Vec::new();
         for file in font_files() {
             if need.is_empty() {
@@ -486,7 +495,11 @@ impl Letters {
         if !need.is_empty() {
             return Err(format!("no font on this computer has these letters: {}. Write it with others, or mark the place with a number and say what it means in the text beside the picture", listed(&need)));
         }
-        Ok(Self { fonts })
+        let new = Self { fonts: Arc::new(fonts) };
+        if !all.is_empty() {
+            *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some((all, new.clone()));
+        }
+        Ok(new)
     }
 
     fn font(&self, c: char) -> Option<&FontVec> {

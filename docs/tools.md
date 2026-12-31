@@ -24,7 +24,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `LookUp` | Finds and opens the real things a request rests on before the work starts |
 | `Paint` | Paint a picture at its exact final size from layers (a sprite, icon, texture or illustration): each shape lit and shaded, or painted the way a real piece is painted; `trace` opens a real picture as such a scene, to study it or to change one of your own |
 | `Mark` | Show where something is in a picture: a box, circle, arrow, highlight, number, label or an enlarged part; or cover what others must not read, for good. Works on any picture file and on every picture `Computer` and `Browser` showed in this chat, also when what it showed is long gone |
-| `Record` | Film a window, the browser's page or the screen while Meccha works in it, as an .mp4 with chapters and sentences spoken by this computer's voice. Thinking time is left out unless you want real time. Needs ffmpeg |
+| `Record` | Film a window, the browser's page or the screen while Meccha works in it, as an .mp4 with chapters, close views, marks and sentences spoken by this computer's voice. Thinking time is left out unless you want real time. Needs ffmpeg |
 | `Agent` | Run an isolated subagent and receive only its final report; `run_in_background` returns an id at once and delivers the report later |
 | `AgentWait` | Wait for background subagents (all, or the given `ids`, optional `timeout_s`) and return their reports |
 | `Skill` | Load a skill's full instructions by name |

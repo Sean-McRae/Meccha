@@ -6,17 +6,16 @@
 //! of the agent's reply, unless it was begun for something they do themselves.
 //! However it ends, what was recorded until then is a finished film.
 
-mod caption;
 pub(crate) mod page;
 
-use self::caption::{Caption, Captioned};
 use super::watch::{self, Source};
-use super::{registry, AppState, ToolContext, ToolOutcome};
+use super::{mark, registry, AppState, ToolContext, ToolOutcome};
 use crate::config::resolve_user_path;
+use crate::kept::{self, Shown};
 use crate::provider::ToolDef;
 use crate::voice::talk::mouth::{Mouth, System};
 use futures_util::future::BoxFuture;
-use meccha_watch::record::{self as film, Done, Hidden, Recording, STILL};
+use meccha_watch::record::{self as film, Done, Hidden, Place, Recording, Step, STILL};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +31,8 @@ pub fn tool_def() -> ToolDef {
         NAME,
         "Films a window, the browser's page or the screen while you work in it with your other tools: a walkthrough, a how-to, or proof of what happened. It goes on beside your work until end.\n\
          begin starts it: of says what, to is the .mp4 file. Open everything and try the steps first, so that the film shows only what it is about. chapter before each step: title names it, say is a sentence that is spoken over it, in the language of the text; with captions the title is also to be read under the picture. Then do the step; a chapter lasts at least as long as its sentence or as reading its caption takes, and you never wait for it. end finishes the file.\n\
-         While nothing changes the film stands still after two seconds: your thinking is not in it. real_time leaves nothing out, for proof and where the time itself matters.\n\
+         What you do in a chapter is shown after its sentence, and the pointer goes there first. close brings one place near until the next chapter, marks point at things in the picture as Mark does: use them wherever a viewer would have to search. Where the result stands somewhere else, give it a chapter of its own.\n\
+         While nothing changes the film stands still after two seconds: your thinking is not in it. real_time leaves nothing out and puts nothing in, for proof and where the time itself matters.\n\
          Film the one window it is about; the whole screen only if the person asked for that. Everything it shows is in the film, tokens and names too: look at it with Watch before you hand it on. For others, cover writes a second film with solid black in the places you say (film, to, hide); titles, captions and spoken words are not covered by that. It has no sound of the computer's.",
         json!({
             "type": "object",
@@ -49,6 +49,13 @@ pub fn tool_def() -> ToolDef {
                 "title": {"type": "string", "description": "The name of the chapter that begins now, a few words. With begin: of the first one."},
                 "say": {"type": "string", "description": "What is spoken from now on: one or two short sentences."},
                 "seconds": {"type": "number", "description": "How long this chapter is to be seen at least, for a film of a certain length."},
+                "close": {"type": ["array", "string"], "items": {"type": "number"}, "description": "Go near this place for this chapter: [x, y, width, height] in the last picture you were shown of the whole window or page, or the words on a control there."},
+                "marks": {"type": "array", "description": "Drawn until the next chapter; they do not move with a page that scrolls.", "items": {"type": "object", "properties": {
+                    "do": {"type": "string", "enum": mark::KINDS.iter().map(|k| k.0).filter(|k| *k != "cover").collect::<Vec<_>>()},
+                    "at": {"type": ["array", "string"], "items": {"type": "number"}, "description": "As for close."},
+                    "text": {"type": "string", "description": "Words beside it, or the number."},
+                    "color": {"type": "string"}
+                }, "required": ["do", "at"]}},
                 "captions": {"type": "boolean", "description": "begin: the title of each chapter stands in a strip under the picture."},
                 "real_time": {"type": "boolean", "description": "begin: leave out nothing, also when nothing changes."},
                 "goes_on": {"type": "boolean", "description": "begin: it goes on after your reply, because the person does something themselves now. Without it your reply ends it."}
@@ -94,6 +101,8 @@ pub fn access(input: &Value) -> registry::Access {
     match asked(input) {
         Some(Do::Begin) => registry::Access::Makes { file: file(input).unwrap_or_default(), from: Vec::new() },
         Some(Do::Cover) => registry::Access::Makes { file: file(input).unwrap_or_default(), from: text(input, "film").map(str::to_string).into_iter().collect() },
+        // Not understood: every file it names counts.
+        None if text(input, "to").or(text(input, "film")).is_some() => registry::Access::Makes { file: file(input).unwrap_or_default(), from: text(input, "film").map(str::to_string).into_iter().collect() },
         _ => registry::Access::ReadOnly,
     }
 }
@@ -108,6 +117,13 @@ pub fn label(input: &Value) -> String {
     of.unwrap_or(if asked(input) == Some(Do::End) { "end" } else { "" }).to_string()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Of {
+    Window,
+    Screen,
+    Page,
+}
+
 /// One film that is being made.
 struct Going {
     session: String,
@@ -118,7 +134,8 @@ struct Going {
     shown: String,
     goes_on: bool,
     film: Mutex<Option<Recording>>,
-    caption: Option<Caption>,
+    captions: bool,
+    of: Of,
     sits: watch::Sits,
     state: Arc<AppState>,
 }
@@ -146,15 +163,11 @@ fn taken(which: impl Fn(&Going) -> bool) -> Vec<Arc<Going>> {
 }
 
 impl Going {
-    fn chapter(&self, title: &str, say: Option<&str>, seconds: Option<f64>) -> Result<String, String> {
-        let least = seconds.unwrap_or(if self.caption.is_some() { reads(title) } else { 0.0 });
+    fn chapter(&self, step: Step, say: Option<&str>, seconds: Option<f64>) -> Result<String, String> {
+        let shows = if step.close.is_some() || !step.marks.is_empty() { SHOWS } else { 0.0 };
+        let least = seconds.unwrap_or(if self.captions { reads(&step.title) } else { 0.0 }.max(shows));
         let film = lock(&self.film);
-        let said = chapter(film.as_ref().ok_or("The recording has ended already.")?, title, say, least, spoken)?;
-        // Only now: until here the sentence before was spoken.
-        Ok(match self.caption.as_ref().map(|c| c.says(title)) {
-            Some(Err(why)) => format!("{said} No caption is shown: {why}."),
-            _ => said,
-        })
+        chapter(film.as_ref().ok_or("The recording has ended already.")?, Step { least: least.min(600.0), ..step }, say, spoken)
     }
 
     /// Finishes the film. Takes as long as putting it together does.
@@ -195,6 +208,10 @@ fn told(shown: &str, done: &Done) -> String {
     if done.held >= 1.0 {
         out += &format!("\nFor {:.0} s of it the last picture stands, until a chapter had its time.", done.held);
     }
+    if !done.outside.is_empty() {
+        let all: Vec<String> = done.outside.iter().map(|at| clock(*at)).collect();
+        out += &format!("\nAt {} something was pressed beside what was shown close: nobody can see it there.", all.join(", "));
+    }
     for gap in done.unseen.iter().filter(|gap| gap.seconds >= 0.5) {
         out += &format!("\nAt {} there are {:.0} s missing: {}.", clock(gap.at), gap.seconds.max(1.0), gap.why);
     }
@@ -221,31 +238,76 @@ fn spoken(sentence: &str) -> Result<(u32, Vec<f32>), String> {
     if rate == 0 || sound.is_empty() { Err("the voice gave no sound".into()) } else { Ok((rate, sound)) }
 }
 
+/// Seconds somebody needs to find what is shown close or marked.
+const SHOWS: f64 = 3.0;
+
 /// Seconds somebody needs to read a title.
 fn reads(title: &str) -> f64 {
     (1.0 + 0.4 * title.split_whitespace().count() as f64).max(2.5)
 }
 
-/// Begins a chapter that lasts at least `least` seconds; gives what is to be
-/// told of it.
-fn chapter(film: &Recording, title: &str, say: Option<&str>, least: f64, voice: impl Fn(&str) -> Result<(u32, Vec<f32>), String>) -> Result<String, String> {
-    let (mut sound, note) = match say.map(voice) {
-        None => (None, String::new()),
+/// Begins a chapter; gives what is to be told of it.
+fn chapter(film: &Recording, mut step: Step, say: Option<&str>, voice: impl Fn(&str) -> Result<(u32, Vec<f32>), String>) -> Result<String, String> {
+    let (title, close) = (step.title.clone(), step.close.is_some());
+    let mut note = String::new();
+    match say.map(voice) {
+        None => {}
         Some(Ok(sound)) => {
-            let long = sound.1.len() as f64 / f64::from(sound.0);
-            (Some(sound), format!(" Its sentence takes {long:.0} s; go on meanwhile."))
+            note = format!(" Its sentence takes {:.0} s; go on meanwhile.", sound.1.len() as f64 / f64::from(sound.0));
+            step.sound = Some(sound);
         }
         // The film is worth having without it.
-        Some(Err(why)) => (None, format!(" Nothing is spoken: {why}.")),
-    };
-    if least > 0.0 {
-        // Silence takes its time as a sentence does.
-        let (rate, samples) = sound.get_or_insert_with(|| (8_000, Vec::new()));
-        let long = (least.min(600.0) * f64::from(*rate)) as usize;
-        samples.resize(samples.len().max(long), 0.0);
+        Some(Err(why)) => note = format!(" Nothing is spoken: {why}."),
     }
-    let at = film.chapter(title, sound)?;
-    Ok(format!("\"{title}\" begins at {}.{note}", clock(at)))
+    let begun = film.chapter(step)?;
+    if close {
+        note += &format!(" It is shown {:.1} times as large.", begun.times);
+        if begun.times < 1.3 {
+            note += " The place takes nearly all of the picture: a smaller one can be shown closer.";
+        }
+    }
+    if let Some(why) = begun.uncaptioned {
+        note += &format!(" No caption is shown: {why}.");
+    }
+    Ok(format!("\"{title}\" begins at {}.{note}", clock(begun.at)))
+}
+
+/// The newest whole picture the agent was shown of what is filmed: its places
+/// are said in that.
+fn seen(session_dir: &Path, of: Of, name: &str) -> Option<Shown> {
+    kept::settled();
+    let number = |s: &Shown| s.name.parse::<u32>().is_ok();
+    match of {
+        Of::Page => kept::newest(session_dir, |s| !number(s)),
+        Of::Screen => kept::newest(session_dir, |s| number(s) && s.of.is_empty()),
+        Of::Window => {
+            // "Title (Program)" here, `Program "Title"` there.
+            let (title, program) = name.strip_suffix(')').and_then(|n| n.rsplit_once(" (")).unwrap_or((name, name));
+            let program = |s: &Shown| number(s) && s.of.strip_prefix(program).is_some_and(|rest| rest.is_empty() || rest.starts_with(" \""));
+            // Its title may be another by now.
+            kept::newest(session_dir, |s| program(s) && s.of.contains(title)).or_else(|| kept::newest(session_dir, program))
+        }
+    }
+}
+
+/// How a chapter is to be shown, as it was asked for.
+fn looks(input: &Value, session_dir: &Path, of: Of, name: &str) -> Result<Step, String> {
+    let there = |key: &str| !input[key].is_null() && input[key] != json!([]) && input[key] != json!("");
+    if !there("close") && !there("marks") {
+        return Ok(Step::default());
+    }
+    let shown = seen(session_dir, of, name);
+    let words = std::iter::once(&input["close"]).chain(input["marks"].as_array().into_iter().flatten().map(|m| &m["at"])).any(|at| at.as_str().is_some_and(|at| !at.trim_start().starts_with('[')));
+    if shown.is_none() && words {
+        return Err(format!("You were shown no picture of {name} yet, so it is not known what stands where: take one of the whole of it, then name the place again. No chapter began."));
+    }
+    let no = |why: String| format!("{}. No chapter began.", why.trim_end_matches('.'));
+    let close = there("close").then(|| mark::place(&input["close"], shown.as_ref())).transpose().map_err(|why| no(why.replace("at is", "close is")))?;
+    let marks = if there("marks") { mark::marks(input, shown.as_ref(), (1.0, 1.0)).map_err(no)? } else { Vec::new() };
+    if marks.iter().any(|m| m.kind == meccha_pixels::mark::Kind::Cover) {
+        return Err(no("A mark covers nothing for good in a film: cover is a call of its own, once the film is there".into()));
+    }
+    Ok(Step { close: close.map(|[x, y, w, h]| Place::new(x, y, w, h)), marks, seen: shown.map(|s| s.seen).filter(|s| s.0 > 0 && s.1 > 0), ..Step::default() })
 }
 
 /// The words of a chapter, and how long it is to be seen: a sentence alone
@@ -259,7 +321,7 @@ fn words(input: &Value) -> Option<(String, Option<String>, Option<f64>)> {
 }
 
 /// What is filmed, by its name for the person.
-async fn source(ctx: &ToolContext, of: &str) -> Result<(String, watch::Opens, watch::Sits), String> {
+async fn source(ctx: &ToolContext, of: &str) -> Result<(String, Of, watch::Opens, watch::Sits), String> {
     let plain = of.to_lowercase();
     let plain = plain.trim_start_matches("the ").trim_start_matches("your ").trim_start_matches("my ");
     if matches!(plain, "browser" | "page" | "tab" | "browser's page" | "web page") {
@@ -277,14 +339,15 @@ async fn source(ctx: &ToolContext, of: &str) -> Result<(String, watch::Opens, wa
             Some(last.clone())
         };
         // Its pointer is in the browser's own pictures.
-        return Ok(("the browser's page".into(), page::opens(inst, tab), watch::Sits::default()));
+        return Ok(("the browser's page".into(), Of::Page, page::opens(inst, tab), watch::Sits::default()));
     }
     let source = match watch::source(of) {
         Source::Camera => return Err("The camera is not recorded: its pictures are never kept.".into()),
         Source::Screen(name) => Source::Screen(name),
         _ => Source::Window(of.to_string()),
     };
-    watch::window_or_screen(&source, None, None).await
+    let what = if matches!(source, Source::Screen(_)) { Of::Screen } else { Of::Window };
+    watch::window_or_screen(&source, None, None).await.map(|(name, opens, sits)| (name, what, opens, sits))
 }
 
 /// Set when the call is dropped (Esc) while the film begins.
@@ -302,20 +365,22 @@ async fn begin(ctx: &ToolContext, input: &Value) -> Result<String, String> {
     }
     let of = text(input, "of").ok_or("of is missing: a window's title or program, browser, or screen.")?;
     let to = file(input).ok_or("to is missing: the .mp4 file to make.")?;
-    let (name, opens, sits) = source(ctx, of).await?;
-    begin_with(ctx, input, name, resolve_user_path(&to, &ctx.cwd), opens, sits).await
+    let (name, of, opens, sits) = source(ctx, of).await?;
+    begin_with(ctx, input, (name, of), resolve_user_path(&to, &ctx.cwd), opens, sits).await
 }
 
-async fn begin_with(ctx: &ToolContext, input: &Value, name: String, path: PathBuf, opens: watch::Opens, sits: watch::Sits) -> Result<String, String> {
+async fn begin_with(ctx: &ToolContext, input: &Value, (name, of): (String, Of), path: PathBuf, opens: watch::Opens, sits: watch::Sits) -> Result<String, String> {
     let shown = super::fs_tools::rel_display(&ctx.cwd, &path);
     let still = (input["real_time"] != json!(true)).then_some(STILL);
-    let caption = (input["captions"] == json!(true)).then(Caption::default);
-    let opens: watch::Opens = match caption.clone() {
-        Some(caption) => Box::new(move || Ok(Box::new(Captioned::new(opens()?, caption)) as Box<dyn meccha_watch::stream::Views>)),
-        None => opens,
-    };
+    let captions = input["captions"] == json!(true);
+    let words = words(input);
+    if words.is_none() && (!input["close"].is_null() || !input["marks"].is_null()) {
+        return Err("title is missing: what the chapter is called that is shown close or marked.".into());
+    }
+    let (asked, session_dir, called) = (input.clone(), ctx.session_dir.clone(), name.clone());
+    let shows = tokio::task::spawn_blocking(move || looks(&asked, &session_dir, of, &called)).await.map_err(|e| e.to_string())??;
     let halt = Halt(Arc::default());
-    let (dropped, words, to, going) = (halt.0.clone(), words(input), path.clone(), Going {
+    let (dropped, words, to, going) = (halt.0.clone(), words, path.clone(), Going {
         session: ctx.session_id.clone(),
         helper: ctx.depth > 0,
         name: name.clone(),
@@ -323,12 +388,13 @@ async fn begin_with(ctx: &ToolContext, input: &Value, name: String, path: PathBu
         shown: shown.clone(),
         goes_on: input["goes_on"] == json!(true),
         film: Mutex::new(None),
-        caption,
+        captions,
+        of,
         sits,
         state: ctx.state.clone(),
     });
     let begun = tokio::task::spawn_blocking(move || {
-        let film = Recording::begin(&to, opens, still)?;
+        let film = Recording::begin(&to, opens, still, captions)?;
         // Known before anything else can fail or wait: a stop finds it.
         let size = film.size();
         *lock(&going.film) = Some(film);
@@ -344,7 +410,7 @@ async fn begin_with(ctx: &ToolContext, input: &Value, name: String, path: PathBu
             }
             return Err(String::new());
         }
-        let first = words.map(|(title, say, seconds)| going.chapter(&title, say.as_deref(), seconds)).transpose();
+        let first = words.map(|(title, say, seconds)| going.chapter(Step { title, ..shows }, say.as_deref(), seconds)).transpose();
         if first.is_err() {
             // It broke off at once: nothing goes on that nobody ends.
             drop(taken(|one| std::ptr::eq(one, &*going)));
@@ -363,7 +429,7 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
             Some(Do::Begin) => begin(ctx, input).await,
             Some(Do::Cover) => cover(ctx, input).await,
             Some(what) => match mine(&ctx.session_id) {
-                Some(one) => goes_on(one, what, input).await,
+                Some(one) => goes_on(one, what, input, &ctx.session_dir).await,
                 None => Err("You are not recording anything: begin first.".into()),
             },
             None => Err("do is begin, chapter, end or cover.".into()),
@@ -414,6 +480,16 @@ pub(crate) fn pointer(session: &str, x: i32, y: i32, pressed: bool) {
     }
 }
 
+/// The agent is about to do something in its browser, whose pointer is in the
+/// pictures already.
+pub(crate) fn acts(session: &str) {
+    let Some(one) = mine(session).filter(|one| one.of == Of::Page) else { return };
+    let Ok(film) = one.film.try_lock() else { return };
+    if let Some(film) = &*film {
+        film.acts();
+    }
+}
+
 /// A place of the desktop in the picture of a part of it. On a fine screen a
 /// picture may have more points than the desktop counts.
 fn in_picture((x, y): (i32, i32), [left, top, w, h]: [i32; 4], size: (u32, u32)) -> Option<(i32, i32)> {
@@ -422,7 +498,7 @@ fn in_picture((x, y): (i32, i32), [left, top, w, h]: [i32; 4], size: (u32, u32))
     inside.then(|| (at(x - left, w, size.0), at(y - top, h, size.1)))
 }
 
-async fn goes_on(one: Arc<Going>, what: Do, input: &Value) -> Result<String, String> {
+async fn goes_on(one: Arc<Going>, what: Do, input: &Value, session_dir: &Path) -> Result<String, String> {
     if what == Do::End {
         // Taken out here: a stop at the same moment finds nothing to end.
         let Some(one) = taken(|o| std::ptr::eq(o, &*one)).pop() else { return Err("The recording has ended already.".into()) };
@@ -432,7 +508,11 @@ async fn goes_on(one: Arc<Going>, what: Do, input: &Value) -> Result<String, Str
         return Ok(said);
     }
     let (title, say, seconds) = words(input).ok_or("title is missing: what the chapter is called, or say, what is spoken.")?;
-    tokio::task::spawn_blocking(move || one.chapter(&title, say.as_deref(), seconds)).await.map_err(|e| e.to_string())?
+    let (input, session_dir) = (input.clone(), session_dir.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let shows = looks(&input, &session_dir, one.of, &one.name)?;
+        one.chapter(Step { title, ..shows }, say.as_deref(), seconds)
+    }).await.map_err(|e| e.to_string())?
 }
 
 // ── Ends nobody asked for ───────────────────────────────────────────────
@@ -559,6 +639,34 @@ mod tests {
         assert_eq!((asked(&json!({"say": "Now we save."})), asked(&json!({"do": "stop"})), asked(&json!({}))), (Some(Do::Chapter), Some(Do::End), None));
     }
 
+    // Two programs were looked at, and the browser: a word means the control in
+    // what is filmed.
+    #[test]
+    fn a_place_is_the_one_in_the_newest_picture_of_what_is_filmed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.jsonl"), "").unwrap();
+        let chat = dir.path().join("one.files");
+        let keep = |name: &str, of: &str, at: [i32; 4]| {
+            let picture = meccha_desk::picture::Picture { w: 40, h: 30, rgb: vec![at[0] as u8; 40 * 30 * 3] };
+            kept::keep(&chat, kept::Source::Pixels(picture), Shown { name: name.into(), seen: (400, 300), of: of.into(), words: vec![("Save".into(), at)], ..Shown::default() });
+        };
+        keep("1", "Writer \"Letter\"", [1, 1, 50, 20]);
+        keep("2", "Writer \"Letter\"", [2, 2, 50, 20]);
+        keep("3", "Writer \"Other\"", [3, 3, 50, 20]);
+        keep("4", "Writers \"Letter\"", [4, 4, 50, 20]);
+        keep("shots/5.png", "https://a.example \"Shop\"", [5, 5, 50, 20]);
+        let input = json!({"close": "save", "marks": [{"do": "circle", "at": "Save", "text": "Here"}]});
+        for (of, name, x) in [(Of::Window, "Letter (Writer)", 2.0), (Of::Window, "New title (Writer)", 3.0), (Of::Page, "the browser's page", 5.0)] {
+            let step = looks(&input, &chat, of, name).unwrap();
+            assert_eq!((step.close, step.marks[0].at, step.seen), (Some(Place::new(x, x, 50.0, 20.0)), Place::new(x, x, 50.0, 20.0), Some((400, 300))), "{name}");
+        }
+        // Of the screen there is none: words are not found, numbers are.
+        assert!(looks(&input, &chat, Of::Screen, "the screen").unwrap_err().ends_with("No chapter began."));
+        assert_eq!(looks(&json!({"close": [1, 2, 30, 40]}), &chat, Of::Screen, "the screen").unwrap().close, Some(Place::new(1.0, 2.0, 30.0, 40.0)));
+        assert!(looks(&json!({"marks": [{"do": "cover", "at": [1, 2, 3, 4]}]}), &chat, Of::Page, "").unwrap_err().contains("a call of its own"));
+        assert_eq!(looks(&json!({"title": "One"}), &chat, Of::Page, "").unwrap().close, None);
+    }
+
     #[test]
     fn the_pointer_is_where_the_picture_shows_it() {
         assert_eq!(in_picture((160, 120), [150, 90, 980, 620], (980, 620)), Some((10, 30)));
@@ -582,10 +690,10 @@ mod tests {
     fn a_finished_film_tells_what_is_not_in_it() {
         let done = Done {
             path: "a.mp4".into(), seconds: 62.4, size: (980, 620), chapters: vec![Chapter { at: 0.0, title: "Open it".into() }, Chapter { at: 31.2, title: "Save".into() }],
-            left_out: 40.0, held: 0.2, unseen: vec![Unseen { at: 12.0, seconds: 3.0, why: "its window is minimised".into() }], over: None, pace: 12.0, in_browsers: true,
+            left_out: 40.0, held: 0.2, unseen: vec![Unseen { at: 12.0, seconds: 3.0, why: "its window is minimised".into() }], outside: vec![44.0], over: None, pace: 12.0, in_browsers: true,
         };
         let said = told("a.mp4", &done);
-        for part in ["a.mp4: 1:02, 980x620", "0:00 Open it; 0:31 Save", "40 s in which nothing changed", "At 0:12 there are 3 s missing: its window is minimised"] {
+        for part in ["a.mp4: 1:02, 980x620", "0:00 Open it; 0:31 Save", "40 s in which nothing changed", "At 0:12 there are 3 s missing: its window is minimised", "At 0:44 something was pressed beside"] {
             assert!(said.contains(part), "{part} in {said}");
         }
         assert!(!said.contains("last picture stands") && !said.contains("Browsers do not"));
@@ -617,7 +725,7 @@ mod tests {
             let ctx = at(dir.path(), session);
             let path = dir.path().join(format!("{session}.mp4"));
             let input = json!({"do": "begin", "title": "First", "goes_on": goes_on});
-            let said = begin_with(&ctx, &input, "a bar".into(), path.clone(), bar(), watch::Sits::default()).await.unwrap();
+            let said = begin_with(&ctx, &input, ("a bar".into(), Of::Window), path.clone(), bar(), watch::Sits::default()).await.unwrap();
             assert!(said.contains("320x200") && said.contains("\"First\" begins at 0:00"), "{said}");
             assert!(begin(&ctx, &json!({"of": "x", "to": "y"})).await.unwrap_err().contains("already"));
             assert!(sign().is_some() && now_here(session).iter().any(|n| n["name"] == "a bar" && n["goes_on"] == goes_on));
@@ -646,13 +754,14 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let film = Recording::begin(&dir.path().join("a.mp4"), bar(), None).unwrap();
-        let said = chapter(&film, "One", Some("Hello."), 0.0, |_| Err("no voice is installed".into())).unwrap();
+        let film = Recording::begin(&dir.path().join("a.mp4"), bar(), None, false).unwrap();
+        let named = |title: &str| Step { title: title.into(), ..Step::default() };
+        let said = chapter(&film, named("One"), Some("Hello."), |_| Err("no voice is installed".into())).unwrap();
         assert!(said.contains("Nothing is spoken: no voice is installed"), "{said}");
-        let said = chapter(&film, "Two", Some("Hello."), 0.0, |_| Ok((8_000, vec![0.1; 16_000]))).unwrap();
+        let said = chapter(&film, named("Two"), Some("Hello."), |_| Ok((8_000, vec![0.1; 16_000]))).unwrap();
         assert!(said.contains("takes 2 s"), "{said}");
         // Without a sentence it has the time that was asked for.
-        chapter(&film, "Three", None, 3.0, |_| unreachable!()).unwrap();
+        chapter(&film, Step { least: 3.0, ..named("Three") }, None, |_| unreachable!()).unwrap();
         let done = film.end().unwrap();
         assert!(done.seconds >= 5.0 && done.held > 3.5, "{done:?}");
     }

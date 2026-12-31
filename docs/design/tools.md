@@ -478,7 +478,24 @@ its own.
 - The film has its own clock. A standstill is two seconds long in it, a chapter
   at least as long as its sentence, as reading its caption takes, or as the
   agent asks (`seconds`). The answer to `end` says what was left out,
-  held and not seen, with the reason. `real_time` leaves nothing out.
+  held and not seen, with the reason. `real_time` leaves nothing out and puts
+  nothing in.
+- Looking and writing are two threads. Every picture and every word of the
+  hands carries its time, and the film is put together by that: a chapter begins
+  with a picture that is no older than the call, so what was done before it is
+  in the one before, and the pointer is told before anything comes of it.
+- The hands are quicker than an eye. In the film, what they are about to do
+  waits until the sentence of the chapter is over, then the pointer goes there
+  (0.3 to 0.8 s) and its ring is seen, and only then comes the result, for 1.5 s
+  at least. A small thing that changed by it lights up for a second. With
+  `real_time` none of this is added. A page brings its own pointer, so there only
+  the sentence is waited for.
+- `close` shows one place near for a chapter, at most three times as large,
+  `marks` are those of Mark. The agent names both; nothing is shown close by
+  itself. Places are said in the newest whole picture it was shown of what is
+  filmed, or by the words on a control there. One that cannot be shown begins no
+  chapter and says why, and what was pressed outside of a close picture is told
+  at the end.
 - `captions` puts the title of each chapter into a strip under the picture, so
   that nothing of it is hidden.
 - One film for an agent at a time. It ends with the agent's reply, with the
