@@ -212,6 +212,16 @@ fn args_of(step: &Value) -> Vec<String> {
 /// Said to [`Watch::may`] with a step: this very call opened the program.
 pub const OPENED: &str = "opened";
 
+/// Ask whether a step may act in `program`. What a call says of
+/// [`OPENED`] itself never counts.
+fn may(run: &mut Run, program: &str, step: &Value, opened: bool) -> Result<()> {
+    let mut step = step.clone();
+    if let Some(o) = step.as_object_mut() {
+        o.insert(OPENED.into(), json!(opened));
+    }
+    run.watch.may(program, &step)
+}
+
 /// The names of what can be done, for a word that is none of them.
 pub const ACTIONS: &[&str] = &[
     "state", "find", "screenshot", "click", "double", "right", "hover", "drag", "scroll", "type", "set", "key", "hold", "wait", "open", "window", "clipboard", "batch",
@@ -585,11 +595,8 @@ impl Hands {
         if w.raised {
             return Err(format!("{} runs with administrator rights and Meccha does not: the system lets no other program act in it. The person can do this part, or start Meccha as administrator", w.program));
         }
-        let mut step = step.clone();
-        if let Some(o) = step.as_object_mut() {
-            o.insert(OPENED.into(), json!(run.opened.contains(&w.pid) && !guard::runs_commands(w)));
-        }
-        run.watch.may(if w.shell { DESKTOP } else { &w.program }, &step)
+        let opened = run.opened.contains(&w.pid) && !guard::runs_commands(w);
+        may(run, if w.shell { DESKTOP } else { &w.program }, step, opened)
     }
 
     /// Bring a window to the front; whether it is there.
@@ -1312,7 +1319,7 @@ impl Hands {
             if all.iter().any(|c| c.contains(&"delete".to_string()) && c.contains(&"alt".to_string()) && c.contains(&"ctrl".to_string())) {
                 return Err("only the person can press Ctrl+Alt+Delete".into());
             }
-            run.watch.may(DESKTOP, step)?;
+            may(run, DESKTOP, step, false)?;
             return Ok(None);
         }
         if let Some(mut p) = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)? {
@@ -1397,7 +1404,7 @@ impl Hands {
         let name = get(step, &["name", "path", "url", "program", "text", "target"]).map(text_of).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).ok_or("open needs a name: a program, a file or an address")?;
         let args = args_of(step);
         let called = self.called(&name, &args);
-        run.watch.may(&called, step)?;
+        may(run, &called, step, false)?;
         let before = self.windows(&session)?;
         let known: HashSet<u64> = before.iter().map(|w| w.id).collect();
         let front = before.iter().find(|w| w.front).map(|w| w.id);
@@ -1492,7 +1499,7 @@ impl Hands {
     fn put(&mut self, run: &mut Run, step: &Value) -> Result<String> {
         match get(step, &["text", "value"]) {
             Some(v) => {
-                run.watch.may(CLIPBOARD, step)?;
+                may(run, CLIPBOARD, step, false)?;
                 let text = text_of(v);
                 self.desk.set_clipboard(&text)?;
                 Ok(format!("Put {} characters on the clipboard", text.chars().count()))
