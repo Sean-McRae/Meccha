@@ -60,17 +60,21 @@ export function groupOf(node, scope) {
 /** How far from the goal an entry stands: what holds is near, what is open at the edge, what fell beyond it. */
 const RINGS = { goal: 0, holds: 126, none: 152, 'under test': 164, open: 200, dormant: 216, refuted: 236, gone: 262 };
 
+/** The same in the shape of a brain: 0 its core, 1 its rind, more is outside. */
+const SHARES = { goal: 0, holds: 0.5, none: 0.6, 'under test': 0.7, open: 0.93, dormant: 0.85, refuted: 1.16, gone: 1.27 };
+
 /** What gathers in one place: a kind of entry, or, where all folders are shown, a folder. */
 function islands(answer, scope, nodes) {
   if (scope === 'brain') {
     const wide = Math.max(1, (nodes.length / 26) ** 0.5);
     for (const n of nodes) n.island = 0;
-    return { islands: [], rings: Float32Array.from(nodes, (n) => (n.group === 'place' ? -1 : ((RINGS[n.group] || 0) + (n.doubtful && n.group !== 'refuted' ? 34 : 0)) * wide)) };
+    return { islands: [], shares: Float32Array.from(nodes, (n) => (n.group === 'place' ? 0.62 : (SHARES[n.group] ?? 0.55) + (n.doubtful && SHARES[n.group] < 1 ? 0.03 : 0))), rings: Float32Array.from(nodes, (n) => (n.group === 'place' ? -1 : ((RINGS[n.group] || 0) + (n.doubtful && n.group !== 'refuted' ? 34 : 0)) * wide)) };
   }
   const out = [];
   const place = new Map();
   const put = (n, key, label, tone) => {
-    if (!place.has(key)) place.set(key, out.push({ label, tone }) - 1);
+    if (!place.has(key)) place.set(key, out.push({ label, tone, count: 0 }) - 1);
+    out[place.get(key)].count += 1;
     n.island = place.get(key);
   };
   const names = new Map((answer.folders || []).map((f) => [f.key, f.name]));

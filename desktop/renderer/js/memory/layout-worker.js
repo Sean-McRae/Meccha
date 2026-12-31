@@ -1,5 +1,6 @@
 // The physics beside the window, so that nothing there ever waits for it.
 import { physics } from './layout.js';
+import { hull } from './brain.js';
 
 let sim = null;
 let run = 0;
@@ -16,6 +17,11 @@ function go() {
 }
 
 onmessage = ({ data }) => {
+  if (data.hull) {
+    const made = hull();
+    postMessage({ hull: made }, Object.values(made).map((v) => v.buffer));
+    return;
+  }
   if (data.start) {
     run = data.run;
     sim = physics(data.start);

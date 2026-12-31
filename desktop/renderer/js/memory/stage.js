@@ -3,11 +3,11 @@
 // or while nobody sees it, nothing runs.
 import { h } from '../ui/dom.js';
 import { isCalm } from '../theme.js';
-import { painter, POINT, LINE } from './draw.js';
+import { painter, POINT, LINE, FOCAL } from './draw.js';
+import { aroundCore, hull, inLobes, LOBES, LOBE_ORDER, sizeFor } from './brain.js';
 import { begin, physics, sphere, radial } from './layout.js';
 import { isBroken, isPlace, nameOf, near } from './model.js';
 
-const FOCAL = 900;
 const EASE = 0.2; // how much of the way a value goes in one frame
 const FOOT = 60; // px at the bottom that the tools stand on
 const FIRST = 40; // ms of physics before the first picture
@@ -34,7 +34,7 @@ export function stage({ onpick, onhover, label }) {
   const probe = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
 
   let model = { nodes: [], links: [], groups: [], byId: new Map() };
-  let kind = 'space'; // space | flat | sphere | radial
+  let kind = 'brain'; // brain | space | flat | sphere | radial
   let pos = new Float32Array(0);
   let goal = null; // where a chosen layout wants them
   let vis = new Float32Array(0); // how much each is there: 1, or faint
@@ -55,7 +55,11 @@ export function stage({ onpick, onhover, label }) {
   let frame = 0;
   let paused = true;
   let theme = null;
-  let turning = false;
+  let turning = true; // slowly, while nobody points at it
+  let over = false; // the pointer is on it
+  let shape = null; // the skin of the brain, once it is made
+  let skinned = 0; // how much of it is to be seen
+  let sparks = []; // what was remembered last
   let spin = 0;
   const cam = { yaw: 0.5, pitch: 0.24, zoom: 1, x: 0, y: 0, z: 0 };
   const to = { ...cam };
@@ -73,20 +77,25 @@ export function stage({ onpick, onhover, label }) {
   try {
     worker = new Worker(new URL('./layout-worker.js', import.meta.url), { type: 'module' });
     worker.onmessage = ({ data }) => {
-      if (data.run !== run || !moves()) return;
+      if (data.hull) { shape = data.hull; return wake(); }
+      if (data.run !== run || !moves()) return undefined;
       settling = data.moving;
       goal = data.positions;
-      if (isCalm() && settling) return;
+      if (isCalm() && settling) return undefined;
       if (follows && !drag) fit();
       wake();
+      return undefined;
     };
+    worker.postMessage({ hull: true });
     worker.onerror = (ev) => {
       ev.preventDefault();
       worker = null;
+      shape = shape || hull();
       if (moves() && model.nodes.length) start(false);
     };
   } catch {
     worker = null;
+    shape = hull();
   }
   const groupAt = () => Uint8Array.from(model.nodes, (n) => Math.max(0, model.groups.findIndex((g) => g.id === n.group)));
   const across = (l) => l.from.island !== l.to.island;
@@ -110,7 +119,11 @@ export function stage({ onpick, onhover, label }) {
     if (!moves()) {
       const hub = chosen ? chosen.at : model.nodes.reduce((best, node) => (node.links.length > model.nodes[best].links.length ? node.at : best), 0);
       const firm = model.links.filter((l) => !l.loose);
-      goal = kind === 'sphere' ? sphere(all) : radial({ ...all, links: Uint32Array.from(firm.flatMap((l) => [l.from.at, l.to.at])), centre: hub });
+      const lobes = () => {
+        const order = model.islands.map((g, i) => [g, i]).sort((a, b) => b[0].count - a[0].count).map(([, i]) => i);
+        return model.islands.map((g, i) => LOBES[g.tone] || LOBE_ORDER[order.indexOf(i)] || [Math.cos(i * 2.4) * 0.7, -0.25 + Math.sin(i * 1.7) * 0.3, 0.28]);
+      };
+      goal = kind === 'brain' ? (model.shares ? aroundCore({ ...all, shares: model.shares }) : inLobes({ ...all, lobes: lobes() })) : kind === 'sphere' ? sphere(all) : radial({ ...all, links: Uint32Array.from(firm.flatMap((l) => [l.from.at, l.to.at])), centre: hub });
       settling = false;
       if (!known || isCalm()) pos = Float32Array.from(goal);
       return wake();
@@ -136,6 +149,14 @@ export function stage({ onpick, onhover, label }) {
   /** So that these are all in sight. */
   function fit(nodes = null, now = false) {
     follows = !nodes;
+    if (kind === 'brain' && !nodes && !(leave && leave.size)) {
+      // The whole of it, with room around it for the names.
+      const S = sizeFor(model.nodes.length);
+      Object.assign(to, { x: 0, y: 0.05 * S, z: 0, zoom: Math.min(width / dpr / 2 / (S * 1.24), (height / dpr - FOOT) / 2 / (S * 0.96)) });
+      if (now) Object.assign(cam, to);
+      wake();
+      return;
+    }
     const list = nodes || (leave && leave.size ? [...leave] : model.nodes);
     const from = goal && goal.length === pos.length ? goal : pos;
     if (!list.length || !width) return;
@@ -146,7 +167,7 @@ export function stage({ onpick, onhover, label }) {
     // What is near the eye looks larger.
     const radius = Math.max(60, away[away.length - 1 - cut] * (flat() || model.rings ? 1 : 1.12) + 26);
     [to.x, to.y, to.z] = mid;
-    to.zoom = Math.min(2.6, (Math.min(width / dpr, height / dpr - FOOT) / 2 - 22) / radius);
+    to.zoom = Math.min(kind === 'brain' ? 1.9 : 2.6, (Math.min(width / dpr, height / dpr - FOOT) / 2 - 22) / radius);
     if (now) Object.assign(cam, to);
     wake();
   }
@@ -190,7 +211,7 @@ export function stage({ onpick, onhover, label }) {
   function readTheme() {
     const css = getComputedStyle(el);
     const read = (name) => colorOf(probe, css.getPropertyValue(name));
-    theme = { tones: model.groups.map((g) => read(`--mem-${g.tone}`)), line: read('--mem-line'), chosen: read('--text'), warn: read('--warn'), goal: read('--mem-goal'), against: read('--mem-dead'), css: model.islands.map((g) => css.getPropertyValue(g.tone ? `--mem-${g.tone}` : '--text').trim()), accent: read('--accent'), bg: css.getPropertyValue('--bg').trim(), text: css.getPropertyValue('--text').trim(), quiet: css.getPropertyValue('--text-2').trim(), font: css.fontFamily };
+    theme = { tones: model.groups.map((g) => read(`--mem-${g.tone}`)), line: read('--mem-line'), chosen: read('--text'), warn: read('--warn'), goal: read('--mem-goal'), hull: read('--mem-hull'), against: read('--mem-dead'), css: model.islands.map((g) => css.getPropertyValue(g.tone ? `--mem-${g.tone}` : '--text').trim()), accent: read('--accent'), bg: css.getPropertyValue('--bg').trim(), text: css.getPropertyValue('--text').trim(), quiet: css.getPropertyValue('--text-2').trim(), font: css.fontFamily };
   }
 
   /** The farthest first, in one pass: a full sort for every picture would cost more than the drawing. */
@@ -205,6 +226,26 @@ export function stage({ onpick, onhover, label }) {
     }
     let at = 0;
     for (let step = STEPS - 1; step >= 0; step -= 1) for (let i = heads[step]; i >= 0; i = chain[i]) { order[at] = i; at += 1; }
+  }
+
+  /** One place of the picture in pixels, as `project` has it. */
+  function spot(x, y, z) {
+    const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const [px, py, pz] = [x - cam.x, y - cam.y, z - cam.z];
+    const rz = pz * cy - px * sy;
+    const s = (cam.zoom * dpr * FOCAL) / Math.max(200, FOCAL + (rz * cp + py * sp) * Math.min(1.6, cam.zoom + 0.35));
+    return [width / 2 + (px * cy + pz * sy) * s, (height - FOOT * dpr) / 2 + (py * cp - rz * sp) * s];
+  }
+
+  /** The skin as the camera has it, bright where something was just remembered. */
+  function skinNow(now) {
+    const S = sizeFor(model.nodes.length);
+    const spark = new Float32Array(24);
+    sparks.slice(0, 6).forEach((node, i) => {
+      const age = born.has(node) ? (now - born.get(node)) / 1400 : 1;
+      spark.set([pos[node.at * 3] / S, pos[node.at * 3 + 1] / S, pos[node.at * 3 + 2] / S, (age < 1 ? 1.4 - age : 0.4) * vis[node.at]], i * 4);
+    });
+    return { shape, color: [theme.hull[0], theme.hull[1], theme.hull[2], theme.hull[3] * skinned], fire: theme.accent, sparks: spark, turn: [Math.cos(cam.yaw), Math.sin(cam.yaw), Math.cos(cam.pitch), Math.sin(cam.pitch)], mid: [cam.x, cam.y, cam.z], lens: [S, cam.zoom * dpr, Math.min(1.6, cam.zoom + 0.35)], centre: [width / 2, (height - FOOT * dpr) / 2] };
   }
 
   function paint() {
@@ -223,6 +264,7 @@ export function stage({ onpick, onhover, label }) {
     const firm = 0.35 + 0.65 * Math.max(0.2, Math.min(1, 500 / Math.max(1, model.links.length)));
     const wide = Math.max(0.12, Math.min(0.6, 260 / Math.max(1, model.links.length)));
     const base = theme.line[3];
+    const bends = model.links.length > 3000 ? 5 : 9;
     for (const link of model.links) {
       const a = link.from.at, b = link.to.at;
       const own = a === mainAt || b === mainAt;
@@ -233,6 +275,29 @@ export function stage({ onpick, onhover, label }) {
       const color = broken ? theme.warn : link.kind === 'speaks against' ? theme.against : own ? toneOf(a === mainAt ? b : a) : theme.line;
       const ax = screen[a * 4], ay = screen[a * 4 + 1], bx = screen[b * 4], by = screen[b * 4 + 1];
       const dash = link.loose || broken;
+      if (kind === 'brain' && !model.rings && link.from.island !== link.to.island) {
+        // From lobe to lobe as a fibre, by way of the core.
+        const S = sizeFor(n);
+        const d = [0, 1, 2].map((e) => ((pos[a * 3 + e] + pos[b * 3 + e]) / 2) * 0.42 + (e === 1 ? -0.06 * S : 0));
+        const [mx, my] = spot(d[0], d[1], d[2]);
+        const parts = own ? 12 : bends;
+        let [px, py] = [ax, ay];
+        let gone = 0;
+        for (let i = 1; i <= parts; i += 1) {
+          const t = i / parts, u = 1 - t;
+          const qx = u * u * ax + 2 * u * t * mx + t * t * bx, qy = u * u * ay + 2 * u * t * my + t * t * by;
+          const next = gone + Math.hypot(qx - px, qy - py) / dpr;
+          for (let end = 0; end < 2; end += 1) {
+            lines[k] = end ? qx : px; lines[k + 1] = end ? qy : py;
+            lines[k + 2] = color[0]; lines[k + 3] = color[1]; lines[k + 4] = color[2]; lines[k + 5] = alpha;
+            lines[k + 6] = !dash ? -1 : end ? next : gone;
+            k += LINE;
+          }
+          [px, py, gone] = [qx, qy, next];
+          count += 1;
+        }
+        continue;
+      }
       for (let end = 0; end < 2; end += 1) {
         lines[k] = end ? bx : ax; lines[k + 1] = end ? by : ay;
         lines[k + 2] = color[0]; lines[k + 3] = color[1]; lines[k + 4] = color[2]; lines[k + 5] = alpha;
@@ -264,7 +329,7 @@ export function stage({ onpick, onhover, label }) {
       }
       point(x, y, size * (isPlace(node) && node.group !== 'goal' ? 0.82 : 1), toneOf(i), Math.min(1, a), node.gone ? 1 : 0);
     }
-    pen.paint({ width, height, points, pointCount: c, lines, lineCount: count });
+    pen.paint({ width, height, points, pointCount: c, lines, lineCount: count, skin: skinned > 0.01 && shape ? skinNow(now) : null });
   }
   let groupIndex = new Uint8Array(0);
   let grain = 1; // of many, each is drawn smaller
@@ -366,7 +431,7 @@ export function stage({ onpick, onhover, label }) {
       text.textAlign = 'left';
     }
     for (const n of new Set([chosen, hover])) if (n && n !== goal && inside(n)) name(n, 60, true);
-    if (!few && !chosen && moves()) {
+    if (!chosen && (kind === 'brain' ? !model.rings : !few && moves())) {
       const boxes = model.islands.map(() => [Infinity, Infinity, -Infinity, -Infinity, 0, 0]);
       for (const n of model.nodes) if (vis[n.at] > 0.3) {
         const b = boxes[n.island];
@@ -378,6 +443,15 @@ export function stage({ onpick, onhover, label }) {
         const middle = b[5] / b[4];
         put(g.label, `650 ${big}px ${theme.font}`, big, color, 1, (w) => {
           const out = [];
+          if (kind === 'brain') {
+            // Outward from the middle of the brain through its lobe, until there is room.
+            const [cx, cy] = [width / 2, (height - FOOT * dpr) / 2];
+            const [gx, gy] = [middle, (b[1] + b[3]) / 2];
+            const far = Math.hypot(gx - cx, gy - cy) || 1;
+            const [ux, uy] = [(gx - cx) / far, (gy - cy) / far];
+            for (let more = 0; more < 460; more += 14) for (const side of [0, 34, -34]) out.push([gx + (ux * more - uy * side) * dpr - w * (0.5 - ux * 0.5), gy + (uy * more + ux * side) * dpr]);
+            return out;
+          }
           for (const more of [16, 30, 2, -14, -40, -80]) for (const side of [0, -0.3, 0.3]) out.push([middle - w / 2 + side * w, b[1] - more * dpr], [middle - w / 2 + side * w, b[3] + more * dpr]);
           out.push([middle - w / 2, (b[1] + b[3]) / 2]);
           return out;
@@ -424,7 +498,11 @@ export function stage({ onpick, onhover, label }) {
       if (off > 0.05) busy = true;
       else pos.set(goal);
     }
-    if (turning && !flat() && !calm && !drag) to.yaw += 0.0016;
+    const turns = turning && !flat() && !calm && !drag && !over && !chosen && document.hasFocus();
+    if (turns) to.yaw += 0.0024;
+    const skin = kind !== 'brain' || !shape ? 0 : chosen ? 0.34 : leave ? 0.6 : 1;
+    if (Math.abs(skin - skinned) < 0.01 || calm) skinned = skin;
+    else { skinned += (skin - skinned) * 0.09; busy = true; }
     if (spin && !drag) {
       to.yaw += spin;
       spin = Math.abs(spin) < 0.0004 ? 0 : spin * 0.94;
@@ -450,7 +528,7 @@ export function stage({ onpick, onhover, label }) {
     stats.frames += 1;
     stats.ms += ms;
     stats.worst = Math.max(stats.worst, ms);
-    if (busy || born.size || settling && !worker || turning && !flat() && !calm) wake();
+    if (busy || born.size || settling && !worker || turns) wake();
     return at;
   }
   function wake() {
@@ -528,7 +606,7 @@ export function stage({ onpick, onhover, label }) {
         own.pin(...pin);
       }
       drag.held = true;
-    } else if (drag.slide || drag.node) { follows = false; slide(-dx / cam.zoom, -dy / cam.zoom); } else {
+    } else if (drag.slide || (drag.node && moves())) { follows = false; slide(-dx / cam.zoom, -dy / cam.zoom); } else {
       to.yaw -= dx * 0.0062;
       to.pitch = Math.max(-1.45, Math.min(1.45, to.pitch + dy * 0.0062));
     }
@@ -556,7 +634,9 @@ export function stage({ onpick, onhover, label }) {
   };
   el.addEventListener('pointerup', drop);
   el.addEventListener('pointercancel', drop);
-  el.addEventListener('pointerleave', () => !drag && point(null));
+  el.addEventListener('pointerenter', () => { over = true; });
+  el.addEventListener('pointerleave', () => { over = false; if (!drag) point(null); wake(); });
+  window.addEventListener('focus', wake);
   el.addEventListener('dblclick', (ev) => {
     const node = under(ev);
     if (node) focusOn(node);
@@ -614,7 +694,9 @@ export function stage({ onpick, onhover, label }) {
       heavy = [...model.nodes].filter((node) => !isPlace(node)).sort((a, b) => b.size - a.size).slice(0, 160);
       [vis, want, screen] = [new Float32Array(n).fill(1), new Float32Array(n).fill(1), new Float32Array(n * 4)];
       points = new Float32Array((n * 4 + 8) * POINT); // each may have three rings
-      lines = new Float32Array((model.links.length + 1) * 2 * LINE);
+      // A fibre has several pieces.
+      lines = new Float32Array((model.links.length * (model.links.length > 3000 ? 5 : 12) + 400) * 2 * LINE + model.links.length * 14);
+      sparks = [...model.nodes].filter((node) => node.reach && Date.parse(node.updated || '') > Date.now() - 86400000).sort((a, b) => (a.updated < b.updated ? 1 : -1)).slice(0, 4);
       [order, chain, deep] = [new Int32Array(n), new Int32Array(n), new Float32Array(n)];
       theme = null;
       born = new Map();
@@ -635,11 +717,11 @@ export function stage({ onpick, onhover, label }) {
         else goal = null;
       } else {
         // A brain is read from the front: its distances from the goal say something.
-        Object.assign(to, model.rings ? { yaw: 0.16, pitch: 0.12 } : { yaw: 0.5, pitch: 0.24 });
+        Object.assign(to, kind === 'brain' ? { yaw: 0.42, pitch: 0.24 } : model.rings ? { yaw: 0.16, pitch: 0.12 } : { yaw: 0.5, pitch: 0.24 });
         start(false);
         weigh();
         fit(null, true);
-        if (!isCalm() && !flat() && !model.rings) spin = 0.012;
+        if (!isCalm() && !flat() && !model.rings && kind !== 'brain') spin = 0.012;
       }
       wake();
     },
@@ -654,6 +736,8 @@ export function stage({ onpick, onhover, label }) {
     arrange(next) {
       if (next === kind) return;
       kind = next;
+      turning = kind === 'brain';
+      if (turning) Object.assign(to, { yaw: 0.42, pitch: 0.24 });
       start(true);
       fit();
     },
@@ -674,6 +758,7 @@ export function stage({ onpick, onhover, label }) {
       paused = true;
       cancelAnimationFrame(frame);
       watch.disconnect();
+      window.removeEventListener('focus', wake);
       if (worker) worker.terminate();
       pen.end();
     },
