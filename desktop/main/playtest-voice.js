@@ -6,6 +6,7 @@
 // answer comes back the same way. Only on such a machine
 // (.github/workflows/talk.yml), never where a person could be in the room.
 
+const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -33,6 +34,11 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
 
   await call('openWorkspace', project());
   await call('createChat');
+  // The machine may still have her from the last run.
+  const own = (expr) => js(`import('./js/aloud/own.js').then(({ own, lookUp }) => lookUp().then(() => ${expr}))`).catch(() => null);
+  const folder = await own('own.offer.folder');
+  if (/phonon/.test(folder || '')) fs.rmSync(folder, { recursive: true, force: true });
+
   await js(`window.__meccha.runAction('talk.start'); 1`);
   const press = (label) => `[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.trim() === '${label}')`;
   check('it asks once whether a voice is to be downloaded', await until(`!!(${press('Not now')})`), (await page()).slice(-400));
@@ -78,6 +84,30 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
   await call('runAction', 'talk.end');
   check('it ends, and the microphone with it', await holds('!talk.on'), await talk('talk'));
   check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) === 4, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
+
+  // Meccha's own voice: fetched by a click, then it reads and talks.
+  await js(`window.__meccha.runAction('settings.open', 'voice'); 1`);
+  check('the settings offer a voice that sounds like a person', await until(`!!(${press('Download')})`), (await page()).slice(-900));
+  await js(`(${press('Download')} || { click() {} }).click(); 1`);
+  let there = false;
+  for (const end = Date.now() + 180000; !there && Date.now() < end; await wait(500)) there = await own('own.downloaded && !own.loading');
+  check('one click fetches it', there, await own('({ ...own, voices: own.voices.length })'));
+  check('and it can be heard there', await until(`!document.querySelector('[data-setting="speaker"] .btn').disabled`), await own('own.voice'));
+  await shot('voice-4-everly');
+  await js(`document.querySelector('.settings-close').click(); window.starts = 0; { const start = AudioBufferSourceNode.prototype.start; AudioBufferSourceNode.prototype.start = function (at) { window.starts += 1; return start.call(this, at); }; } 1`);
+  const reads = Date.now();
+  await js(`[...document.querySelectorAll('.aloud-btn')].at(-1).click(); 1`);
+  check('a reply is read in that voice', await until('window.starts > 1', 30000), { starts: await js('window.starts'), page: (await page()).slice(-400) });
+  numbers.voiceReadsMs = Date.now() - reads;
+  check('to its end', await until(`document.querySelector('.aloud-bar').hidden`, 60000));
+
+  await js(`window.__meccha.runAction('talk.start'); 1`);
+  check('voice mode begins without asking again', await holds('talk.on && talk.state === "listening"', 60000), (await page()).slice(-400));
+  await wait(2000);
+  play(question(1));
+  check('it answers in that voice', await holds('talk.speaks && talk.own.includes("four")', 30000), await talk('talk'));
+  check('and is heard to its end', await holds('!talk.speaks && talk.state === "listening"', 40000), await talk('talk'));
+  await call('runAction', 'talk.end');
 }
 
 module.exports = { voice };
