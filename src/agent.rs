@@ -4526,6 +4526,7 @@ impl Agent {
         crate::pace::mark("snapshot");
         if self.depth == 0 {
             crate::judge::Held::next_request(&mut self.state.held.lock().unwrap());
+            crate::abilities::meet(&self.runtime).await;
         }
         let mut method_used = None;
         let mut early: Option<Early> = None;
