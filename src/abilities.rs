@@ -191,7 +191,7 @@ impl Inner {
                     continue;
                 }
                 let judged = json!({"command": command_line(&config), "sandbox": false});
-                let free = || rt.permissions.unasked("Bash") || matches!(rt.permissions.check("Bash", &judged), crate::permissions::Decision::Allow);
+                let free = || rt.permissions.nothing_waits() || matches!(rt.permissions.check("Bash", &judged), crate::permissions::Decision::Allow);
                 if config.command.is_some() && free() {
                     todo.push(Do::Start(name, config));
                 } else {
