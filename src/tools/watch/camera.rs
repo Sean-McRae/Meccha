@@ -13,8 +13,6 @@ use crate::provider::Block;
 use crate::tools::{AppState, ToolContext};
 use crate::ui::PermissionChoice;
 use meccha_watch::stream::Views;
-#[cfg(not(test))]
-use meccha_watch::stream::{Film, Place};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -40,9 +38,12 @@ const JUDGE: &str = "You decide one thing: whether a person wants their own came
 /// builds ignore that.
 #[cfg(not(test))]
 pub(super) fn open() -> Result<Box<dyn Views>, String> {
-    let film = if cfg!(debug_assertions) { std::env::var_os("MECCHA_CAMERA_FILM") } else { None };
-    let place = film.map_or(Place::Camera, |film| Place::File(film.into(), 0));
-    Film::open(&place).map(|f| Box::new(f) as Box<dyn Views>)
+    #[cfg(debug_assertions)]
+    if let Some(film) = std::env::var_os("MECCHA_CAMERA_FILM") {
+        use meccha_watch::stream::{Film, Place};
+        return Film::open(&Place::File(film.into(), 0)).map(|f| Box::new(f) as Box<dyn Views>);
+    }
+    meccha_watch::camera::open()
 }
 
 /// Tests never open a camera: they draw one.

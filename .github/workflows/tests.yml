@@ -39,7 +39,8 @@ jobs:
           - part: browser
             run: cargo test --locked -p meccha-browser --no-fail-fast -- --test-threads=1
           - part: build
-            run: cargo build --locked --release -p meccha
+            # What only a build for trying things out may know is not in it.
+            run: cargo build --locked --release -p meccha && ! grep -qa MECCHA_CAMERA_FILM target/release/meccha
     steps:
       - uses: actions/checkout@v7.0.1
         with:

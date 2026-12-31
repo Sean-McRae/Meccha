@@ -35,8 +35,9 @@ pub fn tool_def() -> ToolDef {
                 "when": {"type": "string", "description": "What is seen when it happens, and what looks like it but is not it: \"a person waves an open hand at the camera; scratching the head or drinking is not it\"."},
                 "say": {"type": "string", "description": "What the person is told that moment: \"a short greeting\"."},
                 "tell": {"type": "boolean", "description": "You are woken for it, to act. Without say this is so."},
-                "after": {"type": "string", "description": "The name of what must have happened before: they can only be back after they left."}
-            }, "required": ["when"]}},
+                "after": {"type": "string", "description": "The name of what must have happened before: they can only be back after they left."},
+                "still": {"type": "number", "exclusiveMinimum": 0, "description": "It is that nothing moves for so many seconds: a film is paused, somebody has fallen asleep. Needs no when."}
+            }}},
             "company": {"type": "string", "description": "With live: what remarks the person wants while you watch together, in their words."},
             "on": {"type": "boolean", "description": "With live: false ends it."}
         }

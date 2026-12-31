@@ -16,7 +16,9 @@ the noise of a camera and somebody's breath are no movement. It decides only
 when a look is worth it. For something that is waited for, that is 0.75 s
 after a movement began: earlier a hand that goes up is no wave yet. For
 remarks it is the end of a scene or of a sentence. Where nothing changes and
-nobody speaks, nobody is asked.
+nobody speaks, no model is asked: the eye goes on seeing every picture, and
+looks again with the first movement. That nothing moves for some time can be
+waited for as well (`still`), and the program sees that itself.
 
 **The looker judges.** It is the person's own model, in the lane for side
 work, without thought: one small sheet of six pictures with their times, what
@@ -60,5 +62,10 @@ managers, questions of the system) are black, and Meccha's too.
 **Its end.** The person's stop, a plain "stop watching" before any model reads
 it, `on: false`, the end of the source or of the agent. `sign` shows it in the
 terminal, `watching` and `camera` in `state` of the [live protocol](../LIVE.md).
+
+**The camera itself.** On Windows it is read with the system's own Media
+Foundation (`camera_win.rs`), looked for only when a camera is wanted, since
+some editions of Windows start without it. A test reads a film through the
+same way; no test opens a camera. Elsewhere ffmpeg reads it for now.
 
 A debug build takes the film in `MECCHA_CAMERA_FILM` for the camera.

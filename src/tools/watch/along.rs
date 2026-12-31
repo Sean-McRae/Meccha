@@ -118,6 +118,9 @@ struct Awaited {
     tell: bool,
     /// It can only happen after this one has.
     after: Option<String>,
+    /// It is that nothing has moved for so many seconds: the program sees
+    /// that by itself, and no model is asked.
+    still: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -144,7 +147,12 @@ fn wish(input: &Value) -> Result<Wish, String> {
     let mut events: Vec<Awaited> = Vec::new();
     for (i, one) in all.iter().enumerate() {
         let one = if one.is_string() { json!({"when": one}) } else { one.clone() };
-        let when = text(&one, "when");
+        // Small models send numbers as text.
+        let still = one["still"].as_f64().or_else(|| one["still"].as_str()?.trim().parse().ok()).filter(|s| *s > 0.0);
+        let when = match (text(&one, "when"), still) {
+            (when, Some(s)) if when.is_empty() => format!("nothing has moved for {s} s"),
+            (when, _) => when,
+        };
         if when.is_empty() {
             return Err("Each thing in for needs when: what is seen when it happens, and what looks like it but is not it.".into());
         }
@@ -154,7 +162,7 @@ fn wish(input: &Value) -> Result<Wish, String> {
         }
         let say = text(&one, "say");
         let tell = one["tell"].as_bool().unwrap_or(say.is_empty());
-        events.push(Awaited { name, when, say, tell, after: Some(word(&text(&one, "after"))).filter(|a| !a.is_empty()) });
+        events.push(Awaited { name, when, say, tell, after: Some(word(&text(&one, "after"))).filter(|a| !a.is_empty()), still });
     }
     if let Some(lost) = events.iter().find(|e| e.after.as_ref().is_some_and(|a| *a == e.name || !events.iter().any(|o| o.name == *a))) {
         return Err(format!("after of \"{}\" must be the name of another thing in for.", lost.name));
@@ -177,10 +185,28 @@ impl Standing {
     /// only leave again who came back: a question about what cannot be is
     /// answered wrongly now and then, and costs time.
     fn asked<'a>(&self, wish: &'a Wish) -> Vec<&'a Awaited> {
-        wish.events.iter().filter(|e| match &e.after {
+        wish.events.iter().filter(|e| e.still.is_none() && self.can(wish, e)).collect()
+    }
+
+    fn can(&self, wish: &Wish, e: &Awaited) -> bool {
+        match &e.after {
             Some(first) => self.on.contains_key(first),
             None => !(self.on.contains_key(&e.name) && Self::leads(wish, e)),
-        }).collect()
+        }
+    }
+
+    /// Those of which the program knows itself that they are so now, after
+    /// nothing has moved for `still` seconds: each is news once.
+    fn stands_still<'a>(&mut self, wish: &'a Wish, now: f64, still: f64) -> Vec<&'a Awaited> {
+        let mut news = Vec::new();
+        for (e, long) in wish.events.iter().filter_map(|e| Some((e, e.still?))) {
+            if still < long {
+                self.no(wish, e, now);
+            } else if self.can(wish, e) && self.yes(wish, e, now, false) {
+                news.push(e);
+            }
+        }
+        news
     }
 
     /// Whether another one waits for it: it is a state, until that one comes.
@@ -568,12 +594,21 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
         if it.listens() {
             paces[1].said();
         }
+        let still = lock(&it.sees).eye.still_for(now);
+        let news: Vec<Awaited> = lock(&it.notes).standing.stands_still(&wish, now, still).into_iter().cloned().collect();
+        for e in news {
+            it.tells(Instant::now(), &format!("{}: {}", e.name, e.when), e.tell);
+            if !e.say.is_empty() {
+                it.tells(Instant::now(), "they were told", false);
+                voice::chat(format!("{}: nothing has moved for {still:.0} s.", it.name));
+            }
+        }
         if it.unsure.swap(false, Ordering::SeqCst) {
             paces[0].unsure();
         }
         for (i, lane) in [Lane::Events, Lane::Company].into_iter().enumerate() {
             let wanted = match lane {
-                Lane::Events => !wish.events.is_empty(),
+                Lane::Events => wish.events.iter().any(|e| e.still.is_none()),
                 Lane::Company => !wish.company.is_empty() && voice::wants(),
             };
             if !wanted || it.out[i].load(Ordering::SeqCst) >= if lane == Lane::Events { most } else { 1 } {
@@ -581,8 +616,9 @@ fn watches(it: &Arc<Along>, mut views: Box<dyn Views>, jobs: &UnboundedSender<Jo
             }
             let sees = lock(&it.sees);
             let Some(turn) = paces[i].due(now, &sees.eye) else { continue };
-            // Where nothing happens nobody wants to be talked to.
-            if lane == Lane::Company && turn.why == Why::Quiet {
+            // Where nothing changes nothing can have happened, and nobody
+            // wants to be talked to. The eye goes on seeing every picture.
+            if turn.why == Why::Quiet {
                 continue;
             }
             let frames = sees.reel.pick(turn.from, turn.to, FRAMES);
@@ -741,7 +777,7 @@ async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> 
             _ => unsure = true,
         }
     }
-    if unsure && job.turn.why != Why::Quiet {
+    if unsure {
         it.unsure.store(true, Ordering::SeqCst);
     }
     true
@@ -1376,6 +1412,12 @@ pub(super) mod tests {
         // Nobody there from the start has not left, but may come back.
         let mut now = Standing::default();
         assert!(!now.yes(&wish, left, 0.1, true) && names(&now) == ["back", "event3"]);
+        // That nothing moves the program sees itself: once each time.
+        let paused = super::wish(&json!({"for": [{"name": "paused", "still": "20"}]})).unwrap();
+        let mut now = Standing::default();
+        assert!(now.asked(&paused).is_empty() && paused.events[0].when == "nothing has moved for 20 s");
+        let news = [(30.0, 19.0), (32.0, 21.0), (40.0, 29.0), (41.0, 0.0), (62.0, 21.0)].map(|(at, still)| now.stands_still(&paused, at, still).len());
+        assert_eq!(news, [0, 1, 0, 0, 1]);
         for bad in [json!({"for": [{"name": "x"}]}), json!({"for": [{"when": "a", "after": "b"}]})] {
             assert!(super::wish(&bad).is_err(), "{bad}");
         }

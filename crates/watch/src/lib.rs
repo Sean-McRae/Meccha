@@ -10,6 +10,7 @@
 
 mod against;
 pub mod along;
+pub mod camera;
 mod live;
 pub mod moments;
 mod sheet;
