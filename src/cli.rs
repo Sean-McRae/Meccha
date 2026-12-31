@@ -489,6 +489,9 @@ pub enum SessionsAction {
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// With --json: every message from the first on, also what summaries replaced
+        #[arg(long, requires = "json")]
+        whole: bool,
     },
     /// Export a session to a Markdown file
     Export {
