@@ -24,7 +24,7 @@ All notable changes to Meccha, newest first.
 - **A code or a password is not written into the memory without a second thought.** When the model wants to keep one, it is asked once whether you wanted it remembered. It is also told not to keep what holds only for now, a maybe, or what somebody else wrote.
 
 ### Agent
-- **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
+- **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, with its files, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
 - **Stop counts from the moment you send**, also while Meccha is still starting. What you write after it goes out as usual.
 
 ### Desktop app

@@ -424,7 +424,13 @@ async function model(request) {
 let turn = null; // { id, stopped, stop(), onStop(fn) }
 const waiting = []; // { id, text, files, when, why? }
 const tellQueue = () => say({ type: 'queue', ids: waiting.map((m) => m.id) });
-const words = (m) => [m.text, ...(m.files || []).map((f) => `@${f}`)].filter(Boolean).join('\n');
+// As the program names files: on one line, from the folder it works in.
+const named = (file) => {
+  const near = path.relative(options.cwd, file);
+  const shown = near.startsWith('..') || path.isAbsolute(near) ? file : near;
+  return /\s/.test(shown) ? `"${shown}"` : `@${shown}`;
+};
+const words = (m) => [m.text, (m.files || []).map(named).join(' ')].filter(Boolean).join('\n');
 
 let polish = 'on'; // as /polish set it
 /** A clearer wording is sent beside the message, or shown first (/polish preview). false: not sent. */
@@ -449,6 +455,20 @@ async function polished(message) {
   return true;
 }
 const notice = (message) => say({ type: 'system', subtype: 'status', status: 'notice', message, session_id: session });
+
+/** The person's own hook before each message. False: stopped meanwhile, and the message goes nowhere. */
+async function hooked(now) {
+  let hooks = [];
+  try {
+    hooks = JSON.parse(fs.readFileSync(path.join(configDir, 'settings.json'), 'utf8')).hooks.UserPromptSubmit.flatMap((h) => h.hooks);
+  } catch {}
+  for (const { command } of hooks) {
+    const child = spawn(command, { shell: true, cwd: options.cwd, stdio: 'ignore', windowsHide: true });
+    await Promise.race([new Promise((resolve) => child.on('close', resolve)), new Promise((resolve) => now.onStop(resolve))]);
+    if (now.stopped) return false;
+  }
+  return true;
+}
 
 let introduced = ''; // the session whose `init` was said
 const spent = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }; // by all replies
@@ -476,6 +496,12 @@ async function run(message) {
   });
   if (/^PLAY: polish/.test(message.text) && !(await polished(message))) {
     turn = null;
+    say(resultOf('not_sent', ''));
+    return state();
+  }
+  if (!(await hooked(now))) {
+    turn = null;
+    say({ type: 'draft', text: words(message) });
     say(resultOf('not_sent', ''));
     return state();
   }

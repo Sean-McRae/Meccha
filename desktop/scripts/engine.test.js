@@ -939,3 +939,30 @@ test('a message that never reached the model is a draft again, and no part of th
   off();
   assert.deepStrictEqual(drafts, ['clearer words', 'some words', 'some words\n\nand more']);
 });
+
+test('what comes back into the message box has its files, not their names in the text', async () => {
+  const { store, engine, bus } = await parts;
+  const drafts = [];
+  const off = bus.on('draft', (d) => drafts.push([d.text, (d.files || []).map((f) => f.path)]));
+  const file = (path) => ({ path, name: path.split('/').pop(), kind: 'file' });
+  const [sea, boats, notes] = ['/work/sea.png', '/else/two boats.txt', '/work/notes.txt'].map(file);
+  const back = async (text, messages) => {
+    const [first, second] = messages;
+    const { chatId } = await engine.send(first.text, { attachments: first.files });
+    const chat = store.state.chats[chatId];
+    if (second) await engine.send(second.text, { chatId, when: 'next', attachments: second.files });
+    event(chat, { type: 'turn', id: chat.messages[0].id }, ...(second ? [{ type: 'steered', id: chat.queue[0].id }] : []), ...(text === null ? [] : [{ type: 'draft', text }]), result({ subtype: 'not_sent', result: '' }));
+    assert.deepStrictEqual([chat.messages, chat.queue || []], [[], []], text);
+    delete store.state.chats[chatId];
+    store.state.activeChat = {};
+    return drafts.pop();
+  };
+  const both = [sea.path, boats.path];
+  assert.deepStrictEqual(await back('look at these\n@sea.png "/else/two boats.txt"', [{ text: 'look at these', files: [sea, boats] }]), ['look at these', both]);
+  assert.deepStrictEqual(await back('@sea.png', [{ text: '', files: [sea] }]), ['', [sea.path]]);
+  assert.deepStrictEqual(await back('one\n@sea.png\n\nand two\n@notes.txt', [{ text: 'one', files: [sea] }, { text: 'and two', files: [notes] }]), ['one\n\nand two', [sea.path, notes.path]]);
+  assert.deepStrictEqual(await back(null, [{ text: 'an older program', files: [sea] }]), ['an older program', [sea.path]]);
+  // Words nobody here knows are not taken away.
+  assert.deepStrictEqual(await back('look\n@sea.png\nand a line more', [{ text: 'look', files: [sea] }]), ['look\n@sea.png\nand a line more', []]);
+  off();
+});
