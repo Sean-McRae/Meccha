@@ -8,7 +8,7 @@ const { app, BrowserWindow, dialog, Menu, clipboard, nativeTheme, screen, sessio
 const path = require('node:path');
 const fs = require('node:fs');
 
-const { playtestDir } = require('./flags.js');
+const { playtestDir, realModel } = require('./flags.js');
 const { PAGE, isPage, setWindow, getWindow, handle, send, text } = require('./ipc.js');
 
 const MIN_WIDTH = 720;
@@ -133,6 +133,8 @@ function installKeys(win) {
 
 // ── What the page may not do ───────────────────────────────────────────────
 
+const outside = []; // what the playtest would have opened
+
 function openOutside(url) {
   let parsed;
   try {
@@ -141,7 +143,8 @@ function openOutside(url) {
     return false;
   }
   if (!['http:', 'https:', 'mailto:'].includes(parsed.protocol)) return false;
-  shell.openExternal(parsed.href).catch(() => {});
+  if (playtestDir) outside.push(parsed.href);
+  else shell.openExternal(parsed.href).catch(() => {});
   return true;
 }
 
@@ -302,7 +305,9 @@ function createWindow(hooks) {
     if (shown || win.isDestroyed()) return;
     shown = true;
     if (saved && saved.maximized) win.maximize();
-    win.show();
+    // The playtest works beside whatever the person at the computer does.
+    if (playtestDir) win.showInactive();
+    else win.show();
     send('window:state', stateNow(win));
   };
   win.once('ready-to-show', () => setTimeout(show, 1500));
@@ -332,7 +337,7 @@ function createWindow(hooks) {
   installClosing(win);
   installRecovery(win, hooks);
 
-  win.loadFile(PAGE, playtestDir ? { query: { playtest: '1' } } : undefined);
+  win.loadFile(PAGE, playtestDir && realModel ? { query: { playtest: '1' } } : undefined);
   return win;
 }
 
@@ -354,4 +359,4 @@ function installWindow() {
   handle('app:openExternal', ({ value }) => openOutside(text(value, 8000)));
 }
 
-module.exports = { COLORS, TITLE_BAR, createWindow, installWindow, focusWindow, zoomBy, agreeToStop, closeWithoutAsking };
+module.exports = { COLORS, TITLE_BAR, createWindow, installWindow, focusWindow, zoomBy, agreeToStop, closeWithoutAsking, outside };

@@ -62,11 +62,13 @@ function installApp() {
       userData: app.getPath('userData'),
     };
   });
+  // The playtest leaves the person's clipboard alone.
+  const board = playtest ? playtest.clipboard : clipboard;
   handle('app:clipboardWrite', ({ value }) => {
-    clipboard.writeText(String(value == null ? '' : value));
+    board.writeText(String(value == null ? '' : value));
     return true;
   });
-  handle('app:clipboardRead', () => clipboard.readText());
+  handle('app:clipboardRead', () => board.readText());
 }
 
 async function start() {

@@ -9,7 +9,7 @@ const { app } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 
-const { playtestDir } = require('./flags.js');
+const { playtestDir, realModel } = require('./flags.js');
 const { handle, handleSync, errorText } = require('./ipc.js');
 
 const GAP = 1500; // between two writes, at least
@@ -179,7 +179,7 @@ function save(update) {
 }
 
 function installStore() {
-  const off = playtestDir && !process.env.MECCHA_PLAYTEST_STATE;
+  const off = playtestDir && realModel;
   handle('store:load', () => {
     if (off) return null;
     if (base !== null) return [...pieces()].join(''); // the page starts again

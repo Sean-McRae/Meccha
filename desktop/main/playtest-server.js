@@ -20,7 +20,7 @@ function readRequest(body) {
     for (const part of parts) {
       if (part.type === 'tool_result') {
         results.push(typeof part.content === 'string' ? part.content : (part.content || []).map((p) => p.text || '').join('\n'));
-      } else if (part.type === 'text' && /^\s*PLAY:/.test(part.text || '')) {
+      } else if (part.type === 'text' && /^\s*(-+\s*)?PLAY:|^\s*I allow th(is|ese):/.test(part.text || '')) {
         // At the start only: the CLI quotes earlier messages in its context.
         ask = part.text;
         results = [];
