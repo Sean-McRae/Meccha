@@ -22,6 +22,8 @@
   /* Lines */
   --line: rgba(24, 30, 30, 0.1);
   --line-strong: rgba(24, 30, 30, 0.18);
+  /* The edge of what you type in or switch: 3:1 on every surface */
+  --line-control: #858c8b;
 
   /* Words */
   --text: #1b2020;
@@ -34,10 +36,10 @@
   --accent-hover: #0a695f;
   --accent-soft: rgba(12, 122, 111, 0.1);
   --on-accent: #ffffff;
-  --focus: rgba(12, 122, 111, 0.55);
+  --focus: var(--accent);
 
   /* Status only */
-  --ok: #1f7f4c;
+  --ok: #1a7143;
   --warn: #925d05;
   --warn-soft: rgba(199, 134, 20, 0.13);
   --warn-line: rgba(160, 104, 10, 0.32);
@@ -47,10 +49,10 @@
   --on-danger: #ffffff;
 
   /* Diffs */
-  --diff-add: rgba(38, 150, 88, 0.13);
-  --diff-add-word: rgba(38, 150, 88, 0.28);
-  --diff-del: rgba(208, 62, 50, 0.1);
-  --diff-del-word: rgba(208, 62, 50, 0.24);
+  --diff-add: rgba(38, 150, 88, 0.08);
+  --diff-add-word: rgba(38, 150, 88, 0.16);
+  --diff-del: rgba(208, 62, 50, 0.06);
+  --diff-del-word: rgba(208, 62, 50, 0.14);
 
   /* Code */
   --code-text: #262c2c;
@@ -58,7 +60,7 @@
   --code-string: #2b7444;
   --code-number: #9a5410;
   --code-title: #1f61a8;
-  --code-comment: #6d7675;
+  --code-comment: #555f5f;
   --code-attr: #0b7268;
 
   /* Terminal (read by terminal.js) */
@@ -145,6 +147,7 @@
 
   --line: rgba(255, 255, 255, 0.085);
   --line-strong: rgba(255, 255, 255, 0.16);
+  --line-control: #7a8281;
 
   --text: #eaedec;
   --text-2: #adb4b3;
@@ -155,7 +158,6 @@
   --accent-hover: #7adacb;
   --accent-soft: rgba(98, 205, 189, 0.13);
   --on-accent: #06241f;
-  --focus: rgba(98, 205, 189, 0.6);
 
   --ok: #6cc791;
   --warn: #e3b25c;
@@ -166,17 +168,17 @@
   --danger-line: rgba(240, 137, 126, 0.32);
   --on-danger: #2c0905;
 
-  --diff-add: rgba(96, 196, 138, 0.14);
-  --diff-add-word: rgba(96, 196, 138, 0.3);
-  --diff-del: rgba(240, 120, 108, 0.13);
-  --diff-del-word: rgba(240, 120, 108, 0.3);
+  --diff-add: rgba(96, 196, 138, 0.1);
+  --diff-add-word: rgba(96, 196, 138, 0.16);
+  --diff-del: rgba(240, 120, 108, 0.1);
+  --diff-del-word: rgba(240, 120, 108, 0.18);
 
   --code-text: #dde2e1;
   --code-keyword: #cfa3e4;
   --code-string: #93cda3;
   --code-number: #e2af7c;
   --code-title: #8ebdec;
-  --code-comment: #8a9291;
+  --code-comment: #a3abaa;
   --code-attr: #79cfc2;
 
   --term-bg: #1c1e1f;

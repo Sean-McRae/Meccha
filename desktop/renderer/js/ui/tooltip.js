@@ -53,10 +53,19 @@ export function installTooltips() {
   document.addEventListener('pointerdown', hide, true);
   document.addEventListener('keydown', hide, true);
   document.addEventListener('scroll', hide, true);
-  // Icon-only buttons take their name from the tip.
+  // Icon-only buttons take their name from the tip, unless they have one.
+  const given = new WeakMap();
+  const hasName = (el) =>
+    (el.hasAttribute('aria-label') && el.getAttribute('aria-label') !== given.get(el)) ||
+    el.hasAttribute('aria-labelledby') ||
+    !!el.textContent.trim() ||
+    !!(el.labels && el.labels.length) ||
+    !!el.querySelector('img[alt]:not([alt=""])');
   const name = (root) => {
     for (const el of root.querySelectorAll ? [root, ...root.querySelectorAll('[data-tip]')] : []) {
-      if (el.dataset && el.dataset.tip && !el.textContent.trim()) el.setAttribute('aria-label', el.dataset.tip);
+      if (!el.dataset || !el.dataset.tip || hasName(el)) continue;
+      given.set(el, el.dataset.tip);
+      el.setAttribute('aria-label', el.dataset.tip);
     }
   };
   name(document.body);

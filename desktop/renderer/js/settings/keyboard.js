@@ -1,5 +1,5 @@
 import { state } from '../state.js';
-import { allActions } from '../actions.js';
+import { everyAction } from '../actions.js';
 import { h, clear } from '../ui/dom.js';
 import { keysEl } from '../ui/keys.js';
 import { section } from './kit.js';
@@ -28,7 +28,7 @@ export default {
   build(ctx) {
     const body = h('div', { dataset: { setting: 'shortcuts' } });
     const draw = () => {
-      clear(body).append(...shortcutGroups(allActions(), state.prefs.sendKey).map(([title, rows]) => section(title, h('dl.keys-list', rows.map((r) => h('div', h('dt', r.title), h('dd', keysEl(r.keys))))))));
+      clear(body).append(...shortcutGroups(everyAction(), state.prefs.sendKey).map(([title, rows]) => section(title, h('dl.keys-list', rows.map((r) => h('div', h('dt', r.title), h('dd', keysEl(r.keys))))))));
     };
     ctx.on('prefs', ({ key }) => key === 'sendKey' && draw());
     draw();

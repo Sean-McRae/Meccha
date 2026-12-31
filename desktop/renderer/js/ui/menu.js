@@ -1,7 +1,8 @@
 // Menus: popup lists for pickers, "more" buttons and right-click.
 import { h, append } from './dom.js';
 import { icon } from './icon.js';
-import { keysEl } from './keys.js';
+import { keysEl, matches } from './keys.js';
+import { allActions } from '../actions.js';
 
 let open = null;
 
@@ -24,7 +25,8 @@ export const menuIsOpen = () => !!open;
  * items: { label, detail, icon, keys, checked, danger, disabled, run, node }
  *        or { separator: true } or { heading: 'Text' }.
  * options: align 'start' | 'end', side 'bottom' | 'top', width, search
- *          (placeholder: adds a filter field), onClose.
+ *          (placeholder: adds a filter field), label (its name for screen
+ *          readers; else the anchor's), onClose.
  * Opening it again from the same anchor closes it.
  */
 export function showMenu(anchor, items, options = {}) {
@@ -34,7 +36,7 @@ export function showMenu(anchor, items, options = {}) {
   }
   closeMenu();
   const isElement = anchor instanceof Element;
-  const el = h('div.menu', { role: 'menu', tabindex: '-1' });
+  const el = h('div.menu', { role: 'menu', tabindex: '-1', 'aria-label': options.label || (isElement && nameOf(anchor)) || 'Actions' });
   if (options.width) Object.assign(el.style, { width: `${options.width}px`, maxWidth: 'none' });
   const list = h('div');
 
@@ -80,7 +82,7 @@ export function showMenu(anchor, items, options = {}) {
 
   let field = null;
   if (options.search) {
-    field = h('input.field', { type: 'search', placeholder: options.search, spellcheck: 'false', oninput: () => draw(field.value) });
+    field = h('input.field', { type: 'search', placeholder: options.search, 'aria-label': options.search, spellcheck: 'false', oninput: () => draw(field.value) });
     el.append(h('div.menu-search', field));
   }
   draw();
@@ -99,7 +101,9 @@ export function showMenu(anchor, items, options = {}) {
     all[at < 0 ? (by > 0 ? 0 : all.length - 1) : (at + by + all.length) % all.length].focus();
   };
   const onKey = (ev) => {
-    if (ev.key === 'Escape') {
+    // A shortcut does its work without the menu, from where the focus was.
+    if (allActions().some((a) => a.keys && matches(ev, a.keys))) closeMenu();
+    else if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
       closeMenu();
@@ -130,7 +134,8 @@ export function showMenu(anchor, items, options = {}) {
     closeMenu();
   };
   const onBlur = () => closeMenu();
-  document.addEventListener('keydown', onKey, true);
+  // On the window, which hears a key before the shortcuts on the document do.
+  window.addEventListener('keydown', onKey, true);
   document.addEventListener('pointerdown', onDown, true);
   window.addEventListener('blur', onBlur);
   window.addEventListener('resize', onBlur);
@@ -140,7 +145,7 @@ export function showMenu(anchor, items, options = {}) {
     onClose: options.onClose,
     returnFocus: document.activeElement !== document.body ? document.activeElement : null,
     cleanup() {
-      document.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('pointerdown', onDown, true);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('resize', onBlur);
@@ -151,6 +156,8 @@ export function showMenu(anchor, items, options = {}) {
   else (el.querySelector('.menu-item[aria-checked="true"]') || el).focus({ preventScroll: false });
   return el;
 }
+
+const nameOf = (el) => el.getAttribute('aria-label') || el.dataset.tip || el.textContent.trim();
 
 function place(el, at, { align = 'start', side = 'bottom' }) {
   const gap = 5;

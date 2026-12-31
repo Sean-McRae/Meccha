@@ -151,12 +151,12 @@
   width: 100%;
   height: 32px;
   padding: 0 10px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-control);
   border-radius: var(--r-sm);
   background: var(--raised);
   color: var(--text);
   font-size: var(--fs-ui);
-  transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+  transition: border-color var(--t-fast) var(--ease);
 }
 
 textarea.field {
@@ -170,9 +170,9 @@ textarea.field {
 }
 
 .field:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  outline: 1px solid var(--focus);
+  outline-offset: 0;
+  border-color: var(--focus);
 }
 
 .field[aria-invalid='true'] {
@@ -182,6 +182,7 @@ textarea.field {
 .field:disabled {
   color: var(--text-disabled);
   background: var(--sunken);
+  border-color: var(--line-strong);
 }
 
 input[type='search']::-webkit-search-cancel-button {
@@ -196,28 +197,36 @@ input[type='search']::-webkit-search-cancel-button {
   width: 34px;
   height: 20px;
   margin: 0;
+  border: 1px solid var(--line-control);
   border-radius: 99px;
-  background: var(--line-strong);
+  background: transparent;
   flex: none;
-  transition: background var(--t-base) var(--ease);
+  transition: background var(--t-base) var(--ease), border-color var(--t-base) var(--ease);
+}
+
+.switch:hover {
+  background: var(--hover);
 }
 
 .switch::after {
   content: '';
   position: absolute;
-  inset: 2px auto 2px 2px;
-  width: 16px;
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-  transition: transform var(--t-base) var(--ease-out);
+  background: var(--line-control);
+  transition: transform var(--t-base) var(--ease-out), background var(--t-base) var(--ease);
 }
 
 .switch:checked {
+  border-color: var(--accent);
   background: var(--accent);
 }
 
 .switch:checked::after {
+  background: var(--on-accent);
   transform: translateX(14px);
 }
 
@@ -400,11 +409,17 @@ kbd,
   color: var(--text-2);
 }
 
-.menu-item:hover,
+.menu-item:hover {
+  background: var(--hover);
+}
+
 .menu-item:focus-visible,
 .menu-item.active {
-  background: var(--hover);
-  outline: none;
+  background: var(--selected);
+}
+
+.menu-item:focus-visible {
+  outline-offset: -2px;
 }
 
 .menu-item > .menu-text {
@@ -418,6 +433,10 @@ kbd,
   font-size: var(--fs-small);
   line-height: 1.4;
   white-space: normal;
+}
+
+.menu-item:is(:hover, :focus-visible, .active) .menu-detail {
+  color: var(--text-2);
 }
 
 .menu-item > .menu-check {
@@ -533,6 +552,17 @@ dialog.dialog::backdrop {
   animation: pop-in var(--t-slow) var(--ease-out);
 }
 
+/* What is said to a screen reader takes no room. */
+.live {
+  top: 0;
+  left: 0;
+}
+
+.toast .btn {
+  gap: 7px;
+  margin: -4px -6px -4px 4px;
+}
+
 .toast.error > svg {
   color: var(--danger);
 }
@@ -582,4 +612,113 @@ dialog.dialog::backdrop {
   padding: 10px 12px;
   color: var(--text-3);
   font-size: var(--fs-small);
+}
+
+/* ── High contrast ────────────────────────────────────────────────────── */
+
+/* Windows takes away every background and shadow there, and with them all that
+   is only said by one. What is chosen gets the system's own highlight, here
+   for the whole window, because it has to win over each part's styles. */
+@media (forced-colors: active) {
+  .nav-item[aria-current],
+  .side-row.selected,
+  .palette-row.active,
+  .menu-item:focus-visible,
+  .menu-item.active,
+  .segmented > button:is([aria-selected='true'], [aria-checked='true']),
+  .icon-btn:is([aria-pressed='true'], [aria-expanded='true']),
+  .chip[aria-expanded='true'],
+  .act-item.open > .act-row,
+  .choice:has(input:checked),
+  .preset[aria-pressed='true'],
+  .btn.primary {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    color: HighlightText !important;
+  }
+
+  .nav-item[aria-current] *,
+  .side-row.selected *,
+  .palette-row.active *,
+  .menu-item:focus-visible *,
+  .menu-item.active *,
+  .choice:has(input:checked) *,
+  .preset[aria-pressed='true'] *,
+  .act-item.open > .act-row * {
+    background-color: transparent !important;
+    color: HighlightText !important;
+  }
+
+  .nav-dot,
+  .side-dot,
+  .progress > i,
+  .first-dots i.on {
+    forced-color-adjust: none;
+    background: Highlight !important;
+  }
+
+  :is(.nav-item[aria-current], .side-row.selected) :is(.nav-dot, .side-dot) {
+    background: HighlightText !important;
+  }
+
+  .progress,
+  .segmented,
+  .kbd,
+  .badge,
+  #tip {
+    border: 1px solid;
+  }
+
+  .progress {
+    height: 8px;
+  }
+
+  .segmented > button {
+    height: 22px;
+  }
+
+  /* A picture of colours keeps them. */
+  .theme-picture {
+    forced-color-adjust: none;
+  }
+
+  .theme input:checked + .theme-picture {
+    outline: 3px solid Highlight !important;
+  }
+
+  .switch {
+    forced-color-adjust: none;
+    border-color: ButtonText;
+    background: Canvas !important;
+  }
+
+  .switch::after {
+    background: ButtonText;
+  }
+
+  .switch:checked {
+    border-color: Highlight;
+    background: Highlight !important;
+  }
+
+  .switch:checked::after {
+    background: HighlightText;
+  }
+
+  :is(.btn, .icon-btn, .menu-item, .field, .switch):disabled {
+    opacity: 1;
+    border-color: GrayText;
+    color: GrayText;
+  }
+
+  .field:focus,
+  .rename-field:focus,
+  .composer-box:focus-within {
+    outline: 2px solid Highlight;
+  }
+
+  :is(.side-edge, .panel-handle):focus-visible::after {
+    forced-color-adjust: none;
+    background: Highlight;
+  }
 }

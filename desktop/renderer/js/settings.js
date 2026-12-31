@@ -7,7 +7,7 @@ import { update, advanceUpdate } from './updates.js';
 import { h, clear } from './ui/dom.js';
 import { icon } from './ui/icon.js';
 import { openDialog } from './ui/dialog.js';
-import { toast } from './ui/toast.js';
+import { toast, installToasts } from './ui/toast.js';
 import { findSettings } from './settings/find.js';
 import general from './settings/general.js';
 import appearance from './settings/appearance.js';
@@ -156,6 +156,7 @@ async function nextUpdateStep() {
 }
 
 export function installSettings() {
+  installToasts();
   action({ id: 'settings.open', title: 'Settings', group: 'App', icon: 'settings', keys: 'mod+comma', inTerminal: true, run: (page) => openSettings(page) });
   action({
     id: 'update.next',
