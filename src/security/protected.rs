@@ -109,7 +109,7 @@ fn reason_with(path: &Path, cwd: &Path, hooks: Option<&Path>) -> Option<&'static
         return Some("CI or git hooks run it by themselves");
     }
     // What other coding tools load and run on their own.
-    if (below(".claude") || below(".codex") || below(".cursor") || below(".gemini") || below(".opencode")) && !name.ends_with(".md") {
+    if meccha_plugins::formats::OTHER_SETTINGS.iter().any(|folder| below(folder)) && !name.ends_with(".md") {
         return Some("another coding tool runs the commands it names");
     }
     None
@@ -183,8 +183,10 @@ mod tests {
             "sub/.cargo/config.toml",
             "sub/.meccha/settings.json",
             ".husky/pre-commit",
-            ".claude/settings.json",
         ] {
+            assert!(reason(&cwd.join(rel), &cwd).is_some(), "{rel}");
+        }
+        for rel in meccha_plugins::formats::OTHER_SETTING_FILES {
             assert!(reason(&cwd.join(rel), &cwd).is_some(), "{rel}");
         }
         for rel in ["src/main.rs", "README.md", ".gitignore", ".meccha/memory/notes/a.md", "docs/env.md", ".github/ISSUE_TEMPLATE.md", ".git/index", ".git/refs/heads/x", "src/config.toml", "hooks/use.ts", ".github/dependabot.yml"] {

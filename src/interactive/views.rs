@@ -168,7 +168,7 @@ pub(crate) enum Workspace {
 /// Files that mark a project even before it has source files.
 const PROJECT_MARKERS: &[&str] = &[
     "Cargo.toml", "package.json", "pyproject.toml", "setup.py", "go.mod", "Gemfile", "pom.xml",
-    "build.gradle", "Makefile", "CMakeLists.txt", "MECCHA.md", "AGENTS.md", "CLAUDE.md",
+    "build.gradle", "Makefile", "CMakeLists.txt", "MECCHA.md", "AGENTS.md",
 ];
 
 pub(crate) fn workspace_kind(cwd: &Path, files: &[String]) -> Workspace {
@@ -262,7 +262,7 @@ pub(crate) fn content_box(lines: &[(String, String)], border: &str, max_width: u
 
 /// True when the project has no memory file yet.
 fn needs_init(cwd: &Path) -> bool {
-    !["MECCHA.md", "AGENTS.md", "CLAUDE.md"].iter().any(|name| cwd.join(name).is_file())
+    !["MECCHA.md", "AGENTS.md"].iter().any(|name| cwd.join(name).is_file())
 }
 
 /// Columns between the fox and the welcome text.
@@ -1616,7 +1616,7 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
         Some(problem) => Err(problem.summary()),
         None => agent.runtime.provider.list_models().await.map_err(|err| format!("{err:#}")),
     };
-    let estimate = live::beside::told().map_or_else(|| agent.estimate_request_tokens(), |(used, _)| used);
+    let estimate = live::beside::told().map_or_else(|| agent.estimate_request_tokens(), |(filling, _)| filling.total);
     let window = agent.window().max(1);
     let pct = (estimate as f64 / window as f64 * 100.0).round() as usize;
     let shown_model = crate::setup::shown_model(&agent.model);

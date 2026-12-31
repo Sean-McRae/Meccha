@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A user's server entry in settings (`"code": {"lsp": {"name": {...}}}`).
-/// Accepts the shapes Crush (`command` + `args`, `filetypes`,
-/// `root_markers`, `init_options`) and OpenCode (`command` as an array,
-/// `extensions`, `initialization`) use. An entry named like a built-in
+/// Takes both common shapes: `command` + `args`, `filetypes`,
+/// `root_markers`, `init_options`; or `command` as an array, `extensions`,
+/// `initialization`. An entry named like a built-in
 /// server overrides it; `{"disabled": true}` turns one off.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

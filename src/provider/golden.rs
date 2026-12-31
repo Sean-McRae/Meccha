@@ -133,7 +133,7 @@ fn cases() -> Vec<Case> {
             lane: Lane::Side,
         },
         Case {
-            name: "anthropic_claude_model_with_configured_sampling",
+            name: "anthropic_model_with_configured_sampling",
             protocol: Protocol::Anthropic,
             model: "claude-sonnet-4-5",
             routes: vec![],
@@ -239,8 +239,8 @@ async fn request_bodies_carry_what_their_profiles_say() {
     assert!(sent.contains("current reasoning") && sent.contains("old reasoning"), "{sent}");
     assert!(sent.contains("<think>\\nrun it\\n</think>\\n\\nRunning it."), "{sent}");
     assert!(body.get("stream_options").is_none() && body.get("parallel_tool_calls").is_none());
-    // A Claude model: configured sampling, one of the exclusive pair.
-    let body = body_of(&by_name("anthropic_claude_model_with_configured_sampling")).await;
+    // One of these models: configured sampling, one of the exclusive pair.
+    let body = body_of(&by_name("anthropic_model_with_configured_sampling")).await;
     assert_eq!(body["temperature"], json!(0.3));
     assert!(body.get("top_p").is_none(), "{body}");
     // Unknown OpenAI-style server: usage in the stream, parallel calls,

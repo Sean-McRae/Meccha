@@ -1,7 +1,7 @@
 # Meccha Desktop: how it looks and behaves
 
 The contract every part of the window follows. When code and this document
-disagree, fix one of them. (The terminal has its own: `docs/DESIGN.md`.)
+disagree, fix one of them. (The terminal has its own: [`docs/design/`](../docs/design/README.md).)
 
 ## What it should feel like
 

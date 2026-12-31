@@ -78,8 +78,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The `notification_type` hooks see (Claude Code's names where they
-    /// exist, so hook scripts written for it work unchanged).
+    /// The `notification_type` hooks see: the names
+    /// of the public hook format where it has one.
     pub fn notification_type(self) -> &'static str {
         match self {
             Kind::Question => "question",

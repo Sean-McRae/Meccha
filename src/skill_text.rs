@@ -7,6 +7,7 @@
 
 use crate::context::{CommandDef, PluginPart, Skill};
 use crate::tools::ToolContext;
+use meccha_plugins::formats::fill as fill_name;
 use serde_json::json;
 use std::path::Path;
 
@@ -127,7 +128,7 @@ async fn run(ctx: &ToolContext, command: &str) -> String {
 
 /// The text with everything in its place, after `fill` put the arguments in.
 async fn whole(ctx: &ToolContext, body: &str, fill: impl Fn(&str) -> String) -> String {
-    let session = |text: &str| text.replace("${CLAUDE_SESSION_ID}", &ctx.session_id).replace("${CLAUDE_PROJECT_DIR}", &meccha_sys::path::shown(&ctx.cwd));
+    let session = |text: &str| fill_name(&fill_name(text, "SESSION_ID", &ctx.session_id), "PROJECT_DIR", &meccha_sys::path::shown(&ctx.cwd));
     let mut out = String::new();
     for part in parts(body) {
         match part {
