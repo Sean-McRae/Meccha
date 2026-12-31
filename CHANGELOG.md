@@ -36,6 +36,9 @@ All notable changes to Meccha, newest first.
 - **You see Meccha on the web.** The activity panel shows each search as it is asked, the results as they come in, and the page it reads, with what it takes from it marked. Several go side by side when you make it large.
 - **The window no longer waits for the program behind it.** After an update Windows checks that program before it runs, and the window stood still meanwhile. Now it is there first and can be written in.
 - **A folder shows its saved chats under every name it has**: opened through a link, or by the short name Windows gives long ones. Before, they were missing there. Open under several names, it stands in the list once.
+- **Helpers and background jobs are counted the same everywhere**: in the message box, in the running reply and in the sidebar, helpers and jobs apart, and the helpers of helpers too.
+- **A command in the background says how it ended**, also when the chat is opened again later. Before, it said "In background" for good.
+- A command that took longer than five seconds shows its exit code again, and a helper's report no longer ends with a long number.
 
 ### Memory
 - **What you say once is there in the next chat.** A wish, a correction, a name or a fact about you, said in passing, is kept in your own words even when the agent did not think of it, and helpers have it too. A new chat that begins right after has your last messages. When you change your mind, the newest word counts.
