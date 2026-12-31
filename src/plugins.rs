@@ -449,9 +449,9 @@ pub fn tool_def() -> ToolDef {
         json!({
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["find", "install", "list", "connect", "disconnect"]},
+                "action": {"type": "string", "enum": ["find", "install", "list", "update", "remove", "connect", "disconnect"]},
                 "query": {"type": "string", "description": "find: what is to be done, in a few words. Empty lists all."},
-                "name": {"type": "string", "description": "install: the name, owner/name, address or folder. connect, disconnect: the server's name."},
+                "name": {"type": "string", "description": "install: the name, owner/name, address or folder. update, remove: the name of one that is installed; update without a name takes all. connect, disconnect: the server's name."},
                 "command": {"type": "string", "description": "connect: the program that speaks MCP over its input and output, with its arguments, e.g. python3 tools/server.py"},
                 "args": {"type": "array", "items": {"type": "string"}, "description": "connect: the arguments, where they are not in command."},
                 "env": {"type": "object", "description": "connect: values the program needs; it sees no others of yours."},
@@ -522,7 +522,7 @@ fn others(config_dir: &Path, found: &[(String, String, String)]) -> Option<Strin
 
 pub fn access(input: &Value) -> crate::tools::registry::Access {
     match input["action"].as_str() {
-        Some("install") => crate::tools::registry::Access::Ask,
+        Some("install" | "update" | "remove") => crate::tools::registry::Access::Ask,
         Some("connect") => crate::abilities::access(input),
         _ => crate::tools::registry::Access::ReadOnly,
     }
@@ -546,10 +546,12 @@ pub fn run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutc
                 let yes = ctx.permissions.current_mode() == crate::config::PermissionMode::BypassPermissions;
                 Act::Add { what: text("name"), yes }
             }
-            "install" => return ToolOutcome::err("install takes a name."),
+            "update" => Act::Update { name: Some(text("name")).filter(|n| !n.is_empty()), yes: ctx.permissions.current_mode() == crate::config::PermissionMode::BypassPermissions },
+            "remove" if !text("name").is_empty() => Act::Remove { name: text("name") },
+            action @ ("install" | "remove") => return ToolOutcome::err(format!("{action} takes a name.")),
             "connect" => return crate::abilities::connect(ctx, input).await,
             "disconnect" => return crate::abilities::disconnect(ctx, &text("name")),
-            _ => return ToolOutcome::err("action is find, install, list, connect or disconnect."),
+            _ => return ToolOutcome::err("action is find, install, list, update, remove, connect or disconnect."),
         };
         let ask = |title: &str, runs: &[String]| {
             let question = format!("{title}:\n{}\nInstall it?", runs.join("\n"));

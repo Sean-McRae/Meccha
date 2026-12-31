@@ -179,7 +179,20 @@ async fn devices_and_pipes_are_refused_instead_of_hanging_or_exhausting_memory()
         let out = bounded(&ctx, "Read", json!({"file_path": target})).await;
         assert!(out.is_error && out.output.contains("not a regular file"), "{target}: {}", out.output);
     }
-    ctx.state.read_files.lock().unwrap().insert(fifo.clone());
+    // Nor may anything look into it before the tool refuses it, also not where
+    // a file of that name is worth a remark.
+    let skill = dir.path().join("SKILL.md");
+    let path = std::ffi::CString::new(skill.display().to_string()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    for target in [&fifo, &skill] {
+        ctx.state.read_files.lock().unwrap().insert(target.clone());
+        for (tool, input) in [("Write", json!({"content": "x"})), ("Edit", json!({"old_string": "a", "new_string": "b"}))] {
+            let mut input = input;
+            input["file_path"] = json!(target.display().to_string());
+            let out = bounded(&ctx, tool, input).await;
+            assert!(out.is_error, "{tool}: {}", out.output);
+        }
+    }
     let out = bounded(&ctx, "Write", json!({"file_path": fifo.display().to_string(), "content": "x"})).await;
     assert!(out.is_error && out.output.contains("not a regular file"), "{}", out.output);
     // /proc files say they are empty but are not.

@@ -8,6 +8,7 @@ pub mod paint;
 pub mod pictures;
 pub mod computer;
 pub mod context_tools;
+pub mod find;
 pub mod fs_tools;
 pub mod generate;
 pub mod listen;
@@ -368,6 +369,8 @@ pub struct AppState {
     pub runs: crate::again::Runs,
     /// Every agent's calls, to tell it when it goes in circles.
     pub calls: crate::again::Calls,
+    /// Why something stood there that a call took out.
+    pub reasons: crate::reason::Reasons,
     /// Shells that wait for the next command.
     pub ready: Mutex<Vec<ready::Ready>>,
     /// Something is to be made: what works on this machine is worth telling.
@@ -430,6 +433,7 @@ impl Default for AppState {
             clock: Default::default(),
             runs: Default::default(),
             calls: Default::default(),
+            reasons: Default::default(),
             ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
@@ -777,6 +781,8 @@ pub struct ToolContext {
     pub steps: Option<Steps>,
     /// The id of the model's call that runs; empty outside one.
     pub call: String,
+    /// The tools of the agent that searches; none where nobody does.
+    pub can: Option<Arc<find::Can>>,
 }
 
 pub type Steps = Arc<Mutex<Option<std::sync::mpsc::Receiver<meccha_desk::hands::Next>>>>;
@@ -1254,6 +1260,7 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     // stand-ins before anyone sees it.
     let run = crate::security::before_tool(ctx, name, &value);
     let writing = crate::abilities::before(ctx, name, &run);
+    let taken = crate::reason::before(ctx, name, &run);
     crate::input::hold_if_exiting().await;
     let mut outcome = dispatch_tool(ctx, name, &run).await;
     crate::input::hold_if_exiting().await;
@@ -1282,6 +1289,7 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     if let Some(text) = attached {
         outcome.output.push_str(&text);
     }
+    outcome.output.extend(crate::reason::after(ctx, taken.filter(|_| !outcome.is_error)).await);
     outcome
 }
 
@@ -1504,38 +1512,16 @@ fn handle_tool_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if crate::mcp::McpManager::is_mcp_tool(tool) && !ctx.runtime.mcp.has_tool(tool) {
                 return ToolOutcome::err(ctx.runtime.mcp.why_not(tool));
             }
+            // What the person starts with a slash: how an agent does it.
+            if let Some(way) = find::way(tool) {
+                return ToolOutcome::ok(way);
+            }
             return ToolOutcome::err(format!("'{tool}' is not a tool you can use. Search with 'query' to see what there is."));
         }
         return ToolOutcome::err("ToolSearch requires a non-empty 'query' (or 'tool' and 'input' to call a loaded tool).");
     }
-    let mut found = registry::search(registry::catalog(ctx), &query, usize::MAX);
-    let by_name = |def: &ToolDef| query.strip_prefix("select:").is_some_and(|names| names.split(',').any(|n| n.trim().eq_ignore_ascii_case(&def.name)));
-    let room = if found.iter().all(by_name) { found.len() } else { max_results };
-    let further: Vec<String> = found.split_off(found.len().min(room)).into_iter().map(|def| def.name).collect();
-    if found.is_empty() {
-        let (of_servers, own): (Vec<String>, Vec<String>) = registry::catalog(ctx).into_iter().map(|def| def.name).partition(|name| name.starts_with("mcp__"));
-        let servers = if of_servers.is_empty() { String::new() } else { format!(", and {} of MCP servers", of_servers.len()) };
-        return ToolOutcome::ok(format!("No tools matched '{query}'. There are: {}{servers}. Load one with select:Name; for what none of them does, use a program with Bash.", own.join(", ")));
-    }
-    let mut loaded = ctx.state.loaded_tools.lock().unwrap();
-    let mut out = String::new();
-    let names: Vec<String> = found.iter().map(|def| def.name.clone()).collect();
-    for def in found {
-        loaded.insert(def.name.clone());
-        out.push_str(&format!(
-            "## {}\n{}\nInput schema:\n{}\n\n",
-            def.name,
-            def.description,
-            serde_json::to_string_pretty(&def.input_schema).unwrap_or_default()
-        ));
-    }
-    if !further.is_empty() {
-        out.push_str(&format!("Matched as well, less closely, and not loaded: {}", further.join(", ")));
-    }
-    ToolOutcome::ok(format!(
-        "Loaded {}.\nCall one that is not in your tool list as ToolSearch {{\"tool\": NAME, \"input\": {{…}}}}.\n\n{out}",
-        names.join(", ")
-    ))
+    let named = query.strip_prefix("select:").and_then(|names| find::named(ctx, names));
+    ToolOutcome::ok(named.unwrap_or_else(|| find::look(ctx, query.trim_start_matches("select:"), max_results)))
 }
 
 /// `Known tasks: T1, T2.`, for a not-found error.
@@ -2494,11 +2480,11 @@ fn core_tool_defs() -> Vec<ToolDef> {
         ),
         ToolDef::new(
             "ToolSearch",
-            "Find and load deferred tools (MCP tools, and the built-in ones listed below). Use when you need a capability not in your list. Query matches tool names and descriptions; `select:ToolName,OtherTool` loads exact names. Returns full schemas. Call a loaded tool that is not in your list by passing `tool` and `input` here.",
+            "Find what is not in your list: more tools, and all else Meccha can do. Tools: of MCP servers, and those below. The rest: a schedule, work with the window closed, undo, sessions, settings, how it works. Say in plain words what you want to do; `select:Name1,Name2` gives exact names. The best match comes whole. Call a tool that is not in your list by passing `tool` and `input` here.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Keywords, or select:Name1,Name2."},
+                    "query": {"type": "string", "description": "What you want to do, or select:Name1,Name2."},
                     "max_results": {"type": "integer", "minimum": 1, "description": "Default 5."},
                     "tool": {"type": "string", "description": "Call this loaded tool."},
                     "input": {"type": "object", "description": "Its input."}
@@ -2641,6 +2627,7 @@ pub(crate) mod tests {
             long_goes_on: false,
             steps: None,
             call: String::new(),
+            can: None,
         }
     }
 
@@ -2853,12 +2840,10 @@ pub(crate) mod tests {
     async fn tool_search_names_what_it_did_not_load() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
-        let one = execute_tool(&ctx, "ToolSearch", &json!({"query": "file", "max_results": 1})).await;
-        let rest = one.output.split("not loaded: ").nth(1).unwrap_or_else(|| panic!("{}", one.output));
-        assert!(rest.split(", ").count() > 5, "{rest}");
-        assert_eq!(ctx.state.loaded_tools.lock().unwrap().len(), 1);
-        let all = execute_tool(&ctx, "ToolSearch", &json!({"query": "file", "max_results": 100})).await;
-        assert!(!all.output.contains("not loaded: ") && ctx.state.loaded_tools.lock().unwrap().len() > 20, "{}", all.output.len());
+        let some = execute_tool(&ctx, "ToolSearch", &json!({"query": "jupyter notebook", "max_results": 3})).await.output;
+        assert!(some.starts_with("## NotebookEdit") && some.contains("Also near it:\n- "), "{some}");
+        assert_eq!(some.lines().filter(|l| l.starts_with("- ")).count(), 2, "{some}");
+        assert_eq!(ctx.state.loaded_tools.lock().unwrap().len(), 1, "only what came whole counts as loaded");
     }
 
     #[tokio::test]

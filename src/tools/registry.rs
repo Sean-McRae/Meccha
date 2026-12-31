@@ -15,7 +15,7 @@
 //! deferred by default; dispatch, input validation, the permission engine,
 //! ToolSearch and the tool list all pick it up from there. Any other tool
 //! (built-in or MCP) is moved out of the prompt with [`register_deferred`];
-//! [`search`] is ToolSearch's ranking.
+//! what ToolSearch finds is in [`super::find`].
 
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
@@ -646,7 +646,7 @@ pub fn settings(ctx: &ToolContext) -> &ToolSettings {
     &ctx.runtime.loaded.settings.tools
 }
 
-fn catalog_line(def: &ToolDef) -> String {
+pub(super) fn catalog_line(def: &ToolDef) -> String {
     if let Some(tool) = find(&def.name) {
         return tool.summary.to_string();
     }
@@ -718,59 +718,6 @@ pub fn waiting(ctx: &ToolContext) -> Vec<(String, String)> {
     let profile = profile_for(settings(ctx), &ctx.runtime.provider.models, &ctx.runtime.model);
     let spec = &ctx.runtime.plan.tier.spec;
     super::builtin_tools().iter().filter(|d| profile.offered(&d.name) && profile.deferred(d, spec, 0)).map(|d| (d.name.clone(), catalog_line(d))).collect()
-}
-
-/// Rank `catalog` against a ToolSearch query: `select:A,B` gives those by
-/// exact name, all of them and no others; other words score by name (high)
-/// and description (low) matches, at most `max_results`, best first.
-pub fn search(catalog: Vec<ToolDef>, query: &str, max_results: usize) -> Vec<ToolDef> {
-    let query = query.trim();
-    let lower = query.to_ascii_lowercase();
-    let direct: Vec<&str> = query.strip_prefix("select:").map(|rest| rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
-    // Asked for by name, those come and no others: "select" and "computer"
-    // are words of many tools.
-    let named: Vec<ToolDef> = catalog.iter().filter(|def| direct.iter().any(|want| want.eq_ignore_ascii_case(&def.name))).cloned().collect();
-    if !named.is_empty() {
-        return named;
-    }
-    let lower = lower.trim_start_matches("select:").to_string();
-    let terms: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').filter(|s| !s.is_empty()).collect();
-    // The catalog's line says in plain words what a tool is for.
-    let texts: Vec<(String, String)> = catalog.iter().map(|def| (def.name.to_ascii_lowercase(), format!("{} {}", catalog_line(def), def.description).to_ascii_lowercase())).collect();
-    // A word of one or two letters is in the middle of many others.
-    let has = |text: &str, term: &str| if term.len() < 3 { text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == term) } else { text.contains(term) };
-    // The fewer tools a word is in, the more it says: of "work a desktop
-    // program" that is "desktop".
-    let says: Vec<(&str, f64)> = terms
-        .iter()
-        .map(|term| {
-            let tools = texts.iter().filter(|(name, description)| has(name, term) || has(description, term)).count();
-            (*term, (1.0 + texts.len() as f64 / tools.max(1) as f64).ln())
-        })
-        .collect();
-    let mut scored: Vec<(f64, ToolDef)> = Vec::new();
-    for (def, (name, description)) in catalog.into_iter().zip(&texts) {
-        let mut score = 0.0;
-        if *name == lower {
-            score += 500.0;
-        }
-        if name.contains(&lower) {
-            score += 100.0;
-        }
-        for (term, weight) in &says {
-            if has(name, term) {
-                score += 12.0 * weight;
-            }
-            if has(description, term) {
-                score += 3.0 * weight;
-            }
-        }
-        if score > 0.0 {
-            scored.push((score, def));
-        }
-    }
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
-    scored.into_iter().take(max_results).map(|(_, def)| def).collect()
 }
 
 fn first_sentence(text: &str) -> String {
@@ -1165,16 +1112,6 @@ mod tests {
         assert!(blind.iter().any(|d| d.name == "Terminal") && blind.iter().any(|d| d.name == "TaskCreate"));
     }
 
-    /// A plain sentence finds the tool by the word that says something, not
-    /// by its little words.
-    #[test]
-    fn a_plain_sentence_finds_its_tool() {
-        for (query, tool) in [("work a desktop program", "Computer"), ("take a look at the desktop", "Computer"), ("open a website in a browser", "Browser")] {
-            let found: Vec<String> = search(crate::tools::builtin_tool_defs(), query, 3).into_iter().map(|d| d.name).collect();
-            assert!(found.iter().any(|n| n == tool), "{query}: {found:?}");
-        }
-    }
-
     #[test]
     fn a_desktop_is_found_where_there_is_one() {
         let with = |os: &str, vars: &[&str], around: bool| has_desktop(os, |name| vars.contains(&name), || around);
@@ -1270,13 +1207,6 @@ mod tests {
         // A profile's load wins over the registration.
         let load: ToolSettings = serde_json::from_value(json!({"load": ["RegistryTestHeavy"]})).unwrap();
         assert!(offer(all.clone(), &load, "m", &HashSet::new()).iter().any(|d| d.name == "RegistryTestHeavy"));
-        // ToolSearch ranking: exact select first, then name and description words.
-        let found = search(all.clone(), "select:RegistryTestHeavy,Terminal", 5);
-        let mut top: Vec<&str> = found.iter().take(2).map(|d| d.name.as_str()).collect();
-        top.sort();
-        assert_eq!(top, ["RegistryTestHeavy", "Terminal"]);
-        let pty = search(all, "pty session interactive", 3);
-        assert_eq!(pty.first().map(|d| d.name.as_str()), Some("Terminal"));
     }
 
     #[test]

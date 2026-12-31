@@ -1945,14 +1945,33 @@ async fn run_daemon(action: DaemonAction, color: bool) -> Result<i32> {
     match action {
         DaemonAction::Serve => crate::daemon::server::serve().await,
         DaemonAction::Supervise => client::supervise().await,
-        DaemonAction::Start => {
+        DaemonAction::Start { waiting } => {
+            if waiting && !client::wants_back(&state_dir) {
+                return Ok(0);
+            }
             let (_, started) = tokio::task::spawn_blocking(move || client::start(&state_dir)).await??;
             let line = if started { "Daemon started" } else { "Daemon already running" };
             cli_out::put(&cli_out::check_row(cli_out::Check::Ok, line, None, "", color));
             cli_out::put(&cli_out::next_step(cli_out::pick("`meccha daemon status` shows it; it keeps running after this terminal closes", "It keeps running after this terminal closes · meccha daemon status"), 4, color));
             Ok(0)
         }
+        DaemonAction::AtLogin { set, json } => {
+            use crate::daemon::login;
+            let done = set.as_deref().map_or(Ok(()), |set| login::set(set == "on"));
+            if json {
+                // `null`: this system has no such moment.
+                print_json(&json!({"at_login": login::is_on(), "problem": done.as_ref().err()}));
+                return Ok(i32::from(done.is_err()));
+            }
+            done.map_err(|why| anyhow!(why))?;
+            let on = login::is_on().unwrap_or(false);
+            let line = if on { "Background missions go on after the computer was started again" } else { "Nothing of Meccha starts with the computer" };
+            cli_out::put(&cli_out::check_row(if on { cli_out::Check::Ok } else { cli_out::Check::Info }, line, None, "", color));
+            cli_out::put(&cli_out::next_step(if on { "`meccha daemon at-login off` takes it back" } else { "`meccha daemon at-login on` lets background missions go on by themselves" }, 4, color));
+            Ok(0)
+        }
         DaemonAction::Stop => {
+            let _ = client::stay_away(&state_dir);
             if tokio::task::spawn_blocking(move || client::stop(&state_dir)).await?? {
                 cli_out::put(&cli_out::check_row(cli_out::Check::Ok, "Daemon stopped", None, "", color));
                 cli_out::put(&cli_out::follow_up("Running missions resume when it starts again", 4, color));
@@ -2404,6 +2423,15 @@ async fn run(mut cli: Cli) -> Result<i32> {
     let start_session = command.is_none();
     let probe_model = start_session || matches!(command, Some(CliCommand::Doctor { .. }));
     let _listening = (start_session && runs_interactive(&cli) && !crate::live::on()).then(theme::backdrop::ask);
+    if start_session && runs_interactive(&cli) {
+        // The computer was off while background missions waited: they go on.
+        let state_dir = crate::daemon::state_dir();
+        std::thread::spawn(move || {
+            if crate::daemon::client::wants_back(&state_dir) {
+                let _ = crate::daemon::client::start(&state_dir);
+            }
+        });
+    }
     let prepared = prepare(&cli, start_session, probe_model).await?;
     crate::pace::mark("prepared");
 

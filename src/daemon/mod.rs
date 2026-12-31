@@ -31,6 +31,7 @@ pub mod held;
 pub mod janitor;
 pub mod jobs;
 pub mod journal;
+pub mod login;
 pub mod mission;
 pub mod notify;
 pub mod server;
