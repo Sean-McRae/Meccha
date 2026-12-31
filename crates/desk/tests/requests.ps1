@@ -40,6 +40,8 @@ $timer.Add_Tick({
   $request = @{ N = $script:next; Note = '' }
   $script:next += 1
   if ($beat -eq 'quick') { $timer.Interval = $chance.Next(70, 150) } elseif ($wild) { $timer.Interval = $chance.Next(200, 1500) }
+  # From here until the new one on top is told it is neither the old nor the new.
+  [IO.File]::AppendAllText($out, "goes`n")
   $win.SuspendLayout()
   if ($kind -ne 'reused') {
     foreach ($row in $rows) { $row.Pane.Top += 30 }

@@ -182,6 +182,16 @@ fn top(text: &str) -> Option<u32> {
     rows(text).first().map(|r| r.0)
 }
 
+/// Where the rows are that were told as in view, for whoever looks into why
+/// there are too many of them.
+fn where_told(s: &mut Session) {
+    let w = window(s.0.desk(), MANY);
+    let Ok(t) = s.0.desk().tree(w.id, 100_000) else { return };
+    println!("    the window is at {:?}; cut {}, old {}, rest {}", w.rect, t.cut, t.old, t.rest);
+    let rows = t.nodes.iter().filter(|n| n.name.starts_with("Request ") && !n.away);
+    rows.skip(12).step_by(7).take(40).for_each(|n| println!("    {} {:?} {:?}", n.role, n.name, n.rect));
+}
+
 /// How it is known, for whoever looks into what is missing.
 fn raw(s: &mut Session) {
     let w = window(s.0.desk(), MANY);
@@ -364,7 +374,11 @@ fn three_thousand_controls() {
         }
         println!("{text}");
         assert_eq!(top(&text), Some(1_000), "what is on top comes first");
-        assert!(text.matches("Request ").count() < 40, "only what can be seen counts as in view");
+        let told = text.matches("Request ").count();
+        if told >= 40 {
+            where_told(&mut s);
+            wrong.push(format!("{kind}: {told} rows are told as in view, more than can be seen"));
+        }
         looks.sum(kind, "1000 rows at rest", &mut wrong);
         // One in view needs nothing of the rest.
         let (ms, laps, told) = s.quiet(json!({"action": "set", "target": "Note Request 999", "value": "seen", "window": MANY}));

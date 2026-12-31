@@ -223,7 +223,7 @@ fn by_place(kind: &str, many: usize) {
     let (note, from) = (tops.clone(), out.clone());
     std::thread::spawn(move || {
         while std::sync::Arc::strong_count(&note) > 1 {
-            let top = std::fs::read_to_string(&from).unwrap_or_default().lines().rev().find_map(|l| l.strip_prefix("top ")?.parse().ok());
+            let top = std::fs::read_to_string(&from).unwrap_or_default().lines().rev().find_map(|l| if l == "goes" { Some(0) } else { l.strip_prefix("top ")?.parse().ok() });
             let mut all = note.lock().unwrap();
             if let Some(top) = top.filter(|t| all.last().is_none_or(|l| l.1 != *t)) {
                 all.push((Instant::now(), top));
@@ -264,7 +264,8 @@ fn by_place(kind: &str, many: usize) {
             // Not one that was taken just as a row came.
             let near = |t: Instant| t + Duration::from_millis(120) > began && t < taken + Duration::from_millis(30);
             let all = tops.lock().unwrap().clone();
-            if let Some((_, first)) = all.iter().rev().find(|t| t.0 <= began).filter(|_| !all.iter().any(|t| near(t.0))) {
+            // Nor one from between two states of the list (0).
+            if let Some((_, first)) = all.iter().rev().find(|t| t.0 <= began).filter(|t| t.1 > 0 && !all.iter().any(|t| near(t.0))) {
                 let number = r.text.split("Picture ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or_else(|| panic!("{}", r.text));
                 return Some((number, taken, p.w as f64 / w.rect.w as f64, *first));
             }
