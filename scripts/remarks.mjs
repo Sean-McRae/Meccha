@@ -182,6 +182,36 @@ function remarks(cfg) {
   return out;
 }
 
+/// Where the seconds went, by the times in the log: what the model wrote,
+/// each kind by its share of the reply, and what each tool took.
+function spent(cfg) {
+  const [out, names] = [{}, {}];
+  const add = (what, seconds) => (out[what] = (out[what] ?? 0) + seconds);
+  const root = path.join(cfg, 'projects');
+  const logs = fs.existsSync(root) ? fs.readdirSync(root, { recursive: true }).map(String).filter((f) => /^[^\\/]+[\\/][^\\/]+\.jsonl$/.test(f)) : [];
+  for (const log of logs) {
+    let before = null;
+    for (const line of fs.readFileSync(path.join(root, log), 'utf8').split('\n')) {
+      let one;
+      try { one = JSON.parse(line); } catch { continue; }
+      if (one.type !== 'message' || !one.timestamp) continue;
+      const [at, blocks] = [Date.parse(one.timestamp), Array.isArray(one.message.content) ? one.message.content : []];
+      const seconds = before === null ? 0 : (at - before) / 1000;
+      before = at;
+      const parts = blocks.flatMap((b) => {
+        if (b.type === 'thinking') return [['thinking', (b.thinking ?? '').length]];
+        if (b.type === 'text' && one.message.role === 'assistant') return [['answers', b.text.length]];
+        if (b.type === 'tool_use') { names[b.id] = b.name; return [[/^(Write|Edit|MultiEdit)$/.test(b.name) ? `writing ${b.name}` : `calling ${b.name}`, JSON.stringify(b.input).length]]; }
+        return b.type === 'tool_result' ? [[`${names[b.tool_use_id]} ran`, 1]] : [];
+      });
+      // The time before a message of the person is nobody's.
+      const all = parts.reduce((sum, [, n]) => sum + n, 0);
+      for (const [what, n] of parts) add(what, all ? (seconds * n) / all : 0);
+    }
+  }
+  return Object.fromEntries(Object.entries(out).map(([k, v]) => [k, Math.round(v * 10) / 10]).filter(([, v]) => v >= 0.5).sort((a, b) => b[1] - a[1]));
+}
+
 /// What a chat cost: [read anew, read from the cache, written].
 function used(out) {
   let usage = {};
@@ -244,8 +274,8 @@ async function run(task, nth) {
     said.usage.forEach((n, i) => (tokens[i] += n));
   }
   model?.close();
-  const heard = remarks(cfg);
-  const out = { id: task.id, field: task.field, without, right: problem ? false : task.right(dir), heard, ms: Math.round(performance.now() - began), tokens, problem, files: Object.fromEntries(fs.readdirSync(dir).filter((f) => fs.statSync(path.join(dir, f)).isFile()).map((f) => [f, read(dir, f).slice(0, 20_000)])) };
+  const [heard, where] = [remarks(cfg), spent(cfg)];
+  const out = { id: task.id, field: task.field, without, right: problem ? false : task.right(dir), heard, ms: Math.round(performance.now() - began), tokens, where, problem, files: Object.fromEntries(fs.readdirSync(dir).filter((f) => fs.statSync(path.join(dir, f)).isFile()).map((f) => [f, read(dir, f).slice(0, 20_000)])) };
   dropConfig(cfg);
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }
   return out;
@@ -261,6 +291,7 @@ for (const task of SET.filter((t) => (only ? only.split(',').includes(t.id) : !t
     r.fits = task.remark === null ? null : r.heard.length > 0 === (task.remark && !without);
     const verdict = standIn ? r.fits : r.right;
     console.log([r.id, String(r.heard.length), verdict === null ? '-' : verdict ? 'yes' : 'NO', `${(r.ms / 1000).toFixed(1)} s`, ...r.tokens.map(String)].map((t) => t.padEnd(14)).join('') + r.problem.trim().split('\n').pop());
+    if (Object.keys(r.where).length) console.log(`              ${Object.entries(r.where).slice(0, 7).map(([what, n]) => `${what} ${n} s`).join(', ')}`);
     if (standIn || keep) for (const text of r.heard) console.log(`              ${text}`);
     if (jsonFile) fs.writeFileSync(jsonFile, JSON.stringify(results, null, 1));
   }
