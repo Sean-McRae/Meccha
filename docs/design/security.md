@@ -111,9 +111,9 @@ What this does not do:
 - It is no wall against a program that runs as the person and is out to forge
   the seal: it can read the key as Meccha does.
 - Whoever deletes the file, the audit log and all sessions since then makes it
-  look like a first start. The app looks at the first two only, until the
-  program starts and writes the file again. A copy of the file from before can be put back, and brings back what
-  the person had agreed to then.
+  look like a first start, to the program and to the app. A copy of the file
+  from before can be put back, and brings back what the person had agreed to
+  then.
 - It knows the command of a hook, not the content of a script the command
   calls. If that script is changed, the hook runs the changed one. Asking after
   every edit of the person's own scripts would be the price.

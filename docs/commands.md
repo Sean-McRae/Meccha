@@ -184,6 +184,8 @@ A session may be open in several windows and terminals; one works in it at a tim
 meccha sessions list [--json] [--all]
 meccha sessions show [ID] [--json [--whole | --helpers | --helper AGENT_ID]]
 meccha sessions export [ID] [-o FILE]
+meccha sessions pictures [ID] [--delete [--yes]] [--json]
+meccha sessions delete ID [--yes [--closed]] [--json]
 meccha doctor [--json] [--full]
 meccha doctor --model [ID] [--probe] [--reset-ledger] [--json]
 meccha config show [--json]
@@ -217,6 +219,7 @@ meccha version
 ```
 
 - `sessions show` and `sessions export` default to the latest non-empty session in the current directory. `show --json` gives what the model goes on with; with `--whole` it gives every message from the first on, also what summaries replaced, with `{"type":"summary"}` where one was made, and with each picture as a file (`path`). `--helpers` lists the helpers the session had and theirs (`parent_id`), and `--helper` gives everything one of them did. Export writes Markdown; by default to `exports/<first-8-chars>-<title>.md` in the config directory.
+- `sessions pictures` says how many pictures Meccha was shown it keeps and what they take, for one session or for all; with an ID, `--json` also has the size of the session (`session_bytes`) and how many of the pictures a report in it shows (`in_use`). `--delete` deletes them for good, but not those a report shows and none of a session Meccha works in now (`working` in the answer for all). The copies that the desktop app shows in its chats are not among them (`shown` has their bytes): they are part of a chat and go with it. `sessions delete` deletes a session with everything in its folder; what Meccha noted in its memory and what you exported stay. It refuses while the session is open anywhere, also when nothing is asked there, while a mission goes on in it, and while a command it started still runs. Where Meccha cannot tell whether it is open, as with one last used by a version before this, it says so: `--closed` is your word that it is not (`open` in `pictures ID --json` is `open`, `closed` or `unknown`). Both ask first, or need `--yes` where nobody can answer, and both are refused to a shell that Meccha itself started.
 - `evolve --lesson` keeps a [lesson](sessions.md#lessons) for this folder, at hand in every later session there.
 - `evolve` without `--lesson` asks the model to distill the chosen session into a `SKILL.md`. Without `--apply` it only previews the proposed skill. It learns only from verified outcomes (a failing command that later passed in the session, or a mission criterion that was checked) and says so when there is none.
 - `init` writes a starter `MECCHA.md` if none exists. Run `/init` in a session for a model-written guide.

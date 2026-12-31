@@ -9,7 +9,9 @@
 //! matches a request, what the person had to add last time, how similar work
 //! went, what helped against an error, why a line stands there, what is
 //! learned from the log, and what Meccha itself writes into a brain. What
-//! somebody put down to be remembered is theirs and stays whole.
+//! somebody put down to be remembered is theirs and stays whole. When the
+//! agent puts one down with its Memory tool, that is asked once: did the
+//! person want it?
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -153,12 +155,14 @@ fn found(words: &[Word]) -> Vec<Range<usize>> {
         for link in i..words.len() {
             // A colon after a comma belongs to something else.
             let points = words[link].points && !words[i..link].iter().any(|w| w.stops);
-            if !(points || link > i && words[link].is(LINKS)) {
+            // "Is the code for the door still 4417?"
+            let asks = link > i && words[0].is(LINKS) && words[link].is(FILLERS);
+            if !(points || asks || link > i && words[link].is(LINKS)) {
                 continue;
             }
             let from = (link + 1..words.len()).find(|n| !words[*n].is(FILLERS)).unwrap_or(words.len());
             let end = match words.get(from) {
-                Some(first) if password && certain && !words[i].low.ends_with('s') && !first.is(NONE) && !words[link].is(&["to", "auf"]) => Some(words.len()),
+                Some(first) if password && certain && !asks && !words[i].low.ends_with('s') && !first.is(NONE) && !words[link].is(&["to", "auf"]) => Some(words.len()),
                 _ => code_at(words, from).or_else(|| digit(from)),
             };
             if let Some(end) = end {
@@ -212,6 +216,18 @@ fn ranges(text: &str) -> Vec<Range<usize>> {
     out.retain(|r| !(text[..r.start].ends_with('(') && text[r.start..].starts_with(LEFT_OUT.trim_matches(['(', ')']))));
     out.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
     out
+}
+
+/// The codes and passwords somebody says in `text`. The stand-in of a key is
+/// none: it gives nothing away.
+pub fn said_in(text: &str) -> Vec<String> {
+    ranges(text).into_iter().map(|r| text[r].to_string()).filter(|code| !code.contains("‹secret:")).collect()
+}
+
+/// Whether `code` stands in `text` as a word of its own, whatever is said of it.
+pub fn stands_in(text: &str, code: &str) -> bool {
+    let part = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    !code.is_empty() && text.match_indices(code).any(|(at, _)| !part(text[..at].chars().next_back()) && !part(text[at + code.len()..].chars().next()))
 }
 
 /// `text` without the codes and passwords somebody says in it.
@@ -272,10 +288,15 @@ mod tests {
             ("Das Tor hat einen Code. Es ist jetzt 0815.", "Das Tor hat einen Code. Es ist jetzt (left out)."),
             ("You need the PIN for it. 2580.", "You need the PIN for it. (left out)."),
             ("Change the code to 5521 please", "Change the code to (left out) please"),
+            ("Is the code for the shop door still 4417?", "Is the code for the shop door still (left out)?"),
         ] {
             assert_eq!(without(said), left);
             assert_eq!(without(left), left, "once is enough");
         }
+        for says_none in ["Is the password still valid?", "Is the code still slow?", "Is the code in line 408 still there?"] {
+            assert_eq!(without(says_none), says_none);
+        }
+        assert!(stands_in("type 4417, then the hash", "4417") && !stands_in("part 44170", "4417") && !stands_in("x4417", "4417"));
         assert_eq!(piece_for_another_chat("4417. Berta", "The code for the door is 4417. Berta"), "(left out). Berta");
     }
 

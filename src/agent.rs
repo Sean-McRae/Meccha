@@ -342,6 +342,9 @@ pub struct Agent {
     pub state: Arc<AppState>,
     pub permissions: Arc<PermissionEngine>,
     pub session: Option<SessionStore>,
+    /// Says to every other program that the session is open here.
+    #[allow(dead_code)]
+    open: Option<std::fs::File>,
     pub session_id: String,
     pub session_dir: PathBuf,
     pub messages: Vec<Message>,
@@ -387,6 +390,9 @@ pub struct Agent {
     /// it (`crate::polish`): this is what is sent, stored and shown, and the
     /// polished version goes along with it.
     pub polish_original: Option<String>,
+    /// The prompt of this turn is in the conversation: the next request has
+    /// it, whatever becomes of the turn.
+    pub took_prompt: bool,
     /// What the person typed when the next prompt is not that itself: the
     /// line of a command that stands for instructions, or nothing (empty)
     /// when Meccha wrote the prompt.
@@ -1069,6 +1075,7 @@ impl Agent {
             }
         }
         let listed_tools = state.loaded_tools.lock().unwrap().clone();
+        let open = session.as_ref().filter(|_| depth == 0).and_then(|s| crate::sessions::held::open(&s.path));
         // A helper's prompt was made this moment, with all there is.
         let knows_since = runtime.abilities.changes();
         Self {
@@ -1076,6 +1083,7 @@ impl Agent {
             state,
             permissions,
             session,
+            open,
             session_id,
             session_dir,
             messages,
@@ -1102,6 +1110,7 @@ impl Agent {
             prompt_states: Vec::new(),
             unsaved: None,
             polish_original: None,
+            took_prompt: false,
             typed: None,
             readings: Default::default(),
             finished_results: Default::default(),
@@ -4771,6 +4780,7 @@ impl Agent {
             self.prompt_states.push((shown, self.harness_state()));
         }
         self.messages.push(user_message.clone());
+        self.took_prompt = true;
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
         // A summary stands for the answers before it: some keep no message.
@@ -5173,6 +5183,7 @@ impl Agent {
                 early => early,
             };
             crate::tools::computer::has_read(&self.session_id, &request.messages);
+            self.state.memory.has_read(&self.session_id, &request.messages);
             let ask = async {
                 match early {
                     Some(early) => early.listen(&on_delta, &on_retry).await,
@@ -6918,6 +6929,7 @@ impl Agent {
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
+        self.open = crate::sessions::held::open(&store.path);
         self.session = Some(store);
         self.messages.clear();
         self.history_rewritten();
@@ -6938,6 +6950,7 @@ impl Agent {
         self.session_id = store.id().to_string();
         self.session_dir = store.files_dir();
         self.permissions.seal_dir(&harness::sealed_dir(&self.session_dir));
+        self.open = crate::sessions::held::open(&store.path);
         self.session = Some(store);
         self.messages = messages;
         self.history_rewritten();

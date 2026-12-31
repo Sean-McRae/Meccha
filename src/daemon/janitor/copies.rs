@@ -83,7 +83,15 @@ pub fn hold(dir: &Path) {
     });
 }
 
+/// Has a program this session open, as far as its lock tells?
+pub(crate) fn held(session: &Path) -> bool {
+    std::fs::OpenOptions::new().read(true).write(true).open(session.join(LOCK)).is_ok_and(|file| !take(&file, 5))
+}
+
 fn is_open(session: &Path) -> bool {
+    if matches!(crate::sessions::held::stands(&session.with_extension("jsonl")), crate::sessions::held::Stands::Open) {
+        return true;
+    }
     match std::fs::OpenOptions::new().read(true).write(true).open(session.join(LOCK)) {
         Ok(file) => !take(&file, 5),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -99,7 +107,7 @@ fn folders(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// A session's folder and those of its helpers, and theirs.
-fn with_helpers(session: &Path) -> Vec<PathBuf> {
+pub(crate) fn with_helpers(session: &Path) -> Vec<PathBuf> {
     let mut out = vec![session.to_path_buf()];
     let mut at = 0;
     while at < out.len() {

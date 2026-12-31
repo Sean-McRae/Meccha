@@ -17,6 +17,19 @@ All notable changes to Meccha, newest first.
 - **Tokens, names and cookies are covered for good**, in solid black, also in enlarged parts, and what else a picture file tells is left out. Meccha is told when something that looks like a key is still to be read.
 - **It films what it does.** Ask for a walkthrough and you get an .mp4 of the one window or page it works in, with chapters and, if you like, captions and spoken sentences; the time it thinks is not in it. You see that it records for as long as it does, and Stop or "stop recording" ends it with a film that plays. The pointer goes from place to place so that you can follow it, a step is shown after the sentence that announces it, and a chapter can go close to one place or have it circled, boxed or labelled. A token that was on the screen can be covered afterwards, in a second film. It needs ffmpeg, and a Wayland desktop does not allow it for windows.
 - **The pictures stay until you delete them.** If you want, they go 30 or 90 days after a chat was last used, or the oldest go when a chat has more than so many megabytes: both are off until you choose them in the settings. What a report uses never goes by itself, and only your account can read them.
+- **See what the pictures take, and delete them**: in the app under Settings, Computer, in the terminal with `meccha sessions pictures`. The app says it once when they take more than 2 GB or your disk is nearly full.
+- **Delete a chat for good**, with its pictures: in its menu in the app, or with `meccha sessions delete`. You are told beforehand how much goes. A chat that is open anywhere, in the app or a terminal, is never deleted, also when nothing happens in it. Only you can do this: a command that Meccha itself runs is refused.
+
+### Memory
+- **What long work learned is found from other folders.** What a brain learned (what has a source, what did not work, results and methods that hold) turns up in a search anywhere and is offered when your request is close to it. What the work was for and who it was about stay in its folder. Codes and passwords are shown only in the folder the brain was begun in, and "this stays in this folder" keeps all of it there.
+- **A code or a password is not written into the memory without a second thought.** When the model wants to keep one, it is asked once whether you wanted it remembered. It is also told not to keep what holds only for now, a maybe, or what somebody else wrote.
+
+### Agent
+- **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
+- **Stop counts from the moment you send**, also while Meccha is still starting. What you write after it goes out as usual.
+
+### Desktop app
+- **A background command that is over at once says so at its step right away.** Before, how it ended could stand there only later.
 
 ## v0.25.0 (2026-12-31)
 
@@ -129,7 +142,11 @@ All notable changes to Meccha, newest first.
 - **Where Meccha cannot tell which tab you are in**, it may leave its browser's tab alone longer than needed. It goes on in a new tab, or after its browser was started again.
 - **A page that redraws itself several times a second** can win against the browser: a text may not go in, or a press is not made. Look at the field after typing.
 - **In a game, a button that looks just like the target** and comes up in the moment of a click can still be pressed.
+- **A link you click in Meccha's browser that opens a new tab may not tell the new page where you came from.** A site that checks this may refuse to open it or send you back to its start page.
+- **After a sign-in window closes itself, Meccha sometimes pauses for about 15 seconds** before it goes on.
 - **On Windows, letters can be lost** if Meccha is held up just while it holds Shift, Ctrl or Alt in a window and you go into that same window and type. They may also act as shortcuts there.
+- **On macOS, in a browser, a click on something scrolled out of view may miss.** Scroll to it first. What a long page says it shows can also be wrong there after scrolling.
+- **In a slow program Meccha may switch a checkbox back**, because it presses again when the box does not look changed yet. Seen once, in Chrome on macOS. Look at the box afterwards.
 - **On macOS, a program that hangs can still hold up Meccha's answer about it**, in the worst case for about a minute. And a menu of a very slow program may open while you type.
 - **macOS** builds are tested by machines only, not by hand. Working with programs on a Mac is the least proven part. On **Linux with Wayland** working beside you is not proven, and with X11 Meccha's own pointer is not drawn on the desktop.
 - **The installers are not signed yet**, so Windows and macOS warn before the first start.

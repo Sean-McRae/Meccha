@@ -22,7 +22,7 @@ It never denies because "nobody can be asked": it asks.
 | --- | --- |
 | `{"type":"user","id":"m1","text":"…","files":["C:\\a.png"],"when":"now"}` | A message. Nothing runs: a turn begins. A turn runs: `now` (default) reaches it at once: its hands hold, and a reply being written may be broken off; `next` waits for its end. |
 | `{"type":"unqueue","id":"m1"}` | Take back a message or command that waits. Answered by `queue`. |
-| `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. Without a running turn it ends listening to this computer, watching along and recording, if that goes on. |
+| `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. It counts for what was sent before it, also where that has not begun yet; what is sent after it is not stopped. Without a running turn it ends listening to this computer, watching along and recording, if that goes on. |
 | `{"type":"answer","id":"a1","choice":"allow"}` | The answer to an `ask`, see below. |
 | `{"type":"command","id":"c1","line":"/memory"}` | A slash command, `!shell command` or `#lesson`, as typed in the terminal. While a turn runs, one that only looks (`/status`, `/context`, `/tasks`, `/memory search …`, `/mission status`, `/help` and the like) is answered at once, beside it, and so is what a person does to memory by hand (`/memory forget …`, `/memory brain …`); one that changes something waits for the end of the turn, in the `queue`. |
 | `{"type":"dictate","id":"d1","do":"start"}` | The person wants to speak: the microphone opens, with the settings of `/voice`. `stop` finishes, `cancel` throws the words away. Answered by `dictation`. Send it only at the person's own act; nothing else opens the microphone. |
@@ -293,7 +293,7 @@ not beside a `dictate`: there is one microphone.
 | `provider` | `/provider now` | protocol, endpoint, model and the rest of it, never a key; `from` |
 | `memory` | `/memory` | `items`: id, section, text, about, path, `change` |
 | `memory_graph` | `/memory graph`, `/memory graph all`, `/memory graph chat`, `/memory brain ID` | What is remembered, to be drawn: `scope` (`folder`, `all`, `chat`, `brain`), `nodes`, `links`, `folders`, `do`. See below |
-| `memory_brains` | `/memory brain` | `brains`: id, name, goal, closed, open (in this chat), `entries`, `ends` (still open), `holds`, `doubtful`, updated |
+| `memory_brains` | `/memory brain` | `brains`: id, name, goal, closed, `stays` (in its folder), `home` (that folder), open (in this chat), `entries`, `ends` (still open), `holds`, `doubtful`, updated |
 | `memory_entry` | `/memory read ID`, `/memory brain ID read E4` | One entry whole: `whole`, `before` (what it said until when), `sources`, `learned` (session, at, event), `doubtful` |
 | `memory_changed` | every `/memory` command that changes something | `said`: what was done, in one sentence that can be spoken; `ids`; `undo`: the line that takes it back, or null |
 | `memory_sort` | `/memory sort` | `ids` of what the person said for this folder that is about themselves, with one action that lets them hold everywhere. Nothing is moved by looking |
@@ -338,7 +338,8 @@ Lines that stand for what a page or a picker does, beside those `/help all` list
   `forget ID …` (or words of it), `reach ID … everywhere|folder`, `link ID ID`,
   `unlink ID ID`, `join ID ID WORDS`, `keep ID` (of this chat, for good), `sort`,
   `tidy`, `apart ID`, `undo`, `accept|leave ID` (or `all`)
-- `/memory brain ID` with `open`, `close`, `rename NAME`, `add WORDS`, `read E4`,
+- `/memory brain ID` with `open`, `close`, `here` (it stays in the folder it was
+  begun in), `everywhere` (that ends), `rename NAME`, `add WORDS`, `read E4`,
   `change E4 WORDS`, `state E4 refuted: why`, `strike E4`, `restore E4`,
   `link E4 E2 rests on: why`, `unlink E4 E2`, `same E4 E2` (E2 goes into E4), `apart E4`; `/memory brain begin NAME: goal`
 - `/rewind POINT all|conversation|code|diff` (without the last word it asks)

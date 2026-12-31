@@ -73,6 +73,7 @@ const chats = new Map(); // chat id -> { run, turn, waiting, asks }
 const speed = Number(scene.speed || 1);
 let downloading = false; // the speech model
 let talking = null; // voice mode: { chat, id }
+let kept = { pictures: 4312, bytes: 2.6e9, in_use: 0, working: 0, shown: 3.1e8 };
 let everywhere = (scene.answers && scene.answers.autonomyGet && scene.answers.autonomyGet.autonomy) || 'ask';
 let runs = 0;
 let steps = 0;
@@ -260,7 +261,7 @@ const live = {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };
     if (c.turn) c.turn.stopped = true;
-    else say(chat, { type: 'state', listening: [], watching: [] });
+    else say(chat, { type: 'state', listening: [], watching: [], recording: [] });
     for (const [id, resolve] of c.asks) {
       say(chat, { type: 'ask_closed', id, why: 'stopped' });
       resolve({ choice: 'deny' });
@@ -464,6 +465,14 @@ contextBridge.exposeInMainWorld('meccha', {
   onSessionsChanged: on('sessions:changed'),
   sessionsShow: answer('sessionsShow', { ok: true, whole: true, session: { meta: { id: 's-1', title: 'Terminal session', model: 'sonata-large' }, messages: [{ role: 'user', content: 'What does this repo do?' }, { role: 'assistant', content: [{ type: 'text', text: 'It imports travel bookings.' }] }] } }),
   folderTrust: answer('folderTrust', { ok: true }),
+  keptPictures: async ({ id } = {}) => later((scene.answers && scene.answers.keptPictures) || (id ? { ok: true, pictures: 132, bytes: 41e6, in_use: 3, working: 0, id, session_bytes: 48e6 } : { ok: true, ...kept })),
+  keptClear: async () => {
+    const gone = { pictures: kept.pictures - 12, bytes: kept.bytes - 9e6, in_use: 12, working: 1 };
+    kept = { pictures: 12, bytes: 9e6, in_use: 0, working: 0, shown: 3.1e8 };
+    return later({ ok: true, ...gone });
+  },
+  keptDeleteChat: answer('keptDeleteChat', { ok: true }),
+  keptRoom: answer('keptRoom', { ok: true, pictures: 4312, bytes: 4e8, in_use: 0, working: 0, free: 3e11, size: 1e12 }),
 
   folderTrusted: answer('folderTrusted', { ok: true, folders: [{ folder: 'C:\\code\\atlas', at: '2026-03-02 09:14' }, { folder: 'C:\\code\\harbor-site', at: '2026-02-11 17:40' }] }),
   folderRevoke: answer('folderRevoke', { ok: true }),
@@ -537,6 +546,6 @@ contextBridge.exposeInMainWorld('mock', {
   /** Answers too large to travel with the scene. */
   /** What happens in voice mode; { message, text } begins a turn with it as well. */
   talk: (event) => say(talking.chat, { type: 'talk', id: talking.id, event }),
-  line: (event) => say(talking.chat, event),
+  line: (event, chat = talking.chat) => say(chat, event),
   commands: (more) => { scene.commands = { ...scene.commands, ...more }; },
 });

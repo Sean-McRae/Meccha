@@ -190,8 +190,20 @@ fn stat_field(pid: i32, at: usize) -> Option<String> {
 /// When the process started, in clock ticks since boot (`/proc/<pid>/stat`
 /// field 22). Together with the PID it names one process: a PID reused by
 /// another program has a different start time.
+#[cfg(not(target_os = "macos"))]
 pub fn start_time(pid: i32) -> Option<u64> {
     stat_field(pid, 19)?.parse().ok()
+}
+
+/// When the process started, in microseconds. Together with the PID it names
+/// one process: a PID reused by another program has a different start time.
+#[cfg(target_os = "macos")]
+pub fn start_time(pid: i32) -> Option<u64> {
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: plain data, and a place of the size that is named for the answer.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+    (got == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
 }
 
 pub fn parent(pid: i32) -> Option<i32> {

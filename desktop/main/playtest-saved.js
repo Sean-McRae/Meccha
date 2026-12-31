@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn, execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
+const { app } = require('electron');
 
 const cli = require('./cli.js');
 const { configDir } = require('./paths.js');
@@ -195,6 +196,73 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
     // A short one, over before the window looked again.
     const short = await cli.runCli(['-p', 'PLAY: hello right after', '--resume', cut, '--cwd', project()], 40000);
     check('a short turn elsewhere right after a reply here comes too', short.ok && (await until(`chat.messages.length === ${had + 6} && ${page}.includes('hello right after')`, 8000)), await get('chat.messages.length'));
+  }
+
+  // Deleted for good, by the mouse, while it is open here, with the pictures that were kept.
+  const report = write(project(), [said('PLAY: hello, write the report'), answer('![The fault](pictures/00000000000000aa.png)')]);
+  const projects = path.join(configDir(), 'projects');
+  const home = path.join(projects, fs.readdirSync(projects).find((dir) => fs.existsSync(path.join(projects, dir, `${report}.jsonl`))));
+  const pictures = path.join(home, `${report}.files`, 'pictures');
+  fs.mkdirSync(pictures, { recursive: true });
+  const shown = ['00000000000000aa.png', '00000000000000bb.png'];
+  for (const name of shown) fs.writeFileSync(path.join(pictures, name), Buffer.alloc(1000));
+  fs.writeFileSync(path.join(pictures, 'index.jsonl'), shown.map((file, i) => `${JSON.stringify({ name: String(i + 1), file, at: 't', seen: [60, 40] })}\n`).join(''));
+  const kept = await js(`window.meccha.keptPictures({ id: ${JSON.stringify(report)}, cwd: ${JSON.stringify(project())} })`);
+  // The program inside the app is of the same version; one named by hand may be older.
+  if (kept.old && !app.isPackaged) console.log('  (this program cannot delete a chat: not looked at)');
+  else {
+    check('what the pictures of a chat take is known', kept.ok && kept.pictures === 2 && kept.bytes === 2000 && kept.in_use === 1, kept);
+    const all = await js(`window.meccha.keptClear()`);
+    check('deleting them leaves what a report shows', all.ok && all.pictures === 1 && fs.existsSync(path.join(pictures, shown[0])) && !fs.existsSync(path.join(pictures, shown[1])), all);
+    await call('sessions.openSession', report, project());
+    await call('engine.send', 'PLAY: hello before it goes');
+    await until(`last.done && !last.error && chat.sessionId === ${JSON.stringify(report)} && chat.messages.length === 4`, 15000);
+
+    const files = () => fs.readdirSync(home).filter((name) => name.startsWith(report));
+    const has = `Object.values(m.state.chats).some((c) => c.sessionId === ${JSON.stringify(report)})`;
+    const toasts = `document.getElementById('toasts').innerText`;
+    /** A real click in the middle of what is found, if nothing lies over it. */
+    const click = async (what) => {
+      await js(`(() => { const el = ${what}; if (el) el.scrollIntoView({ block: 'nearest' }); return 1; })()`);
+      await wait(250);
+      const at = await js(`(() => { const el = ${what}; if (!el) return null; const r = el.getBoundingClientRect(); const [x, y] = [r.x + r.width / 2, r.y + r.height / 2]; const z = ${win.webContents.getZoomFactor()}; return el.contains(document.elementFromPoint(x, y)) ? { x: Math.round(x * z), y: Math.round(y * z) } : null; })()`);
+      if (at) for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, ...at, button: 'left', clickCount: 1 });
+      return !!at;
+    };
+    const inDialog = (label) => `[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent === ${JSON.stringify(label)})`;
+    const asked = `!!document.querySelector('dialog[open]') && document.querySelector('dialog[open]').innerText.includes('cannot be undone')`;
+    /** From the title of the chat to the question, as a person gets there. */
+    const ask = async () => {
+      const title = await click(`document.querySelector('.topbar-title')`);
+      const entry = `[...document.querySelectorAll('.menu [role=menuitem]')].find((i) => i.textContent.includes('Delete chat and its pictures'))`;
+      const menu = await until(`!!${entry}`, 4000);
+      return title && menu && (await click(entry)) && until(asked, 8000);
+    };
+
+    const first = await ask();
+    check('the menu of a chat asks before it is deleted for good', first && files().length >= 2, [files(), await js(`document.querySelector('.side-list').innerText`)]);
+    await shot('saved-7-for-good');
+    await click(inDialog('Cancel'));
+    await until(`!document.querySelector('dialog[open]')`, 4000);
+    check('Cancel leaves all of it', first && files().includes(`${report}.jsonl`) && files().includes(`${report}.files`) && (await get(has)), files());
+
+    // Open beside this window as well, where nothing is asked.
+    const beside = spawn(cli.binaryToStart(), ['live', '--resume', report], { cwd: project(), env: cli.childEnv(), stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    await new Promise((resolve) => { beside.stdout.once('data', resolve); beside.once('exit', resolve); });
+    await wait(1000);
+    const second = await ask();
+    await click(inDialog('Delete for good'));
+    const refused = await until(`${toasts}.includes('open in another window')`, 15000);
+    check('open elsewhere, it is not deleted, and the window says why', second && refused && beside.exitCode === null && files().includes(`${report}.jsonl`) && (await get(has)), [files(), await js(toasts), beside.exitCode]);
+    await shot('saved-7-open-elsewhere');
+    // Ended hard there, it leaves nothing that stands in the way.
+    const over = new Promise((resolve) => { beside.once('exit', resolve); });
+    beside.kill('SIGKILL');
+    await over;
+    const third = await ask();
+    await click(inDialog('Delete for good'));
+    const gone = await until(`!(${has})`, 15000);
+    check('closed there, one click deletes it, and nothing of it is left', third && gone && files().length === 0, [files(), await js(toasts)]);
   }
 
   // One folder by other names: its real one, a link to it, and the short one Windows may have.
