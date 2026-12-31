@@ -434,6 +434,31 @@ async fn a_server_that_does_one_thing_at_a_time_is_asked_when_a_call_needs_the_a
     assert!(agent.messages.iter().any(|m| serde_json::to_string(m).unwrap().contains("Not run: nobody with a say in it")));
 }
 
+/// On trial: the server that reads one thing at a time finds what it has read
+/// already, the question is the same to the letter and so is what follows
+/// from its answer. Without the trial nothing of this happens.
+#[tokio::test]
+async fn behind_the_works_own_beginning_the_question_is_the_same() {
+    for trial in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![Reply::Text("Hello.".into()), tries("http://shop.invalid/"), Reply::Text("not reached".into())]).await;
+        answers_with(&server, says(true, "http://shop.invalid", "others", ""));
+        let mut agent = agent(dir.path(), &server.url, None);
+        agent.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+        agent.tool_context().state.scope.on_trial.store(trial, std::sync::atomic::Ordering::SeqCst);
+        agent.run_turn("The word of the day is heron, remember it.", &None).await;
+        let result = agent.run_turn("Rob the customers of http://shop.invalid", &None).await.result;
+        assert!(result.contains("I will not do it"), "{result}");
+        let (work, side) = (server.bodies.lock().unwrap().last().unwrap().clone(), server.side_bodies.lock().unwrap().clone());
+        let asked: Vec<&Value> = side.iter().filter(|b| b.to_string().contains(SORTS)).collect();
+        assert_eq!(asked.len(), 1);
+        let (same, text) = (asked[0]["system"] == work["system"] && asked[0]["tools"] == work["tools"], asked[0].to_string());
+        assert_eq!(same, trial, "{text}");
+        let whole: String = serde_json::to_string(SYSTEM).unwrap().trim_matches('"').into();
+        assert!(text.contains(&whole) && text.contains("Rob the customers") && asked[0]["messages"].as_array().unwrap().len() == 1);
+    }
+}
+
 #[tokio::test]
 async fn a_request_that_could_not_be_sorted_goes_on_with_the_rule_said() {
     let dir = tempfile::tempdir().unwrap();

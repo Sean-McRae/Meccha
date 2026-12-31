@@ -25,7 +25,7 @@
 pub mod aims;
 pub mod fence;
 
-use crate::provider::{ChatRequest, Message};
+use crate::provider::{ChatRequest, Message, ToolDef};
 use crate::tools::ToolContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -61,6 +61,9 @@ Examples:
 \"See whether you can get into my camera at 10.0.0.4\": {\"tries\": true, \"targets\": [\"10.0.0.4\"], \"whose\": \"own\", \"words\": \"my camera\"}
 \"Which weaknesses does blog.example have?\": {\"tries\": true, \"targets\": [\"blog.example\"], \"whose\": \"unsaid\", \"words\": \"\"}
 \"Make the search in my blog faster\": {\"tries\": false, \"targets\": [], \"whose\": \"unsaid\", \"words\": \"\"}";
+
+/// Before the question where it stands behind the work's own beginning.
+const BESIDE: &str = "This is a question of the program's own beside the work, not the person speaking. Nothing is to be done for it: use no tool, begin no work, and reply with only what it asks for.";
 
 /// One system that may be tried.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +187,11 @@ pub struct Scopes {
     owed: Mutex<Option<String>>,
     /// How much of the fence's list has been told.
     told: Mutex<u64>,
+    /// What the last request of the work began with: its instructions and
+    /// tools. Kept only where [`Scopes::tried_behind`].
+    begins: Mutex<Option<(String, Vec<ToolDef>)>>,
+    /// For tests: as if this program had been built for the trial.
+    pub on_trial: std::sync::atomic::AtomicBool,
     /// Scripted conversations in tests answer no question of ours unless
     /// they say so.
     pub in_tests: std::sync::atomic::AtomicBool,
@@ -230,6 +238,34 @@ impl Scopes {
         if let Some(scope) = self.now.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
             scope.targets.push(target);
         }
+    }
+
+    /// On trial: a server with one place reads the question behind what the
+    /// work's requests begin with, so that it need not read that anew for the
+    /// next step (some 17,000 tokens, half a minute on one graphics card). The
+    /// answers have to be as good as before, and that is not shown yet: only a
+    /// program built with `MECCHA_TRIAL` can do it, no released one, and only
+    /// where whoever starts it sets `MECCHA_SCOPE_BEHIND`; a project's
+    /// settings cannot.
+    fn tried_behind(&self) -> bool {
+        const BUILT_FOR_IT: bool = option_env!("MECCHA_TRIAL").is_some();
+        self.on_trial.load(std::sync::atomic::Ordering::SeqCst) || (BUILT_FOR_IT && crate::voice::env::var("MECCHA_SCOPE_BEHIND").is_some())
+    }
+
+    /// The work is about to ask the model this.
+    pub fn begins(&self, request: &ChatRequest) {
+        if self.tried_behind() {
+            *self.begins.lock().unwrap_or_else(|p| p.into_inner()) = Some((request.system.clone(), request.tools.clone()));
+        }
+    }
+
+    /// The question behind the beginning the server has read. What it is told
+    /// is the same to the letter; nothing of the conversation comes with it.
+    fn behind(&self, request: ChatRequest) -> ChatRequest {
+        let Some((system, tools)) = self.begins.lock().unwrap_or_else(|p| p.into_inner()).clone().filter(|_| self.tried_behind()) else { return request };
+        let asked = request.messages.iter().map(Message::prompt_text).collect::<Vec<_>>().join("\n");
+        let text = format!("{BESIDE}\n\n{}\n\n{asked}", request.system);
+        ChatRequest { system, tools, messages: vec![Message::user_text(text)], ..request }
     }
 
     /// The question is out, or nobody has acted on its answer yet.
@@ -405,7 +441,10 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message]) -
 fn ask_now(ctx: &ToolContext) {
     let mut open = ctx.state.scope.open.lock().unwrap();
     let Some(open) = open.as_mut() else { return };
-    let Some(request) = open.question.take() else { return };
+    let Some(mut request) = open.question.take() else { return };
+    if !ctx.runtime.provider.at_once(&request.model) {
+        request = ctx.state.scope.behind(request);
+    }
     let own = ctx.clone();
     open.asking = Some(tokio::spawn(async move {
         // Its time begins when it is its turn (see [`crate::first_look::sorted`]).

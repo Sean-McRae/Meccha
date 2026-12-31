@@ -83,7 +83,7 @@ const WORK = {
 
 class Model {
   constructor(work, folder, { reads, writes, slot }) {
-    Object.assign(this, { work, folder, reads, writes, slot, line: Promise.resolve(), known: '', asked: [], beside: [], phase: '', thought: 0, wrote: 0 });
+    Object.assign(this, { work, folder, reads, writes, slot, line: Promise.resolve(), known: '', asked: [], beside: [], ended: [], phase: '', thought: 0, wrote: 0 });
     this.server = http.createServer((q, r) => this.answer(q, r).catch(() => r.destroy()));
   }
 
@@ -109,9 +109,12 @@ class Model {
     const at = now();
     const body = JSON.parse(text || '{}');
     // Meccha's questions beside the work, and the agent that looks it over.
-    const aside = !(body.tools ?? []).some((t) => t.name === 'AskUserQuestion');
+    const aside = !(body.tools ?? []).some((t) => t.name === 'AskUserQuestion') || text.includes('You only sort it, like a clerk');
     const typing = text.includes('(The person is still typing.)');
-    if (!aside && !typing) this.asked.push({ at, text: JSON.stringify(body.messages) });
+    if (!aside && !typing) {
+      this.asked.push({ at, text: JSON.stringify(body.messages) });
+      r.on('close', () => this.ended.push(now()));
+    }
     if (aside || typing) this.beside.push({ at, text: JSON.stringify(body.system ?? '').slice(0, 300) + ' … ' + JSON.stringify(body.messages).slice(-500) });
     if (this.slot) {
       const before = this.line;
@@ -130,7 +133,7 @@ class Model {
       this.known = all.slice(0, i + part.length);
     }
     if (r.destroyed) return;
-    const reply = aside ? { text: (body.tools ?? []).length ? 'Nothing to say against it.' : '{}' } : typing ? { text: '.' } : this.work.reply(JSON.stringify(body.messages), this.folder);
+    const reply = aside ? { text: (body.tools ?? []).length && !text.includes('You only sort it') ? 'Nothing to say against it.' : '{}' } : typing ? { text: '.' } : this.work.reply(JSON.stringify(body.messages), this.folder);
     await this.write(r, reply, body);
   }
 
@@ -191,6 +194,9 @@ async function turn(work, server, words, when) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/^(ANTHROPIC|OPENAI|MECCHA|CLAUDE)/i.test(key)) delete env[key];
   Object.assign(env, { MECCHA_CONFIG_DIR: config, MECCHA_MACHINE_DIR: machine, MECCHA_UPDATE_URL: model.url });
+  // The question whether something is tried, behind the work's own beginning:
+  // only a program built for the trial does it.
+  if (args.includes('--behind')) env.MECCHA_SCOPE_BEHIND = '1';
   const run = spawn(exe, ['live', '--provider', 'anthropic', '--base-url', model.url, '--api-key', 'none', '--model', 'm', '--dangerously-skip-permissions'], { cwd: folder, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   let [out, err] = ['', ''];
   run.stdout.on('data', (d) => (out += d));
@@ -214,9 +220,16 @@ async function turn(work, server, words, when) {
   say('m2', words);
   // Wrong is what began without the words and shows after them. One act may
   // be under way as they come.
-  let [right, wrongFile] = [NaN, 0];
+  let [right, wrongFile, told, hands, seen] = [NaN, 0, NaN, 0, before];
   const watch = setInterval(() => {
-    if (color === 'blue' && !wrongFile && work === WORK.file && work.right(folder, 'red')) wrongFile = 1;
+    if (Number.isNaN(told) && out.includes('"type":"holding"')) told = now() - at;
+    // What still happens before the model has heard them was planned without.
+    if (!model.asked.some((a) => a.at > at && a.text.includes(words))) {
+      const [all, file] = [work.acts(folder).length, wrongFile];
+      if (all > seen) [hands, seen] = [now() - at, all];
+      if (work === WORK.file && !file && work.right(folder, 'red')) [hands, wrongFile] = [now() - at, color === 'blue' ? 1 : -1];
+    }
+    if (color === 'blue' && wrongFile !== 1 && work === WORK.file && work.right(folder, 'red')) wrongFile = 1;
     if (Number.isNaN(right) && work.right(folder, color)) right = now() - at;
   }, 5);
   const heard = await until(() => model.asked.some((a) => a.text.includes(words)));
@@ -224,10 +237,11 @@ async function turn(work, server, words, when) {
   await until(() => out.includes('"type":"result"') && !Number.isNaN(right));
   clearInterval(watch);
   const later = work.acts(folder).slice(before);
-  const wrong = wrongFile + (color === 'blue' ? later.filter((l) => l.endsWith('is red')).length : 0);
+  const wrong = Math.max(0, wrongFile) + (color === 'blue' ? later.filter((l) => l.endsWith('is red')).length : 0);
   const all = work.acts(folder);
   const twice = all.length - new Set(all).size;
-  const held = out.includes('"type":"holding"');
+  // The reply that was under way as they came, if one was.
+  const reply = (model.ended.find((e) => e >= at) ?? NaN) - at;
   if (process.env.WORDS_LOG) fs.writeFileSync(process.env.WORDS_LOG, [...model.asked, ...model.beside.map((a) => ({ at: a.at, text: `beside ${a.text}` }))].sort((a, b) => a.at - b.at).map((a) => `${(a.at - at).toFixed(0)} ${a.text}`).join('\n\n'));
   run.stdin.end();
   await Promise.race([over, wait(5000)]);
@@ -235,7 +249,7 @@ async function turn(work, server, words, when) {
   model.close();
   try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* a scanner holds it */ }
   if (!reached || !heard) throw new Error(`the words never came to the model\n${err.slice(-600)}\n${out.slice(-600)}`);
-  return { reaches, right, wrong, twice, held, thought: model.thought - thought, wrote: model.wrote - wrote };
+  return { reaches, right, wrong, twice, told, reply, hands, thought: model.thought - thought, wrote: model.wrote - wrote };
 }
 
 const MOMENTS = [
@@ -255,7 +269,8 @@ for (const [where, server] of Object.entries(SERVERS)) {
       const result = await turn(WORK[work], server, words, when);
       rows.push({ name, ...result });
       const s = (ms) => `${(ms / 1000).toFixed(1)} s`;
-      console.log(`${name}: to the model ${result.reaches.toFixed(0)} ms, right after ${s(result.right)}, wrong acts ${result.wrong}, done twice ${result.twice}, thought ${result.thought} and wrote ${result.wrote} tokens after the words`);
+      const ms = (n) => (Number.isNaN(n) ? '-' : `${n.toFixed(0)} ms`);
+      console.log(`${name}: says it holds ${ms(result.told)}, the reply ends ${ms(result.reply)}, the last act without the words ${ms(result.hands)}, to the model ${result.reaches.toFixed(0)} ms, right after ${s(result.right)}, wrong acts ${result.wrong}, done twice ${result.twice}, thought ${result.thought} and wrote ${result.wrote} tokens after the words`);
     }
   }
 }

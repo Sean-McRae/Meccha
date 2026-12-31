@@ -369,6 +369,12 @@ pub(crate) async fn sorted(ctx: &ToolContext, request: ChatRequest) -> Option<St
     if !ctx.runtime.provider.at_once(&request.model) {
         let off = ctx.runtime.provider.profile(&request.model).profile.effort.patch(Effort::Off).is_some();
         options = CallOptions { no_thought: true, effort: if off { Some(Effort::Off) } else { options.effort }, ..options };
+        // Behind the work's own beginning. Some models are told their effort
+        // before everything else: another one would begin another way.
+        if !request.tools.is_empty() {
+            let own = ctx.runtime.provider.models.resolve(&request.model).profile.effort.step(true);
+            options = CallOptions { effort: if off { options.effort } else { own }, no_thought: true, ..CallOptions::lane(crate::models::Lane::SideShared) };
+        }
     }
     asked(ctx, request, options, None).await.ok().flatten()
 }
@@ -415,7 +421,7 @@ async fn asked(ctx: &ToolContext, mut request: ChatRequest, mut options: CallOpt
             }
         }
         request.max_tokens *= 2;
-        options = CallOptions::default();
+        options = CallOptions::lane(options.lane);
     }
     last
 }

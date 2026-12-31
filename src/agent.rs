@@ -4671,6 +4671,9 @@ impl Agent {
             let state = self.live_state_text();
             self.live.tell(&self.messages, &state);
             let request = self.build_request();
+            if self.depth == 0 {
+                self.state.scope.begins(&request);
+            }
             let tx_for_delta = tx.clone();
             // Tool-call markup a local model writes as text never reaches the
             // screen; it is turned into real calls below.

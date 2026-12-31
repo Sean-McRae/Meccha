@@ -142,7 +142,12 @@ async fn a_steer_does_not_wait_for_a_long_command() {
     let messages = [Message::user_blocks(blocks)];
     let moved = result_of(&messages, "t1");
     assert!(moved.starts_with(crate::tools::shell::MOVED) && moved.contains("begun") && moved.contains("bg_"), "{moved}");
-    assert!(result_of(&messages, "t2").contains("Not run") && !dir.path().join("second.txt").exists());
+    assert!(result_of(&messages, "t2").starts_with(THEY_WROTE_FIRST) && !dir.path().join("second.txt").exists());
+    // A window is told the same of the one behind it, and only of that one.
+    let mut shown = crate::provider::content_blocks_to_json(&messages[0].content);
+    crate::live::events::held_is_no_failure(&mut shown);
+    let told = |id: &str| shown.iter().find(|b| b["tool_use_id"] == id).map(|b| (b["is_error"].clone(), b["not_run"].clone())).unwrap();
+    assert_eq!((told("t1"), told("t2")), ((json!(false), Value::Null), (json!(false), json!(true))));
     // The command goes on, and its output is found under the task.
     crate::agent_control::drain_steers(&id);
     let task = agent.state.background.lock().unwrap().values().next().unwrap().clone();

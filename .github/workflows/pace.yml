@@ -17,6 +17,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
+  # What is on trial can be switched on in this program; no released one can.
+  MECCHA_TRIAL: "1"
 
 jobs:
   pace:
