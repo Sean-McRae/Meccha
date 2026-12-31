@@ -356,6 +356,8 @@ pub struct AppState {
     pub clock: crate::clock::Clock,
     /// How earlier runs of a command went.
     pub runs: crate::again::Runs,
+    /// Every agent's calls, to tell it when it goes in circles.
+    pub calls: crate::again::Calls,
     /// Shells that wait for the next command.
     pub ready: Mutex<Vec<ready::Ready>>,
     /// Something is to be made: what works on this machine is worth telling.
@@ -408,6 +410,7 @@ impl Default for AppState {
             so_far: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
+            calls: Default::default(),
             ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
@@ -1638,6 +1641,10 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok(verdicts) => verdicts,
         Err(err) => return ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
     };
+    let sends = match crate::mission::grants::to_send(input) {
+        Ok(sends) => sends,
+        Err(err) => return ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
+    };
     let wanted = {
         let mission = ctx.state.mission.lock().unwrap();
         harness::checks_to_run(&mission, input)
@@ -1729,12 +1736,17 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     match result {
-        Ok(report) => match persist_state(ctx) {
-            Ok(()) => ToolOutcome::ok(report),
-            Err(err) => ToolOutcome::err(format!(
-                "Mission updated in memory but could not be saved: {err:#}"
-            )),
-        },
+        Ok(mut report) => {
+            let mut saved = persist_state(ctx);
+            if saved.is_ok() && !sends.is_empty() {
+                report.push_str(&format!("\n{}", ask::may_send(ctx, &sends).await));
+                saved = persist_state(ctx);
+            }
+            match saved {
+                Ok(()) => ToolOutcome::ok(report),
+                Err(err) => ToolOutcome::err(format!("Mission updated in memory but could not be saved: {err:#}")),
+            }
+        }
         Err(err) => {
             let _ = persist_state(ctx);
             ToolOutcome::err(format!("GoalUpdate failed: {err:#}"))
@@ -2279,6 +2291,19 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "oracles": {"type": "array", "items": {"type": "string"}, "description": "Check commands gating merges."},
                             "metric": {"type": "string", "description": "Command printing the score."},
                             "metricGoal": {"type": "string", "enum": ["max", "min"]}
+                        }
+                    },
+                    "sends": {
+                        "type": "array",
+                        "description": "Only when the goal needs something sent or published on a site or in a program: name it at the start of the mission. The person is asked once, and their yes lets you send there, to them, until the mission ends.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "place": {"type": "string", "description": "The site (mail.example.com) or the program (Mail)."},
+                                "recipient": {"type": "string", "description": "Who gets it, as it will stand there, with commas between several. Leave out for a post to everybody."},
+                                "what": {"type": "string", "description": "What goes out, in a few words."}
+                            },
+                            "required": ["place"]
                         }
                     },
                     "lines": {"type": "array", "items": {"type": "object"}, "description": "Lines of work, upserted by name: {\"name\", \"prediction\", \"budget\", \"kill\": \"<when to drop it>\", \"status\": \"active|killed|done\", \"reason\"}. Killing one needs the reason."},

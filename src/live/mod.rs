@@ -212,7 +212,13 @@ fn heard(line: &str) {
             waiting::message(id, message, text("when") == "next");
         }
         "unqueue" => waiting::take_back(id.as_deref().unwrap_or("")),
-        "interrupt" => interrupt(),
+        "interrupt" => {
+            // A turn that is stopped lets go of what it hears itself.
+            if !turn_open() {
+                crate::tools::listen::stop(&session());
+            }
+            interrupt();
+        }
         "answer" => asks::answer(id.as_deref().unwrap_or(""), &said),
         "command" => waiting::command(id, text("line").trim()),
         "dictate" => dictation::heard(id, &said),

@@ -660,6 +660,10 @@ pub struct Extras {
     /// What the user allowed this mission to do without asking.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<grants::MissionGrant>,
+    /// Where it wanted to send, and to whom, and the user wants to be asked
+    /// each time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_each_time: Vec<(String, String)>,
     /// The organization running this mission (`crate::org`), once its
     /// charter asked for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -719,7 +723,7 @@ impl Extras {
 
 // ───────────────────────────── charter and GoalUpdate fields ─────────────────────────────
 
-pub const GOAL_FIELDS: &[&str] = &["charter", "lines", "best", "decide"];
+pub const GOAL_FIELDS: &[&str] = &["charter", "lines", "best", "decide", "sends"];
 
 /// Apply the GoalUpdate fields this module owns (`charter`, `lines`, `best`,
 /// `wait`) to `mission`. `created`: this update started the mission.
@@ -1114,9 +1118,11 @@ pub fn prompt_lines(mission: &Mission) -> String {
     let steers: Vec<&LogEntry> = ext.log.iter().filter(|e| matches!(e.kind.as_str(), "steer" | "message")).collect();
     if !steers.is_empty() {
         out.push_str("Steering from the user (verbatim, oldest first; it applies to every agent of this mission):\n");
-        for entry in steers.iter().rev().take(8).collect::<Vec<_>>().into_iter().rev() {
-            out.push_str(&format!("- [{}] {}\n", clock(&entry.at), clip(&entry.text, 400)));
+        let (lines, earlier) = crate::harness::newest(&steers, 4_000, |entry| format!("- [{}] {}\n", clock(&entry.at), clip(&entry.text, 1_500)));
+        if earlier > 0 {
+            out.push_str(&format!("- … {earlier} earlier; {}\n", crate::harness::FIND_THEM));
         }
+        out.push_str(&lines.concat());
     }
     let (yours, pending): (Vec<&PendingQuestion>, Vec<&PendingQuestion>) = ext.pending_questions().into_iter().partition(|q| q.status == "with_agent");
     if !yours.is_empty() {
@@ -1149,6 +1155,9 @@ pub fn prompt_lines(mission: &Mission) -> String {
             let undo = if d.undo.is_empty() { String::new() } else { format!(" · undo: {}", clip(&d.undo, 120)) };
             out.push_str(&format!("- {} on {}: {} ({}){undo}{state}\n", d.id, d.question_id, d.decision, d.method));
         }
+    }
+    if let Some(line) = grants::sends_line(mission).filter(|_| mission.is_live()) {
+        out.push_str(&line);
     }
     let held = ext.pending_held();
     if !held.is_empty() {

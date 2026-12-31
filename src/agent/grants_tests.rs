@@ -175,3 +175,56 @@ async fn what_the_user_allowed_survives_the_agents_wording_of_the_goal() {
     update(&agent, "Rewrite the project in another language");
     assert!(asked(&mut agent, "cargo test").await.is_some());
 }
+
+/// A person who gives this answer, and what they were asked.
+struct Says(PermissionChoice, std::sync::Mutex<Vec<Value>>);
+
+impl crate::ui::Prompter for Says {
+    fn ask_permission(&self, _: &str, _: &Value, _: &str) -> PermissionChoice {
+        panic!("a mission's question must be one that can be given up")
+    }
+    fn ask_permission_while_there(&self, _: Option<&str>, tool: &str, input: &Value, _: &str) -> PermissionChoice {
+        self.1.lock().unwrap().push(json!({"tool": tool, "input": input}));
+        self.0.clone()
+    }
+    fn ask_question(&self, _: &Value) -> Result<String, String> {
+        Err("no question".into())
+    }
+}
+
+/// What a mission is going to send the person is asked once, at its start.
+/// Their yes holds while they are away, for this place and these people; a
+/// no, or nobody there, leaves it as it was.
+#[tokio::test]
+async fn sending_is_allowed_beforehand_once_for_a_place_and_its_people() {
+    for (answer, may) in [(PermissionChoice::Allow, true), (PermissionChoice::Deny, false), (PermissionChoice::Away, false), (PermissionChoice::Interrupt, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = on_a_mission(dir.path(), PermissionMode::Default, false, true);
+        let person = Arc::new(Says(answer.clone(), Default::default()));
+        agent.prompter = person.clone();
+        let named = json!({"sends": [{"place": "Mail", "recipient": "Anna", "what": "the weekly report"}]});
+        let told = crate::tools::execute_tool(&agent.tool_context(), "GoalUpdate", &named).await;
+        assert!(!told.is_error && told.output.contains("send to Anna in Mail"), "{answer:?}: {}", told.output);
+        assert_eq!(told.output.contains("The person allows it"), may, "{answer:?}: {}", told.output);
+        assert_eq!(person.1.lock().unwrap()[..], [json!({"tool": "GoalUpdate", "input": named})]);
+        if matches!(answer, PermissionChoice::Allow | PermissionChoice::Deny) {
+            crate::tools::execute_tool(&agent.tool_context(), "GoalUpdate", &named).await;
+            assert_eq!(person.1.lock().unwrap().len(), 1, "asked once");
+        }
+
+        agent.state.mission.lock().unwrap().as_mut().unwrap().ext.unattended = true;
+        *agent.state.daemon.mission_id.lock().unwrap() = Some("m1".into());
+        let press = |to: &str, acts: Value| json!({"action": "click", "target": "Send", "display": "test", "program": "Mail", "@desk": {"acts": acts, "sites": ["Mail"], "sends": [{"place": "Mail", "to": to}], "alone": true}});
+        let sends = crate::permissions::acts::POSTS;
+        for (call, runs) in [(press("Anna", json!([sends])), may), (press("Eve", json!([sends])), false), (press("Anna", json!([sends, crate::permissions::acts::SPENDS])), false)] {
+            let told = agent.prepare_tool_call(&None, "toolu_1", "Computer", &call).await.pre_outcome.map(|o| o.output);
+            assert_eq!(told.is_none(), runs, "{answer:?} {call}: {told:?}");
+            assert!(told.is_none_or(|t| t.contains("Held for the user")), "{answer:?} {call}");
+        }
+        if may {
+            // Another mission is another question, and it can be taken back.
+            agent.withdraw_sends();
+            assert!(agent.prepare_tool_call(&None, "toolu_1", "Computer", &press("Anna", json!([sends]))).await.pre_outcome.is_some());
+        }
+    }
+}

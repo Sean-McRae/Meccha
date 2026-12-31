@@ -154,7 +154,7 @@ pub fn gather(state: &SessionState, cwd: &Path) -> GroundTruth {
         ));
     }
     for fact in mission.facts.iter().rev().take(16).collect::<Vec<_>>().into_iter().rev() {
-        let line = format!("{} [{}] {}", fact.id, fact.tag(), clip(&fact.display_text(), 240));
+        let line = fact.line(240);
         if fact.is_untrusted() {
             ground.untrusted.push(line);
         } else {

@@ -294,7 +294,7 @@ pub(crate) async fn inbox_command(agent: &mut Agent, args: &str, verbose: bool, 
                 ("Leave them".to_string(), "they stay unverified and are never acted on".to_string()),
             ];
             let question = format!("{} record{} not signed on this machine · adopt only if you or your agents wrote them here", records.len(), if records.len() == 1 { "" } else { "s" });
-            match pick_with("Adopt unverified records", Some(&question), &choices, None, color) {
+            match pick_or_leave("Adopt unverified records", &question, &choices, color) {
                 Picked::Chosen(0) => match call(&store, talk::cli::Op::Adopt { who: talk::YOU.to_string() }) {
                     Ok(v) => {
                         let n = v.get("adopted").and_then(serde_json::Value::as_u64).unwrap_or(0);

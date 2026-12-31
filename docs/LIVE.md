@@ -22,7 +22,7 @@ It never denies because "nobody can be asked": it asks.
 | --- | --- |
 | `{"type":"user","id":"m1","text":"…","files":["C:\\a.png"],"when":"now"}` | A message. Nothing runs: a turn begins. A turn runs: `now` (default) steers it as typing in the terminal does; `next` waits for its end. |
 | `{"type":"unqueue","id":"m1"}` | Take back a message or command that waits. Answered by `queue`. |
-| `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. |
+| `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. Without a running turn it ends listening to this computer, if that goes on. |
 | `{"type":"answer","id":"a1","choice":"allow"}` | The answer to an `ask`, see below. |
 | `{"type":"command","id":"c1","line":"/memory"}` | A slash command, `!shell command` or `#lesson`, as typed in the terminal. While a turn runs, one that only looks (`/status`, `/context`, `/tasks`, `/memory search …`, `/mission status`, `/help` and the like) is answered at once, beside it; one that changes something waits for the end of the turn, in the `queue`. |
 | `{"type":"dictate","id":"d1","do":"start"}` | The person wants to speak: the microphone opens, with the settings of `/voice`. `stop` finishes, `cancel` throws the words away. Answered by `dictation`. Send it only at the person's own act; nothing else opens the microphone. |
@@ -44,7 +44,7 @@ turn used; one that was stopped is no error. And:
 | `{"type":"turn","id":"m1"}` | The turn for that message or command began (`id` null: Meccha began it itself, `why` says for what). Exactly one `result` ends it, with the `subtype` `interrupted` when it was stopped, or `not_sent` when the message never reached the model (a `draft` gives it back). |
 | `{"type":"steered","id":"m1"}` | The running turn took that message in. |
 | `{"type":"queue","ids":["m2"]}` | Messages and commands that wait. After an `interrupt` the messages stay until the person writes again. |
-| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `model`, `effort`, `context` `{used, window}`, `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers) or null, `needs`, `title`, `trust`, `listening`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
+| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `model`, `effort`, `context` `{used, window}`, `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `needs`, `title`, `trust`, `listening`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
 | `{"type":"ask", …}` | Needs the person. The turn waits. |
 | `{"type":"ask_closed","id":"a1","why":"answered\|away\|stopped"}` | No longer needed. |
 | `{"type":"output","id":"c1","markdown":"…","data":{…},"done":false}` | What a command says, see below. |
@@ -66,6 +66,10 @@ turn used; one that was stopped is no error. And:
 - `permission`: `choice` is `allow`, `always` (only when `always` is not null) or
   `deny`, each with an optional `note`; `stop` denies and ends the turn. The words
   are those of the terminal's dialog, from the same code.
+- A `permission` with `tool` `GoalUpdate` is a mission's question at its start
+  whether it may send without asking each time. `warnings` name every place and
+  who gets it there; `always` is null, and `deny` ("No, ask me each time") lets
+  the work go on. `/mission sending off` takes a yes back.
 - `plan`: the same with the plan as `text` (`ExitPlanMode`).
 - Both also carry `agent_id` (the helper that asks), and `allow` and `deny`, the
   words of those two answers. In `input` characters that would not be seen are
@@ -85,6 +89,9 @@ turn used; one that was stopped is no error. And:
 - What a command lets one choose is a `question` too, with what stands above the
   list as `text`. An option has `current` true when it is the one in use, and
   `input` `{placeholder, secret}` when it takes a text (`other`).
+- An option with `closes` true only leaves things as they are ("Leave it", "Open
+  without it", "Never mind"): closing the ask (`deny`) comes to the same, so a
+  window needs one way out, not two. A question of the model never has one.
 - `text` on any `ask` is Markdown: a plan as it was written, everything else so
   that it shows what is there.
 - `input`: something is to be typed, by `prompt`: a key a command needs, or a line

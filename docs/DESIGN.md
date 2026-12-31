@@ -2287,7 +2287,12 @@ otherwise it becomes `not met` with the harness's gaps. `impossible` ends
 the mission (status `impossible`, reason kept in `outcome`). Every ending
 appends `final_report`: verified criteria with evidence, unverified items,
 checks re-run, the measured line, and what more effort would buy (from the
-auditor). The "keep going" continuation is unchanged.
+auditor). The "keep going" continuation is unchanged. A report without a
+verdict is no finding: another auditor is asked once, and then the
+harness's own checks decide, and the ending says that no independent audit
+confirmed it. After the last round a mission in an attended session begins
+another attempt with the gaps instead of ending; `-p` and daemon runs end
+with the report.
 
 **Shifts.** A shift is a fresh start of the working context: at every
 compaction, when a criterion becomes met while others remain open (only
@@ -2387,6 +2392,7 @@ killing one requires a reason.
 | `/mission overrule <D1> <answer>` | Roll back to its checkpoint and redo with your answer |
 | `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; after an approval Meccha looks again and does it itself, once; always also allows calls like it for this mission |
 | `/mission commands on\|off` | Whether commands inside this project run without asking while you are away |
+| `/mission sending off` | Ask again before everything the mission sends |
 | `/mission config` | Question deadlines and the advisers |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
 | `/inbox` | Everything waiting for you, by mission and by what you do (see [`/inbox`](#inbox)) |
@@ -2583,6 +2589,15 @@ record (`mission::chosen`); an agent's shell is refused. The agent's first
 wording of a goal the user set is the same mission, so the answer still
 holds; a different goal later is another mission, without it.
 
+What a mission is going to send is asked once too, when its agent names it
+(`GoalUpdate`, `sends`: place, who gets it, what). The question goes through
+the permission dialog and only a yes of the person counts: not a hook's, not
+an adviser's, not silence. The yes (`Allowed::Sends`) is sealed for that
+mission. A press counts as covered (`grants::covers`) when all it does is
+send, and the place and the people read from the page or window itself are the
+ones named, in any order; where they cannot be read, or not to the end, it is
+asked or held as ever. After a no the same is not asked beforehand again.
+
 **The trail and the ribbon (`trail`).** A mission's goal, trail and time
 are one row above the composer while it runs, and the same marks head
 `/mission`, its rows in the inbox and its ending. A goal fills its part of
@@ -2607,7 +2622,27 @@ the registers, then maintenance. Waits name a checkable condition: the
 daemon's `Wait` tool unattended; in the REPL, once continuations are
 spent, the agent waits without a model slot until the earliest question
 deadline or any input from the user (capped by `maxInlineWaitSecs`),
-then continues. There are no loop detectors.
+then continues.
+
+**Going in circles** (`again::Calls`). Every finished call is compared with
+the agent's earlier ones: the same call with the same outcome is said to it
+from the third time on, in the result, as a fact (how often, and whether
+anything was changed in between), and so is a run of `BARREN` (12) calls
+that brought nothing new. Waiting (a call of 10 s or more) and keeping books
+are no circles, and after a compaction looking again is none. Nothing is
+refused and nothing is chosen for it. A live mission that stands still like
+this, or on the same failure (`STANDING`), closes its attempt and asks for
+another way (`try_afresh`); elsewhere the person gets a notice at each 24.
+What failed goes through every compaction word for word (`tried`): the
+summarizer names new ways once, calls seen failing are added, and a line
+goes when the same call later works or the model says so.
+
+**What goes wrong in days.** A request the server refuses (400, 413, 422)
+is not sent again: a live mission goes on from a summary of its work once,
+and after that with pauses. A helper without any sign for 10 minutes
+(`agent::quiet`) is told to whoever waits for it, who decides. A session
+that opens with an `active` mission says that it is not finished and how it
+goes on; it never goes on by itself.
 
 **Settings** (`settings.json` → `missions`, shown in `/config` →
 Questions and `/mission config`): `questionDeadlineSecs` 300 (while you

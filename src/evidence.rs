@@ -285,6 +285,25 @@ impl Belief {
         parts.join(" · ")
     }
 
+    /// Where it can be seen again: a page, a file, a command or a call;
+    /// empty for a conclusion.
+    pub fn came_from(&self) -> String {
+        match self.evidence.first() {
+            Some(Evidence::Url { url, .. }) => url.clone(),
+            Some(Evidence::File { path, .. }) => path.clone(),
+            Some(Evidence::Command { command, .. }) => format!("`{}`", clip(command, 80)),
+            Some(Evidence::ToolResult { call_id, .. }) => format!("call:{call_id}"),
+            None => self.source.clone(),
+        }
+    }
+
+    /// Its line in the ledger, with where it is from.
+    pub fn line(&self, most: usize) -> String {
+        let id = if self.id.is_empty() { String::new() } else { format!("{} ", self.id) };
+        let from = self.came_from();
+        format!("{id}[{}] {}{}", self.tag(), clip(&self.display_text(), most), if from.is_empty() { String::new() } else { format!(" · from {from}") })
+    }
+
     /// The belief's text as it may be shown to a model: untrusted text is
     /// quoted data, never bare prose.
     pub fn display_text(&self) -> String {
