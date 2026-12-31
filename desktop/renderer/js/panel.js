@@ -10,7 +10,7 @@ import { showMenu, menuIsOpen } from './ui/menu.js';
 import { toast } from './ui/toast.js';
 import { renderMarkdown } from './chat/markdown.js';
 import { activityOf, activitySignature, summaryOf, pathInfo, duration, count } from './activity.js';
-import { diffView } from './panel-diff.js'; // './chat/diff.js' when it is there
+import { diffView } from './chat/diff.js';
 
 const MIN = 300;
 const MAX = 640;

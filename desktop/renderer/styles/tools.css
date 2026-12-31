@@ -594,6 +594,10 @@
   flex: none;
 }
 
+.no-numbers .diff-no {
+  display: none;
+}
+
 .diff-sign {
   width: 2ch;
   color: var(--text-3);

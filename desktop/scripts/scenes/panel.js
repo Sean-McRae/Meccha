@@ -171,9 +171,9 @@ module.exports = [
     state: withChat([...work, ...work.slice(0, 1), reply([text(work[1].blocks.at(-1).text + '\n\n' + 'A plain date has no time and no place, so it must not pass through one. '.repeat(60).replace(/(.{400}\S*) /g, '$1\n\n'))])]),
     sessions,
     async run(s) {
-      await s.js(`document.getElementById('transcript').scrollTop = 700`);
+      await s.js(`document.querySelector('.transcript-scroll').scrollTop = 700`);
       await s.wait(100);
-      const first = `(() => { const t = document.getElementById('transcript'); const top = t.getBoundingClientRect().top; const e = [...t.querySelectorAll('p, li, pre')].find((x) => x.getBoundingClientRect().bottom > top + 1); return Math.round(e.getBoundingClientRect().top - top) + ' ' + e.textContent.slice(0, 40); })()`;
+      const first = `(() => { const t = document.querySelector('.transcript-scroll'); const top = t.getBoundingClientRect().top; const e = [...t.querySelectorAll('p, li, pre')].find((x) => x.getBoundingClientRect().bottom > top + 1); return Math.round(e.getBoundingClientRect().top - top) + ' ' + e.textContent.slice(0, 40); })()`;
       const before = await s.js(first);
       await openPanel(s);
       await quiet(s);

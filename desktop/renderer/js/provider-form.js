@@ -302,19 +302,19 @@ export function createProviderForm({ saved, draft = null, first = false, onview 
   const where = () => ({ address: readAddress(form.address).url || '', model: form.model.trim(), env: form.keyMode === 'env' ? form.env : '' });
 
   function step(text) {
-    const mark = h('span.step-mark', icon('loader-circle'));
+    const mark = h('span.check-step-mark', icon('loader-circle'));
     mark.firstChild.classList.add('spin');
     const words = h('span.step-words', text);
-    const line = h('li.step', mark, words);
+    const line = h('li.check-step', mark, words);
     list().append(line);
     line.scrollIntoView({ block: 'nearest' });
     return (ok, next = text, detail = '') => {
       line.classList.add(ok ? 'ok' : 'bad');
       mark.replaceChildren(icon(ok ? 'check' : 'x'));
-      clear(words).append(next, detail ? h('span.step-detail', detail) : '');
+      clear(words).append(next, detail ? h('span.check-step-detail', detail) : '');
     };
   }
-  const list = () => report.querySelector('.steps') || report.appendChild(h('ul.steps'));
+  const list = () => report.querySelector('.check-steps') || report.appendChild(h('ul.check-steps'));
 
   function fail(problem, raw) {
     const target = problem.field && { address, key: form.keyMode === 'paste' ? key : null, env, model }[problem.field];

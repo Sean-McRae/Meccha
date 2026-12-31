@@ -201,10 +201,17 @@ const KEEP = 3; // unchanged lines shown around a change
 
 /**
  * The drawing. options: path (its ending picks the colours), rows (instead of
- * the two texts), max (lines shown before "Show all").
+ * the two texts), max (lines shown before "Show all"), line (the number of the
+ * first line in the file; 0 when it is not known, and no numbers show).
  */
-export function diffView(oldText, newText, { path = '', rows = null, max = 24 } = {}) {
+export function diffView(oldText, newText, { path = '', rows = null, max = 24, line = 1 } = {}) {
   const all = rows || diffLines(oldText, newText);
+  if (!rows && line > 1) {
+    for (const row of all) {
+      if (row.old) row.old += line - 1;
+      if (row.new) row.new += line - 1;
+    }
+  }
   const lang = languageOf(path);
   const side = (drop) => {
     const own = all.filter((r) => r.type !== drop && r.type !== 'gap');
@@ -264,7 +271,7 @@ export function diffView(oldText, newText, { path = '', rows = null, max = 24 } 
   }
   const draw = (part) => (Array.isArray(part) ? foldEl(part) : part.type === 'gap' ? h('div.diff-gap', { 'aria-hidden': 'true' }) : rowEl(part));
   const body = h('div.diff-body');
-  const el = h('div.diff.selectable', { dir: 'ltr', style: { '--digits': String(digits) } }, h('div.diff-scroll', body));
+  const el = h('div.diff.selectable', { dir: 'ltr', class: line ? '' : 'no-numbers', style: { '--digits': String(digits) } }, h('div.diff-scroll', body));
   if (parts.length > max + 4) {
     body.append(...parts.slice(0, max).map(draw));
     const more = h('button.unfold', { type: 'button' }, `Show all ${all.filter((r) => r.type !== 'gap').length.toLocaleString()} lines`);
