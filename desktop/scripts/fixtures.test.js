@@ -88,7 +88,7 @@ function story(lines) {
 
 const standIn = { file: process.execPath, args: [path.join(__dirname, 'fake-live.js')] };
 // What it can play from beginning to end.
-for (const name of ['reply', 'asks', 'steer', 'helpers', 'polish', 'typed', 'again']) {
+for (const name of ['reply', 'asks', 'steer', 'helpers', 'pair', 'polish', 'typed', 'again']) {
   test(`the stand-in says what the program says: ${name}`, { concurrency: true }, async () => {
     const { lines, failed } = await lead(standIn, name);
     assert.ifError(failed);
@@ -97,7 +97,22 @@ for (const name of ['reply', 'asks', 'steer', 'helpers', 'polish', 'typed', 'aga
   });
 }
 
-module.exports = { differences };
+// ── The pictures ──────────────────────────────────────────────────────────
+
+test('the facts in the pictures of the settings are facts the program gives', () => {
+  // Never there in a recording: a rule or a secret comes from a longer talk. As in src/interactive/commands.rs.
+  const known = { rules: ['number', 'text', 'actions', 'actions[]', 'actions[].label', 'actions[].line'].map((f) => `rules[].${f}`), secrets: ['kind', 'secrets', 'secrets[]', 'secrets[].name', 'secrets[].source', 'secrets[].hosts', 'secrets[].hosts[]'] };
+  const names = (data) => [...shape(data).keys()].map((name) => name.replace(/^hooks\.\w+/, 'hooks.EVENT'));
+  const seen = {};
+  for (const { data } of Object.values(all).flatMap(outs)) if (data && data.kind) seen[data.kind] = new Set([...(seen[data.kind] || known[data.kind] || []), ...names(data)]);
+  const wrong = [];
+  for (const [line, { data }] of Object.entries(require('./mock-answers.js'))) {
+    if (!data) continue;
+    const fields = seen[data.kind] || new Set(known[data.kind]);
+    for (const name of names(data)) if (!fields.has(name) && !/^rules\[\]$/.test(name)) wrong.push(`${line}: ${name}`);
+  }
+  assert.deepStrictEqual(wrong, []);
+});
 
 // ── The window ────────────────────────────────────────────────────────────
 

@@ -129,14 +129,15 @@ function closeAsk(id, answer, why = 'answered') {
 }
 
 /** null: go on; else why not. */
-async function mayI(tool, input, id) {
+/** `who`: the helper that asks, { agent, agent_id }; nobody for the session itself. */
+async function mayI(tool, input, id, who) {
   const { mode } = options;
   const inside = input.file_path && !path.relative(options.cwd, path.resolve(options.cwd, input.file_path)).startsWith('..');
-  const rule = `${tool}(${input.command || input.file_path || ''})`;
+  const rule = `${tool}(${tool === 'Agent' ? '' : input.command || input.file_path || ''})`;
   if (mode === 'bypassPermissions' || rules.has(rule) || (mode === 'acceptEdits' && tool === 'Write' && inside)) return null;
   if (mode === 'plan' || mode === 'dontAsk') return `${tool} is not allowed in this mode.`;
   const answer = await ask({
-    kind: 'permission', tool, tool_use_id: id, input,
+    ...who, kind: 'permission', tool, tool_use_id: id, input,
     title: tool === 'Bash' ? 'Run a command' : tool === 'Write' ? `Create ${path.basename(input.file_path)}` : 'Start another agent',
     warnings: [], said: input.command ? input.description || null : null, reason: `${tool} requires approval`,
     allow: 'Yes', always: tool === 'Write' ? 'Yes, allow all edits this session' : "Yes, and don't ask again for this exact command", deny: 'No, and tell Meccha what to do instead',
@@ -179,18 +180,19 @@ const lastLines = (text) => text.trimEnd().split(/\r?\n/).slice(-5);
 // The smallest picture there is, for what "the screen" shows.
 const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
+let allowed = Promise.resolve(); // the last helper to ask whether it may start
 const TOOLS = {
   async Read({ file_path: name }) {
     return fs.readFileSync(path.resolve(options.cwd, name), 'utf8').split('\n').map((l, i) => `${String(i + 1).padStart(6)}\t${l}`).join('\n');
   },
-  async Write(input, id) {
-    const no = await mayI('Write', input, id);
+  async Write(input, id, who) {
+    const no = await mayI('Write', input, id, who);
     if (no) throw new Error(no);
     fs.writeFileSync(path.resolve(options.cwd, input.file_path), input.content);
     return `Created ${path.basename(input.file_path)} (${input.content.length} bytes).`;
   },
-  async Bash(input, id) {
-    const no = await mayI('Bash', input, id);
+  async Bash(input, id, who) {
+    const no = await mayI('Bash', input, id, who);
     if (no) throw new Error(no);
     if (input.run_in_background) {
       const task = { id: `bg_${tasks.size + 1}`, command: input.command, description: input.description || '', status: 'running', started_at: new Date().toISOString(), tail: [] };
@@ -211,7 +213,11 @@ const TOOLS = {
     if (code !== 0) throw new Error(said);
     return said;
   },
-  async Agent(input) {
+  async Agent(input, id) {
+    // One question at a time: an "always" to the first is one to the next.
+    allowed = allowed.then(() => mayI('Agent', input, id));
+    const no = await allowed;
+    if (no) throw new Error(no);
     const agent = { id: `${session}-sub-${agents.size + 1}-${randomUUID().slice(0, 6)}`, parent_id: session, agent_type: input.subagent_type || 'general-purpose', description: input.description, model: options.model, status: 'running', started_at: new Date().toISOString() };
     agents.set(agent.id, agent);
     const tell = (kind, fields = {}) => say({ type: 'agent', id: agent.id, parent_id: session, kind, ...fields });
@@ -223,7 +229,7 @@ const TOOLS = {
     let steps = await model({ ask: input.prompt, results });
     for (let use = steps.find((s) => s.tool); use && !turn.stopped; use = steps.find((s) => s.tool)) {
       doing('tool_start', { name: use.tool, now: use.input.description || '' });
-      results.push(await TOOLS[use.tool](use.input, null).catch((err) => err.message));
+      results.push(await TOOLS[use.tool](use.input, `toolu_${randomUUID().slice(0, 8)}`, { agent: agent.agent_type, agent_id: agent.id }).catch((err) => err.message));
       doing('tool_result', { name: use.tool, now: results.at(-1) });
       steps = await model({ ask: input.prompt, results });
     }
@@ -437,7 +443,7 @@ async function run(message) {
     }
     const uses = content.filter((c) => c.type === 'tool_use');
     const back = [];
-    for (const use of uses) {
+    const run = async (use) => {
       let result;
       let bad = false;
       try {
@@ -449,8 +455,11 @@ async function run(message) {
         bad = true;
         if (/not allowed in this mode/.test(result)) denials.push({ tool_name: use.name, tool_use_id: use.id, tool_input: use.input, reason: result });
       }
-      back.push({ type: 'tool_result', tool_use_id: use.id, content: result, is_error: bad });
-    }
+      return { type: 'tool_result', tool_use_id: use.id, content: result, is_error: bad };
+    };
+    // Helpers work side by side, all else one after the other.
+    if (uses.every((use) => use.name === 'Agent')) back.push(...(await Promise.all(uses.map(run))));
+    else for (const use of uses) back.push(await run(use));
     // Stopped by the person's answer: that call has its result. By Esc: none has.
     const byAnswer = back.some((b) => /stopped the turn/.test(b.content));
     if (back.length && (!now.stopped || byAnswer)) {
@@ -464,7 +473,7 @@ async function run(message) {
       break;
     }
     steers.forEach(steerBy);
-    if (!steers.length && !uses.length) outcome = resultOf('success', last);
+    if (!steers.length && !uses.length) outcome = resultOf('success', more.mission && more.mission.phase === 'done' ? `${last}\n\nMission report · goal met, confirmed by an independent audit` : last);
   }
   turn = null;
   say(outcome);
@@ -609,6 +618,11 @@ async function command({ id, line }) {
     more.mission = { goal: rest, criteria: [], phase: 'active', next: [], blockers: [] };
     await take({ id, text: rest, when: 'next' });
     return done();
+  }
+  if (name === 'mission' && rest === 'clear' && more.mission) {
+    more.mission = null;
+    good('Mission cleared · todos and tasks remain');
+    return state();
   }
   if (name === 'skill') {
     await take({ id, text: rest, when: 'next' });

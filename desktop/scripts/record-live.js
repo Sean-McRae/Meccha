@@ -257,7 +257,7 @@ const SESSIONS = {
     await run('/memory forget nothing');
     await run('/rules');
     for (const line of ['/permissions allow Bash(ls:*)', '/permissions', '/permissions remove Bash(ls:*)', '/permissions acceptEdits', '/model play-small', '/model play-large', '/config set polish off', '/config set no-such-setting on', '/config polish', '/browser private', '/browser keep', '/rename Boats', '/voice settings']) await run(line);
-    await run('/model', [{ choice: 'deny' }].slice(1));
+    await run('/model');
     live.send({ type: 'command', id: 'p1', line: '/provider' });
     const ask = await live.until((e) => e.type === 'ask' || (e.type === 'output' && e.done));
     if (ask.type === 'ask') {
@@ -266,6 +266,16 @@ const SESSIONS = {
     }
     live.send({ type: 'show_window', id: 'w1', window: 77 });
     await live.of('got');
+    await live.close();
+  },
+  /** What there is to see where something was set up. */
+  async kept({ start, dir, config }) {
+    fs.writeFileSync(path.join(dir, '.env'), 'EXAMPLE_API_KEY=sk-example-0123456789abcdef0123\n');
+    fs.writeFileSync(path.join(config, 'settings.json'), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'node -e 1' }] }] } }));
+    fs.writeFileSync(path.join(config, 'mcp.json'), JSON.stringify({ mcpServers: { tides: { command: 'node', args: ['-e', '1'] } } }));
+    const live = start(FREE);
+    const lines = ['/rules add Do not touch the notes', '/rules', '/hooks', '/mcp', '/security secrets', '/plugins search picture', '/plugins market'];
+    for (const [i, line] of lines.entries()) await live.command(`c${i + 1}`, line);
     await live.close();
   },
   async commands({ start }) {

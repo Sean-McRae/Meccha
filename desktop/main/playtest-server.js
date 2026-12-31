@@ -59,8 +59,9 @@ async function startModelServer(answer) {
     }
     if (req.method === 'POST' && url.pathname === '/play') {
       // scripts/fake-live.js: the steps themselves, no protocol.
-      const request = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      request.at = Date.now();
+      const whole = Buffer.concat(chunks).toString('utf8');
+      const now = Date.now();
+      const request = { whole, tools: 1, at: now, wrote: now, ...JSON.parse(whole) };
       requests.push(request);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(answer(request) || [{ text: 'Nothing is written for this.' }]));
