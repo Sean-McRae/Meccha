@@ -60,6 +60,28 @@ jobs:
         env:
           MECCHA_DESK_TEST: "1"
         run: cargo test --locked -p meccha-desk --test kinds -- --nocapture --test-threads=1 wpf
+      - name: A form in Electron
+        if: ${{ !cancelled() }}
+        # On trial: what it finds is told, and does not decide the run yet.
+        continue-on-error: true
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          npm install --silent --prefix "$RUNNER_TEMP/electron" electron@38.2.0
+          export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/electron.exe"
+          cargo test --locked -p meccha-desk --test kinds -- --nocapture --test-threads=1 electron
+      - name: A form in WinUI
+        if: ${{ !cancelled() }}
+        # On trial: what it finds is told, and does not decide the run yet.
+        continue-on-error: true
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          dotnet build crates/desk/tests/winui/form.csproj -c Release -p:Platform=x64 -o "$RUNNER_TEMP/winui" -v quiet
+          export MECCHA_DESK_WINUI="$RUNNER_TEMP/winui/DeskForm.exe"
+          cargo test --locked -p meccha-desk --test kinds -- --nocapture --test-threads=1 winui
       - name: The own pointer
         if: ${{ !cancelled() }}
         shell: bash
@@ -120,6 +142,17 @@ jobs:
         run: |
           export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
           cargo test --locked -p meccha-desk --test kinds -- --nocapture --test-threads=1 browser
+      - name: A form in Electron
+        if: ${{ !cancelled() }}
+        # On trial: what it finds is told, and does not decide the run yet.
+        continue-on-error: true
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          npm install --silent --prefix "$RUNNER_TEMP/electron" electron@38.2.0
+          export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+          export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
+          cargo test --locked -p meccha-desk --test kinds -- --nocapture --test-threads=1 electron
       - name: The own pointer
         if: ${{ !cancelled() }}
         env:
@@ -178,6 +211,16 @@ jobs:
         env:
           MECCHA_DESK_TEST: "1"
         run: xvfb-run -a -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture qt
+      - name: A form in Electron
+        if: ${{ !cancelled() }}
+        # On trial: what it finds is told, and does not decide the run yet.
+        continue-on-error: true
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          npm install --silent --prefix "$RUNNER_TEMP/electron" electron@38.2.0
+          export MECCHA_DESK_ELECTRON="$RUNNER_TEMP/electron/node_modules/electron/dist/electron"
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test kinds -- --nocapture electron
       - name: The own pointer
         if: ${{ !cancelled() }}
         env:
