@@ -2186,8 +2186,11 @@ fn its_questions_are_asked_aloud_and_answered_by_voice() {
     let ask = json!({"questions": [{"header": "Colour", "question": "Which one?", "options": [{"label": "Blue", "description": "calm"}, {"label": "Red", "description": "loud"}]}]});
     let (url, asked) = model(vec![tool("AskUserQuestion", ask), text("Good.")]);
     let folders = folders(&url);
-    let mut talk = Talks::start(&folders, &[], "Paint it. [said] [pause:6] Red. [said] [pause:60]");
+    let mut talk = Talks::start(&folders, &[], "Paint it. [said] [pause:6] [unknown] Blue. [said] [pause:9] [silent] Red. [said] [pause:60]");
     assert_eq!(talk.of("question")["say"], "Which one? Blue, or Red?");
+    // A film that is not known of could have named it.
+    let heard = talk.of("heard");
+    assert_eq!((&heard["text"], &heard["means"]), (&json!("Blue."), &json!("unclear")));
     let heard = talk.of("heard");
     assert_eq!((&heard["text"], &heard["means"]), (&json!("Red."), &json!("answer")));
     talk.0.of("result");

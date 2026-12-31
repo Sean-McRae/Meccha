@@ -252,7 +252,8 @@ not beside a `dictate`: there is one microphone.
   interrupt by `hush`, by `interrupt` or by a `user` line.
 - "Stop" ends the turn like `interrupt`. "Quiet" silences the voice and the work goes
   on; it speaks again when they speak to it.
-- A question of the agent's own is answered by speaking. A password, what a command
+- A question of the agent's own is answered by speaking; one with choices on the
+  screen where it is not known what the computer plays. A password, what a command
   asks, a mission that is to send by itself and the person's mouse are answered on
   the screen; only a "no" can be said there. In full autonomy nothing is asked,
   aloud neither.

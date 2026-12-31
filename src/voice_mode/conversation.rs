@@ -849,6 +849,13 @@ impl Talk<'_> {
             self.say(more, "en", Whose::Ask(id));
             return true;
         };
+        // A film that names one of them would have chosen it.
+        if self.beside == Beside::Unknown && !question.labels.is_empty() {
+            self.port.tell(json!({"type": "heard", "ask": id, "text": words, "means": "unclear"}));
+            self.silent().await;
+            self.say("I cannot tell what this computer plays, so please choose it on the screen.".into(), "en", Whose::Ask(id));
+            return true;
+        }
         let answer = match hears::choice(words, &question.labels) {
             Some(at) => json!({"labels": [question.labels[at]]}),
             None => json!({"other": words}),
