@@ -1421,12 +1421,16 @@ fn with_halt(one: &Path, two: &Path, halt: Duration, to: &Path) {
 
 /// How often somebody is cut off who stops to think in the middle of a
 /// sentence. Whatever shortens the wait for an answer is held against this.
+/// Nothing is heard while the answer sounds, so what comes after the halt may
+/// make no second message: whoever's last word is not in the first was cut off.
 #[test]
 fn who_stops_to_think_is_not_cut_off() {
     let Some(parts) = with_made_up_microphone("MECCHA_TALK_HALTS") else { return };
     let parts = Path::new(&parts);
+    let plain = |text: &str| text.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ");
+    let last: Vec<String> = include_str!("spoken/halts.txt").lines().map(|line| plain(line).split_whitespace().next_back().unwrap().to_string()).collect();
     let sentences = std::fs::read_dir(parts).unwrap().count() / 2;
-    assert!(sentences > 0);
+    assert_eq!(sentences, last.len());
     let (url, _) = model(vec![text("Good.")]);
     let folders = folders(&url);
     let mut talk = Talks(Live::start(&folders, &[]));
@@ -1434,10 +1438,10 @@ fn who_stops_to_think_is_not_cut_off() {
     talk.0.until(|e| e["type"] == "talk" && (e["event"]["state"] == "listening" || e["event"]["type"] == "error"));
     std::thread::sleep(Duration::from_secs(4));
     let whole = folders.config.path().join("whole.wav");
-    let mut table = String::from("| halt in the middle | cut off | what was heard then |\n|---|---|---|\n");
+    let mut table = String::from("| halt in the middle | cut off | the rest was lost | what was heard then |\n|---|---|---|---|\n");
     let mut cut_soon = 0;
     for halt in [700, 1200, 2000] {
-        let mut cut = Vec::new();
+        let (mut cut, mut lost) = (Vec::new(), 0);
         for n in 1..=sentences {
             with_halt(&parts.join(format!("{n}-1.wav")), &parts.join(format!("{n}-2.wav")), Duration::from_millis(halt), &whole);
             let before = talk.all("said").len();
@@ -1446,12 +1450,14 @@ fn who_stops_to_think_is_not_cut_off() {
             talk.0.get("state");
             let said: Vec<String> = talk.all("said")[before..].iter().map(|s| s["text"].as_str().unwrap().to_string()).collect();
             assert!(!said.is_empty(), "sentence {n} was not heard");
-            if said.len() > 1 {
+            let whole = |text: &String| plain(text).split_whitespace().any(|word| word == last[n - 1]);
+            if !whole(&said[0]) {
+                lost += usize::from(!said.iter().any(whole));
                 cut.push(said.join(" / "));
             }
         }
         cut_soon += if halt == 700 { cut.len() } else { 0 };
-        table += &format!("| {halt} ms | {} of {sentences} | {} |\n", cut.len(), cut.join("; "));
+        table += &format!("| {halt} ms | {} of {sentences} | {lost} | {} |\n", cut.len(), cut.join("; "));
     }
     println!("{table}");
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
