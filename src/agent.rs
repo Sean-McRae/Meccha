@@ -129,19 +129,8 @@ pub enum AgentEvent {
         tail: Vec<String>,
     },
     /// What a tool sees of a screen or a page, and where it acts (see
-    /// `ToolContext::show`). Sent only where somebody draws it.
-    View {
-        /// `computer` or `browser`.
-        source: String,
-        tool_use_id: String,
-        /// The picture, as a file of the session.
-        path: Option<PathBuf>,
-        width: u32,
-        height: u32,
-        /// In pixels of the picture.
-        pointer: Option<(i32, i32)>,
-        what: String,
-    },
+    /// `ToolContext::look`). Sent only where somebody draws it.
+    View(Box<crate::live::view::View>),
     /// Tokens a subagent streamed so far (cumulative), for the agent panel.
     SubagentTokens {
         id: String,
@@ -6804,7 +6793,7 @@ async fn run_subagent_inner(
             match event {
                 // Scheduling and token counts of nested subagents go up to
                 // the agent panel unchanged (they carry their own ids).
-                event @ (AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. } | AgentEvent::View { .. }) => {
+                event @ (AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. } | AgentEvent::View(_)) => {
                     emit_optional(&parent_tx_forward, event);
                 }
                 // So do its own subagents' lives, so every agent of the tree

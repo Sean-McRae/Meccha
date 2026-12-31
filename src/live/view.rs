@@ -1,6 +1,6 @@
 //! What Meccha sees of a screen or a page, for whoever looks on.
 //!
-//! A tool says it with [`ToolContext::show`]; a call of the Computer or
+//! A tool says it with [`ToolContext::look`]; a call of the Computer or
 //! Browser tool that brought a picture and said nothing is shown by
 //! [`after`]. Nothing is kept or sent where nobody looks on.
 
@@ -8,6 +8,7 @@ use super::lock;
 use crate::agent::AgentEvent;
 use crate::provider::Block;
 use crate::tools::{ToolContext, ToolOutcome};
+use serde::Serialize;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -15,13 +16,55 @@ use std::sync::Mutex;
 /// The calls that have shown something themselves.
 static SHOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// What a tool sees and does, as it says it. What it does not know is left
+/// out: `..Look::default()`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Look<'a> {
+    /// The picture as the model gets it.
+    pub picture: Option<&'a Block>,
+    /// Where it acts, in pixels of that picture; on the desktop where there
+    /// is none.
+    pub pointer: Option<(i32, i32)>,
+    /// It pressed a button there.
+    pub click: bool,
+    /// The act in plain words: `Click “Save”`.
+    pub what: &'a str,
+    /// The program it works in, and its window; 0: not known.
+    pub app: &'a str,
+    pub window: u64,
+    /// It waits for the person: "pause", until they pause, or "window",
+    /// until they have left this window.
+    pub wait: Option<&'a str>,
+}
+
+/// The same as an event: the `view` of docs/LIVE.md.
+#[derive(Clone, Debug, Serialize)]
+pub struct View {
+    /// `computer` or `browser`.
+    pub source: String,
+    pub tool_use_id: String,
+    /// The picture, as a file of the session.
+    pub path: Option<PathBuf>,
+    pub width: u32,
+    pub height: u32,
+    pub pointer: Option<(i32, i32)>,
+    pub click: Option<Point>,
+    pub what: String,
+    pub app: Option<String>,
+    pub window: Option<u64>,
+    pub wait: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
 impl ToolContext {
-    /// Show what this call sees and where it acts.
-    ///
-    /// `source` is `computer` or `browser`; `picture` the picture as the
-    /// model gets it, when there is one; `pointer` where it acts, in pixels
-    /// of that picture; `what` the act in plain words (`Click “Save”`).
-    pub fn show(&self, source: &str, picture: Option<&Block>, pointer: Option<(i32, i32)>, what: &str) {
+    /// Show what this call sees and where it acts. `source` is `computer`
+    /// or `browser`.
+    pub fn look(&self, source: &str, look: Look) {
         if !super::on() {
             return;
         }
@@ -32,11 +75,23 @@ impl ToolContext {
                 shown.push(self.call.clone());
             }
         }
-        let (path, width, height) = match picture {
+        let (path, width, height) = match look.picture {
             Some(Block::Image { media_type, data, width, height, .. }) => (keep(self, media_type, data), *width, *height),
             _ => (None, 0, 0),
         };
-        let _ = tx.send(AgentEvent::View { source: source.to_string(), tool_use_id: self.call.clone(), path, width, height, pointer, what: what.to_string() });
+        let _ = tx.send(AgentEvent::View(Box::new(View {
+            source: source.to_string(),
+            tool_use_id: self.call.clone(),
+            path,
+            width,
+            height,
+            pointer: look.pointer,
+            click: look.pointer.filter(|_| look.click).map(|(x, y)| Point { x, y }),
+            what: look.what.to_string(),
+            app: (!look.app.is_empty()).then(|| look.app.to_string()),
+            window: (look.window != 0).then_some(look.window),
+            wait: look.wait.map(str::to_string),
+        })));
     }
 }
 
@@ -83,6 +138,7 @@ pub(crate) fn after(ctx: &ToolContext, name: &str, input: &Value, outcome: &Tool
         "browser" => crate::render::browser::action_phrase(input),
         _ => input["action"].as_str().unwrap_or("").to_string(),
     };
-    ctx.show(source, outcome.image.as_ref(), at("x").zip(at("y")), &what);
+    let click = input["action"].as_str().is_some_and(|action| action.contains("click"));
+    ctx.look(source, Look { picture: outcome.image.as_ref(), pointer: at("x").zip(at("y")), click, what: &what, ..Look::default() });
     lock(&SHOWN).retain(|call| *call != ctx.call);
 }

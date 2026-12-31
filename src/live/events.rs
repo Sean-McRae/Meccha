@@ -55,8 +55,12 @@ pub(crate) fn also(event: &AgentEvent) {
             let tail: Vec<String> = tail.iter().map(|line| crate::input::strip_terminal_sequences(line)).collect();
             emit(json!({"type": "progress", "tool_use_id": call, "tail": tail}));
         }
-        AgentEvent::View { source, tool_use_id, path, width, height, pointer, what } => {
-            emit(json!({"type": "view", "source": source, "tool_use_id": tool_use_id, "path": path, "width": width, "height": height, "pointer": pointer.map(|(x, y)| [x, y]), "what": what}));
+        AgentEvent::View(view) => {
+            let mut event = json!({"type": "view"});
+            if let (Some(event), Ok(Value::Object(view))) = (event.as_object_mut(), serde_json::to_value(view)) {
+                event.extend(view);
+            }
+            emit(event);
         }
         _ => {}
     }
