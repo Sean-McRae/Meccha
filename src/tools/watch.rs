@@ -29,7 +29,7 @@ pub fn tool_def() -> ToolDef {
             "fps": {"type": "number", "exclusiveMinimum": 0, "description": "Frames to show for each second. Without it: about 20 frames, more where more happens."},
             "crop": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 4, "maxItems": 4, "description": "[x, y, width, height] in the video's own pixels."},
             "size": {"type": "integer", "minimum": 48, "description": "Width of each frame on the sheet, in pixels. Larger shows fewer frames."},
-            "live": {"type": "string", "description": "Instead of file, to watch along as it happens: camera, screen, a window's title or program, a file, or the address of a stream."},
+            "live": {"type": "string", "description": "Instead of file, to watch along as it happens: camera, screen, a window's title or program, a file, or the address of a stream. This opens it itself, the person's camera too, and says so if there is none: nothing to look for or to set up before."},
             "for": {"type": "array", "description": "With live: what is waited for.", "items": {"type": "object", "properties": {
                 "name": {"type": "string", "description": "One word."},
                 "when": {"type": "string", "description": "What is seen when it happens, and what looks like it but is not it: \"a person waves an open hand at the camera; scratching the head or drinking is not it\"."},
