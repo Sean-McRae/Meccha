@@ -1,1 +1,324 @@
-export function installPalette() {}
+// Ctrl+K: one field that finds chats, terminal sessions, folders, actions and
+// words said in any chat. And the sheet with all keyboard shortcuts.
+import { state, prefs, setPref, currentChat, baseName, shortPath } from './state.js';
+import { on } from './bus.js';
+import { action, allActions, runAction } from './actions.js';
+import { allSessionsIn, sessionsIn, refreshSessions } from './sessions.js';
+import { isRunning } from './chat/engine.js';
+import { chatEntry, sessionEntry, shortTime } from './chat-list.js';
+import { createContentIndex, rank, pieces } from './palette-search.js';
+import { goToChat, goToSession, newChatIn, hiddenSessions, folderName } from './chat-actions.js';
+import { openDialog } from './ui/dialog.js';
+import { matches, keysEl, IS_MAC } from './ui/keys.js';
+import { icon } from './ui/icon.js';
+import { h } from './ui/dom.js';
+
+const FIRST_ACTIONS = ['chat.new', 'folder.open', 'panel.toggle', 'model.pick', 'settings.open', 'shortcuts.show'];
+const LIMIT = { chats: 7, actions: 5, folders: 4, said: 8 };
+
+const index = createContentIndex();
+let palette = null; // the open one
+
+// ── What can be found ────────────────────────────────────────────────────
+
+const chatItems = () => Object.values(state.chats).map(chatEntry);
+
+const sessionItems = () => {
+  const hidden = new Set(hiddenSessions());
+  return state.workspaces.flatMap((ws) => sessionsIn(ws.path).filter((s) => !hidden.has(s.id)).map((s) => sessionEntry(s, ws.path)));
+};
+
+const actionItems = () =>
+  allActions()
+    .filter((a) => !a.hidden && !(a.id === 'view.chat' && state.view === 'chat') && !(a.id === 'view.terminal' && state.view === 'terminal'))
+    .map((a) => ({ kind: 'action', key: a.id, id: a.id, title: a.title, icon: a.icon || 'command', keys: a.keys, group: a.group }));
+
+const folderItems = () => state.workspaces.map((ws) => ({ kind: 'folder', key: `folder:${ws.path}`, title: ws.name || baseName(ws.path), path: ws.path }));
+
+const used = () => prefs().paletteUsed || [];
+
+function sections(query, scope) {
+  const plain = (items) => items.map((item) => ({ item, ranges: [] }));
+  const all = scope === 'all';
+  const entries = [...chatItems(), ...sessionItems()];
+  if (!query.trim()) {
+    const open = (currentChat() || {}).id;
+    const recent = entries.filter((e) => e.key !== open).sort((a, b) => b.at - a.at).slice(0, all ? 6 : 40);
+    const actions = all ? actionItems() : [];
+    const order = [...new Set([...used(), ...FIRST_ACTIONS])];
+    const often = order.map((id) => actions.find((a) => a.id === id)).filter(Boolean).slice(0, 6);
+    return [
+      { title: 'Recent chats', rows: plain(recent) },
+      { title: 'Actions', rows: plain(often) },
+    ].filter((s) => s.rows.length);
+  }
+  const boost = new Map(used().map((id, i) => [id, 8 - i]));
+  const found = [{ title: 'Chats', rows: rank(query, entries, { limit: all ? LIMIT.chats : 40 }) }];
+  if (all) {
+    found.push({ title: 'Actions', rows: rank(query, actionItems().map((a) => ({ ...a, boost: boost.get(a.id) || 0 })), { limit: LIMIT.actions }) });
+    found.push({ title: 'Folders', rows: rank(query, folderItems(), { limit: LIMIT.folders }) });
+  }
+  // The section with the best hit is on top: Enter takes the first row.
+  return found.filter((s) => s.rows.length).sort((a, b) => b.rows[0].score - a.rows[0].score);
+}
+
+function said(query, above, limit) {
+  const skip = new Set(above.flatMap((s) => s.rows).filter((r) => r.item.kind === 'chat').map((r) => r.item.id));
+  const rows = index.search(query, Object.values(state.chats), { limit, skip }).map((hit) => ({ item: { ...chatEntry(hit.chat), key: `said:${hit.chat.id}` }, ranges: [], snippet: hit.snippet, marks: hit.ranges }));
+  // The CLI gives the last reply of a session, not all of it.
+  const known = new Set(above.flatMap((s) => s.rows).map((r) => r.item.key));
+  const wanted = query.trim().toLowerCase();
+  if (wanted.length > 1) {
+    for (const item of sessionItems()) {
+      if (rows.length >= limit) break;
+      const text = String(item.session.last_reply || '');
+      const at = text.toLowerCase().indexOf(wanted);
+      if (at >= 0 && !known.has(item.key)) rows.push({ item: { ...item, key: `said:${item.key}` }, ranges: [], snippet: text, marks: [[at, at + wanted.length]] });
+    }
+  }
+  return rows.length ? { title: 'Said in chats', rows } : null;
+}
+
+// ── The palette ──────────────────────────────────────────────────────────
+
+const marked = (text, ranges) => pieces(text, ranges).map(([part, hit]) => (hit ? h('mark', part) : part));
+
+function glyph(item) {
+  if (item.kind === 'action') return icon(item.icon);
+  if (item.kind === 'folder') return icon('folder');
+  if (item.kind === 'session') return icon('square-terminal');
+  if (isRunning(item.id)) return icon('circle-dashed');
+  return icon(item.chat.pinned ? 'pin' : 'message-square');
+}
+
+function rowEl(row, id) {
+  const { item } = row;
+  let end = null;
+  if (item.kind === 'action') end = item.keys ? keysEl(item.keys) : null;
+  else if (item.kind === 'folder') end = h('span.palette-hint', 'New chat here');
+  else end = [h('span.palette-hint.truncate', folderName(item.path)), h('span.palette-time.tnum', shortTime(item.at))];
+  return h(
+    'div.palette-row',
+    { id, role: 'option', 'aria-selected': 'false', class: row.snippet ? 'two' : '' },
+    h('span.palette-glyph', glyph(item)),
+    h(
+      'span.palette-text',
+      h('span.palette-title', marked(item.title, row.ranges), item.kind === 'folder' ? h('span.palette-path', shortPath(item.path)) : null),
+      row.snippet ? h('span.palette-snippet', marked(row.snippet, row.marks)) : null
+    ),
+    h('span.palette-end', end)
+  );
+}
+
+function openPalette(scope = 'all') {
+  if (palette) {
+    palette.setScope(scope);
+    return;
+  }
+  let rows = []; // { row, el }
+  let active = -1;
+  let timer = null;
+  let drawn = '';
+
+  const list = h('div.palette-list', { id: 'palette-list', role: 'listbox', 'aria-label': 'Results' });
+  const chip = h('button.badge.palette-scope', { type: 'button', tabindex: '-1', 'aria-label': 'Search everything instead', dataset: { tip: 'Search everything' }, onclick: () => { setScope('all'); field.focus(); } }, 'Chats', icon('x', 12));
+  const field = h('input.palette-field', {
+    type: 'text',
+    role: 'combobox',
+    spellcheck: 'false',
+    autocomplete: 'off',
+    autofocus: true,
+    'aria-expanded': 'true',
+    'aria-controls': 'palette-list',
+    'aria-autocomplete': 'list',
+    'aria-label': 'Search',
+  });
+  const hints = h('div.palette-foot', h('span', keysEl('up'), keysEl('down'), 'to move'), h('span', keysEl('enter'), 'to open'), h('span', keysEl('escape'), 'to close'));
+
+  const activate = (i, { scroll = true } = {}) => {
+    if (rows[active]) {
+      rows[active].el.classList.remove('active');
+      rows[active].el.setAttribute('aria-selected', 'false');
+    }
+    active = rows.length ? (i + rows.length) % rows.length : -1;
+    const now = rows[active];
+    if (!now) {
+      field.removeAttribute('aria-activedescendant');
+      return;
+    }
+    now.el.classList.add('active');
+    now.el.setAttribute('aria-selected', 'true');
+    field.setAttribute('aria-activedescendant', now.el.id);
+    if (!scroll) return;
+    if (active === 0) list.scrollTop = 0;
+    else now.el.scrollIntoView({ block: 'nearest' });
+  };
+
+  const draw = ({ keep = false } = {}) => {
+    clearTimeout(timer);
+    const query = field.value;
+    const was = keep && rows[active] ? rows[active].row.item.key : null;
+    const found = sections(query, scope);
+    const more = query.trim().length > 1 ? said(query, found, scope === 'all' ? LIMIT.said : 30) : null;
+    if (more) found.push(more);
+    rows = [];
+    const parts = found.map((section) => {
+      const name = `palette-s${found.indexOf(section)}`;
+      return h(
+        'div.palette-section',
+        { role: 'group', 'aria-labelledby': name },
+        h('div.menu-label', { id: name }, section.title),
+        section.rows.map((row) => {
+          const el = rowEl(row, `palette-${rows.length}`);
+          rows.push({ row, el });
+          return el;
+        })
+      );
+    });
+    if (!parts.length) {
+      parts.push(
+        query.trim()
+          ? h('div.palette-none', icon('search', 20), h('p', 'Nothing found for ', h('strong', `“${query.trim()}”`)), h('p.palette-none-more', scope === 'all' ? 'Try fewer or other words. Titles, folders, actions and everything said in your chats are searched.' : 'Try fewer or other words. Titles and everything said in your chats are searched.'))
+          : h('div.palette-none', icon('message-square', 20), h('p', 'No other chats yet'), h('p.palette-none-more', 'What you ask Meccha shows up here.'))
+      );
+    }
+    list.replaceChildren(...parts);
+    const at = was ? rows.findIndex((r) => r.row.item.key === was) : -1;
+    active = -1;
+    activate(at < 0 ? 0 : at, { scroll: drawn !== query });
+    drawn = query;
+  };
+
+  const setScope = (next) => {
+    scope = next;
+    chip.classList.toggle('hidden', scope === 'all');
+    field.placeholder = scope === 'all' ? 'Search chats, folders and actions' : 'Search chats';
+    draw();
+  };
+
+  const choose = (i) => rows[i] && dialog.closeWith(rows[i].row.item);
+
+  field.addEventListener('input', () => draw());
+  list.addEventListener('click', (ev) => {
+    const el = ev.target.closest('.palette-row');
+    if (el) choose(rows.findIndex((r) => r.el === el));
+  });
+  // Only a moving mouse chooses: rows sliding under a resting one do not.
+  let mouse = '';
+  list.addEventListener('pointermove', (ev) => {
+    const at = `${ev.clientX},${ev.clientY}`;
+    if (at === mouse) return;
+    const first = !mouse;
+    mouse = at;
+    if (first && !ev.movementX && !ev.movementY) return;
+    const el = ev.target.closest('.palette-row');
+    const i = el ? rows.findIndex((r) => r.el === el) : -1;
+    if (i >= 0 && i !== active) activate(i, { scroll: false });
+  });
+
+  const dialog = openDialog({
+    label: 'Search',
+    className: 'palette',
+    body: [h('div.palette-head', icon('search', 18), chip, field), list, hints],
+    onClose: (item) => {
+      palette = null;
+      off();
+      clearTimeout(timer);
+      if (item) open(item);
+    },
+  });
+  dialog.addEventListener('keydown', (ev) => {
+    if (ev.isComposing) return;
+    const page = 8;
+    const by = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page }[ev.key];
+    if (by) {
+      const to = Math.abs(by) === 1 ? active + by : Math.min(Math.max(active + by, 0), rows.length - 1);
+      activate(to);
+    } else if (ev.key === 'Enter') choose(active);
+    else if (ev.key === 'Tab') activate(active + (ev.shiftKey ? -1 : 1));
+    else if (ev.key === 'Backspace' && !field.value && scope !== 'all') setScope('all');
+    else if (matches(ev, 'mod+k')) dialog.closeWith();
+    else return;
+    ev.preventDefault();
+  });
+  // Sessions of folders nobody opened yet arrive while the palette is up.
+  const off = on('sessions', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => draw({ keep: true }), 80);
+  });
+  palette = { setScope };
+  setScope(scope);
+  field.focus();
+  readAhead();
+}
+
+function open(item) {
+  if (item.kind === 'chat') goToChat(item.id);
+  else if (item.kind === 'session') goToSession(item.id, item.path);
+  else if (item.kind === 'folder') newChatIn(item.path);
+  else {
+    setPref('paletteUsed', [item.id, ...used().filter((id) => id !== item.id)].slice(0, 6));
+    runAction(item.id);
+  }
+}
+
+/** Read the chats in short turns while the person is still typing. */
+function readAhead() {
+  const turn = () => {
+    if (!palette) return;
+    if (!index.fill(Object.values(state.chats))) setTimeout(turn, 4);
+  };
+  setTimeout(turn, 30);
+  (async () => {
+    for (const ws of state.workspaces) {
+      if (!palette) return;
+      if (!allSessionsIn(ws.path).length) await refreshSessions(ws.path).catch(() => {});
+    }
+  })();
+}
+
+// ── Shortcuts ────────────────────────────────────────────────────────────
+
+function shortcutGroups() {
+  const groups = new Map();
+  const add = (group, title, keys) => {
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push({ title, keys: [keys].flat() });
+  };
+  const newline = prefs().sendKey === 'mod+enter' ? 'enter' : 'shift+enter';
+  add('Writing', 'Send the message', prefs().sendKey === 'mod+enter' ? 'mod+enter' : 'enter');
+  add('Writing', 'New line', newline);
+  for (const a of allActions()) if (a.keys) add(/^composer|^mode|^model/.test(a.id) ? 'Writing' : a.group || 'More', a.title, a.keys);
+  add('List of chats', 'Move', ['up', 'down']);
+  add('List of chats', 'Open', 'enter');
+  add('List of chats', 'Rename', 'F2');
+  add('List of chats', 'Delete', IS_MAC ? 'backspace' : 'Del');
+  return groups;
+}
+
+function showShortcuts() {
+  if (document.querySelector('.shortcuts')) return;
+  const dialog = openDialog({
+    title: 'Keyboard shortcuts',
+    className: 'shortcuts',
+    body: h(
+      'div.shortcut-groups',
+      [...shortcutGroups()].map(([group, items]) =>
+        h('section', h('h3', group), h('dl', items.map((item) => h('div', h('dt', item.title), h('dd', item.keys.map((k) => keysEl(k)))))))
+      )
+    ),
+    actions: [{ label: 'Close', autofocus: true }],
+  });
+  dialog.addEventListener('keydown', (ev) => {
+    if (!matches(ev, 'mod+slash')) return;
+    ev.preventDefault();
+    dialog.closeWith();
+  });
+}
+
+export function installPalette() {
+  // On Windows and Linux Ctrl+K belongs to the terminal while one is typing in it.
+  action({ id: 'palette.open', title: 'Search and commands', group: 'View', icon: 'search', keys: 'mod+k', hidden: true, inTerminal: IS_MAC, run: () => openPalette('all') });
+  action({ id: 'chat.search', title: 'Search chats', group: 'Chat', icon: 'search', run: () => openPalette('chats') });
+  action({ id: 'shortcuts.show', title: 'Keyboard shortcuts', group: 'View', icon: 'keyboard', keys: 'mod+slash', run: showShortcuts });
+}

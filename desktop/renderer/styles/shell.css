@@ -2,21 +2,35 @@
    that part's own file. */
 
 #app {
+  position: relative;
   display: flex;
   height: 100vh;
+  overflow: hidden;
 }
 
+/* The sidebar moves by transform alone, above the page: opening and closing
+   costs the page one layout, not one a frame. js/sidebar.js moves the page. */
 #sidebar {
   position: relative;
+  z-index: 2;
   display: flex;
   flex-direction: column;
   width: var(--sidebar);
   flex: none;
   min-height: 0;
+  background: var(--canvas);
+  border-right: 1px solid var(--line);
+}
+
+:root[data-sidebar-ready] #sidebar {
+  transition: transform var(--t-slow) var(--ease), visibility var(--t-slow) var(--ease);
 }
 
 :root[data-sidebar='collapsed'] #sidebar {
-  display: none;
+  position: absolute;
+  inset: 0 auto 0 0;
+  transform: translateX(-100%);
+  visibility: hidden;
 }
 
 #main {
@@ -26,11 +40,6 @@
   flex: 1;
   min-width: 0;
   background: var(--bg);
-  border-left: 1px solid var(--line);
-}
-
-:root[data-sidebar='collapsed'] #main {
-  border-left: none;
 }
 
 #topbar {
@@ -39,10 +48,16 @@
   gap: 8px;
   height: var(--topbar);
   flex: none;
-  padding: 0 calc(var(--caption) + 8px) 0 14px;
+  padding: 0 calc(var(--caption) + 8px) 0 10px;
+}
+
+/* Without the sidebar the macOS traffic lights lie over the top bar. */
+:root[data-platform='darwin'][data-sidebar='collapsed']:not([data-fullscreen]) #topbar {
+  padding-left: 76px;
 }
 
 #content {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -68,4 +83,66 @@
   flex: none;
   min-height: 0;
   border-left: 1px solid var(--line);
+}
+
+#sidebar-scrim {
+  display: none;
+}
+
+/* ── Too narrow for a panel beside the chat ───────────────────────────── */
+
+@media (max-width: 999px) {
+  #panel {
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: var(--z-panel);
+    width: min(var(--panel), calc(100% - 48px));
+    background: var(--bg);
+    box-shadow: var(--shadow-3);
+  }
+}
+
+/* ── Too narrow for a sidebar beside the chat ─────────────────────────── */
+
+@media (max-width: 899px) {
+  #sidebar,
+  :root[data-sidebar='collapsed'] #sidebar {
+    position: absolute;
+    inset: 0 auto 0 0;
+    z-index: calc(var(--z-panel) + 2);
+    width: min(var(--sidebar), calc(100vw - 80px));
+    transform: translateX(-100%);
+    visibility: hidden;
+  }
+
+  :root[data-sidebar-over] #sidebar {
+    transform: none;
+    visibility: visible;
+    box-shadow: var(--shadow-3);
+  }
+
+  #sidebar-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: calc(var(--z-panel) + 1);
+    display: block;
+    background: var(--scrim);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--t-slow) var(--ease);
+  }
+
+  :root[data-sidebar-over] #sidebar-scrim {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* A drag region under the sidebar would swallow its clicks. */
+  :root[data-sidebar-over] #topbar {
+    -webkit-app-region: no-drag;
+  }
+
+  :root[data-platform='darwin']:not([data-fullscreen]) #topbar {
+    padding-left: 76px;
+  }
 }
