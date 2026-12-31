@@ -676,13 +676,26 @@ fn question(asked: &[&Awaited]) -> String {
     format!("First what happens now, in at most eight words. Then for each of these, on a line of its own, its name and yes, no or not sure:\n{}\n{}", all.join("\n"), say.join(" "))
 }
 
+/// What is asked in one request. Whether it is the same one as before is a
+/// question of its own: among others it was answered wrongly each time, alone
+/// it was right. The rest goes together, which is quicker than one by one.
+fn requests(asked: Vec<&Awaited>) -> Vec<Vec<&Awaited>> {
+    let (after, rest): (Vec<&Awaited>, Vec<&Awaited>) = asked.into_iter().partition(|e| e.after.is_some());
+    after.into_iter().map(|e| vec![e]).chain(std::iter::once(rest)).filter(|r| !r.is_empty()).collect()
+}
+
 /// Whether something that is waited for has happened. False: no answer.
 async fn looks_for(it: &Arc<Along>, by: &By, job: &Job) -> bool {
     let asked: Vec<Awaited> = lock(&it.notes).standing.asked(&job.wish).into_iter().cloned().collect();
-    if asked.is_empty() {
-        return true;
+    for together in requests(asked.iter().collect()) {
+        if it.is_on() && !asks_about(it, by, job, &together).await {
+            return false;
+        }
     }
-    let asked: Vec<&Awaited> = asked.iter().collect();
+    true
+}
+
+async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> bool {
     let beginning = if asked.iter().any(|e| e.after.is_some()) { lock(&it.notes).before.clone() } else { None };
     let read = |answer: &str, e: &Awaited| if asked.len() == 1 { read_one(answer) } else { read_named(answer, &e.name) };
     let news: Mutex<HashSet<String>> = Mutex::default();
@@ -690,7 +703,7 @@ async fn looks_for(it: &Arc<Along>, by: &By, job: &Job) -> bool {
     // The agent hears of it with the yes, not with the end of the sentence.
     let on = |answer: &str| {
         let answer = whole(answer);
-        for e in &asked {
+        for e in asked {
             if lock(&done).contains(&e.name) || read(answer, e).0 != Some(Plain::Yes) {
                 continue;
             }
@@ -703,14 +716,14 @@ async fn looks_for(it: &Arc<Along>, by: &By, job: &Job) -> bool {
             it.tells(it.began + Duration::from_secs_f64(job.turn.to), &format!("{}: {}{seen}", e.name, e.when), e.tell);
         }
     };
-    let content = context(it, job, beginning.as_ref(), question(&asked));
+    let content = context(it, job, beginning.as_ref(), question(asked));
     let Some((answer, tokens)) = by.ask(RULES, content, 60 + 40 * asked.len() as u32, LONGEST, &on).await else { return false };
     it.spends(tokens);
     // The end of the answer ends its last word.
     on(&format!("{answer}\n"));
     notes_seen(it, job.turn.to, &answer);
     let mut unsure = false;
-    for e in &asked {
+    for e in asked {
         match read(&answer, e) {
             (Some(Plain::Yes), say) if lock(&news).contains(&e.name) && !e.say.is_empty() => {
                 // They wait for a word: then what is seen, if it gave none.
@@ -1346,6 +1359,10 @@ pub(super) mod tests {
         assert_eq!(names(&now), ["left", "event3"]);
         assert!(now.yes(&wish, left, 5.0, false) && !now.yes(&wish, left, 5.2, false));
         assert_eq!(names(&now), ["back", "event3"]);
+        // Who is back is asked alone, whatever else is waited for.
+        assert_eq!(requests(now.asked(&wish)), [[back], [wave]]);
+        assert_eq!(requests(vec![left, wave]), [[left, wave]]);
+        assert!(question(&[back]).contains("is this what is waited for: the same person is there") && question(&[back]).contains("somebody or something else is not it"));
         assert!(now.yes(&wish, back, 9.0, false) && !now.yes(&wish, back, 9.1, false));
         // A look from before they were back is no second going.
         assert!(!now.yes(&wish, left, 8.9, false));

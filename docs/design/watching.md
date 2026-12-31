@@ -30,8 +30,10 @@ yes, and after "not sure" there is another look at once.
 **The program keeps the state.** `after` says what must have happened before:
 nobody can be back who has not left. Asked all the same, a model now and then
 says yes. So "back" is asked only once "left" was seen, with a picture of who
-sat there before, and "left" not again until then. This mostly leaves one
-question at a time, which is also the quickest.
+sat there before, and "left" not again until then. In the
+trials a stranger was taken for the one who had left each time that question
+stood among others, and never where it was asked alone, so it always is. What
+else is waited for goes into one request, which is quicker than one each.
 
 **A remark is about what is there.** It is dropped when the scene has changed
 while it was written, or after six seconds. The person has it in the chat. The
