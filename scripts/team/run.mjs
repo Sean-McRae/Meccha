@@ -75,7 +75,7 @@ function run(cwd, cfg, ask, limit, way, goesOn) {
     for (const b of Array.isArray(e.message?.content) ? e.message.content : []) {
       const heard = typeof b.content === 'string' ? b.content : Array.isArray(b.content) ? b.content.map((c) => c.text ?? '').join(' ') : b.text ?? '';
       if (e.type === 'user' && (between.has(b.tool_use_id) || heard.includes('<agent-word '))) note(`main reads: ${heard.slice(Math.max(0, heard.indexOf('<agent-word ')))}`);
-      if (b.type === 'text' && e.type === 'assistant' && saw.helpers) note(`main says: ${b.text}`);
+      if (b.type === 'text' && e.type === 'assistant') note(`main says: ${b.text}`);
       if (b.type !== 'tool_use' || seen.has(b.id)) continue;
       seen.add(b.id); saw.calls++;
       if (STARTS.includes(b.name)) saw.helpers++;
