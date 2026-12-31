@@ -265,8 +265,6 @@ module.exports = [
     name: 'cx-focus',
     state: chat({ draft: 'Correct those rows, please.' }),
     async run({ shot, key, win }) {
-      win.webContents.debugger.attach();
-      await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
       for (let i = 0; i < 2; i += 1) await key('Tab');
       await shot('1-mode');
       for (let i = 0; i < 4; i += 1) await key('Tab');

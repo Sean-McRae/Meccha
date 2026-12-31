@@ -134,6 +134,7 @@ contextBridge.exposeInMainWorld('meccha', {
   folderTrust: answer('folderTrust', { ok: true }),
 
   termCreate: async () => {
+    if (scene.answers && scene.answers.termCreate) return later(scene.answers.termCreate);
     setTimeout(() => fire('term:data', { id: 'mock-term', data: scene.terminal || '\x1b[38;2;98;205;189m●\x1b[0m Meccha 0.23.0  \x1b[2msonata-large · C:\\code\\atlas\x1b[0m\r\n\r\n\x1b[2m────────────────────────────────────────\x1b[0m\r\n\x1b[38;2;98;205;189m❯\x1b[0m ' }), 60);
     return later({ id: 'mock-term', mode: 'acceptEdits' });
   },

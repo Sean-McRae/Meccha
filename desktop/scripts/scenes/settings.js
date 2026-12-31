@@ -45,9 +45,6 @@ module.exports = [
     await shot('none');
   } }),
   settings('focus', 'general', { async act({ win, js, wait, shot, key }) {
-    // Several windows cannot all have the focus, and without it no ring shows.
-    win.webContents.debugger.attach();
-    await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
     await key('Down');
     await wait(300);
     await shot('nav');

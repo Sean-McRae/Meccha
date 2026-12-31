@@ -4,6 +4,9 @@
 //
 //   npm run shots -- --only=home,chat --theme=dark --size=1320x860 --out=DIR
 //
+// All of them take a while: `--part=1/4` to `--part=4/4` are four processes
+// that can run side by side.
+//
 // Every file in scripts/scenes/ exports a list of scenes:
 //   { name, state, prefs, answers, sessions, script, speed, size, run }
 // `state` is a saved desktop state (fixtures.js has some), `answers` replaces
@@ -132,14 +135,16 @@ app.whenReady().then(async () => {
     return true;
   });
   fs.mkdirSync(out, { recursive: true });
-  const jobs = scenes.flatMap((s) => themes.map((t) => [s, t]));
+  const [part, parts] = arg('part', '1/1').split('/').map(Number);
+  const jobs = scenes.flatMap((s) => themes.map((t) => [s, t])).filter((_, i) => i % parts === part - 1);
+  const count = jobs.length;
   // A few windows at a time: quick, without filling the machine.
   await Promise.all(
     Array.from({ length: 3 }, async () => {
       while (jobs.length) await shoot(...jobs.shift());
     })
   );
-  console.log(`${scenes.length} scenes, ${problems} problems`);
+  console.log(`${count} runs of ${scenes.length} scenes, ${problems} problems`);
   app.exit(problems ? 1 : 0);
 });
 app.on('window-all-closed', () => {});
