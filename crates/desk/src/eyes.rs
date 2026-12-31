@@ -216,7 +216,8 @@ pub fn alike(p: &Picture, piece: &Picture, area: Rect, least: f64) -> Vec<(Rect,
     let mut spots: Vec<(usize, [u8; 3])> = Vec::new();
     for j in 0..down {
         for i in 0..across {
-            let (x, y) = ((i * 2 + 1) * tw as usize / (across * 2), (j * 2 + 1) * th as usize / (down * 2));
+            // Its edges among them: they tell a plain piece from its neighbour.
+            let (x, y) = (i * (tw as usize - 1) / (across - 1).max(1), j * (th as usize - 1) / (down - 1).max(1));
             let at = (y * tw as usize + x) * 3;
             spots.push(((y * p.w as usize + x) * 3, [piece.rgb[at], piece.rgb[at + 1], piece.rgb[at + 2]]));
         }
