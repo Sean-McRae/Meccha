@@ -349,7 +349,7 @@ export function stage({ onpick, onhover, label }) {
   /** The camera, as the card takes it. */
   const lensNow = () => ({ turn: [Math.cos(cam.yaw), Math.sin(cam.yaw), Math.cos(cam.pitch), Math.sin(cam.pitch)], mid: [cam.x, cam.y, cam.z], lens: [sizeFor(model.nodes.length), cam.zoom * dpr, Math.min(1.6, cam.zoom + 0.35)], centre: [width / 2, (height - FOOT * dpr) / 2] });
   let groupIndex = new Uint8Array(0);
-  const homes = new Map(); // where each lobe's name stood
+  const homes = new Map(); // where each lobe's name stood, at a zoom of 1
   let grain = 1; // of many, each is drawn smaller
   let heavy = []; // the weightiest first, for the names
 
@@ -471,7 +471,7 @@ export function stage({ onpick, onhover, label }) {
             const [gx, gy] = [middle, b[6] / b[4]];
             const home = homes.get(g.label);
             // Where it stood in the last picture, as long as that is free: a name must not jump about.
-            if (home) out.push([gx + home[0], gy + home[1]]);
+            if (home) out.push([gx + home[0] * cam.zoom, gy + home[1] * cam.zoom]);
             center = [gx, gy];
             const out0 = Math.atan2(gy - (height - FOOT * dpr) / 2, gx - width / 2);
             for (let more = 10; more < 460; more += 12) for (const side of [0, 0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.7, -1.7]) {
@@ -485,7 +485,7 @@ export function stage({ onpick, onhover, label }) {
           out.push([middle - w / 2, (b[1] + b[3]) / 2]);
           return out;
         }, true);
-        if (center && stands) homes.set(g.label, [stands.x - center[0], stands.y - center[1]]);
+        if (center && stands) homes.set(g.label, [(stands.x - center[0]) / cam.zoom, (stands.y - center[1]) / cam.zoom]);
       });
     }
     const byWeight = (list) => list.filter((n) => n !== goal && n !== chosen && n !== hover && want[n.at] > 0.3 && inside(n)).sort((a, b) => screen[b.at * 4 + 2] - screen[a.at * 4 + 2]);
