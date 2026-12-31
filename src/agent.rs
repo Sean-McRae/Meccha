@@ -5238,7 +5238,15 @@ impl Agent {
                         if files.is_empty() {
                             // A result written by a command (a render, a build)
                             // is not in the edited list; find what changed on disk.
-                            files = visual_check::deliverables(&crate::last_word::changed(&self.runtime.cwd, turn_began));
+                            // Other programs change files there too, so it
+                            // has to be this turn's own.
+                            let turn = &self.messages[turn_start.min(self.messages.len())..];
+                            let own = visual_check::Own::of(turn, &final_text, crate::config::is_home_or_above(&self.runtime.cwd));
+                            if own.any() {
+                                let mut changed = crate::last_word::changed(&self.runtime.cwd, turn_began);
+                                changed.retain(|path| own.made(path));
+                                files = visual_check::deliverables(&changed);
+                            }
                         }
                         if !files.is_empty() {
                             let examples = self.state.held.lock().unwrap().as_ref().map(|h| h.examples.clone()).unwrap_or_default();

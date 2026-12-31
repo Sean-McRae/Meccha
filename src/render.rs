@@ -477,6 +477,8 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
         if live {
             crate::live::events::also(&event);
         }
+        // Work on the answer, not a word to the person.
+        let checking = matches!(event, AgentEvent::Checking(_));
         match event {
             AgentEvent::Init {
                 session_id: id,
@@ -764,6 +766,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         "subtype": "status",
                         "status": "notice",
                         "message": message,
+                        "checking": checking,
                         "session_id": session_id,
                     }));
                 }
