@@ -4,6 +4,11 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Voice
+- **Meccha has a voice of its own, and it sounds like a person.** Her name is Everly. She speaks English in voice mode, when a reply is read to you, and in recordings. Before, the voice of your system spoke, which on Linux sounded like a machine.
+- **You are asked once before she is downloaded** (72 MB, from huggingface.co). Then she speaks on your computer, without the internet, and no text leaves it. Until then, and in every other language, your system's voice speaks as before.
+- **29 more voices to choose from**, each to be heard first, and how fast they speak: in the app under Settings, Voice, in the terminal with `/voice settings`. Your system's voice stays one of the choices.
+
 ### Watching along
 - **Meccha watches with you, as it happens**: your camera, a window, the screen, a film or a stream. "Open my webcam and greet me when I wave", "tell me when he scores", or "watch this with me and say what you think of it". It answers what you wait for within a few seconds, keeps quiet while nothing happens, and goes on with other work beside it. Say something else to look for and it does, without opening anything anew.
 - **The camera is new, and off until you switch it on**: in the app under Settings, Way of working, in the terminal with `/config`. In four runs of a drawn film with a model at home it noticed 15 of 16 moments. But it took a hand at the head for a wave once, and an empty room once. In the last run it read out its own instruction twice in place of a greeting, and made two remarks nobody had asked for, one of them no longer true. In the last two runs a greeting came 2.4 to 6 seconds after the wave. A hand that is held up or points can be taken for a wave as well: let nothing depend on it that must not happen by mistake.

@@ -348,7 +348,7 @@ Lines that stand for what a page or a picker does, beside those `/help all` list
   that waits, in this session, another one or a background mission. A yes to a
   held action does not carry it out: it begins a turn, in which the agent looks
   again and does it if it still is what was approved, or asks anew
-- `/voice set microphone|language|send|waveform VALUE`
+- `/voice set microphone|language|send|waveform|voice|speed VALUE`
 
 ## `memory_graph`
 

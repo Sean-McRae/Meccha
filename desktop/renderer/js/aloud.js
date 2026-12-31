@@ -1,6 +1,7 @@
 // Reading aloud: a reply, or what is marked. The program says how each
-// sentence is spoken, a voice of this computer speaks it, and the sentence
-// being read is marked on the page. Nothing leaves the computer.
+// sentence is spoken and who speaks it, Meccha's own voice or one of this
+// computer, and the sentence being read is marked on the page. Nothing leaves
+// the computer.
 import { on, emit } from './bus.js';
 import { currentChat, prefs, setPref } from './state.js';
 import { action } from './actions.js';
@@ -12,6 +13,7 @@ import { toast } from './ui/toast.js';
 import { renderMarkdown } from './chat/markdown.js';
 import { pieces, placeOf } from './aloud/pieces.js';
 import { SPEEDS, readyVoices, voiceFor, speak, hush, hold, goOn } from './aloud/voices.js';
+import { own, offerOnce, setOwn, speakOwn, hushOwn, holdOwn, goOnOwn } from './aloud/own.js';
 
 export const aloud = {
   on: false,
@@ -71,11 +73,18 @@ function show(sentence) {
 
 // ── Reading ──────────────────────────────────────────────────────────────
 
+/** Silence, also of a voice that is held: that one would keep the next waiting. */
+function silence() {
+  hushOwn();
+  hush();
+  goOnOwn();
+  goOn();
+}
+
 export function stopReading() {
   if (!aloud.on) return;
   run += 1;
-  hush();
-  goOn(); // a voice that is held would keep the next one waiting
+  silence();
   held = [];
   mark('aloud', null);
   Object.assign(aloud, { on: false, paused: false, what: null, at: -1, sentences: [] });
@@ -85,28 +94,29 @@ export function stopReading() {
 export function pauseReading() {
   if (!aloud.on) return;
   aloud.paused = !aloud.paused;
-  if (aloud.paused) hold();
-  else goOn();
+  for (const each of aloud.paused ? [hold, holdOwn] : [goOn, goOnOwn]) each();
   changed();
 }
 
 /** Say the sentences from `first` on. */
 function sayFrom(first) {
   const mine = (run += 1);
-  hush();
-  goOn();
+  silence();
   aloud.paused = false;
   held = [];
   let next = first;
   const give = () => {
-    if (next >= aloud.sentences.length) return;
+    // One ahead: no gap between two sentences. Another voice does not know
+    // when this one is done, and waits.
+    if (next >= aloud.sentences.length || held.length > 1 || (held.length && !!aloud.sentences[next].own !== !!aloud.sentences[next - 1].own)) return;
     const n = next;
     next += 1;
-    const { say, voice: who } = aloud.sentences[n];
+    const { say, voice: who, own: ours, language } = aloud.sentences[n];
     held.push(
-      speak({
+      (ours ? speakOwn : speak)({
         say,
-        voice: who,
+        language,
+        voice: ours ? undefined : who,
         speed: prefs().aloudSpeed || 1,
         started: () => {
           if (mine !== run) return;
@@ -125,14 +135,14 @@ function sayFrom(first) {
         },
       })
     );
+    give();
   };
-  // One ahead: no gap between two sentences.
-  give();
   give();
 }
 
 export function setSpeed(speed) {
   setPref('aloudSpeed', speed);
+  setOwn({ speed }).then((error) => error && toast(error, { tone: 'error' })); // voice mode speaks as fast
   if (aloud.on && !aloud.paused) sayFrom(Math.max(0, aloud.at));
   changed();
 }
@@ -147,13 +157,13 @@ async function read({ find, what = null, chosen = false }) {
   again = chosen ? null : () => find().places;
   Object.assign(aloud, { on: true, what });
   changed();
-  const [voices, res] = await Promise.all([
-    readyVoices(),
-    window.meccha.voiceSentences({ blocks: found.blocks, chosen }).catch((err) => ({ error: String((err && err.message) || err) })),
-  ]);
+  const ask = () => window.meccha.voiceSentences({ blocks: found.blocks, chosen }).catch((err) => ({ error: String((err && err.message) || err) }));
+  const [voices, res] = await Promise.all([readyVoices(), ask()]);
   if (mine !== run) return;
   const all = (res && res.sentences) || [];
-  const sentences = all.map((s) => ({ ...s, voice: voiceFor(s.language, voices) })).filter((s) => s.voice);
+  if (!res.own && all.some((s) => s.language === own.language)) await offerOnce();
+  if (mine !== run) return;
+  const sentences = all.map((s) => ({ ...s, own: res.own === s.language, voice: voiceFor(s.language, voices) })).filter((s) => s.own || s.voice);
   if (!sentences.length) {
     stopReading();
     const { text, tone } = trouble(res, all, voices);

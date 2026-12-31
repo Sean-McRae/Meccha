@@ -36,7 +36,7 @@ serde = { version = "=1.0.217", features = ["derive"] }
 # unbounded_depth: deep documents nest past the default 128 levels; cdp.rs
 # bounds depth itself. preserve_order: JSON key order is part of the contract.
 serde_json = { version = "=1.0.134", features = ["preserve_order", "unbounded_depth"] }
-thiserror = "=2.0.9"
+thiserror = "=2.0.17"
 tokio = { version = "=1.43.0", features = ["rt-multi-thread", "macros", "process", "fs", "io-util", "io-std", "signal", "time", "sync", "net"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 url = "=2.5.9"
