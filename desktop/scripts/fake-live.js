@@ -205,7 +205,7 @@ const TOOLS = {
     return out;
   },
   async Agent(input, id) {
-    const agent = { id: `${session}-sub-${agents.size + 1}`, parent_id: null, type: input.subagent_type || 'general-purpose', description: input.description, model: options.model, running: true };
+    const agent = { id: `${session}-sub-${agents.size + 1}`, parent_id: null, agent_type: input.subagent_type || 'general-purpose', description: input.description, model: options.model, running: true };
     agents.set(agent.id, agent);
     const tell = (kind, fields = {}) => say({ type: 'agent', kind, tool_use_id: id, ...agent, ...fields });
     const started = Date.now();
