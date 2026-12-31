@@ -84,8 +84,8 @@ export function crewChip(current) {
   return button;
 }
 
-/** How many work for a chat that may not be the one on screen: { count, words, icon }. */
+/** How many work for a chat that may not be the one on screen: { helpers, jobs, words }. */
 export function crewOfChat(chatId) {
   const now = atWork((state.chats[chatId] || {}).live);
-  return { count: now.helpers + now.jobs, words: crewWords(now), icon: now.helpers ? 'users' : 'square-terminal' };
+  return { ...now, words: crewWords(now) };
 }

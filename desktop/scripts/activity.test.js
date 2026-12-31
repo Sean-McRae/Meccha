@@ -194,7 +194,40 @@ test('a command in the background goes on until its end is seen', async () => {
   assert.equal((await read([start, tool('TaskStop', { task_id: 'bg_1' })])).commands[0].status, 'stopped');
 });
 
+test('a background command says how it ended when the program is gone', async () => {
+  const a = await import('../renderer/js/activity.js');
+  const start = tool('Bash', { command: 'npm run dev', run_in_background: true }, 'Started in the background: bg_1');
+  const word = async (block, tasks = [], elsewhere = false) => a.notInBackground((await read([block])).commands, tasks, elsewhere).map((c) => c.status).join();
+  assert.equal(await word(start), 'ended');
+  assert.equal(await word(start, [], true), 'background');
+  assert.equal(await word({ ...start, job: { status: 'stopped', exit: null, ms: 900 } }), 'stopped');
+  const messages = [{ role: 'assistant', done: true, blocks: [start] }];
+  assert.equal(a.jobStep(messages, { id: 'bg_1', code: 'npm run dev' }), start);
+  assert.equal(a.jobStep(messages, { id: 'bg_1', code: 'npm run docs' }), null);
+});
+
+test('what the program adds for the model hides neither the exit code nor the helper', async () => {
+  const [cmd] = (await read([tool('Bash', { command: 'npm test' }, 'stdout:\nno\n\nExit code: 3\n[took 12 s]', { status: 'error' })])).commands;
+  assert.equal(cmd.exit, 3);
+  const [agent] = (await read([tool('Agent', { description: 'Look' }, 'All seen.\n\n[agent_id: s-sub-1]\n[took 1m 01s: 3 files a_#.png, 20 s each]')])).agents;
+  assert.deepEqual([agent.report, agent.session], ['All seen.', 's-sub-1']);
+});
+
 // ── Agents ───────────────────────────────────────────────────────────────
+
+test('a page that was refused is called the same everywhere', async () => {
+  const { whyFailed } = await import('../renderer/js/chat/web.js');
+  const { sources } = await read([tool('WebFetch', { url: 'https://a.example/' }, 'WebFetch got HTTP 403 for https://a.example/.', { status: 'error' })]);
+  assert.equal(whyFailed(sources[0]).word, 'Blocked');
+});
+
+test('what stands under On the web is no source a second time', async () => {
+  const a = await import('../renderer/js/activity.js');
+  const { sources } = await read([tool('WebSearch', { query: 'harbor hours' }, ''), tool('WebFetch', { url: 'https://a.example/hours#top' }, 'Title: Hours'), tool('WebFetch', { url: 'https://b.example/' }, 'Title: Boats')]);
+  const web = { items: [{ kind: 'search', query: 'harbor hours' }, { kind: 'page', url: 'https://a.example/hours/' }] };
+  assert.deepEqual(a.notOnTheWeb(sources, web).map((s) => s.host), ['b.example']);
+  assert.equal(a.notOnTheWeb(sources, null).length, 3);
+});
 
 test('a command in the background stands in the panel once', async () => {
   const a = await import('../renderer/js/activity.js');

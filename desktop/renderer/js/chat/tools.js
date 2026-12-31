@@ -12,7 +12,7 @@ import { workingFox } from '../fox.js';
 import { markdownView, renderMarkdown } from './markdown.js';
 import { codeBlock, copyButton, highlightLines, languageOf, tokenNodes } from './highlight.js';
 import { diffLines, diffView, giveWay, parseUnified, countChanges } from './diff.js';
-import { duration } from '../activity.js';
+import { duration, reportText, withoutCost } from '../activity.js';
 import { viewEl, viewWords } from './view.js';
 import { isPicture, picturesOf, thumb } from './pictures.js';
 
@@ -269,15 +269,16 @@ const triedWords = (step, status) => {
   return verb ? `Tried to ${verb}` : step.done;
 };
 
-/** What is going on right now. */
-export function liveWords(blocks, root = '', agents = null) {
+/** What is going on right now. `crew`: how many helpers work for the chat, theirs too (atWork); else those of these steps are counted. */
+export function liveWords(blocks, root = '', agents = null, crew = 0) {
   const running = blocks.filter((b) => b.type === 'tool' && b.status === 'running');
   if (!running.length) return { lead: 'Thinking', target: '', mono: false, since: null };
   const since = Math.min(...running.map((b) => b.startedAt || Date.now()));
   const working = running.filter((b) => kindOf(b) === 'agent');
   if (working.length > 1) {
     const waiting = Object.values(agents || {}).filter((s) => s === 'queued').length;
-    return { lead: waiting && waiting < working.length ? `${plural(working.length - waiting, 'helper')} at work, ${waiting} waiting for a turn` : `${plural(working.length, 'helper')} at work`, target: '', mono: false, since };
+    const all = Math.max(crew, working.length);
+    return { lead: waiting && waiting < all ? `${plural(all - waiting, 'helper')} at work, ${waiting} waiting for a turn` : `${plural(all, 'helper')} at work`, target: '', mono: false, since };
   }
   const steps = running.map((b) => describeStep(b, root));
   const same = steps.length > 1 && steps.every((s) => s.kind === steps[0].kind);
@@ -358,7 +359,7 @@ export function numberedLines(result) {
 
 /** A command's result → its output, its errors and its exit code. */
 export function shellResult(result) {
-  let text = String(result || '');
+  let text = withoutCost(String(result || ''));
   let code = null;
   text = text.replace(/\n*Exit code: (-?\d+)\s*$/, (_, c) => {
     code = +c;
@@ -579,7 +580,7 @@ function detail(block, root) {
     const type = flat(input.subagent_type || input.subagentType);
     if (type || input.run_in_background) add(h('div.work-step-note', [type && `${upper(spaced(type))} helper`, input.run_in_background && 'in the background'].filter(Boolean).join(', ')));
     if (input.prompt) add(label('Task'), textBox(input.prompt, { max: 5, cls: 'wrap prose' }));
-    if (block.result) add(label(bad ? 'What went wrong' : 'Report'), bad ? textBox(block.result, { cls: 'wrap bad' }) : resultEl(block.result, { md: true }));
+    if (block.result) add(label(bad ? 'What went wrong' : 'Report'), bad ? textBox(block.result, { cls: 'wrap bad' }) : resultEl(reportText(withoutCost(block.result)), { md: true }));
     return el;
   }
   if (step.kind === 'ask') {
@@ -720,7 +721,7 @@ function stepRow(root, all) {
 /**
  * The line and what is behind it. options: root (the chat's folder), open,
  * onToggle(open), fox (the one of the reply, to stand in the line while it is
- * live), pictures() (all of the chat, for the large view). update(blocks, { live, waits, agents }), and tick(now) once a
+ * live), pictures() (all of the chat, for the large view). update(blocks, { live, waits, agents, crew }), and tick(now) once a
  * second while it is live.
  */
 export function workGroup({ root = '', open = false, onToggle = () => {}, fox = null, pictures = null } = {}) {
@@ -735,7 +736,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {}, fox = 
   const pic = thumb({ all: pictures, large: true });
   const el = h('div.work', h('div.work-head', line, pic.el), crew, tail, body);
   let blocks = [];
-  let state = { live: false, agents: null };
+  let state = { live: false, agents: null, crew: 0 };
   let key = '';
   let lineKey = '';
   let markKey = '';
@@ -810,7 +811,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {}, fox = 
     clearTimeout(later);
     el.classList.toggle('live', state.live);
     if (state.live) {
-      const now = state.waits ? { lead: 'Waiting for you' } : liveWords(blocks, root, state.agents);
+      const now = state.waits ? { lead: 'Waiting for you' } : liveWords(blocks, root, state.agents, state.crew);
       const next = `live:${now.lead}:${now.target}`;
       if (next !== lineKey) {
         // Quick steps would make the words flicker: each stays a moment.
@@ -879,12 +880,12 @@ export function workGroup({ root = '', open = false, onToggle = () => {}, fox = 
     },
     update(nextBlocks, nextState) {
       const live = !!nextState.live;
-      const nextKey = `${live}${!!nextState.waits}|${nextBlocks.map(stamp).join()}|${nextState.agents ? Object.values(nextState.agents).join() : ''}`;
+      const nextKey = `${live}${!!nextState.waits}|${nextBlocks.map(stamp).join()}|${nextState.agents ? Object.values(nextState.agents).join() : ''}|${nextState.crew || 0}`;
       if (nextKey === key) return;
       if (live && !state.live) since = Date.now();
       key = nextKey;
       blocks = nextBlocks;
-      state = { live, waits: !!nextState.waits, agents: nextState.agents || null };
+      state = { live, waits: !!nextState.waits, agents: nextState.agents || null, crew: nextState.crew || 0 };
       pic.update(blocks.flatMap((b) => picturesOf(b, root)));
       drawLine();
       drawCrew();
