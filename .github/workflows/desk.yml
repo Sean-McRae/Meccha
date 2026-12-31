@@ -105,8 +105,6 @@ jobs:
           path: ${{ runner.temp }}/pointer
       - name: A game that does not wait
         if: ${{ !cancelled() }}
-        # On trial: what it finds is told, and does not decide the run yet.
-        continue-on-error: true
         shell: bash
         env:
           MECCHA_DESK_TEST: "1"
