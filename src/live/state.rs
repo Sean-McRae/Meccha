@@ -156,7 +156,7 @@ fn now() -> Option<Value> {
     Some(json!({
         "type": "state",
         "session_id": seen.ctx.session_id,
-        "mode": permissions.current_mode().to_string(),
+        "mode": permissions.chosen_mode().to_string(),
         "modes": modes,
         "autonomy": if permissions.chose_full_autonomy() { "full" } else { "ask" },
         "model": seen.model,
@@ -190,7 +190,8 @@ static WANTED: Mutex<Wanted> = Mutex::new(Wanted { model: None, effort: None });
 static AUTONOMY: Mutex<Option<(bool, &'static str)>> = Mutex::new(None);
 
 /// The person switched full autonomy in the app: it counts for the very next
-/// step, also of helpers.
+/// step, also of helpers, and for the questions that are open (see
+/// [`super::asks::End::Freed`]).
 fn autonomy(on: bool, how: &'static str) {
     let Some(permissions) = lock(&SEEN).as_ref().map(|seen| seen.ctx.permissions.clone()) else {
         *lock(&AUTONOMY) = Some((on, how));
@@ -199,6 +200,11 @@ fn autonomy(on: bool, how: &'static str) {
     if let Err(why) = permissions.choose_full_autonomy(on, how) {
         super::notice(&why);
     }
+}
+
+/// Whether the person chose that nothing waits for them.
+pub(super) fn nothing_waits() -> bool {
+    lock(&SEEN).as_ref().is_some_and(|seen| seen.ctx.permissions.nothing_waits())
 }
 
 pub(crate) fn set_waits() -> bool {

@@ -14,7 +14,7 @@ pub struct Chosen {
     /// Commands in the project run without asking.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     commands: String,
-    /// Full autonomy in programs and the browser.
+    /// Full autonomy.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     autonomy: String,
 }

@@ -819,6 +819,7 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
     match ctx.permissions.check("Write", &input) {
         Decision::Allow => Ok(None),
         Decision::Deny(why) => Err(crate::ui::rule_denial_message(&why)),
+        Decision::Ask(why) if ctx.permissions.full_autonomy() => Err(ctx.state.account.not_done("Write", &path.display().to_string(), &why)),
         Decision::Ask(why) if !ctx.interactive => Err(crate::ui::unattended_denial_message("Write", &why, "")),
         Decision::Ask(why) => {
             let tell = |on| {
@@ -833,7 +834,8 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
                 helpers.iter().find(|a| a.id == ctx.session_id).map(|a| a.agent_type.clone()).unwrap_or_default()
             });
             let asker = crate::ui::Asker { call: &ctx.call, helper: helper.as_deref().map(|kind| (kind, ctx.session_id.as_str())) };
-            let choice = ctx.prompter.permission(crate::ui::PermissionAsk { asker, tool: "Write", input: &input, reason: &why, while_there: false }).await;
+            let runs = ctx.permissions.as_if_free().check("Write", &input) == Decision::Allow;
+            let choice = ctx.prompter.permission(crate::ui::PermissionAsk { asker, tool: "Write", input: &input, reason: &why, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) }).await;
             tell(false);
             match choice {
                 PermissionChoice::Allow => Ok(None),
@@ -847,6 +849,7 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
                     }
                     Ok(Some(note))
                 }
+                PermissionChoice::Freed => Box::pin(may_keep(ctx, path, name)).await,
                 PermissionChoice::DenyWithFeedback(why) => Err(crate::ui::denial_message("Write", Some(&why))),
                 PermissionChoice::Interrupt => Err(crate::ui::interrupted_denial_message("Write")),
                 PermissionChoice::Deny | PermissionChoice::Away => Err(crate::ui::denial_message("Write", None)),

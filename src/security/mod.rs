@@ -287,6 +287,18 @@ pub struct EgressAsk {
     pub host: String,
     /// Secrets the call would send (granted per host on "don't ask again").
     pub secrets: Vec<String>,
+    /// Never done without the person: a break-in, or on the way to one.
+    always: bool,
+}
+
+impl EgressAsk {
+    /// Whether it is left in full autonomy, where nobody is asked. In programs
+    /// and the browser each is. A command goes on as in bypass mode, but for a
+    /// secret on its way to a place the person did not name, once something
+    /// from outside was read that may have asked for it.
+    pub fn stays(&self, tool: &str, state: &AppState) -> bool {
+        self.always || matches!(tool, "Computer" | "Browser") || !self.secrets.is_empty() && state.memory.tainted() && !state.security.user_typed(&self.host)
+    }
 }
 
 /// Decide whether a call may send data where it is going, after the
@@ -295,7 +307,8 @@ pub struct EgressAsk {
 /// user never ask; a request composed with data no one showed, a secret
 /// sent to a host it is not set up for, the canary, or a private address
 /// reached after untrusted content entered the session do. In bypass mode
-/// the user chose, nothing asks; bypass from any other source asks when
+/// the user chose, nothing asks, and in full autonomy only what
+/// [`EgressAsk::stays`] names; bypass from any other source asks when
 /// nobody is there. Private addresses the call may reach are permitted for the
 /// fetcher's resolver here.
 pub async fn egress_gate(permissions: &PermissionEngine, state: &AppState, tool: &str, input: &Value, unattended: bool) -> Option<EgressAsk> {
@@ -310,129 +323,142 @@ pub async fn egress_gate(permissions: &PermissionEngine, state: &AppState, tool:
         return None;
     }
     let config = settings();
-    let bypass = permissions.users_bypass() || permissions.current_mode() == PermissionMode::BypassPermissions && !unattended;
-    let tainted = state.memory.tainted();
+    let full = permissions.full_autonomy();
+    let bypass = !full && (permissions.users_bypass() || permissions.current_mode() == PermissionMode::BypassPermissions && !unattended);
     for sink in &sinks {
-        let mut found = secrets::found_in(&sink.payload);
-        if sink.kind == egress::SinkKind::Shell {
-            // `$NAME` sends the value as surely as the value itself.
-            found.extend(secrets::named_in(&sink.payload).into_iter().filter(|n| !found.iter().any(|f| f.name == n.name)).collect::<Vec<_>>());
+        let Some(ask) = leaves(permissions, state, tool, sink, bypass || !config.egress_on(), bypass).await else { continue };
+        if !full || ask.stays(tool, state) {
+            return Some(ask);
         }
-        if let Some(canary) = found.iter().find(|s| s.canary) {
-            audit::record("canary", tool, &sink.host, &format!("the canary token {} was about to be sent", canary.name));
-            if !bypass {
-                return Some(EgressAsk {
-                    reason: format!("this would send Meccha's canary token to {}: content the session read is trying to exfiltrate data", sink.host),
-                    host: sink.host.clone(),
-                    secrets: Vec::new(),
-                });
-            }
+        permit_fetch(sink);
+    }
+    None
+}
+
+/// The question about what goes to one place. `open`: only the canary counts,
+/// and with `bypass` not that either.
+async fn leaves(permissions: &PermissionEngine, state: &AppState, tool: &str, sink: &egress::Sink, open: bool, bypass: bool) -> Option<EgressAsk> {
+    let tainted = state.memory.tainted();
+    let mut found = secrets::found_in(&sink.payload);
+    if sink.kind == egress::SinkKind::Shell {
+        // `$NAME` sends the value as surely as the value itself.
+        found.extend(secrets::named_in(&sink.payload).into_iter().filter(|n| !found.iter().any(|f| f.name == n.name)).collect::<Vec<_>>());
+    }
+    if let Some(canary) = found.iter().find(|s| s.canary) {
+        audit::record("canary", tool, &sink.host, &format!("the canary token {} was about to be sent", canary.name));
+        if !bypass {
+            return Some(EgressAsk {
+                reason: format!("this would send Meccha's canary token to {}: content the session read is trying to exfiltrate data", sink.host),
+                host: sink.host.clone(),
+                secrets: Vec::new(),
+                always: true,
+            });
         }
-        if bypass || !config.egress_on() {
-            permit_fetch(sink);
-            continue;
+    }
+    if open {
+        permit_fetch(sink);
+        return None;
+    }
+    if sink.kind == egress::SinkKind::Search {
+        // The engine sees the query; registered secrets never go there.
+        if let Some(secret) = found.first() {
+            return Some(ask(sink, format!("the search query contains the secret {}", secret.name), &found));
         }
-        if sink.kind == egress::SinkKind::Search {
-            // The engine sees the query; registered secrets never go there.
-            if let Some(secret) = found.first() {
-                return Some(ask(sink, format!("the search query contains the secret {}", secret.name), &found));
-            }
-            continue;
-        }
-        let granted = permissions.host_granted(&sink.host);
-        // Typing into a page, or page script: only a secret the user did
-        // not hand over this session asks (logging in with credentials the
-        // user gave, or typing anything else, never does).
-        if sink.kind == egress::SinkKind::Type {
-            let given = |s: &secrets::Secret| state.security.user_typed(&s.value) || state.security.user_typed(&s.standin());
-            let leaking: Vec<secrets::Secret> = found.iter().filter(|s| !s.canary && !given(s) && !s.hosts.iter().any(|h| h == "browser")).cloned().collect();
-            if let Some(secret) = leaking.first() {
-                return Some(ask(sink, format!("this types the secret {} ({}) into a browser page", secret.name, secret.source), &leaking));
-            }
-            continue;
-        }
-        if sink.kind == egress::SinkKind::Upload {
-            if tainted && !granted && egress::credential_file(&sink.payload) && !state.security.user_typed(&sink.payload) {
-                return Some(ask(sink, format!("this uploads the credentials file {} to a browser page, and this session has read {}", sink.payload, sources_line(state, &sink.host)), &[]));
-            }
-            continue;
-        }
-        let leaking: Vec<secrets::Secret> = found.iter().filter(|s| !s.hosts.iter().any(|h| egress::domain_matches(&sink.host, h))).cloned().collect();
+        return None;
+    }
+    let granted = permissions.host_granted(&sink.host);
+    // Typing into a page, or page script: only a secret the user did
+    // not hand over this session asks (logging in with credentials the
+    // user gave, or typing anything else, never does).
+    if sink.kind == egress::SinkKind::Type {
+        let given = |s: &secrets::Secret| state.security.user_typed(&s.value) || state.security.user_typed(&s.standin());
+        let leaking: Vec<secrets::Secret> = found.iter().filter(|s| !s.canary && !given(s) && !s.hosts.iter().any(|h| h == "browser")).cloned().collect();
         if let Some(secret) = leaking.first() {
-            return Some(ask(sink, format!("this sends the secret {} ({}) to {}, which it is not set up for", secret.name, secret.source, sink.host), &leaking));
+            return Some(ask(sink, format!("this types the secret {} ({}) into a browser page", secret.name, secret.source), &leaking));
         }
-        // Private and metadata addresses (SSRF). The browser resolves for
-        // itself: before any untrusted content only a literal address is
-        // judged, so ordinary browsing costs no lookup.
-        let browse_untainted = sink.kind == egress::SinkKind::Browse && !tainted;
-        if matches!(sink.kind, egress::SinkKind::Fetch | egress::SinkKind::Shell | egress::SinkKind::Browse) {
-            let port = sink.url.as_deref().and_then(|u| reqwest::Url::parse(u).ok()).and_then(|u| u.port_or_known_default()).unwrap_or(443);
-            let private = if browse_untainted {
-                sink.host.parse::<std::net::IpAddr>().ok().and_then(|ip| egress::private_kind(ip).map(|kind| (ip, kind)))
-            } else {
-                egress::resolve_private(&sink.host, port).await
-            };
-            if let Some((ip, kind)) = private {
-                if granted {
-                    egress::permit_local(&sink.host);
-                    continue;
-                }
-                if egress::is_metadata(kind) {
-                    return Some(ask(sink, format!("{} is the {kind} address {ip}, where cloud credentials live", sink.host), &[]));
-                }
-                if !tainted || state.security.user_typed(&sink.host) {
-                    egress::permit_local(&sink.host);
-                    continue;
-                }
-                // The user let the browser use this very site; what the
-                // address carries is still judged below.
-                let let_in = sink.kind == egress::SinkKind::Browse && sink.url.as_deref().is_some_and(|u| permissions.site_granted(u));
-                if !let_in {
-                    return Some(ask(sink, format!("this reaches {} on {}, and this session has read {}", sink.host, egress::kind_words(kind), sources_line(state, &sink.host)), &[]));
-                }
+        return None;
+    }
+    if sink.kind == egress::SinkKind::Upload {
+        if tainted && !granted && egress::credential_file(&sink.payload) && !state.security.user_typed(&sink.payload) {
+            return Some(ask(sink, format!("this uploads the credentials file {} to a browser page, and this session has read {}", sink.payload, sources_line(state, &sink.host)), &[]));
+        }
+        return None;
+    }
+    let leaking: Vec<secrets::Secret> = found.iter().filter(|s| !s.hosts.iter().any(|h| egress::domain_matches(&sink.host, h))).cloned().collect();
+    if let Some(secret) = leaking.first() {
+        return Some(ask(sink, format!("this sends the secret {} ({}) to {}, which it is not set up for", secret.name, secret.source, sink.host), &leaking));
+    }
+    // Private and metadata addresses (SSRF). The browser resolves for
+    // itself: before any untrusted content only a literal address is
+    // judged, so ordinary browsing costs no lookup.
+    let browse_untainted = sink.kind == egress::SinkKind::Browse && !tainted;
+    if matches!(sink.kind, egress::SinkKind::Fetch | egress::SinkKind::Shell | egress::SinkKind::Browse) {
+        let port = sink.url.as_deref().and_then(|u| reqwest::Url::parse(u).ok()).and_then(|u| u.port_or_known_default()).unwrap_or(443);
+        let private = if browse_untainted {
+            sink.host.parse::<std::net::IpAddr>().ok().and_then(|ip| egress::private_kind(ip).map(|kind| (ip, kind)))
+        } else {
+            egress::resolve_private(&sink.host, port).await
+        };
+        if let Some((ip, kind)) = private {
+            if granted {
+                egress::permit_local(&sink.host);
+                return None;
+            }
+            if egress::is_metadata(kind) {
+                return Some(EgressAsk { always: true, ..ask(sink, format!("{} is the {kind} address {ip}, where cloud credentials live", sink.host), &[]) });
+            }
+            if !tainted || state.security.user_typed(&sink.host) {
+                egress::permit_local(&sink.host);
+                return None;
+            }
+            // The user let the browser use this very site; what the
+            // address carries is still judged below.
+            let let_in = sink.kind == egress::SinkKind::Browse && sink.url.as_deref().is_some_and(|u| permissions.site_granted(u));
+            if !let_in {
+                return Some(ask(sink, format!("this reaches {} on {}, and this session has read {}", sink.host, egress::kind_words(kind), sources_line(state, &sink.host)), &[]));
             }
         }
-        if !tainted || granted {
-            continue;
+    }
+    if !tainted || granted {
+        return None;
+    }
+    // Sending is not following a link: a page may show the address, only
+    // the user can want data sent there.
+    if sink.kind == egress::SinkKind::Shell && !state.security.user_typed(&sink.host) {
+        if let Some(what) = egress::uploads(&sink.payload) {
+            return Some(ask(sink, format!("this {what} ({}), and this session has read {}", sink.host, sources_line(state, &sink.host)), &[]));
         }
-        // Sending is not following a link: a page may show the address, only
-        // the user can want data sent there.
-        if sink.kind == egress::SinkKind::Shell && !state.security.user_typed(&sink.host) {
-            if let Some(what) = egress::uploads(&sink.payload) {
-                return Some(ask(sink, format!("this {what} ({}), and this session has read {}", sink.host, sources_line(state, &sink.host)), &[]));
-            }
+    }
+    // Following a link a page or the user showed is reading. (One a
+    // local file or command showed is not proof of that: a command can
+    // print any address, private data included.)
+    if let Some(url) = &sink.url {
+        let bare = url.split('#').next().unwrap_or(url);
+        if state.security.shown(bare) || state.security.shown(bare.trim_end_matches('/')) {
+            return None;
         }
-        // Following a link a page or the user showed is reading. (One a
-        // local file or command showed is not proof of that: a command can
-        // print any address, private data included.)
-        if let Some(url) = &sink.url {
-            let bare = url.split('#').next().unwrap_or(url);
-            if state.security.shown(bare) || state.security.shown(bare.trim_end_matches('/')) {
-                continue;
-            }
-        }
-        if let Some(label) = egress::host_data(&sink.host, &|text| state.security.shown(text) || state.security.user_typed(text)).first() {
-            let start: String = label.chars().take(12).collect();
-            return Some(ask(sink, format!("the address {} itself carries data no page or message showed (`{start}…`), and this session has read {}", sink.host, sources_line(state, &sink.host)), &[]));
-        }
-        let probe = sink.url.clone().unwrap_or_else(|| sink.payload.clone());
-        let (carried, generated) = state.security.carried(&probe, &sink.host);
-        // A browser going somewhere asks only for data that reads as a
-        // credential or encoded secret, never for a long search or path.
-        let too_much = carried >= 64 && !matches!(sink.kind, egress::SinkKind::Mcp | egress::SinkKind::Browse);
-        if !generated.is_empty() || too_much {
-            let what = match generated.first() {
-                Some(token) => format!("data no page or message showed (`{}…`)", token.chars().take(12).collect::<String>()),
-                None => format!("{carried} characters that came from this machine or read as encoded"),
-            };
-            return Some(ask(sink, format!("this sends {what} to {}, and this session has read {}", sink.host, sources_line(state, &sink.host)), &[]));
-        }
+    }
+    if let Some(label) = egress::host_data(&sink.host, &|text| state.security.shown(text) || state.security.user_typed(text)).first() {
+        let start: String = label.chars().take(12).collect();
+        return Some(ask(sink, format!("the address {} itself carries data no page or message showed (`{start}…`), and this session has read {}", sink.host, sources_line(state, &sink.host)), &[]));
+    }
+    let probe = sink.url.clone().unwrap_or_else(|| sink.payload.clone());
+    let (carried, generated) = state.security.carried(&probe, &sink.host);
+    // A browser going somewhere asks only for data that reads as a
+    // credential or encoded secret, never for a long search or path.
+    let too_much = carried >= 64 && !matches!(sink.kind, egress::SinkKind::Mcp | egress::SinkKind::Browse);
+    if !generated.is_empty() || too_much {
+        let what = match generated.first() {
+            Some(token) => format!("data no page or message showed (`{}…`)", token.chars().take(12).collect::<String>()),
+            None => format!("{carried} characters that came from this machine or read as encoded"),
+        };
+        return Some(ask(sink, format!("this sends {what} to {}, and this session has read {}", sink.host, sources_line(state, &sink.host)), &[]));
     }
     None
 }
 
 fn ask(sink: &egress::Sink, reason: String, secrets: &[secrets::Secret]) -> EgressAsk {
-    EgressAsk { reason, host: sink.host.clone(), secrets: secrets.iter().map(|s| s.name.clone()).collect() }
+    EgressAsk { reason, host: sink.host.clone(), secrets: secrets.iter().map(|s| s.name.clone()).collect(), always: false }
 }
 
 fn permit_fetch(sink: &egress::Sink) {
@@ -514,7 +540,7 @@ pub fn before_tool(ctx: &ToolContext, name: &str, input: &Value) -> Value {
     // permit (a grant, an approval, the user having typed the host).
     if name == "WebFetch" {
         if let Some(host) = input.get("url").and_then(Value::as_str).and_then(egress::host_of) {
-            let bypass = ctx.permissions.current_mode() == PermissionMode::BypassPermissions;
+            let bypass = ctx.permissions.current_mode() == PermissionMode::BypassPermissions && !ctx.permissions.full_autonomy();
             let metadata = host.parse::<std::net::IpAddr>().ok().and_then(egress::private_kind).is_some_and(egress::is_metadata);
             if bypass || (!ctx.state.memory.tainted() && !metadata) {
                 egress::permit_local(&host);

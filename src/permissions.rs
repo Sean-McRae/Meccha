@@ -1078,7 +1078,7 @@ impl PermissionEngine {
 
     /// An agent begins to plan. The mode the user had chosen is remembered.
     pub fn enter_plan(&self) {
-        let mode = self.current_mode();
+        let mode = self.chosen_mode();
         if mode != PermissionMode::Plan {
             let users = self.mode_is_users.load(Ordering::SeqCst);
             *self.before_plan.lock().unwrap() = users.then_some(mode);
@@ -1096,7 +1096,7 @@ impl PermissionEngine {
     /// edits.
     pub fn leave_plan(&self) -> PermissionMode {
         match self.after_plan() {
-            Some(mode) => self.set_users_mode(mode),
+            Some(mode) => self.put_users_mode(mode),
             None => self.set_mode(PermissionMode::AcceptEdits),
         }
         self.current_mode()
@@ -1119,6 +1119,8 @@ impl PermissionEngine {
         in_dir(path, self.scratch())
     }
 
+    /// The engine of a helper. `mode`: from the chosen one, for full autonomy
+    /// is shared and ends for all at once.
     pub fn child(&self, mode: PermissionMode) -> Self {
         let effective = if *self.mode.read().unwrap() == PermissionMode::Plan {
             PermissionMode::Plan
@@ -1127,7 +1129,7 @@ impl PermissionEngine {
         };
         Self {
             mode: RwLock::new(effective),
-            mode_is_users: AtomicBool::new(self.users_bypass()),
+            mode_is_users: AtomicBool::new(self.chose_bypass()),
             free: self.free.clone(),
             allow: RwLock::new(self.allow.read().unwrap().clone()),
             deny: RwLock::new(self.deny.read().unwrap().clone()),
@@ -1239,7 +1241,15 @@ impl PermissionEngine {
         None
     }
 
+    /// The mode calls are judged by. Full autonomy is the bypass the person
+    /// chose for as long as it is on; the mode they chose before stays
+    /// (see [`Self::chosen_mode`]) and counts again when it ends.
     pub fn current_mode(&self) -> PermissionMode {
+        if self.full_autonomy() { PermissionMode::BypassPermissions } else { self.chosen_mode() }
+    }
+
+    /// The mode that was chosen, whether or not full autonomy is on.
+    pub fn chosen_mode(&self) -> PermissionMode {
         *self.mode.read().unwrap()
     }
 
@@ -1251,9 +1261,17 @@ impl PermissionEngine {
     }
 
     /// The user chose `mode`: on the command line, in their own settings, or
-    /// in the app.
+    /// in the app. One that asks ends full autonomy; planning and refusing
+    /// only hold it back.
     pub fn set_users_mode(&self, mode: PermissionMode) {
-        let bypassed = self.current_mode() == PermissionMode::BypassPermissions;
+        if matches!(mode, PermissionMode::Default | PermissionMode::AcceptEdits | PermissionMode::Sandbox) {
+            self.put_full_autonomy(false, "they chose a mode that asks");
+        }
+        self.put_users_mode(mode);
+    }
+
+    fn put_users_mode(&self, mode: PermissionMode) {
+        let bypassed = self.chosen_mode() == PermissionMode::BypassPermissions;
         if self.interactive && bypassed != (mode == PermissionMode::BypassPermissions) {
             crate::security::audit::record(if bypassed { "bypass-off" } else { "bypass-on" }, "permission mode", &self.cwd.display().to_string(), "chosen by the user");
         }
@@ -1278,12 +1296,16 @@ impl PermissionEngine {
         }
     }
 
-    /// Bypass that the user chose: nothing asks and nothing is held, in a
-    /// mission too, whether or not anyone is there. Bypass from any other
-    /// source still leaves pushes, deploys and messages to the user while a
-    /// mission runs.
+    /// Bypass that the user chose, by the mode or by full autonomy: nothing
+    /// asks and nothing is held, in a mission too, whether or not anyone is
+    /// there. Bypass from any other source still leaves pushes, deploys and
+    /// messages to the user while a mission runs.
     pub fn users_bypass(&self) -> bool {
-        self.current_mode() == PermissionMode::BypassPermissions && self.mode_is_users.load(Ordering::SeqCst)
+        self.full_autonomy() || self.chose_bypass()
+    }
+
+    fn chose_bypass(&self) -> bool {
+        self.chosen_mode() == PermissionMode::BypassPermissions && self.mode_is_users.load(Ordering::SeqCst)
     }
 
     pub fn within_workspace(&self, path: &Path) -> bool {
@@ -1721,10 +1743,13 @@ impl PermissionEngine {
     /// approval: as for an Edit of it, except in bypass mode. `None` when
     /// it may.
     pub fn protected_write(&self, path: &Path) -> Option<String> {
+        let raw = path.display().to_string();
+        if self.full_autonomy() {
+            return self.own_settings(&raw);
+        }
         if self.current_mode() == PermissionMode::BypassPermissions {
             return None;
         }
-        let raw = path.display().to_string();
         self.protected_path("Edit", &raw)
     }
 
@@ -1842,7 +1867,10 @@ impl PermissionEngine {
             return Decision::Deny(format!("plan mode does not allow {tool}"));
         }
         if mode == PermissionMode::BypassPermissions {
-            return Decision::Allow;
+            return match self.changes_own_settings(tool, input) {
+                Some(reason) if self.full_autonomy() => Decision::Ask(reason),
+                _ => Decision::Allow,
+            };
         }
         if let Some(reason) = self.protected_edit(tool, input) {
             return if mode == PermissionMode::DontAsk {
@@ -1850,9 +1878,6 @@ impl PermissionEngine {
             } else {
                 Decision::Ask(reason)
             };
-        }
-        if self.frees(tool) {
-            return Decision::Allow;
         }
         // A wildcard Bash rule (`Bash(npm test *)`) must not allow
         // `npm test && rm -rf x` through its `*`: those rules apply per

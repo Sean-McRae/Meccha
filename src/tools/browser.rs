@@ -1553,7 +1553,7 @@ fn may_act(ctx: &ToolContext) -> crate::pilot::press::May {
     let (permissions, state) = (ctx.permissions.clone(), ctx.state.clone());
     let looker = crate::permissions::is_looker(&ctx.session_id);
     Arc::new(move |placed| {
-        let unasked = permissions.unasked(TOOL_NAME);
+        let unasked = permissions.nothing_waits();
         let held = !unasked && state.mission.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|m| m.is_live());
         let may = !looker && !held && matches!(permissions.check(TOOL_NAME, placed), crate::permissions::Decision::Allow);
         if may && unasked {

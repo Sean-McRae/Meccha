@@ -2010,7 +2010,7 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     }
     let state_dir = crate::daemon::state_dir();
     // Asked once, before anything starts; a script says it with the flag.
-    let asks = !allow_commands && crate::interactive::allow::worth_asking(mode.unwrap_or_else(crate::daemon::DaemonConfig::configured_mode));
+    let asks = !allow_commands && !full && crate::interactive::allow::worth_asking(mode.unwrap_or_else(crate::daemon::DaemonConfig::configured_mode));
     let here = asks && !json_out && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() && crate::security::daemon_guard::own_agent_session().is_none();
     let allow_commands = allow_commands || here && crate::interactive::allow::ask_commands(color).unwrap_or(false);
     let (_, started) = client::start(&state_dir)?;
@@ -2030,7 +2030,7 @@ fn run_mission(cwd: &Path, goal: String, model: Option<String>, mode: Option<Per
     let detail = if started { "daemon started" } else { "" };
     cli_out::put(&cli_out::check_row(cli_out::Check::Ok, &format!("Mission {id} started"), None, detail, color));
     let waits = match (asks, allow_commands) {
-        _ if full => "Programs and the browser are worked without asking · commands go by the mode · what is left for you is named at the end",
+        _ if full => "Nothing asks and nothing waits · what is left for you is named at the end",
         (false, false) => "Pushes, deploys and messages wait for you",
         (_, true) => "Commands in this project run without asking · pushes, deploys and messages wait for you",
         (true, false) => "Commands wait for you, tests and builds too · meccha inbox shows them · --allow-commands lets them run",

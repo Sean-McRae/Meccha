@@ -548,7 +548,7 @@ fn merge_settings_file_as(settings: &mut Settings, path: &Path, files: &mut Vec<
                 // Theirs alone, and no setting of a folder at all: said, so
                 // that nobody relies on it.
                 if project.is_some() && serde_json::from_str::<Value>(&text).is_ok_and(|v| v.pointer("/computer/autonomy").is_some()) {
-                    warnings.push("This folder's settings ask for full autonomy in programs and the browser; only you can switch it on (/config, or --autonomy full)".to_string());
+                    warnings.push("This folder's settings ask for full autonomy; only you can switch it on (/config, or --autonomy full)".to_string());
                 }
                 let parsed = match project {
                     Some((trusted, ignored)) => restrict_project_settings(parsed, trusted, ignored),

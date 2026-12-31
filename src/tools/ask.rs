@@ -102,7 +102,11 @@ pub(super) async fn ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         Ok((answers, answered)) => {
             heard(ctx, questions, &answers);
             let rest = &questions.as_array().map(Vec::as_slice).unwrap_or_default()[answered..];
-            let mut out = without_the_person(ctx, rest, &about).await;
+            let mut out = if ctx.permissions.nothing_waits() {
+                unasked(ctx, &serde_json::json!({ "questions": rest })).output
+            } else {
+                without_the_person(ctx, rest, &about).await
+            };
             if answered > 0 {
                 out.push_str(&format!("\n\nThey did answer the first:\n{answers}"));
             }
@@ -156,7 +160,7 @@ pub(super) async fn may_send(ctx: &ToolContext, sends: &[ToSend]) -> String {
         let Some(mission) = guard.as_ref().filter(|m| m.is_live()) else { return "Sending: no mission runs, so nothing was asked.".into() };
         for one in sends {
             let (tool, call) = one.as_call();
-            if grants::may_send(mission, &ctx.session_dir, one) || ctx.permissions.unasked(tool) && ctx.permissions.check(tool, &call) == Decision::Allow || ctx.permissions.given_beforehand(tool, &call) {
+            if grants::may_send(mission, &ctx.session_dir, one) || ctx.permissions.nothing_waits() && ctx.permissions.check(tool, &call) == Decision::Allow || ctx.permissions.given_beforehand(tool, &call) {
                 said.push(format!("You may {} without asking.", one.goes()));
             } else if let Decision::Deny(why) = ctx.permissions.check(tool, &call) {
                 said.push(format!("You may not {} now: {why}.", one.goes()));
@@ -172,8 +176,9 @@ pub(super) async fn may_send(ctx: &ToolContext, sends: &[ToSend]) -> String {
         return said.join("\n");
     }
     let named = open.iter().map(|one| one.goes()).collect::<Vec<_>>().join("; ");
+    let unasked = format!("{} Whether you {named} is judged when you do it.", crate::account::UNASKED);
     if ctx.permissions.nothing_waits() {
-        said.push(format!("{} Whether you {named} is judged when you do it. In a program or in the browser it needs no yes.", crate::account::UNASKED));
+        said.push(unasked);
         return said.join("\n");
     }
     let nobody = format!("Nobody was there to allow beforehand that you {named}. Go on with the work: what you send is held for the person until they say yes.");
@@ -184,7 +189,7 @@ pub(super) async fn may_send(ctx: &ToolContext, sends: &[ToSend]) -> String {
     let input = serde_json::json!({ "sends": open });
     asking(ctx, true);
     let asker = Asker { call: &ctx.call, helper: None };
-    let choice = ctx.prompter.permission(PermissionAsk { asker, tool: "GoalUpdate", input: &input, reason: grants::SENDS_NOTE, while_there: true }).await;
+    let choice = ctx.prompter.permission(PermissionAsk { asker, tool: "GoalUpdate", input: &input, reason: grants::SENDS_NOTE, while_there: true, judge: Some((ctx.permissions.as_ref(), true)) }).await;
     asking(ctx, false);
     let note = match &choice {
         PermissionChoice::AllowWithNote { note, .. } | PermissionChoice::DenyWithFeedback(note) => note.trim().to_string(),
@@ -215,6 +220,7 @@ pub(super) async fn may_send(ctx: &ToolContext, sends: &[ToSend]) -> String {
             format!("The person wants to be asked each time before you {named}. Go on with the work; they are asked when you send.")
         }
         PermissionChoice::Away => nobody,
+        PermissionChoice::Freed => unasked,
         PermissionChoice::Interrupt => format!("The person stopped you at the question whether you may {named}. That is no yes."),
     });
     if !note.is_empty() {
@@ -245,8 +251,11 @@ async fn put_and_wait(ctx: &ToolContext, questions: &Value) -> Result<(String, u
         helpers.iter().find(|a| a.id == ctx.session_id).map(|a| a.agent_type.clone()).unwrap_or_default()
     });
     let asker = Asker { call: &ctx.call, helper: kind.as_deref().map(|kind| (kind, ctx.session_id.as_str())) };
+    // What only they can give stays open, whatever they switch on.
+    let theirs = questions.as_array().into_iter().flatten().any(|q| q["secret"] == true);
     let nobody = nobody_there(ctx);
-    let answer = ctx.prompter.questions(asker, questions, &nobody).await;
+    let gone = || !theirs && ctx.permissions.nothing_waits() || nobody();
+    let answer = ctx.prompter.questions(asker, questions, &gone).await;
     asking(ctx, false);
     answer
 }

@@ -152,8 +152,8 @@ pub struct Cli {
     #[arg(global = true, long = "dangerously-skip-permissions", help_heading = H_PERMISSIONS)]
     pub dangerously_skip_permissions: bool,
 
-    /// ask, or full: programs, the browser and listening without a question
-    /// in this run, sending, deleting and buying included
+    /// ask, or full: this run asks nothing, whatever it needs: files, commands,
+    /// programs, the browser; sending, deleting and buying included
     #[arg(global = true, long = "autonomy", value_name = "WHAT", value_parser = ["ask", "full"], help_heading = H_PERMISSIONS)]
     pub autonomy: Option<String>,
 

@@ -1028,7 +1028,7 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             leaving = Some(ask);
         }
         let bypassed = matches!(decision, Decision::Allow) && ctx.permissions.current_mode() == crate::config::PermissionMode::BypassPermissions;
-        if live && (alone || bypassed) && !ctx.permissions.unasked(name) {
+        if live && (alone || bypassed) && !ctx.permissions.nothing_waits() {
             let placed = crate::tools::browser::placed(&ctx.session_id, name, &input);
             if let Some(effect) = crate::permissions::external_effect(name, &placed, &ctx.cwd, &|p| ctx.permissions.within_workspace(p)) {
                 return ToolOutcome::err(format!("Not done from in here: it {effect}, and that waits for the person's word. Call {name} for it directly: it is held for them, and the work goes on around it."));
@@ -1038,10 +1038,7 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
     match decision {
         Decision::Allow => {}
         Decision::Deny(reason) => return ToolOutcome::err(crate::ui::rule_denial_message(&reason)),
-        Decision::Ask(reason) if ctx.permissions.frees(name) => {
-            ctx.state.account.left(&format!("{name}: {}", crate::permissions::permission_target(name, &input)), &reason);
-            return ToolOutcome::err(format!("Not done: {reason}. {} Reach the goal by a way that does not need this, or leave it and say so at the end.", crate::account::UNASKED));
-        }
+        Decision::Ask(reason) if ctx.permissions.full_autonomy() => return ToolOutcome::err(ctx.state.account.not_done(name, &crate::permissions::permission_target(name, &input), &reason)),
         Decision::Ask(reason) => {
             if !ctx.interactive {
                 return ToolOutcome::err(crate::ui::unattended_denial_message(name, &reason, ""));
@@ -1054,7 +1051,9 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             if let Some(ask) = &leaving {
                 crate::security::prepare_grant(name, &shown, ask);
             }
-            let choice = ctx.prompter.ask_permission(name, &shown, &reason);
+            let placed = crate::tools::browser::placed(&ctx.session_id, name, &input);
+            let runs = ctx.permissions.as_if_free().check(name, &placed) == Decision::Allow && leaving.as_ref().is_none_or(|ask| !ask.stays(name, &ctx.state));
+            let choice = ctx.prompter.permission_now(crate::ui::PermissionAsk { asker: Default::default(), tool: name, input: &shown, reason: &reason, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) });
             if let Some(tx) = &ctx.event_tx {
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(false));
             }
@@ -1063,6 +1062,17 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
             }
             match choice {
                 PermissionChoice::Allow => {}
+                PermissionChoice::Freed => {
+                    let anew = match crate::security::egress_gate(&ctx.permissions, &ctx.state, name, &input, false).await {
+                        Some(ask) => Decision::Ask(ask.reason),
+                        None => ctx.permissions.check(name, &placed),
+                    };
+                    match anew {
+                        Decision::Allow => {}
+                        Decision::Deny(reason) => return ToolOutcome::err(crate::ui::rule_denial_message(&reason)),
+                        Decision::Ask(reason) => return ToolOutcome::err(ctx.state.account.not_done(name, &crate::permissions::permission_target(name, &input), &reason)),
+                    }
+                }
                 // The host alone was granted then.
                 PermissionChoice::AllowAlways if leaving.is_some() => {}
                 PermissionChoice::AllowAlways => ctx.permissions.remember_session(name, &shown),
@@ -1072,7 +1082,7 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
         }
     }
     let account = &ctx.state.account;
-    if ctx.permissions.unasked(name) {
+    if ctx.permissions.nothing_waits() {
         account.begins(&id, name, &crate::tools::browser::placed(&ctx.session_id, name, &input));
     }
     // Whoever called needs the result, however long it takes.
