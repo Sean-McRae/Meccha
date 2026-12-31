@@ -9,9 +9,10 @@
 use std::cell::Cell;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
 
 use super::super::settings::{Settings, SPEEDS, SYSTEM};
-use super::super::{ErrorKind, VoiceError};
+use super::super::{spawn, ErrorKind, VoiceError};
 use super::natural::{self, Speaker};
 use super::tempo::Tempo;
 
@@ -75,8 +76,35 @@ pub struct Chosen {
     /// Instead of what the person set: to let them hear a voice first.
     pub voice: Option<String>,
     pub speed: Option<f32>,
-    system: System,
+    system: Later,
     who: String,
+}
+
+/// This computer's own voice, started beside whatever else begins: that takes
+/// seconds on some computers, and it is seldom the one that speaks first.
+#[derive(Default)]
+struct Later {
+    system: System,
+    coming: Option<Receiver<System>>,
+}
+
+impl Mouth for Later {
+    fn say(&mut self, text: &str, language: &str, emit: Emit) -> Result<(), VoiceError> {
+        if let Some(Ok(system)) = self.coming.take().map(|c| c.recv()) {
+            self.system = system;
+        }
+        self.system.say(text, language, emit)
+    }
+
+    fn warm_up(&mut self) {
+        let (ready, coming) = channel();
+        spawn("voice-system", move || {
+            let mut system = System::new();
+            system.warm_up();
+            let _ = ready.send(system);
+        });
+        self.coming = Some(coming);
+    }
 }
 
 impl Chosen {

@@ -191,6 +191,7 @@ fn unload() {
         let mut all = loaded();
         if all.as_ref().is_none_or(|now| now.used.elapsed() >= KEEP) {
             *all = None;
+            give_to_system();
             return;
         }
     }
@@ -199,6 +200,32 @@ fn unload() {
 /// The memory is given back now. What is being said is said to its end.
 pub fn let_go() {
     *loaded() = None;
+    give_to_system();
+}
+
+/// This C library keeps what was freed until it is told to give it back.
+fn give_to_system() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it takes no pointer and may be called at any time.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+/// "Main St." is a street, "St. Paul" is a saint; the library knows saints only.
+fn streets(text: &str) -> String {
+    let words: Vec<&str> = text.split(' ').collect();
+    let named = |word: &str| word.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit());
+    let read = |(n, word): (usize, &&str)| {
+        let before = n > 0 && named(words[n - 1]);
+        let after = words.get(n + 1).is_some_and(|w| named(w));
+        match word.strip_prefix("St.") {
+            Some("") if before && n + 1 == words.len() => "Street.".into(),
+            Some(rest) if before && (!after || !rest.is_empty()) => format!("Street{rest}"),
+            _ => word.to_string(),
+        }
+    };
+    words.iter().enumerate().map(read).collect::<Vec<_>>().join(" ")
 }
 
 fn give_back(speaker: &'static Speaker, session: Session) {
@@ -227,7 +254,8 @@ pub fn say(speaker: &'static Speaker, text: &str, emit: Emit) -> Result<(), Voic
 fn say_from(folder: &Path, speaker: &'static Speaker, text: &str, emit: Emit) -> Result<(), VoiceError> {
     let session = session(speaker, folder)?;
     let rate = session.sample_rate();
-    let mut pieces = session.stream(text).map_err(|e| damaged(folder, e))?;
+    let text = streets(text);
+    let mut pieces = session.stream(&text).map_err(|e| damaged(folder, e))?;
     let said = loop {
         match pieces.next() {
             Some(Ok(sound)) => {
@@ -247,4 +275,17 @@ fn say_from(folder: &Path, speaker: &'static Speaker, text: &str, emit: Emit) ->
         give_back(speaker, session);
     }
     said
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_street_is_no_saint() {
+        assert_eq!(streets("Dr. Lee lives on Main St., near 5th St. in town."), "Dr. Lee lives on Main Street, near 5th Street in town.");
+        assert_eq!(streets("It is on Main St."), "It is on Main Street.");
+        assert_eq!(streets("Visit St. Paul, or fly to St. Louis."), "Visit St. Paul, or fly to St. Louis.");
+        assert_eq!(streets("Nothing  here."), "Nothing  here.");
+    }
 }
