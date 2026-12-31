@@ -234,6 +234,7 @@ pub fn record(root: &Path, entry: &Entry<'_>, now: DateTime<Utc>) -> Result<(Pat
     // Trust only degrades: web-derived content stays marked until rewritten
     // in a session that read none.
     note.untrusted |= entry.tainted || note.sources.iter().any(|s| is_url(s));
+    crate::memory::clear::barred(&path)?;
     std::fs::create_dir_all(path.parent().unwrap_or(root))?;
     let tmp = path.with_extension(format!("md.tmp{}", std::process::id()));
     std::fs::write(&tmp, render(&note))?;

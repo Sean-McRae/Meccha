@@ -6,7 +6,7 @@ use anyhow::{anyhow, Context as _, Result};
 use crate::agent::{create_main_agent, estimate_tokens, Agent, AgentEvent};
 use crate::cli_out;
 use crate::cli::{
-    Cli, CliCommand, ConfigAction, DaemonAction, EvolveArgs, McpAction, SessionsAction, SetProviderArgs,
+    Cli, CliCommand, ConfigAction, DaemonAction, EvolveArgs, McpAction, MemoryAction, SessionsAction, SetProviderArgs,
 };
 use crate::config::{
     config_dir, config_file, load_app_config, resolve_provider, resolve_user_path, save_app_config,
@@ -781,6 +781,41 @@ fn said_yes(question: &str, yes: bool) -> Result<bool> {
     let mut line = String::new();
     let _ = std::io::stdin().lock().read_line(&mut line);
     Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// `meccha memory clear [WHAT …]`.
+fn clear_memory(cwd: &Path, what: &[String], yes: bool, json: bool, color: bool) -> Result<()> {
+    use crate::memory::clear;
+    let config = config_dir();
+    // What the shell gave as one word is one.
+    let line: Vec<String> = what.iter().map(|word| if word.contains(char::is_whitespace) { format!("\"{word}\"") } else { word.clone() }).collect();
+    let wish = clear::Wish::of(&line.join(" "))?;
+    let show = |lines: Vec<String>| lines.iter().for_each(|line| cli_out::put(&format!("  {line}\n")));
+    if wish.is_empty() || !json {
+        let look = clear::look(&config, cwd, None);
+        if json {
+            cli_out::put(&format!("{look}\n"));
+            return Ok(());
+        }
+        show(clear::told(&look, &wish));
+        if wish.is_empty() {
+            cli_out::put(&format!("\n  meccha memory clear and what: {}\n", clear::WORDS));
+            return Ok(());
+        }
+    }
+    crate::security::daemon_guard::refuse_from_agent("clear the memory").map_err(anyhow::Error::msg)?;
+    if !said_yes(if wish.here { "Clear this in this folder?" } else { "Clear this in every folder?" }, yes)? {
+        cli_out::put("  Nothing was cleared\n");
+        return Ok(());
+    }
+    let done = clear::run(&config, cwd, &wish, None)?;
+    if json {
+        cli_out::put(&format!("{}\n", done.facts(&wish)));
+        return Ok(());
+    }
+    cli_out::put(&format!("  {}\n", done.said()));
+    show(done.lines());
+    Ok(())
 }
 
 /// `312 pictures, 1.2 GB`.
@@ -2372,6 +2407,7 @@ pub fn main() {
     if std::env::args().nth(1).as_deref() == Some(meccha_ears::remote::FLAG) {
         meccha_ears::remote::helper();
     }
+    crate::memory::clear::process_starts();
     // `meccha __sandbox …` applies the OS sandbox and execs a command; it
     // never starts the runtime.
     crate::tools::sandbox::maybe_run_helper();
@@ -2488,6 +2524,12 @@ async fn run(mut cli: Cli) -> Result<i32> {
                 Some(CliCommand::Audit { verify, lines, json }) => run_audit(verify, lines, json, color),
                 _ => unreachable!(),
             };
+        }
+        Some(CliCommand::Memory { .. }) => {
+            quiet_broken_pipes();
+            let Some(CliCommand::Memory { action: MemoryAction::Clear { what, yes, json } }) = command else { unreachable!() };
+            clear_memory(&resolve_cwd(&cli)?, &what, yes, json, color)?;
+            return Ok(0);
         }
         Some(CliCommand::Sessions { .. }) | Some(CliCommand::Config { .. }) => {
             quiet_broken_pipes();
@@ -2640,6 +2682,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             | CliCommand::Live(_)
             | CliCommand::Version
             | CliCommand::Init
+            | CliCommand::Memory { .. }
             | CliCommand::Sessions { .. }
             | CliCommand::Config { .. } => Ok(0),
         };

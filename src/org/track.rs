@@ -119,10 +119,11 @@ pub fn path(cwd: &Path) -> PathBuf {
 }
 
 pub fn record(cwd: &Path, outcome: Outcome) {
-    if outcome.model.trim().is_empty() {
+    let path = path(cwd);
+    if outcome.model.trim().is_empty() || crate::memory::clear::barred(&path).is_err() {
         return;
     }
-    let _ = crate::daemon::append_jsonl_synced(&path(cwd), &outcome);
+    let _ = crate::daemon::append_jsonl_synced(&path, &outcome);
 }
 
 pub fn record_all(cwd: &Path, outcomes: Vec<Outcome>) {

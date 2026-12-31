@@ -62,6 +62,7 @@ pub fn run(place: &Place, entry: &Entry, act: &Act<'_>) -> Result<Did> {
     if entry.carried {
         bail!("{} came with its folder; it is changed in {}", quoted(entry), entry.file.display());
     }
+    super::clear::barred(&entry.file)?;
     let said = match act {
         Act::Forget => format!("Forgot {}", quoted(entry)),
         Act::Reach(true) => format!("{} holds everywhere now", quoted(entry)),
@@ -115,6 +116,7 @@ impl Did {
 
     /// Everything as it was; refused when it changed again since.
     pub fn back(&self) -> Result<()> {
+        self.files.iter().try_for_each(|(path, _, _)| super::clear::barred(path))?;
         ensure!(self.files.iter().all(|(path, _, after)| std::fs::read(path).ok() == *after), "It has changed since, so it was left as it is");
         self.files.iter().try_for_each(|(path, before, _)| restore(path, before.as_deref()))
     }

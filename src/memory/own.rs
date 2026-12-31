@@ -20,7 +20,7 @@ static ROOTS: Mutex<Option<HashMap<PathBuf, PathBuf>>> = Mutex::new(None);
 
 /// Everything Meccha wrote into a project's `.meccha` by itself. Worktrees
 /// of teams stay in the repository they belong to.
-const NOTED: [&str; 8] = ["memory", "memory.local", "research", "cache", "agent-memory", "talk", "track.jsonl", "lessons.jsonl.migrated"];
+pub(super) const NOTED: [&str; 8] = ["memory", "memory.local", "research", "cache", "agent-memory", "talk", "track.jsonl", "lessons.jsonl.migrated"];
 
 /// Meccha's own place for the folder `cwd`.
 pub fn dir(cwd: &Path) -> PathBuf {
@@ -53,6 +53,7 @@ pub fn books(root: &Path) -> PathBuf {
 /// Where memory of `cwd` is written.
 pub fn memory(cwd: &Path) -> PathBuf {
     let decide = || {
+        super::clear::opened(cwd);
         settle(cwd);
         let there = cwd.join(super::PROJECT_DIR);
         let shared = there.is_dir() && tracked(cwd).is_some_and(|files| files.iter().any(|f| f.starts_with(&there)));
@@ -92,7 +93,7 @@ pub fn named_in(text: &str) -> bool {
 
 /// The files under `.meccha` that git tracks; none outside git, `None` when
 /// git cannot say.
-fn tracked(cwd: &Path) -> Option<HashSet<PathBuf>> {
+pub(super) fn tracked(cwd: &Path) -> Option<HashSet<PathBuf>> {
     if !crate::security::gitcfg::in_repository(cwd) {
         return Some(HashSet::new());
     }
@@ -104,6 +105,51 @@ fn files(dir: &Path) -> impl Iterator<Item = PathBuf> {
     walkdir::WalkDir::new(dir).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| e.into_path())
 }
 
+/// Whether sessions of this user wrote the notes in `there`: the log of one
+/// of them names a session this config knows. Else they came with the folder.
+fn ours(there: &Path, own: &Path) -> bool {
+    let sessions = own.parent().unwrap_or(own);
+    let known = |log: PathBuf| log.file_stem().and_then(|s| s.to_str()).is_some_and(|id| sessions.join(format!("{id}.jsonl")).is_file() || sessions.join(format!("{id}.files")).is_dir());
+    files(&there.join("memory/episodes")).any(known)
+}
+
+/// Whether Meccha wrote this file of the store `name`, which a person could
+/// have put there as well.
+fn wrote(events: &[episodes::Event], name: &str, rel: &str, path: &Path) -> bool {
+    let named = format!("{name}/{rel}");
+    let text = super::read(path).unwrap_or_default();
+    notes::parse_frontmatter(&text).0.iter().any(|(k, _)| k == "updated") || rel == "notes/feedback.md" || events.iter().any(|e| e.text.contains(&named) || e.data.to_string().contains(&named))
+}
+
+/// What Meccha itself noted in `<cwd>/.meccha`, where `own` is its own place
+/// for that folder, and what stays there, with the reason.
+pub(super) fn noted_there(cwd: &Path, own: &Path) -> (Vec<PathBuf>, Vec<(PathBuf, &'static str)>) {
+    let there = cwd.join(".meccha");
+    if !there.symlink_metadata().is_ok_and(|m| m.is_dir()) || !NOTED.iter().any(|name| there.join(name).exists()) {
+        return Default::default();
+    }
+    let all: Vec<(&str, PathBuf)> = NOTED.iter().flat_map(|name| files(&there.join(name)).map(move |path| (*name, path))).collect();
+    let stays = |why: &'static str| all.iter().map(|(_, path)| (path.clone(), why)).collect::<Vec<_>>();
+    if !ours(&there, own) {
+        return (Vec::new(), stays("it came with the folder, not from Meccha here"));
+    }
+    let Some(shared) = tracked(cwd) else { return (Vec::new(), stays("git does not say whether others share it")) };
+    let events = episodes::read_all(&there.join("memory"));
+    let (mut gone, mut left) = (Vec::new(), Vec::new());
+    for (name, path) in all {
+        let rel = path.strip_prefix(there.join(name)).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        let anyone = name.starts_with("memory") && matches!(kind_of_rel(&rel), Kind::Index | Kind::Note | Kind::Other);
+        if shared.contains(&path) {
+            left.push((path, "it is shared with others through git"));
+        } else if anyone && !wrote(&events, name, &rel, &path) {
+            left.push((path, "it cannot be told whether you or Meccha wrote it"));
+        } else {
+            gone.push(path);
+        }
+    }
+    (gone, left)
+}
+
 /// Bring over what Meccha itself noted in `<cwd>/.meccha`.
 fn settle(cwd: &Path) {
     let there = cwd.join(".meccha");
@@ -111,20 +157,11 @@ fn settle(cwd: &Path) {
         return;
     }
     let own = dir(cwd);
-    // Written here, by this user's sessions: the log of one of them names a
-    // session this config knows. Else it came with the folder.
-    let sessions = own.parent().unwrap_or(&own).to_path_buf();
-    let known = |log: PathBuf| log.file_stem().and_then(|s| s.to_str()).is_some_and(|id| sessions.join(format!("{id}.jsonl")).is_file() || sessions.join(format!("{id}.files")).is_dir());
-    if !files(&there.join("memory/episodes")).any(known) {
+    if !ours(&there, &own) {
         return;
     }
     let (Some(theirs), Ok(_lock)) = (tracked(cwd), crate::config::lock_beside(&own.join("moved"))) else { return };
     let events = episodes::read_all(&there.join("memory"));
-    let wrote = |name: &str, rel: &str, path: &Path| {
-        let named = format!("{name}/{rel}");
-        let text = super::read(path).unwrap_or_default();
-        notes::parse_frontmatter(&text).0.iter().any(|(k, _)| k == "updated") || rel == "notes/feedback.md" || events.iter().any(|e| e.text.contains(&named) || e.data.to_string().contains(&named))
-    };
     for name in NOTED {
         let from = there.join(name);
         let store = name.starts_with("memory");
@@ -134,7 +171,7 @@ fn settle(cwd: &Path) {
             let rel = path.strip_prefix(&from).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
             let kind = kind_of_rel(&rel);
             let books = matches!(kind, Kind::Episode | Kind::Internal);
-            if store && !books && (shared || matches!(kind, Kind::Index | Kind::Note | Kind::Other) && !wrote(name, &rel, &path)) {
+            if store && !books && (shared || matches!(kind, Kind::Index | Kind::Note | Kind::Other) && !wrote(&events, name, &rel, &path)) {
                 continue;
             }
             // `join("")` would put a slash behind a plain file's name.
