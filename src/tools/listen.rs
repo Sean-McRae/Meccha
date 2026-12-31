@@ -826,9 +826,9 @@ fn tail(text: &str, most: usize) -> String {
 
 /// Whether a file may be made here; asks the person where that is needed.
 /// Gives what they said with their yes.
-async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Result<Option<String>, String> {
+pub(crate) async fn may_keep(ctx: &ToolContext, path: &std::path::Path, what: &str) -> Result<Option<String>, String> {
     use crate::ui::PermissionChoice;
-    let input = json!({"file_path": path.display().to_string(), "content": format!("(the sound of {name}, as it is heard)")});
+    let input = json!({"file_path": path.display().to_string(), "content": format!("({what})")});
     match ctx.permissions.check("Write", &input) {
         Decision::Allow => Ok(None),
         Decision::Deny(why) => Err(crate::ui::rule_denial_message(&why)),
@@ -862,7 +862,7 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
                     }
                     Ok(Some(note))
                 }
-                PermissionChoice::Freed => Box::pin(may_keep(ctx, path, name)).await,
+                PermissionChoice::Freed => Box::pin(may_keep(ctx, path, what)).await,
                 PermissionChoice::DenyWithFeedback(why) => Err(crate::ui::denial_message("Write", Some(&why))),
                 PermissionChoice::Interrupt => Err(crate::ui::interrupted_denial_message("Write")),
                 PermissionChoice::Deny | PermissionChoice::Away => Err(crate::ui::denial_message("Write", None)),
@@ -918,7 +918,7 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
         if let Some(path) = input.get("keep").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()) {
             let path = crate::config::resolve_user_path(path, &ctx.cwd);
             let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")) { path } else { path.with_extension("wav") };
-            note = may_keep(ctx, &path, &it.name).await?;
+            note = may_keep(ctx, &path, &format!("the sound of {}, as it is heard", it.name)).await?;
             kept = Some(path);
         }
         let options = Options { words: wants_words, keep: kept.clone(), scratch: scratch(ctx) };

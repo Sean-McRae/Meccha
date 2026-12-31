@@ -168,6 +168,21 @@ pub struct Reply {
     pub beside: Vec<Picture>,
     /// It holds words from the screen: somebody else's.
     pub quotes: bool,
+    /// Every picture its text gives a number, whole.
+    pub kept: Vec<Kept>,
+}
+
+/// A picture as it was given out, every pixel of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept {
+    pub number: u32,
+    pub picture: Picture,
+    /// How large it was as the model saw it: places are said in these pixels.
+    pub seen: (u32, u32),
+    /// The program and the window, or nothing for a part of the desktop.
+    pub of: String,
+    /// What was read there then, and where it is in the seen picture.
+    pub words: Vec<(String, Rect)>,
 }
 
 /// The pixel of a picture that a step names: {"to":[10,20]},
@@ -231,6 +246,29 @@ pub fn has_read(session: &str, at: &str) {
     READ.lock().unwrap_or_else(|p| p.into_inner()).insert(session.into(), at.into());
 }
 
+/// The pictures of all agents of a chat are counted as one row: a number that
+/// a helper names in its report means the same picture for whoever reads it.
+/// Which chat a session belongs to, and the last number of each chat.
+static ROWS: std::sync::Mutex<(BTreeMap<String, String>, BTreeMap<String, u32>)> = std::sync::Mutex::new((BTreeMap::new(), BTreeMap::new()));
+
+/// This session belongs to this chat, whose pictures have numbers up to
+/// `last` from before: a chat is taken up again, and they are still there.
+pub fn counted(session: &str, chat: &str, last: u32) {
+    let mut rows = ROWS.lock().unwrap_or_else(|p| p.into_inner());
+    rows.0.insert(session.into(), chat.into());
+    let row = rows.1.entry(chat.into()).or_default();
+    *row = last.max(*row);
+}
+
+/// The number of a new picture of this session, whose last one had `had`.
+fn next_number(session: &str, had: u32) -> u32 {
+    let mut rows = ROWS.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(chat) = rows.0.get(session).cloned() else { return had + 1 };
+    let row = rows.1.entry(chat).or_default();
+    *row = had.max(*row) + 1;
+    *row
+}
+
 /// What a session knows of the desktop.
 #[derive(Default)]
 struct Session {
@@ -255,6 +293,8 @@ struct Session {
     /// one of them need be told.
     shots: VecDeque<Shot>,
     count: u32,
+    /// Those of this answer, whole.
+    kept: Vec<Kept>,
     /// The windows there were when the model was last told how things stand.
     met: HashSet<u64>,
     /// What it was told of all that happens on the desktop.
@@ -3429,14 +3469,30 @@ impl Hands {
         Ok(w.rect.join(&popups).meet(&whole))
     }
 
+    /// On this part of the desktop a window lies that is only the person's.
+    fn private(&mut self, area: &Rect) -> bool {
+        self.desk.windows().map_or(true, |all| all.iter().any(|w| !w.minimised && !w.rect.meet(area).empty() && guard::persons(w).is_some()))
+    }
+
     /// Give a picture out: from now on places are said in its pixels. Its
     /// number is the session's `count`.
     fn give(&mut self, session: &str, picture: Picture, area: Rect, window: Option<&Window>) -> Picture {
         let whole = (picture.w.max(picture.h) > SIDE).then(|| picture.clone());
         let small = picture.within(SIDE);
-        let s = self.session(session);
         let frame = Frame { area, w: small.w, h: small.h, window: window.map(|w| (w.id, w.rect)) };
-        s.count += 1;
+        let private = window.is_none() && self.private(&area);
+        let of = window.map_or(String::new(), |w| if w.title.is_empty() { w.program.clone() } else { format!("{} \"{}\"", w.program, cap(&w.title, 80)) });
+        let s = self.session(session);
+        s.count = next_number(session, s.count);
+        if !private {
+            let there = s.view.iter().filter(|v| window.is_some_and(|w| w.id == v.window)).flat_map(|v| &v.lines);
+            let words = there.filter(|l| !l.name.trim().is_empty() && !l.away && !l.rect.meet(&area).empty()).map(|l| {
+                let (a, b) = (frame.back(l.rect.x, l.rect.y), frame.back(l.rect.x + l.rect.w, l.rect.y + l.rect.h));
+                (l.name.clone(), Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1))
+            });
+            let words = words.collect();
+            s.kept.push(Kept { number: s.count, picture: whole.clone().unwrap_or_else(|| small.clone()), seen: (small.w, small.h), of, words });
+        }
         s.shots.push_back(Shot { number: s.count, picture: small.clone(), whole, frame: frame.clone(), at: Instant::now() });
         // Whoever looks often still means one of half a minute ago.
         let bytes = |o: &Shot| o.picture.rgb.len() + o.whole.as_ref().map_or(0, |p| p.rgb.len());
@@ -3633,10 +3689,16 @@ impl Hands {
             return Ok((text + facts.trim_start(), part));
         }
         let pic = self.give(&session, pic, area, window.as_ref());
-        if let (Some(clean), Some(shot)) = (clean, self.session(&session).shots.back_mut()) {
-            let clean = legible(clean);
-            shot.whole = (clean.w.max(clean.h) > SIDE).then(|| clean.clone());
-            shot.picture = clean.within(SIDE);
+        if let Some(clean) = clean.map(legible) {
+            let s = self.session(&session);
+            if let Some(shot) = s.shots.back_mut() {
+                shot.whole = (clean.w.max(clean.h) > SIDE).then(|| clean.clone());
+                shot.picture = clean.clone().within(SIDE);
+            }
+            let number = s.count;
+            if let Some(kept) = s.kept.last_mut().filter(|k| k.number == number) {
+                kept.picture = clean;
+            }
         }
         let n = self.session(&session).count;
         let shown = if (pic.w as i32, pic.h as i32) == size { String::new() } else { format!(", shown at {}x{}", pic.w, pic.h) };
@@ -3957,6 +4019,7 @@ impl Hands {
             reply.text.insert_str(at, &since);
         }
         reply.beside = run.beside;
+        reply.kept = std::mem::take(&mut self.session(&ask.session).kept);
         // What its own acts still change in there is no news of others.
         let acted = self.did.is_some_and(|d| d >= self.began);
         let s = self.session(&ask.session);
@@ -4837,6 +4900,57 @@ mod tests {
         assert!(!r.error && r.text.contains("button \"Save\" 5 times") && downs(&d) == had + 5, "{}", r.text);
         let r = call(&mut h, json!({"action": "batch", "steps": vec!["click 60,110"; 4]}));
         assert!(!r.error && r.text.contains("1 to 4. Clicked [3]") && !r.text.contains("2. Clicked"), "{}", r.text);
+    }
+
+    // The words and the pixels of a kept picture say the same, whether it was
+    // made smaller for the model or a part of it was shown larger.
+    #[test]
+    fn what_was_given_out_is_kept_whole_with_its_words() {
+        let (mut h, d) = desk();
+        let red = [200, 0, 0];
+        {
+            let mut s = d.0.borrow_mut();
+            s.screens = vec![Rect::new(0, 0, 3_000, 1_500)];
+            s.windows.truncate(1);
+            s.windows[0].rect = Rect::new(0, 0, 3_000, 1_500);
+            s.paint = vec![(Rect::new(10, 100, 100, 20), red)];
+        }
+        call(&mut h, json!({"action": "state"}));
+        for (ask, full) in [(json!({"action": "screenshot", "window": "Letter"}), Some(3_000)), (json!({"action": "screenshot", "window": "Letter", "region": [0, 0, 200, 100]}), None)] {
+            let r = call(&mut h, ask);
+            let k = r.kept.last().unwrap_or_else(|| panic!("{}", r.text));
+            assert!(r.text.contains(&format!("Picture {}", k.number)), "{}", r.text);
+            assert_eq!(k.of, "Writer \"Letter\"");
+            assert!(full.is_none_or(|w| k.picture.w == w && k.seen.0 < w), "{} seen at {:?}", k.picture.w, k.seen);
+            let at = k.words.iter().find(|(w, _)| w == "Save").unwrap().1;
+            let (kx, ky) = (k.picture.w as f64 / k.seen.0 as f64, k.picture.h as f64 / k.seen.1 as f64);
+            let (x, y) = at.center();
+            let color = |x: i32, y: i32| {
+                let i = ((y as f64 * ky) as usize * k.picture.w as usize + (x as f64 * kx) as usize) * 3;
+                [k.picture.rgb[i], k.picture.rgb[i + 1], k.picture.rgb[i + 2]]
+            };
+            assert_eq!(color(x, y), red, "{at:?}");
+            assert_ne!(color(x, at.y + at.h + at.h / 2), red);
+            assert_ne!(color(at.x + at.w + at.h, y), red);
+        }
+    }
+
+    #[test]
+    fn a_desktop_with_a_window_that_is_only_the_persons_is_not_kept() {
+        let (mut h, d) = desk();
+        let r = call(&mut h, json!({"action": "screenshot"}));
+        assert!(r.kept.is_empty(), "{:?}", r.kept.iter().map(|k| k.number).collect::<Vec<_>>());
+        d.0.borrow_mut().windows.retain(|w| w.program != "1Password");
+        // A chat that is taken up again goes on counting.
+        counted("taken up", "a chat", 40);
+        // A helper of the same chat goes on in the same row.
+        counted("its helper", "a chat", 0);
+        for (session, number) in [("taken up", 41), ("its helper", 42), ("taken up", 43)] {
+            let ask = Ask { session: session.into(), input: json!({"action": "screenshot"}), sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), hold: Arc::default(), more: None };
+            let r = h.run(&ask, &mut Only(&["Writer"]));
+            assert_eq!(r.kept.iter().map(|k| k.number).collect::<Vec<_>>(), [number], "{}", r.text);
+            assert!(r.text.contains(&format!("Picture {number}")), "{}", r.text);
+        }
     }
 
     #[test]
