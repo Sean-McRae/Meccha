@@ -25,14 +25,25 @@ pub enum Said {
 
 impl Said {
     /// A message as `sessions show --json` writes it, with its time; a
-    /// summary as `{"type":"summary","text":"…"}`.
+    /// summary as `{"type":"summary","text":"…"}`. `said` is always there
+    /// where the person could have spoken, empty when Meccha did; `steer`
+    /// when they spoke while a turn ran.
     pub fn to_json(&self) -> Value {
         let (mut value, at) = match self {
             Said::Message { message, at } => (serde_json::to_value(message).unwrap_or(Value::Null), at),
             Said::Summary { text, at } => (json!({"type": "summary", "text": text}), at),
         };
-        if let (Value::Object(fields), Some(at)) = (&mut value, at) {
+        let Value::Object(fields) = &mut value else { return value };
+        if let Some(at) = at {
             fields.insert("at".into(), json!(at));
+        }
+        if let Said::Message { message, .. } = self {
+            if message.role == "user" && message.content.iter().any(|block| matches!(block, Block::Text { .. })) {
+                fields.insert("said".into(), json!(message.person_said().unwrap_or_default()));
+                if message.is_steer() {
+                    fields.insert("steer".into(), json!(true));
+                }
+            }
         }
         value
     }
@@ -277,6 +288,7 @@ mod tests {
         assert_eq!(super::super::read_message_log(&log).unwrap().len(), 4);
         let json: Vec<Value> = whole(&log).unwrap().iter().map(Said::to_json).collect();
         assert_eq!((json[0]["role"].as_str(), json[0]["at"].is_string()), (Some("user"), true));
+        assert_eq!((json[0]["said"].as_str(), json[2].get("said")), (Some("build it"), None));
         assert_eq!((json[6]["type"].as_str(), json[6]["text"].as_str()), (Some("summary"), Some("Built it.")));
     }
 
@@ -319,6 +331,15 @@ mod tests {
         use std::io::Write as _;
         std::fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"{\"type\":\"snapshot\",\"messages\":[{\"ro").unwrap();
         assert_eq!(read(&log).len(), 5);
+    }
+
+    #[test]
+    fn it_says_who_spoke() {
+        let json = |message: Message| Said::Message { message, at: None }.to_json();
+        assert_eq!(json(Message::from_meccha("Go on with the mission."))["said"], "");
+        let steer = json(Message::from_person("<steer>\nblue, please\n</steer>", "blue, please"));
+        assert_eq!((steer["said"].as_str(), steer["steer"].as_bool()), (Some("blue, please"), Some(true)));
+        assert!(json(Message::user_text("red"))["steer"].is_null());
     }
 
     #[test]
