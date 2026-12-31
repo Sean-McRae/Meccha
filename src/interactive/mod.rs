@@ -33,7 +33,7 @@ pub(crate) fn write_out(text: &str) {
 mod commands;
 mod config_page;
 mod look_ui;
-mod memory_entries;
+pub(crate) mod memory_entries;
 mod memory_page;
 mod status;
 mod provider_setup;

@@ -31,6 +31,8 @@ fn commands() -> Value {
         "link": "/memory link {id} {to}",
         "unlink": "/memory unlink {id} {to}",
         "join": "/memory join {id} {to} {words}",
+        "apart": "/memory apart {id}",
+        "tidy": "/memory tidy",
         "keep": "/memory keep {id}",
         "add": "/memory add {words}",
         "undo": "/memory undo",
@@ -47,6 +49,9 @@ fn brain_commands(id: &str) -> Value {
         "restore": of("restore {id}"),
         "link": of("link {id} {to} {words}"),
         "unlink": of("unlink {id} {to} {words}"),
+        "same": of("same {id} {to}"),
+        "apart": of("apart {id}"),
+        "tidy": "/memory tidy",
         "add": of("add {words}"),
         "rename": of("rename {words}"),
         "close": of("close"),
@@ -89,7 +94,11 @@ fn node(entry: &Entry) -> Value {
         put(&mut out, "learned", json!({"session": learned.session, "at": learned.at, "event": learned.event}));
     }
     put(&mut out, "before", entry.before.iter().map(|(text, at)| json!({"text": entries::short(text, 200), "at": at})).collect::<Vec<_>>());
+    put(&mut out, "drawn", entry.drawn.iter().map(|row| json!({"text": entries::short(&row.text, 320), "at": row.created, "how": row.how, "seen_in": row.sources})).collect::<Vec<_>>());
     let mut can = Vec::new();
+    if !entry.drawn.is_empty() {
+        can.push("apart");
+    }
     if entry.changes() && !entry.carried {
         can.push("change");
     }
@@ -280,6 +289,8 @@ pub fn of_brain(brain: &Brain, open: bool) -> Value {
         put(&mut out, "more", entry.text.chars().count() > 320);
         put(&mut out, "state", entry.state.clone());
         put(&mut out, "gone", entry.gone);
+        put(&mut out, "into", entry.into.clone());
+        put(&mut out, "drawn", brain.holds[i].iter().map(|j| &brain.entries[*j]).map(|e| json!({"id": e.id, "text": entries::short(&e.text, 320), "at": e.created, "by": e.by, "seen_in": e.evidence.iter().map(|e| e.label()).collect::<Vec<_>>()})).collect::<Vec<_>>());
         put(&mut out, "why", entry.why.clone());
         put(&mut out, "reach", "brain");
         put(&mut out, "trust", if entry.trust == super::Trust::Untrusted { "outside" } else if entry.by == "you" { "person" } else { "own" });
@@ -291,11 +302,12 @@ pub fn of_brain(brain: &Brain, open: bool) -> Value {
         put(&mut out, "task", entry.task.clone());
         put(&mut out, "doubtful", if entry.gone { String::new() } else { brain.doubt[i].clone().unwrap_or_default() });
         put(&mut out, "seen_in", entry.evidence.iter().map(|e| e.label()).chain(entry.cites.iter().cloned()).collect::<Vec<_>>());
-        put(&mut out, "can", if entry.gone { vec!["restore"] } else { vec!["change", "state", "forget", "link"] });
+        put(&mut out, "can", if entry.gone { vec!["restore"] } else if brain.holds[i].is_empty() { vec!["change", "state", "forget", "link"] } else { vec!["change", "state", "forget", "link", "apart"] });
         nodes.push(Value::Object(out));
     }
-    let live = |id: &str| brain.at(id).is_some_and(|i| !brain.entries[i].gone);
-    let mut links: Vec<Value> = brain.links.iter().filter(|l| !l.gone && live(&l.from) && live(&l.to)).map(|l| json!({"from": l.from, "to": l.to, "kind": l.how, "why": l.why, "by": l.by})).collect();
+    let live = |i: usize| !brain.entries[i].gone;
+    // From where each stands now; `out` has every link once.
+    let mut links: Vec<Value> = brain.out.iter().flatten().map(|l| &brain.links[*l]).filter_map(|l| Some((l, brain.ends(l)?))).filter(|(_, (from, to))| live(*from) && live(*to)).map(|(l, (from, to))| json!({"from": brain.entries[from].id, "to": brain.entries[to].id, "kind": l.how, "why": l.why, "by": l.by})).collect();
     let places: Vec<(String, &str)> = brain.live().flat_map(|i| brain::facts::sources(&brain.entries[i]).into_iter().map(move |s| (s, brain.entries[i].id.as_str()))).collect();
     knots(&mut nodes, &mut links, "source", "was seen there", places.into_iter());
     let about = &brain.about;
