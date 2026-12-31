@@ -768,6 +768,8 @@ async fn once(ctx: &ToolContext, backend: &Backend, input: Value, asked: &Placed
     let hold = Arc::new(AtomicBool::new(false));
     let shared = shared(&ctx.runtime.app_config, &ctx.permissions);
     *SHARED.lock().unwrap_or_else(|p| p.into_inner()) = shared;
+    super::order_news::follow();
+    let plays = hands::action(&input) == "play";
     let ask = Ask { session: ctx.session_id.clone(), input, sees: ctx.runtime.provider.images_allowed(), pointer: own_cursor(&ctx.runtime.app_config), shared, stop: stop.0.clone(), hold: hold.clone(), more: ctx.steps.as_ref().and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).take()) };
     let watch = Box::new(Guard { ctx: ctx.clone(), asked: asked.clone() });
     let backend = backend.clone();
@@ -780,7 +782,11 @@ async fn once(ctx: &ToolContext, backend: &Backend, input: Value, asked: &Placed
             answer.await
         }
     };
-    answer.unwrap_or_else(|e| Err(e.to_string()))
+    let answer = answer.unwrap_or_else(|e| Err(e.to_string()));
+    if answer.is_ok() {
+        super::order_news::was_read(&ctx.session_id, false, !plays);
+    }
+    answer
 }
 
 /// Notes each step in `log.txt` instead of doing it, `stop` ends the list.

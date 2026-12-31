@@ -68,7 +68,10 @@ it by its name, or reads it beside its own.
   counted, and `MemorySearch` finds it. It is settled at a compaction and
   stays until the next; what changes in between is shown.
 - **Helpers** read the same brain, except those that are to judge blind. What
-  they put down waits in the inbox, with the task it was found in.
+  they put down is in it at once, with the task it was found in, and marked as a
+  helper's that nobody has checked. A helper's bare word settles nothing that
+  others wrote, and when an entry falls, whoever built on it hears of it, in
+  view or not. Each starts with the part that bears on its order.
 
 The action costs about 510 tokens in the tool list. `MECCHA_BRAIN=flat` takes
 the links out, for tests that measure what they are worth.
@@ -200,6 +203,27 @@ it passed after ep:a1b2c3d4-9: $ cargo build --release]`, or the dead end
 that cites it. Near matches use shingle similarity at
 `memory.recallSimilarity` (0.8). It states what the log shows and never
 advises.
+
+What the person says once (`heard.rs`): with a person at the prompt each
+message goes to `unheard.jsonl` in Meccha's own store of the folder, without
+what they quote, and with secrets replaced. In the quiet (40 s without a word,
+given up when somebody speaks) the small model names the sentences that go on
+holding. A sentence is kept only when it stands in a message word for word, as
+a claim with `from_user`; a key that is taken is not overwritten unless the
+model says which kept sentence it replaces. Until then the first message of a
+new chat carries the waiting messages as they are, 1,600 characters at most.
+
+Twice is once (`same.rs`, `tidy.rs`): pairs that share rare words are looked at
+(cosine over word weights, 0.27). Word for word the same is certain. The rest a
+model judges, 25 pairs in one question: same, against or different. What it
+says is held against rules it cannot overrule (`same::apart`): other numbers,
+names, a "not", opposites, or one word changed in the same place keep two
+apart. Merging adds a row and rewrites nothing: in a brain `into`, in the
+long-term store a line in `drawn.jsonl`; links and doubt go through
+`Brain::place`. Five to twelve small results that are one row get one entry
+that rests on each and must hold all their numbers and names. Compared pairs
+are remembered, so nothing new means no model call. `scripts/remember.mjs`
+measures both on the real program.
 
 Consolidation: at compaction (root only, `memory.consolidateAtCompaction`,
 default on) and `/memory consolidate`, which afterwards has the agent decide

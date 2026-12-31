@@ -31,6 +31,9 @@ All notable changes to Meccha, newest first.
 - **You see Meccha on the web.** The activity panel shows each search as it is asked, the results as they come in, and the page it reads, with what it takes from it marked. Several go side by side when you make it large.
 
 ### Memory
+- **What you say once is there in the next chat.** A wish, a correction, a name or a fact about you, said in passing, is kept in your own words even when the agent did not think of it, and helpers have it too. A new chat that begins right after has your last messages. When you change your mind, the newest word counts.
+- **What is remembered twice becomes one.** While you are quiet, Meccha draws together what says the same in other words, and keeps each wording with its date and source. Other numbers, other names or a "not" never become one, contradictions are marked, and `/memory undo` takes it back. `/memory tidy` does it now.
+- **Helpers work in the same brain.** They start from what bears on their order, write down what they find at once, and what nobody has checked yet is shown as such. When a finding falls, everyone who built on it hears of it.
 - **Long work gets a brain.** Meccha keeps ideas, experiments, results, dead ends and decisions of one piece of work as a web: what rests on what, what supports it, what speaks against it. It looks at that web before it chooses the next step. When something is refuted, everything that rests on it turns doubtful at once, through all steps, and Meccha is told which. A mission gets a brain without being asked, and you open it by its name in any later chat and any folder.
 - **Nobody has to ask for the brain.** Work that has grown long begins one by itself, a part that is over is put down, attempts that failed a check are kept in it, and a new chat that goes on from earlier work opens its brain first. Small tasks see nothing of it.
 - **What you say about yourself holds in every folder.** "I always want metric units", said in passing, is kept for all your work and no longer only for the folder you said it in.
@@ -57,6 +60,8 @@ All notable changes to Meccha, newest first.
 ### Browser
 - **A page that moves by itself says so at the first look.** The answer names what moves, how fast and where, and gives one call that begins to do something about it: for a game an order with its key, for a live chart a few pictures over time. Before, the agent was told only that there is a canvas, and went on to read the page's code.
 - **Orders work in the browser too.** `play` takes the same short order there as it does for programs: the hands follow it at every new picture while the agent thinks, a better one takes over without a gap, and the last moments are shown when a round is over. It presses no button and writes in no field, and it ends when the agent does something else there.
+- **The end of a round reaches the agent at once.** When all that moved stands still, it is told, with how long the round went on and pictures of its last moments, also while it thinks about something else. One word begins the next round with the same order, and an order may be told beforehand to do that by itself. Before, what an order told was heard only at the next look.
+- **Hands keep time on a slow computer.** An order can act "when it is due" by the pace at which pictures really come, where a fixed number of tenths of a second was too late with seven pictures a second.
 
 ### Agent
 - **It tries first and studies later.** What can be tried without harm is tried at once, and each result shapes the next try.

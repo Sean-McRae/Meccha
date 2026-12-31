@@ -28,6 +28,7 @@
 
 pub mod asked;
 pub mod codemap;
+pub mod codes;
 pub mod consolidate;
 pub mod credit;
 pub mod edit;
@@ -44,6 +45,7 @@ pub mod own;
 pub mod pointers;
 pub mod recall;
 pub mod registers;
+pub mod heard;
 pub mod same;
 pub mod search;
 pub mod skills;
@@ -470,6 +472,13 @@ pub fn store_base(root: &Path, scope: Scope) -> PathBuf {
         Scope::Global => root.to_path_buf(),
         _ => own::about(root).unwrap_or_else(|| root.to_path_buf()),
     }
+}
+
+/// A measured figure: into the log also when the test passes.
+#[cfg(test)]
+pub(crate) fn figure(text: String) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "FIGURE {text}");
 }
 
 /// Per-session memory bookkeeping, kept in `AppState`.

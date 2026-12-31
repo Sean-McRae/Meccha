@@ -105,6 +105,31 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   check('one of them is kept for good', await holds('v.model?.nodes.length === 1') && /Kept for good/.test(await said()), await said());
   await close();
 
+  // ── What came by itself since yesterday, by keys ──
+  await answer('/memory play 8');
+  await open();
+  check('what is new since yesterday is counted', await holds('el.querySelector(".mem-new")?.textContent.includes("3 new")'), await shown('el.querySelector(".mem-filters").textContent'));
+  await js(`document.querySelector('.mem-new').focus(); 1`);
+  await key('Enter');
+  check('and stands there in one glance, the merged one with both wordings', await holds('el.querySelectorAll(".mem-fresh").length === 3 && /Also said: Use metres/.test(el.querySelector(".mem-card").textContent)'));
+  await shot('memory-9-new');
+  await tabTo('Forget: Berta');
+  await key('Enter');
+  check('one is forgotten there, and the glance stays', await holds('el.querySelectorAll(".mem-fresh").length === 2'), await said());
+  await js(`[...document.querySelectorAll('.toast button')].filter((b) => b.textContent.startsWith('Undo')).pop()?.click(); 1`);
+  check('with a way back', await holds('el.querySelectorAll(".mem-fresh").length === 3'), await said());
+  await tabTo('Change: Anything');
+  await key('Enter');
+  await wait(300);
+  await type(' and polite');
+  await key('Enter', process.platform === 'darwin' ? ['meta'] : ['control']);
+  check('one is changed there', await holds('/ and polite/.test(el.querySelector(".mem-card").textContent)'), await said());
+  await press('Take apart');
+  check('the merged one is taken apart there', await holds('el.querySelectorAll(".mem-fresh").length === 2'), await said());
+  await key('Escape');
+  check('Escape closes the glance, not the memory', await holds('el.querySelector(".mem-card").hidden && !!v.model'));
+  await close();
+
   // ── Hundreds ──
   // The view opens as it was left, and that was the list.
   await open();
@@ -118,6 +143,8 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
     const opened = Date.now() - began;
     const facts = await shown('({ first: Math.round(v.pic.stats.first), with: v.pic.drawnWith, nodes: v.model?.nodes.length, links: v.model.links.length })');
     if (count === 300) check('it is drawn by the graphics card', facts.with === 'webgl', facts);
+    // It turns slowly while its window has the focus, and nobody knows whether this one has it.
+    await js(`${view}.pic.turn(false); 1`);
     await holds('v.pic.resting', 30000);
     const settled = Date.now() - began;
     // Turned by hand for a second and a half: what a picture costs, and how many come.
@@ -192,6 +219,19 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   check('a brain stands around its goal', await holds('v.model?.scope === "brain" && v.model?.nodes[0].kind === "goal"'));
   await wait(1200);
   await shot('memory-8-brain');
+  // Two that say the same: made one by hand, and taken apart again.
+  const inBrain = (id) => `v.model?.nodes.find((n) => n.id === '${id}')`;
+  await js(`${view}.choose(${view}.model.byId.get('E7'), true); 1`);
+  check('what was merged says from how many, with each wording', await holds('/Merged from 3/.test(el.querySelector(".mem-card").textContent) && /leaves out 4j/.test(el.querySelector(".mem-card").textContent)'));
+  await press('Take apart');
+  check('and is taken apart', await holds(`${inBrain('E7')} && !${inBrain('E7')}.drawn`), await said());
+  await press('Merge with…');
+  await press('List');
+  await js(`[...document.querySelectorAll('.mem-row-go')].find((b) => b.textContent.includes('Every multiple of 4')).click(); 1`);
+  check('two are made one by hand, and the other steps into it', await holds(`${inBrain('E7')}?.drawn?.length === 1 && !${inBrain('E6')}`), await said());
+  await js(`[...document.querySelectorAll('.toast button')].filter((b) => b.textContent.startsWith('Undo')).pop()?.click(); 1`);
+  check('and that is taken back', await holds(`!!${inBrain('E6')}`), await said());
+  await press('Picture');
   await js(`${view}.choose(${view}.model.byId.get('E1')); 1`);
   await press('How it stands');
   await wait(200);
