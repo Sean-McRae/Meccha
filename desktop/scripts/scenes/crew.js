@@ -169,7 +169,11 @@ module.exports = [
     await s.key('Down', ['alt']);
     await s.waitFor('document.querySelector(".look-title").textContent === "Count the rows that are a day early"', 4000);
     await s.wait(400);
+    await must(s, 'document.querySelector(".look-by .truncate").clientWidth > 100', 'It says who started this one');
     await s.shot();
+    await s.js('document.querySelector(".look-by").focus()');
+    await s.key('Space');
+    await s.waitFor('document.querySelector(".look-title").textContent === "Check the imports from February"', 2000);
     await s.key('Escape');
     await s.wait(300);
     await must(s, 'document.querySelector("#look").classList.contains("hidden") && document.querySelector("#transcript .bubble-text").textContent.startsWith("The import puts")', 'Esc goes back to the chat');

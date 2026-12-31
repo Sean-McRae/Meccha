@@ -124,10 +124,9 @@
 
 .look-by {
   display: flex;
-  flex: 0 2 auto;
+  flex: none;
   gap: 4px;
-  min-width: 0;
-  max-width: 220px;
+  max-width: min(260px, 62%);
   padding: 0;
   border: none;
   background: none;
@@ -303,6 +302,11 @@
 }
 
 @container (max-width: 760px) {
+  /* The step itself stands in the session below. */
+  .look-state:has(> .look-by:not(.hidden)) .does-target {
+    display: none;
+  }
+
   .look-bar .btn[aria-pressed] > span {
     display: none;
   }
