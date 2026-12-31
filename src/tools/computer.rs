@@ -121,7 +121,7 @@ fn schema() -> Value {
         }
         all.insert((*name).into(), one);
     }
-    all.insert("region".into(), list("number", "screenshot: [x, y, w, h] of the picture, shown in full detail. play, watch: only there."));
+    all.insert("region".into(), list("number", "screenshot: [x, y, w, h] of the picture, or of the window you name, shown in full detail. play, watch: only there."));
     all.insert("args".into(), list("string", "open: what to start it with."));
     all.insert("steps".into(), json!({"type": "array", "items": {"type": ["object", "string"]}, "description": "batch, hold: actions as here or lines, one after another."}));
     json!({"type": "object", "properties": all, "required": ["action"]})

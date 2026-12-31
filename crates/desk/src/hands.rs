@@ -1902,10 +1902,23 @@ impl Hands {
 
     /// The part of the desktop a step means with `region`, in the pixels of
     /// the picture it speaks in; before the first one, in those of the window
-    /// or the desktop itself.
+    /// or the desktop itself. Who names a window and has seen another one or
+    /// the whole desktop last means that window, where all of it lies in it.
     fn part(&mut self, session: &str, step: &Value, window: Option<&Window>) -> Result<Option<Rect>> {
         let Some(Rect { x, y, w, h }) = get(step, &["region", "clip"]).and_then(crate::order::place) else { return Ok(None) };
-        let Some((_, frame)) = self.base(session, step)? else {
+        let base = self.base(session, step)?;
+        let named = window.filter(|_| get(step, &["window"]).is_some() && get(step, &["picture"]).is_none());
+        if let Some(it) = named.filter(|it| base.as_ref().is_some_and(|b| b.1.window.map(|w| w.0) != Some(it.id))) {
+            let now = it.rect;
+            // As it was seen last, else as large as it is.
+            let seen = self.session(session).frames.iter().rev().map(|f| &f.1).find(|f| f.window.is_some_and(|(id, was)| id == it.id && was == f.area && (was.w, was.h) == (now.w, now.h))).cloned();
+            let own = seen.unwrap_or(Frame { area: now, w: now.w.max(1) as u32, h: now.h.max(1) as u32, window: Some((it.id, now)) });
+            if own.holds(x as f64, y as f64) && own.holds((x + w) as f64, (y + h) as f64) {
+                let (a, b) = (own.point(x as f64, y as f64, Some(now)), own.point((x + w) as f64, (y + h) as f64, Some(now)));
+                return Ok(Some(Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1)));
+            }
+        }
+        let Some((_, frame)) = base else {
             let o = window.map(|w| w.rect).unwrap_or_default();
             return Ok(Some(Rect::new(o.x + x, o.y + y, w, h)));
         };
@@ -3621,7 +3634,7 @@ impl Hands {
             window = Some(w);
         } else if let Some(r) = region {
             area = r.meet(&whole);
-            what = "that part".into();
+            what = window.as_ref().map_or_else(|| "that part".into(), |w| format!("that part of {}", self.label(&session, w)));
         } else if let Some(w) = &window {
             if w.minimised {
                 return Err(format!("{} is minimised: bring it back with window{{\"window\":\"{}\",\"do\":\"restore\"}}", w.program, cap(&w.title, 60)));
@@ -6226,6 +6239,35 @@ mod tests {
         let k = r.asked().unwrap();
         assert_eq!((k.of.as_str(), k.picture.w, k.picture.h), ("Writer \"Letter\"", 800, 600));
         assert!(r.text.contains(&format!("Picture {} of w1", k.number)), "{}", r.text);
+    }
+
+    // The whole desktop was seen last, as after steps that end with a
+    // screenshot: a part of a window that is named is still that window's.
+    #[test]
+    fn a_part_of_a_named_window_is_counted_from_its_corner() {
+        let (mut h, d) = desk();
+        {
+            let mut s = d.0.borrow_mut();
+            s.screens = vec![Rect::new(0, 0, 1_500, 900)];
+            s.windows.truncate(1);
+            s.windows[0].rect = Rect::new(100, 50, 800, 600);
+        }
+        let mut part = |ask: Value| {
+            let r = call(&mut h, ask);
+            assert!(!r.error, "{}", r.text);
+            (h.session("a").frames.back().unwrap().1.area, r.text)
+        };
+        part(json!({"action": "screenshot"}));
+        let (at, said) = part(json!({"action": "screenshot", "window": "Letter", "region": [10, 20, 200, 100]}));
+        assert_eq!(at, Rect::new(110, 70, 200, 100));
+        assert!(said.contains("that part of w1"), "{said}");
+        // A picture that is named counts, and so does one of the window itself.
+        assert_eq!(part(json!({"action": "screenshot", "window": "Letter", "region": [150, 100, 200, 100], "picture": 1})).0, Rect::new(150, 100, 200, 100));
+        part(json!({"action": "screenshot", "window": "Letter"}));
+        assert_eq!(part(json!({"action": "screenshot", "window": "Letter", "region": [10, 20, 200, 100]})).0, Rect::new(110, 70, 200, 100));
+        // What does not fit into the window was read off the desktop.
+        part(json!({"action": "screenshot"}));
+        assert_eq!(part(json!({"action": "screenshot", "window": "Letter", "region": [600, 550, 250, 90]})).0, Rect::new(600, 550, 250, 90));
     }
 
     #[test]
