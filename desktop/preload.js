@@ -67,8 +67,9 @@ contextBridge.exposeInMainWorld('meccha', {
   openConfig: call('config:open'),
 
   // Sessions and trust
-  sessionsList: (cwd) => ipcRenderer.invoke('sessions:list', { cwd }),
+  sessionsList: call('sessions:list'),
   sessionsShow: (id, cwd) => ipcRenderer.invoke('sessions:show', { id, cwd }),
+  onSessionsChanged: on('sessions:changed'),
   folderTrusted: call('security:trusted'),
   folderRevoke: (dir) => ipcRenderer.invoke('security:revoke', { dir }),
   auditLog: call('security:audit'),

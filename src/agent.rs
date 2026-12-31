@@ -1781,7 +1781,7 @@ impl Agent {
         }
         let streamed = std::mem::take(&mut *self.streamed_reply.lock().unwrap());
         if !streamed.trim().is_empty() && self.messages.last().is_some_and(|m| m.role == "user") {
-            let message = Message::assistant_text(format!("{}\n\n[The user stopped this reply here.]", streamed.trim_end()));
+            let message = Message::assistant_text(format!("{}\n\n{}", streamed.trim_end(), crate::sessions::REPLY_STOPPED));
             self.messages.push(message.clone());
             self.persist_message(&message);
         }
