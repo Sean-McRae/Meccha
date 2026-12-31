@@ -33,7 +33,11 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
 
   await call('openWorkspace', project());
   await call('createChat');
-  await call('runAction', 'talk.start');
+  await js(`window.__meccha.runAction('talk.start'); 1`);
+  const press = (label) => `[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.trim() === '${label}')`;
+  check('it asks once whether a voice is to be downloaded', await until(`!!(${press('Not now')})`), (await page()).slice(-400));
+  await shot('voice-0-asks');
+  await js(`(${press('Not now')} || { click() {} }).click(); 1`);
   check('the button opens it', await holds('talk.on && talk.state === "listening"', 60000), await talk('talk'));
   await shot('voice-1-listens');
   await wait(4000);

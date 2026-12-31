@@ -145,8 +145,8 @@ measurement matched (generator, judge), distinguishing commands that split
 candidates (distinguisher), predictions that survived and refutations that
 held (advocate, falsifier). Each (model, role) is a Beta posterior. Where
 several models are configured (`missions.collectiveModels`), independent
-runs draw theirs by Thompson sampling, never the same one twice in a row;
-vote weights are `(s+2)/(n+4)`. With one model nothing changes.
+runs draw theirs by Thompson sampling, never the same one twice in a row.
+With one model nothing changes.
 
 ## Selection by execution
 
@@ -249,10 +249,10 @@ in the one checkout.
   one whose predictions all failed with a refutation that held goes to the
   dead-end register and `refuted.jsonl` (`org.falsify`, default on).
 - `Board aggregate question=…`: for questions no command can settle, three
-  blind drafts, one aggregation step where each fresh agent sees two of
-  them and writes one improved answer, then one agent picks the answer most
-  consistent with the rest; all with one model (mixing in weaker ones
-  hurts). Saved beside the handoffs.
+  drafts written without sight of each other. The steward gets all of them,
+  the models behind them when those differ, and what they differ in with what
+  could be run or read to show which is so. None is picked: the draft most
+  like the others is no better known for it. Saved beside the handoffs.
 
 ## Consult
 

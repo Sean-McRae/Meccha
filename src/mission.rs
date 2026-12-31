@@ -124,10 +124,6 @@ pub struct MissionSettings {
     /// cannot tell prepared options apart (default 2; 0 turns it off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distinguishers: Option<usize>,
-    /// Recombine the advisers' answers (recursive self-aggregation) when
-    /// evidence, the audit and the weighted vote leave a tie (default on).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aggregate_ties: Option<bool>,
 }
 
 impl MissionSettings {
@@ -153,9 +149,6 @@ impl MissionSettings {
         if other.distinguishers.is_some() {
             self.distinguishers = other.distinguishers;
         }
-        if other.aggregate_ties.is_some() {
-            self.aggregate_ties = other.aggregate_ties;
-        }
     }
     pub fn away_after(&self) -> u64 {
         self.away_after_secs.unwrap_or(600)
@@ -176,9 +169,6 @@ impl MissionSettings {
     }
     pub fn distinguisher_count(&self) -> usize {
         self.distinguishers.unwrap_or(2).min(4)
-    }
-    pub fn aggregate_on(&self) -> bool {
-        self.aggregate_ties.unwrap_or(true)
     }
 }
 
@@ -370,9 +360,6 @@ pub struct Vote {
     /// Claims backing the choice, each checked by Meccha.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<VoteClaim>,
-    /// The track-record weight its vote carried (0: not weighed).
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
-    pub weight: f64,
 }
 
 /// What becomes of a question the agent leans to answer with `lean`, `left`
@@ -384,10 +371,6 @@ pub fn outlook(lean: &str, left: &str) -> String {
         (lean, "") => format!("deciding · likely {lean}"),
         (lean, left) => format!("likely {lean} in {left}"),
     }
-}
-
-fn is_zero_f64(x: &f64) -> bool {
-    *x == 0.0
 }
 
 /// One claim an adviser made, and what Meccha found when it checked it.
@@ -481,7 +464,7 @@ impl DecisionRecord {
             .map(|o| {
                 let why: Vec<String> = self.votes.iter().filter(|v| v.choice == *o).map(|v| clip(&v.why, 160)).collect();
                 let why = if !why.is_empty() {
-                    format!("{} of {} advisers were for it: {}", why.len(), self.votes.len(), why.join(" / "))
+                    format!("said for it: {}", why.join(" / "))
                 } else if self.votes.is_empty() && !self.pick.is_empty() {
                     format!("Meccha's checks favoured {}", self.pick)
                 } else if self.votes.is_empty() {

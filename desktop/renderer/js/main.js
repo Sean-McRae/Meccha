@@ -26,6 +26,7 @@ import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
 import { lookAtRoom } from './kept-pictures.js';
 import { installVoice, refreshMicrophones } from './voice.js';
+import { installOwn } from './aloud/own.js';
 import { installAloud } from './aloud.js';
 import { installTalk } from './talk-view.js';
 import { installNotify } from './notify.js';
@@ -70,6 +71,7 @@ async function init() {
   installEngine();
   installLook();
   installVoice();
+  installOwn();
   installUpdates();
   installTopbar();
   installSidebar();

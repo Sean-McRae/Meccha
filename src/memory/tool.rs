@@ -4,7 +4,8 @@
 
 use super::episodes::{self, Event};
 use super::registers::{self, list_of, Claim, ClaimOutcome, NewDecision, Proposal};
-use super::search::{self, Corpus};
+use super::search::{self, Corpus, Doc};
+use super::works::{self, who};
 use super::{project_root, Trust};
 use crate::provider::ToolDef;
 use crate::tools::{ToolContext, ToolOutcome};
@@ -93,33 +94,41 @@ pub fn memory_search(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         _ => None,
     };
     let mut corpus = Corpus::for_project(&ctx.cwd, &ctx.config_dir);
+    let window = search::window_from(&s(input, "since"), &s(input, "until"), &s(input, "as_of"));
+    // Who judges alone finds what the person said, and nothing that anybody
+    // concluded.
+    if ctx.judges_alone() {
+        let told = persons_claims(ctx);
+        let theirs = |doc: &Doc| doc.kind == "episode" && ["user ", "steer "].iter().any(|by| doc.text.starts_with(by)) || doc.kind == "claim" && told.contains(&format!("{} {}", doc.id, doc.ts));
+        let found = search::search_where(&corpus, &query, &search::Options { kinds: Some(&["episode", "claim"]), limit, window }, &theirs, &|_| None);
+        return ToolOutcome::ok(format!("You judge this for yourself: only what the person said is looked through, not what others came to.\n{found}"));
+    }
     if scope == "history" {
         corpus = corpus.with_history(&super::history::project_logs(&ctx.session_dir, &ctx.session_id));
     }
-    // Blind agents see none of the mission's findings.
-    if ctx.depth == 0 || !ctx.state.org.is_blind(&ctx.session_id) {
+    {
         let mission = ctx.state.mission.lock().unwrap();
         let facts = mission.as_ref().map(|m| m.facts.as_slice()).unwrap_or_default();
         corpus.mission = crate::in_view::documents(facts, &crate::in_view::Kept::load(&ctx.session_dir));
         corpus.mission.extend(crate::brain::tool::documents(ctx, facts));
     }
-    let window = search::window_from(&s(input, "since"), &s(input, "until"), &s(input, "as_of"));
-    ToolOutcome::ok(search::search_with(&corpus, &query, &search::Options { kinds, limit, window }))
+    // What this very work put down is said to be that, with what is behind
+    // it: heard again it is no second voice.
+    let work = works::of(ctx);
+    ToolOutcome::ok(search::search_where(&corpus, &query, &search::Options { kinds, limit, window }, &|_| true, &|doc| work.mark(doc)))
 }
 
-fn who(ctx: &ToolContext) -> String {
-    if ctx.depth == 0 {
-        "main".to_string()
-    } else {
-        format!("subagent {}", ctx.session_id)
-    }
+/// The claims that are the person's own word, by the id the search has for
+/// them and their time: what others recorded since has the same id.
+fn persons_claims(ctx: &ToolContext) -> std::collections::HashSet<String> {
+    let of = |root: &std::path::Path, prefix: &str| registers::told(root).into_iter().map(|(claim, _)| format!("{prefix}claim:{} {}", claim.key, claim.ts)).collect::<Vec<_>>();
+    let mut ids = of(&super::own::written(&ctx.cwd)[0], "");
+    ids.extend(of(&super::global_root(&ctx.config_dir), "global:"));
+    ids.into_iter().collect()
 }
 
 fn log(ctx: &ToolContext, kind: &str, text: String, evidence: &[String], trust: Trust) {
-    let mut event = Event::new(kind, text);
-    event.derived_from = evidence.to_vec();
-    event.trust = trust;
-    episodes::append(ctx, event);
+    works::put(ctx, kind, text, evidence, trust, Value::Null);
 }
 
 /// The words that a call would put down.
@@ -168,7 +177,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let trust = ctx.state.memory.trust();
     let by = who(ctx);
     let evidence = list_of(input, "evidence");
-    let blind = ctx.depth > 0 && ctx.state.org.is_blind(&ctx.session_id);
+    let blind = ctx.judges_alone();
     // While a brain is open, what is asked and what failed are entries of it,
     // a helper's too.
     if matches!(action.as_str(), "question" | "dead_end") && !blind && (ctx.depth == 0 || ctx.state.brain.path().is_some()) {
@@ -188,6 +197,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                     Err(err) => ToolOutcome::err(format!("Could not save the proposal: {err:#}")),
                 }
             }
+            "list" if blind => ToolOutcome::ok("You judge this for yourself: what others put down is not shown to you."),
             "list" => ToolOutcome::ok(list(&root)),
             _ => ToolOutcome::err(format!("Subagents cannot {action}; only the main agent decides about and resolves shared memory. Report it instead.")),
         };
@@ -206,12 +216,14 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 &by,
                 trust,
             )?;
-            log(ctx, "question", format!("{} [{}] {}", q.id, q.state, q.text), &evidence, trust);
+            // One that was there before is not this work's.
+            let what = if id.is_empty() { json!({"kind": "question", "id": q.id}) } else { Value::Null };
+            works::put(ctx, "question", format!("{} [{}] {}", q.id, q.state, q.text), &evidence, trust, what);
             Ok(format!("Question {} is {}: {}", q.id, q.state.replace('_', " "), q.text))
         }
         "dead_end" => {
             let d = registers::dead_end(&root, &s(input, "tried"), &s(input, "why"), &evidence, &by, trust)?;
-            log(ctx, "dead_end", format!("{}: tried {}; failed because {}", d.id, d.tried, d.why), &evidence, trust);
+            works::put(ctx, "dead_end", format!("{}: tried {}; failed because {}", d.id, d.tried, d.why), &evidence, trust, json!({"kind": "dead_end", "id": d.id}));
             Ok(format!("Recorded dead end {}: {}", d.id, d.tried))
         }
         "decide" => {
@@ -233,7 +245,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
                 },
             )?;
             let note = supersedes.map(|n| format!(" (supersedes {n:04})")).unwrap_or_default();
-            log(ctx, "decision", format!("decision {:04}{note}: {}", d.number, d.title), &evidence, trust);
+            works::put(ctx, "decision", format!("decision {:04}{note}: {}", d.number, d.title), &evidence, trust, json!({"kind": "decision", "number": d.number}));
             crate::brain::tool::decided(ctx, d.number, &d.title, supersedes, trust);
             Ok(format!("Recorded decision {:04}{note}: {} ({})", d.number, d.title, d.rel))
         }
@@ -261,7 +273,8 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             }
             let mut text = match &outcome {
                 ClaimOutcome::Recorded => format!("Recorded claim {key}: {value}"),
-                ClaimOutcome::Corroborated => format!("Claim {key}: {value} was already recorded; sources added"),
+                ClaimOutcome::Corroborated => format!("Claim {key}: {value} was already recorded; the new source is added"),
+                ClaimOutcome::Repeated => format!("{key} is already kept as {value}; nothing was added, for no new observation was named"),
                 ClaimOutcome::Superseded { previous } => format!("Claim {key} is now {value} (was {previous}; the old value stays in history)"),
                 ClaimOutcome::Conflict { id, existing } => format!(
                     "CONFLICT {id} on {key}: \"{}\" ({}) vs \"{value}\". It stays open until resolved with evidence (Memory action=resolve id={id}).",
@@ -271,7 +284,16 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
             if everywhere {
                 text.push_str(" · in every folder");
             }
-            log(ctx, if matches!(outcome, ClaimOutcome::Conflict { .. }) { "conflict" } else { "claim" }, text.clone(), &list_of(input, "sources"), trust);
+            // What the person said is theirs, whoever wrote it down.
+            let what = match &outcome {
+                ClaimOutcome::Recorded | ClaimOutcome::Superseded { .. } => registers::claims(into).get(&key).filter(|c| !c.from_user).map(|c| json!({"kind": "claim", "key": key, "ts": c.ts})),
+                ClaimOutcome::Conflict { id, .. } => Some(json!({"kind": "conflict", "id": id})),
+                ClaimOutcome::Corroborated | ClaimOutcome::Repeated => None,
+            };
+            if outcome != ClaimOutcome::Repeated {
+                let kind = if matches!(outcome, ClaimOutcome::Conflict { .. }) { "conflict" } else { "claim" };
+                works::put(ctx, kind, text.clone(), &list_of(input, "sources"), trust, what.unwrap_or_default());
+            }
             Ok(text)
         }
         "forget" => {

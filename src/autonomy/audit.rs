@@ -567,6 +567,7 @@ pub async fn audit_claim(ctx: &crate::tools::ToolContext, claim: &DisputedClaim)
         "description": "Audit a disputed claim",
         "prompt": claim_audit_prompt(claim, expectation.as_ref()),
         "subagent_type": "test-runner",
+        "judges": true,
     });
     if let Some(m) = &model {
         input["model"] = serde_json::json!(m);

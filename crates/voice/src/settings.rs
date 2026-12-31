@@ -10,6 +10,8 @@
 //!   "microphone": "alsa_input.usb-…",
 //!   "language": "de",
 //!   "fillers": false,
+//!   "speaks_as": "Everly",
+//!   "speed": 1.2,
 //!   "vocabulary": ["Meccha", "Kubernetes"],
 //!   "server": { "url": "http://localhost:8000/v1", "model": "whisper-1", "key_env": "MY_KEY", "live": true }
 //! }
@@ -33,9 +35,19 @@ pub struct Settings {
     pub fillers: Option<bool>,
     /// Names and terms the person always wants recognized.
     pub vocabulary: Vec<String>,
+    /// Who speaks: a name of [`super::talk::natural::VOICES`], or [`SYSTEM`]
+    /// for this computer's own voice.
+    pub speaks_as: Option<String>,
+    /// How fast, 1 as the voice does by itself.
+    pub speed: Option<f32>,
     /// Transcribe on this server instead of on this machine.
     pub server: Option<Server>,
 }
+
+/// This computer's own voice, as [`Settings::speaks_as`].
+pub const SYSTEM: &str = "system";
+/// Slower or faster than this nobody understands it.
+pub const SPEEDS: std::ops::RangeInclusive<f32> = 0.5..=3.0;
 
 /// A server with OpenAI's transcription interface.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

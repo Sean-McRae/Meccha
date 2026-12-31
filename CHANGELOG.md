@@ -4,6 +4,11 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Voice
+- **Meccha has a voice of its own, and it sounds like a person.** Her name is Everly. She speaks English in voice mode, when a reply is read to you, and in recordings. Before, the voice of your system spoke, which on Linux sounded like a machine.
+- **You are asked once before she is downloaded** (72 MB, from huggingface.co). Then she speaks on your computer, without the internet, and no text leaves it. Until then, and in every other language, your system's voice speaks as before.
+- **29 more voices to choose from**, each to be heard first, and how fast they speak: in the app under Settings, Voice, in the terminal with `/voice settings`. Your system's voice stays one of the choices.
+
 ### Watching along
 - **Meccha watches with you, as it happens**: your camera, a window, the screen, a film or a stream. "Open my webcam and greet me when I wave", "tell me when he scores", or "watch this with me and say what you think of it". It answers what you wait for within a few seconds, keeps quiet while nothing happens, and goes on with other work beside it. Say something else to look for and it does, without opening anything anew.
 - **The camera is new, and off until you switch it on**: in the app under Settings, Way of working, in the terminal with `/config`. In four runs of a drawn film with a model at home it noticed 15 of 16 moments. But it took a hand at the head for a wave once, and an empty room once. In the last run it read out its own instruction twice in place of a greeting, and made two remarks nobody had asked for, one of them no longer true. In the last two runs a greeting came 2.4 to 6 seconds after the wave. A hand that is held up or points can be taken for a wave as well: let nothing depend on it that must not happen by mistake.
@@ -19,6 +24,12 @@ All notable changes to Meccha, newest first.
 - **The pictures stay until you delete them.** If you want, they go 30 or 90 days after a chat was last used, or the oldest go when a chat has more than so many megabytes: both are off until you choose them in the settings. What a report uses never goes by itself, and only your account can read them.
 - **See what the pictures take, and delete them**: in the app under Settings, Computer, in the terminal with `meccha sessions pictures`. The app says it once when they take more than 2 GB or your disk is nearly full.
 - **Delete a chat for good**, with its pictures: in its menu in the app, or with `meccha sessions delete`. You are told beforehand how much goes. A chat that is open anywhere, in the app or a terminal, is never deleted, also when nothing happens in it. Only you can do this: a command that Meccha itself runs is refused.
+
+### Agents that check each other
+- **Who checks is not told what the others think.** The agents that review a change, judge a result or audit a mission get your request, your rules and the thing itself, but no longer what Meccha had noted about it before. They find out for themselves.
+- **Agreement decides nothing any more.** When nobody answers a question and Meccha hears several advisers, it is no longer the answer most of them gave that leads. The same model makes the same mistake several times over. What was run or looked up decides; where nothing was, Meccha sees the different answers with their reasons and what they differ in.
+- **What Meccha noted a minute ago does not come back as knowledge.** A helper is no longer handed the notes of the very work it helps with as if they were older experience. When it searches it finds them, with who wrote them and what was run for them. What already failed in this work it is told, as that.
+- **Saying something twice makes it no surer.** The same note again counts only when something new was seen.
 
 ### Memory
 - **What long work learned is found from other folders.** What a brain learned (what has a source, what did not work, results and methods that hold) turns up in a search anywhere and is offered when your request is close to it. What the work was for and who it was about stay in its folder. Codes and passwords are shown only in the folder the brain was begun in, and "this stays in this folder" keeps all of it there.
@@ -164,6 +175,7 @@ All notable changes to Meccha, newest first.
 - **In a slow program Meccha may switch a checkbox back**, because it presses again when the box does not look changed yet. Seen once, in Chrome on macOS. Look at the box afterwards.
 - **In a list that moves by itself, a click on a place in a picture can hit the neighbouring row**, when a new row comes in at that moment. Seen on Windows, 11 to 15 times in 460 tries. Meccha then names the row it clicked.
 - **On a Mac, choosing from a list can take a few letters** if you go on typing at that moment: they land in the field Meccha works in.
+- **When its browser has been open for a very long time, Meccha now and then cannot switch to a tab** and says so after 10 seconds. Asking again, or opening the page anew, helps.
 - **On macOS, a program that hangs can still hold up Meccha's answer about it**, in the worst case for about a minute. And a menu of a very slow program may open while you type.
 - **macOS** builds are tested by machines only, not by hand. Working with programs on a Mac is the least proven part. On **Linux with Wayland** working beside you is not proven, and with X11 Meccha's own pointer is not drawn on the desktop.
 - **The installers are not signed yet**, so Windows and macOS warn before the first start.

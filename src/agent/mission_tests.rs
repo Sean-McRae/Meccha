@@ -268,7 +268,7 @@ async fn the_agent_decides_with_independent_advice_and_an_overrule_rolls_back() 
     assert_eq!(d.audit.len(), 1);
     // Logged in the decision register with its checkpoint and audit.
     let register = std::fs::read_to_string(crate::memory::project_root(dir.path()).join(&d.register)).unwrap();
-    assert!(register.contains("SQLite") && register.contains("reason-beta") && register.contains("put the old notes back") && register.contains("checkpoint") && register.contains("Audit: C1"), "{register}");
+    assert!(register.contains("SQLite") && register.contains("reason-beta") && register.contains("put the old notes back") && register.contains("checkpoint") && register.contains("looked up again and so: the notes file holds a single line"), "{register}");
     assert!(!d.checkpoint.is_empty(), "{}", d.checkpoint_note);
     assert_eq!(std::fs::read_to_string(dir.path().join("notes.txt")).unwrap().trim(), "two");
     // The user returns and overrules it: back to the checkpoint.

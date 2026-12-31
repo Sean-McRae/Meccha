@@ -332,7 +332,7 @@ mod tests {
         episodes::append_at(&root, "one", &mem, event("user", &said, json!({"followup": true})));
         ways.push(("what matches a request", pointers::for_prompt(&second, "what is the cellar pump called").unwrap()));
         ways.push(("a side question", pointers::for_side(dir.path(), &second.config_dir, "what is the cellar pump called", false)));
-        ways.push(("a helper's briefing", pointers::for_brief(&second, dir.path(), "Find out what the cellar pump is called").unwrap()));
+        ways.push(("a helper's briefing", pointers::for_brief(&second, dir.path(), "Find out what the cellar pump is called", false).unwrap()));
         ways.push(("what they had to add last time", asked::before(&root, "two", &mem, &[], &|_| false, ask, false, false).unwrap()));
         ways.push(("what is learned from the log", consolidate::excerpt(&event("user", &said, json!({})))));
 

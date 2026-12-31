@@ -487,7 +487,7 @@ pub fn is_new_tab_page(url: &str) -> bool {
 /// browser-use: BrowserSession.get_target_id_from_tab_id
 pub fn target_id_from_tab_id(ctx: &ActionCtx, tab_id: &str) -> BuResult<String> {
     for t in ctx.instance.registry().snapshot_in_order() {
-        if t.target_id.ends_with(tab_id) && !t.crashed {
+        if t.is_page() && t.target_id.ends_with(tab_id) && !t.crashed {
             return Ok(t.target_id);
         }
     }

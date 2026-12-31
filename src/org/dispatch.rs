@@ -1182,7 +1182,10 @@ async fn investigate_unboxed(ctx: &ToolContext, org: &OrgState, input: &Value) -
         let why = a.refutations.iter().map(|r| r.check.label()).collect::<Vec<_>>().join("; ");
         let failed = format!("every prediction failed or was refuted (checks Meccha ran: {why})");
         if crate::brain::tool::note(ctx, "hypothesis", &a.hypothesis, "refuted", &failed, Vec::new(), crate::evidence::Trust::Trusted).is_none() {
-            let _ = crate::memory::registers::dead_end(&root, &a.hypothesis, &failed, &[], "falsification", crate::evidence::Trust::Trusted);
+            if let Ok(dead) = crate::memory::registers::dead_end(&root, &a.hypothesis, &failed, &[], "falsification", crate::evidence::Trust::Trusted) {
+                let ran: Vec<String> = a.refutations.iter().map(|r| format!("cmd:{}", r.check.label())).collect();
+                crate::memory::works::put(ctx, "dead_end", format!("{}: {}; {failed}", dead.id, a.hypothesis), &ran, crate::evidence::Trust::Trusted, json!({"kind": "dead_end", "id": dead.id}));
+            }
         }
         let _ = crate::daemon::append_jsonl_synced(&org.path().join("refuted.jsonl"), &json!({"hypothesis": a.hypothesis, "cycle": org.cycle, "at": crate::daemon::now_iso(), "refutations": why}));
     }

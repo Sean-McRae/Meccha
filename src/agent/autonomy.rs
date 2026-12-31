@@ -216,6 +216,7 @@ impl Agent {
             "description": "Audit rubric",
             "prompt": prompt,
             "subagent_type": "Explore",
+            "judges": true,
             "max_turns": 16,
         });
         let (items, note) = match Box::pin(run_subagent_from_agent(self, &input)).await {

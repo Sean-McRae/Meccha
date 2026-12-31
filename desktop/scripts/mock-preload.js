@@ -71,7 +71,14 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 //   answers   the plain answer of any call, by its name
 const chats = new Map(); // chat id -> { run, turn, waiting, asks }
 const speed = Number(scene.speed || 1);
-let downloading = false; // the speech model
+let downloading = false; // the speech model, or the voice
+/** Who speaks for Meccha, as `meccha voice --status` tells it. */
+const speaks = {
+  voice: 'Everly', speed: 1, language: 'en', downloaded: true, asked: true,
+  offer: { name: 'Phonon, with 30 English voices', credit: 'Gradium · Apache 2.0', bytes: 72e6, done: 0, host: 'models.example.com', folder: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\speaker' },
+  voices: [['Everly', 'American', true], ['Maeve', 'British', true], ['Teddy', 'British', false]].map(([name, accent, woman]) => ({ name, accent, woman })),
+  ...(scene.speaks || {}),
+};
 let talking = null; // voice mode: { chat, id }
 let kept = { pictures: 4312, bytes: 2.6e9, in_use: 0, working: 0, shown: 3.1e8 };
 let everywhere = (scene.answers && scene.answers.autonomyGet && scene.answers.autonomyGet.autonomy) || 'ask';
@@ -499,22 +506,34 @@ contextBridge.exposeInMainWorld('meccha', {
   onUpdateProgress: on('update:progress'),
   onCliUpdated: on('cli:updated'),
 
-  voiceStatus: answer('voiceStatus', { ready: true, on: true, state: 'ready', microphone: '', microphones: [{ id: 'm1', name: 'Headset microphone', default: true, muted: false }, { id: 'm2', name: 'Laptop microphone', default: false, muted: false }] }),
-  voiceDownload: async () => {
+  voiceStatus: async () => ({ ...(await answer('voiceStatus', { ready: true, on: true, state: 'ready', microphone: '', microphones: [{ id: 'm1', name: 'Headset microphone', default: true, muted: false }, { id: 'm2', name: 'Laptop microphone', default: false, muted: false }] })()), speaks: { ...speaks } }),
+  voiceSet: async (change) => { Object.assign(speaks, change); return { ok: true }; },
+  // Meccha's own voice, silent: 0.2 s for a sentence.
+  voiceSay: async ({ id }) => {
+    setTimeout(() => {
+      fire('voice:sound', { type: 'sound', id, rate: 24000, samples: Buffer.alloc(9600).toString('base64') });
+      fire('voice:sound', { type: 'said', id, who: speaks.voice });
+    }, 20);
+    return { ok: true };
+  },
+  voiceHush: async () => ({ ok: true }),
+  onVoiceSound: on('voice:sound'),
+  voiceDownload: async ({ what } = {}) => {
     if (scene.answers && 'voiceDownload' in scene.answers) return later(scene.answers.voiceDownload);
-    const total = 482e6;
+    const total = what === 'voice' ? speaks.offer.bytes : 482e6;
     downloading = true;
     for (let done = 0; done <= total && downloading; done += total / 60) {
-      fire('voice:progress', { type: 'progress', done: Math.round(done), total });
+      fire('voice:progress', { type: 'progress', done: Math.round(done), total, what });
       await wait(120 / speed);
     }
     if (!downloading) return { ok: false, cancelled: true, error: 'The download was stopped.' };
-    fire('voice:progress', { type: 'checking' });
+    fire('voice:progress', { type: 'checking', what });
     await wait(400 / speed);
     downloading = false;
+    if (what === 'voice') speaks.downloaded = true;
     return { ok: true };
   },
-  voiceSentences: async ({ blocks }) => ({ sentences: blocks.map((b, block) => { const say = b.runs.map((r) => r.text).join(''); return { block, from: 0, to: say.length, say, language: 'en' }; }) }),
+  voiceSentences: async ({ blocks }) => ({ sentences: blocks.map((b, block) => { const say = b.runs.map((r) => r.text).join(''); return { block, from: 0, to: say.length, say, language: 'en' }; }), own: speaks.downloaded && speaks.voice !== 'system' ? 'en' : null }),
   voiceDownloadCancel: async () => { downloading = false; return { ok: true }; },
   voiceStart: async ({ id }) => {
     const { state, offer } = (scene.answers || {}).voiceStatus || {};

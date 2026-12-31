@@ -1307,8 +1307,9 @@ impl Agent {
         let mut state = self.harness_state();
         let Some(mission) = state.mission.as_mut() else { return state };
         // Blind agents (brainstorm generators, investigators, the control
-        // arm) see the charter, never the lines, hypotheses or organization.
-        if self.depth > 0 && self.state.org.is_blind(&self.session_id) {
+        // arm) and those that judge see the charter, never the lines,
+        // hypotheses, facts or organization.
+        if self.depth > 0 && self.state.org.judges_alone(&self.session_id) {
             crate::org::blind_view(mission);
         }
         // What the person said on the way stands in the conversation of the
@@ -6502,6 +6503,7 @@ impl Agent {
             "description": "Audit long-horizon mission",
             "prompt": prompt,
             "subagent_type": "test-runner",
+            "judges": true,
         });
         if let Some(model) = model {
             input["model"] = json!(model);
@@ -7170,6 +7172,7 @@ fn subagent_system_prompt(
     def: &crate::context::AgentDef,
     description: &str,
     requested_skills: &[String],
+    alone: bool,
 ) -> String {
     let mut prompt = String::new();
     if def.prompt.trim().is_empty() {
@@ -7190,9 +7193,12 @@ fn subagent_system_prompt(
         prompt.push_str(crate::context::LOOKS_ONLY_NOTE);
     }
     prompt.push_str("- If a persisted session mission/task ledger appears in a <turn_context> block, it is shared with the parent. Treat it as context, not a new assignment, and do not mark the parent's mission done unless the evidence proves every criterion.\n");
-    if !runtime.loaded.memory.is_empty() {
+    // One that judges finds it out for itself: the rules and the person's
+    // words, not what was concluded before it.
+    let memory = if alone { &runtime.loaded.theirs } else { &runtime.loaded.memory };
+    if !memory.is_empty() {
         prompt.push_str("\n# Project memory\n");
-        prompt.push_str(&runtime.loaded.memory);
+        prompt.push_str(memory);
         prompt.push('\n');
     }
     // Preload skills from the agent definition and per-call request.
@@ -7214,7 +7220,7 @@ fn subagent_system_prompt(
         prompt.push_str(&crate::skill_list::fit(&crate::skill_list::section(&runtime.now(), &runtime.cwd), runtime.context_window));
     }
     // Per-agent persistent memory file.
-    if def.memory {
+    if def.memory && !alone {
         let memory_path = agent_memory_path(&runtime.cwd, &def.name);
         prompt.push_str(&format!(
             "\n\n# Persistent memory for this agent type\nMemory file: {}\n",
@@ -7788,11 +7794,20 @@ async fn run_subagent_inner(
         Ok(working) => working,
         Err(why) => return Ok((why, false)),
     };
+    // What a helper finds in memory from this very work is told as that.
+    if ctx.depth == 0 {
+        ctx.state.memory.leads(&ctx.session_id);
+    }
+    if def.judges() || input.get("judges").and_then(Value::as_bool).unwrap_or(false) || ctx.judges_alone() {
+        ctx.state.org.judge_alone(&child_session_id);
+    }
+    let alone = ctx.state.org.judges_alone(&child_session_id);
     let system_prompt = subagent_system_prompt(
         &ctx.runtime,
         &def,
         &description,
         &requested_skills,
+        alone,
     );
 
     let mode = parent_mode.to_string();
@@ -8148,7 +8163,7 @@ async fn run_subagent_inner(
     if !resuming {
         ctx.state.rules.before_a_helper(&ctx.runtime, &ctx.state, &ctx.runtime.model).await;
     }
-    let brief = if resuming { prompt.clone() } else { crate::memory::pointers::brief_with_pointers(ctx, &child.runtime.cwd, &prompt) };
+    let brief = if resuming { prompt.clone() } else { crate::memory::pointers::brief_with_pointers(ctx, &child.runtime.cwd, &prompt, alone) };
     let turn = tokio::select! {
         turn = child.run_turn(&brief, &child_tx_opt) => Some(turn),
         _ = crate::agent_control::wait_stop(&stop_id) => None,
@@ -9639,6 +9654,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_helper_that_judges_is_given_the_rules_and_nothing_concluded() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start((0..3).map(|_| Reply::Text("Looked at.".into())).collect()).await;
+        let mut runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 100_000, usize::MAX);
+        let loaded = &mut Arc::get_mut(&mut runtime).expect("fresh runtime").loaded;
+        (loaded.memory, loaded.theirs) = ("RULE-ONE\nCONCLUDED-BEFORE".into(), "RULE-ONE".into());
+        let root = crate::memory::project_root(dir.path());
+        crate::memory::registers::dead_end(&root, "a larger connection pool", "CONCLUDED-TOO", &[], "main", Default::default()).unwrap();
+        let mut ctx = mock_agent(dir.path(), &server.url, 100_000).tool_context();
+        ctx.runtime = runtime;
+        for (kind, judges) in [("code-reviewer", false), ("test-runner", true), ("general-purpose", false)] {
+            let input = json!({"subagent_type": kind, "judges": judges, "description": format!("look, {kind}"), "prompt": "Is the larger connection pool right?"});
+            helper_with_patience(&ctx, &input, Some(std::time::Duration::from_secs(30))).await.unwrap();
+            let sent = server.bodies.lock().unwrap().iter().map(|b| b.to_string()).find(|b| b.contains(&format!("look, {kind}"))).expect("its request");
+            let told = kind == "general-purpose";
+            assert!(sent.contains("RULE-ONE") && sent.contains("Is the larger connection pool right?"), "{kind}: {sent}");
+            assert_eq!((sent.contains("CONCLUDED-BEFORE"), sent.contains("CONCLUDED-TOO")), (told, told), "{kind}: {sent}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_helper_in_the_background_can_be_waited_for_by_its_id_like_a_command() {
         use crate::tools::execute_tool;
         let dir = tempfile::tempdir().unwrap();
@@ -10369,16 +10405,16 @@ pub(crate) mod tests {
         let defs = crate::context::builtin_agents();
         let def = |name: &str| defs.iter().find(|d| d.name == name).unwrap().clone();
         let note = crate::context::SUBAGENT_RESEARCH_NOTE.trim();
-        let researcher = subagent_system_prompt(&runtime, &def("researcher"), "survey prior art on X", &[]);
+        let researcher = subagent_system_prompt(&runtime, &def("researcher"), "survey prior art on X", &[], false);
         // Who can open a skill sees which there are.
-        let own = |tools: Option<Vec<String>>| subagent_system_prompt(&runtime, &crate::context::AgentDef { tools, ..def("general-purpose") }, "task", &["nothing-like-it".into()]);
+        let own = |tools: Option<Vec<String>>| subagent_system_prompt(&runtime, &crate::context::AgentDef { tools, ..def("general-purpose") }, "task", &["nothing-like-it".into()], false);
         assert!(own(None).contains("# Available skills\n") && own(None).contains("- expert (built in): ") && own(Some(vec!["Skill".into()])).contains("# Available skills\n"));
         assert!(!own(Some(vec!["Read".into()])).contains("# Available skills\n"));
         assert!(own(None).contains("There is no skill 'nothing-like-it'.") && !own(None).contains("Continue without it"));
         assert!(researcher.contains("find where the prior work stops") && researcher.contains(note), "{researcher}");
         // Org workers, brainstorm generators and investigators are subagents too.
         for name in ["general-purpose", "Explore", "security-auditor"] {
-            assert!(subagent_system_prompt(&runtime, &def(name), "task", &[]).contains(note), "{name}");
+            assert!(subagent_system_prompt(&runtime, &def(name), "task", &[], false).contains(note), "{name}");
         }
     }
 

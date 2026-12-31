@@ -47,7 +47,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MANIFEST: &str = include_str!("manifest.json");
 const WORKER: &str = include_str!("worker.js");
@@ -116,6 +116,8 @@ pub struct Beside {
     pid: u32,
     dir: PathBuf,
     worker: tokio::sync::Mutex<Worker>,
+    /// Where the extension's own pages are, once it is loaded.
+    at: std::sync::OnceLock<String>,
     /// How often in a row it did not say whether the person is in a tab.
     silent: AtomicU32,
     /// Held while a link's new tab is on its way.
@@ -145,7 +147,7 @@ pub(crate) fn rests(url: &str) -> bool {
 
 impl Beside {
     pub(crate) fn new(pid: u32, profile: &Path, stand: Option<Arc<Stand>>) -> Beside {
-        Beside { pid, dir: profile.join("meccha-tabs"), worker: Default::default(), silent: Default::default(), opening: Default::default(), stand }
+        Beside { pid, dir: profile.join("meccha-tabs"), worker: Default::default(), at: Default::default(), silent: Default::default(), opening: Default::default(), stand }
     }
 
     /// The session to the extension; else why not, and whether this Chrome
@@ -160,6 +162,13 @@ impl Beside {
     }
 
     async fn load(&self, inst: &BrowserInstance, refused: &mut bool) -> Result<String, String> {
+        // Chrome ends and starts its worker as it likes. Loaded anew it would
+        // be a stranger to the pages that are open.
+        if let Some(at) = self.at.get() {
+            if let Some(session) = self.hears(inst, at, Duration::ZERO).await {
+                return Ok(session);
+            }
+        }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let files = [("manifest.json", MANIFEST), ("worker.js", WORKER), ("resting.html", RESTING), ("links.js", LINKS), ("clipboard.js", CLIPBOARD), ("copies.js", COPIES)];
         for (name, text) in files {
@@ -170,21 +179,37 @@ impl Beside {
             *refused = matches!(e, CdpError::Protocol { .. });
             e.to_string()
         })?;
-        let at = format!("chrome-extension://{}/", loaded.get("id").and_then(Value::as_str).unwrap_or_default());
-        for _ in 0..60 {
-            let all = cdp.send("Target.getTargets", json!({"filter": [{"type": "service_worker"}]}), None).await.map_err(|e| e.to_string())?;
-            let all = all.get("targetInfos").and_then(Value::as_array).cloned().unwrap_or_default();
-            let ours = all.iter().find(|t| t["url"].as_str().is_some_and(|u| u.starts_with(&at))).and_then(|t| t["targetId"].as_str());
-            if let Some(target) = ours {
-                let session = inst.attach(target).await.map_err(|e| e.to_string())?;
-                for (method, params) in [("Runtime.enable", json!({})), ("Runtime.addBinding", json!({"name": links::NAME}))] {
-                    cdp.send(method, params, Some(&session)).await.map_err(|e| e.to_string())?;
+        let at = self.at.get_or_init(|| format!("chrome-extension://{}/", loaded.get("id").and_then(Value::as_str).unwrap_or_default()));
+        Ok(self.hears(inst, at, LOADS).await.ok_or("it did not start")?)
+    }
+
+    /// The session to a worker of the extension that answers, looked for as
+    /// long as this. One that is ending is still listed, and never answers.
+    async fn hears(&self, inst: &BrowserInstance, at: &str, max: Duration) -> Option<String> {
+        let cdp = inst.cdp();
+        let began = Instant::now();
+        loop {
+            let all = cdp.send("Target.getTargets", json!({"filter": [{"type": "service_worker"}]}), None).await.ok()?;
+            let ours = all["targetInfos"].as_array().into_iter().flatten().filter(|t| t["url"].as_str().is_some_and(|u| u.starts_with(at)));
+            for target in ours.filter_map(|t| t["targetId"].as_str()) {
+                let Ok(session) = inst.attach(target).await else { continue };
+                let enabled = cdp.send_timeout("Runtime.enable", json!({}), Some(&session), Duration::from_secs(1)).await;
+                let bound = json!({"name": links::NAME});
+                if enabled.is_ok() && cdp.send_timeout("Runtime.addBinding", bound, Some(&session), ANSWER).await.is_ok() {
+                    return Some(session);
                 }
-                return Ok(session);
+                self.leaves(inst, &session);
+            }
+            if began.elapsed() >= max {
+                return None;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Err("it did not start".into())
+    }
+
+    /// Two that listen would open a link twice.
+    fn leaves(&self, inst: &BrowserInstance, session: &str) {
+        inst.cdp().send_detached("Target.detachFromTarget", json!({"sessionId": session}), None);
     }
 
     /// What `code` comes to in the extension.
@@ -216,7 +241,14 @@ impl Beside {
                 Ok(r) if r.get("exceptionDetails").is_none() => return r.pointer("/result/value").cloned(),
                 Ok(_) => return None,
                 // Chrome ends a worker it thinks idle: a new one, once.
-                Err(_) => *self.worker.lock().await = Worker::NotAsked,
+                Err(_) => {
+                    self.leaves(inst, &session);
+                    let mut worker = self.worker.lock().await;
+                    // Another question may have found the new one already.
+                    if matches!(&*worker, Worker::There(s) if *s == session) {
+                        *worker = Worker::NotAsked;
+                    }
+                }
             }
         }
         None
@@ -366,7 +398,7 @@ pub async fn theirs(inst: &BrowserInstance, action: &str, params: &Value) -> Opt
     }
     let named = params.get("tab_id").and_then(Value::as_str).filter(|_| action == "close");
     let target = match named {
-        Some(id) => inst.targets().into_iter().map(|t| t.target_id).find(|t| t.ends_with(id))?,
+        Some(id) => inst.targets().into_iter().find(|t| t.is_page() && t.target_id.ends_with(id))?.target_id,
         None => inst.focused_target()?,
     };
     let met = inst.met(&target, false).await?;

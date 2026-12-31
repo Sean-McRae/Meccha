@@ -56,6 +56,7 @@ pub mod tool;
 pub mod usage;
 pub mod verify;
 pub mod view;
+pub mod works;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -500,6 +501,8 @@ struct SessionInner {
     tainted: bool,
     /// Next episode sequence number, once known.
     next_seq: Option<u64>,
+    /// The session whose helpers share this state with it.
+    lead: Option<String>,
     /// Last outcome per normalized command: (succeeded, event id).
     commands: HashMap<String, (bool, String)>,
     /// Background tasks whose exit was already recorded.
@@ -531,6 +534,15 @@ struct SessionInner {
 }
 
 impl SessionMemory {
+    /// `session` hands out work: what its helpers do belongs to it.
+    pub fn leads(&self, session: &str) {
+        self.inner.lock().unwrap().lead = Some(session.to_string());
+    }
+
+    pub fn lead(&self) -> Option<String> {
+        self.inner.lock().unwrap().lead.clone()
+    }
+
     /// The open chat's prompt takes this over before its next turn.
     pub fn later(&self, old: Option<crate::evolve::Lesson>, new: Option<crate::evolve::Lesson>) {
         self.inner.lock().unwrap().later.push((old, new));
