@@ -495,7 +495,7 @@ mod tests {
         let mut done = Done::default();
         web(&path, &knows, &mut done).await;
         let (right, wrong) = merged(&path);
-        println!("a judge that knows: {right} of 60 merged, {wrong} wrongly, {} pairs compared", done.compared);
+        crate::memory::figure(format!("a judge that knows: {right} of 60 merged, {wrong} wrongly, {} pairs compared", done.compared));
         assert!(right >= 44 && wrong == 0 && done.same == right, "{right} {wrong}");
         // Nothing new: nobody is asked again.
         let mut again = Done::default();
@@ -510,7 +510,7 @@ mod tests {
         let path = brain_of(other.path(), &texts);
         web(&path, &cell("same"), &mut Done::default()).await;
         let (right, wrong) = merged(&path);
-        println!("a judge that calls all of them the same: {right} of 60 merged, {wrong} wrongly");
+        crate::memory::figure(format!("a judge that calls all of them the same: {right} of 60 merged, {wrong} wrongly"));
         assert!(right >= 40 && wrong <= 36, "{right} {wrong}");
     }
 

@@ -472,6 +472,13 @@ pub fn store_base(root: &Path, scope: Scope) -> PathBuf {
     }
 }
 
+/// A measured figure: into the log also when the test passes.
+#[cfg(test)]
+pub(crate) fn figure(text: String) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "FIGURE {text}");
+}
+
 /// Per-session memory bookkeeping, kept in `AppState`.
 #[derive(Default)]
 pub struct SessionMemory {

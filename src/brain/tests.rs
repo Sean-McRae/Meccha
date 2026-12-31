@@ -642,7 +642,7 @@ fn five_thousand_entries_are_quick_to_read_and_to_look_at() {
     let aside = look::aside(&brain, "series 12 at 3 degrees", 6_000, &|_| false);
     let chosen = start.elapsed() - read;
     let moved = stand(&path, "E2", "refuted");
-    println!("5000 entries: read in {read:?}, chosen in {chosen:?}, all in {:?}", start.elapsed());
+    crate::memory::figure(format!("5000 entries: read in {read:?}, chosen in {chosen:?}, all in {:?}", start.elapsed()));
     assert!(moved.doubtful.len() > 2_000 && aside.len() > 4_800);
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
 }
@@ -789,7 +789,7 @@ fn what_a_step_costs() {
         let built = start.elapsed();
         let start = std::time::Instant::now();
         use_brain(&ctx, json!({"text": "The oven door does not close at high heat", "state": "holds"}));
-        println!("{count} entries: chosen in {chosen:?} (once a compaction), state of {} characters in {built:?} (each request), one put down in {:?}", state.chars().count(), start.elapsed());
+        crate::memory::figure(format!("{count} entries: chosen in {chosen:?} (once a compaction), state of {} characters in {built:?} (each request), one put down in {:?}", state.chars().count(), start.elapsed()));
         assert!(built < std::time::Duration::from_secs(2));
     }
 }
