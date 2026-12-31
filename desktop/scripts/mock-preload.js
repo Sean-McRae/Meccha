@@ -266,7 +266,7 @@ const defaultScript = [
 contextBridge.exposeInMainWorld('meccha', {
   initial: { platform, prefs: (state && state.prefs) || scene.prefs || {} },
 
-  info: answer('info', { appVersion: '0.23.0', cliVersion: '0.23.0', platform, arch: 'x64', binary: 'C:\\Program Files\\Meccha\\resources\\bin\\meccha.exe', binaryFound: true, home: 'C:\\Users\\Robin', cwd: 'C:\\code\\atlas', pty: true, ptyError: null, isPackaged: true, userName: 'Robin' }),
+  info: answer('info', { appVersion: '0.23.0', cliVersion: '0.23.0', platform, arch: 'x64', binary: 'C:\\Program Files\\Meccha\\resources\\bin\\meccha.exe', binaryFound: true, home: 'C:\\Users\\Robin', cwd: 'C:\\code\\atlas', isPackaged: true, userName: 'Robin' }),
   setTitle: answer('setTitle', true),
   windowTheme: (opts) => ipcRenderer.invoke('mock:theme', opts),
   onWindowState: on('window:state'),
@@ -312,17 +312,6 @@ contextBridge.exposeInMainWorld('meccha', {
   sessionsList: async (cwd) => later({ ok: true, sessions: (scene.sessions || {})[cwd] || [] }),
   sessionsShow: answer('sessionsShow', { ok: true, session: { meta: { id: 's-1', title: 'Terminal session', model: 'sonata-large' }, messages: [{ role: 'user', content: 'What does this repo do?' }, { role: 'assistant', content: [{ type: 'text', text: 'It imports travel bookings.' }] }] } }),
   folderTrust: answer('folderTrust', { ok: true }),
-
-  termCreate: async () => {
-    if (given('termCreate')) return later(scene.answers.termCreate);
-    setTimeout(() => fire('term:data', { id: 'mock-term', data: scene.terminal || '\x1b[38;2;98;205;189m●\x1b[0m Meccha 0.23.0  \x1b[2msonata-large · C:\\code\\atlas\x1b[0m\r\n\r\n\x1b[2m────────────────────────────────────────\x1b[0m\r\n\x1b[38;2;98;205;189m❯\x1b[0m ' }), 60);
-    return later({ id: 'mock-term', mode: 'acceptEdits' });
-  },
-  termWrite: async (id, data) => { fire('term:data', { id, data }); return true; },
-  termResize: answer('termResize', true),
-  termKill: async (id) => { fire('term:exit', { id, exitCode: 0 }); return true; },
-  onTermData: on('term:data'),
-  onTermExit: on('term:exit'),
 
   ...live,
 

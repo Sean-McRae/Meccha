@@ -67,14 +67,6 @@ contextBridge.exposeInMainWorld('meccha', {
   sessionsShow: (id, cwd) => ipcRenderer.invoke('sessions:show', { id, cwd }),
   folderTrust: (cwd) => ipcRenderer.invoke('folder:trust', { cwd }),
 
-  // Terminal
-  termCreate: call('term:create'),
-  termWrite: (id, data) => ipcRenderer.invoke('term:write', { id, data }),
-  termResize: (id, cols, rows) => ipcRenderer.invoke('term:resize', { id, cols, rows }),
-  termKill: (id) => ipcRenderer.invoke('term:kill', { id }),
-  onTermData: on('term:data'),
-  onTermExit: on('term:exit'),
-
   // Chats: one live session each
   liveOpen: call('live:open'),
   liveSend: call('live:send'),

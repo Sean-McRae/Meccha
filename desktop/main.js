@@ -3,10 +3,9 @@
 // Electron main process for the Meccha desktop client.
 //
 // Nothing of the CLI is reimplemented here: every open chat is one live
-// session of the real `meccha` binary (`meccha live`, docs/LIVE.md), and the
-// drawer runs its terminal interface in a real PTY (node-pty), against the
-// same sessions, config and permissions. The app is a window around the CLI,
-// not a second product.
+// session of the real `meccha` binary (`meccha live`, docs/LIVE.md), with
+// the same sessions, config and permissions. The app is a window around the
+// CLI, not a second product.
 // Each part of the bridge (preload.js) has its own file under main/.
 
 const { app, clipboard, powerMonitor } = require('electron');
@@ -21,7 +20,6 @@ if (playtest) playtest.prepare();
 
 const cli = require('./main/cli.js');
 const chat = require('./main/chat.js');
-const terminal = require('./main/terminal.js');
 const voice = require('./main/voice.js');
 const { handle, handleSync, send } = require('./main/ipc.js');
 const { createWindow, installWindow, focusWindow } = require('./main/window.js');
@@ -36,7 +34,6 @@ const { displayName } = require('./main/person.js');
 const { sandboxWorks } = require('./main/sandbox.js');
 
 function stopChildren() {
-  terminal.stopAll();
   voice.stopAll();
   chat.stopAll();
 }
@@ -58,7 +55,6 @@ function installApp() {
       binaryFound: found,
       home: os.homedir(),
       cwd: process.cwd(),
-      ...terminal.info(),
       isPackaged: app.isPackaged,
       sandbox: await sandboxWorks(),
       accessibility: app.accessibilitySupportEnabled,
@@ -86,7 +82,6 @@ async function start() {
   installProvider({ changed: () => chat.refresh() });
   installSessions();
   installNotifications();
-  terminal.installTerminal();
   chat.installChat();
   voice.installVoice();
   installUpdates({

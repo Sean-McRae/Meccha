@@ -552,7 +552,8 @@ test('what belongs to a process is not saved, and an unfinished command is over 
   event(chat, { type: 'ask', id: 'a1', kind: 'question', questions: [{ question: 'Which?' }] });
   const saved = JSON.parse(store.changes().chats[chat.id]);
   for (const name of ['asks', 'live', 'run']) assert.ok(!(name in saved), name);
-  const again = store.migrate({ view: 'terminal', chats: { [chat.id]: { ...saved, queue: [{ id: 'q', text: 'x', sent: true, allowedTools: ['Bash(x)'], next: true }] } } });
+  const again = store.migrate({ view: 'terminal', prefs: { theme: 'dark', terminalFontSize: 15 }, chats: { [chat.id]: { ...saved, queue: [{ id: 'q', text: 'x', sent: true, allowedTools: ['Bash(x)'], next: true }] } } });
   assert.deepStrictEqual([again.chats[chat.id].messages[0].done, again.chats[chat.id].messages[0].ok, 'view' in again], [true, false, false]);
+  assert.deepStrictEqual([again.prefs.theme, 'terminalFontSize' in again.prefs], ['dark', false]);
   assert.deepStrictEqual(again.chats[chat.id].queue, [{ when: 'next', id: 'q', text: 'x', sent: false }]);
 });

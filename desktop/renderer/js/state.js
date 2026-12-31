@@ -26,8 +26,6 @@ export const DEFAULT_PREFS = {
   sendKey: 'enter', // enter | mod+enter
   notifications: true, // tell me when a reply is ready and the window is not in front
   showThinking: true,
-  terminalFontSize: 13,
-  terminalScreenReader: 'auto', // auto | on | off
   sidebarWidth: 272,
   sidebarCollapsed: false,
   panelWidth: 380,
@@ -51,8 +49,6 @@ const defaults = () => ({
 // One object for the life of the window: import it and read it, change it
 // through the functions below (or call persist() after changing it).
 export const state = defaults();
-// There is one view now. Until no part asks for it any more; never saved.
-Object.defineProperty(state, 'view', { value: 'chat', writable: true, enumerable: false });
 
 /** Facts about this installation; filled once by main.js. */
 export const appInfo = {
@@ -61,8 +57,6 @@ export const appInfo = {
   platform: '',
   binary: '',
   binaryFound: true,
-  pty: true,
-  ptyError: null,
   home: '',
   cwd: '',
 };
@@ -80,7 +74,9 @@ export function migrate(saved, home = '/') {
   if (!next.workspaces.length) next.workspaces.push({ path: home, name: baseName(home) || home });
   if (!next.workspaces.some((w) => w.path === next.activeWorkspace)) next.activeWorkspace = next.workspaces[0].path;
   if (!PERMISSION_MODES.some((m) => m.value === next.permissionMode)) next.permissionMode = base.permissionMode;
-  delete next.view; // up to 0.23 there was a terminal beside the chat
+  // Up to 0.23 there was a terminal beside the chat.
+  delete next.view;
+  for (const name of Object.keys(next.prefs)) if (name.startsWith('terminal')) delete next.prefs[name];
   const chosen = next.chosen || {};
   next.chosen = { mode: PERMISSION_MODES.some((m) => m.value === chosen.mode) ? chosen.mode : next.permissionMode, model: chosen.model !== undefined ? chosen.model : next.model, effort: chosen.effort !== undefined ? chosen.effort : next.effort };
   next.chats = {};
@@ -428,12 +424,4 @@ export function restoreChat(chat) {
   state.chats[chat.id] = chat;
   persist();
   emit('chats');
-}
-
-/** Until every part speaks of the drawer: the two views there were. */
-export function setView(view) {
-  const next = view === 'terminal' ? 'terminal' : 'chat';
-  if (state.view === next) return;
-  state.view = next;
-  emit('view', next);
 }

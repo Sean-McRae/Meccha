@@ -247,7 +247,6 @@ async function run(win) {
   fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify({ checks, seconds, realModel, at: new Date().toISOString(), platform: process.platform }, null, 2));
   const failed = checks.filter((c) => !c.ok).length;
   console.log(`${checks.length - failed} of ${checks.length} checks passed in ${seconds} s${standIn ? ', with the stand-in for `meccha live`' : ''}. Report and pictures: ${dir}`);
-  require('./terminal.js').stopAll();
   chat.stopAll();
   await chat.settled();
   await wait(300);
@@ -262,7 +261,6 @@ async function run(win) {
 async function basics({ js, call, get, check, shot }) {
   const info = await js('window.meccha.info()');
   check('the meccha program is found and says its version', info.binaryFound && !!info.cliVersion, info);
-  check('the terminal can start', info.pty, info.ptyError || '');
   check('the page has no way to the system', await js(`typeof require === 'undefined' && typeof process === 'undefined'`));
 
   // Clipboard: without a menu, Windows and Linux depend on our own shortcuts.
@@ -378,7 +376,7 @@ async function withScriptedModel(t) {
     check('and it stays out of the chat', (await until(`last.done && last.markdown.includes('16 characters')`)) && !(await get('JSON.stringify(m.state)')).includes('very-secret'), await get('last'));
   }
 
-  // Commands, as in the terminal.
+  // Commands.
   await call('engine.send', '/memory');
   check('a command prints into the chat', await until(`last.role === 'command' && last.done && last.ok && last.markdown.length > 5`), await get('last'));
   await call('engine.send', '!echo SHELL-$((40 + 2))-OK');

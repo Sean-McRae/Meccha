@@ -1,7 +1,7 @@
 // Conversations the CLI saved for a folder (from the terminal, from scripts,
 // from this app). The CLI is the source of truth; the list shows those that
 // no chat here continues yet, and opening one loads its history.
-import { state, createChat, setView, currentChat, openChat } from './state.js';
+import { state, createChat, currentChat, openChat } from './state.js';
 import { emit } from './bus.js';
 import { resultText, toolBlock } from './chat/engine.js';
 
@@ -52,7 +52,6 @@ export async function openSession(id, path = state.activeWorkspace) {
     fromCli: true,
     updatedAt: at,
   });
-  setView('chat');
   return currentChat() ? null : 'This chat could not be shown.';
 }
 
