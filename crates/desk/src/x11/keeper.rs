@@ -1,11 +1,11 @@
 //! What stays right when Meccha is killed. The X server keeps what one program
-//! changed for the others: a second pointer, a way through a window, a key
-//! that is down. So a small process of its own holds the last word on what is
+//! changed for the others: a second pointer on show, a way through a window,
+//! a key that is down. So a small process of its own holds the last word on what is
 //! owed, and says it to the server once Meccha is gone.
 
 use super::{Conn, Result};
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{FromRawFd, RawFd};
 
 /// More is never owed at once.
 const MOST: usize = 64 * 1024;

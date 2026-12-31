@@ -482,14 +482,16 @@ pub struct X11 {
     /// Whether every request means the second pointer and keyboard now.
     turned: bool,
     /// Who puts the desktop right if Meccha is killed, or why nobody does.
-    keeper: Option<Result<keeper::Keeper>>,
+    /// With its picture of nothing.
+    keeper: Option<Result<(keeper::Keeper, Option<u32>)>>,
 }
 
 impl Drop for X11 {
     fn drop(&mut self) {
         self.release();
+        let _ = self.take_back();
         if let Some(mut s) = self.second.take() {
-            s.end();
+            s.end(self.xtest);
         }
         self.owe();
     }

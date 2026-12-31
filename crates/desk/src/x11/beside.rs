@@ -8,7 +8,10 @@ use crate::{sprite, Person, Sent};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// What they are called, with the number of the process they serve.
+/// What they are called. They are never taken away again: programs of the
+/// person's ask about a pointer they have just seen, and GTK ends the whole
+/// program when the server no longer knows it. At rest it shows nothing, holds
+/// nothing and is in the last corner; the next Meccha takes it up.
 const NAME: &str = "Meccha";
 
 /// When the person last touched mouse or keyboard, told by the X server.
@@ -36,8 +39,8 @@ pub(super) struct Second {
     /// The window its keyboard goes to.
     focus: u32,
     /// Its pictures, from the whole fox to none, and an empty one, and the
-    /// windows that were told. None of them moves by itself: a server that
-    /// times a picture for a pointer falls when the pointer is taken away.
+    /// windows that were told. None of them moves by itself: X servers have
+    /// fallen over the timer of such a picture.
     looks: Option<(Vec<u32>, u32)>,
     told: Vec<u32>,
     /// Where it was shown last, over which window, since when, and how much
@@ -70,8 +73,8 @@ fn first(theirs: u16, ours: u16) -> u16 {
     if theirs == 0 || theirs == ours { 2 } else { theirs }
 }
 
-/// Every master pointer and keyboard, with its name.
-fn masters(c: &mut Conn, xinput: u8) -> Result<Vec<(u16, bool, String)>> {
+/// Every master pointer, with the keyboard that goes with it and its name.
+fn pointers(c: &mut Conn, xinput: u8) -> Result<Vec<(u16, u16, String)>> {
     let r = c.ask(xinput, 48, &[1])?;
     let mut out = Vec::new();
     let mut at = 32;
@@ -79,9 +82,11 @@ fn masters(c: &mut Conn, xinput: u8) -> Result<Vec<(u16, bool, String)>> {
         if at + 12 > r.len() {
             break;
         }
-        let (id, kind, classes, name) = (le16(&r, at), le16(&r, at + 2), le16(&r, at + 6), le16(&r, at + 8) as usize);
+        let (id, kind, with, classes, name) = (le16(&r, at), le16(&r, at + 2), le16(&r, at + 4), le16(&r, at + 6), le16(&r, at + 8) as usize);
         at += 12;
-        out.push((id, kind == 1, String::from_utf8_lossy(r.get(at..at + name).unwrap_or_default()).into_owned()));
+        if kind == 1 {
+            out.push((id, with, String::from_utf8_lossy(r.get(at..at + name).unwrap_or_default()).into_owned()));
+        }
         at += name + pad(name);
         for _ in 0..classes {
             if at + 4 > r.len() {
@@ -120,13 +125,49 @@ fn gone(still: Duration) -> usize {
     ((1.0 - sprite::fox(still, false)) * sprite::STEPS as f64).round() as usize
 }
 
-/// The request that takes this pointer and its keyboard away.
-fn removal(xinput: u8, pointer: u16) -> Vec<u8> {
-    let mut req = vec![xinput, 43, 5, 0, 1, 0, 0, 0];
-    req.extend([2, 0, 3, 0]);
-    req.extend(pointer.to_le_bytes());
-    req.extend([2, 0, 0, 0, 0, 0]);
-    req
+/// Whether this pointer is nobody's, and from now on this connection's: as
+/// the owner of a selection, which ends with the connection.
+fn claim(c: &mut Conn, pointer: u16) -> Result<bool> {
+    let name = c.atom(&format!("_MECCHA_POINTER_{pointer}"))?;
+    if le32(&c.ask(23, 0, &[name])?, 8) != 0 {
+        return Ok(false);
+    }
+    let me = c.hidden()?;
+    c.words(22, 0, &[me, name, 0])?;
+    c.sync()?;
+    Ok(true)
+}
+
+/// A pointer and its keyboard: one that an earlier Meccha left, else a new
+/// one.
+fn own_pointer(c: &mut Conn, xinput: u8) -> Result<(u16, u16)> {
+    let had = pointers(c, xinput)?;
+    for (id, keyboard, _) in had.iter().filter(|p| p.2.starts_with(NAME)) {
+        if claim(c, *id)? {
+            return Ok((*id, *keyboard));
+        }
+    }
+    let mut req = vec![xinput, 43, 6, 0, 1, 0, 0, 0];
+    req.extend([1, 0, 4, 0, NAME.len() as u8, 0, 1, 1]);
+    req.extend(NAME.as_bytes());
+    req.extend([0, 0]);
+    c.send(&req)?;
+    c.sync()?;
+    let (id, keyboard, _) = pointers(c, xinput)?.into_iter().find(|p| p.2.starts_with(NAME) && !had.iter().any(|h| h.0 == p.0)).ok_or("the X server gives no second pointer")?;
+    claim(c, id)?;
+    Ok((id, keyboard))
+}
+
+/// The requests that put it to rest, on a connection that means it: this
+/// picture of nothing over all these windows, its keyboard nowhere.
+fn rests(c: &Conn, (xtest, xinput): (u8, u8), (pointer, keyboard): (u16, u16), none: Option<u32>, told: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (none, w) in none.iter().flat_map(|n| told.iter().chain([&c.root]).map(move |w| (*n, *w))) {
+        out.extend(request(xinput, 42, &[w, none, pointer as u32]));
+    }
+    out.extend(faked(xtest, 6, 0, c.width as i16 - 1, c.height as i16 - 1, c.root));
+    out.extend(request(xinput, 49, &[0, 0, keyboard as u32]));
+    out
 }
 
 /// The request that closes a hole.
@@ -137,17 +178,29 @@ fn closed(shape: u8, (window, was): &Hole) -> Vec<u8> {
     }
 }
 
-fn looks(c: &mut Conn) -> Result<(Vec<u32>, u32)> {
+/// How pictures of pointers are made here: the extension and its format.
+fn painter(c: &mut Conn) -> Result<(u8, u32)> {
     let render = c.extension("RENDER")?.ok_or("no RENDER")?;
     c.ask(render, 0, &[0, 11])?;
     let r = c.ask(render, 1, &[])?;
     let format = (0..le32(&r, 8) as usize).map(|i| 32 + i * 28).find(|at| r.len() >= at + 28 && r[at + 4] == 1 && r[at + 5] == 32 && le16(&r, at + 8) == 16 && le16(&r, at + 20) == 24 && le16(&r, at + 22) == 255).map(|at| le32(&r, at)).ok_or("no colors with cover")?;
+    Ok((render, format))
+}
+
+/// A picture of nothing.
+fn nothing(c: &mut Conn) -> Result<u32> {
+    let (render, format) = painter(c)?;
+    picture(c, render, format, 8, 1, &[0; 4], 0)
+}
+
+fn looks(c: &mut Conn) -> Result<(Vec<u32>, u32)> {
+    let (render, format) = painter(c)?;
     // The desktop's own word for how fine the screen is.
     let root = c.root;
     let dots = c.text(root, "RESOURCE_MANAGER").lines().find_map(|l| l.strip_prefix("Xft.dpi:")?.trim().parse::<f64>().ok()).unwrap_or(96.0);
     let scale = (dots / 96.0).clamp(1.0, 4.0) * sprite::larger();
     let sprite = sprite::Sprite::new(scale);
-    let none = picture(c, render, format, 8, 1, &[0; 4], 0)?;
+    let none = nothing(c)?;
     let mut frames = Vec::new();
     for left in (0..=sprite::STEPS).rev() {
         let bits = sprite.with(left as f64 / sprite::STEPS as f64);
@@ -162,31 +215,7 @@ impl Second {
         let mut c = Conn::open(display)?;
         let xinput = c.extension("XInputExtension")?.ok_or("the X server has no XInput extension")?;
         c.ask(xinput, 47, &[2])?;
-        // One may be left where everything of a Meccha was killed at once.
-        // Another that is at work keeps its own.
-        for (id, pointer, called) in masters(&mut c, xinput)? {
-            let of = called.strip_prefix(NAME).and_then(|n| n.trim().split(' ').next()?.parse::<u32>().ok());
-            if pointer && of.is_some_and(|pid| std::path::Path::new("/proc/self").exists() && !std::path::Path::new(&format!("/proc/{pid}")).exists()) {
-                c.send(&removal(xinput, id))?;
-                let _ = c.sync();
-            }
-        }
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let name = format!("{NAME} {} {}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-        let words = (name.len() + pad(name.len())) as u16 / 4;
-        let mut req = vec![xinput, 43];
-        req.extend((4 + words).to_le_bytes());
-        req.extend([1, 0, 0, 0, 1, 0]);
-        req.extend((2 + words).to_le_bytes());
-        req.extend((name.len() as u16).to_le_bytes());
-        req.extend([1, 1]);
-        req.extend(name.as_bytes());
-        req.extend(vec![0; pad(name.len())]);
-        c.send(&req)?;
-        c.sync()?;
-        let all = masters(&mut c, xinput)?;
-        let one = |pointer: bool| all.iter().find(|m| m.1 == pointer && m.2.strip_prefix(&name).is_some_and(|rest| rest.starts_with(' '))).map(|m| m.0);
-        let (pointer, keyboard) = one(true).zip(one(false)).ok_or("the X server gives no second pointer")?;
+        let (pointer, keyboard) = own_pointer(&mut c, xinput)?;
         // From here on this connection means them.
         c.words(xinput, 44, &[0, pointer as u32])?;
         c.sync()?;
@@ -228,11 +257,14 @@ impl Second {
         }
     }
 
-    /// Meccha is done: the person's pointer is the only one again.
-    pub(super) fn end(&mut self) {
-        self.show(None);
-        let _ = self.c.send(&removal(self.xinput, self.pointer));
-        let _ = self.c.sync();
+    /// Meccha is done: the person's pointer is the only one to be seen.
+    pub(super) fn end(&mut self, xtest: u8) {
+        let all = rests(&self.c, (xtest, self.xinput), (self.pointer, self.keyboard), self.looks.as_ref().map(|l| l.1), &self.told);
+        let _ = self.c.stream.write_all(&all);
+        // What was asked is no longer counted: nothing is after this.
+        let _ = self.c.stream.write_all(&request(43, 0, &[]));
+        let mut answer = [0u8; 32];
+        while self.c.stream.read_exact(&mut answer).is_ok() && answer[0] != 1 {}
     }
 }
 
@@ -354,16 +386,31 @@ impl X11 {
             for (w, theirs) in &s.guests {
                 out.extend(request(s.xinput, 44, &[*w, first(*theirs, s.pointer) as u32]));
             }
-            out.extend(removal(s.xinput, s.pointer));
         }
-        if !out.is_empty() {
+        if !out.is_empty() || self.second.is_some() {
+            if self.keeper.is_none() {
+                // It has a picture of its own: Meccha's go with Meccha.
+                self.keeper = Some(Conn::open(&self.display).and_then(|mut c| {
+                    let none = nothing(&mut c).ok();
+                    keeper::Keeper::new(c).map(|k| (k, none))
+                }));
+            }
+            if let (Some(s), Some(Ok((_, none)))) = (&self.second, &self.keeper) {
+                // From here on it speaks for the second pointer.
+                out.extend(request(s.xinput, 44, &[0, s.pointer as u32]));
+                let (held, down) = if self.turned { (&self.held, &self.down) } else { (&s.held, &s.down) };
+                for code in held.iter().rev().flat_map(|(_, codes)| codes.iter().rev()) {
+                    out.extend(faked(self.xtest, 3, *code, 0, 0, 0));
+                }
+                for button in down {
+                    out.extend(faked(self.xtest, 5, *button, 0, 0, 0));
+                }
+                out.extend(rests(&self.c, (self.xtest, s.xinput), (s.pointer, s.keyboard), *none, &s.told));
+            }
             // With an answer: then the server has read it all.
             out.extend(request(43, 0, &[]));
-            if self.keeper.is_none() {
-                self.keeper = Some(Conn::open(&self.display).and_then(keeper::Keeper::new));
-            }
         }
-        if let Some(Ok(k)) = &mut self.keeper {
+        if let Some(Ok((k, _))) = &mut self.keeper {
             k.owes(out);
         }
     }
@@ -609,6 +656,7 @@ impl X11 {
             if let Some(s) = &mut self.second {
                 s.show(None);
             }
+            self.owe();
             return;
         };
         if self.alone.is_some() || self.second().is_err() {
@@ -623,6 +671,7 @@ impl X11 {
             s.at = (x, y);
             s.show(inner);
         }
+        self.owe();
     }
 
     /// A window by itself, also under others: the server keeps its picture

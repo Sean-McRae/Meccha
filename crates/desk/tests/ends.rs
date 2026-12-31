@@ -1,6 +1,6 @@
 //! Meccha comes and goes many times on one desktop, and the desktop stays:
-//! on X11 its second pointer is made and taken away again each time, also
-//! when Meccha is killed in the middle of something.
+//! also when it is killed in the middle of something, and so do the programs
+//! that saw its pointer.
 
 mod common;
 
@@ -50,21 +50,13 @@ fn one_that_is_killed() {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn xinput(args: &[&str]) -> String {
-    String::from_utf8_lossy(&Command::new("xinput").args(args).output().expect("xinput").stdout).into_owned()
-}
-
-/// What a Meccha that was killed left behind: a pointer of its own, a key or
-/// a button of the person's that is down.
+/// What a Meccha that was killed left behind: its pointer somewhere on the
+/// screen, a key or a button that is down.
 #[cfg(target_os = "linux")]
 fn left() -> Vec<String> {
-    let all = xinput(&["list", "--name-only"]);
-    let mut out: Vec<String> = all.lines().filter(|l| l.contains("Meccha")).map(str::to_string).collect();
-    for device in ["Virtual core pointer", "Virtual core keyboard"] {
-        out.extend(xinput(&["query-state", device]).lines().filter(|l| l.contains("=down")).map(|l| format!("{device}: {}", l.trim())));
-    }
-    out
+    let out = Command::new("python3").arg(file("pointers.py")).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
 }
 
 #[cfg(windows)]
@@ -108,6 +100,7 @@ fn nothing_stays_behind_when_it_is_killed() {
         let heard = std::thread::spawn(move || lines.count());
         std::thread::sleep(Duration::from_millis(if at == "holding" { 2_500 } else { 300 + round * 137 }));
         let before = left();
+        assert!(!cfg!(target_os = "linux") || !before.is_empty(), "it was not at work");
         seen |= at == "holding" && before.iter().any(|l| l.contains("=down"));
         // Kill -9: it gets no word in.
         child.kill().unwrap();
@@ -120,7 +113,12 @@ fn nothing_stays_behind_when_it_is_killed() {
         assert!(left().is_empty(), "{at}: {:?}", left());
         // And nobody holds on to what was open in it.
         heard.join().unwrap();
-        // The next one works as ever.
+        // The next one works as ever, and with the same pointer.
+        #[cfg(target_os = "linux")]
+        {
+            let all = Command::new("xinput").args(["list", "--name-only"]).output().unwrap().stdout;
+            assert_eq!(String::from_utf8_lossy(&all).lines().filter(|l| l.ends_with("Meccha pointer")).count(), 1);
+        }
         hands().ok(json!({"action": "click", "target": "Greet", "window": "Desk test"}));
     }
     assert!(seen, "it never held anything");
