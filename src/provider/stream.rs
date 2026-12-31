@@ -6,7 +6,7 @@
 
 use super::{
     http_status_is_transient, merge_anthropic_usage, merge_llama_timings, merge_openai_usage, parse_anthropic_message,
-    parse_openai_completion_with, tool_arguments, Block, Delta, DeltaCallback, LlmResponse, ProviderError, Reasoning,
+    parse_openai_completion_with, tool_arguments, whole_arguments, Block, Delta, DeltaCallback, LlmResponse, ProviderError, Reasoning,
     Timings, Usage,
 };
 use anyhow::Result;
@@ -423,6 +423,23 @@ impl AnthropicReply {
     pub fn new(model: &str, repair: bool) -> Self {
         Self { blocks: BTreeMap::new(), usage: Usage::default(), stop_reason: String::new(), model: model.to_string(), terminal: false, repair }
     }
+
+    /// The reply up to and with the call at `index`, when that one is whole.
+    fn called(&self, index: usize) -> Option<Vec<Block>> {
+        let Some(Partial::ToolUse { args, name, .. }) = self.blocks.get(&index) else { return None };
+        whole_arguments(args).filter(|_| !name.is_empty())?;
+        Some(
+            self.blocks
+                .range(..=index)
+                .filter_map(|(_, partial)| match partial {
+                    Partial::Text(text) if !text.is_empty() => Some(Block::Text { text: text.clone() }),
+                    Partial::Text(_) | Partial::Skipped => None,
+                    Partial::Thinking(thinking, signature) => Some(Block::Thinking { thinking: thinking.clone(), signature: signature.clone(), field: None, raw: None }),
+                    Partial::ToolUse { id, name, initial, args } => Some(Block::ToolUse { id: id.clone(), name: name.clone(), input: whole_arguments(args).unwrap_or_else(|| initial.clone()) }),
+                })
+                .collect(),
+        )
+    }
 }
 
 fn index_of(value: &Value) -> usize {
@@ -533,6 +550,11 @@ impl ReplyGrammar for AnthropicReply {
                     _ => {}
                 }
             }
+            "content_block_stop" => {
+                if let Some(so_far) = self.called(index_of(&value)) {
+                    on_delta(Delta::Call(so_far));
+                }
+            }
             "message_delta" => {
                 if let Some(reason) = value.get("delta").and_then(|d| d.get("stop_reason")).and_then(Value::as_str) {
                     self.stop_reason = reason.to_string();
@@ -603,6 +625,42 @@ struct CallPart {
     id: String,
     name: String,
     args: String,
+    end: ObjectEnd,
+    /// It was whole and has been handed over: nothing changes it any more.
+    told: bool,
+    /// Its id is Meccha's: the server had not said one by then.
+    minted: bool,
+}
+
+/// Finds the end of a JSON object that comes in pieces, reading each piece
+/// once.
+#[derive(Default, Debug)]
+struct ObjectEnd {
+    depth: usize,
+    text: bool,
+    escaped: bool,
+}
+
+impl ObjectEnd {
+    /// Whether the object ends in `piece`.
+    fn within(&mut self, piece: &str) -> bool {
+        let mut ended = false;
+        for byte in piece.bytes() {
+            match byte {
+                _ if self.escaped => self.escaped = false,
+                b'\\' if self.text => self.escaped = true,
+                b'"' => self.text = !self.text,
+                _ if self.text => {}
+                b'{' | b'[' => self.depth += 1,
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    ended |= self.depth == 0;
+                }
+                _ => {}
+            }
+        }
+        ended && self.depth == 0
+    }
 }
 
 pub struct OpenAiReply {
@@ -642,18 +700,41 @@ impl OpenAiReply {
     fn call_delta(&mut self, pos: usize, call: &Value, on_delta: DeltaCallback<'_>) {
         let wire = call.get("index").and_then(Value::as_u64).map(|v| v as usize).unwrap_or(pos);
         let id = str_at(call, "id");
+        let nothing = Value::Null;
+        let function = call.get("function").unwrap_or(&nothing);
+        let name = str_at(function, "name");
+        let more = match function.get("arguments") {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
         let mut key = self.alias.get(&wire).copied().unwrap_or(wire);
-        // A different id at an index already in use is a new call.
-        if !id.is_empty() && self.calls.get(&key).is_some_and(|c| !c.id.is_empty() && c.id != id) {
+        // A different id at an index already in use is a new call; one that
+        // comes alone after a call without any is that call's.
+        let late = |c: &CallPart| c.minted && name.is_empty() && more.is_empty();
+        if !id.is_empty() && self.calls.get(&key).is_some_and(|c| !c.id.is_empty() && c.id != id && !late(c)) {
+            key = self.calls.keys().next_back().map_or(0, |k| k + 1).max(wire);
+            self.alias.insert(wire, key);
+        }
+        // After its end a call is only said again, or the next one begins:
+        // some servers tell calls apart by neither index nor id.
+        let mut same = String::new();
+        if let Some(whole) = self.calls.get(&key).filter(|c| c.told) {
+            let another = if more.is_empty() { !name.is_empty() && name != whole.name } else { more.starts_with('{') && more != whole.args.trim() };
+            if !id.is_empty() || !another {
+                return;
+            }
+            same = whole.name.clone();
             key = self.calls.keys().next_back().map_or(0, |k| k + 1).max(wire);
             self.alias.insert(wire, key);
         }
         let entry = self.calls.entry(key).or_default();
+        if entry.name.is_empty() && name.is_empty() {
+            entry.name = same;
+        }
         if !id.is_empty() {
             entry.id = id.to_string();
         }
-        let Some(function) = call.get("function") else { return };
-        let name = str_at(function, "name");
         // Names arrive whole in the first piece; some servers repeat them
         // in every piece, or send them cumulatively.
         if !name.is_empty() && name != entry.name {
@@ -672,6 +753,29 @@ impl OpenAiReply {
         if entry.args.len() > before {
             on_delta(Delta::ToolInput(entry.args[before..].chars().count()));
         }
+        let CallPart { end, args, .. } = entry;
+        if end.within(&args[before..]) && !entry.name.is_empty() && whole_arguments(&entry.args).is_some() {
+            entry.told = true;
+            let so_far = self.called(key);
+            on_delta(Delta::Call(so_far));
+        }
+    }
+
+    /// The reply up to and with the call `key`.
+    fn called(&mut self, key: usize) -> Vec<Block> {
+        let mut content = self.thinking.clone().into_blocks();
+        if !self.text.is_empty() {
+            content.push(Block::Text { text: self.text.clone() });
+        }
+        for (_, call) in self.calls.range_mut(..=key).filter(|(_, c)| !c.name.is_empty() || !c.args.trim().is_empty()) {
+            // It keeps the id it is known by from here on.
+            if call.id.is_empty() {
+                call.id = crate::models::ids::mint();
+                call.minted = true;
+            }
+            content.push(Block::ToolUse { id: call.id.clone(), name: call.name.clone(), input: whole_arguments(&call.args).unwrap_or_else(|| json!({})) });
+        }
+        content
     }
 }
 

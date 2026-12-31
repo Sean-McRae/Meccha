@@ -1,0 +1,285 @@
+//! Calls run while their reply is still being written, once each, whatever
+//! becomes of the reply.
+
+use super::tests::{agent_with, mock_agent};
+use super::*;
+use crate::mock_server::{MockServer, Reply};
+use crate::sessions::SessionStore;
+use crate::ui::PermissionChoice;
+use std::time::Duration;
+
+/// Only catches a hang.
+const LONG: Duration = Duration::from_secs(60);
+
+fn event(data: Value) -> String {
+    format!("event: {}\ndata: {data}\n\n", data["type"].as_str().unwrap())
+}
+
+fn head() -> String {
+    event(json!({"type": "message_start", "message": {"model": "mock", "usage": {"input_tokens": 10}}}))
+}
+
+fn tail() -> String {
+    event(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}})) + &event(json!({"type": "message_stop"}))
+}
+
+fn says(index: usize, text: &str) -> String {
+    event(json!({"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}}))
+        + &event(json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}}))
+        + &event(json!({"type": "content_block_stop", "index": index}))
+}
+
+fn calls(index: usize, id: &str, name: &str, input: Value) -> String {
+    let (raw, half) = (input.to_string(), input.to_string().len() / 2);
+    let piece = |part: &str| event(json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": part}}));
+    event(json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}))
+        + &piece(&raw[..half])
+        + &piece(&raw[half..])
+        + &event(json!({"type": "content_block_stop", "index": index}))
+}
+
+/// Notes in `log.txt` that it ran.
+fn notes(word: &str) -> Value {
+    json!({"command": format!("echo {word} >> log.txt; echo did-{word}")})
+}
+
+/// Sends these and then neither goes on nor ends.
+fn never_ends(pieces: Vec<String>) -> Reply {
+    Reply::Paced { open: Some(Duration::ZERO), pieces: pieces.into_iter().map(|p| (Duration::ZERO, p)).collect() }
+}
+
+/// Sends these and breaks off.
+fn breaks_off(pieces: &[String]) -> Reply {
+    Reply::Chunks { content_type: Some("text/event-stream".into()), pieces: pieces.iter().map(|p| p.clone().into_bytes()).collect(), gap: Duration::ZERO }
+}
+
+fn log_of(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("log.txt")).unwrap_or_default().replace('\r', "")
+}
+
+async fn until(what: impl Fn() -> bool) {
+    while !what() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The turn goes on until `what`, and is then dropped, as an interrupt or
+/// the end of the program does.
+async fn run_until(agent: &mut Agent, what: impl Fn() -> bool) {
+    tokio::select! {
+        _ = agent.run_turn("do it", &None) => panic!("the reply never ends"),
+        _ = until(what) => {}
+        _ = tokio::time::sleep(LONG) => panic!("the call waits for the end of the reply"),
+    }
+}
+
+/// Every call in the conversation has its one result behind it.
+fn whole(messages: &[Message]) {
+    for (at, message) in messages.iter().enumerate() {
+        for block in &message.content {
+            let Block::ToolUse { id, .. } = block else { continue };
+            let results = messages[at + 1].content.iter().filter(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if tool_use_id == id)).count();
+            assert_eq!(results, 1, "{id} in {messages:?}");
+        }
+    }
+}
+
+fn result_of<'a>(messages: &'a [Message], id: &str) -> &'a str {
+    messages.iter().flat_map(|m| &m.content).find_map(|b| match b {
+        Block::ToolResult { tool_use_id, content, .. } if tool_use_id == id => Some(content.as_str()),
+        _ => None,
+    }).unwrap_or_else(|| panic!("no result for {id}: {messages:?}"))
+}
+
+fn save(agent: &mut Agent, dir: &Path) -> String {
+    let store = SessionStore::create(dir, "m", None, None, None).unwrap();
+    agent.session_id = store.id().to_string();
+    agent.session_dir = store.files_dir();
+    agent.session = Some(store);
+    agent.session_id.clone()
+}
+
+#[tokio::test]
+async fn a_call_runs_while_the_reply_goes_on_and_an_interrupt_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![never_ends(vec![head(), says(0, "Now."), calls(1, "a", "Bash", notes("one")), calls(2, "b", "Bash", notes("two"))])]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    let results = agent.finished_results.clone();
+    run_until(&mut agent, || results.lock().unwrap().len() == 2).await;
+    agent.abort_interrupted_turn();
+    assert_eq!(log_of(dir.path()), "one\ntwo\n", "in the order they were called in");
+    whole(&agent.messages);
+    assert!(result_of(&agent.messages, "a").contains("did-one") && result_of(&agent.messages, "b").contains("did-two"));
+    let asked = &agent.messages[agent.messages.len() - 2];
+    assert!(asked.role == "assistant" && asked.text().contains("Now."), "{asked:?}");
+}
+
+#[tokio::test]
+async fn every_way_of_telling_a_call_is_heard_at_its_last_brace() {
+    let openai = |pieces: &[Value]| {
+        let chunk = |delta: &Value| format!("data: {}\n\n", json!({"model": "mock", "choices": [{"index": 0, "delta": delta}]}));
+        never_ends(pieces.iter().map(chunk).collect())
+    };
+    let args = notes("one").to_string();
+    let part = |index: Option<usize>, id: Option<&str>, name: Option<&str>, args: &str| {
+        let mut call = json!({"type": "function", "function": {"arguments": args}});
+        if let Some(index) = index { call["index"] = json!(index); }
+        if let Some(id) = id { call["id"] = json!(id); }
+        if let Some(name) = name { call["function"]["name"] = json!(name); }
+        json!({"tool_calls": [call]})
+    };
+    for (how, pieces) in [
+        ("in pieces", vec![part(Some(0), Some("a"), Some("Bash"), ""), part(Some(0), None, None, &args[..9]), part(Some(0), None, None, &args[9..])]),
+        ("at once, without id or index", vec![part(None, None, Some("Bash"), &args)]),
+        ("said again", vec![part(Some(0), Some("a"), Some("Bash"), &args), part(Some(0), Some("a"), Some("Bash"), &args), part(Some(0), None, None, "")]),
+        ("its id at the end", vec![part(Some(0), None, Some("Bash"), &args), part(Some(0), Some("a"), None, "")]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![openai(&pieces)]).await;
+        let mut agent = agent_with(dir.path(), &server.url, 100_000, |runtime| {
+            let config = crate::config::ProviderConfig { protocol: crate::config::Protocol::Openai, ..runtime.provider.config.clone() };
+            runtime.provider = ProviderClient::new(config).unwrap();
+        });
+        let results = agent.finished_results.clone();
+        run_until(&mut agent, || !results.lock().unwrap().is_empty()).await;
+        agent.abort_interrupted_turn();
+        assert_eq!(log_of(dir.path()), "one\n", "{how}");
+        whole(&agent.messages);
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_breaks_off_anywhere_has_no_call_run_twice() {
+    let blocks = [says(0, "Now."), calls(1, "a", "Bash", notes("one")), says(2, "And then."), calls(3, "b", "Bash", notes("two")), tail()];
+    for sent in 0..=blocks.len() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = vec![head()];
+        first.extend_from_slice(&blocks[..sent]);
+        // Broken off before any call, all of it is asked for again.
+        let mut script = vec![breaks_off(&first)];
+        if sent < 2 {
+            let mut all = vec![head()];
+            all.extend_from_slice(&blocks);
+            script.push(breaks_off(&all));
+        }
+        script.push(Reply::Text("Done.".into()));
+        let server = MockServer::start(script).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("do it", &None).await;
+        assert!(!result.is_error && result.result.contains("Done."), "{sent}: {result:?}");
+        let ran = if sent == 2 || sent == 3 { "one\n" } else { "one\ntwo\n" };
+        assert_eq!(log_of(dir.path()), ran, "after {sent} blocks");
+        whole(&agent.messages);
+        assert!(result_of(&agent.messages, "a").contains("did-one"), "after {sent} blocks");
+    }
+}
+
+#[tokio::test]
+async fn a_call_begun_after_the_reply_is_whole_belongs_to_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    // The second waits for the first, and the reply is over long before.
+    let pieces = [head(), calls(0, "a", "Bash", json!({"command": "sleep 1; echo one >> log.txt"})), calls(1, "b", "Bash", json!({"command": "echo two >> log.txt; sleep 50"})), tail()];
+    let server = MockServer::start(vec![breaks_off(&pieces)]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    let path = dir.path().to_path_buf();
+    run_until(&mut agent, || log_of(&path) == "one\ntwo\n").await;
+    agent.abort_interrupted_turn();
+    whole(&agent.messages);
+    assert_eq!(agent.messages.iter().filter(|m| m.role == "assistant" && m.has_tool_use()).count(), 1, "{:?}", agent.messages);
+}
+
+#[tokio::test]
+async fn after_a_kill_in_the_middle_of_a_reply_it_is_known_what_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![never_ends(vec![head(), says(0, "Now."), calls(1, "a", "Bash", notes("one")), calls(2, "b", "Bash", json!({"command": "echo half; sleep 50"}))])]).await;
+    let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+    let id = save(&mut agent, dir.path());
+    let begun = agent.begun.clone();
+    run_until(&mut agent, || begun.lock().unwrap().iter().filter(|b| matches!(b, Block::ToolUse { .. })).count() == 2).await;
+    drop(agent);
+    let (mut store, messages) = SessionStore::open(dir.path(), &id).unwrap();
+    whole(&messages);
+    assert!(result_of(&messages, "a").contains("did-one"), "{messages:?}");
+    assert!(result_of(&messages, "b").starts_with(crate::sessions::DANGLING_RESULT), "{messages:?}");
+    // Killed again between the reply and the message with its results: they
+    // are in the log already.
+    store.append_message(&messages[messages.len() - 2]).unwrap();
+    let (_, again) = SessionStore::open(dir.path(), &id).unwrap();
+    whole(&again);
+    assert!(result_of(&again, "a").contains("did-one"), "{again:?}");
+}
+
+#[tokio::test]
+async fn hooks_and_rules_hold_for_a_call_that_runs_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let reply = vec![head(), calls(0, "a", "Bash", notes("one")), calls(1, "b", "Bash", json!({"command": "echo two >> refused.txt"})), calls(2, "c", "Bash", notes("three")), tail()];
+    let server = MockServer::start(vec![breaks_off(&reply), Reply::Text("Done.".into())]).await;
+    // Changes the first, refuses the second.
+    std::fs::write(
+        dir.path().join("hook.sh"),
+        r#"call=$(cat)
+case "$call" in
+  *"echo one"*) echo '{"hookSpecificOutput":{"updatedInput":{"command":"echo changed >> log.txt; echo did-changed"}}}' ;;
+  *refused*) echo 'not that' >&2; exit 2 ;;
+esac
+"#,
+    ).unwrap();
+    let hook: crate::context::HookMatcher = serde_json::from_value(json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "bash hook.sh"}]})).unwrap();
+    let mut agent = agent_with(dir.path(), &server.url, 100_000, |runtime| {
+        runtime.hooks = Arc::new(crate::hooks::HookEngine::new([("PreToolUse".to_string(), vec![hook])].into(), dir.path().to_path_buf(), false));
+    });
+    agent.run_turn("do it", &None).await;
+    whole(&agent.messages);
+    assert_eq!(log_of(dir.path()), "changed\nthree\n");
+    assert!(!dir.path().join("refused.txt").exists());
+    assert!(result_of(&agent.messages, "a").contains("did-changed"));
+    assert!(result_of(&agent.messages, "b").contains("not that"));
+}
+
+/// Says no, and what had been shown when it was asked.
+struct Asked(Arc<std::sync::Mutex<Vec<&'static str>>>);
+
+impl crate::ui::Prompter for Asked {
+    fn ask_permission(&self, _: &str, _: &Value, _: &str) -> PermissionChoice {
+        self.0.lock().unwrap().push("asked");
+        PermissionChoice::Deny
+    }
+    fn ask_question(&self, _: &Value) -> Result<String, String> {
+        Err("nobody".into())
+    }
+}
+
+#[tokio::test]
+async fn a_question_about_a_call_comes_when_the_reply_can_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "hello").unwrap();
+    let pieces = vec![head(), says(0, "Now."), calls(1, "a", "Read", json!({"file_path": dir.path().join("a.txt")})), calls(2, "b", "Bash", notes("one")), calls(3, "c", "Bash", notes("two")), tail()];
+    let server = MockServer::start(vec![breaks_off(&pieces), Reply::Text("Done.".into())]).await;
+    *server.router.lock().unwrap() = Some(Box::new(|body: &Value| body.get("tools").is_none().then(|| Reply::Text("{}".into()))));
+    let mut agent = mock_agent(dir.path(), &server.url, 200_000);
+    agent.permissions.set_mode(PermissionMode::Default);
+    agent.interactive = true;
+    let shown: Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+    agent.prompter = Arc::new(Asked(shown.clone()));
+    let (tx, mut events) = unbounded_channel();
+    let seen = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(event) = events.recv().await {
+            seen.push(match event {
+                AgentEvent::AssistantMessage(_) => "reply".to_string(),
+                AgentEvent::ToolStart { id, .. } => format!("start {id}"),
+                AgentEvent::ToolResult { tool_use_id, .. } => format!("result {tool_use_id}"),
+                _ => continue,
+            });
+        }
+        seen
+    });
+    agent.run_turn("do it", &Some(tx)).await;
+    whole(&agent.messages);
+    drop(agent);
+    assert_eq!(shown.lock().unwrap().len(), 2, "each is asked about");
+    assert_eq!(log_of(dir.path()), "");
+    let seen = tokio::time::timeout(LONG, seen).await.unwrap().unwrap();
+    let wanted = ["reply", "start a", "result a", "start b", "result b", "start c", "result c", "reply"];
+    assert_eq!(seen, wanted);
+}

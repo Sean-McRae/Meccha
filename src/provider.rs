@@ -746,6 +746,16 @@ pub enum Delta {
     /// Characters of a tool call's arguments streamed so far in this piece
     /// (a long Write streams for minutes): progress, not content.
     ToolInput(usize),
+    /// A tool call is whole while the reply goes on: the reply up to and with
+    /// it. Only for a caller that goes on from a broken reply
+    /// ([`CallOptions::goes_on`]): once told, it is never asked for again.
+    Call(Vec<Block>),
+}
+
+/// The arguments of a call as far as they came, when they are whole beyond
+/// any doubt. None at all may be more to come.
+fn whole_arguments(raw: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(raw.trim()).ok().filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
 }
 
 pub type DeltaCallback<'a> = &'a (dyn Fn(Delta) + Send + Sync);
@@ -1294,7 +1304,16 @@ impl ProviderClient {
             let inline_tags = &resolved.profile.reasoning.inline_tags;
             let inline_on = inline_tags.iter().any(|(open, close)| !open.is_empty() && !close.is_empty());
             let inline = std::sync::Mutex::new(if inline_on { Some(think::InlineThink::new(inline_tags)) } else { None });
+            // A call was handed over: it may have run already.
+            let called = AtomicBool::new(false);
             let wrapped = |delta: Delta| {
+                if let Delta::Call(so_far) = delta {
+                    if opts.goes_on {
+                        called.store(true, Ordering::SeqCst);
+                        on_delta(Delta::Call(if inline_on { think::split_inline(so_far, inline_tags) } else { so_far }));
+                    }
+                    return;
+                }
                 emitted.store(true, Ordering::SeqCst);
                 first_token.lock().unwrap().get_or_insert_with(std::time::Instant::now);
                 if !inline_on {
@@ -1342,10 +1361,14 @@ impl ProviderClient {
             crate::daemon::breaker::record(&self.config.base_url, Err(perr));
             gone += u32::from(attempt.silent.load(Ordering::SeqCst));
             // What had arrived is not asked for a second time.
-            if opts.goes_on && perr.retry_class() == RetryClass::Transient {
+            if opts.goes_on && (perr.retry_class() == RetryClass::Transient || called.load(Ordering::SeqCst)) {
                 if let Some(kept) = attempt.left.lock().unwrap().take().and_then(|left| worth_keeping(left, &resolved.profile.reasoning.inline_tags)) {
                     return Ok(kept);
                 }
+            }
+            // Nor is a call that may have run.
+            if called.load(Ordering::SeqCst) {
+                return Err(err);
             }
             if matches!(perr, ProviderError::Http { status: 429 | 529, .. }) {
                 crate::swarm::answered(&self.config.base_url, true);
@@ -1835,6 +1858,13 @@ impl ProviderClient {
         self.before_send(&req.model, opts, &body);
         let url = self.endpoint();
         let response = self.send_stream_request(&url, &body, &req.model, attempt).await?;
+        let on_delta = &|delta: Delta| match delta {
+            Delta::Call(mut so_far) => {
+                note_what_it_followed(&mut so_far, before);
+                on_delta(Delta::Call(so_far))
+            }
+            other => on_delta(other),
+        };
         let mut reply = self.read_reply(response, AnthropicReply::new(&req.model, resolved.profile.calls.repair), None, &req.model, attempt, on_delta).await;
         if let Some(reply) = attempt.left.lock().unwrap().as_mut().or(reply.as_mut().ok()) {
             note_what_it_followed(&mut reply.content, before);
@@ -1952,10 +1982,11 @@ impl ProviderClient {
             *attempt.left.lock().unwrap() = reader.broken_off();
             return Err(err);
         }
-        if let Some(lines) = &mut lines {
-            reader.feed(&lines.finish(), on_delta)?;
-        }
-        if let Err(err) = reader.close(on_delta) {
+        let rest = match &mut lines {
+            Some(lines) => reader.feed(&lines.finish(), on_delta).map(drop),
+            None => Ok(()),
+        };
+        if let Err(err) = rest.and_then(|_| reader.close(on_delta)) {
             *attempt.left.lock().unwrap() = reader.broken_off();
             return Err(err);
         }
@@ -2296,7 +2327,7 @@ fn tool_arguments(raw: &str, cut_off: bool, repair: bool) -> Value {
 /// Reasoning deltas of an OpenAI-style reply, by the field they came in:
 /// a text field (`reasoning_content`, `reasoning`, `thinking`) and the
 /// structured `reasoning_details` array, kept exactly as received.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Reasoning {
     text: String,
     field: Option<String>,

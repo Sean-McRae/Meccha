@@ -799,6 +799,8 @@ fn delta_tokens(delta: &Delta) -> u64 {
     let chars = match delta {
         Delta::Text(t) | Delta::Thinking(t) => t.chars().count(),
         Delta::ToolInput(chars) => *chars,
+        // Counted while it came.
+        Delta::Call(_) => return 0,
     };
     ((chars as u64) / 4).max(1)
 }
