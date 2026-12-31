@@ -287,13 +287,19 @@ pub fn send_behind(pid: i32) {
     unsafe { EnumWindows(Some(each), pid as LPARAM) };
 }
 
-/// Whether the person is in a window of this program: it has the keyboard.
-pub fn in_front(pid: i32) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+/// The title of the window of this program that the person is in: it has the
+/// keyboard.
+pub fn in_front(pid: i32) -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
     let mut owner = 0;
-    // SAFETY: a window or none, and a place for a number.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut owner) };
-    owner == pid as u32
+    let mut title = [0u16; 1024];
+    // SAFETY: a window or none, and places of the size they are said to have.
+    unsafe {
+        let window = GetForegroundWindow();
+        GetWindowThreadProcessId(window, &mut owner);
+        let n = if owner == pid as u32 { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) } else { return None };
+        Some(String::from_utf16_lossy(&title[..n.max(0) as usize]))
+    }
 }
 
 /// Put the window a program works in over the others. Windows lets no program

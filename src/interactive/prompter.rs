@@ -208,7 +208,7 @@ fn warnings(tool: &str, input: &Value, reason: &str) -> Vec<String> {
     let effects = sends.iter().map(|s| s.sentence()).chain(effects).chain(more);
     let unconfined = (tool == "Bash" && crate::tools::sandbox::leaves(input)).then(|| "Runs outside the sandbox: it can change any file and use the network".to_string());
     let stays = (tool == "Bash" && crate::tools::shell::stays(input)).then(|| "Goes on running after Meccha exits".to_string());
-    let unread = (tool == "Computer" && crate::tools::computer::unread(input)).then(|| "Nothing there has a name: Meccha cannot tell you what a press does".to_string());
+    let unread = (tool == "Computer" && crate::tools::computer::unread(input) || tool == "Browser" && crate::tools::browser::unread(input)).then(|| "Nothing there has a name: Meccha cannot tell you what a press does".to_string());
     effects.chain(unread).chain(unconfined).chain(stays).chain(informative_reason(reason)).map(|text| theme::reveal_controls(&text)).collect()
 }
 

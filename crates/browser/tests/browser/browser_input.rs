@@ -639,11 +639,11 @@ async fn mouse_bounds_touch_and_modifiers() {
     assert!(evs.as_array().unwrap().iter().any(|e| e["type"] == "dragover" && e["target"] == "tgt"), "{evs}");
     rig.fixture("dnd.html").await;
     let out = rig.act("mouse_drag", json!({"x1": sx, "y1": sy, "x2": ex, "y2": ey})).await.unwrap();
-    assert_eq!(out, format!("dragged ({sx},{sy})->({ex},{ey})"));
+    assert_eq!(out, format!("dragged ({sx},{sy})->({ex},{ey}); the page took it as its own drag and drop"));
     let evs = rig.js_json("JSON.stringify(window.__meccha)").await;
     let types: Vec<&str> = evs.as_array().unwrap().iter().filter_map(|e| e["type"].as_str()).collect();
-    assert!(!types.iter().any(|t| t.starts_with("drag")), "mouse_drag fired HTML5 drag events: {types:?}");
-    assert!(types.contains(&"mousedown") && types.contains(&"mouseup"));
+    let once = |t: &str| types.iter().filter(|x| **x == t).count() == 1;
+    assert!(types.contains(&"mousedown") && once("dragstart") && once("drop"), "{types:?}");
     // Interception was disarmed: the page's own drags work afterwards (a
     // second native drag still fires dragstart).
     rig.fixture("dnd.html").await;

@@ -13,6 +13,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::cursor;
+use crate::input::heard::{Heard, UNANSWERED};
 use crate::input::{mouse::TargetArgs, num::PyNum, reach::reach};
 use crate::net;
 use crate::net::downloads::{DownloadSignal, FileDownloaded};
@@ -55,13 +56,39 @@ fn sleep(secs: f64) -> tokio::time::Sleep {
     tokio::time::sleep(Duration::from_secs_f64(secs))
 }
 
+/// Whether a click on the node is one on a link that opens a new tab.
+const TO_NEW_TAB: &str = "function() { let n = this; while (n && !(n.matches && n.matches('a[href],area[href]'))) n = n.assignedSlot || n.parentNode || n.host; \
+    n = n || (this.querySelector && this.querySelector('a[target]')); if (!n) return false; \
+    const base = document.querySelector('base[target]'); return (n.target || (base && base.target) || '').toLowerCase() === '_blank'; }";
+
+/// How long such a tab may take to come. One a script opens is there as soon
+/// as the click is over.
+const NEW_TAB: Duration = Duration::from_millis(500);
+
+async fn leads_to_new_tab(s: &CdpSession, node: &EnhancedNode) -> bool {
+    let Ok(Some(oid)) = s.resolve_node(node.backend_node_id).await else { return false };
+    s.call_value(&oid, TO_NEW_TAB, &[]).await.is_ok_and(|v| v == true)
+}
+
 /// browser-use: Tools._detect_new_tab_opened
-async fn detect_new_tab_opened(ctx: &ActionCtx, tabs_before: &HashSet<String>) -> String {
-    sleep(0.05).await;
-    if let Some(beside) = &ctx.instance.beside {
-        let _ = tokio::time::timeout(Duration::from_secs(5), beside.opening.lock()).await;
+async fn detect_new_tab_opened(ctx: &ActionCtx, tabs_before: &HashSet<String>, expected: bool) -> String {
+    let registry = ctx.instance.registry();
+    let from = ctx.instance.focused_target().unwrap_or_default();
+    let fresh = || page_targets(ctx).into_iter().find(|t| !tabs_before.contains(&t.target_id) && !registry.anothers(t, &from));
+    let mut changes = registry.changes();
+    let until = tokio::time::Instant::now() + NEW_TAB;
+    let mut new_tab;
+    loop {
+        new_tab = fresh();
+        if new_tab.is_some() {
+            // Whose it is stands once it is ready.
+            ctx.instance.opened().await;
+            new_tab = fresh();
+        }
+        if new_tab.is_some() || !expected || !tokio::time::timeout_at(until, changes.changed()).await.is_ok_and(|told| told.is_ok()) {
+            break;
+        }
     }
-    let new_tab = page_targets(ctx).into_iter().find(|t| !tabs_before.contains(&t.target_id));
     if let Some(t) = new_tab {
         let id4 = tab_id(&t.target_id);
         // `event_result(raise_if_any=False)`: handler errors do not raise.
@@ -87,8 +114,9 @@ async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
         let s = session_for_node(ctx, &node).await?;
         let element_desc = click_description(ctx, &s, &node).await;
         let tabs_before: HashSet<String> = page_targets(ctx).into_iter().map(|t| t.target_id).collect();
+        let expected = leads_to_new_tab(&s, &node).await;
         spawn_highlight(s.clone(), node.backend_node_id);
-        let metadata = with_event_timeout(
+        let mut metadata = with_event_timeout(
             "ClickElementEvent",
             "DefaultActionWatchdog.on_ClickElementEvent",
             15.0,
@@ -109,7 +137,7 @@ async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
                 ..Default::default()
             });
         }
-        let memory = format!("Clicked {element_desc}") + &detect_new_tab_opened(ctx, &tabs_before).await;
+        let memory = format!("Clicked {element_desc}") + &detect_new_tab_opened(ctx, &tabs_before, expected).await + metadata.as_mut().and_then(|m| m.shift_remove("answered")).filter(|a| a == false).map_or("", |_| UNANSWERED);
         Ok(ActionResult {
             extracted_content: Some(memory),
             metadata: metadata.map(Value::Object),
@@ -425,6 +453,7 @@ async fn js_click(s: &CdpSession, backend_node_id: i64, assert_msg: &str) -> BuR
         .resolve_node(backend_node_id)
         .await?
         .ok_or_else(|| BuError::py("AssertionError", assert_msg))?;
+    crate::input::press::by_script(&s.cdp, &s.session_id, backend_node_id).await.map_err(BuError::exception)?;
     s.send("Runtime.callFunctionOn", json!({"functionDeclaration": CLICK_JS, "objectId": oid}))
         .await?;
     Ok(())
@@ -435,16 +464,51 @@ tokio::task_local! {
     static FORCE: bool;
 }
 
+/// Said when the page took the element away before it could be pressed.
+/// Nothing was pressed then.
+pub const LEFT: &str = "the element left the page before it was pressed; nothing was clicked";
+
+/// Where an element was found ready for a click.
+struct Place {
+    /// On the surface of its session.
+    x: f64,
+    y: f64,
+    /// The same point in the element's own document, and the element's corner.
+    own: (f64, f64),
+    corner: (f64, f64),
+    oid: String,
+}
+
+enum Still {
+    There,
+    Moved,
+    Left,
+}
+
+/// Whether a press lands on the element yet: a page may have drawn itself anew
+/// or put something in above since it was found.
+async fn still_there(s: &CdpSession, p: &Place) -> Still {
+    const JS: &str = "function (x, y, bx, by) { if (!this.isConnected) return 'left'; const r = this.getBoundingClientRect(); \
+        return (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) || Math.hypot(r.x - bx, r.y - by) < 2 ? 'there' : 'moved'; }";
+    let args = [json!(p.own.0), json!(p.own.1), json!(p.corner.0), json!(p.corner.1)];
+    match tokio::time::timeout(Duration::from_secs(2), s.call_value(&p.oid, JS, &args)).await {
+        Ok(Ok(v)) if v == "moved" => Still::Moved,
+        Ok(Ok(v)) if v == "left" => Still::Left,
+        // A page that is stopped cannot say; the press shows what stops it.
+        Ok(Ok(_)) | Err(_) => Still::There,
+        // Its document is gone with it.
+        Ok(Err(_)) => Still::Left,
+    }
+}
+
 /// Bring the element into view and wait (up to 2 s) until a click on it
 /// lands; the point to click in the coordinates of its session. When it
 /// never would, an error that says why, and nothing is clicked: a script
 /// click on a covered or disabled control does what no user of the page
 /// could, and reports a success that did not happen.
-async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<(f64, f64)> {
-    let oid = s
-        .resolve_node(node.backend_node_id)
-        .await?
-        .ok_or_else(|| BuError::exception("Element with given id not found"))?;
+async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<Place> {
+    let left = || Err(BuError::browser_ltm(LEFT.to_string(), LEFT.to_string()));
+    let Ok(Some(oid)) = s.resolve_node(node.backend_node_id).await else { return left() };
     let r = s
         .send_timeout(
             "Runtime.callFunctionOn",
@@ -462,15 +526,17 @@ async fn ready(s: &CdpSession, node: &EnhancedNode) -> BuResult<(f64, f64)> {
     let num = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let text = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or("").to_string();
     let refuse = |why: String| Err(BuError::browser_ltm(why.clone(), why));
+    let place = |x: f64, y: f64| Ok(Place { x, y, own: (num("lx"), num("ly")), corner: (num("bx"), num("by")), oid: oid.clone() });
     match text("/state").as_str() {
         "ready" if v.get("cross").is_some_and(truthy) => {
             // In a frame whose parents a script may not read: the renderer
             // knows where the element is on the session's own surface.
             let rect = crate::actions::common::element_coordinates(s, node.backend_node_id).await;
-            Ok(rect.map_or((num("lx"), num("ly")), |r| (r.x + r.width / 2.0, r.y + r.height / 2.0)))
+            let (x, y) = rect.map_or((num("lx"), num("ly")), |r| (r.x + r.width / 2.0, r.y + r.height / 2.0));
+            place(x, y)
         }
-        "ready" => Ok((num("x"), num("y"))),
-        "gone" => Err(BuError::exception("Element with given id not found")),
+        "ready" => place(num("x"), num("y")),
+        "gone" => left(),
         "disabled" => refuse("The element is disabled; not clicked. Something else on the page has to enable it first.".into()),
         "covered" => {
             let mut by = text("/by/kind");
@@ -495,6 +561,11 @@ pub async fn click_element_node_impl(ctx: &ActionCtx, node: &EnhancedNode) -> Bu
     let r = click_element_inner(ctx, node).await;
     match r {
         Err(e @ BuError::Browser { .. }) => Err(e),
+        // Nothing is wrong with the element: it was not to be pressed.
+        Err(e) if crate::input::press::is_refused(e.message()) => {
+            let why = e.message().trim_start_matches("Failed to click element: ").to_string();
+            Err(BuError::browser_ltm(why.clone(), why))
+        }
         Err(e) => {
             let idx = selector_index(ctx, node);
             let tag = if node.tag.is_empty() { "unknown" } else { node.tag.as_str() };
@@ -545,13 +616,24 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
     }
     let force = FORCE.try_with(|f| *f).unwrap_or(false);
-    let at = if force { None } else { Some(ready(&s, node).await?) };
-    match at {
+    let mut at = if force { None } else { Some(ready(&s, node).await?) };
+    // One that never holds still is pressed where it was last.
+    for _ in 0..4 {
+        let Some(p) = &at else {
+            cursor::approach_node(ctx, &s, backend).await;
+            break;
+        };
         // This passes between the move and the press below.
-        Some((x, y)) => cursor::approach(ctx, &s, x, y, Duration::from_secs_f64(FRAME)).await,
-        None => cursor::approach_node(ctx, &s, backend).await,
+        cursor::approach(ctx, &s, p.x, p.y, Duration::from_secs_f64(FRAME)).await;
+        s.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": p.x, "y": p.y})).await?;
+        sleep(FRAME).await;
+        match still_there(&s, p).await {
+            Still::There => break,
+            Still::Moved => at = Some(ready(&s, node).await?),
+            Still::Left => return Err(BuError::browser_ltm(LEFT.to_string(), LEFT.to_string())),
+        }
     }
-    let Some((cx, cy)) = at else {
+    let Some(Place { x: cx, y: cy, oid, .. }) = at else {
         // Asked for: a click by script, which nothing on top can stop.
         return match js_click(&s, backend, "Failed to find DOM element based on backendNodeId, maybe page content changed?").await {
             Ok(()) => Ok(None),
@@ -571,32 +653,14 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
     }
     let result: BuResult<Option<Map<String, Value>>> = async {
-        s.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": cx, "y": cy})).await?;
-        sleep(FRAME).await;
-        match s
-            .send_timeout(
-                "Input.dispatchMouseEvent",
-                json!({"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1}),
-                3.0,
-            )
-            .await
-        {
-            Ok(_) => sleep(FRAME).await,
-            Err(e) if e.is_timeout() => {}
-            Err(e) => return Err(e.into()),
-        }
-        match s
-            .send_timeout(
-                "Input.dispatchMouseEvent",
-                json!({"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1}),
-                5.0,
-            )
-            .await
-        {
-            Ok(_) => {}
-            Err(e) if e.is_timeout() => {}
-            Err(e) => return Err(e.into()),
-        }
+        let heard = Heard::on(&s.cdp, &s.session_id, &oid).await;
+        let event = |kind: &str| json!({"type": kind, "x": cx, "y": cy, "button": "left", "clickCount": 1});
+        let held = Duration::from_secs_f64(FRAME);
+        let done = s.cdp.press_and_release(event("mousePressed"), event("mouseReleased"), held, &s.session_id, Duration::from_secs(5)).await?;
+        let answered = match heard {
+            Some(h) => h.taken(done).await.map_err(|why| BuError::browser_ltm(why.clone(), why))?,
+            None => done,
+        };
         if let (true, Some(pre), Some(oid)) = (is_toggle, pre_checked.as_ref().filter(|v| !v.is_null()), checkbox_oid.as_deref()) {
             let verify: BuResult<Value> = async {
                 // One that takes a moment is waited for, never clicked again:
@@ -617,18 +681,23 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
                 m.insert("click_x".into(), json!(cx));
                 m.insert("click_y".into(), json!(cy));
                 m.insert("checked".into(), post);
+                m.insert("answered".into(), json!(answered));
                 return Ok(Some(m));
             }
         }
         let mut m = Map::new();
         m.insert("click_x".into(), json!(cx));
         m.insert("click_y".into(), json!(cy));
+        m.insert("answered".into(), json!(answered));
         Ok(Some(m))
     }
     .await;
     // The press may have gone through before the error came: a second click
     // by another way is the agent's to decide.
-    let result = result.map_err(|e| BuError::exception(format!("Failed to click element: {}", e.message())));
+    let result = result.map_err(|e| match e {
+        told @ BuError::Browser { .. } => told,
+        e => BuError::exception(format!("Failed to click element: {}", e.message())),
+    });
     // finally: refocus the agent target and release a paused debugger.
     if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(3), ctx.instance.focused_page()).await {
         let _ = page
