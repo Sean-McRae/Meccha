@@ -2,11 +2,11 @@
 // scripts, from this app. The CLI is the source of truth; the lists show
 // those that no chat here continues yet, and opening one loads all of it.
 import { state, createChat, currentChat, openChat, openWorkspace, persist } from './state.js';
-import { emit } from './bus.js';
+import { emit, on } from './bus.js';
 import { idMeant } from './chat-id.js';
-import { folderKey, sessionTitle } from './chat-list.js';
+import { folderKey, nameFolders, sessionTitle } from './chat-list.js';
 import { isRunning, runningChats } from './chat/engine.js';
-import { joinWhole, messagesFromCli } from './chat/saved.js';
+import { isOwn, joinWhole, messagesFromCli } from './chat/saved.js';
 
 let byFolder = new Map(); // folderKey -> [{ id, cwd, title, updated_at, last_reply, unfinished? }]
 let byId = new Map();
@@ -64,10 +64,15 @@ function take(list, ours) {
   }
 }
 
+const ourFolders = () => [...new Set([...state.workspaces.map((w) => w.path), ...Object.values(state.chats).map((c) => c.workspace)])].filter(Boolean);
 const working = () => runningChats().map((id) => (state.chats[id] || {}).sessionId);
 
 let now = null; // the reading that runs
 let again = false;
+const named = new Set(); // folders whose real names were asked for
+
+// One opened under a name nobody has seen: whether it has chats is known with its real one.
+on('workspace', (path) => { if ((reading.done || now) && !named.has(path)) refreshSessions(); });
 
 /** Read them all. One reading at a time: what is asked meanwhile gets the next one. */
 export function refreshSessions() {
@@ -78,10 +83,14 @@ export function refreshSessions() {
   now = (async () => {
     do {
       again = false;
+      ourFolders().forEach((path) => named.add(path));
       const ours = new Set(working());
-      const res = await window.meccha.sessionsList().catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
+      const res = await window.meccha.sessionsList({ folders: ourFolders() }).catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
       const ok = !!(res && res.ok);
-      if (ok) take(res.sessions, new Set([...ours, ...working()]));
+      if (ok) {
+        nameFolders(res.names);
+        take(res.sessions, new Set([...ours, ...working()]));
+      }
       Object.assign(reading, { done: reading.done || ok, error: ok ? '' : (res && res.error) || 'The program did not answer.' });
       emit('sessions');
     } while (again);
@@ -150,22 +159,26 @@ export async function catchUp() {
   // The window went while this one was being written: the program may have more of it.
   const last = chat.messages[chat.messages.length - 1];
   const cut = !!last && last.stopped && !last.endedAt;
-  if (!part && (session.updated_at === chat.seenAt || (!cut && at <= (chat.updatedAt || 0) + 5000))) {
-    chat.seenAt = session.updated_at;
+  const seen = { seenAt: session.updated_at, seenCount: session.message_count, seenFor: chat.updatedAt };
+  const same = session.updated_at === chat.seenAt && session.message_count === chat.seenCount;
+  if (!part && !cut && (same || isOwn(chat, session))) {
+    Object.assign(chat, seen);
     return;
   }
+  if (!part && same) return;
   catching = true;
   const res = await read(chat.sessionId, chat.workspace);
   catching = false;
   if (res && res.ok && !res.whole) older = true;
   if (!res || !res.ok || !res.whole || state.chats[chat.id] !== chat || isRunning(chat.id)) return;
-  Object.assign(chat, { whole: true, seenAt: session.updated_at });
+  Object.assign(chat, seen, { whole: true });
   const joined = joinWhole(chat.messages, messagesFromCli(res.session));
   if (joined) {
     chat.messages = joined.messages;
     // What runs for this chat has not read that: the next message starts it anew.
     if (['starting', 'ready'].includes(chat.live.status)) window.meccha.liveClose({ chat: chat.id });
     chat.updatedAt = Math.max(chat.updatedAt || 0, at);
+    chat.seenFor = chat.updatedAt;
     emit('joined', { chatId: chat.id, before: joined.before });
     emit('chats');
   }

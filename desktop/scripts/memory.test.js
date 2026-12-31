@@ -26,6 +26,25 @@ test('links are looked up from both ends, and guesses stand apart', async () => 
   assert.equal(nameOf(a), 'How dates work');
 });
 
+test('what was merged is one entry that says so, and is found by the words of each', async () => {
+  const { modelOf, mergedFrom, found } = await load('model.js');
+  const model = modelOf({ scope: 'brain', brain: { id: 'b', name: 'Mill' }, nodes: [{ id: 'E1', kind: 'result', text: 'The river is 41 metres wide', reach: 'brain', drawn: [{ id: 'E2', text: '41 m from bank to bank' }] }, { id: 'E2', kind: 'result', text: '41 m from bank to bank', gone: true, into: 'E1', reach: 'brain' }, { id: 'E3', kind: 'idea', text: 'A raft', gone: true, reach: 'brain' }], links: [] });
+  assert.deepEqual(model.nodes.map((n) => n.id), ['goal', 'E1', 'E3']);
+  assert.deepEqual(model.nodes.map(mergedFrom), ['', 'merged from 2', '']);
+  assert.deepEqual([...found(model, { query: 'bank to bank' })].map((n) => n.id), ['E1']);
+});
+
+test('what came by itself since yesterday, and not what the person put there', async () => {
+  const { modelOf } = await load('model.js');
+  const { freshOf } = await load('fresh.js');
+  const now = new Date(2026, 11, 31, 15).getTime();
+  const at = (hours) => new Date(now - hours * 3600e3).toISOString();
+  const node = (id, kind, hours, more = {}) => ({ id, kind, text: id, reach: 'folder', created: at(hours), can: ['forget'], ...more });
+  const nodes = [node('kept', 'told', 38), node('older', 'told', 40), node('typed', 'asked', 1), node('merged', 'asked', 900, { drawn: [{ text: 'x', on: at(2) }, { text: 'y', on: at(80) }] })];
+  assert.deepEqual(freshOf(modelOf({ scope: 'folder', nodes }), now).map((f) => [f.node.id, f.parts.length]), [['merged', 1], ['kept', 0]]);
+  assert.deepEqual(freshOf(modelOf({ scope: 'chat', nodes }), now), []);
+});
+
 test('a search and the filters leave what fits all of them', async () => {
   const { modelOf, found } = await load('model.js');
   const now = Date.parse('2026-12-31T12:00:00Z');
@@ -102,4 +121,39 @@ test('the physics comes to rest, brings linked nodes together and stays quick wi
     assert.ok(inside < apart * 0.6 && linked < inside * 0.8, `${linked}, ${inside}, ${apart}`);
     assert.ok(ms < 60, `${ms} ms a step`);
   }
+});
+
+test('a brain: every entry inside it, each kind in one lobe, as few as five and as many as five thousand', async () => {
+  const { hull, inLobes, aroundCore, depth, sizeFor, LOBE_ORDER } = await import('../renderer/js/memory/brain.js');
+  for (const count of [1, 5, 300, 5000]) {
+    const groups = Array.from({ length: count }, (_, i) => (i * i) % 7);
+    const links = Array.from({ length: count }, (_, i) => (i * 7919) % count);
+    const began = process.cpuUsage();
+    const at = inLobes({ count, groups, links: links.length % 2 ? links.slice(1) : links, lobes: LOBE_ORDER.slice(0, 7) });
+    const ms = process.cpuUsage(began).user / 1000;
+    const S = sizeFor(count);
+    const seen = new Set();
+    for (let i = 0; i < count; i += 1) {
+      const p = [at[i * 3] / S, at[i * 3 + 1] / S, at[i * 3 + 2] / S];
+      assert.ok(depth(...p) < 0, `${count}: entry ${i} is outside, at ${p}`);
+      seen.add(p.join());
+    }
+    assert.equal(seen.size, count, 'no two in one place');
+    assert.ok(ms < 1500, `${count} took ${ms} ms`);
+  }
+  // The skin is closed: every edge of a face belongs to an even number of faces.
+  const { faces, folds } = hull();
+  const edges = new Map();
+  const corner = (f) => [0, 1, 2].map((d) => faces[f + d].toFixed(5)).join();
+  for (let f = 0; f < faces.length; f += 18) for (let e = 0; e < 3; e += 1) {
+    const key = [corner(f + e * 6), corner(f + ((e + 1) % 3) * 6)].sort().join('|');
+    edges.set(key, (edges.get(key) || 0) + 1);
+  }
+  assert.ok([...edges.values()].every((n) => n % 2 === 0));
+  assert.ok(folds.length > 0);
+  // Of a project's brain the goal is the core, between the halves, what holds is inside, what fell outside.
+  const shares = Float32Array.from([0, 0.5, 0.5, 0.93, 0.93, 1.27, 0.5, 1.16]);
+  const at = aroundCore({ count: 8, links: [1, 2, 3, 4], shares });
+  const deep = (i) => depth(...[0, 1, 2].map((d) => at[i * 3 + d] / sizeFor(8)));
+  assert.ok(deep(0) < 0.04 && [1, 2, 3, 4, 6].every((i) => deep(i) < 0) && deep(5) > 0 && deep(7) > 0, [0, 1, 2, 3, 4, 5, 6, 7].map(deep).join());
 });

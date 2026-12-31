@@ -740,7 +740,7 @@ fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
             if helpers || helper.is_some() {
                 let all = crate::agent::saved_helpers(&store.files_dir(), store.id());
                 let Some(wanted) = helper else {
-                    print_json(&json!(all.iter().map(crate::live::state::about).collect::<Vec<_>>()));
+                    print_json(&json!(all.iter().map(crate::live::state::told).collect::<Vec<_>>()));
                     return Ok(());
                 };
                 let record = all.iter().find(|record| record.id == wanted).ok_or_else(|| anyhow!("session {} had no helper {wanted}", short_id(store.id())))?;
@@ -748,7 +748,8 @@ fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
             } else if json {
                 let messages = if whole {
                     let said = crate::sessions::whole::whole(&store.path)?;
-                    json!(said.iter().map(crate::sessions::whole::Said::to_json).collect::<Vec<_>>())
+                    let files = store.files_dir();
+                    json!(said.iter().map(|one| one.to_json_in(&files)).collect::<Vec<_>>())
                 } else {
                     json!(messages)
                 };

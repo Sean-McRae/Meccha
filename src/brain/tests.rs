@@ -402,7 +402,7 @@ fn questions_dead_ends_and_decisions_are_entries_while_a_brain_is_open() {
 }
 
 #[test]
-fn a_helper_proposes_and_what_was_taken_can_be_taken_back() {
+fn what_a_helper_proposed_before_can_still_be_taken_and_taken_back() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = context(dir.path());
     use_brain(&ctx, json!({"name": "Work", "goal": "something", "text": "A guess", "kind": "guess"}));
@@ -410,8 +410,10 @@ fn a_helper_proposes_and_what_was_taken_can_be_taken_back() {
     (helper.depth, helper.session_id, helper.state) = (1, "helper-1".into(), ctx.state.clone());
     assert!(use_brain(&helper, json!({"do": "around", "id": "E1"})).contains("A guess"));
     assert!(refused(&helper, json!({"do": "close"})).contains("only the main agent"));
-    use_brain(&helper, json!({"text": "Seen it happen", "state": "holds", "links": ["supports E1"]}));
-    assert_eq!(facts::seen(&ctx).unwrap().entries.len(), 1, "not without the main agent");
+    let id = facts::seen(&ctx).unwrap().about.id.clone();
+    let ask = json!({"entries": [{"text": "Seen it happen", "state": "holds", "links": [{"said": "supports E1"}]}]});
+    let proposal = crate::memory::registers::Proposal { by: "subagent helper-1".into(), ts: crate::evidence::now_iso(), action: "brain".into(), input: json!({"brain": id, "ask": ask, "session": "helper-1", "text": "Seen it happen"}), trust: Trust::Trusted };
+    crate::memory::registers::propose(&crate::memory::project_root(dir.path()), &proposal).unwrap();
     let said = crate::memory::tool::accept(&ctx, &|_| true);
     let brain = facts::seen(&ctx).unwrap();
     assert_eq!((brain.entries.len(), brain.links.len(), brain.entries[1].by.as_str()), (2, 1, "subagent helper-1"), "{said}");
@@ -420,6 +422,128 @@ fn a_helper_proposes_and_what_was_taken_can_be_taken_back() {
     assert!(!out.is_error, "{}", out.output);
     let brain = facts::seen(&ctx).unwrap();
     assert_eq!((brain.live().count(), brain.links[0].gone), (1, true));
+}
+
+fn helper(ctx: &ToolContext, dir: &Path, id: &str, depth: usize) -> ToolContext {
+    let mut helper = context(dir);
+    (helper.depth, helper.session_id, helper.state) = (depth, id.into(), ctx.state.clone());
+    helper
+}
+
+/// Helpers, and helpers of helpers, work in the same brain at once: nothing
+/// is lost, nothing is there twice, and each sees what the others found.
+#[test]
+fn helpers_write_into_the_same_brain_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    use_brain(&ctx, json!({"name": "Work", "goal": "something", "text": "The goal of it all", "kind": "idea"}));
+    std::thread::scope(|scope| {
+        for h in 0..4usize {
+            let (ctx, dir) = (&ctx, dir.path());
+            scope.spawn(move || {
+                let me = helper(ctx, dir, &format!("s-sub-{h}"), 1 + h % 2);
+                for n in 0..10 {
+                    use_brain(&me, json!({"text": format!("Helper {h} found {n}"), "state": "holds", "links": ["supports E1"]}));
+                    use_brain(&me, json!({"text": format!("All of them see {n}"), "state": "holds"}));
+                }
+            });
+        }
+    });
+    let brain = facts::seen(&ctx).unwrap();
+    let ids: HashSet<&str> = brain.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!((brain.entries.len(), ids.len(), brain.links.len()), (51, 51, 40));
+    let late = helper(&ctx, dir.path(), "s-sub-9", 1);
+    let lines = tool::state_lines(&late, &HashSet::new());
+    assert!(lines.contains("Helper 3 found 9") && lines.contains("Others work with this brain"), "{lines}");
+    assert!(!tool::state_lines(&ctx, &HashSet::new()).contains("Others work with this brain"));
+    // What failed is an entry at once too.
+    let out = crate::memory::tool::memory_tool(&late, &json!({"action": "dead_end", "tried": "The short way", "why": "it is flooded"}));
+    assert!(!out.is_error && tool::state_lines(&ctx, &HashSet::new()).contains("it is flooded"), "{}", out.output);
+}
+
+/// The person's word stands; a helper that found otherwise says so beside it.
+#[test]
+fn a_helper_does_not_change_the_persons_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    use_brain(&ctx, json!({"name": "Work", "goal": "something"}));
+    let path = ctx.state.brain.path().unwrap();
+    change(&path, "you", |draft| Ok(draft.put(Entry { text: "The door stays blue".into(), state: "holds".into(), ..Default::default() }))).unwrap();
+    let me = helper(&ctx, dir.path(), "s-sub-1", 1);
+    let told = use_brain(&me, json!({"entries": [{"id": "E1", "state": "refuted", "why": "red sells better"}, {"text": "Red sells better", "state": "holds", "links": ["speaks against E1"]}]}));
+    assert!(told.contains("E1 is the person's word"), "{told}");
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.entries[0].state.as_str(), brain.entries[0].by.as_str(), brain.links.len()), ("holds", "you", 1));
+}
+
+/// What a helper wrote is not proven by that: it is shown as a helper's and
+/// not checked until another looked, a bare word of it settles nothing that is
+/// not its own, and when it falls, all who built on it hear of it.
+#[test]
+fn a_wrong_finding_of_a_helper_is_seen_as_such_and_its_fall_reaches_all_who_built_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    use_brain(&ctx, json!({"name": "Work", "goal": "something"}));
+    on_mission(&ctx, "Build the bridge", vec![fact("F1", "The bank is rock", &[])]);
+    facts::keep(&ctx);
+    let (one, two) = (helper(&ctx, dir.path(), "s-sub-1", 1), helper(&ctx, dir.path(), "s-sub-2", 1));
+    let nothing = HashSet::new();
+    let id = |text: &str| facts::seen(&ctx).unwrap().entries.iter().find(|e| e.text == text).unwrap().id.clone();
+    // Wrong, and said with much certainty.
+    use_brain(&one, json!({"text": "The river is 41 metres wide", "state": "holds"}));
+    let wide = id("The river is 41 metres wide");
+    for who in [&ctx, &two] {
+        let lines = tool::state_lines(who, &nothing);
+        assert!(lines.contains(&format!("{wide} entry [holds · concluded · a helper's, not checked]")), "{lines}");
+    }
+    // Its bare word turns neither a fact nor what another put down.
+    assert!(use_brain(&two, json!({"id": "F1", "state": "refuted", "why": "it looked like clay"})).contains("F1 is not yours"));
+    assert!(use_brain(&two, json!({"id": wide, "text": "The river is 14 metres wide"})).contains("not yours to word anew"));
+    use_brain(&two, json!({"id": wide, "state": "holds"}));
+    assert_eq!(status(&ctx, "F1"), crate::evidence::BeliefStatus::Current);
+    assert!(facts::seen(&ctx).unwrap().entries.iter().any(|e| e.id == wide && e.unchecked), "a second bare word is no check");
+    // The second helper and the main agent build on it.
+    use_brain(&two, json!({"text": "Two arches carry it", "state": "holds", "links": [format!("rests on {wide}")]}));
+    let arches = id("Two arches carry it");
+    use_brain(&ctx, json!({"text": "Order stone for two arches", "kind": "plan", "links": [format!("rests on {arches}")]}));
+    let order = id("Order stone for two arches");
+    let before = crate::evidence::now_iso();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    use_brain(&ctx, json!({"id": wide, "state": "refuted", "why": "measured again: 58 metres"}));
+    let brain = facts::seen(&ctx).unwrap();
+    // Also those it was laid out of view for hear of it.
+    let turned: HashSet<&str> = brain.turned_since(&before).into_iter().map(|i| brain.entries[i].id.as_str()).collect();
+    assert_eq!(turned, HashSet::from([wide.as_str(), arches.as_str(), order.as_str()]));
+    for who in [&ctx, &two] {
+        let lines = tool::state_lines(who, &nothing);
+        let of = |id: &str| lines.lines().find(|l| l.starts_with(&format!("- {id} "))).unwrap_or("").to_string();
+        assert!(of(&wide).contains("refuted") && of(&wide).contains("58 metres"), "{lines}");
+        assert!(of(&arches).contains("DOUBTFUL") && of(&order).contains("DOUBTFUL"), "{lines}");
+    }
+    // Looked at by the main agent, it is checked.
+    let arches_now = |brain: Arc<Brain>| brain.entries[brain.at(&arches).unwrap()].unchecked;
+    assert!(arches_now(facts::seen(&ctx).unwrap()));
+    use_brain(&ctx, json!({"id": arches, "state": "holds"}));
+    assert!(!arches_now(facts::seen(&ctx).unwrap()));
+}
+
+/// A helper's report is in the brain when it ends, once, unless what it found
+/// is there already; one that judges blind leaves none.
+#[test]
+fn what_a_helper_came_back_with_is_in_the_brain() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    tool::reported(&ctx, "s-sub-1", "Measure the span", "It is 41 metres.");
+    assert!(facts::seen(&ctx).is_none(), "no brain, nothing to write");
+    use_brain(&ctx, json!({"name": "Work", "goal": "something"}));
+    tool::reported(&ctx, "s-sub-1", "Measure the span", "It is 41 metres.");
+    tool::reported(&ctx, "s-sub-1", "Measure the span", "Measured again: it is 42 metres.");
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.entries.len(), brain.entries[0].kind.as_str(), brain.entries[0].by.as_str()), (1, "report", "subagent s-sub-1"));
+    assert!(brain.entries[0].text.contains("Measure the span: Measured again: it is 42 metres"), "{}", brain.entries[0].text);
+    use_brain(&helper(&ctx, dir.path(), "s-sub-2", 1), json!({"text": "The deck is dry", "state": "holds"}));
+    tool::reported(&ctx, "s-sub-2", "Look at the deck", "The deck is dry.");
+    assert_eq!(facts::seen(&ctx).unwrap().entries.len(), 2);
 }
 
 #[test]
@@ -518,7 +642,7 @@ fn five_thousand_entries_are_quick_to_read_and_to_look_at() {
     let aside = look::aside(&brain, "series 12 at 3 degrees", 6_000, &|_| false);
     let chosen = start.elapsed() - read;
     let moved = stand(&path, "E2", "refuted");
-    println!("5000 entries: read in {read:?}, chosen in {chosen:?}, all in {:?}", start.elapsed());
+    crate::memory::figure(format!("5000 entries: read in {read:?}, chosen in {chosen:?}, all in {:?}", start.elapsed()));
     assert!(moved.doubtful.len() > 2_000 && aside.len() > 4_800);
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
 }
@@ -599,4 +723,73 @@ fn an_attempt_that_ended_is_an_entry_until_its_goal_is_proven() {
     facts::keep(&ctx);
     let brain = facts::seen(&ctx).unwrap();
     assert_eq!((brain.entries.len(), brain.entries[0].state.as_str(), brain.entries[0].why.as_str()), (1, "dormant", "C1 was proven later"));
+}
+
+/// Two that say the same are one: links, proof and wording of both stay, the
+/// one that says less has its place in the other, and it can be undone.
+#[test]
+fn two_that_say_the_same_become_one_and_can_be_parted() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    use_brain(&ctx, json!({"name": "Work", "goal": "something", "entries": [
+        {"id": "a", "text": "At the old mill the river measures 41 m across, seen twice", "state": "holds"},
+        {"id": "b", "text": "The river is 41 metres wide at the old mill", "state": "holds"},
+        {"text": "A raft fits", "state": "holds", "links": ["rests on b"]},
+        {"text": "The river is 14 metres wide at the ford", "state": "holds"}
+    ]}));
+    // Said again word for word, it is no new entry.
+    use_brain(&ctx, json!({"text": "the river is 41 metres wide at the old mill."}));
+    assert_eq!(facts::seen(&ctx).unwrap().entries.len(), 4);
+    assert!(refused(&ctx, json!({"do": "same", "id": "E1", "to": "E4"})).contains("number"));
+    let said = use_brain(&ctx, json!({"do": "same", "id": "E1", "to": "E2"}));
+    assert!(said.contains("E2 stands in E1"), "{said}");
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.live().count(), brain.find("E2", ""), brain.from_which(0, RESTS)), (3, Some(0), vec![2]));
+    assert!(brain.doubt.iter().all(Option::is_none), "{:?}", brain.doubt);
+    let around = use_brain(&ctx, json!({"do": "around", "id": "E2"}));
+    assert!(around.contains("the same in other words: E2") && around.contains("41 metres wide"), "{around}");
+    assert!(tool::state_lines(&ctx, &HashSet::new()).contains("also said in E2"));
+    // What falls now falls for both, and a link of the drawn one can go.
+    use_brain(&ctx, json!({"id": "E2", "state": "refuted", "why": "measured at flood"}));
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.entries[0].state.as_str(), brain.doubt[2].is_some()), ("refuted", true));
+    use_brain(&ctx, json!({"id": "E1", "state": "holds"}));
+    use_brain(&ctx, json!({"links": ["E3 no longer rests on E1"]}));
+    assert!(facts::seen(&ctx).unwrap().from_which(0, RESTS).is_empty());
+    use_brain(&ctx, json!({"do": "apart", "id": "E1"}));
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.live().count(), brain.entries[1].text.as_str(), brain.find("E2", "")), (4, "The river is 41 metres wide at the old mill", Some(1)));
+}
+
+/// What the brain costs one step, for small work and for a year of it: the
+/// state every request is compared with, and one entry put down.
+#[test]
+fn what_a_step_costs() {
+    for count in [0usize, 40, 300, 2_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path());
+        use_brain(&ctx, json!({"name": "Work", "goal": "something"}));
+        let path = ctx.state.brain.path().unwrap();
+        change(&path, "main", |draft| {
+            for n in 1..=count {
+                draft.put(Entry { text: format!("Result {n} of series {} at {} degrees", n % 40, n % 7), kind: "result".into(), state: "holds".into(), ..Default::default() });
+                if n > 1 {
+                    draft.link(&format!("E{n}"), RESTS, &format!("E{}", n / 2), "", false);
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let brain = facts::seen(&ctx).unwrap();
+        let start = std::time::Instant::now();
+        let aside = look::aside(&brain, "series 12", 6_000, &|_| false);
+        let chosen = start.elapsed();
+        let start = std::time::Instant::now();
+        let state = tool::state_lines(&ctx, &aside);
+        let built = start.elapsed();
+        let start = std::time::Instant::now();
+        use_brain(&ctx, json!({"text": "The oven door does not close at high heat", "state": "holds"}));
+        crate::memory::figure(format!("{count} entries: chosen in {chosen:?} (once a compaction), state of {} characters in {built:?} (each request), one put down in {:?}", state.chars().count(), start.elapsed()));
+        assert!(built < std::time::Duration::from_secs(2));
+    }
 }

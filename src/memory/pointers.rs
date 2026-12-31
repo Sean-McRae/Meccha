@@ -72,7 +72,9 @@ fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, lim
     for hit in hits.iter().filter(|h| h.doc.trust == Trust::Trusted && h.score >= best * RELATIVE_FLOOR && wanted(&h.doc)).take(limit) {
         let date = hit.doc.ts.get(..10).map(|d| format!(" {d}")).unwrap_or_default();
         let flags = if hit.doc.flags.is_empty() { String::new() } else { format!(" {}", hit.doc.flags) };
-        let line = format!("- [{}] {}{date}{flags}: {}", hit.doc.id, hit.doc.kind.replace('_', " "), one_line(&hit.snippet, 300));
+        // Nobody asked for a door code that was said once; what was put down to be remembered stays whole.
+        let said = if hit.doc.kind == "episode" { super::codes::without_in(&hit.snippet, &hit.doc.text) } else { hit.snippet.clone() };
+        let line = format!("- [{}] {}{date}{flags}: {}", hit.doc.id, hit.doc.kind.replace('_', " "), one_line(&said, 300));
         if used + line.len() > MEMORY_CHARS {
             break;
         }
@@ -86,7 +88,7 @@ fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, lim
 /// they asked or settled then and what was found out, not each command run.
 /// What loads anyway (`told`) is left out, and so is what no longer holds.
 fn earlier(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str) -> Vec<String> {
-    let told: std::collections::HashSet<String> = super::registers::told(&super::own::written(cwd)[0]).into_iter().map(|(c, _)| format!("claim:{}", c.key)).collect();
+    let told: std::collections::HashSet<String> = super::view::told_shown(&super::own::written(cwd)[0]).1.into_iter().map(|key| format!("claim:{key}")).collect();
     matching(cwd, config_dir, text, MEMORY_HITS, |doc| {
         let kept = doc.kind != "episode" || ["user ", "steer ", "decision ", "learning ", "lesson "].iter().any(|k| doc.text.starts_with(k));
         kept && !doc.superseded && !being_worked_on(doc, text) && !told.contains(&doc.id)
@@ -127,7 +129,17 @@ pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str) -> 
             asked.iter().map(|s| format!("> {s}")).collect::<Vec<_>>().join("\n")
         ));
     }
-    let lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, |doc| !being_worked_on(doc, &theirs));
+    // What they asked to be remembered since this chat began is not yet in
+    // the project memory every helper starts with.
+    let loaded = &ctx.runtime.loaded.memory;
+    let mut told: Vec<String> = Vec::new();
+    for root in [super::own::written(&ctx.cwd)[0].clone(), super::global_root(&ctx.config_dir)] {
+        told.extend(super::view::told_lines(&root).into_iter().filter(|line| !loaded.contains(line.trim_start_matches("- "))));
+    }
+    if !told.is_empty() {
+        sections.push(format!("What the person asked to be remembered (keep to it where it bears on your task):\n{}", told.join("\n")));
+    }
+    let lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, |doc| !being_worked_on(doc, &theirs) && !told.iter().any(|line| line.contains(doc.text.trim())));
     if !lines.is_empty() {
         sections.push(format!("Memory that matches the brief (MemorySearch for more; cite the ids):\n{}", lines.join("\n")));
     }
@@ -189,5 +201,11 @@ mod tests {
         ctx.state.rules.hear(wish);
         ctx.state.rules.take(&crate::rules::Named { quotes: vec![wish.into()], answered: true, ..Default::default() }, 1, &[]);
         assert!(for_brief(&ctx, cwd, "Bake a cake").unwrap().contains("> Everything is written in French."));
+        // So does what they had remembered since the chat began, in whatever
+        // words the brief is.
+        ctx.state.security.note_user("Remember that I always want metric units.");
+        let claim = serde_json::json!({"action": "claim", "key": "units", "value": "always metric units", "from_user": true, "about": "person"});
+        assert!(!crate::memory::tool::memory_tool(&ctx, &claim).is_error);
+        assert!(for_brief(&ctx, cwd, "Bake a cake").unwrap().contains("units: always metric units"));
     }
 }

@@ -17,6 +17,8 @@ import { installHome } from './home.js';
 import { installAutonomy } from './autonomy.js';
 import { installComposer, focusComposer } from './composer.js';
 import { installPanel } from './panel.js';
+import { installLook } from './look.js';
+import { installLookView } from './look-view.js';
 import { installForms } from './forms/form.js';
 import { installSettings } from './settings.js';
 import { installMemory } from './memory.js';
@@ -43,6 +45,12 @@ function windowTitle() {
   window.meccha.setTitle(title).catch(() => {});
 }
 
+/** When the window shows what was built, or soon after where nobody looks at it. */
+const drawn = () => new Promise((resolve) => {
+  setTimeout(resolve, 1500);
+  new PerformanceObserver((list) => list.getEntriesByName('first-contentful-paint').length && resolve()).observe({ type: 'paint', buffered: true });
+});
+
 async function init() {
   const query = new URLSearchParams(location.search);
   try {
@@ -58,6 +66,7 @@ async function init() {
   installClipboardShortcuts();
   installCoreActions();
   installEngine();
+  installLook();
   installVoice();
   installUpdates();
   installTopbar();
@@ -69,6 +78,7 @@ async function init() {
   installComposer();
   installAloud();
   installPanel();
+  installLookView();
   installForms();
   installSettings();
   installMemory();
@@ -102,10 +112,14 @@ async function init() {
   });
 
   focusComposer();
+  document.documentElement.dataset.ready = '';
+  performance.mark('ready');
+  // Each of these starts a program, which holds up the first picture.
+  await drawn();
+  window.meccha.drawn().catch(() => {});
   refreshSessions();
   refreshMicrophones();
   setTimeout(checkForUpdates, 1500);
-  document.documentElement.dataset.ready = '';
 }
 
 init().catch((err) => {

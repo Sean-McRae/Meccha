@@ -24,6 +24,9 @@ function messagesOfHelper({ entries, prompt, report }) {
   ];
 }
 
+const SOURCE = { Computer: 'computer', Browser: 'browser' };
+const viewOf = ({ path, width, height }, tool, at) => ({ source: SOURCE[tool.name] || 'step', path, width: width || 0, height: height || 0, pointer: null, click: false, what: SOURCE[tool.name] ? String((tool.input || {}).action || '').replace(/_/g, ' ') : '', app: '', window: null, wait: '', at: at || 0 });
+
 /** The person's words in a message of the program; '' when they are not in it. */
 function wordsOf(raw, content) {
   if (typeof raw.said === 'string') return raw.said.trim();
@@ -39,10 +42,11 @@ function wordsOf(raw, content) {
  * Messages of the window from a session, or a helper's record, of the CLI.
  * The program keeps one message for each model call; one reply here is all of
  * them up to the next thing the person said. One that did not end is
- * `stopped`, also when nothing of it was written yet.
+ * `stopped`, also when nothing of it was written yet. `runs`: it goes on, and
+ * a step without its result is still at it.
  */
-export function messagesFromCli(detail) {
-  if (detail && Array.isArray(detail.entries)) return messagesOfHelper(detail);
+export function messagesFromCli(detail, { runs = false } = {}) {
+  if (detail && !detail.messages && Array.isArray(detail.entries)) return messagesOfHelper(detail);
   const out = [];
   const model = (detail && detail.meta && detail.meta.model) || null;
   const tools = new Map();
@@ -63,8 +67,12 @@ export function messagesFromCli(detail) {
     }
     const content = Array.isArray(raw.content) ? raw.content : typeof raw.content === 'string' ? [{ type: 'text', text: raw.content }] : [];
     if (raw.role === 'user') {
-      for (const r of content.filter((c) => c && c.type === 'tool_result')) {
+      let brought = null; // the step whose result came last: a picture after it is of that step
+      for (const r of content) {
+        if (r && r.type === 'image' && r.path && brought) brought.views = [...(brought.views || []), viewOf(r, brought, at)];
+        if (!r || r.type !== 'tool_result') continue;
         const tool = tools.get(r.tool_use_id);
+        brought = tool || null;
         if (!tool) continue;
         tool.result = resultText(r.content);
         tool.status = r.is_error ? (NOT_FINISHED.test(tool.result) ? 'stopped' : 'error') : 'ok';
@@ -94,7 +102,7 @@ export function messagesFromCli(detail) {
           if (text) blocks.push({ type: 'text', text });
         } else if (c.type === 'thinking' && c.thinking) blocks.push({ type: 'thinking', text: c.thinking });
         else if (c.type === 'tool_use') {
-          const tool = { ...toolBlock(c, 'ok'), startedAt: null };
+          const tool = { ...toolBlock(c, runs ? 'running' : 'ok'), startedAt: null };
           tools.set(tool.id, tool);
           blocks.push(tool);
         }
@@ -103,11 +111,17 @@ export function messagesFromCli(detail) {
       const msg = reply(at);
       msg.blocks.push(...blocks);
       msg.stopped = cut;
+      if (Array.isArray(raw.rests_on) && raw.rests_on.length) msg.restsOn = raw.rests_on;
       if (at) msg.endedAt = at;
       open = cut;
     }
   }
-  if (open) reply().stopped = true;
+  if (!runs) {
+    if (open) reply().stopped = true;
+    return out;
+  }
+  const last = out[out.length - 1];
+  for (const tool of tools.values()) if (tool.status === 'running' && !(last.blocks || []).includes(tool)) tool.status = 'stopped';
   return out;
 }
 
@@ -124,6 +138,23 @@ function lastMoment(messages) {
 }
 
 const size = (msg) => (msg.blocks || []).reduce((sum, b) => sum + 1 + String(b.text || b.result || '').length, 0);
+
+const squeeze = (text) => String(text || '').replace(/\s+/g, '');
+
+/**
+ * Whether what was last written into the session is the window's own reply:
+ * nobody else is at work there or was cut off, nothing was written after it,
+ * and it ends on the same words. Seen a second time it must not have more
+ * messages either. In doubt it is not: that costs one reading, while a turn
+ * taken for the window's own would never be shown.
+ */
+export function isOwn(chat, session) {
+  if (session.elsewhere || session.unfinished || (Date.parse(session.updated_at || '') || 0) > (chat.updatedAt || 0)) return false;
+  if (chat.seenCount != null && chat.seenFor === chat.updatedAt) return session.message_count === chat.seenCount;
+  const last = chat.messages[chat.messages.length - 1];
+  const words = squeeze(((last && last.blocks) || []).filter((b) => b.type === 'text').map((b) => b.text).join(''));
+  return !!session.last_reply && words.includes(squeeze(session.last_reply));
+}
 
 /**
  * The messages of a chat with what only the program has of it: said before

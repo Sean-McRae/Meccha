@@ -36,7 +36,7 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   await key('G', process.platform === 'darwin' ? ['meta', 'shift'] : ['control', 'shift']);
   check('the memory opens with its key', await holds('!!el', 3000));
   await js(`window.__play = window.__meccha.openMemory({}); 1`);
-  check('a new memory shows its five', await holds('v.model && v.model.nodes.length === 5 && !el.querySelector(".mem-grows").classList.contains("hidden")'), await shown('v.model && v.model.nodes.length'));
+  check('a new memory shows its five', await holds('v.model && v.model?.nodes.length === 5 && !el.querySelector(".mem-grows").classList.contains("hidden")'), await shown('v.model && v.model?.nodes.length'));
   await wait(1500);
   await shot('memory-1-five');
 
@@ -54,17 +54,18 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   await key('A', process.platform === 'darwin' ? ['meta'] : ['control']);
   await type('Answer in whole sentences');
   await key('Enter', process.platform === 'darwin' ? ['meta'] : ['control']);
-  check('changed by keys', await holds('v.model.nodes.some((n) => n.text === "Answer in whole sentences")'), await shown('v.model.nodes.map((n) => n.text)'));
+  check('changed by keys', await holds('v.model?.nodes.some((n) => n.text === "Answer in whole sentences")'), await shown('v.model?.nodes.map((n) => n.text)'));
   check('what was done is said, with a way back', /Changed\..*Undo/.test(await said()), await said());
   check('what it said before is there', await holds('el.querySelector(".mem-before") && el.querySelector(".mem-before").textContent.includes("Answer in short sentences")'), await shown('el.querySelector(".mem-card").textContent'));
-  await tabTo('This folder only');
+  const there = await tabTo('This folder only');
+  check('after a change the keys go on in the card', there, await focus());
   await key('Enter');
-  check('its reach changes with one press', await holds('v.model.nodes.find((n) => n.text === "Answer in whole sentences").reach === "folder" && el.querySelector(".mem-facts").textContent.includes("In atlas")'), await shown('el.querySelector(".mem-facts").textContent'));
+  check('its reach changes with one press', await holds('v.model?.nodes.some((n) => n.text === "Answer in whole sentences" && n.reach === "folder") && el.querySelector(".mem-facts").textContent.includes("In atlas")'), await shown('el.querySelector(".mem-facts").textContent'));
   await tabTo('Forget');
   await key('Enter');
-  check('forgotten', await holds('v.model.nodes.length === 4 && !v.node'), await shown('v.model.nodes.length'));
-  await js(`[...document.querySelectorAll('.toast button')].filter((b) => b.textContent === 'Undo').pop().click(); 1`);
-  check('and back again', await holds('v.model.nodes.length === 5'), await shown('v.model.nodes.length'));
+  check('forgotten', await holds('v.model?.nodes.length === 4 && !v.node'), await shown('v.model?.nodes.length'));
+  await js(`[...document.querySelectorAll('.toast button')].filter((b) => b.textContent.startsWith('Undo')).pop()?.click(); 1`);
+  check('and back again', await holds('v.model?.nodes.length === 5'), await shown('v.model?.nodes.length'));
   await key('Escape');
   check('Escape closes it, and the chat is as it was', (await holds('!el')) && !(await js(`[...document.getElementById('main').children].some((c) => c.inert)`)), await focus());
 
@@ -75,7 +76,7 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   await type('I use metric units');
   await press('Everywhere', 'dialog[open]');
   await press('Remember');
-  check('added for everywhere', await holds('v.model.nodes.some((n) => n.text === "I use metric units" && n.reach === "everywhere")'), await said());
+  check('added for everywhere', await holds('v.model?.nodes.some((n) => n.text === "I use metric units" && n.reach === "everywhere")'), await said());
   const pickBoth = async (action, second) => {
     await js(`${view}.choose([...${view}.model.nodes].find((n) => n.text === 'I use metric units')); 1`);
     await press(action);
@@ -88,31 +89,62 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   await pickBoth('Merge with…', 'small screen');
   await wait(300);
   await press('Merge', 'dialog[open]');
-  check('two are made one', await holds('v.model.nodes.length === 5'), await said());
+  check('two are made one', await holds('v.model?.nodes.length === 5'), await said());
   await press('What is about me?');
   await wait(700);
   await shot('memory-2-offer');
-  const before = await shown('v.model.nodes.filter((n) => n.reach === "everywhere").length');
+  const before = await shown('v.model?.nodes.filter((n) => n.reach === "everywhere").length');
   await press('Everywhere', 'dialog[open]');
-  check('what is about the person is offered, and moves with a yes', await holds(`v.model.nodes.filter((n) => n.reach === "everywhere").length > ${before}`), [before, await said()]);
+  check('what is about the person is offered, and moves with a yes', await holds(`v.model?.nodes.filter((n) => n.reach === "everywhere").length > ${before}`), [before, await said()]);
 
   // This chat's own.
   await press('This chat');
-  check('this chat has its own', await holds('v.model.scope === "chat" && v.model.nodes.length === 2'));
+  check('this chat has its own', await holds('v.model?.scope === "chat" && v.model?.nodes.length === 2'));
   await js(`${view}.choose(${view}.model.nodes[0]); 1`);
   await press('Remember for good');
-  check('one of them is kept for good', await holds('v.model.nodes.length === 1') && /Kept for good/.test(await said()), await said());
+  check('one of them is kept for good', await holds('v.model?.nodes.length === 1') && /Kept for good/.test(await said()), await said());
+  await close();
+
+  // ── What came by itself since yesterday, by keys ──
+  await answer('/memory play 8');
+  await open();
+  check('what is new since yesterday is counted', await holds('el.querySelector(".mem-new")?.textContent.includes("3 new")'), await shown('el.querySelector(".mem-filters").textContent'));
+  await js(`document.querySelector('.mem-new').focus(); 1`);
+  await key('Enter');
+  check('and stands there in one glance, the merged one with both wordings', await holds('el.querySelectorAll(".mem-fresh").length === 3 && /Also said: Use metres/.test(el.querySelector(".mem-card").textContent)'));
+  await shot('memory-9-new');
+  await tabTo('Forget: Berta');
+  await key('Enter');
+  check('one is forgotten there, and the glance stays', await holds('el.querySelectorAll(".mem-fresh").length === 2'), await said());
+  await js(`[...document.querySelectorAll('.toast button')].filter((b) => b.textContent.startsWith('Undo')).pop()?.click(); 1`);
+  check('with a way back', await holds('el.querySelectorAll(".mem-fresh").length === 3'), await said());
+  await tabTo('Change: Anything');
+  await key('Enter');
+  await wait(300);
+  await type(' and polite');
+  await key('Enter', process.platform === 'darwin' ? ['meta'] : ['control']);
+  check('one is changed there', await holds('/ and polite/.test(el.querySelector(".mem-card").textContent)'), await said());
+  await press('Take apart');
+  check('the merged one is taken apart there', await holds('el.querySelectorAll(".mem-fresh").length === 2'), await said());
+  await key('Escape');
+  check('Escape closes the glance, not the memory', await holds('el.querySelector(".mem-card").hidden && !!v.model'));
   await close();
 
   // ── Hundreds ──
+  // The view opens as it was left, and that was the list.
+  await open();
+  await press('Picture');
+  await close();
   for (const count of [300, 2000, 5000]) {
     await answer(`/memory play ${count}`);
     const began = Date.now();
     await js(`window.__play = window.__meccha.openMemory({}); 1`);
-    await holds('v.model && v.model.nodes.length > 100 && v.pic.stats.first > 0', 15000);
+    await holds('v.model && v.model?.nodes.length > 100 && v.pic.stats.first > 0', 15000);
     const opened = Date.now() - began;
-    const facts = await shown('({ first: Math.round(v.pic.stats.first), with: v.pic.drawnWith, nodes: v.model.nodes.length, links: v.model.links.length })');
+    const facts = await shown('({ first: Math.round(v.pic.stats.first), with: v.pic.drawnWith, nodes: v.model?.nodes.length, links: v.model.links.length })');
     if (count === 300) check('it is drawn by the graphics card', facts.with === 'webgl', facts);
+    // It turns slowly while its window has the focus, and nobody knows whether this one has it.
+    await js(`${view}.pic.turn(false); 1`);
     await holds('v.pic.resting', 30000);
     const settled = Date.now() - began;
     // Turned by hand for a second and a half: what a picture costs, and how many come.
@@ -140,7 +172,7 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   }
 
   async function byHand() {
-    const spot = await shown('(() => { const n = [...v.model.nodes].filter((x) => x.reach).sort((a, b) => b.links.length - a.links.length)[0]; return { id: n.id, ...v.pic.where(n) }; })()');
+    const spot = await shown('(() => { const n = [...v.model?.nodes].filter((x) => x.reach).sort((a, b) => b.links.length - a.links.length)[0]; return { id: n.id, ...v.pic.where(n) }; })()');
     await mouse('mouseMove', spot.x, spot.y);
     await mouse('mouseDown', spot.x, spot.y);
     await mouse('mouseUp', spot.x, spot.y);
@@ -175,18 +207,31 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
     await wait(200);
     await js(`[...document.querySelectorAll('.mem-row input')].slice(0, 3).forEach((b) => b.click()); 1`);
     await shot('memory-7-list');
-    const had = await shown('v.model.nodes.length');
+    const had = await shown('v.model?.nodes.length');
     await press('Forget', '#memory-view .mem-many');
-    check('three at once are forgotten', await holds(`v.model.nodes.length === ${had} - 3`), await said());
+    check('three at once are forgotten', await holds(`v.model?.nodes.length === ${had} - 3`), await said());
     await press('Picture');
     await theme('dark');
   }
 
   // ── The brain of a work ──
   await open({ scope: 'brain' });
-  check('a brain stands around its goal', await holds('v.model.scope === "brain" && v.model.nodes[0].kind === "goal"'));
+  check('a brain stands around its goal', await holds('v.model?.scope === "brain" && v.model?.nodes[0].kind === "goal"'));
   await wait(1200);
   await shot('memory-8-brain');
+  // Two that say the same: made one by hand, and taken apart again.
+  const inBrain = (id) => `v.model?.nodes.find((n) => n.id === '${id}')`;
+  await js(`${view}.choose(${view}.model.byId.get('E7'), true); 1`);
+  check('what was merged says from how many, with each wording', await holds('/Merged from 3/.test(el.querySelector(".mem-card").textContent) && /leaves out 4j/.test(el.querySelector(".mem-card").textContent)'));
+  await press('Take apart');
+  check('and is taken apart', await holds(`${inBrain('E7')} && !${inBrain('E7')}.drawn`), await said());
+  await press('Merge with…');
+  await press('List');
+  await js(`[...document.querySelectorAll('.mem-row-go')].find((b) => b.textContent.includes('Every multiple of 4')).click(); 1`);
+  check('two are made one by hand, and the other steps into it', await holds(`${inBrain('E7')}?.drawn?.length === 1 && !${inBrain('E6')}`), await said());
+  await js(`[...document.querySelectorAll('.toast button')].filter((b) => b.textContent.startsWith('Undo')).pop()?.click(); 1`);
+  check('and that is taken back', await holds(`!!${inBrain('E6')}`), await said());
+  await press('Picture');
   await js(`${view}.choose(${view}.model.byId.get('E1')); 1`);
   await press('How it stands');
   await wait(200);
@@ -204,7 +249,7 @@ async function memory({ win, js, call, until, shot, check, wait, project, number
   // What the agent adds appears by itself.
   await answer('/memory brain odd-sums-1a2b add It also holds for 0');
   await js(`(async () => { const { emit } = await import('./js/bus.js'); const c = window.__meccha.currentChat(); for (const rev of [41, 42]) { c.live.brain = { id: 'odd-sums-1a2b', name: 'Sums of odd numbers', rev }; emit('live', c.id); } })(); 1`);
-  check('what the agent adds appears', await holds('v.model.nodes.some((n) => n.text === "It also holds for 0")'));
+  check('what the agent adds appears', await holds('v.model?.nodes.some((n) => n.text === "It also holds for 0")'));
   await close();
 }
 

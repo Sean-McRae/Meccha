@@ -9,12 +9,13 @@ All notable changes to Meccha, newest first.
 - **What it only remembers is checked.** You have the answer at once, see what is being checked, and the same reply ends with "confirmed", what was wrong, or that it could not be checked. What you write meanwhile goes first. Before something is sent or bought, the question to you names what was not checked.
 - **It does not give up without having looked**, and what was not right twice is not tried a third time from memory.
 - **Where a search does not hold the answer, it looks elsewhere by itself**: source code and issues, forums, papers, encyclopedias and archives.
-- **What it is missing it makes, and uses in the same task.** Meccha writes a skill or a tool server, connects it, calls it, and when it fails reads its own error text and mends it. No restart in between. A server starts under the same question as any command, and one that worked is there again the next time you work in that folder.
+- **What it is missing it makes, and uses in the same task.** Meccha writes a skill or a tool server, connects it, calls it, and when it fails reads its own error text and mends it. No restart in between. A server starts under the same question as any command, and one that worked is there again the next time you work in that folder. What you install or add yourself is there for the very next thing you ask.
 - **What it made for itself gets better or goes.** When something fails and then works with a skill open, what was wrong goes into the skill. A change that made it worse is taken back, a skill that work goes better without leaves the list, and one that covers the same as another is not made twice. `/skills` shows all of it with how checks went, to edit, confirm or remove.
 - **What you install or connect while it works is there at once**, also for helpers that are already at work: skills, tool servers, commands and agents of a plugin. Before, a tool server came only with the next session.
 - **It knows everything it has when it begins.** The first look chooses from skills, tool servers and the tools that wait, not only from installed skills, and has them open when the work gets to that part.
 - **A tool server that does not run says why**, in the words of the program, in `/mcp`, `meccha mcp list` and to the agent.
 - **A skill file that comes with a download instructs nobody.** Only what you installed, what lies in a folder you trust from the start, or what Meccha wrote itself is used.
+- **A model with a small window gets the part of a page it asked for.** A page a little too long for it was cut in the middle, also where the answer stood. Now Meccha picks the parts that fit the question and the window, and the app marks exactly those.
 
 ### Watching along
 - **Meccha watches with you, as it happens**: your camera, a window, the screen, a film or a stream. "Open my webcam and greet me when I wave", "tell me when he scores", or "watch this with me and say what you think of it". It answers what you wait for in about a second and a half, keeps quiet while nothing happens, and goes on with other work beside it. Say something else to look for and it does, without opening anything anew.
@@ -24,7 +25,16 @@ All notable changes to Meccha, newest first.
 ### Reading aloud
 - **A speaker under every reply reads it to you**, and one appears beside text you mark in a chat. The sentence being read is marked; pause, speed and stop stand above the message box, and Space or Esc makes it silent. File names, addresses and commands are said as a person would say them, and long code or a long table is named and passed over, unless you marked it. The voices are those of your computer, chosen per language in the settings under Voice, and no text leaves it.
 
+### Desktop
+- **A small picture beside every step that brought one.** Click it and it grows out of its place, large over the chat: wheel and drag for its real pixels, arrow keys for all pictures of the chat, copy, and open the file. Old chats have them too.
+- **You see Meccha on the web.** The activity panel shows each search as it is asked, the results as they come in, and the page it reads, with what it takes from it marked. Several go side by side when you make it large.
+- **The window no longer waits for the program behind it.** After an update Windows checks that program before it runs, and the window stood still meanwhile. Now it is there first and can be written in.
+- **A folder shows its saved chats under every name it has**: opened through a link, or by the short name Windows gives long ones. Before, they were missing there. Open under several names, it stands in the list once.
+
 ### Memory
+- **What you say once is there in the next chat.** A wish, a correction, a name or a fact about you, said in passing, is kept in your own words even when the agent did not think of it, and helpers have it too. A new chat that begins right after has your last messages. When you change your mind, the newest word counts.
+- **What is remembered twice becomes one.** While you are quiet, Meccha draws together what says the same in other words, and keeps each wording with its date and source. Other numbers, other names or a "not" never become one, contradictions are marked, and `/memory undo` takes it back. `/memory tidy` does it now.
+- **Helpers work in the same brain.** They start from what bears on their order, write down what they find at once, and what nobody has checked yet is shown as such. When a finding falls, everyone who built on it hears of it.
 - **Long work gets a brain.** Meccha keeps ideas, experiments, results, dead ends and decisions of one piece of work as a web: what rests on what, what supports it, what speaks against it. It looks at that web before it chooses the next step. When something is refuted, everything that rests on it turns doubtful at once, through all steps, and Meccha is told which. A mission gets a brain without being asked, and you open it by its name in any later chat and any folder.
 - **Nobody has to ask for the brain.** Work that has grown long begins one by itself, a part that is over is put down, attempts that failed a check are kept in it, and a new chat that goes on from earlier work opens its brain first. Small tasks see nothing of it.
 - **What you say about yourself holds in every folder.** "I always want metric units", said in passing, is kept for all your work and no longer only for the folder you said it in.
@@ -51,6 +61,8 @@ All notable changes to Meccha, newest first.
 ### Browser
 - **A page that moves by itself says so at the first look.** The answer names what moves, how fast and where, and gives one call that begins to do something about it: for a game an order with its key, for a live chart a few pictures over time. Before, the agent was told only that there is a canvas, and went on to read the page's code.
 - **Orders work in the browser too.** `play` takes the same short order there as it does for programs: the hands follow it at every new picture while the agent thinks, a better one takes over without a gap, and the last moments are shown when a round is over. It presses no button and writes in no field, and it ends when the agent does something else there.
+- **The end of a round reaches the agent at once.** When all that moved stands still, it is told, with how long the round went on and pictures of its last moments, also while it thinks about something else. One word begins the next round with the same order, and an order may be told beforehand to do that by itself. Before, what an order told was heard only at the next look.
+- **Hands keep time on a slow computer.** An order can act "when it is due" by the pace at which pictures really come, where a fixed number of tenths of a second was too late with seven pictures a second.
 
 ### Agent
 - **It tries first and studies later.** What can be tried without harm is tried at once, and each result shapes the next try.

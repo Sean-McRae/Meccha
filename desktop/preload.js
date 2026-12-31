@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('meccha', {
 
   // App and window
   info: call('app:info'),
+  drawn: call('app:drawn'),
   setTitle: call('app:setTitle'),
   windowTheme: call('window:theme'),
   onWindowState: on('window:state'),
@@ -42,6 +43,9 @@ contextBridge.exposeInMainWorld('meccha', {
   saveText: call('files:saveText'),
   searchFiles: call('files:search'),
   thumbnail: call('files:thumbnail'),
+  picture: call('files:picture'),
+  copyPicture: call('files:copyPicture'),
+  webPage: call('files:webPage'),
   openFile: call('files:open'),
   showItem: call('app:showItem'),
   gitInfo: call('git:info'),
@@ -88,6 +92,8 @@ contextBridge.exposeInMainWorld('meccha', {
   liveCommand: call('live:command'),
   liveSet: call('live:set'),
   liveGet: call('live:get'),
+  liveWatch: call('live:watch'),
+  liveTell: call('live:tell'),
   liveStopTask: call('live:stopTask'),
   liveShowWindow: call('live:showWindow'),
   liveClose: call('live:close'),

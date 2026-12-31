@@ -322,6 +322,62 @@ test('on macOS replies are counted on the icon, without a bar', () => {
   assert.deepStrictEqual(bars, [2, -1], 'only where the system draws it without the icon');
 });
 
+test('a picture comes as it is, and only a picture', async () => {
+  const file = path.join(work, 'shot.png');
+  fs.writeFileSync(file, 'the picture');
+  fs.writeFileSync(path.join(work, 'key.txt'), 'a secret');
+  const got = await files.picture({ path: file });
+  assert.deepStrictEqual([got.ok, got.type, String(got.bytes)], [true, 'image/png', 'the picture']);
+  for (const wrong of [path.join(work, 'key.txt'), 'shot.png', path.join(work, 'gone.png'), '\\\\server\\share\\a.png', null, 7]) assert.strictEqual((await files.picture({ path: wrong })).ok, false, String(wrong));
+  let copied = null;
+  electron.nativeImage.createFromBuffer = (bytes) => ({ isEmpty: () => String(bytes) !== 'the picture', bytes });
+  assert.deepStrictEqual(await files.copyPicture({ path: file }, { writeImage: (image) => { copied = String(image.bytes); } }), { ok: true });
+  assert.strictEqual(copied, 'the picture');
+  assert.strictEqual((await files.copyPicture({ path: path.join(work, 'gone.png') }, {})).ok, false);
+});
+
+test('the text of a page comes only from the file the program wrote for it', async () => {
+  const views = path.join(process.env.MECCHA_CONFIG_DIR, 'projects', 'a', 's.files', 'views');
+  fs.mkdirSync(views, { recursive: true });
+  const write = (file, value) => { fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value)); return file; };
+  const page = { url: 'https://example.org', title: 'x', parts: [{ text: 'a', taken: true }, { text: 'b' }, { text: 7 }, null] };
+  assert.deepStrictEqual(await files.webPage({ path: write(path.join(views, 'web_1.json'), page) }), { ok: true, page: { parts: [{ text: 'a', taken: true }, { text: 'b', taken: false }] } });
+  fs.mkdirSync(path.join(work, 'views'), { recursive: true });
+  for (const wrong of [write(path.join(views, 'other.json'), page), write(path.join(work, 'views', 'web_2.json'), page), write(path.join(views, '..', 'web_3.json'), page), write(path.join(views, 'web_4.json'), 'no page'), path.join(views, 'web_9.json'), null]) {
+    assert.strictEqual((await files.webPage({ path: wrong })).ok, false, String(wrong));
+  }
+});
+
+test('of a saved session the pictures that are files are shown, and the rest stays here', () => {
+  const { withoutPictures } = require('../main/sessions.js');
+  const session = { messages: [{ content: [{ type: 'text', text: 'a' }, { type: 'image', data: 'AAAA', path: 'v.png', width: 2, height: 1, source: 'x' }, { type: 'image', data: 'BBBB' }] }, { content: 'text' }, null] };
+  assert.deepStrictEqual(withoutPictures(session).messages[0].content, [{ type: 'text', text: 'a' }, { type: 'image', path: 'v.png', width: 2, height: 1 }]);
+});
+
+test('the real names of folders are waited for, but not on a drive that does not answer', async (t) => {
+  const { learnNames } = require('../main/sessions.js');
+  const real = fs.realpath.native;
+  t.after(() => { fs.realpath.native = real; });
+  const at = (name) => path.join(work, name);
+  const calls = [];
+  fs.realpath.native = (dir, done) => {
+    calls.push(dir);
+    if (!dir.includes('dead')) setTimeout(() => done(null, `${dir}-real`), 5);
+  };
+  let from = Date.now();
+  await learnNames([at('one'), at('two'), at('three'), 'not/whole', null], 5000);
+  assert.deepStrictEqual(calls, [at('one'), at('two'), at('three')]);
+  assert.ok(Date.now() - from < 2000, 'over when all are known');
+  from = Date.now();
+  await learnNames([at('dead-1'), at('four')], 100);
+  assert.ok(Date.now() - from < 2000);
+  assert.ok(calls.includes(at('four')), 'the others are asked beside it');
+  await learnNames([at('dead-1'), at('dead-2')], 20);
+  await learnNames([at('dead-1'), at('dead-2'), at('dead-3')], 20);
+  assert.strictEqual(calls.filter((dir) => dir.includes('dead')).length, 2, 'never more than two that hang, each asked once');
+  await learnNames(undefined, 20);
+});
+
 test('a picture has its preview when the system never answers', { skip: process.platform === 'linux' }, async () => {
   const file = path.join(work, 'photo.png');
   fs.writeFileSync(file, 'a picture');

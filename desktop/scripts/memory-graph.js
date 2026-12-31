@@ -62,9 +62,9 @@ function graph(count) {
 const WAYS = ['rests on', 'supports', 'speaks against', 'replaces', 'leads to', 'part of'];
 
 /** A brain from rows: id, words, kind, how it stands, then why or what doubt there is. */
-function web({ id, name, goal, rows, links }) {
-  const nodes = rows.map(([key, text, kind, state, why, doubt], i) => ({ id: key, text, kind, state: ['gone', ''].includes(state) ? undefined : state, gone: state === 'gone' || undefined, why: why || undefined, doubtful: doubt || undefined, reach: 'brain', trust: 'own', by: i % 5 ? 'main' : 'you', created: new Date(START - (60 - i) * 3600e3).toISOString(), updated: new Date(START - (50 - i) * 3600e3).toISOString(), can: state === 'gone' ? ['restore'] : ['change', 'state', 'forget', 'link'] }));
-  const act = Object.fromEntries(Object.entries({ read: 'read {id}', change: 'change {id} {words}', state: 'state {id} {words}', forget: 'strike {id}', restore: 'restore {id}', link: 'link {id} {to} {words}', unlink: 'unlink {id} {to} {words}', add: 'add {words}', rename: 'rename {words}', close: 'close', open: 'open' }).map(([k, v]) => [k, `/memory brain ${id} ${v}`]));
+function web({ id, name, goal, rows, links, drawn = {} }) {
+  const nodes = rows.map(([key, text, kind, state, why, doubt], i) => ({ id: key, text, kind, state: ['gone', ''].includes(state) ? undefined : state, gone: state === 'gone' || undefined, why: why || undefined, doubtful: doubt || undefined, reach: 'brain', trust: 'own', by: i % 5 ? 'main' : 'you', created: new Date(START - (60 - i) * 3600e3).toISOString(), updated: new Date(START - (50 - i) * 3600e3).toISOString(), drawn: drawn[key], can: state === 'gone' ? ['restore'] : ['change', 'state', 'forget', 'link', ...(drawn[key] ? ['apart'] : [])] }));
+  const act = Object.fromEntries(Object.entries({ read: 'read {id}', change: 'change {id} {words}', state: 'state {id} {words}', forget: 'strike {id}', restore: 'restore {id}', link: 'link {id} {to} {words}', unlink: 'unlink {id} {to} {words}', same: 'same {id} {to}', apart: 'apart {id}', add: 'add {words}', rename: 'rename {words}', close: 'close', open: 'open' }).map(([k, v]) => [k, `/memory brain ${id} ${v}`]));
   return { kind: 'memory_graph', scope: 'brain', brain: { id, name, goal, open: true, rev: 41 }, nodes, links: links.map(([from, kind, to, why = '']) => ({ from, kind, to, why, by: 'main' })), states: ['open', 'under test', 'holds', 'refuted', 'dormant'], ways: WAYS, do: { ...act, undo: '/memory undo' }, ms: 1 };
 }
 
@@ -90,6 +90,7 @@ const brain = () => web({
     ['E16', '15 has two runs', 'result', 'holds'],
     ['E17', 'Use generating functions', 'idea', 'gone'],
   ],
+  drawn: { E7: [{ id: 'E18', text: 'Up to 10,000 the program finds a run for every number but 4j + 2', at: '2026-12-30T10:00:00Z', by: 'count', seen_in: ['count.py ended with 0'] }, { id: 'E21', text: 'Counting to 10,000 leaves out 4j + 2 and nothing else', at: '2026-12-30T12:00:00Z', by: 'check', seen_in: ['a helper’s report'] }] },
   links: [['E2', 'rests on', 'E1'], ['E3', 'supports', 'E2'], ['E4', 'rests on', 'E3'], ['E5', 'rests on', 'E4'], ['E6', 'rests on', 'E2'], ['E7', 'supports', 'E5'], ['E7', 'supports', 'E6'], ['E16', 'speaks against', 'E8'], ['E9', 'rests on', 'E8'], ['E10', 'rests on', 'E9'], ['E11', 'rests on', 'E4'], ['E12', 'leads to', 'E11'], ['E13', 'leads to', 'E14'], ['E1', 'leads to', 'E13'], ['E16', 'supports', 'E11']],
 });
 
@@ -107,9 +108,23 @@ const places = () => web({
   links: [['E1', 'leads to', 'E2'], ['E2', 'leads to', 'E3'], ['E3', 'leads to', 'E4'], ['E6', 'part of', 'E3'], ['E7', 'part of', 'E2'], ['E8', 'part of', 'E1'], ['E11', 'supports', 'E10'], ['E12', 'leads to', 'E5'], ['E9', 'speaks against', 'E12'], ['E13', 'rests on', 'E12'], ['E14', 'rests on', 'E13'], ['E15', 'leads to', 'E5'], ['E8', 'part of', 'E15'], ['E16', 'rests on', 'E3'], ['E17', 'speaks against', 'E16'], ['E18', 'part of', 'E2'], ['E19', 'rests on', 'E16'], ['E20', 'leads to', 'E4']],
 });
 
+/** What came by itself since yesterday: two things that were said, and one that was there twice. */
+function withNew(web, now = Date.now()) {
+  const ago = (hours) => new Date(now - hours * 3600e3).toISOString();
+  const said = (id, text, reach, hours, more = {}) => ({ id, kind: 'told', text, about: more.about, reach, folder: 'f1', trust: 'person', created: ago(hours), updated: ago(hours), used: 0, can: ['change', 'move', 'forget', 'link', ...(more.drawn ? ['apart'] : [])], ...more });
+  web.nodes.push(
+    said('new-1', 'Anything for my customers has to be in French.', 'everywhere', 2, { about: 'customers.language' }),
+    said('new-2', 'Berta is our name for the big pump in the cellar, number P-7731.', 'folder', 3, { about: 'pump.name' }),
+    said('new-3', 'I always want metric units', 'everywhere', 900, { about: 'units', drawn: [{ text: 'Use metres and kilograms, please, never feet and pounds', at: ago(400), on: ago(1), how: 'same', seen_in: [] }] }),
+  );
+  web.do = { ...web.do, apart: '/memory apart {id}' };
+  return web;
+}
+
 /** A memory that can be worked with: what the program's memory commands do and answer, in short. */
 function mind(count) {
-  const long = graph(count);
+  // Eight: the five, and three that came by themselves.
+  const long = count === 8 ? withNew(graph(5)) : graph(count);
   const webs = [brain(), places()];
   const chat = { kind: 'memory_graph', scope: 'chat', session: 'mock-0001', nodes: [{ id: 'c1', kind: 'rule', text: 'In this chat, change nothing under src/api', reach: 'chat', trust: 'person', can: ['forget', 'keep'] }, { id: 'c2', kind: 'to_self', text: 'The second test needs the server', reach: 'chat', trust: 'own', can: ['forget', 'keep'] }], links: [], do: DO, ms: 1 };
   let back = null;
@@ -163,6 +178,20 @@ function mind(count) {
       web.links = web.links.filter((l) => !(l.kind === kind && [l.from, l.to].sort().join() === [...ids].sort().join()));
       if (name === 'link') web.links.push({ from: node.id, to: other.id, kind, why });
       out = changed(name === 'link' ? `Linked ${short(node)} and ${short(other)}.` : 'The link is gone.', ids);
+    } else if (name === 'apart' && web.scope !== 'brain') {
+      node.drawn = undefined;
+      node.can = node.can.filter((c) => c !== 'apart');
+      out = changed('By themselves again.', ids);
+    } else if (name === 'same') {
+      node.drawn = [...(node.drawn || []), { id: other.id, text: other.text, at: other.created }];
+      node.can = [...new Set([...node.can, 'apart'])];
+      other.into = node.id;
+      out = changed(`One now: ${other.id} stands in ${node.id}.`, [node.id]);
+    } else if (name === 'apart') {
+      for (const n of web.nodes) if (n.into === node.id) n.into = undefined;
+      node.drawn = undefined;
+      node.can = node.can.filter((c) => c !== 'apart');
+      out = changed(`By themselves again: what stood in ${node.id}.`, ids);
     } else if (name === 'join') {
       node.text = words;
       web.nodes = web.nodes.filter((n) => n !== other);
@@ -195,7 +224,7 @@ function mind(count) {
       if (!web) return bad(`There is no brain ${rest[0]}`);
       const [, does, ...more] = rest;
       if (!does) return { markdown: '', data: copy(web) };
-      const n = does === 'add' ? 0 : /link$/.test(does) ? 2 : 1;
+      const n = does === 'add' ? 0 : /link$|^same$/.test(does) ? 2 : 1;
       return act(web, does, more.slice(0, n), more.slice(n).join(' '));
     }
     const n = { add: 0, forget: rest.length, reach: rest.length - 1, link: 2, unlink: 2, join: 2 }[name] ?? 1;
@@ -204,4 +233,4 @@ function mind(count) {
   };
 }
 
-module.exports = { graph, brain, places, mind };
+module.exports = { graph, brain, places, mind, withNew };

@@ -324,6 +324,9 @@ const MILESTONE_SHIFT_MIN_TOKENS: usize = 6_000;
 /// The margin keeps masking from running again a few calls later (each run
 /// rewrites old messages, so the server re-reads the prompt from there).
 const MASK_TARGET_PERCENT: usize = 60;
+/// Of the room for what is carried along, a helper's first view of the brain
+/// takes one part in so many.
+const HELPERS_SHARE: usize = 4;
 /// Said once, when the window is filling up: what is written down stays.
 const OUTPUTS_GO_SOON: &str = "\n\nRoom: this conversation is close to full, and the older tool outputs in it are cleared next. Whatever you found in them and still need stays only if you write it down now: finished parts into their file, the rest as notes.";
 
@@ -1301,12 +1304,18 @@ impl Agent {
         if let Some(aside) = crate::in_view::aside_for(&self.session_id, &about) {
             // What changed since is news, in view or not.
             return match &brain {
-                Some(brain) => aside.ids.into_iter().filter(|id| brain.at(id).is_none_or(|i| brain.entries[i].updated <= aside.at)).collect(),
+                Some(brain) => {
+                    let turned = brain.turned_since(&aside.at);
+                    aside.ids.into_iter().filter(|id| brain.at(id).is_none_or(|i| brain.entries[i].updated <= aside.at && !turned.contains(&i))).collect()
+                }
                 None => aside.ids,
             };
         }
         let room = crate::compaction::notes_room(self.window().max(8_000), self.runtime.provider.models.token_ratio(&self.model));
         let summary = self.messages.iter().find(|m| crate::compaction::is_summary(m)).map_or(0, |m| crate::compaction::carried_chars(&m.text()));
+        // A helper has one part of the work to do: it starts from what bears
+        // on that, and keeps its window for doing it.
+        let room = if self.depth > 0 { room / HELPERS_SHARE } else { room };
         let left = room.saturating_sub(summary + Self::ledger_chars(state)).max(room / 5);
         let hidden = self.settle_aside(state, brain.as_deref(), &self.words_of_work(state), left);
         crate::in_view::set_aside(&self.session_id, &about, facts, hidden.clone(), None);
@@ -1340,7 +1349,8 @@ impl Agent {
     /// What the work is at: what is open, and the last that was said and
     /// done.
     fn words_of_work(&self, state: &SessionState) -> String {
-        let mut out = state.open_work_lines().join("\n");
+        // What is open in all of the work is not a helper's order.
+        let mut out = if self.depth > 0 { String::new() } else { state.open_work_lines().join("\n") };
         let last = self.messages.len().saturating_sub(12);
         for block in self.messages[last..].iter().filter(|m| !crate::compaction::is_summary(m)).flat_map(|m| &m.content) {
             match block {
@@ -1682,6 +1692,18 @@ impl Agent {
         }
     }
 
+    /// With a person at the prompt, what they say is gone through in the
+    /// quiet for what goes on holding.
+    fn keeps_what_is_said(&self) -> bool {
+        self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon() && self.runtime.loaded.settings.memory.tidy != Some(false)
+    }
+
+    fn hear_for_good(&self, said: &str) {
+        if self.keeps_what_is_said() {
+            crate::memory::heard::hear(&self.runtime.cwd, &self.session_id, said);
+        }
+    }
+
     /// Deliver messages the user typed for this agent while it worked: the
     /// main composer's for the main agent, its session view's for a subagent.
     fn inject_steered_messages(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> bool {
@@ -1773,6 +1795,7 @@ impl Agent {
             self.state.security.note_user(theirs);
             self.state.rules.hear(theirs);
             crate::tools::watch::heed(&self.session_id, theirs);
+            self.hear_for_good(theirs);
         }
         // They may ask for more than the request did, a helper's as well.
         crate::scope::more(&self.tool_context(), &self.model, theirs, &self.messages);
@@ -2203,6 +2226,7 @@ impl Agent {
 
     pub async fn compact_now(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<String> {
         self.state.review.pause().await;
+        self.state.tidy.pause();
         self.compact_internal("manual", tx, false).await
     }
 
@@ -4378,6 +4402,7 @@ impl Agent {
             // The person goes first: a review beside the prompt gives up the
             // model now, and its files join the next one.
             self.state.review.pause().await;
+            self.state.tidy.pause();
             // Findings that just came in are part of this turn already.
             self.state.review.take_note();
         }
@@ -4462,6 +4487,7 @@ impl Agent {
             }
             self.state.rules.hear(&said);
             crate::tools::watch::heed(&self.session_id, &said);
+            self.hear_for_good(&said);
         }
         let mut effective_prompt = request.to_string();
         for context in &prompt_hook.additional_context {
@@ -4546,6 +4572,9 @@ impl Agent {
             if self.messages.is_empty() {
                 let known = crate::memory::pointers::for_prompt(&self.tool_context(), prompt);
                 user_message.content.extend(known.map(|text| Block::Text { text }));
+                if self.keeps_what_is_said() {
+                    user_message.content.extend(crate::memory::heard::waiting(&self.runtime.cwd, &self.session_id).map(|text| Block::Text { text }));
+                }
             }
             // How similar work went well before, once.
             if self.runtime.loaded.settings.memory.limits().keep_methods {
@@ -5823,6 +5852,13 @@ impl Agent {
             }
             let _ = self.persist_harness_state();
             crate::polish::look_around(&self.runtime.cwd);
+            // With a person at the prompt: what was put down twice is drawn
+            // together once they are quiet.
+            if self.keeps_what_is_said() {
+                let mut ctx = self.tool_context();
+                (ctx.event_tx, ctx.interactive) = (None, false);
+                crate::memory::tidy::when_quiet(ctx, self.model.clone());
+            }
             // What this session observed about the model, for the next one.
             self.runtime.provider.models.flush_ledger();
         }
@@ -6887,6 +6923,8 @@ fn saved_records(session_dir: &Path, parent: &str) -> Vec<SubagentRecord> {
         .filter_map(|entry| {
             let dir = entry.path();
             let meta = load_subagent_meta(&dir)?;
+            let said = crate::sessions::whole::so_far(&dir.join(crate::sessions::SUBAGENT_LOG)).unwrap_or_default();
+            let (prompt, report, turns) = crate::sessions::whole::asked_and_answered(&said);
             Some(SubagentRecord {
                 id: meta.id,
                 agent_type: meta.agent_type,
@@ -6896,12 +6934,12 @@ fn saved_records(session_dir: &Path, parent: &str) -> Vec<SubagentRecord> {
                 status: if meta.status.is_empty() { "done".to_string() } else { meta.status },
                 started_at: meta.started_at,
                 duration_ms: meta.duration_ms,
-                turns: 0,
+                turns,
                 tool_calls: meta.tool_calls,
                 thinking: String::new(),
-                report: String::new(),
+                report,
                 entries: Vec::new(),
-                prompt: String::new(),
+                prompt,
                 session_dir: dir.display().to_string(),
             })
         })
@@ -7691,6 +7729,7 @@ async fn run_subagent_inner(
         );
     }
     crate::agent_control::begin(&child_session_id);
+    crate::live::view::sent_out(&child_session_id, ctx);
     // Its session view: the main view's renderer, fed its own stream.
     let screen = crate::render::screen::start(&child_session_id, &prompt);
     emit_optional(
@@ -8042,6 +8081,9 @@ async fn run_subagent_inner(
         emit_optional(&ctx.event_tx, AgentEvent::Notice(message.clone()));
     }
     let resume_hint = format!("\n\n[agent_id: {}]", child_session_id);
+    if !turn.is_error {
+        crate::brain::tool::reported(ctx, &child_session_id, &description, &turn.result);
+    }
     if turn.is_error {
         return Ok((
             format!(

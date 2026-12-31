@@ -5,13 +5,14 @@ import { state, prefs, appInfo, baseName, currentChat, setPref, persist } from '
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
 import { needsCount } from './activity.js';
+import { crewOfChat } from './crew.js';
 import { isRunning } from './chat/engine.js';
 import { allSessionsIn, reading, sessionFolders, sessionsIn, refreshSessions } from './sessions.js';
 import { update, advanceUpdate } from './updates.js';
-import { listModel, chatOrder, cutEntries, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
+import { listModel, chatOrder, folderKey, cutEntries, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
 import {
   tryAction, goToChat, goToSession, renameChat, togglePin, exportChat, deleteChat, goOnInCopy, hiddenSessions, hideFromList, chatMenu, sessionMenu,
-  newChatIn, openFolder, renameFolder, moveFolder, removeFolder, folderMenu, editInPlace,
+  newChatIn, openFolder, folderOf, renameFolder, moveFolder, removeFolder, folderMenu, editInPlace,
 } from './chat-actions.js';
 import { foxMark } from './brand.js';
 import { showMenu } from './ui/menu.js';
@@ -57,8 +58,9 @@ function makeRow(entry) {
   const mark = h('span.side-mark');
   const title = h('span.side-title', { dir: 'auto' });
   const time = h('span.side-time.tnum');
-  const el = h('div.side-row.chat-row', { role: 'treeitem', tabindex: '-1', 'aria-level': '2', dataset: { key: entry.key } }, mark, title, h('span.side-end', time, moreButton()));
-  return { el, mark, title, time, seen: {}, entry };
+  const crew = h('span.side-crew.tnum.hidden');
+  const el = h('div.side-row.chat-row', { role: 'treeitem', tabindex: '-1', 'aria-level': '2', dataset: { key: entry.key } }, mark, title, h('span.side-end', crew, time, moreButton()));
+  return { el, mark, title, time, crew, seen: {}, entry };
 }
 
 function markOf(entry, open) {
@@ -87,6 +89,17 @@ function drawMark(el, mark) {
   el.replaceChildren(...(MARKS[mark] ? [MARKS[mark](), h('span.sr-only', `${MARK_WORDS[mark]}: `)] : []));
 }
 
+/** Who works for this chat stands where its time did: that is now. */
+function drawCrew(row) {
+  const { count, words, icon: name } = row.entry.kind === 'chat' ? crewOfChat(row.entry.id) : { count: 0, words: '' };
+  if (row.crewed === words) return;
+  row.crewed = words;
+  row.crew.classList.toggle('hidden', !words);
+  row.time.classList.toggle('hidden', !!words);
+  row.crew.replaceChildren(...(words ? [icon(name, 12), h('span', { 'aria-hidden': 'true' }, String(count)), h('span.sr-only', `${words} at work`)] : []));
+  row.crew.title = words;
+}
+
 /** Write only what differs from last time. */
 function drawRow(row, entry, currentId, now) {
   row.entry = entry;
@@ -103,6 +116,7 @@ function drawRow(row, entry, currentId, now) {
   }
   row.el.classList.toggle('unread', next.mark === 'unread' || next.mark === 'failed');
   row.seen = next;
+  drawCrew(row);
   return row.el;
 }
 
@@ -142,7 +156,7 @@ function drawFolder(part, currentId, now) {
   folder.ws = ws;
   const { row, seen } = folder;
   const mark = open ? '' : entries.map((e) => markOf(e, false)).filter((m) => m && m !== 'session').sort()[0] || '';
-  const current = ws.path === state.activeWorkspace;
+  const current = folderKey(ws.path) === folderKey(state.activeWorkspace);
   if (seen.name !== ws.name) {
     row.title.textContent = ws.name;
     row.title.dataset.tip = breakable(ws.path); // not on the row: an open one shows no tip
@@ -779,9 +793,12 @@ export function installSidebar() {
 
   for (const name of ['chats', 'busy', 'ask', 'sessions', 'workspace']) on(name, renderSoon);
   on('sessions', renderStatus);
+  on('live', (chatId) => {
+    for (const row of rows.values()) if (row.entry.kind === 'chat' && row.entry.id === chatId) drawCrew(row);
+  });
   on('chat', (chat) => {
     // Where the person is has to be visible in the list.
-    const ws = chat && chat !== lastChat && state.workspaces.find((w) => w.path === chat.workspace);
+    const ws = chat && chat !== lastChat && folderOf(chat.workspace);
     if (ws && ws.collapsed && !chat.pinned) {
       ws.collapsed = false;
     }

@@ -18,6 +18,7 @@ import { foxMark } from './brand.js';
 import { AGES, found, lineOf, modelOf, nameOf } from './memory/model.js';
 import { stage } from './memory/stage.js';
 import { card } from './memory/card.js';
+import { freshOf, freshView } from './memory/fresh.js';
 import { list } from './memory/list.js';
 import { act as run, brains as readBrains, leave, read, sort } from './memory/talk.js';
 
@@ -39,6 +40,8 @@ function build(first) {
   let picking = null; // { node, act } while the other end of a link is chosen
   let turn = 0;
   let gone = false;
+  let glance = false; // what is new since yesterday stands in the card's place
+  const glances = (on) => { glance = on; cardHost.classList.toggle('glance', on); cardHost.setAttribute('aria-label', on ? 'New since yesterday' : 'The chosen entry'); };
   const filter = { query: '', off: new Set(), reach: '', folder: '', days: 0, doubtful: false };
   const before = document.activeElement;
 
@@ -70,7 +73,7 @@ function build(first) {
     h('div.mem-body', side, h('div.mem-main', pic.el, table.el, h('div.mem-bottom', layouts, tools), grows, notice, empty), cardHost));
   const the = card(cardHost, {
     model: () => model, go: (n) => choose(n, true), close: () => { choose(null); (shape === 'graph' ? pic.el : search).focus(); }, chat: openChat,
-    act: (name, node) => perform(name, node), change, state: (node, to) => stand(node, to), link: (node) => pick('link', node), join: (node) => pick('join', node),
+    act: (name, node) => perform(name, node), change, state: (node, to) => stand(node, to), link: (node) => pick('link', node), join: (node) => pick('join', node), same: (node) => pick('same', node),
     unlink: (item) => unlink(item),
     canUnlink: ({ link }) => !!link && (link.kind === 'linked' || model.scope === 'brain') && !!(model.do || {}).unlink,
   });
@@ -101,8 +104,9 @@ function build(first) {
     model = modelOf(res.answer);
     draw(same);
     const node = chosen && model.byId.get(chosen);
-    if (node) choose(node, !!next);
+    if (node && !glance) choose(node, !!next);
     else if (the.node) choose(null);
+    if (glance) look();
     return undefined;
   }
   function draw(keep) {
@@ -185,6 +189,8 @@ function build(first) {
     filters.append(chip(age.label, menu(AGES.map((a) => ({ label: a.label, checked: a === age, run: set({ days: a.value }) }))), !!filter.days));
     const doubtful = model.nodes.filter((n) => n.doubtful).length;
     if (doubtful) filters.append(h('button.chip', { type: 'button', 'aria-pressed': String(filter.doubtful), class: filter.doubtful ? 'on' : '', onclick: () => set({ doubtful: !filter.doubtful })() }, icon('triangle-alert', 14), h('span', `${doubtful} worth a look`)));
+    const fresh = freshOf(model).length;
+    if (fresh) filters.append(h('button.chip.mem-new', { type: 'button', dataset: { tip: 'What Meccha kept by itself' }, onclick: look }, icon('history', 14), h('span', `${fresh} new since yesterday`)));
     if (scope === 'long' && !everyFolder && model.nodes.some((n) => n.reach === 'folder' && n.trust === 'person')) filters.append(h('button.chip', { type: 'button', dataset: { tip: 'Meccha looks for what you said about yourself that holds only here. Nothing moves without your yes.' }, onclick: offer }, icon('globe', 14), h('span', 'What is about me?')));
   }
 
@@ -193,7 +199,18 @@ function build(first) {
     if (picking) return node ? finishPick(node) : undefined;
     return choose(node);
   }
+  /** What came by itself since yesterday, in the place of the card. */
+  function look() {
+    const opens = !glance;
+    if (the.node) choose(null);
+    glances(true);
+    const folder = (n) => (n.reach === 'everywhere' ? 'everywhere' : ((model.folders || []).find((f) => f.key === n.folder) || {}).name || '');
+    freshView(cardHost, freshOf(model), { go: (n) => choose(n, true), change, act: (name, n) => perform(name, n), where: folder, close: () => { choose(null); filters.querySelector('.mem-new')?.focus(); } });
+    // The picture steps into the room that is left.
+    if (opens) requestAnimationFrame(() => requestAnimationFrame(() => pic.fit()));
+  }
   function choose(node, look = false) {
+    glances(false);
     pic.choose(node, look);
     table.choose(node);
     if (!node) return the.hide();
@@ -205,7 +222,7 @@ function build(first) {
   function pick(act, node) {
     picking = { act, node };
     notice.classList.remove('hidden');
-    clear(notice).append(h('span', `${act === 'join' ? 'Merge' : 'Link'} “${nameOf(node, 40)}” with… Choose the other one.`), h('button.btn.sm.quiet', { type: 'button', onclick: endPick }, 'Cancel'));
+    clear(notice).append(h('span', `${act === 'link' ? 'Link' : 'Merge'} “${nameOf(node, 40)}” with… Choose the other one.`), h('button.btn.sm.quiet', { type: 'button', onclick: endPick }, 'Cancel'));
     search.focus();
   }
   function endPick() { picking = null; notice.classList.add('hidden'); }
@@ -213,6 +230,7 @@ function build(first) {
     const { act, node } = picking;
     if (other === node || !other.can.includes('link')) return toast(other === node ? 'That is the same one. Choose another.' : 'This one cannot be chosen. Choose an entry.');
     endPick();
+    if (act === 'same') return perform('same', node, { to: other.id });
     if (act === 'join') return write({ title: 'Make one of the two', value: `${node.text}\n${other.text}`, confirm: 'Merge', save: (words) => perform('join', node, { to: other.id, words }) });
     if (scope !== 'brain') return perform('link', node, { to: other.id });
     return linkInBrain(node, other);
@@ -231,7 +249,7 @@ function build(first) {
     const line = lineOf(model, name, { id: node.id, ...rest });
     if (!line) return undefined;
     // In place of what goes, its neighbour in the list keeps the focus.
-    if (name === 'forget' && scope !== 'brain') choose(null);
+    if (name === 'forget' && scope !== 'brain' && !glance) choose(null);
     const res = await run(line, { after: again });
     if (!res.ok) again();
     return res;
@@ -249,7 +267,12 @@ function build(first) {
     field.value = value;
     const done = () => { const words = field.value.trim(); if (!words) { field.focus(); return false; } if (words !== value || confirm === 'Merge') save(words); return true; };
     const dialog = openDialog({ title, body: h('div.mem-form', field, extra), actions: [{ label: 'Cancel' }, { label: confirm, kind: 'primary', run: done }] });
-    field.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && done()) dialog.closeWith(); });
+    field.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' || !(ev.ctrlKey || ev.metaKey)) return;
+      // Or the same press goes on to the button that gets the focus back.
+      ev.preventDefault();
+      if (done()) dialog.closeWith();
+    });
     field.focus();
     field.setSelectionRange(field.value.length, field.value.length);
   }
@@ -314,7 +337,7 @@ function build(first) {
     ev.preventDefault();
     ev.stopPropagation();
     if (picking) endPick();
-    else if (document.activeElement === search && search.value) { search.value = ''; filter.query = ''; sift(); } else if (the.node) { choose(null); (shape === 'graph' ? pic.el : search).focus(); } else close();
+    else if (document.activeElement === search && search.value) { search.value = ''; filter.query = ''; sift(); } else if (the.node || glance) { choose(null); (shape === 'graph' ? pic.el : search).focus(); } else close();
   };
   const chatNow = () => (currentChat() || {}).id || null;
   let chat = chatNow();

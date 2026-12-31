@@ -196,6 +196,16 @@ test('a command in the background goes on until its end is seen', async () => {
 
 // ── Agents ───────────────────────────────────────────────────────────────
 
+test('a command in the background stands in the panel once', async () => {
+  const a = await import('../renderer/js/activity.js');
+  const { commands } = await read([tool('Bash', { command: 'npm run dev', run_in_background: true }, 'Started in the background: bg_1'), tool('Bash', { command: 'npm test' }, 'ok')]);
+  const job = (command) => a.tasksOf({ tasks: [{ id: 'bg_1', command, status: 'running' }] });
+  assert.deepEqual(a.notInBackground(commands, job('npm run dev')).map((c) => c.code), ['npm test']);
+  // Another program began to count anew: that is another command.
+  assert.equal(a.notInBackground(commands, job('npm run docs')).length, 2);
+  assert.equal(a.notInBackground(commands, []).length, 2);
+});
+
 test('helpers: report without its trailer, background ones by their report', async () => {
   const id = 's1-sub-1-abc123';
   const start = tool('Agent', { description: 'Check the importer', subagent_type: 'Explore', prompt: 'Look', run_in_background: true }, `Started background agent ${id} (Check). It works on its own.\n\n[agent_id: ${id}]`);
@@ -278,6 +288,21 @@ test('a live session: background commands, helpers, mission and how full it is',
   assert.equal(a.contextOf(live).share, 0.62);
   assert.equal(a.contextOf({ context: { used: 5, window: 0 } }), null);
   assert.deepEqual([950, 1000, 12400, 1250000].map(a.tokens), ['950', '1k', '12k', '1.3M']);
+});
+
+test('fifty helpers: a tree, what failed first, nobody lost', async () => {
+  const a = await load();
+  const agents = Array.from({ length: 50 }, (_, i) => ({ id: `h${i}`, description: `Part ${i}`, running: i !== 40 && i !== 41, ended: i === 40 ? 'error' : i === 41 ? 'ok' : null, parentId: i === 10 ? 'h2' : null, startedAt: 1000 + i }));
+  const helpers = a.helpersOf({ agents, tasks: [] }, []);
+  assert.equal(helpers.length, 50);
+  assert.equal(helpers[0].id, 'h40', 'the one that failed stands first');
+  assert.equal(helpers.at(-1).id, 'h41', 'what is done comes last');
+  const child = helpers.findIndex((x) => x.id === 'h10');
+  assert.deepEqual([helpers[child - 1].id, helpers[child].depth, helpers[child].by], ['h2', 1, 'Part 2']);
+  const deep = a.helpersOf({ agents: [...agents, { id: 'x', description: 'Under one that is done', ended: 'error', running: false, parentId: 'h41', startedAt: 9 }], tasks: [] }, []);
+  assert.deepEqual(deep.slice(0, 3).map((x) => x.id), ['h40', 'h41', 'x'], 'also one that stands under another');
+  const old = a.helpersOf({ agents: agents.map((x) => ({ ...x, old: true })), tasks: [] }, []);
+  assert.notEqual(old[0].id, 'h40', 'a failure of long ago does not push itself forward');
 });
 
 test('what Meccha hears is named by the session, and by the step that listens', async () => {

@@ -17,13 +17,14 @@ async function jump({ win, js, call, get, until, shot, check, wait, project, mod
   const act = (label) => `[...document.querySelectorAll('.reply-foot.working button')].find((b) => b.textContent === ${JSON.stringify(label)})`;
   const times = async (text) => (await people()).filter((t) => t === text).length;
 
-  // A command runs for a minute, three messages wait: the last one goes now.
+  // A command runs for a minute, three messages wait for the end: the last one goes now.
+  // (One for this very reply would not wait: the program reads it at once and lets go of the command.)
   const beats = path.join(project(), 'beats.txt');
   const beat = () => (fs.existsSync(beats) ? fs.statSync(beats).size : 0);
   await call('createChat');
   await send('PLAY: endless');
   await until(`last.blocks.some((b) => b.type === 'tool' && b.status === 'running')`, 20000);
-  await send('PLAY: steered first', 'now');
+  await send('PLAY: steered first', 'next');
   await send('PLAY: next one second', 'next');
   await send('PLAY: hello third', 'next');
   check('each waiting message can go now, in words', await until(`${buttons}.length === 3 && ${buttons}.every((b) => b.textContent === 'Interrupt and send' && b.getClientRects().length)`), await js(`document.querySelector('.queue').innerText`));
@@ -34,8 +35,10 @@ async function jump({ win, js, call, get, until, shot, check, wait, project, mod
   check('the last one is the next turn', await until(`chat.messages.length >= 4 && chat.messages[2].text === 'PLAY: hello third'`, 15000), await get('[chat.queue, chat.messages]'));
   numbers.interruptAndSendMs = Date.now() - asked;
   check('what was written stays', await get(`chat.messages[1].stopped && chat.messages[1].blocks[0].text.startsWith('STOP-ME')`), await get('chat.messages[1]'));
-  check('the others follow in their order, each once', (await until('m.idle() && !chat.queue.length', 30000)) && JSON.stringify(await people()) === JSON.stringify(['PLAY: endless', 'PLAY: hello third', 'PLAY: steered first', 'PLAY: next one second']), await people());
-  check('and each is answered', await get(`['HELLO-OK', 'STEERED-OK', 'NEXT-OK'].every((w, i) => chat.messages[3 + 2 * i].blocks.at(-1).text.startsWith(w))`), await get('chat.messages'));
+  const over = await until('m.idle() && !chat.queue.length', 30000);
+  const said = await people();
+  check('the others follow in their order, each once', over && said.join() === ['PLAY: endless', 'PLAY: hello third', 'PLAY: steered first', 'PLAY: next one second'].join(), said);
+  check('and each is answered', await get(`['HELLO-OK', 'STEERED-OK', 'NEXT-OK'].every((w) => chat.messages.some((x) => x.role === 'assistant' && x.done && !x.stopped && x.blocks.at(-1).text.startsWith(w)))`), await get('chat.messages'));
   const then = beat();
   await wait(700);
   check('the command is over', beat() === then, [then, beat()]);
@@ -44,7 +47,7 @@ async function jump({ win, js, call, get, until, shot, check, wait, project, mod
   await call('createChat');
   await send('PLAY: helper');
   await until(`chat.live.agents.some((a) => a.running)`, 20000);
-  await send('PLAY: hello', 'now');
+  await send('PLAY: hello', 'next');
   await until(`${buttons}.length === 1`);
   await press('hello');
   check('a helper ends too', await until(`m.idle() && chat.messages.length === 4 && m.replyText().includes('HELLO-OK') && !chat.live.agents.some((a) => a.running)`, 20000), await get('[chat.live.agents, chat.messages]'));

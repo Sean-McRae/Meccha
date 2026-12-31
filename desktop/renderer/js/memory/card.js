@@ -4,7 +4,7 @@ import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { showMenu } from '../ui/menu.js';
 import { fullTime, shortTime } from '../chat-list.js';
-import { connections, isPlace, kindName, lineOf, nameOf } from './model.js';
+import { connections, isPlace, kindName, lineOf, mergedFrom, nameOf } from './model.js';
 import { whole } from './talk.js';
 
 const MOST = 6; // of one kind of connection before "Show all"
@@ -45,6 +45,8 @@ export function card(host, on) {
     if (can('keep')) out.push(button('Remember for good', 'pin', () => on.act('keep', node)));
     if (can('link')) out.push(button('Link to…', 'link', () => on.link(node)));
     if (can('link') && can('change') && lineOf(model, 'join', {})) out.push(button('Merge with…', 'git-branch', () => on.join(node)));
+    if (can('link') && lineOf(model, 'same', {})) out.push(button('Merge with…', 'git-branch', () => on.same(node)));
+    if (can('apart')) out.push(button('Take apart', 'undo-2', () => on.act('apart', node)));
     if (can('restore')) out.push(button('Bring back', 'undo-2', () => on.act('restore', node)));
     if (can('forget')) out.push(button(model.scope === 'brain' ? 'Strike' : 'Forget', 'trash-2', () => on.act('forget', node), { class: 'danger' }));
     return out;
@@ -55,10 +57,14 @@ export function card(host, on) {
     shown = node;
     turn += 1;
     const mine = turn;
+    // Drawn anew under the hands: the button that had the focus has it again.
+    const held = host.contains(document.activeElement) ? document.activeElement.textContent : null;
     const words = h('div.mem-whole.selectable', { dir: 'auto' }, isPlace(node) ? node.text : (node.text || '').replace(/^#+\s*/, ''));
     const earlier = h('div');
     const drawEarlier = (before) => before && before.length && clear(earlier).append(h('details.mem-before', h('summary', `What it said before (${before.length})`), before.map((b) => h('p.selectable', { dir: 'auto' }, b.text, h('span.mem-quiet', ` until ${since(b.at || b.until) || 'then'}`)))));
     const folder = (model.folders || []).find((f) => f.key === node.folder);
+    const seen = (d) => [since(d.at), d.how === 'earlier' ? 'said earlier' : '', ...(d.seen_in || [])].filter(Boolean).join(', ');
+    const drawn = mergedFrom(node) ? h('details.mem-before', { open: node.drawn.length < 4 }, h('summary', mergedFrom(node).replace('m', 'M')), node.drawn.map((d) => h('p.selectable', { dir: 'auto' }, d.text, h('span.mem-quiet', ` ${seen(d)}`)))) : '';
     const reach = node.reach === 'everywhere' ? 'In every folder' : node.reach === 'folder' ? `In ${(folder && folder.name) || 'its folder'}` : node.reach === 'chat' ? 'In this chat only' : '';
     const learned = node.learned && node.learned.session ? h('button.mem-link', { type: 'button', onclick: () => on.chat(node.learned) }, `${since(node.learned.at) || 'In a chat'}, open the chat`) : null;
     const { groups, similar } = connections(node);
@@ -73,18 +79,20 @@ export function card(host, on) {
         h('div.mem-acts', actions(node, model)),
         h('dl.mem-facts',
           fact('Holds', reach),
-          fact('From', isPlace(node) || !node.trust ? '' : node.by === 'you' ? 'You put it there' : TRUST[node.trust]),
+          fact('From', isPlace(node) || !node.trust ? '' : node.by === 'you' ? 'You put it there' : node.unchecked ? `A helper${node.task ? `, at “${node.task}”` : ''}. Nobody has checked it yet` : TRUST[node.trust]),
           fact('Learned', learned),
           fact('Changed', node.updated ? h('span', { dataset: { tip: fullTime(time(node.updated)) } }, since(node.updated)) : ''),
           fact('Used', node.used ? `${node.used} ${node.used === 1 ? 'time' : 'times'}` : ''),
           fact('Seen in', (node.seen_in || []).join('\n')),
           fact('Filed as', isPlace(node) ? '' : node.about || (model.scope === 'brain' ? node.id : ''))),
+        drawn,
         earlier,
         groups.map((g) => group(g.title, g.items)),
         similar.length ? group('Similar', similar, 'These share words. Whether they belong together is for you to say.') : ''));
     drawEarlier(node.before);
     host.hidden = false;
     host.scrollTop = 0;
+    if (held !== null) ([...host.querySelectorAll('button')].find((b) => b.textContent === held) || title).focus();
     const line = lineOf(model, 'read', { id: node.id });
     if (line && !isPlace(node) && (node.more || model.scope === 'brain')) whole(line).then(({ answer }) => {
       if (mine !== turn || !answer) return;

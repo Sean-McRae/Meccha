@@ -27,6 +27,7 @@ export const DEFAULT_PREFS = {
   sendKey: 'enter', // enter | mod+enter
   notifications: true, // tell me when a reply is ready and the window is not in front
   showThinking: true,
+  openThoughts: false, // each thought to be read without a click
   sidebarWidth: 272,
   sidebarCollapsed: false,
   panelWidth: 380,
@@ -387,13 +388,14 @@ export function openWorkspace(path) {
 }
 
 export function removeWorkspace(path) {
-  state.workspaces = state.workspaces.filter((w) => w.path !== path);
+  const key = folderKey(path); // also under its other names
+  state.workspaces = state.workspaces.filter((w) => folderKey(w.path) !== key);
   if (!state.workspaces.length) {
     const home = appInfo.home || '/';
     state.workspaces.push({ path: home, name: baseName(home) || home });
   }
   persist();
-  if (state.activeWorkspace === path) openWorkspace(state.workspaces[state.workspaces.length - 1].path);
+  if (folderKey(state.activeWorkspace) === key) openWorkspace(state.workspaces[state.workspaces.length - 1].path);
   else emit('chats');
 }
 
@@ -409,7 +411,7 @@ export function currentChat() {
 
 export function chatsIn(path) {
   return Object.values(state.chats)
-    .filter((c) => c.workspace === path)
+    .filter((c) => folderKey(c.workspace) === folderKey(path))
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
