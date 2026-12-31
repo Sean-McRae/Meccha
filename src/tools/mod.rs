@@ -29,6 +29,7 @@ pub mod shell;
 pub mod so_far;
 pub mod solid;
 pub mod stops;
+pub mod tell;
 pub mod terminal;
 pub mod watch;
 pub mod web;
@@ -1357,6 +1358,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "TaskUpdate" => handle_task_update(ctx, &value),
         "TaskStop" => handle_task_stop(ctx, &value),
         "AgentWait" => ToolOutcome::ok(agent::agent_wait(ctx, &value).await),
+        tell::TOOL => tell::tell(ctx, &value).await,
         "GoalUpdate" => handle_goal_update(ctx, &value).await,
         "BashOutput" => handle_bash_output(ctx, &value).await,
         "Skill" => handle_skill(ctx, &value).await,
@@ -2241,6 +2243,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 }
             }),
         ),
+        tell::tool_def(),
         ToolDef::new(
             "TodoWrite",
             "Replace the session todo list. Keep exactly one item in_progress when working. Meccha looks up each item's search before the step begins.",

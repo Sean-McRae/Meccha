@@ -394,8 +394,9 @@ fn is_clearly_read_only_tool(tool: &str, input: &Value) -> bool {
         // The organization's own board; every call its workers make is
         // checked on its own.
         | "Board"
-        // A question to a configured model, with no tools.
-        | "Consult" => true,
+        // A question to a configured model, with no tools; a word to an agent
+        // whose own calls are checked.
+        | "Consult" | crate::tools::tell::TOOL => true,
         "Agent" => {
             let agent = input
                 .get("subagent_type")
@@ -825,6 +826,7 @@ fn target_as_written(tool: &str, input: &Value) -> String {
         ),
         "Skill" => input.get("skill").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         "Talk" => crate::talk::tool::target(input),
+        crate::tools::tell::TOOL => crate::tools::tell::target(input),
         name if name.starts_with("mcp__") => serde_json::to_string(input).unwrap_or_default(),
         _ => String::new(),
     }

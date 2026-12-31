@@ -29,7 +29,7 @@ pub struct Tried {
 fn is_a_way(tool: &str) -> bool {
     !matches!(
         tool,
-        "Read" | "Write" | "Edit" | "MultiEdit" | "SymbolEdit" | "NotebookEdit" | "Grep" | "Glob" | "LS" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskGet" | "TaskList" | "GoalUpdate" | "Talk" | "ToolSearch" | "History" | "ContextStatus" | "Handoff" | "AskUserQuestion" | "AgentWait" | "BashOutput"
+        "Read" | "Write" | "Edit" | "MultiEdit" | "SymbolEdit" | "NotebookEdit" | "Grep" | "Glob" | "LS" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskGet" | "TaskList" | "GoalUpdate" | "Talk" | "ToolSearch" | "History" | "ContextStatus" | "Handoff" | "AskUserQuestion" | "AgentWait" | "Tell" | "BashOutput"
     )
 }
 

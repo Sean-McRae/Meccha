@@ -31,7 +31,7 @@ use tokio::sync::watch;
 
 /// Calls that need the whole reply, the talk as it stands or the agent's
 /// place among others: from the first of them on all wait for the end.
-const STAY: &[&str] = &["Agent", "AgentWait", "Wait", "AskUserQuestion", "Consult", "ExitPlanMode", "Board", "Talk", "ContextStatus", "Handoff"];
+const STAY: &[&str] = &["Agent", "AgentWait", "Tell", "Wait", "AskUserQuestion", "Consult", "ExitPlanMode", "Board", "Talk", "ContextStatus", "Handoff"];
 
 /// What an agent that only runs calls ahead has besides the agent's own.
 pub(super) struct Hands {

@@ -222,6 +222,7 @@
         "WebSearch",
         "Agent",
         "AgentWait",
+        "Tell",
         "TodoWrite",
         "GoalUpdate",
         "AskUserQuestion",
