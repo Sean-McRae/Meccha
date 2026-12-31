@@ -327,19 +327,6 @@
   font-size: var(--fs-small);
 }
 
-.word-badge {
-  flex: none;
-  min-width: 26px;
-  padding: 0 5px;
-  border-radius: var(--r-sm);
-  background: var(--selected);
-  color: var(--text-2);
-  font-family: var(--mono);
-  font-size: 11px;
-  line-height: 18px;
-  text-align: center;
-}
-
 .word-name {
   flex: 0 1 auto;
   min-width: 0;
@@ -350,7 +337,7 @@
   font-size: inherit;
 }
 
-.word-badge:first-child + .word-name {
+.word-head > .word-name:first-child {
   color: var(--text);
   font-weight: 600;
 }
@@ -375,11 +362,6 @@ button.word-name:hover {
 
 .word-note {
   margin: 0 0 2px;
-}
-
-.word-text,
-.word-note {
-  padding-left: 32px;
 }
 
 #look .btn[aria-pressed='true'] {

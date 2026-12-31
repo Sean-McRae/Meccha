@@ -2,6 +2,7 @@
 // asked, what was answered, and what was done, without the raw output.
 import { accountOf } from './chat/account.js';
 import { describeTool, isEcho } from './chat/describe.js';
+import { nameWords, wordLine } from './chat/words.js';
 import { fullTime } from './chat-list.js';
 import { duration } from './activity.js';
 
@@ -67,7 +68,11 @@ function replyText(msg) {
     steps = [];
   };
   for (const [i, block] of (msg.blocks || []).entries()) {
-    if (block.type === 'tool') steps.push(toolLine(block));
+    const word = wordLine(block);
+    if (word) {
+      flush();
+      parts.push([`**${oneLine(word.who)}**`, '', ...word.text.split('\n')].map((line) => `> ${line}`.trimEnd()).join('\n'));
+    } else if (block.type === 'tool') steps.push(toolLine(block));
     else if (block.type === 'text' && block.text.trim() && !isEcho(msg.blocks, i)) {
       flush();
       parts.push(lowerHeadings(block.text.trim()));
@@ -100,6 +105,7 @@ export function chatToMarkdown(chat, { now = Date.now() } = {}) {
     } else {
       const took = msg.meta && msg.meta.durationMs;
       out.push('## Meccha');
+      nameWords(chat, msg);
       const body = replyText(msg);
       out.push(body || '> No answer.');
       if (took >= 1000) out.push(`*Took ${duration(took)}*`);

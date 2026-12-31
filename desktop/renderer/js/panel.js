@@ -675,7 +675,7 @@ function draw(force = false) {
   a.commands = notInBackground(a.commands, tasks, !!chat && worksElsewhere(chat));
   a.sources = notOnTheWeb(a.sources, web);
   const helpers = helpersOf(live, a.agents, (chat && chat.asks) || []);
-  if (a.agents.length) readSaved(chat);
+  if (chat) engine.readHelpers(chat);
   const mission = missionOf(live);
   const screen = screenOf(chat);
   const plan = livePlan(live) || a.plan;
@@ -723,16 +723,6 @@ function tick() {
 function stopClock() {
   clearInterval(clock);
   clock = null;
-}
-
-const readFrom = new Set(); // chat and run whose earlier helpers were asked for
-
-/** Helpers from before the session was opened again are in its files. */
-function readSaved(chat) {
-  const key = `${chat.id} ${chat.run || ''}`;
-  if (!chat.sessionId || readFrom.has(key)) return;
-  readFrom.add(key);
-  engine.readHelpers(chat);
 }
 
 const drawAgain = () => shown() && draw(true);

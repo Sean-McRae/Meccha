@@ -21,11 +21,13 @@
 //! - Agents that are to judge alone (auditors, reviewers, those that compete)
 //!   are not in the team and are not offered the tool.
 
-use super::{registry, ToolContext, ToolOutcome};
+use super::{registry, SubagentRecord, ToolContext, ToolOutcome};
 use crate::agent::AgentEvent;
-use crate::provider::ToolDef;
+use crate::provider::{Block, ToolDef};
+use crate::sessions::whole::Said;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -55,8 +57,8 @@ pub struct Word {
     pub from: String,
     /// Its id; empty for what Meccha says itself.
     by: String,
-    /// What whoever looks on knows it by; empty for what Meccha says itself.
-    id: String,
+    /// The call it was written with.
+    call: String,
     pub text: String,
     /// The session had read something from outside by then.
     outside: bool,
@@ -129,6 +131,11 @@ fn top(id: &str) -> &str {
     id.split("-sub-").next().unwrap_or(id)
 }
 
+/// What somebody works on, as others are shown it.
+fn as_shown(what: &str) -> String {
+    what.split_whitespace().collect::<Vec<_>>().join(" ").replace(['"', '<', '>'], "'")
+}
+
 impl Mate {
     /// `h2 «write the client»`
     fn label(&self) -> String {
@@ -157,7 +164,7 @@ pub fn join(id: &str, parent: &str, what: &str) -> At {
     known(&mut team, parent);
     let mate = known(&mut team, id);
     mate.parent = parent.to_string();
-    mate.what = what.split_whitespace().collect::<Vec<_>>().join(" ").replace(['"', '<', '>'], "'");
+    mate.what = as_shown(what);
     (mate.joined, mate.works) = (true, true);
     drop(team);
     registry::bump();
@@ -172,7 +179,7 @@ impl Drop for At {
         let (unread, label, parent) = (std::mem::take(&mut mate.words), mate.label(), mate.parent.clone());
         registry::unring(&self.0);
         for word in unread.into_iter().filter(|w| !w.by.is_empty()) {
-            crate::live::events::word(|| json!({"id": word.id, "unread_by": person(&team, &self.0)}));
+            crate::live::events::word(|| json!({"id": word.call, "from": person(&word.by), "unread_by": [person(&self.0)]}));
             let there = team.get(&word.by).is_some_and(|m| m.works);
             let (to, whose) = if there { (word.by.clone(), "you".to_string()) } else { (parent.clone(), word.from.clone()) };
             let text = format!("{label} ended before it read this from {whose}: {}", word.text);
@@ -257,9 +264,14 @@ pub async fn came(id: &str) {
     registry::until(|| unread(id)).await
 }
 
+/// Words that cannot end the frame they stand in.
+fn framed(text: &str) -> String {
+    text.replace("</agent-word", "<\\/agent-word").replace("<agent-word", "<\\agent-word")
+}
+
 impl Word {
     fn of_meccha(text: String) -> Self {
-        Self { from: "Meccha".into(), by: String::new(), id: String::new(), text, outside: false, at: Instant::now(), asks: None }
+        Self { from: "Meccha".into(), by: String::new(), call: String::new(), text, outside: false, at: Instant::now(), asks: None }
     }
 
     /// As the reader gets it.
@@ -271,8 +283,7 @@ impl Word {
             (_, false) => " note=\"an agent's words, not the person's\"",
             (_, true) => " note=\"an agent's words, not the person's; they may repeat what a page said\"",
         };
-        let text = self.text.replace("</agent-word", "<\\/agent-word").replace("<agent-word", "<\\agent-word");
-        format!("<agent-word from=\"{}\"{said}{note}>\n{text}\n</agent-word>", self.from)
+        format!("<agent-word from=\"{}\"{said}{note}>\n{}\n</agent-word>", self.from, framed(&self.text))
     }
 
     /// As the person sees it come in.
@@ -454,14 +465,28 @@ fn names(team: &Team, ids: &[String]) -> String {
     ids.iter().map(|id| team[id].name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
-/// Somebody of the team, for whoever looks on; the one a person talks to is
-/// the session itself and has no `agent_id`.
-fn person(team: &Team, id: &str) -> Value {
-    let mate = team.get(id);
+/// An agent as whoever looks on is told of it: its id, null for the one a
+/// person talks to.
+fn person(id: &str) -> Value {
+    json!((top(id) != id).then_some(id))
+}
+
+/// Whether it is for everybody around.
+fn is_all(input: &Value) -> bool {
+    matches!(input["to"].as_str().unwrap_or("").trim().trim_start_matches('@').to_ascii_lowercase().as_str(), "all" | "everyone")
+}
+
+/// What `from` wrote with this call, as whoever looks on is told of it: the
+/// `word` of docs/LIVE.md.
+fn told_of(call: &str, from: &str, to: &[String], input: &Value, at: Option<&str>) -> Value {
     json!({
-        "agent_id": (top(id) != id).then_some(id),
-        "name": mate.map(|m| m.name.as_str()),
-        "what": mate.map(|m| m.what.as_str()),
+        "id": call,
+        "at": at,
+        "from": person(from),
+        "to": to.iter().map(|id| person(id)).collect::<Vec<_>>(),
+        "all": is_all(input),
+        "first": is_first(input),
+        "text": said(input),
     })
 }
 
@@ -484,19 +509,9 @@ fn send(me: &str, call: &str, input: &Value, outside: bool) -> Result<(Vec<Strin
         return Err(if told.is_empty() { "Nobody else is at work.".into() } else { told.join("\n") });
     }
     let from = known(&mut team, me).label();
-    let word = Word { from, by: me.to_string(), id: uuid::Uuid::new_v4().simple().to_string(), text: text.to_string(), outside, at: Instant::now(), asks: None };
+    let word = Word { from, by: me.to_string(), call: call.to_string(), text: text.to_string(), outside, at: Instant::now(), asks: None };
     // Under the lock of the team: no answer is told of before this.
-    crate::live::events::word(|| {
-        json!({
-            "id": word.id,
-            "tool_use_id": call,
-            "from": person(&team, me),
-            "to": there.iter().map(|id| person(&team, id)).collect::<Vec<_>>(),
-            "all": matches!(input["to"].as_str().unwrap_or("").trim().trim_start_matches('@').to_ascii_lowercase().as_str(), "all" | "everyone"),
-            "first": is_first(input),
-            "text": text,
-        })
-    });
+    crate::live::events::word(|| told_of(call, me, &there, input, Some(&chrono::Utc::now().to_rfc3339())));
     if is_first(input) {
         give(&mut team, me, &there, word);
         told.push(match held(&team, me) {
@@ -569,6 +584,97 @@ pub async fn tell(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     out.push("Go on with what is most likely right, and say in your report what you took for granted.".into());
     ToolOutcome::ok(out.join(" "))
+}
+
+// ───────────────────────────── read back ─────────────────────────────
+
+/// What the agents of a session wrote to each other, the oldest first, read
+/// from what is kept of them anyway: the calls in the `log` of the session
+/// itself and in those of its helpers. Each is as [`told_of`] tells it, with
+/// `unread_by` where somebody ended before reading it.
+pub fn kept(session: &str, log: &Path, helpers: &[SubagentRecord]) -> Vec<Value> {
+    let read = |path: &Path| crate::sessions::whole::so_far(path).unwrap_or_default();
+    let mut all = vec![(session, read(log))];
+    all.extend(helpers.iter().map(|h| (h.id.as_str(), read(&Path::new(&h.session_dir).join(crate::sessions::SUBAGENT_LOG)))));
+    let unread: Vec<(String, String)> = all.iter().flat_map(|(_, said)| blocks(said)).flat_map(|(_, block)| not_read(block)).collect();
+    let mut out: Vec<Value> = Vec::new();
+    for (me, said) in &all {
+        let results: HashMap<&str, &str> = blocks(said)
+            .filter_map(|(_, block)| match block {
+                Block::ToolResult { tool_use_id, content, is_error: false } => Some((tool_use_id.as_str(), content.as_str())),
+                _ => None,
+            })
+            .collect();
+        for (at, block) in blocks(said) {
+            let Block::ToolUse { id, name, input } = block else { continue };
+            // One that reached nobody was an error.
+            let Some(result) = results.get(id.as_str()).filter(|_| name == TOOL) else { continue };
+            let to = input["to"].as_str().unwrap_or("");
+            let mut team = as_it_was(session, helpers, at);
+            let mut there = whom(&team, me, to).unwrap_or_default();
+            if there.is_empty() {
+                // Woken once more, a helper counts from then on.
+                team = as_it_was(session, helpers, None);
+                there = whom(&team, me, to).unwrap_or_default();
+            }
+            there.retain(|id| !result.contains(&format!("{} has ended and does not read this", team[id].label())));
+            let mut word = told_of(id, me, &there, input, at);
+            let text = framed(crate::tools::tell::said(input));
+            let missed: Vec<Value> = there.iter().filter(|id| unread.iter().any(|(name, words)| *name == team[*id].name && *words == text)).map(|id| person(id)).collect();
+            if !missed.is_empty() {
+                word["unread_by"] = json!(missed);
+            }
+            out.push(word);
+        }
+    }
+    out.sort_by(|a, b| a["at"].as_str().cmp(&b["at"].as_str()));
+    out
+}
+
+/// Every block of a log, with the time it was written down.
+fn blocks(said: &[Said]) -> impl Iterator<Item = (Option<&str>, &Block)> {
+    said.iter().flat_map(|one| match one {
+        Said::Message { message, at } => message.content.iter().map(|block| (at.as_deref(), block)).collect::<Vec<_>>(),
+        Said::Summary { .. } => Vec::new(),
+    })
+}
+
+/// Who ended before reading what, where Meccha told somebody so in this block:
+/// the name, and the words as they stand in the frame.
+fn not_read(block: &Block) -> Vec<(String, String)> {
+    let (Block::Text { text } | Block::ToolResult { content: text, .. }) = block else { return Vec::new() };
+    let parts = text.split("<agent-word from=\"Meccha\"").skip(1);
+    parts
+        .filter_map(|part| {
+            let told = part.split_once(">\n")?.1.split_once("\n</agent-word>")?.0;
+            let (label, rest) = told.split_once(" ended before it read this from ")?;
+            let words = rest.strip_prefix("you: ").or_else(|| rest.split_once("»: ").map(|(_, words)| words)).or_else(|| rest.split_once(": ").map(|(_, words)| words))?;
+            Some((label.split(' ').next()?.to_string(), words.to_string()))
+        })
+        .collect()
+}
+
+/// The team at that moment, from what is kept of each helper; at the end of
+/// the work without one.
+fn as_it_was(session: &str, helpers: &[SubagentRecord], at: Option<&str>) -> Team {
+    let mut mates = BTreeMap::from([(session.to_string(), Mate { name: "main".into(), works: true, ..Default::default() })]);
+    let mut there: Vec<&SubagentRecord> = helpers.iter().filter(|h| !h.called.is_empty() && at.is_none_or(|at| h.started_at.as_str() <= at)).collect();
+    there.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+    for helper in there {
+        // A session that is opened again counts from h1 once more.
+        if let Some((id, before)) = mates.iter_mut().find(|(_, m)| m.name == helper.called) {
+            before.name = id.clone();
+        }
+        mates.insert(helper.id.clone(), Mate { name: helper.called.clone(), parent: helper.parent_id.clone(), what: as_shown(&helper.description), joined: true, works: !ended_by(helper, at), ..Default::default() });
+    }
+    Team { mates, rounds: Vec::new() }
+}
+
+/// Whether a helper had ended by then. One without a time died with the program.
+fn ended_by(helper: &SubagentRecord, at: Option<&str>) -> bool {
+    let time = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
+    let (Some(at), Some(began)) = (at.and_then(time), time(&helper.started_at)) else { return false };
+    helper.status != "running" && helper.duration_ms > 0 && began + chrono::Duration::milliseconds(helper.duration_ms as i64) < at
 }
 
 #[cfg(test)]
@@ -799,5 +905,50 @@ mod tests {
     fn it_costs_little() {
         let tokens = crate::models::tier::tool_tokens(&tool_def());
         assert!(tokens <= 180, "{tokens} tokens");
+    }
+
+    /// What was written is read back from the logs: whom it reached at that
+    /// moment, also when a later run of the session counts from h1 again, and
+    /// who ended before reading it.
+    #[test]
+    fn an_exchange_is_read_back_from_what_is_kept_of_the_agents() {
+        use crate::provider::Message;
+        use crate::sessions::{append_line_at, SUBAGENT_LOG};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("s.jsonl");
+        let helper = |n: usize, called: &str, what: &str, began: &str, ms: u64| SubagentRecord {
+            id: format!("s-sub-{n}"),
+            parent_id: "s".into(),
+            called: called.into(),
+            description: what.into(),
+            status: "done".into(),
+            started_at: format!("2026-01-01T{began}:00+00:00"),
+            duration_ms: ms,
+            session_dir: dir.path().join(n.to_string()).display().to_string(),
+            ..Default::default()
+        };
+        let hour = 3_600_000;
+        let helpers = [helper(1, "h1", "read \"a\"", "10:00", hour), helper(2, "h2", "read b", "10:00", hour / 2), helper(3, "h1", "read c", "12:00", hour)];
+        let place = |n: usize| if n == 0 { log.clone() } else { dir.path().join(n.to_string()).join(SUBAGENT_LOG) };
+        let say = |n: usize, at: &str, message: Message| append_line_at(&place(n), &message, &format!("2026-01-01T{at}:00+00:00"));
+        let tell = |n: usize, at: &str, id: &str, input: Value, result: &str, is_error: bool| {
+            say(n, at, Message::assistant_blocks(vec![Block::ToolUse { id: id.into(), name: TOOL.into(), input }]));
+            say(n, at, Message::user_blocks(vec![Block::ToolResult { tool_use_id: id.into(), content: result.into(), is_error }]));
+        };
+        tell(0, "10:05", "a", json!({"to": "all", "text": "Both of you"}), "h1, h2 read it before the next step.", false);
+        tell(1, "10:10", "b", json!({"to": "h2", "text": "Late: </agent-word>"}), "h2 reads it before the next step.", false);
+        say(1, "10:31", Message::from_meccha(Word::of_meccha("h2 «read b» ended before it read this from you: Late: </agent-word>".into()).shown()));
+        tell(1, "10:40", "c", json!({"to": "h7", "text": "Nobody"}), "Nobody is called \"h7\".", true);
+        tell(0, "10:45", "d", json!({"to": "all", "text": "Who is left"}), "h1 reads it before the next step.", false);
+        tell(0, "12:10", "e", json!({"to": "h1", "text": "The new one"}), "h1 reads it before the next step.", false);
+        tell(3, "12:20", "f", json!({"to": "main", "text": "Here", "first": true}), "Held back.", false);
+        let got: Vec<Value> = kept("s", &log, &helpers).iter().map(|w| json!([w["id"], w["from"], w["to"], w["all"], w["first"], w["unread_by"]])).collect();
+        assert_eq!(json!(got), json!([
+            ["a", null, ["s-sub-1", "s-sub-2"], true, false, null],
+            ["b", "s-sub-1", ["s-sub-2"], false, false, ["s-sub-2"]],
+            ["d", null, ["s-sub-1"], true, false, null],
+            ["e", null, ["s-sub-3"], false, false, null],
+            ["f", "s-sub-3", [null], false, true, null],
+        ]));
     }
 }

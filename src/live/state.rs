@@ -149,6 +149,9 @@ pub(crate) fn about(a: &SubagentRecord) -> Value {
         facts["duration_ms"] = json!(a.duration_ms);
         facts["tokens"] = json!(super::events::tokens(&a.id));
     }
+    if let Some(called) = crate::tools::tell::name_of(&a.id).or_else(|| Some(a.called.clone()).filter(|name| !name.is_empty())) {
+        facts["called"] = json!(called);
+    }
     facts
 }
 
@@ -326,8 +329,9 @@ pub(super) fn get(id: Value, said: &Value) {
             "models" => models().await,
             "agent" => helper_record(&agent_id).map(|record| super::helper::session(&record).0),
             "agents" => helpers().map(|all| all.iter().map(told).collect()),
+            "words" => words(),
             "output" => job(&task_id).and_then(|task| super::job::output(&task, before)),
-            other => Err(format!("'{other}' is none of commands, state, models, agent, agents, output")),
+            other => Err(format!("'{other}' is none of commands, state, models, agent, agents, words, output")),
         };
         let mut event = json!({"type": "got", "id": id, "what": what});
         match found {
@@ -376,10 +380,19 @@ pub(crate) fn told(a: &SubagentRecord) -> Value {
     facts
 }
 
+/// What the agents of this session wrote to each other, from its first turn on.
+fn words() -> Result<Value, String> {
+    let ctx = lock(&SEEN).as_ref().map(|seen| seen.ctx.clone()).ok_or("the session has not begun")?;
+    Ok(json!(crate::tools::tell::kept(&ctx.session_id, &ctx.session_dir.with_extension("jsonl"), &helpers()?)))
+}
+
 /// Every helper this session ever had, the oldest first.
 fn helpers() -> Result<Vec<SubagentRecord>, String> {
     let ctx = lock(&SEEN).as_ref().map(|seen| seen.ctx.clone()).ok_or("the session has not begun")?;
-    let now = lock(&ctx.state.subagents).clone();
+    let mut now = lock(&ctx.state.subagents).clone();
+    for record in &mut now {
+        record.called = crate::tools::tell::name_of(&record.id).unwrap_or_default();
+    }
     let mut all = crate::agent::saved_helpers(&ctx.session_dir, &ctx.session_id);
     all.retain(|saved| !now.iter().any(|record| record.id == saved.id));
     all.extend(now);

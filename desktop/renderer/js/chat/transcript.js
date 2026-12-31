@@ -6,7 +6,7 @@ import { atWork } from '../activity.js';
 import { crewButton } from '../crew.js';
 import { looking, pageChat } from '../look.js';
 import { openLook } from '../look-view.js';
-import { wordsSum } from './words.js';
+import { nameWords, wordsIn, wordsOf, wordsSum } from './words.js';
 import { on, emit } from '../bus.js';
 import { action, getAction, runAction } from '../actions.js';
 import { $, h, clear } from '../ui/dom.js';
@@ -163,7 +163,7 @@ export function segments(blocks, { thinking = true, open = false } = {}) {
     else if (block.type === 'summary') out.push({ type: 'summary', block });
     else if (block.type === 'thinking' && thinking && open) {
       if (block.text && block.text.trim()) out.push({ type: 'thought', block });
-    } else if (block.type === 'tool' || (block.type === 'thinking' && thinking && block.text)) {
+    } else if (block.type === 'tool' || block.type === 'word' || (block.type === 'thinking' && thinking && block.text)) {
       const last = out[out.length - 1];
       if (last && last.type === 'work') last.blocks.push(block);
       else out.push({ type: 'work', blocks: [block] });
@@ -334,6 +334,7 @@ function replyView(msg, chat) {
     /** Returns true when it wants the next frame too. */
     update(dt = 0) {
       const live = !msg.done;
+      nameWords(chat, msg);
       const list = segments(msg.blocks, thoughts());
       let more = false;
       const end = list[list.length - 1];
@@ -376,7 +377,7 @@ function replyView(msg, chat) {
     /** What stands under a finished reply. */
     end() {
       const last = isLast(msg);
-      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, (msg.words || []).length, !!msg.meta, !!msg.restsOn].join('|');
+      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, wordsIn(chat, msg).length, !!msg.meta, !!msg.restsOn].join('|');
       if (key === endKey) return;
       endKey = key;
       footKey = '';
@@ -473,7 +474,8 @@ function* endingEls(msg, chat, last) {
   if (account.length) yield accountEl(account);
   const basis = basisOf(msg.restsOn);
   if (basis) yield basisEl(basis, (id) => chat.messages.flatMap((m) => m.blocks || []).find((b) => b.type === 'tool' && b.id === id), chat.workspace);
-  if ((msg.words || []).length) yield h('button.disclosure.reply-words', { type: 'button', onclick: () => openLook('words', 'words') }, icon('message-square', 14), h('span', wordsSum(msg.words)));
+  const words = wordsIn(chat, msg);
+  if (words.length) yield h('button.disclosure.reply-words', { type: 'button', onclick: () => openLook('words', 'words') }, icon('message-square', 14), h('span', wordsSum(words)));
   if (denials.length && last) yield denialsEl(denials, chat);
   // One that a terminal works on has not stopped: the line over the message box says so.
   if (msg.stopped && !(last && worksElsewhere(chat))) {
@@ -852,6 +854,7 @@ function show(chat) {
   drawTrust();
   startTicking();
   if (!chat) return;
+  if (!chat.helper) engine.readHelpers(chat);
 
   views = chat.messages.map((msg) => makeView(msg, chat));
   const place = placeOf(chat);
@@ -1070,6 +1073,8 @@ export function installTranscript() {
     if (chat !== shown || (what === 'whole' && chat.helper)) show(chat);
     else if (chat && chat.helper) touch(views[views.length - 1]);
   });
+  // Who wrote to whom is known now, or there is more of it.
+  on('words', ({ chatId }) => shown && (shown.parent || shown).id === chatId && views.forEach((view) => view.filled && touch(view)));
   on('look-message', ({ chat, msg }) => shown === chat && onMessage({ chatId: chat.id, msg }));
   on('sessions', () => touch(views[views.length - 1])); // a terminal began to work on it, or is done
   on('ask', (chatId) => shown && shown.id === chatId && views.length && touch(views[views.length - 1])); // the fox looks up
@@ -1082,6 +1087,7 @@ export function installTranscript() {
     const chat = shown;
     shown = null; // its place is known, and the views are of the old list
     show(chat);
+    engine.readHelpers(chat, { again: true });
   });
   window.addEventListener('beforeunload', rememberPlace, { capture: true });
   on('trust', (chatId) => {

@@ -307,6 +307,10 @@ pub struct SubagentRecord {
     /// Directory holding the subagent's saved `messages.json` once it ends.
     #[serde(default)]
     pub session_dir: String,
+    /// What the other agents called it (`tools::tell`); empty for one they
+    /// could not write to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub called: String,
 }
 
 fn elapsed_since(started_at: &str) -> u64 {

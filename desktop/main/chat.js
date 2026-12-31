@@ -690,10 +690,10 @@ async function showWindow({ chat, window }) {
   return event && !event.error ? { ok: true } : { ok: false, error: event ? text(event.error, 1000) : 'Meccha gave no answer.' };
 }
 
-/** What the files of a session have of its helpers, when it does not run: all of them, or all one did. */
-async function saved(session, cwd, agent) {
+/** What the files of a session have of its helpers, when it does not run: all of them, all one did, or what they wrote to each other. */
+async function saved(session, cwd, agent, words) {
   if (typeof session !== 'string' || !/^[\w-]+$/.test(session)) return { ok: false, ...NOT_RUNNING };
-  const res = await cli.cliJson(['sessions', 'show', session, '--json', ...(agent ? [`--helper=${agent}`] : ['--helpers']), '--cwd', cli.existingDir(cwd)], 60000);
+  const res = await cli.cliJson(['sessions', 'show', session, '--json', ...(agent ? [`--helper=${agent}`] : [words ? '--words' : '--helpers']), '--cwd', cli.existingDir(cwd)], 60000);
   // An older program does not know the words.
   return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.code === 2 ? 'This version of the Meccha program cannot say.' : res.error };
 }
@@ -723,9 +723,9 @@ async function tell({ chat, agent, text: words }) {
 }
 
 async function get({ chat, session, cwd, what, agent, task, before }) {
-  if (!['commands', 'state', 'models', 'agent', 'agents', 'output'].includes(what)) return { ok: false, error: 'Meccha does not know this.' };
+  if (!['commands', 'state', 'models', 'agent', 'agents', 'words', 'output'].includes(what)) return { ok: false, error: 'Meccha does not know this.' };
   let s = running(chat);
-  if (!s && what === 'agents') return saved(session, cwd);
+  if (!s && (what === 'agents' || what === 'words')) return saved(session, cwd, null, what === 'words');
   let own = false;
   const next = sessions.get(AHEAD);
   if (!s && what === 'commands' && next && !next.closing && next.opts.cwd === cwd) s = next;

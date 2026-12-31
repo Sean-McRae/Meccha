@@ -1848,19 +1848,24 @@ fn what_agents_write_to_each_other_is_told() {
     let folders = folders(&url);
     let mut live = Live::start(&folders, FREE);
     live.user("m1", "Lead them");
-    let (main, helper) = (json!({"agent_id": null, "name": "main", "what": ""}), |word: &Value, side: &str| {
-        let who = if side == "from" { &word["from"] } else { &word["to"][0] };
-        assert!(who["agent_id"].as_str().is_some_and(|id| id.contains("-sub-")) && who["name"] == "h1" && who["what"] == "write the client", "{word}");
-    });
     let question = live.of("word");
-    assert_eq!((&question["text"], &question["to"], &question["first"]), (&json!("What is the field called?"), &json!([main]), &json!(false)), "{question}");
-    helper(&question, "from");
     let answer = live.of("word");
-    assert_eq!((&answer["text"], &answer["from"]), (&json!("It is called startsAt."), &main), "{answer}");
-    helper(&answer, "to");
-    assert!(question["id"] != answer["id"] && answer["tool_use_id"].as_str().is_some_and(|id| !id.is_empty()), "{answer}");
     live.of("result");
+    let helper = live.get("agents")[0].clone();
+    assert_eq!((&helper["called"], &helper["description"]), (&json!("h1"), &json!("write the client")), "{helper}");
+    let short = |word: &Value| json!([word["from"], word["to"], word["text"], word["all"], word["first"]]);
+    assert_eq!(short(&question), json!([helper["id"], [null], "What is the field called?", false, false]), "{question}");
+    assert_eq!(short(&answer), json!([null, [helper["id"]], "It is called startsAt.", false, false]), "{answer}");
+    // Asked for, while the session runs and from its files after: the same.
+    let same = |all: Value| {
+        let all = all.as_array().unwrap();
+        assert_eq!(all.iter().map(|word| (&word["id"], short(word))).collect::<Vec<_>>(), [(&question["id"], short(&question)), (&answer["id"], short(&answer))]);
+    };
+    same(live.get("words"));
+    let session = live.get("state")["session_id"].as_str().unwrap().to_string();
     assert_eq!(live.close().iter().filter(|e| e["type"] == "word").count(), 2);
+    let shown = Command::new(env!("CARGO_BIN_EXE_meccha")).args(["sessions", "show", &session, "--json", "--words"]).current_dir(folders.work.path()).env("MECCHA_CONFIG_DIR", folders.config.path()).stdin(Stdio::null()).output().unwrap();
+    same(serde_json::from_slice(&shown.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&shown.stderr))));
 }
 
 /// Somebody opens a helper's session while it works, and says something to it:

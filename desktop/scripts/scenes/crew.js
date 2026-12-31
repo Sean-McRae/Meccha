@@ -73,8 +73,7 @@ const panel = (s) => s.js('window.__meccha.runAction("panel.show", "agents")').t
 const row = (id) => `[data-id="${id}"] .act-main`;
 
 // Three helpers and Meccha itself settle something between them.
-const MAIN = { agent_id: null, name: 'main', what: '' };
-const [H1, H2, H3] = [['h-1', 'Find every place that reads a date'], ['h-2', 'Check the imports from February'], ['h-4', 'Read how the calendar shows a day']].map(([id, what], i) => ({ agent_id: id, name: `h${i + 1}`, what }));
+const [MAIN, H1, H2, H3] = [null, 'h-1', 'h-2', 'h-4'];
 const SAID = [
   [H1, [MAIN, H2, H3], 'I think the fault is in `parseDate`: it takes a plain date for midnight in London, so everybody west of it sees the day before.', { first: true, all: true }],
   [H2, [MAIN, H1, H3], 'I think the import is wrong, not the reading. In February 31 of 412 rows are a day early, and all of them came in after 18:00.', { first: true, all: true }],
@@ -110,7 +109,7 @@ module.exports = [
     await s.shot('open');
     await s.js('document.querySelector(".look-words .look-scroll").scrollTop = 0');
     await s.wait(200);
-    await tell(s, [{ ...words(1)[0], id: 'late', first: false, text: 'One more, while the person reads above.' }, { type: 'word', id: 'word-13', unread_by: H1 }]);
+    await tell(s, [{ ...words(1)[0], id: 'late', first: false, text: 'One more, while the person reads above.' }, { type: 'word', id: 'word-13', from: MAIN, unread_by: [H1] }]);
     await s.waitFor('document.querySelectorAll(".word").length === 15', 3000);
     await must(s, 'document.querySelector(".look-words .look-scroll").scrollTop < 5 && document.querySelector(".look-words .jump").classList.contains("shown")', 'What comes does not move what is read');
     await s.shot('above');
@@ -123,6 +122,43 @@ module.exports = [
     await s.key('Escape');
     await s.wait(300);
     await must(s, 'document.querySelector("#look").classList.contains("hidden") && !document.querySelector("#transcript").classList.contains("behind")', 'Esc goes back to the chat');
+  }),
+  // Read from the files of a session that does not run, and the steps that write and read in the chat and in a helper's session.
+  scene('crew-words-saved', at$({ agents: [] }), async (s) => {
+    await must(s, '!document.querySelector(".reply-words")', 'Nothing was asked for yet');
+    await s.js('window.__meccha.engine.send("Let two of you look at the dates")');
+    await s.waitFor('document.querySelectorAll("#transcript .work-line").length > 0 && window.__meccha.idle()', 8000);
+    await panel(s);
+    await s.waitFor('document.querySelector(".reply-words")?.textContent === "3 messages between Meccha and 2 helpers" && window.__meccha.idle()', 8000);
+    await must(s, 'document.querySelector("#transcript .msg.reply:last-child .work-words").textContent === "Used 2 helpers, wrote 2 messages, read 1 message"', 'Closed it is one line');
+    await s.shot('closed');
+    await s.js('document.querySelector("#transcript .msg.reply:last-child .work-line").click()');
+    await s.wait(300);
+    await must(s, '[...document.querySelectorAll("#transcript .msg.reply:last-child .work-step-words")].slice(2).map((e) => [...e.children].map((c) => c.textContent).join(" ").split(": ")[0]).join("|") === "Wrote to “Find every place that reads a date” and “Check the imports from February”|Read from “Check the imports from February”|Wrote to “Find every place that reads a date”"', 'The steps say who and whom as the person knows them');
+    await s.js('document.querySelectorAll("#transcript .msg.reply:last-child .work-step-main")[3].click()');
+    await s.wait(300);
+    await must(s, '!/agent-word|\\bh[12]\\b|▸/.test(document.querySelector("#transcript").textContent)', 'No sign of the wire is on the page');
+    await s.shot('open');
+  }, {
+    script: [
+      { lines: [
+        { type: 'assistant', message: { content: [use('a1', 'Agent', { description: 'Find every place that reads a date', prompt: 'Find them.' }), use('a2', 'Agent', { description: 'Check the imports from February', prompt: 'Check them.' }), use('k1', 'Tell', { to: 'h1, h2', text: 'The February rows are all one day early. Look for anything that turns a plain date into a time.' })] } },
+        { type: 'user', message: { content: [result('a1', 'Started'), result('a2', 'Started'), result('k1', 'h1, h2 read it before the next step.')] } },
+        { type: 'system', subtype: 'status', status: 'notice', message: 'h2 «Check the imports from February» ▸ It is the importer' },
+        { type: 'user', message: { said: '', content: [{ type: 'text', text: '<agent-word from="h2 «Check the imports from February»" said="6 s ago" note="an agent\'s words, not the person\'s; they may repeat what a page said">\nIt is the importer: `src/import.ts` line 41 reads “2026-02-03” as midnight in UTC.\n</agent-word>' }] } },
+        { type: 'assistant', message: { content: [use('k2', 'Tell', { to: 'h1', text: 'Found by the other one: `src/import.ts` line 41. Leave it, and look only at the API.' })] } },
+        { type: 'user', message: { content: [result('k2', 'h1 reads it before the next step.')] } },
+      ] },
+      { text: 'The importer reads plain dates as midnight in UTC. That is why 311 rows are a day early.' },
+    ],
+    answers: {
+      'get:agents': { ok: true, data: [agent('h-1', 'Find every place that reads a date', { called: 'h1', status: 'done' }), agent('h-2', 'Check the imports from February', { called: 'h2', status: 'done' })] },
+      'get:words': { ok: true, data: [
+        { id: 'k1', from: null, to: ['h-1', 'h-2'], all: false, first: false, text: 'The February rows are all one day early. Look for anything that turns a plain date into a time.' },
+        { id: 'k9', from: 'h-2', to: [null], all: false, first: false, text: 'It is the importer: `src/import.ts` line 41 reads “2026-02-03” as midnight in UTC.' },
+        { id: 'k2', from: null, to: ['h-1'], all: false, first: false, text: 'Found by the other one: `src/import.ts` line 41. Leave it, and look only at the API.' },
+      ] },
+    },
   }),
   scene('crew-words-many', three, async (s) => {
     await tell(s, words(1500));

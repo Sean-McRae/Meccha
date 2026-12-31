@@ -296,10 +296,13 @@ transcript, find and pictures work in it; it follows by `watch` while the sessio
 and is read from the files after. `look-view.js` draws the bar above it and the page of
 a background command. `prefs.openThoughts` shows thoughts without a click, in every chat.
 
-What Meccha and its helpers write to each other comes in `word` lines and stays with the
-reply it was said in (`msg.words`, `chat/words.js`). `words-view.js` shows it as one
-conversation, looked at like a helper (`look('words')`): one line in the panel and one
-under the reply lead there, and nothing else tells of it.
+What Meccha and its helpers write to each other comes in `word` lines, and all that was
+written before from the session's files (`readHelpers`, with the helpers themselves).
+It is `chat.words` and not stored here: the program has it. A word names an agent by its
+id; what it is called comes from the helpers the chat lists, in `chat/words.js` alone.
+`words-view.js` shows it as one conversation, looked at like a helper (`look('words')`):
+one line in the panel and one under the reply lead there. In a session, the messages an
+agent writes and reads are steps like any other, in find and in the export too.
 
 `chat/basis.js` shows what a result rests on (`rests_on` of a `result`, and of a saved
 answer), and nothing where the program does not say it. “Say it simpler” sends an ordinary

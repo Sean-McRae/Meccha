@@ -20,6 +20,22 @@ const DANGLING = 'This tool call did not finish: the session ended before it ret
 /** In short: "you: …", "summed up", what a step came to. */
 const read = (messages) => messages.map((m) => (m.role === 'user' ? `you: ${m.text}` : `${m.blocks.map((b) => (b.type === 'summary' ? '|' : b.type === 'tool' ? b.status : b.type === 'user' ? `(${b.text})` : b.text)).join(' ')}${m.stopped ? ' stopped' : ''}`));
 
+test('what other agents wrote stands where it was read, and is nobody else’s words', async () => {
+  const { messagesFromCli } = await load();
+  const word = (from, text) => `<agent-word from="${from}">\n${text}\n</agent-word>`;
+  const got = messagesFromCli({ messages: [
+    asks('go', 0),
+    { role: 'user', content: [{ type: 'text', text: word('h1 «Read the dates»', 'Line 41') }], said: '', at: at(1) },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'k', name: 'Tell', input: { to: 'h1', text: 'Sure?', answer: true } }], at: at(2) },
+    back('k', word('h1 «Read the dates»', 'Yes'), 3),
+    says('done', 4),
+    asks(word('h1', 'quoted by me'), 5),
+    says('ok', 6),
+  ] });
+  assert.deepEqual(got.map((m) => (m.blocks || [{ type: 'you' }]).map((b) => `${b.type}${b.type === 'word' ? ` ${b.what}: ${b.text}` : ''}`)), [['you'], ['word Read the dates: Line 41', 'tool', 'word Read the dates: Yes', 'text'], ['you'], ['text']]);
+  assert.equal(got[1].blocks[1].result, '');
+});
+
 test('all of it: a summary is a line in the reply, what was said meanwhile is in it too, Meccha’s own words are nobody’s', async () => {
   const { messagesFromCli } = await load();
   const got = messagesFromCli({

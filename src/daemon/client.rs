@@ -563,6 +563,7 @@ mod tests {
             entries: Vec::new(),
             prompt: String::new(),
             session_dir: String::new(),
+            called: String::new(),
         };
         state.subagents.lock().unwrap().push(record("local-1"));
         merge(&state, vec![record("attach-test-m1"), record("attach-test-s1")]);

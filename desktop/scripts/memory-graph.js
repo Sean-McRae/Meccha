@@ -61,9 +61,12 @@ function graph(count) {
 
 const WAYS = ['rests on', 'supports', 'speaks against', 'replaces', 'leads to', 'part of'];
 
+// By what a thing is known, in the program's own words: the window shows them as they are.
+const KNOWN = { E7: 'Run: count.py ended with 0', E11: 'Nobody has tried it' };
+
 /** A brain from rows: id, words, kind, how it stands, then why or what doubt there is. */
 function web({ id, name, goal, rows, links, drawn = {} }) {
-  const nodes = rows.map(([key, text, kind, state, why, doubt], i) => ({ id: key, text, kind, state: ['gone', ''].includes(state) ? undefined : state, gone: state === 'gone' || undefined, why: why || undefined, doubtful: doubt || undefined, reach: 'brain', trust: 'own', by: i % 5 ? 'main' : 'you', created: new Date(START - (60 - i) * 3600e3).toISOString(), updated: new Date(START - (50 - i) * 3600e3).toISOString(), drawn: drawn[key], can: state === 'gone' ? ['restore'] : ['change', 'state', 'forget', 'link', ...(drawn[key] ? ['apart'] : [])] }));
+  const nodes = rows.map(([key, text, kind, state, why, doubt], i) => ({ id: key, text, kind, state: ['gone', ''].includes(state) ? undefined : state, gone: state === 'gone' || undefined, why: why || undefined, doubtful: doubt || undefined, reach: 'brain', trust: 'own', known_by: KNOWN[key], by: i % 5 ? 'main' : 'you', created: new Date(START - (60 - i) * 3600e3).toISOString(), updated: new Date(START - (50 - i) * 3600e3).toISOString(), drawn: drawn[key], can: state === 'gone' ? ['restore'] : ['change', 'state', 'forget', 'link', ...(drawn[key] ? ['apart'] : [])] }));
   const act = Object.fromEntries(Object.entries({ read: 'read {id}', change: 'change {id} {words}', state: 'state {id} {words}', forget: 'strike {id}', restore: 'restore {id}', link: 'link {id} {to} {words}', unlink: 'unlink {id} {to} {words}', same: 'same {id} {to}', apart: 'apart {id}', add: 'add {words}', rename: 'rename {words}', close: 'close', open: 'open' }).map(([k, v]) => [k, `/memory brain ${id} ${v}`]));
   return { kind: 'memory_graph', scope: 'brain', brain: { id, name, goal, open: true, rev: 41 }, nodes, links: links.map(([from, kind, to, why = '']) => ({ from, kind, to, why, by: 'main' })), states: ['open', 'under test', 'holds', 'refuted', 'dormant'], ways: WAYS, do: { ...act, undo: '/memory undo' }, ms: 1 };
 }

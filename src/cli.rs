@@ -516,6 +516,9 @@ pub enum SessionsAction {
         /// With --json: everything one of its helpers did
         #[arg(long, value_name = "AGENT_ID", requires = "json", conflicts_with_all = ["whole", "helpers"])]
         helper: Option<String>,
+        /// With --json: what it and its helpers wrote to each other
+        #[arg(long, requires = "json", conflicts_with_all = ["whole", "helpers", "helper"])]
+        words: bool,
     },
     /// Export a session to a Markdown file
     Export {

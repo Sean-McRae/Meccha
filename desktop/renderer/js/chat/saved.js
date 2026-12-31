@@ -1,6 +1,7 @@
 // What the program keeps of a conversation, as messages of the window.
 import { resultText, toolBlock } from './engine.js';
 import { withoutCost } from '../activity.js';
+import { takeWords } from './words.js';
 
 // How the program ends what was not finished (src/sessions.rs, src/agent.rs).
 const CUT = /\s*\[(?:The reply stops here: the session ended while it was being written\.|The user stopped this reply here\.)\]\s*$/;
@@ -78,10 +79,17 @@ export function messagesFromCli(detail, { runs = false } = {}) {
         tool.result = withoutCost(resultText(r.content));
         tool.status = r.is_error ? (NOT_FINISHED.test(tool.result) ? 'stopped' : 'error') : 'ok';
         open = true;
+        if (tool.name === 'Tell') {
+          const { words, rest } = takeWords(tool.result, at);
+          tool.result = rest;
+          reply(at).blocks.push(...words);
+        }
       }
       const said = wordsOf(raw, content);
       if (!said) {
         // Meccha wrote it: the reply goes on.
+        const words = content.flatMap((c) => (c && c.type === 'text' ? takeWords(c.text, at).words : []));
+        if (words.length) reply(at).blocks.push(...words);
         if (raw.said === '') open = true;
         continue;
       }
@@ -133,7 +141,7 @@ function lastMoment(messages) {
   let at = 0;
   for (const msg of messages.slice(-2)) {
     at = Math.max(at, saysWhen(msg), msg.endedAt || 0);
-    for (const b of msg.blocks || []) if (b.type === 'user' || b.type === 'summary') at = Math.max(at, b.at || 0);
+    for (const b of msg.blocks || []) if (b.type === 'user' || b.type === 'summary' || b.type === 'word') at = Math.max(at, b.at || 0);
   }
   return at;
 }

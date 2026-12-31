@@ -9,7 +9,7 @@ import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
 import { afterAnswer, checkWords } from './working.js';
 import { webWith } from './web.js';
-import { isWordLine, withWord } from './words.js';
+import { takeWords, withWord, writerIn } from './words.js';
 import { megabytes } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
@@ -269,12 +269,31 @@ export const watch = (chat, { agent, task, on = true }) => call('liveWatch', { c
 /** Say something to a helper that works: it reads it before its next step. */
 export const tell = (chatId, agent, text) => call('liveTell', { chat: chatId, agent, text });
 
-/** Helpers of an earlier run of this chat, which the session that runs does not list. */
-export async function readHelpers(chat) {
-  const res = await call('liveGet', { chat: chat.id, session: chat.sessionId, cwd: chat.workspace, what: 'agents' });
-  if (!res.ok || !Array.isArray(res.data) || !state.chats[chat.id]) return;
+const askedFor = new Set(); // chat and run whose earlier helpers were asked for
+
+/**
+ * Helpers of an earlier run of this chat, which the session that runs does not
+ * list, and all they ever wrote to each other: both from the session's files.
+ * `again`: another program went on with it.
+ */
+export async function readHelpers(chat, { again = false } = {}) {
+  const key = `${chat.id} ${chat.run || ''}`;
+  if (!chat.sessionId || (askedFor.has(key) && !again) || !chat.messages.some((m) => (m.blocks || []).some((b) => /^(Agent|Task)$/.test(b.name)))) return;
+  askedFor.add(key);
+  const get = async (what) => {
+    const res = await call('liveGet', { chat: chat.id, session: chat.sessionId, cwd: chat.workspace, what });
+    return res.ok && Array.isArray(res.data) ? res.data : [];
+  };
+  const [agents, words] = await Promise.all([get('agents'), get('words')]);
+  if (state.chats[chat.id] !== chat) return;
+  listEarlier(chat, agents);
+  for (const word of words) withWord(chat, word);
+  emit('words', { chatId: chat.id });
+}
+
+function listEarlier(chat, agents) {
   const known = new Set(chat.live.agents.map((a) => a.id));
-  const saved = res.data.filter((a) => a && a.id && !known.has(a.id)).map((a) => agentOf(ofSession(chat, a, chat.sessionId)));
+  const saved = agents.filter((a) => a && a.id && !known.has(a.id)).map((a) => agentOf(chat, ofSession(chat, a, chat.sessionId)));
   if (!saved.length) return;
   chat.live.agents = [...saved.map((a) => ({ ...a, running: false, old: true })), ...chat.live.agents];
   emit('live', chat.id);
@@ -684,7 +703,7 @@ const LIVE_LINES = {
   },
   agent(chat, event) {
     const before = chat.live.agents.find((a) => a.id === event.id);
-    const agent = agentOf(ofSession(chat, { ...event, running: event.kind !== 'end' }), before);
+    const agent = agentOf(chat, ofSession(chat, { ...event, running: event.kind !== 'end' }), before);
     chat.live.agents = before ? chat.live.agents.map((a) => (a === before ? agent : a)) : [...chat.live.agents, agent];
     emit('live', chat.id);
   },
@@ -730,20 +749,15 @@ const LIVE_LINES = {
   },
   /** An agent at work wrote to another one. */
   word(chat, event) {
-    const msg = chat.messages.findLast((m) => m.role === 'assistant') || null;
-    if (!withWord(chat, msg, event)) return;
-    // A step says whom it wrote to as the person knows them.
-    const tool = event.tool_use_id && !(event.from || {}).agent_id && toolOf(chat, event.tool_use_id);
-    if (tool) tool.wroteTo = event.all ? 'everyone' : msg.words.at(-1).to.map((p) => p.title).join(', ');
-    persist(chat.id);
-    emit('words', { chatId: chat.id, msg });
-    if (msg && (tool || msg.done)) emit('message', { chatId: chat.id, msg });
+    if (withWord(chat, event)) emit('words', { chatId: chat.id });
   },
   draft(chat, event) {
     const text = String(event.text || '');
     const at = chat.messages.findLastIndex((m) => m.role === 'user' && (m.text === text || text.startsWith(m.text)));
     if (at >= 0) {
       // What was said since is no longer part of the session. Commands are not a part of it.
+      const from = chat.messages[at].at || Infinity;
+      chat.words = chat.words.filter((w) => w.at < from);
       chat.messages = chat.messages.filter((m, i) => i < at || m.role === 'command');
       emit('chat', currentChat());
     }
@@ -766,9 +780,11 @@ const toolOf = (chat, id) => {
 const ofSession = (chat, agent, session = lifeOf(chat.id).session) => (agent.parent_id && agent.parent_id === session ? { ...agent, parent_id: null } : agent);
 
 /** What a helper is at, by its last line: { doing, step }. A step is a tool and what it is used on. */
-function doingOf({ what, name, now, doing }, before) {
+function doingOf(chat, { what, name, now, doing }, before) {
   if (what === 'tool_start') return { doing: [name, now].filter(Boolean).join(' '), step: { name: name || '', target: now || '' } };
   if (what === 'writing') return { doing: 'Writing', step: null };
+  const writer = what === 'notice' && writerIn(chat, now || '');
+  if (writer) return { doing: `Reading what ${writer} wrote to it`, step: null };
   if (what === 'notice' && now) return { doing: now, step: null };
   if (what) return { doing: 'Thinking', step: null };
   if (doing !== undefined && doing !== null && doing !== before.doing) return { doing, step: null };
@@ -776,7 +792,7 @@ function doingOf({ what, name, now, doing }, before) {
 }
 
 /** A helper as the window keeps it. Lines about it may leave out what was said before. */
-function agentOf(from, before = {}) {
+function agentOf(chat, from, before = {}) {
   const pick = (...names) => names.map((n) => from[n]).find((v) => v !== undefined && v !== null);
   const now = from.status || from.state || '';
   const over = from.running === undefined ? !!now && !/^(running|queued|pending|starting|waiting)$/i.test(now) : !from.running;
@@ -788,7 +804,8 @@ function agentOf(from, before = {}) {
     type: pick('agent_type', 'subagent_type') ?? (from.type === 'agent' ? undefined : from.type) ?? before.type ?? '',
     description: pick('description') ?? before.description ?? '',
     model: pick('model') ?? before.model ?? null,
-    ...(over ? { doing: '', step: null } : doingOf(from, before)),
+    called: pick('called') ?? before.called ?? '', // by the other agents
+    ...(over ? { doing: '', step: null } : doingOf(chat, from, before)),
     // Waits for a turn, or for its own helpers.
     waits: over || from.what ? '' : before.waits || '',
     steps: pick('tool_calls') ?? (before.steps || 0) + (from.what === 'tool_start' ? 1 : 0),
@@ -834,7 +851,7 @@ function takeState(chat, event) {
   }
   if (Array.isArray(event.agents)) {
     const listed = new Set(event.agents.map((a) => a.id));
-    live.agents = [...live.agents.filter((a) => !listed.has(a.id)), ...event.agents.map((a) => agentOf(ofSession(chat, a), live.agents.find((b) => b.id === a.id)))];
+    live.agents = [...live.agents.filter((a) => !listed.has(a.id)), ...event.agents.map((a) => agentOf(chat, ofSession(chat, a), live.agents.find((b) => b.id === a.id)))];
   }
   if (Object.keys(own).length) {
     Object.assign(life.sent, own);
@@ -949,7 +966,11 @@ export function write(ctx, chat, event) {
     if (blocks.some((b) => b.type === 'text') && !blocks.some((b) => b.type === 'tool')) msg.answeredAt = Date.now();
   } else if (event.type === 'user') {
     for (const block of (event.message && event.message.content) || []) {
-      if (block && block.type === 'text' && typeof block.text === 'string') dropAgents(ctx, endedAgents(block.text));
+      if (block && block.type === 'text' && typeof block.text === 'string') {
+        dropAgents(ctx, endedAgents(block.text));
+        // Only what Meccha itself put there: the person may write anything.
+        if (!event.message.said) msg.blocks.push(...takeWords(block.text, Date.now()).words);
+      }
       if (!block || block.type !== 'tool_result') continue;
       const tool = msg.blocks.find((b) => b.type === 'tool' && b.id === block.tool_use_id);
       if (!tool) continue;
@@ -957,6 +978,11 @@ export function write(ctx, chat, event) {
       tool.result = withoutCost(resultText(block.content));
       tool.endedAt = Date.now();
       delete tool.tail;
+      if (tool.name === 'Tell') {
+        const { words, rest } = takeWords(tool.result, tool.endedAt);
+        tool.result = rest;
+        msg.blocks.push(...words);
+      }
       if (/^(Agent|Task|AgentWait)$/.test(tool.name)) dropAgents(ctx, endedAgents(tool.result));
       else if (tool.name === 'TaskStop' && tool.status === 'ok' && tool.input) dropAgents(ctx, [tool.input.task_id]);
     }
@@ -1212,10 +1238,11 @@ function addNote(chat, text) {
   const line = String(text || '').trim();
   if (/^Steer [▸·] /.test(line)) return; // it stands in the reply, where it was taken in
   if (line === 'Sent polished') return; // the words stand under the message
+  if (writerIn(chat, line)) return; // so do those of another agent, among the steps
   const [, clearer] = /^Polished [▸·] ([\s\S]+)$/.exec(line) || [];
   if (clearer) return reworded(chat, clearer);
   const msg = chat.messages.findLast((m) => m.role === 'assistant');
-  if (!msg || !line || msg.notes.includes(line) || isWordLine(msg, line)) return;
+  if (!msg || !line || msg.notes.includes(line)) return;
   msg.notes.push(line);
   if (msg.notes.length > 6) msg.notes.splice(0, msg.notes.length - 6);
   emit('message', { chatId: chat.id, msg });
