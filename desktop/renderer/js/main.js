@@ -21,7 +21,7 @@ import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
 import { installVoice, refreshMicrophones } from './voice.js';
 import { installNotify } from './notify.js';
-import { refreshSessions, refreshSessionsSoon } from './sessions.js';
+import { catchUp, refreshSessions, refreshSessionsSoon } from './sessions.js';
 import { installTestHooks } from './testhooks.js';
 
 function installCoreActions() {
@@ -73,8 +73,14 @@ async function init() {
 
   windowTitle();
   for (const name of ['chat', 'chats', 'workspace']) on(name, windowTitle);
-  on('workspace', (path) => refreshSessions(path));
-  on('finished', ({ chatId }) => refreshSessionsSoon((state.chats[chatId] || {}).workspace));
+  on('finished', refreshSessionsSoon);
+  on('chat', () => catchUp());
+  // Written by one of our own: read when its reply is there.
+  window.meccha.onSessionsChanged?.(({ ids }) => {
+    const ours = new Set(runningChats().map((id) => (state.chats[id] || {}).sessionId));
+    if (ids.some((id) => !ours.has(id))) refreshSessions();
+  });
+  window.addEventListener('focus', () => refreshSessions());
   on('busy', () => window.meccha.setBusy({ running: runningChats().length }).catch(() => {}));
   window.meccha.onAccessibility?.((enabled) => {
     appInfo.accessibility = enabled;

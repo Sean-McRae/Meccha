@@ -1398,13 +1398,13 @@ mod tests {
     fn files_include_directories_and_fuzzy_matches() {
         let files: Vec<String> = (0..60)
             .map(|i| format!("notes/n{i:02}.md"))
-            .chain(["src/interactive/views.rs".to_string(), "docs/DESIGN.md".to_string()])
+            .chain(["src/interactive/views.rs".to_string(), "docs/testing.md".to_string()])
             .collect();
         // Every match counts, not a capped first page.
         assert_eq!(find(&files, "").len(), files.len() + 4);
         let hits = find(&files, "doc");
         assert_eq!(hits[0], "docs/");
-        assert!(hits.contains(&"docs/DESIGN.md".to_string()));
+        assert!(hits.contains(&"docs/testing.md".to_string()));
         // Typing a directory lists what is inside, not the directory itself.
         let inside = find(&files, "src/");
         assert_eq!(inside[0], "src/interactive/");

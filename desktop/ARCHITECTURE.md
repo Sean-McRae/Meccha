@@ -78,7 +78,8 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
-| `sessions` | path | the CLI's saved sessions of a folder were read |
+| `sessions` | | the CLI's saved sessions were read, of all folders at once, or could not be (`reading` in sessions.js) |
+| `joined` | `{ chatId, before }` | a chat got messages only the program had; `before` of them stand in front |
 | `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |
 | `prefs` | `{ key, value }` | a preference changed |
 | `theme` | dark? | light became dark or the reverse |
@@ -92,7 +93,8 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 
 `state` is saved as `desktop-state.json` (see `defaults()` and
 `DEFAULT_PREFS` in `state.js`). `state.hiddenSessions` holds ids of CLI
-sessions whose chat was deleted here; `prefs.paletteUsed` counts chosen actions,
+sessions whose chat was deleted here; `state.removedFolders` the folders taken
+off the list, `state.places` where each chat is scrolled to; `prefs.paletteUsed` counts chosen actions,
 `state.homeDrafts` keeps what was typed on each folder's home screen, and
 `prefs.fullAccessExplained` that full access was explained once.
 `#home-below` is added by home.js after `#composer`. Files written by older versions load.
@@ -106,6 +108,7 @@ both and reach a running session at once.
 ```
 chat    { id, workspace, title, sessionId, model, messages[], queue[], untrusted, pinned, pinnedAt?,
           unread, draft, draftFiles[], fromCli?, createdAt, updatedAt,
+          whole?, seenAt?       all of a saved session was read; the state of its file that is known
           settings?: { mode, model, effort },   model and effort null: Meccha's own configuration
           asks[], live }                        not saved: they end with the process
 
@@ -120,6 +123,7 @@ reply   { role: 'assistant', blocks[], done, error, stopped, status, notes[], mo
           `why`: Meccha began this turn itself (a helper reported, a mission goes on)
 block   { type: 'text' | 'thinking', text, live? }
         { type: 'user', id, text, attachments, at }      a message that went into the running reply
+        { type: 'summary', text, at }                    Meccha summed up what stands above
         { type: 'tool', id, name, input, summary, result, startedAt, endedAt,
           status: running | ok | error | denied | stopped,
           tail?: ['last lines while it runs'],

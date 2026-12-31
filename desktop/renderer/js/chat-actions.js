@@ -222,6 +222,7 @@ const busyIn = (path) => Object.values(state.chats).some((c) => c.workspace === 
 export function removeFolder(ws) {
   const before = [...state.workspaces];
   const active = state.activeWorkspace;
+  state.removedFolders = [...state.removedFolders, ws.path];
   removeWorkspace(ws.path);
   toast(`“\u2068${ws.name}\u2069” removed from the list`, {
     action: {
@@ -231,6 +232,7 @@ export function removeFolder(ws) {
         // an empty list goes.
         const since = state.workspaces.filter((w) => !before.some((b) => b.path === w.path) && before.length > 1);
         state.workspaces = [...before, ...since];
+        state.removedFolders = state.removedFolders.filter((path) => path !== ws.path);
         if (active === ws.path || !folderOf(state.activeWorkspace)) openWorkspace(ws.path);
         else {
           persist();
@@ -244,6 +246,7 @@ export function removeFolder(ws) {
 /** Menu entries for a folder; `move` adds the ones that only fit the list. */
 export function folderMenu(ws, { rename, remove = () => removeFolder(ws), move = false }) {
   const at = state.workspaces.indexOf(ws);
+  const own = at >= 0; // else one that only has chats, begun in a terminal say
   const last = state.workspaces.length - 1;
   const busy = busyIn(ws.path);
   return [
@@ -251,16 +254,17 @@ export function folderMenu(ws, { rename, remove = () => removeFolder(ws), move =
     { label: showLabel(), icon: 'folder-open', run: () => window.meccha.showItem(ws.path) },
     { label: 'Copy path', icon: 'copy', run: () => copy(ws.path, 'Path copied') },
     { separator: true },
-    { label: 'Rename in list', icon: 'pencil', keys: 'F2', run: rename },
-    move && at > 0 && { label: 'Move up', icon: 'arrow-up', run: () => moveFolder(ws, at - 1) },
-    move && at < last && { label: 'Move down', icon: 'arrow-down', run: () => moveFolder(ws, at + 2) },
+    own && { label: 'Rename in list', icon: 'pencil', keys: 'F2', run: rename },
+    !own && { label: 'Keep with your folders', icon: 'folder-plus', run: () => openWorkspace(ws.path) },
+    own && move && at > 0 && { label: 'Move up', icon: 'arrow-up', run: () => moveFolder(ws, at - 1) },
+    own && move && at < last && { label: 'Move down', icon: 'arrow-down', run: () => moveFolder(ws, at + 2) },
     { separator: true },
     {
       label: 'Remove from list',
       icon: 'folder-x',
       keys: move ? 'Del' : null,
-      detail: busy ? 'Meccha is still working here' : 'Files and chats are kept. Open the folder again to see them.',
-      disabled: busy || (last === 0 && ws.path === appInfo.home),
+      detail: busy ? 'Meccha is still working here' : 'Files and chats are kept. Search finds the chats.',
+      disabled: busy || (own && last === 0 && ws.path === appInfo.home),
       run: remove,
     },
   ].filter(Boolean);

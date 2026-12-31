@@ -60,7 +60,7 @@ fn short_help(width: usize, color: bool) -> String {
     let mut out = format!(
         "  {}  {}\n\n",
         paint_bold(BRAND, "Meccha", color),
-        paint_hex(MUTED, &format!("{} · a local-first terminal agent", crate::config::VERSION), color)
+        paint_hex(MUTED, &format!("{} · an agent for your computer", crate::config::VERSION), color)
     );
     out.push_str(&columns(&named(STARTS), TEXT, MUTED, width, color));
     out.push('\n');

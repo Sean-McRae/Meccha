@@ -317,7 +317,7 @@ test('nothing said yet: no session to go on with; /clear begins another', async 
 
 test('a notice stands under the reply; a helper shows what it does and did', async () => {
   const { store, engine } = await parts;
-  const { messagesFromCli } = await import('../renderer/js/sessions.js');
+  const { messagesFromCli } = await import('../renderer/js/chat/saved.js');
   const chat = store.createChat();
   await engine.send('hi', { chatId: chat.id });
   event(chat, result(), { type: 'system', subtype: 'status', status: 'notice', message: 'The mode is unchanged' });

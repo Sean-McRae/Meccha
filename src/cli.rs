@@ -51,8 +51,8 @@ const H_CONTEXT: &str = "Context";
 #[command(
     name = "meccha",
     version,
-    about = "Meccha — a local-first terminal coding agent",
-    long_about = "Meccha — a local-first terminal coding agent\n\nStreaming tools, isolated subagents, hooks, MCP, skills, sessions, and provider-agnostic model access. Run with no arguments for an interactive session.",
+    about = "Meccha — an agent that works on your computer, with the model you choose",
+    long_about = "Meccha — an agent that works on your computer, with the model you choose\n\nStreaming tools, isolated subagents, hooks, MCP, skills, sessions, and provider-agnostic model access. Run with no arguments for an interactive session.",
     override_usage = "meccha [OPTIONS] [PROMPT]...\n       meccha <COMMAND> [OPTIONS]",
     disable_help_subcommand = true,
     max_term_width = 100
@@ -489,6 +489,9 @@ pub enum SessionsAction {
         /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// With --json: every message from the first on, also what summaries replaced
+        #[arg(long, requires = "json")]
+        whole: bool,
     },
     /// Export a session to a Markdown file
     Export {

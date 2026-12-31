@@ -1,118 +1,150 @@
-// Conversations the CLI saved for a folder (from the terminal, from scripts,
-// from this app). The CLI is the source of truth; the list shows those that
-// no chat here continues yet, and opening one loads its history.
-import { state, createChat, currentChat, openChat } from './state.js';
+// Conversations the CLI saved, in every folder: from the terminal, from
+// scripts, from this app. The CLI is the source of truth; the lists show
+// those that no chat here continues yet, and opening one loads all of it.
+import { state, createChat, currentChat, openChat, openWorkspace, persist } from './state.js';
 import { emit } from './bus.js';
-import { resultText, toolBlock } from './chat/engine.js';
+import { folderKey, sessionTitle } from './chat-list.js';
+import { isRunning } from './chat/engine.js';
+import { joinWhole, messagesFromCli } from './chat/saved.js';
 
-const byFolder = new Map(); // folder path -> [{ id, title, updated_at, last_reply }]
+let byFolder = new Map(); // folderKey -> [{ id, cwd, title, updated_at, last_reply, unfinished? }]
+let byId = new Map();
 
-/** Sessions of a folder that are not open as a chat here. */
+/** What is known of the reading: `done` once it worked, `error` while it does not. */
+export const reading = { done: false, error: '' };
+
+const linked = () => new Set(Object.values(state.chats).filter((c) => c.sessionId).map((c) => c.sessionId));
+
+export const allSessionsIn = (path) => byFolder.get(folderKey(path)) || [];
+
+/** Sessions of a folder that are not a chat here. */
 export function sessionsIn(path) {
-  const linked = new Set(Object.values(state.chats).filter((c) => c.sessionId).map((c) => c.sessionId));
-  return (byFolder.get(path) || []).filter((s) => s && s.id && !linked.has(s.id));
+  const here = linked();
+  return allSessionsIn(path).filter((s) => !here.has(s.id));
 }
 
-export const allSessionsIn = (path) => byFolder.get(path) || [];
+/** The same of every folder. */
+export function sessionsEverywhere() {
+  const here = linked();
+  return [...byId.values()].filter((s) => !here.has(s.id));
+}
 
-export async function refreshSessions(path = state.activeWorkspace) {
-  if (!path) return;
-  const res = await window.meccha.sessionsList(path).catch(() => null);
-  byFolder.set(path, res && res.ok ? res.sessions : byFolder.get(path) || []);
-  emit('sessions', path);
+/** Folders that have sessions, as the program writes them. */
+export const sessionFolders = () => [...byFolder.values()].map((list) => list[0].cwd);
+
+export const sessionOf = (chat) => (chat && chat.sessionId && byId.get(chat.sessionId)) || null;
+
+function take(list) {
+  byFolder = new Map();
+  byId = new Map();
+  for (const s of list) {
+    if (!s || !s.id || !s.cwd) continue;
+    const key = folderKey(s.cwd);
+    if (!byFolder.has(key)) byFolder.set(key, []);
+    byFolder.get(key).push(s);
+    byId.set(s.id, s);
+  }
+}
+
+let now = null; // the reading that runs
+let again = false;
+
+/** Read them all. One reading at a time: what is asked meanwhile gets the next one. */
+export function refreshSessions() {
+  if (now) {
+    again = true;
+    return now;
+  }
+  now = (async () => {
+    do {
+      again = false;
+      const res = await window.meccha.sessionsList().catch((err) => ({ ok: false, error: String((err && err.message) || err) }));
+      const ok = !!(res && res.ok);
+      if (ok) take(res.sessions);
+      Object.assign(reading, { done: reading.done || ok, error: ok ? '' : (res && res.error) || 'The program did not answer.' });
+      emit('sessions');
+    } while (again);
+    now = null;
+    catchUp();
+  })();
+  return now;
 }
 
 let timer = null;
-export function refreshSessionsSoon(path) {
+export function refreshSessionsSoon() {
   clearTimeout(timer);
-  timer = setTimeout(() => refreshSessions(path), 1200);
+  timer = setTimeout(refreshSessions, 1200);
 }
+
+const read = (id, path) => window.meccha.sessionsShow(id, path).catch(() => null);
 
 /** Load a saved session into a chat and show it. Returns an error text or null. */
 export async function openSession(id, path = state.activeWorkspace) {
-  const existing = Object.values(state.chats).find((c) => c.sessionId === id);
-  if (existing) {
-    openChat(existing.id);
+  const existing = () => Object.values(state.chats).find((c) => c.sessionId === id);
+  if (existing()) {
+    openChat(existing().id);
     return null;
   }
-  const res = await window.meccha.sessionsShow(id, path).catch(() => null);
+  const res = await read(id, path);
   if (!res || !res.ok || !res.session) return (res && res.error) || 'This chat could not be read.';
-  const meta = res.session.meta || {};
-  const at = Date.parse(meta.updated_at || '') || Date.now();
-  if (state.activeWorkspace !== path) {
-    state.activeWorkspace = path;
-    emit('workspace', path);
+  if (existing()) {
+    openChat(existing().id); // pressed twice
+    return null;
   }
+  const meta = res.session.meta || {};
+  const known = byId.get(id) || {};
+  const messages = messagesFromCli(res.session);
+  const asked = messages.find((m) => m.role === 'user');
+  const at = Date.parse(known.updated_at || meta.updated_at || '') || Date.now();
+  const folder = state.workspaces.find((w) => folderKey(w.path) === folderKey(path));
+  openWorkspace(folder ? folder.path : path);
   createChat({
-    workspace: path,
-    title: meta.title || `Chat ${String(id).slice(0, 8)}`,
+    title: sessionTitle({ title: known.title || meta.title || (asked && asked.text.slice(0, 80)) }),
     sessionId: meta.id || id,
     model: meta.model || null,
-    messages: messagesFromCli(res.session),
+    messages,
     fromCli: true,
+    whole: !!res.whole,
+    seenAt: known.updated_at || null,
+    createdAt: Date.parse(meta.created_at || '') || at,
     updatedAt: at,
   });
   return currentChat() ? null : 'This chat could not be shown.';
 }
 
-/** What a helper did, as its session keeps it: one list of steps. */
-function messagesOfHelper({ entries, prompt, report }) {
-  const blocks = [];
-  for (const [i, e] of entries.entries()) {
-    if (!e) continue;
-    if (e.kind === 'text' || e.kind === 'thinking') blocks.push({ type: e.kind, text: String(e.text || '') });
-    else if (e.kind === 'tool') blocks.push({ ...toolBlock({ id: `h${i}`, name: e.name || '', input: e.input || {} }, 'running'), summary: String(e.text || ''), startedAt: null });
-    else if (e.kind === 'tool_result') {
-      const tool = blocks.find((b) => b.type === 'tool' && b.status === 'running' && b.name === e.name) || blocks.find((b) => b.type === 'tool' && b.status === 'running');
-      if (tool) Object.assign(tool, { status: e.is_error ? 'error' : 'ok', result: String(e.text || '') });
-    }
-  }
-  if (report && !blocks.some((b) => b.type === 'text' && b.text.trim() === String(report).trim())) blocks.push({ type: 'text', text: String(report) });
-  return [
-    ...(prompt ? [{ role: 'user', text: String(prompt), attachments: [] }] : []),
-    ...(blocks.length ? [{ role: 'assistant', blocks, done: true, error: false, notes: [], meta: null }] : []),
-  ];
-}
+let catching = false;
+let older = false; // the program gives only what comes after the last summary
 
-/** Messages of the window from a session, or a helper's record, of the CLI. */
-export function messagesFromCli(detail) {
-  if (detail && Array.isArray(detail.entries)) return messagesOfHelper(detail);
-  const out = [];
-  const lastAssistant = () => {
-    for (let i = out.length - 1; i >= 0; i -= 1) if (out[i].role === 'assistant') return out[i];
-    return null;
-  };
-  for (const raw of (detail && detail.messages) || []) {
-    if (!raw) continue;
-    const content = Array.isArray(raw.content) ? raw.content : typeof raw.content === 'string' ? [{ type: 'text', text: raw.content }] : [];
-    if (raw.role === 'user') {
-      for (const r of content.filter((c) => c && c.type === 'tool_result')) {
-        const msg = lastAssistant();
-        const tool = msg && msg.blocks.find((b) => b.type === 'tool' && b.id === r.tool_use_id);
-        if (!tool) continue;
-        tool.status = r.is_error ? 'error' : 'ok';
-        tool.result = resultText(r.content);
-      }
-      const texts = content
-        .filter((c) => c && c.type === 'text' && typeof c.text === 'string' && !c.text.trim().startsWith('<environment>'))
-        .map((c) => c.text);
-      const said = typeof raw.said === 'string' && raw.said.trim() ? raw.said : texts.join('\n\n').trim();
-      if (said) out.push({ role: 'user', text: said, attachments: [] });
-    } else if (raw.role === 'assistant') {
-      const blocks = [];
-      for (const c of content) {
-        if (!c) continue;
-        if (c.type === 'text' && c.text) blocks.push({ type: 'text', text: c.text });
-        else if (c.type === 'thinking' && c.thinking) blocks.push({ type: 'thinking', text: c.thinking });
-        else if (c.type === 'tool_use') blocks.push({ ...toolBlock(c, 'ok'), startedAt: null });
-      }
-      if (!blocks.length) continue;
-      // The CLI stores one message per model call; one reply here is all of
-      // them up to the next thing the person said.
-      const last = out[out.length - 1];
-      if (last && last.role === 'assistant') last.blocks.push(...blocks);
-      else out.push({ role: 'assistant', blocks, done: true, error: false, notes: [], meta: null, model: (detail.meta && detail.meta.model) || null });
-    }
+/**
+ * The chat on the screen, when the program has more of it than the window:
+ * somebody went on with it in a terminal, or it was opened by a window that
+ * read only what came after the last summary.
+ */
+export async function catchUp() {
+  const chat = currentChat();
+  const session = sessionOf(chat);
+  if (catching || !session || isRunning(chat.id)) return;
+  const part = chat.fromCli && !chat.whole && !older;
+  const at = Date.parse(session.updated_at || '') || 0;
+  // The window went while this one was being written: the program may have more of it.
+  const last = chat.messages[chat.messages.length - 1];
+  const cut = !!last && last.stopped && !last.endedAt;
+  if (!part && (session.updated_at === chat.seenAt || (!cut && at <= (chat.updatedAt || 0) + 5000))) {
+    chat.seenAt = session.updated_at;
+    return;
   }
-  return out;
+  catching = true;
+  const res = await read(chat.sessionId, chat.workspace);
+  catching = false;
+  if (res && res.ok && !res.whole) older = true;
+  if (!res || !res.ok || !res.whole || state.chats[chat.id] !== chat || isRunning(chat.id)) return;
+  Object.assign(chat, { whole: true, seenAt: session.updated_at });
+  const joined = joinWhole(chat.messages, messagesFromCli(res.session));
+  if (joined) {
+    chat.messages = joined.messages;
+    chat.updatedAt = Math.max(chat.updatedAt || 0, at);
+    emit('joined', { chatId: chat.id, before: joined.before });
+    emit('chats');
+  }
+  persist(chat.id);
 }
