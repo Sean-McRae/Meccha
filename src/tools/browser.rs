@@ -1641,10 +1641,10 @@ fn note_pages(ctx: &ToolContext, reply: &Reply) {
     }
     // What a script read, or a request with the page's cookies: the reply has it.
     for p in reply.provenance.iter().filter(|p| !reply.is_error && matches!(p.endpoint, "POST /js" | "GET /fetch")) {
-        let Some(url) = p.sources.first() else { continue };
         let answered = serde_json::Deserializer::from_str(&reply.output).into_iter::<Value>().next().and_then(Result::ok);
         let status = answered.filter(|_| p.endpoint == "GET /fetch").and_then(|v| v["status"].as_u64()).and_then(|s| u16::try_from(s).ok());
-        record_page(&ctx.session_id, url, status, &reply.output);
+        // The address asked for and the one it led to.
+        p.sources.iter().for_each(|url| record_page(&ctx.session_id, url, status, &reply.output));
     }
 }
 
