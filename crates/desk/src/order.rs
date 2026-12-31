@@ -128,6 +128,9 @@ struct Item {
     /// line of text that jumps when a number changes comes from nowhere.
     steps: u32,
     stepped: f64,
+    /// Its lines asked whether to act on it: how long it had left when they
+    /// were told to, or by the last time they were not, and which it was.
+    due: Option<(f64, bool)>,
 }
 
 /// What became of the things of one kind that moved.
@@ -139,6 +142,10 @@ struct Count {
     /// Gone anywhere else, and where the last of them was.
     lost: u32,
     last: (i32, i32),
+    /// Those the lines waited for: gone without a time to act, where the last
+    /// was and how long it still had; and those it was too late for.
+    passed: (u32, (i32, i32), f64),
+    late: u32,
 }
 
 fn speed_of(track: &Track) -> (f64, f64) {
@@ -381,7 +388,7 @@ impl Named {
             on_track(&mut track, t, &f.rect);
             size.see(t, &f, cut);
             self.ids += 1;
-            self.all.push(Item { id: self.ids, at: f, seen: t, track, size, told: false, from: spot(&f.rect), moved: false, steps: 0, stepped: t });
+            self.all.push(Item { id: self.ids, at: f, seen: t, track, size, told: false, from: spot(&f.rect), moved: false, steps: 0, stepped: t, due: None });
         }
         // One may flicker for a picture or two.
         let (stay, mut gone): (Vec<Item>, Vec<Item>) = std::mem::take(&mut self.all).into_iter().partition(|i| t - i.seen < FLICKER);
@@ -417,6 +424,10 @@ const SETTLED: f64 = 0.3;
 const DRAWN: f64 = 0.05;
 /// As far as a thing may go from the picture to the click.
 const AROUND: i32 = 48;
+/// A picture that stays the same tells nothing new until the next one is
+/// overdue: at least so long, at most so long, else twice the longest wait of
+/// the last pictures.
+const OVERDUE: (f64, f64) = (0.1, 0.5);
 /// All that moved standing still for so long is no pause between two pictures.
 const RESTS: f64 = 0.7;
 /// So many new pictures in a row are something that goes on.
@@ -436,7 +447,12 @@ struct World {
     /// What the model had before its eyes when it gave the order.
     base: Picture,
     region: Rect,
+    /// When the picture was drawn, or that it still stood so then.
     t: f64,
+    /// When it is looked at.
+    clock: f64,
+    /// The last waits for a new picture; none before the first look.
+    waits: Option<VecDeque<f64>>,
     named: Vec<Named>,
     /// What its lines found by themselves in this picture, and by which look.
     given: Vec<(Look, Found)>,
@@ -555,7 +571,7 @@ const PRELUDE: &str = r#"
   // how large those are that are known: then it has no time of its own.
   G.first = (all, me) => {
     // From when what is done now takes effect.
-    const late = 0.03 + every / 2;
+    const late = 0.03 + every / 2 + age;
     const list = [].concat(all || []).filter(Boolean);
     let best = null;
     if (me) {
@@ -579,7 +595,7 @@ const PRELUDE: &str = r#"
   };
   // Which of several things come to where `me` is, and when: from the time
   // they touch its line until they have left it.
-  let quick = 0, every = 0.03, before = null;
+  let quick = 0, every = 0.03, before = null, waits = [], age = 0;
   G.gather = (me, good, bad, less, more) => {
     if (!me) { release(less); release(more); return null; }
     const up = upright(less) || upright(more);
@@ -635,9 +651,15 @@ const PRELUDE: &str = r#"
   };
   G.__kept = () => JSON.stringify(G.state);
   // Whether to act now so as to act `lead` seconds before it is there: at the
-  // next picture, however long that takes here, it would be too late.
-  G.due = (it, lead) => !!it && it.in !== undefined && it.in - every < (lead === undefined ? 0.15 : lead);
-  G.__make = (names, code) => { const f = new Function("t", ...names, code); G.__step = (t, things, fresh) => { if (fresh) { if (before !== null) every = every * 0.8 + Math.min(0.25, Math.max(0.005, t - before)) * 0.2; before = t; } f(t, ...JSON.parse(things)); }; };
+  // next picture it would be too late, and that may take as long as the
+  // longest of the last ones did.
+  G.due = (it, lead) => {
+    if (!it || it.in === undefined) return false;
+    const now = it.in - Math.max(...waits, every) < (lead === undefined ? 0.15 : lead);
+    if (it.id !== undefined) ask("due", it.name, it.id, it.in, now);
+    return now;
+  };
+  G.__make = (names, code) => { const f = new Function("t", ...names, code); G.__step = (t, things, fresh, old) => { age = old; if (fresh) { if (before !== null) { const w = t - before; every = every * 0.8 + Math.min(0.25, Math.max(0.005, w)) * 0.2; if (w < 0.6) waits = [...waits, Math.min(0.25, w)].slice(-8); } before = t; } f(t, ...JSON.parse(things)); }; };
   G.__set = (o) => { Object.assign(G.state, JSON.parse(o)); };
 })();
 "#;
@@ -729,7 +751,7 @@ impl World {
         let here = |f: &Found| Rect::new(f.rect.x - 1, f.rect.y - 1, f.rect.w + 2, f.rect.h + 2).holds(x as i32, y as i32);
         let mut all: Vec<(&Look, Found, Age, &str)> = Vec::new();
         let age = |track: &Track, size: &Size| match track.front() {
-            Some(first) if self.t - first.0 < DRAWN => Age::New,
+            Some(first) if self.clock - first.0 < DRAWN => Age::New,
             _ if self.strange(size) => Age::Strange,
             _ => Age::Known,
         };
@@ -821,6 +843,12 @@ impl World {
                 Some(name) => *count.met.entry(name).or_default() += 1,
                 None if g.moved => (count.lost, count.last) = (count.lost + 1, r.center()),
                 None => {}
+            }
+            match g.due.filter(|_| g.moved) {
+                // One that was still far off went for another reason.
+                Some((left, false)) if left < 0.5 => count.passed = (count.passed.0 + 1, r.center(), left),
+                Some((left, true)) if left <= 0.0 => count.late += 1,
+                _ => {}
             }
         }
     }
@@ -918,12 +946,21 @@ impl World {
                     None => nil,
                 }
             }
+            "due" => {
+                let (id, left, now) = (num(1)? as u32, num(2)?, arg(3) == &json!(true));
+                if let Some(i) = self.named.iter_mut().find(|n| arg(0) == &json!(n.name)).and_then(|n| n.all.iter_mut().find(|i| i.id == id)) {
+                    if i.due.is_none_or(|d| !d.1) {
+                        i.due = Some((left, now));
+                    }
+                }
+                nil
+            }
             "log" | "tell" => {
                 let line = crate::view::cap(arg(0).as_str().unwrap_or(""), 300);
                 if name == "tell" {
-                    self.news.push((self.t, line));
+                    self.news.push((self.clock, line));
                 } else {
-                    self.log.push(format!("{:.2} s  {line}", self.t));
+                    self.log.push(format!("{:.2} s  {line}", self.clock));
                     if self.log.len() > 400 {
                         self.log.remove(0);
                     }
@@ -975,6 +1012,8 @@ impl Order {
             base: base.clone(),
             region,
             t: 0.0,
+            clock: 0.0,
+            waits: None,
             named,
             given: Vec::new(),
             before: VecDeque::new(),
@@ -1071,13 +1110,40 @@ impl Order {
     /// Look at a new picture, `t` seconds after the beginning, and say what to
     /// do now.
     pub fn step(&self, picture: Picture, t: f64) -> Came {
+        self.look(picture, t, t)
+    }
+
+    /// The same for one that was `drawn` some time before `now`. Where things
+    /// are and how quick is judged by when they were drawn: how long a picture
+    /// is on its way changes from one to the next. One that is looked at again
+    /// tells nothing new, or what goes on would seem slow between two pictures.
+    pub fn look(&self, picture: Picture, drawn: f64, now: f64) -> Came {
         let mut came = Came::default();
         let began = Instant::now();
-        let (things, new) = {
+        let (things, new, age) = {
             let mut w = self.world.borrow_mut();
-            w.t = t;
+            let new = !same_in(&picture, &w.now, w.region);
+            let longest = w.waits.iter().flatten().copied().fold(0.0, f64::max);
+            let again = !new && w.waits.is_some() && now - w.t < (longest * 2.0).clamp(OVERDUE.0, OVERDUE.1);
+            let t = match w.waits {
+                _ if again => w.t,
+                // Time goes on, also where two are told of at once.
+                Some(_) if new => drawn.max(w.t + 0.001),
+                Some(_) => now,
+                None => drawn,
+            };
+            if new && t - w.t < 0.6 {
+                let wait = t - w.t;
+                if let Some(waits) = &mut w.waits {
+                    waits.push_back(wait);
+                    if waits.len() > 8 {
+                        waits.pop_front();
+                    }
+                }
+            }
+            w.waits.get_or_insert_default();
+            (w.t, w.clock) = (t, now);
             w.was = std::mem::replace(&mut w.now, picture);
-            let new = !same_in(&w.now, &w.was, w.region);
             if new {
                 // What changed once, long before, was not the beginning of it.
                 if w.goes.new == 0 || t - w.goes.last >= RESTS {
@@ -1088,15 +1154,17 @@ impl Order {
             }
             w.given.clear();
             if w.clicks {
-                if w.before.back().is_none_or(|b| t - b.0 >= 0.04) {
-                    let now = w.now.clone();
-                    w.before.push_back((t, now));
+                if w.before.back().is_none_or(|b| now - b.0 >= 0.04) {
+                    let seen = w.now.clone();
+                    w.before.push_back((now, seen));
                 }
-                while w.before.len() > 1 && t - w.before[1].0 >= SETTLED {
+                while w.before.len() > 1 && now - w.before[1].0 >= SETTLED {
                     w.before.pop_front();
                 }
             }
-            w.see();
+            if !again {
+                w.see();
+            }
             let there: Vec<bool> = w.named.iter().flat_map(|n| n.all.iter()).filter(|i| i.moved && i.seen == t).map(|i| speed_of(&i.track)).map(|(x, y)| x.hypot(y) < 15.0).collect();
             w.goes.stand = (!there.is_empty() && there.iter().all(|s| *s)).then(|| w.goes.stand.unwrap_or(t));
             let gone = w.named.iter().find(|n| n.must && !n.many && n.at.is_none() && n.seen.is_some_and(|s| t - s > GONE)).map(|n| format!("{} is not to be seen since {:.1} s", n.name, n.seen.unwrap_or(0.0)));
@@ -1117,14 +1185,14 @@ impl Order {
                 v["age"] = json!(i.track.front().zip(i.track.back()).map_or(0.0, |(a, b)| b.0 - a.0));
                 v
             };
-            (Value::Array(w.named.iter().map(|n| if n.many { n.all.iter().filter(|i| i.seen == t).map(|i| each(n, i)).collect() } else { one(n) }).collect()).to_string(), new)
+            (Value::Array(w.named.iter().map(|n| if n.many { n.all.iter().filter(|i| i.seen == t).map(|i| each(n, i)).collect() } else { one(n) }).collect()).to_string(), new, (now - t).max(0.0))
         };
         came.saw = began.elapsed().as_secs_f64() * 1_000.0;
         let began = Instant::now();
         self.until.set(began + LONGEST);
         let ran = self.context.with(|ctx| -> Result<()> {
             let step: Function = ctx.globals().get("__step").map_err(|e| e.to_string())?;
-            step.call::<_, ()>((t, things, new)).catch(&ctx).map_err(|e| e.to_string())
+            step.call::<_, ()>((now, things, new, age)).catch(&ctx).map_err(|e| e.to_string())
         });
         came.thought = began.elapsed().as_secs_f64() * 1_000.0;
         let mut w = self.world.borrow_mut();
@@ -1223,7 +1291,7 @@ impl Order {
     /// The model hears of this at once.
     pub fn says(&self, line: String) {
         let mut w = self.world.borrow_mut();
-        let t = w.t;
+        let t = w.clock;
         w.news.push((t, line));
     }
 
@@ -1269,6 +1337,13 @@ impl Order {
                 let met: String = c.met.iter().map(|(name, k)| format!(", {k} went at {name}")).collect();
                 let lost = if c.lost > 0 { format!(", {} elsewhere (the last at {}, {})", c.lost, c.last.0, c.last.1) } else { String::new() };
                 out.push_str(&format!("; so far {} came{met}{lost}", c.came));
+                if c.passed.0 > 0 {
+                    let (k, (x, y), left) = c.passed;
+                    out.push_str(&format!("; {k} went without an act, as due(...) never said it was time (the last at {x}, {y}, {left:.2} s before it would have been here)"));
+                }
+                if c.late > 0 {
+                    out.push_str(&format!("; for {} the act came too late: it was here already when due(...) said it was time", c.late));
+                }
             } else if n.seen.is_none() {
                 out.push_str(" so far: if some are there, their color is another");
             }
@@ -1662,6 +1737,56 @@ mod tests {
             println!("a picture every {every} s: {left:.2} s before it is there");
             assert!((0.12..0.45).contains(&left), "{left} at {every}");
         }
+    }
+
+    /// The pictures of a busy machine: one every 65 ms, each read 30 to 90 ms
+    /// after it was drawn, and the last one looked at again in between.
+    #[test]
+    fn how_quick_a_thing_is_goes_by_when_it_was_drawn() {
+        let o = catches("const n = stone[0]; if (n && t > 0.4) log(n.vy, first(stone, basket).in + t)");
+        let (mut looks, mut read) = (Vec::new(), 0.0f64);
+        for i in 0..14 {
+            let drawn = i as f64 * 0.065;
+            read = (drawn + [0.03, 0.09, 0.05, 0.08][i % 4]).max(read + 0.004);
+            looks.extend([(drawn, read), (drawn, read + 0.05)]);
+        }
+        let next: Vec<f64> = looks.iter().step_by(2).skip(1).map(|l| l.1).chain([9.0]).collect();
+        for (k, (drawn, now)) in looks.into_iter().enumerate() {
+            if now < next[k / 2] {
+                o.look(falls(&[], &[(180, 20 + (200.0 * drawn) as i32)], 170), drawn, now);
+            }
+        }
+        // Its lower edge, 20 lower than its upper one, meets the basket's upper
+        // one at 280, that is 1.2 s after the beginning. A key takes a little
+        // time, and so does the next picture.
+        let said = o.log();
+        assert!(said.len() > 8, "{said:?}");
+        for line in &said {
+            let of: Vec<f64> = line.split_whitespace().skip(2).map(|v| v.parse().unwrap()).collect();
+            assert!((of[0] - 200.0).abs() < 12.0 && (1.05..1.25).contains(&of[1]), "{line} of {said:#?}");
+        }
+    }
+
+    /// What goes by without an act is told, and so is an act that came too late.
+    #[test]
+    fn what_the_lines_let_pass_is_told() {
+        let run = |code: &str, from: f64| {
+            let o = catches(code);
+            for i in 0..60 {
+                let t = i as f64 * 0.05;
+                let y = 20 + (200.0 * t) as i32;
+                let there = if t >= from && y < 330 { vec![(180, y)] } else { vec![] };
+                o.step(falls(&[], &there, 170), t);
+            }
+            o.seen()
+        };
+        let never = run("due(first(stone, basket), -9)", 0.0);
+        assert!(never.contains("; 1 went without an act, as due(...) never said it was time (the last at 1"), "{never}");
+        // It comes into sight where it is as good as here.
+        let late = run("due(first(stone, basket))", 1.2);
+        assert!(late.contains("for 1 the act came too late"), "{late}");
+        let right = run("due(first(stone, basket))", 0.0);
+        assert!(!right.contains("without an act") && !right.contains("too late"), "{right}");
     }
 
     /// Something went on and stands still: not before it began, not between two

@@ -933,6 +933,7 @@ impl Hands {
             Some(s) => s,
             None => self.desk.capture(p.area)?,
         };
+        let drawn = self.desk.taken().filter(|_| !p.covered).unwrap_or(began).min(Instant::now());
         let shot = shot.sized(p.inner.w as u32, p.inner.h as u32);
         let heard = sounds(&p.session);
         let rings = heard.as_ref().is_some_and(|h| !h.is_empty());
@@ -981,7 +982,7 @@ impl Hands {
             }
             p.ring.push((t, shot));
         }
-        let Came { wants, end, saw, thought } = p.order.step(seen, t);
+        let Came { wants, end, saw, thought } = p.order.look(seen, drawn.saturating_duration_since(p.began).as_secs_f64().min(t), t);
         // It has seen how things stand: now the game may begin.
         if let Some(start) = p.start.take().filter(|_| end.is_none()) {
             self.does(p, start)?;
@@ -999,7 +1000,7 @@ impl Hands {
             p.eye.add(eye);
             p.mind.add(saw + thought);
             if acts {
-                p.hand.add(began.elapsed().as_secs_f64() * 1_000.0);
+                p.hand.add(drawn.elapsed().as_secs_f64() * 1_000.0);
             }
         }
         for line in p.order.log() {

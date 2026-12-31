@@ -395,6 +395,14 @@ command to run; never ask for secrets in chat.
 - How soon to act is no fixed number: `due(it, 0.15)` is true at the last
   picture from which acting 0.15 s before it is there can still succeed, by the
   pace at which new pictures really come. The first ready call of a page uses it.
+- A thing is where it was when its picture was drawn, not when that was read: a
+  picture is on its way for 20 to 90 ms, each for another time. In a page the
+  browser tells when it drew it; elsewhere it is the moment the picture was
+  asked for. A picture that is looked at again tells nothing new until the next
+  one is overdue, or a slow page would seem to stand still between two pictures.
+  `due` counts on the longest of the last eight waits for a picture.
+- `play` says of each kind how many went without an act because `due` never said
+  it was time, with where and how long before, and for how many it came too late.
 - Something went on in the order's place and has stood still for 0.7 s, or all
   things of its lists that had moved stand (a word may blink beside them): the
   agent is told at once that a round is over, perhaps, with how long it went on
