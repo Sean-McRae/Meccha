@@ -50,6 +50,14 @@ jobs:
         env:
           MECCHA_DESK_TEST: "1"
         run: cargo test --locked -p meccha-desk --no-fail-fast --test press --test point --test real_window --test beside --test held --test games -- --nocapture --test-threads=1
+      # The person's window never stands still because of Meccha.
+      - name: A program that stalls
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: cargo test --locked -p meccha-desk --no-fail-fast --test stalls -- --nocapture --test-threads=1
       # What is in view is told at once, however much there is besides.
       - name: Thousands of controls, and a list without end
         if: ${{ !cancelled() }}
@@ -161,7 +169,7 @@ jobs:
         env:
           MECCHA_DESK_TEST: "1"
           MECCHA_DESK_HELPER: powershell
-        run: cargo test --locked -p meccha-desk --test real_window -- --nocapture --test-threads=1
+        run: cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test stalls -- --nocapture --test-threads=1
 
   macos:
     name: macOS

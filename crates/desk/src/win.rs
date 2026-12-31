@@ -5,6 +5,7 @@ mod beside;
 mod cursor;
 mod eyes;
 mod heard;
+mod joined;
 mod menus;
 mod reads;
 
@@ -1342,7 +1343,12 @@ impl Desk for Windows {
             match what {
                 WindowDo::Focus => {
                     if IsIconic(w).as_bool() {
-                        let _ = ShowWindow(w, SW_RESTORE);
+                        // Not waited for longer: its program may not answer.
+                        let _ = ShowWindowAsync(w, SW_RESTORE);
+                        let end = Instant::now() + Duration::from_millis(500);
+                        while IsIconic(w).as_bool() && Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
                     }
                     let front = || GetForegroundWindow() == w;
                     let _ = SetForegroundWindow(w);
@@ -1352,15 +1358,10 @@ impl Desk for Windows {
                         let _ = SetForegroundWindow(w);
                     }
                     if !front() {
-                        let (me, other) = (GetCurrentThreadId(), GetWindowThreadProcessId(GetForegroundWindow(), None));
-                        if other != 0 && other != me && AttachThreadInput(me, other, true).as_bool() {
-                            let _ = BringWindowToTop(w);
-                            let _ = SetForegroundWindow(w);
-                            let _ = AttachThreadInput(me, other, false);
-                        }
-                    }
-                    if !front() {
                         // What the system does for Alt+Tab: Alt lifts the lock.
+                        // Joining the input of the window in front would do it
+                        // too, but then the person's window waits when this one
+                        // does.
                         let alt = [self.keys("alt", false)?, self.keys("alt", true)?].concat();
                         let _ = self.send(&alt);
                         let _ = SetForegroundWindow(w);
