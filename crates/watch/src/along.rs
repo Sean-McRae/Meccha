@@ -379,29 +379,40 @@ pub struct Turn {
 }
 
 /// When a look is worth it. It follows what happens more than a clock:
-/// where an answer has to be quick, half a second of a movement is enough;
+/// where an answer has to be quick, the beginning of a movement is enough;
 /// else the end of a scene or of a sentence is the better moment.
 pub struct Pace {
     quick: bool,
     looked: Option<f64>,
+    again: bool,
     spoken: bool,
     quiet: f64,
 }
 
 impl Pace {
-    /// So much of a movement shows what it is.
-    const ENOUGH: f64 = 0.45;
+    /// So much of a movement shows what it is: a hand that goes up is a wave
+    /// only once it swings.
+    const ENOUGH: f64 = 0.75;
+    /// The time a look at a movement shows.
+    const MOMENT: f64 = 0.65;
+    /// Nothing has moved for so long: it is over.
+    const SETTLED: f64 = 0.4;
     /// Quiet: the first look after so long, then each time after twice that,
     /// up to the last.
     const QUIET: (f64, f64) = (10.0, 120.0);
 
     pub fn new(quick: bool) -> Pace {
-        Pace { quick, looked: None, spoken: false, quiet: Self::QUIET.0 }
+        Pace { quick, looked: None, again: false, spoken: false, quiet: Self::QUIET.0 }
     }
 
     /// Somebody has ended a sentence.
     pub fn said(&mut self) {
         self.spoken = true;
+    }
+
+    /// The last look was not sure: the next need not wait.
+    pub fn unsure(&mut self) {
+        self.again = true;
     }
 
     /// Whether to look now. Ask only when a look can be taken: with an
@@ -410,6 +421,7 @@ impl Pace {
         let turn = self.turn(now, eye)?;
         self.looked = Some(now);
         self.spoken = false;
+        self.again = false;
         self.quiet = if turn.why == Why::Quiet { (2.0 * self.quiet).min(Self::QUIET.1) } else { Self::QUIET.0 };
         Some(turn)
     }
@@ -423,19 +435,24 @@ impl Pace {
         let (ago, still) = (now - looked, eye.still_for(now));
         let (stir, moved) = (eye.stir.unwrap_or(began), eye.moved.unwrap_or(began));
         if self.quick {
+            if self.again && ago >= 0.2 {
+                return turn(now - Self::MOMENT, Why::GoesOn);
+            }
             if eye.scene > looked && now - eye.scene >= 0.3 {
                 return turn(eye.scene, Why::NewScene);
             }
             if eye.moved.is_some() && still < 0.3 {
                 let lasts = now - stir;
                 if looked - stir < Self::ENOUGH {
-                    return if lasts >= Self::ENOUGH { turn(stir - 0.15, Why::Stirs) } else { None };
+                    return if lasts >= Self::ENOUGH { turn((stir - 0.15).max(now - Self::MOMENT), Why::Stirs) } else { None };
                 }
                 // What goes on for long is looked at less often.
                 let apart = if lasts < 5.0 { 0.5 } else if lasts < 30.0 { 1.0 } else { 2.0 };
-                return if ago >= apart { turn((stir - 0.15).max(now - 1.5), Why::GoesOn) } else { None };
+                return if ago >= apart { turn((stir - 0.15).max(now - Self::MOMENT), Why::GoesOn) } else { None };
             }
-            if looked < moved + 0.2 && still >= 0.4 && eye.moved.is_some() {
+            // How it is afterwards is looked at each time: one who has left is
+            // gone only then.
+            if looked - moved < Self::SETTLED && still >= Self::SETTLED && eye.moved.is_some() {
                 return turn((stir - 0.15).max(moved - 1.5), Why::Settled);
             }
         } else {
@@ -516,16 +533,33 @@ mod tests {
     }
 
     #[test]
-    fn a_wave_is_looked_at_half_a_second_after_it_began() {
+    fn a_wave_is_looked_at_before_a_second_has_passed() {
         let run = run(true, 8.0, |t| room(t, Some(300.0), wave(t, 5.0)));
         assert_eq!(run.turns[0].why, Why::First);
         assert!(run.turns.iter().filter(|t| t.to < 5.0).count() == 1, "somebody who only breathes needs no second look: {:?}", run.turns);
         let first = run.turns.iter().find(|t| t.to >= 5.0).unwrap();
-        assert!(first.why == Why::Stirs && first.to <= 5.6 && first.from <= 5.0, "{first:?}");
+        assert!(first.why == Why::Stirs && first.to <= 5.95 && first.to - first.from > 0.5, "{first:?}");
         // While it goes on it is looked at again.
-        assert!(run.turns.iter().filter(|t| t.to > 5.6).count() >= 3, "{:?}", run.turns);
+        assert!(run.turns.iter().filter(|t| t.to > first.to).count() >= 3, "{:?}", run.turns);
         assert!(run.eye.words(6.0, 7.0).ends_with("it still moves"), "{}", run.eye.words(6.0, 7.0));
         assert!(cfg!(debug_assertions) || run.slowest < 0.015, "{}", run.slowest);
+    }
+
+    #[test]
+    fn who_was_not_sure_looks_again_at_once() {
+        let (mut eye, mut pace) = (Eye::default(), Pace::new(true));
+        let mut turns = Vec::new();
+        for k in 0..60 {
+            let at = f64::from(k) / 30.0;
+            eye.see(at, &room(at, Some(300.0), None));
+            if let Some(turn) = pace.due(at, &eye) {
+                turns.push(turn.to);
+                if turns.len() == 1 {
+                    pace.unsure();
+                }
+            }
+        }
+        assert!(turns.len() == 2 && turns[1] - turns[0] < 0.3, "{turns:?}");
     }
 
     #[test]
@@ -543,6 +577,12 @@ mod tests {
         let last = run.turns.last().unwrap();
         assert!(last.why == Why::Settled && last.to < 7.2, "{:?}", run.turns);
         assert!(!run.turns.iter().any(|t| t.why == Why::NewScene), "a person who goes is no cut");
+        // Whenever they go, and once each time.
+        for k in 0..6 {
+            let gone = 6.0 + 0.1 * f64::from(k);
+            let run = self::run(true, 9.0, |t| room(t, (t < gone).then(|| 300.0 + 350.0 * (t - 5.0).max(0.0)), None));
+            assert_eq!(run.turns.iter().filter(|t| t.why == Why::Settled && t.to >= gone + 0.3).count(), 1, "{gone}: {:?}", run.turns);
+        }
     }
 
     #[test]

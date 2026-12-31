@@ -1678,7 +1678,7 @@ impl Agent {
     pub fn open_rules(&self) {
         self.state.brain.follow(&self.session_dir);
         if !self.state.rules.open(&self.session_dir) {
-            self.messages.iter().filter_map(Message::person_said).for_each(|said| self.state.rules.hear(&said));
+            self.messages.iter().filter_map(Message::person_said).for_each(|said| self.state.rules.take_up(&said));
         }
     }
 
@@ -1772,6 +1772,7 @@ impl Agent {
         if self.depth == 0 {
             self.state.security.note_user(theirs);
             self.state.rules.hear(theirs);
+            crate::tools::watch::heed(&self.session_id, theirs);
         }
         // They may ask for more than the request did, a helper's as well.
         crate::scope::more(&self.tool_context(), &self.model, theirs, &self.messages);
@@ -1866,6 +1867,7 @@ impl Agent {
         crate::tools::computer::let_go(&self.session_id);
         crate::pilot::order::let_go(&self.session_id);
         crate::tools::listen::stop(&self.session_id);
+        crate::tools::watch::stop(&self.session_id);
         // A command cut short still printed something: the model sees it.
         let reason = match crate::tools::shell::take_partial_output() {
             Some(partial) => format!(
@@ -4459,6 +4461,7 @@ impl Agent {
                 crate::memory::edit::in_prompt(&mut self.system_prompt, old.as_ref(), new.as_ref());
             }
             self.state.rules.hear(&said);
+            crate::tools::watch::heed(&self.session_id, &said);
         }
         let mut effective_prompt = request.to_string();
         for context in &prompt_hook.additional_context {
@@ -7459,6 +7462,7 @@ impl Drop for SubagentAbandonGuard {
         self.state.abandon_subagent(&self.id);
         self.state.org.clear_scope(&self.id);
         crate::tools::listen::leave(&self.id);
+        crate::tools::watch::leave(&self.id);
         // Likewise its session view (a no-op once it ended).
         if let Some(screen) = crate::render::screen::get(&self.id) {
             screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);

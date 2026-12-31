@@ -683,6 +683,8 @@ impl Composer {
         let right = self.around.context_note.as_ref().filter(|_| !self.busy).map(|(text, hex)| theme::paint_hex(hex, text, color));
         // The person sees it for as long as it lasts.
         let right = right.or_else(|| crate::tools::computer::watches().then(|| muted("watching the desktop"))).unwrap_or_default();
+        // First of all their camera and what else is watched along.
+        let right = crate::tools::watch::sign().map_or(right, |sign| theme::paint_hex(theme::MODE_SHELL, &sign, color));
         complete::footer_layout(&format!("  {left}"), &right, width)
     }
 }

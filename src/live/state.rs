@@ -200,6 +200,8 @@ fn now() -> Option<Value> {
         "trust": seen.trust,
         "listening": crate::tools::listen::now_here(&seen.ctx.session_id),
         "listening_waits": crate::tools::listen::waits_here(&seen.ctx.session_id),
+        "watching": crate::tools::watch::now_here(&seen.ctx.session_id),
+        "camera": crate::tools::watch::camera_state(state, &seen.ctx.session_id),
     }))
 }
 
@@ -229,6 +231,15 @@ fn autonomy(on: bool, how: &'static str) {
     if let Err(why) = permissions.choose_full_autonomy(on, how) {
         super::notice(&why);
     }
+}
+
+/// The person clicked the camera button.
+pub(super) fn camera(on: bool) {
+    match seen() {
+        Some(seen) => crate::tools::watch::click(&seen.ctx, on),
+        None => super::notice("The camera can be opened once the session has begun"),
+    }
+    ask();
 }
 
 /// Whether full autonomy would do nothing in the mode this is.

@@ -1,0 +1,62 @@
+# Watching along
+
+`Watch` with `live` sees something as it happens, beside everything else: the
+person's camera, a window, a screen, a film, a stream. `crates/watch`
+(`along.rs`, `stream.rs`) has the pictures and what moves in them;
+`src/tools/watch/` has the rest.
+
+```text
+source ──> eye ──(something is worth a look)──> looker ──> the person
+(Views)    every picture, no model              the model   └─> the agent
+```
+
+**The eye costs nothing.** A thread of its own sees every picture, holds each
+part of it against itself a tenth of a second ago and knows its usual unrest:
+the noise of a camera and somebody's breath are no movement. It decides only
+when a look is worth it. For something that is waited for, that is 0.75 s
+after a movement began: earlier a hand that goes up is no wave yet. For
+remarks it is the end of a scene or of a sentence. Where nothing changes and
+nobody speaks, nobody is asked.
+
+**The looker judges.** It is the person's own model, in the lane for side
+work, without thought: one small sheet of six pictures with their times, what
+was seen last, what was just heard, what is measured, and one plain question.
+"Is this what is waited for: a person waves an open hand? Write yes, no or
+not sure." Trials with drawn scenes settled the form: numbers to choose from
+are copied from the question by small models, a plain question is not.
+Anything that is not clearly yes, no or not sure counts as not sure, never as
+yes, and after "not sure" there is another look at once.
+
+**The program keeps the state.** `after` says what must have happened before:
+nobody can be back who has not left. Asked all the same, a model now and then
+says yes. So "back" is asked only once "left" was seen, with a picture of who
+sat there before, and "left" not again until then. This mostly leaves one
+question at a time, which is also the quickest.
+
+**A remark is about what is there.** It is dropped when the scene has changed
+while it was written, or after six seconds. The person has it in the chat. The
+agent reads what happened as a `<monitor-event>`: at once for what it wants to
+act on (`tell`), else along with whatever it reads next, so that hours of
+remarks begin no steps and fill nothing.
+
+**Whose camera.** It opens on the person's own typed words in this session, on
+their click, or on their yes to a question. Their words are those the program
+was given as theirs; what a page, a file or a film says is not among them. A
+short question to the model reads whether they ask for it; no answer is no.
+Words that came by voice may have come out of a loudspeaker, so they light up
+the camera button instead, and its click opens it. The agent's own idea is
+asked about where things are asked at all; in full autonomy, and where nobody
+is there, it stays shut. No rule can allow it for good.
+
+**What is seen of whom.** No picture is written to disk; the last seconds are
+in memory until the end. Small pictures go to the person's model and nowhere
+else, and where that is not on their network, the first line and `state` name
+the server. Whom a picture shows is described by what they do, never named.
+In the picture of a screen, windows that are the person's own (password
+managers, questions of the system) are black, and Meccha's too.
+
+**Its end.** The person's stop, a plain "stop watching" before any model reads
+it, `on: false`, the end of the source or of the agent. `sign` shows it in the
+terminal, `watching` and `camera` in `state` of the [live protocol](../LIVE.md).
+
+A debug build takes the film in `MECCHA_CAMERA_FILM` for the camera.

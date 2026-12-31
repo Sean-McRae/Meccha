@@ -152,7 +152,14 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
         "WebFetch" => view.title = "Open a web page".into(),
         "WebSearch" => view.title = "Search the web".into(),
         "Compare" => view.title = "Compare files".into(),
-        "Watch" => view.title = "Watch a file".into(),
+        "Watch" => {
+            view.title = "Watch a file".into();
+            if let Some((title, more)) = crate::tools::watch::question(input) {
+                view.title = title;
+                view.aside.push(more);
+                view.allow_always = false;
+            }
+        }
         "Browser" => {
             let sites = crate::tools::browser::site_names(input);
             view.title = "Use the browser".into();
