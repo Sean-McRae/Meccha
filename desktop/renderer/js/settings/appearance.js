@@ -41,6 +41,7 @@ export default {
     { id: 'theme', label: 'Theme', words: 'dark light system mode colour color night' },
     { id: 'textSize', label: 'Text size', words: 'font bigger smaller large zoom' },
     { id: 'terminalFontSize', label: 'Terminal text size', words: 'font bigger smaller' },
+    { id: 'terminalScreenReader', label: 'Terminal for screen readers', words: 'accessibility blind narrator nvda voiceover' },
     { id: 'motion', label: 'Motion', words: 'animation reduce movement' },
   ],
   build() {
@@ -84,7 +85,8 @@ export default {
         row({ id: 'textSize', label: 'Text size', detail: 'Messages and replies in a chat.', control: segmented({ label: 'Text size', value: state.prefs.textSize, options: [{ value: 'small', label: 'Small' }, { value: 'default', label: 'Default' }, { value: 'large', label: 'Large' }], onchange: (value) => setPref('textSize', value) }) }),
         h('div.text-sample', { 'aria-hidden': 'true' }, h('p', 'Plain dates like ', h('code', '2026-03-01'), ' are now read as local time, so a booking stays on its day.')),
         row({ id: 'terminalFontSize', label: 'Terminal text size', detail: 'Terminals that are open change too.', control: h('div.stepper', { role: 'group', 'aria-label': 'Terminal text size' }, smaller, size, bigger) }),
-        sample
+        sample,
+        row({ id: 'terminalScreenReader', label: 'Terminal for screen readers', detail: 'Automatic: on when a screen reader is running.', control: segmented({ label: 'Terminal for screen readers', value: state.prefs.terminalScreenReader || 'auto', options: [{ value: 'auto', label: 'Automatic' }, { value: 'on', label: 'On' }, { value: 'off', label: 'Off' }], onchange: (value) => setPref('terminalScreenReader', value) }) })
       ),
       section('Movement',
         row({ id: 'motion', label: 'Motion', detail: 'Reduced: things appear in place instead of sliding or fading in.', control: segmented({ label: 'Motion', value: state.prefs.motion, options: [{ value: 'system', label: 'System' }, { value: 'reduced', label: 'Reduced' }, { value: 'full', label: 'Full' }], onchange: (value) => setPref('motion', value) }) })

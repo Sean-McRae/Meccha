@@ -27,6 +27,7 @@ export const DEFAULT_PREFS = {
   notifications: true, // tell me when a reply is ready and the window is not in front
   showThinking: true,
   terminalFontSize: 13,
+  terminalScreenReader: 'auto', // auto | on | off
   sidebarWidth: 272,
   sidebarCollapsed: false,
   panelWidth: 380,

@@ -23,9 +23,9 @@
   box-shadow: var(--shadow-2);
 }
 
-/* The accent border of every field that has the keyboard. */
+/* It has the keyboard nearly always, so the edge is clear but not coloured. */
 .composer-box:has(> #input:focus) {
-  border-color: var(--accent);
+  border-color: var(--line-control);
 }
 
 #input {

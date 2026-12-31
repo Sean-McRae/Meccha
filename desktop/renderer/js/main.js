@@ -84,6 +84,10 @@ async function init() {
   on('workspace', (path) => refreshSessions(path));
   on('finished', ({ chatId }) => refreshSessionsSoon((state.chats[chatId] || {}).workspace));
   on('busy', () => window.meccha.setBusy({ running: runningChats().length }).catch(() => {}));
+  window.meccha.onAccessibility?.((enabled) => {
+    appInfo.accessibility = enabled;
+    emit('prefs', { key: 'terminalScreenReader', value: state.prefs.terminalScreenReader });
+  });
   window.meccha.onMenu(({ id }) => runAction(id));
   window.meccha.onWindowState(({ fullscreen, maximized, focused }) => {
     const root = document.documentElement;
