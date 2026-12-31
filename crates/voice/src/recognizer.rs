@@ -164,6 +164,13 @@ impl Listener for Recognizer {
     fn times(&self) -> Vec<(f64, f64)> {
         self.times.clone()
     }
+
+    fn expect(&mut self, words: &[Word]) {
+        let text: String = words.iter().map(|w| w.text.as_str()).collect();
+        self.draft = self.model.vocabulary.pieces_of(&text).into_iter().map(|token| Piece { token, probability: 1.0 }).collect();
+        // The places of these were counted from where the clip began.
+        self.skipped.clear();
+    }
 }
 
 /// Scripts written without spaces: every piece stands alone.

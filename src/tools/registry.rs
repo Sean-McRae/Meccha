@@ -781,7 +781,13 @@ struct Notice {
 enum Says {
     Text(String),
     Lines(Lines),
+    /// What a source has to say is worded when it is read: words that were
+    /// still changing are never old then.
+    Live { id: String, body: Body },
 }
+
+/// Gives what was not told yet; nothing: an empty text.
+pub type Body = std::sync::Arc<dyn Fn() -> String + Send + Sync>;
 
 /// What a source that is watched has said. What it says before the agent has
 /// read the last of it joins that: one event with everything up to now, not
@@ -811,6 +817,10 @@ impl Notice {
             Says::Text(text) => match text.strip_prefix("<background-task ") {
                 Some(rest) => format!("<background-task{age} {rest}"),
                 None => text,
+            },
+            Says::Live { id, body } => match body() {
+                text if text.is_empty() => text,
+                text => format!("<monitor-event id=\"{}\"{age}>\n{text}\n</monitor-event>", id.replace('"', "'")),
             },
             Says::Lines(said) => {
                 let ended = said.ended.map(|e| format!(" ended=\"{}\"", e.replace('"', "'"))).unwrap_or_default();
@@ -862,6 +872,28 @@ pub fn post_lines(session: &str, said: Lines, now: bool) {
     bump();
 }
 
+/// Tell `session` that the source `id` has something to say; `now`: see
+/// [`cuts_in`].
+pub fn post_live(session: &str, id: &str, now: bool, body: &Body) {
+    {
+        let mut waiting = NOTICES.lock().unwrap();
+        let at = std::time::Instant::now();
+        match waiting.iter_mut().find(|n| n.session == session && matches!(&n.says, Says::Live { id: known, .. } if known == id)) {
+            Some(before) => {
+                before.at = at;
+                before.now |= now;
+            }
+            None => waiting.push(Notice { session: session.to_string(), says: Says::Live { id: id.to_string(), body: body.clone() }, at, now }),
+        }
+    }
+    bump();
+}
+
+/// The agent has read elsewhere what `id` had to say.
+pub fn drop_live(session: &str, id: &str) {
+    NOTICES.lock().unwrap().retain(|n| n.session != session || !matches!(&n.says, Says::Live { id: known, .. } if known == id));
+}
+
 pub fn has_notices(session: &str) -> bool {
     NOTICES.lock().unwrap().iter().any(|n| n.session == session)
 }
@@ -873,7 +905,7 @@ pub fn take_notices(session: &str) -> Vec<String> {
         *guard = kept;
         taken
     };
-    taken.into_iter().map(Notice::text).collect()
+    taken.into_iter().map(Notice::text).filter(|text| !text.is_empty()).collect()
 }
 
 /// Drop `session`'s undelivered notices that open with `start`.
@@ -903,9 +935,10 @@ pub async fn stir(most: std::time::Duration) {
 }
 
 /// True while something the agent asked to hear back from is pending (a
-/// monitor with `until`): its turn does not end yet.
+/// monitor with `until`, a sound it wants to be told of): its turn does not
+/// end yet.
 pub fn blocking(session: &str) -> bool {
-    super::monitor::pending_until(session)
+    super::monitor::pending_until(session) || super::listen::awaits(session)
 }
 
 /// Wait until `session` has a notice or nothing blocks its turn any more.
@@ -1295,6 +1328,28 @@ mod tests {
         assert_eq!(take_notices("reg-a"), vec!["one".to_string()]);
         assert!(!has_notices("reg-a"));
         assert_eq!(take_notices("reg-b"), vec!["two".to_string()]);
+    }
+
+    #[test]
+    fn what_is_worded_when_it_is_read_is_never_old() {
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let said = count.clone();
+        let body: Body = std::sync::Arc::new(move || match said.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => String::new(),
+            n => format!("{n} words"),
+        });
+        post_live("reg-live", "a song", false, &body);
+        assert!(!urgent("reg-live"));
+        count.store(7, std::sync::atomic::Ordering::SeqCst);
+        post_live("reg-live", "a song", true, &body);
+        assert!(urgent("reg-live"));
+        assert_eq!(take_notices("reg-live"), ["<monitor-event id=\"a song\">\n7 words\n</monitor-event>"]);
+        post_live("reg-live", "a song", false, &body);
+        count.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(take_notices("reg-live").is_empty(), "nothing to say is no message");
+        post_live("reg-live", "a song", true, &body);
+        drop_live("reg-live", "a song");
+        assert!(!has_notices("reg-live"));
     }
 
     #[tokio::test]

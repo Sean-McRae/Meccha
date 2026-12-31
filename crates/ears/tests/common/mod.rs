@@ -1,9 +1,10 @@
 //! What the tests with real sound share: a player, tones, and ears for them.
 #![allow(dead_code)]
 
-use meccha_ears::{Played, RATE};
+use meccha_ears::{Listening, Played, Step, What, RATE};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub fn wanted() -> bool {
@@ -101,4 +102,34 @@ pub fn hear(source: &mut dyn Played, seconds: f64) -> Vec<f32> {
         all.extend(source.read().unwrap());
     }
     all
+}
+
+/// What happened, and how long after the sound of it that was known, in ms:
+/// up to where the sound was taken in, and the work since then.
+pub type Known = Arc<Mutex<Vec<(What, f64)>>>;
+
+pub fn follow(ears: &Listening) -> Known {
+    let known = Known::default();
+    let to = known.clone();
+    ears.follow(Some(Arc::new(move |step: &Step| {
+        let late = |at: f64| (step.at - at + step.taken.elapsed().as_secs_f64()) * 1000.0;
+        to.lock().unwrap().extend(step.moments.iter().map(|m| (m.what.clone(), late(m.at))));
+    })));
+    known
+}
+
+/// Says how fast each kind was known, and gives the typical time of a start.
+pub fn how_fast(known: &Known) -> f64 {
+    let known = known.lock().unwrap();
+    let one = |name: &str, is: &dyn Fn(&What) -> bool| {
+        let mut all: Vec<f64> = known.iter().filter(|k| is(&k.0)).map(|k| k.1).collect();
+        all.sort_by(f64::total_cmp);
+        let (typical, worst) = (all.get(all.len() / 2).copied().unwrap_or(f64::NAN), all.last().copied().unwrap_or(f64::NAN));
+        println!("{name}: {} times, known after {typical:.0} ms, at worst {worst:.0} ms", all.len());
+        typical
+    };
+    one("a tone", &|w| matches!(w, What::Tone { .. }));
+    one("the same again", &|w| matches!(w, What::Again { .. }));
+    one("a stop", &|w| matches!(w, What::Stops { .. }));
+    one("a start", &|w| matches!(w, What::Starts { .. }))
 }

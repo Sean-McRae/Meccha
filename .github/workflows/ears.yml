@@ -10,6 +10,8 @@ on:
       - "crates/voice/**"
       - "crates/watch/**"
       - "src/tools/listen.rs"
+      - "src/tools/registry.rs"
+      - "scripts/faults.mjs"
       - ".github/workflows/ears.yml"
 
 permissions:
@@ -92,6 +94,33 @@ jobs:
           EOS
           dbus-run-session -- bash "$RUNNER_TEMP/sound.sh"
 
+  # Each test has to fail when what it guards is broken on purpose.
+  faults:
+    name: Faults, ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [crates, program]
+    env:
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+      MECCHA_EARS_TEST: ""
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: faults-${{ matrix.group }}
+          cache-on-failure: true
+      - run: node scripts/faults.mjs ${{ matrix.group }}
+
   windows:
     name: Windows
     runs-on: windows-latest
@@ -170,3 +199,6 @@ jobs:
       - run: cargo test --locked -p meccha-ears --no-run
       - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
       - run: cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1
+      - name: Faults on purpose
+        if: ${{ !cancelled() }}
+        run: node scripts/faults.mjs macos

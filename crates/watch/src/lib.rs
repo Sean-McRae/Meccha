@@ -10,6 +10,7 @@
 
 mod against;
 mod live;
+pub mod moments;
 mod sheet;
 mod sight;
 mod sound;
@@ -46,6 +47,7 @@ pub struct Options {
 }
 
 pub use live::{Hearing, Sounds};
+pub use sound::note;
 pub use trace::{changed, Trace};
 
 #[derive(Clone, Debug, Default)]

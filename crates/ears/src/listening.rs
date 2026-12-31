@@ -7,11 +7,12 @@
 
 use crate::keep::{Backlog, Wav};
 use crate::{Doubt, Played, Result, Target, CHANNELS, RATE};
-use meccha_voice::live::{Dictation, Listener, Timed, Upto, SPEECH};
+use meccha_voice::live::{Along, Dictation, Listener, Timed, Upto, SPEECH};
 use meccha_voice::model::Error;
 use meccha_voice::sound::Resampler;
 use meccha_voice::vad::FRAME;
 use meccha_voice::{Readiness, Scribe, Word};
+use meccha_watch::moments::{Moment, Moments, What};
 use meccha_watch::{Hearing, Sounds};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +41,34 @@ pub struct Options {
 pub type Scribes = Box<dyn FnOnce() -> std::result::Result<Scribe, Readiness> + Send>;
 /// Opens what is played; called on the thread that reads it.
 pub type Opens = Box<dyn FnOnce() -> Result<Box<dyn Played>> + Send>;
+
+/// Told of each step, on the thread that made it: be quick.
+pub type Follows = Arc<dyn Fn(&Step) + Send + Sync>;
+
+/// What is new, the moment it is known.
+pub struct Step<'a> {
+    /// Seconds heard so far, and when the newest of it was taken in.
+    pub at: f64,
+    pub taken: Instant,
+    pub moments: &'a [Moment],
+    /// How long nothing has been heard; `None`: nothing was heard at all yet.
+    pub quiet: Option<f64>,
+    pub open: Option<bool>,
+    /// The silence of now may be none, and why.
+    pub doubt: Option<&'static str>,
+    /// More words, or other ones.
+    pub words: bool,
+    pub ended: Option<&'a str>,
+}
+
+/// Words as they stand: those that are final, each given once, and those
+/// that may still change, with when they began.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Said {
+    pub lines: Vec<Line>,
+    pub unfinished: String,
+    pub since: f64,
+}
 
 /// Something said, and when: seconds since the listening began.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +109,8 @@ pub struct Heard {
     pub lines: Vec<Line>,
     /// What is being said just now; it comes again, whole, the next time.
     pub unfinished: String,
+    /// What happened in the sound.
+    pub moments: Vec<Moment>,
     pub briefs: Vec<Brief>,
     /// The closer measures, when all of it was one piece.
     pub sounds: Option<Sounds>,
@@ -128,6 +159,7 @@ struct State {
     /// The latest reason, also when it is over.
     why: Option<&'static str>,
     unsure: Vec<(f64, f64)>,
+    moments: Vec<Moment>,
     kept: Option<Wav>,
     not_kept: Option<String>,
     ended: Option<String>,
@@ -141,6 +173,8 @@ struct State {
     asked: Option<u64>,
     lines: Vec<Line>,
     unfinished: String,
+    /// When the unfinished words began.
+    since: f64,
 }
 
 struct Shared {
@@ -149,13 +183,23 @@ struct Shared {
     stop: AtomicBool,
     /// Nobody will ask any more.
     dropped: AtomicBool,
-    /// Somebody waits for words: write them down while they are said.
-    eager: Arc<AtomicBool>,
+    /// Somebody waits for words, or reads along: write them down while they
+    /// are said.
+    eager: AtomicBool,
+    along: AtomicBool,
+    follows: Mutex<Option<Follows>>,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn tell(&self, step: &Step) {
+        let follows = self.follows.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(follows) = follows {
+            follows(step);
+        }
     }
 }
 
@@ -202,6 +246,7 @@ impl Listening {
             doubt: None,
             why: None,
             unsure: Vec::new(),
+            moments: Vec::new(),
             kept,
             not_kept: None,
             ended: None,
@@ -212,8 +257,17 @@ impl Listening {
             asked: None,
             lines: Vec::new(),
             unfinished: String::new(),
+            since: 0.0,
         };
-        let shared = Arc::new(Shared { state: Mutex::new(state), changed: Condvar::new(), stop: AtomicBool::new(false), dropped: AtomicBool::new(false), eager: Arc::default() });
+        let shared = Arc::new(Shared {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            stop: AtomicBool::new(false),
+            dropped: AtomicBool::new(false),
+            eager: AtomicBool::new(false),
+            along: AtomicBool::new(false),
+            follows: Mutex::new(None),
+        });
         let (ready, is_ready) = std::sync::mpsc::sync_channel(1);
         let ears = shared.clone();
         spawn("ears", move || {
@@ -229,11 +283,14 @@ impl Listening {
             let end = std::panic::catch_unwind(run).unwrap_or_else(|_| Err("something went wrong inside while listening".into()));
             // Closed before anybody is told that it is over.
             drop(source);
+            let why = end.err().unwrap_or_default();
             let mut state = ears.lock();
-            state.ended = Some(end.err().unwrap_or_default());
+            state.ended = Some(why.clone());
             state.kept = None;
+            let at = seconds(state.frames);
             drop(state);
             ears.changed.notify_all();
+            ears.tell(&Step { at, taken: Instant::now(), moments: &[], quiet: None, open: None, doubt: None, words: false, ended: Some(&why) });
         })?;
         if let Err(e) = is_ready.recv().unwrap_or_else(|_| Err("Listening could not begin.".into())) {
             shared.lock().kept = None;
@@ -319,13 +376,59 @@ impl Listening {
         self.shared.changed.notify_all();
     }
 
+    /// The same for as long as somebody reads along.
+    pub fn read_along(&self, on: bool) {
+        self.shared.along.store(on, Ordering::Relaxed);
+        self.shared.changed.notify_all();
+    }
+
+    /// Be told of everything new at once, in place of who was told before.
+    pub fn follow(&self, follows: Option<Follows>) {
+        *self.shared.follows.lock().unwrap_or_else(|p| p.into_inner()) = follows;
+    }
+
+    /// Returns when something is new, at the latest after `most`.
+    pub fn stir(&self, most: Duration) {
+        let state = self.shared.lock();
+        drop(self.shared.changed.wait_timeout(state, most));
+    }
+
+    /// The words since they were last given, here or by [`Self::heard`].
+    pub fn words(&self) -> Said {
+        let mut state = self.shared.lock();
+        Said { lines: std::mem::take(&mut state.lines), unfinished: state.unfinished.clone(), since: state.since }
+    }
+
+    /// Whether something of this kind happened since the last [`Self::heard`].
+    pub fn happened(&self, is: impl Fn(&What) -> bool) -> bool {
+        self.shared.lock().moments.iter().any(|m| is(&m.what))
+    }
+
+    /// Whether anything at all was said since the last [`Self::heard`].
+    pub fn spoken(&self) -> bool {
+        let state = self.shared.lock();
+        !state.lines.is_empty() || !state.unfinished.is_empty()
+    }
+
     /// Whether these words were said since the last [`Self::heard`]; capitals,
     /// punctuation and spaces do not count.
     pub fn said(&self, words: &str) -> bool {
+        self.times_said(words) > 0
+    }
+
+    /// How often.
+    pub fn times_said(&self, words: &str) -> usize {
         let wanted = letters(words);
         let state = self.shared.lock();
         let all: String = state.lines.iter().map(|l| l.text.as_str()).chain([state.unfinished.as_str()]).map(letters).collect::<Vec<_>>().join(" ");
-        !wanted.is_empty() && format!(" {all} ").contains(&format!(" {wanted} "))
+        if wanted.is_empty() { 0 } else { format!(" {all} ").matches(&format!(" {wanted} ")).count() }
+    }
+
+    /// All words since the last [`Self::heard`], those that may still change
+    /// too.
+    pub fn so_far(&self) -> String {
+        let state = self.shared.lock();
+        state.lines.iter().map(|l| l.text.as_str()).chain([state.unfinished.as_str()]).collect::<Vec<_>>().join(" ")
     }
 
     /// The last thing that was said, to show how far it is.
@@ -369,6 +472,9 @@ impl Listening {
         state.told = to;
         let unsure: Vec<(f64, f64)> = std::mem::take(&mut state.unsure).into_iter().map(|u| (u.0.max(from), u.1)).filter(|u| u.1 > u.0).collect();
         let doubt = if unsure.is_empty() { None } else { state.why };
+        // Where the sound only stopped coming nothing stopped or began.
+        let edge = |m: &Moment| matches!(m.what, What::Starts { .. } | What::Stops { .. } | What::Again { .. }) && unsure.iter().any(|u| m.at > u.0 - 0.1 && m.at < u.1 + 0.1);
+        let moments = std::mem::take(&mut state.moments).into_iter().filter(|m| !edge(m)).collect();
         let whole = state.briefs.is_empty();
         let sounds = state.close_piece();
         Heard {
@@ -376,6 +482,7 @@ impl Listening {
             to,
             lines: std::mem::take(&mut state.lines),
             unfinished: state.unfinished.clone(),
+            moments,
             briefs: std::mem::take(&mut state.briefs),
             sounds: sounds.filter(|_| whole),
             written: match &state.words {
@@ -430,8 +537,10 @@ impl Shared {
     /// Until the end: take in what is played.
     fn hear(&self, source: &mut dyn Played) -> Result<()> {
         let mut to_spoken = Resampler::between(RATE, SPOKEN as u32);
+        let mut moments = Moments::default();
         while !self.stop.load(Ordering::Relaxed) {
             let sound = source.read()?;
+            let taken = Instant::now();
             let open = source.open();
             if sound.is_empty() {
                 self.lock().open = open;
@@ -439,6 +548,7 @@ impl Shared {
             }
             let middle: Vec<f32> = sound.chunks_exact(CHANNELS).map(|f| f.iter().sum::<f32>() / CHANNELS as f32).collect();
             let level = meccha_voice::sound::decibels(&sound);
+            let happened = moments.hear(&sound);
             let mut guard = self.lock();
             let state = &mut *guard;
             state.open = open;
@@ -448,6 +558,9 @@ impl Shared {
             if level > SILENT {
                 state.loud = Some(seconds(state.frames));
             }
+            state.moments.extend(happened.iter().cloned());
+            let at = seconds(state.frames);
+            let step = Step { at, taken, moments: &happened, quiet: state.loud.map(|l| at - l), open, doubt: state.doubt, words: false, ended: None };
             state.hearing.get_or_insert_with(|| Hearing::new(RATE, CHANNELS, PIECE)).hear(&sound);
             if let Some(Err(e)) = state.kept.as_mut().map(|w| w.add(&sound)) {
                 state.not_kept = Some(format!("The sound is no longer kept: {e}"));
@@ -463,6 +576,7 @@ impl Shared {
             }
             drop(guard);
             self.changed.notify_all();
+            self.tell(&step);
         }
         Ok(())
     }
@@ -486,8 +600,7 @@ impl Shared {
             }
         };
         self.lock().words = Words::On;
-        let behind = Arc::new(AtomicBool::new(false));
-        let mut dictation = Dictation::new(Pen { listener, eager: self.eager.clone(), behind: behind.clone() });
+        let mut dictation = Dictation::new(Pen { listener, live: false });
         loop {
             let (part, asked, over) = {
                 let mut state = self.lock();
@@ -495,7 +608,10 @@ impl Shared {
                     state = self.changed.wait_timeout(state, Duration::from_millis(500)).unwrap_or_else(|p| p.into_inner()).0;
                 }
                 let part = state.waits.take(PART, FRAME);
-                behind.store(state.waits.len() > PART, Ordering::Relaxed);
+                // Ahead of the end of a sentence only when somebody waits for
+                // words and this machine keeps up with the sound.
+                dictation.listener.live = (self.eager.load(Ordering::Relaxed) || self.along.load(Ordering::Relaxed)) && state.waits.len() <= PART;
+                dictation.along = dictation.listener.live.then(Along::default);
                 let next = state.done + part.len() as u64;
                 let over = state.ended.is_some() && part.is_empty();
                 (part, state.asked.is_some_and(|a| next + FRAME as u64 > a), over)
@@ -511,8 +627,12 @@ impl Shared {
             let unfinished = if asked && !over { dictation.open()? } else { dictation.unfinished() };
             let mut state = self.lock();
             state.done += part.len() as u64;
+            let new = !words.is_empty() || state.unfinished != unfinished;
             state.lines.extend(lines(&words));
             state.unfinished = unfinished;
+            state.since = dictation.since();
+            let at = seconds(state.frames);
+            let step = Step { at, taken: Instant::now(), moments: &[], quiet: state.loud.map(|l| at - l), open: state.open, doubt: state.doubt, words: true, ended: None };
             if asked || over {
                 state.asked = None;
             }
@@ -521,6 +641,9 @@ impl Shared {
             }
             drop(state);
             self.changed.notify_all();
+            if new {
+                self.tell(&step);
+            }
             if over {
                 return Ok(());
             }
@@ -528,12 +651,10 @@ impl Shared {
     }
 }
 
-/// The recogniser, working ahead only when somebody waits for words and it
-/// keeps up with the sound.
+/// The recogniser, working ahead or not.
 struct Pen {
     listener: Box<dyn Listener>,
-    eager: Arc<AtomicBool>,
-    behind: Arc<AtomicBool>,
+    live: bool,
 }
 
 impl Listener for Pen {
@@ -546,7 +667,11 @@ impl Listener for Pen {
     }
 
     fn live(&self) -> bool {
-        self.eager.load(Ordering::Relaxed) && !self.behind.load(Ordering::Relaxed)
+        self.live
+    }
+
+    fn expect(&mut self, words: &[Word]) {
+        self.listener.expect(words)
     }
 }
 
@@ -555,7 +680,7 @@ fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> Result<()> {
 }
 
 /// Only what is spoken: letters and digits in words with one space between.
-fn letters(text: &str) -> String {
+pub fn letters(text: &str) -> String {
     let spoken: String = text.to_lowercase().chars().filter(|c| *c != '\'' && *c != '’').map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     spoken.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -713,8 +838,43 @@ mod tests {
         let [(from, to)] = heard.unsure[..] else { panic!("{:?}", heard.unsure) };
         assert!((from - 2.0).abs() < 0.1 && (to - 6.0).abs() < 0.1, "{from} to {to}");
         assert_eq!(heard.doubt, Some("The tape hung."));
+        // Nor did anything stop or start where it hung.
+        let edges: Vec<f64> = heard.moments.iter().filter(|m| matches!(m.what, What::Starts { .. } | What::Stops { .. })).map(|m| m.at).collect();
+        assert!(matches!(edges[..], [at] if (at - 1.0).abs() < 0.1), "{edges:?}");
         let again = l.heard(Duration::ZERO, &AtomicBool::new(false));
         assert!(again.unsure.is_empty() && again.doubt.is_none());
+    }
+
+    /// Whoever follows is told of each thing once, on the way, and words are
+    /// given once, whoever asks first.
+    #[test]
+    fn who_follows_is_told_at_once() {
+        let l = play(vec![0.0, 0.11, 0.0, 0.0, 0.22, 0.0, 0.0, 0.0, 0.33, 0.0, 0.0, 0.0], true, true, scribe());
+        let told: Arc<Mutex<(Vec<Moment>, usize)>> = Arc::default();
+        let to = told.clone();
+        l.read_along(true);
+        l.follow(Some(Arc::new(move |step: &Step| {
+            let mut told = to.lock().unwrap();
+            told.0.extend(step.moments.iter().cloned());
+            told.1 += step.words as usize;
+        })));
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut lines = Vec::new();
+        // After six seconds a pause of one ends a stretch.
+        while lines.len() < 3 {
+            assert!(Instant::now() < until, "{lines:?}");
+            l.stir(Duration::from_millis(5));
+            lines.extend(l.words().lines);
+        }
+        assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["word11.", "word22.", "word33."]);
+        let heard = l.heard(Duration::from_secs(20), &AtomicBool::new(false));
+        assert!(heard.lines.is_empty(), "the words were given already");
+        let starts = |all: &[Moment]| all.iter().filter(|m| matches!(m.what, What::Starts { .. })).map(|m| m.at.round() as i32).collect::<Vec<_>>();
+        assert_eq!(starts(&heard.moments), [1, 4, 8]);
+        let told = told.lock().unwrap();
+        // The tape may have begun to play before anybody followed it.
+        assert!(starts(&heard.moments).ends_with(&starts(&told.0)) && told.1 > 0, "{told:?}");
+        assert!(!l.happened(|_| true) && !l.spoken());
     }
 
     #[test]
@@ -726,7 +886,7 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!l.said("word3") && !l.said(""));
+        assert!(!l.said("word3") && !l.said("") && l.times_said("word33") == 1);
     }
 
     #[test]
