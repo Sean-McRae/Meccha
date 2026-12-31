@@ -23,12 +23,14 @@
 }
 
 :root[data-sidebar-ready] #sidebar {
-  transition: transform var(--t-slow) var(--ease), visibility var(--t-slow) var(--ease);
+  /* Hidden only after it has left, but there at once when it comes. */
+  transition: transform var(--t-slow) var(--ease), visibility 0s var(--hide-after, 0s);
 }
 
 :root[data-sidebar='collapsed'] #sidebar {
   position: absolute;
   inset: 0 auto 0 0;
+  --hide-after: var(--t-slow);
   transform: translateX(-100%);
   visibility: hidden;
 }
@@ -111,11 +113,13 @@
     inset: 0 auto 0 0;
     z-index: calc(var(--z-panel) + 2);
     width: min(var(--sidebar), calc(100vw - 80px));
+    --hide-after: var(--t-slow);
     transform: translateX(-100%);
     visibility: hidden;
   }
 
   :root[data-sidebar-over] #sidebar {
+    --hide-after: 0s;
     transform: none;
     visibility: visible;
     box-shadow: var(--shadow-3);

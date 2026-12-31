@@ -74,7 +74,7 @@ const stopped = (id) =>
       resolve();
     };
     const off = on('finished', ({ chatId }) => chatId === id && done());
-    const timer = setTimeout(done, 4000);
+    const timer = setTimeout(done, 3000);
     return stop(id);
   });
 

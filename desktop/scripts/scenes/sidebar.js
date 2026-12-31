@@ -9,6 +9,12 @@ const row = (title) => `[...document.querySelectorAll('.chat-row')].find((r) => 
 const tag = (js, title, name) => js(`${row(title)}.id = ${JSON.stringify(name)}`);
 const act = (js, id, arg) => js(`void window.__meccha.runAction(${JSON.stringify(id)}${arg ? `, ${JSON.stringify(arg)}` : ''})`);
 
+/** Focus rings need a page that thinks it has the keyboard. */
+const focused = async (win) => {
+  win.webContents.debugger.attach('1.3');
+  await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+};
+
 const TOPICS = ['Bookings land on the wrong day', 'Why is the nightly import so slow?', 'Add a filter for cancelled trips', 'Translate the emails into Portuguese', 'Find the leak in the image worker', 'Upgrade to the new payment API', 'Write tests for the refund rules', 'Tidy the logging', 'Explain how seats are held', 'Make the map load faster', 'A report of last month by country', 'Rename customer to traveller everywhere', 'Rate limits for the public API', 'Why did the deploy fail on Friday?', 'Undo for deleted bookings'];
 const LOREM = ['The importer reads each file twice, once to count the rows and once to write them.', 'Cancelled trips keep their seats until the nightly job runs, so the count is off by a few until then.', 'I moved the check into one place and the three routes now share it.', 'The slow part is the lookup of the currency for every row. With a small cache it takes 40 seconds instead of nine minutes.'];
 
@@ -104,10 +110,12 @@ module.exports = [
     await shot();
   } },
   { name: 'side-collapsed', state: withChat(fixedDates), sessions, async run({ js, shot, wait }) {
+    const half = `document.getAnimations().forEach((a) => { a.pause(); a.currentTime = 70; })`;
     await act(js, 'sidebar.toggle');
-    await wait(110);
+    await js(half);
     await shot('1-moving');
-    await wait(400);
+    await js(`document.getAnimations().forEach((a) => a.finish())`);
+    await wait(100);
     await shot('2-gone');
   } },
   { name: 'side-overlay', size: '720x520', state: withChat(fixedDates), sessions, async run({ js, shot, wait }) {
@@ -135,8 +143,9 @@ module.exports = [
     await shot('2-dialog');
   } },
   { name: 'side-no-model', state: base(), sessions, answers: { providerGet: { ok: true, configured: false } }, async run({ shot, wait }) { await wait(900); await shot(); } },
-  { name: 'side-keys', state: withChat(fixedDates), sessions, async run({ js, shot, wait, key }) {
+  { name: 'side-keys', state: withChat(fixedDates), sessions, async run({ js, shot, wait, key, win }) {
     await wait(900);
+    await focused(win);
     await js(`document.querySelector('.side-list [tabindex="0"]').focus()`);
     await key('Down');
     await key('Down');
@@ -188,6 +197,125 @@ module.exports = [
     await type('se');
     await wait(350);
     await shot();
+  } },
+  // Not for the pictures: does it do what it should? A failure is a problem.
+  { name: 'side-acts', state: withChat(fixedDates), sessions, speed: 0.2, async run({ js, wait, waitFor, key, type, click, win }) {
+    await wait(900);
+    await focused(win);
+    const is = async (what, code) => {
+      const got = await js(`(() => { const m = window.__meccha; const s = m.state; return ${code}; })()`);
+      if (got !== true) await js(`console.error(${JSON.stringify(`expected: ${what}; got `)} + ${JSON.stringify(JSON.stringify(got))})`);
+    };
+    const focusRow = (title) => js(`(${row(title)}).focus()`);
+    const press = (label, root = '') => js(`[...document.querySelectorAll('${root} button')].findLast((b) => b.textContent.startsWith(${JSON.stringify(label)})).click()`);
+    const shows = (title) => `!!(${row(title)})`;
+
+    await focusRow('Why is the nightly');
+    await key('Delete');
+    await is('the chat is gone', '!s.chats.c2');
+    await is('its session does not come back as a row', `!(${shows('Why is the nightly')})`);
+    await is('focus went to the next row', `document.activeElement.textContent.includes('bench the parser')`);
+    await press('Undo', '#toasts');
+    await wait(60);
+    await is('undo brings it back', `!!s.chats.c2 && ${shows('Why is the nightly')} && !s.hiddenSessions.length`);
+
+    await act(js, 'chat.delete');
+    await wait(60);
+    await is('deleting the open chat shows home', '!m.currentChat() && !s.chats.x1');
+    await press('Undo', '#toasts');
+    await is('undo opens it again', `m.currentChat().id === 'x1'`);
+
+    js(`window.__meccha.engine.send('Go on', { chatId: 'c4' })`);
+    await wait(200);
+    await act(js, 'chat.delete', 'c4');
+    await wait(200);
+    await is('a running chat is asked about', `document.querySelector('dialog h2').textContent.startsWith('Stop the reply')`);
+    await press('Stop and delete', 'dialog');
+    await waitFor('window.__meccha.idle()');
+    await wait(60);
+    await is('then stopped and deleted', `!s.chats.c4 && m.idle()`);
+
+    await focusRow('bench the parser');
+    await key('Delete');
+    await is('a session can leave the list', `s.hiddenSessions.includes('cli-1') && !(${shows('bench the parser')})`);
+
+    await focusRow('Why is the nightly');
+    await key('F2');
+    await type('Nightly import');
+    await key('Escape');
+    await is('Esc keeps the name', `s.chats.c2.title === 'Why is the nightly import so slow?'`);
+    await key('F2');
+    await type('  Nightly   import ');
+    await key('Return');
+    await is('Enter saves it', `s.chats.c2.title === 'Nightly import' && document.activeElement.textContent.includes('Nightly import')`);
+    await key('Return');
+    await is('Enter opens it and goes to the message box', `m.currentChat().id === 'c2' && !s.chats.c2.unread && !!document.activeElement.closest('#composer')`);
+    await act(js, 'chat.next');
+    await is('next chat is the one below', `m.currentChat().id !== 'c2'`);
+    await act(js, 'chat.previous');
+    await is('and back', `m.currentChat().id === 'c2'`);
+    await act(js, 'chat.pin');
+    await wait(60);
+    await is('a pinned chat stands under Pinned', `!!document.querySelector('.side-section [aria-label="Pinned"] [data-key="c2"]') && document.querySelectorAll('[data-key="c2"]').length === 1`);
+
+    await js(`document.querySelectorAll('.folder-row')[1].focus()`);
+    await key('Delete');
+    await wait(60);
+    await is('a folder can be removed', `s.workspaces.length === 2 && !!s.chats.h1 && !(${shows('New opening hours')})`);
+    await press('Undo', '#toasts');
+    await wait(60);
+    await is('and comes back in its place', `s.workspaces[1].name === 'harbor-site' && ${shows('New opening hours')}`);
+    await act(js, 'folder.open');
+    await wait(150);
+    await is('a folder can be opened', `s.activeWorkspace === 'C:\\\\code\\\\harbor' && document.querySelectorAll('.folder-row').length === 4`);
+
+    const drag = async (from, to) => {
+      const send = (kind, x) => win.webContents.sendInputEvent({ type: kind, x, y: 500, button: 'left', clickCount: 1, modifiers: kind === 'mouseMove' ? ['leftButtonDown'] : [] });
+      win.webContents.sendInputEvent({ type: 'mouseMove', x: from, y: 500 });
+      send('mouseDown', from);
+      send('mouseMove', Math.round((from + to) / 2));
+      await wait(60);
+      send('mouseMove', to);
+      await wait(60);
+      send('mouseUp', to);
+      await wait(400);
+    };
+    await drag(271, 351);
+    await is('the edge sets the width', `s.prefs.sidebarWidth === 352 && document.getElementById('sidebar').offsetWidth === 352`);
+    await drag(351, 700);
+    await is('not wider than 420', `s.prefs.sidebarWidth === 420`);
+    await click('.side-edge', { count: 1 });
+    await click('.side-edge', { count: 2 });
+    await is('a double click resets it', `s.prefs.sidebarWidth === 272`);
+    await drag(271, 60);
+    await is('pushed shut', `s.prefs.sidebarCollapsed && s.prefs.sidebarWidth === 272 && getComputedStyle(document.getElementById('sidebar')).visibility === 'hidden'`);
+    await key('b', ['control']);
+    await wait(400);
+    await is('Ctrl+B brings it back', `!s.prefs.sidebarCollapsed`);
+
+    win.setContentSize(800, 600);
+    await wait(500);
+    await is('narrow: the sidebar is away', `getComputedStyle(document.getElementById('sidebar')).visibility === 'hidden'`);
+    await key('b', ['control']);
+    await wait(400);
+    await is('and comes over the page', `document.getElementById('main').inert && document.getElementById('sidebar').contains(document.activeElement)`);
+    await js(`(${row('New opening hours')}).click()`);
+    await is('until something is chosen', `!document.getElementById('main').inert && m.currentChat().id === 'h1' && !!document.activeElement.closest('#composer')`);
+    await key('b', ['control']);
+    await key('Escape');
+    await is('or Esc', `!document.documentElement.hasAttribute('data-sidebar-over')`);
+
+    await key('k', ['control']);
+    await wait(100);
+    await type('nightly');
+    await key('Return');
+    await wait(100);
+    await is('the palette opens what was found', `m.currentChat().id === 'c2' && !document.querySelector('dialog') && !!document.activeElement.closest('#composer')`);
+    await act(js, 'chat.search');
+    await key('Backspace');
+    await is('Backspace widens the search', `document.querySelector('.palette-scope').classList.contains('hidden')`);
+    await key('k', ['control']);
+    await is('Ctrl+K closes it too', `!document.querySelector('dialog')`);
   } },
   { name: 'side-speed', state: base(), sessions, async run({ js, wait }) {
     await fill(js, 800, { activeChat: { [ATLAS]: 'n4' } });
