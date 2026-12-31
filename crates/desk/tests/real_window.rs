@@ -209,3 +209,46 @@ fn a_key_of_the_persons_is_told_from_mecchas() {
         }
     }
 }
+
+/// What the person does is known by where it comes from: also the very key
+/// that Meccha holds, and while it moves the mouse. What Meccha does is not
+/// taken for theirs.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn what_the_person_does_is_known_by_where_it_comes_from() {
+    if !asked() || std::env::var_os("MECCHA_DESK_HELPER").is_some() {
+        return;
+    }
+    let _app = app(&[]);
+    let mut d = meccha_desk::open(&backend()).unwrap();
+    let w = window(d.as_mut(), "Desk test");
+    d.window(w.id, meccha_desk::WindowDo::Focus).unwrap();
+    d.person().unwrap();
+    std::thread::sleep(Duration::from_millis(1_000));
+    let ours = Instant::now();
+    d.input(&[Step::Press { key: "b".into() }]).unwrap();
+    for i in 0..100 {
+        d.input(&[Step::Move { x: w.rect.x + 40 + i, y: w.rect.y + 60 }]).unwrap();
+        std::thread::sleep(Duration::from_millis(16));
+        let theirs = d.person().unwrap().theirs;
+        assert!(theirs.is_none_or(|ms| ms as u128 > ours.elapsed().as_millis()), "Meccha's own is taken for the person's: {theirs:?}");
+    }
+    let began = Instant::now();
+    let mut person = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" }).args([file("person.py"), "b".to_string()]).spawn().unwrap();
+    let mut done = None;
+    // Meccha goes on all the while.
+    let known = loop {
+        d.input(&[Step::Move { x: w.rect.x + 50, y: w.rect.y + 60 }]).unwrap();
+        if d.person().unwrap().theirs.is_some_and(|ms| (ms as u128) < began.elapsed().as_millis()) {
+            break Instant::now();
+        }
+        if done.is_none() && person.try_wait().unwrap().is_some() {
+            done = Some(Instant::now());
+        }
+        assert!(done.is_none_or(|t: Instant| t.elapsed().as_secs() < 2), "the person pressed the key that Meccha holds, and nobody knew");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    println!("SOURCE, {}: a key of the person, the same that Meccha holds, is known {}", std::env::consts::OS, done.map_or("before their program has ended".to_string(), |t| format!("{} ms after their program ended", (known - t).as_millis())));
+    let _ = person.wait();
+    d.input(&[Step::Let { key: "b".into() }]).unwrap();
+}

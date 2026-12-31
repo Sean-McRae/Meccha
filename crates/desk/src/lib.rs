@@ -250,6 +250,11 @@ pub struct Person {
     /// one that it holds is up. None where the system does not tell.
     #[serde(default)]
     pub key: Option<bool>,
+    /// Milliseconds since they did anything with mouse or keyboard, judged by
+    /// where it came from, also while Meccha uses the same: never what it
+    /// was. None: nothing since it is listened for, or it cannot be told.
+    #[serde(default)]
+    pub theirs: Option<u64>,
 }
 
 /// Whether a window takes input that is handed to it alone.

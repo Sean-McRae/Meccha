@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 trait Stream: Read + Write + Send + AsRawFd {}
@@ -33,6 +34,8 @@ struct Conn {
     names: HashMap<u32, String>,
     /// Events that came while an answer was awaited.
     events: Vec<[u8; 32]>,
+    /// Told of what is sent as the person's mouse and keyboard.
+    sent: Option<Arc<beside::Ours>>,
 }
 
 fn le16(b: &[u8], at: usize) -> u16 {
@@ -118,7 +121,7 @@ impl Conn {
         } else {
             Box::new(std::net::TcpStream::connect((host.as_str(), 6000 + number as u16)).map_err(|e| format!("cannot connect to X display {display}: {e}"))?)
         };
-        let mut conn = Conn { stream, seq: 0, root: 0, width: 0, height: 0, depth: 0, bpp: 32, masks: (0xff0000, 0xff00, 0xff), min_keycode: 8, max_keycode: 255, ids: 0, atoms: HashMap::new(), names: HashMap::new(), events: Vec::new() };
+        let mut conn = Conn { stream, seq: 0, root: 0, width: 0, height: 0, depth: 0, bpp: 32, masks: (0xff0000, 0xff00, 0xff), min_keycode: 8, max_keycode: 255, ids: 0, atoms: HashMap::new(), names: HashMap::new(), events: Vec::new(), sent: None };
         conn.setup(number)?;
         Ok(conn)
     }
@@ -378,6 +381,9 @@ impl Conn {
     /// pointer.
     fn fake(&mut self, op: u8, kind: u8, detail: u8, x: i16, y: i16) -> Result<()> {
         let root = if kind == 6 { self.root } else { 0 };
+        if let Some(s) = &self.sent {
+            s.sends(kind, detail);
+        }
         self.send(&faked(op, kind, detail, x, y, root)).map(|_| ())
     }
 

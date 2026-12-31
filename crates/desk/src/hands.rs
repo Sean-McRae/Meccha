@@ -812,7 +812,10 @@ impl Hands {
     /// touched mouse and keyboard; none where the system does not tell.
     fn person(&mut self) -> Result<(Person, Option<u64>)> {
         let p = self.desk.person()?;
-        let Some(idle) = p.idle else { return Ok((p, None)) };
+        if let Some(at) = p.theirs.and_then(|ms| Instant::now().checked_sub(Duration::from_millis(ms))) {
+            self.theirs = Some(self.theirs.map_or(at, |t| t.max(at)));
+        }
+        let Some(idle) = p.idle else { return Ok((p, p.theirs)) };
         let last = Instant::now().checked_sub(Duration::from_millis(idle));
         // The last input may have been Meccha's own.
         if last.is_none_or(|l| self.ours.is_none_or(|o| l > o + Duration::from_millis(60))) {

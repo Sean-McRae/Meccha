@@ -1306,7 +1306,7 @@ impl Desk for Mac {
         let down = |key: u16| unsafe { CGEventSourceKeyState(1, key) };
         // Neither Caps Lock nor fn. What is posted is known a while later.
         let key = Some(self.mine.other((0..127).filter(|k| !matches!(k, 57 | 63)), late, down));
-        Ok(Person { window, idle, pressed, key, stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
+        Ok(Person { window, idle, pressed, key, theirs: None, stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
     }
 
     /// While a menu is open every key goes to it.

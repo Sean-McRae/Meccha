@@ -4,6 +4,7 @@
 mod beside;
 mod cursor;
 mod eyes;
+mod heard;
 mod menus;
 
 use crate::view::squash;
