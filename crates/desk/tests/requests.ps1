@@ -1,0 +1,56 @@
+# Requests that come in on top, one every 700 ms, each with a field and a
+# button called like all the others. "kept": every row has controls of its
+# own that move down. "reused": the controls stay where they are, and the
+# next request gets them. What was really done is written to a file.
+param([string]$kind, [string]$out)
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$win = New-Object Windows.Forms.Form -Property @{ Text = 'Desk requests'; ClientSize = '460,600'; StartPosition = 'Manual'; Location = '160,60' }
+$script:next = 40
+$script:own = $false
+$script:all = New-Object Collections.ArrayList
+$rows = New-Object Collections.ArrayList
+39..30 | ForEach-Object { [void]$script:all.Add(@{ N = $_; Note = '' }) }
+
+function New-Row($request, $y) {
+  $pane = New-Object Windows.Forms.Panel -Property @{ Location = "0,$y"; Size = '460,28' }
+  $words = New-Object Windows.Forms.Label -Property @{ Text = "Request $($request.N)"; Location = '16,6'; Width = 100 }
+  $note = New-Object Windows.Forms.TextBox -Property @{ AccessibleName = 'Note'; Location = '130,3'; Width = 150; Tag = $request }
+  $yes = New-Object Windows.Forms.Button -Property @{ Text = 'Accept'; Location = '300,1'; Width = 90; Height = 26; Tag = $request }
+  $note.Add_TextChanged({ if (-not $script:own) { $this.Tag.Note = $this.Text; [IO.File]::AppendAllText($out, "note $($this.Tag.N)`n") } })
+  $yes.Add_Click({ [IO.File]::AppendAllText($out, "accept $($this.Tag.N)`n") })
+  $pane.Controls.AddRange(@($words, $note, $yes))
+  @{ Pane = $pane; Words = $words; Note = $note; Yes = $yes }
+}
+
+$y = 0
+foreach ($request in $script:all) {
+  $row = New-Row $request $y
+  [void]$rows.Add($row)
+  $win.Controls.Add($row.Pane)
+  $y += 30
+}
+$timer = New-Object Windows.Forms.Timer -Property @{ Interval = 700 }
+$timer.Add_Tick({
+  $request = @{ N = $script:next; Note = '' }
+  $script:next += 1
+  $win.SuspendLayout()
+  if ($kind -eq 'kept') {
+    foreach ($row in $rows) { $row.Pane.Top += 30 }
+    $row = New-Row $request 0
+    [void]$rows.Insert(0, $row)
+    $win.Controls.Add($row.Pane)
+    $win.Controls.SetChildIndex($row.Pane, 0)
+  } else {
+    $script:all.Insert(0, $request)
+    $script:own = $true
+    for ($i = 0; $i -lt $rows.Count; $i++) {
+      $rows[$i].Words.Text = "Request $($script:all[$i].N)"
+      $rows[$i].Note.Tag = $rows[$i].Yes.Tag = $script:all[$i]
+      $rows[$i].Note.Text = $script:all[$i].Note
+    }
+    $script:own = $false
+  }
+  $win.ResumeLayout()
+})
+$timer.Start()
+[void]$win.ShowDialog()

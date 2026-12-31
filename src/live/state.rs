@@ -139,7 +139,8 @@ fn now() -> Option<Value> {
         .collect();
     let mission = lock(&state.mission).as_ref().map(|m| {
         let criteria: Vec<Value> = m.criteria.iter().map(|c| json!({"id": c.id, "text": c.text, "status": c.status})).collect();
-        json!({"goal": m.goal, "criteria": criteria, "phase": m.status, "next": m.next_steps, "blockers": m.blockers})
+        let sends = crate::mission::grants::sends_facts(m, &seen.ctx.session_dir);
+        json!({"goal": m.goal, "criteria": criteria, "phase": m.status, "next": m.next_steps, "blockers": m.blockers, "sends": sends})
     });
     // Models keep one of two lists.
     let mut todos = lock(&state.todos).clone();

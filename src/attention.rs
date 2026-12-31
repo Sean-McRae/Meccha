@@ -684,9 +684,14 @@ fn dialog_waiting(header: &str, target: &str, agent: &str) -> PermissionWait {
     PermissionWait { id, _published: published }
 }
 
+/// What this REPL's session works with.
+pub fn session_state() -> Option<Arc<AppState>> {
+    SESSION.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|s| s.state.upgrade())
+}
+
 /// This REPL's mission ledger (a copy), when it has one.
 pub fn session_mission() -> Option<Mission> {
-    let state = SESSION.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|s| s.state.upgrade())?;
+    let state = session_state()?;
     let guard = state.mission.lock().unwrap_or_else(|p| p.into_inner());
     guard.clone()
 }

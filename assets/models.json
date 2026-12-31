@@ -557,7 +557,8 @@
         },
         "request": {
           "extra_body": {
-            "cache_prompt": true
+            "cache_prompt": true,
+            "return_progress": true
           }
         },
         "errors": {

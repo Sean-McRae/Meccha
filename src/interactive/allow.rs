@@ -15,7 +15,7 @@ pub(crate) fn ask_commands(color: bool) -> Option<bool> {
     let mut dialog = Dialog::open(color)?;
     let choices = vec![
         Choice::new("Yes, for this mission"),
-        Choice::new("No, hold them for me").describe("it carries on with work that needs no command"),
+        Choice::new("No, hold them for me").describe("it carries on with work that needs no command").closes(),
     ];
     let mut spec = SelectSpec::new(choices, color);
     spec.asks = true;

@@ -167,6 +167,32 @@ async fn a_question_in_between_does_not_end_the_work_it_came_into() {
     assert!(bodies[1].to_string().contains("<quick_request>") && bodies[2].to_string().contains(GO_ON_OPEN));
 }
 
+/// What failed once is known after many compactions, whatever the summaries
+/// say, until it is seen to work.
+#[tokio::test]
+async fn what_did_not_work_is_known_after_every_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |command: &str| Reply::Tool { name: "Bash".into(), input: json!({"command": command}) };
+    let say = |text: &str| Reply::Text(text.into());
+    let server = MockServer::start(vec![run("sh make.sh"), say("It is missing."), say("ok"), say("ok"), say("ok"), run("sh make.sh"), say("Now it runs.")]).await;
+    let mut agent = super::tests::agent_with(dir.path(), &server.url, 200_000, |runtime| runtime.loaded.settings.memory.consolidate_at_compaction = Some(false));
+    agent.run_turn("Build it.", &None).await;
+    *server.summary.lock().unwrap() = say("## Goal\nBuild it.\n\n## Tried and failed\n- tried linking against the old library; failed because it lacks the symbol frobnicate, shown by nm");
+    for round in 0..3 {
+        agent.compact_internal("manual", &None, false).await.unwrap();
+        *server.summary.lock().unwrap() = say("## Goal\nBuild it. All is well.");
+        agent.run_turn(&format!("Go on, part {round}."), &None).await;
+    }
+    let sent = server.bodies.lock().unwrap().last().unwrap()["messages"].to_string();
+    assert_eq!(sent.matches("lacks the symbol frobnicate").count(), 1, "{sent}");
+    assert!(sent.contains("sh make.sh") && sent.contains("failed: "), "{sent}");
+    std::fs::write(dir.path().join("make.sh"), "echo built\n").unwrap();
+    agent.run_turn("Try it again.", &None).await;
+    agent.compact_internal("manual", &None, false).await.unwrap();
+    let kept: String = agent.messages.iter().map(|m| m.text()).collect();
+    assert!(kept.contains("lacks the symbol frobnicate") && !kept.contains("` failed: "), "{kept}");
+}
+
 /// Ten wishes, each in the middle of a long message; three compactions; two
 /// helpers. Every request after that has all ten, word for word.
 #[tokio::test]

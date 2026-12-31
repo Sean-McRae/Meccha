@@ -170,7 +170,7 @@ async fn on_a_server_that_does_one_thing_at_a_time_the_answer_is_all_that_is_ask
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn there_the_agent_says_what_to_look_at_and_sees_all_of_it_before_it_goes_on() {
+async fn there_the_agent_says_what_to_look_at_sees_it_and_judges_it_itself() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
     // Longer than a look beside the work is waited for in tests.
@@ -178,11 +178,60 @@ async fn there_the_agent_says_what_to_look_at_and_sees_all_of_it_before_it_goes_
     let look = Reply::Tool { name: crate::first_look::TOOL.into(), input: json!({"personal": false, "own": [], "hard": true, "look": [{"for": "the lamp", "search": "lamps", "pictures": true}]}) };
     route(&server, "a question beside the answer", vec![look, Reply::Text("Done.".into())]);
     let mut agent = in_line(agent_on(dir.path(), &server.url));
-    assert_eq!(agent.run_turn("draw a paper lamp", &None).await.result, "Done.");
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    assert_eq!(agent.run_turn("draw a paper lamp", &Some(tx)).await.result, "Done.");
     let sent = work(&server);
     assert_eq!(sent.len(), 2);
-    assert!(sent[1].contains("Looked for: the lamp") && sent[1].contains("\"image\"") && sent[1].contains("- washi lamination: it glows"), "{}", sent[1]);
+    // Whoever waits hears what it is at, by its call, before that is over.
+    let (mut call, mut said, mut over) = (String::new(), Vec::new(), false);
+    while let Ok(event) = events.try_recv() {
+        match event {
+            AgentEvent::ToolStart { id, name, .. } if name == crate::first_look::TOOL => call = id,
+            AgentEvent::ToolProgress { call: of, tail } => {
+                assert!(of == call && !over, "{tail:?}");
+                said.extend(tail);
+            }
+            AgentEvent::ToolResult { name, .. } if name == crate::first_look::TOOL => over = true,
+            _ => {}
+        }
+    }
+    assert!(over && said.iter().any(|l| l == "Searching for lamps") && said.iter().any(|l| l == "Searched for lamps"), "{said:?}");
+    assert!(sent[1].contains("Looked for: the lamp") && sent[1].contains("\"image\""), "{}", sent[1]);
+    // What it is to judge is Meccha's word, not the web's.
+    let own = sent[1].rsplit("</untrusted-data>").next().unwrap();
+    assert!(own.contains("is yours to see") && own.contains("Before the first draft") && !sent[1].contains("Real examples"), "{own}");
     assert!(sent[1].starts_with(sent[0].trim_end_matches("]}]")), "{}", sent[1]);
     let asked: Vec<&str> = server.bodies.lock().unwrap().iter().map(asks).collect();
-    assert!(asked.iter().position(|a| *a == "work") == Some(0) && !asked.contains(&"what"), "{asked:?}");
+    assert_eq!(asked, ["work", "work"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_source_holds_nobody_and_comes_with_the_next_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    let at = dir.path().join("found");
+    set_web(dir.path(), Arc::new(move |name, input| {
+        let (at, slow) = (at.clone(), input["url"] == "https://b.example/slow");
+        let page = |text: &str| crate::tools::ToolOutcome::ok(format!("URL: x\n\n{text}"));
+        match name {
+            "WebSearch" if input["pictures"] == true => Some(Box::pin(async move { sheet_of(&at, &[1, 2, 3, 4]) })),
+            "WebSearch" => Some(Box::pin(async move { crate::tools::ToolOutcome::ok("Search results for: x\n\n1. Quick\n   https://a.example/quick\n   lamps\n   via x\n\n2. Slow\n   https://b.example/slow\n   lamps\n   via x\n") })),
+            "WebFetch" => Some(Box::pin(async move {
+                if slow {
+                    tokio::time::sleep(Duration::from_millis(1_500)).await;
+                    return page("lamps of paper, told late");
+                }
+                page("lamps of paper, told at once")
+            })),
+            _ => None,
+        }
+    }));
+    let look = Reply::Tool { name: crate::first_look::TOOL.into(), input: json!({"personal": false, "own": [], "hard": false, "look": [{"for": "lamps of paper", "search": "lamps", "pictures": false}]}) };
+    let wait = Reply::Tool { name: "Bash".into(), input: json!({"command": "sleep 2; echo waited", "description": "wait"}) };
+    route(&server, "a question beside the answer", vec![look, wait, Reply::Text("Done.".into())]);
+    let mut agent = in_line(agent_on(dir.path(), &server.url));
+    assert_eq!(agent.run_turn("which lamps are there", &None).await.result, "Done.");
+    let sent = work(&server);
+    assert!(sent[1].contains("told at once") && !sent[1].contains("told late") && sent[1].contains("More is being looked up"), "{}", sent[1]);
+    assert!(sent[2].contains("told late"), "{}", sent[2]);
 }

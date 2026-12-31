@@ -15,7 +15,7 @@ use crate::picture::{differing, Picture};
 use crate::view::{cap, squash, Line, Picked, View, Want};
 use crate::{guard, keys, lines, Act, Button, Can, Desk, Focus, Node, Person, Pointer, Rect, Result, Sent, Step, Tree, Window, WindowDo, STOP};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
@@ -23,9 +23,11 @@ use std::time::{Duration, Instant};
 
 mod play;
 mod press;
-pub use play::{events, Event};
+mod same;
+pub use play::{events, heard, listens, sounds, Event};
 pub use press::{judged_by, Press};
 use press::At;
+use same::ONE_MOMENT;
 
 /// Characters of a whole window, of a new one, of what changed.
 const WHOLE: usize = 16_000;
@@ -35,6 +37,7 @@ const CHANGED: usize = 4_000;
 const MOST: usize = 4_000;
 /// Longest side of a picture that is given out, as models take them.
 const SIDE: u32 = 1_568;
+const RESTLESS: &str = "the window keeps changing under it, so nothing was done. Wait until it rests (wait with \"still\":true), or stop what changes it, and look again";
 /// How long a described control, a window, a program is waited for.
 const APPEAR: Duration = Duration::from_millis(2_500);
 const START: Duration = Duration::from_secs(12);
@@ -85,6 +88,8 @@ const SEEN: Duration = Duration::from_secs(15);
 /// and keyboard reach this; the window has to be read again first.
 const SHARED: &str = "\u{1}shared";
 const AGAIN: &str = "\u{1}again";
+/// The control meant is another by now: find it again.
+const MOVED: &str = "\u{1}moved";
 /// A value that was put in, and nobody can say whether it was taken.
 const UNREAD: &str = "it does not say what it holds now: look whether it took it";
 
@@ -186,6 +191,17 @@ impl Frame {
     }
 }
 
+/// What each session's model had read when it wrote its latest reply.
+static READ: std::sync::Mutex<BTreeMap<String, String>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// The model of this session reads all that was given to it so far, and what
+/// it writes next is said of that. `at` is another word for another reading;
+/// asked the same again, it has read nothing new. Where this is never told,
+/// every call is taken for a reply of its own.
+pub fn has_read(session: &str, at: &str) {
+    READ.lock().unwrap_or_else(|p| p.into_inner()).insert(session.into(), at.into());
+}
+
 /// What a session knows of the desktop.
 #[derive(Default)]
 struct Session {
@@ -196,8 +212,16 @@ struct Session {
     /// Index by control, and the control and its window by index.
     numbers: HashMap<String, u32>,
     seen: HashMap<u32, (u64, Line)>,
+    /// What of it has been read again since the model wrote what is done now,
+    /// as it was then: an index means what the model saw.
+    meant: HashMap<u32, (u64, Line)>,
     view: Option<View>,
-    frame: Option<Frame>,
+    /// How the pictures given out lie on the desktop, by number.
+    frames: VecDeque<(u32, Frame)>,
+    /// The one places are said in: the last that the model had seen when it
+    /// wrote what is done now, and at which reading that was.
+    base: Option<(u32, Frame)>,
+    read: Option<String>,
     /// The pictures given out last, by number, so that only what is new since
     /// one of them need be told.
     shots: VecDeque<Shot>,
@@ -206,6 +230,8 @@ struct Session {
     met: HashSet<u64>,
     /// It was told how an order is written.
     taught: bool,
+    /// When it was given a picture in which something moved.
+    moved: Option<Instant>,
     /// The programs of which it was told that they name no controls.
     unnamed: HashSet<String>,
 }
@@ -249,6 +275,9 @@ struct Run<'a> {
     /// the window looked before.
     unsure: Option<&'static str>,
     was: Option<(Picture, String, Vec<Rect>)>,
+    /// This window takes such input as a rule: when nothing comes of it, that
+    /// is said, and the shared mouse is not used unasked.
+    rule: bool,
     /// A button is held down.
     dragging: bool,
     /// The window the person works in, as far as they chose it.
@@ -314,6 +343,8 @@ pub struct Hands {
     wrote: Option<(u64, String)>,
     /// The windows in which something always moves.
     lively: HashSet<u64>,
+    /// The window went on while it was last read.
+    went: bool,
     /// The order that runs, or the last one until it is told what came of it.
     playing: Option<play::Playing>,
 }
@@ -435,7 +466,15 @@ fn steps_of(input: &Value) -> Vec<Value> {
         Ok(step) => step,
         Err(_) => Some(json!({"action": "line", "line": l})),
     };
-    as_written(input).iter().filter_map(|s| s.as_str().map_or_else(|| Some(s.clone()), line)).collect()
+    let picture = input.get("picture").filter(|p| !p.is_null());
+    let mut all: Vec<Value> = as_written(input).iter().filter_map(|s| s.as_str().map_or_else(|| Some(s.clone()), line)).collect();
+    // What the whole list says it speaks of holds for each of its steps.
+    for step in all.iter_mut().filter_map(Value::as_object_mut) {
+        if let Some(p) = picture.filter(|_| !step.contains_key("picture")) {
+            step.insert("picture".into(), p.clone());
+        }
+    }
+    all
 }
 
 /// The steps of a batch as they stand there, lines as lines.
@@ -557,7 +596,7 @@ fn is_document(name: &str) -> bool {
 
 impl Hands {
     pub fn new(desk: Box<dyn Desk>) -> Hands {
-        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, wrote: None, lively: HashSet::new(), playing: None }
+        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, wrote: None, lively: HashSet::new(), went: false, playing: None }
     }
 
     pub fn desk(&mut self) -> &mut dyn Desk {
@@ -681,7 +720,9 @@ impl Hands {
             return Err(format!("{} is Meccha itself or the terminal it runs in: it is not worked in from here", w.program));
         }
         let popups: Vec<u64> = self.desk.windows()?.iter().filter(|p| p.popup && p.pid == w.pid && p.id != w.id).map(|p| p.id).collect();
-        let main = self.desk.tree(w.id, MOST)?;
+        let began = Instant::now();
+        let mut main = self.desk.tree(w.id, MOST)?;
+        self.went = began.elapsed() > ONE_MOMENT && self.of_one_moment(&mut main.nodes)?;
         let mut had: HashSet<String> = main.nodes.iter().map(|n| n.id.clone()).collect();
         let mut tree = Tree { nodes: Vec::new(), cut: main.cut };
         for p in popups {
@@ -707,7 +748,9 @@ impl Hands {
         });
         for l in view.lines.iter().chain(&view.away) {
             if let Some(i) = l.index {
-                s.seen.insert(i, (w.id, l.clone()));
+                if let Some(was) = s.seen.insert(i, (w.id, l.clone())) {
+                    s.meant.entry(i).or_insert(was);
+                }
             }
         }
         s.window = Some(w.id);
@@ -825,6 +868,15 @@ impl Hands {
             self.ours = Some(Instant::now());
             return done;
         }
+        if self.weigh(run, steps)? {
+            self.desk.deliver(run.window, run.field.clone().as_deref(), steps)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the window worked in takes such steps by itself, and how it
+    /// looks before them where that is not known. This may take a while.
+    fn weigh(&mut self, run: &mut Run, steps: &[Step]) -> Result<bool> {
         let kind = steps.iter().find_map(|s| match s {
             Step::Move { .. } => None,
             Step::MoveBy { .. } | Step::Down { .. } | Step::Up { .. } => Some("mouse"),
@@ -842,42 +894,55 @@ impl Hands {
         let field = run.field.clone();
         let takes = match steps.iter().find(|s| !matches!(s, Step::Move { .. })).or(steps.first()) {
             Some(step) => self.desk.takes(run.window, field.as_deref(), step)?,
-            None => return Ok(()),
+            None => return Ok(false),
         };
         if takes == Sent::No {
-            return if kind.is_some() { Err(SHARED.into()) } else { Ok(()) };
+            return if kind.is_some() { Err(SHARED.into()) } else { Ok(false) };
         }
-        if let Some(kind) = kind.filter(|_| known.is_none() && run.was.is_none()) {
-            if takes == Sent::Perhaps {
-                // What moves by itself, a caret or a ring that fades, says nothing.
-                let mut first = self.trace(run.window);
-                let mut restless: Vec<Rect> = Vec::new();
-                for _ in 0..2 {
-                    std::thread::sleep(Duration::from_millis(30));
-                    let next = self.trace(run.window);
-                    if let (Some(a), Some(b)) = (&first, &next) {
-                        restless.extend(b.0.changes(&a.0));
-                    }
-                    first = next;
-                }
-                let all = first.as_ref().map_or(0, |f| f.0.w as i64 * f.0.h as i64);
-                if restless.iter().map(Rect::area).sum::<i64>() * 3 > all {
-                    run.notes.push("the window moves by itself, so look whether it took this; if not, \"by\":\"shared\" uses the real mouse and keyboard".into());
-                } else {
-                    (run.was, run.unsure) = (first.map(|(p, l)| (p, l, restless)), Some(kind));
-                }
+        if let Some(kind) = kind.filter(|_| run.unsure.is_none()) {
+            let rule = known == Some(true) || takes == Sent::Yes;
+            let pressed = matches!(kind, "mouse" | "wheel");
+            if known.is_none() && takes == Sent::Perhaps || rule && pressed && !self.desk.sure() {
+                self.before(run, kind, rule);
             }
         }
-        self.desk.deliver(run.window, field.as_deref(), steps)
+        Ok(true)
     }
 
-    /// How a window looks, to tell later whether it did something.
-    fn trace(&mut self, id: u64) -> Option<(Picture, String)> {
+    /// Remember how the window looks before it is handed something, for
+    /// `heeded` to tell whether that did anything.
+    fn before(&mut self, run: &mut Run, kind: &'static str, rule: bool) {
+        (run.unsure, run.rule) = (Some(kind), rule);
+        // What moves by itself, a caret or a ring that fades, says nothing.
+        let mut first = self.trace(run.window, !rule);
+        let mut restless: Vec<Rect> = Vec::new();
+        for _ in 0..if rule { 1 } else { 2 } {
+            std::thread::sleep(Duration::from_millis(30));
+            let next = self.trace(run.window, !rule);
+            if let (Some(a), Some(b)) = (&first, &next) {
+                restless.extend(b.0.changes(&a.0));
+            }
+            first = next;
+        }
+        let all = first.as_ref().map_or(0, |f| f.0.w as i64 * f.0.h as i64);
+        if restless.iter().map(Rect::area).sum::<i64>() * 3 > all {
+            run.notes.push("the window moves by itself, so it is not known whether this arrived: look; if not, \"by\":\"shared\" uses the real mouse and keyboard".into());
+        } else if first.is_none() && !self.desk.sure() {
+            run.notes.push("this window shows no picture of itself, so it is not known whether this arrived: look; if not, \"by\":\"shared\" uses the real mouse and keyboard".into());
+        } else {
+            run.was = first.map(|(p, l)| (p, l, restless));
+        }
+    }
+
+    /// How a window looks, to tell later whether it did something. `deep`:
+    /// also what it says of its controls.
+    fn trace(&mut self, id: u64, deep: bool) -> Option<(Picture, String)> {
         let all = self.desk.windows().ok()?;
         let w = all.iter().find(|w| w.id == id)?.clone();
         let mut list: String = all.iter().map(|w| format!("{} {}\n", w.id, w.title)).collect();
         // What it says of itself is surer than its picture.
-        for n in self.desk.tree(id, MOST).map(|t| t.nodes).unwrap_or_default() {
+        let nodes = if deep { self.desk.tree(id, MOST).map(|t| t.nodes).unwrap_or_default() } else { Vec::new() };
+        for n in nodes {
             list.push_str(&format!("{} {:?} {:?} {:?} {:?} {}\n", n.name, n.value, n.checked, n.selected, n.open, n.focused));
         }
         Some((self.window_picture(&w, &all).ok()?.0, list))
@@ -889,7 +954,7 @@ impl Hands {
         let end = Instant::now() + Duration::from_millis(450);
         loop {
             // A window that is gone did something too.
-            let changed = match self.trace(run.window) {
+            let changed = match self.trace(run.window, !run.rule) {
                 Some(now) => now.1 != was.1 || now.0.changes(&was.0).iter().any(|r| !was.2.iter().any(|m| !Rect::new(m.x - 4, m.y - 4, m.w + 8, m.h + 8).meet(r).empty())),
                 None => true,
             };
@@ -898,7 +963,10 @@ impl Hands {
                 return Ok(true);
             }
             if Instant::now() > end {
-                return Ok(false);
+                if run.rule {
+                    run.notes.push("nothing changed there, so it is not known whether it arrived; if something should have, \"by\":\"shared\" does it with the real mouse".into());
+                }
+                return Ok(run.rule);
             }
             self.pause(run, 40)?;
         }
@@ -921,6 +989,8 @@ impl Hands {
             run.dragging = false;
             match done {
                 Err(e) if e == AGAIN && tries < 4 => {}
+                Err(e) if e == MOVED && tries < 8 => self.pause(run, 15)?,
+                Err(e) if e == MOVED => return Err(RESTLESS.into()),
                 Err(e) if e == AGAIN => return Err(format!("the person keeps going back to {}, so nothing was done there. Go on elsewhere and try again later", run.program)),
                 Err(e) if e == SHARED => (only, why) = (true, ": this window takes that from no other"),
                 Ok(text) if self.heeded(run)? => return Ok(text),
@@ -929,20 +999,31 @@ impl Hands {
             }
         }
         (run.unsure, run.was, run.field) = (None, None, None);
-        let before = self.trace(run.window);
+        let before = self.trace(run.window, true);
         self.by_turns(run, step)?;
         run.shared = true;
         let began = Instant::now();
-        let done = f(self, run);
+        let mut done = f(self, run);
+        for _ in 0..8 {
+            if !matches!(&done, Err(e) if e == MOVED) {
+                break;
+            }
+            self.desk.release();
+            done = self.pause(run, 15).and_then(|()| f(self, run));
+        }
+        let done = done.map_err(|e| if e == MOVED { RESTLESS.into() } else { e });
         self.desk.release();
         run.dragging = false;
         run.shared = begun;
         if !begun {
             if done.is_ok() {
-                run.notes.push(format!("with the shared mouse and keyboard, for {:.1} s{why}", began.elapsed().as_secs_f64()));
+                // Only a while that the person noticed is worth a number.
+                let long = Some(began.elapsed().as_secs_f64()).filter(|s| *s >= 1.0).map(|s| format!(", for {s:.1} s")).unwrap_or_default();
+                run.notes.push(format!("with the shared mouse and keyboard{long}{why}"));
                 std::thread::sleep(Duration::from_millis(60));
                 // Only this way did something happen: the next time at once.
-                if let (Some(a), Some(b)) = (before, self.trace(run.window)) {
+                // Who chose this way has not tried the other.
+                if let (Some(a), Some(b)) = (before.filter(|_| !why.is_empty()), self.trace(run.window, true)) {
                     if a.1 != b.1 || a.0.differs(&b.0) {
                         for kind in ["mouse", "wheel", "keys", "text"].into_iter().filter(|k| uses(step, k)) {
                             self.heeds.entry((run.program.clone(), kind)).or_insert(false);
@@ -1192,9 +1273,9 @@ impl Hands {
         }
         let (x, y) = num(step, "x").zip(num(step, "y")).ok_or("\"if same\" is about a place in the latest picture: x and y")?;
         let session = run.ask.session.clone();
-        let s = self.session(&session);
-        let shot = s.shots.back().filter(|o| s.frame.as_ref().is_some_and(|f| (f.area, f.w, f.h) == (o.frame.area, o.frame.w, o.frame.h)));
-        let (number, was, area, of) = shot.map(|o| (o.number, o.picture.clone(), o.frame.area, o.frame.window)).ok_or("there is no picture yet to compare with: take one first")?;
+        let meant = self.base(&session, step)?.map(|b| b.0);
+        let shot = self.session(&session).shots.iter().find(|o| Some(o.number) == meant);
+        let (number, was, area, of) = shot.map(|o| (o.number, o.picture.clone(), o.frame.area, o.frame.window)).ok_or("there is no picture to compare with that you have just seen: take one first")?;
         let now = match of {
             Some((id, _)) if id == w.id => {
                 let all = self.desk.windows()?;
@@ -1391,28 +1472,16 @@ impl Hands {
     fn meant(&mut self, run: &mut Run, step: &Value, v: &Value, want: Want) -> Result<(Window, Line)> {
         let session = run.ask.session.clone();
         if let Some(i) = as_index(v) {
-            let Some((window, line)) = self.session(&session).seen.get(&i).cloned() else {
+            let s = self.session(&session);
+            let Some((window, line)) = s.meant.get(&i).or(s.seen.get(&i)).cloned() else {
                 return Err(format!("there is no control [{i}]: state lists them"));
             };
             let all = self.windows(&session)?;
             let Some(w) = all.iter().find(|w| w.id == window).cloned() else {
                 return Err(format!("[{i}] {} was in a window that is closed. state shows what there is now", cap(&line.text, 80)));
             };
-            return match self.desk.node(&line.node)? {
-                Some(n) => Ok((w, Line { rect: n.rect, disabled: n.disabled, away: n.away, ..line })),
-                // The window was built anew: the one control like it.
-                None => {
-                    let view = self.look(&session, &w)?;
-                    let like: Vec<&Line> = view.lines.iter().chain(&view.away).filter(|l| l.index.is_some() && l.same(&line)).collect();
-                    match like.as_slice() {
-                        [one] => {
-                            run.notes.push(format!("[{i}] is now [{}]", one.index.unwrap_or(0)));
-                            Ok((w, (*one).clone()))
-                        }
-                        _ => Err(format!("[{i}] {} is gone. The window now:\n{}", cap(&line.text, 80), view.show(0, CHANGED))),
-                    }
-                }
-            };
+            let line = self.as_now(run, &w, &line)?;
+            return Ok((w, line));
         }
         let q = v.as_str().map(squash).filter(|q| !q.is_empty()).ok_or("target must be an [index] or a description of the control")?;
         let w = match get(step, &["window"]) {
@@ -1422,7 +1491,7 @@ impl Hands {
         // What was read last may be behind the window.
         if let Some(view) = self.session(&session).view.clone().filter(|v| v.window == w.id) {
             if let Picked::One(l) = view.pick(&q, want) {
-                if let Some(n) = self.desk.node(&l.node)?.filter(|n| squash(&n.name) == l.name || l.name.is_empty()) {
+                if let Some(n) = self.stands(l)?.filter(|n| squash(&n.name) == l.name || l.name.is_empty()) {
                     return Ok((w, Line { rect: n.rect, disabled: n.disabled, away: n.away, ..l.clone() }));
                 }
             }
@@ -1437,7 +1506,7 @@ impl Hands {
                         .iter()
                         .take(10)
                         .map(|l| {
-                            let near = view.before(l);
+                            let near = l.with.first().filter(|_| l.alike).map_or_else(|| view.before(l), |w| cap(w, 60));
                             let near = if near.is_empty() { String::new() } else { format!(" (after \"{near}\")") };
                             format!("{}{near}", Line { depth: 0, ..(*l).clone() }.show())
                         })
@@ -1475,6 +1544,13 @@ impl Hands {
         self.front(run, &w)?;
         for list in lists {
             let (name, began) = (self.brief(&list), Instant::now());
+            // Some lists find it by themselves.
+            if self.desk.act(&list.node, &Act::Bring(q.clone()))? {
+                self.pause(run, 60)?;
+                if let Picked::One(l) = self.look(&session, &w)?.pick(&q, want) {
+                    return Ok(Ok((w, l.clone())));
+                }
+            }
             let mut own = true;
             // Down to its end, then up to its beginning.
             for way in [1, -1] {
@@ -1528,22 +1604,63 @@ impl Hands {
         Ok(true)
     }
 
-    fn on_screen(&mut self, session: &str, x: f64, y: f64) -> Result<(i32, i32)> {
-        let Some(frame) = self.session(session).frame.clone() else {
-            return Err("take a screenshot first: x and y are pixels of the latest picture. Or name the control: {\"target\":\"Save\"}".into());
+    /// The model may have read more since the last call.
+    fn catch_up(&mut self, session: &str) {
+        let at = READ.lock().unwrap_or_else(|p| p.into_inner()).get(session).cloned();
+        let s = self.session(session);
+        if at.is_none() || at != s.read {
+            (s.read, s.base, s.meant) = (at, s.frames.back().cloned(), HashMap::new());
+        }
+    }
+
+    /// The picture whose pixels a step speaks in: the one it names, else the
+    /// last that the model had seen when it wrote the step. What came since,
+    /// from calls of the same reply, it cannot have meant.
+    fn base(&mut self, session: &str, step: &Value) -> Result<Option<(u32, Frame)>> {
+        let s = self.session(session);
+        let Some(n) = get(step, &["picture"]).and_then(number) else { return Ok(s.base.clone()) };
+        let known = s.frames.iter().find(|f| f.0 as f64 == n).cloned();
+        known.map(Some).ok_or_else(|| match (s.frames.front(), s.frames.back()) {
+            (Some(a), Some(b)) => format!("there is no picture {n}, only {} to {}: nothing was done there", a.0, b.0),
+            _ => format!("there is no picture {n} yet: take a screenshot first"),
+        })
+    }
+
+    /// Where a place of a picture is on the desktop now.
+    fn on_screen(&mut self, session: &str, step: &Value, x: f64, y: f64) -> Result<(i32, i32)> {
+        let Some((n, frame)) = self.base(session, step)? else {
+            return Err("take a screenshot first and look at it: x and y are pixels of the last picture you have seen. Or name the control: {\"target\":\"Save\"}".into());
         };
         if !frame.holds(x, y) {
-            let shots = &self.session(session).shots;
             let size = |f: &Frame| format!("{}x{}", f.w, f.h);
-            let which = shots.back().map(|s| format!("picture {}, ", s.number)).unwrap_or_default();
-            let fits = shots.iter().rev().find(|s| s.frame.holds(x, y)).map(|s| format!(" The numbers would fit picture {} ({}).", s.number, size(&s.frame))).unwrap_or_default();
-            return Err(format!("{x}, {y} lies outside the latest picture ({which}{}), so nothing was done there.{fits} x and y are pixels of the latest one: take a new screenshot of the window, or name the control", size(&frame)));
+            let fits = self.session(session).frames.iter().rev().find(|f| f.1.holds(x, y)).map(|(n, f)| format!(" The numbers would fit picture {n} ({}): \"picture\":{n} says that they are meant there.", size(f))).unwrap_or_default();
+            return Err(format!("{x}, {y} lies outside picture {n} ({}), so nothing was done there.{fits} x and y are pixels of the last picture you had seen when you wrote this: take a new screenshot of the window, or name the control", size(&frame)));
         }
-        let now = match frame.window {
+        let now = self.now_at(&frame)?;
+        Ok(frame.point(x, y, now))
+    }
+
+    /// Where the window of a picture is now.
+    fn now_at(&mut self, frame: &Frame) -> Result<Option<Rect>> {
+        Ok(match frame.window {
             Some((id, _)) => self.desk.windows()?.iter().find(|w| w.id == id).map(|w| w.rect),
             None => None,
+        })
+    }
+
+    /// The part of the desktop a step means with `region`, in the pixels of
+    /// the picture it speaks in; before the first one, in those of the window
+    /// or the desktop itself.
+    fn part(&mut self, session: &str, step: &Value, window: Option<&Window>) -> Result<Option<Rect>> {
+        let Some(Rect { x, y, w, h }) = get(step, &["region", "clip"]).and_then(crate::order::place) else { return Ok(None) };
+        let Some((_, frame)) = self.base(session, step)? else {
+            let o = window.map(|w| w.rect).unwrap_or_default();
+            return Ok(Some(Rect::new(o.x + x, o.y + y, w, h)));
         };
-        Ok(frame.point(x, y, now))
+        let a = self.on_screen(session, step, x as f64, y as f64)?;
+        let now = self.now_at(&frame)?;
+        let b = frame.point((x + w).min(frame.w as i32) as f64, (y + h).min(frame.h as i32) as f64, now);
+        Ok(Some(Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1)))
     }
 
     /// The topmost window at a place.
@@ -1586,9 +1703,9 @@ impl Hands {
             _ => num(step, slot.1).zip(num(step, slot.2)),
         };
         let Some((x, y)) = xy else { return Ok(None) };
-        let (px, py) = self.on_screen(session, x, y)?;
+        let (px, py) = self.on_screen(session, step, x, y)?;
         // Where no window is, there is the desktop itself.
-        let of = self.session(session).frame.as_ref().and_then(|f| f.window).map(|w| w.0);
+        let of = self.base(session, step)?.and_then(|f| f.1.window).map(|w| w.0);
         let window = match of {
             // A point of a window's picture is in that window, whatever lies
             // over it, or in a menu it has open.
@@ -1743,7 +1860,7 @@ impl Hands {
         let there: HashSet<u64> = self.desk.windows()?.iter().map(|w| w.id).collect();
         while run.clicked < many {
             let before = run.clicked;
-            said = self.click_once(run, step, act).map_err(|e| if before == 0 || matches!(e.as_str(), STOPPED | SHARED | AGAIN) { e } else { format!("{e}. Before that it was clicked {before} times") })?;
+            said = self.click_once(run, step, act).map_err(|e| if before == 0 || matches!(e.as_str(), STOPPED | SHARED | AGAIN | MOVED) { e } else { format!("{e}. Before that it was clicked {before} times") })?;
             run.clicked += 1;
             if before == 0 && !self.heeded(run)? {
                 run.clicked = 0;
@@ -1793,9 +1910,18 @@ impl Hands {
         };
         let Some(line) = place.line.clone() else {
             let (x, y) = self.reach(run, &mut place)?;
-            let (what, known) = self.lies_at(&run.ask.session, &place.window, x, y);
+            let (what, known) = self.lies_now(run, &place.window, x, y)?;
             if button == Button::Left {
                 self.pressing_seen(run, &place.window, step, At::Point(x, y), true, known)?;
+            }
+            if let Some(l) = &what {
+                if self.gone_on(&run.ask.session, step, &place.window, l)? {
+                    run.surprised = true;
+                    return Err(format!("the window went on since the picture you saw: at that place is {} now. Nothing was pressed. Take the one you mean by its [index], or by the new picture", self.brief(l)));
+                }
+                if l.alike && !self.yet(run, &place.window, l)?.lies(x, y) {
+                    return Err(MOVED.into());
+                }
             }
             self.click_at(run, x, y, button, times, &with)?;
             return Ok(match what {
@@ -1841,7 +1967,14 @@ impl Hands {
                     None
                 };
                 self.pressing(run, &place.window, step, At::Line(&line), true)?;
-                if self.desk.act(&line.node, &act)? {
+                if act == Act::Press && !run.shared && !self.desk.sure() {
+                    self.before(run, "press", true);
+                }
+                self.yet(run, &place.window, &line)?;
+                let done = self.desk.act(&line.node, &act)?;
+                if !done {
+                    (run.unsure, run.was) = (None, None);
+                } else {
                     if !n.rect.empty() {
                         let (x, y) = n.rect.center();
                         self.point(run, x, y);
@@ -1856,11 +1989,10 @@ impl Hands {
                 }
             }
         }
-        let (x, y) = self.reach(run, &mut place)?;
         if button == Button::Left {
             self.pressing(run, &place.window, step, At::Line(&line), true)?;
         }
-        self.click_at(run, x, y, button, times, &with)?;
+        self.click_on(run, &mut place, &line, button, times, &with)?;
         Ok(what)
     }
 
@@ -1885,7 +2017,9 @@ impl Hands {
 
     fn brief(&self, line: &Line) -> String {
         let index = line.index.map(|i| format!("[{i}] ")).unwrap_or_default();
-        if line.name.is_empty() { format!("{index}{}", line.role) } else { format!("{index}{} \"{}\"", line.role, cap(&line.name, 60)) }
+        // Which of several: the one of this row.
+        let with = line.with.first().filter(|_| line.alike).map(|w| format!(" ({})", cap(w, 60))).unwrap_or_default();
+        if line.name.is_empty() { format!("{index}{}{with}", line.role) } else { format!("{index}{} \"{}\"{with}", line.role, cap(&line.name, 60)) }
     }
 
     fn hover(&mut self, run: &mut Run, step: &Value) -> Result<String> {
@@ -2031,7 +2165,8 @@ impl Hands {
         self.allowed(run, &window, &step_said)?;
         let clear = yes(step, "clear") || yes(step, "replace");
         let (mut into, mut over) = (String::new(), false);
-        let named = place.as_ref().and_then(|p| p.line.as_ref()).map(|l| l.node.clone());
+        let meant = place.as_ref().and_then(|p| p.line.clone());
+        let named = meant.as_ref().map(|l| l.node.clone());
         if let Some(mut p) = place {
             self.enter(run, &mut p)?;
             into = p.line.as_ref().map(|l| format!(" into {}", self.brief(l))).unwrap_or_default();
@@ -2047,6 +2182,9 @@ impl Hands {
         }
         if run.shared {
             self.keyboard()?;
+        }
+        if let Some(l) = &meant {
+            self.yet(run, &window, l)?;
         }
         if !over && !self.filled(run, &text, clear)? {
             self.aimed(run)?;
@@ -2066,6 +2204,11 @@ impl Hands {
         }
         // Read back: a field that drops or changes letters is told of.
         self.pause(run, 30)?;
+        if let Some(l) = meant.as_ref().filter(|l| l.alike) {
+            if self.stands(l)?.is_none() {
+                run.notes.push(format!("the window went on while this was typed: check that it stands in {}", self.brief(l)));
+            }
+        }
         let now = match run.field.clone() {
             Some(id) => self.desk.node(&id)?,
             None if run.shared => self.desk.focus()?.node,
@@ -2264,7 +2407,7 @@ impl Hands {
                 }
                 match self.set_one(run, &Value::Object(one)) {
                     Ok(said) => done.push(said),
-                    Err(e) if done.is_empty() || e == SHARED || e == AGAIN => return Err(e),
+                    Err(e) if done.is_empty() || e == SHARED || e == AGAIN || e == MOVED => return Err(e),
                     Err(e) => return Err(format!("\"{name}\": {e}. Before that: {}", done.join("; "))),
                 }
             }
@@ -2297,6 +2440,7 @@ impl Hands {
         if line.role != "combo box" {
             self.pressing(run, &place.window, step, At::Line(&line), true)?;
         }
+        self.yet(run, &place.window, &line)?;
         // On or off.
         if node.checked.is_some() || node.can(Can::Toggle) {
             let want = on_off(&value).ok_or_else(|| format!("{brief} is on or off: set it to true or false"))?;
@@ -2337,7 +2481,7 @@ impl Hands {
                 }
             }
             match self.choose(run, &mut place, &text) {
-                Err(why) if why == SHARED || why == AGAIN => return Err(why),
+                Err(why) if why == SHARED || why == AGAIN || why == MOVED => return Err(why),
                 Ok(()) => return Ok(format!("Chose \"{}\" in {brief}", cap(&text, 60))),
                 Err(why) if node.fixed || !node.can(Can::Set) => return Err(why),
                 Err(_) => {}
@@ -2410,15 +2554,18 @@ impl Hands {
             Ok(if value.is_empty() { (squash(&n.name), true) } else { (value, false) })
         };
         let (mut had, named) = shows(self)?;
+        // Entries of other lists are none of this one's, whatever their name.
+        let open = self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(true));
+        let before = if open { View::default() } else { self.look(&session, &place.window)? };
+        let (seen, hidden): (HashSet<String>, HashSet<String>) = (before.lines.into_iter().map(|l| l.node).collect(), before.away.into_iter().map(|l| l.node).collect());
         self.front(run, &place.window)?;
         if !run.shared && self.desk.grabs(&line.node)? {
             self.lull(run, &format!("{} takes the keyboard for a moment to be chosen from", self.brief(&line)))?;
         }
-        if run.shared {
-            // Without the keyboard in it an opened list takes no choice.
-            self.desk.act(&line.node, &Act::Focus)?;
-        }
-        if !self.desk.act(&line.node, &Act::Open(true))? {
+        // Without the keyboard in it an opened list takes no choice. One that
+        // does not take it when asked gets it with a click.
+        let has_keys = !run.shared || self.desk.act(&line.node, &Act::Focus)?;
+        if !has_keys || !self.desk.act(&line.node, &Act::Open(true))? {
             let (x, y) = self.reach(run, place)?;
             self.click_at(run, x, y, Button::Left, 1, &[])?;
         }
@@ -2428,7 +2575,9 @@ impl Hands {
         loop {
             self.pause(run, 80)?;
             let view = self.look(&session, &place.window)?;
-            let options: Vec<&Line> = view.lines.iter().chain(&view.away).filter(|l| matches!(l.role.as_str(), "list item" | "menu item" | "radio button" | "row") && l.node != line.node).collect();
+            let inside = self.inside(&place.window, &line.node);
+            let came = |l: &Line| inside.contains(&l.node) || !seen.contains(&l.node) && !(l.away && hidden.contains(&l.node));
+            let options: Vec<&Line> = view.lines.iter().chain(&view.away).filter(|l| matches!(l.role.as_str(), "list item" | "menu item" | "radio button" | "row") && l.node != line.node && came(l)).collect();
             let fits = |f: &dyn Fn(&str) -> bool| options.iter().find(|l| f(&l.name.to_lowercase())).map(|l| (*l).clone());
             let hit = fits(&|n| n == want).or_else(|| fits(&|n| n.starts_with(&want))).or_else(|| fits(&|n| n.contains(&want)));
             if let Some(hit) = hit {
@@ -2477,7 +2626,10 @@ impl Hands {
                             return Ok(());
                         }
                         run.field = Some(line.node.clone());
-                        self.desk.act(&line.node, &Act::Open(true))?;
+                        if !has_keys || !self.desk.act(&line.node, &Act::Open(true))? {
+                            let (x, y) = self.reach(run, place)?;
+                            self.click_at(run, x, y, Button::Left, 1, &[])?;
+                        }
                         self.pause(run, 80)?;
                         self.send(run, &[Step::Text { text: hit.name.clone() }])?;
                         self.press(run, &["enter".into()], 5)?;
@@ -2498,9 +2650,37 @@ impl Hands {
             if Instant::now() > end {
                 let names: Vec<String> = options.iter().take(40).map(|l| format!("\"{}\"", cap(&l.name, 40))).collect();
                 let _ = self.desk.act(&line.node, &Act::Open(false));
+                // It shows its entries to nobody, but goes to the one whose
+                // name is typed, as a web page's lists do.
+                if names.len() < 2 && self.desk.act(&line.node, &Act::Focus)? {
+                    self.pause(run, 60)?;
+                    if self.desk.node(&line.node)?.is_some_and(|n| n.focused && n.open != Some(true)) {
+                        run.field = Some(line.node.clone());
+                        self.send(run, &[Step::Text { text: text.into() }])?;
+                        let end = Instant::now() + Duration::from_millis(500);
+                        let mut now = shows(self)?.0;
+                        while now.to_lowercase() != want && Instant::now() < end {
+                            self.pause(run, 40)?;
+                            now = shows(self)?.0;
+                        }
+                        if now.to_lowercase() == want {
+                            return Ok(());
+                        }
+                        if now != had {
+                            return Err(format!("{} does not tell what it holds. Typing \"{text}\" made it \"{now}\", so it may have no such entry", self.brief(&line)));
+                        }
+                    }
+                }
                 return Err(if names.is_empty() { format!("{} showed no entries to choose from", self.brief(&line)) } else { format!("{} has no \"{text}\". It has: {}", self.brief(&line), names.join(", ")) });
             }
         }
+    }
+
+    /// What a control holds, whether in view or not.
+    fn inside(&mut self, w: &Window, node: &str) -> HashSet<String> {
+        let nodes = self.desk.tree(w.id, MOST).map(|t| t.nodes).unwrap_or_default();
+        let Some(at) = nodes.iter().position(|n| n.id == node) else { return HashSet::new() };
+        nodes[at + 1..].iter().take_while(|n| n.depth > nodes[at].depth).map(|n| n.id.clone()).collect()
     }
 
     fn key(&mut self, run: &mut Run, step: &Value) -> Result<String> {
@@ -2945,7 +3125,10 @@ impl Hands {
         if s.shots.len() > 6 {
             s.shots.pop_front();
         }
-        s.frame = Some(frame);
+        s.frames.push_back((s.count, frame));
+        if s.frames.len() > 200 {
+            s.frames.pop_front();
+        }
         small
     }
 
@@ -2957,7 +3140,7 @@ impl Hands {
         let s = self.session(session);
         let old = match v.as_bool() {
             Some(false) => return None,
-            Some(true) => s.shots.back()?,
+            Some(true) => s.shots.iter().find(|o| s.base.as_ref().is_some_and(|b| b.0 == o.number)).or(s.shots.back())?,
             None => s.shots.iter().find(|o| number(v) == Some(o.number as f64))?,
         };
         if (old.frame.area.w, old.frame.area.h) != (area.w, area.h) || old.frame.window.map(|w| w.0) != window.map(|w| w.id) {
@@ -2997,11 +3180,7 @@ impl Hands {
             Some(w) => Some(self.named(&session, w)?),
             None => None,
         };
-        let region = get(step, &["region", "clip"]).and_then(|r| match r {
-            Value::Array(a) if a.len() == 4 => Some([number(&a[0])?, number(&a[1])?, number(&a[2])?, number(&a[3])?]),
-            Value::Object(_) => Some([num(r, "x")?, num(r, "y")?, num(r, "w").or_else(|| num(r, "width"))?, num(r, "h").or_else(|| num(r, "height"))?]),
-            _ => None,
-        });
+        let region = if target_of(step).is_none() { self.part(&session, step, window.as_ref())? } else { None };
         let (mut area, mut what) = (whole, String::from("the whole desktop"));
         let mut portrait = None;
         if let Some(v) = target_of(step) {
@@ -3010,18 +3189,7 @@ impl Hands {
             area = Rect::new(r.x - 12, r.y - 12, r.w + 24, r.h + 24).meet(&whole);
             what = self.brief(&line);
             window = Some(w);
-        } else if let Some([x, y, w, h]) = region {
-            // In the latest picture's pixels, or the desktop's before one.
-            let r = match self.session(&session).frame.clone().filter(|_| window.is_none()) {
-                Some(f) => {
-                    let (a, b) = (f.point(x, y, None), f.point(x + w, y + h, None));
-                    Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1)
-                }
-                None => {
-                    let o = window.as_ref().map(|w| w.rect).unwrap_or_default();
-                    Rect::new(o.x + x as i32, o.y + y as i32, w as i32, h as i32)
-                }
-            };
+        } else if let Some(r) = region {
             area = r.meet(&whole);
             what = "that part".into();
         } else if let Some(w) = &window {
@@ -3052,7 +3220,10 @@ impl Hands {
                 let (p, r) = self.window_picture(w, &all)?;
                 let (kx, ky) = (p.w as f64 / r.w.max(1) as f64, p.h as f64 / r.h.max(1) as f64);
                 let part = area.meet(&r);
-                area = if part.empty() { area } else { part };
+                if part.empty() {
+                    return Err(format!("that part is not in {}: region is in pixels of the last picture you had seen when you wrote this", self.label(&session, w)));
+                }
+                area = part;
                 p.cut(Rect::new(((area.x - r.x) as f64 * kx) as i32, ((area.y - r.y) as f64 * ky) as i32, (area.w as f64 * kx) as i32, (area.h as f64 * ky) as i32))
             }
             _ => self.desk.capture(area)?,
@@ -3076,18 +3247,39 @@ impl Hands {
         }
         // A small part is shown larger, so that it can be read.
         let long = pic.w.max(pic.h).max(1);
-        if long < 500 {
-            pic = pic.larger((1_000 / long).clamp(1, 4));
+        let times = if long < 500 { (1_000 / long).clamp(1, 4) } else { 1 };
+        // A second look tells whether anything moves, and then what. While an
+        // order runs its hands need the time, and it tells that itself.
+        let mut facts = String::new();
+        if region.is_none() && target_of(step).is_none() && !yes(step, "marks") && !self.playing_on() && get(step, &["wait"]).is_none_or(|v| on_off(v) != Some(false)) {
+            let mut again = |h: &mut Self| -> Result<Picture> {
+                let Some(w) = &window else { return h.desk.capture(area) };
+                let all = h.desk.windows()?;
+                Ok(h.window_picture(w, &all)?.0)
+            };
+            let taken = Instant::now();
+            self.desk.next(Duration::from_millis(35));
+            if again(self)? != pic {
+                let (last, moves) = self.motion(run, (taken, pic), |p| if times > 1 { p.larger(times) } else { p.within(SIDE) }, &mut again)?;
+                (pic, facts) = (last, moves.said());
+                if !facts.is_empty() {
+                    facts.insert(0, '\n');
+                    self.session(&session).moved = Some(Instant::now());
+                }
+            }
+        }
+        if times > 1 {
+            pic = pic.larger(times);
         }
         let size = (area.w, area.h);
         if let Some((text, part)) = self.since(&session, step, &pic, area, window.as_ref()) {
-            return Ok((text, part));
+            return Ok((text + facts.trim_start(), part));
         }
         let pic = self.give(&session, pic, area, window.as_ref());
         let n = self.session(&session).count;
         let shown = if (pic.w as i32, pic.h as i32) == size { String::new() } else { format!(", shown at {}x{}", pic.w, pic.h) };
         let hint = if pic.w < size.0 as u32 { " Small text: screenshot{\"region\":[x,y,w,h]} shows a part in full." } else { "" };
-        Ok((format!("Picture {n} of {what} (screen {}x{}{shown}). x and y of the next action are pixels of this picture.{hint}", size.0, size.1), Some(pic)))
+        Ok((format!("Picture {n} of {what} (screen {}x{}{shown}). x and y of the next action are pixels of this picture.{hint}{}", size.0, size.1, facts.trim_end()), Some(pic)))
     }
 
     fn state(&mut self, run: &mut Run, step: &Value) -> Result<String> {
@@ -3311,7 +3503,7 @@ impl Hands {
         }
         if target_of(step).is_none() {
             if let Some((x, y)) = num(step, "x").zip(num(step, "y")).filter(|_| action(step) != "window") {
-                let (x, y) = self.on_screen(session, x, y).ok()?;
+                let (x, y) = self.on_screen(session, step, x, y).ok()?;
                 return Some(self.window_at(session, x, y).ok()?.map_or_else(|| DESKTOP.into(), |w| called(&w)));
             }
         }
@@ -3333,16 +3525,23 @@ impl Hands {
     }
 
     pub fn run(&mut self, ask: &Ask, watch: &mut dyn Watch) -> Reply {
-        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, clicked: 0, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None };
+        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, rule: false, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, clicked: 0, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None };
         self.last = Some(Instant::now());
         // An order goes on only while it is looked at: hands cannot do two
         // things.
+        self.catch_up(&ask.session);
         let act = action(&ask.input);
         if self.playing_on() && !(matches!(act.as_str(), "play" | "state" | "find" | "screenshot" | "cursor") || act == "clipboard" && only_looks(&ask.input)) {
             let own = self.playing.as_ref().is_some_and(|p| p.session == ask.session);
             self.over(false, if own { "you went on to something else" } else { "another session needed the hands" });
         }
+        // What moves does not wait while the model thinks.
+        let playing = self.playing_on();
+        let gone = self.session(&ask.session).moved.take().map(|m| m.elapsed().as_secs_f64()).filter(|s| *s >= 2.0 && !playing);
         let mut reply = self.answer(&mut run);
+        if let Some(s) = gone {
+            reply.text.insert_str(0, &format!("{s:.0} s went by since your last picture; it went on without you.\n"));
+        }
         if !self.playing_on() {
             self.desk.release();
         }
@@ -3365,7 +3564,7 @@ impl Hands {
         let had = steps.len();
         while steps.len() == had {
             match run.come.pop_front().map_or_else(|| more.recv_timeout(Duration::from_millis(15)), Ok) {
-                Ok(Next::Step(step)) => steps.extend(steps_of(&json!({"steps": [step]}))),
+                Ok(Next::Step(step)) => steps.extend(steps_of(&json!({"steps": [step], "picture": input.get("picture")}))),
                 Ok(Next::Not(why)) => return Err(why),
                 Ok(Next::Whole(whole)) => {
                     let elsewhere = ["backend", "display"].iter().find(|k| whole.get(**k) != input.get(**k));
@@ -3400,7 +3599,7 @@ impl Hands {
                     Ok(p) => p,
                     Err(e) => return bad(e),
                 };
-                let (x, y) = self.session(&session).frame.as_ref().map_or((p.x, p.y), |f| f.back(p.x, p.y));
+                let (x, y) = self.session(&session).frames.back().map_or((p.x, p.y), |f| f.1.back(p.x, p.y));
                 return Reply { quotes: false, ..fine(format!("Cursor at {x}, {y} (in the latest picture; on the desktop {}, {}).", p.x, p.y)) };
             }
             "play" => {
@@ -3555,26 +3754,51 @@ impl Hands {
             return Reply { error: true, ..fine(text) };
         }
         let mut shown = Shown { what: what.clone(), pointer: run.pointer, click, app: run.program.clone(), window: run.window, ..Shown::default() };
+        let mut moving = false;
         if acts || waited {
             let w = self.current(&session).ok();
             // A list that ends with a wait is over when that is.
             if acts && !waited {
                 match self.settle(run, w.as_ref(), PATIENCE) {
-                    Ok(true) => text.push_str("(still moving)\n"),
-                    Ok(false) => {}
+                    Ok(still) => moving = still,
                     Err(_) => return Reply { error: true, ..fine(text) },
                 }
+            }
+            // Waited for something else, and it moves on: that is told too.
+            if let Some(w) = w.as_ref().filter(|_| waited && failed.is_none() && !steps.iter().any(|s| yes(s, "change"))) {
+                let was = self.glance(w);
+                self.desk.next(Duration::from_millis(35));
+                moving = differing(&was, &self.glance(w)) > 2;
             }
             crate::mark("at rest");
             match self.news(run, &input, &before) {
                 Ok((news, now)) => {
                     crate::mark("news");
                     text.push_str(&news);
-                    let wanted = run.ask.sees && picture.is_none() && get(&input, &["screenshot_after"]).is_none_or(|v| on_off(v) != Some(false));
-                    if let Some(w) = now.filter(|_| wanted) {
+                    let wanted = picture.is_none() && get(&input, &["screenshot_after"]).is_none_or(|v| on_off(v) != Some(false));
+                    let mut facts = String::new();
+                    // Who cannot see is told what moves all the same.
+                    if let Some(w) = now.filter(|_| wanted && (run.ask.sees || moving)) {
                         let all = self.desk.windows().unwrap_or_default();
-                        if let Ok((p, area)) = self.window_picture(&w, &all) {
-                            if let Some((news, part)) = self.since(&session, &input, &p, area, Some(&w)) {
+                        if let Ok((mut p, area)) = self.window_picture(&w, &all) {
+                            if moving {
+                                let first = (Instant::now(), p.clone());
+                                match self.motion(run, first, |p| p.within(SIDE), &mut |h: &mut Self| h.window_picture(&w, &all).map(|p| p.0)) {
+                                    Ok((last, moves)) => (p, facts) = (last, moves.said()),
+                                    Err(e) if e == STOPPED => return Reply { error: true, ..fine(text) },
+                                    // It is gone meanwhile: the last picture tells.
+                                    Err(_) => {}
+                                }
+                                crate::mark("what moves");
+                                text.push_str(&facts);
+                                if !facts.is_empty() {
+                                    self.session(&session).moved = Some(Instant::now());
+                                }
+                            }
+                            if !run.ask.sees {
+                                let p = self.give(&session, p, area, Some(&w));
+                                text.push_str(&format!("Places are pixels of the window's picture ({}x{}).\n", p.w, p.h));
+                            } else if let Some((news, part)) = self.since(&session, &input, &p, area, Some(&w)) {
                                 text.push_str(&news);
                                 picture = part;
                             } else {
@@ -3584,12 +3808,15 @@ impl Hands {
                             }
                         }
                     }
+                    if moving && facts.is_empty() {
+                        text.push_str("(still moving)\n");
+                    }
                 }
                 Err(e) => text.push_str(&format!("{e}\n")),
             }
         }
-        if let (Some(p), Some(f)) = (shown.pointer, self.session(&session).frame.as_ref().filter(|_| picture.is_some())) {
-            shown.pointer = Some(f.back(p.0, p.1));
+        if let (Some(p), Some(f)) = (shown.pointer, self.session(&session).frames.back().filter(|_| picture.is_some())) {
+            shown.pointer = Some(f.1.back(p.0, p.1));
         }
         shown.picture = picture;
         crate::mark("picture");
@@ -3750,12 +3977,16 @@ mod tests {
         stop: bool,
         /// A click handed to a window is heeded.
         heeds: bool,
+        /// Nobody tells whether what was handed over got there.
+        vague: bool,
         /// Where a ball is, and a paddle that goes by the arrow keys.
         game: Option<(i32, i32)>,
         /// How far the list is rolled down that holds only what it shows.
         rolled: i32,
         /// A window that comes up when the list was asked for this often.
         late: Option<(usize, Window)>,
+        /// What a slow reading gives: the rows of several moments.
+        torn: Option<Vec<Node>>,
     }
 
     #[derive(Clone, Default)]
@@ -3779,6 +4010,10 @@ mod tests {
             Ok(s.windows.clone())
         }
         fn tree(&mut self, window: u64, _: usize) -> Result<Tree> {
+            if let Some(nodes) = self.0.borrow().torn.clone().filter(|_| window == 1) {
+                std::thread::sleep(ONE_MOMENT * 2);
+                return Ok(Tree { nodes, cut: false });
+            }
             Ok(Tree { nodes: if window == 1 { self.0.borrow().nodes.clone() } else { vec![] }, cut: false })
         }
         fn node(&mut self, id: &str) -> Result<Option<Node>> {
@@ -3792,7 +4027,7 @@ mod tests {
             s.acts.push(format!("{id} {act:?}"));
             match act {
                 Act::Focus => s.nodes.iter_mut().for_each(|n| n.focused = n.id == id),
-                Act::Set(t) => s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.value = Some(t.clone())),
+                Act::Set(t) if s.nodes.iter().any(|n| n.id == id && (n.role != "combo box" || n.can(Can::Set))) => s.nodes.iter_mut().filter(|n| n.id == id).for_each(|n| n.value = Some(t.clone())),
                 Act::Press => s.nodes.push(Node { id: "done".into(), depth: 1, role: "text".into(), name: "Saved it".into(), ..Node::default() }),
                 Act::Scroll { down, .. } if id == "l" => {
                     s.rolled = (s.rolled + down).clamp(0, 30);
@@ -3838,6 +4073,9 @@ mod tests {
         }
         fn takes(&mut self, _: u64, _: Option<&str>, _: &Step) -> Result<Sent> {
             Ok(self.0.borrow().takes.unwrap_or(Sent::No))
+        }
+        fn sure(&self) -> bool {
+            !self.0.borrow().vague
         }
         fn deliver(&mut self, _: u64, _: Option<&str>, steps: &[Step]) -> Result<()> {
             self.0.borrow_mut().handed.extend(steps.iter().cloned());
@@ -3979,7 +4217,7 @@ mod tests {
         call(&mut h, json!({"action": "screenshot", "region": [0, 90, 200, 40]}));
         let done = d.0.borrow().steps.len();
         let r = call(&mut h, json!({"action": "click", "x": 60, "y": 5_000}));
-        assert!(r.error && r.text.contains("outside the latest picture (picture 2") && d.0.borrow().steps.len() == done, "{}", r.text);
+        assert!(r.error && r.text.contains("lies outside picture 2 (") && d.0.borrow().steps.len() == done, "{}", r.text);
         call(&mut h, json!({"action": "state"}));
         call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
         let r = call(&mut h, json!({"action": "click", "x": 60, "y": 110}));
@@ -4010,6 +4248,104 @@ mod tests {
         let handed = d.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count();
         call(&mut h, click);
         assert_eq!(d.0.borrow().handed.iter().filter(|s| matches!(s, Step::Down { .. })).count(), handed);
+    }
+
+    #[test]
+    fn a_click_that_rests_on_nothing_says_so() {
+        for heeds in [true, false] {
+            let (mut h, d) = desk();
+            (d.0.borrow_mut().takes, d.0.borrow_mut().heeds, d.0.borrow_mut().vague) = (Some(Sent::Yes), heeds, true);
+            for _ in 0..2 {
+                let r = call(&mut h, json!({"action": "click", "target": "Save", "by": "mouse", "wait": false}));
+                assert!(!r.error && r.text.contains("not known whether it arrived") != heeds, "{}", r.text);
+            }
+            // The person's mouse is not used for it unasked.
+            assert!(d.0.borrow().steps.is_empty());
+        }
+    }
+
+    /// Requests with a button and a field each, the newest on top. `kept`:
+    /// a row's controls stay its own; else those on top get the new words.
+    fn requests(d: &Fake, all: &[i32], kept: bool) {
+        let mut s = d.0.borrow_mut();
+        s.nodes.truncate(5);
+        for (i, r) in all.iter().enumerate() {
+            let (id, y) = (if kept { *r } else { i as i32 }, 200 + i as i32 * 30);
+            let node = |kind: &str, role: &str, name: &str, x: i32| Node { id: format!("{kind}{id}"), depth: 1, role: role.into(), name: name.into(), rect: Rect::new(x, y, 80, 20), ..Node::default() };
+            s.nodes.push(node("t", "text", &format!("Request {r}"), 10));
+            s.nodes.push(Node { can: vec![Can::Set], value: Some(String::new()), ..node("f", "text box", "Note", 100) });
+            s.nodes.push(Node { can: vec![Can::Press], ..node("b", "button", "Accept", 200) });
+        }
+    }
+
+    #[test]
+    fn a_row_that_comes_between_changes_nobody_elses_button() {
+        for kept in [true, false] {
+            let index = |text: &str, what: &str| {
+                let row = text.lines().skip_while(|l| !l.contains("Request 39")).find(|l| l.contains(what)).unwrap_or_else(|| panic!("{text}"));
+                row.split(['[', ']']).nth(1).unwrap().parse::<u32>().unwrap()
+            };
+            let own = |kind: &str, at: i32| format!("{kind}{}", if kept { 39 } else { at });
+            let (mut h, d) = desk();
+            requests(&d, &[39, 38, 37], kept);
+            let text = call(&mut h, json!({"action": "state"})).text;
+            let (accept, note) = (index(&text, "Accept"), index(&text, "Note"));
+            requests(&d, &[41, 40, 39, 38, 37], kept);
+            let r = call(&mut h, json!({"action": "click", "target": accept}));
+            assert!(!r.error && r.text.contains("\"Accept\" (Request 39)"), "{}", r.text);
+            assert!(d.0.borrow().acts.contains(&format!("{} Press", own("b", 2))), "{:?}", d.0.borrow().acts);
+            // Typing into its field, two steps later in one call.
+            requests(&d, &[39, 38, 37], kept);
+            let text = call(&mut h, json!({"action": "state"})).text;
+            assert_eq!(index(&text, "Note"), note, "{text}");
+            requests(&d, &[40, 39, 38, 37], kept);
+            let r = call(&mut h, json!({"action": "batch", "steps": [{"action": "set", "target": note, "value": "a"}, {"action": "set", "target": note, "value": "yes"}]}));
+            assert!(!r.error && r.text.contains("(Request 39)"), "{}", r.text);
+            let s = d.0.borrow();
+            let holds: Vec<&str> = s.nodes.iter().filter(|n| n.value.as_deref() == Some("yes")).map(|n| n.id.as_str()).collect();
+            assert_eq!(holds, [own("f", 1)]);
+            drop(s);
+            // One that is there no more is not replaced by its neighbour.
+            requests(&d, &[39, 38], kept);
+            call(&mut h, json!({"action": "state"}));
+            requests(&d, &[41, 40], kept);
+            let before = d.0.borrow().acts.len();
+            let r = call(&mut h, json!({"action": "click", "target": accept}));
+            assert!(r.error && r.text.contains("(Request 39) is gone") && r.text.contains("Request 41"), "{}", r.text);
+            assert_eq!(d.0.borrow().acts.len(), before);
+        }
+    }
+
+    #[test]
+    fn a_window_that_moves_while_it_is_read_is_read_as_it_is() {
+        let (mut h, d) = desk();
+        requests(&d, &[39, 38, 37], true);
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        // Its row was still on its way when it was read, so that nothing
+        // seemed to be where the button is.
+        let mut torn = d.0.borrow().nodes.clone();
+        torn.iter_mut().filter(|n| n.id.ends_with("38")).for_each(|n| n.rect.y -= 25);
+        d.0.borrow_mut().torn = Some(torn);
+        let r = call(&mut h, json!({"action": "click", "x": 240, "y": 240}));
+        assert!(!r.error && r.text.contains("\"Accept\" (Request 38)"), "{}", r.text);
+        // A gap in a window that rests is a place like any other.
+        d.0.borrow_mut().torn = None;
+        d.0.borrow_mut().nodes.retain(|n| n.id != "b38");
+        let r = call(&mut h, json!({"action": "click", "x": 240, "y": 240}));
+        assert!(!r.error && r.text.contains("no control has a name"), "{}", r.text);
+    }
+
+    #[test]
+    fn a_list_takes_no_entry_of_another_list() {
+        let (mut h, d) = desk();
+        {
+            let mut s = d.0.borrow_mut();
+            let node = |id: &str, depth, role: &str, name: &str, y| Node { id: id.into(), depth, role: role.into(), name: name.into(), rect: Rect::new(10, y, 100, 20), can: vec![Can::Press], ..Node::default() };
+            let list = Node { value: Some("Red".into()), can: vec![Can::Open], ..node("c", 1, "combo box", "Color", 200) };
+            s.nodes.extend([list, node("c1", 2, "list item", "Red", 220), node("l", 1, "list", "Others", 240), node("o1", 2, "list item", "Blue", 240)]);
+        }
+        let r = call(&mut h, json!({"action": "set", "target": "Color", "value": "Blue"}));
+        assert!(r.error && !d.0.borrow().acts.iter().any(|a| a.starts_with("o1")), "{}: {:?}", r.text, d.0.borrow().acts);
     }
 
     #[test]
@@ -4200,6 +4536,52 @@ mod tests {
     }
 
     #[test]
+    fn places_in_one_reply_are_of_the_picture_seen_before_it() {
+        let (mut h, d) = desk();
+        let said = |session: &str, input: Value| Ask { session: session.into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), more: None };
+        let mut all = Only(&["Writer", "Paint"]);
+        has_read("reply", "1");
+        // Nothing seen yet: a place in the same reply can be of no picture.
+        assert!(!h.run(&said("reply", json!({"action": "screenshot"})), &mut all).error);
+        assert!(h.run(&said("reply", json!({"action": "click", "x": 20, "y": 30})), &mut all).text.contains("ake a screenshot first"));
+        has_read("reply", "2");
+        // The whole desktop is shown smaller than it is, and three parts of it
+        // are asked for in one reply.
+        let shown = h.session("reply").frames.back().unwrap().1.clone();
+        let k = shown.area.w as f64 / shown.w as f64;
+        let near = |a: f64, b: i32| (a * k - b as f64).abs() <= k + 1.0;
+        for [x, y, w, t] in [[460, 225, 40, 40], [660, 172, 40, 40], [440, 330, 120, 35]] {
+            let r = h.run(&said("reply", json!({"action": "screenshot", "region": [x, y, w, t]})), &mut all);
+            let area = h.session("reply").frames.back().unwrap().1.area;
+            assert!(!r.error && near(x as f64, area.x) && near(y as f64, area.y) && near(w as f64, area.w) && near(t as f64, area.h), "{area:?} {}", r.text);
+        }
+        // Clicks and lists of steps as well, also after a picture of their own.
+        let (x, y) = (60.0 / k, 110.0 / k);
+        let went = |d: &Fake, to: i32| d.0.borrow().steps.iter().any(|s| matches!(s, Step::Move { x, y } if (x - 60).abs() <= 2 && (y - to).abs() <= 2));
+        let asked = h.presses("reply", &json!({"action": "click", "x": x, "y": y}));
+        assert!(matches!(asked.as_slice(), [p] if p.names == ["Save"]), "{asked:?}");
+        let r = h.run(&said("reply", json!({"action": "click", "x": x, "y": y})), &mut all);
+        assert!(r.text.contains("\"Save\"") && went(&d, 110), "{} {:?}", r.text, d.0.borrow().steps);
+        let r = h.run(&said("reply", json!({"action": "batch", "steps": [{"action": "screenshot", "region": [0, 0, 40, 40]}, {"action": "click", "x": x, "y": 50.0 / k}]})), &mut all);
+        assert!(!r.error && went(&d, 50), "{} {:?}", r.text, d.0.borrow().steps);
+        // A step can name its picture, and a list for all of its steps.
+        let window = h.session("reply").count + 1;
+        h.run(&said("reply", json!({"action": "screenshot", "window": "Letter"})), &mut all);
+        for named in [json!({"action": "click", "x": 60, "y": 110, "picture": window}), json!({"action": "batch", "picture": window, "steps": ["click 60,110"]})] {
+            let asked = h.presses("reply", &named);
+            assert!(matches!(asked.as_slice(), [p] if p.names == ["Save"]), "{named}: {asked:?}");
+        }
+        assert!(h.run(&said("reply", json!({"action": "click", "x": 1, "y": 1, "picture": 99})), &mut all).text.contains("here is no picture 99"));
+        // Asked the same again it has seen nothing new; then it has.
+        has_read("reply", "2");
+        h.catch_up("reply");
+        assert_eq!(h.session("reply").base.as_ref().unwrap().0, 1);
+        has_read("reply", "3");
+        h.catch_up("reply");
+        assert!(h.session("reply").base.as_ref().unwrap().0 >= window);
+    }
+
+    #[test]
     fn enter_in_a_field_does_not_press_the_button_that_was_used_last() {
         let (mut h, d) = desk();
         d.0.borrow_mut().takes = Some(Sent::Yes);
@@ -4300,7 +4682,12 @@ mod tests {
         drop(s);
         // Nothing runs any more.
         assert!(call(&mut h, json!({"action": "play"})).error);
-        assert!(call(&mut h, order(json!({"clicks": true}))).text.contains("without controls"));
+        // A click on free ground goes there, one on a control never does.
+        fake.0.borrow_mut().handed.clear();
+        let r = call(&mut h, order(json!({"clicks": true, "code": "if (t < 0.1) click(500, 400); else click(50, 110)", "look": 2})));
+        assert!(r.text.contains("its click at 50, 110 would have pressed button \"Save\""), "{}", r.text);
+        let s = fake.0.borrow();
+        assert!(s.handed.contains(&Step::Move { x: 500, y: 400 }) && !s.handed.contains(&Step::Move { x: 50, y: 110 }), "{:?}", s.handed);
     }
 
     #[test]
@@ -4330,6 +4717,89 @@ mod tests {
         fake.0.borrow_mut().windows.push(Window { id: 5, pid: 1, title: "Game over".into(), program: "Writer".into(), rect: Rect::new(900, 0, 100, 100), ..Window::default() });
         let r = call(&mut h, json!({"action": "play", "look": 0.4}));
         assert!(r.text.contains("a new window came up: \"Game over\""), "{}", r.text);
+    }
+
+    #[test]
+    fn an_order_begins_the_game_and_waits_for_what_comes() {
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().takes = Some(Sent::Yes);
+        fake.0.borrow_mut().game = Some((-100, 300));
+        // A picture of the whole desktop shows the window as well.
+        call(&mut h, json!({"action": "screenshot"}));
+        let r = call(&mut h, order(json!({"start": "space", "look": 0.5, "see": {"ball": "red", "paddle": "green"}})));
+        assert!(!r.error && r.text.contains("ball not in sight so far") && r.text.contains(" runs, "), "{}", r.text);
+        let space = Step::Press { key: "space".into() };
+        assert_eq!(fake.0.borrow().handed.iter().filter(|s| **s == space).count(), 1);
+        fake.0.borrow_mut().game = Some((500, 300));
+        let r = call(&mut h, json!({"action": "play", "look": 0.3}));
+        assert!(!r.error && r.text.contains("ball (#ff0000) at 39"), "{}", r.text);
+        assert!(fake.0.borrow().handed.contains(&Step::Press { key: "right".into() }));
+        // A control is no start, and a place has to be in the window.
+        fake.0.borrow_mut().nodes[4].disabled = false;
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        let r = call(&mut h, order(json!({"start": [60, 140], "region": [0, 280, 800, 300]})));
+        assert!(r.error && r.text.contains("\"Send\" begins it"), "{}", r.text);
+        assert!(call(&mut h, order(json!({"start": [5_000, 140]}))).text.contains("is not in Writer"));
+    }
+
+    #[test]
+    fn the_next_order_takes_over_without_a_gap() {
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().takes = Some(Sent::Yes);
+        fake.0.borrow_mut().game = Some((400, 300));
+        call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        let hold = |more: &str, keys: &str| order(json!({"see": {"ball": "red"}, "keys": keys, "code": format!("hold('{}'); {more}", keys.split(' ').next().unwrap()), "look": 0.1}));
+        call(&mut h, hold("state.n = 7", "right"));
+        // One that cannot be read changes nothing.
+        let r = call(&mut h, hold("if (", "right"));
+        assert!(r.error && r.text.contains("cannot be read") && r.text.contains(" runs, "), "{}", r.text);
+        let r = call(&mut h, hold("log('kept', state.n)", "right left"));
+        assert!(!r.error && r.text.contains("It took over from \"keep under the ball\"") && r.text.contains("The hands rested ") && r.text.contains("kept 7"), "{}", r.text);
+        let count = |s: &Step| fake.0.borrow().handed.iter().filter(|h| *h == s).count();
+        let (press, lets) = (Step::Press { key: "right".into() }, Step::Let { key: "right".into() });
+        assert_eq!((count(&press), count(&lets)), (1, 0));
+        call(&mut h, hold("", "left"));
+        assert_eq!((count(&press), count(&lets)), (1, 1), "what it may not use it lets go");
+    }
+
+    #[test]
+    fn a_sound_wakes_an_order() {
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().takes = Some(Sent::Yes);
+        fake.0.borrow_mut().game = Some((400, 300));
+        let mut all = Keeper(Vec::new(), &[]);
+        let said = |input: Value| Ask { session: "hears".into(), input, sees: true, pointer: false, shared: Shared::Idle, stop: Arc::default(), more: None };
+        listens("hears", true);
+        h.run(&said(json!({"action": "screenshot", "window": "Letter"})), &mut all);
+        h.run(&said(order(json!({"code": "if (heard('beep')) done('it beeped')", "look": 0.1}))), &mut all);
+        assert!(h.playing_on());
+        let began = Instant::now();
+        heard("hears", &meccha_watch::moments::What::Tone { hz: vec![880.0] }, began);
+        while h.playing_on() && began.elapsed() < Duration::from_secs(3) {
+            h.tick();
+        }
+        println!("from the sound to the order: {} ms", began.elapsed().as_millis());
+        assert!(h.run(&said(json!({"action": "play"})), &mut all).text.contains("it beeped"));
+        listens("hears", false);
+    }
+
+    #[test]
+    fn what_moves_is_told_with_the_picture() {
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().game = Some((400, 100));
+        let still = call(&mut h, json!({"action": "screenshot", "window": "Letter"})).text;
+        assert!(!still.contains("Moving"), "{still}");
+        fake.0.borrow_mut().handed.push(Step::Press { key: "right".into() });
+        let began = Instant::now();
+        let r = call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
+        println!("{} ms: {}", began.elapsed().as_millis(), r.text);
+        assert!(r.text.contains("Moving (middle, pixels a second): bar #00c800 80x10 at (") && r.text.contains(" right ") && r.text.contains("Still so far: box #ff0000 12x12 at (406,306)"), "{}", r.text);
+        // The answer that comes after some thought says how long that was.
+        fake.0.borrow_mut().handed.clear();
+        assert!(!call(&mut h, json!({"action": "state"})).text.contains("went by"));
+        h.session("a").moved = Instant::now().checked_sub(Duration::from_secs(5));
+        assert!(call(&mut h, json!({"action": "state"})).text.starts_with("5 s went by since your last picture; it went on without you.\n"));
+        assert!(!call(&mut h, json!({"action": "state"})).text.contains("went by"), "said once");
     }
 
     #[test]

@@ -1844,8 +1844,14 @@ alone:
 
 - The agent decides itself what its request rests on. It is asked so at the
   end of the message, and says it with `LookUp`, whose fields are those of the
-  side question (one text serves both). Meccha then does the same look, and
-  the agent waits for all of it, as nothing else needs the model meanwhile.
+  side question, said shorter. The look then asks the model nothing:
+  it searches and opens pages side by side, takes out of each the passages
+  that say the most of what was asked (by their words, one page of each place
+  first), and shows the sheets of pictures. Which pictures are the real thing
+  and what sets the best apart, a side question elsewhere, is for the agent to
+  judge: the ones it measures together are what its work is held against. It
+  goes on some seconds after each thing asked for has something to show; what
+  is slower follows with its next step.
 - Whose target it is (`src/scope.rs`) is asked when a call comes that could
   try something. That call waits for the answer, as everywhere.
 - A loosely worded message is read by the agent, not reworded before it.
@@ -1853,7 +1859,19 @@ alone:
   the model, and are dropped and asked anew when it does (`provider::Reach`).
 - While the person types, the server reads what the next request begins with
   (`src/agent/warming.rs`). For that the start of the prompt is the same in
-  every session and folder: paths stand in `<turn_context>`.
+  every session and folder: paths stand in `<turn_context>`. Other programs
+  at that server come first: it waits until none is served (`/slots`) and
+  stops when one waits (`/metrics`). Where the server does not tell both, it
+  reads only once, as the person begins to type. A message sent meanwhile
+  waits for what is being read and goes on from there: it begins with just
+  that, and a server that is stopped may forget it. Keeping several
+  beginnings beside each other is the server's own work, not Meccha's:
+  llama.cpp puts what it has read aside in memory (`--cache-ram`, on by
+  default) or on disk (`--cache-disk`, also over a restart) and takes back
+  what fits a request best.
+- The LookUp call lasts as long as its look and says each search and page as
+  it comes, and before the first word it is shown how far the server has read
+  (`return_progress`), where it tells.
 
 `scripts/pace.mjs --only own` holds this with a stand-in that does one thing
 at a time and reads and writes at the speed of such a machine.
@@ -2287,7 +2305,12 @@ otherwise it becomes `not met` with the harness's gaps. `impossible` ends
 the mission (status `impossible`, reason kept in `outcome`). Every ending
 appends `final_report`: verified criteria with evidence, unverified items,
 checks re-run, the measured line, and what more effort would buy (from the
-auditor). The "keep going" continuation is unchanged.
+auditor). The "keep going" continuation is unchanged. A report without a
+verdict is no finding: another auditor is asked once, and then the
+harness's own checks decide, and the ending says that no independent audit
+confirmed it. After the last round a mission in an attended session begins
+another attempt with the gaps instead of ending; `-p` and daemon runs end
+with the report.
 
 **Shifts.** A shift is a fresh start of the working context: at every
 compaction, when a criterion becomes met while others remain open (only
@@ -2387,6 +2410,7 @@ killing one requires a reason.
 | `/mission overrule <D1> <answer>` | Roll back to its checkpoint and redo with your answer |
 | `/mission held` · `approve <id>` · `always <id>` · `deny <id>` | Actions held for you; after an approval Meccha looks again and does it itself, once; always also allows calls like it for this mission |
 | `/mission commands on\|off` | Whether commands inside this project run without asking while you are away |
+| `/mission sending off` | Ask again before everything the mission sends |
 | `/mission config` | Question deadlines and the advisers |
 | `/answer [Q1 answer]` | Answer waiting questions (a dialog, or inline); mid-turn too |
 | `/inbox` | Everything waiting for you, by mission and by what you do (see [`/inbox`](#inbox)) |
@@ -2583,6 +2607,17 @@ record (`mission::chosen`); an agent's shell is refused. The agent's first
 wording of a goal the user set is the same mission, so the answer still
 holds; a different goal later is another mission, without it.
 
+What a mission is going to send is asked once too, when its agent names it
+(`GoalUpdate`, `sends`: place, who gets it, what). The question goes through
+the permission dialog and only a yes of the person counts: not a hook's, not
+an adviser's, not silence. The yes (`Allowed::Sends`) is sealed for that
+mission. A press counts as covered (`grants::covers`) when all it does is
+send, and the place and the people read from the page or window itself are the
+ones named, in any order; where they cannot be read, or not to the end, it is
+asked or held as ever. After a no the same is not asked beforehand again.
+`/mission sending off` counts at once (`grants::take_back`), beside a running
+turn too, and for a call that was allowed and has not begun.
+
 **The trail and the ribbon (`trail`).** A mission's goal, trail and time
 are one row above the composer while it runs, and the same marks head
 `/mission`, its rows in the inbox and its ending. A goal fills its part of
@@ -2607,7 +2642,27 @@ the registers, then maintenance. Waits name a checkable condition: the
 daemon's `Wait` tool unattended; in the REPL, once continuations are
 spent, the agent waits without a model slot until the earliest question
 deadline or any input from the user (capped by `maxInlineWaitSecs`),
-then continues. There are no loop detectors.
+then continues.
+
+**Going in circles** (`again::Calls`). Every finished call is compared with
+the agent's earlier ones: the same call with the same outcome is said to it
+from the third time on, in the result, as a fact (how often, and whether
+anything was changed in between), and so is a run of `BARREN` (12) calls
+that brought nothing new. Waiting (a call of 10 s or more) and keeping books
+are no circles, and after a compaction looking again is none. Nothing is
+refused and nothing is chosen for it. A live mission that stands still like
+this, or on the same failure (`STANDING`), closes its attempt and asks for
+another way (`try_afresh`); elsewhere the person gets a notice at each 24.
+What failed goes through every compaction word for word (`tried`): the
+summarizer names new ways once, calls seen failing are added, and a line
+goes when the same call later works or the model says so.
+
+**What goes wrong in days.** A request the server refuses (400, 413, 422)
+is not sent again: a live mission goes on from a summary of its work once,
+and after that with pauses. A helper without any sign for 10 minutes
+(`agent::quiet`) is told to whoever waits for it, who decides. A session
+that opens with an `active` mission says that it is not finished and how it
+goes on; it never goes on by itself.
 
 **Settings** (`settings.json` → `missions`, shown in `/config` →
 Questions and `/mission config`): `questionDeadlineSecs` 300 (while you
@@ -4806,10 +4861,22 @@ command to run; never ask for secrets in chat.
 - Desktop control, wherever there is a desktop. `state` and `find` read windows and controls as
   short lines with an `[index]`; `click`, `double`, `right`, `hover`,
   `drag`, `scroll`, `type`, `set`, `key`, `hold`, `open`, `window`,
-  `clipboard` act by index, by words or by a point of the latest picture;
+  `clipboard` act by index, by words or by a point of a picture: the
+  last one the model had seen when it wrote the reply, however many calls
+  the reply holds and whatever pictures they bring, or the one a step names
+  (`"picture": 5`). The agent tells it at each request (`has_read`);
   `wait` and `batch` join them. `screenshot` shows the screen, a window or
   a region in full detail. Pictures are at most 1568 px long; points are
   scaled back and follow a window that has moved.
+- Several alike are told apart by what they stand with (`hands/same.rs`): a
+  line keeps the words of its row and the control that says the first of
+  them, not only its own identity, since some programs hand their controls on
+  from row to row. An index means the control the model saw when it wrote the
+  call. Right before a press or a letter both are asked for once more; if the
+  row has moved it is found again, if it is gone nothing is done, and a place
+  in a picture whose row has changed since is not pressed. Between that look
+  and the act nothing can be stopped: `tests/moving.rs` prints how long it is,
+  and the answer says so when the window moved in just that time.
 - `crates/desk`: the trait `Desk` has few plain primitives, one backend per
   system; everything clever is in `hands.rs` and the same everywhere: a
   control is found again when it moved, does its work through its own
@@ -4881,8 +4948,32 @@ command to run; never ask for secrets in chat.
   never a player of its own: it names its things, keys and place, runs a few
   lines of script in QuickJS for every new picture (`order.rs`, no files, no
   network), and ends when a thing is gone, another screen comes up, its acts
-  have no effect or the model has not looked for a few seconds. `watch` shows
+  have no effect or the model has not looked for `seconds` (30). `watch` shows
   a stretch of time as one sheet of pictures.
+- A game does not wait for a model that thinks, so the way to an order is
+  short. An act or a look after which something moves is answered with what
+  moves (`moves.rs`: a few pictures over some 200 ms; color, size, place and
+  speed of each thing, and what stands still), and the answer after that says
+  how much time went by. `start` begins the game once the order stands, and
+  what is named may come up later. The next order takes over while the hands
+  go on: keys both may hold stay held, `state`, time and counts go on. The
+  answer says what came of each kind of thing (`fish: 12 came, 11 went at
+  basket`), never what that is worth. `gather` meets what the model calls good
+  and keeps clear of what it calls bad.
+- An order may click anywhere in its place but on a control: each click is
+  looked up where it goes, and one that would press a button ends the order.
+  `region` keeps the window's frame and letters out of what it sees.
+- What comes straight on goes nowhere in a picture, it grows: `grow` is the part
+  of its size it gains in a second, and at an even pace it is there after
+  1 / `grow`, however large it looks. `first(list, me)` and `first(list)` say
+  which one is there first, with the seconds until then and until it is past,
+  counted from when a key pressed now takes effect.
+  In a list each keeps its `id`, so that an order does a thing once.
+- While `listen` is on, an order hears what `tell` would tell, by the same
+  words and with its side, at once and not at the next picture. An order that
+  goes by sound may name nothing to see, and its acts need no effect in the
+  picture. What waits for its player needs no order: the model looks, judges
+  and acts. `crates/desk/tests/five.rs` plays five kinds that differ in this.
 - What the screen says marks the session as a web page does.
 
 ### ContextStatus and Handoff (`src/tools/context_tools.rs`)

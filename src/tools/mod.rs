@@ -344,8 +344,10 @@ pub struct AppState {
     pub held: Mutex<Option<crate::judge::Held>>,
     /// What a search the person did not ask for must not say.
     pub own: Mutex<Option<crate::discreet::Own>>,
-    /// What the agent asked to have looked up before its next step.
-    pub look_up: Mutex<Option<Value>>,
+    /// What the agent asked to have looked up, to be told before its next step.
+    pub look_up: Mutex<Option<crate::first_look::Looking>>,
+    /// The request it would look things up for.
+    pub look_about: Mutex<Option<Arc<crate::first_look::About>>>,
     /// Installed skills that wait for their part of the work.
     pub skills_due: Mutex<Vec<crate::skill_due::Due>>,
     /// How the work looked the last time each part of it was looked at.
@@ -356,6 +358,8 @@ pub struct AppState {
     pub clock: crate::clock::Clock,
     /// How earlier runs of a command went.
     pub runs: crate::again::Runs,
+    /// Every agent's calls, to tell it when it goes in circles.
+    pub calls: crate::again::Calls,
     /// Shells that wait for the next command.
     pub ready: Mutex<Vec<ready::Ready>>,
     /// Something is to be made: what works on this machine is worth telling.
@@ -403,11 +407,13 @@ impl Default for AppState {
             held: Mutex::new(None),
             own: Mutex::new(None),
             look_up: Mutex::new(None),
+            look_about: Mutex::new(None),
             skills_due: Mutex::default(),
             looks: Default::default(),
             so_far: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
+            calls: Default::default(),
             ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
@@ -424,6 +430,16 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// What of it is saved with the session.
+    pub fn captured(&self) -> SessionState {
+        SessionState {
+            mission: self.mission.lock().unwrap().clone(),
+            todos: self.todos.lock().unwrap().clone(),
+            tasks: self.tasks.lock().unwrap().clone(),
+            next_task_id: self.next_task_id.load(Ordering::SeqCst),
+        }
+    }
+
     pub fn mark_edited(&self, path: &PathBuf) {
         self.edited_files.lock().unwrap().insert(path.clone());
         self.edited_this_turn.lock().unwrap().insert(path.clone());
@@ -1587,12 +1603,7 @@ fn handle_task_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
 }
 
 pub fn capture_state(ctx: &ToolContext) -> SessionState {
-    SessionState {
-        mission: ctx.state.mission.lock().unwrap().clone(),
-        todos: ctx.state.todos.lock().unwrap().clone(),
-        tasks: ctx.state.tasks.lock().unwrap().clone(),
-        next_task_id: ctx.state.next_task_id.load(Ordering::SeqCst),
-    }
+    ctx.state.captured()
 }
 
 pub(crate) fn persist_state(ctx: &ToolContext) -> anyhow::Result<()> {
@@ -1636,6 +1647,10 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     };
     let verdicts = match verdicts {
         Ok(verdicts) => verdicts,
+        Err(err) => return ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
+    };
+    let sends = match crate::mission::grants::to_send(input) {
+        Ok(sends) => sends,
         Err(err) => return ToolOutcome::err(format!("GoalUpdate failed: {err:#}")),
     };
     let wanted = {
@@ -1729,12 +1744,17 @@ async fn handle_goal_update(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         }
     }
     match result {
-        Ok(report) => match persist_state(ctx) {
-            Ok(()) => ToolOutcome::ok(report),
-            Err(err) => ToolOutcome::err(format!(
-                "Mission updated in memory but could not be saved: {err:#}"
-            )),
-        },
+        Ok(mut report) => {
+            let mut saved = persist_state(ctx);
+            if saved.is_ok() && !sends.is_empty() {
+                report.push_str(&format!("\n{}", ask::may_send(ctx, &sends).await));
+                saved = persist_state(ctx);
+            }
+            match saved {
+                Ok(()) => ToolOutcome::ok(report),
+                Err(err) => ToolOutcome::err(format!("Mission updated in memory but could not be saved: {err:#}")),
+            }
+        }
         Err(err) => {
             let _ = persist_state(ctx);
             ToolOutcome::err(format!("GoalUpdate failed: {err:#}"))
@@ -2279,6 +2299,19 @@ fn core_tool_defs() -> Vec<ToolDef> {
                             "oracles": {"type": "array", "items": {"type": "string"}, "description": "Check commands gating merges."},
                             "metric": {"type": "string", "description": "Command printing the score."},
                             "metricGoal": {"type": "string", "enum": ["max", "min"]}
+                        }
+                    },
+                    "sends": {
+                        "type": "array",
+                        "description": "Only when the goal needs something sent or published on a site or in a program: name it at the start of the mission. The person is asked once, and their yes lets you send there, to them, until the mission ends.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "place": {"type": "string", "description": "The site (mail.example.com) or the program (Mail)."},
+                                "recipient": {"type": "string", "description": "Who gets it, as it will stand there, with commas between several. Leave out for a post to everybody."},
+                                "what": {"type": "string", "description": "What goes out, in a few words."}
+                            },
+                            "required": ["place"]
                         }
                     },
                     "lines": {"type": "array", "items": {"type": "object"}, "description": "Lines of work, upserted by name: {\"name\", \"prediction\", \"budget\", \"kill\": \"<when to drop it>\", \"status\": \"active|killed|done\", \"reason\"}. Killing one needs the reason."},

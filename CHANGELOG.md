@@ -7,11 +7,30 @@ All notable changes to Meccha, newest first.
 ### Speed
 - **On a server of your own the answer comes first.** A model on one graphics card does one thing at a time, and Meccha's own questions beside your message stood before the answer. Now your message goes out first and alone: the model decides itself whether something has to be looked up, and what Meccha still has to ask waits until nothing of yours needs the model.
 - **Your server reads ahead while you type.** What every request begins with is the same in every session and folder now, so it is read once.
+- **What is looked up there comes in seconds and names its sources as they are opened.** Meccha picks the passages that answer without asking the model, and the model judges for itself which pictures are the real thing.
+- **You see from the first second what it is at.** "Reading your question", or how far your server has read ("The server is reading (12,000 of 15,600)") where it tells that, and while things are looked up every search and page as it comes.
+- **Passages say what was asked for.** They leave out the addresses of links and begin with what the page is, so a long list of links no longer takes the place of the answer.
+- **A search with a number, a version or a name like Node.js in it starts at once.** Such words were taken for addresses, and Meccha first asked the model whose system that was.
 
 ### Agent
+- **An agent hears when it goes in circles.** The same search, edit, command or click with the same result is said to it as a fact, and it decides on another way. A mission that brings nothing new begins another attempt.
+- **What failed is not tried again after days.** Ways that did not work, facts with their source and what is still open go through every shortening of a long conversation; what no longer fits is counted, not dropped in silence. On a small context window, files put back after a shortening were kept as the agent's own notes and grew until every step shortened the conversation again and lost its own result; that is mended.
+- **A mission gives up less easily.** A request the model's server refuses, a helper that never answers and an audit without a verdict no longer end it or hold it up, and gaps found in the last audit are worked on. After a crash, Meccha says that the mission is not finished and that `/mission resume` goes on with it.
+- **A mission that will send something asks once, at its start.** It names the place and who gets it, such as "send to Anna on mail.example". Your yes counts for that mission, that place and those people, also while you are away. Everything else it sends is asked or waits for you as before, and `/mission sending off` takes the yes back, at once also in the middle of its work (`/mission commands off` too).
+- **A Stop hook is heard as long as it has something new to say.** Where Meccha finishes over its objection, you see that and why it objected. Before, it was passed over in silence after two.
+- **An answer that misses its JSON Schema is no longer lost.** It comes with the error, and tries go on while each is wrong in another way.
 - **Nothing is decided by itself any more.** A mission's question nobody answered in time is decided by the agent, which hears its advisers, says what it chose and how to undo it. What only you may decide keeps waiting while the rest goes on.
 - **What helpers propose to remember is no longer merged into project memory by itself.** The agent sees each proposal with its evidence and keeps the ones it names, or you do with `/memory accept`. The others wait.
 - **A command after `!` can ask you in the app** for a line or a password, and shows what it prints while it runs. A password stays between you and the program.
+
+### Computer
+- **Games that do not wait.** The agent hears at once what moves on the screen, in which color, where and how fast. It can give its hands an order before a game starts, let the order start it, and replace it with a better one while the hands go on. The answer says what came of it: how many were caught, lost or never seen.
+- **Hands that hear.** While the agent listens to a program, an order can act on a beep at once, and knows whether it came from the left or the right. A game that is only heard can be played too.
+- **What comes nearer is told as such.** The answer says what grows and how fast, and an order knows which thing is there first and in how many seconds.
+- **Places in one reply are all of the picture seen before it.** Several calls in one reply no longer read their numbers in each other's new pictures; `"picture": 5` names another one.
+- **The right row, also in a list that moves.** Where several buttons or fields have the same name, Meccha tells them by their row: it looks once more right before it presses or types, follows the row when a new one came in above it, and names it in the answer: Clicked "Accept" (Request 39). When the row is gone, nothing is pressed.
+- **A list is chosen from its own entries only**, not from those of another list in the window.
+- **Enter in a field no longer presses the button used last** in classic Windows programs.
 
 ### Permissions
 - **Allowing a tool no longer allows what it sends, deletes or shares.** Up to 0.23.0 a rule for the whole tool (`Browser`, `Computer`, in your settings or after `--allowed-tools`) or for a site or program also covered pressing "Send", "Delete all" or "Invite" there. Now such a rule is for working there. **What you will notice:** runs without you leave these steps undone and name the rule that is missing. Allow on purpose what you want: `Browser(send:example.com)`, `Computer(send:Mail)` or `send:*` for sending, `Computer(delete:Mail)` for deleting for good and `Browser(share:example.com)` for giving access, each for one named place. These count only from your own settings or the command line, never from a folder's. Paying is asked each time.

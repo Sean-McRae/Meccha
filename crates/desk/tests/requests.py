@@ -1,0 +1,82 @@
+"""Requests that come in on top, one every 700 ms, each with a field and a
+button called like all the others. "kept": every row has controls of its own
+that move down. "reused": the controls stay where they are, and the next
+request gets them. What was really done is written to a file."""
+import sys
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import GLib, Gtk  # noqa: E402
+
+kind, out = sys.argv[1], sys.argv[2]
+GLib.set_prgname("desk-requests")
+win = Gtk.Window(title="Desk requests")
+win.set_default_size(460, 600)
+win.connect("destroy", Gtk.main_quit)
+pane = Gtk.ScrolledWindow()
+whole = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+pane.add(whole)
+win.add(pane)
+own = False
+
+
+def did(what):
+    with open(out, "a") as f:
+        f.write(what + "\n")
+
+
+class Row:
+    def __init__(self, request):
+        self.request = request
+        self.box = Gtk.Box(spacing=12)
+        self.words = Gtk.Label(label="", xalign=0)
+        self.words.set_size_request(100, -1)
+        self.note = Gtk.Entry()
+        self.note.get_accessible().set_name("Note")
+        self.yes = Gtk.Button(label="Accept")
+        for w in (self.words, self.note, self.yes):
+            self.box.pack_start(w, False, False, 0)
+        self.show(request)
+        self.note.connect("changed", self.wrote)
+        self.yes.connect("clicked", lambda _: did("accept %d" % self.request["n"]))
+
+    def show(self, request):
+        self.request = request
+        self.words.set_text("Request %d" % request["n"])
+        self.note.set_text(request["note"])
+
+    def wrote(self, _):
+        if not own:
+            self.request["note"] = self.note.get_text()
+            did("note %d" % self.request["n"])
+
+
+requests = [{"n": n, "note": ""} for n in range(39, 29, -1)]
+rows = [Row(r) for r in requests]
+for row in rows:
+    whole.pack_start(row.box, False, False, 0)
+coming = 40
+
+
+def tick():
+    global coming, own
+    request = {"n": coming, "note": ""}
+    coming += 1
+    if kind == "kept":
+        row = Row(request)
+        whole.pack_start(row.box, False, False, 0)
+        whole.reorder_child(row.box, 0)
+        row.box.show_all()
+    else:
+        requests.insert(0, request)
+        own = True
+        for row, r in zip(rows, requests):
+            row.show(r)
+        own = False
+    return True
+
+
+GLib.timeout_add(700, tick)
+win.show_all()
+Gtk.main()

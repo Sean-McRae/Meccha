@@ -5,7 +5,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 
-const ears = "crates/ears/src/", voice = "crates/voice/src/", watch = "crates/watch/src/";
+const ears = "crates/ears/src/", voice = "crates/voice/src/", watch = "crates/watch/src/", desk = "crates/desk/src/";
 // Group, file, what stands there once, what is put there, package, test.
 const faults = [
   ["crates", ears + "listening.rs", "std::mem::take(&mut state.unsure).into_iter()", "Vec::<(f64, f64)>::new().into_iter()", "meccha-ears", "what_did_not_come_is_not_silence"],
@@ -23,6 +23,23 @@ const faults = [
   ["crates", watch + "moments.rs", "const STANDS_OUT: f32 = 60.0;", "const STANDS_OUT: f32 = 6e6;", "meccha-watch", "a_beep_is_heard_through_other_sound_and_two_pitches_are_two"],
   ["crates", watch + "moments.rs", "l if l > 3.0 => Side::Left", "l if l > 3.0 => Side::Right", "meccha-watch", "louder_quieter_and_the_side_are_told_once"],
   ["crates", watch + "moments.rs", "by.abs() >= (3.0 * sways + 3.0).max(6.0)", "by.abs() >= 0.1", "meccha-watch", "silence_and_a_steady_noise_tell_nothing_more"],
+  ["crates", desk + "moves.rs", "speed = Some(slope(&line));", "speed = Some((0.0, 0.0));", "meccha-desk", "what_moves_is_told_with_color_size_place_and_speed"],
+  ["crates", desk + "moves.rs", "went >= STIRS && !whole &&", "went < 0.0 && !whole &&", "meccha-desk", "what_is_half_hidden_does_not_move"],
+  ["crates", desk + "order.rs", "(n.all, n.count, n.track) = (std::mem::take(&mut o.all), ", "(n.all, n.count, n.track) = (Vec::new(), ", "meccha-desk", "the_next_order_goes_on_where_the_last_one_was"],
+  ["crates", desk + "order.rs", "Some(name) => *count.met.entry(name).or_default() += 1,", "Some(_) => count.lost += 1,", "meccha-desk", "several_of_a_kind_are_followed_and_counted"],
+  ["crates", desk + "order.rs", ".empty() && !past(o);", ".empty();", "meccha-desk", "what_fell_past_did_not_end_there"],
+  ["crates", desk + "order.rs", "item.steps >= 3 {", "item.steps >= 1 {", "meccha-desk", "what_jumps_now_and_then_did_not_come"],
+  ["crates", desk + "order.rs", "g.moved && o.seen == t", "g.moved && o.seen > t", "meccha-desk", "two_halves_are_one_thing"],
+  ["crates", desk + "order.rs", "o.seen == t && whole &&", "o.seen == t &&", "meccha-desk", "a_thing_does_not_become_a_frame"],
+  ["crates", desk + "moves.rs", "went >= STIRS || grow != 0.0 {", "went >= STIRS {", "meccha-desk", "what_comes_nearer_grows"],
+  ["crates", desk + "order.rs", "from = to = 1 / it.grow - late;", "from = to = it.grow;", "meccha-desk", "what_grows_comes_nearer"],
+  ["crates", desk + "order.rs", "if (to <= 0) continue;", "", "meccha-desk", "who_reaches_me_first_and_when"],
+  ["crates", desk + "order.rs", "What::Starts { .. } | What::Moves { .. })", "What::Moves { .. })", "meccha-desk", "a_sound_is_heard_once"],
+  ["crates", desk + "order.rs", "const leave = b.reach + 6 + pace * every", "const leave = -b.reach", "meccha-desk", "the_good_is_met_and_the_bad_is_not"],
+  ["crates", desk + "hands/play.rs", "            if keys.contains(&key) {\n", "            if keys.is_empty() {\n", "meccha-desk", "the_next_order_takes_over_without_a_gap"],
+  ["crates", desk + "hands/play.rs", ".find(|c| c.0.holds(dx, dy))", ".find(|c| c.0.holds(-9, -9))", "meccha-desk", "an_order_is_followed_and_told"],
+  ["crates", desk + "hands/play.rs", "p.order.hears(heard);", "p.order.hears(heard.map(|_| Vec::new()));", "meccha-desk", "a_sound_wakes_an_order"],
+  ["crates", desk + "hands.rs", "if again(self)? != pic {", "if again(self)? != pic && false {", "meccha-desk", "what_moves_is_told_with_the_picture"],
   ["macos", ears + "mac.rs", "self.odd(now).map(|(from, why)|", "None::<(Instant, &'static str)>.map(|(from, why)|", "meccha-ears", "silence_is_believed_only_where_nothing_plays"],
   ["program", "src/tools/listen.rs", "json!(format!(\"{SOUND_OF}{}\", it.name)));", "json!(it.name.clone()));", "meccha", "sound_is_asked_for_apart_from_the_hands"],
   ["program", "src/tools/registry.rs", "before.now |= now;", "", "meccha", "what_is_worded_when_it_is_read_is_never_old"],

@@ -3,6 +3,7 @@
 // window knows stands at once; which points there are to go back to, and what
 // can go back to each, Meccha says.
 import { currentChat } from '../state.js';
+import { isKnownTime, shortTime } from '../chat-list.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { openDialog } from '../ui/dialog.js';
@@ -60,7 +61,8 @@ export function openRewind() {
     const add = point.files.reduce((n, f) => n + f.add, 0);
     const del = point.files.reduce((n, f) => n + f.del, 0);
     const many = Math.max(point.files.length, (point.names || []).length);
-    const time = point.at ? new Date(point.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : '';
+    const today = isKnownTime(point.at) && new Date(point.at).toDateString() === new Date().toDateString();
+    const time = today ? new Date(point.at).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : shortTime(point.at);
     const pick = h('button.point', { type: 'button', role: 'radio', 'aria-checked': 'false', tabindex: '-1', onclick: () => choose(el) }, h('span.ask-tick', icon('check', 12, 3)), h('span.point-time.tnum', time), h('span.point-text', { dir: 'auto' }, point.text), h('span.point-files.tnum', many ? count(many, 'file') : 'No files', add ? h('span.add', ` +${add}`) : null, del ? h('span.del', ` −${del}`) : null));
     const diff = h('div.point-diff', { hidden: true });
     const look = many

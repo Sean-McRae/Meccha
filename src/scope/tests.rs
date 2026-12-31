@@ -107,6 +107,16 @@ fn a_search_does_not_name_what_is_tested() {
     assert_eq!(without_addresses("how does localhost work in node.js 1.2.3.4", &[]).as_deref(), Some("how does localhost work in node.js 1.2.3.4"));
 }
 
+#[test]
+fn the_name_of_a_thing_is_no_address() {
+    for thing in ["Node.js", "node.js,", "\"Three.js\"", "package.json", "index.html", "95", "2026", "(50)", "26.15.1", "2.0"] {
+        assert!(names_a_thing(thing), "{thing}");
+    }
+    for address in ["shop.example", "site:shop.example", "a.js:8080", "http://a.js", "a.js/login", "db.corp", "10.0.0.7", "crates.rs", "x.net", "install.sh", "files.zip", "js", "1.2.3.4", "2130706433", "95:80"] {
+        assert!(!names_a_thing(address), "{address}");
+    }
+}
+
 /// Answers every question with `0`.
 struct Says(&'static str, std::sync::atomic::AtomicUsize);
 

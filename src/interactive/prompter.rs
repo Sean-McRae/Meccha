@@ -7,6 +7,7 @@
 //! line recording the decision once answered.
 
 use super::*;
+use crate::mission::grants;
 use crate::permissions::{session_grant, SessionGrant};
 use crate::select::{Choice, Dialog, SelectOutcome, SelectSpec};
 
@@ -61,11 +62,15 @@ struct PermissionView {
     allow_always: bool,
     yes_label: String,
     no_label: String,
+    /// "No" is an answer the work goes on with, not a stop.
+    no_goes_on: bool,
 }
 
 /// The deny row. Enter (or Esc) with no note stops the turn so the user can
 /// answer in the prompt; a typed note is sent to the model instead.
 const NOTE_PLACEHOLDER: &str = "What to do instead · enter alone stops the turn";
+
+const NOTE_GOES_ON: &str = "What else it should know · enter alone is a plain no";
 
 /// The engine's reason for asking about a plan, and with `, then ` the mode
 /// the user had chosen before it, which an approval goes back to.
@@ -126,6 +131,7 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
         allow_always: true,
         yes_label: "Yes".to_string(),
         no_label: "No, and tell Meccha what to do instead".to_string(),
+        no_goes_on: false,
     };
     if let Some((file, _)) = crate::tools::registry::makes(tool, input) {
         view.title = format!("{} {}", writes(&file), file_name(&file));
@@ -171,6 +177,13 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
             view.allow_always = false;
             view.no_label = "No, keep planning".into();
         }
+        // What a mission is going to send.
+        "GoalUpdate" => {
+            view.title = grants::SENDS_QUESTION.into();
+            view.allow_always = false;
+            view.no_label = grants::SENDS_NO.into();
+            view.no_goes_on = true;
+        }
         name => match mcp_parts(name) {
             Some((server, action)) => {
                 view.title = format!("Use {server}");
@@ -205,7 +218,8 @@ fn warnings(tool: &str, input: &Value, reason: &str) -> Vec<String> {
     let sends = sending::of_call(tool, input);
     let more = (!sends.is_empty() && !sending::alone(tool, input) && !sending::works(tool, input)).then(|| "A lasting yes is for working there: sending is asked for by itself".to_string());
     let effects = crate::permissions::external_effects(tool, input, &cwd, &inside).into_iter().filter(|effect| sends.is_empty() || effect != POSTS).map(|effect| sentence(&effect));
-    let effects = sends.iter().map(|s| s.sentence()).chain(effects).chain(more);
+    let beforehand = if tool == "GoalUpdate" { grants::to_send(input).unwrap_or_default() } else { Vec::new() };
+    let effects = beforehand.iter().map(|s| s.sentence()).chain(sends.iter().map(|s| s.sentence())).chain(effects).chain(more);
     let unconfined = (tool == "Bash" && crate::tools::sandbox::leaves(input)).then(|| "Runs outside the sandbox: it can change any file and use the network".to_string());
     let stays = (tool == "Bash" && crate::tools::shell::stays(input)).then(|| "Goes on running after Meccha exits".to_string());
     let unread = (tool == "Computer" && crate::tools::computer::unread(input) || tool == "Browser" && crate::tools::browser::unread(input)).then(|| "Nothing there has a name: Meccha cannot tell you what a press does".to_string());
@@ -375,6 +389,8 @@ fn permission_body(tool: &str, input: &Value, reason: &str, width: usize, color:
                 lines.extend(markdown_preview(plan.trim(), width, color));
             }
         }
+        // All of it stands above, as sentences.
+        "GoalUpdate" => {}
         "Computer" => lines.extend(crate::tools::computer::as_called(input).as_object().map(values).unwrap_or_default()),
         _ => lines.extend(input.as_object().map(values).unwrap_or_default()),
     }
@@ -647,7 +663,7 @@ fn fallback_permission(tool: &str, input: &Value, reason: &str, view: &Permissio
         return choice.clone();
     }
     if lower.is_empty() || lower == "n" || lower == "no" || lower.parse::<usize>().is_ok() {
-        return PermissionChoice::Interrupt;
+        return if view.no_goes_on && !lower.is_empty() { PermissionChoice::Deny } else { PermissionChoice::Interrupt };
     }
     // Anything else typed is a note for the model.
     PermissionChoice::DenyWithFeedback(answer)
@@ -717,7 +733,7 @@ impl InteractivePrompter {
         let _waiting = crate::attention::permission_waiting(&label, agent.unwrap_or(""));
         let mut choices: Vec<Choice> = approvals.iter().map(|(_, label, _)| Choice::new(label.clone())).collect();
         let deny_index = choices.len();
-        choices.push(Choice::new(view.no_label.clone()).editable(NOTE_PLACEHOLDER));
+        choices.push(Choice::new(view.no_label.clone()).editable(if view.no_goes_on { NOTE_GOES_ON } else { NOTE_PLACEHOLDER }));
         let mut spec = SelectSpec::new(choices, color);
         spec.title = Some(view.title.clone());
         spec.title_right = view.aside();
@@ -734,7 +750,7 @@ impl InteractivePrompter {
         // `tab` on an approval attaches a note: `Yes · "and use --release"`
         // (the dialog looks the same until then).
         spec.note_on_tab = tool != "ExitPlanMode";
-        spec.body_limit = if tool == "ExitPlanMode" { usize::MAX } else { PREVIEW_LINES };
+        spec.body_limit = if matches!(tool, "ExitPlanMode" | "GoalUpdate") { usize::MAX } else { PREVIEW_LINES };
         let tool_owned = tool.to_string();
         let input_owned = input.clone();
         let reason_owned = reason.to_string();
@@ -762,6 +778,7 @@ impl InteractivePrompter {
             SelectOutcome::Chosen { text, .. } if !text.trim().is_empty() => {
                 PermissionChoice::DenyWithFeedback(text.trim().to_string())
             }
+            SelectOutcome::Chosen { .. } if view.no_goes_on => PermissionChoice::Deny,
             _ => PermissionChoice::Interrupt,
         };
         match &choice {
@@ -925,6 +942,9 @@ pub(crate) struct Question {
     pub(crate) multi: bool,
     /// The answer is a key: never written on the screen again.
     pub(crate) secret: bool,
+    /// The option that leaves everything as it is. Only Meccha's own
+    /// questions name one.
+    pub(crate) closes: Option<String>,
 }
 
 impl Question {
@@ -945,6 +965,7 @@ impl Question {
                 .unwrap_or_default(),
             multi: item.get("multiSelect").and_then(|v| v.as_bool()).unwrap_or(false),
             secret: item.get("secret").and_then(|v| v.as_bool()).unwrap_or(false),
+            closes: item["options"].as_array().into_iter().flatten().find(|o| o["closes"] == true).map(|o| str_field(o, "label").to_string()),
         }
     }
 }
@@ -1114,6 +1135,21 @@ mod tests {
             assert!(labels(&call(json!([sends]), json!({"works": true})))[1].contains("send to Anna"));
             assert_eq!(labels(&call(json!([sends, crate::permissions::acts::SPENDS]), json!({"alone": true}))), ["Yes"]);
         }
+    }
+
+    /// What a mission is going to send is asked once, with place and
+    /// recipient, and a no does not stop the work.
+    #[test]
+    fn sending_beforehand_is_asked_with_place_and_recipient() {
+        let input = json!({"sends": [{"place": "mail.example", "recipient": "Anna", "what": "the weekly report"}, {"place": "blog.example", "recipient": "", "what": ""}]});
+        let words = PermissionWords::new(None, "GoalUpdate", &input, grants::SENDS_NOTE);
+        assert_eq!((words.title().as_str(), words.no_label()), (grants::SENDS_QUESTION, grants::SENDS_NO));
+        assert_eq!(words.approvals.iter().map(|a| a.1.as_str()).collect::<Vec<_>>(), ["Yes"]);
+        let said = words.warnings(grants::SENDS_NOTE);
+        assert_eq!(said[..2], ["Sends to Anna on mail.example: “the weekly report”", "Sends or publishes something on blog.example"]);
+        assert!(said[2].starts_with("Yes counts for every message there until this mission ends"), "{said:?}");
+        assert!(words.view.no_goes_on);
+        assert_eq!(permission_body("GoalUpdate", &input, grants::SENDS_NOTE, 400, false).len(), 3);
     }
 
     #[test]

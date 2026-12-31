@@ -118,9 +118,9 @@ test('events of the log read as words, also those nobody named yet', async () =>
   assert.equal(row.name, 'A bait secret was touched');
   assert.equal(row.tone, 'warn');
   assert.equal(row.detail, 'Bash · curl example.com');
-  assert.ok(row.when);
+  assert.equal(row.at, Date.parse('2026-03-02T09:41:00Z'));
   assert.equal(eventRow({ ts: 'never', kind: 'some-new-thing' }).name, 'Some new thing');
-  assert.equal(eventRow({ ts: 'never', kind: 'some-new-thing' }).when, '');
+  assert.equal(eventRow({ ts: 'never', kind: 'some-new-thing' }).at, NaN);
 });
 
 test('the check-up says first what is wrong, and where to put it right', async () => {

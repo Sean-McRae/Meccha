@@ -6,10 +6,10 @@ import { toast } from '../ui/toast.js';
 import * as engine from '../chat/engine.js';
 
 /** The whole of it as one line of words. */
-export function missionLine({ goal, done, time, not }) {
+export function missionLine({ goal, done, time, not, sends }) {
   const flat = (v) => String(v || '').replace(/\s+/g, ' ').trim();
   const end = (v) => (/[.!?…]$/.test(v) ? v : `${v}.`);
-  return ['/mission', [flat(goal) && end(flat(goal)), flat(done) && `It is done when: ${end(flat(done))}`, flat(not) && `Not part of it: ${end(flat(not))}`, flat(time) && `Time for it: ${end(flat(time))}`].filter(Boolean).join(' ')].join(' ');
+  return ['/mission', [flat(goal) && end(flat(goal)), flat(done) && `It is done when: ${end(flat(done))}`, flat(not) && `Not part of it: ${end(flat(not))}`, flat(sends) && `It is to send: ${end(flat(sends))}`, flat(time) && `Time for it: ${end(flat(time))}`].filter(Boolean).join(' ')].join(' ');
 }
 
 export function startMission(goalText = '') {
@@ -19,13 +19,14 @@ export function startMission(goalText = '') {
   const done = line('done', 'What would you check yourself?');
   const time = line('time', 'As long as it needs');
   const not = line('not', 'What should stay as it is?');
+  const sends = line('sends', 'For example: a report every Friday to Anna in Mail');
   const label = (el, words, more) => h('div.place-row', h('label', { for: el.id }, words, more ? h('span', more) : null), el);
   const start = () => {
     if (!goal.value.trim()) {
       goal.focus();
       return false;
     }
-    engine.command(missionLine({ goal: goal.value, done: done.value, time: time.value, not: not.value })).then((res) => res && res.error && toast(res.error, { tone: 'error' }));
+    engine.command(missionLine({ goal: goal.value, done: done.value, time: time.value, not: not.value, sends: sends.value })).then((res) => res && res.error && toast(res.error, { tone: 'error' }));
     return true;
   };
   const dialog = openDialog({
@@ -36,6 +37,7 @@ export function startMission(goalText = '') {
       label(goal, 'What should be reached?'),
       label(done, 'When is it done?', 'can be left empty'),
       label(not, 'What does not belong to it?', 'can be left empty'),
+      label(sends, 'Will it send something?', 'can be left empty; you are asked once at the start'),
       label(time, 'How long may it take?', 'can be left empty'),
     ],
     actions: [{ label: 'Cancel' }, { label: 'Start', kind: 'primary', run: start }],

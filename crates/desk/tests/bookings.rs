@@ -54,7 +54,7 @@ fn what_is_set_stands_in_the_file() {
     let r = s.ok(json!({"action": "screenshot", "region": [150, 95, 400, 40]}));
     let h = r.shown.picture.unwrap().h;
     let r = s.call(json!({"action": "click", "x": 100, "y": h + 30}));
-    assert!(r.error && r.text.contains("outside the latest picture"), "{}", r.text);
+    assert!(r.error && r.text.contains("lies outside picture"), "{}", r.text);
     let place = at(&mut s, "\"Berth\"");
     let r = s.ok(json!({"action": "click", "x": place.0, "y": place.1}));
     assert!(r.text.contains("combo box \"Berth\""), "{}", r.text);

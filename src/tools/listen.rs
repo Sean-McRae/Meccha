@@ -147,6 +147,7 @@ pub fn leave(session: &str) -> Vec<String> {
         one.listening.follow(None);
         registry::drop_live(session, &source(&one.name));
     }
+    for_hands(session);
     registry::bump();
     names
 }
@@ -466,6 +467,24 @@ fn source(name: &str) -> String {
     format!("listening to {name}")
 }
 
+/// What is heard reaches an order the agent has given its hands, at once.
+fn to_hands(session: &str, step: &Step) {
+    for m in step.moments {
+        let ago = Duration::from_secs_f64((step.at - m.at).clamp(0.0, 60.0));
+        meccha_desk::hands::heard(session, &m.what, step.taken.checked_sub(ago).unwrap_or(step.taken));
+    }
+}
+
+/// Only an order may ask for what is heard, and only while something is.
+fn for_hands(session: &str) {
+    meccha_desk::hands::listens(session, !now(session).is_empty());
+}
+
+fn only_hands(session: &str, ears: &Listening) {
+    let session = session.to_string();
+    ears.follow(Some(Arc::new(move |step: &Step| to_hands(&session, step))));
+}
+
 /// Puts what the agent wants to be told of into its inbox.
 struct Teller {
     session: String,
@@ -520,6 +539,7 @@ impl Teller {
         let (reader, follower) = (teller.clone(), teller.clone());
         let body: registry::Body = Arc::new(move || reader.read());
         ears.follow(Some(Arc::new(move |step: &Step| {
+            to_hands(&follower.session, step);
             if let Some(now) = follower.hears(step) {
                 registry::post_live(&follower.session, &source(&follower.name), now, &body);
             }
@@ -851,9 +871,12 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
             let mine = all.get_or_insert_with(HashMap::new).entry(session.clone()).or_default();
             mine.retain(|g| g.name != it.name);
             mine.push(Going { name: it.name.clone(), listening: ears.clone(), people: it.people, helper: ctx.depth > 0, teller: None });
+            drop(all);
+            only_hands(&session, &ears);
         }
         ears
     };
+    for_hands(&session);
     let mut told = String::new();
     let mute = !tell.is_empty() && tell.iter().all(Kind::needs_words) && !ears.writes();
     if !tell.is_empty() && !mute {
@@ -869,7 +892,7 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
         if mute {
             told = "\nYou cannot be told what is said: no words are written down here.".into();
         }
-        ears.follow(None);
+        only_hands(&session, &ears);
         ears.read_along(false);
         if let Some(one) = going().as_mut().and_then(|all| all.get_mut(&session)).and_then(|mine| mine.iter_mut().find(|g| g.name == it.name)) {
             one.teller = None;
@@ -976,6 +999,7 @@ async fn finish(ctx: &ToolContext, input: &Value, name: &str) -> Result<ToolOutc
     };
     ears.follow(None);
     forget(&ctx.session_id, &name);
+    for_hands(&ctx.session_id);
     registry::drop_live(&ctx.session_id, &source(&name));
     let heard = beside(&name, &ears, |ears, stop| {
         ears.close();
@@ -1171,6 +1195,7 @@ mod tests {
         let session = ctx.session_id.clone();
         let (ears, out) = plays((0..10).map(|n| (0.6 + n as f64 * 0.4, 0.8 + n as f64 * 0.4)).collect(), dir.path());
         goes(&ctx, &ears, "beep", 60.0);
+        for_hands(&session);
         assert_eq!((now(&session), now_here(&session)), (vec!["Some Player".to_string()], vec!["Some Player".to_string()]));
         assert!(registry::blocking(&session));
         let mut delays = Vec::new();
@@ -1181,10 +1206,14 @@ mod tests {
             assert_eq!(told.len(), 1, "{told:?}");
             assert!(told[0].starts_with("<monitor-event id=\"listening to Some Player\"") && told[0].contains("a tone: 880 Hz (A5)") && !told[0].contains("starts"), "{told:?}");
         }
+        // An order of the hands hears the same.
+        let heard = meccha_desk::hands::sounds(&session).unwrap();
+        assert!(heard.iter().any(|s| matches!(&s.what, Happened::Tone { hz } if (hz[0] - 880.0).abs() < 5.0) && s.at.elapsed() < Duration::from_secs(2)), "{heard:?}");
         delays.sort();
         println!("from the sound taken in to the inbox: typical {} ms, worst {} ms", delays[5], delays[9]);
         assert!(delays[5] < 100, "{delays:?}");
         stop(&session);
+        assert!(meccha_desk::hands::sounds(&session).is_none(), "nobody listens any more");
         assert!(!registry::blocking(&session) && now(&session).is_empty() && now_here(&session).iter().all(|n| n != "Some Player"));
         let told = registry::take_notices(&session);
         assert!(told.len() == 1 && told[0].contains("The person ended the listening to Some Player"), "{told:?}");

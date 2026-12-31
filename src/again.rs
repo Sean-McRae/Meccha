@@ -5,8 +5,15 @@
 //! was changed in between tells about chance or timing, not about the work:
 //! without being told, a model mends the work against it for as long as its
 //! time lasts.
+//!
+//! The same for every other call ([`Calls`]): one that was made before and
+//! brings what it brought before is a circle. An agent cannot see it, least
+//! of all once the earlier calls have left its context. It is told, and
+//! decides by itself what to do differently.
 
 use crate::last_word::changed;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -94,6 +101,11 @@ impl Runs {
         inner.last.clear();
     }
 
+    /// How many acts have changed something so far.
+    pub fn acts(&self) -> u64 {
+        self.inner().acts
+    }
+
     pub fn expected(&self, command: &str) -> Option<Expected> {
         let command = plain(command);
         let inner = self.inner();
@@ -139,6 +151,190 @@ impl Runs {
         }
         inner.ran.push(Ran { command, took, failed, lines, ended: SystemTime::now(), acts });
         news
+    }
+}
+
+/// One finished call, as [`Calls`] looks at it.
+pub struct Call<'a> {
+    pub name: &'a str,
+    pub input: &'a serde_json::Value,
+    pub output: &'a str,
+    /// The picture that came with it.
+    pub picture: Option<&'a str>,
+    pub failed: bool,
+    pub reads: bool,
+    pub took: Duration,
+    /// [`Runs::acts`] before it began and once it was done: what it did
+    /// itself is nothing that was done in between.
+    pub acts: (u64, u64),
+}
+
+struct Before {
+    /// How often it brought this same outcome, the last time included.
+    times: usize,
+    outcome: u64,
+    acts: u64,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct Agent {
+    calls: HashMap<u64, Before>,
+    failures: HashSet<u64>,
+    /// How many of the latest calls in a row brought nothing new.
+    barren: usize,
+}
+
+/// The calls of every agent of a session, and what they brought.
+#[derive(Default)]
+pub struct Calls(Mutex<HashMap<String, Agent>>);
+
+/// From this many times on, the same call with the same result is said.
+const TOLD_FROM: usize = 3;
+/// So many calls in a row that brought nothing new are standing still.
+pub const BARREN: usize = 12;
+/// A call that took longer was a way to wait, which is no circle.
+const A_WAIT: Duration = Duration::from_secs(10);
+/// A result shorter than this says too little about what is there to tell
+/// that an act changed nothing.
+const TELLS: usize = 200;
+const KEPT_CALLS: usize = 4_000;
+
+/// Waiting, and keeping one's own books: the same again is what they are for.
+fn keeps_books(name: &str) -> bool {
+    matches!(name, "BashOutput" | "AgentWait" | "Wait" | "Monitor" | "ContextStatus" | "Handoff" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskGet" | "TaskList" | "GoalUpdate" | "Talk" | "AskUserQuestion")
+}
+
+pub(crate) fn hash(of: impl Hash) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    of.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Calls {
+    fn agent<T>(&self, session: &str, with: impl FnOnce(&mut Agent) -> T) -> T {
+        with(self.0.lock().unwrap_or_else(|p| p.into_inner()).entry(session.to_string()).or_default())
+    }
+
+    /// How many of its latest calls in a row brought nothing new.
+    pub fn barren(&self, session: &str) -> usize {
+        self.agent(session, |a| a.barren)
+    }
+
+    /// It begins another way.
+    pub fn begin_again(&self, session: &str) {
+        self.agent(session, |a| a.barren = 0);
+    }
+
+    /// What it had seen went out of its context: looking again is no circle.
+    /// What failed would fail again.
+    pub fn forget_looks(&self, session: &str) {
+        self.agent(session, |a| {
+            a.calls.retain(|_, before| before.failed);
+            a.barren = 0;
+        });
+    }
+
+    /// Keep what a call brought. `Some`: what the agent should know about it.
+    pub fn note(&self, session: &str, call: &Call) -> Option<String> {
+        if keeps_books(call.name) {
+            return None;
+        }
+        let mut input = call.input.clone();
+        if let Some(fields) = input.as_object_mut() {
+            // Words about the call, not the call.
+            fields.retain(|key, _| !matches!(key.as_str(), "description" | "timeout"));
+        }
+        let words: Vec<String> = call.output.lines().take(400).map(steady).filter(|l| !l.is_empty()).collect();
+        let outcome = hash((call.failed, words, call.output.lines().skip(400).map(hash).collect::<Vec<_>>(), call.picture));
+        let writes = matches!(call.name, "Write" | "Edit" | "MultiEdit" | "SymbolEdit" | "NotebookEdit");
+        // What an act brought shows in a picture, a page of text, or a failure.
+        let tells = call.failed || call.reads || writes || call.name == "Bash" || call.picture.is_some() || call.output.len() >= TELLS;
+        let (times, untouched, barren) = self.agent(session, |agent| {
+            if agent.calls.len() >= KEPT_CALLS {
+                agent.calls.retain(|_, before| before.times > 1);
+            }
+            let before = agent.calls.entry(hash((call.name, input.to_string()))).or_insert(Before { times: 0, outcome, acts: call.acts.0, failed: call.failed });
+            let untouched = before.acts == call.acts.0;
+            before.times = if before.outcome == outcome { before.times + 1 } else { 1 };
+            (before.outcome, before.acts, before.failed) = (outcome, call.acts.1, call.failed);
+            let times = before.times;
+            let known = call.failed && !agent.failures.insert(outcome);
+            if known || times > 1 && tells {
+                if call.failed || call.took < A_WAIT {
+                    agent.barren += 1;
+                }
+            } else {
+                agent.barren = 0;
+            }
+            (times, untouched, agent.barren)
+        });
+        let mut said = String::new();
+        if times >= TOLD_FROM && tells && (call.failed || call.took < A_WAIT) {
+            // A check that goes well again after a change is as it should be.
+            let good_again = call.name == "Bash" && !call.failed && !untouched;
+            if call.failed && !untouched {
+                said = format!("It has failed {times} times now in the same way, and what was done in between made no difference to it: the cause was not there.");
+            } else if writes && !call.failed {
+                said = format!("The same change, {times} times now: what it changes does not stay, or was there already. Decide which state is the right one, and why, before the next.");
+            } else if !good_again && (call.reads || untouched) {
+                said = format!("The same call, {times} times now, with the same result each time and nothing changed in between: once more will say the same.");
+            } else if !good_again {
+                said = format!("The same call, {times} times now, with the same result each time: it brings about nothing here.");
+            }
+        }
+        if barren > 0 && barren % BARREN == 0 {
+            if !said.is_empty() {
+                said.push(' ');
+            }
+            said.push_str(&format!("The last {barren} calls brought nothing that was not known already. Say to yourself what you are missing and which other way there is to it; if only the person can give it, ask them."));
+        }
+        (!said.is_empty()).then(|| format!("[Meccha: {said}]"))
+    }
+}
+
+/// What weight an objection against ending has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Weight {
+    /// It says something new, or something was done about it since.
+    New,
+    /// The same again, and nothing was done in between.
+    Same,
+    /// The same once more after that was said.
+    Stands,
+}
+
+/// What was raised against ending a turn: by a hook, or by a form that the
+/// answer must have. It counts for as long as it brings something new, and is
+/// never passed over without a word.
+#[derive(Default)]
+pub struct Objections(Vec<(String, u64, bool)>);
+
+impl Objections {
+    pub fn any(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    /// `acts`: how much was done by now.
+    pub fn raise(&mut self, what: &str, acts: u64) -> Weight {
+        let what = what.lines().map(steady).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+        match self.0.iter_mut().find(|o| o.0 == what) {
+            Some(before) if before.1 == acts => {
+                if std::mem::replace(&mut before.2, true) {
+                    Weight::Stands
+                } else {
+                    Weight::Same
+                }
+            }
+            Some(before) => {
+                (before.1, before.2) = (acts, false);
+                Weight::New
+            }
+            None => {
+                self.0.push((what, acts, false));
+                Weight::New
+            }
+        }
     }
 }
 
@@ -207,6 +403,85 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1_100));
         std::fs::write(dir.path().join("test.js"), "y").unwrap();
         assert_eq!(runs2.note(dir.path(), "node test.js", false, Duration::from_secs(1), true, "x"), None);
+    }
+
+    #[test]
+    fn an_agent_hears_that_it_goes_in_circles() {
+        let calls = Calls::default();
+        let note = |name: &str, input: serde_json::Value, output: &str, failed: bool, acts: u64| {
+            calls.note("s", &Call { name, input: &input, output, picture: None, failed, reads: name == "Grep", took: Duration::ZERO, acts: (acts, acts) })
+        };
+        // The same search.
+        let grep = || note("Grep", serde_json::json!({"pattern": "omega"}), "No matches found under .", false, 0);
+        assert_eq!((grep(), grep()), (None, None));
+        assert!(grep().unwrap().contains("The same call, 3 times now, with the same result each time and nothing changed in between"));
+        assert_eq!(calls.barren("s"), 2);
+        // Another agent's calls are its own.
+        assert_eq!(calls.barren("t"), 0);
+        // The same change there and back.
+        let edit = |to: &str| note("Edit", serde_json::json!({"new_string": to}), &format!("Updated one.txt to {to}"), false, 0);
+        assert_eq!((edit("a"), edit("b"), edit("a"), edit("b")), (None, None, None, None));
+        assert!(edit("a").unwrap().contains("The same change, 3 times now"));
+        // A failure that what was done in between does not touch.
+        let check = |failed: bool, acts: u64| note("Bash", serde_json::json!({"command": "make", "description": format!("try {acts}")}), "error: x\nin 0.4s", failed, acts);
+        assert_eq!((check(true, 1), check(true, 2)), (None, None));
+        assert!(check(true, 3).unwrap().contains("failed 3 times now in the same way"));
+        // Nothing was done in between but the same call itself.
+        let slip = |acts: u64| calls.note("u", &Call { name: "Edit", input: &serde_json::json!({"old_string": "x"}), output: "old_string was not found", picture: None, failed: true, reads: false, took: Duration::ZERO, acts: (acts, acts + 1) });
+        assert_eq!((slip(0), slip(1)), (None, None));
+        assert!(slip(2).unwrap().contains("3 times now, with the same result each time and nothing changed in between"));
+        // A check that goes well after every change says nothing.
+        for acts in 4..12 {
+            assert_eq!(check(false, acts), None);
+        }
+        // What it saw before a compaction it may look at again; what failed
+        // has failed.
+        assert_eq!(check(true, 12), None);
+        calls.forget_looks("s");
+        assert_eq!((grep(), grep(), check(true, 13)), (None, None, None));
+        assert!(check(true, 14).unwrap().contains("failed 3 times now"));
+        // Something new, and it begins to count from there.
+        assert_eq!(note("Grep", serde_json::json!({"pattern": "alpha"}), "a.txt:1", false, 12), None);
+        assert_eq!(calls.barren("s"), 0);
+    }
+
+    #[test]
+    fn standing_still_is_said_whatever_the_calls_are() {
+        let calls = Calls::default();
+        let mut said = Vec::new();
+        for i in 0..2 * BARREN + 2 {
+            let command = ["ls", "cat a"][i % 2];
+            let input = serde_json::json!({"command": command});
+            said.extend(calls.note("s", &Call { name: "Bash", input: &input, output: command, picture: None, failed: false, reads: true, took: Duration::ZERO, acts: (0, 0) }).filter(|s| s.contains("brought nothing that was not known")));
+        }
+        assert_eq!(said.len(), 2, "{said:?}");
+        // Asking again is how one waits; a click that shows a new page is none.
+        let input = serde_json::json!({"command": "sleep 30; ls"});
+        calls.begin_again("s");
+        for _ in 0..20 {
+            assert_eq!(calls.note("s", &Call { name: "Bash", input: &input, output: "", picture: None, failed: false, reads: false, took: Duration::from_secs(30), acts: (0, 0) }), None);
+        }
+        let input = serde_json::json!({"action": "click", "at": "Next"});
+        for page in 0..20 {
+            assert_eq!(calls.note("s", &Call { name: "Computer", input: &input, output: "Clicked.", picture: Some(&page.to_string()), failed: false, reads: false, took: Duration::ZERO, acts: (page, page) }), None);
+        }
+        assert_eq!(calls.barren("s"), 0);
+        let still = |n: u64| calls.note("s", &Call { name: "Computer", input: &input, output: "Clicked.", picture: Some("19"), failed: false, reads: false, took: Duration::ZERO, acts: (20 + n, 20 + n) });
+        assert_eq!(still(0), None);
+        assert!(still(1).unwrap().contains("it brings about nothing here"));
+    }
+
+    #[test]
+    fn an_objection_counts_as_long_as_it_brings_something_new() {
+        let mut hook = Objections::default();
+        assert!(!hook.any());
+        assert_eq!(hook.raise("7 tests fail (1.2s)", 0), Weight::New);
+        assert_eq!(hook.raise("6 tests fail (1.1s)", 0), Weight::New);
+        // Something was done about it.
+        assert_eq!(hook.raise("6 tests fail (1.4s)", 1), Weight::New);
+        assert_eq!(hook.raise("6 tests fail (1.0s)", 1), Weight::Same);
+        assert_eq!(hook.raise("6 tests fail (0.9s)", 1), Weight::Stands);
+        assert_eq!(hook.raise("6 tests fail (0.9s)", 2), Weight::New);
     }
 
     #[test]

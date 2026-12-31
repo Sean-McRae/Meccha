@@ -22,7 +22,19 @@ fn work(kind: &str, open: impl FnOnce(&mut Session) -> Option<App>) {
     let _theirs = app(&["Person", "430", "190"]);
     let theirs = window(s.0.desk(), "Person").id;
     s.0.desk().window(theirs, WindowDo::Focus).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(700));
+    // Theirs from here on: a program that has only just started may still be
+    // coming to the front.
+    let began = std::time::Instant::now();
+    let mut since = began;
+    while since.elapsed().as_millis() < 700 {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        if s.0.desk().person().unwrap().window != theirs {
+            assert!(began.elapsed().as_secs() < 20, "the person's window does not stay in front");
+            let _ = s.0.desk().window(theirs, WindowDo::Focus);
+            since = std::time::Instant::now();
+        }
+    }
+    println!("The person's window has been in front and at rest since {} ms after it was put there.", (since - began).as_millis());
     let at = s.0.desk().pointer().unwrap();
     let mut rows = Vec::new();
     let mut lost = Vec::new();
@@ -31,13 +43,22 @@ fn work(kind: &str, open: impl FnOnce(&mut Session) -> Option<App>) {
         attempt(s, &mut rows, FORM, what, input, text);
         let (now, p) = (s.0.desk().person().unwrap().window, s.0.desk().pointer().unwrap());
         if now != theirs || (p.x, p.y) != (at.x, at.y) {
+            let all = s.0.desk().windows().unwrap();
+            let name = |id: u64| all.iter().find(|w| w.id == id).map_or(format!("window {id}"), |w| format!("{} \"{}\"", w.program, w.title));
+            println!("LOST after {what}: in front is {}, the pointer went from {},{} to {},{}", name(now), at.x, at.y, p.x, p.y);
             lost.push(what);
             let _ = s.0.desk().window(theirs, WindowDo::Focus);
         }
     };
     go(&mut s, "read", json!({"action": "state"}), "Greet");
     go(&mut s, "picture of a covered window", json!({"action": "screenshot"}), "Picture ");
-    go(&mut s, "type into a field", json!({"action": "type", "target": "Name", "text": "Ada"}), "Ada");
+    if cfg!(target_os = "linux") {
+        // The person's keyboard before a second one was ever in the window:
+        // what fails here has nothing to do with it.
+        go(&mut s, "real keys at first", json!({"action": "type", "target": "Name", "text": "Kim", "clear": true, "by": "shared"}), "= \"Kim\"");
+        go(&mut s, "and again", json!({"action": "type", "target": "Name", "text": "Lou", "clear": true, "by": "shared"}), "= \"Lou\"");
+    }
+    go(&mut s, "type into a field", json!({"action": "type", "target": "Name", "text": "Ada", "clear": cfg!(target_os = "linux")}), "Ada");
     go(&mut s, "press a button", json!({"action": "click", "target": "Greet"}), "Hello Ada");
     go(&mut s, "clear and type", json!({"action": "type", "target": "Name", "text": "Bob", "clear": true}), "Bob");
     go(&mut s, "aim at a button", json!({"action": "click", "target": "Greet", "by": "mouse"}), "Hello Bob");

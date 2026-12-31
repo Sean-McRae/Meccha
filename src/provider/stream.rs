@@ -823,6 +823,9 @@ impl ReplyGrammar for OpenAiReply {
         if let Some(t) = Timings::from_llama(&value) {
             self.timings = Some(t);
         }
+        if let Some((read, of)) = value.get("prompt_progress").and_then(|p| Some((p["processed"].as_u64()?, p["total"].as_u64()?))) {
+            on_delta(Delta::Reading(read.min(of), of));
+        }
         let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
             return Ok(true);
         };

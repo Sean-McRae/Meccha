@@ -147,7 +147,17 @@ impl Questions {
         let shown: Vec<Value> = all
             .iter()
             .map(|q| {
-                let options: Vec<Value> = q.options.iter().map(|(label, about)| json!({"label": label, "description": about})).collect();
+                let options: Vec<Value> = q
+                    .options
+                    .iter()
+                    .map(|(label, about)| {
+                        let mut option = json!({"label": label, "description": about});
+                        if asker.call.is_empty() && q.closes.as_ref() == Some(label) {
+                            option["closes"] = json!(true);
+                        }
+                        option
+                    })
+                    .collect();
                 json!({"header": q.header, "question": q.question, "options": options, "multi": q.multi, "other": true, "secret": q.secret})
             })
             .collect();
@@ -342,6 +352,9 @@ pub(crate) fn pick(spec: &SelectSpec) -> SelectOutcome {
             let mut option = json!({"label": name, "description": choice.description.as_deref().map(plain).unwrap_or_default()});
             if plain(&choice.label).ends_with(theme::glyph::CHECK) {
                 option["current"] = json!(true);
+            }
+            if choice.closes {
+                option["closes"] = json!(true);
             }
             if let Some(input) = &choice.input {
                 option["input"] = json!({"placeholder": input.placeholder, "secret": input.secret});
