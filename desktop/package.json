@@ -58,8 +58,9 @@
       "category": "public.app-category.developer-tools",
       "icon": "build/icon-mac.png",
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "Meccha listens while you speak a message, and only after you press the microphone. Your words are put in the message box for you to read.",
-        "NSAudioCaptureUsageDescription": "Meccha can listen to what a program plays, for example to follow a video for you. This never uses the microphone."
+        "NSMicrophoneUsageDescription": "Meccha listens only after you press the microphone or start voice mode, and stops when you end it. What you dictate is put in the message box for you to read; in voice mode Meccha answers it at once.",
+        "NSAudioCaptureUsageDescription": "Meccha can listen to what a program plays, for example to follow a video for you. This never uses the microphone.",
+        "NSCameraUsageDescription": "Meccha sees through your camera while you have it watch along, and only after you ask for it. The pictures go to the model you set up, and Meccha keeps none unless you ask it to."
       },
       "target": [
         "dmg",
