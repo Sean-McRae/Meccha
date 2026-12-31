@@ -79,7 +79,7 @@ function remember(message) {
 
 const tasks = new Map(); // id -> { id, command, status, tail, proc }
 const agents = new Map();
-const more = { todos: [], mission: null }; // what a script sets
+const more = { todos: [], mission: null, listening: [] }; // what a script sets
 const rules = new Set(); // "don't ask again" for this session
 const trusted = () => !fs.existsSync(path.join(options.cwd, '.meccha')) || Object.keys((() => {
   try {
@@ -293,6 +293,13 @@ const TOOLS = {
     return 'Noted.';
   },
   async Computer(input, id) {
+    if (input.action === 'listen') {
+      const answer = await ask({ kind: 'permission', tool: 'Computer', tool_use_id: id, input, title: `Listen to ${input.program}`, warnings: [], said: null, reason: '', allow: 'Yes', always: null, deny: 'No' });
+      if (answer.choice !== 'allow') throw new Error('User denied Computer: the tool did not run.');
+      more.listening = [input.program];
+      state();
+      return `Listening to ${input.program} goes on.`;
+    }
     const dir = path.join(folder, `${session}.files`);
     fs.mkdirSync(dir, { recursive: true });
     const picture = path.join(dir, `view-${Date.now()}.png`);
@@ -690,6 +697,8 @@ function hear(line) {
     tellQueue();
   } else if (msg.type === 'interrupt') {
     if (turn) turn.stop();
+    more.listening = [];
+    state();
     for (const kill of commands.values()) kill();
   } else if (msg.type === 'dictate') dictate(msg);
   else if (msg.type === 'answer') closeAsk(msg.id, msg);

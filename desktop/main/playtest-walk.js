@@ -118,7 +118,13 @@ async function walk(t) {
   await call('setPermissionMode', 'default');
   await call('createChat');
   await call('engine.send', '/mission PLAY: sending');
-  check('a mission asks what it may send', (await until('chat.asks.length === 1', 30000)) && (await get(`chat.asks[0].tool === 'GoalUpdate' && /Anna/.test(chat.asks[0].warnings[0])`)), await get('chat.asks'));
+  await until('chat.asks.length === 1', 30000);
+  // First whether commands may run while the person is away: no.
+  if (await get(`chat.asks[0].kind === 'question'`)) {
+    await answer({ answers: [{ labels: [await get('chat.asks[0].questions[0].options[1].label')] }] });
+    await until(`chat.asks.length === 1 && chat.asks[0].kind === 'permission'`, 30000);
+  }
+  check('a mission asks what it may send', await get(`chat.asks.length === 1 && chat.asks[0].tool === 'GoalUpdate' && /Anna/.test(chat.asks[0].warnings[0])`), await get('chat.asks'));
   check('with a yes for all of it, and a no that lets it go on', (await js(`[...document.querySelectorAll('.ask-choice')].map((b) => b.firstChild.textContent).join('|')`)) === 'Yes|No, ask me each time', await js(`document.querySelector('.ask').innerText`));
   await shot('25-may-send');
   await answer({ choice: 'allow' });
@@ -128,11 +134,26 @@ async function walk(t) {
   await until(`document.querySelector('dialog.place [data-focus-key="sends"]')`, 3000);
   await shot('26-may-send-page');
   await js(`(document.querySelector('dialog.place [data-focus-key="sends"]') || document.body).click()`);
-  check('taken back at once, while the reply goes on', (await until(`!(chat.live.mission.sends || []).length`, 3000)) && !(await get('m.idle()')), await get('chat.live.mission'));
+  check('taken back at once, while the reply goes on', (await until(`chat.live.mission && !(chat.live.mission.sends || []).length`, 3000)) && !(await get('m.idle()')), await get('chat.live.mission'));
   await js(`(document.querySelector('dialog.place') || { close() {} }).close()`);
   await call('engine.stop');
   await until('m.idle()', 8000);
   await say('/mission clear');
+
+  // What goes on listening is said over the message box, also when the reply is over, and ends there.
+  const listens = `[...document.querySelectorAll('.control-line:not(.hidden)')].find((el) => /Listening to Playtest Radio/.test(el.textContent))`;
+  await call('createChat');
+  await call('engine.send', 'PLAY: listen');
+  check('listening is asked for', await until('chat.asks.length === 1', 20000), await get('last'));
+  await answer({ choice: 'allow' });
+  await until('m.idle() || chat.asks.length', 20000);
+  check('and goes on after the reply', (await until(`chat.live.listening.join() === 'Playtest Radio'`, 5000)) && (await get(`m.idle() && !!${listens}`)), await get('[chat.live.listening, chat.asks, last]'));
+  await shot('27-listening');
+  const idle = await get('m.idle()');
+  const stopped = Date.now();
+  await js(`(() => { const el = ${listens}; if (el) el.querySelector('button').click(); })()`);
+  check('its Stop ends it, without a reply that runs', idle && (await until(`!chat.live.listening.length && !${listens}`, 5000)), [idle, await get('chat.live.listening')]);
+  console.log(`Listening ended ${Date.now() - stopped} ms after Stop`);
 
   // Two helpers, each with a question of its own, answered the other way round.
   await call('setPermissionMode', 'default');
