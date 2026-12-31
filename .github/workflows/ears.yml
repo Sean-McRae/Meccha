@@ -82,7 +82,7 @@ jobs:
           pactl load-module module-null-sink sink_name=loudspeaker
           pactl set-default-sink loudspeaker
           pactl info
-          cargo test --locked -p meccha-ears --test real_sound --no-fail-fast -- --nocapture --test-threads=1 || failed=1
+          cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1 || failed=1
           if [ -n "$WHOLE" ]; then
             CARGO_PROFILE_DEV_OPT_LEVEL=0 cargo test --locked -p meccha --lib tools::listen -- --nocapture || failed=1
           fi
@@ -123,7 +123,7 @@ jobs:
           cache-on-failure: true
       - run: cargo test --locked -p meccha-ears --no-run
       - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
-      - run: cargo test --locked -p meccha-ears --test real_sound --no-fail-fast -- --nocapture --test-threads=1
+      - run: cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1
 
   macos:
     name: macOS
@@ -167,4 +167,4 @@ jobs:
           cache-on-failure: true
       - run: cargo test --locked -p meccha-ears --no-run
       - run: cargo test --locked -p meccha-ears --lib -- --nocapture --test-threads=1
-      - run: cargo test --locked -p meccha-ears --test real_sound --no-fail-fast -- --nocapture --test-threads=1
+      - run: cargo test --locked -p meccha-ears --test real_sound --test helper --no-fail-fast -- --nocapture --test-threads=1

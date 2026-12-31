@@ -1,0 +1,104 @@
+//! What the tests with real sound share: a player, tones, and ears for them.
+#![allow(dead_code)]
+
+use meccha_ears::{Played, RATE};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub fn wanted() -> bool {
+    let yes = std::env::var_os("MECCHA_EARS_TEST").is_some();
+    if !yes {
+        println!("not run: MECCHA_EARS_TEST is not set");
+    }
+    yes
+}
+
+/// Kills what it holds.
+pub struct Player(pub Child);
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Player {
+    pub fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+/// A program of the system that plays a file, under a name where it can.
+pub fn play(file: &Path, name: &str) -> Player {
+    let mut c = if cfg!(target_os = "linux") {
+        let mut c = Command::new("paplay");
+        c.arg(format!("--client-name={name}")).arg(file);
+        c
+    } else if cfg!(target_os = "macos") {
+        // A program of its own name, so that it can be told apart by it.
+        let own = std::env::temp_dir().join(name);
+        if !own.exists() {
+            std::fs::copy("/usr/bin/afplay", &own).unwrap();
+            // macOS starts no copy of its own programs under Apple's name.
+            assert!(Command::new("codesign").args(["--force", "--sign", "-"]).arg(&own).status().unwrap().success());
+        }
+        let mut c = Command::new(own);
+        c.arg(file);
+        c
+    } else {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", &format!("(New-Object Media.SoundPlayer '{}').PlaySync()", file.display())]);
+        c
+    };
+    Player(c.stdin(Stdio::null()).stdout(Stdio::null()).spawn().expect("the player starts"))
+}
+
+pub fn wav(name: &str, samples: impl Iterator<Item = f32>) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("meccha-ears-{}-{name}.wav", std::process::id()));
+    let mut file = meccha_ears::keep::Wav::create(&path).unwrap();
+    file.add(&samples.flat_map(|s| [s, s]).collect::<Vec<_>>()).unwrap();
+    path
+}
+
+pub fn tone(hz: f32, seconds: f32) -> PathBuf {
+    wav(&format!("{hz}-{seconds}"), (0..(RATE as f32 * seconds) as usize).map(move |i| (i as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() * 0.3))
+}
+
+/// How strong one pitch is in each tenth of a second, in dB below full, the
+/// weakest first.
+pub fn strengths(sound: &[f32], hz: f32) -> Vec<f32> {
+    let turn = hz * std::f32::consts::TAU / RATE as f32;
+    let left: Vec<f32> = sound.chunks_exact(2).map(|f| f[0]).collect();
+    let mut all: Vec<f32> = left
+        .chunks_exact(RATE as usize / 10)
+        .map(|part| {
+            // Faded in and out, or a loud pitch would seem to hold others.
+            let fade = |i: usize| 1.0 - (i as f32 * std::f32::consts::TAU / part.len() as f32).cos();
+            let (re, im) = part.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, s)| (re + s * fade(i) * (i as f32 * turn).cos(), im + s * fade(i) * (i as f32 * turn).sin()));
+            20.0 * (2.0 * (re * re + im * im).sqrt() / part.len() as f32).max(1e-6).log10()
+        })
+        .collect();
+    all.sort_by(f32::total_cmp);
+    all
+}
+
+/// At its strongest.
+pub fn strength(sound: &[f32], hz: f32) -> f32 {
+    strengths(sound, hz).last().copied().unwrap_or(-120.0)
+}
+
+/// Most of the time: a sound that begins holds every pitch for a moment.
+pub fn steady(sound: &[f32], hz: f32) -> f32 {
+    let all = strengths(sound, hz);
+    all.get(all.len() / 2).copied().unwrap_or(-120.0)
+}
+
+pub fn hear(source: &mut dyn Played, seconds: f64) -> Vec<f32> {
+    let (mut all, until) = (Vec::new(), Instant::now() + Duration::from_secs_f64(seconds));
+    while Instant::now() < until {
+        all.extend(source.read().unwrap());
+    }
+    all
+}
