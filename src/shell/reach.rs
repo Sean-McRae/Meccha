@@ -17,6 +17,7 @@
 use super::{read_all, substitutions, Part, Segment};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// In a [`Val`]: glob characters the shell still expands, and a part that
 /// is only known when the command runs.
@@ -141,6 +142,14 @@ pub struct Step {
     /// What substitutions in its words run.
     runs: Vec<String>,
     fed: Fed,
+    said: Option<Arc<Said>>,
+}
+
+/// The text a step comes from, and the one that stands in.
+#[derive(Debug)]
+struct Said {
+    text: String,
+    within: Option<Arc<Said>>,
 }
 
 /// See the module's own words.
@@ -167,7 +176,7 @@ struct Shell {
 
 /// Everything `command` reaches when it starts in `cwd`.
 pub fn reach(command: &str, cwd: &Path) -> Reach {
-    let mut walk = Walk { steps: Vec::new(), segments: Vec::new(), followed: true, nested: 0, cut: false };
+    let mut walk = Walk { steps: Vec::new(), segments: Vec::new(), followed: true, nested: 0, cut: false, said: None };
     let mut shell = Shell { dirs: Dirs::one(cwd), seen: Dirs::one(cwd), moved: false, vars: BTreeMap::new(), others: false };
     walk.run(command, &mut shell, 0);
     Reach { steps: walk.steps, segments: walk.segments, cut: walk.cut }
@@ -180,10 +189,21 @@ struct Walk {
     /// Calls that are being followed, one inside the other.
     nested: usize,
     cut: bool,
+    /// What is being read.
+    said: Option<Arc<Said>>,
 }
 
 /// Words before a command that belong to the shell's grammar.
 const KEYWORDS: &[&str] = &["then", "do", "else", "elif", "if", "while", "until", "!", "coproc", "{", "}", "fi", "done", "esac"];
+
+/// `text` without the shell's own words before the command.
+fn bare(text: &str) -> &str {
+    let mut text = text.trim();
+    while let Some((_, rest)) = text.split_once(char::is_whitespace).filter(|(word, _)| KEYWORDS.contains(word)) {
+        text = rest.trim_start();
+    }
+    text
+}
 
 /// Takes the shell's own words off the front of `words` (`do`, `then !`,
 /// `function f {`), and the variables set after them (`do X=1 make`), which
@@ -297,7 +317,11 @@ impl Walk {
         let mut open: Vec<(usize, Shell, Dirs)> = Vec::new();
         let mut loops = 0usize;
         let mut fed = Fed::Nothing;
+        let within = self.said.clone();
         for (i, segment) in segments.iter().enumerate() {
+            // As it was written, which a checker may read in another way.
+            let written = text.get(segment.start..segment.end).unwrap_or(&segment.raw);
+            self.said = Some(Arc::new(Said { text: bare(written).to_string(), within: within.clone() }));
             let scope = &segment.read.scope;
             let common = open.iter().zip(scope).take_while(|((id, ..), other)| id == *other).count();
             if open.len() > common {
@@ -321,6 +345,7 @@ impl Walk {
             fed = self.segment(segment, shell, &mut chain, fed, Spot { alone, looped: loops > 0, certain: before != "||", index: (depth == 0).then_some(i) }, depth);
             loops -= usize::from(first == "done" && loops > 0);
         }
+        self.said = within;
         if let Some((_, before, _)) = open.into_iter().next() {
             *shell = before;
         }
@@ -417,6 +442,7 @@ impl Walk {
             open_ended: call.open_ended,
             runs: call.runs.clone(),
             fed: call.fed.clone(),
+            said: self.said.clone(),
         };
         if let Some(options) = code_option(&program) {
             step.code = if options.is_empty() {
@@ -1255,6 +1281,19 @@ const TOOLS: &[&str] = &[
 const RUNNING: &[&str] = &["exec", "run", "dlx", "foreach", "--exec", "-x"];
 
 impl Step {
+    /// The smallest text it comes from that stands in `command` letter for
+    /// letter.
+    pub fn written_in(&self, command: &str) -> Option<&str> {
+        let mut said = self.said.as_deref();
+        while let Some(one) = said {
+            if !one.text.is_empty() && command.contains(&one.text) {
+                return Some(&one.text);
+            }
+            said = one.within.as_deref();
+        }
+        None
+    }
+
     /// Where another command may begin among the arguments: behind a
     /// program nobody here knows (`runner -v git push`), and behind a
     /// subcommand that runs what follows it (`uv run git push`). `begins`
