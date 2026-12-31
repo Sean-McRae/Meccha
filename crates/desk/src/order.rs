@@ -80,6 +80,10 @@ struct Item {
     /// Where it was first, and whether it has moved since.
     from: (f64, f64),
     moved: bool,
+    /// How many times in a row it went further from there, and when last: a
+    /// line of text that jumps when a number changes comes from nowhere.
+    steps: u32,
+    stepped: f64,
 }
 
 /// What became of the things of one kind that moved.
@@ -141,10 +145,16 @@ impl Named {
             let item = &mut self.all[i];
             if item.seen < t {
                 if let Some(f) = free[j].take() {
+                    let far = |r: &Rect| (middle(r).0 - item.from.0).hypot(middle(r).1 - item.from.1);
+                    let (was, is) = (far(&item.at.rect), far(&f.rect));
                     (item.at, item.seen) = (f, t);
                     on_track(&mut item.track, t, &f.rect);
-                    let (x, y) = middle(&f.rect);
-                    if !item.moved && (x - item.from.0).hypot(y - item.from.1) > 8.0 {
+                    if is > was {
+                        (item.steps, item.stepped) = (item.steps + 1, t);
+                    } else if t - item.stepped > 0.3 {
+                        (item.steps, item.from) = (0, middle(&f.rect));
+                    }
+                    if !item.moved && is > 8.0 && item.steps >= 3 {
                         item.moved = true;
                         self.count.came += 1;
                     }
@@ -154,11 +164,26 @@ impl Named {
         for f in free.into_iter().flatten() {
             let mut track = Track::new();
             on_track(&mut track, t, &f.rect);
-            self.all.push(Item { at: f, seen: t, track, from: middle(&f.rect), moved: false });
+            self.all.push(Item { at: f, seen: t, track, from: middle(&f.rect), moved: false, steps: 0, stepped: t });
         }
         // One may flicker for a picture or two.
-        let (stay, gone) = std::mem::take(&mut self.all).into_iter().partition(|i| t - i.seen < FLICKER);
+        let (stay, mut gone): (Vec<Item>, Vec<Item>) = std::mem::take(&mut self.all).into_iter().partition(|i| t - i.seen < FLICKER);
         self.all = stay;
+        // Something drawn across one makes two of it for a while: when they are
+        // one again the other half has gone nowhere.
+        gone.retain(|g| {
+            let ((x, y), (vx, vy), dt) = (middle(&g.at.rect), speed_of(&g.track), t - g.seen);
+            let whole = self.all.iter_mut().find(|o| {
+                let (a, b) = middle(&o.at.rect);
+                g.moved && o.seen == t && (x + vx * dt - a).hypot(y + vy * dt - b) < o.at.rect.w.max(o.at.rect.h) as f64
+            });
+            match whole {
+                Some(o) if o.moved => self.count.came = self.count.came.saturating_sub(1),
+                Some(o) => o.moved = true,
+                None => return true,
+            }
+            false
+        });
         gone
     }
 }
@@ -393,11 +418,14 @@ impl World {
         for (i, n) in self.named.iter_mut().enumerate() {
             if n.many {
                 let found = search(&self.now, &n.look, self.region, 12, 2);
-                if let Some(f) = found.first() {
+                if !found.is_empty() {
                     n.seen = Some(self.t);
-                    n.color = n.color.or_else(|| middle_color(&self.now, &n.look, f));
                 }
                 gone.extend(n.follow(found, self.t).into_iter().map(|g| (i, g)));
+                // Of one that moves: letters and edges have such colors too.
+                if n.color.is_none() {
+                    n.color = n.all.iter().find(|i| i.moved && i.seen == self.t).and_then(|i| middle_color(&self.now, &n.look, &i.at));
+                }
                 continue;
             }
             let near = n.at.as_ref().and_then(|f| {
@@ -433,7 +461,15 @@ impl World {
             let dt = (self.t - g.seen).min(0.06);
             let r = g.at.rect;
             let went = r.join(&Rect::new(r.x + (vx * dt) as i32, r.y + (vy * dt) as i32, r.w, r.h));
-            let with = self.named.iter().filter(|n| !n.many).find(|n| n.at.is_some_and(|f| !Rect::new(f.rect.x - 2, f.rect.y - 2, f.rect.w + 4, f.rect.h + 4).meet(&went).empty())).map(|n| n.name.clone());
+            // One that was already past it did not end there, even if that has
+            // come after it since.
+            let (x, y) = middle(&r);
+            let past = |o: &Rect| {
+                let (a, b) = middle(o);
+                if vy.abs() >= vx.abs() { (y - b) * vy.signum() > o.h as f64 / 2.0 } else { (x - a) * vx.signum() > o.w as f64 / 2.0 }
+            };
+            let at = |o: &Rect| !Rect::new(o.x - 2, o.y - 2, o.w + 4, o.h + 4).meet(&went).empty() && !past(o);
+            let with = self.named.iter().filter(|n| !n.many).find(|n| n.at.is_some_and(|f| at(&f.rect))).map(|n| n.name.clone());
             let count = &mut self.named[i].count;
             match with.filter(|_| g.moved) {
                 Some(name) => *count.met.entry(name).or_default() += 1,
@@ -728,7 +764,7 @@ impl Order {
         let many = |n: &Named| {
             let c = &n.count;
             let mut out = format!("{}: ", called(n));
-            let here: Vec<String> = n.all.iter().filter(|i| i.moved).take(4).map(|i| place(&i.at, speed_of(&i.track))).collect();
+            let here: Vec<String> = n.all.iter().filter(|i| i.moved && i.seen == w.t).take(4).map(|i| place(&i.at, speed_of(&i.track))).collect();
             if !here.is_empty() {
                 out.push_str(&here.join(" and "));
             } else if n.all.is_empty() {
@@ -885,6 +921,44 @@ mod tests {
         }
         let said = o.seen();
         assert!(said.contains("so far 2 came, 1 went at basket, 1 elsewhere (the last at 25, ") && said.contains("stone: none in sight so far"), "{said}");
+    }
+
+    /// A band across it, as a browser may leave one while it draws.
+    #[test]
+    fn two_halves_are_one_thing() {
+        let o = catches("log(stone.length)");
+        for i in 0..18 {
+            let (y, mut p) = (20 + i * 10, falls(&[], &[], 170));
+            paint(&mut p, Rect::new(100, y, 10, 14), [136, 136, 153]);
+            if (4..10).contains(&i) {
+                paint(&mut p, Rect::new(90, y + 4, 40, 6), [0; 3]);
+            }
+            o.step(p, i as f64 * 0.05);
+        }
+        assert!(o.seen().contains("stone (#888899): at 105, 197 (10x14) down 200/s; so far 1 came"), "{}", o.seen());
+        assert!(!o.seen().contains("elsewhere"), "{}", o.seen());
+    }
+
+    /// A line of text that grows with its number moves nothing.
+    #[test]
+    fn what_jumps_now_and_then_did_not_come() {
+        let o = catches("log(stone.length)");
+        for i in 0..80 {
+            o.step(falls(&[], &[(20 + i / 20 * 12, 10)], 170), i as f64 * 0.05);
+        }
+        assert!(o.seen().contains("stone: 1 in sight, none that moves"), "{}", o.seen());
+    }
+
+    /// The basket goes back over a stone that has just fallen past it.
+    #[test]
+    fn what_fell_past_did_not_end_there() {
+        let o = catches("log(stone.length)");
+        for i in 0..24 {
+            let y = 106 + i * 10;
+            let stone: Vec<(i32, i32)> = (y <= 286).then_some((100, y)).into_iter().collect();
+            o.step(falls(&[], &stone, if y < 286 { 170 } else { 90 }), i as f64 * 0.05);
+        }
+        assert!(o.seen().contains("stone (#888899): none in sight; so far 1 came, 1 elsewhere"), "{}", o.seen());
     }
 
     #[test]

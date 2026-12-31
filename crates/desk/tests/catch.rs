@@ -49,8 +49,10 @@ struct Mind {
 
 impl Mind {
     fn reads(&mut self, text: &str) {
-        self.fish = self.fish.take().or_else(|| told(text, ORANGE));
-        self.stone = self.stone.take().or_else(|| told(text, GREY));
+        // What stands still is neither.
+        let falls = text.split("Still so far").next().unwrap_or(text);
+        self.fish = self.fish.take().or_else(|| told(falls, ORANGE));
+        self.stone = self.stone.take().or_else(|| told(falls, GREY));
         self.basket = self.basket.take().or_else(|| told(text, TEAL));
     }
 
@@ -146,6 +148,10 @@ fn a_game_in_a_browser() {
     let mut mind = Mind::default();
     let r = call("model", json!({"action": "click", "target": "Start", "window": title}));
     assert!(!r.error && r.text.contains("Moving (middle, pixels a second): "), "it is told what moves: {}", r.text);
+    mind.reads(&r.text);
+    // How long a look takes that says what moves.
+    let r = call("model", json!({"action": "screenshot", "window": title}));
+    assert!(r.text.contains("Moving (middle"), "{}", r.text);
     mind.reads(&r.text);
     assert!(mind.fish.is_some() && mind.basket.is_some(), "with its colors: {}", r.text);
     std::thread::sleep(THINKS);
