@@ -1570,6 +1570,7 @@ impl Hands {
 
     fn click(&mut self, run: &mut Run, step: &Value, act: &str) -> Result<String> {
         let mut place = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)?.ok_or("click needs a target (an [index] or a description), or x and y")?;
+        crate::mark("place");
         self.allowed(run, &place.window.clone(), step)?;
         crate::mark("allowed");
         let raw = step.get("action").and_then(Value::as_str).unwrap_or("");

@@ -57,12 +57,14 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends xvfb openbox python3-tk dbus-x11 at-spi2-core
+      # The desktop is up for a while first: a window in which somebody was at
+      # work a moment ago is left to them for four seconds.
       - name: Hands on a real window
         run: |
           exe=target/release/meccha
           [ "$RUNNER_OS" = Windows ] && exe=$exe.exe
           if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- bash -c 'openbox & sleep 1; node scripts/pace.mjs "$0" --only aim --check' "$exe"
+            xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- bash -c 'openbox & sleep 6; node scripts/pace.mjs "$0" --only aim --check' "$exe"
           else
             node scripts/pace.mjs "$exe" --only aim --check
           fi

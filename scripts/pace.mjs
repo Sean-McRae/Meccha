@@ -169,6 +169,10 @@ function start(place, model, options, stdin = 'ignore') {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/^(ANTHROPIC|OPENAI|MECCHA|CLAUDE)/i.test(key)) delete env[key];
   Object.assign(env, { MECCHA_CONFIG_DIR: place.config, MECCHA_MACHINE_DIR: place.machine, MECCHA_UPDATE_URL: model.url, MECCHA_PACE: place.marks });
+  if (place.programs) {
+    const key = Object.keys(env).find((k) => /^path$/i.test(k)) ?? 'PATH';
+    env[key] = [...place.programs, env[key]].join(path.delimiter);
+  }
   const base = model.protocol === 'openai' ? `${model.url}/v1` : model.url;
   const server = ['--provider', model.protocol, '--base-url', base, '--api-key', 'none', '--model', 'm', '--dangerously-skip-permissions'];
   const began = now();
@@ -350,7 +354,20 @@ const parts = {
   },
 
   async live() {
-    const place = workplace();
+    await parts.talk('live', []);
+    // As on a computer in use: many folders of programs to look through.
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-programs-'));
+    const programs = Array.from({ length: 55 }, (_, i) => path.join(work, `p${i}`));
+    for (const dir of programs) {
+      fs.mkdirSync(dir);
+      for (let i = 0; i < 40; i++) fs.writeFileSync(path.join(dir, `tool${i}.exe`), '');
+    }
+    await parts.talk('live, 55 more folders on PATH', programs);
+    fs.rmSync(work, { recursive: true, force: true });
+  },
+
+  async talk(how, programs) {
+    const place = { ...workplace(), programs };
     const model = await new Model(() => null).open();
     const run = start(place, model, ['live'], 'pipe');
     run.child.stdin.on('error', () => {});
@@ -359,19 +376,24 @@ const parts = {
       model.close();
       return sweep(place);
     }
-    const all = [];
+    const [all, words] = [[], []];
     for (let i = 0; i < 8; i++) {
       const [asked, results] = [model.asked.length, i + 1];
+      const from = run.said().out.length;
+      const over = (out) => (out.match(/"type":"result"/g) ?? []).length >= results;
       const sent = now();
       run.child.stdin.write(`${JSON.stringify({ type: 'user', id: `m${i}`, text: `Say what stands in line ${i + 1} of the file.` })}\n`);
-      await run.until((out) => (out.match(/"type":"result"/g) ?? []).length >= results);
+      await run.until((out) => out.includes('"text_delta"', from) || over(out));
+      if (i > 0) words.push(now() - sent);
+      await run.until(over);
       if (i > 0 && model.asked[asked]) all.push(model.asked[asked] - sent);
     }
     run.child.stdin.end();
     await run.over;
     model.close();
     sweep(place);
-    row('Message to first request, session open (live)', all, 150);
+    row(`Message to first request, session open (${how})`, all, 150);
+    row(`Message to first word, session open (${how})`, words, 200);
   },
 
   async tools() {
@@ -440,7 +462,7 @@ const parts = {
       const wrong = clicks.filter((e) => !['hit', 'no'].includes(e.what));
       const name = how === 'row' ? `Aim, ${n} in one list, a line every 40 ms` : `Aim, model ${first} ms`;
       const before = (times, at) => times.filter((t) => t <= at).at(-1);
-      row(`${name}: line written to click`, hits.map((e, i) => e.at - (how === 'row' ? model.lines.at(i - n - 1) : before(model.lines, e.at))), how === 'row' ? 6000 : 400); // the row waits for the first act of a session
+      row(`${name}: line written to click`, hits.map((e, i) => e.at - (how === 'row' ? model.lines.at(i - n - 1) : before(model.lines, e.at))), 400);
       if (how === 'one') row(`${name}: click to next request`, hits.map((e) => model.asked.find((t) => t > e.at) - e.at), 600);
       if (how === 'one') {
         // From the line to the next request, leg by leg.
@@ -490,7 +512,7 @@ const notes = [];
 const began = now();
 for (const [name, part] of Object.entries(parts)) {
   // With a real window: only where it is asked for.
-  if (only ? only !== name : name === 'aim') continue;
+  if (only ? only !== name : ['aim', 'talk'].includes(name)) continue;
   await part();
 }
 const ms = (v) => (Number.isFinite(v) ? (v < 10 ? v.toFixed(1) : v.toFixed(0)) : '–');
