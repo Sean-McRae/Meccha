@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use sonora::config::EchoCanceller;
+use sonora::config::{EchoCanceller, NoiseSuppression, NoiseSuppressionLevel};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::features::RATE;
@@ -49,7 +49,10 @@ struct Clear {
 impl Clear {
     fn new() -> Clear {
         let mono = StreamConfig::new(RATE as u32, 1);
-        let config = Config { echo_canceller: Some(EchoCanceller::default()), ..Default::default() };
+        // What is left of a loud film is a murmur: taken out as noise, more of
+        // the person's words are understood (`scripts/voices/room`).
+        let quieter = NoiseSuppression { level: NoiseSuppressionLevel::Moderate, ..Default::default() };
+        let config = Config { echo_canceller: Some(EchoCanceller::default()), noise_suppression: Some(quieter), ..Default::default() };
         Clear { canceller: AudioProcessing::builder().config(config).capture_config(mono).render_config(mono).build(), mic: Vec::new(), began: false, silent: ROOM, sounds: false }
     }
 
