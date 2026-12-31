@@ -9,6 +9,7 @@
 //! and `crop`.
 
 mod against;
+mod live;
 mod sheet;
 mod sight;
 mod sound;
@@ -44,6 +45,7 @@ pub struct Options {
     pub stop: Option<Arc<AtomicBool>>,
 }
 
+pub use live::{Hearing, Sounds};
 pub use trace::{changed, Trace};
 
 #[derive(Clone, Debug, Default)]

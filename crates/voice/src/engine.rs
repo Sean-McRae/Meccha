@@ -17,7 +17,7 @@ use super::recognizer::Recognizer;
 use super::settings::Settings;
 use super::sound::{level, OneChannel, Resampler, LEVEL};
 use super::vad::{Memory, SpeechDetector, FRAME};
-use super::{download, env, server, Backend, DownloadEvent, Event, Listen, Microphone, Output, Readiness, State, Transcript};
+use super::{download, env, server, Backend, DownloadEvent, Event, Listen, Microphone, Output, Readiness, Scribe, State, Transcript};
 
 /// Recording goes on this long after stop: people press the key while the
 /// last syllable is still in the air.
@@ -44,6 +44,10 @@ pub trait Parts: Send + Sync {
     fn detector(&self) -> Result<Detector, VoiceError>;
     /// May take seconds the first time.
     fn listener(&self, options: &Listen) -> Result<Box<dyn Listener>, VoiceError>;
+    /// See [`super::Voice::scribe`].
+    fn scribe(&self, _language: Option<String>) -> Result<Scribe, Readiness> {
+        Err(self.readiness())
+    }
     fn download(&self, progress: &mut dyn FnMut(DownloadEvent) -> bool);
 }
 
@@ -106,6 +110,10 @@ impl<P: Parts> Backend for Engine<P> {
 
     fn microphones(&self) -> Result<Vec<Microphone>, VoiceError> {
         self.0.microphones()
+    }
+
+    fn scribe(&self, language: Option<String>) -> Result<Scribe, Readiness> {
+        self.0.scribe(language)
     }
 
     fn download(&self, progress: &mut dyn FnMut(DownloadEvent) -> bool) {
@@ -355,6 +363,14 @@ impl Local {
         Ok(loaded.model.insert(Arc::new(model)).clone())
     }
 
+    fn detector_of(&self, package: &download::Package) -> Result<Detector, VoiceError> {
+        let path = package.folder(&self.models).join(download::DETECTOR);
+        let detector = SpeechDetector::load(&path).map_err(|e| self.damaged(e))?;
+        let mut memory = Memory::default();
+        // If it ever fails, treat everything as speech: nothing is lost.
+        Ok(Box::new(move |frame| detector.hear(&mut memory, frame).unwrap_or(1.0)))
+    }
+
     fn damaged(&self, error: Error) -> VoiceError {
         let folder = self.package().folder(&self.models);
         VoiceError::new(ErrorKind::ModelDamaged, format!("The speech model cannot be loaded ({error})"), format!("Remove {} and download it again", folder.display()))
@@ -411,11 +427,7 @@ impl Parts for Local {
     }
 
     fn detector(&self) -> Result<Detector, VoiceError> {
-        let path = self.package().folder(&self.models).join(download::DETECTOR);
-        let detector = SpeechDetector::load(&path).map_err(|e| self.damaged(e))?;
-        let mut memory = Memory::default();
-        // If it ever fails, treat everything as speech: nothing is lost.
-        Ok(Box::new(move |frame| detector.hear(&mut memory, frame).unwrap_or(1.0)))
+        self.detector_of(self.package())
     }
 
     fn listener(&self, options: &Listen) -> Result<Box<dyn Listener>, VoiceError> {
@@ -436,6 +448,21 @@ impl Parts for Local {
         let request = Request { language, clean: settings.fillers == Some(false) };
         let vocabulary = settings.vocabulary.iter().chain(&options.vocabulary).cloned().collect();
         Ok(Box::new(Recognizer::new(model, request, vocabulary)))
+    }
+
+    /// Always by the model on this machine, also where the person's own voice
+    /// goes to a server: that was allowed for dictating, not for this.
+    fn scribe(&self, language: Option<String>) -> Result<Scribe, Readiness> {
+        if !download::SPEECH.installed(&self.models) {
+            return Err(Readiness::NeedsModel(download::SPEECH.offer(&self.models)));
+        }
+        let load = || -> Result<Scribe, VoiceError> {
+            let detector = self.detector_of(&download::SPEECH)?;
+            let mut listener = Recognizer::new(self.model()?, Request { language, clean: false }, Vec::new());
+            listener.timed = true;
+            Ok(Scribe { detector, listener: Box::new(listener) })
+        };
+        load().map_err(Readiness::Unavailable)
     }
 
     fn download(&self, progress: &mut dyn FnMut(DownloadEvent) -> bool) {

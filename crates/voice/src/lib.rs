@@ -40,6 +40,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub use download::client as web_client;
+pub use engine::Detector;
 pub use error::{ErrorKind, VoiceError};
 
 /// Levels per second in [`Session::levels`]: one per 20 ms of sound.
@@ -207,6 +208,13 @@ pub struct Listen {
     pub stop_after_silence: Option<Duration>,
 }
 
+/// What it takes to write down a sound that comes from no microphone (what
+/// the computer plays): is this speech, and which words. See [`live::Dictation`].
+pub struct Scribe {
+    pub detector: Detector,
+    pub listener: Box<dyn live::Listener>,
+}
+
 /// The voice engine, real or scripted. Cheap to clone.
 #[derive(Clone)]
 pub struct Voice {
@@ -218,6 +226,9 @@ pub(crate) trait Backend: Send + Sync {
     fn readiness(&self) -> Readiness;
     fn warm_up(&self) {}
     fn microphones(&self) -> Result<Vec<Microphone>, VoiceError>;
+    fn scribe(&self, _language: Option<String>) -> Result<Scribe, Readiness> {
+        Err(self.readiness())
+    }
     /// Runs on its own thread until done, or until `progress` says stop.
     fn download(&self, progress: &mut dyn FnMut(DownloadEvent) -> bool);
     /// Runs on its own thread for the whole session.
@@ -251,6 +262,13 @@ impl Voice {
     pub fn warm_up(&self) {
         let backend = self.backend.clone();
         spawn("voice-warm-up", move || backend.warm_up());
+    }
+
+    /// Writes down any sound with the model on this machine; may take seconds
+    /// the first time. Opens no microphone and downloads nothing: without the
+    /// model it says so. A language it does not know is detected instead.
+    pub fn scribe(&self, language: Option<String>) -> Result<Scribe, Readiness> {
+        self.backend.scribe(language)
     }
 
     /// The microphones to choose from. Asks the sound server, records nothing.
