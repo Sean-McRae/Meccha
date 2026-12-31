@@ -88,16 +88,30 @@ fn day(event: &Event) -> &str {
     event.ts.get(..10).unwrap_or("")
 }
 
+/// Whether `text` stands among what the person told to keep in mind, which is
+/// in the prompt already.
+fn is_told(told: &[BTreeSet<String>], text: &str) -> bool {
+    let said = about(text);
+    !said.is_empty() && told.iter().any(|t| said.intersection(t).count() * 3 >= said.len() * 2)
+}
+
+/// What the person told to keep in mind, for this folder and for all.
+pub fn told(cwd: &Path, config_dir: &Path) -> Vec<String> {
+    [super::own::written(cwd)[0].clone(), super::global_root(config_dir)].iter().flat_map(|root| super::view::told_lines(root)).collect()
+}
+
 /// What goes along with `text`, if the person said the like in other chats.
-/// `reaction`: it is about something that was done. `alone`: nobody is asked.
-pub fn before(root: &Path, session: &str, mem: &SessionMemory, text: &str, reaction: bool, alone: bool) -> Option<String> {
+/// `told`: what is in the prompt as theirs. `reaction`: it is about something
+/// that was done. `alone`: nobody is asked.
+pub fn before(root: &Path, session: &str, mem: &SessionMemory, told: &[String], text: &str, reaction: bool, alone: bool) -> Option<String> {
     let now = about(text);
     if now.len() < 2 || crate::again::left_out("asked") {
         return None;
     }
     let (chats, offers) = chats(root, session);
+    let told: Vec<BTreeSet<String>> = told.iter().map(|t| about(t)).collect();
     // Much is asked in a chat that is going on: it may be new work as well.
-    if let Some(said) = reaction.then(|| corrected(&chats, &now, alone)).flatten() {
+    if let Some(said) = reaction.then(|| corrected(&chats, &told, &now, alone)).flatten() {
         return Some(said);
     }
     let mut days: Vec<&str> = Vec::new();
@@ -106,7 +120,7 @@ pub fn before(root: &Path, session: &str, mem: &SessionMemory, text: &str, react
         let Some(at) = chat.iter().position(|e| alike(&about(&e.text), &now, 3)) else { continue };
         days.push(day(&chat[at]));
         // What came right after the result; later it is about other things.
-        added.extend(chat[at + 1..].iter().take_while(|e| is_reaction(e)).filter(|e| !about(&e.text).is_empty()).take(2).map(|e| format!("- {}: {}", day(e), quote(e))));
+        added.extend(chat[at + 1..].iter().take_while(|e| is_reaction(e)).filter(|e| !about(&e.text).is_empty() && !is_told(&told, &e.text)).take(2).map(|e| format!("- {}: {}", day(e), quote(e))));
     }
     let habit = days.len() + 1 >= HABIT;
     let offer = habit && !offers.iter().any(|o| alike(&about(&o.text), &now, 3));
@@ -128,14 +142,14 @@ pub fn before(root: &Path, session: &str, mem: &SessionMemory, text: &str, react
 }
 
 /// The same was corrected in another chat.
-fn corrected(chats: &[Vec<Event>], now: &BTreeSet<String>, alone: bool) -> Option<String> {
+fn corrected(chats: &[Vec<Event>], told: &[BTreeSet<String>], now: &BTreeSet<String>, alone: bool) -> Option<String> {
     let before: Vec<&Event> = chats.iter().filter_map(|chat| chat.iter().filter(|e| is_reaction(e)).find(|e| alike(&about(&e.text), now, 2))).collect();
     if before.is_empty() {
         return None;
     }
-    let said: Vec<String> = before.iter().rev().take(SHOWN).rev().map(|e| format!("- {}: {}", day(e), quote(e))).collect();
+    let said: Vec<String> = before.iter().rev().take(SHOWN).rev().map(|e| if is_told(told, &e.text) { format!("- {}: it stands among what they told you to keep in mind, and that did not hold", day(e)) } else { format!("- {}: {}", day(e), quote(e)) }).collect();
     let how = if alone { "put it there and say in one line where" } else { "say in one line where you put it, or would put it" };
-    Some(format!("<said_before>\nThe person had to say this before, in {}:\n{}\nPut it right here first. Then let it hold without being said: in a setting, a template, a check or the skill for such work, where it takes effect by itself; only if there is no such place, as a lesson, in place of one that says the same. Then {how}.\n</said_before>", if before.len() == 1 { "another chat" } else { "other chats" }, said.join("\n")))
+    Some(format!("<said_before>\nThe person had to say this before, in {}:\n{}\nPut it right here first. Then let it hold without being said: in a setting, a template, a check or the skill for such work, where it takes effect by itself; only if there is no such place, keep it with Memory action=claim, from_user=true, under the key of the one that says the same. Then {how}.\n</said_before>", if before.len() == 1 { "another chat" } else { "other chats" }, said.join("\n")))
 }
 
 #[cfg(test)]
@@ -158,7 +172,7 @@ mod tests {
     fn what_they_had_to_add_last_time_comes_with_the_same_request() {
         let dir = tempfile::tempdir().unwrap();
         let mem = SessionMemory::default();
-        let ask = |session: &str, text: &str, alone: bool| before(dir.path(), session, &mem, text, false, alone);
+        let ask = |session: &str, text: &str, alone: bool| before(dir.path(), session, &mem, &[], text, false, alone);
         let weekly = "make the weekly plan for the kitchen from orders.csv and stock.csv, one page, with who cooks when";
         assert_eq!(ask("s1", weekly, false), None, "nothing was said yet");
         chat(dir.path(), "monday-1", "2026-12-07", &[weekly, "Sundays we are closed, leave them out", "thanks, great"]);
@@ -185,7 +199,7 @@ mod tests {
         for (session, day) in [("a", "2026-12-01"), ("b", "2026-12-08")] {
             chat(dir.path(), session, day, &[ask]);
         }
-        let said = before(dir.path(), "c", &SessionMemory::default(), ask, false, true).unwrap();
+        let said = before(dir.path(), "c", &SessionMemory::default(), &[], ask, false, true).unwrap();
         assert!(said.contains("When it is done, make it a skill of their own") && !said.contains("offers"), "{said}");
     }
 
@@ -194,7 +208,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mem = SessionMemory::default();
         chat(dir.path(), "letter", "2026-12-03", &["write a letter to the landlord about the heating", "write the dates the German way, 3. Mai"]);
-        let react = |text: &str| before(dir.path(), "invoice", &mem, text, true, false);
+        let react = |text: &str| before(dir.path(), "invoice", &mem, &[], text, true, false);
         let said = react("no, the dates have to be the German way").unwrap();
         assert!(said.contains("in another chat:\n- 2026-12-03: “write the dates the German way, 3. Mai”"), "{said}");
         assert_eq!(react("the logo is too large"), None);
@@ -202,6 +216,19 @@ mod tests {
         // New work in the same chat: what they had to add then comes along.
         let said = react("and a letter to the landlord about the heating").unwrap();
         assert!(said.starts_with("<asked_before>") && said.contains("the German way"), "{said}");
+    }
+
+    #[test]
+    fn what_is_in_the_prompt_as_theirs_is_not_said_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = SessionMemory::default();
+        let weekly = "make the weekly plan for the kitchen from orders.csv and stock.csv, one page, with who cooks when";
+        chat(dir.path(), "monday-1", "2026-12-07", &[weekly, "Sundays we are closed, leave them out"]);
+        let told = ["- kitchen days: Sundays closed, leave them out (2026-12-08)".to_string()];
+        assert_eq!(before(dir.path(), "monday-2", &mem, &told, weekly, false, false), None);
+        // Corrected all the same: then keeping it in mind was not enough.
+        let said = before(dir.path(), "monday-2", &mem, &told, "no, leave the Sundays out, we are closed", true, false).unwrap();
+        assert!(said.contains("- 2026-12-07: it stands among what they told you to keep in mind, and that did not hold") && !said.contains("“"), "{said}");
     }
 
     #[test]
@@ -213,6 +240,6 @@ mod tests {
         assert_ne!(episodes_dir(&root), root.join("episodes"));
         std::fs::create_dir_all(&there).unwrap();
         std::fs::write(there.join("x.jsonl"), json!({"id": "x-1", "ts": "2026-12-01T00:00:00Z", "session": "x", "kind": "user", "text": ask}).to_string() + "\n" + &json!({"id": "x-2", "ts": "2026-12-01T00:00:01Z", "session": "x", "kind": "user", "text": "send the keys along", "data": {"followup": true}}).to_string()).unwrap();
-        assert_eq!(before(&root, "y", &SessionMemory::default(), ask, false, false), None);
+        assert_eq!(before(&root, "y", &SessionMemory::default(), &[], ask, false, false), None);
     }
 }
