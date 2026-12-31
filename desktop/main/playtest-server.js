@@ -55,6 +55,14 @@ async function startModelServer(answer) {
       res.end(JSON.stringify({ data: [{ id: 'play-large', type: 'model' }, { id: 'play-small', type: 'model' }] }));
       return;
     }
+    if (req.method === 'POST' && url.pathname === '/play') {
+      // scripts/fake-live.js: the steps themselves, no protocol.
+      const request = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      requests.push(request);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(answer(request) || [{ text: 'Nothing is written for this.' }]));
+      return;
+    }
     const openai = url.pathname.endsWith('/chat/completions');
     if ((bare && bare[1] === 'broken') || req.method !== 'POST' || !(openai || url.pathname.endsWith('/messages'))) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
