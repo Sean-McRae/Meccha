@@ -1834,6 +1834,30 @@ they bring as untrusted data.
   the first subject: what people look at hardest.
 - `lookFirst: false` in the config turns it off.
 
+**One thing at a time (`ProviderClient::at_once`).** A service answers many
+calls at once, and a question beside the answer costs the person nothing. On
+one graphics card nothing is beside, everything is in line: with a real model
+on a server of one's own the two side questions made a first word of 2 s come
+after 6 to 13 s. So there (a local server, unless two answers at once were
+measured to come about as fast as one) the person's message goes out first and
+alone:
+
+- The agent decides itself what its request rests on. It is asked so at the
+  end of the message, and says it with `LookUp`, whose fields are those of the
+  side question (one text serves both). Meccha then does the same look, and
+  the agent waits for all of it, as nothing else needs the model meanwhile.
+- Whose target it is (`src/scope.rs`) is asked when a call comes that could
+  try something. That call waits for the answer, as everywhere.
+- A loosely worded message is read by the agent, not reworded before it.
+- Questions that remain give way: they go out when the agent needs nothing of
+  the model, and are dropped and asked anew when it does (`provider::Reach`).
+- While the person types, the server reads what the next request begins with
+  (`src/agent/warming.rs`). For that the start of the prompt is the same in
+  every session and folder: paths stand in `<turn_context>`.
+
+`scripts/pace.mjs --only own` holds this with a stand-in that does one thing
+at a time and reads and writes at the speed of such a machine.
+
 **Pictures (`src/research/pictures.rs`, `src/tools/pictures.rs`).** `pictures:
 true` on WebSearch and WebFetch opens the pages, finds each picture's
 original address (not the thumbnail), asks a wiki's own API when the site is

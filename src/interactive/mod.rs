@@ -734,6 +734,7 @@ impl Repl {
                 }
                 None => {
                     let watch = BackgroundWatch::start(self.agent.state.clone(), self.watched.clone(), color);
+                    let _warm = self.agent.keep_warm();
                     let asked = crate::composer::read();
                     let shown = watch.finish();
                     self.watched.retain(|id| !shown.contains(id));

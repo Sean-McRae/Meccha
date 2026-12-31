@@ -343,6 +343,8 @@ pub struct AppState {
     pub held: Mutex<Option<crate::judge::Held>>,
     /// What a search the person did not ask for must not say.
     pub own: Mutex<Option<crate::discreet::Own>>,
+    /// What the agent asked to have looked up before its next step.
+    pub look_up: Mutex<Option<Value>>,
     /// Installed skills that wait for their part of the work.
     pub skills_due: Mutex<Vec<crate::skill_due::Due>>,
     /// How the work looked the last time each part of it was looked at.
@@ -401,6 +403,7 @@ impl Default for AppState {
             loaded_tools: Mutex::new(HashSet::new()),
             held: Mutex::new(None),
             own: Mutex::new(None),
+            look_up: Mutex::new(None),
             skills_due: Mutex::default(),
             looks: Default::default(),
             so_far: Default::default(),

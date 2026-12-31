@@ -4,6 +4,10 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Speed
+- **On a server of your own the answer comes first.** A model on one graphics card does one thing at a time, and Meccha's own questions beside your message stood before the answer. Now your message goes out first and alone: the model decides itself whether something has to be looked up, and what Meccha still has to ask waits until nothing of yours needs the model.
+- **Your server reads ahead while you type.** What every request begins with is the same in every session and folder now, so it is read once.
+
 ### Agent
 - **An agent hears when it goes in circles.** The same search, edit, command or click with the same result is said to it as a fact, and it decides on another way. A mission that brings nothing new begins another attempt.
 - **What failed is not tried again after days.** Ways that did not work, facts with their source and what is still open go through every shortening of a long conversation; what no longer fits is counted, not dropped in silence. On a small context window, files put back after a shortening were kept as the agent's own notes and grew until every step shortened the conversation again and lost its own result; that is mended.

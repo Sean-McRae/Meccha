@@ -1058,6 +1058,19 @@ pub fn prepare(config: &ProviderConfig, model: &str) {
     }
 }
 
+/// Whether it was measured that a second answer beside the first hardly
+/// slows it, on this server.
+pub fn free_beside(config: &ProviderConfig, model: &str) -> bool {
+    let key = cache_key(&config.base_url, model);
+    let known = {
+        let control = control().lock().unwrap();
+        (control.key.as_deref() == Some(key.as_str())).then(|| control.measured.clone())
+    };
+    let measured = known.unwrap_or_else(|| load_cache().entries.get(&key).cloned());
+    let speed = |at: usize| measured.as_ref()?.samples.iter().find(|(k, _)| *k == at).map(|(_, speed)| *speed);
+    matches!((speed(1), speed(2)), (Some(one), Some(two)) if two >= one * 1.8)
+}
+
 /// Slots after an answer of a hosted API: half of those at work when it was
 /// too much for it, one more when it answered while others stood waiting.
 fn next_room(room: usize, at: PoolStats, too_many: bool, eased: Option<Duration>, memory: bool) -> usize {
