@@ -1411,8 +1411,8 @@ impl PermissionEngine {
     fn may_act(&self, tool: &str, input: &Value, earlier: bool) -> bool {
         let given = |effect: &String| match effect.as_str() {
             acts::POSTS => acts::sending::of_call(tool, input).iter().all(|s| {
-                let grant = SessionGrant::Sending { tool: tool.to_string(), to: vec![(s.place.clone(), s.whom())] };
-                !s.place.is_empty() && (self.rule_gives(tool, effect, &s.place) || earlier && self.session_allowed.lock().unwrap().contains(&grant))
+                let to_these = |g: &SessionGrant| matches!(g, SessionGrant::Sending { tool: t, to } if t == tool && to.iter().any(|(place, whom)| *place == s.place && acts::whom::covers(whom, &s.whom())));
+                !s.place.is_empty() && (self.rule_gives(tool, effect, &s.place) || earlier && self.session_allowed.lock().unwrap().iter().any(to_these))
             }),
             _ => places_of(tool, input, effect).iter().all(|place| self.rule_gives(tool, effect, place)),
         };
@@ -1989,7 +1989,7 @@ impl SessionGrant {
         match self {
             SessionGrant::WorkspaceEdits => "Yes, allow all edits this session".to_string(),
             SessionGrant::Sending { to, .. } => format!("Yes, and {} without asking for this session", crate::theme::reveal_controls(&match to.as_slice() {
-                [(place, who)] if !matches!(who.as_str(), "" | "?") => format!("send to {who} {}", sent_from(place)),
+                [(place, who)] if !matches!(who.as_str(), "" | "?") => format!("send to {} {}", acts::whom::shown(who), sent_from(place)),
                 _ => "send here".to_string(),
             })),
             SessionGrant::Sites(sites) => format!("Yes, and let Meccha use {} this session", crate::theme::reveal_controls(&listed(&named(sites)))),
@@ -2060,7 +2060,7 @@ impl SessionGrant {
             },
             SessionGrant::Sites(sites) => format!("the browser on {}", listed(&named(sites))),
             SessionGrant::Sending { to, .. } => {
-                let each = |(place, who): &(String, String)| if matches!(who.as_str(), "" | "?") { format!("sending {}", sent_from(place)) } else { format!("sending to {who} {}", sent_from(place)) };
+                let each = |(place, who): &(String, String)| if matches!(who.as_str(), "" | "?") { format!("sending {}", sent_from(place)) } else { format!("sending to {} {}", acts::whom::shown(who), sent_from(place)) };
                 format!("{} in this session", listed(&to.iter().map(each).collect::<Vec<_>>()))
             }
             // Meccha's own mouse and keyboard, in these programs; the person's

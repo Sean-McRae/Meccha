@@ -2145,6 +2145,12 @@ mod tests {
         assert!((0..10).all(|_| allows(&form("forms.example"))) && !allows(&form("other.example")));
         e.remember_session(TOOL_NAME, &chat("Anna"));
         assert!(allows(&chat("Anna")) && !allows(&chat("Bob")));
+        // One more, or somebody of a like name, is a new question; fewer is not.
+        assert!(!allows(&chat("Anna, Bob")) && !allows(&chat("Annabel")) && !allows(&chat("Anna <eve@x.example>")));
+        e.remember_session(TOOL_NAME, &chat("Bob, Carl"));
+        assert!(allows(&chat("Carl")) && allows(&chat("carl; bob")) && !allows(&chat("Anna, Carl")));
+        e.remember_session(TOOL_NAME, &chat("#team"));
+        assert!(allows(&chat("#team")) && !allows(&chat("#team-leads")));
         for each_time in [SPENDS, DELETES] {
             let buy = act("forms.example", json!([each_time]), json!([]), true);
             e.remember_session(TOOL_NAME, &buy);
@@ -2152,6 +2158,7 @@ mod tests {
         }
         let by = |rule: &str, v: &Value| matches!(engine(&[rule], &[]).check(TOOL_NAME, v), Decision::Allow);
         assert!(!by("Browser(domain:forms.example)", &form("forms.example")) && by("Browser(send:forms.example)", &form("forms.example")) && by("Browser(send:*)", &form("forms.example")) && !by("Browser", &form("forms.example")) && by("Browser", &work("forms.example")));
+        assert!(["forms.example.org", "myforms.example", "forms-a.example"].iter().all(|other| !by("Browser(send:forms.example)", &form(other))), "a rule names a site, not what is like it");
         assert!(matches!(engine(&["Browser"], &["Browser(send:forms.example)"]).check(TOOL_NAME, &form("forms.example")), Decision::Deny(_)));
         assert!(!matches!(engine(&["Browser"], &["Browser(send:forms.example)"]).check(TOOL_NAME, &work("forms.example")), Decision::Deny(_)));
         // Deleting and giving access: for the one site that is named.

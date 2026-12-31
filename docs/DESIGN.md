@@ -5023,6 +5023,20 @@ same element to use for another row, the one with that role and name beside
 those texts is taken, and the reply says so; if none stands with them, nothing
 is done.
 
+**Who gets it** (`permissions/acts/whom.rs`, `press.js`). The recipients are
+compared as a set, whole: names and addresses, apart at commas, semicolons and
+line ends, from To, Cc and Bcc alike, also from a field that is not shown and
+from the pieces a page makes of them (chips, with the address in their
+attributes). An address counts before the name. At the press they must be
+those that were allowed, or fewer of them; one more, another address behind the
+same name, or "Anna" where "Annabel" was is a new question. A yes for the
+session is compared the same way; a `send:` rule is for a site or a program,
+and covers whomever is written to there. Where nobody can be read, the title of
+the page or window stands for them, with its numbers except counts in brackets.
+Not seen: a field of type `hidden`, ticked names in a list, a site's own number
+behind a name without an address, those behind "+2", and recipients a page
+shows with no field beside them.
+
 **Another row under the pointer** (`who.js`, `heard.js`). Chrome presses a
 place, and a row pushed in above puts another "Accept" there. What is meant is
 therefore marked when the action begins: its kind, its words, and what it

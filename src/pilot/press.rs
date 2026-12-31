@@ -13,6 +13,8 @@ use crate::browser::dom::selector_map::DomState;
 use crate::browser::input::press::{self, Gate, How, Press, Under};
 use crate::browser::session::{BrowserInstance, Page};
 use crate::browser::{DaemonState, IndexSource};
+use crate::permissions::acts::sending::{put_pieces, typed_beside};
+use crate::permissions::acts::whom::shown;
 use crate::permissions::acts::{agreed, agrees, entered, own_machine, pressed, said, sending, sends_nothing, Sending, POSTS};
 use crate::tools::browser::{site_of, Call};
 use serde_json::{json, Value};
@@ -163,12 +165,14 @@ fn told(how: How, u: &Under, does: &str, inner: bool, site: &str, wrote: &[(Stri
     let mut all = effects(how, u, inner);
     all.extend(said(does).filter(|_| !does.trim().is_empty()).map(|e| (e, String::new())));
     let mut fields = u.fields.clone();
+    typed_beside(&mut fields, &u.pieces);
     for (name, text) in wrote {
         match fields.iter_mut().find(|(n, _)| n == name) {
             Some(had) => had.1 = text.clone(),
             None => fields.push((name.clone(), text.clone())),
         }
     }
+    put_pieces(&mut fields, &u.pieces);
     let first = all.iter().map(|(_, name)| name.as_str()).find(|n| !n.is_empty());
     let name = first.or(u.names.first().map(|(_, n)| n.as_str())).unwrap_or("").to_string();
     let sends = all.iter().find(|(e, _)| *e == POSTS).map(|(_, by)| sending(if by.is_empty() { does } else { by }, site, &u.title, &pairs(&u.near), &fields));
@@ -215,7 +219,9 @@ fn scripted(code: &str, u: Option<&Under>, does: &str, site: &str) -> Option<Pre
     if p.effects.contains(&POSTS) {
         // It goes where the script says, which need not be this site.
         let to = press::sent_to(code).iter().filter_map(|url| site_of(url)).find(|to| to != site && !own_machine(to));
-        let fields = u.map(|u| u.fields.clone()).unwrap_or_default();
+        let (mut fields, pieces) = u.map(|u| (u.fields.clone(), u.pieces.as_slice())).unwrap_or_default();
+        typed_beside(&mut fields, pieces);
+        put_pieces(&mut fields, pieces);
         p.sends = Some(sending("", to.as_deref().unwrap_or(site), &here.title, &[], &fields));
     }
     Some(p)
@@ -719,9 +725,8 @@ impl Guard {
         };
         // The same button may send to somebody else by now.
         let goes = |w: &Pressed| match (&w.sends, &now.sends) {
-            (Some(a), Some(b)) if a.to.is_empty() && b.to.is_empty() => !w.first || known_by(&a.title) == known_by(&b.title),
-            (Some(a), Some(b)) => !a.to.is_empty() && !b.to.is_empty() && (a.to.contains(&b.to) || b.to.contains(&a.to)),
-            _ => true,
+            (Some(had), Some(now)) => now.within(had, w.first),
+            (had, now) => had.is_none() && now.is_none(),
         };
         let asked = |e: &str| self.was.iter().all(|look| look.presses.iter().filter(same).any(|w| w.effects.contains(&e) && (e != POSTS || goes(w))));
         let new: Vec<&str> = now.effects.iter().copied().filter(|e| !asked(e)).collect();
@@ -737,7 +742,7 @@ impl Guard {
             return Ok(());
         }
         let what = if now.name.is_empty() { "this".to_string() } else { format!("\"{}\"", now.name) };
-        let whom = now.sends.as_ref().filter(|s| new.contains(&POSTS) && !s.to.is_empty()).map(|s| format!(" (to {})", s.to)).unwrap_or_default();
+        let whom = now.sends.as_ref().filter(|s| new.contains(&POSTS) && !s.to.is_empty()).map(|s| format!(" (to {})", shown(&s.to))).unwrap_or_default();
         Err(format!("{what} {}{whom}, and the person was not asked about that. {LOOK}; if it is right, make it a call of its own: then they are asked", new.join(" and ")))
     }
 }

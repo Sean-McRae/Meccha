@@ -27,15 +27,17 @@
   // The words in it; of a whole page or a long piece of one nothing.
   const text = (e) => { const t = e.textContent || ''; return t.length > 4000 ? '' : cut(e.innerText === undefined ? t : e.innerText, 200); };
   const name = (e) => {
+    // A field may say in it who gets what is written there.
+    const most = FIELD.test(role(e)) ? 2000 : 200;
     const root = e.getRootNode();
     const by = attr(e, 'aria-labelledby').split(/\s+/).filter(Boolean).map((i) => { const n = root.getElementById && root.getElementById(i); return n ? n.textContent : ''; });
-    let s = cut(by.join(' '), 200) || cut(attr(e, 'aria-label'), 200);
+    let s = cut(by.join(' '), most) || cut(attr(e, 'aria-label'), most);
     if (s) return s;
     const t = tag(e);
     if (t === 'input' && BUTTONS.test(e.type)) return cut(e.value || e.alt || e.title || (e.type === 'submit' ? 'Submit' : ''), 200);
     if (t === 'input' || t === 'textarea' || t === 'select' || e.isContentEditable) {
-      s = e.labels ? cut([...e.labels].map((l) => l.innerText).join(' '), 200) : '';
-      return s || cut(attr(e, 'placeholder') || attr(e, 'aria-placeholder') || attr(e, 'data-placeholder') || attr(e, 'title') || attr(e, 'name'), 200);
+      s = e.labels ? cut([...e.labels].map((l) => l.innerText).join(' '), most) : '';
+      return s || cut(attr(e, 'placeholder') || attr(e, 'aria-placeholder') || attr(e, 'data-placeholder') || attr(e, 'title') || attr(e, 'name'), most);
     }
     s = cut(attr(e, 'alt'), 200) || text(e);
     if (s) return s;
@@ -53,7 +55,77 @@
   const all = (root) => [...root.querySelectorAll(PRESSABLE)].filter((e) => { const r = role(e); return (FIELD.test(r) || PRESSED.test(r)) && shown(e); });
   const said = (e) => [role(e), name(e)];
   const secret = (e) => e.type === 'password' || /(^|\s)(current|new)-password(\s|$)/i.test(attr(e, 'autocomplete'));
-  const value = (e) => cut(tag(e) === 'select' ? (e.selectedOptions[0] || {}).text : e.value === undefined ? e.innerText : e.value, 300);
+  // Of a very long text the first part, and a sign that tells it from others.
+  const long = (s) => {
+    s = cut(s, Infinity);
+    if (s.length <= 4000) return s;
+    let h = 0;
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+    return s.slice(0, 4000) + '\u2026' + (h >>> 0).toString(16);
+  };
+  // One name, also with a comma in it.
+  const whole = (s) => /[,;"\u201c\u201d()<>]/.test(s) ? '"' + cut(s.replace(/["\u201c\u201d<>]/g, ' '), 400) + '"' : s;
+  const value = (e) => long(tag(e) === 'select' ? [...e.selectedOptions].map((o) => whole(cut(o.text, 400))).join('; ') : e.value === undefined ? e.innerText : e.value);
+
+  // What stands in a field, or in the box around it, as pieces of its own.
+  const TEXTS = 'input,textarea,[contenteditable=""],[contenteditable=true]';
+  const writes = (e) => tag(e) !== 'input' || WRITTEN.test(e.type);
+  const MAIL = /[^\s<>"'(),;:=/]+@[^\s<>"'(),;:=/?&]+/g;
+  const PIECE = '[role=option],[role=listitem],[role=row],[role=gridcell],li,[class*=chip i],[class*=token i],[class*=pill i],[class*=multi-value i],[class*=multivalue i]';
+  const NOTED = /^(email|title|href|value|aria-label|data-.*)$/;
+  const mails = (e) => [...e.attributes].filter((a) => NOTED.test(a.name)).flatMap((a) => a.value.match(MAIL) || []);
+  const own = (e) => [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join(' ');
+  // "×" or "x", a picture: it takes the piece away.
+  const wordless = (b) => b.matches('button,[role=button]') && !/[\p{L}\p{N}]{2}/u.test(b.textContent);
+  // The texts below it, without those of buttons, pictures and `not`.
+  const texts = (e, not) => {
+    const all = [];
+    const go = (n) => {
+      if (n.nodeType === 3) return all.push(n.data);
+      if (n.nodeType !== 1 || n !== e && (not.includes(n) || n.matches('button,[role=button],[aria-hidden=true],style,script,svg'))) return;
+      for (const c of n.childNodes) go(c);
+    };
+    go(e);
+    return cut(all.join(' '), Infinity);
+  };
+  const said_by = (e) => {
+    const s = texts(e, []), at = [...new Set([e, ...e.querySelectorAll('*')].flatMap(mails).concat(s.match(MAIL) || []).map((m) => m.toLowerCase()))].sort();
+    const n = cut(s.replace(MAIL, ' ').replace(/[<>()]\s*[<>()]/g, ' '), 400) || (at.length ? '' : name(e));
+    return at.length === 1 && !n ? at[0] : [n && whole(n), ...at.map((m) => '<' + m + '>')].filter(Boolean).join(' ');
+  };
+  const pieces = (f) => {
+    let box = f, left = 1000;
+    if (!f.isContentEditable) {
+      for (let n = 0, up = over(f); up && n < 6 && !page(up) && !/^(form|dialog|main|section|article|fieldset)$/.test(tag(up)); n++, up = over(up)) {
+        if ([...up.querySelectorAll(TEXTS)].some((e) => e !== f && writes(e) && shown(e))) break;
+        box = up;
+      }
+      if (box === f) return [];
+    }
+    // The list of what could be chosen is not chosen.
+    const lists = (attr(f, 'aria-controls') + ' ' + attr(f, 'aria-owns') + ' ' + attr(f, 'list')).split(/\s+/).filter(Boolean);
+    const apart = (e) => lists.includes(e.id) || /^(absolute|fixed)$/.test(e.ownerDocument.defaultView.getComputedStyle(e).position);
+    const find = (e) => {
+      if (left-- < 0 || e !== box && (e === f || apart(e))) return [];
+      const inner = [...(e.shadowRoot || e).children].flatMap(find);
+      if (e === box || inner.length > 1 || e.contains(f)) return inner;
+      const one = e.matches(PIECE) || mails(e).length || MAIL.test(own(e)) || cut(own(e), 1) && [...e.children].some(wordless);
+      MAIL.lastIndex = 0;
+      return one && (texts(e, []) || name(e)) ? [e] : inner;
+    };
+    return find(box);
+  };
+  // `also`: what is typed in those that are shown too.
+  const given = (root, also) => {
+    const out = [];
+    for (const f of [...root.querySelectorAll(TEXTS)].filter((e) => writes(e) && !secret(e)).slice(0, 200)) {
+      const seen = shown(f), got = seen ? pieces(f) : [];
+      const typed = f.isContentEditable && got.length ? texts(f, got) : null;
+      const all = got.map(said_by).concat(!seen || also ? [typed === null ? value(f) : typed] : []).filter(Boolean);
+      if (all.length || typed !== null) out.push([name(f), all.join('; '), typed]);
+    }
+    return out;
+  };
   // The button a form is sent with.
   const sends = (f) => f && [...f.elements, ...f.querySelectorAll('input[type=image]')].find((b) => /^(submit|image)$/.test(b.type) && !b.disabled);
 
@@ -81,7 +153,7 @@
     const written = [...in_].flatMap((f) => all(f)).filter((e) => /^(textbox|searchbox|combobox)$/.test(role(e))).slice(0, 40);
     const near = written.map(said);
     const fields = written.filter((e) => !secret(e)).map((e) => [name(e), value(e)]).filter((f) => f[1]);
-    return { near, fields, names: [...got].map((e) => [role(e), tag(e) === 'form' ? '' : name(e)]).filter((n) => n[1]).slice(0, 60), title: cut(document.title, 300) };
+    return { near, fields, names: [...got].map((e) => [role(e), tag(e) === 'form' ? '' : name(e)]).filter((n) => n[1]).slice(0, 60), title: cut(document.title, 300), pieces: given(document, true) };
   }
 
   let el = this && this.nodeType === 3 ? this.parentElement : this;
@@ -149,11 +221,12 @@
     out.among = w.twin;
   }
   for (const e of list) {
-    if (out.fields.length >= 40) break;
+    if (out.fields.length >= 200) break;
     if (!/^(textbox|searchbox|combobox)$/.test(role(e))) continue;
     if (secret(e)) continue;
     const v = value(e);
     if (v) out.fields.push([name(e), v]);
   }
+  out.pieces = given(root, false);
   return out;
 })

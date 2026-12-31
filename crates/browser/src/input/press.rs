@@ -81,6 +81,10 @@ pub struct Under {
     pub after: Vec<(String, String)>,
     /// What is written on the page, by the fields' names.
     pub fields: Vec<(String, String)>,
+    /// What stands in a field as pieces of its own, as chosen recipients do,
+    /// each `"Name" <address>`; and for one whose text holds them too, what is
+    /// typed beside them. Also the text of fields that are not shown.
+    pub pieces: Vec<(String, String, Option<String>)>,
 }
 
 /// One press on its way to the page.
