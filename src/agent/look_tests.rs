@@ -178,9 +178,24 @@ async fn there_the_agent_says_what_to_look_at_sees_it_and_judges_it_itself() {
     let look = Reply::Tool { name: crate::first_look::TOOL.into(), input: json!({"personal": false, "own": [], "hard": true, "look": [{"for": "the lamp", "search": "lamps", "pictures": true}]}) };
     route(&server, "a question beside the answer", vec![look, Reply::Text("Done.".into())]);
     let mut agent = in_line(agent_on(dir.path(), &server.url));
-    assert_eq!(agent.run_turn("draw a paper lamp", &None).await.result, "Done.");
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    assert_eq!(agent.run_turn("draw a paper lamp", &Some(tx)).await.result, "Done.");
     let sent = work(&server);
     assert_eq!(sent.len(), 2);
+    // Whoever waits hears what it is at, by its call, before that is over.
+    let (mut call, mut said, mut over) = (String::new(), Vec::new(), false);
+    while let Ok(event) = events.try_recv() {
+        match event {
+            AgentEvent::ToolStart { id, name, .. } if name == crate::first_look::TOOL => call = id,
+            AgentEvent::ToolProgress { call: of, tail } => {
+                assert!(of == call && !over, "{tail:?}");
+                said.extend(tail);
+            }
+            AgentEvent::ToolResult { name, .. } if name == crate::first_look::TOOL => over = true,
+            _ => {}
+        }
+    }
+    assert!(over && said.iter().any(|l| l == "Searching for lamps") && said.iter().any(|l| l == "Searched for lamps"), "{said:?}");
     assert!(sent[1].contains("Looked for: the lamp") && sent[1].contains("\"image\""), "{}", sent[1]);
     // What it is to judge is Meccha's word, not the web's.
     let own = sent[1].rsplit("</untrusted-data>").next().unwrap();

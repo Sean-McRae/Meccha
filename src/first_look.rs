@@ -2545,7 +2545,7 @@ pub(crate) mod tests {
         // At the start: the names, where the instruments are, and what the
         // opened pages say, without their menus; the others are named.
         assert!(text.contains("- lamination work: it glows") && text.contains("- a rib jig\n  - Page 1: https://a.example/1"), "{text}");
-        assert!(text.contains("Bend the ribs first, at https://a.example/2.") && text.contains("- Page 3: https://a.example/3"), "{text}");
+        assert!(text.contains("Bend the ribs first, at https://a.example/3.") && text.contains("- Page 4: https://a.example/4"), "{text}");
         for noise in ["Outline", "Menu", "[chars", "via somebody", "Sources:", "on how lamination"] {
             assert!(!text.contains(noise), "{noise}: {text}");
         }
