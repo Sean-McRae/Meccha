@@ -212,7 +212,7 @@ pub(super) fn name_of(w: isize) -> String {
 }
 
 /// The small window a control is.
-fn window_of(id: &str) -> Option<isize> {
+pub(super) fn window_of(id: &str) -> Option<isize> {
     id.strip_prefix("42.")?.parse::<i32>().ok().map(|n| n as isize)
 }
 

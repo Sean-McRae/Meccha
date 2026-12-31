@@ -2,7 +2,7 @@
 //! would have caused there, sent to the very control. Nothing else on the
 //! desktop hears of it, and the window may lie behind others.
 
-use super::joined::{with_theirs, Joined, OVER};
+use super::joined::{with_theirs, Joined, BUSY, ONLY, OVER, PATIENT};
 use super::*;
 use crate::{Person, Sent};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
@@ -164,33 +164,42 @@ impl Windows {
     }
 
     /// The control keys go to, and what it makes of them.
-    fn keys_go(&mut self, top: HWND, node: Option<&str>) -> (HWND, Sent) {
+    fn keys_go(&mut self, top: HWND, node: Option<&str>) -> Result<(HWND, Sent)> {
+        // One that is a window itself is known without asking its program.
+        let small = node.and_then(reads::window_of).map(|w| HWND(w as *mut c_void));
+        if let Some(h) = small.filter(|h| *h != top && unsafe { GetAncestor(*h, GA_ROOT) } == top) {
+            return Ok((h, kind(h)));
+        }
         if let Some(el) = node.and_then(|id| self.els.get(id)) {
+            // The two questions would wait for seconds each.
+            if !reads::answers(top, PATIENT) {
+                return Err(BUSY.into());
+            }
             let own = unsafe { el.CurrentNativeWindowHandle() }.ok().filter(|h| !h.is_invalid() && *h != top);
             if let Some(h) = own {
-                return (h, kind(h));
+                return Ok((h, kind(h)));
             }
             // Only drawn: it has them after a click was handed to it.
             let r = unsafe { el.CurrentBoundingRectangle() }.map(rect).unwrap_or_default();
-            return match self.handed.clicked {
+            return Ok(match self.handed.clicked {
                 Some((h, x, y)) if r.holds(x, y) => (h, kind(h).min(Sent::Perhaps)),
                 _ => (top, Sent::No),
-            };
+            });
         }
         let h = focused(top);
-        (h, kind(h))
+        Ok((h, kind(h)))
     }
 
     /// Give a control the keyboard within its own window. Not where the
     /// person is in another window of that program: it would take it from there.
     pub(super) fn settle(&mut self, top: HWND, node: &str) {
-        let (w, takes) = self.keys_go(top, Some(node));
+        let Ok((w, takes)) = self.keys_go(top, Some(node)) else { return };
         let thread = unsafe { GetWindowThreadProcessId(w, None) };
         if takes == Sent::No || w == top || w == focused(top) || thread == 0 || with_theirs(thread) && front() != top || self.handed.joined.is_some() {
             return;
         }
         // Nobody joins a program that does not answer.
-        if unsafe { IsHungAppWindow(top) }.as_bool() || !reads::answers(w, 100) {
+        if unsafe { IsHungAppWindow(top) }.as_bool() || !reads::answers(w, PATIENT) {
             return;
         }
         // A field that gets the keyboard may mark all it holds, and the next
@@ -257,12 +266,12 @@ impl Windows {
                 }
             }
             Step::Press { key } | Step::Let { key } => {
-                let (w, takes) = self.keys_go(top, node);
+                let (w, takes) = self.keys_go(top, node)?;
                 let letter = key.chars().count() == 1 && self.handed.joined.is_none();
                 if key == "win" || letter && node.is_none() && self.unsafe_for_letters(top, w)? { Sent::No } else { takes }
             }
             Step::Text { .. } => {
-                let (w, takes) = self.keys_go(top, node);
+                let (w, takes) = self.keys_go(top, node)?;
                 if node.is_none() && self.unsafe_for_letters(top, w)? { Sent::No } else { takes }
             }
         })
@@ -346,13 +355,13 @@ impl Windows {
                     }
                 }
                 Step::Text { text } => {
-                    let (w, _) = self.keys_go(top, node);
+                    let (w, _) = self.keys_go(top, node)?;
                     for unit in text.encode_utf16() {
                         post(w, WM_CHAR, if unit == 10 { 13 } else { unit as usize }, 1)?;
                     }
                 }
                 Step::Press { key } => {
-                    let (w, _) = self.keys_go(top, node);
+                    let (w, _) = self.keys_go(top, node)?;
                     let held = |vk: u16| self.handed.keys.iter().any(|k| general(k.1) == Some(vk));
                     if key == "a" && held(0x11) && !held(0x10) && !held(0x12) && class(w).to_lowercase().contains("edit") {
                         // Some of them know "select all" only as this.
@@ -438,11 +447,10 @@ impl Windows {
     fn pretend(&mut self, w: HWND, vk: u16, general: u16, down: bool) -> Result<()> {
         if self.handed.joined.is_none() {
             let (thread, top) = unsafe { (GetWindowThreadProcessId(w, None), GetAncestor(w, GA_ROOT)) };
-            let not = "this program takes key combinations only from the real keyboard";
             if down && with_theirs(thread) && top != front() {
-                return Err(not.into());
+                return Err(ONLY.into());
             }
-            self.handed.joined = Some(Joined::to(w, !down).ok_or(not)?);
+            self.handed.joined = Some(Joined::to(w, !down)?);
         }
         let done = self.handed.joined.as_ref().is_some_and(|j| j.set(vk, general, down));
         if (!down || !done) && !self.handed.keys.iter().any(|k| self::general(k.1).is_some()) {

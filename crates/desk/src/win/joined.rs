@@ -19,6 +19,12 @@ const LOOK: Duration = Duration::from_millis(10);
 
 pub(super) const OVER: &str = "Shift, Ctrl or Alt could not stay held there: the person came into this window, or its program stopped answering. They were let go of, and nothing more was pressed";
 
+pub(super) const ONLY: &str = "this program takes key combinations only from the real keyboard";
+pub(super) const BUSY: &str = "that program does not answer now, so this was not pressed or typed there. Look with screenshot, or try again in a moment";
+/// How long a program may take to answer before keys are handed to it, in ms.
+/// Meccha waits so long, and nobody else.
+pub(super) const PATIENT: u32 = 600;
+
 /// A key of the left or right hand, the same key in general, whether it is
 /// down, and who waits for that.
 type Set = (u16, u16, bool, Sender<()>);
@@ -67,9 +73,9 @@ fn set(keys: &[(u16, u16)], down: bool) {
 impl Joined {
     /// `lift`: only to let go of what is held there, which is right also in a
     /// program that does not answer.
-    pub(super) fn to(w: HWND, lift: bool) -> Option<Joined> {
-        if !lift && (unsafe { IsHungAppWindow(w) }.as_bool() || !reads::answers(w, 100)) {
-            return None;
+    pub(super) fn to(w: HWND, lift: bool) -> Result<Joined> {
+        if !lift && (unsafe { IsHungAppWindow(w) }.as_bool() || !reads::answers(w, PATIENT)) {
+            return Err(BUSY.into());
         }
         let thread = unsafe { GetWindowThreadProcessId(w, None) };
         let ((say, hear), (told, joined)) = (channel::<Set>(), channel());
@@ -113,7 +119,7 @@ impl Joined {
             let _ = unsafe { AttachThreadInput(me, thread, false) };
             done.store(true, Ordering::Relaxed);
         });
-        joined.recv_timeout(Duration::from_millis(400)).unwrap_or(false).then_some(Joined { say, over })
+        joined.recv_timeout(Duration::from_millis(400)).unwrap_or(false).then_some(Joined { say, over }).ok_or(ONLY.into())
     }
 
     /// Whether it is so.

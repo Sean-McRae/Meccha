@@ -1360,8 +1360,8 @@ impl Desk for Windows {
                     if !front() {
                         // What the system does for Alt+Tab: Alt lifts the lock.
                         // Joining the input of the window in front would do it
-                        // too, but then the person's window waits when this one
-                        // does.
+                        // too, but whoever shares a queue may have to wait for
+                        // the others in it, and that one is the person's.
                         let alt = [self.keys("alt", false)?, self.keys("alt", true)?].concat();
                         let _ = self.send(&alt);
                         let _ = SetForegroundWindow(w);
