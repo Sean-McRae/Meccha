@@ -458,6 +458,43 @@ async fn words_end_a_thought_at_once_and_it_is_handed_back() {
     assert!(result.result.contains("Done.") && took < Duration::from_secs(5), "{took:?} {result:?}");
 }
 
+/// A reply that never ends by itself: it is ended, its first round is what
+/// the model gets back, and it is asked a little differently.
+#[tokio::test]
+async fn a_reply_that_goes_in_circles_is_ended_and_asked_for_anew() {
+    const ROUND: &str = "But wait, perhaps the lid is red after all. Let me look at that again. ";
+    for thought in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![]).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        save(&mut agent, dir.path());
+        let told = format!("The box is blue. {}", ROUND.repeat(80));
+        let first = std::sync::Mutex::new(Some(never_ends(vec![head(), if thought { thinks(&told) } else { says(0, &told) }])));
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+        let asked = seen.clone();
+        *server.router.lock().unwrap() = Some(Box::new(move |body: &Value| {
+            if body.get("tools").is_none() {
+                return Some(Reply::Text("{}".into()));
+            }
+            asked.lock().unwrap().push(body.clone());
+            // An answer may be meant so, and is let be the second time.
+            let meant = if thought { String::new() } else { ROUND.repeat(80) };
+            Some(first.lock().unwrap().take().unwrap_or_else(|| Reply::Text(format!("{meant}Done."))))
+        }));
+        let result = tokio::time::timeout(LONG, agent.run_turn("do it", &None)).await.expect("it is ended");
+        assert!(result.result.contains("Done."), "{result:?}");
+        assert_eq!(seen.lock().unwrap()[1]["messages"].to_string().contains("it is not ended again"), !thought);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let again = seen[1]["messages"].to_string();
+        assert!(again.contains("The box is blue.") && again.contains("same again and again"), "{again}");
+        assert!((1..=2).contains(&again.matches(ROUND.trim_end()).count()), "{again}");
+        let warmth = |body: &Value| body["temperature"].as_f64();
+        assert!(warmth(&seen[0]).is_none_or(|before| warmth(&seen[1]).unwrap() > before || before >= 1.0), "{:?} {:?}", warmth(&seen[0]), warmth(&seen[1]));
+        whole(&agent.messages);
+    }
+}
+
 #[tokio::test]
 async fn the_text_written_so_far_stays_and_the_work_goes_on_after_a_remark() {
     let dir = tempfile::tempdir().unwrap();

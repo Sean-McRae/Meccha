@@ -16,6 +16,18 @@
 
 use super::*;
 
+/// Why a reply ends before its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    /// The person wrote to this agent.
+    TheyWrote,
+    /// They said something to the main one, which needed the model.
+    MadeWay,
+    /// It said the same again and again ([`crate::circles`]); in an answer
+    /// that may be `meant`.
+    Circles { meant: bool },
+}
+
 /// From here on a value of a call is laid in a file, not said again.
 const LONG_VALUE: usize = 1_500;
 
@@ -140,17 +152,22 @@ impl Agent {
         }
     }
 
-    /// The reply ends here because the person wrote, to this agent (`theirs`)
-    /// or to the main one, which needed the model. `ahead` has come to rest.
-    /// Whether anything had come of it, and whether anything of it was done.
-    pub(super) fn break_off(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, ahead: Option<ahead::Ahead>, unsaid: Unsaid, held: &str, theirs: bool) -> (bool, bool) {
+    /// The reply ends here. `ahead` has come to rest. Whether anything had
+    /// come of it, and whether anything of it was done.
+    pub(super) fn break_off(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, ahead: Option<ahead::Ahead>, mut unsaid: Unsaid, held: &str, why: Why) -> (bool, bool) {
         let begun: Vec<String> = self.begun.lock().unwrap().iter().filter_map(|b| if let Block::ToolUse { id, .. } = b { Some(id.clone()) } else { None }).collect();
         let before: usize = self.begun.lock().unwrap().iter().map(|b| if let Block::Text { text } = b { text.len() } else { 0 }).sum();
-        let streamed = std::mem::take(&mut *self.streamed_reply.lock().unwrap());
-        if !theirs {
+        let mut streamed = std::mem::take(&mut *self.streamed_reply.lock().unwrap());
+        let circles = matches!(why, Why::Circles { .. });
+        if circles {
+            crate::circles::once(&mut streamed);
+            crate::circles::once(&mut unsaid.thought);
+        }
+        let theirs = why == Why::TheyWrote;
+        if why == Why::MadeWay {
             swarm::order::note_broken_off(streamed.len() + unsaid.thought.len() + unsaid.args.len().max(held.len()));
         }
-        let ran = self.keep_begun(tx, ahead, "Not finished: the person wrote to you while this call ran.");
+        let ran = self.keep_begun(tx, ahead, if circles { "Not finished: your reply ended here." } else { "Not finished: the person wrote to you while this call ran." });
         // Behind the calls that ran there is seldom more than a word.
         let text = if ran { streamed.get(before..).unwrap_or("") } else { streamed.as_str() };
         let shown = !text.trim().is_empty();
@@ -186,6 +203,14 @@ impl Agent {
         }
         if said.is_empty() && !ran {
             return (false, false);
+        }
+        if let Why::Circles { meant } = why {
+            let meant = if meant { " If the same many times is what was asked for, write all of it: it is not ended again." } else { "" };
+            self.push_harness_message(
+                tx,
+                format!("{BROKEN_OFF_OPEN}\nYour reply had begun to say the same again and again, so it ends here.\n{said}Leave that line of thought. What is settled by now is settled; take the next step: do something and let its result decide, or say in a few words what you have and what is open.{meant}\n</reply_broken_off>"),
+            );
+            return (true, ran);
         }
         if !theirs {
             self.push_harness_message(

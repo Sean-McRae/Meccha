@@ -17,6 +17,7 @@ pub mod autonomy;
 pub mod bench;
 pub mod bottom;
 pub mod brain;
+mod circles;
 pub mod cli;
 mod cli_help;
 pub mod cli_inbox;

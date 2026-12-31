@@ -571,6 +571,10 @@ pub const BROKEN_OFF_OPEN: &str = "<reply_broken_off>";
 /// Said when a helper reports after the answer was given.
 pub const REPORT_OPEN: &str = "<report_after_answer>";
 
+/// So often in a row a reply that goes in circles is ended and asked for
+/// anew.
+const MOST_CIRCLES: usize = 3;
+
 /// Opens the message that goes on with work a message of the person's came
 /// into, once that one is answered.
 pub const GO_ON_OPEN: &str = "<work_goes_on>";
@@ -2219,6 +2223,19 @@ impl Agent {
         let request = self.build_request();
         self.messages.pop();
         Some(request)
+    }
+
+    /// Words drawn a little more by chance than usual: the same way out of
+    /// the same place leads into the same circle. What the person has set
+    /// stays, and so does what a service chooses itself.
+    fn warmer(&self) -> Option<f32> {
+        let resolved = self.runtime.provider.profile(&self.model);
+        let sampling = &resolved.profile.sampling;
+        if sampling.mode != crate::models::SamplingMode::Set || resolved.user_set("sampling.temperature") {
+            return None;
+        }
+        let usual = sampling.temperature.unwrap_or(f64::from(crate::config::DEFAULT_TEMPERATURE));
+        (usual < 1.0).then(|| (usual + 0.3).min(1.0) as f32)
     }
 
     fn answer_to(&self, request: &ChatRequest, need: swarm::order::Need, first: impl std::future::Future<Output = ()> + Send + 'static) -> Early {
@@ -5031,6 +5048,10 @@ impl Agent {
         // It ended for what the person said to the main agent: the next one
         // is let finish.
         let mut made_way = false;
+        // So many replies in a row went in circles.
+        let mut circled = 0;
+        // One of its answers did, and it has been asked whether it is meant.
+        let mut repeats = false;
         let lane = if self.depth == 0 { crate::models::Lane::Main } else { crate::models::Lane::Agent };
 
         let mut stopped = false;
@@ -5229,11 +5250,23 @@ impl Agent {
             }
             let state = self.live_state_text();
             self.live.tell(&self.messages, &state);
-            let request = self.build_request();
+            let mut request = self.build_request();
+            if circled > 0 {
+                request.temperature = self.warmer();
+            }
             if self.depth == 0 {
                 self.state.scope.begins(&request);
             }
             let tx_for_delta = tx.clone();
+            let circles = Arc::new(std::sync::Mutex::new((crate::circles::Circles::default(), crate::circles::Circles::default())));
+            let round = Arc::new(tokio::sync::Notify::new());
+            let repeating = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (may_repeat, repeated) = (repeats, repeating.clone());
+            let (circles_before, circling, rounds) = (circles.clone(), round.clone(), move |circles: bool| {
+                if circles {
+                    round.notify_one();
+                }
+            });
             // Tool-call markup a local model writes as text never reaches the
             // screen; it is turned into real calls below.
             let markup_filter = Arc::new(std::sync::Mutex::new(crate::textcalls::StreamFilter::default()));
@@ -5270,6 +5303,9 @@ impl Agent {
                     let chars = |s: &str| if s.is_ascii() { s.len() } else { s.chars().count() };
                     let held = chars(&text).saturating_sub(chars(&shown));
                     if !shown.is_empty() {
+                        let again = !may_repeat && circles.lock().unwrap().1.hears(&shown);
+                        repeated.fetch_or(again, Ordering::SeqCst);
+                        rounds(again);
                         streamed.lock().unwrap().push_str(&shown);
                         if let Some(kept) = &kept {
                             kept.lock().unwrap().push(&shown);
@@ -5282,7 +5318,10 @@ impl Agent {
                 }
                 Delta::ToolInput(chars) => event_tx(&tx_for_delta, AgentEvent::ToolInputDelta(chars)),
                 Delta::Arguments(..) => {}
-                Delta::Thinking(text) => event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text)),
+                Delta::Thinking(text) => {
+                    rounds(circles.lock().unwrap().0.hears(&text));
+                    event_tx(&tx_for_delta, AgentEvent::ThinkingDelta(text))
+                }
             };
             let standing = Arc::new(Standing::default());
             let on_delta = {
@@ -5311,6 +5350,7 @@ impl Agent {
                     filter_for_retry.lock().unwrap().reset();
                     streamed_before.lock().unwrap().clear();
                     *unsaid_before.lock().unwrap() = Default::default();
+                    *circles_before.lock().unwrap() = Default::default();
                     if let Some(kept) = &kept_before {
                         kept.lock().unwrap().restart();
                     }
@@ -5343,13 +5383,14 @@ impl Agent {
                     None => self.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await,
                 }
             };
-            let mut they_wrote = false;
+            let (mut they_wrote, mut in_circles) = (false, false);
             made_way = false;
             let response = {
                 let (over, way, words) = (self.state.clock.work_over(), standing.makes_way(self.with_person()), self.words_come(&standing, checking));
                 let sent = tokio::task::yield_now();
                 let given_up = order.given_up(options.ticket);
-                tokio::pin!(ask, over, way, words, sent, given_up);
+                let circling = circling.notified();
+                tokio::pin!(ask, over, way, words, sent, given_up, circling);
                 let mut measured = false;
                 loop {
                     tokio::select! {
@@ -5369,6 +5410,11 @@ impl Agent {
                         // has no place left for the answer.
                         _ = &mut given_up, if options.ticket != 0 && !made_way => {
                             made_way = true;
+                            break None;
+                        }
+                        // It would go on until the longest answer it may give.
+                        _ = &mut circling, if circled < MOST_CIRCLES && !in_circles => {
+                            in_circles = true;
                             break None;
                         }
                         // Once the request is on its way.
@@ -5398,13 +5444,21 @@ impl Agent {
             drop(on_delta);
             drop(on_retry);
             let Some(response) = response.filter(|r| r.is_ok() || self.begun.lock().unwrap().is_empty()) else {
-                if they_wrote || made_way {
+                if they_wrote || made_way || in_circles {
+                    circled += usize::from(in_circles);
+                    let meant = in_circles && repeating.load(Ordering::SeqCst);
+                    repeats |= meant;
                     if let Some(ahead) = ahead.as_mut() {
                         ahead.settle().await;
                     }
                     let held = markup_filter.lock().unwrap().finish();
                     let unsaid = std::mem::take(&mut *unsaid.lock().unwrap());
-                    let (came, ran) = self.break_off(tx, ahead.take(), unsaid, &held, they_wrote);
+                    let why = match (they_wrote, in_circles) {
+                        (true, _) => broken_off::Why::TheyWrote,
+                        (_, true) => broken_off::Why::Circles { meant },
+                        _ => broken_off::Why::MadeWay,
+                    };
+                    let (came, ran) = self.break_off(tx, ahead.take(), unsaid, &held, why);
                     // The answer to them is not the end of work that had begun.
                     came_between |= they_wrote && (came || turns > 0);
                     turns += usize::from(ran);
@@ -5415,7 +5469,7 @@ impl Agent {
                 }
                 continue;
             };
-            cut_in = false;
+            (cut_in, circled) = (false, 0);
             self.their_words = false;
             api_ms += api_started.elapsed().as_millis() as u64;
             self.state.clock.note_step(api_started.elapsed());
