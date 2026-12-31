@@ -8,6 +8,7 @@ All notable changes to Meccha, newest first.
 - **A key that you and Meccha hold at the same time stays yours.** Where Meccha uses your own keyboard, letting go of Shift or a letter took it out of your hand too. Now it stays down until you let go, and nothing is pressed while you hold a key yourself.
 - **Nothing stays pressed in a program when Meccha is killed.** A key or a drag handed to one window alone comes up as well now, on Windows and macOS.
 - **A look right after a click is quick again.** What the click changed was taken for something that moves and watched for up to 0.3 s. Now it is over as soon as the picture stays the same; what does move is still told with its speed.
+- **A program that hangs no longer slows Meccha down on macOS.** With one in front, every look at the desktop waited three seconds for it. The answer also no longer claims that such a program waits for an answer: it may only be busy.
 
 ## v0.24.0 (2026-12-31)
 
