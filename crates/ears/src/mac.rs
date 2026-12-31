@@ -11,7 +11,7 @@
 use crate::mix::Mixer;
 use crate::who::{heads, means, under, Process};
 use crate::{Doubt, Played, Result, Running, Target};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, c_void, CString};
 use std::ptr::null;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -107,6 +107,8 @@ const STILL: Duration = Duration::from_millis(700);
 const ALL: u32 = 0;
 /// No sound: a program has begun or ended to use sound.
 const NEWS: u32 = u32::MAX;
+/// The tap on programs that are not there yet.
+const EARLY: u32 = u32::MAX - 1;
 /// The list of the processes that use sound.
 const PLAYERS: Address = Address { selector: code(b"prs#"), scope: code(b"glob"), element: 0 };
 
@@ -267,13 +269,17 @@ fn processes() -> Vec<Process> {
         .collect()
 }
 
+/// Core Audio's numbers of all processes that use sound, this one too.
+fn objects() -> Vec<u32> {
+    let all = property(SYSTEM, b"prs#").unwrap_or_default();
+    all.chunks_exact(4).map(|b| u32::from_ne_bytes(b.try_into().unwrap_or_default())).collect()
+}
+
 /// Processes as Core Audio knows them, but for this one: its number, the
 /// process, plays now.
 fn players() -> Vec<(u32, u32, bool)> {
     let own = std::process::id();
-    let all = property(SYSTEM, b"prs#").unwrap_or_default();
-    let object = |b: &[u8]| u32::from_ne_bytes(b.try_into().unwrap_or_default());
-    all.chunks_exact(4).map(object).filter_map(|o| Some((o, number(o, b"ppid")?, number(o, b"piro") == Some(1)))).filter(|(_, pid, _)| *pid != own).collect()
+    objects().into_iter().filter_map(|o| Some((o, number(o, b"ppid")?, number(o, b"piro") == Some(1)))).filter(|(_, pid, _)| *pid != own).collect()
 }
 
 pub fn running() -> Result<Vec<Running>> {
@@ -351,6 +357,13 @@ impl Drop for News {
     }
 }
 
+/// Whose sound a tap gives, by Core Audio's numbers.
+enum Whose {
+    All,
+    Only(Vec<u32>),
+    AllBut(Vec<u32>),
+}
+
 struct Tap {
     tap: u32,
     device: u32,
@@ -359,6 +372,10 @@ struct Tap {
     /// When it last gave something, be it silence.
     last: Instant,
 }
+
+// SAFETY: numbers and pointers that belong to this tap alone; Core Audio takes
+// these calls on any thread.
+unsafe impl Send for Tap {}
 
 impl Drop for Tap {
     fn drop(&mut self) {
@@ -389,8 +406,7 @@ fn check(status: Status) -> Result<()> {
 }
 
 impl Tap {
-    /// What `players` (numbers of Core Audio's) play, or all but nobody.
-    fn on(key: u32, players: Option<&[u32]>, to: Sender<Part>) -> Result<Tap> {
+    fn on(key: u32, whose: &Whose, to: Sender<Part>) -> Result<Tap> {
         const OLD: &str = "Hearing what the computer plays needs macOS 14.2 or later; this Mac has an older one";
         let name = c"CATapDescription";
         // SAFETY: a lookup by name.
@@ -398,9 +414,13 @@ impl Tap {
         let create = symbol("AudioHardwareCreateProcessTap").filter(|_| !class.is_null()).ok_or(OLD)?;
         // SAFETY: the function's shape since macOS 14.2.
         let create: unsafe extern "C" fn(Ptr, *mut u32) -> Status = unsafe { std::mem::transmute(create) };
-        let list = Cf::array(&players.unwrap_or_default().iter().map(|p| Cf::number(*p)).collect::<Vec<_>>());
         // Both only repeat what goes to the loudspeakers; it goes on there.
-        let how = if players.is_some() { "initStereoMixdownOfProcesses:" } else { "initStereoGlobalTapButExcludeProcesses:" };
+        let (how, players) = match whose {
+            Whose::Only(players) => ("initStereoMixdownOfProcesses:", players.as_slice()),
+            Whose::AllBut(players) => ("initStereoGlobalTapButExcludeProcesses:", players.as_slice()),
+            Whose::All => ("initStereoGlobalTapButExcludeProcesses:", &[][..]),
+        };
+        let list = Cf::array(&players.iter().map(|p| Cf::number(*p)).collect::<Vec<_>>());
         let description = Cf(send(send(class, "alloc", None), how, Some(list.0)));
         if description.0.is_null() {
             return Err(OLD.into());
@@ -511,6 +531,40 @@ impl Trust {
     }
 }
 
+/// A tap on one program takes a while to begin, and it can be made only once
+/// the program uses sound: its first half second would be missed. So before
+/// that there is one on everybody who is not there yet. What it gives is held
+/// back until it is known who came, and is used only if that is the program
+/// alone; its own tap takes over as soon as it gives sound.
+struct Early {
+    tap: Tap,
+    /// Those that were there before: not in it.
+    but: Vec<u32>,
+    held: VecDeque<Part>,
+    /// The program came; this one of its taps goes on with the sound.
+    heir: Option<u32>,
+    /// Since when somebody else is in it too: from then on it is not used.
+    spoiled: Option<Instant>,
+    /// Its latest piece was silent.
+    silent: bool,
+}
+
+/// Sound that is held back for longer than this belongs to nobody.
+const HELD: Duration = Duration::from_secs(2);
+
+impl Early {
+    fn new(tap: Tap, but: Vec<u32>) -> Early {
+        Early { tap, but, held: VecDeque::new(), heir: None, spoiled: None, silent: true }
+    }
+}
+
+/// A tap that was made beside the reading: which, without whom, and the tap.
+type Made = (u32, Vec<u32>, Result<Tap>);
+
+fn silent(sound: &[f32]) -> bool {
+    sound.iter().all(|s| *s == 0.0)
+}
+
 pub struct Mac {
     target: Target,
     mixer: Mixer,
@@ -518,6 +572,11 @@ pub struct Mac {
     looked: Instant,
     /// By Core Audio's number of the process, or under [`ALL`].
     taps: HashMap<u32, Tap>,
+    early: Option<Early>,
+    /// The one that went on with the sound of [`Early`], also in the mixer.
+    heir: Option<u32>,
+    making: HashSet<u32>,
+    made: (Sender<Made>, Receiver<Made>),
     sound: Receiver<Part>,
     to: Sender<Part>,
     open: Option<bool>,
@@ -529,31 +588,139 @@ impl Mac {
     pub fn open(target: &Target) -> Result<Mac> {
         let (to, sound) = channel();
         let now = Instant::now();
-        let mut ears = Mac { target: target.clone(), mixer: Mixer::default(), began: now, looked: now, taps: HashMap::new(), sound, to, open: None, trust: Trust::default(), _news: None };
+        let mut ears = Mac { target: target.clone(), mixer: Mixer::default(), began: now, looked: now, taps: HashMap::new(), early: None, heir: None, making: HashSet::new(), made: channel(), sound, to, open: None, trust: Trust::default(), _news: None };
         if *target == Target::Everything {
-            ears.taps.insert(ALL, Tap::on(ALL, None, ears.to.clone())?);
+            ears.taps.insert(ALL, Tap::on(ALL, &Whose::All, ears.to.clone())?);
         } else {
             ears._news = Some(News::of(ears.to.clone()));
             ears.look()?;
+            if ears.waits() {
+                // Before anybody is told to start the program.
+                let but = objects();
+                ears.early = Some(Early::new(Tap::on(EARLY, &Whose::AllBut(but.clone()), ears.to.clone())?, but));
+            }
         }
         // The first time macOS asks the person, and all waits for that.
         ears.began = Instant::now();
         Ok(ears)
     }
 
+    /// A program was named that uses no sound yet.
+    fn waits(&self) -> bool {
+        self.target != Target::Everything && self.open == Some(false) && self.taps.is_empty()
+    }
+
+    /// Makes a tap while the sound goes on being read.
+    fn make(&mut self, key: u32, but: Vec<u32>) {
+        if !self.making.insert(key) {
+            return;
+        }
+        let (made, to) = (self.made.0.clone(), self.to.clone());
+        std::thread::spawn(move || {
+            let whose = if key == EARLY { Whose::AllBut(but.clone()) } else { Whose::Only(vec![key]) };
+            let tap = Tap::on(key, &whose, to.clone());
+            let _ = made.send((key, but, tap));
+            let _ = to.send((NEWS, 0, 0, Vec::new(), Instant::now()));
+        });
+    }
+
+    /// Takes in what [`Self::make`] has made.
+    fn finished(&mut self) -> Result<()> {
+        while let Ok((key, but, tap)) = self.made.1.try_recv() {
+            self.making.remove(&key);
+            match tap {
+                Ok(tap) if key == EARLY => self.early = Some(Early::new(tap, but)).filter(|_| self.waits()),
+                Ok(tap) => drop(self.taps.insert(key, tap)),
+                // It may just have ended; and without the early one only a
+                // beginning is missed.
+                Err(why) if key != EARLY && players().iter().any(|(o, ..)| *o == key) => return Err(why),
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// One piece of sound.
+    fn takes(&mut self, (key, rate, channels, sound, at): Part) {
+        let quiet = silent(&sound);
+        let mut stream = key;
+        if key == EARLY {
+            let Some(early) = &mut self.early else { return };
+            early.tap.last = early.tap.last.max(at);
+            early.silent = quiet;
+            if early.heir.is_none() {
+                // Silence before anything is played is no beginning.
+                if !quiet || !early.held.is_empty() {
+                    early.held.push_back((key, rate, channels, sound, at));
+                }
+                while early.held.front().is_some_and(|p| at.saturating_duration_since(p.4) > HELD) {
+                    early.held.pop_front();
+                }
+                return;
+            }
+            if early.spoiled.is_some() {
+                return;
+            }
+        } else {
+            let Some(tap) = self.taps.get_mut(&key) else { return };
+            tap.last = at;
+            if let Some(early) = &self.early {
+                // A new tap may begin with silence although its program plays.
+                let goes_on = early.heir == Some(key) && (!quiet || early.silent || early.spoiled.is_some());
+                if early.heir.is_some() && !goes_on {
+                    return;
+                }
+                if goes_on {
+                    if let Some(since) = early.spoiled {
+                        self.trust.past = Some((since, at, "Another program began to play at the same moment, and macOS cannot tell the two apart at first."));
+                    }
+                    (self.heir, self.early) = (Some(key), None);
+                }
+            }
+            if self.heir == Some(key) {
+                stream = EARLY;
+            }
+        }
+        self.trust.came(!quiet, at);
+        self.mixer.add(stream as u64, rate, channels, &sound, at.saturating_duration_since(self.began));
+    }
+
+    /// Who came, for the early tap: `ours` of all that use sound now.
+    fn came(&mut self, ours: &[u32], all: &[u32]) {
+        let Some(early) = &mut self.early else { return };
+        let others = all.iter().any(|o| !early.but.contains(o) && !ours.contains(o));
+        if early.heir.is_some() {
+            if others && early.spoiled.is_none() {
+                early.spoiled = Some(Instant::now());
+            }
+        } else if others {
+            // Not to be told apart: made anew without them.
+            self.early = None;
+        } else if let Some(first) = ours.first() {
+            early.heir = Some(*first);
+            for part in std::mem::take(&mut early.held) {
+                self.takes(part);
+            }
+        }
+    }
+
     /// Taps what belongs to the program and is not tapped yet.
     fn look(&mut self) -> Result<()> {
+        self.finished()?;
         let looked = Instant::now();
         self.looked = looked;
         let players = players();
         let plays = players.iter().any(|(o, _, playing)| *playing && (self.taps.contains_key(o) || self.taps.contains_key(&ALL)));
+        let heir = self.heir;
+        let place = move |o: u32| if heir == Some(o) { EARLY as u64 } else { o as u64 };
+        self.early = self.early.take().filter(|e| looked.saturating_duration_since(e.tap.last) < STILL);
         let mixer = &mut self.mixer;
         let mut last: Option<Instant> = None;
         self.taps.retain(|o, tap| {
             // Not by the time the questions above took.
             let lives = looked.saturating_duration_since(tap.last) < STILL;
             if !lives {
-                mixer.remove(*o as u64);
+                mixer.remove(place(*o));
                 last = Some(last.map_or(tap.last, |l| l.min(tap.last)));
             }
             lives
@@ -561,28 +728,38 @@ impl Mac {
         self.trust.looked(plays, last, Instant::now());
         let again = self.trust.again(Instant::now());
         if again {
-            self.taps.drain().for_each(|(o, _)| self.mixer.remove(o as u64));
+            self.taps.drain().for_each(|(o, _)| self.mixer.remove(place(o)));
         }
         let died = last.is_some() || again;
         if self.target == Target::Everything {
             if died {
-                self.taps.insert(ALL, Tap::on(ALL, None, self.to.clone())?);
+                self.taps.insert(ALL, Tap::on(ALL, &Whose::All, self.to.clone())?);
             }
             return Ok(());
         }
         // Only when one is new or gone is it worth asking who they are.
         let known = |o: &u32| self.taps.contains_key(o);
-        if self.open.is_some() && !died && players.iter().all(|(o, _, _)| known(o)) && self.taps.len() == players.len() {
+        if self.open.is_some() && !died && !(self.waits() && self.early.is_none()) && players.iter().all(|(o, _, _)| known(o)) && self.taps.len() == players.len() {
             return Ok(());
         }
         let all = processes();
         let heads = heads(self.target.name(), self.target.pid(), &all);
         let ours: Vec<u32> = players.iter().filter(|(_, pid, _)| under(*pid, &heads, &all) || all.iter().any(|p| p.pid == *pid && self.target.pid().is_none() && means(self.target.name(), &p.names))).map(|(o, _, _)| *o).collect();
         let mixer = &mut self.mixer;
-        self.taps.retain(|o, _| ours.contains(o) || { mixer.remove(*o as u64); false });
+        self.taps.retain(|o, _| ours.contains(o) || { mixer.remove(place(*o)); false });
+        self.heir = self.heir.filter(|o| ours.contains(o));
+        self.came(&ours, &players.iter().map(|p| p.0).collect::<Vec<_>>());
+        if self.early.as_ref().is_some_and(|e| e.heir.is_some_and(|h| !ours.contains(&h))) {
+            // It ended before its own tap was there.
+            self.early = None;
+            self.mixer.remove(EARLY as u64);
+        }
+        let covered = self.early.is_some();
         for object in &ours {
-            if !self.taps.contains_key(object) {
-                match Tap::on(*object, Some(&[*object]), self.to.clone()) {
+            if covered && !self.taps.contains_key(object) {
+                self.make(*object, Vec::new());
+            } else if !self.taps.contains_key(object) && !self.making.contains(object) {
+                match Tap::on(*object, &Whose::Only(vec![*object]), self.to.clone()) {
                     Ok(tap) => drop(self.taps.insert(*object, tap)),
                     // It may just have ended.
                     Err(why) if self::players().iter().any(|(o, ..)| o == object) => return Err(why),
@@ -590,7 +767,11 @@ impl Mac {
                 }
             }
         }
+        let first = self.open.is_none();
         self.open = Some(!ours.is_empty());
+        if self.waits() && self.early.is_none() && !first {
+            self.make(EARLY, objects());
+        }
         Ok(())
     }
 }
@@ -602,13 +783,9 @@ impl Played for Mac {
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
         };
         let mut news = false;
-        while let Some((key, rate, channels, sound, at)) = next {
-            news |= key == NEWS;
-            if let Some(tap) = self.taps.get_mut(&key) {
-                tap.last = at;
-                self.trust.came(sound.iter().any(|s| *s != 0.0), at);
-                self.mixer.add(key as u64, rate, channels, &sound, at.saturating_duration_since(self.began));
-            }
+        while let Some(part) = next {
+            news |= part.0 == NEWS;
+            self.takes(part);
             next = self.sound.try_recv().ok();
         }
         if news || self.looked.elapsed() >= LOOK {

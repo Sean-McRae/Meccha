@@ -40,8 +40,8 @@ pub fn tool_def() -> ToolDef {
          type (text; target; clear:true replaces, enter:true sends, paste:true for long text). set (target, value: text, true/false, a choice or a number; or fields {\"Name\":\"Ada\",\"Wrap lines\":true} for many at once).\n\
          key (keys: \"ctrl+s\", \"win\", or several: \"down down enter\"; times). hold (keys, seconds, or steps to do meanwhile).\n\
          open (name: a program, file or address; args). window (window, do: focus, front, move, resize, minimise, maximise, restore, close; x, y, w, h). clipboard (text to fill it, none to read it).\n\
-         listen (program or window; seconds; until: \"quiet\", \"sound\" or words to wait for): what is played, as timed words and facts, never the microphone. program \"browser\" is Meccha's own; without one everything is heard.\n\
-         With on:true it goes on beside other actions; listen again gives what was heard since, on:false ends it. keep: a WAV file.\n\
+         listen (program or window; seconds; until): what is played, as timed words and facts, never the microphone. program \"browser\" is Meccha's own; without one everything is heard.\n\
+         With on:true it goes on beside other actions; listen again gives what was heard since, on:false ends it. tell: what of it wakes you the moment it comes. keep: a WAV file.\n\
          wait (text, gone or window to wait for; or change, still; seconds). batch (steps: several actions in one call, ends at the first that fails or when something unseen comes up; short lines do: click \"Save\", click 511,413, type hello, key ctrl+s, drag 10,10 200,80, scroll down 3, wait change): use it whenever the next steps are known.\n\
          watch (window, seconds): what moves meanwhile, as one sheet of pictures. play (order, see, keys, clicks, code): for games and what moves only: a short order to your hands about what you have just seen, which they follow at every new picture while you look on; {\"action\":\"play\"} tells how.\n\
          You work beside the person with a pointer of your own: windows need not be in front, and theirs are left alone.\n\

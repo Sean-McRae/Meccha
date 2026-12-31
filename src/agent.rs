@@ -6886,6 +6886,7 @@ impl Drop for SubagentAbandonGuard {
         // No-op once finish_subagent has set a final status.
         self.state.abandon_subagent(&self.id);
         self.state.org.clear_scope(&self.id);
+        crate::tools::listen::leave(&self.id);
         // Likewise its session view (a no-op once it ended).
         if let Some(screen) = crate::render::screen::get(&self.id) {
             screen.lock().unwrap_or_else(|p| p.into_inner()).end(crate::render::screen::Ending::Interrupted);

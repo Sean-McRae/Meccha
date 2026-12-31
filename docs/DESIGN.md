@@ -3872,8 +3872,10 @@ voice message, an alert. `src/tools/listen.rs` offers it as the action
 
 ```text
 what is played ─► one clock ─► measures (crates/watch) ─► facts, picture
-  win, pulse,       mix.rs  └► speech (crates/voice) ───► timed lines
-  mac, remote                  listening.rs                 say.rs
+  win, pulse,       mix.rs  ├► moments (crates/watch) ──► what happened
+  mac, remote               └► speech (crates/voice) ───► timed lines
+                               listening.rs                 say.rs
+                                    └► `tell`: the agent's inbox
 ```
 
 **Never a microphone.** The crate can only open what is played, by its types
@@ -3900,9 +3902,39 @@ told first, as not known, with the reason, and is left out of the pauses. New
 taps are made after two seconds, then ever more seldom. Waiting for quiet does not end
 as quiet while there is doubt.
 
-**Hearing wakes, it does not act.** A sound, a word or quiet that was waited
-for ends the call and gives the agent what was heard. What to do about it is
-the agent's next decision.
+**What happens is known at once.** `moments.rs` looks at the sound in steps
+of 5 ms: a sound starts or stops, a tone and its pitch, also through other
+sound, louder, quieter, to another side, the same sound again. It takes 15
+to 45 ms of sound to know; only a low tone with overtones, which a voice has
+too, takes about 110. Where a program closes its sound instead of playing
+silence, a stop is known 0.2 s later: until then its next piece may only be
+late. Where the sound itself stopped coming (see above) nothing is said to
+have stopped, and a stop that was told already is taken back.
+
+**Reading along.** While somebody waits for words or reads along, the open
+stretch is heard again every 0.2 s, but only its last 2 to 4 s, from a gap
+between two words on, and on half of the cores instead of a third. These words are a first version and marked as not
+final; a word at the very end of the sound is left out until it is whole. A
+closed stretch is heard as a whole once more, so the final words are those
+one would have had without.
+
+**Hearing wakes, it does not act.** With `until` a call ends when what it
+waits for comes. With `tell` the agent goes on with other work, and what it
+named goes to its inbox (`registry::post_live`) from the thread that heard
+it: a sound or certain words cut into a thought, words to read along wait
+for the next step. The text is made when it is read, so it is never old and
+never piles up. The turn stays open for it, but not for ever: when nothing
+comes for ten minutes (or `seconds`), the agent is told that, and decides.
+What to do about anything it hears is always the agent's next decision.
+
+**A beginning is not missed.** On macOS a tap on a program can be made only
+once that uses sound, and takes up to half a second. So while a program is
+waited for there is a tap on all that are not there yet. What it gives is
+held back until it is known who came, and used only if that is the program
+alone; its own tap takes over then. PulseAudio prepares up to two seconds of
+sound at once, and what was prepared before a program's stream is repeated
+never comes. So one paused stream for each loudspeaker, which gives no sound,
+makes it work in small steps.
 
 **An hour costs time, not memory.** Measures are kept by the minute in short,
 words as text. Sound that waits for the recogniser lies in the session's
@@ -3923,7 +3955,13 @@ that is no call, and asking again what a listening has heard. `placed` puts
 the program on the call for the permission engine; `run` looks again.
 
 **Its end.** The person's stop, the end of the session and `on: false` close
-the sound. `listen::now(session)` says whom a session hears just now.
+the sound; after the person's stop the agent reads that it was the person.
+A helper's listening ends with the helper. `state` of `docs/LIVE.md` names
+whom the session and its helpers hear, `listening`.
+
+**Tests that were seen to fail.** `scripts/faults.mjs` breaks one thing after
+another on purpose and expects the test that guards it to find it
+(`.github/workflows/ears.yml`).
 
 ## Security model
 
