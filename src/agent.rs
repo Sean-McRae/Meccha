@@ -6233,7 +6233,7 @@ pub fn person_waits(ctx: &ToolContext) -> bool {
 /// Resolves once [`person_waits`].
 pub async fn person_wrote(ctx: &ToolContext) {
     while !person_waits(ctx) {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
 
