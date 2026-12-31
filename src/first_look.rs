@@ -657,9 +657,11 @@ const READ: usize = 3;
 
 /// The words of a search that name something: written with a capital, a digit
 /// or a point within. A page without them is about something else, however
-/// many of the common words it has.
+/// many of the common words it has. Of what kind an error is (`TypeError`)
+/// names nothing: many a page about it leaves that out.
 fn names_in(search: &str) -> Vec<String> {
-    let names = |word: &&str| word.chars().any(|c| c.is_uppercase() || c.is_numeric()) || word.trim_matches('.').contains('.');
+    let kind = |word: &str| !word.contains('.') && ["Error", "Exception", "Warning"].iter().any(|k| word.ends_with(k));
+    let names = |word: &&str| !kind(word.trim_end_matches([':', ','])) && (word.chars().any(|c| c.is_uppercase() || c.is_numeric()) || word.trim_matches('.').contains('.'));
     crate::research::rank::content_terms(&search.split_whitespace().filter(names).collect::<Vec<_>>().join(" "))
 }
 
@@ -2511,6 +2513,7 @@ pub(crate) mod tests {
     fn what_a_search_names_is_told_from_its_common_words() {
         assert_eq!(names_in("Node.js latest release version changelog"), ["node.js"]);
         assert_eq!(names_in("why does bread go stale"), [""; 0]);
+        assert_eq!(names_in("TypeError: marked is not a function in Node.js"), ["node.js"]);
         assert_eq!(names_in("the EU and AI Act chatbot rules"), ["eu", "ai", "act"]);
     }
 

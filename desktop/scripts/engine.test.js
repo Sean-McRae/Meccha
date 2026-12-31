@@ -186,15 +186,18 @@ test('what is settled with full autonomy is told for each open ask', async () =>
   store.setChatAutonomy(chat, 'ask');
   assert.deepStrictEqual(settledWith({ every: true, chat: other }), [], 'a choice of its own holds');
   store.setChatAutonomy(chat, null);
-  // Nothing goes ahead while the mode holds it back; what was asked in such a mode may do so after it.
-  chat.settings.mode = 'plan';
-  assert.deepStrictEqual(settledWith({ chat }), []);
-  open('a6', { autonomy: 'waits' });
-  chat.settings.mode = 'default';
-  assert.match(settledWith({ chat })[1].text, /may go ahead too: Run a command: npm run a6\.$/);
+  // A mode changes what becomes of one: it is said again, and is the same ask in the same place.
+  const [first] = chat.asks;
+  chat.unread = false;
+  open('a1', { autonomy: 'runs' });
+  assert.deepStrictEqual([chat.asks[0] === first, chat.asks.length, chat.unread], [true, 5, false]);
+  assert.match(settledWith({ chat })[0].text, /npm run a1\.$/);
+  open('a1', { autonomy: 'waits' });
+  assert.ok(!settledWith({ chat }).some((l) => l.text.includes('a1')));
   // Closed by it, a yes that was on its way was none.
   engine.answer(chat.id, 'a4', { choice: 'allow' });
-  assert.ok(!settledWith({ chat }).some((l) => l.text.includes('a4')), 'it is answered already');
+  open('a4', { autonomy: 'runs' });
+  assert.ok(!settledWith({ chat }).some((l) => l.text.includes('a4')), 'it is answered already, also when it is said again');
   event(chat, { type: 'ask_closed', id: 'a4', why: 'autonomy' });
   const tool = chat.messages.flatMap((m) => m.blocks || []).find((b) => b.id === 'ta4');
   assert.strictEqual(tool.decision, undefined);

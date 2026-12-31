@@ -41,6 +41,8 @@ struct Open {
     /// the turn ends with it.
     helper: bool,
     questions: Vec<String>,
+    /// As it was put last.
+    event: Mutex<Value>,
     fits: Fits,
     end: Mutex<Option<End>>,
     ended: Condvar,
@@ -62,9 +64,9 @@ impl Ask {
     pub(crate) fn open(mut event: Value, helper: bool, fits: impl Fn(&Value) -> bool + Send + Sync + 'static) -> Ask {
         let id = format!("a{}", COUNT.fetch_add(1, Ordering::SeqCst) + 1);
         let questions = event["questions"].as_array().into_iter().flatten().filter_map(|q| q["question"].as_str().map(str::to_string)).collect();
-        let open = Arc::new(Open { id: id.clone(), helper, questions, fits: Box::new(fits), end: Mutex::new(None), ended: Condvar::new(), told: tokio::sync::Notify::new() });
         event["type"] = json!("ask");
         event["id"] = json!(id);
+        let open = Arc::new(Open { id, helper, questions, event: Mutex::new(event.clone()), fits: Box::new(fits), end: Mutex::new(None), ended: Condvar::new(), told: tokio::sync::Notify::new() });
         // Open before it is said: an answer cannot come too early.
         lock(&OPEN).push(open.clone());
         crate::voice_mode::asked(&event);
@@ -73,6 +75,20 @@ impl Ask {
             close(&open, End::Stopped);
         }
         Ask(open)
+    }
+
+    /// Put it again under its id, with `key` as it is now. False when it is
+    /// closed: then nothing is said, for it would come up once more.
+    pub(crate) fn say_again(&self, key: &str, now: Value) -> bool {
+        let mut event = lock(&self.0.event);
+        event[key] = now;
+        // Held until it is said, so that its end is told after it.
+        let all = lock(&OPEN);
+        let open = all.iter().any(|open| Arc::ptr_eq(open, &self.0));
+        if open {
+            super::emit(event.clone());
+        }
+        open
     }
 
     /// Wait on this thread. `ends`: how it ends without an answer, once it does.
@@ -194,6 +210,17 @@ mod tests {
         assert!(matches!(one.wait(Some(&|| Some(End::Away))), End::Away));
         answer(&one.0.id, &json!({"choice": "allow"}));
         assert!(matches!(one.wait(None), End::Away));
+    }
+
+    #[test]
+    fn what_is_closed_is_not_put_again() {
+        let _alone = lock(&ALONE);
+        let one = asked(false);
+        assert!(one.say_again("autonomy", json!("runs")));
+        let event = lock(&one.0.event).clone();
+        assert_eq!((&event["autonomy"], &event["id"]), (&json!("runs"), &json!(one.0.id)));
+        answer(&one.0.id, &json!({"choice": "allow"}));
+        assert!(!one.say_again("autonomy", json!("waits")));
     }
 
     #[test]

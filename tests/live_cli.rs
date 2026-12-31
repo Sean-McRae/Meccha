@@ -581,6 +581,40 @@ fn an_open_permission_goes_ahead_when_full_autonomy_is_switched_on() {
     live.close();
 }
 
+/// What becomes of an open plan in full autonomy is told again when a mode
+/// changes it, and one that was said to wait does wait.
+#[test]
+fn an_open_plan_goes_ahead_only_when_that_was_said_before() {
+    let begin = || {
+        let (url, _) = model(vec![tool("ExitPlanMode", json!({"plan": "1. Paint it"})), text("Painted.")]);
+        let folders = folders(&url);
+        let mut live = Live::start(&folders, &["--permission-mode", "plan"]);
+        live.user("m1", "paint");
+        let ask = live.of("ask");
+        assert_eq!((ask["kind"].as_str(), ask["autonomy"].as_str()), (Some("plan"), Some("waits")), "{ask}");
+        (folders, live, ask)
+    };
+    let (_folders, mut live, ask) = begin();
+    live.send(json!({"type": "set", "autonomy": "full"}));
+    live.send(json!({"type": "set", "mode": "bypassPermissions"}));
+    live.until(|e| e["type"] == "state" && e["mode"] == "bypassPermissions" && e["autonomy"] == "full");
+    std::thread::sleep(Duration::from_millis(500));
+    live.get("state");
+    assert!(!live.said.iter().any(|e| e["type"] == "ask_closed"), "it was said to wait");
+    live.answer(&ask, "allow");
+    assert_eq!(live.of("ask_closed")["why"], "answered");
+    assert_eq!(live.of("result")["result"], "Painted.");
+    live.close();
+    let (_folders, mut live, ask) = begin();
+    live.send(json!({"type": "set", "mode": "default"}));
+    let again = live.of("ask");
+    assert_eq!((&again["id"], again["autonomy"].as_str(), again["text"].as_str()), (&ask["id"], Some("runs"), Some("1. Paint it")), "{again}");
+    live.send(json!({"type": "set", "autonomy": "full"}));
+    assert_eq!(live.of("ask_closed")["why"], "autonomy");
+    assert_eq!(live.of("result")["result"], "Painted.");
+    live.close();
+}
+
 #[test]
 fn commands_print_ask_and_say_how_they_ended() {
     let (url, asked) = model(vec![text("Hello."), text("Again.")]);
@@ -1265,6 +1299,95 @@ fn two_helpers_ask_at_once_and_each_hears_its_own_answer() {
     let said = live.close();
     let helpers = |kind: &str| said.iter().filter(|e| e["type"] == "agent" && e["kind"] == kind).count();
     assert_eq!((helpers("start"), helpers("end")), (2, 2));
+}
+
+/// Somebody opens a helper's session while it works, and says something to it:
+/// everything it said is there once, whenever they came.
+#[test]
+fn a_helpers_whole_session_is_there_while_it_works_and_after() {
+    let url = model_for_each(|asked| {
+        if asked.contains("You are helper one.") && !asked.contains("Lead them") {
+            return match (asked.contains("tool_result"), asked.contains("And the readme.")) {
+                (false, _) => tool("Bash", json!({"command": "git init one"})),
+                (true, true) => text("Made it, and read the readme."),
+                (true, false) => text("Nobody spoke to me."),
+            };
+        }
+        if asked.contains("tool_result") { text("It is back.") } else { tool("Agent", json!({"description": "one", "prompt": "You are helper one.", "subagent_type": "general-purpose"})) }
+    });
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &["--allowed-tools", "Agent"]);
+    live.user("m1", "Lead them");
+    let ask = live.of("ask");
+    let id = ask["agent_id"].as_str().unwrap().to_string();
+    live.send(json!({"type": "watch", "agent_id": id}));
+    let whole = live.of("helper")["whole"].clone();
+    assert_eq!((whole["status"].as_str(), whole["prompt"].as_str()), (Some("running"), Some("You are helper one.")), "{whole}");
+    let messages = whole["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{whole}");
+    assert!(messages[0]["said"].as_str().unwrap().starts_with("You are helper one."), "{whole}");
+    assert_eq!(messages[1]["content"][0]["name"], "Bash", "{whole}");
+    live.send(json!({"type": "tell", "id": "t1", "agent_id": id, "text": "And the readme."}));
+    assert_eq!(live.of("got"), json!({"type": "got", "id": "t1", "what": "tell", "value": true}));
+    live.answer(&ask, "allow");
+    let heard = |event: &Value, kind: &str| event["type"] == "helper" && event["event"]["type"] == kind;
+    let result = live.until(|event| heard(event, "user"));
+    assert_eq!((&result["event"]["message"]["content"][0]["type"], &result["event"]["message"]["said"]), (&json!("tool_result"), &Value::Null), "{result}");
+    let said = live.until(|event| heard(event, "user"));
+    assert_eq!((&said["event"]["message"]["said"], &said["event"]["message"]["steer"]), (&json!("And the readme."), &json!(true)), "{said}");
+    let words = live.until(|event| heard(event, "stream_event"));
+    assert_eq!(words["event"]["event"]["delta"]["text"], "Made it, and read the readme.");
+    live.until(|event| heard(event, "assistant"));
+    assert_eq!(live.of("result")["result"], "It is back.");
+
+    live.send(json!({"type": "watch", "agent_id": "../one"}));
+    let none = live.until(|event| event["type"] == "helper" && event.get("whole").is_some());
+    assert!(none["whole"].is_null() && none["error"].is_string(), "{none}");
+    live.send(json!({"type": "tell", "id": "t2", "agent_id": id, "text": "Too late."}));
+    assert_eq!(live.of("got")["error"], "this helper has ended");
+    let session = live.get("state")["session_id"].as_str().unwrap().to_string();
+    live.close();
+
+    // Opened again later: the same from its log, in a session and without one.
+    let mut live = Live::start(&folders, &["--resume", &session]);
+    let all = live.get("agents");
+    assert_eq!((&all[0]["id"], &all[0]["parent_id"], &all[0]["status"]), (&json!(id), &json!(session), &json!("done")), "{all}");
+    live.send(json!({"type": "watch", "agent_id": id}));
+    let whole = live.of("helper")["whole"].clone();
+    assert_eq!(whole["messages"].as_array().unwrap().len(), 5, "{whole}");
+    live.close();
+    let shown = Command::new(env!("CARGO_BIN_EXE_meccha"))
+        .args(["sessions", "show", &session, "--json", "--helper", &id])
+        .current_dir(folders.work.path())
+        .env("MECCHA_CONFIG_DIR", folders.config.path())
+        .output()
+        .unwrap();
+    let shown: Value = serde_json::from_slice(&shown.stdout).unwrap_or_else(|err| panic!("{err}: {shown:?}"));
+    assert_eq!(shown["messages"], whole["messages"]);
+}
+
+#[test]
+fn what_a_background_command_prints_is_told_as_it_comes() {
+    let (url, _) = model(vec![tool("Bash", json!({"command": format!("echo first; {LONG}"), "run_in_background": true})), text("It runs.")]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "begin");
+    live.of("result");
+    live.send(json!({"type": "watch", "task_id": "bg_1"}));
+    let mut said = String::new();
+    while !said.contains("first") {
+        let part = live.of("job");
+        assert_eq!((&part["task_id"], &part["status"]), (&json!("bg_1"), &json!("running")), "{part}");
+        said.push_str(part["text"].as_str().unwrap());
+    }
+    live.send(json!({"type": "get", "id": "g1", "what": "output", "task_id": "bg_1"}));
+    let got = live.of("got");
+    assert!(got["value"]["text"].as_str().unwrap().contains("first") && got["value"]["from"] == 0, "{got}");
+    live.send(json!({"type": "stop", "task_id": "bg_1"}));
+    live.until(|event| event["type"] == "job" && event["status"] == "stopped");
+    let state = live.get("state");
+    assert!(state["tasks"][0]["ended_at"].is_string(), "{state}");
+    live.close();
 }
 
 #[test]

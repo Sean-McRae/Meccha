@@ -293,7 +293,14 @@ impl Heard {
     /// For a press on an element, or `typed` into it. `was`: as it was judged.
     pub async fn node(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, node: i64, was: Option<Value>, typed: bool, any: bool) -> Option<Heard> {
         let args = [was.unwrap_or(Value::Null), json!(typed), json!(any)];
-        let r = tokio::time::timeout(PATIENCE, on_node(cdp, inst, sid, node, "mark(this, a, b, c)", &args, false)).await.ok()??;
+        let asked = async {
+            match on_node(cdp, inst, sid, node, "mark(this, a, b, c)", &args, false).await {
+                // Thrown away since: what it was finds it in the page.
+                None if args[0].is_object() => in_world(cdp, inst, sid, None, &format!("mark(null, {}, {typed}, {any})", args[0]), false).await,
+                r => r,
+            }
+        };
+        let r = tokio::time::timeout(PATIENCE, asked).await.ok()??;
         Self::of(cdp, sid, &r, true)
     }
 
@@ -326,6 +333,28 @@ impl Heard {
         let ask = json!({"functionDeclaration": format!("function () {{ return this.{what}(); }}"), "objectId": self.object, "returnByValue": true});
         let said = tokio::time::timeout(PATIENCE, send(&self.cdp, "Runtime.callFunctionOn", ask, Some(&self.session))).await.ok()?;
         Some(said.ok().and_then(|v| v.pointer("/result/value").cloned()).unwrap_or(Value::Null))
+    }
+
+    /// The object in the page that stands for what is meant, for a script
+    /// that asks it `here()`.
+    pub(crate) fn object(&self) -> &str {
+        &self.object
+    }
+
+    /// Whether the page has drawn it anew since it was judged.
+    pub async fn redrawn(&self) -> bool {
+        self.ask("drew").await.is_some_and(|v| v == true)
+    }
+
+    /// Whether a press at a point still lands on what is meant: `there`,
+    /// `anew` where it does on a page that draws itself anew, `moved` or
+    /// `left`. `None`: no answer.
+    pub(crate) async fn stays(&self, own: (f64, f64), corner: (f64, f64)) -> Option<String> {
+        let ask = json!({"functionDeclaration": "function (x, y, bx, by) { return this.stays(x, y, bx, by); }", "objectId": self.object, "returnByValue": true,
+            "arguments": [{"value": own.0}, {"value": own.1}, {"value": corner.0}, {"value": corner.1}]});
+        let said = tokio::time::timeout(PATIENCE, send(&self.cdp, "Runtime.callFunctionOn", ask, Some(&self.session))).await.ok()?;
+        // Its document is gone with it.
+        Some(said.ok().and_then(|v| v.pointer("/result/value")?.as_str().map(String::from)).unwrap_or_else(|| "left".into()))
     }
 
     /// The node of what is meant, where the page has drawn it anew since.

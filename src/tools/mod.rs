@@ -353,6 +353,8 @@ pub struct AppState {
     pub look_about: Mutex<Option<Arc<crate::first_look::About>>>,
     /// Installed skills that wait for their part of the work.
     pub skills_due: Mutex<Vec<crate::skill_due::Due>>,
+    /// Whether something should go into the brain.
+    pub brain_due: Mutex<crate::brain::due::Due>,
     /// How the work looked the last time each part of it was looked at.
     pub looks: crate::look::Looks,
     /// What the call that runs now would hand back if it were stopped.
@@ -417,6 +419,7 @@ impl Default for AppState {
             look_up: Mutex::new(None),
             look_about: Mutex::new(None),
             skills_due: Mutex::default(),
+            brain_due: Mutex::default(),
             looks: Default::default(),
             so_far: Default::default(),
             clock: Default::default(),
@@ -1263,8 +1266,12 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     // (worked out before the call is recorded, so recall never cites it).
     let attached = crate::memory::jit::attachments(ctx, name, &value, &outcome);
     crate::memory::observe_tool(ctx, name, &value, &outcome);
-    if ctx.state.memory.take_mended() {
+    let mended = ctx.state.memory.take_mended();
+    if mended {
         outcome.output.extend(crate::abilities::mended(&ctx.runtime));
+    }
+    if !outcome.is_error {
+        outcome.output.extend(crate::brain::due::after(ctx, name, &value, mended));
     }
     if let Some(text) = attached {
         outcome.output.push_str(&text);

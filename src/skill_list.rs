@@ -127,7 +127,11 @@ const ALL_WORDS: usize = 500;
 /// How many are shown in full.
 const NEAR: usize = 8;
 
-/// The skills, the tool servers and the tools that wait.
+/// Brains of earlier work that are named, the newest.
+const BRAINS: usize = 5;
+
+/// The skills, the tool servers, the tools that wait and what earlier work
+/// here found out.
 pub fn ready(ctx: &ToolContext, request: &str, window: usize) -> Ready {
     let rt = &ctx.runtime;
     let now = rt.now();
@@ -143,6 +147,14 @@ pub fn ready(ctx: &ToolContext, request: &str, window: usize) -> Ready {
     }
     for (name, about) in crate::tools::registry::waiting(ctx) {
         rows.push_str(&format!("- {name} (tool): {about}\n"));
+    }
+    // What earlier work here knows, for a request that goes on from it.
+    if ctx.depth == 0 && ctx.state.brain.path().is_none() {
+        for brain in crate::brain::tool::of_here(ctx).iter().take(BRAINS) {
+            let about = &brain.about;
+            rows.push_str(&format!("- {} (what earlier work here found out; for a request that goes on from it): {}\n", about.name.replace(": ", " "), about.goal.split_whitespace().collect::<Vec<_>>().join(" ")));
+            added = true;
+        }
     }
     let rows: Vec<(&str, &str)> = rows.lines().map(|l| l.split_once(": ").unwrap_or((l, ""))).collect();
     let few: Vec<String> = rows.iter().map(|(head, words)| line(head, words, FEW_WORDS)).collect();
@@ -173,7 +185,16 @@ fn nearest(rows: &[(&str, &str)], request: &str) -> Vec<usize> {
 pub fn tool_named(ctx: &ToolContext, said: &str) -> Option<String> {
     let said = said.strip_prefix("mcp__").and_then(|rest| rest.split("__").next()).unwrap_or(said);
     let servers = ctx.runtime.mcp.statuses().into_iter().filter(|s| s.error.is_none()).map(|s| s.name);
-    servers.chain(crate::tools::registry::waiting(ctx).into_iter().map(|(name, _)| name)).find(|name| name.eq_ignore_ascii_case(said))
+    servers.chain(crate::tools::registry::waiting(ctx).into_iter().map(|(name, _)| name)).find(|name| name.eq_ignore_ascii_case(said)).or_else(|| brain_named(ctx, said).map(|b| b.about.name.clone()))
+}
+
+/// The brain of earlier work here that `said` names, while none is open.
+pub fn brain_named(ctx: &ToolContext, said: &str) -> Option<std::sync::Arc<crate::brain::Brain>> {
+    let plain = |text: &str| text.replace(": ", " ").trim_matches(['“', '”', '"', ' ']).to_lowercase();
+    if ctx.depth > 0 || ctx.state.brain.path().is_some() {
+        return None;
+    }
+    crate::brain::tool::of_here(ctx).into_iter().find(|b| plain(&b.about.name) == plain(said))
 }
 
 /// Rows of what came later, in as much room as the list itself has half of.

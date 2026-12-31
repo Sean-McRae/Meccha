@@ -51,7 +51,7 @@ impl Said {
 
 /// By this a message is known again after old output or a picture was cleared
 /// from it: where there are calls or results, by those alone.
-fn mark(message: &Message) -> u64 {
+pub(crate) fn mark(message: &Message) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     message.role.hash(&mut hasher);
@@ -207,6 +207,18 @@ impl Whole {
 
 /// The whole conversation in the log at `path`.
 pub fn whole(path: &Path) -> Result<Vec<Said>> {
+    let (mut whole, mut unfinished) = read(path)?;
+    whole.settle(&mut unfinished, None);
+    Ok(whole.finished(path))
+}
+
+/// The same of one that still goes on: every whole message, and what is not
+/// finished is not called so.
+pub(crate) fn so_far(path: &Path) -> Result<Vec<Said>> {
+    Ok(read(path)?.0.said.into_iter().flatten().collect())
+}
+
+fn read(path: &Path) -> Result<(Whole, Unfinished)> {
     let mut whole = Whole::default();
     let mut unfinished = Unfinished::default();
     for_each_line(path, |_, line| {
@@ -226,8 +238,7 @@ pub fn whole(path: &Path) -> Result<Vec<Said>> {
             loose => unfinished.note(loose),
         }
     })?;
-    whole.settle(&mut unfinished, None);
-    Ok(whole.finished(path))
+    Ok((whole, unfinished))
 }
 
 #[cfg(test)]
