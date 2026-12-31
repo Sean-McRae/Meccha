@@ -53,6 +53,7 @@ All notable changes to Meccha, newest first.
 - **A row that has moved on is found again on Windows.** Clicks by a picture a few seconds old were nearly always held back there, because the desktop behind shines through the frame of a window.
 - **Choosing from a list on a Mac takes no letters from you.** While a list that Meccha opened is open, what you type goes on to the window you are in, and Meccha waits for no pause of yours.
 - **Known limits with very long lists**, to be mended next: finding something far below in a thousand rows can take about 20 to 40 s over several calls in Windows programs, and a look there takes up to about half a second. On a Mac, a look at a list that goes on without an end takes 1.5 s as a rule and 2.5 s at worst. Where Meccha did not get to a control, it says so and has pressed nothing.
+- **Known limit: a checkbox on a web page in Chrome on a Mac.** Chrome can take the press, do nothing, and not tell whether the box is checked. Meccha then says that it does not know, and does not press again by itself.
 
 ### Agent
 - **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, with its files, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
