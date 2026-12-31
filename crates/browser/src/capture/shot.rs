@@ -136,7 +136,7 @@ const WORDS_JS: &str = "(() => { const out = [], end = performance.now() + 250, 
     range.selectNodeContents(n); const r = range.getBoundingClientRect();
     if (inView(r) && (!p.checkVisibility || p.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}))) put(n.data, r); }
   for (const e of document.querySelectorAll('input, textarea, select, button, [role=button], img[alt]')) { if (out.length >= 1800) break; const r = e.getBoundingClientRect(); if (!inView(r)) continue;
-    const said = e.getAttribute('aria-label') || (e.type === 'password' || e.type === 'hidden' || /password|one-time|cc-/.test(e.autocomplete || '') ? '' : e.tagName === 'SELECT' ? e.selectedOptions[0]?.text : e.value) || e.placeholder || e.alt || (e.labels && e.labels[0]?.innerText) || '';
+    const button = e.tagName === 'BUTTON', said = ((button || e.getAttribute('role') === 'button') && e.innerText) || e.getAttribute('aria-label') || (button || e.type === 'password' || e.type === 'hidden' || /password|one-time|cc-/.test(e.autocomplete || '') ? '' : e.tagName === 'SELECT' ? e.selectedOptions[0]?.text : e.value) || e.placeholder || e.alt || (e.labels && e.labels[0]?.innerText) || '';
     put(String(said), r); }
   return [document.title, location.href, out]; })()";
 
