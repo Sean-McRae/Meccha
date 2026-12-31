@@ -261,6 +261,7 @@ export const TAKES = {
   'memory join': ['two of them, and the words for both', '/memory join 1a2b 3c4d use tabs everywhere'],
   'memory apart': ['which one', '/memory apart 1a2b'],
   'memory keep': ['which one', '/memory keep 1a2b'],
+  'memory clear': ['what to clear, if you like', '/memory clear notes'],
   'memory graph': ['“all” or “chat”, if you like', '/memory graph all'],
   'memory brain': ['which one, if you like', '/memory brain night-import'],
   skills: ['what to do, if you like', '/skills edit release-notes'],
