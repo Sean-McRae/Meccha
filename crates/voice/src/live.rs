@@ -221,6 +221,11 @@ impl<L: Listener> Dictation<L> {
         }
     }
 
+    /// Forgets all that was heard and not taken yet.
+    pub fn drop_all(self) -> Dictation<L> {
+        Dictation { along: self.along, took: self.took, gone: self.gone + self.speech.len(), ..Dictation::new(self.listener) }
+    }
+
     /// Takes whole frames of sound with the detector's verdict on each.
     pub fn add(&mut self, sound: &[f32], speech: &[bool]) {
         debug_assert_eq!(sound.len(), speech.len() * FRAME);

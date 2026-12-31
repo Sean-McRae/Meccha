@@ -197,7 +197,7 @@ into the message box. `event` is what `meccha voice --json` prints:
 | `state`: `state` | `preparing`, `listening` and `speech` (the microphone is open), `finishing` (it is closed, the last words are worked out) |
 | `text`: `settled`, `changing`, `text` | Everything heard so far. `changing` may still be another word |
 | `levels`: `levels` | How loud it was, 0 to 1, one for every 20 ms since the last one; 20 lines a second. None when the waveform is off |
-| `notice`: `kind`, `message` | Something about the microphone (`Silent`, `TooQuiet`, `Clipping`, `MicrophoneChanged`, `SoundLost`, and in `talk` `LoudspeakerUnknown`: what this computer plays is not taken out), or `Silence`: it stops after a minute in which nobody speaks. `kind` null: that is over |
+| `notice`: `kind`, `message` | Something about the microphone (`Silent`, `TooQuiet`, `Clipping`, `MicrophoneChanged`, `SoundLost`, and in `talk` `LoudspeakerUnknown`: it is not known what this computer plays, so a film is heard as speech), or `Silence`: it stops after a minute in which nobody speaks. `kind` null: that is over |
 | `final`: `text`, `doubts`, `send` | The end. `doubts` `[[from, to]]` are words it was unsure of, counted as in JavaScript. `send` true: the person wants it sent at once; leave it when a command stands in the box |
 | `cancelled`: `text` | The end; `text` is what was heard, to bring back |
 | `needs_model`: `offer` | The end: the speech model is missing. The command `/voice` asks for it; while it loads there are `progress` events (`done`, `total`), with `id` null |
@@ -224,12 +224,16 @@ not beside a `dictate`: there is one microphone.
 | `question`: `ask`, `say`, `aloud` | An `ask` is put in words. `aloud` true: it can be answered by speaking. False: only the screen answers it |
 | `heard`: `ask`, `text`, `means` | What was said to it: `answer`, `allow` (this once), `deny`, or `unclear`, which changes nothing |
 | `notice`: `kind`, `message` | As in `dictation`, and `NoVoice`: this computer has no voice that can speak; the answers are on the screen |
+| `deaf`: `why`, `message` | Nothing the microphone hears counts now, and `message` says so in a few words: `why` is `speaks` (Meccha speaks itself) or `plays` (this computer plays something). `why` null: it counts again; a `message` is there when the last words were lost and are to be said again |
 | `needs_model`: `offer` | The end: the speech model is missing, as in `dictation` |
 | `error`: `kind`, `message`, `fix`, `text` | The end; `text` is what was heard and not sent |
 | `ended` | The end, by `stop` or with the session |
 
-- When the person speaks, Meccha falls silent. A sound, a "mhm" or its own voice
-  from the loudspeaker is no interruption: then it goes on where it was. The model is told how far it was heard.
+- While Meccha speaks or this computer plays anything, and half a second after,
+  nothing that is heard becomes text, a message, a yes or a "stop". What the person
+  was saying when it began is thrown away whole, for half a request may be the
+  opposite of it. They interrupt by `hush`, by `interrupt` or by a `user` line; the
+  model is told how far it was heard. When they speak first, Meccha waits.
 - "Stop" ends the turn like `interrupt`. "Quiet" silences the voice and the work goes
   on; it speaks again when they speak to it.
 - A question of the agent's own is answered by speaking. A password, what a command
@@ -246,9 +250,9 @@ not beside a `dictate`: there is one microphone.
   - They are a plain "yes", "go ahead", "do it". "Okay" and "mhm" are none.
   - What has a warning (it deletes, sends, publishes, leaves the project) needs the
     words that Meccha names: "To allow it, say: push it."
-  - The computer played nothing while they were said. Where that cannot be known (a
+  - It is known that the computer played nothing while they were said. Where it is not (a
     Mac without the permission to hear what it plays), the screen answers.
-  A "no" or "stop" counts at any time and from anybody. What cannot be told apart:
+  A "no" or "stop" that is heard counts from anybody. What cannot be told apart:
   another person in the room, and a loudspeaker of another device. Somebody who
   cannot rule that out answers on the screen.
 - The microphone is open only while the mode is on, and closes with `mute`, `stop`

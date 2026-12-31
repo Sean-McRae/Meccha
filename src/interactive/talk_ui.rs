@@ -26,6 +26,8 @@ struct Seen {
     /// The last few levels, oldest first.
     levels: Vec<f64>,
     notice: String,
+    /// Why nothing that is heard counts now.
+    deaf: String,
     key: bool,
     /// The key is held, or was pressed and not yet again.
     since: Option<Instant>,
@@ -66,7 +68,7 @@ impl Port for Terminal {
                 true
             }),
             "said" => change(|seen| {
-                (seen.live, seen.own, seen.notice) = Default::default();
+                (seen.live, seen.own, seen.notice, seen.deaf) = Default::default();
                 true
             }),
             "speaks" => change(|seen| {
@@ -75,6 +77,13 @@ impl Port for Terminal {
             }),
             "spoken" => change(|seen| {
                 seen.own.clear();
+                true
+            }),
+            "deaf" => change(|seen| {
+                seen.deaf = match event["why"].as_str() {
+                    Some("speaks") => text("message").replace(" Click or press Esc to interrupt.", ""),
+                    _ => text("message"),
+                };
                 true
             }),
             "levels" => {
@@ -230,6 +239,11 @@ pub(crate) fn key(key: &Key) -> bool {
             Key::Ctrl(dictate::TALK) => Do::Mute,
             // First silence; the next one is for the work.
             Key::Esc if !seen.own.is_empty() => Do::Hush,
+            // Written words interrupt it as well, and go on their way.
+            Key::Enter if !seen.own.is_empty() => {
+                voice_mode::order(None, Do::Hush);
+                return false;
+            }
             _ => return false,
         }
     };
@@ -273,7 +287,7 @@ pub(crate) fn row(width: usize, color: bool) -> Option<String> {
     };
     let left = format!("  {mark}{level} {}", theme::paint_hex(theme::TEXT, state, color));
     let right = theme::key_hints(keys, color);
-    let words = [&seen.live, &seen.notice, &seen.own].into_iter().find(|text| !text.trim().is_empty()).map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let words = [&seen.live, &seen.deaf, &seen.notice, &seen.own].into_iter().find(|text| !text.trim().is_empty()).map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
     let taken = theme::visible_width(&left) + theme::visible_width(&right) + 4;
     let (right, room) = match width.checked_sub(taken) {
         Some(room) if words.is_empty() || room >= 12 => (right, room),

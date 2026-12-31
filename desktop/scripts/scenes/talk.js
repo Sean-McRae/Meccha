@@ -34,13 +34,20 @@ module.exports = [
       await wait(400);
       await shot('3-works');
       await talk(js, { type: 'state', state: 'speaking' });
+      await talk(js, { type: 'deaf', why: 'speaks', message: 'I listen again when I have finished. Click or press Esc to interrupt.' });
       await talk(js, { type: 'speaks', n: 1, text: 'The dates are read as times in London, so an evening booking moves to the next day.' });
       await talk(js, { type: 'levels', levels: [0], voice: 0.6 });
       await wait(400);
+      await js(must('it says that it does not listen', `${text('.talk-notice')}.includes('Esc to interrupt')`));
       await js(must('it can be told to be quiet', `!document.querySelector('.talk-fox').disabled`));
       await shot('4-speaks');
       // What was said is in the chat as if it had been written.
       await talk(js, { type: 'spoken', n: 1, heard: 1 });
+      await talk(js, { type: 'deaf', why: 'plays', message: 'This computer is playing something. I listen again when it is silent.' });
+      await talk(js, { type: 'state', state: 'listening' });
+      await wait(200);
+      await js(must('it says why it does not listen', `${text('.talk-state')} === 'Not listening'`));
+      await shot('4b-a-film');
       await key('Escape');
       await waitFor(`document.getElementById('talk').classList.contains('hidden')`);
       await js(must('the message is there', `${text('.transcript-column')}.includes(${JSON.stringify(QUESTION)})`));
