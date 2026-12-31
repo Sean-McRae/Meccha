@@ -330,7 +330,7 @@ fn line(what: &What, waits: &HashSet<String>) -> String {
 fn everything(tools: &[&Entry], waits: &HashSet<String>) -> String {
     let about = |name: &str| {
         let said = crate::interactive::complete::about(name).unwrap_or("Do it at a time or in a rhythm");
-        clipped(said.split([':', ';', ',', '(', '·']).next().unwrap_or(said).trim(), 60)
+        clipped(said.split([':', ';', '(', '·']).next().unwrap_or(said).trim(), 60)
     };
     let (mut own, mut theirs) = (String::new(), Vec::new());
     for entry in KNOWN.iter() {
