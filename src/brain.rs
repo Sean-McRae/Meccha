@@ -117,6 +117,9 @@ pub struct Entry {
     /// Struck.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gone: bool,
+    /// A helper found it, and nobody else has looked at it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
 }
 
 impl Entry {
@@ -300,6 +303,32 @@ impl Brain {
     /// The entries that the links `how` of `i` lead to.
     pub fn to_which(&self, i: usize, how: &str) -> Vec<usize> {
         self.out[i].iter().filter(|l| self.links[**l].how == how).map(|l| self.index[&self.links[*l].to]).collect()
+    }
+
+    /// What fell or stood up again after `at`, and all that rests on it or
+    /// was carried by it: news to whoever saw it before.
+    pub fn turned_since(&self, at: &str) -> HashSet<usize> {
+        let stands = |e: &Entry| !e.gone && e.state != "refuted" && e.broken.is_empty();
+        let mut next: Vec<usize> = self
+            .history
+            .iter()
+            .rev()
+            .take_while(|(when, ..)| when.as_str() > at)
+            .filter_map(|(_, _, mark)| match mark {
+                Mark::Entry(i, Some(old)) => (stands(old) != stands(&self.entries[*i])).then_some(*i),
+                Mark::Entry(_, None) => None,
+                Mark::Link(l) => Some(&self.links[*l]).filter(|l| l.how == REPLACES).and_then(|l| self.at(&l.to)),
+            })
+            .collect();
+        let mut out: HashSet<usize> = next.iter().copied().collect();
+        while let Some(i) = next.pop() {
+            for j in self.from_which(i, RESTS).into_iter().chain(self.to_which(i, SUPPORTS)) {
+                if out.insert(j) {
+                    next.push(j);
+                }
+            }
+        }
+        out
     }
 
     fn settle_doubt(&mut self) {

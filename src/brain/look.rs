@@ -36,6 +36,9 @@ fn stand(brain: &Brain, i: usize) -> String {
     if entry.by == "you" {
         parts.push("the person's word".into());
     }
+    if entry.unchecked && !entry.gone {
+        parts.push("a helper's, not checked".into());
+    }
     let parts = if parts.is_empty() { String::new() } else { format!(" [{}]", parts.join(" · ")) };
     format!("{} {}{parts}", entry.id, if entry.kind.is_empty() { "entry" } else { &entry.kind })
 }

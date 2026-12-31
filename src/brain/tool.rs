@@ -249,24 +249,34 @@ fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
             ids.push(None);
             continue;
         }
-        // The person's word is not a helper's to change.
-        let theirs = there.map(|i| &draft.brain.entries[i]).filter(|old| old.by == "you" && draft.by.starts_with(HELPER));
-        if let Some(old) = theirs.filter(|old| !entry.text.is_empty() && old.text != entry.text || !entry.state.is_empty() && super::state(&entry.state) != Some(old.state.as_str())) {
+        // What others put down is not a helper's to say anew, and not to
+        // settle on its bare word; the person's word not at all.
+        let by_helper = draft.by.starts_with(HELPER);
+        let theirs = there.map(|i| &draft.brain.entries[i]).filter(|old| by_helper && old.by != draft.by);
+        let (others, proven) = (theirs.is_some(), !entry.evidence.is_empty());
+        let settles = |old: &Entry| matches!(super::state(&entry.state), Some(state @ ("holds" | "refuted")) if state != old.state) || matches!(entry.state.to_lowercase().as_str(), "struck" | "gone");
+        let anew = |old: &Entry| !entry.text.is_empty() && !old.text.eq_ignore_ascii_case(&entry.text);
+        if let Some(old) = theirs.filter(|old| anew(old) || settles(old) && (!proven || old.by == "you")) {
             let id = old.id.clone();
-            out.problems.push(format!("{id} is the person's word and stays as it is; put yours down as an entry of its own that speaks against {id}, and say so in your report"));
+            let whose = if old.by == "you" { "is the person's word" } else if anew(old) { "is not yours to word anew" } else { "is not yours, and nothing you saw yourself is named as proof" };
+            out.problems.push(format!("{id} {whose}: it stays as it is. Put yours down as an entry of its own that speaks against {id} or supports it, and say so in your report"));
             if !entry.id.is_empty() {
                 names.insert(entry.id.clone(), id.clone());
             }
             ids.push(Some(id));
             continue;
         }
-        let mut now = there.map(|i| draft.brain.entries[i].clone()).unwrap_or_else(|| Entry { trust: entry.trust, task: task.to_string(), ..Default::default() });
+        let mut now = there.map(|i| draft.brain.entries[i].clone()).unwrap_or_else(|| Entry { trust: entry.trust, task: task.to_string(), unchecked: by_helper, ..Default::default() });
         let new = there.is_none();
-        if !entry.text.is_empty() && now.text != entry.text {
+        // Another than its finder says that it holds, or by proof of its own.
+        if !new && now.by != draft.by && (proven || !by_helper && super::state(&entry.state).is_some_and(|s| matches!(s, "holds" | "refuted"))) {
+            now.unchecked = false;
+        }
+        if !entry.text.is_empty() && now.text != entry.text && !others {
             now.text.clone_from(&entry.text);
             now.trust = entry.trust;
         }
-        if !entry.kind.is_empty() {
+        if !entry.kind.is_empty() && (!others || now.kind.is_empty()) {
             now.kind.clone_from(&entry.kind);
         }
         if !entry.evidence.is_empty() {
@@ -293,7 +303,7 @@ fn put_down(draft: &mut Draft, ask: &Ask, session: &str, task: &str) -> Wrote {
             }
         }
         // Why it stood as it did says nothing of how it stands now.
-        if !entry.why.is_empty() || now.state != stood {
+        if (!entry.why.is_empty() && (!others || proven || now.why.is_empty())) || now.state != stood {
             now.why.clone_from(&entry.why);
         }
         for ground in &entry.grounds {
@@ -595,7 +605,7 @@ pub fn reported(ctx: &ToolContext, id: &str, task: &str, report: &str) {
     let trust = if ctx.state.memory.tainted() { Trust::Untrusted } else { Trust::Trusted };
     let text = format!("{}: {}", crate::memory::entries::short(task, 120), crate::memory::entries::short(report, 500));
     let new = || Entry { kind: "report".into(), source: format!("the report of helper {id}"), task: task.to_string(), also: vec![name], ..Default::default() };
-    let entry = Entry { text, trust, ..old.unwrap_or_else(new) };
+    let entry = Entry { text, trust, unchecked: true, ..old.unwrap_or_else(new) };
     let _ = super::change(&brain.path, &by, |draft| Ok(draft.put(entry)));
 }
 

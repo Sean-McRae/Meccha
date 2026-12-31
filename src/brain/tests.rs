@@ -476,6 +476,57 @@ fn a_helper_does_not_change_the_persons_word() {
     assert_eq!((brain.entries[0].state.as_str(), brain.entries[0].by.as_str(), brain.links.len()), ("holds", "you", 1));
 }
 
+/// What a helper wrote is not proven by that: it is shown as a helper's and
+/// not checked until another looked, a bare word of it settles nothing that is
+/// not its own, and when it falls, all who built on it hear of it.
+#[test]
+fn a_wrong_finding_of_a_helper_is_seen_as_such_and_its_fall_reaches_all_who_built_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    use_brain(&ctx, json!({"name": "Work", "goal": "something"}));
+    on_mission(&ctx, "Build the bridge", vec![fact("F1", "The bank is rock", &[])]);
+    facts::keep(&ctx);
+    let (one, two) = (helper(&ctx, dir.path(), "s-sub-1", 1), helper(&ctx, dir.path(), "s-sub-2", 1));
+    let nothing = HashSet::new();
+    let id = |text: &str| facts::seen(&ctx).unwrap().entries.iter().find(|e| e.text == text).unwrap().id.clone();
+    // Wrong, and said with much certainty.
+    use_brain(&one, json!({"text": "The river is 41 metres wide", "state": "holds"}));
+    let wide = id("The river is 41 metres wide");
+    for who in [&ctx, &two] {
+        let lines = tool::state_lines(who, &nothing);
+        assert!(lines.contains(&format!("{wide} entry [holds · concluded · a helper's, not checked]")), "{lines}");
+    }
+    // Its bare word turns neither a fact nor what another put down.
+    assert!(use_brain(&two, json!({"id": "F1", "state": "refuted", "why": "it looked like clay"})).contains("F1 is not yours"));
+    assert!(use_brain(&two, json!({"id": wide, "text": "The river is 14 metres wide"})).contains("not yours to word anew"));
+    use_brain(&two, json!({"id": wide, "state": "holds"}));
+    assert_eq!(status(&ctx, "F1"), crate::evidence::BeliefStatus::Current);
+    assert!(facts::seen(&ctx).unwrap().entries.iter().any(|e| e.id == wide && e.unchecked), "a second bare word is no check");
+    // The second helper and the main agent build on it.
+    use_brain(&two, json!({"text": "Two arches carry it", "state": "holds", "links": [format!("rests on {wide}")]}));
+    let arches = id("Two arches carry it");
+    use_brain(&ctx, json!({"text": "Order stone for two arches", "kind": "plan", "links": [format!("rests on {arches}")]}));
+    let order = id("Order stone for two arches");
+    let before = crate::evidence::now_iso();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    use_brain(&ctx, json!({"id": wide, "state": "refuted", "why": "measured again: 58 metres"}));
+    let brain = facts::seen(&ctx).unwrap();
+    // Also those it was laid out of view for hear of it.
+    let turned: HashSet<&str> = brain.turned_since(&before).into_iter().map(|i| brain.entries[i].id.as_str()).collect();
+    assert_eq!(turned, HashSet::from([wide.as_str(), arches.as_str(), order.as_str()]));
+    for who in [&ctx, &two] {
+        let lines = tool::state_lines(who, &nothing);
+        let of = |id: &str| lines.lines().find(|l| l.starts_with(&format!("- {id} "))).unwrap_or("").to_string();
+        assert!(of(&wide).contains("refuted") && of(&wide).contains("58 metres"), "{lines}");
+        assert!(of(&arches).contains("DOUBTFUL") && of(&order).contains("DOUBTFUL"), "{lines}");
+    }
+    // Looked at by the main agent, it is checked.
+    let arches_now = |brain: Arc<Brain>| brain.entries[brain.at(&arches).unwrap()].unchecked;
+    assert!(arches_now(facts::seen(&ctx).unwrap()));
+    use_brain(&ctx, json!({"id": arches, "state": "holds"}));
+    assert!(!arches_now(facts::seen(&ctx).unwrap()));
+}
+
 /// A helper's report is in the brain when it ends, once, unless what it found
 /// is there already; one that judges blind leaves none.
 #[test]

@@ -1304,7 +1304,10 @@ impl Agent {
         if let Some(aside) = crate::in_view::aside_for(&self.session_id, &about) {
             // What changed since is news, in view or not.
             return match &brain {
-                Some(brain) => aside.ids.into_iter().filter(|id| brain.at(id).is_none_or(|i| brain.entries[i].updated <= aside.at)).collect(),
+                Some(brain) => {
+                    let turned = brain.turned_since(&aside.at);
+                    aside.ids.into_iter().filter(|id| brain.at(id).is_none_or(|i| brain.entries[i].updated <= aside.at && !turned.contains(&i))).collect()
+                }
                 None => aside.ids,
             };
         }

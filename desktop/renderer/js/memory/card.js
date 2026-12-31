@@ -75,7 +75,7 @@ export function card(host, on) {
         h('div.mem-acts', actions(node, model)),
         h('dl.mem-facts',
           fact('Holds', reach),
-          fact('From', isPlace(node) || !node.trust ? '' : node.by === 'you' ? 'You put it there' : TRUST[node.trust]),
+          fact('From', isPlace(node) || !node.trust ? '' : node.by === 'you' ? 'You put it there' : node.unchecked ? `A helper${node.task ? `, at “${node.task}”` : ''}. Nobody has checked it yet` : TRUST[node.trust]),
           fact('Learned', learned),
           fact('Changed', node.updated ? h('span', { dataset: { tip: fullTime(time(node.updated)) } }, since(node.updated)) : ''),
           fact('Used', node.used ? `${node.used} ${node.used === 1 ? 'time' : 'times'}` : ''),
