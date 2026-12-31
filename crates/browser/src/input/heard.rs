@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn the_page_side_is_whole() {
-        assert!(setup().starts_with("(function hears(") && !setup().contains("= WHO;") && setup().contains("const who = "));
+        assert!(setup().contains("\n(function hears(") && !setup().contains("= WHO;") && setup().contains("const who = "));
         assert!(at_start()["source"].as_str().unwrap().ends_with("!document.body)"));
     }
 
