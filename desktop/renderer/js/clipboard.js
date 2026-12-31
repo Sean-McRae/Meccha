@@ -1,6 +1,8 @@
-// With the application menu gone on Windows and Linux, Electron gives text
-// fields no Ctrl+C/V/X/A. These give them back, for fields and for selected
-// text in a reply. Pasted pictures and files are left to the composer.
+// With the application menu gone on Windows and Linux, text fields cannot be
+// sure of Ctrl+C/V/X/A. These give them back, for fields and for selected
+// text in a reply. Pasting goes the browser's own way first, because only that
+// brings pictures and files (the composer takes those); when no paste happens,
+// the text is fetched and put in by hand.
 import { IS_MAC } from './ui/keys.js';
 
 function isEditableElement(el) {
@@ -12,8 +14,26 @@ function isEditableElement(el) {
   }
   return !!el.isContentEditable;
 }
+
+let pastes = 0; // paste events the browser sent by itself
+
+async function pasteText(field) {
+  let text = '';
+  try {
+    text = await window.meccha.clipboardRead();
+  } catch {}
+  if (!text || !document.contains(field)) return;
+  field.focus();
+  if (document.execCommand('insertText', false, text)) return;
+  const start = typeof field.selectionStart === 'number' ? field.selectionStart : String(field.value || '').length;
+  const end = typeof field.selectionEnd === 'number' ? field.selectionEnd : start;
+  field.setRangeText(text, start, end, 'end');
+  field.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
 export function installClipboardShortcuts() {
   if (IS_MAC) return; // the Edit menu already gives Cmd+C/Cmd+V/Cmd+A
+  document.addEventListener('paste', () => { pastes += 1; }, true);
   document.addEventListener(
     'keydown',
     (ev) => {
@@ -45,19 +65,10 @@ export function installClipboardShortcuts() {
         return;
       }
       if (key === 'v' && !ev.shiftKey && field) {
-        ev.preventDefault();
-        window.meccha.clipboardRead()
-          .then((text) => {
-            if (!text) return;
-            field.focus();
-            if (!document.execCommand('insertText', false, text)) {
-              const start = typeof field.selectionStart === 'number' ? field.selectionStart : String(field.value || '').length;
-              const end = typeof field.selectionEnd === 'number' ? field.selectionEnd : start;
-              field.setRangeText(text, start, end, 'end');
-              field.dispatchEvent(new Event('input', { bubbles: true }));
-            }
-          })
-          .catch(() => {});
+        const before = pastes;
+        setTimeout(() => {
+          if (pastes === before && !ev.defaultPrevented) pasteText(field);
+        }, 30);
         return;
       }
       if (key === 'a' && !ev.shiftKey && field) {
