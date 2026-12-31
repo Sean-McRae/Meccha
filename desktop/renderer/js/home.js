@@ -40,7 +40,7 @@ export function installHome() {
         { heading: 'Work in' },
         ...state.workspaces.map((w) => ({
           label: w.name || baseName(w.path),
-          detail: shortPath(w.path),
+          detail: shortPath(w.path) === '~' ? 'Your home folder' : shortPath(w.path),
           icon: 'folder',
           checked: w.path === path(),
           run: () => {
@@ -57,9 +57,15 @@ export function installHome() {
       { width: 300, search: state.workspaces.length > 9 ? 'Find a folder' : undefined }
     );
 
+  // Drawn only when something changed: a click that brings the window to the
+  // front must not find its button replaced under it.
+  let drawnFolder = '';
   const drawFolder = () => {
     const info = git.get(path());
     const name = (state.workspaces.find((w) => w.path === path()) || {}).name || baseName(path());
+    const now = JSON.stringify([path(), name, info && info.branch]);
+    if (now === drawnFolder) return;
+    drawnFolder = now;
     folder.setAttribute('aria-label', `Folder: ${name}. Choose another one`);
     folder.dataset.tip = shortPath(path());
     folder.replaceChildren(
@@ -82,9 +88,13 @@ export function installHome() {
     starts.replaceChildren(...points.map((p) => h('button.btn.sm', { type: 'button', onclick: () => fillComposer(p.text) }, icon(p.icon, 14), p.label)));
   };
 
+  let drawnRecent = '';
   const drawRecent = () => {
     if (currentChat()) return;
     const chats = chatsIn(path()).filter((c) => c.messages.length).slice(0, 3);
+    const now = JSON.stringify(chats.map((c) => [c.id, c.title, c.unread, isRunning(c.id), ago(c.updatedAt)]));
+    if (now === drawnRecent) return;
+    drawnRecent = now;
     recent.classList.toggle('hidden', !chats.length);
     if (!chats.length) return void recent.replaceChildren();
     recent.replaceChildren(

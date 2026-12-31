@@ -126,9 +126,10 @@ async function submit() {
 /** The box moves from the middle of the home screen to its place in the chat. */
 function glide(box, from) {
   const to = box.getBoundingClientRect();
-  const ms = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--t-slow')) || 0;
+  const tokens = getComputedStyle(document.documentElement);
+  const ms = parseFloat(tokens.getPropertyValue('--t-slow')) || 0;
   if (!ms || !to.width || Math.abs(from.top - to.top) < 2) return;
-  box.animate([{ transform: `translateY(${from.top - to.top}px)` }, { transform: 'none' }], { duration: ms * 1.4, easing: 'cubic-bezier(0.2, 0, 0, 1)' });
+  box.animate([{ transform: `translateY(${from.top - to.top}px)` }, { transform: 'none' }], { duration: ms * 1.4, easing: tokens.getPropertyValue('--ease').trim() });
 }
 
 // ── Building it ──────────────────────────────────────────────────────────

@@ -147,6 +147,7 @@ module.exports = [
       await shot('4-added');
     },
   },
+  { name: 'cx-voice-home-added', state: base(), speed: 5, async run({ js, shot, wait, key }) { await js(`void window.__meccha.runAction('composer.voice')`); await wait(700); await key('Return'); await wait(200); await shot(); } },
   { name: 'cx-voice-home-small', size: small, state: base(), async run({ js, shot, wait }) { await js(`void window.__meccha.runAction('composer.voice')`); await wait(1700); await shot(); } },
   {
     name: 'cx-voice-states',
@@ -198,7 +199,7 @@ module.exports = [
     name: 'cx-checks',
     state: chat({ draft: 'draft of the chat', draftFiles: files.slice(0, 1) }),
     speed: 5,
-    async run({ js, wait, waitFor, type, key }) {
+    async run({ js, wait, waitFor, type, key, click }) {
       const check = async (what, code) => {
         if (!(await js(code))) await js(`console.error(${JSON.stringify(`check failed: ${what}`)})`);
       };
@@ -224,8 +225,9 @@ module.exports = [
       await wait(100);
       await check('home untouched by the words', `${value} === 'for home' && !m.voice.active`);
       await check('the words are in the draft of the chat', `m.state.chats.x1.draft.startsWith('draft of the chat read plain')`);
+      await check('nothing covers a control', `[...document.querySelectorAll('#composer button, #home-below button')].filter((b) => b.offsetWidth).every((b) => { const r = b.getBoundingClientRect(); return [0.25, 0.75].every((f) => b.contains(document.elementFromPoint(r.x + r.width * f, r.y + r.height * f))); })`);
       // Picking another folder takes the words along.
-      await js(`document.querySelector('.folder-chip').click()`);
+      await click('.folder-chip'); // with the mouse: nothing may lie over it
       await js(`[...document.querySelectorAll('.menu .menu-item')][1].click()`);
       await check('the draft moved with the folder', `m.state.activeWorkspace.endsWith('harbor-site') && ${value} === 'for home'`);
       // Sending, then recalling what was sent.
@@ -257,6 +259,19 @@ module.exports = [
     },
   },
   { name: 'cx-send-key', state: chat({ draft: 'Correct those rows, please.' }), prefs: { sendKey: 'mod+enter' } },
+  { name: 'cx-calm', state: chat(), prefs: { motion: 'reduced' }, async run({ js, shot, wait }) { await js(`void window.__meccha.runAction('composer.voice')`); await wait(2000); await shot(); } },
+  {
+    name: 'cx-focus',
+    state: chat({ draft: 'Correct those rows, please.' }),
+    async run({ shot, key, win }) {
+      win.webContents.debugger.attach();
+      await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+      for (let i = 0; i < 2; i += 1) await key('Tab');
+      await shot('1-mode');
+      for (let i = 0; i < 4; i += 1) await key('Tab');
+      await shot('2-send');
+    },
+  },
   { name: 'cx-large-text', state: chat({ draft: 'Correct those rows, please.' }), prefs: { textSize: 'large' } },
   { name: 'cx-empty-chat', state: withChat([user('What does this repository do?'), reply([text('It imports travel bookings and shows them in a calendar.')])], { title: 'What does this repository do?' }), sessions },
 ];

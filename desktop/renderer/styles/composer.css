@@ -408,6 +408,7 @@
   font-size: var(--fs-micro);
   line-height: 17px;
   text-align: center;
+  pointer-events: none;
 }
 
 /* ── Voice ────────────────────────────────────────────────────────────── */
