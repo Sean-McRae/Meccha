@@ -157,6 +157,8 @@ pub fn leave(session: &str) -> Vec<String> {
     let names = gone.iter().map(|g| g.name.clone()).collect();
     for one in &gone {
         one.listening.follow(None);
+        // A call that still waits may hold it: the sound ends all the same.
+        one.listening.end();
         registry::drop_live(session, &source(&one.name));
     }
     for_hands(session);
@@ -1273,7 +1275,9 @@ mod tests {
             } else {
                 let asked = Instant::now();
                 stop(id);
-                assert!(asked.elapsed() < Duration::from_millis(500) && !ears.is_on() && now(id).is_empty());
+                assert!(asked.elapsed() < Duration::from_millis(500), "the stop took {:?}", asked.elapsed());
+                assert!(!ears.is_on(), "the sound goes on where a call still holds it");
+                assert!(now(id).is_empty(), "the person still sees {:?}", now(id));
                 let _ = answer.send(());
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 let told = registry::take_notices(id);
