@@ -225,8 +225,15 @@ impl Beside {
     }
 
     pub(crate) async fn met(&self, inst: &BrowserInstance, target: &str, seen: bool) -> Met {
-        let name = inst.registry().get(target).map(|t| t.title).unwrap_or_default();
-        let met = self.ask(inst, &format!("met({}, {seen}, {}, {})", json!(target), self.front(), json!(name))).await.unwrap_or_default();
+        let front = self.front();
+        // What a tab is called is asked anew: Chrome does not always tell when
+        // a page got its title.
+        let mut name = Value::Null;
+        if front.is_string() && inst.place_of(target).is_some() {
+            let told = inst.cdp().send("Target.getTargetInfo", json!({"targetId": target}), None).await.unwrap_or_default();
+            name = told.pointer("/targetInfo/title").cloned().unwrap_or_default();
+        }
+        let met = self.ask(inst, &format!("met({}, {seen}, {front}, {name})", json!(target))).await.unwrap_or_default();
         Met { here: met["here"] == true, been: met["been"] == true }
     }
 }
