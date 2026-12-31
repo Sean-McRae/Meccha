@@ -174,15 +174,21 @@ fn listen(voice: &Voice, folder: &Path) -> ((usize, usize), f64) {
     // Cut off in the middle, and gone on with after a moment.
     let text = "I looked at both reports, and the second one counts the visitors twice.";
     let mut cut = Vec::new();
-    let began = Instant::now();
-    let mut ended = began;
-    own.say(text, "en", &mut |_, sound| {
-        cut.extend_from_slice(sound);
-        ended = Instant::now();
-        cut.len() < 24_000 * 3 / 2
-    })
-    .unwrap();
-    println!("| told to stop, it is free for the next sentence after {} ms |", ended.elapsed().as_millis());
+    let (mut free, mut next) = (Vec::new(), Vec::new());
+    for part in 2..7 {
+        cut.clear();
+        let mut ended = Instant::now();
+        own.say(text, "en", &mut |_, sound| {
+            cut.extend_from_slice(sound);
+            ended = Instant::now();
+            cut.len() < 24_000 * part / 3
+        })
+        .unwrap();
+        free.push(ended.elapsed().as_secs_f64() * 1000.0);
+        next.extend(say(&mut own, "All right.").first);
+    }
+    let (free, next) = (middle_and_worst(free), middle_and_worst(next));
+    println!("| told to stop, it is free after {:.0} ms, worst {:.0} | first sound of what it says then {:.0} ms, worst {:.0} |", free.0, free.1, next.0, next.1);
     cut.extend(vec![0.0; 24_000]);
     cut.extend(say(&mut own, "As I was saying, the second one counts the visitors twice.").sound);
     std::fs::write(folder.join("Everly-cut.wav"), as_wave(24_000, &cut)).unwrap();

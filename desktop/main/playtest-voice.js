@@ -10,6 +10,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
+const { everly } = require('./playtest-everly.js');
+
 function play(file) {
   const windows = process.platform === 'win32';
   const child = windows
@@ -18,7 +20,8 @@ function play(file) {
   return new Promise((resolve) => child.once('exit', resolve).once('error', resolve));
 }
 
-async function voice({ js, call, get, until, shot, check, wait, project, numbers }) {
+async function voice(t) {
+  const { js, call, get, until, shot, check, wait, project, numbers } = t;
   const speech = process.env.MECCHA_TALK_SPEECH;
   if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.MECCHA_VOICE_TEST || !speech) {
     check('a machine with a made-up microphone', false, 'this part opens the microphone and runs only in .github/workflows/talk.yml');
@@ -85,21 +88,8 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
   check('it ends, and the microphone with it', await holds('!talk.on'), await talk('talk'));
   check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) === 4, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
 
-  // Meccha's own voice: fetched by a click, then it reads and talks.
-  await js(`window.__meccha.runAction('settings.open', 'voice'); 1`);
-  check('the settings offer a voice that sounds like a person', await until(`!!(${press('Download')})`), (await page()).slice(-900));
-  await js(`(${press('Download')} || { click() {} }).click(); 1`);
-  let there = false;
-  for (const end = Date.now() + 180000; !there && Date.now() < end; await wait(500)) there = await own('own.downloaded && !own.loading');
-  check('one click fetches it', there, await own('({ ...own, voices: own.voices.length })'));
-  check('and it can be heard there', await until(`!document.querySelector('[data-setting="speaker"] .btn').disabled`), await own('own.voice'));
-  await shot('voice-4-everly');
-  await js(`document.querySelector('.settings-close').click(); window.starts = 0; { const start = AudioBufferSourceNode.prototype.start; AudioBufferSourceNode.prototype.start = function (at) { window.starts += 1; return start.call(this, at); }; } 1`);
-  const reads = Date.now();
-  await js(`[...document.querySelectorAll('.aloud-btn')].at(-1).click(); 1`);
-  check('a reply is read in that voice', await until('window.starts > 1', 30000), { starts: await js('window.starts'), page: (await page()).slice(-400) });
-  numbers.voiceReadsMs = Date.now() - reads;
-  check('to its end', await until(`document.querySelector('.aloud-bar').hidden`, 60000));
+  // Meccha's own voice: fetched by a click, it reads, and then it talks.
+  await everly({ ...t, asked: true });
 
   await js(`window.__meccha.runAction('talk.start'); 1`);
   check('voice mode begins without asking again', await holds('talk.on && talk.state === "listening"', 60000), (await page()).slice(-400));

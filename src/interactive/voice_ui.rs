@@ -170,7 +170,7 @@ const SPEECH: Wanted = Wanted {
 const SPEAKING: Wanted = Wanted {
     name: "the voice",
     question: "Download a voice that sounds like a person?",
-    why: "Meccha speaks with it in English, on this machine and without the internet. Until then, and in every other language, this computer's own voice speaks.",
+    why: "Meccha speaks with it in English, on this machine and without the internet. Until then, and in every other language, this computer's own voice speaks. It takes about 300 MB of memory while it is in use.",
     again: "/voice settings goes on from there",
 };
 
