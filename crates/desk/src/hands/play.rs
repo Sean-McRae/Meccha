@@ -35,6 +35,9 @@ const APART: f64 = 0.04;
 /// What changed once, right after an act of Meccha's own, and then stayed for
 /// this long was that act's doing and no motion.
 const ONCE: Duration = Duration::from_millis(70);
+/// Longer than this from one change to the next, in seconds, is a pause and no
+/// slow picture.
+const PAUSE: f64 = 0.7;
 /// A picture for the sheet every so many seconds, that wide at most.
 const FILM: f64 = 0.12;
 const THUMB: usize = 420;
@@ -190,6 +193,10 @@ pub(super) struct Playing {
     sudden: bool,
     tally: BTreeMap<String, (u32, f64)>,
     frames: u32,
+    /// When the picture last changed, and how long and how often it took from
+    /// one change to the next while something went on.
+    changed: Option<Instant>,
+    pace: (f64, u32),
     eye: Laps,
     mind: Laps,
     hand: Laps,
@@ -564,6 +571,8 @@ impl Hands {
             sudden: yes(step, "sudden"),
             tally: BTreeMap::new(),
             frames: 0,
+            changed: None,
+            pace: (0.0, 0),
             eye: Laps::default(),
             mind: Laps::default(),
             hand: Laps::default(),
@@ -622,6 +631,7 @@ impl Hands {
         (new.eye, new.mind, new.hand, new.fence, new.aim) = (old.eye, old.mind, old.hand, old.fence, old.aim);
         new.back = old.back;
         (new.lasted, new.fell) = (old.lasted, old.fell);
+        (new.changed, new.pace) = (old.changed, old.pace);
         new.begins = new.begins.take().or(old.begins);
         if same {
             (new.film, new.last, new.ring) = (old.film, old.last, old.ring);
@@ -942,6 +952,9 @@ impl Hands {
         } else {
             p.vain = None;
             p.frames += 1;
+            if let Some(took) = p.changed.replace(Instant::now()).map(|c| c.elapsed().as_secs_f64()).filter(|s| *s < PAUSE) {
+                p.pace = (p.pace.0 + took, p.pace.1 + 1);
+            }
             // All at once another picture: a dialog, a menu, the next level.
             if let Some(was) = &p.last {
                 let (a, b) = (was.coarse(), shot.coarse());
@@ -1054,8 +1067,8 @@ impl Hands {
             let last: Vec<String> = p.lasted.iter().rev().take(8).rev().map(|s| format!("{s:.1}")).collect();
             out.push_str(&format!("Rounds that are over: {}; the last went on for {} s.\n", p.lasted.len(), last.join(", ")));
         }
-        if p.frames > 0 {
-            out.push_str(&format!("Speed: the picture changed {:.0} times a second; from a change to the act {}, of it taking the picture {}, looking and deciding {}.\n", p.frames as f64 / time.max(0.05), p.hand.said(), p.eye.said(), p.mind.said()));
+        if p.pace.1 > 0 {
+            out.push_str(&format!("Speed: while something went on the picture changed {:.0} times a second; from a change to the act {}, of it taking the picture {}, looking and deciding {}.\n", p.pace.1 as f64 / p.pace.0.max(0.001), p.hand.said(), p.eye.said(), p.mind.said()));
         }
         if p.aim.0.len() + p.fence.0.len() > 0 {
             let back = std::mem::take(&mut p.back);
