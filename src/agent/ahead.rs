@@ -75,7 +75,7 @@ pub(super) enum End {
 /// What ran ahead.
 pub(super) struct Done {
     /// The last call ended before it was written to its end.
-    cut: bool,
+    pub cut: bool,
     pub ran: Vec<String>,
     pub results: Vec<Block>,
     pub end: End,

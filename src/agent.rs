@@ -3484,7 +3484,7 @@ impl Agent {
     async fn run_batch(&self, tx: &Option<UnboundedSender<AgentEvent>>, tool_uses: &[(String, String, Value)], ahead: Option<ahead::Ahead>) -> (Vec<Block>, bool) {
         let done = match ahead {
             Some(ahead) => ahead.finish().await,
-            None => ahead::Done { ran: Vec::new(), results: Vec::new(), end: ahead::End::On },
+            None => ahead::Done { cut: false, ran: Vec::new(), results: Vec::new(), end: ahead::End::On },
         };
         if done.ran.is_empty() {
             self.finished_results.lock().unwrap().clear();
