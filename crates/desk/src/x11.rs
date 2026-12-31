@@ -1028,9 +1028,32 @@ impl Desk for X11 {
         let (upright, across) = (self.c.atom("_NET_WM_STATE_MAXIMIZED_VERT")?, self.c.atom("_NET_WM_STATE_MAXIMIZED_HORZ")?);
         match what {
             WindowDo::Focus if managed => {
+                // What the window manager does is for the person's keyboard.
+                self.take_back()?;
                 let front = self.active();
+                let hinted = |x: &mut Self| x.c.numbers(root, "_NET_ACTIVE_WINDOW").first().copied();
+                if front == w {
+                    if hinted(self).is_none_or(|h| h == w) {
+                        return Ok(());
+                    }
+                    // The keys go there, but neither the window manager nor
+                    // the program took note of it, and some programs drop keys
+                    // then. Coming from elsewhere it is told to both.
+                    self.c.words(42, 0, &[0, 0])?;
+                    self.c.sync()?;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 // As a taskbar asks: the person wants it.
                 self.c.message(w, "_NET_ACTIVE_WINDOW", [2, 0, front, 0, 0])?;
+                if front == w {
+                    self.c.sync()?;
+                    for _ in 0..30 {
+                        if hinted(self) == Some(w) && self.active() == w {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
             }
             WindowDo::Focus => {
                 self.c.words(12, 0, &[w, 64, 0])?;

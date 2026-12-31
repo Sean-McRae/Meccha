@@ -476,7 +476,7 @@ impl X11 {
     }
 
     /// They serve the person again, whose window is shown as the one in use.
-    fn take_back(&mut self) -> Result<()> {
+    pub(super) fn take_back(&mut self) -> Result<()> {
         let Some(s) = &mut self.second else { return Ok(()) };
         for (w, theirs) in std::mem::take(&mut s.guests) {
             // None was chosen, or two windows are of one program: the server's

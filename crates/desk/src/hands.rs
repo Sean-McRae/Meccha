@@ -1234,6 +1234,9 @@ impl Hands {
         let there = |all: &[Window]| all.iter().any(|o| o.front && (o.id == w.id || o.pid == w.pid && !w.blocked && o.popup));
         let all = self.desk.windows()?;
         if there(&all) && !w.minimised {
+            if self.desk.kind() == "X11" && all.iter().any(|o| o.front && o.id == w.id) {
+                self.desk.window(w.id, WindowDo::Focus)?;
+            }
             return Ok(true);
         }
         self.desk.window(w.id, WindowDo::Focus)?;
@@ -2318,8 +2321,13 @@ impl Hands {
     fn choose(&mut self, run: &mut Run, place: &mut Place, text: &str) -> Result<()> {
         let session = run.ask.session.clone();
         let line = place.line.clone().unwrap_or_default();
-        let shows = |hands: &mut Self| -> Result<String> { Ok(hands.desk.node(&line.node)?.and_then(|n| n.value).map(|v| squash(&v.replace('\u{fffc}', ""))).unwrap_or_default()) };
-        let had = shows(self)?;
+        // Some have what is chosen as their name.
+        let shows = |hands: &mut Self| -> Result<(String, bool)> {
+            let Some(n) = hands.desk.node(&line.node)? else { return Ok(Default::default()) };
+            let value = squash(&n.value.unwrap_or_default().replace('\u{fffc}', ""));
+            Ok(if value.is_empty() { (squash(&n.name), true) } else { (value, false) })
+        };
+        let (mut had, named) = shows(self)?;
         self.front(run, &place.window)?;
         if !run.shared && self.desk.grabs(&line.node)? {
             self.lull(run, &format!("{} takes the keyboard for a moment to be chosen from", self.brief(&line)))?;
@@ -2342,6 +2350,9 @@ impl Hands {
             let fits = |f: &dyn Fn(&str) -> bool| options.iter().find(|l| f(&l.name.to_lowercase())).map(|l| (*l).clone());
             let hit = fits(&|n| n == want).or_else(|| fits(&|n| n.starts_with(&want))).or_else(|| fits(&|n| n.contains(&want)));
             if let Some(hit) = hit {
+                if named && !options.iter().any(|o| squash(&o.name) == had) {
+                    had.clear();
+                }
                 if squash(&hit.name).to_lowercase() != want {
                     self.pressing(run, &place.window, &nothing, At::Words(&hit.name), false)?;
                 }
@@ -2370,10 +2381,10 @@ impl Hands {
                         // Some say yes to a choice and keep what they had: they
                         // take its name from the keyboard.
                         let end = Instant::now() + Duration::from_millis(250);
-                        let mut now = shows(self)?;
+                        let mut now = shows(self)?.0;
                         while !had.is_empty() && now == had && squash(&hit.name) != had && Instant::now() < end {
                             self.pause(run, 30)?;
-                            now = shows(self)?;
+                            now = shows(self)?.0;
                         }
                         if had.is_empty() || now != had || squash(&hit.name) == had {
                             return Ok(());
@@ -2384,7 +2395,7 @@ impl Hands {
                         self.send(run, &[Step::Text { text: hit.name.clone() }])?;
                         self.press(run, &["enter".into()], 5)?;
                         self.pause(run, 100)?;
-                        if shows(self)? != had {
+                        if shows(self)?.0 != had {
                             return Ok(());
                         }
                         return Err(if run.shared { format!("{} keeps \"{had}\": nothing was chosen", self.brief(&line)) } else { SHARED.into() });
