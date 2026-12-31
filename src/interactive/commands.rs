@@ -1249,7 +1249,7 @@ pub(crate) async fn handle_slash(
             set_resumed(false);
             let short: String = old_id.chars().take(8).collect();
             if old_saved {
-                out_ok_hint("New session", &crate::cli_out::as_typed(&format!("previous saved as {short} · meccha -r {short}")), color);
+                out_ok_hint("New session", &if live::on() { format!("the one before is kept · /resume {short}") } else { crate::cli_out::as_typed(&format!("previous saved as {short} · meccha -r {short}")) }, color);
             } else {
                 out_ok("New session", color);
             }
@@ -1897,13 +1897,13 @@ pub(crate) async fn handle_slash(
             if point.files.is_empty() {
                 options.push((
                     "Yes, rewind the conversation".into(),
-                    "Messages from this prompt on are removed; the prompt returns to the composer".into(),
+                    "Messages from this prompt on are removed; the prompt comes back to edit".into(),
                     true,
                     false,
                 ));
             } else {
                 let n = pluralize(point.files.len(), "file");
-                options.push(("Restore code and conversation".into(), format!("Restore {n}; the prompt returns to the composer"), true, true));
+                options.push(("Restore code and conversation".into(), format!("Restore {n}; the prompt comes back to edit"), true, true));
                 options.push(("Restore conversation only".into(), "Files stay as they are".into(), true, false));
                 options.push(("Restore code only".into(), format!("Restore {n}; the conversation stays"), false, true));
             }

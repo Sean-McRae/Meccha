@@ -864,6 +864,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
         "artifacts",
         "nextSteps",
         "next_steps",
+        "next",
         "blockers",
         "retract",
         "attempt",
@@ -1157,7 +1158,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
     if let Some(artifacts) = string_array(input, &["artifacts"], "artifacts")? {
         push_unique(&mut current.artifacts, &artifacts);
     }
-    if let Some(next_steps) = string_array(input, &["nextSteps", "next_steps"], "nextSteps")? {
+    if let Some(next_steps) = string_array(input, &["nextSteps", "next_steps", "next"], "nextSteps")? {
         current.next_steps = next_steps;
     }
     if let Some(blockers) = string_array(input, &["blockers"], "blockers")? {

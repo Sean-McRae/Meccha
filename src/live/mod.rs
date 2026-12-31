@@ -315,6 +315,13 @@ pub(crate) fn command_done(id: &str, ok: bool) {
     emit(json!({"type": "output", "id": id, "markdown": "", "done": true, "ok": ok}));
 }
 
+/// The end of what the person's own command has printed so far.
+pub(crate) fn command_prints(tail: &[String]) {
+    if let Some(id) = lock(&RUNNING).as_ref().and_then(|running| running.id.clone()) {
+        emit(json!({"type": "progress", "id": id, "tail": tail}));
+    }
+}
+
 /// The command that runs did not do what was asked.
 pub(crate) fn command_failed() {
     beside::failed();

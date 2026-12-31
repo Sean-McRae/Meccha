@@ -3779,6 +3779,7 @@ impl Agent {
         tx: &Option<UnboundedSender<AgentEvent>>,
     ) -> TurnResult {
         let started = Instant::now();
+        let used_before = self.state.total_usage();
         if self.depth == 0 {
             // The person goes first: a review beside the prompt gives up the
             // model now, and its files join the next one.
@@ -4985,6 +4986,11 @@ impl Agent {
             self.last_word = Some((self.messages.len(), result.result.clone()));
         }
         result.usage = self.state.total_usage();
+        if self.depth == 0 && crate::live::on() {
+            // There it is the end of one turn of many, and a stop is no error.
+            result.usage = result.usage.since(&used_before);
+            result.is_error &= subtype != "interrupted";
+        }
         result.total_cost_usd = self
             .runtime
             .provider

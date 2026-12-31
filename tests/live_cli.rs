@@ -335,7 +335,7 @@ fn permissions_are_asked_and_only_an_answer_answers() {
     assert!(last(&asked).contains("call it other.txt"));
     live.answer(&ask, "stop");
     let result = live.of("result");
-    assert_eq!(result["subtype"], "interrupted", "{result}");
+    assert!(result["subtype"] == "interrupted" && result["is_error"] == false, "{result}");
     assert_eq!(live.get("state")["needs"], 0);
     assert!(!folders.work.path().join("note.txt").exists() && !folders.work.path().join("other.txt").exists());
     // The session stays.
@@ -400,7 +400,10 @@ fn messages_steer_wait_and_come_back_and_a_turn_stops() {
     assert_eq!(live.of("result")["result"], "First done.");
     assert!(last(&asked).contains("heron turns left"));
     live.until(is("turn", "m2"));
-    assert_eq!(live.of("result")["result"], "Second done.");
+    // A message is said once, and each turn counts its own.
+    assert!(!live.said.iter().any(|e| e["message"].as_str().is_some_and(|words| words.starts_with("Steer"))));
+    let result = live.of("result");
+    assert!(result["result"] == "Second done." && result["usage"]["input_tokens"] == result["num_turns"], "{result}");
     assert!(last(&asked).contains("heron comes later") && !asked.lock().unwrap().iter().any(|a| a.contains("heron never comes")));
     live.user("m5", "heron begins again");
     live.until(|e| e["type"] == "assistant");
@@ -913,6 +916,11 @@ fn a_command_of_theirs_asks_and_hears_the_answer() {
     live.answer(&ask, "deny");
     let (said, done) = live.output("c2");
     assert!(said.contains("Interrupted") && !said.contains("went") && done["ok"] == false, "{said}");
+    // What it prints is seen while it runs.
+    live.send(json!({"type": "command", "id": "c4", "line": "!for i in 1 2 3 4 5 6 7; do echo line $i; done; sleep 1; echo end"}));
+    let seen = live.until(|e| e["type"] == "progress" && e["id"] == "c4");
+    assert_eq!(seen["tail"], json!(["line 3", "line 4", "line 5", "line 6", "line 7"]));
+    assert!(live.output("c4").0.contains("line 1\nline 2"));
     // One that goes on by itself no longer asks.
     live.send(json!({"type": "command", "id": "c3", "line": "!printf 'Ready? '; sleep 2; echo yes"}));
     let ask = live.of("ask");

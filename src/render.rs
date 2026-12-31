@@ -756,6 +756,8 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         stderr_write(&format!("{}\n", muted(&format!("· {message}"))));
                     }
                 }
+                // Its `steered` said it.
+                OutputFormat::StreamJson if crate::live::waiting::steered(&message) => {}
                 OutputFormat::StreamJson => {
                     emit_stream_json(&serde_json::json!({
                         "type": "system",
