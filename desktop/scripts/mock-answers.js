@@ -26,7 +26,7 @@ const settings = [
   set('second-opinion', 'Second opinion', 'Work', 'on', 'Have larger changes reviewed by a separate agent', ['on', 'off'], { from: 'default' }),
   set('agents-at-once', 'Agents at once', 'Work', 'automatic', 'How many agents may work side by side', ['automatic', '1', '2', '4', '8', '16'], { from: 'default' }),
   set('questions', 'Questions', 'Work', 'wait 15 minutes', 'How long a mission\'s question waits for you before advisers decide it', ['wait 5 minutes', 'wait 15 minutes', 'wait an hour', 'do not wait', 'wait a minute']),
-  set('advisers', 'Advisers', 'Work', '3', 'How many advisers decide a question together', ['3', '4', '5'], { from: 'default' }),
+  set('advisers', 'Advisers', 'Work', '3', 'How many independent advisers Meccha hears before it decides a question you did not answer in time', ['3', '4', '5'], { from: 'default' }),
   set('sandbox', 'Sandbox', 'Safety', 'off', 'Commands run as you would run them', ['off', 'write here only', 'read only'], { from: 'this folder' }),
   set('own-cursor', 'Own cursor', 'Computer', 'on', 'Show where Meccha points and clicks', ['on', 'off'], { from: 'default' }),
   set('shared-mouse', 'Shared mouse', 'Computer', 'ask me', 'When a program only listens to the real mouse', ['ask me', 'when I am idle', 'never'], { from: 'default' }),

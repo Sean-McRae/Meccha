@@ -253,6 +253,15 @@ dialog:is(.settings, .first-run) > .menu {
   margin-top: 6px;
 }
 
+.set-text + .choices {
+  margin-top: var(--s2);
+}
+
+/* What is wrong with a row stands under it, with the same air as the next row has. */
+.set-row + div > .notice {
+  margin-bottom: var(--s3);
+}
+
 .set-text strong {
   color: var(--text);
   font-weight: 500;
@@ -638,6 +647,18 @@ dialog:is(.settings, .first-run) > .menu {
   grid-column: 1 / -1;
   color: var(--text-2);
   font-size: var(--fs-small);
+  line-height: 1.5;
+}
+
+.preset-title > strong {
+  margin-right: 6px;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.form-help.get-it {
+  margin: 0 0 var(--s5);
+  color: var(--text-2);
 }
 
 .preset {
