@@ -1496,6 +1496,7 @@ impl Hands {
             }
         }
         let end = Instant::now() + APPEAR;
+        let mut asked = false;
         loop {
             let view = self.look(&session, &w)?;
             match view.pick(&q, want) {
@@ -1518,9 +1519,28 @@ impl Hands {
                     run.missed = true;
                     return Err(format!("nothing in {} matches \"{q}\". {near}", self.label(&session, &w)));
                 }
-                Picked::None => self.pause(run, 200)?,
+                Picked::None => {
+                    let brought = !std::mem::replace(&mut asked, true) && self.brought(run, step, &w, &view, &q)?;
+                    self.pause(run, if brought { 60 } else { 200 })?;
+                }
             }
         }
+    }
+
+    /// Whether a list of the window found an entry of this name by itself,
+    /// and has it in view now.
+    fn brought(&mut self, run: &mut Run, step: &Value, w: &Window, view: &View, name: &str) -> Result<bool> {
+        let lists: Vec<&Line> = view.lines.iter().filter(|l| matches!(l.role.as_str(), "list" | "table" | "tree")).collect();
+        if lists.is_empty() {
+            return Ok(false);
+        }
+        self.allowed(run, w, step)?;
+        for list in lists {
+            if self.desk.act(&list.node, &Act::Bring(name.into()))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A long list often holds only the rows in view: turn through each and
@@ -1543,13 +1563,6 @@ impl Hands {
         self.front(run, &w)?;
         for list in lists {
             let (name, began) = (self.brief(&list), Instant::now());
-            // Some lists find it by themselves.
-            if self.desk.act(&list.node, &Act::Bring(q.clone()))? {
-                self.pause(run, 60)?;
-                if let Picked::One(l) = self.look(&session, &w)?.pick(&q, want) {
-                    return Ok(Ok((w, l.clone())));
-                }
-            }
             let mut own = true;
             // Down to its end, then up to its beginning.
             for way in [1, -1] {
