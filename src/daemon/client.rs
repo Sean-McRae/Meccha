@@ -7,8 +7,8 @@
 //! does not stop it), with output to `daemon.log`. The supervisor (the
 //! watchdog) takes an exclusive lock on `daemon.lock`, writes `daemon.pid`,
 //! and runs `meccha daemon serve` as its child, restarting it with backoff
-//! when it dies (at most 5 restarts in 10 minutes, then it gives up and
-//! says so in a notification). `stop` asks the daemon over the socket to
+//! when it dies (after 5 restarts in 10 minutes it says so in a notification
+//! and tries on every 10 minutes). `stop` asks the daemon over the socket to
 //! shut down; the watchdog sees a clean exit and exits too.
 
 use super::mission::MissionSpec;
@@ -225,7 +225,8 @@ fn flock(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-/// Restarts allowed within [`RESTART_WINDOW`] before the watchdog gives up.
+/// Restarts within [`RESTART_WINDOW`] before the watchdog tells the person
+/// and tries less often.
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(600);
 
@@ -241,6 +242,7 @@ pub async fn supervise() -> Result<i32> {
     let exe = std::env::current_exe()?;
     let mut restarts: Vec<std::time::Instant> = Vec::new();
     let mut backoff = Duration::from_secs(1);
+    let mut told = false;
     let mut term = meccha_sys::proc::StopRequests::listen()?;
     let code = loop {
         let mut child = tokio::process::Command::new(&exe)
@@ -266,16 +268,20 @@ pub async fn supervise() -> Result<i32> {
         eprintln!("[{}] daemon exited ({status}); restarting", super::now_iso());
         if started.elapsed() > RESTART_WINDOW {
             backoff = Duration::from_secs(1);
+            told = false;
         }
         restarts.retain(|t| t.elapsed() < RESTART_WINDOW);
         restarts.push(std::time::Instant::now());
         if restarts.len() > MAX_RESTARTS {
-            super::notify::notify(
-                super::notify::Kind::Escalation,
-                "Meccha daemon stopped",
-                &format!("It crashed {} times in 10 minutes; see {}", restarts.len(), super::log_path(&state_dir).display()),
-            );
-            break 1;
+            if !told {
+                super::notify::notify(
+                    super::notify::Kind::Escalation,
+                    "Meccha daemon keeps crashing",
+                    &format!("It crashed {} times in 10 minutes and tries again every 10 minutes; see {}", restarts.len(), super::log_path(&state_dir).display()),
+                );
+                told = true;
+            }
+            backoff = RESTART_WINDOW;
         }
         // A stop during the back-off ends the watchdog now: before, the
         // signal waited out the sleep (up to a minute), a new daemon was
@@ -284,7 +290,7 @@ pub async fn supervise() -> Result<i32> {
             _ = tokio::time::sleep(backoff) => {}
             _ = term.recv() => break 0,
         }
-        backoff = (backoff * 2).min(Duration::from_secs(60));
+        backoff = if told { RESTART_WINDOW } else { (backoff * 2).min(Duration::from_secs(60)) };
     };
     let _ = std::fs::remove_file(super::pid_path(&state_dir));
     Ok(code)
@@ -318,14 +324,34 @@ pub fn is_remote(id: &str) -> bool {
 /// their agents appear in this session's agent views (the panel's
 /// background row, `/subagents`, the live session view) exactly like local
 /// agents, and what the user types in an agent's view (or a stop) is sent to
-/// the daemon. Returns false when no daemon is running.
+/// the daemon. One that was cut off with work left (the computer was
+/// restarted) is started again first. Returns false when no daemon is to run.
 pub fn attach(state: std::sync::Arc<crate::tools::AppState>) -> bool {
     let state_dir = super::state_dir();
-    if !super::socket_path(&state_dir).exists() || !running(&state_dir) {
+    let there = super::socket_path(&state_dir).exists() && running(&state_dir);
+    if !there && !cut_off(&state_dir) {
         return false;
     }
-    tokio::spawn(attach_loop(state_dir, state));
+    tokio::spawn(async move {
+        if !there {
+            let dir = state_dir.clone();
+            match tokio::task::spawn_blocking(move || start(&dir)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => return log::warn!("the daemon could not go on with its missions: {err:#}"),
+                Err(_) => return,
+            }
+        }
+        attach_loop(state_dir, state).await
+    });
     true
+}
+
+/// Whether the daemon ended without being told to, with missions that would
+/// still be at work. A stop by the person takes the pid file away.
+fn cut_off(state_dir: &Path) -> bool {
+    use super::mission::Status;
+    read_pidfile(state_dir).is_some_and(|p| !super::same_process(p.pid, p.start_time))
+        && super::mission::load_all(state_dir).iter().any(|m| matches!(m.status, Status::Queued | Status::Running | Status::Parked))
 }
 
 fn merge(state: &crate::tools::AppState, records: Vec<crate::tools::SubagentRecord>) {
@@ -462,6 +488,26 @@ mod tests {
         assert!(runtime.block_on(daemon).unwrap().contains("shutdown"));
         // Nothing listening and no watchdog: not running.
         assert!(!stop(&state).unwrap());
+    }
+
+    #[test]
+    fn work_cut_off_by_a_restart_of_the_computer_is_taken_up_again() {
+        use super::super::mission::{save, MissionRecord, Status};
+        let dir = tempfile::tempdir().unwrap();
+        let gone = r#"{"pid":2147483000,"start_time":1,"started_at":""}"#;
+        std::fs::write(super::super::pid_path(dir.path()), gone).unwrap();
+        assert!(!cut_off(dir.path()), "nothing left to do");
+        let mut record = MissionRecord::new(&MissionSpec { goal: "Tidy the archive".into(), cwd: dir.path().into(), ledger: true, ..Default::default() });
+        for (status, goes_on) in [(Status::Running, true), (Status::Parked, true), (Status::Queued, true), (Status::Done, false), (Status::Stopped, false), (Status::NeedsHuman, false)] {
+            record.status = status;
+            save(dir.path(), &record).unwrap();
+            assert_eq!(cut_off(dir.path()), goes_on, "{status:?}");
+        }
+        record.status = Status::Parked;
+        save(dir.path(), &record).unwrap();
+        // The person stopped it: it stays stopped.
+        std::fs::remove_file(super::super::pid_path(dir.path())).unwrap();
+        assert!(!cut_off(dir.path()));
     }
 
     #[test]

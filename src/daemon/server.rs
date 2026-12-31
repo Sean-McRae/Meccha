@@ -327,6 +327,11 @@ impl Daemon {
         if record.status.is_finished() {
             return;
         }
+        // What confused its last session stays behind, whatever wakes it.
+        let activation = match activation {
+            Activation::Wake(_) if record.cold_restart => Activation::Restart { cold: true },
+            other => other,
+        };
         // Over a budget: sleep until it resets instead of starting.
         if let Some(parked) = self.budget_gate(&record) {
             self.update(id, |r| *r = parked);
@@ -666,6 +671,7 @@ impl Daemon {
             "error_max_turns" | "error_empty_response" | "error_invalid_output" if !over_budget => {
                 open_ended(&record, ledger.as_ref(), result.result.lines().next().unwrap_or("the turn ended").to_string())
             }
+            _ if over_budget => Outcome::OverBudget,
             _ => Outcome::NeedsHuman(result.result.lines().next().unwrap_or("stopped").to_string()),
         }
     }
@@ -737,11 +743,20 @@ impl Daemon {
                     crate::theme::format_duration(window * 1000),
                     error.lines().next().unwrap_or("")
                 );
-                super::notify::notify(super::notify::Kind::Escalation, "Meccha mission needs you", &format!("{}: {why}", record.goal));
+                // Often the machine's trouble of the hour (a full disk, no
+                // memory, an update): it passes, so the mission waits it out.
+                if record.stalls == 0 {
+                    super::notify::notify(
+                        super::notify::Kind::Warning,
+                        "A Meccha mission keeps crashing",
+                        &format!("{}: {why}. It starts again from its brief after a pause, less and less often, until you stop it.", record.goal),
+                    );
+                }
                 self.update(id, |r| {
-                    r.attention = Some(why.clone());
-                    r.set_status(Status::NeedsHuman, "crashed too often");
+                    r.restarts += 1;
+                    r.cold_restart = true;
                 });
+                self.finish(id, Outcome::Stalled(why));
             }
         }
     }
@@ -1855,6 +1870,36 @@ mod tests {
         assert!(sent.contains("effects are unknown"), "the command is reported as unknown: {sent}");
         assert!(sent.contains("never started"), "the call with no intent never ran: {sent}");
         assert!(sent.contains("restarted you after a crash"), "{sent}");
+        let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
+    }
+
+    #[tokio::test]
+    async fn a_mission_that_keeps_crashing_waits_and_starts_again_from_its_brief() {
+        super::super::notify::silence_for_tests();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![Reply::Text("done after all".into())]).await;
+        let works = factory(server.url.clone());
+        let tries = Arc::new(AtomicU64::new(0));
+        let counted = tries.clone();
+        let breaks: RuntimeFactory = Arc::new(move |cwd, record| {
+            if counted.fetch_add(1, Ordering::SeqCst) < 3 {
+                return Box::pin(async { Err::<Arc<Runtime>, _>(anyhow!("no space left on device")) }) as RuntimeFuture;
+            }
+            works(cwd, record)
+        });
+        let mut config = test_config();
+        config.stall_pause_secs = 1;
+        let daemon = Daemon::new(state.path().into(), config, breaks, crate::swarm::Pool::new(1));
+        let record = daemon.submit(spec(work.path())).unwrap();
+        let parked = until(&daemon, &record.id, Status::Parked, 30).await;
+        assert!(parked.stalled_on.contains("crashed 3 times") && parked.stalled_on.contains("no space left"), "{}", parked.stalled_on);
+        assert!(parked.attention.is_none(), "nothing is asked of the person");
+        // The disk has room again.
+        let done = until(&daemon, &record.id, Status::Done, 60).await;
+        assert_eq!((tries.load(Ordering::SeqCst), done.stalls), (4, 1));
+        let sent = server.bodies.lock().unwrap()[0]["messages"].to_string();
+        assert!(sent.contains("Train the model and report") && sent.contains("Restarted from the brief alone"), "{sent}");
         let _ = std::fs::remove_dir_all(crate::sessions::project_sessions_dir(work.path()));
     }
 

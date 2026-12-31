@@ -2840,8 +2840,10 @@ that survives the terminal closing (`src/daemon/`). No systemd: `start`
 spawns `meccha daemon supervise` in its own session (setsid), output to
 `daemon.log`; the supervisor is a watchdog that holds `daemon.lock`
 (flock), writes `daemon.pid` (PID + start time), and runs `meccha daemon
-serve` as its child, restarting it with backoff (1 s doubling to 60 s; more
-than 5 restarts in 10 minutes and it stops and notifies). Everything lives
+serve` as its child, restarting it with backoff (1 s doubling to 60 s; after
+5 restarts in 10 minutes it notifies and tries every 10 minutes). A daemon
+that was cut off with missions left (the computer was restarted) is started
+again when Meccha next opens; one the person stopped is not. Everything lives
 under `<config dir>/daemon` (`MECCHA_CONFIG_DIR` honoured). `stop` asks over
 the socket; a running mission is resumed warm on the next start, not
 counted as a crash.
@@ -2859,7 +2861,7 @@ Command line (command-line output grammar):
 
   ID        STATUS    WORKED  GOAL                         DETAIL
   3f2a9c1e  parked    2.1h    Speed up the parser 2x       wakes when job bg_3 ends
-  a81b07d2  needs you 40m     Port the renderer            it crashed 3 times within 1h…
+  a81b07d2  needs you 40m     Port the renderer            only you can settle what is…
 ```
 
 `meccha mission "<goal>"` starts the daemon if needed and submits the goal
@@ -2924,18 +2926,16 @@ A new digest prints one muted line under the welcome:
 - Supervisor (`daemon.crashWindowSecs`, default 3600): a crash (panic, or a
   turn that failed for a reason other than an outage) restarts from the
   journal; the second within the window restarts from the brief in a fresh
-  session; the third escalates (needs you + notification). A mission that
-  merely stops short (goal open, an audit gap, no more turns, a server that
+  session; after the third it pauses as a stalled one does, then starts
+  again from the brief, and the person is told once. A mission that merely stops short (goal open, an audit gap, no more turns, a server that
   is up but fails every request) does not call the user: it parks and tries
   another way after 1, 4, 16, 64 minutes and so on up to six hours
   (`daemon.stallPauseSecs` sets the first), so a goal that cannot be met
   costs a few turns a day. Each try is told how the last one ended; from the
   second on independent advisers say what they would try. A newly proven goal
   or a word from the user starts the count again. After four in a row the
-  user is told once, without being asked for anything; after eight it ends as
-  stopped with its goal not reached, listing what was tried, and a word from
-  the user sets it going again (a server that is down never counts to
-  eight). It needs them only for
+  user is told, without being asked for anything, and again after every eight
+  more; it goes on until it is done or they stop it. It needs them only for
   what is theirs: a held action, a decision that cannot be undone, a budget.
   Subagents in the
   daemon run under the same policy and escalate to their parent as the tool
@@ -2948,8 +2948,8 @@ A new digest prints one muted line under the welcome:
   under 500 is up). The model is pinned per mission and changes only at a
   wake-up, recorded as a model swap.
 - Budgets (`daemon.budget.{agent,mission,day}` with `tokens`, `hours`,
-  `usd`; `missionDays`, default 7): local servers default to agent 20 h/day,
-  mission 100 h, day 40 h; hosted with pricing to $10 / $50 / $25; hosted
+  `usd`; `missionDays`, default 7): local servers have none unless the
+  person sets one; hosted with pricing defaults to $10 / $50 / $25; hosted
   without pricing to 20M / 100M / 50M tokens. Hours are working time, not
   sleep. Pace goes into `turn_context()` (`Budget: 38% of this mission's
   budget used, day 2 of 7 · 12% of today's`). Over a daily budget the
