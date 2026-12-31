@@ -46,6 +46,7 @@ contextBridge.exposeInMainWorld('meccha', {
 
   // Saved state
   storeLoad: call('store:load'),
+  storeAside: call('store:aside'),
   storeSave: call('store:save'),
   storeSaveNow: (state) => ipcRenderer.sendSync('store:saveNow', state),
 

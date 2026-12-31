@@ -135,7 +135,7 @@ test('failures: refused start, error result, lost session, crash', async () => {
   await engine.send('hi', { chatId: chat.id });
   listeners.stderr({ id: sent[1].id, line: "\u001b[31m✗\u001b[0m Session 'gone' was not found" });
   listeners.done({ id: sent[1].id, code: 1 });
-  assert.strictEqual(chat.messages[3].failure.title, "This chat's memory is gone");
+  assert.strictEqual(chat.messages[3].failure.title, 'Meccha no longer remembers this chat');
   assert.strictEqual(chat.sessionId, null);
   await engine.send('hi', { chatId: chat.id });
   event(sent[2].id, delta('Half'), result({ is_error: true, subtype: 'error_during_execution', result: 'Half\n\n[Provider error: HTTP 500: {}]' }));
@@ -216,6 +216,23 @@ test('only helpers that still work are counted', async () => {
   assert.deepStrictEqual(Object.keys(msg.agents), ['s-sub-10']);
   listeners.done({ id, code: 0 });
   assert.ok(!msg.agents);
+});
+
+test('a chat is called after its first sentence, never cut inside a word', async () => {
+  const { engine } = await parts;
+  const names = {
+    'Fix the import. It puts bookings on the wrong day.': 'Fix the import',
+    'Why is the nightly import so slow? I need to know.': 'Why is the nightly import so slow?',
+    'Hi. Can you look at version 0.22.5 of the parser? Thanks': 'Hi. Can you look at version 0.22.5 of the parser?',
+    '\n\n  Rename   the folder\nand more': 'Rename the folder',
+    'Wait...': 'Wait...',
+    'Please find out why the bookings that people make in the evening land on the wrong day': 'Please find out why the bookings that people make in the…',
+    [`${'a'.repeat(59)} b c`]: `${'a'.repeat(59)}…`,
+    [`${'a'.repeat(60)} b`]: `${'a'.repeat(60)}…`,
+    [`${'日本'.repeat(40)}`]: `${'日本'.repeat(30)}…`,
+    [`${'🙂'.repeat(61)}`]: `${'🙂'.repeat(60)}…`,
+  };
+  for (const [text, name] of Object.entries(names)) assert.strictEqual(engine.titleOf(text), name);
 });
 
 // What 0.22.5 wrote.

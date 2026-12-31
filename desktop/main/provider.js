@@ -32,12 +32,12 @@ function readConfig() {
     raw = fs.readFileSync(configFile(), 'utf8');
   } catch (err) {
     if (err.code === 'ENOENT') return {};
-    throw new Error(`Meccha's settings file could not be read: ${errorText(err)}`);
+    throw new Error(`Meccha's configuration file could not be read: ${errorText(err)}`);
   }
   try {
     return JSON.parse(raw.replace(/^\uFEFF/, '')) || {};
   } catch {
-    throw new Error("Meccha's settings file (config.json) is damaged. Open it and correct it, or remove it.");
+    throw new Error("Meccha's configuration file (config.json) is damaged. Open it and correct it, or remove it.");
   }
 }
 
@@ -164,6 +164,7 @@ function draftConfig(p) {
   else delete provider.auth;
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ provider }), { mode: 0o600 });
   return {
+    dir,
     env: { MECCHA_CONFIG_DIR: dir, [DRAFT_KEY]: p.key, MECCHA_PROTOCOL: '', MECCHA_MODEL: '' },
     done: () => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }, () => {}),
   };
@@ -286,23 +287,55 @@ async function steps(p, checks, end, fail, env) {
     return end(`Choose a model: the server does not list ${p.model === 'default' ? 'one by default' : p.model}.`);
   }
   if (ids.length) checks.push({ name: 'The model is there', ok: true, detail: '' });
-  if (noList) return end(null);
+  if (noList) return askWithoutList(p, checks, end, fail);
   const full = await cli.cliJson(['doctor', '--full', '--json', '--bare'], 120000, env);
   if (!full.ok) {
     if (!full.timedOut) return fail('The model replies', full.error);
-    checks.push({ name: 'The model replies', ok: false, detail: 'It took longer than two minutes. A large model may still be loading.' });
-    return end('The model did not reply within two minutes. If it is still loading, try again in a while.');
+    return tooSlow(checks, end);
   }
   // It was asked for one exact word: any answer shows that it writes.
   const wrote = full.data.chat_ok || (full.data.chat_reply && !/HTTP \d{3}|error/i.test(full.data.chat_reply));
   if (!wrote) return fail('The model replies', full.data.chat_reply || 'The model gave an empty answer.');
   checks.push({ name: 'The model replies', ok: true, detail: '' });
-  if (!full.data.tool_call_ok) {
-    checks.push({ name: 'The model can use tools', ok: false, detail: 'It answered without using the tool it was asked to use. Meccha reads files and runs commands through tools.' });
-    return end('The model replies, but does not use tools. Meccha needs that to work on files. Try another model.');
+  return usesTools(!!full.data.tool_call_ok, checks, end);
+}
+
+function usesTools(ok, checks, end) {
+  checks.push({ name: 'The model can use tools', ok, detail: ok ? '' : 'It answered without using the tool it was asked to use. Meccha reads files and runs commands through tools.' });
+  return end(ok ? null : 'The model replies, but does not use tools. Meccha needs that to work on files. Try another model.');
+}
+
+/**
+ * `doctor` asks for a reply only where it got a list of models. Elsewhere one
+ * short message goes the way of every chat, in an empty folder of its own: only
+ * the word in the file proves that the model answered and used a tool.
+ */
+async function askWithoutList(p, checks, end, fail) {
+  const own = draftConfig(p);
+  try {
+    const cwd = path.join(own.dir, 'folder');
+    const word = `harbor-${Math.random().toString(36).slice(2, 8)}`;
+    fs.mkdirSync(cwd);
+    fs.writeFileSync(path.join(cwd, 'word.txt'), `${word}\n`);
+    const args = ['-p', '--output-format', 'json', '--bare', '--no-persist', '--tools', 'Read', '--max-turns', '4', '--max-retry-time', '5s', '--permission-mode', 'dontAsk', '--cwd', cwd];
+    const res = await cli.runCli([...args, 'Read the file word.txt in this folder and reply with the word in it.'], 120000, own.env);
+    if (res.timedOut) return tooSlow(checks, end);
+    let turn = null;
+    try {
+      turn = JSON.parse(res.stdout);
+    } catch {}
+    const said = turn && typeof turn.result === 'string' ? turn.result.trim() : '';
+    if (!turn || turn.is_error || !said) return fail('The model replies', said || res.error || 'The model gave an empty answer.');
+    checks.push({ name: 'The model replies', ok: true, detail: '' });
+    return usesTools(said.includes(word), checks, end);
+  } finally {
+    own.done();
   }
-  checks.push({ name: 'The model can use tools', ok: true, detail: '' });
-  return end(null);
+}
+
+function tooSlow(checks, end) {
+  checks.push({ name: 'The model replies', ok: false, detail: 'It took longer than two minutes. A large model may still be loading.' });
+  return end('The model did not reply within two minutes. If it is still loading, try again in a while.');
 }
 
 /** GET /models at the configured address (or a draft's), in both protocols' forms. */
@@ -404,4 +437,4 @@ function installProvider() {
   handle('config:open', openConfig);
 }
 
-module.exports = { installProvider, isConfigured, resolve, resolveDraft, get, set, test, models, modelsUrl, configFile };
+module.exports = { installProvider, configDir, isConfigured, resolve, resolveDraft, get, set, test, models, modelsUrl, configFile };

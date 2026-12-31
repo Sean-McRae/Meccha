@@ -119,6 +119,7 @@ contextBridge.exposeInMainWorld('meccha', {
   gitInfo: answer('gitInfo', { ok: true, repo: true, branch: 'fix/import-dates', changed: 3 }),
 
   storeLoad: async () => later(state),
+  storeAside: answer('storeAside', ''),
   storeSave: answer('storeSave', true),
   storeSaveNow: () => true,
 

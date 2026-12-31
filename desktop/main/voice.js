@@ -3,8 +3,10 @@
 // Voice: the CLI's microphone and speech model, for Chat.
 
 const { spawn } = require('node:child_process');
+const fs = require('node:fs');
 const cli = require('./cli.js');
 const { handle, send, errorText } = require('./ipc.js');
+const { configFile } = require('./provider.js');
 
 const voices = new Map(); // voice request id -> proc
 const downloads = new Map(); // running `meccha voice --download` process -> cancelled
@@ -23,11 +25,24 @@ function lastJsonLine(text) {
 
 const startCli = (args, stdin) => spawn(cli.binaryToStart(), args, { env: cli.childEnv(), stdio: [stdin, 'pipe', 'pipe'], windowsHide: true });
 
+/** The host that turns speech into text when the configuration file names one (crates/voice/src/settings.rs), else ''. */
+function soundGoesTo() {
+  try {
+    const { voice } = JSON.parse(fs.readFileSync(configFile(), 'utf8').replace(/^\uFEFF/, ''));
+    if (!voice || !voice.server) return '';
+    const url = String(voice.server.url || '');
+    return URL.canParse(url) ? new URL(url).host : url || 'unknown';
+  } catch {
+    return '';
+  }
+}
+
 async function status() {
   await cli.whenReady();
   const res = await cli.runCli(['voice', '--status', '--json'], 15000);
   const parsed = lastJsonLine(res.stdout);
-  if (parsed && typeof parsed === 'object') return parsed;
+  const server = soundGoesTo();
+  if (parsed && typeof parsed === 'object') return server ? { ...parsed, server } : parsed;
   return {
     ready: false,
     state: 'unavailable',
@@ -72,7 +87,7 @@ async function download() {
     proc.on('error', (err) => finish({ ok: false, error: errorText(err) }));
     proc.on('close', (code) => {
       if (code === 0 && !failure) finish({ ok: true });
-      else finish({ ok: false, error: failure || errOut.trim() || `meccha voice exited with code ${code}` });
+      else finish({ ok: false, error: failure || errOut.trim() || `The download stopped unexpectedly (code ${code}).` });
     });
   });
 }
@@ -158,4 +173,4 @@ function stopAll() {
   }
 }
 
-module.exports = { installVoice, stopAll };
+module.exports = { installVoice, stopAll, soundGoesTo };

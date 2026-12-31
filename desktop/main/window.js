@@ -245,7 +245,7 @@ function installRecovery(win, { onGone }) {
       win.webContents.reload();
       return;
     }
-    dialog.showErrorBox('Meccha has to close', 'The window stopped several times in a row. Your chats are safe on disk. Open Meccha again; if it happens again, please report it.');
+    dialog.showErrorBox('Meccha has to close', 'The window stopped several times in a row. Open Meccha again. If it happens again, report it on GitHub.');
     closing = true;
     app.quit();
   });

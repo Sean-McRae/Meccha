@@ -51,16 +51,16 @@ async function start(opts) {
   if (!id || chats.has(id) || !prompt.trim()) return { error: 'There is nothing to send.' };
   const { found } = cli.binaryFound();
   if (!found) {
-    return failed('The Meccha program is missing', 'A part of the app is gone, perhaps removed by a virus scanner. Install Meccha again; your chats stay.');
+    return failed('A part of Meccha is missing', 'Security software may have removed it. Install Meccha again. Your chats stay.');
   }
   if (!cli.isDir(opts.cwd)) {
     return failed('This folder is no longer there', `${text(opts.cwd, 1000)} was moved, renamed or deleted, or its drive is not connected. Open the folder where it is now and start a new chat there.`);
   }
   if (!provider.isConfigured()) {
-    return failed('No model is connected yet', 'Meccha needs a model to talk to: one on this computer, or one from a provider. Connect it in Settings, then send your message again.', 'settings.open');
+    return failed('No model is connected yet', 'Meccha needs a model: one on this computer, or one from an online service. Connect it in Settings, then send your message again.', 'settings.open');
   }
   const args = chatArgs(opts);
-  if (args.join(' ').length > MAX_ARGS) return { error: 'Too much was allowed at once. Allow fewer actions, or answer them in the terminal.' };
+  if (args.join(' ').length > MAX_ARGS) return { error: 'These actions are too long to allow in one go. Change the permissions, or ask for them in Terminal.' };
   let proc;
   try {
     proc = spawn(cli.binaryToStart(), args, { cwd: opts.cwd, env: cli.childEnv(), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });

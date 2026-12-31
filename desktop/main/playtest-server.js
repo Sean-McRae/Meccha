@@ -20,7 +20,7 @@ function readRequest(body) {
     for (const part of parts) {
       if (part.type === 'tool_result') {
         results.push(typeof part.content === 'string' ? part.content : (part.content || []).map((p) => p.text || '').join('\n'));
-      } else if (part.type === 'text' && /^\s*(-+\s*)?PLAY:|^\s*I allow th(is|ese):/.test(part.text || '')) {
+      } else if (part.type === 'text' && /^\s*(-+\s*)?PLAY:|^\s*I allow th(is|ese):|^\s*Read the file word\.txt/.test(part.text || '')) {
         // At the start only: the CLI quotes earlier messages in its context.
         ask = part.text;
         results = [];
@@ -48,13 +48,15 @@ async function startModelServer(answer) {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const url = new URL(req.url, 'http://localhost');
-    if (req.method === 'GET' && url.pathname.endsWith('/models')) {
+    // Under /plain it has no list of models, under /broken it answers nothing at all.
+    const bare = /^\/(plain|broken)\//.exec(url.pathname);
+    if (!bare && req.method === 'GET' && url.pathname.endsWith('/models')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ data: [{ id: 'play-large', type: 'model' }, { id: 'play-small', type: 'model' }] }));
       return;
     }
     const openai = url.pathname.endsWith('/chat/completions');
-    if (req.method !== 'POST' || !(openai || url.pathname.endsWith('/messages'))) {
+    if ((bare && bare[1] === 'broken') || req.method !== 'POST' || !(openai || url.pathname.endsWith('/messages'))) {
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end('{"error":{"message":"not found"}}');
       return;

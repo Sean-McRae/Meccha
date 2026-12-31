@@ -15,6 +15,7 @@ export const voice = {
   notice: '', // something to know while it listens, from the CLI
   problem: null, // { tone: 'warn' | 'error', message, fix, microphone? } until dismissed
   model: '', // the speech model: '' | offer | downloading | checking | failed | ready
+  server: '', // the host that turns speech into text, '' for this computer
   offer: null, // { name, credit, bytes, done, host, folder }
   progress: null, // 0..100 while the speech model downloads
   download: null, // { done, total, startDone, startedAt }
@@ -55,9 +56,14 @@ const updateVoiceUi = () => emit('voice', voice);
 
 function setMicrophones(status) {
   voice.microphones = status && Array.isArray(status.microphones) ? status.microphones : [];
+  voice.server = (status && status.server) || '';
   voice.microphone = (status && typeof status.microphone === 'string' && status.microphone) || '';
   emit('voice', voice);
 }
+
+/** Where the sound goes, in words. */
+export const soundGoes = () =>
+  voice.server ? 'Speech becomes text on the voice server in your configuration file. Your sound is sent there.' : 'Speech becomes text on this computer. No sound leaves it.';
 
 export async function refreshMicrophones() {
   try {
@@ -217,6 +223,7 @@ export async function startVoice() {
       setVoiceStatus('');
       return;
     }
+    setMicrophones(status);
     if (status && status.state === 'needs_model') {
       offerModel(status.offer);
       return;
@@ -226,7 +233,6 @@ export async function startVoice() {
       return;
     }
     voice.model = '';
-    setMicrophones(status);
     const now = box.read();
     voice.key = now.key;
     voice.original = { value: now.value, start: now.start, end: now.end };

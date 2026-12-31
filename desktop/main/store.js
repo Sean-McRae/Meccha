@@ -21,24 +21,27 @@ let base = null; // everything but the chats, as JSON
 let chats = new Map(); // chat id -> its JSON
 let loaded = null; // the file as it was read, until the first save takes it apart
 let folders = [];
+let aside = ''; // where a file went that could not be read
+let blocked = ''; // why nothing may be written: it would replace chats that nobody has read
 
 function readState() {
   let raw;
   try {
     raw = fs.readFileSync(stateFile(), 'utf8');
-  } catch {
-    return null;
-  }
-  try {
     const state = JSON.parse(raw);
-    return state && typeof state === 'object' ? { raw, state } : null;
-  } catch {
-    // Never write over chats that could not be read: put them aside.
-    try {
-      fs.renameSync(stateFile(), stateFile().replace(/\.json$/, `.unreadable-${Date.now()}.json`));
-    } catch {}
-    return null;
+    if (state && typeof state === 'object' && !Array.isArray(state)) return { raw, state };
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
   }
+  // Never write over chats that could not be read: put them aside.
+  const to = stateFile().replace(/\.json$/, `.unreadable-${Date.now()}.json`);
+  try {
+    fs.renameSync(stateFile(), to);
+    aside = to;
+  } catch (err) {
+    blocked = `The chats in ${stateFile()} could not be read, so nothing is written over them. ${errorText(err)}`;
+  }
+  return null;
 }
 
 const foldersOf = (state) => (Array.isArray(state.workspaces) ? state.workspaces.map((w) => w && w.path).filter((p) => typeof p === 'string') : []);
@@ -125,6 +128,7 @@ async function writeFile() {
 }
 
 function writeSoon() {
+  if (blocked) return;
   if (writing) {
     again = true;
     return;
@@ -147,6 +151,7 @@ function writeSoon() {
 
 /** Write what is not on disk yet, now: the window or the app is about to go. */
 function flushNow() {
+  if (blocked) return false;
   if (base === null || (!timer && !writing && !again)) return true;
   clearTimeout(timer);
   timer = null;
@@ -175,7 +180,8 @@ function save(update) {
   if (!update || typeof update.base !== 'string' || !Array.isArray(update.ids)) return { ok: false, error: 'Nothing to save.' };
   const missing = apply(update);
   writeSoon();
-  return failure ? { ok: false, error: failure, missing } : { ok: true, missing };
+  const error = blocked || failure;
+  return error ? { ok: false, error, missing } : { ok: true, missing };
 }
 
 function installStore() {
@@ -184,11 +190,18 @@ function installStore() {
     if (off) return null;
     if (base !== null) return [...pieces()].join(''); // the page starts again
     loaded = loaded || readState();
-    if (!loaded) return null;
+    // Folders and chats are gone from view, but not how the person likes the window.
+    if (!loaded) return aside || blocked ? JSON.stringify({ version: 2, prefs: readPrefs() }) : null;
     folders = foldersOf(loaded.state);
     const { raw } = loaded;
     loaded.raw = null;
     return raw || JSON.stringify(loaded.state);
+  });
+  // Told once: a page that starts again has said it already.
+  handle('store:aside', () => {
+    const path = aside;
+    aside = '';
+    return path;
   });
   handle('store:save', (update) => (off ? { ok: true, missing: [] } : save(update)));
   handleSync(
@@ -202,4 +215,4 @@ function installStore() {
   );
 }
 
-module.exports = { installStore, readPrefs, flushNow, folders: () => folders, save, pieces };
+module.exports = { installStore, readState, readPrefs, flushNow, folders: () => folders, save, pieces };

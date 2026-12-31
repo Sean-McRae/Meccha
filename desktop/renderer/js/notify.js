@@ -4,6 +4,8 @@ import { state, openChat } from './state.js';
 import { on } from './bus.js';
 import { isRunning } from './chat/engine.js';
 import { toast } from './ui/toast.js';
+import { openDialog } from './ui/dialog.js';
+import { h } from './ui/dom.js';
 
 /** Plain words out of Markdown, one line, cut at a word. */
 export function plain(text, max = 160) {
@@ -45,5 +47,13 @@ export function installNotify() {
     }, 0);
   });
   window.meccha.onNotifyClick(({ chatId }) => openChat(chatId));
+  Promise.resolve(window.meccha.storeAside?.()).then((path) => {
+    if (!path) return;
+    openDialog({
+      title: 'Your saved chats could not be read',
+      body: h('p.selectable', { style: { overflowWrap: 'anywhere' } }, `They were set aside in ${path}. Meccha starts without them.`),
+      actions: [{ label: 'Close', kind: 'primary', autofocus: true }],
+    });
+  }).catch(() => {});
   on('saveFailed', (why) => toast(`Your chats could not be saved. ${why}`, { tone: 'error', ms: 12000 }));
 }

@@ -97,6 +97,7 @@ module.exports = [
   } }),
   settings('model-errors', 'model', { answers: { ...answers.pasted, providerSet: { ok: false, error: 'The configuration file could not be written: access is denied.' } }, async act({ js, shot, wait, waitFor, click, type }) {
     await click('.preset[data-preset="openrouter"]');
+    await shot('known');
     await js(press('Test and save'));
     await wait(200);
     await shot('missing-key');
@@ -107,6 +108,8 @@ module.exports = [
     await js(press('Test and save'));
     await wait(150);
     await shot('key-as-variable');
+    await click('.show-all');
+    await shot('all');
     await js(`document.querySelector('[id$="-address"]').select(); 1`);
     await type('http://10.0.0.5:99999/v1');
     await js(press('Test and save'));
@@ -122,6 +125,15 @@ module.exports = [
     await js(press('Test and save'));
     await waitFor(`!!document.querySelector('.form-problem')`);
     await shot('not-saved');
+  } }),
+  settings('model-other', 'model', { async act({ js, shot, wait, click }) {
+    await js(press('Another serverAny address'));
+    await wait(150);
+    await shot();
+    await click('.preset[data-preset="lmstudio"]');
+    await wait(150);
+    await shot('known');
+    await js(`window.__meccha.runAction('settings.open', 'model'); 1`);
   } }),
   settings('model-override', 'model', { fields: { model: 'etude-code-32b', effort: 'high' }, async act({ js, shot, click, wait }) { await shot(); await js(bottom); await click('.set-select'); await wait(250); await shot('effort'); } }),
   settings('model-unreadable', 'model', { answers: { providerGet: { ok: false, error: 'config.json is not valid JSON: expected a comma at line 7.' } } }),

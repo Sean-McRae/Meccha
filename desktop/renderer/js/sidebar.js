@@ -4,7 +4,7 @@
 import { state, prefs, appInfo, currentChat, setPref, persist } from './state.js';
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
-import { isRunning, runningChats } from './chat/engine.js';
+import { isRunning } from './chat/engine.js';
 import { sessionsIn, refreshSessions } from './sessions.js';
 import { update, advanceUpdate } from './updates.js';
 import { listModel, chatOrder, neighbour, nextLimit, shortTime, PAGE } from './chat-list.js';
@@ -14,7 +14,7 @@ import {
 } from './chat-actions.js';
 import { foxMark } from './brand.js';
 import { showMenu } from './ui/menu.js';
-import { confirmDialog, openDialog } from './ui/dialog.js';
+import { openDialog } from './ui/dialog.js';
 import { keysEl } from './ui/keys.js';
 import { icon } from './ui/icon.js';
 import { $, h } from './ui/dom.js';
@@ -544,16 +544,8 @@ function status() {
   return null;
 }
 
-async function restartToUpdate() {
-  if (runningChats().length) {
-    const yes = await confirmDialog({
-      title: 'Restart while Meccha is working?',
-      body: 'A reply is still being written. Restarting stops it. The update can also wait until it is done.',
-      confirm: 'Restart now',
-      cancel: 'Later',
-    });
-    if (!yes) return;
-  }
+// While a reply is written, the main process asks before it stops anything.
+function restartToUpdate() {
   wantedUpdate = true;
   advanceUpdate();
 }

@@ -33,6 +33,7 @@ const { installSessions } = require('./main/sessions.js');
 const { installNotifications } = require('./main/notify.js');
 const { installUpdates } = require('./main/updates.js');
 const { displayName } = require('./main/person.js');
+const { sandboxWorks } = require('./main/sandbox.js');
 
 function stopChildren() {
   terminal.stopAll();
@@ -59,6 +60,7 @@ function installApp() {
       cwd: process.cwd(),
       ...terminal.info(),
       isPackaged: app.isPackaged,
+      sandbox: await sandboxWorks(),
       userName,
       userData: app.getPath('userData'),
     };

@@ -20,6 +20,22 @@ export const isRunning = (chatId) => !!chatId && !!requestOf(chatId);
 export const runningChats = () => [...running.values()].map((c) => c.chatId);
 export const queued = (chatId) => ((state.chats[chatId] || {}).queue || []);
 
+const TITLE = 60;
+
+/** What a chat is called: the first sentence, cut at a word when it is long. */
+export function titleOf(text) {
+  const line = (String(text).split('\n').find((l) => l.trim()) || '').replace(/\s+/g, ' ').trim();
+  // "Hi." or "1." alone says nothing: a sentence has some length.
+  const end = /^.{12,}?(?:[.!?…](?=\s)|[。！？])/u.exec(line);
+  const sentence = (end ? end[0] : line).replace(/(?<!\.)\.$/, '');
+  const letters = [...sentence];
+  if (letters.length <= TITLE) return sentence;
+  const cut = letters.slice(0, TITLE).join('');
+  const space = letters[TITLE] === ' ' ? cut.length : cut.lastIndexOf(' ');
+  // Some languages have no spaces, and a long path has none either.
+  return `${(space > 20 ? cut.slice(0, space) : cut).replace(/[\s,;:.]+$/, '')}…`;
+}
+
 /**
  * Send a message in a chat (default: the one on screen; none: a new one).
  * While that chat is still answering, the message waits its turn.
@@ -41,7 +57,7 @@ export async function send(text, options = {}) {
     emit('queue', chat.id);
     return { ok: true, chatId: chat.id, queued: true };
   }
-  if (chat.title === 'New chat') chat.title = (prompt || attachments[0].name).split('\n')[0].slice(0, 60);
+  if (chat.title === 'New chat') chat.title = titleOf(prompt || attachments[0].name);
   const now = Date.now();
   chat.messages.push({ role: 'user', text: prompt, attachments, at: now });
   const msg = { role: 'assistant', blocks: [], done: false, error: false, notes: [], meta: null, status: '', startedAt: now };
@@ -94,7 +110,7 @@ export async function allowAndContinue(chatId, denials) {
   const last = chat && [...chat.messages].reverse().find((m) => m.role === 'assistant');
   const wanted = denials || (last && last.denials) || [];
   const rules = rulesFor(wanted);
-  if (!rules) return { error: 'This cannot be allowed for one time only. Answer it in the terminal, or change the permission mode.' };
+  if (!rules) return { error: 'This cannot be allowed for one reply only. Change the permissions, or ask for it in Terminal, where Meccha asks you before it acts.' };
   const what = wanted.map((d) => (d.tool === 'Bash' ? `\`${d.input.command.trim()}\`` : `${d.tool}${d.summary ? `: ${d.summary}` : ''}`));
   const list = [...new Set(what)];
   const text = list.length === 1 && !list[0].includes('\n') ? `I allow this: ${list[0]}\nDo exactly that, then go on.` : `I allow these:\n${list.map((w) => `- ${w}`).join('\n')}\nDo exactly that, then go on.`;
@@ -278,7 +294,7 @@ function handleSystem(ctx, chat, msg, event) {
     const why = explainFailure(`${event.error_status ? `HTTP ${event.error_status}: ` : ''}${event.error || ''}`);
     msg.status = `${why.title === 'The reply ended early' ? 'The model server is not answering' : why.title}. Trying again (${event.attempt || 1}${event.max_retries ? ` of ${event.max_retries}` : ''})`;
   } else if (event.subtype === 'status') {
-    if (event.status === 'compacting') msg.status = 'Making room: summarizing the conversation so far';
+    if (event.status === 'compacting') msg.status = 'Making room: summarizing the chat so far';
     else if (event.message) msg.status = String(event.message);
   } else if (event.subtype === 'compact_boundary') {
     msg.status = '';

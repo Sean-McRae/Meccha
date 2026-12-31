@@ -1,4 +1,4 @@
-import { voice, refreshMicrophones, chooseMicrophone, downloadVoiceModel, cancelVoiceDownload, closeVoiceModel } from '../voice.js';
+import { voice, refreshMicrophones, chooseMicrophone, soundGoes, downloadVoiceModel, cancelVoiceDownload, closeVoiceModel } from '../voice.js';
 import { shortPath } from '../state.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
@@ -74,10 +74,11 @@ export default {
         status = { state: 'unavailable', error: { message: errorText(err) } };
       }
       if (!ctx.alive() || downloading()) return;
+      voice.server = (status && status.server) || '';
       bar = null;
       clear(ready);
       if (status && status.ready) {
-        ready.append(h('div.state-line.ok', icon('circle-check'), h('div', h('strong', 'Voice is ready.'), h('p', 'Speech becomes text on this computer. No sound leaves it.'))));
+        ready.append(h('div.state-line.ok', icon('circle-check'), h('div', h('strong', 'Voice is ready.'), h('p', soundGoes()))));
       } else if (status && status.state === 'needs_model') {
         const offer = status.offer || {};
         const facts = [offer.name ? `${offer.name}${offer.credit ? ` by ${offer.credit}` : ''}` : '', offer.bytes ? megabytes(offer.bytes) : '', offer.host ? `from ${offer.host}` : ''].filter(Boolean).join(', ');

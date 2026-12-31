@@ -121,7 +121,7 @@ function runCli(args, timeoutMs = 20000, env = {}) {
     };
     const timer = setTimeout(() => {
       try { proc.kill(); } catch {}
-      finish({ ok: false, timedOut: true, error: 'meccha took too long to answer.', stdout: out, stderr: errOut });
+      finish({ ok: false, timedOut: true, error: 'Meccha took too long to answer.', stdout: out, stderr: errOut });
     }, timeoutMs);
     proc.stdout.setEncoding('utf8');
     proc.stderr.setEncoding('utf8');
@@ -129,7 +129,7 @@ function runCli(args, timeoutMs = 20000, env = {}) {
     proc.stderr.on('data', (chunk) => { errOut += chunk; });
     proc.on('error', (err) => finish({ ok: false, error: String((err && err.message) || err), stdout: out, stderr: errOut }));
     proc.on('close', (code) => {
-      finish({ ok: code === 0, code, stdout: out, stderr: errOut, error: code === 0 ? null : firstError(errOut) || `meccha exited with code ${code}` });
+      finish({ ok: code === 0, code, stdout: out, stderr: errOut, error: code === 0 ? null : firstError(errOut) || `Meccha stopped unexpectedly (code ${code}).` });
     });
   });
 }

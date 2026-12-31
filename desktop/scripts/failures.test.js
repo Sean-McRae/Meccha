@@ -19,9 +19,9 @@ test('each failure says what it is and what to do', async () => {
     ['gave up after 3s of retries: network error: error sending request for url (https://models.example.com/v1): No such host is known', 'The model server cannot be found', 'settings.open'],
     ['gave up after 600s of retries: HTTP 429: {"error":{"message":"slow down"}}', 'The model server is busy', undefined],
     ['gave up after 600s of retries: HTTP 500: {}', 'The model server has a problem', undefined],
-    ["✗ Session 'abc' was not found", "This chat's memory is gone", undefined],
+    ["✗ Session 'abc' was not found", 'Meccha no longer remembers this chat', undefined],
     ['Working directory does not exist: C:\\code\\gone', 'This folder is no longer there', 'folder.open'],
-    ['✗ Parsing config C:\\x\\config.json (expected JSON)', "Meccha's settings file is damaged", 'settings.open'],
+    ['✗ Parsing config C:\\x\\config.json (expected JSON)', "Meccha's configuration file is damaged", 'settings.open'],
   ];
   for (const [raw, title, action] of cases) {
     const got = explainFailure(raw);

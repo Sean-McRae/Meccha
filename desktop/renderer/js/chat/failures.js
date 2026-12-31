@@ -40,13 +40,13 @@ export function explainFailure(text, { address = '' } = {}) {
   const settings = 'settings.open';
 
   if (/^session .*was not found/i.test(raw)) {
-    return result("This chat's memory is gone", 'Its saved session was removed from this computer. Send your message again to go on here. Meccha will not know what was said before.');
+    return result('Meccha no longer remembers this chat', 'Its saved copy was removed from this computer. Send your message again to go on. Meccha will not know what was said before.');
   }
   if (/working directory does not exist/i.test(raw)) {
     return result('This folder is no longer there', 'It was moved, renamed or deleted, or its drive is not connected. Open the folder where it is now and start a new chat there.', 'folder.open');
   }
   if (/parsing config|reading config/i.test(raw)) {
-    return result("Meccha's settings file is damaged", 'A change to config.json left it unreadable. Open it from Settings and correct it, or remove it and connect your model again.', settings);
+    return result("Meccha's configuration file is damaged", 'A change to config.json left it unreadable. Open it from Settings and correct it, or remove it and connect your model again.', settings);
   }
   if (/api-key header is required|no api key|missing api key|key is not set|no key/i.test(raw)) {
     return result('This server needs a key', `The model server${where} answered, but it was given no key. Add your key in Settings, then try again.`, settings);
@@ -55,7 +55,7 @@ export function explainFailure(text, { address = '' } = {}) {
     return result('The key was refused', `The model server${where} does not accept the saved key. Check the key in Settings, then try again.`, settings);
   }
   if (status === 402 || /insufficient.{0,20}(credit|quota|balance|fund)|billing/i.test(raw)) {
-    return result('The account has no credit left', `The model provider${where} wants to be paid before it goes on. Check your account there, then try again.`);
+    return result('The account has no credit left', `The model server${where} refused because the account has no credit. Add credit there, then try again.`);
   }
   if (status === 403) {
     return result('The server refused access', `The key works, but not for this model or address${said ? `. The server says: ${said}` : ''}. Check the model in Settings, or ask whoever runs the server.`, settings);

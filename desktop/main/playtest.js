@@ -35,6 +35,7 @@ function answer({ ask, results }) {
     if (!results.length) return [{ tool: 'Bash', input: { command: 'node make.js made-by-playtest' } }, { tool: 'Bash', input: { command: 'node make.js not-allowed' } }];
     return [{ text: `ALLOWED-DONE after ${results.length} results.` }];
   }
+  if (/Read the file word\.txt/.test(ask)) return results.length ? [{ text: `It says ${/harbor-\w+/.exec(results[0])}.` }] : [{ tool: 'Read', input: { file_path: 'word.txt' } }];
   if (said('hello')) return [{ think: 'A greeting. Short is right.' }, { text: 'HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two' }];
   if (said('long prompt')) return [{ text: `LENGTH-${ask.length}-${ask.trimEnd().endsWith('END') ? 'WHOLE' : 'CUT'}` }];
   if (said('work')) {
@@ -412,6 +413,10 @@ async function withScriptedModel(t) {
   check('a draft is tried at its own address', drafts[0].ok && drafts[1].model === 'play-small' && drafts[1].checks[0].ok && other.requests.length > 0, drafts);
   check('and says what is wrong with it', !drafts[2].ok && /no-such-model/.test(drafts[2].error), drafts[2]);
   check('the saved key did not go there', other.keys.every((k) => !k), other.keys.length);
+  const plain = await bridge('providerTest', { baseUrl: `${model.url}/plain/v1`, model: 'play-large' });
+  check('without a list of models, the model itself has to answer', plain.ok && plain.checks.map((c) => c.name).join() === 'The server answers,The model replies,The model can use tools', plain);
+  const broken = await bridge('providerTest', { baseUrl: `${model.url}/broken/v1`, model: 'play-large' });
+  check('and a server that never does has failed', !broken.ok && broken.checks.some((c) => !c.ok), broken);
   check('and nothing was saved', fs.readFileSync(path.join(process.env.MECCHA_CONFIG_DIR, 'config.json'), 'utf8') === before);
   other.close();
 

@@ -193,3 +193,61 @@ test('people are called by a name, machines by none', () => {
   for (const [account, name] of Object.entries(names)) assert.strictEqual(displayName(account), name);
   for (const account of ['', null, 'Administrator', 'user', 'root', 'WDAGUtilityAccount1', 'build-7', 'pc$', 'u123456', 'x', 'desktop-9f3a']) assert.strictEqual(displayName(account), '', String(account));
 });
+
+test('voice says where the sound goes', () => {
+  const { soundGoesTo } = require('../main/voice.js');
+  const file = path.join(work, 'config', 'config.json');
+  const write = (config) => fs.writeFileSync(file, typeof config === 'string' ? config : JSON.stringify(config));
+  write({ voice: { microphone: 'x' } });
+  assert.strictEqual(soundGoesTo(), '');
+  write({ voice: { server: { url: 'https://user:pass@speech.example.com:8443/v1?key=secret', model: 'w' } } });
+  assert.strictEqual(soundGoesTo(), 'speech.example.com:8443', 'the host alone');
+  write('{ damaged');
+  assert.strictEqual(soundGoesTo(), '');
+  fs.rmSync(file);
+  assert.strictEqual(soundGoesTo(), '');
+});
+
+test('the sandbox is there when the system has a way', async () => {
+  const { find } = require('../main/sandbox.js');
+  const linux = (lsm, works) => find({ platform: 'linux', read: () => { if (lsm === null) throw new Error('no'); return lsm; }, runs: async () => works });
+  assert.strictEqual(await find({ platform: 'win32' }), false);
+  assert.strictEqual(await find({ platform: 'darwin', exists: () => true }), true);
+  assert.strictEqual(await linux('capability,landlock,yama\n', false), true);
+  assert.strictEqual(await linux('capability,yama', true), true);
+  assert.strictEqual(await linux('capability,yama', false), false);
+  assert.strictEqual(await linux(null, false), null);
+});
+
+test('chats that cannot be read are set aside, and the person hears where', async () => {
+  const dir = path.join(work, 'damaged');
+  fs.mkdirSync(dir);
+  const file = path.join(dir, 'desktop-state.json');
+  fs.writeFileSync(file, '{"chats":{"a"');
+  fs.writeFileSync(path.join(dir, 'desktop-prefs.json'), '{"theme":"dark"}');
+  // A store of its own, with a memory of its own.
+  const handlers = {};
+  const before = { getPath: electron.app.getPath, handle: electron.ipcMain.handle };
+  const names = ['store.js', 'ipc.js'].map((n) => require.resolve(`../main/${n}`));
+  const kept = names.map((n) => require.cache[n]);
+  electron.app.getPath = () => dir;
+  electron.ipcMain.handle = (channel, fn) => { handlers[channel] = fn; };
+  for (const n of names) delete require.cache[n];
+  try {
+    const ipc = require('../main/ipc.js');
+    const page = { url: require('node:url').pathToFileURL(ipc.PAGE).href };
+    const webContents = {};
+    ipc.setWindow({ isDestroyed: () => false, webContents });
+    const ask = (channel, payload) => handlers[channel]({ sender: webContents, senderFrame: page }, payload);
+    require('../main/store.js').installStore();
+    assert.deepStrictEqual(JSON.parse(await ask('store:load')), { version: 2, prefs: { theme: 'dark' } });
+    const aside = await ask('store:aside');
+    assert.match(path.basename(aside), /^desktop-state\.unreadable-\d+\.json$/);
+    assert.strictEqual(fs.readFileSync(aside, 'utf8'), '{"chats":{"a"');
+    assert.strictEqual(await ask('store:aside'), '', 'said once');
+  } finally {
+    electron.app.getPath = before.getPath;
+    electron.ipcMain.handle = before.handle;
+    names.forEach((n, i) => { require.cache[n] = kept[i]; });
+  }
+});

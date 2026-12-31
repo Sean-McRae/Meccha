@@ -73,7 +73,7 @@ export default {
         unsaved.classList.toggle('hidden', working || !view.dirty || !view.saved.configured);
         drawSummary(view.saved);
       };
-      form = createProviderForm({ saved, draft, onview });
+      form = createProviderForm({ saved, draft, onview, reveal: ctx.setting });
       draft = null;
       onview(form.view());
       clear(body).append(form.el, h('div.form-foot', test, stop, undo, unsaved));
