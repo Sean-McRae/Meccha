@@ -190,10 +190,9 @@ result content.) The full action space:
 - Raw input (trusted CDP events): mouse_move, mouse_click{x,y,button,clicks}, mouse_down, mouse_up,
   mouse_hold{x,y,index,seconds,button} — press, hold and release in one call, for controls that
   want holding (a record button, a game); mouse_drag{x1,y1,x2,y2} —
-  raw mouse events only (mousedown/mousemove/mouseup — no dragstart/dragover/drop); for a REAL
-  HTML5 drag-and-drop (draggable="true" sources, dropzone listeners), use drag_native{x1,y1,x2,y2}
-  instead — it drives Chromium's own drag machinery via CDP Input.setInterceptDrags +
-  Input.dispatchDragEvent with a synthesized DataTransfer; same target resolver (index1/index2 or
+  the mouse, and the page's own drag-and-drop where it starts one (draggable="true" sources);
+  drag_native{x1,y1,x2,y2} also sends dragenter/dragover/drop where the page starts none, with a
+  synthesized DataTransfer; same target resolver (index1/index2 or
   frame_id+selector pairs) as mouse_drag;
   mouse_wheel{x,y,dx,dy} (scroll-chains into whichever frame, incl. a cross-origin OOPIF,
   actually owns the point under x,y — same as a real mouse hovering a nested scrollable

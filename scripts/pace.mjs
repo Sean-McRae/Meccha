@@ -51,7 +51,7 @@ const withoutMarks = (value) => JSON.stringify(value, (key, v) => (key === 'cach
 /// `{ text, calls: [[name, input]], after: ms of words behind the calls, first: ms before it begins }`.
 class Model {
   constructor(script, { protocol = 'anthropic', slot = false } = {}) {
-    Object.assign(this, { script, protocol, slot, line: Promise.resolve(), known: '', spoke: [], read: [], warmed: 0, asked: [], sides: [], ended: [], callDone: [], lines: [], bytes: [], rereads: 0, before: null });
+    Object.assign(this, { script, protocol, slot, line: Promise.resolve(), known: '', spoke: [], read: [], warmed: 0, asked: [], sides: [], ended: [], callDone: [], lines: [], bytes: [], rereads: 0, changed: [], before: null });
     this.server = http.createServer((q, r) => this.answer(q, r).catch(() => r.destroy()));
     this.server.keepAliveTimeout = 60_000;
   }
@@ -70,9 +70,18 @@ class Model {
   /// Whether this request is the one before it and something new at the end.
   watchPrefix(body) {
     const parts = [withoutMarks(body.tools), withoutMarks(body.system ?? null), ...(body.messages ?? []).map(withoutMarks)];
-    const before = this.before;
+    const before = this.before ?? [];
     // The last message may have grown by what came with it.
-    if (before && !before.every((part, i) => part === parts[i] || (i === before.length - 1 && parts[i]?.startsWith(part.replace(/"?[\]}]+$/, ''))))) this.rereads += 1;
+    const at = before.findIndex((part, i) => part !== parts[i] && !(i === before.length - 1 && parts[i]?.startsWith(part.replace(/"?[\]}]+$/, ''))));
+    if (at >= 0) {
+      this.rereads += 1;
+      const [old, new_] = [before[at], parts[at] ?? ''];
+      let same = 0;
+      while (same < old.length && old[same] === new_[same]) same += 1;
+      const around = (text) => JSON.stringify(text.slice(Math.max(0, same - 80), same + 160));
+      const what = ['the tools', 'the system text'][at] ?? `message ${at - 1} of ${before.length - 2}`;
+      this.changed.push(`request ${this.asked.length}: ${what} is another from character ${same} on. It was ${around(old)} and is ${around(new_)}`);
+    }
     this.before = parts;
   }
 
@@ -99,8 +108,10 @@ class Model {
 
   async answer(q, r) {
     const at = now();
-    let text = '';
-    for await (const chunk of q) text += chunk;
+    // As a whole: a letter of several bytes may lie across two pieces.
+    const chunks = [];
+    for await (const chunk of q) chunks.push(chunk);
+    const text = Buffer.concat(chunks).toString('utf8');
     if (q.method === 'GET') {
       r.writeHead(200, { 'Content-Type': 'application/json' });
       return r.end('{"data":[{"id":"m","type":"model"}]}');
@@ -533,6 +544,7 @@ const parts = {
     // The first of a kind warms up what the others find ready.
     names.forEach((name, k) => row(`Between two answers: ${name}`, all.slice(k * each + 1, (k + 1) * each), limits[name] ?? 250));
     row('Requests that made the server read again', [model.rereads], 0, 'count, not ms');
+    notes.push(...model.changed);
   },
 
   async ahead() {
@@ -552,6 +564,7 @@ const parts = {
     const { model } = await once((step) => (step < n ? { calls: [['Read', { file_path: 'big.txt', offset: 1 + step * 300, limit: 300 }]] } : null));
     row(`Between two answers, ${Math.round(model.bytes.at(-1) / 1024)} KB of history`, gaps(model).slice(-10), 80);
     row('Requests that made the server read again, long history', [model.rereads], 0, 'count, not ms');
+    notes.push(...model.changed);
   },
 
   /// Hands on a real window (scripts/aim.py): the next target only comes after

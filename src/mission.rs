@@ -625,6 +625,9 @@ pub struct Extras {
     pub charter: Option<Charter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<LogEntry>,
+    /// Entries of the log no longer kept.
+    #[serde(default, skip_serializing_if = "is_none_dropped")]
+    pub log_dropped: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<PendingQuestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -671,6 +674,11 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
+fn is_none_dropped(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Entries kept beside those of the user.
 const MAX_LOG: usize = 300;
 
 impl Extras {
@@ -680,10 +688,20 @@ impl Extras {
 
     pub fn record(&mut self, kind: &str, by: &str, text: &str) {
         self.log.push(LogEntry { at: now_iso(), kind: kind.to_string(), by: by.to_string(), text: text.trim().to_string() });
-        if self.log.len() > MAX_LOG {
-            let skip = self.log.len() - MAX_LOG;
-            self.log.drain(..skip);
-        }
+        // What the user said holds to the end: the audit goes by it.
+        let more = self.log.iter().filter(|e| e.by != "user").count().saturating_sub(MAX_LOG);
+        let mut left = more;
+        self.log.retain(|e| {
+            let goes = left > 0 && e.by != "user";
+            left -= usize::from(goes);
+            !goes
+        });
+        self.log_dropped += more;
+    }
+
+    /// Entries the log ever had.
+    pub fn logged(&self) -> usize {
+        self.log_dropped + self.log.len()
     }
 
     pub fn pending_questions(&self) -> Vec<&PendingQuestion> {
@@ -1935,6 +1953,17 @@ pub fn report_lines(mission: &Mission) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_the_user_said_early_outlasts_a_long_log() {
+        let mut x = super::Extras::default();
+        x.record("steer", "user", "leave the billing alone");
+        for i in 0..1000 {
+            x.record("attempt", "harness", &format!("step {i}"));
+        }
+        assert_eq!((x.log[0].text.as_str(), x.log.len(), x.logged()), ("leave the billing alone", 301, 1001));
+        assert_eq!(x.log[300].text, "step 999");
+    }
+
     use super::*;
 
     fn mission() -> Mission {

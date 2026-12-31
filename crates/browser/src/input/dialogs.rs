@@ -203,7 +203,8 @@ async fn on_dialog(state: &Arc<DialogState>, inst: &Arc<BrowserInstance>, params
             d.closed_popup_messages.push(format!("[{dialog_type}] {message}"));
         }
         let waits = match d.mode.as_str() {
-            "accept" => false,
+            // What nobody was asked about is still the agent's to answer.
+            "accept" => dialog_type == "confirm" && !super::press::may_answer(inst.cdp(), &message),
             "manual" => true,
             _ => dialog_type != "alert",
         };

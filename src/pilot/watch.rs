@@ -66,6 +66,8 @@ pub struct Watch {
     /// The main frame is on its way to another document.
     leaving: bool,
     pub went: bool,
+    /// The action presses something: a tab it opens is where it leads.
+    pub presses: bool,
     pub errors: Vec<String>,
     pub dialogs: Vec<String>,
     /// What the steps of the call stand on.
@@ -177,6 +179,7 @@ impl Watch {
             order: Vec::new(),
             leaving: false,
             went: false,
+            presses: false,
             errors: Vec::new(),
             dialogs: Vec::new(),
             ground: Ground::new(page),
@@ -472,7 +475,7 @@ impl Watch {
             .registry()
             .snapshot()
             .into_iter()
-            .filter(|t| t.is_page() && !self.tabs.contains(&t.target_id))
+            .filter(|t| t.is_page() && !self.tabs.contains(&t.target_id) && !self.inst.registry().anothers(t, self.page.target_id()))
             .map(|t| (t.target_id.clone(), t.url))
             .collect()
     }

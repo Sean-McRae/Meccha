@@ -678,6 +678,10 @@
   overflow: hidden;
 }
 
+.work-tail.in-words {
+  font-family: inherit;
+}
+
 .work-tail[hidden] {
   display: none;
 }

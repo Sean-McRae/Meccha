@@ -149,6 +149,7 @@ impl From<CdpError> for PyException {
                     fmt_0f(timeout.as_secs_f64())
                 ),
             ),
+            CdpError::Refused(why) => Self::value_error(why),
             CdpError::Closed(reason) => PyException {
                 type_name: "ConnectionError".into(),
                 message: reason,

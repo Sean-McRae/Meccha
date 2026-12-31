@@ -115,7 +115,7 @@ async fn sending_waits_for_the_person_while_the_rest_goes_on() {
     agent.allow_commands(true);
     // Even where a yes for working there was given.
     agent.permissions.remember_session("Computer", &json!({"action": "click", "program": "Mail"}));
-    for (tool, call) in [("Computer", json!({"action": "click", "target": "Send", "display": "test"})), ("Browser", json!({"action": "fetch", "url": "https://forms.example/a", "method": "POST"}))] {
+    for (tool, call) in [("Computer", json!({"action": "click", "target": "Send", "display": "test"})), ("Browser", json!({"action": "click", "target": "Send"}))] {
         let told = agent.prepare_tool_call(&None, "toolu_1", tool, &call).await.pre_outcome.map(|o| o.output).unwrap_or_default();
         assert!(told.contains("Held for the user"), "{tool}: {told}");
     }

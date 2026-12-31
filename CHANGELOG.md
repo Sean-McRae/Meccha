@@ -24,9 +24,27 @@ All notable changes to Meccha, newest first.
 
 ### Browser
 - **It works behind your windows.** A visible browser opens in the background, takes neither your keyboard nor your pointer, keeps what it copies out of your clipboard, shows no notifications of sites, and runs at full speed there. It comes to the front when you ask to see it. While you are in one of its tabs, Meccha leaves that tab alone and looks at it again before it goes on there.
+- **What a page opens stays behind too**: sign-in windows, new tabs and "Copy" buttons work without coming over your windows or touching your clipboard, also in tabs with separate logins. A sign-in window that closes itself leads back to the page it came from.
+- **A click on a link to a new tab is answered several times faster**, and the work goes on in the new tab however the click was aimed.
+- **Why a form was not accepted is told.** What the browser itself has against a field ("Please fill out this field") stood only in a bubble that is no part of the page.
+- **A page that draws itself anew under the hand** no longer gets a press meant for another row: just before it presses, Meccha looks whether the element is still there, and finds the same row again if not.
+- **Typing without naming a field** goes where the keyboard is, as editors that are only drawn need it.
+- **Controls in frames of another site** are found by `find` too.
+- **Lists that load while they are scrolled** are gone through in one step: `scroll` with `until` goes on until the words are there, or says that this is the end.
+- **One way to drag.** Whether a page follows the mouse or uses the browser's own drag and drop no longer has to be known beforehand.
 - **What a page asks is no longer answered by itself.** Questions such as "Delete all?" or "Leave this page?" wait for the agent, and saying OK to one that deletes, buys or sends is asked about like pressing such a button.
+- **Every press is judged by what lies there.** A click by coordinates, a tap, a drop, Enter or Space on a focused button and a script that clicks are asked about like a click on that button by its name. Just before the press Meccha looks again: is something else there by then, nothing is pressed and the agent is told. Where a page names nothing, as in a drawing or a game, the agent says what a press does, and the question says that the name is not known.
+- **"Clicked" means that the page took it.** On a page that draws a button anew while it is pressed, a click could be lost and was still called done. Now the page is listened to, and what it did not take is told.
+- **A script that sends by itself is asked about like the button**: requests that change something, forms it sends off, and functions of the page such as `buyNow()`, by where it sends to.
 - **Several steps in one call stop at a surprise**, such as a page that went somewhere else by itself.
 - **Cookie banners are the agent's to answer.** The extension that answers cookie banners by itself is off; `"cookie_banners": true` under `browser` turns it on.
+
+### Security
+- **Rules on files hold for every name a tool takes them under**, and for a folder that is opened on the desktop. A field a tool does not know is left out of the call, and the model is told.
+
+### Long missions
+- **What you said early still counts late.** After 300 entries in a mission's log the oldest were dropped, your own directions among them, and the audit at the end no longer went by them. Yours are kept now. "What happened since" shows new entries beyond the 300th too.
+- **No attempt is forgotten.** After 40 attempts the oldest were dropped and new ones shared one name.
 
 ## v0.23.0 (2026-12-30)
 

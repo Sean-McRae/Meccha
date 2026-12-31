@@ -323,7 +323,7 @@ pub const MOUSE_UP_PARAMS: &[ParamSpec] = &[
     p("modifiers", ParamKind::List, true, Some("null")),
 ];
 
-pub const MOUSE_DRAG_DESCRIPTION: &str = "Drag between two points, each an indexed element (index1/index2), coords (x1,y1 / x2,y2), or a (frame_id1,selector1)/(frame_id2,selector2) pair for a target inside a cross-origin frame the indexed DOM cannot enumerate (e.g. a drag source/target that only has mouse handlers, not a click listener, so it is correctly absent from the click-indexed list -- same resolver mouse_click/mouse_down/mouse_up already use for this, see GET /frames for frame_id), with intermediate moves. For drag-drop AND game swipes. The drag itself travels a human-like curved path by default; straight=True keeps the old fixed-`steps` straight-line interpolation (still needed if a drop target only responds to perfectly steady dragover events). modifiers: any of alt/ctrl/meta/shift, folded with any key_down you currently have held. Raw mouse events only -- for a REAL HTML5 drag (dragstart/dragover/drop), see drag_native instead.";
+pub const MOUSE_DRAG_DESCRIPTION: &str = "Drag between two points, each an indexed element (index1/index2), coords (x1,y1 / x2,y2), or a (frame_id1,selector1)/(frame_id2,selector2) pair for a target inside a cross-origin frame the indexed DOM cannot enumerate (e.g. a drag source/target that only has mouse handlers, not a click listener, so it is correctly absent from the click-indexed list -- same resolver mouse_click/mouse_down/mouse_up already use for this, see GET /frames for frame_id), with intermediate moves. For drag-drop AND game swipes. The drag itself travels a human-like curved path by default; straight=True keeps the old fixed-`steps` straight-line interpolation (still needed if a drop target only responds to perfectly steady dragover events). modifiers: any of alt/ctrl/meta/shift, folded with any key_down you currently have held. What the page itself lets be dragged (draggable cards, links, pictures) is dragged and dropped for real, with the data the page gave it.";
 pub const MOUSE_DRAG_PARAMS: &[ParamSpec] = &[
     p("x1", ParamKind::Int, true, Some("null")),
     p("y1", ParamKind::Int, true, Some("null")),
@@ -340,7 +340,7 @@ pub const MOUSE_DRAG_PARAMS: &[ParamSpec] = &[
     p("modifiers", ParamKind::List, true, Some("null")),
 ];
 
-pub const DRAG_NATIVE_DESCRIPTION: &str = "REAL HTML5 drag-and-drop (spec #46) between two points, each an indexed element (index1/index2), coords (x1,y1/x2,y2), or a (frame_id1,selector1)/(frame_id2,selector2) pair -- same target resolver mouse_drag uses, see GET /frames. Unlike mouse_drag (which only ever dispatches raw mouse events -- no dragstart/dragover/drop at all), this drives Chromium's own HTML5 drag machinery via CDP Input.setInterceptDrags + Input.dispatchDragEvent, with a synthesized DataTransfer (one text/plain item) fed into every dragEnter/dragOver/drop -- for draggable=\"true\" sources and drop zones that only respond to the real drag event family. steps (default 10) is the number of intermediate dragOver points between the two ends. Interception is always disabled again before returning, including on failure, so it is never left armed.";
+pub const DRAG_NATIVE_DESCRIPTION: &str = "REAL HTML5 drag-and-drop (spec #46) between two points, each an indexed element (index1/index2), coords (x1,y1/x2,y2), or a (frame_id1,selector1)/(frame_id2,selector2) pair -- same target resolver mouse_drag uses, see GET /frames. mouse_drag does the same where the page starts a drag of its own; this one also sends the drag events where it starts none. It drives Chromium's own HTML5 drag machinery via CDP Input.setInterceptDrags + Input.dispatchDragEvent, with a synthesized DataTransfer (one text/plain item) fed into every dragEnter/dragOver/drop -- for draggable=\"true\" sources and drop zones that only respond to the real drag event family. steps (default 10) is the number of intermediate dragOver points between the two ends. Interception is always disabled again before returning, including on failure, so it is never left armed.";
 pub const DRAG_NATIVE_PARAMS: &[ParamSpec] = &[
     p("x1", ParamKind::Int, true, Some("null")),
     p("y1", ParamKind::Int, true, Some("null")),
@@ -612,6 +612,7 @@ const EVALUATE_CDP_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 /// character cut, the 10000 character memory rule) is browser-use's.
 pub async fn evaluate(ctx: &ActionCtx, code: &str) -> Result<ActionResult, ActionError> {
     let validated = validate_and_fix_javascript(code);
+    super::press::script(&ctx.instance, ctx.page.session_id(), &validated).await.map_err(ActionError::value)?;
     // No CDP-level deadline of its own (an awaited promise may take long):
     // the dispatcher's action timeout bounds it, as in the contract.
     let run = |code: &str| {

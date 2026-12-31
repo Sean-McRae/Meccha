@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-const MAX_ATTEMPTS: usize = 40;
+/// Attempts kept with the output of their checks. Older ones keep what was
+/// tried, how far it got and why it failed: none is forgotten, and no name is
+/// given twice.
+const WHOLE: usize = 40;
 
 /// The attempt in progress.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -233,9 +236,9 @@ fn end(mission: &mut Mission, checks: &[CheckRun], criteria: Vec<String>, claim:
     };
     let id = summary.id.clone();
     mission.autonomy.attempts.push(summary);
-    if mission.autonomy.attempts.len() > MAX_ATTEMPTS {
-        let skip = mission.autonomy.attempts.len() - MAX_ATTEMPTS;
-        mission.autonomy.attempts.drain(..skip);
+    if let Some(old) = mission.autonomy.attempts.iter_mut().rev().nth(WHOLE) {
+        old.files.clear();
+        old.checks.iter_mut().for_each(|c| c.excerpt.clear());
     }
     mission.autonomy.open_attempt = Some(AttemptStart::begin(mission, tokens_now));
     id
@@ -578,6 +581,19 @@ mod tests {
         assert!(annotate(&mut m, &input, 0).is_err());
         let prompt = retry_prompt(&m, &id, 3);
         assert!(prompt.contains("Attempt A1 ended") && prompt.contains("A1 on C1"), "{prompt}");
+    }
+
+    #[test]
+    fn an_early_attempt_is_still_known_after_many() {
+        let mut m = Mission::new("g");
+        for i in 0..60 {
+            close(&mut m, &[failing("C1", "too slow")], vec!["C1".into()], &format!("way {i}"), "check", 0).unwrap();
+        }
+        let all = &m.autonomy.attempts;
+        let ids: std::collections::BTreeSet<&str> = all.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!((all.len(), ids.len(), all[0].approach.as_str()), (60, 60, "way 0"));
+        assert!(all[0].checks[0].excerpt.is_empty() && !all[59].checks[0].excerpt.is_empty());
+        assert_eq!(m.autonomy.open_attempt.as_ref().unwrap().id, "A61");
     }
 
     #[test]
