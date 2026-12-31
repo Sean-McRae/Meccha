@@ -76,7 +76,10 @@ pub(super) fn source(live: &str) -> Source {
         return Source::Address(live.to_string());
     }
     let path = std::path::Path::new(live);
-    if super::unfolds(path) || matches!(path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("gif" | "ts" | "m2ts" | "mpg" | "mpeg" | "wmv" | "flv" | "3gp")) {
+    let ending = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    // Whatever is written like a path is one: the rules on files must see it.
+    let like_a_path = live.contains(['/', '\\']) && (1..=5).contains(&ending.len()) && ending.chars().all(char::is_alphanumeric);
+    if like_a_path || super::unfolds(path) || matches!(ending.as_str(), "gif" | "ts" | "m2ts" | "mpg" | "mpeg" | "wmv" | "flv" | "3gp") {
         return Source::File(live.to_string());
     }
     Source::Window(live.to_string())
@@ -1427,7 +1430,7 @@ pub(super) mod tests {
     fn what_is_named_is_known_before_it_is_opened() {
         for (live, is) in [
             ("camera", Source::Camera), ("My webcam", Source::Camera), ("the screen", Source::Screen(String::new())), ("screen 2", Source::Screen("2".into())),
-            ("https://example.com/live.m3u8", Source::Address("https://example.com/live.m3u8".into())), ("films/a.MP4", Source::File("films/a.MP4".into())), ("Rain - Player", Source::Window("Rain - Player".into())),
+            ("https://example.com/live.m3u8", Source::Address("https://example.com/live.m3u8".into())), ("films/a.MP4", Source::File("films/a.MP4".into())), ("private/pay.txt", Source::File("private/pay.txt".into())), ("C:\\notes\\a.txt - Notepad", Source::Window("C:\\notes\\a.txt - Notepad".into())), ("Rain - Player", Source::Window("Rain - Player".into())),
         ] {
             assert_eq!(source(live), is);
         }
