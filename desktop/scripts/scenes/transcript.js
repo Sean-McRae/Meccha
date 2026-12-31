@@ -143,6 +143,28 @@ const streaming = (name, script, run, extra = {}) => ({
   },
 });
 
+const findBar = async ({ win, type }, words) => {
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'F', modifiers: ['control'] });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'F', modifiers: ['control'] });
+  await new Promise((r) => setTimeout(r, 200));
+  if (words) await type(words);
+  await new Promise((r) => setTimeout(r, 250));
+};
+/** What the find bar says, and whether the match it is at can be seen. */
+const FOUND = `(() => {
+  const total = (document.querySelector('.find-total') || {}).textContent;
+  const more = document.querySelector('.find-more');
+  const [range] = CSS.highlights.get('find-current') || [];
+  const r = range && range.getBoundingClientRect();
+  const s = document.querySelector('.transcript-scroll').getBoundingClientRect();
+  const b = document.querySelector('.find-bar').getBoundingClientRect();
+  return { total, more: more && !more.hidden ? more.firstChild.textContent : '', text: range ? range.toString() : '', seen: !!r && r.height > 0 && r.top >= s.top && r.bottom <= s.bottom && !(r.right > b.left && r.top < b.bottom) };
+})()`;
+const expectFound = async (js, want) => {
+  const got = await js(FOUND);
+  for (const [k, v] of Object.entries(want)) if (got[k] !== v) await js(`console.error(${JSON.stringify(`find: ${k} is ${JSON.stringify(got[k])}, not ${JSON.stringify(v)}`)})`);
+};
+
 module.exports = [
   scene('prose', [user('How does the importer work?'), reply([text(prose)])], {
     async run({ js, shot, wait }) {
@@ -325,6 +347,122 @@ module.exports = [
   },
 
   // ── While it works ──
+  scene('find', fixedDates, {
+    async run(t) {
+      const { js, key, shot } = t;
+      await findBar(t, 'date');
+      await shot();
+      await key('Enter');
+      await key('Enter', ['shift']);
+      await key('Enter', ['shift']);
+      await js(FOUND);
+      await shot('previous');
+      await js(`document.querySelector('.find-bar input').select()`);
+      await t.type('nowhere to be found');
+      await t.wait(200);
+      await expectFound(js, { total: 'No results' });
+      await shot('none');
+      await key('Escape');
+      if (!(await js(`!document.querySelector('.find-bar') && document.activeElement.tagName === 'TEXTAREA' && !CSS.highlights.size`))) await js(`console.error('find: Esc did not clean up')`);
+    },
+  }),
+  scene('find-keys', fixedDates, {
+    async run(t) {
+      const { js, key, wait } = t;
+      const check = async (what, code) => (await js(code)) || js(`console.error(${JSON.stringify(`find: ${what}`)})`);
+      await js(`window.__meccha.runAction('palette.open')`);
+      await wait(200);
+      await t.type('find in this');
+      await wait(200);
+      await key('Enter');
+      await wait(300);
+      await check('the palette opens it with the keyboard in it', `document.activeElement.matches('.find-bar input')`);
+      await key('Escape');
+      await findBar(t, 'date');
+      await js(`window.__meccha.setView('terminal')`);
+      await wait(400);
+      await findBar(t);
+      await check('Ctrl+F in Terminal is the terminal\'s', `document.activeElement.matches('.term-find input')`);
+      await js(`window.__meccha.setView('chat')`);
+      await wait(200);
+      await findBar(t);
+      await check('Ctrl+F takes the keyboard back to an open bar', `document.activeElement.matches('.find-bar input') && document.activeElement.value === 'date'`);
+      await js(`window.__meccha.openChat('c2')`);
+      await wait(200);
+      await check('another chat closes it', `!document.querySelector('.find-bar') && !CSS.highlights.size && !document.querySelector('.finding')`);
+      await js(`window.__meccha.openChat('x1'); window.__meccha.runAction('shortcuts.show')`);
+      await wait(300);
+      await check('it is in the sheet', `/Find in this chat/.test(document.querySelector('.shortcuts').textContent)`);
+      await t.shot('sheet');
+    },
+  }),
+  scene('find-steps', [user('Do one of everything.'), reply([text('Working through it.'), ...kinds, text('Everything was looked at once.')]), user('And the log?'), reply([tool('Bash', { command: 'npm test' }, longLog), text('All green.')])], {
+    async run(t) {
+      const { js, key, shot, wait } = t;
+      await findBar(t, 'case-07');
+      await expectFound(js, { total: '', more: 'In 2 closed steps' });
+      await shot('closed');
+      await key('Enter');
+      await wait(200);
+      await expectFound(js, { total: '1 of 2', more: '', text: 'case-07', seen: true });
+      await shot('open');
+    },
+  }),
+  scene('find-narrow', [user('Where are bookings read?'), reply([text(prose)]), user(longPaste), reply([text('Five rows were rejected.')])], {
+    size: '720x520',
+    async run(t) {
+      const { js, key, shot, wait } = t;
+      await findBar(t, 'row=33');
+      await wait(200);
+      await expectFound(js, { total: '1 of 1', seen: true });
+      await shot('folded');
+      await js(`document.querySelector('.find-bar input').select()`);
+      await t.type('bookings');
+      await wait(100);
+      await key('Enter');
+      await wait(200);
+      await expectFound(js, { total: '1 of 1', text: 'bookings', seen: true });
+      await shot('first');
+    },
+  }),
+  {
+    name: 'tr-find-long',
+    state: base(),
+    sessions,
+    async run(t) {
+      const { js, key, shot, wait, waitFor } = t;
+      await js(`window.__meccha.restoreChat(${JSON.stringify({ ...withChat([]).chats.x1, messages: many() })}); window.__meccha.openChat('x1');`);
+      await findBar(t, 'part12 =');
+      await waitFor(`/of/.test(document.querySelector('.find-total').textContent)`);
+      await wait(300);
+      await expectFound(js, { total: '1 of 1', text: 'part12 =', seen: true });
+      await shot();
+      const took = await js(`(async () => { const f = document.querySelector('.find-bar input'); const out = {}; for (const w of ['e', 'er', 'importer', '']) { f.value = w; const t = performance.now(); f.dispatchEvent(new Event('input')); const own = performance.now() - t; await new Promise((r) => requestAnimationFrame(() => setTimeout(r))); out[w] = [Math.round(own), Math.round(performance.now() - t), document.querySelector('.find-total').textContent]; } return JSON.stringify(out); })()`);
+      console.log(`  find in 600 messages [ms, ms to the picture, total]: ${took}`);
+      await js(`document.querySelector('.find-bar input').value = 'column'; document.querySelector('.find-bar input').dispatchEvent(new Event('input')); 0`);
+      for (let i = 0; i < 6; i += 1) {
+        await key('Enter', i > 3 ? ['shift'] : []);
+        await wait(120);
+        await expectFound(js, { text: 'column', seen: true });
+      }
+    },
+  },
+  streaming('find-live', [{ text: `${prose}\n\n${codes}\n\n${prose}` }], async (t) => {
+    const { js, shot, wait, waitFor } = t;
+    await waitFor(`/One more thing/.test(document.querySelector('.reply-body')?.textContent)`);
+    await findBar(t, 'rows');
+    const place = `document.querySelector('.find-bar') && CSS.highlights.get('find-current').values().next().value?.getBoundingClientRect().top`;
+    const before = await js(place);
+    const count = await js(`document.querySelector('.find-total').textContent`);
+    await shot('1');
+    await wait(2500);
+    const after = await js(place);
+    const later = await js(`document.querySelector('.find-total').textContent`);
+    console.log(`  while it streams: ${count} at ${before}, then ${later} at ${after}`);
+    if (Math.abs(before - after) > 2) await js(`console.error('find: the match moved')`);
+    await expectFound(js, { seen: true });
+    await shot('2');
+  }, { speed: 1 }),
   streaming('live-first', [{ wait: hang }], async ({ shot, wait }) => {
     await wait(700);
     await shot();

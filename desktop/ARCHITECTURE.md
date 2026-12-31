@@ -94,7 +94,8 @@ its own with exactly these ids, which other parts call:
 | `shortcuts.show` | palette | mod+slash |
 | `composer.focus`, `composer.attach`, `composer.voice`, `mode.pick`, `model.pick` | composer | composer.voice: mod+shift+m |
 | `panel.toggle` | panel | mod+j |
-| `terminal.restart`, `terminal.find` | terminal | |
+| `chat.find` | find (js/chat/find.js) | mod+f in Chat |
+| `terminal.restart`, `terminal.find` | terminal | terminal.find: mod+f in Terminal |
 | `settings.open` (argument: page id) | settings | mod+comma |
 | `update.next`, `setup.open` | settings | |
 | `folder.trust` | transcript | |

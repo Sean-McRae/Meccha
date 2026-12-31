@@ -709,6 +709,20 @@ function startTicking() {
   }, 1000);
 }
 
+/** For find.js: the messages on the page, and staying at one of them. */
+export const page = {
+  chat: () => shown,
+  views: () => views,
+  scroller: () => scroller,
+  fill,
+  hold(on) {
+    holdUntil = on ? Infinity : 0;
+    if (on) following = false;
+    else following = following || distance() <= 4;
+    drawJump();
+  },
+};
+
 export function installTranscript() {
   trustBar = h('div.trust-bar', { hidden: true });
   column = h('div.transcript-column');

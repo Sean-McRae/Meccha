@@ -472,3 +472,76 @@
   transform: translate(-50%, 0);
   pointer-events: auto;
 }
+
+/* ── Find ─────────────────────────────────────────────────────────────── */
+
+#transcript {
+  --found: #f6e3b4;
+  --found-current: #efc258;
+}
+
+:root[data-theme='dark'] #transcript {
+  --found: #4a4327;
+  --found-current: #7d6420;
+}
+
+::highlight(find) {
+  background-color: var(--found);
+  color: var(--text);
+}
+
+::highlight(find-current) {
+  background-color: var(--found-current);
+  color: var(--text);
+}
+
+.find-bar {
+  position: absolute;
+  z-index: 1;
+  top: var(--s1);
+  right: 18px;
+  width: min(330px, calc(100% - 36px));
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--overlay);
+  box-shadow: var(--shadow-3);
+  animation: pop-in var(--t-base) var(--ease-out);
+}
+
+.find-row,
+.find-more {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.find-row > .field {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+}
+
+.find-total {
+  flex: none;
+  padding: 0 6px 0 8px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+}
+
+.find-total:empty {
+  display: none;
+}
+
+.find-more {
+  justify-content: space-between;
+  margin-top: 4px;
+  padding-left: 10px;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.transcript-scroll.finding > .transcript-column {
+  padding-top: 64px;
+}

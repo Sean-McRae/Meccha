@@ -8,6 +8,7 @@ import { installClipboardShortcuts } from './clipboard.js';
 import { installTheme } from './theme.js';
 import { installEngine, stop, isRunning, runningChats } from './chat/engine.js';
 import { installTranscript } from './chat/transcript.js';
+import { installFind } from './chat/find.js';
 import { installSidebar } from './sidebar.js';
 import { installTopbar } from './topbar.js';
 import { installPalette } from './palette.js';
@@ -63,6 +64,7 @@ async function init() {
   installSidebar();
   installHome();
   installTranscript();
+  installFind();
   installComposer();
   installPanel();
   installTerminal();
