@@ -16,7 +16,8 @@ struct Item {
     at: u64,
     id: Option<String>,
     text: String,
-    /// Nothing ran as it came: it is worded as a prompt, not as a remark.
+    /// Nothing ran as it came, or the turn had said its `result`: it is
+    /// worded as a prompt, not as a remark.
     fresh: bool,
 }
 
@@ -57,7 +58,7 @@ pub(crate) enum Next {
 impl Waiting {
     fn item(&mut self, id: Option<String>, text: &str) -> Item {
         self.count += 1;
-        Item { at: self.count, id, text: text.to_string(), fresh: self.busy.is_none() }
+        Item { at: self.count, id, text: text.to_string(), fresh: self.busy.is_none() || (self.busy == Some(Busy::Message) && !super::turn_open()) }
     }
 
     /// Say what waits, when that changed.

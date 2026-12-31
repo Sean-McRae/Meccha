@@ -965,8 +965,10 @@ impl Repl {
         // Translate it into a clear prompt (`crate::polish`). What was typed
         // while Meccha worked goes out as typed.
         settle(&mut self.agent).await;
+        // However this one goes out, the next is not the edited one.
+        let edited = self.polish_edit.take().is_some();
         let decision = if typed {
-            polish_prompt(&self.agent, line, self.polish_edit.take().is_some(), color).await
+            polish_prompt(&self.agent, line, edited, color).await
         } else {
             self.agent.state.review.pause().await;
             PolishDecision::Send { prompt: expanded.clone(), original: None }
