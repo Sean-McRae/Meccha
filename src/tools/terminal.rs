@@ -12,6 +12,7 @@ use super::registry::Access;
 use super::{ToolContext, ToolOutcome};
 use crate::provider::ToolDef;
 use futures_util::future::BoxFuture;
+use meccha_sys::keyboard::Echo;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -770,14 +771,34 @@ fn asked_in(session: &Session) -> String {
     screen_rows(session).get(row).map(|r| r.trim().to_string()).unwrap_or_default()
 }
 
-/// What it reads is not to be seen: it does not show what is typed, or says
-/// that it wants a password.
-fn wants_secret(session: &Session, prompt: &str) -> bool {
+/// Whether the session's program shows what is typed.
+fn echo(session: &Session) -> Echo {
     #[cfg(unix)]
-    if session.master.lock().unwrap().as_raw_fd().is_some_and(meccha_sys::term::reads_unseen) {
-        return true;
+    let echo = session.master.lock().unwrap().as_raw_fd().map(meccha_sys::keyboard::echo);
+    #[cfg(windows)]
+    let echo = session.pid.map(|pid| meccha_sys::keyboard::look(pid).echo);
+    echo.unwrap_or(Echo::Unsure)
+}
+
+/// Whether a line typed for a program is to be hidden while it is typed: also
+/// when nobody can tell.
+pub(crate) fn hidden(echo: Echo, prompt: &str) -> bool {
+    echo != Echo::On || names_secret(prompt)
+}
+
+/// `text`, typed where it was hidden, stays between the person and the
+/// program. True when it is a secret for sure, so that it is struck out
+/// wherever the program shows it.
+pub(crate) fn keep_secret(text: &str, echo: Echo, prompt: &str) -> bool {
+    if text.is_empty() {
+        return false;
     }
-    let _ = session;
+    crate::security::secrets::register("TYPED_SECRET", text, "typed for a program");
+    echo == Echo::Off || names_secret(prompt)
+}
+
+/// It says that it wants a password.
+fn names_secret(prompt: &str) -> bool {
     let prompt = prompt.to_lowercase();
     let word = |w: &str| ["pin", "otp", "cvv"].contains(&w);
     ["passw", "passphrase", "passcode", "secret", "token", "credential", "verification code", "security code", "one-time", "2fa", "api key", "private key"].iter().any(|w| prompt.contains(w))
@@ -797,7 +818,9 @@ async fn type_for_them(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome 
         let line = asked_in(&session);
         let rows = screen_rows(&session);
         let prompt = if line.is_empty() { rows.iter().rev().find(|r| !r.trim().is_empty()).map(|r| r.trim().to_string()).unwrap_or_else(|| session.command.clone()) } else { line.clone() };
-        let secret = wants_secret(&session, &prompt);
+        let of = session.clone();
+        let echo = tokio::task::spawn_blocking(move || echo(&of)).await.unwrap_or(Echo::Unsure);
+        let secret = hidden(echo, &prompt);
         let screen = rows.join("\n");
         let bytes: Vec<u8> = match type_in(ctx, &session.program, &prompt, screen.trim_matches('\n'), secret).await {
             Typed::Stopped => return ToolOutcome::err("The handover was stopped. Nothing more was typed."),
@@ -808,8 +831,7 @@ async fn type_for_them(ctx: &ToolContext, session: Arc<Session>) -> ToolOutcome 
             }
             Typed::Text(text) => {
                 let text = text.trim_end_matches(['\r', '\n']);
-                if secret && !text.is_empty() {
-                    crate::security::secrets::register("TYPED_SECRET", text, "typed for a program");
+                if secret && keep_secret(text, echo, &prompt) {
                     let mut unseen = session.unseen.lock().unwrap();
                     if !unseen.iter().any(|t| t == text) {
                         unseen.push(text.to_string());

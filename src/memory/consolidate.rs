@@ -1,12 +1,13 @@
-//! Consolidation: merge the inbox, then turn verified outcomes into at
-//! most three durable learnings. Runs at compaction (root agent only) and
+//! Consolidation: turn verified outcomes into at most three durable
+//! learnings. What helpers proposed is not touched: the agent or the person
+//! decides about that. Runs at compaction (root agent only) and
 //! on demand (`/memory consolidate`). It learns only from a user follow-up
 //! or steer (a correction or redirection of the agent's work) or a command
 //! that went from failing to passing, every learning must cite one of
 //! those events, and when nothing new happened it makes no model call.
 
 use super::episodes::{self, Event};
-use super::{project_root, registers, Trust};
+use super::{project_root, Trust};
 use crate::tools::ToolContext;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -33,25 +34,14 @@ pub struct Report {
     /// Why nothing was asked of the model, when nothing was.
     pub skipped: Option<String>,
     pub learnings: Vec<String>,
-    pub merged: registers::MergeReport,
 }
 
 impl Report {
     pub fn summary(&self) -> String {
-        let mut parts = Vec::new();
-        if self.merged.merged > 0 {
-            parts.push(format!("merged {} inbox proposals", self.merged.merged));
-        }
-        if !self.merged.conflicts.is_empty() {
-            parts.push(format!("{} conflicts kept open", self.merged.conflicts.len()));
-        }
-        if !self.learnings.is_empty() {
-            parts.push(format!("{} learnings saved to {LEARNINGS}", self.learnings.len()));
-        }
-        match (&self.skipped, parts.is_empty()) {
-            (Some(reason), true) => reason.clone(),
-            (_, true) => "no new durable learnings".to_string(),
-            _ => parts.join(" · "),
+        match &self.skipped {
+            Some(reason) => reason.clone(),
+            None if self.learnings.is_empty() => "no new durable learnings".to_string(),
+            None => format!("{} learnings saved to {LEARNINGS}", self.learnings.len()),
         }
     }
 }
@@ -131,15 +121,6 @@ where
 {
     let root = project_root(&ctx.cwd);
     let mut report = Report::default();
-    if !registers::pending(&root).is_empty() {
-        report.merged = registers::merge_inbox(&root);
-        for line in &report.merged.conflicts {
-            let mut event = Event::new("conflict", line.clone());
-            event.trust = Trust::Trusted;
-            episodes::append(ctx, event);
-        }
-        super::tool::log_merge(ctx, &report.merged, registers::MERGE_RULE);
-    }
     let found = candidates(&root);
     if found.is_empty() {
         report.skipped = Some("nothing new to consolidate".to_string());
@@ -284,7 +265,7 @@ pub async fn at_compaction(ctx: &ToolContext, model: &str) -> Option<String> {
         return None;
     }
     match run(ctx, model).await {
-        Ok(report) if report.skipped.is_none() || report.merged.merged > 0 => Some(format!("Memory consolidated · {}", report.summary())),
+        Ok(report) if report.skipped.is_none() => Some(format!("Memory consolidated · {}", report.summary())),
         Ok(_) => None,
         Err(err) => Some(format!("Memory consolidation skipped: {}", crate::tools::truncate_text(&format!("{err:#}"), 200))),
     }

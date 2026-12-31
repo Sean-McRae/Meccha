@@ -4,6 +4,11 @@ All notable changes to Meccha, newest first.
 
 ## Unreleased
 
+### Agent
+- **Nothing is decided by itself any more.** A mission's question nobody answered in time is decided by the agent, which hears its advisers, says what it chose and how to undo it. What only you may decide keeps waiting while the rest goes on.
+- **What helpers propose to remember is no longer merged into project memory by itself.** The agent sees each proposal with its evidence and keeps the ones it names, or you do with `/memory accept`. The others wait.
+- **A command after `!` can ask you in the app** for a line or a password, and shows what it prints while it runs. A password stays between you and the program.
+
 ### Browser
 - **It works behind your windows.** A visible browser opens in the background, takes neither your keyboard nor your pointer, keeps what it copies out of your clipboard, shows no notifications of sites, and runs at full speed there. It comes to the front when you ask to see it. While you are in one of its tabs, Meccha leaves that tab alone and looks at it again before it goes on there.
 - **What a page opens stays behind too**: sign-in windows, new tabs and "Copy" buttons work without coming over your windows or touching your clipboard, also in tabs with separate logins. A sign-in window that closes itself leads back to the page it came from.

@@ -460,11 +460,40 @@ pub fn context_from(cwd: &Path, messages: &[Message]) -> String {
     out
 }
 
+/// What [`file_kinds`] knows, folder by folder.
+static KINDS: Mutex<std::collections::BTreeMap<std::path::PathBuf, Vec<String>>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// See beside the work what kinds of files are there, for the next message:
+/// at the start and after each turn. A walk through a project takes longer
+/// than all else that stands before a request.
+pub fn look_around(cwd: &Path) {
+    if cfg!(test) {
+        return;
+    }
+    let cwd = cwd.to_path_buf();
+    std::thread::spawn(move || {
+        let kinds = count_kinds(&cwd);
+        KINDS.lock().unwrap_or_else(|p| p.into_inner()).insert(cwd, kinds);
+    });
+}
+
 /// What kinds of files the project holds, most common first (`14 py, 3 md`;
 /// ignore rules honored): enough to tell the field. Names are left out on
 /// purpose: a translator that sees them points the agent at the one that
-/// sounds right, without having read it.
+/// sounds right, without having read it. As of the last turn.
 fn file_kinds(cwd: &Path) -> Vec<String> {
+    if cfg!(test) {
+        return count_kinds(cwd);
+    }
+    let known = KINDS.lock().unwrap_or_else(|p| p.into_inner()).get(cwd).cloned();
+    known.unwrap_or_else(|| {
+        let kinds = count_kinds(cwd);
+        KINDS.lock().unwrap_or_else(|p| p.into_inner()).insert(cwd.to_path_buf(), kinds.clone());
+        kinds
+    })
+}
+
+fn count_kinds(cwd: &Path) -> Vec<String> {
     if cwd.parent().is_none() || cwd == crate::config::home_dir() {
         return Vec::new();
     }

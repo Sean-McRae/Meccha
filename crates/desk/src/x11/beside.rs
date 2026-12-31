@@ -14,6 +14,8 @@ const NAME: &str = "Meccha";
 pub(super) struct Heard {
     base: Instant,
     last: Arc<AtomicU64>,
+    /// The same for a mouse button.
+    pressed: Arc<AtomicU64>,
     /// The two devices of Meccha's own, which do not count.
     ours: Arc<AtomicU32>,
     works: Arc<AtomicBool>,
@@ -32,18 +34,29 @@ pub(super) struct Second {
     at: (i32, i32),
     /// The window its keyboard goes to.
     focus: u32,
-    /// Its picture and an empty one, and the windows that were told.
-    looks: Option<(u32, u32)>,
+    /// Its picture, that twice, and an empty one, and the windows that were
+    /// told. The X server lets the fox go by itself; the other of the two
+    /// begins anew.
+    looks: Option<([u32; 2], u32)>,
     told: Vec<u32>,
+    /// Where it was shown last.
+    shown: Option<(i32, i32)>,
     /// Where it last clicked, and in which window.
-    clicked: Option<(u32, i32, i32)>,
-    /// The window manager while it takes this pointer for the person's, with
-    /// theirs, and since when.
-    manager: Option<(u32, u16, Instant)>,
+    pub(super) clicked: Option<(u32, i32, i32)>,
+    /// Who takes this pointer for the person's now, by a window of theirs and
+    /// with what they had before, and since when.
+    guests: Vec<(u32, u16)>,
+    since: Instant,
+    /// What lets its clicks through while a button is down, with the shape it
+    /// had: a button that sees the pointer leave is not pressed.
+    holes: Vec<Hole>,
 }
 
-/// How long the window manager's doings are kept from the person's keyboard:
-/// a dialog that an act brings up would take it.
+/// A window and what of it took the mouse before; none: all of it.
+type Hole = (u32, Option<Vec<u32>>);
+
+/// How long the doings of the window manager and of the program are kept from
+/// the person's keyboard: a click or a dialog that comes up would take it.
 const LENT: Duration = Duration::from_millis(300);
 
 /// Every master pointer and keyboard, with its name.
@@ -91,13 +104,35 @@ fn picture(c: &mut Conn, render: u8, format: u32, first: u32, size: usize, bits:
     Ok(cursor)
 }
 
-fn looks(c: &mut Conn) -> Result<(u32, u32)> {
+fn looks(c: &mut Conn) -> Result<([u32; 2], u32)> {
     let render = c.extension("RENDER")?.ok_or("no RENDER")?;
     c.ask(render, 0, &[0, 11])?;
     let r = c.ask(render, 1, &[])?;
     let format = (0..le32(&r, 8) as usize).map(|i| 32 + i * 28).find(|at| r.len() >= at + 28 && r[at + 4] == 1 && r[at + 5] == 32 && le16(&r, at + 8) == 16 && le16(&r, at + 20) == 24 && le16(&r, at + 22) == 255).map(|at| le32(&r, at)).ok_or("no colors with cover")?;
-    let (size, bits) = sprite::draw(1.0);
-    Ok((picture(c, render, format, 8, size, &bits, sprite::TIP as u32)?, picture(c, render, format, 16, 1, &[0; 4], 0)?))
+    // The desktop's own word for how fine the screen is.
+    let root = c.root;
+    let dots = c.text(root, "RESOURCE_MANAGER").lines().find_map(|l| l.strip_prefix("Xft.dpi:")?.trim().parse::<f64>().ok()).unwrap_or(96.0);
+    let scale = (dots / 96.0).clamp(1.0, 4.0) * sprite::larger();
+    let sprite = sprite::Sprite::new(scale);
+    let none = picture(c, render, format, 8, 1, &[0; 4], 0)?;
+    let mut frames = Vec::new();
+    for left in (0..=sprite::STEPS).rev() {
+        let bits = sprite.with(left as f64 / sprite::STEPS as f64);
+        let one = picture(c, render, format, 32 + left * 4, sprite.size, &bits, (sprite::TIP * scale) as u32)?;
+        frames.extend([one, match left {
+            0 => 7 * 24 * 3_600_000,
+            sprite::STEPS => sprite::LINGER,
+            _ => sprite::STEP,
+        }]);
+    }
+    let both = [c.ids | 12, c.ids | 13];
+    let mut goes = true;
+    for id in both {
+        c.words(render, 31, &[&[id][..], &frames].concat())?;
+        goes &= c.sync().is_ok();
+    }
+    // A server that knows no pointers of several pictures shows it as it is.
+    Ok((if goes { both } else { [frames[0]; 2] }, none))
 }
 
 impl Second {
@@ -129,12 +164,17 @@ impl Second {
         c.sync()?;
         c.events.clear();
         let looks = looks(&mut c).ok();
-        Ok(Second { c, xinput, pointer, keyboard, held: Vec::new(), down: Vec::new(), lent: Vec::new(), at: (0, 0), focus: 0, looks, told: Vec::new(), clicked: None, manager: None })
+        Ok(Second { c, xinput, pointer, keyboard, held: Vec::new(), down: Vec::new(), lent: Vec::new(), at: (0, 0), focus: 0, looks, told: Vec::new(), shown: None, clicked: None, guests: Vec::new(), since: Instant::now(), holes: Vec::new() })
     }
 
     /// Show it, or not, wherever it has been and over this window.
     fn show(&mut self, over: Option<u32>) {
-        let Some((seen, none)) = self.looks else { return };
+        let Some((seen, none)) = &mut self.looks else { return };
+        if over.is_some() && self.shown != Some(self.at) {
+            seen.swap(0, 1);
+        }
+        self.shown = over.map(|_| self.at);
+        let (seen, none) = (seen[0], *none);
         let root = self.c.root;
         for w in [Some(root), over].into_iter().flatten() {
             if !self.told.contains(&w) {
@@ -164,9 +204,11 @@ impl Second {
 }
 
 impl Heard {
-    pub(super) fn listen(display: &str) -> Heard {
-        let h = Heard { base: Instant::now(), last: Arc::default(), ours: Arc::default(), works: Arc::default() };
-        let (base, last, ours, works, display) = (h.base, h.last.clone(), h.ours.clone(), h.works.clone(), display.to_string());
+    /// `idle`: for how many milliseconds nobody had touched them before.
+    pub(super) fn listen(display: &str, idle: u64) -> Heard {
+        let now = Instant::now();
+        let h = Heard { base: now.checked_sub(Duration::from_millis(idle)).unwrap_or(now), last: Arc::default(), pressed: Arc::default(), ours: Arc::default(), works: Arc::default() };
+        let (base, last, pressed, ours, works, display) = (h.base, h.last.clone(), h.pressed.clone(), h.ours.clone(), h.works.clone(), display.to_string());
         let _ = std::thread::Builder::new().name("desk-person".into()).spawn(move || {
             let begin = || -> Result<Conn> {
                 let mut c = Conn::open(&display)?;
@@ -192,7 +234,12 @@ impl Heard {
                     }
                     let (who, ours) = (le16(&e, 10) as u32, ours.load(Ordering::Relaxed));
                     if who != ours & 0xffff && who != ours >> 16 {
-                        last.store(base.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        let now = base.elapsed().as_millis() as u64;
+                        last.store(now, Ordering::Relaxed);
+                        // Not the wheel, whose notches are buttons too.
+                        if le16(&e, 8) == 15 && le32(&e, 16) <= 3 {
+                            pressed.store(now, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -200,24 +247,31 @@ impl Heard {
         h
     }
 
-    fn idle(&self) -> Option<u64> {
-        self.works.load(Ordering::Relaxed).then(|| (self.base.elapsed().as_millis() as u64).saturating_sub(self.last.load(Ordering::Relaxed)))
+    /// For how long nothing was touched, and no button was pressed.
+    fn idle(&self) -> Option<(u64, u64)> {
+        let since = |t: &AtomicU64| (self.base.elapsed().as_millis() as u64).saturating_sub(t.load(Ordering::Relaxed));
+        self.works.load(Ordering::Relaxed).then(|| (since(&self.last), since(&self.pressed)))
     }
 }
 
 impl X11 {
     pub(super) fn now(&mut self) -> Result<Person> {
         if self.heard.is_none() {
-            self.heard = Some(Heard::listen(&self.display));
+            // The server knows since when nobody was at work (XScreenSaver).
+            let saver = self.c.extension("MIT-SCREEN-SAVER")?;
+            let root = self.c.root;
+            let idle = saver.and_then(|op| self.c.ask(op, 1, &[root]).ok()).filter(|r| r.len() >= 16).map_or(0, |r| le32(&r, 12));
+            self.heard = Some(Heard::listen(&self.display, idle as u64));
         }
-        if self.second.as_ref().and_then(|s| s.manager).is_some_and(|m| m.2.elapsed() > LENT) {
-            self.return_manager()?;
+        if self.second.as_ref().is_some_and(|s| !s.guests.is_empty() && s.since.elapsed() > LENT) {
+            self.take_back()?;
         }
         let window = self.active() as u64;
         let keys = self.c.ask(44, 0, &[])?;
         let down = |sym: u32| self.map.iter().any(|(c, s)| s.first() == Some(&sym) && keys[8 + *c as usize / 8] >> (c % 8) & 1 == 1);
         let either = |a: u32| down(a) || down(a + 1);
-        Ok(Person { window, idle: self.heard.as_ref().and_then(Heard::idle), stop: down(0xff1b) && either(0xffe3) && (either(0xffe9) || either(0xffe7)) && either(0xffe1) })
+        let still = self.heard.as_ref().and_then(Heard::idle);
+        Ok(Person { window, idle: still.map(|s| s.0), pressed: still.map(|s| s.1), stop: down(0xff1b) && either(0xffe3) && (either(0xffe9) || either(0xffe7)) && either(0xffe1) })
     }
 
     fn second(&mut self) -> Result<&mut Second> {
@@ -312,7 +366,9 @@ impl X11 {
                     let ((x, y), free) = (s.at, s.down.is_empty());
                     // A button that is down holds the window until it is let go.
                     if !free || !self.covered(window, x, y) {
-                        self.with_own(w, step)?;
+                        let done = self.with_own(w, step);
+                        self.mend_all();
+                        done?;
                         continue;
                     }
                     if let Step::Move { .. } = step {
@@ -320,13 +376,15 @@ impl X11 {
                     }
                     let mut holes = Vec::new();
                     let done = self.pierce(window, x, y, &mut holes).and_then(|()| self.as_second(&Step::Move { x, y })).and_then(|()| self.with_own(w, step));
-                    for h in holes {
-                        self.mend(h)?;
+                    if let Some(s) = &mut self.second {
+                        s.holes.extend(holes);
                     }
+                    self.mend_all();
                     done?;
                 }
                 Step::MoveBy { .. } => return Err("a turn of the view needs the real mouse".into()),
                 _ => {
+                    self.lend_own(w, false)?;
                     if let Some(s) = self.second.as_mut().filter(|s| s.held.is_empty()) {
                         // Its keyboard goes there; the person's stays.
                         s.c.words(s.xinput, 49, &[w, 0, s.keyboard as u32])?;
@@ -336,7 +394,13 @@ impl X11 {
                             std::thread::sleep(Duration::from_millis(15));
                         }
                     }
-                    self.as_second(step)?;
+                    // Qt goes by the person's Shift, whichever keyboard writes.
+                    if let (Step::Text { .. }, Some(bus)) = (step, self.frames.get(&window).map(|f| f.0.clone())) {
+                        self.flat = self.at.as_mut().is_some_and(|a| a.kit(&bus) == "Qt");
+                    }
+                    let done = self.as_second(step);
+                    self.flat = false;
+                    done?;
                 }
             }
         }
@@ -345,7 +409,7 @@ impl X11 {
 
     /// Let clicks through whatever lies over a place of a window: a hole of
     /// three pixels in what takes the mouse there, which nobody sees.
-    fn pierce(&mut self, window: u64, x: i32, y: i32, holes: &mut Vec<(u32, Option<Vec<u32>>)>) -> Result<()> {
+    fn pierce(&mut self, window: u64, x: i32, y: i32, holes: &mut Vec<Hole>) -> Result<()> {
         let shape = self.shape.ok_or("the X server has no SHAPE extension")?;
         for _ in 0..40 {
             if !self.covered(window, x, y) {
@@ -366,7 +430,16 @@ impl X11 {
         Err("something lies over this place that lets nothing through".into())
     }
 
-    fn mend(&mut self, (window, was): (u32, Option<Vec<u32>>)) -> Result<()> {
+    /// Close them all, unless a button is still down.
+    pub(super) fn mend_all(&mut self) {
+        let holes = self.second.as_mut().filter(|s| s.down.is_empty()).map(|s| std::mem::take(&mut s.holes)).unwrap_or_default();
+        // The latest first: one window may have been opened twice.
+        for h in holes.into_iter().rev() {
+            let _ = self.mend(h);
+        }
+    }
+
+    fn mend(&mut self, (window, was): Hole) -> Result<()> {
         let Some(shape) = self.shape else { return Ok(()) };
         match was {
             None => {
@@ -379,31 +452,39 @@ impl X11 {
         self.c.sync()
     }
 
-    /// From now on, and for a moment, the window manager takes the second
-    /// pointer for the person's: whatever it gives the keyboard to does not
-    /// get theirs.
-    pub(super) fn lend_manager(&mut self) -> Result<()> {
+    /// From now on, and for a moment, the program of this window, and the
+    /// window manager when something is clicked, take the second pointer and
+    /// keyboard for the person's: whatever they give the keyboard to does not
+    /// get theirs, and Shift is the second one's.
+    pub(super) fn lend_own(&mut self, window: u32, clicked: bool) -> Result<()> {
         self.second()?;
         let root = self.c.root;
         let manager = self.c.numbers(root, "_NET_SUPPORTING_WM_CHECK").first().copied();
-        let (Some(m), Some(s)) = (manager, &mut self.second) else { return Ok(()) };
-        let theirs = match s.manager {
-            Some((had, theirs, _)) if had == m => theirs,
-            _ => le16(&s.c.ask(s.xinput, 45, &[m])?, 10),
-        };
-        s.c.words(s.xinput, 44, &[m, s.pointer as u32])?;
-        s.c.sync()?;
-        s.manager = Some((m, theirs, Instant::now()));
+        let Some(s) = &mut self.second else { return Ok(()) };
+        for w in [manager.filter(|_| clicked), Some(window)].into_iter().flatten().filter(|w| *w != 0) {
+            if s.guests.iter().any(|g| g.0 == w) {
+                continue;
+            }
+            // A window that has closed meanwhile has nobody to tell.
+            let Ok(theirs) = s.c.ask(s.xinput, 45, &[w]).map(|r| le16(&r, 10)) else { continue };
+            s.c.words(s.xinput, 44, &[w, s.pointer as u32])?;
+            s.guests.push((w, theirs));
+        }
+        let _ = s.c.sync();
+        s.since = Instant::now();
         Ok(())
     }
 
-    /// The window manager serves the person again, and shows their window as
-    /// the one in use.
-    fn return_manager(&mut self) -> Result<()> {
+    /// They serve the person again, whose window is shown as the one in use.
+    fn take_back(&mut self) -> Result<()> {
         let Some(s) = &mut self.second else { return Ok(()) };
-        let Some((m, theirs, _)) = s.manager.take() else { return Ok(()) };
-        s.c.words(s.xinput, 44, &[m, theirs as u32])?;
-        s.c.sync()?;
+        for (w, theirs) in std::mem::take(&mut s.guests) {
+            // None was chosen, or two windows are of one program: the server's
+            // first pointer is always 2.
+            let theirs = if theirs == 0 || theirs == s.pointer { 2 } else { theirs };
+            s.c.words(s.xinput, 44, &[w, theirs as u32])?;
+            let _ = s.c.sync();
+        }
         let (root, theirs) = (self.c.root, self.active());
         if theirs != 0 && self.c.numbers(root, "_NET_ACTIVE_WINDOW").first().is_some_and(|w| *w != theirs) {
             self.c.message(theirs, "_NET_ACTIVE_WINDOW", [2, 0, theirs, 0, 0])?;
@@ -427,7 +508,7 @@ impl X11 {
         }
         let root = self.c.root;
         let before = self.c.numbers(root, "_NET_CLIENT_LIST_STACKING");
-        self.lend_manager()?;
+        self.lend_own(w, true)?;
         self.as_second(step)?;
         // It hears of the click before the window does.
         std::thread::sleep(Duration::from_millis(12));

@@ -58,7 +58,7 @@ pub(crate) async fn polish_prompt(
         }
         let choices = vec![
             ("Send polished".to_string(), String::new()),
-            ("Edit polished".to_string(), "open it in the composer".to_string()),
+            ("Edit polished".to_string(), "change it before it is sent".to_string()),
             ("Send as typed".to_string(), String::new()),
         ];
         const TITLE: (&str, &str) = ("Polished prompt", "Send the polished prompt?");
@@ -69,7 +69,7 @@ pub(crate) async fn polish_prompt(
         let decision = match picked {
             Picked::Chosen(0) | Picked::Unavailable => Some(true),
             Picked::Chosen(1) => {
-                out_note("Edit the polished prompt, then press enter to send it", color);
+                out_note("Edit the polished prompt, then send it", color);
                 return PolishDecision::Edit { text: polished, original: expanded };
             }
             Picked::Chosen(_) => Some(false),
@@ -85,7 +85,7 @@ pub(crate) async fn polish_prompt(
                 PolishDecision::Send { prompt: expanded, original: None }
             }
             None => {
-                out_note("Not sent · the prompt is back in the composer", color);
+                out_note("Not sent · your prompt is back to edit", color);
                 PolishDecision::Restore(shown.to_string())
             }
         };

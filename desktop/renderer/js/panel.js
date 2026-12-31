@@ -17,7 +17,7 @@ import { renderMarkdown } from './chat/markdown.js';
 import { drawMessages } from './chat/transcript.js';
 import { viewEl, viewWords, followView, showWindowButton } from './chat/view.js';
 import { messagesFromCli } from './sessions.js';
-import { activityOf, activitySignature, summaryOf, pathInfo, duration, count, contextOf, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
+import { activityOf, activitySignature, pathInfo, duration, count, contextOf, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
 import { diffView } from './chat/diff.js';
 import { runQuietly } from './forms/run.js';
 
@@ -491,15 +491,14 @@ export function helperRows(helpers) {
 function drawContext(context) {
   // Under half there is nothing to think about.
   ui.context.el.classList.toggle('hidden', !context || context.share < 0.5);
-  ui.summary.classList.toggle('hidden', !ui.context.el.classList.contains('hidden')); // one of the two has room
   if (!context) return;
   const percent = Math.round(context.share * 100);
-  const text = `Memory ${percent}% full`;
+  const text = `Chat ${percent}% full`;
   if (ui.context.text.textContent === text) return;
   ui.context.text.textContent = text;
   ui.context.bar.style.transform = `scaleX(${context.share})`;
-  ui.context.el.dataset.tip = `How much of this conversation the model still has in view: ${tokens(context.used)} of ${tokens(context.window)} tokens. Before it is full, Meccha sums up the older part by itself and goes on.`;
-  ui.context.el.setAttribute('aria-label', `The model’s memory of this conversation is ${percent} percent full. Before it is full, Meccha sums up the older part by itself.`);
+  ui.context.el.dataset.tip = `How much of this chat the model still has in view: ${tokens(context.used)} of ${tokens(context.window)} tokens. Before it is full, Meccha sums up the older part by itself and goes on.`;
+  ui.context.el.setAttribute('aria-label', `This chat fills ${percent} percent of what the model can keep in view. Before it is full, Meccha sums up the older part by itself.`);
 }
 
 function drawScreen(screen, control) {
@@ -577,7 +576,6 @@ function draw(force = false) {
   const screen = screenOf(chat);
   const plan = livePlan(live) || a.plan;
   ui.empty.classList.toggle('hidden', !a.empty || !!(tasks.length || helpers.length || mission || screen || plan));
-  ui.summary.textContent = summaryOf(a);
   const { files, commands, agents, sources, background } = ui.sections;
   ranked = !!(mission || plan) && [tasks, a.files, a.commands, helpers, a.sources].filter((l) => l.length).length > 1;
   background.failing = tasks.some((t) => t.status === 'error');
@@ -819,14 +817,13 @@ export function installPanel() {
   ui = {
     sections,
     context,
-    summary: h('span.panel-summary.truncate'),
     gap: h('span.act-gap'),
     close: h('button.icon-btn.sm', { type: 'button', 'data-tip': 'Close', 'data-keys': 'mod+j', onclick: close }, icon('x')),
     handle: h('div.panel-handle', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical', 'aria-label': 'Width of the activity panel', 'aria-valuemin': MIN, 'aria-valuemax': MAX }),
     empty: h('div.panel-empty.hidden', icon('activity', 20), h('h3', 'Nothing here yet'), h('p', 'When Meccha works in this chat, you can follow its plan, the files it changes, the commands it runs and the pages it reads here.')),
   };
   ui.scroll = h('div.panel-scroll', ui.empty, Object.values(sections).map((s) => s.el));
-  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('h2', 'Activity'), ui.summary, ui.gap, context.el, ui.close), ui.scroll));
+  $('panel').append(h('div.panel-inner', ui.handle, h('header.panel-head', h('h2', 'Activity'), ui.gap, context.el, ui.close), ui.scroll));
   setWidth(clampWidth(prefs().panelWidth));
   installHandle();
 

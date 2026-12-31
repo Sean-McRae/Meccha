@@ -73,12 +73,6 @@
   font-weight: 600;
 }
 
-.panel-summary {
-  flex: 1;
-  color: var(--text-3);
-  font-size: var(--fs-small);
-}
-
 .panel-scroll {
   flex: 1;
   min-height: 0;

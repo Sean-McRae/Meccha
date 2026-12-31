@@ -236,6 +236,10 @@ pub struct Person {
     /// Milliseconds since the mouse and keyboard they use were last used, by
     /// them or by [`Desk::input`]; none where the system does not tell.
     pub idle: Option<u64>,
+    /// Milliseconds since they last pressed a mouse button; none where the
+    /// system does not tell.
+    #[serde(default)]
+    pub pressed: Option<u64>,
     /// [`STOP`] is held down.
     pub stop: bool,
 }
@@ -289,6 +293,10 @@ pub enum Act {
     Open(bool),
     Show,
     Focus,
+    /// Mark all the text in it.
+    Mark,
+    /// Put this in place of the text marked in it; `false` when none is.
+    Write(String),
     /// Scroll whatever holds it, in notches of the wheel.
     Scroll { down: i32, right: i32 },
 }
@@ -357,6 +365,12 @@ pub trait Desk {
     /// What the person is doing now. Asked often: it must be quick.
     fn person(&mut self) -> Result<Person> {
         Ok(Person { window: self.windows()?.iter().find(|w| w.front).map_or(0, |w| w.id), ..Person::default() })
+    }
+    /// Whether this control, while it is open, takes the keyboard from whoever
+    /// is typing, in whatever window.
+    fn grabs(&mut self, id: &str) -> Result<bool> {
+        let _ = id;
+        Ok(false)
     }
     /// Whether this window takes such a step when it is handed to it alone.
     /// `node`: the control the keys are for.

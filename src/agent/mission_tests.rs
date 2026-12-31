@@ -144,7 +144,7 @@ async fn self_promotion_writes_a_charter_and_announces_it_once() {
 }
 
 #[tokio::test]
-async fn a_pending_question_returns_at_once_and_its_default_applies_at_the_deadline() {
+async fn nothing_is_decided_at_the_deadline_until_the_agent_decides_it() {
     let dir = tempfile::tempdir().unwrap();
     let settings = MissionSettings { question_deadline_secs: Some(1), max_inline_wait_secs: Some(0), ..Default::default() };
     let server = MockServer::start(vec![
@@ -154,18 +154,19 @@ async fn a_pending_question_returns_at_once_and_its_default_applies_at_the_deadl
         // deadline, so it has passed before the last step however busy the
         // machine is (load only makes the gap longer).
         tool("Bash", json!({"command": "sleep 1.3"})),
-        text("Using SQLite as decided."),
+        // Told that nobody answered, it takes another option than the one it
+        // had leaned to.
+        tool("Bash", json!({"command": "echo still working"})),
+        tool("GoalUpdate", json!({"decide": [{"question": "Q1", "answer": "Memory", "why": "the cache is rebuilt on every start", "undo": "set store = sqlite"}]})),
+        text("Using Memory."),
     ])
     .await;
-    // Deadline passed: three advisers and a judge, none with a usable
-    // answer. Routed by their prompts, not by arrival order: when the
+    // Deadline passed: three advisers, none with a usable answer. Routed by their prompts, not by arrival order: when the
     // deadline is noticed depends on the machine's speed.
     *server.router.lock().unwrap() = Some(Box::new(|body: &Value| {
         let first = body["messages"].get(0).map(|m| m.to_string()).unwrap_or_default();
         if first.contains("You are adviser") {
             Some(text("hard to say"))
-        } else if first.contains("You are the judge") {
-            Some(text("unclear"))
         } else {
             None
         }
@@ -175,8 +176,8 @@ async fn a_pending_question_returns_at_once_and_its_default_applies_at_the_deadl
     let results = results(&agent);
     assert!(results[1].0.contains("does not wait for an answer") && results[1].0.contains("Q1 pending"), "{:?}", results[1]);
     // It returned at once: the call's result says the question is pending,
-    // and the decision arrives later in the history, applied by the loop at
-    // the deadline (whether before or after the Bash step depends on the
+    // and the word that nobody answered arrives later in the history, pushed
+    // by the loop at the deadline (whether before or after the Bash step depends on the
     // machine's speed). Events, not a wall-clock limit: a loaded machine
     // exceeded the old 30 s one.
     let pending = agent
@@ -184,17 +185,19 @@ async fn a_pending_question_returns_at_once_and_its_default_applies_at_the_deadl
         .iter()
         .position(|m| m.content.iter().any(|b| matches!(b, Block::ToolResult { content, .. } if content.contains("Q1 pending"))))
         .expect("the pending result");
-    let decided = agent.messages.iter().position(|m| m.text().contains("<question-decided id=\"Q1\"")).expect("the decision");
-    assert!(decided > pending, "decided at message {decided}, pending result at {pending}");
+    let woken = agent.messages.iter().position(|m| m.text().contains("<question-unanswered id=\"Q1\"")).expect("woken");
+    assert!(woken > pending, "woken at message {woken}, pending result at {pending}");
+    let told = agent.messages[woken].text();
+    assert!(told.contains("Nobody answered in time") && told.contains("you leaned to \"SQLite\"") && told.contains("no adviser gave a valid choice"), "{told}");
     let mission = agent.state.mission.lock().unwrap().clone().unwrap();
     let q = &mission.ext.questions[0];
-    assert_eq!((q.status.as_str(), q.answer.as_str(), q.answered_by.as_str()), ("decided", "SQLite", "collective"));
+    assert_eq!((q.status.as_str(), q.answer.as_str(), q.answered_by.as_str()), ("decided", "Memory", "agent"));
+    assert_eq!(mission.ext.decisions.len(), 1, "one decision, and it is the agent's");
     let d = &mission.ext.decisions[0];
-    assert_eq!(d.decision, "SQLite");
-    assert!(d.judge.contains("default applies"), "{}", d.judge);
+    assert_eq!((d.decision.as_str(), d.judge.as_str(), d.undo.as_str()), ("Memory", "the cache is rebuilt on every start", "set store = sqlite"));
+    assert!(d.pick.is_empty(), "{}", d.advice);
     assert_eq!(d.votes.len(), 3);
     assert!(!d.checkpoint.is_empty(), "{}", d.checkpoint_note);
-    assert!(agent.messages.iter().any(|m| m.text().contains("<question-decided id=\"Q1\"")));
 }
 
 /// Route requests by a marker in the system prompt or first message.
@@ -207,18 +210,19 @@ fn route(server: &MockServer, scripts: Vec<(&'static str, Reply)>) {
 }
 
 #[tokio::test]
-async fn the_collective_decides_independently_and_an_overrule_rolls_back() {
+async fn the_agent_decides_with_independent_advice_and_an_overrule_rolls_back() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![
         goal(&["store chosen"]),
         tool("Bash", json!({"command": "echo one > notes.txt && mkdir -p tests && touch tests/cache.rs README.md"})),
         tool("AskUserQuestion", store_question("Postgres", json!({}))),
-        // Acting on the decision.
+        // It decides, told what they say, and acts on it.
+        tool("GoalUpdate", json!({"decide": [{"question": "Q1", "answer": "SQLite", "why": "one file is enough", "undo": "put the old notes back"}]})),
         tool("Bash", json!({"command": "echo two > notes.txt && echo cache > cache.txt"})),
         text("Done with SQLite."),
     ])
     .await;
-    // Unattended: decided at once by three advisers, each through its own
+    // Unattended: weighed at once by three advisers, each through its own
     // lens, with claims Meccha checks; the advisers split three ways, so
     // the claims they differ on go to a fresh auditor.
     route(
@@ -251,18 +255,19 @@ async fn the_collective_decides_independently_and_an_overrule_rolls_back() {
         assert!(!audit.contains(hidden), "the auditor saw {hidden}");
     }
     assert!(!bodies.iter().any(|b| b.to_string().contains("You are the judge")), "no judge reads the votes");
-    // The audit decided it: the only claim that held up argued for SQLite.
+    // The audit settled the advice: the only claim that held up argued for
+    // SQLite.
     let mission = agent.state.mission.lock().unwrap().clone().unwrap();
     let d = mission.ext.decisions[0].clone();
-    assert_eq!(d.decision, "SQLite", "{}", d.judge);
-    assert!(d.judge.contains("divergence audit"), "{}", d.judge);
+    assert_eq!((d.decision.as_str(), d.pick.as_str(), d.method.as_str()), ("SQLite", "SQLite", "agent"), "{}", d.advice);
+    assert!(d.advice.contains("divergence audit") && d.judge == "one file is enough", "{}", d.advice);
     assert_eq!(d.votes.iter().map(|v| v.choice.as_str()).collect::<Vec<_>>(), vec!["Postgres", "SQLite", "Memory"]);
     assert!(!d.votes[0].claims[0].verified && d.votes[0].claims[0].check.contains("config/db.yml"), "{:?}", d.votes[0].claims);
     assert!(d.votes[1].claims[0].verified && d.votes[1].claims[0].verdict == "upheld", "{:?}", d.votes[1].claims);
     assert_eq!(d.audit.len(), 1);
     // Logged in the decision register with its checkpoint and audit.
     let register = std::fs::read_to_string(crate::memory::project_root(dir.path()).join(&d.register)).unwrap();
-    assert!(register.contains("SQLite") && register.contains("reason-beta") && register.contains("checkpoint") && register.contains("Audit: C1"), "{register}");
+    assert!(register.contains("SQLite") && register.contains("reason-beta") && register.contains("put the old notes back") && register.contains("checkpoint") && register.contains("Audit: C1"), "{register}");
     assert!(!d.checkpoint.is_empty(), "{}", d.checkpoint_note);
     assert_eq!(std::fs::read_to_string(dir.path().join("notes.txt")).unwrap().trim(), "two");
     // The user returns and overrules it: back to the checkpoint.

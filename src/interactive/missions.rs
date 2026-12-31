@@ -339,10 +339,10 @@ fn print_mission_settings(agent: &Agent, color: bool) {
     let models = if s.collective_models.is_empty() { format!("{} (the session's)", agent.model) } else { s.collective_models.join(", ") };
     out_kv(
         &[
-            ("questions", if attended == 0 { "decided at once".to_string() } else { format!("wait {} for you", m::short_duration(attended as i64)) }),
+            ("questions", if attended == 0 { "not waited for · Meccha decides, you can overrule it".to_string() } else { format!("wait {} for you", m::short_duration(attended as i64)) }),
             ("unattended", if unattended == 0 { "decided at once".to_string() } else { format!("wait {}", m::short_duration(unattended as i64)) }),
             ("away after", format!("{} without focus or a key · then unattended", m::short_duration(s.away_after() as i64))),
-            ("advisers", format!("{} independent, then a judge", s.collective())),
+            ("advisers", format!("{} heard, each on its own; Meccha decides", s.collective())),
             ("models", models),
             ("this run", if agent.runtime.unattended { "unattended".to_string() } else { "attended".to_string() }),
         ],
@@ -405,6 +405,9 @@ async fn decisions_command(agent: &mut Agent, verbose: bool, color: bool) -> Res
             out_heading("Decided without you", color);
             for d in open {
                 dot_row(&format!("{} {} → {} · {}", d.id, d.question, d.decision, d.judge), color);
+                if !d.undo.is_empty() {
+                    dot_row(&format!("  undo: {}", d.undo), color);
+                }
                 for row in &d.readout {
                     dot_row(&format!("  check: {row}"), color);
                 }

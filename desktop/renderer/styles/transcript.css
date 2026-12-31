@@ -37,6 +37,7 @@
 }
 
 .msg {
+  contain: layout style;
   margin: 0 calc(-1 * var(--s2));
   padding: 0 var(--s2);
 }

@@ -274,7 +274,7 @@ impl Watch for Guard {
         let window = meccha_desk::Window { program: program.into(), file: program.into(), ..Default::default() };
         let command = match words.and_then(Value::as_str) {
             Some(t) if guard::runs_commands(&window) => Some(t.to_string()),
-            _ if hands::action(step) == "open" && step.get("args").or_else(|| step.get("arguments")).is_some() => Some(program.to_string()),
+            _ if hands::action(step) == "open" && step.get("args").is_some() => Some(program.to_string()),
             _ => None,
         };
         if let Some(command) = command {
@@ -308,13 +308,11 @@ impl Watch for Guard {
     }
 }
 
-/// What was just done on the desktop, for whoever follows along: the
-/// `picture` as the model gets it, the `pointer` in its pixels (on the
-/// desktop where there is none) and `what` in words. Called after every step
-/// of a batch, while it waits for the person (`wait`: "pause" or "window")
-/// and at the end. `app` and `window` are where it works.
+/// What was just done on the desktop, for whoever follows along: called after
+/// every step of a batch, while it waits for the person and at the end, with
+/// the `picture` as the model gets it.
 fn show(ctx: &ToolContext, picture: Option<&Block>, shown: &hands::Shown) {
-    let _ = (ctx, picture, shown.pointer, &shown.what, &shown.app, shown.window, shown.wait);
+    ctx.look("computer", crate::live::view::Look { picture, pointer: shown.pointer, click: shown.click, what: &shown.what, app: &shown.app, window: shown.window, wait: shown.wait });
 }
 
 /// Whether a call asks for the person's own mouse and keyboard.
@@ -322,12 +320,10 @@ pub fn asks_for_the_mouse(input: &Value) -> bool {
     programs(input).iter().any(|p| p == hands::MOUSE)
 }
 
-/// Bring a window forward that Meccha works in: the `window` of a `view`, by
-/// its number or its name (`"w3"`). Only for a click of the person.
-pub async fn show_window(session_id: &str, window: &Value) -> Result<(), String> {
-    let backend = pick(&json!({}))?;
-    let (session, window) = (session_id.to_string(), window.clone());
-    tokio::task::spawn_blocking(move || worker::come_forward(&backend, &session, &window)).await.unwrap_or_else(|e| Err(e.to_string()))
+/// Bring a window forward that Meccha works in: the `window` of a `view`.
+/// Only for a click of the person; blocks until it is done.
+pub fn show_window(window: u64) -> Result<(), String> {
+    worker::come_forward(window)
 }
 
 // ── The call ────────────────────────────────────────────────────────────

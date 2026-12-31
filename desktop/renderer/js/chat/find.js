@@ -349,7 +349,7 @@ function openClosed() {
 
 // ── The bar ──────────────────────────────────────────────────────────────
 
-/** Messages far up are built while the window is idle; a search cannot wait for that. */
+/** Messages far off the screen are not built; a search looks through them too. */
 function buildAll() {
   clearTimeout(builder);
   const until = performance.now() + 12;
@@ -430,6 +430,7 @@ function open() {
     observer.observe(page.scroller(), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden'] });
     page.scroller().addEventListener('wheel', letGo, { passive: true });
     page.scroller().addEventListener('pointerdown', letGo);
+    page.whole(true);
     buildAll();
   }
   if (inChat && selected.trim() && selected.length < 200 && !selected.includes('\n')) bar.field.value = selected.trim();
@@ -453,6 +454,7 @@ function close(refocus = true) {
   bar.el.remove();
   bar = null;
   makeRoom(false);
+  page.whole(false);
   CSS.highlights.delete('find');
   CSS.highlights.delete('find-current');
   entries = new WeakMap();

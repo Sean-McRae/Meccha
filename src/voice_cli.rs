@@ -1,7 +1,7 @@
 //! `meccha voice`: one dictation without the interactive UI, and the voice
 //! state for the desktop client. The engine is the same (`crate::voice`);
 //! this module only prints its events as lines or JSON and stops on a line
-//! from stdin.
+//! from stdin. A live session (`crate::live::dictation`) tells the same events.
 
 use std::io::Write as _;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncBufReadExt as _;
 
 use crate::cli::VoiceArgs;
-use crate::voice::{DownloadEvent, ErrorKind, Event, Listen, Readiness, State, VoiceError};
+use crate::voice::{DownloadEvent, ErrorKind, Event, Listen, LiveText, Readiness, State, VoiceError};
 
 fn say(text: &str) {
     let _ = writeln!(std::io::stdout(), "{text}");
@@ -37,7 +37,7 @@ fn kind_name(kind: ErrorKind) -> &'static str {
     }
 }
 
-fn error_json(error: &VoiceError) -> Value {
+pub(crate) fn error_json(error: &VoiceError) -> Value {
     json!({
         "type": "error",
         "kind": kind_name(error.kind),
@@ -63,6 +63,57 @@ fn state_name(state: State) -> &'static str {
         State::Listening => "listening",
         State::Speech => "speech",
         State::Finishing => "finishing",
+    }
+}
+
+/// Why nothing can be dictated now, as the event that ends it.
+pub(crate) fn not_ready(readiness: Readiness) -> Option<Value> {
+    match readiness {
+        Readiness::Ready => None,
+        Readiness::NeedsModel(offer) => Some(json!({ "type": "needs_model", "offer": offer_json(&offer) })),
+        Readiness::Unavailable(error) => Some(error_json(&error)),
+    }
+}
+
+/// Tells what a dictation reports as JSON.
+#[derive(Default)]
+pub(crate) struct Teller {
+    live: LiveText,
+}
+
+impl Teller {
+    /// The event, and the exit code when it is the last one.
+    pub(crate) fn tell(&mut self, event: Option<Event>) -> (Value, Option<i32>) {
+        let failed = |error: &VoiceError, text: &str, live: &LiveText| {
+            let mut value = error_json(error);
+            // Nothing that was heard is lost.
+            let shown = live.text();
+            value["text"] = json!(if text.trim().is_empty() { shown.trim() } else { text.trim() });
+            (value, Some(1))
+        };
+        match event {
+            Some(Event::State(state)) => (json!({ "type": "state", "state": state_name(state) }), None),
+            Some(Event::Text(live)) => {
+                let value = json!({ "type": "text", "settled": live.settled, "changing": live.changing, "text": live.text() });
+                self.live = live;
+                (value, None)
+            }
+            Some(Event::Notice(notice)) => {
+                (json!({ "type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone()) }), None)
+            }
+            Some(Event::Final(transcript)) => {
+                let text = transcript.text.trim();
+                let doubts = crate::dictate::doubts(text, &transcript.words);
+                // The last pass found nothing where words were shown: those stay.
+                let kept = self.live.text();
+                let text = if text.is_empty() { kept.trim() } else { text };
+                let value = json!({ "type": "final", "text": text, "words": text.split_whitespace().count(), "doubts": doubts, "recorded": transcript.recorded.as_secs_f64() });
+                (value, Some(0))
+            }
+            Some(Event::Cancelled) => (json!({ "type": "cancelled", "text": self.live.text().trim() }), Some(130)),
+            Some(Event::Failed(failure)) => failed(&failure.error, &failure.text, &self.live),
+            None => failed(&VoiceError::new(ErrorKind::Internal, "Voice stopped unexpectedly", "Start it again"), "", &self.live),
+        }
     }
 }
 
@@ -202,24 +253,16 @@ async fn download(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
 }
 
 async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
-    match engine.readiness() {
-        Readiness::Ready => {}
-        Readiness::NeedsModel(offer) => {
-            if args.json {
-                emit(json!({ "type": "needs_model", "offer": offer_json(&offer) }));
-            } else {
-                eprintln!("Voice needs its speech model · run `meccha voice --download`");
-            }
-            return 3;
+    if let Some(why) = not_ready(engine.readiness()) {
+        let model = why["type"] == "needs_model";
+        if args.json {
+            emit(why);
+        } else if model {
+            eprintln!("Voice needs its speech model · run `meccha voice --download`");
+        } else {
+            eprintln!("{} · {}", why["message"].as_str().unwrap_or(""), why["fix"].as_str().unwrap_or(""));
         }
-        Readiness::Unavailable(error) => {
-            if args.json {
-                emit(error_json(&error));
-            } else {
-                eprintln!("{error}");
-            }
-            return 1;
-        }
+        return if model { 3 } else { 1 };
     }
     if args.enable {
         let _ = crate::dictate::save("on", json!(true));
@@ -236,58 +279,22 @@ async fn dictate(engine: &crate::voice::Voice, args: &VoiceArgs) -> i32 {
     let mut stdin_open = true;
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
     let mut cancelled = false;
+    let mut teller = Teller::default();
     loop {
         tokio::select! {
-            event = session.next() => match event {
-                Some(Event::State(state)) => {
-                    if args.json {
-                        emit(json!({ "type": "state", "state": state_name(state) }));
-                    }
+            event = session.next() => {
+                let (value, code) = teller.tell(event);
+                let text = |key: &str| value[key].as_str().unwrap_or("");
+                match text("type") {
+                    _ if args.json => say(&value.to_string()),
+                    "final" => say(text("text")),
+                    "error" => eprintln!("{} · {}", text("message"), text("fix")),
+                    _ => {}
                 }
-                Some(Event::Text(live)) => {
-                    if args.json {
-                        emit(json!({ "type": "text", "settled": live.settled, "changing": live.changing, "text": live.text() }));
-                    }
+                if let Some(code) = code {
+                    return code;
                 }
-                Some(Event::Notice(notice)) => {
-                    if args.json {
-                        emit(json!({ "type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone()) }));
-                    }
-                }
-                Some(Event::Final(transcript)) => {
-                    if args.json {
-                        emit(json!({ "type": "final", "text": transcript.text, "words": transcript.words.len(), "recorded": transcript.recorded.as_secs_f64() }));
-                    } else {
-                        say(&transcript.text);
-                    }
-                    return 0;
-                }
-                Some(Event::Cancelled) => {
-                    if args.json {
-                        emit(json!({ "type": "cancelled" }));
-                    }
-                    return 130;
-                }
-                Some(Event::Failed(failure)) => {
-                    if args.json {
-                        let mut value = error_json(&failure.error);
-                        value["text"] = json!(failure.text);
-                        emit(value);
-                    } else {
-                        eprintln!("{}", failure.error);
-                    }
-                    return 1;
-                }
-                None => {
-                    let error = VoiceError::new(ErrorKind::Internal, "Voice stopped unexpectedly", "Start it again");
-                    if args.json {
-                        emit(error_json(&error));
-                    } else {
-                        eprintln!("{error}");
-                    }
-                    return 1;
-                }
-            },
+            }
             line = lines.next_line(), if stdin_open => match line {
                 Ok(Some(text)) => {
                     if text.trim() == "cancel" {

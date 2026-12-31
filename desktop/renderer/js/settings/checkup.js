@@ -25,11 +25,11 @@ export function checkRows(d) {
   if (d.chat.ok !== null && d.chat.ok !== undefined) put(d.chat.ok, d.chat.ok ? 'The model replies' : 'The model does not reply', d.chat.reply, d.chat.ok ? null : toModel);
   if (d.tools.ok !== null && d.tools.ok !== undefined) put(d.tools.ok, d.tools.ok ? 'The model can use tools' : 'The model does not use tools', d.tools.ok ? '' : 'It can talk, but not read files or run commands. Choose another model for work in a folder.', d.tools.ok ? null : toModel);
   const broken = d.connectors.servers.filter((s) => s.error);
-  if (broken.length) for (const s of broken) put(false, `${s.name} does not work`, 'A connector that Meccha could not start.', page('Connectors', 'capabilities', 'connectors'), s.error);
+  if (broken.length) for (const s of broken) put(false, `${s.name} does not work`, 'A connector that Meccha could not start.', page('Open Connectors', 'capabilities', 'connectors'), s.error);
   else if (d.connectors.count) put(true, 'Connectors work', many(d.connectors.count, 'connector'));
   for (const warning of d.warnings) {
     const folder = /restricted folder/i.test(warning);
-    put(false, folder ? 'This folder’s own settings are off' : 'Something to look at', folder ? 'It brings settings of its own. They count only once you trust the folder.' : warning, folder ? page('Security', 'security', 'trust') : null);
+    put(false, folder ? 'This folder’s own settings are off' : 'Something to look at', folder ? 'It brings settings of its own. They count only once you trust the folder.' : warning, folder ? page('Open Security', 'security', 'trust') : null);
   }
   put(true, 'What is in place here', [many(d.counts.skills, 'skill'), many(d.counts.helpers, 'helper'), many(d.counts.instructions, 'file') + ' with instructions'].join(' · '));
   return rows.sort((a, b) => (a.ok === false ? 0 : 1) - (b.ok === false ? 0 : 1));

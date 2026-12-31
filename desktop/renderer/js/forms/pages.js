@@ -98,7 +98,7 @@ export const PAGES = {
     ],
   },
   memory: {
-    title: 'This conversation',
+    title: 'This chat',
     icon: 'gauge',
     tabs: [
       { id: 'context', label: 'What the model has in view', line: '/context', top: 'context', fields: { button: 'Sum up now', send: 'Sum up', optional: true, names: [{ name: 'keep', label: 'What to keep', placeholder: 'What must not be lost? You can leave this empty.', long: true }], line: (v) => `/compact ${text(v.keep)}`.trim() } },

@@ -25,6 +25,7 @@ It never denies because "nobody can be asked": it asks.
 | `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. |
 | `{"type":"answer","id":"a1","choice":"allow"}` | The answer to an `ask`, see below. |
 | `{"type":"command","id":"c1","line":"/memory"}` | A slash command, `!shell command` or `#lesson`, as typed in the terminal. While a turn runs, one that only looks (`/status`, `/context`, `/tasks`, `/memory search …`, `/mission status`, `/help` and the like) is answered at once, beside it; one that changes something waits for the end of the turn, in the `queue`. |
+| `{"type":"dictate","id":"d1","do":"start"}` | The person wants to speak: the microphone opens, with the settings of `/voice`. `stop` finishes, `cancel` throws the words away. Answered by `dictation`. Send it only at the person's own act; nothing else opens the microphone. |
 | `{"type":"set","mode":"acceptEdits","model":"…","effort":"high"}` | Change what is given. `null` for `model` or `effort` is the default again. Answered by `state`. Counts at once, also in a turn. |
 | `{"type":"get","id":"g1","what":"commands"}` | `commands`, `state`, `models`, `agent` (with `agent_id`: that helper's own transcript). Answered by `{"type":"got","id":"g1","what":"…","value":…}`, or `error` in place of `value`. |
 | `{"type":"stop","task_id":"…"}` | Stop one background command or helper. |
@@ -34,7 +35,8 @@ It never denies because "nobody can be asked": it asks.
 ## From Meccha
 
 Every event of `--output-format stream-json` with partial messages (README,
-"Headless"), where `result` ends a turn and not the process, and:
+"Headless"), where `result` ends a turn and not the process, and counts what that
+turn used; one that was stopped is no error. And:
 
 | Line | Meaning |
 | --- | --- |
@@ -46,9 +48,10 @@ Every event of `--output-format stream-json` with partial messages (README,
 | `{"type":"ask", …}` | Needs the person. The turn waits. |
 | `{"type":"ask_closed","id":"a1","why":"answered\|away\|stopped"}` | No longer needed. |
 | `{"type":"output","id":"c1","markdown":"…","data":{…},"done":false}` | What a command says, see below. |
-| `{"type":"progress","tool_use_id":"…","tail":["…"]}` | Last lines of a running command. |
+| `{"type":"progress","tool_use_id":"…","tail":["…"]}` | Last lines of a running command; with `id` in place of `tool_use_id` for the person's own `!command`, at most 5 a second. |
 | `{"type":"agent","id":"…","parent_id":"…","kind":"start\|activity\|end", …}` | Helpers: type, description, model, what it does now, tokens, summary, duration. |
 | `{"type":"view","source":"computer\|browser","tool_use_id":"…","path":"…","width":0,"height":0,"pointer":[x,y],"click":{"x":0,"y":0},"what":"Click “Save”","app":"Mail","window":7,"wait":null}` | What Meccha sees of the screen or page, as a picture file of the session, with where it acts, in pixels of the picture. An act without a new picture has `path` null. `click` is there when it pressed a button at `pointer`. `app` and `window` are where it works; `window` is only handed back, in `show_window`. `wait` while it waits for the person: `pause`, until they pause, or `window`, until they have left this window. What is not known is null. |
+| `{"type":"dictation","id":"d1","event":{…}}` | What is heard, see below. |
 | `{"type":"draft","text":"…"}` | Put this in the message box (a rewound prompt). |
 
 ### `ask`
@@ -85,16 +88,38 @@ Every event of `--output-format stream-json` with partial messages (README,
 - `text` on any `ask` is Markdown: a plan as it was written, everything else so
   that it shows what is there.
 - `input`: something is to be typed, by `prompt`: a key a command needs, or a line
-  a program waits for that the Terminal tool hands over (`tool` `Terminal`, its
-  screen as `text`). The answer is `{"type":"answer","id":"…","text":"…"}`; for a
+  a program waits for: one that the Terminal tool hands over (`tool` `Terminal`,
+  its screen as `text`), or a command of the person's own after `!` (`tool` null,
+  the end of its output as `text`). The answer is `{"type":"answer","id":"…","text":"…"}`; for a
   program also `"keys":["ctrl+c"]` instead, named as the Terminal tool names them.
-  `choice` `deny` closes it with nothing typed, `stop` ends the turn as well. The
-  program may ask again with an `ask` of its own.
-- `secret` true on an `input`: show dots. What is typed goes to the program or into
+  `choice` `deny` closes it with nothing typed, `stop` ends the turn as well; a
+  command after `!` ends with both. The program may ask again with an `ask` of its
+  own, and when it goes on by itself the open one closes (`ask_closed`, `stopped`).
+- `secret` true on an `input`: show dots. It is true when the program names a
+  password or does not show what is typed, and also when that cannot be told (on
+  Windows, any program that reads key by key, as Git Bash does). What is typed goes to the program or into
   the settings and nowhere else: it is in no event, session file, log, error
   message or request to the model. A line that is no JSON is never quoted back.
 - An answer to an unknown or closed id changes nothing. Only an `answer` line
   answers: never a message, never a timeout that means yes.
+
+### `dictation`
+
+One at a time in a session, also while a turn runs. The words go to nobody: put them
+into the message box. `event` is what `meccha voice --json` prints:
+
+| `event` | Meaning |
+| --- | --- |
+| `state`: `state` | `preparing`, `listening` and `speech` (the microphone is open), `finishing` (it is closed, the last words are worked out) |
+| `text`: `settled`, `changing`, `text` | Everything heard so far. `changing` may still be another word |
+| `levels`: `levels` | How loud it was, 0 to 1, one for every 20 ms since the last one; 20 lines a second. None when the waveform is off |
+| `notice`: `kind`, `message` | Something about the microphone (`Silent`, `TooQuiet`, `Clipping`, `MicrophoneChanged`, `SoundLost`), or `Silence`: it stops after a minute in which nobody speaks. `kind` null: that is over |
+| `final`: `text`, `doubts`, `send` | The end. `doubts` `[[from, to]]` are words it was unsure of, counted as in JavaScript. `send` true: the person wants it sent at once; leave it when a command stands in the box |
+| `cancelled`: `text` | The end; `text` is what was heard, to bring back |
+| `needs_model`: `offer` | The end: the speech model is missing. The command `/voice` asks for it; while it loads there are `progress` events (`done`, `total`), with `id` null |
+| `error`: `kind`, `message`, `fix`, `text` | The end; `text` is what was heard before. `busy`: one is running already |
+
+The microphone closes with `stop`, `cancel` and the end of the session.
 
 ### `output`
 
@@ -130,7 +155,7 @@ Every event of `--output-format stream-json` with partial messages (README,
 | `memory` | `/memory` | `items`: id, section, text, about, path, `change` |
 | `memory_index`, `memory_open` | `/memory index`, `/memory open` | `parts`, as they load; `questions`, `dead_ends`, `decisions`, `claims`, `conflicts`, how many `proposals` wait |
 | `memory_search`, `memory_credit` | `/memory search WORDS`, `/memory credit` | `words`, `found`; `entries` |
-| `memory_inbox` | `/memory inbox` | `proposals` of helpers. Nothing of them is kept before `/memory accept ID` or `all`; `/memory leave ID` sets one aside |
+| `memory_inbox` | `/memory inbox` | `proposals` of helpers. None is kept by itself: only when the person says so (`/memory accept ID` or `all`; `/memory leave ID` sets one aside), or the agent, which names each one it takes. `/memory consolidate` begins a turn for that |
 | `skill_proposal` | `/evolve` | `name`, `path` |
 | `rules` | `/rules` | `rules`: number, text |
 | `mcp`, `hooks`, `skills`, `agents` | the command of that name | `servers` with their `tool_names`; `hooks`, and as a `list`: event, matcher, what runs and `from` which file; `skills`; `agents` |

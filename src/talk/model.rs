@@ -98,7 +98,7 @@ pub enum Data {
     Ask { question: crate::mission::PendingQuestion },
     /// The human's answer to a question (a reply in its thread).
     Answer { question: String, answer: String },
-    /// A decision made without the human (collective, default, assumed).
+    /// A decision made without the human (by the agent, with its advice).
     Decision { record: crate::mission::DecisionRecord },
     /// An irreversible or external action held for the human.
     Held { action: crate::mission::HeldAction },
