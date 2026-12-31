@@ -878,6 +878,19 @@ test('a look says where Meccha works; what a later line leaves out is as before'
   assert.deepStrictEqual([chat.asks[0].about, chat.asks[0].app, chat.asks[0].reason], ['mouse', 'Calendar', 'To drag it']);
 });
 
+test('a search that is told of before its step is there once, with its results', async () => {
+  const { store, engine } = await parts;
+  const { webOf } = await import('../renderer/js/chat/web.js');
+  answer = {};
+  const { chatId } = await engine.send('look it up');
+  const chat = store.state.chats[chatId];
+  const web = (state, fields = {}) => ({ type: 'web', id: 'w1', tool_use_id: 'look', kind: 'search', query: 'harbor hours', state, ...fields });
+  event(chat, web('asked'));
+  assert.deepStrictEqual(webOf(chat).items.map((it) => [it.id, it.live]), [['w1', true]], 'it is seen at once');
+  event(chat, use('look', 'WebSearch'), web('found', { place: 'A', results: [{ title: 'Hours', url: 'https://example.org/1', text: 'nine' }] }), web('done', { results: null }));
+  assert.deepStrictEqual(webOf(chat).items.map((it) => [it.id, it.state, it.results.length]), [['w1', 'done', 1]]);
+});
+
 test('what waits is counted once, although every session tells of all of it', async () => {
   const { store, engine } = await parts;
   const { needsCount } = await import('../renderer/js/activity.js');
