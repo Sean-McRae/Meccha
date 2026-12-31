@@ -245,11 +245,14 @@ async function twoHundred() {
   return { right: right.length, of: twice, wrong, marked, compared: told.compared, seconds };
 }
 
+let bad = false;
 try {
   const result = once ? await tenChats() : await twoHundred();
   if (jsonFile) fs.writeFileSync(jsonFile, JSON.stringify({ way: flat ? 'flat' : 'linked', atOnce, ...result }, null, 1));
+  // What the program does by itself is known; what a real model does is measured.
+  if (model && !flat) bad = once ? result.right < result.of || result.chats.some((c) => c.astray || c.old && !atOnce) : result.wrong.length > 0 || result.right < 44;
 } finally {
   model?.close();
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }
 }
-process.exit(0);
+process.exit(bad ? 1 : 0);

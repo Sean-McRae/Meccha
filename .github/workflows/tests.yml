@@ -58,6 +58,14 @@ jobs:
           name: meccha-linux
           path: target/release/meccha
           retention-days: 3
+      # The program itself with a scripted model: ten chats in which nothing
+      # is said twice, and 200 entries of which 60 are there twice.
+      - if: matrix.part == 'build'
+        run: |
+          node scripts/remember.mjs target/release/meccha --once --flat
+          node scripts/remember.mjs target/release/meccha --once
+          node scripts/remember.mjs target/release/meccha --once --at-once
+          node scripts/remember.mjs target/release/meccha --doubles
 
   # A browser with a window, and a person typing in another beside it.
   beside:
