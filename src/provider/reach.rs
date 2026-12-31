@@ -69,11 +69,52 @@ pub struct Reach {
     out: watch::Sender<usize>,
     /// When the server last answered.
     heard: std::sync::Mutex<Option<Instant>>,
+    line: watch::Sender<Line>,
+    /// For tests: a server that does one thing at a time.
+    pub in_line: std::sync::atomic::AtomicBool,
+}
+
+/// What the server is at.
+#[derive(Default)]
+struct Line {
+    /// Calls of the person's own work that are out, and others.
+    work: usize,
+    others: usize,
+    /// What it read last begins like the next request of the work, so that it
+    /// need not read that again.
+    fresh: bool,
+}
+
+/// A call, for as long as it is out.
+pub struct Out {
+    reach: Arc<Reach>,
+    work: bool,
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        self.reach.line.send_modify(|line| *(if self.work { &mut line.work } else { &mut line.others }) -= 1);
+    }
+}
+
+impl super::ProviderClient {
+    /// Whether a question of Meccha's own beside the person's work costs that
+    /// work nothing. A service does many things at once. On one graphics card
+    /// nothing is beside, everything is in line, also where the server takes
+    /// several calls: there the work goes first, unless two answers at once
+    /// were measured to come about as fast as one.
+    pub fn at_once(&self, model: &str) -> bool {
+        if cfg!(test) {
+            return !self.reach.in_line.load(Ordering::SeqCst);
+        }
+        let one = self.models.probe_report().and_then(|p| p.props.as_ref()?.total_slots) == Some(1);
+        !one && (!crate::swarm::is_local_endpoint(&self.config.base_url) || crate::swarm::free_beside(&self.config, model))
+    }
 }
 
 impl Default for Reach {
     fn default() -> Self {
-        Self { now: watch::channel(None).0, slow: AtomicU32::new(0), out: watch::channel(0).0, heard: Default::default() }
+        Self { now: watch::channel(None).0, slow: AtomicU32::new(0), out: watch::channel(0).0, heard: Default::default(), line: watch::channel(Line::default()).0, in_line: Default::default() }
     }
 }
 
@@ -111,6 +152,33 @@ impl Reach {
 
     pub fn went_out(&self) {
         self.out.send_modify(|n| *n += 1);
+    }
+
+    /// A call goes out.
+    pub fn takes(self: &Arc<Self>, lane: crate::models::Lane) -> Out {
+        use crate::models::Lane;
+        let work = lane == Lane::Main;
+        self.line.send_modify(|line| {
+            *(if work { &mut line.work } else { &mut line.others }) += 1;
+            line.fresh = matches!(lane, Lane::Main | Lane::SideShared);
+        });
+        Out { reach: self.clone(), work }
+    }
+
+    /// Until no call of the person's own work is out.
+    pub async fn free(&self) {
+        let _ = self.line.subscribe().wait_for(|line| line.work == 0).await;
+    }
+
+    /// Until that work needs the model.
+    pub async fn needed(&self) {
+        let _ = self.line.subscribe().wait_for(|line| line.work > 0).await;
+    }
+
+    /// Until the server is at nothing and has last read something else than
+    /// what the work begins with.
+    pub async fn cold(&self) {
+        let _ = self.line.subscribe().wait_for(|line| line.work + line.others == 0 && !line.fresh).await;
     }
 
     /// The server was asked something outside of a request and is not there.
@@ -322,6 +390,26 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         provider.client.get(&url).send().await.unwrap();
         assert_eq!(met.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_work_goes_first_and_the_server_is_cold_after_anything_else() {
+        use crate::models::Lane;
+        use futures_util::FutureExt as _;
+        let reach = Arc::new(Reach::default());
+        // Nothing has been read yet.
+        assert!(reach.cold().now_or_never().is_some());
+        let work = reach.takes(Lane::Main);
+        assert!(reach.needed().now_or_never().is_some() && reach.free().now_or_never().is_none());
+        drop(work);
+        assert!(reach.free().now_or_never().is_some() && reach.needed().now_or_never().is_none());
+        assert!(reach.cold().now_or_never().is_none(), "it has just read the start of the next request");
+        let other = reach.takes(Lane::Agent);
+        assert!(reach.cold().now_or_never().is_none(), "it is at work");
+        drop(other);
+        assert!(reach.cold().now_or_never().is_some());
+        drop(reach.takes(Lane::SideShared));
+        assert!(reach.cold().now_or_never().is_none());
     }
 
     #[test]

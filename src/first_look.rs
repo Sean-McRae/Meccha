@@ -24,12 +24,17 @@
 //!   once it takes a first step: talk takes none ([`Looking::under_way`]).
 //! - No search says anything of the person's: each query is held against
 //!   their words and files before it goes out ([`crate::discreet`]).
+//! - Where a server does one thing at a time, a question of ours would make
+//!   the person wait for their answer. There nothing is asked beside the work:
+//!   the agent itself says what its request rests on, as its first step
+//!   ([`TOOL`]), and sees what was found before its next one. Nothing else
+//!   needs the model meanwhile, so it is waited for as a whole.
 //! - Setting `lookFirst: false` turns it off.
 
 use crate::agent::AgentEvent;
 use crate::originals::{self, Shown};
 use crate::models::{CallOptions, Effort};
-use crate::provider::{Block, ChatRequest, Delta, Message};
+use crate::provider::{Block, ChatRequest, Delta, Message, ToolDef};
 use crate::tools::{ToolContext, ToolOutcome};
 use futures_util::future::{join_all, BoxFuture};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -348,15 +353,30 @@ fn briefly(ctx: &ToolContext, model: &str) -> CallOptions {
 /// its connection is asked once more, with more room and all the thinking
 /// it wants. `heard` gets the answer so far each time a piece of it closes.
 pub(crate) async fn answered(ctx: &ToolContext, request: ChatRequest, heard: Option<&UnboundedSender<String>>) -> Option<String> {
-    asked(ctx, request, heard).await.ok().flatten()
+    let options = briefly(ctx, &request.model);
+    asked(ctx, request, options, heard).await.ok().flatten()
+}
+
+/// [`answered`] for a question that takes no thought. Where the work stands
+/// still for it, it gets none.
+pub(crate) async fn sorted(ctx: &ToolContext, request: ChatRequest) -> Option<String> {
+    let mut options = briefly(ctx, &request.model);
+    if !ctx.runtime.provider.at_once(&request.model) {
+        let off = ctx.runtime.provider.profile(&request.model).profile.effort.patch(Effort::Off).is_some();
+        options = CallOptions { no_thought: true, effort: if off { Some(Effort::Off) } else { options.effort }, ..options };
+    }
+    asked(ctx, request, options, None).await.ok().flatten()
 }
 
 /// [`answered`], and whether the server answered at all: `Err` where it did
-/// not, which the work's own call says better.
-async fn asked(ctx: &ToolContext, mut request: ChatRequest, heard: Option<&UnboundedSender<String>>) -> Result<Option<String>, ()> {
+/// not, which the work's own call says better. Where a server does one thing
+/// at a time it goes out when the work needs nothing of the model, and is
+/// dropped and asked anew when it does.
+async fn asked(ctx: &ToolContext, mut request: ChatRequest, mut options: CallOptions, heard: Option<&UnboundedSender<String>>) -> Result<Option<String>, ()> {
     let mut last = Err(());
     let until = Instant::now() + ASK_TIME;
-    let mut options = briefly(ctx, &request.model);
+    let provider = &ctx.runtime.provider;
+    let in_line = !provider.at_once(&request.model);
     for _ in 0..2 {
         let text = Mutex::new(String::new());
         let on_delta = |delta: Delta| {
@@ -369,7 +389,18 @@ async fn asked(ctx: &ToolContext, mut request: ChatRequest, heard: Option<&Unbou
             }
         };
         let on_retry = |_: crate::provider::RetryStatus| text.lock().unwrap().clear();
-        let reply = ctx.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry);
+        let reply = async {
+            loop {
+                if in_line {
+                    provider.reach.free().await;
+                }
+                text.lock().unwrap().clear();
+                tokio::select! {
+                    reply = provider.stream_with_options(&request, options, &on_delta, &on_retry) => return reply,
+                    _ = provider.reach.needed(), if in_line => {}
+                }
+            }
+        };
         let Ok(reply) = tokio::time::timeout_at(until, reply).await else { return last };
         last = if reply.is_ok() { Ok(None) } else { Err(()) };
         if let Ok(reply) = reply {
@@ -1123,6 +1154,21 @@ struct Board {
 }
 
 impl Board {
+    fn new(model: &str, window: usize, kept: Vec<PathBuf>, named: bool) -> Board {
+        Board {
+            state: Mutex::new(State { named, ..State::default() }),
+            changed: tokio::sync::watch::Sender::new(()),
+            asking: tokio::sync::Semaphore::new(1),
+            model: model.to_string(),
+            // At most a tenth of the window (four characters a token), and no
+            // more than is read before starting: three thousand tokens.
+            whole: (window * 4 / 10).clamp(3_000, 12_000),
+            kept,
+            began: Instant::now(),
+            since: SystemTime::now(),
+        }
+    }
+
     fn part(&self, rank: usize, lead: &str, later: &str) -> Best<'_> {
         let mut state = self.state.lock().unwrap();
         state.parts.push(Part { rank, lead: lead.into(), later: later.into(), ..Part::default() });
@@ -1366,14 +1412,33 @@ fn begin<'a>(ctx: &'a ToolContext, board: &'a Board, prompt: &'a str, value: &Va
     }
 }
 
+/// What there is to look at.
+enum What {
+    /// It has to be asked; with `skills` the answer names some.
+    Ask { question: ChatRequest, skills: bool },
+    /// The agent said it.
+    Said(Value),
+}
+
 /// The whole look: what there is to see, how it is made, and what sets the
 /// best apart, each begun as soon as it is known to be wanted.
-async fn run(ctx: &ToolContext, board: &Board, prompt: &str, what: ChatRequest, method: ChatRequest, skills: bool) {
+async fn run(ctx: &ToolContext, board: &Board, prompt: &str, what: What, method: ChatRequest) {
     let (heard, mut hears) = unbounded_channel::<String>();
     let mut begun = Begun { skills: 0, looks: Vec::new(), method: Some(method) };
     let mut work: Work<'_> = FuturesUnordered::new();
-    let again = skills.then(|| what.clone());
-    let asking = asked(ctx, what, Some(&heard));
+    let again = match &what {
+        What::Ask { question, skills: true } => Some(question.clone()),
+        _ => None,
+    };
+    let asking = async {
+        match what {
+            What::Ask { question, .. } => {
+                let options = briefly(ctx, &question.model);
+                asked(ctx, question, options, Some(&heard)).await
+            }
+            What::Said(value) => Ok(Some(value.to_string())),
+        }
+    };
     tokio::pin!(asking);
     let mut named = false;
     let mut until = Instant::now();
@@ -1422,6 +1487,9 @@ pub struct Looking {
     /// Skills that are in the talk already.
     opened: Vec<String>,
     window: usize,
+    /// The agent asked for it and waits for all of it; whether it named
+    /// anything to look for.
+    whole: Option<bool>,
 }
 
 impl Drop for Looking {
@@ -1432,15 +1500,25 @@ impl Drop for Looking {
     }
 }
 
+/// Whether a search goes out without asking the person.
+pub fn may_search(permissions: &crate::permissions::PermissionEngine) -> bool {
+    matches!(permissions.check("WebSearch", &json!({"query": "x"})), crate::permissions::Decision::Allow)
+}
+
+/// Whether `prompt` is a request at all, not a "yes" or a command.
+pub fn asks_something(prompt: &str) -> bool {
+    use crate::polish::{skip_reason, PolishKind, Skip};
+    !matches!(skip_reason(prompt, PolishKind::Prompt), Some(Skip::Empty | Skip::Command | Skip::Reply))
+}
+
 /// Begin to look at what `prompt` rests on; `None` where there is nothing to
 /// ask about.
 pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], window: usize) -> Option<Looking> {
-    use crate::polish::{skip_reason, PolishKind, Skip};
-    if matches!(skip_reason(prompt, PolishKind::Prompt), Some(Skip::Empty | Skip::Command | Skip::Reply)) {
+    if !asks_something(prompt) {
         return None;
     }
     // Where a search would have to ask, the model asks when it needs one.
-    let web = matches!(ctx.permissions.check("WebSearch", &json!({"query": "x"})), crate::permissions::Decision::Allow);
+    let web = may_search(&ctx.permissions);
     let around = Around::of(ctx, prompt, recent);
     *ctx.state.own.lock().unwrap() = Some(own(prompt, recent, &around));
     let (mut what, method) = (asking(model, SYSTEM, prompt, &around), asking(model, CRAFT, prompt, &around));
@@ -1461,26 +1539,15 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
     if let Some(list) = &installed {
         what.system = format!("{}\n\n{PAIR}{list}", if web { SYSTEM } else { PAIR_ONLY }.replacen("\"hard\": false", PAIRS, 1));
     }
-    let board = Arc::new(Board {
-        state: Mutex::new(State { named: !web && installed.is_none(), ..State::default() }),
-        changed: tokio::sync::watch::Sender::new(()),
-        asking: tokio::sync::Semaphore::new(1),
-        model: model.to_string(),
-        // At most a tenth of the window (four characters a token), and no
-        // more than is read before starting: three thousand tokens.
-        whole: (window * 4 / 10).clamp(3_000, 12_000),
-        kept,
-        began: Instant::now(),
-        since: SystemTime::now(),
-    });
+    let board = Arc::new(Board::new(model, window, kept, !web && installed.is_none()));
     let (tx, events) = unbounded_channel();
     let mut own = ctx.clone();
     own.event_tx = Some(tx);
-    let mut looking = Looking { board, task: None, waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window };
+    let mut looking = Looking { board, task: None, waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole: None };
     if web {
         let (shared, asked, skills) = (looking.board.clone(), prompt.to_string(), installed.is_some());
         looking.task = Some(tokio::spawn(async move {
-            run(&own, &shared, &asked, what, method, skills).await;
+            run(&own, &shared, &asked, What::Ask { question: what, skills }, method).await;
             shared.change(|s| s.over = true);
         }));
     } else {
@@ -1498,6 +1565,76 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], w
         looking.waiting = Some((own, method));
     }
     Some(looking)
+}
+
+/// The tool with which the agent says what its request rests on.
+pub const TOOL: &str = "LookUp";
+
+/// Goes with a request the agent itself decides about, as the last thing it
+/// reads: a model that feels sure does not look, unless it has just been asked
+/// whether it should.
+pub const DECIDE: &str = "<before_you_start>\nDecide first: does this rest on something out in the world that you have not opened in this session (a real thing it has to look, sound or work like, the best work of its kind, facts that may have changed, what is known or disputed)? What you remember of it is a guess that feels like knowledge. If so, or if the person says how long this may take, your first step is LookUp, before a word to them. If an installed skill is for this kind of work, open it in the same step. If all it needs is here, go straight on.\n</before_you_start>";
+
+/// What the form in [`SYSTEM`] says of one of its fields.
+fn about(field: &str) -> String {
+    let lead = format!("- \"{field}\": ");
+    SYSTEM.lines().find_map(|line| line.strip_prefix(&lead)).unwrap_or_default().to_string()
+}
+
+pub fn tool_def() -> ToolDef {
+    let rests_on = SYSTEM.split_once("Look up the real thing the result will be held against:\n").and_then(|(_, rest)| rest.split_once("\n\nReply with only JSON")).map_or("", |(text, _)| text);
+    // What the form says of the searches as a whole.
+    let searches = SYSTEM.lines().skip_while(|l| !l.starts_with("- \"personal\"")).filter_map(|l| l.strip_prefix("- ").filter(|l| !l.starts_with('"'))).collect::<Vec<_>>().join(" ");
+    let text = |about: String| json!({"type": "string", "description": about});
+    ToolDef::new(
+        TOOL,
+        &format!("Opens the real things a request rests on before you work or answer, because what a model remembers is a guess that feels like knowledge. You say what they are; Meccha searches, opens the best pages and pictures side by side, asks what sets the best work of this kind apart, and shows you all of it before your next step. Once for a request, as its first step; look further with WebSearch and WebFetch.\n\nWhat has to be looked up:\n{rests_on}"),
+        json!({
+            "type": "object",
+            "properties": {
+                "personal": {"type": "boolean", "description": about("personal")},
+                "own": {"type": "array", "items": {"type": "string"}, "description": about("own")},
+                "hard": {"type": "boolean", "description": about("hard")},
+                "look": {"type": "array", "description": searches, "items": {"type": "object", "required": ["for", "search"], "properties": {
+                    "for": text("What to see or learn, in a few words".into()),
+                    "alone": text("For the part people will look at or test hardest: how it is seen or tested by itself while it is being made; else empty".into()),
+                    "search": text("The search".into()),
+                    "originals": {"type": "array", "items": {"type": "string"}, "description": "With pictures: three short searches for places that keep the originals"},
+                    "pictures": {"type": "boolean", "description": about("pictures")}
+                }}},
+                "made": text(about("made")),
+                "time": {"type": "object", "description": about("time"), "properties": {"said": {"type": "string"}, "minutes": {"type": "number"}}}
+            },
+            "required": ["personal", "own", "hard", "look"]
+        }),
+    )
+}
+
+/// The call only says it; the look itself begins before the next step
+/// ([`asked_for`]), where its pictures can go along.
+pub fn tool_run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+    Box::pin(async move {
+        *ctx.state.look_up.lock().unwrap() = Some(input.clone());
+        ToolOutcome::ok(if looks(input).is_empty() { "Noted." } else { "Being looked up. What was found follows." })
+    })
+}
+
+/// Begin the look the agent asked for, at what it named in `value`.
+pub fn asked_for(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], window: usize, value: Value) -> Looking {
+    let around = Around::of(ctx, prompt, recent);
+    *ctx.state.own.lock().unwrap() = Some(own(prompt, recent, &around));
+    let method = asking(model, CRAFT, prompt, &around);
+    let board = Arc::new(Board::new(model, window, Vec::new(), false));
+    let (tx, events) = unbounded_channel();
+    let mut own = ctx.clone();
+    own.event_tx = Some(tx);
+    let (shared, asked) = (board.clone(), prompt.to_string());
+    let whole = Some(!looks(&value).is_empty());
+    let task = tokio::spawn(async move {
+        run(&own, &shared, &asked, What::Said(value), method).await;
+        shared.change(|s| s.over = true);
+    });
+    Looking { board, task: Some(task), waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole }
 }
 
 impl Looking {
@@ -1538,9 +1675,10 @@ impl Looking {
         };
         {
             let board = self.board.clone();
-            let ready = board.until(State::ready);
+            let whole = self.whole.is_some();
+            let ready = board.until(move |s| if whole { s.over } else { s.ready() });
             tokio::pin!(ready);
-            let late = tokio::time::sleep_until(board.began + START);
+            let late = tokio::time::sleep_until(board.began + if whole { HOLD } else { START });
             tokio::pin!(late);
             loop {
                 tokio::select! {
@@ -1571,6 +1709,9 @@ impl Looking {
                 out.push(again);
             }
             if settled {
+                if self.whole == Some(true) {
+                    out.insert(0, Block::Text { text: format!("{OPEN}\nNothing came of it: no search brought anything that opens. Look yourself in other words (WebSearch, Browser), or say in your answer what could not be checked.\n</first_look>") });
+                }
                 return out;
             }
             out.insert(0, Block::Text { text: format!("{OPEN}\nMeccha is finding out whether this rests on something real out in the world. If it does, that comes as a message with your next step. Until then look at what is here (the folder, the person's files, the programs, the installed skills), and settle how to do it once you have seen the real thing.\n</first_look>") });
@@ -1829,6 +1970,17 @@ pub(crate) mod tests {
         let system = body["system"].to_string();
         let is = |text: &str| system.contains(text);
         if is("decide what has to be looked up") { "what" } else if is("You are the expert in its field") { "method" } else if is("An able colleague listed") { "more" } else if is("The numbered sheets") { "choose" } else { "work" }
+    }
+
+    #[test]
+    fn the_tool_says_what_the_question_says() {
+        let def = tool_def();
+        assert!(def.description.contains("- facts that decide the result") && def.description.trim_end().ends_with("small programs with ordinary tools, and talk."), "{}", def.description);
+        let fields = &def.input_schema["properties"];
+        for field in ["personal", "own", "hard", "look", "made", "time"] {
+            assert!(fields[field]["description"].as_str().is_some_and(|d| d.len() > 40), "{field}: {}", fields[field]);
+        }
+        assert!(fields["look"]["description"].as_str().unwrap().contains("Word a search as a page"));
     }
 
     #[test]
