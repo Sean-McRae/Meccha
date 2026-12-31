@@ -8626,7 +8626,7 @@ pub(crate) mod tests {
             let server = MockServer::start(vec![Reply::Text("fine".into())]).await;
             let mut agent = mock_agent(dir.path(), &server.url, 100_000);
             agent.messages = history;
-            agent.run_turn("leave Sunday out", &None).await;
+            tokio::time::timeout(std::time::Duration::from_secs(60), agent.run_turn("leave Sunday out", &None)).await.expect("it does not end");
             let all = crate::memory::episodes::read_all(&crate::memory::project_root(dir.path()));
             all.iter().find(|e| e.kind == "user").unwrap().data["followup"].clone()
         };
@@ -8650,7 +8650,7 @@ pub(crate) mod tests {
             }
             agent.messages.push(Message::user_text("earlier"));
             agent.messages.push(Message::assistant_text("answered"));
-            agent.run_turn("Run the 60-step migration.", &None).await;
+            tokio::time::timeout(std::time::Duration::from_secs(120), agent.run_turn("Run the 60-step migration.", &None)).await.expect("it does not end");
             let bodies = server.bodies.lock().unwrap();
             let heard = bodies.iter().map(|b| b.to_string().matches("no mission holds it together").count()).max().unwrap_or(0);
             (server.summaries.load(std::sync::atomic::Ordering::SeqCst), heard)
