@@ -22,6 +22,7 @@ mod files;
 pub(crate) mod parts;
 mod project;
 mod reached;
+mod sent;
 use files::files_of;
 pub(crate) use reached::{written_by, Unread};
 
@@ -1373,15 +1374,16 @@ impl PermissionEngine {
         if grants.is_empty() {
             return false;
         }
+        // A yes to exactly this call.
+        if grants.contains(&as_shown(tool, input, &self.cwd)) {
+            return true;
+        }
         match session_grant_with(tool, input, &self.cwd, self.scratch()) {
             // Letting a host be reached is no answer to what the call does.
-            SessionGrant::Domain(_) if tool != "WebFetch" => {
-                grants.contains(&as_shown(tool, input, &self.cwd))
-                    || match usual_grant(tool, input, &self.cwd, self.scratch()) {
-                        SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
-                        grant => grants.contains(&grant),
-                    }
-            }
+            SessionGrant::Domain(_) if tool != "WebFetch" => match usual_grant(tool, input, &self.cwd, self.scratch()) {
+                SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
+                grant => grants.contains(&grant),
+            },
             SessionGrant::Sites(sites) => sites.into_iter().all(|s| grants.contains(&SessionGrant::Sites(vec![s]))),
             SessionGrant::Programs(programs) => programs.into_iter().all(|p| grants.contains(&SessionGrant::Programs(vec![p]))),
             grant => grants.contains(&grant),
@@ -1406,6 +1408,16 @@ impl PermissionEngine {
 
     fn rule_gives(&self, tool: &str, effect: &str, place: &str) -> bool {
         self.allow.read().unwrap().iter().any(|r| r.gives_there(tool, effect, place))
+    }
+
+    /// What a command or a server's tool sends, where its place and who gets
+    /// it are certain and it does nothing else; see [`sent`].
+    pub fn told_sends(&self, tool: &str, input: &Value) -> Option<Vec<acts::Sending>> {
+        if let Some((tool, input)) = crate::shell::with_cwd(&self.cwd, || crate::tools::registry::permission_alias(tool, input)) {
+            return self.told_sends(&tool, &input);
+        }
+        let ours = |path: &Path| (self.within_workspace(path) || self.in_scratch(path)) && self.file_rule(RuleKind::Deny, path, false).or_else(|| self.file_rule(RuleKind::Ask, path, false)).is_none();
+        crate::shell::with_cwd(&self.cwd, || sent::of(tool, input, &self.cwd, &ours))
     }
 
     /// Whether rules of the person's own let this happen while nobody is

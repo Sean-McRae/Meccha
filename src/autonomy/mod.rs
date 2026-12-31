@@ -94,6 +94,9 @@ pub struct MissionAuto {
     /// The auditor's latest pre-registered expectations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plan: Vec<audit::Expectation>,
+    /// What the plan was written from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plan_for: String,
     /// Every audit round: verdict, assertions, duration, model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audits: Vec<audit::AuditRecord>,

@@ -1182,7 +1182,7 @@ impl Agent {
                 crate::org::blind_view(mission);
             }
         }
-        let block = state.prompt_block();
+        let block = state.prompt_block_within(harness::ledger_room(self.window()));
         if !block.trim().is_empty() {
             body.push_str("\n\n");
             body.push_str(block.trim());
@@ -1669,7 +1669,7 @@ impl Agent {
 
     /// Close a trailing assistant tool call that has no matching tool result.
     fn repair_dangling_tool_uses(&mut self, reason: &str) {
-        let pending: Vec<String> = self
+        let pending: Vec<(String, String, Value)> = self
             .messages
             .last()
             .filter(|message| message.role == "assistant")
@@ -1678,7 +1678,7 @@ impl Agent {
                     .content
                     .iter()
                     .filter_map(|block| match block {
-                        Block::ToolUse { id, .. } => Some(id.clone()),
+                        Block::ToolUse { id, name, input } => Some((id.clone(), name.clone(), input.clone())),
                         _ => None,
                     })
                     .collect()
@@ -1693,10 +1693,10 @@ impl Agent {
         let mut picture = None;
         let mut blocks: Vec<Block> = pending
             .into_iter()
-            .map(|id| {
+            .map(|(id, name, input)| {
                 let done = finished.iter().find(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if *tool_use_id == id));
                 done.cloned().unwrap_or_else(|| {
-                    let mut content = reason.to_string();
+                    let mut content = self.not_run(reason, &name, &input);
                     if let Some(cut) = cut.take() {
                         // It may hold words of a page.
                         self.state.memory.taint();
@@ -2098,8 +2098,15 @@ impl Agent {
 
         // Keep up to a fifth of the window verbatim, starting at an assistant
         // message so tool calls stay paired with their results.
+        // The person's words, the notes and the ledger come before it: in a
+        // small window they leave it less, so that half stays for the work.
         let context_window = self.window().max(8_000);
-        let mut split = if matches!(trigger, "cycle" | "attempt" | "handoff" | "refused") { self.messages.len() } else { cmp::tail_start(&self.messages, context_window / 5) };
+        let ratio = self.runtime.provider.models.token_ratio(&self.model).max(0.5);
+        let half = (context_window as f64 / ratio) as usize / 2;
+        let always = (self.effective_system_prompt().len() + json_len(&self.tool_definitions()) + self.live_state_text().len()) / 4;
+        let carried = self.messages.iter().find(|m| cmp::is_summary(m)).map_or(0, |m| cmp::carried_chars(&m.text()) / 4);
+        let kept_whole = half.saturating_sub(always + carried).clamp(context_window / 16, context_window / 5);
+        let mut split = if matches!(trigger, "cycle" | "attempt" | "handoff" | "refused") { self.messages.len() } else { cmp::tail_start(&self.messages, kept_whole) };
         if split <= 1 {
             split = self.messages.len();
         }
@@ -2113,7 +2120,7 @@ impl Agent {
         let coverage = log.as_ref().and_then(|log| crate::memory::history::coverage_of(log, &prefix));
         let session8 = crate::memory::history::session8(&self.session_id);
         // As much as one request takes beside its instruction and the answer.
-        let room = (context_window * 9 / 10).saturating_sub(6_500) as f64 * 4.0 / self.runtime.provider.models.token_ratio(&self.model).max(0.5);
+        let room = (context_window * 9 / 10).saturating_sub(6_500) as f64 * 4.0 / ratio;
         let max_chars = (room as usize).clamp(6_000, 600_000);
         let transcript = cmp::transcript(&self.messages, split, max_chars);
         // Keep what is about to be summarized in the episode log first: a
@@ -2135,13 +2142,13 @@ impl Agent {
                 crate::memory::episodes::record_compaction(&self.state, &self.runtime.cwd, &self.session_id, self.depth, number, &transcript);
             }
         }
-        let state_block = self.harness_state().prompt_block();
+        let state_block = self.harness_state().prompt_block_within(harness::ledger_room(context_window));
         let budget = cmp::summary_char_budget(estimate_tokens("", &prefix) * 4);
         // What the person said stays as they said it, as far as it fits, and
         // what still holds of it does in any case: the model names that.
         let mut said = cmp::Said::in_messages(&prefix);
         let theirs = said.requests.clone();
-        let shortened = said.fit(cmp::said_budget(context_window));
+        let shortened = said.clone().fit(cmp::said_budget(context_window));
         // A Handoff brings its own summary: no model call.
         let provided = if trigger == "handoff" { crate::tools::context_tools::take_handoff(&self.session_id) } else { None };
         let register = &self.state.rules;
@@ -2156,6 +2163,8 @@ impl Agent {
         } else if unread > 0 && !register.bring_up_to_date(&self.runtime, &self.state, &self.model).await && shortened {
             self.emit_tx(tx, AgentEvent::Notice("What of your messages still holds could not be picked out; their longest parts are only in the session log now".into()));
         }
+        said.settle(&register.all().into_iter().map(|rule| rule.text).collect::<Vec<_>>());
+        said.fit(cmp::said_budget(context_window));
         let (summary, fell_back) = match summary {
             Ok(text) => (text, false),
             Err(reason) if auto => {
@@ -2174,6 +2183,7 @@ impl Agent {
         // What did not work is no part of a text that is written anew each
         // time: it goes along as it is.
         let mut tried = crate::tried::Tried::in_messages(&prefix);
+        let (summary, settled) = cmp::settled_notes(&summary);
         let (summary, named) = crate::tried::split(&summary);
         tried.take(&named);
         tried.fit((context_window / 5).max(2_000));
@@ -2203,7 +2213,7 @@ impl Agent {
         // no model), and the notes the model wrote for itself: both are
         // carried in the summary and survive every later compaction.
         let notes = {
-            let mut notes = cmp::notes_in(&prefix);
+            let mut notes = cmp::settle_notes(cmp::notes_in(&prefix), &settled);
             for note in crate::tools::context_tools::take_notes(&self.session_id) {
                 if !notes.contains(&note) {
                     notes.push(note);
@@ -2229,7 +2239,8 @@ impl Agent {
         // Put back, once, what the summarized part was working with: the
         // files it read or edited, skills it invoked, instructions loaded on
         // demand, and a small code map of them.
-        if let Some(block) = self.rehydration(&prefix, &tail, &files, context_window) {
+        let left = half.saturating_sub(always + estimate_tokens("", std::slice::from_ref(&summary_message)) + estimate_tokens("", &tail));
+        if let Some(block) = self.rehydration(&prefix, &tail, &files, context_window, (left * 4).max(context_window / 10)) {
             if let Some(Block::Text { text }) = summary_message.content.first_mut() {
                 text.push_str("\n\n");
                 text.push_str(&block);
@@ -2420,8 +2431,9 @@ impl Agent {
     }
 
     /// The harness block re-attached after a compaction (see
-    /// `compaction::rehydration`): at most a tenth of the window.
-    fn rehydration(&self, prefix: &[Message], tail: &[Message], edited: &[String], context_window: usize) -> Option<String> {
+    /// `compaction::rehydration`): at most a tenth of the window, and of
+    /// files no more than `left` characters.
+    fn rehydration(&self, prefix: &[Message], tail: &[Message], edited: &[String], context_window: usize, left: usize) -> Option<String> {
         let budget_chars = (context_window * 4 / 10).min(400_000);
         let runtime = self.runtime.clone();
         let skill_body = move |name: &str| runtime.find_skill(name).map(|s| crate::skill_text::kept(&runtime, &s));
@@ -2451,6 +2463,7 @@ impl Agent {
             &crate::compaction::Rehydrate {
                 cwd: &self.runtime.cwd,
                 budget_chars,
+                files_chars: left,
                 skill_body: &skill_body,
                 instructions: self.state.memory.loaded_instructions(&self.session_id),
                 code_map,
@@ -2467,7 +2480,10 @@ impl Agent {
             return None;
         }
         let mut state = self.harness_state();
-        let ground = crate::shift::begin(&mut state, &self.runtime.cwd);
+        let mut ground = crate::shift::begin(&mut state, &self.runtime.cwd);
+        // The ledger goes out whole with the next message, facts and all.
+        ground.facts.clear();
+        ground.untrusted.clear();
         if ground.is_empty() {
             return None;
         }
@@ -2982,7 +2998,8 @@ impl Agent {
         use crate::mission::grants;
         if self.may_send_something() {
             let placed = crate::tools::browser::placed(&self.session_id, name, input);
-            let sends = self.of_live_mission(|mission, dir| grants::covers(mission, dir, name, &placed)).flatten();
+            let given = self.of_live_mission(grants::sends).unwrap_or_default();
+            let sends = self.sends_given(&given, name, &placed);
             if sends.is_some_and(|sends| self.permissions.check_with(vec![sends], name, &placed) == Decision::Allow) {
                 return true;
             }
@@ -3010,7 +3027,18 @@ impl Agent {
     /// Whether all this placed call sends goes where the person said this
     /// mission may send.
     fn mission_sends(&self, name: &str, placed: &Value) -> bool {
-        self.of_live_mission(|mission, dir| crate::mission::grants::covers(mission, dir, name, placed).is_some()).unwrap_or(false)
+        self.of_live_mission(crate::mission::grants::sends).is_some_and(|given| self.sends_given(&given, name, placed).is_some())
+    }
+
+    /// The grant for this call, when all it sends goes to `given` places and
+    /// people: read from the page or window, or, for a command and a server's
+    /// tool, from the call itself where it is certain there.
+    fn sends_given(&self, given: &[(String, String)], name: &str, placed: &Value) -> Option<crate::permissions::SessionGrant> {
+        use crate::mission::grants;
+        match self.permissions.told_sends(name, placed) {
+            Some(sends) => grants::all_given(given, sends).map(|_| self.permissions.just_this(name, placed)),
+            None => grants::covered(given, name, placed),
+        }
     }
 
     /// Whether this call was allowed by what the mission might send `before`
@@ -3022,7 +3050,7 @@ impl Agent {
             return false;
         }
         let placed = crate::tools::browser::placed(&self.session_id, name, input);
-        grants::covered(before, name, &placed).is_some() && grants::covered(&now, name, &placed).is_none() && self.permissions.check(name, &placed) != Decision::Allow
+        self.sends_given(before, name, &placed).is_some() && self.sends_given(&now, name, &placed).is_none() && self.permissions.check(name, &placed) != Decision::Allow
     }
 
     /// What a call does outside the project, on the page it is for.
@@ -3695,7 +3723,7 @@ impl Agent {
             if !written && !looks && self.message_waits() {
                 let (count, them) = (rest.len(), if rest.len() == 1 { "it was" } else { "they were" });
                 self.emit_tx(tx, AgentEvent::Notice(format!("Your message goes first: {} held back, {them} planned without it", crate::interactive::pluralize(count, "step"))));
-                result_blocks.extend(rest.iter().map(|(id, _, _)| Block::ToolResult { tool_use_id: id.clone(), content: HELD_BACK.to_string(), is_error: true }));
+                result_blocks.extend(rest.iter().map(|(id, name, input)| Block::ToolResult { tool_use_id: id.clone(), content: self.not_run(HELD_BACK, name, input), is_error: true }));
                 break;
             }
             // One dialog at a time, then the calls they cover. The result of
@@ -3853,6 +3881,22 @@ impl Agent {
         }
     }
 
+    /// The result of a call that never ran, for the reason in `why`. What the
+    /// agent had found out and was about to write down is kept all the same,
+    /// in case it does not come back to it.
+    fn not_run(&self, why: &str, name: &str, input: &Value) -> String {
+        // Only where the call would have run: no rule, hook or tool list of
+        // the person's stands against it.
+        let free = matches!(name, "GoalUpdate" | "ContextStatus") && self.depth == 0 && self.may_use(name) && !self.runtime.hooks.has("PreToolUse") && matches!(self.permissions.check(name, input), Decision::Allow);
+        if free && name == "GoalUpdate" && crate::tools::keep_facts(&self.tool_context(), input) > 0 {
+            return format!("{why} The facts in it are in the ledger as they stood, marked as not looked at again; the rest of it is not done.");
+        }
+        if free && name == "ContextStatus" && crate::tools::context_tools::keep_note(&self.session_id, input).is_some() {
+            return format!("{why} The note in it is kept.");
+        }
+        why.to_string()
+    }
+
     /// Results for the calls after one that was moved to the background.
     fn left_undone(&self, tx: &Option<UnboundedSender<AgentEvent>>, wrote: bool, started: &[PreparedCall], rest: &[(String, String, Value)]) -> Vec<Block> {
         let undone = if wrote {
@@ -3862,9 +3906,9 @@ impl Agent {
         };
         let started = started.iter().map(|call| {
             self.emit_tx(tx, AgentEvent::ToolResult { tool_use_id: call.id.clone(), name: call.name.clone(), output: undone.to_string(), is_error: true });
-            &call.id
+            (&call.id, &call.name, &call.input)
         });
-        started.chain(rest.iter().map(|(id, _, _)| id)).map(|id| Block::ToolResult { tool_use_id: id.clone(), content: undone.to_string(), is_error: true }).collect()
+        started.chain(rest.iter().map(|(id, name, input)| (id, name, input))).map(|(id, name, input)| Block::ToolResult { tool_use_id: id.clone(), content: self.not_run(undone, name, input), is_error: true }).collect()
     }
 
     /// PostToolBatch: one hook per batch, before the next model request.
@@ -3927,7 +3971,7 @@ impl Agent {
     ) -> Vec<Block> {
         tool_uses
             .iter()
-            .map(|(id, name, _)| {
+            .map(|(id, name, input)| {
                 let call = prepared.iter().find(|call| &call.id == id);
                 let content = match call {
                     Some(call) if call.stops_turn => call
@@ -3935,7 +3979,7 @@ impl Agent {
                         .as_ref()
                         .map(|outcome| outcome.output.clone())
                         .unwrap_or_else(|| crate::ui::interrupted_denial_message(name)),
-                    _ => crate::ui::NOT_RUN_MESSAGE.to_string(),
+                    _ => self.not_run(crate::ui::NOT_RUN_MESSAGE, name, input),
                 };
                 if call.is_some_and(|call| call.announced) {
                     self.emit_tx(
@@ -4321,7 +4365,7 @@ impl Agent {
             }
         }
         let mut mission_open_seen = String::new();
-        let mut mission_audits = 0usize;
+        let mut mission_audits = autonomy::Audits::default();
         let mut steps_over_budget = 0usize;
         let mut mission_note: Option<String> = None;
         let mission_done_at_start = self
@@ -5871,7 +5915,7 @@ impl Agent {
         final_text: &str,
         nudges: &mut usize,
         last_open: &mut String,
-        audits: &mut usize,
+        audits: &mut autonomy::Audits,
         mission_done_at_start: bool,
     ) -> MissionGateAction {
         let mut state = self.harness_state();
@@ -5979,12 +6023,6 @@ impl Agent {
             self.emit_tx(tx, AgentEvent::Notice(stopped_with_open_goal(open.len())));
             return MissionGateAction::FinishWithNote(self.stalled_note(&open));
         }
-        let rounds = knobs.audit_rounds.max(1);
-        if *audits >= rounds {
-            return MissionGateAction::FinishWithNote(harness::finish_with_open_note(&[
-                "Completion was not confirmed by the independent audit budget.".to_string(),
-            ]));
-        }
         let mut inputs = self.gather_audit_inputs(tx).await;
         // Criteria met early with time to spare and weak verification: one
         // round strengthening it before the audit (measured, once).
@@ -6005,25 +6043,20 @@ impl Agent {
                 return MissionGateAction::Continue(prompt);
             }
         }
-        *audits += 1;
-        self.emit_tx(
-            tx,
-            AgentEvent::Checking(format!(
-                "Checking the goal is met · independent audit (round {} of {rounds})",
-                *audits
-            )),
-        );
+        let before = audits.last.map(|n| format!(" · round {}, {} before", audits.round + 1, crate::interactive::pluralize(n, "gap"))).unwrap_or_default();
+        audits.round += 1;
+        self.emit_tx(tx, AgentEvent::Checking(format!("Checking the goal is met · independent audit{before}")));
         let started = Instant::now();
         // An auditor that says nothing usable has not looked: that is no
         // finding about the work. Another gets the question once.
-        let mut audited = self.audited(tx, final_text, &mut inputs, *audits - 1).await;
+        let mut audited = self.audited(tx, final_text, &mut inputs, audits.round - 1).await;
         let unclear = |audited: &Option<(String, String)>| audited.as_ref().is_none_or(|(report, _)| harness::parse_audit_verdict(report) == AuditVerdict::Unknown);
         if unclear(&audited) {
             self.emit_tx(tx, AgentEvent::Checking("The audit gave no clear verdict · asking once more".to_string()));
-            audited = self.audited(tx, final_text, &mut inputs, *audits).await;
+            audited = self.audited(tx, final_text, &mut inputs, audits.round).await;
         }
         if unclear(&audited) {
-            return self.audit_without_verdict(tx, audited, audits, rounds, started, &inputs, final_text).await;
+            return self.audit_without_verdict(tx, audited, audits, started, &inputs, final_text).await;
         }
         let (report, audit_model) = audited.unwrap_or_default();
         let current = self.harness_state().mission.unwrap_or_else(|| mission.clone());
@@ -6042,13 +6075,13 @@ impl Agent {
                 if gaps.is_empty() {
                     AuditVerdict::Met
                 } else {
-                    self.record_audit(*audits, started, &audit_model, auditor_label, "not_met", gaps.len(), assertions, omitted);
+                    self.record_audit(audits.round, started, &audit_model, auditor_label, "not_met", &gaps, assertions, omitted);
                     let report = format!(
                         "AUDIT: NOT MET\nThe auditor reported the goal met, but the harness's own checks disagree:\n{}\n\nAuditor's report:\n{}",
                         gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"),
                         report.trim()
                     );
-                    return self.audit_not_met(tx, &report, audits, rounds, &current, &inputs, final_text).await;
+                    return self.audit_not_met(tx, &report, audits, &gaps, &current, &inputs, final_text).await;
                 }
             }
             other => other,
@@ -6058,7 +6091,15 @@ impl Agent {
             AuditVerdict::Impossible(_) => "impossible",
             _ => "not_met",
         };
-        self.record_audit(*audits, started, &audit_model, auditor_label, final_label, report_gaps.len() + inputs.gaps(&current).len(), assertions, omitted);
+        let mut gaps = inputs.gaps(&current);
+        gaps.extend(report_gaps);
+        if final_label == "not_met" {
+            gaps.extend(crate::autonomy::audit::named_gaps(&report));
+            if gaps.is_empty() {
+                gaps.push("the auditor did not confirm it and named nothing in particular".to_string());
+            }
+        }
+        self.record_audit(audits.round, started, &audit_model, auditor_label, final_label, &gaps, assertions, omitted);
         let current = self.harness_state().mission.unwrap_or(current);
         match verdict {
             AuditVerdict::Met => {
@@ -6084,7 +6125,7 @@ impl Agent {
                 );
                 MissionGateAction::FinishWithNote(summary)
             }
-            AuditVerdict::NotMet | AuditVerdict::Unknown => self.audit_not_met(tx, &report, audits, rounds, &current, &inputs, final_text).await,
+            AuditVerdict::NotMet | AuditVerdict::Unknown => self.audit_not_met(tx, &report, audits, &gaps, &current, &inputs, final_text).await,
         }
     }
 
@@ -6149,8 +6190,7 @@ impl Agent {
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         audited: Option<(String, String)>,
-        audits: &mut usize,
-        rounds: usize,
+        audits: &mut autonomy::Audits,
         started: Instant,
         inputs: &harness::AuditInputs,
         final_text: &str,
@@ -6158,11 +6198,11 @@ impl Agent {
         let (report, model) = audited.unwrap_or_default();
         let Some(mission) = self.harness_state().mission else { return MissionGateAction::Finish };
         let gaps = inputs.gaps(&mission);
-        self.record_audit(*audits, started, &model, "unknown", if gaps.is_empty() { "unknown" } else { "not_met" }, gaps.len(), Vec::new(), Vec::new());
+        self.record_audit(audits.round, started, &model, "unknown", if gaps.is_empty() { "unknown" } else { "not_met" }, &gaps, Vec::new(), Vec::new());
         let mission = self.harness_state().mission.unwrap_or(mission);
         if !gaps.is_empty() {
             let report = format!("AUDIT: NOT MET\nThe auditor came to no verdict. Meccha's own checks show gaps:\n{}", gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"));
-            return self.audit_not_met(tx, &report, audits, rounds, &mission, inputs, final_text).await;
+            return self.audit_not_met(tx, &report, audits, &gaps, &mission, inputs, final_text).await;
         }
         let why = "finished by the agent's account and Meccha's own checks; not confirmed by an independent audit, which came to no verdict";
         let summary = harness::final_report(&mission, why, Some(report.as_str()).filter(|r| !r.trim().is_empty()), inputs);
@@ -6171,16 +6211,17 @@ impl Agent {
         MissionGateAction::FinishWithNote(summary)
     }
 
-    /// The audit found gaps: back to work with its findings. After the last
-    /// round a mission somebody can stop begins another way with them, as
-    /// one that stands still does; elsewhere it finishes with the report.
+    /// The audit found gaps: back to work with its findings, for as long as
+    /// they get fewer. Where they do not, that is standing still like any
+    /// other: another way is tried, and a run that is to end by itself ends
+    /// after a few of them, not confirmed and with what is missing.
     #[allow(clippy::too_many_arguments)]
     async fn audit_not_met(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         report: &str,
-        audits: &mut usize,
-        rounds: usize,
+        audits: &mut autonomy::Audits,
+        gaps: &[String],
         mission: &harness::Mission,
         inputs: &harness::AuditInputs,
         final_text: &str,
@@ -6188,25 +6229,43 @@ impl Agent {
         if mission.status == "done" {
             self.settle_mission("active", None);
         }
-        if *audits >= rounds && self.goes_on() {
+        let spent = mission.ext.tighten || crate::mission::over_budget(mission) || crate::autonomy::pacing::working_budget_spent(mission);
+        let rounds = self.knobs().audit_rounds;
+        if audits.fewer(gaps.len()) {
+            // Not standing still, whatever was tried before it.
+            if let Some(m) = self.state.mission.lock().unwrap().as_mut() {
+                m.autonomy.fresh_starts = 0;
+            }
+        }
+        let stands = audits.still >= rounds;
+        if stands && !spent {
             if let Some(next) = self.try_afresh(tx, final_text).await {
-                *audits = 0;
-                return MissionGateAction::Continue(format!("{}\n\n{next}", harness::audit_feedback_prompt(report)));
+                audits.another_way(rounds);
+                let found = if next.starts_with("<hand_over>") { harness::audit_findings(report) } else { harness::audit_feedback_prompt(report) };
+                return MissionGateAction::Continue(format!("{found}\n\n{next}"));
             }
         }
         // Failing checks after the done claim close the attempt; the next
         // one starts as a shift with the attempt summaries.
         let retry = self.close_attempt_after_audit(inputs, final_text);
-        if *audits >= rounds {
-            self.emit_tx(
-                tx,
-                AgentEvent::Notice("The audit still reports gaps · goal saved · send a message to continue".to_string()),
-            );
+        if stands || spent {
+            let why = if mission.ext.tighten {
+                "It was to be wrapped up"
+            } else if spent {
+                "The budget is used up"
+            } else {
+                "Other ways were tried, and the gaps got no fewer"
+            };
+            self.emit_tx(tx, AgentEvent::Notice(format!("Not confirmed · the audit still finds {} · the work is saved · send a message to go on", crate::interactive::pluralize(gaps.len(), "gap"))));
+            let summary = harness::final_report(mission, "not confirmed", Some(report), inputs);
+            if spent {
+                self.settle_mission("stopped", Some(summary.clone()));
+            }
             return MissionGateAction::FinishWithNote(format!(
-                "Long-horizon note: the independent audit still reports gaps after {} rounds. Mission state is saved; send another prompt or resume this session to continue.\n\n{}\n{}",
-                audits,
+                "Not confirmed by an independent audit. {why} (audits: {}). Still missing:\n{}\nThe work is saved; send a message or resume this session to go on.\n\n{}\n{summary}",
+                audits.round,
+                gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"),
                 crate::tools::truncate_text(report.trim(), 1200),
-                harness::final_report(mission, "not met", Some(report), inputs)
             ));
         }
         self.emit_tx(
@@ -8556,6 +8615,41 @@ pub(crate) mod tests {
         assert_eq!(agent.state.mission.lock().unwrap().as_ref().unwrap().status, "done");
     }
 
+    /// A run that ends by itself is judged as one somebody watches: it goes
+    /// on for as long as the gaps get fewer, however many audits that takes,
+    /// tries other ways where they do not, and then says what is missing.
+    #[tokio::test]
+    async fn a_run_alone_goes_on_while_the_gaps_get_fewer_and_ends_not_confirmed_where_they_do_not() {
+        let audits = |gaps: &[usize]| -> Vec<Reply> {
+            gaps.iter().flat_map(|n| [Reply::Text(format!("AUDIT: NOT MET\nGaps:\n{}", (1..=*n).map(|i| format!("- page {i} is empty\n")).collect::<String>())), Reply::Text("I worked on them.".into())]).collect()
+        };
+        let run = |gaps: Vec<usize>, end: &'static str| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let mut script = greeting_mission_script("");
+            script.pop();
+            script.extend(audits(&gaps));
+            script.push(Reply::Text(end.into()));
+            let server = MockServer::start(script).await;
+            let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+            let result = agent.run_turn("Write greeting.txt saying hello.", &None).await.result;
+            let mission = agent.state.mission.lock().unwrap().clone().unwrap();
+            let seen = server.bodies.lock().unwrap().iter().map(|b| b.to_string()).collect::<Vec<_>>();
+            (result, mission, seen)
+        };
+        // Six audits, and one more after a round that closed nothing.
+        let (result, mission, _) = run(vec![6, 5, 4, 3, 3, 2, 1], "AUDIT: MET\nVerified: all").await;
+        assert!(result.contains("Mission report · goal met"), "{result}");
+        assert_eq!((mission.status.as_str(), mission.autonomy.audits.iter().map(|a| a.gaps).collect::<Vec<_>>()), ("done", vec![6, 5, 4, 3, 3, 2, 1, 0]));
+        // The same two again and again: two other ways, an honest hand-over,
+        // and the end with their names.
+        let (result, mission, seen) = run(vec![2; 9], "AUDIT: NOT MET\nGaps:\n- page 1 is empty\n- page 2 is empty").await;
+        assert!(result.contains("Not confirmed by an independent audit") && result.contains("- page 2 is empty\nThe work is saved"), "{result}");
+        assert_eq!((mission.status.as_str(), mission.autonomy.audits.len()), ("active", 5));
+        assert_eq!(mission.autonomy.audits.last().unwrap().missing.len(), 2);
+        assert!(mission.autonomy.audits[0].missing.is_empty(), "only the last one's words are kept");
+        assert!(seen.iter().any(|b| b.contains("<attempt_closed>")) && seen.iter().any(|b| b.contains("<hand_over>")));
+    }
+
     /// An auditor without a verdict has found nothing wrong: another is asked,
     /// and then the mission ends and says that nobody confirmed it.
     #[tokio::test]
@@ -8589,7 +8683,7 @@ pub(crate) mod tests {
             Decision::Deny(_)
         ));
         let result = agent.run_turn("Write greeting.txt saying hello.", &None).await;
-        assert!(result.result.contains("still reports gaps"), "{}", result.result);
+        assert!(result.result.contains("Not confirmed by an independent audit") && result.result.contains("Mission report · not confirmed"), "{}", result.result);
         assert!(result.result.contains("sealed check 1 failed"), "{}", result.result);
         let mission = agent.state.mission.lock().unwrap().clone().unwrap();
         assert_eq!(mission.status, "active");

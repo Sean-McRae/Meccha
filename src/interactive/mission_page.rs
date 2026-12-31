@@ -201,7 +201,9 @@ fn parts(shown: &Shown, width: usize) -> Vec<Part> {
             let what = if a.expect.is_empty() { &a.evidence } else { &a.expect };
             format!("{} {}", if a.result == AssertionResult::Failed { "Failed:" } else { "Not tested:" }, if what.is_empty() { a.id.as_str() } else { what })
         });
-        let gaps: Vec<String> = failed.chain(audit.omitted.iter().map(|o| format!("Left out: {o}"))).collect();
+        // The two kinds above stand among the missing too, in Meccha's words.
+        let named = audit.missing.iter().filter(|g| !g.starts_with("auditor: ") && !g.starts_with("omitted requirement: ")).cloned();
+        let gaps: Vec<String> = failed.chain(audit.omitted.iter().map(|o| format!("Left out: {o}"))).chain(named).collect();
         out.push(Part::List(if gaps.is_empty() { vec![pluralize(audit.gaps, "gap")] } else { gaps }, 5));
     }
 

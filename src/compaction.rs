@@ -23,7 +23,9 @@ pub const HISTORY_HEADING: &str = "## History (exact messages in the session log
 pub const NOTES_HEADING: &str = "## Your notes to self (written during the work, carried verbatim across compactions)";
 pub const WORK_HEADING: &str = "## What the harness saw this part do (mechanical, from the record; History(action=\"show\", id=\"call:<id>\") returns any exact result)";
 const WORK_ITEM_CHARS: usize = 160;
-const MAX_HISTORY_LINES: usize = 24;
+const MAX_HISTORY_LINES: usize = 8;
+/// How the model says which of its notes have had their day.
+const NOTES_SETTLED: &str = "notes settled:";
 /// Opens the instruction appended to the history for a cache-sharing
 /// summary request (see [`compaction_instruction`]).
 pub const COMPACTION_OPEN: &str = "<compaction_request>";
@@ -45,7 +47,7 @@ const MAX_FILES: usize = 80;
 const MAX_CARRIED_SUMMARY_CHARS: usize = 12_000;
 
 /// The system prompt for the summarizer.
-pub const SUMMARIZER_SYSTEM: &str = "You compress long coding-agent conversations into high-signal handoff notes so the work can continue for hours or days. Preserve: the user's goals and constraints, decisions made and why, verified facts and evidence (exact numbers, error messages, test names), key findings, files created/edited with exact paths, commands and results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. If the transcript starts with an earlier summary, fold it in: carry forward every still-relevant fact, path, decision and open item from it with its specifics intact; drop only what is resolved or superseded. Never restate specifics in vaguer words. Output concise Markdown with sections: Goal, Current state, Key findings and evidence, Decisions, Files/artifacts, Verification, Tried and failed, Open issues/blockers, Next steps. Under Tried and failed goes one line for every way that did not work, also one ruled out by looking or thinking: what was tried, why it failed, what showed it. Meccha keeps those lines word for word from then on, so write only new ones; when a kept one (W1, W2, …) works after all, write `works after all: W2` there. A persisted mission/task ledger is the source of truth and survives compaction; never mark work complete just because history was summarized.";
+pub const SUMMARIZER_SYSTEM: &str = "You compress long coding-agent conversations into high-signal handoff notes so the work can continue for hours or days. Preserve: the user's goals and constraints, decisions made and why, verified facts and evidence (exact numbers, error messages, test names), key findings, files created/edited with exact paths, commands and results (pass/fail), artifacts, unresolved bugs, blockers, open questions, and the next concrete steps. Do not invent anything. If the transcript starts with an earlier summary, fold it in: carry forward every still-relevant fact, path, decision and open item from it with its specifics intact; drop only what is resolved or superseded. Never restate specifics in vaguer words. Output concise Markdown with sections: Goal, Current state, Key findings and evidence, Decisions, Files/artifacts, Verification, Tried and failed, Open issues/blockers, Next steps. Under Tried and failed goes one line for every way that did not work, also one ruled out by looking or thinking: what was tried, why it failed, what showed it. Meccha keeps those lines word for word from then on, so write only new ones; when a kept one (W1, W2, …) works after all, write `works after all: W2` there. The notes to self (N1, N2, …) are kept word for word too: where some are settled and of no more use, or one line can stand for several, write on a line of its own `notes settled: N1, N4`, with ` -> ` and that one line behind it if something of them must stay. A persisted mission/task ledger is the source of truth and survives compaction; never mark work complete just because history was summarized.";
 
 pub fn approx_tokens(message: &Message) -> usize {
     crate::agent::estimate_tokens("", std::slice::from_ref(message))
@@ -193,6 +195,22 @@ impl Said {
         let summary = messages.iter().find(|m| is_summary(m)).map(Message::text).unwrap_or_default();
         let left_out = carried(&summary, REQUESTS_HEADING).iter().filter_map(|item| item.strip_suffix(LEFT_OUT)?.trim_start_matches("… ").parse::<usize>().ok()).sum();
         Self { requests: user_requests(messages), left_out }
+    }
+
+    /// Leave out what stands whole among the standing wishes `held` right
+    /// below: it would be there twice. The first request and the last stay.
+    pub fn settle(&mut self, held: &[String]) {
+        let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let held: Vec<String> = held.iter().map(|text| flat(text)).collect();
+        let last = self.requests.len().saturating_sub(1);
+        let mut i = 0;
+        self.requests.retain(|request| {
+            let typed = request.split(&format!("\n{READ_AS}")).next().unwrap_or(request);
+            let typed = flat(typed.strip_prefix("(steering) ").unwrap_or(typed));
+            let keep = i == 0 || i == last || typed.is_empty() || !held.iter().any(|text| text.contains(&typed));
+            i += 1;
+            keep
+        });
     }
 
     /// Fit the requests into `budget` bytes. True when words of theirs had
@@ -343,8 +361,7 @@ pub fn summary_message_with(number: usize, said: &Said, rules: &str, files: &[St
     if !history.is_empty() {
         text.push_str(HISTORY_HEADING);
         text.push('\n');
-        let skip = history.len().saturating_sub(MAX_HISTORY_LINES);
-        for line in history.iter().skip(skip) {
+        for line in merged_history(history) {
             text.push_str(&format!("- {line}\n"));
         }
         text.push('\n');
@@ -554,17 +571,55 @@ pub fn notes_section(notes: &[String]) -> Option<String> {
     }
     let mut out = String::from(NOTES_HEADING);
     out.push('\n');
-    for note in notes {
-        out.push_str(&item(note));
+    for (i, note) in notes.into_iter().enumerate() {
+        out.push_str(&if note.starts_with("… ") { item(note) } else { item(&format!("N{} {note}", i + 1)) });
     }
     out.push('\n');
     Some(out)
 }
 
+/// A summary without its lines on notes that are settled, and those: which
+/// notes, and what is to stand in their place.
+pub fn settled_notes(summary: &str) -> (String, Vec<(Vec<usize>, String)>) {
+    let mut settled = Vec::new();
+    let mut rest = Vec::new();
+    for line in summary.lines() {
+        let plain = line.trim().trim_start_matches(['-', '*', '•', '`', ' ']).trim_end_matches(['`', '*']);
+        let named = plain.get(..NOTES_SETTLED.len()).filter(|start| start.eq_ignore_ascii_case(NOTES_SETTLED)).map(|_| &plain[NOTES_SETTLED.len()..]);
+        let Some(named) = named else {
+            rest.push(line);
+            continue;
+        };
+        let (which, instead) = named.split_once("->").unwrap_or((named, ""));
+        let which = which.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.strip_prefix(['N', 'n'])?.parse().ok()).collect();
+        settled.push((which, instead.split_whitespace().collect::<Vec<_>>().join(" ")));
+    }
+    (rest.join("\n").trim().to_string(), settled)
+}
+
+/// `notes`, as an earlier summary numbers them, without those settled since.
+pub fn settle_notes(notes: Vec<String>, settled: &[(Vec<usize>, String)]) -> Vec<String> {
+    let gone = |n: usize| settled.iter().any(|(which, _)| which.contains(&n));
+    let count = notes.len();
+    let mut out: Vec<String> = notes.into_iter().enumerate().filter(|(i, note)| note.starts_with("… ") || !gone(i + 1)).map(|(_, note)| note).collect();
+    for (which, instead) in settled {
+        if !instead.is_empty() && which.iter().any(|n| (1..=count).contains(n)) && !out.contains(instead) {
+            out.push(instead.clone());
+        }
+    }
+    out
+}
+
 /// Notes carried by the earlier summary in `messages`, oldest first.
 pub fn notes_in(messages: &[Message]) -> Vec<String> {
     let Some(summary) = messages.iter().find(|m| is_summary(m)) else { return Vec::new() };
-    carried(&summary.text(), NOTES_HEADING)
+    carried(&summary.text(), NOTES_HEADING).into_iter().enumerate().map(|(i, note)| note.strip_prefix(&format!("N{} ", i + 1)).map(str::to_string).unwrap_or(note)).collect()
+}
+
+/// The characters of a summary that the next one carries on: all but the
+/// files put back behind it.
+pub fn carried_chars(text: &str) -> usize {
+    text.find(&format!("\n{REHYDRATED_OPEN}")).unwrap_or(text.len())
 }
 
 /// Keep the newest notes that `budget` characters hold, and say how many
@@ -922,6 +977,46 @@ pub fn clip_summary(text: &str, budget_chars: usize) -> String {
     out
 }
 
+/// Compactions that follow on each other, as one history line.
+struct Span {
+    first: String,
+    last: String,
+    session: String,
+    from: String,
+    to: String,
+}
+
+impl Span {
+    fn read(line: &str) -> Option<Self> {
+        let rest = line.strip_prefix("compactions ").or_else(|| line.strip_prefix("compaction "))?;
+        let (numbers, rest) = rest.split_once(" covers h:")?;
+        let (session, rest) = rest.split_once(':')?;
+        let (from, rest) = rest.split_once('–')?;
+        let (first, last) = numbers.split_once('–').unwrap_or((numbers, numbers));
+        let to = rest.chars().take_while(char::is_ascii_digit).collect();
+        Some(Self { first: first.into(), last: last.into(), session: session.into(), from: from.into(), to })
+    }
+
+    fn line(&self) -> String {
+        let numbers = if self.first == self.last { format!("compaction {}", self.first) } else { format!("compactions {}–{}", self.first, self.last) };
+        format!("{numbers} covers h:{}:{}–{}", self.session, self.from, self.to)
+    }
+}
+
+/// The history lines with all but the newest as one: they follow on each
+/// other, and the one names where they begin and end.
+fn merged_history(lines: &[String]) -> Vec<String> {
+    let (old, new) = lines.split_at(lines.len().saturating_sub(MAX_HISTORY_LINES));
+    let mut spans: Vec<Span> = Vec::new();
+    for span in old.iter().filter_map(|line| Span::read(line)) {
+        match spans.last_mut() {
+            Some(before) if before.session == span.session => (before.last, before.to) = (span.last, span.to),
+            _ => spans.push(span),
+        }
+    }
+    spans.iter().map(Span::line).chain(new.iter().cloned()).collect()
+}
+
 /// History lines carried by an earlier summary in `messages`.
 pub fn history_lines(messages: &[Message]) -> Vec<String> {
     let Some(summary) = messages.iter().find(|m| is_summary(m)) else { return Vec::new() };
@@ -955,6 +1050,8 @@ pub struct Rehydrate<'a> {
     pub cwd: &'a Path,
     /// Total characters the block may use.
     pub budget_chars: usize,
+    /// Of these, how many may be file contents: they can be read again.
+    pub files_chars: usize,
     /// A skill's text by name, with where its files are.
     pub skill_body: &'a dyn Fn(&str) -> Option<String>,
     /// Instructions loaded on demand earlier (label, text).
@@ -1041,8 +1138,10 @@ pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> O
     if !unsaid.is_empty() {
         parts.push(format!("Also in use, and too long to come back here (the Skill tool opens them again): {}\n", unsaid.join(", ")));
     }
+    let mut files_left = r.files_chars;
     for raw in recent_files(prefix).into_iter().filter(|p| !in_tail.contains(p)).take(REHYDRATE_FILES) {
-        if left < 400 {
+        let room = left.min(files_left);
+        if room < 1_000 {
             break;
         }
         let path = crate::config::resolve_user_path(&raw, r.cwd);
@@ -1058,7 +1157,7 @@ pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> O
             crate::memory::content_hash(&bytes),
             crate::tools::thousands(total)
         );
-        let cap = REHYDRATE_FILE_CHARS.min(left.saturating_sub(head.len() + 200));
+        let cap = REHYDRATE_FILE_CHARS.min(room.saturating_sub(head.len() + 200));
         let mut body = String::new();
         let mut shown = 0;
         for (i, line) in text.lines().enumerate() {
@@ -1081,6 +1180,7 @@ pub fn rehydration(prefix: &[Message], tail: &[Message], r: &Rehydrate<'_>) -> O
         }
         let part = format!("{head}{body}");
         left = left.saturating_sub(part.len());
+        files_left = files_left.saturating_sub(part.len());
         parts.push(part);
     }
     for (label, text) in &r.instructions {
@@ -1134,16 +1234,37 @@ mod work_tests {
     }
 
     #[test]
+    fn old_compactions_become_one_line_and_a_standing_wish_is_said_once() {
+        let mut lines: Vec<String> = Vec::new();
+        for i in 1..=40u64 {
+            lines.push(history_line(i as usize, "abcd1234", (i * 10, i * 10 + 9), &[i * 10], &[]));
+            lines = merged_history(&lines);
+        }
+        assert_eq!(lines.len(), MAX_HISTORY_LINES + 1, "{lines:?}");
+        assert_eq!(lines[0], "compactions 1–32 covers h:abcd1234:10–329");
+        assert_eq!(lines[8], "compaction 40 covers h:abcd1234:400–409 · failures h:abcd1234:400");
+        let mut said = Said { requests: ["Write the book.", "(steering) Prices are  net.", "Prices are net. Ask Ida about the rest.", "Prices are net."].map(String::from).to_vec(), left_out: 0 };
+        said.settle(&["Prices are net.".to_string()]);
+        assert_eq!(said.requests, ["Write the book.", "Prices are net. Ask Ida about the rest.", "Prices are net."]);
+    }
+
+    #[test]
     fn notes_are_carried_through_compaction() {
         let notes = vec!["parser state machine is in parse.rs:40".to_string(), "do not touch generated tables".to_string()];
         let block = notes_section(&notes).unwrap();
-        assert!(block.contains(NOTES_HEADING) && block.contains("- parser state machine is in parse.rs:40"), "{block}");
+        assert!(block.contains(NOTES_HEADING) && block.contains("- N1 parser state machine is in parse.rs:40"), "{block}");
         let summary = Message::from_meccha(format!("{SUMMARY_OPEN}\n{}\n{SUMMARY_CLOSE}", notes_section(&notes).unwrap()));
         assert_eq!(notes_in(&[summary]), notes);
         // Files put back behind them are none.
         let summary = Message::from_meccha(format!("{SUMMARY_OPEN}\n{SUMMARY_CLOSE}\n\n{}\n\n{REHYDRATED_OPEN}\n- a line of a file\n{REHYDRATED_CLOSE}", notes_section(&notes).unwrap()));
         assert_eq!(notes_in(&[summary]), notes);
         assert!(notes_section(&[]).is_none());
+        // The model says which are settled, and what stays of them.
+        let (summary, settled) = settled_notes("## Goal\nShip it.\n- `notes settled: N2, N9`\n- Notes settled: N1 -> parse.rs holds  the parser\n\n## Next steps\n- Go on.");
+        assert_eq!(summary, "## Goal\nShip it.\n\n## Next steps\n- Go on.");
+        let three = [notes.clone(), vec!["the third".to_string()]].concat();
+        assert_eq!(settle_notes(three.clone(), &settled), ["the third", "parse.rs holds the parser"]);
+        assert_eq!(settle_notes(three.clone(), &[(vec![7], "nobody's".into())]), three);
         // Over many compactions they stay within their room, counted.
         let mut notes = Vec::new();
         for i in 0..200 {
@@ -1170,6 +1291,7 @@ mod tests {
         let back = |prefix: &[Message], tail: &[Message]| rehydration(prefix, tail, &Rehydrate {
             cwd: dir.path(),
             budget_chars: 30_000,
+            files_chars: 30_000,
             skill_body: &|name| (name != "gone").then(|| format!("Base directory: /packs/{name}\n\nDo {name}.")),
             instructions: vec![],
             code_map: None,

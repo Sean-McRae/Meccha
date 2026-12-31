@@ -134,20 +134,27 @@ async fn status_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     } else {
         out.push_str("\nTo free space: ContextStatus(clear=[ids]) drops those results; Handoff(summary, next_steps) starts a fresh window from your summary.");
     }
-    if let Some(note) = input.get("note").and_then(|v| v.as_str()).map(str::trim).filter(|n| !n.is_empty()) {
-        let one_line = note.split_whitespace().collect::<Vec<_>>().join(" ");
-        let note = super::truncate_text(&one_line, 600);
-        let mut guard = REQUESTS.lock().unwrap();
-        let entry = guard.get_or_insert_with(HashMap::new).entry(ctx.session_id.clone()).or_default();
-        if !entry.notes.iter().any(|n| n == &note) {
-            entry.notes.push(note.clone());
-        }
-        let over = entry.notes.len().saturating_sub(50);
-        entry.notes.drain(..over);
+    if let Some(note) = keep_note(&ctx.session_id, input) {
         out.push_str(&format!("\nNote kept across compaction: \"{note}\""));
     }
     out.push_str("\nContextStatus(note=\"…\") keeps a line to yourself word for word across compaction.");
     ToolOutcome::ok(out)
+}
+
+/// Keep the note in `input` for the next compactions of `session`, and give
+/// it as it is kept.
+pub fn keep_note(session: &str, input: &Value) -> Option<String> {
+    let note = input.get("note").and_then(|v| v.as_str()).map(str::trim).filter(|n| !n.is_empty())?;
+    let one_line = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    let note = super::truncate_text(&one_line, 600);
+    let mut guard = REQUESTS.lock().unwrap();
+    let entry = guard.get_or_insert_with(HashMap::new).entry(session.to_string()).or_default();
+    if !entry.notes.iter().any(|n| n == &note) {
+        entry.notes.push(note.clone());
+    }
+    let over = entry.notes.len().saturating_sub(50);
+    entry.notes.drain(..over);
+    Some(note)
 }
 
 pub fn handoff<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {

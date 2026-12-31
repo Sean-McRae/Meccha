@@ -1112,6 +1112,7 @@ pub fn apply_goal_update(mission: &mut Option<Mission>, input: &Value, grounding
                     *existing = Belief::with_evidence(&id, &text, resolved.evidence, untrusted);
                     existing.derived_from = parents;
                 }
+                existing.unlooked = false;
                 continue;
             }
             let id = current.take_id("F");
@@ -1308,17 +1309,32 @@ fn open_first(items: &[Value], max: usize) -> (Vec<&Value>, Option<String>) {
     (keep.into_iter().map(|i| &items[i]).collect(), Some(more))
 }
 
+/// The characters the ledger takes at least in a request.
+const LEAST_LEDGER: usize = 14_000;
+
+/// The characters the ledger may take in a request: a tenth of the window.
+pub fn ledger_room(window: usize) -> usize {
+    (window * 4 / 10).clamp(LEAST_LEDGER, 100_000)
+}
+
+/// The facts that `room` characters hold. Where not all fit, those go first
+/// that are no longer held or that a later one sums up; then the oldest.
 fn facts_block(facts: &[Belief], room: usize) -> String {
-    let (lines, earlier) = newest(facts, room, |fact| {
+    let all = facts.len();
+    let fits = facts.iter().map(|f| f.line(600).chars().count() + 3).sum::<usize>() <= room;
+    let summed: std::collections::HashSet<&str> = facts.iter().filter(|f| !matches!(f.status, BeliefStatus::Suspect | BeliefStatus::Superseded)).flat_map(|f| f.derived_from.iter().filter(move |id| **id != f.id).map(String::as_str)).collect();
+    let facts: Vec<Belief> = facts.iter().filter(|f| fits || f.status != BeliefStatus::Superseded && !summed.contains(f.id.as_str())).cloned().collect();
+    let (lines, _) = newest(&facts, room, |fact| {
         // What came from outside stands apart, below.
         format!("{}- {}\n", if fact.is_untrusted() { "\u{1}" } else { "" }, fact.line(600))
     });
+    let earlier = all - lines.len();
     let (untrusted, trusted): (Vec<&str>, Vec<&str>) = lines.iter().map(String::as_str).partition(|l| l.starts_with('\u{1}'));
     let mut out = String::new();
     if !trusted.is_empty() || earlier > 0 {
         out.push_str("Facts (observed ones cite evidence the harness confirmed; inferred ones are the agent's conclusions):\n");
         if earlier > 0 {
-            out.push_str(&format!("- … {earlier} earlier facts are not shown here; {FIND_THEM}\n"));
+            out.push_str(&format!("- … {earlier} earlier facts are not shown here; {FIND_THEM}. Several that are settled can stand here as one: record it with derivedFrom=[their ids]\n"));
         }
         out.push_str(&trusted.concat());
     }
@@ -1457,6 +1473,11 @@ impl SessionState {
     /// work outgrows it: what does not fit is counted, never dropped in
     /// silence, and what is open goes before what is done.
     pub fn prompt_block(&self) -> String {
+        self.prompt_block_within(LEAST_LEDGER)
+    }
+
+    /// [`Self::prompt_block`] in about `most` characters.
+    pub fn prompt_block_within(&self, most: usize) -> String {
         let mut out = String::new();
         let mut facts_go = None;
         if let Some(mission) = &self.mission {
@@ -1573,11 +1594,11 @@ impl SessionState {
         }
         // The facts have the room the rest leaves.
         if let (Some(at), Some(mission)) = (facts_go, &self.mission) {
-            let room = 14_000usize.saturating_sub(out.chars().count()).max(2_000);
+            let room = most.saturating_sub(out.chars().count()).max(2_000);
             out.insert_str(at, &facts_block(&mission.facts, room));
         }
-        if out.chars().count() > 16_500 {
-            out = truncate_chars(&out, 16_500);
+        if out.chars().count() > most + 2_500 {
+            out = truncate_chars(&out, most + 2_500);
         }
         out
     }
@@ -2049,6 +2070,11 @@ pub fn audit_feedback_prompt(report: &str) -> String {
     )
 }
 
+/// The same findings for an agent that is to hand over, not to go on.
+pub fn audit_findings(report: &str) -> String {
+    format!("<mission_audit>\nAn independent auditor checked the workspace and did not confirm completion. It found:\n\n{}\n</mission_audit>", truncate_chars(report.trim(), 6000))
+}
+
 /// The report a mission ends with: what was verified, what was not, what
 /// the harness measured, and what more effort would buy. Built from the
 /// ledger and the audit, not from the agent's prose.
@@ -2118,9 +2144,25 @@ pub fn final_report(mission: &Mission, verdict: &str, audit_report: Option<&str>
     out
 }
 
+/// Keep the facts of an update that never ran, as they stood: what held it
+/// back says nothing against them. How many were new.
+pub fn keep_facts(mission: &mut Option<Mission>, input: &Value, grounding: &Grounding<'_>) -> usize {
+    let known = |mission: &Option<Mission>| mission.iter().flat_map(|m| &m.facts).map(|f| f.id.clone()).collect::<std::collections::HashSet<_>>();
+    let before = known(mission);
+    if mission.is_none() {
+        return 0;
+    }
+    for fact in input.get("facts").and_then(Value::as_array).into_iter().flatten() {
+        // One that cannot be read keeps no other from its place.
+        let _ = apply_goal_update(mission, &serde_json::json!({ "facts": [fact] }), grounding);
+    }
+    let new = mission.iter_mut().flat_map(|m| &mut m.facts).filter(|f| !before.contains(&f.id));
+    new.map(|fact| fact.unlooked = true).count()
+}
+
 pub fn finish_with_open_note(open: &[String]) -> String {
     let mut out = String::from(
-        "Long-horizon note: the mission still has open work after the per-turn continuation/audit budget was reached. State is saved; send another prompt or resume this session to continue.\n",
+        "Not finished: the work got no further, and this is still open. It is saved; send a message or resume this session to go on.\n",
     );
     for line in open.iter().take(8) {
         out.push_str(&format!("- {}\n", truncate_chars(line, 200)));
@@ -2161,6 +2203,7 @@ mod tests {
             mission.facts.push(Belief::inferred(&format!("F{i}"), &format!("Month {i} is off by {}. {}", i * 37, "The till was read twice. ".repeat(12))));
         }
         mission.facts[79].source = "https://books.test/list".into();
+        let mut summed_up = mission.clone();
         mission.next_steps = (1..=20).map(|i| format!("step {i}")).collect();
         let todos = (0..40).map(|i| json!({"content": format!("todo {i}."), "status": if i >= 37 { "pending" } else { "completed" }})).collect();
         // Next steps stand there only where no todo is open.
@@ -2171,6 +2214,16 @@ mod tests {
         assert!(block.contains("F80 [inferred") && block.contains("from https://books.test/list") && !block.contains("Month 1 is"), "{block}");
         let facts = block.matches("- F").count();
         assert!(facts >= 20 && block.contains(&format!("{} earlier facts are not shown here", 80 - facts)), "{facts}: {block}");
+        // A fact that sums up others stands for them.
+        let mut one = Belief::inferred("F81", "Months 20 to 80 are each off by 37 times their number.");
+        one.derived_from = (20..=80).map(|i| format!("F{i}")).collect();
+        summed_up.facts.push(one);
+        let merged = SessionState { mission: Some(summed_up), ..Default::default() };
+        let short = merged.prompt_block();
+        assert!(short.contains("F81 [inferred") && short.contains("Month 19 is") && short.contains("Month 1 is") && !short.contains("Month 80 is"), "{short}");
+        assert!(short.contains("61 earlier facts are not shown here"), "{short}");
+        // A larger window shows them all.
+        assert!(merged.prompt_block_within(ledger_room(200_000)).contains("Month 80 is"));
         assert!((37..40).all(|i| block.contains(&format!("todo {i}."))) && block.contains("16 more not shown here: 0 open, 16 done"), "{block}");
     }
 

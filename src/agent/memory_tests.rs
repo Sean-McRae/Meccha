@@ -114,7 +114,7 @@ async fn compaction_carries_mechanical_work_and_notes_to_self() {
     assert!(summary.contains(crate::compaction::WORK_HEADING), "{summary}");
     assert!(summary.contains("→ failed:") && summary.contains("· call:"), "{summary}");
     assert!(summary.contains(crate::compaction::NOTES_HEADING), "{summary}");
-    assert!(summary.contains("- the failing check is the missing file"), "{summary}");
+    assert!(summary.contains("- N1 the failing check is the missing file"), "{summary}");
     assert!(summary.contains("HANDOFF-SUMMARY: file missing"), "{summary}");
 }
 

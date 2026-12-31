@@ -16,6 +16,7 @@ pub const HEADING: &str = "## Did not work (kept word for word through every com
 const NAMED_UNDER: &str = "tried and failed";
 const AFTER_ALL: &str = "works after all";
 const LINE: usize = 600;
+const MORE_ALIKE: &str = " · failed alike, differing only in a number: ";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tried {
@@ -81,6 +82,23 @@ pub fn split(summary: &str) -> (String, Vec<String>) {
         return (summary.trim().to_string(), named);
     }
     (rest, named)
+}
+
+/// What a call that failed has in common with others: its line without the
+/// numbers in it. `None` for what somebody put in words.
+fn kind_of(line: &str) -> Option<String> {
+    let line = line.starts_with('`').then_some(line)?;
+    let line = line.rsplit_once(MORE_ALIKE).map_or(line, |(bare, _)| bare);
+    let line = line.rsplit_once(" · call:").map_or(line, |(bare, _)| bare);
+    let mut out = String::new();
+    for c in line.chars() {
+        match c.is_ascii_digit() {
+            true if out.ends_with('#') => {}
+            true => out.push('#'),
+            false => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 impl Tried {
@@ -154,10 +172,15 @@ impl Tried {
         }
     }
 
-    /// Keep what `budget` characters hold. The calls go first, the oldest
-    /// first: what somebody put in words says more.
+    /// Keep what `budget` characters hold. Calls that failed alike become one
+    /// line first. Then calls go, the oldest first: what somebody put in words
+    /// says more.
     pub fn fit(&mut self, budget: usize) {
-        let mut used: usize = self.lines.iter().map(|(_, line)| line.chars().count() + 8).sum();
+        let size = |lines: &[(usize, String)]| lines.iter().map(|(_, line)| line.chars().count() + 8).sum::<usize>();
+        if size(&self.lines) > budget {
+            self.merge_alike();
+        }
+        let mut used = size(&self.lines);
         for calls in [true, false] {
             while used > budget {
                 let Some(at) = self.lines.iter().position(|(_, line)| !calls || line.starts_with('`')) else { break };
@@ -165,6 +188,29 @@ impl Tried {
                 self.left_out += 1;
             }
         }
+    }
+
+    /// The newest of the calls that differ only in a number, and failed for
+    /// the same reason, stands for them all.
+    fn merge_alike(&mut self) {
+        let mut newest: HashMap<String, usize> = HashMap::new();
+        let mut out: Vec<Option<(usize, String)>> = Vec::new();
+        for (number, line) in std::mem::take(&mut self.lines) {
+            let Some(kind) = kind_of(&line) else {
+                out.push(Some((number, line)));
+                continue;
+            };
+            let before = newest.insert(kind, out.len()).and_then(|at| out[at].take());
+            let Some((first, old)) = before else {
+                out.push(Some((number, line)));
+                continue;
+            };
+            let count = |line: &str| line.rsplit_once(MORE_ALIKE).and_then(|(_, n)| n.split(' ').next()?.parse::<usize>().ok()).unwrap_or(0);
+            let more = count(&old) + count(&line) + 1;
+            let bare = line.rsplit_once(MORE_ALIKE).map_or(line.as_str(), |(bare, _)| bare);
+            out.push(Some((first, format!("{bare}{MORE_ALIKE}{more} more"))));
+        }
+        self.lines = out.into_iter().flatten().collect();
     }
 
     /// As it goes into the summary; `None` when nothing failed.
@@ -239,13 +285,29 @@ mod tests {
         let mut message = compact(None, Vec::new(), "x", 1);
         for i in 0..30 {
             let named = format!("Work.\n## Tried and failed\n- way number{i} with colour{i} and size{i} broke at step{i}");
-            message = compact(Some(&message), call(&format!("t{i}"), &format!("run {i}"), Some("error: no")), &named, 900);
+            let command = format!("run {}{}", char::from(b'a' + (i % 26) as u8), if i < 26 { "" } else { "a" });
+            message = compact(Some(&message), call(&format!("t{i}"), &command, Some("error: no")), &named, 900);
         }
         let text = message.text();
         // What was put in words stays the longest.
         assert!(text.contains("way number29") && text.contains("way number20") && !text.contains("way number0 "), "{text}");
         let left: usize = text.split("- … ").nth(1).and_then(|t| t.split(' ').next()).unwrap().parse().unwrap();
         assert_eq!(left + text.matches("\n- W").count(), 60, "{text}");
+    }
+
+    #[test]
+    fn calls_that_failed_alike_make_room_as_one_line() {
+        let mut message = compact(None, call("first", "make book", Some("error: no such font")), "x", 700);
+        for i in 0..60 {
+            message = compact(Some(&message), call(&format!("t{i}"), &format!("python import_{i}.py --box {}", i * 13), Some("error: no box")), "Work.", 700);
+        }
+        let text = message.text();
+        assert!(text.contains("- W1 `Bash(command=\"make book\")` failed: error: no such font · call:first"), "{text}");
+        assert!(text.contains("import_59.py --box 767\")` failed: error: no box · call:t59") && !text.contains("left out here"), "{text}");
+        let alike: usize = text.split(MORE_ALIKE).skip(1).filter_map(|t| t.split(' ').next()?.parse::<usize>().ok()).sum();
+        assert_eq!(alike + text.matches("import_").count(), 60, "{text}");
+        // One that then works is lifted, and what is said in words is none of them.
+        assert_eq!(kind_of("tried it 5 times"), None);
     }
 
     #[test]

@@ -108,7 +108,8 @@ pub struct Knobs {
     /// "Keep going" continuations before the turn ends with open work
     /// (reset whenever the open work changes).
     pub continuations: usize,
-    /// Independent audit rounds per turn.
+    /// Independent audits in a row that find no fewer gaps before another way
+    /// is tried.
     pub audit_rounds: usize,
     /// Attempts side by side after a verified failure.
     pub attempt_fanout: Fanout,
@@ -171,7 +172,7 @@ pub enum KnobKind {
 /// Everything the offline evolution loop may change. Nothing else.
 pub const ALLOWLIST: &[KnobSpec] = &[
     KnobSpec { name: "continuations", kind: KnobKind::Int { min: 1, max: 8 }, what: "keep-going continuations before a turn ends with open work" },
-    KnobSpec { name: "auditRounds", kind: KnobKind::Int { min: 1, max: 4 }, what: "independent audit rounds per turn" },
+    KnobSpec { name: "auditRounds", kind: KnobKind::Int { min: 1, max: 4 }, what: "audits in a row that find no fewer gaps before another way is tried" },
     KnobSpec { name: "attemptFanout", kind: KnobKind::Fanout { max: 4 }, what: "attempts side by side after a verified failure (auto: by swarm headroom)" },
     KnobSpec { name: "attemptSummaries", kind: KnobKind::Int { min: 0, max: 6 }, what: "attempt summaries carried into a shift" },
     KnobSpec { name: "differentialProof", kind: KnobKind::Bool, what: "run checks on the pre-mission code too (fail-to-pass)" },
