@@ -109,6 +109,15 @@ fn the_agent_aims_call_by_call() {
     // A look right after a click shows what came of it: the same place is not
     // clicked again.
     assert!(cfg!(target_os = "macos") || r[1] <= 2.0, "{} misses", r[1]);
+    // Measured, as a rule: Windows 10 to 27 ms where a look was one picture,
+    // and 308 to 367 when it took the jump of the target for motion and waited
+    // for more of it; Linux 7 to 15 and 50 to 55; macOS 137.
+    let most = match std::env::consts::OS {
+        "windows" => 200,
+        "linux" => 150,
+        _ => 400,
+    };
+    assert!(mid(&looks) < most, "a look takes {} ms, and {most} are too many: {looks:?}", mid(&looks));
 }
 
 /// Give an order and look after it as a model does that takes so long to

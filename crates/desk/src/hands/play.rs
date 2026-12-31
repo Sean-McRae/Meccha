@@ -32,6 +32,9 @@ const STARTS: Duration = Duration::from_millis(2_000);
 const SPAN: Duration = Duration::from_millis(160);
 const MOST_SPAN: Duration = Duration::from_millis(280);
 const APART: f64 = 0.04;
+/// What changed once, right after an act of Meccha's own, and then stayed for
+/// this long was that act's doing and no motion.
+const ONCE: Duration = Duration::from_millis(70);
 /// A picture for the sheet every so many seconds, that wide at most.
 const FILM: f64 = 0.12;
 const THUMB: usize = 420;
@@ -1017,20 +1020,30 @@ impl Hands {
 
     /// What moves, out of a few pictures taken within some moments, the first
     /// of them already. Gives the newest with it; `fit` makes them as the model
-    /// sees them.
-    pub(super) fn motion(&mut self, run: &Run, (began, first): (Instant, Picture), fit: impl Fn(Picture) -> Picture, next: &mut dyn FnMut(&mut Self) -> Result<Picture>) -> Result<(Picture, Moves)> {
+    /// sees them. `then`: the second one, where it was taken already. `once`:
+    /// what was seen to change may be over with that.
+    pub(super) fn motion(&mut self, run: &Run, (began, first): (Instant, Picture), then: Option<(Instant, Picture)>, once: bool, fit: impl Fn(Picture) -> Picture, next: &mut dyn FnMut(&mut Self) -> Result<Picture>) -> Result<(Picture, Moves)> {
         let mut last = first.clone();
         let mut all = vec![(0.0, fit(first))];
-        let mut fresh = 1;
+        let (mut fresh, mut changed) = (1, began);
+        if let Some((at, p)) = then {
+            all.push(((at - began).as_secs_f64(), fit(p.clone())));
+            (last, fresh, changed) = (p, 2, at);
+        }
         while began.elapsed() < SPAN || fresh < 3 && began.elapsed() < MOST_SPAN {
             if run.ask.stop.load(Ordering::Relaxed) {
                 return Err(STOPPED.into());
             }
             std::thread::sleep(Duration::from_millis(30));
             self.desk.next(Duration::from_millis(8));
-            let t = began.elapsed().as_secs_f64();
+            let at = Instant::now();
+            let t = (at - began).as_secs_f64();
             let now = next(self)?;
-            fresh += (now != last) as u32;
+            if now != last {
+                (fresh, changed) = (fresh + 1, at);
+            } else if once && fresh == 2 && at - changed >= ONCE {
+                return Ok((last, Moves::default()));
+            }
             last = now;
             all.push((t, fit(last.clone())));
         }
