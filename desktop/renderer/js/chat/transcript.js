@@ -8,7 +8,7 @@ import { $, h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
 import { focusHome, keepFocus } from '../ui/focus.js';
-import { foxWorking } from '../brand.js';
+import { workingFox } from '../fox.js';
 import { fillComposer, focusComposer } from '../composer.js';
 import * as engine from './engine.js';
 import { markdownView, plainText } from './markdown.js';
@@ -198,17 +198,18 @@ function saidPart({ block }) {
   };
 }
 
-function workPart(first, root) {
+function workPart(first, root, fox) {
   const group = workGroup({
     root,
+    fox,
     open: openGroups.has(first),
     onToggle: (open) => (open ? openGroups.add(first) : openGroups.delete(first)),
   });
   return {
     type: 'work',
     el: group.el,
-    update(part, { live, agents }) {
-      group.update(part.blocks, { live, agents });
+    update(part, { live, waits, agents }) {
+      group.update(part.blocks, { live, waits, agents });
       return false;
     },
     tick: (now) => group.tick(now),
@@ -225,11 +226,14 @@ function replyView(msg, chat) {
   let footKey = '';
   let changedAt = Date.now();
   let changeKey = '';
+  // One fox for all of the reply: it runs from line to line, and nods at the end.
+  const fox = msg.done ? null : workingFox();
+  let foxAt = '';
 
-  const working = (fox, words) => {
-    const key = `w:${fox}:${words}`;
+  const working = (here, words) => {
+    const key = `w:${here}:${words}`;
     if (key === footKey) return;
-    const same = footKey.startsWith(`w:${fox}:`) && foot.querySelector('.work-words');
+    const same = footKey.startsWith(`w:${here}:`) && foot.querySelector('.work-words');
     footKey = key;
     // Only the words: the fox goes on as it was.
     if (same) {
@@ -237,7 +241,7 @@ function replyView(msg, chat) {
       return;
     }
     foot.className = 'reply-foot working tnum';
-    clear(foot).append(h('span.work-mark', fox ? foxWorking(18) : ''), h('span.work-words', words));
+    clear(foot).append(h('span.work-mark', here ? fox.el : ''), h('span.work-words', words));
   };
 
   return {
@@ -254,15 +258,22 @@ function replyView(msg, chat) {
       const live = !msg.done;
       const list = segments(msg.blocks, { thinking: prefs().showThinking });
       let more = false;
+      const end = list[list.length - 1];
+      const inLine = !!end && end.type === 'work';
+      const place = !live ? '' : inLine ? `line ${list.length}` : 'foot';
+      const waits = live && (chat.asks || []).length > 0;
+      const runs = live && !!foxAt && place !== foxAt;
+      if (runs) fox.leaves();
+      foxAt = place;
       list.forEach((part, i) => {
         const last = i === list.length - 1;
         if (parts[i] && (parts[i].type !== part.type || (part.type === 'said' && parts[i].block !== part.block))) for (const old of parts.splice(i)) old.el.remove();
         if (!parts[i]) {
-          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : workPart(part.blocks[0], chat.workspace);
+          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : workPart(part.blocks[0], chat.workspace, fox);
           body.append(parts[i].el);
         }
         if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last, dt }) || more;
-        else if (part.type === 'work') parts[i].update(part, { live: live && last, agents: msg.agents });
+        else if (part.type === 'work') parts[i].update(part, { live: live && last, waits, agents: msg.agents });
       });
       for (const old of parts.splice(list.length)) old.el.remove();
       el.classList.toggle('live', live);
@@ -274,9 +285,11 @@ function replyView(msg, chat) {
           changeKey = key;
           changedAt = Date.now();
         }
-        const inLine = !!last && last.type === 'work';
         const quiet = Date.now() - changedAt > 2500;
-        working(!inLine, msg.status || (!last || (quiet && !inLine) ? 'Thinking' : ''));
+        const thinks = !last || (quiet && !inLine) || (inLine && last.blocks.at(-1).type === 'thinking');
+        fox.does(waits ? 'wait' : thinks ? 'think' : 'use');
+        working(!inLine, msg.status || (waits && !inLine ? 'Waiting for you' : thinks && !inLine ? 'Thinking' : ''));
+        if (runs) fox.arrives();
       } else if (!more) this.end();
       return more;
     },
@@ -288,11 +301,14 @@ function replyView(msg, chat) {
       endKey = key;
       footKey = '';
       const text = replyText(msg);
+      const nods = fox && last && !msg.stopped && !msg.error && !msg.failure;
+      if (nods) fox.does('done');
       keepFocus(el, () => {
         clear(extras).append(...[...endingEls(msg, chat, last)].filter(Boolean));
         foot.className = 'reply-foot msg-foot';
         foot.classList.toggle('last', last);
-        clear(foot).append(...[text ? copyButton(() => text, { tip: 'Copy reply' }) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
+        foot.classList.toggle('ended', !!nods);
+        clear(foot).append(...[nods ? h('span.work-mark', fox.el) : null, text ? copyButton(() => text, { tip: 'Copy reply' }) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
       });
     },
     tick(now) {
@@ -939,6 +955,7 @@ export function installTranscript() {
     else show(chat);
   });
   on('message', onMessage);
+  on('ask', (chatId) => shown && shown.id === chatId && views.length && touch(views[views.length - 1])); // the fox looks up
   on('trust', (chatId) => {
     if (shown && shown.id === chatId) drawTrust();
   });

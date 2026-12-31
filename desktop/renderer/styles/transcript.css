@@ -184,6 +184,16 @@
   margin-left: -6px;
 }
 
+/* A reply that just ended: the buttons come in beside the fox. */
+.msg-foot.ended > :not(.work-mark) {
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+/* The fox stays where it stood at work. */
+.reply .msg-foot > .work-mark {
+  margin: 0 5px 0 6px;
+}
+
 .reply .msg-foot.last > .msg-time {
   opacity: 0;
 }

@@ -31,6 +31,16 @@
   flex: none;
 }
 
+/* The fox went on to the next line: what was done comes in quietly. */
+.work-mark.left > svg {
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+/* The fox is larger than an icon and has the room between the words. */
+.work-mark > svg.fox-busy {
+  margin: -2px 0 -2px -6px;
+}
+
 .work-words {
   display: flex;
   align-items: baseline;

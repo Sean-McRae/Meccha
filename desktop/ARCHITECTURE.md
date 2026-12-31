@@ -216,6 +216,16 @@ wants and changes one with `put(one, label)`. The Computer page takes the
 settings `own-cursor` (on, off) and `shared-mouse` (ask me, when I am idle,
 never) of the section Computer, and says so when the program has neither.
 
+## The fox (`brand.js`, `fox.js`)
+
+`brand.js` draws it, `fox.js` moves it. A reply has one `workingFox()`: it goes
+from line to line, and `does('think' | 'use' | 'listen' | 'wait' | 'done')` changes
+the movement from wherever its parts are. `sittingFox()` is on New chat and the
+first screen. It moves transform and opacity only, and stops out of sight, with
+reduced motion, and while the window is hidden or minimised (`away` in
+`window:state`; the page itself is never throttled). `scripts/scenes/brand.js` has
+every state in frames, `scripts/scenes/fox.js` holds it to the rest.
+
 ## How full the window is (`composer/context-ring.js`)
 
 The ring at the message box shows `state.context`: `used` and `window`, and with

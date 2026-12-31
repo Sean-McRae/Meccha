@@ -1,4 +1,5 @@
 // Starts the window: loads what was saved, then lets each part build itself.
+import { foxesAway } from './fox.js';
 import { state, appInfo, fitModesTo, loadState, currentChat, baseName, startNewChat } from './state.js';
 import { on, emit } from './bus.js';
 import { action, installShortcuts, runAction } from './actions.js';
@@ -82,7 +83,8 @@ async function init() {
     appInfo.accessibility = enabled;
   });
   window.meccha.onMenu(({ id }) => runAction(id));
-  window.meccha.onWindowState(({ fullscreen, maximized, focused }) => {
+  window.meccha.onWindowState(({ fullscreen, maximized, focused, away }) => {
+    foxesAway(!!away);
     const root = document.documentElement;
     root.toggleAttribute('data-fullscreen', !!fullscreen);
     root.toggleAttribute('data-maximized', !!maximized);

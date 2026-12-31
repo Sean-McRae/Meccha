@@ -442,6 +442,15 @@
   animation: fade-in var(--t-base) var(--ease);
 }
 
+.voice-fox {
+  margin: 0 2px 0 4px;
+}
+
+/* On New chat the whole fox listens. */
+.at-home .voice-fox {
+  display: none;
+}
+
 .composer-voice > .wave {
   flex: 1;
   width: 0;

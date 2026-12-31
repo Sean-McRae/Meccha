@@ -257,7 +257,7 @@ function installRecovery(win, { onGone }) {
 
 // ── The window ─────────────────────────────────────────────────────────────
 
-const stateNow = (win) => ({ fullscreen: win.isFullScreen(), maximized: win.isMaximized(), focused: win.isFocused(), zoom });
+const stateNow = (win) => ({ fullscreen: win.isFullScreen(), maximized: win.isMaximized(), focused: win.isFocused(), away: win.isMinimized() || !win.isVisible(), zoom });
 
 function focusWindow() {
   const win = getWindow();
@@ -314,7 +314,7 @@ function createWindow(hooks) {
   win.webContents.on('did-fail-load', show);
 
   for (const name of ['resize', 'move']) win.on(name, saveWindowStateSoon);
-  for (const name of ['focus', 'blur', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore']) {
+  for (const name of ['focus', 'blur', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'minimize', 'restore', 'hide', 'show']) {
     win.on(name, () => send('window:state', stateNow(win)));
   }
   win.webContents.on('did-finish-load', () => {

@@ -14,7 +14,7 @@
   flex: none;
   width: min(calc(var(--reading) + 32px), 100% - 40px);
   margin: 0 auto;
-  padding: clamp(20px, 17vh, 210px) 0 24px;
+  padding: clamp(6px, calc(17vh - 82px), 130px) 0 24px;
   text-align: center;
   animation: fade-in var(--t-slow) var(--ease);
 }
@@ -22,7 +22,12 @@
 .home-mark {
   display: flex;
   justify-content: center;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
+}
+
+.home-mark > svg {
+  width: clamp(92px, 16vh, 148px);
+  height: auto;
 }
 
 #home h1 {
@@ -176,11 +181,15 @@
 /* A low window: the box and the ways to begin matter most. */
 @media (max-height: 640px) {
   .home-mark {
-    display: none;
+    margin-bottom: 6px;
+  }
+
+  .home-mark > svg {
+    width: 72px;
   }
 
   #home {
-    padding: 24px 0 18px;
+    padding: 9px 0 12px;
   }
 
   #home h1 {
