@@ -116,9 +116,8 @@ export default {
     const dictate = getAction('composer.voice');
     return [
       h('p.set-lead', 'Say a message instead of typing it. Your words land in the message box, and nothing is sent until you send it.'),
-      section('Speech', ready),
-      section('', row({ id: 'microphone', label: 'Microphone', control: h('div.set-group', again, microphone) }), muted, problem),
-      dictate && dictate.keys ? section('Shortcut', row({ label: 'Start and stop dictating', control: keysEl(dictate.keys) })) : null,
+      section('Speech', ready, row({ id: 'microphone', label: 'Microphone', control: h('div.set-group', again, microphone) }), muted, problem),
+      dictate && dictate.keys ? section('Shortcut', row({ label: 'Start and stop speaking', control: keysEl(dictate.keys) })) : null,
     ];
   },
 };

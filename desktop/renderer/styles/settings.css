@@ -133,6 +133,12 @@ dialog.settings {
   justify-content: space-between;
   flex: none;
   padding: var(--s4) var(--s4) var(--s2) var(--s10);
+  border-bottom: 1px solid transparent;
+  transition: border-color var(--t-fast) var(--ease);
+}
+
+.settings-main.scrolled > .settings-head {
+  border-color: var(--line);
 }
 
 .settings-head h2 {

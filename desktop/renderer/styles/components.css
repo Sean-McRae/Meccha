@@ -556,6 +556,7 @@ dialog.dialog::backdrop {
   gap: 8px;
   max-width: 280px;
   padding: 5px 9px;
+  white-space: pre-line;
   border-radius: var(--r-sm);
   background: #2b2f30;
   color: #f1f3f2;

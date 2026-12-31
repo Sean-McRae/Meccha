@@ -2,6 +2,7 @@
 // asked, what was answered, and what was done, without the raw output.
 import { describeTool } from './chat/describe.js';
 import { fullTime } from './chat-list.js';
+import { duration } from './activity.js';
 
 const VERBS = {
   Read: 'Read',
@@ -55,14 +56,6 @@ function lowerHeadings(text) {
       return line.replace(/^(#{1,6})(\s)/, (_, marks, space) => `${'#'.repeat(Math.min(6, marks.length + 2))}${space}`);
     })
     .join('\n');
-}
-
-export function duration(ms) {
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s} s`;
-  const min = Math.floor(s / 60);
-  if (min < 60) return s % 60 ? `${min} min ${s % 60} s` : `${min} min`;
-  return min % 60 ? `${Math.floor(min / 60)} h ${min % 60} min` : `${Math.floor(min / 60)} h`;
 }
 
 function replyText(msg) {

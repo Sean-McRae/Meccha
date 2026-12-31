@@ -68,7 +68,7 @@ export function greeting(date, name = '') {
     morning: [`Good morning${who}`, `Morning${who}. Where do we start?`, `Good morning${who}`, `What is first today${who}?`],
     afternoon: [`Good afternoon${who}`, `What should we work on${who}?`, `Good afternoon${who}`, `What is next${who}?`],
     evening: [`Good evening${who}`, `What should we work on${who}?`, `Good evening${who}`, `One more thing today${who}?`],
-    night: [`Still up${who}?`, `A quiet hour to work${who}`],
+    night: [`Good evening${who}`, `What should we work on${who}?`],
   }[part];
   return lines[day % lines.length];
 }
@@ -85,7 +85,7 @@ export function startingPoints({ path = '', home = '', git = null } = {}) {
         ? { icon: 'file-diff', label: 'Review my changes', text: 'Review my changes that are not committed yet. Look for bugs, missed cases and anything unclear.' }
         : { icon: 'history', label: 'Catch me up', text: 'Tell me what changed in this repository in the last two weeks, and why.' },
       { icon: 'bug', label: 'Find and fix a bug', text: 'Find a real bug in this project, prove it with a test, then fix it.' },
-      { icon: 'list-checks', label: 'Close a test gap', text: 'Find the most important behaviour in this project that no test covers, and write the tests for it.' },
+      { icon: 'list-checks', label: 'Write missing tests', text: 'Find the most important behaviour in this project that no test covers, and write the tests for it.' },
     ];
   }
   if ((home && same(path, home)) || DOCUMENTS.test(nameOf(path))) {

@@ -4,7 +4,7 @@
   position: relative;
   z-index: 2;
   flex: none;
-  width: min(var(--reading), 100% - 40px);
+  width: min(calc(var(--reading) + 32px), 100% - 40px);
   margin: 0 auto;
   padding-bottom: 24px;
   container-type: inline-size;

@@ -351,9 +351,9 @@ export function installComposer() {
     },
     focus: (where) => where === key && state.view === 'chat' && focusComposer(),
     discarded: ({ key: where, value, end }) =>
-      toast('Voice cancelled', {
+      toast('Your spoken words were removed', {
         action: {
-          label: 'Keep the words',
+          label: 'Put them back',
           run: () => {
             if (where === key) {
               replaceText(0, input.value.length, value);

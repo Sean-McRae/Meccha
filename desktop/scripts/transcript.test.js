@@ -85,7 +85,7 @@ test('a run of steps in one sentence', () => {
   assert.equal(lead([read('a'), read('a')]), 'Read a');
   assert.equal(lead([read('a'), read('b')]), 'Read a and b');
   assert.equal(lead([{ type: 'thinking', text: 'x' }]), 'Thought');
-  assert.equal(lead([{ type: 'thinking', text: 'x', startedAt: 1000, endedAt: 13000 }]), 'Thought for 12s');
+  assert.equal(lead([{ type: 'thinking', text: 'x', startedAt: 1000, endedAt: 13000 }]), 'Thought for 12 s');
   assert.equal(lead([tool('Grep', { pattern: 'a' }), tool('Glob', { pattern: 'b' }), read('a'), run('x'), tool('Edit', { file_path: 'q', old_string: 'a', new_string: 'b' })]), 'Ran 1 command, edited 1 file and 3 other steps');
   const failed = tools.summarize([run('x', { status: 'error' }), run('y'), run('z', { status: 'denied' })]);
   assert.deepEqual([failed.lead, failed.failed, failed.denied], ['Ran 2 commands', 1, 1]);
@@ -100,7 +100,7 @@ test('what is going on now', () => {
   const one = tools.liveWords([tool('Read', { file_path: 'a' }), tool('Bash', { command: 'npm test' }, '', running)]);
   assert.deepEqual([one.lead, one.target, one.since], ['Running', 'npm test', 5]);
   const agents = [1, 2, 3].map((i) => tool('Agent', { description: `d${i}` }, '', running));
-  assert.equal(tools.liveWords(agents, '', { a: 'running', b: 'running', c: 'queued' }).lead, '2 agents at work, 1 waiting for a turn');
+  assert.equal(tools.liveWords(agents, '', { a: 'running', b: 'running', c: 'queued' }).lead, '2 helpers at work, 1 waiting for a turn');
 });
 
 test('results are read the way the CLI writes them', () => {
@@ -139,7 +139,7 @@ test('times and facts', () => {
   assert.doesNotMatch(transcript.timeText(new Date(2026, 2, 12, 9, 5).getTime(), now), /Yesterday|12/);
   assert.match(transcript.timeText(new Date(2026, 2, 11, 23, 5).getTime(), now), /^Yesterday /);
   assert.match(transcript.timeText(new Date(2025, 2, 11).getTime(), now), /2025/);
-  assert.equal(tools.formatDuration(64000), '1m 04s');
+  assert.equal(tools.formatDuration(64000), '1 min 4 s');
   const facts = transcript.replyFacts({ model: 'm', meta: { durationMs: 48200, turns: 4, usage: { input_tokens: 100, cache_read_input_tokens: 900, output_tokens: 20 }, costUsd: 0.0214 } });
-  assert.deepEqual(Object.fromEntries(facts), { Model: 'm', Took: '48s', 'Model calls': '4', 'Tokens read': (1000).toLocaleString(), 'From the cache': '900', 'Tokens written': '20', Cost: '$0.02' });
+  assert.deepEqual(Object.fromEntries(facts), { Model: 'm', Took: '48 s', 'Model calls': '4', 'Tokens read': (1000).toLocaleString(), 'From the cache': '900', 'Tokens written': '20', Cost: '$0.02' });
 });

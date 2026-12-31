@@ -294,8 +294,13 @@
   color: var(--danger);
 }
 
-.act-time.bad {
+.act-time.bad,
+.act-note.bad {
   color: var(--danger);
+}
+
+.act-time.warn {
+  color: var(--warn);
 }
 
 .act-mark {
@@ -332,7 +337,7 @@
 
 .act-progress {
   height: 2px;
-  margin: 1px 10px 7px 18px;
+  margin: 1px 8px 7px 18px;
   overflow: hidden;
   border-radius: 99px;
   background: var(--press);
@@ -393,7 +398,7 @@
 
 .act-body {
   margin: 4px 0 var(--s3);
-  padding: 0 2px 0 10px;
+  padding: 0 8px 0 10px;
   animation: fade-in var(--t-base) var(--ease);
 }
 

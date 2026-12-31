@@ -7,6 +7,15 @@ const load = () => import('../renderer/js/chat-list.js');
 const at = (...parts) => new Date(...parts).getTime();
 const NOW = at(2026, 2, 18, 14, 30); // a Wednesday
 
+test('in the sidebar a time is as short as it can be', async () => {
+  const { briefTime } = await load();
+  assert.equal(briefTime(at(2026, 2, 18, 9, 0), NOW), '5 h');
+  assert.equal(briefTime(at(2026, 2, 17, 6, 0), at(2026, 2, 18, 14, 30)), '1 d');
+  assert.equal(briefTime(at(2026, 2, 12, 8, 0), NOW), '6 d');
+  assert.equal(briefTime(at(2026, 1, 2, 8, 0), NOW), '2 Feb');
+  assert.equal(briefTime(0, NOW), '');
+});
+
 test('times are relative while recent and dates when old', async () => {
   const { shortTime } = await load();
   const say = (when) => shortTime(when, NOW);
@@ -51,7 +60,7 @@ test('chats and terminal sessions are one list in time order', async () => {
 test('a session without a title or a time still has a row', async () => {
   const { mergeEntries } = await load();
   const [entry] = mergeEntries([], [{ id: 'x', title: '  ' }], '/a');
-  assert.equal(entry.title, 'Terminal session');
+  assert.equal(entry.title, 'Chat from the terminal');
   assert.equal(entry.at, 0);
 });
 

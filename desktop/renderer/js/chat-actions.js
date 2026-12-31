@@ -107,7 +107,7 @@ export async function deleteChat(id) {
   const wasOpen = currentChat() === chat;
   hideSession(chat.sessionId);
   removeChat(id);
-  toast('Chat deleted', {
+  toast(chat.sessionId ? 'Chat deleted here. The terminal still has a copy.' : 'Chat deleted', {
     action: {
       label: 'Undo',
       run: () => {
@@ -123,7 +123,7 @@ export function hideFromList(session, path) {
   hideSession(session.id);
   persist();
   emit('sessions', path);
-  toast('Session removed from the list', {
+  toast('Chat removed from the list', {
     action: {
       label: 'Undo',
       run: () => {
@@ -153,10 +153,10 @@ export function showDetails(id) {
       row('Last used', fullTime(chat.updatedAt)),
       row('Messages', `${asked} from you`),
       row('Model', chat.model, true),
-      row('Session', chat.sessionId, true),
+      row('Chat id', chat.sessionId, true),
       chat.sessionId && [h('dt'), h('dd.details-note', 'To go on in a terminal, run ', h('span.mono.selectable', 'meccha --resume'), ' with this id in the chat’s folder.')]
     ),
-    actions: [chat.sessionId && { label: 'Copy session id', run: () => { copy(chat.sessionId, 'Session id copied'); return false; } }, { label: 'Close', autofocus: true }].filter(Boolean),
+    actions: [chat.sessionId && { label: 'Copy chat id', run: () => { copy(chat.sessionId, 'Chat id copied'); return false; } }, { label: 'Close', autofocus: true }].filter(Boolean),
   });
 }
 
@@ -175,7 +175,7 @@ export function chatMenu(chat, { rename }) {
 export function sessionMenu(session, path) {
   return [
     { label: 'Open', icon: 'message-square', run: () => goToSession(session.id, path) },
-    { label: 'Copy session id', icon: 'copy', run: () => copy(session.id, 'Session id copied') },
+    { label: 'Copy chat id', icon: 'copy', run: () => copy(session.id, 'Chat id copied') },
     { separator: true },
     { label: 'Remove from list', icon: 'x', keys: 'Del', run: () => hideFromList(session, path) },
   ];
@@ -256,7 +256,7 @@ export function folderMenu(ws, { rename, move = false }) {
       label: 'Remove from list',
       icon: 'folder-x',
       keys: move ? 'Del' : null,
-      detail: busy ? 'Meccha is still working here' : 'Its chats and files stay',
+      detail: busy ? 'Meccha is still working here' : 'Files and chats are kept. Open the folder again to see them.',
       disabled: busy || (last === 0 && ws.path === appInfo.home),
       run: () => removeFolder(ws),
     },
