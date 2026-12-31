@@ -47,6 +47,22 @@ impl Said {
         }
         value
     }
+
+    /// The same, with each picture as a file in `files`, the folder of the
+    /// session: `path` names it and `data` is empty.
+    pub fn to_json_in(&self, files: &Path) -> Value {
+        let mut value = self.to_json();
+        let Said::Message { message, .. } = self else { return value };
+        for (at, block) in message.content.iter().enumerate() {
+            let Block::Image { media_type, data, .. } = block else { continue };
+            // One the model no longer has in front of it is only a name.
+            if let Some(path) = Some(data).filter(|data| !data.is_empty()).and_then(|data| crate::live::view::keep(files, media_type, data)) {
+                value["content"][at]["data"] = json!("");
+                value["content"][at]["path"] = json!(path);
+            }
+        }
+        value
+    }
 }
 
 /// By this a message is known again after old output or a picture was cleared
@@ -212,6 +228,20 @@ pub fn whole(path: &Path) -> Result<Vec<Said>> {
     Ok(whole.finished(path))
 }
 
+/// Of a helper's log: what it was asked, without what Meccha adds for the
+/// model, its last answer, and how many replies it wrote.
+pub(crate) fn asked_and_answered(said: &[Said]) -> (String, String, usize) {
+    let messages = || said.iter().filter_map(|one| match one {
+        Said::Message { message, .. } => Some(message),
+        Said::Summary { .. } => None,
+    });
+    let asked = messages().find_map(Message::person_said).unwrap_or_default();
+    let asked = asked.split(&format!("\n\n{}", crate::memory::pointers::HEADING)).next().unwrap_or_default().trim().to_string();
+    let replies = || messages().filter(|message| message.role == "assistant");
+    let answer = replies().map(|message| message.text().trim().to_string()).filter(|text| !text.is_empty() && !crate::last_word::stands(text)).next_back().unwrap_or_default();
+    (asked, answer, replies().count())
+}
+
 /// The same of one that still goes on: every whole message, and what is not
 /// finished is not called so.
 pub(crate) fn so_far(path: &Path) -> Result<Vec<Said>> {
@@ -297,10 +327,22 @@ mod tests {
         assert_eq!(read(&log), all);
         // The model goes on with the live history only.
         assert_eq!(super::super::read_message_log(&log).unwrap().len(), 4);
-        let json: Vec<Value> = whole(&log).unwrap().iter().map(Said::to_json).collect();
+        let json: Vec<Value> = whole(&log).unwrap().iter().map(|said| said.to_json_in(dir.path())).collect();
         assert_eq!((json[0]["role"].as_str(), json[0]["at"].is_string()), (Some("user"), true));
         assert_eq!((json[0]["said"].as_str(), json[2].get("said")), (Some("build it"), None));
         assert_eq!((json[6]["type"].as_str(), json[6]["text"].as_str()), (Some("summary"), Some("Built it.")));
+    }
+
+    #[test]
+    fn a_picture_is_a_file_with_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = |data: &str| Block::Image { media_type: "image/png".into(), data: data.into(), source: "a.png".into(), width: 2, height: 1 };
+        let result = Block::ToolResult { tool_use_id: "t".into(), content: "Seen.".into(), is_error: false };
+        let said = Said::Message { message: Message::user_blocks(vec![result, picture("cGl4ZWxz"), picture("")]), at: None };
+        let json = said.to_json_in(dir.path());
+        let path = json["content"][1]["path"].as_str().unwrap();
+        assert_eq!((std::fs::read(path).unwrap(), json["content"][1]["data"].as_str()), (b"pixels".to_vec(), Some("")));
+        assert!(path.ends_with(".png") && json["content"][2].get("path").is_none(), "{json}");
     }
 
     #[test]

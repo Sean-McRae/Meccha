@@ -325,7 +325,7 @@ pub(super) fn get(id: Value, said: &Value) {
             "state" => now().ok_or_else(|| "the session has not begun".to_string()),
             "models" => models().await,
             "agent" => helper_record(&agent_id).map(|record| super::helper::session(&record).0),
-            "agents" => helpers().map(|all| all.iter().map(about).collect()),
+            "agents" => helpers().map(|all| all.iter().map(told).collect()),
             "output" => job(&task_id).and_then(|task| super::job::output(&task, before)),
             other => Err(format!("'{other}' is none of commands, state, models, agent, agents, output")),
         };
@@ -364,6 +364,16 @@ pub(super) fn helper_record(id: &str) -> Result<SubagentRecord, String> {
     running
         .or_else(|| crate::agent::saved_helpers(&ctx.session_dir, &ctx.session_id).into_iter().find(|record| record.id == id))
         .ok_or_else(|| format!("there is no helper {id}"))
+}
+
+/// The same for a list that is asked for: with the beginning of its answer,
+/// which its `agent` line gave while the session ran.
+pub(crate) fn told(a: &SubagentRecord) -> Value {
+    let mut facts = about(a);
+    if a.status != "running" {
+        facts["summary"] = json!(a.report.chars().take(600).collect::<String>());
+    }
+    facts
 }
 
 /// Every helper this session ever had, the oldest first.

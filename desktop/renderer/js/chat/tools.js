@@ -13,7 +13,8 @@ import { markdownView, renderMarkdown } from './markdown.js';
 import { codeBlock, copyButton, highlightLines, languageOf, tokenNodes } from './highlight.js';
 import { diffLines, diffView, giveWay, parseUnified, countChanges } from './diff.js';
 import { duration } from '../activity.js';
-import { viewEl } from './view.js';
+import { viewEl, viewWords } from './view.js';
+import { isPicture, picturesOf, thumb } from './pictures.js';
 
 // ── Words ────────────────────────────────────────────────────────────────
 
@@ -136,6 +137,7 @@ export function describeStep(block, root = '') {
     const { server, tool } = connectorOf(block.name);
     return { ...step, live: `Using ${server}:`, done: `Used ${server}:`, target: tool, many: server };
   }
+  const act = (kind === 'browser' || kind === 'computer') && (block.views || []).findLast((v) => v.what && !v.helper);
   if (kind === 'read' || kind === 'edit' || kind === 'create') {
     step.path = pathOf(input);
     step.target = relPath(step.path, root) || flat(block.summary);
@@ -152,12 +154,13 @@ export function describeStep(block, root = '') {
     step.mono = true;
   } else if (kind === 'page') step.target = hostOf(input.url || block.summary);
   else if (kind === 'web') step.target = flat(input.query || block.summary);
-  else if (kind === 'browser') {
+  else if (kind === 'browser' && !act) {
     const to = input.url || (input.params && input.params.url);
     const action = flat(input.action).replace(/_/g, ' ');
     if (to) step.target = `at ${hostOf(to)}`;
     else if (action) step.target = `to ${action}`;
-  } else if (kind === 'agent') step.target = flat(input.description || block.summary || input.prompt);
+  } else if (act) [, step.done, step.target] = /^(\S+) ?(.*)$/.exec(viewWords(act)); // it said itself what it did
+  else if (kind === 'agent') step.target = flat(input.description || block.summary || input.prompt);
   else if (kind === 'skill') step.target = flat(input.skill || block.summary);
   else if (kind === 'ask') {
     const first = Array.isArray(input.questions) ? input.questions[0] : input;
@@ -464,8 +467,6 @@ function resultEl(text, { md = false } = {}) {
   return textBox(value, { max: 14, cls: 'wrap' });
 }
 
-const IMAGE = /\.(png|jpe?g|gif|webp|bmp)$/i;
-
 function picture(path) {
   const img = h('img.work-step-picture', { alt: fileName(path) });
   window.meccha
@@ -486,8 +487,9 @@ export function stepDetail(block, root) {
   const el = detail(block, root);
   const { decision } = block;
   if (decision && DECIDED[decision.choice]) el.prepend(h('div.work-step-note.selectable', `${DECIDED[decision.choice]}${decision.note ? `: ${decision.note}` : ''}`));
-  const views = block.views || [];
-  if (views.length) el.append(viewEl(views[views.length - 1], { views }));
+  // The step's own picture is in its detail already.
+  const last = kindOf(block) === 'read' ? null : picturesOf(block, root).pop();
+  if (last) el.append(viewEl(last, { label: 'Open the file', onclick: (at, view) => openFile(at, view.file) }));
   return el;
 }
 
@@ -525,7 +527,7 @@ function detail(block, root) {
   if (step.kind === 'read') {
     add(file);
     const found = bad ? null : numberedLines(block.result);
-    if (IMAGE.test(step.path) && !bad) add(picture(step.path));
+    if (isPicture(step.path) && !bad) add(picture(step.path));
     else if (found) {
       add(listing(found.lines.join('\n'), step.path, found.first));
       if (found.more) add(h('div.work-step-note', `${plural(found.more, 'more line')} in the file`));
@@ -654,14 +656,15 @@ function thoughtBody() {
   return view;
 }
 
-function stepRow(root) {
+function stepRow(root, all) {
   const mark = h('span.work-step-mark');
   const words = h('span.work-step-words');
   const side = h('span.work-step-side');
   const time = h('span.work-step-time.tnum');
   const main = h('button.work-step-main', { type: 'button', 'aria-expanded': 'false' }, mark, words, side, time, h('span.work-step-chevron', icon('chevron-right', 14)));
+  const pic = thumb({ all });
   const body = h('div.work-step-body', { hidden: true });
-  const el = h('li.work-step', main, body);
+  const el = h('li.work-step', h('div.work-step-head', main, pic.el), body);
   let block = null;
   let key = '';
   let drawn = '';
@@ -705,6 +708,7 @@ function stepRow(root) {
       side.replaceChildren(STATUS_WORDS[block.status] ? h('span.flag', { class: block.status }, STATUS_WORDS[block.status]) : factEl(block, step) || '');
       const took = block.endedAt && block.startedAt ? block.endedAt - block.startedAt : 0;
       time.textContent = !running && took >= 1000 && (step.kind === 'command' || step.kind === 'agent' || took >= 5000) ? formatDuration(took) : '';
+      pic.update(picturesOf(block, root));
       drawBody();
     },
     tick(now) {
@@ -716,10 +720,10 @@ function stepRow(root) {
 /**
  * The line and what is behind it. options: root (the chat's folder), open,
  * onToggle(open), fox (the one of the reply, to stand in the line while it is
- * live). update(blocks, { live, waits, agents }), and tick(now) once a
+ * live), pictures() (all of the chat, for the large view). update(blocks, { live, waits, agents }), and tick(now) once a
  * second while it is live.
  */
-export function workGroup({ root = '', open = false, onToggle = () => {}, fox = null } = {}) {
+export function workGroup({ root = '', open = false, onToggle = () => {}, fox = null, pictures = null } = {}) {
   const mark = h('span.work-mark');
   const words = h('span.work-words');
   const flags = h('span.work-flags');
@@ -728,7 +732,8 @@ export function workGroup({ root = '', open = false, onToggle = () => {}, fox = 
   const crew = h('ul.crew', { hidden: true });
   const tail = h('pre.work-tail', { hidden: true, 'aria-hidden': 'true', dir: 'ltr' });
   const body = h('div.work-body', { hidden: true });
-  const el = h('div.work', line, crew, tail, body);
+  const pic = thumb({ all: pictures, large: true });
+  const el = h('div.work', h('div.work-head', line, pic.el), crew, tail, body);
   let blocks = [];
   let state = { live: false, agents: null };
   let key = '';
@@ -782,7 +787,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {}, fox = 
     while (steps.length > blocks.length) steps.pop().el.remove();
     blocks.forEach((block, i) => {
       if (!steps[i]) {
-        steps[i] = stepRow(root);
+        steps[i] = stepRow(root, pictures);
         ul.append(steps[i].el);
       }
       steps[i].update(block);
@@ -880,6 +885,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {}, fox = 
       key = nextKey;
       blocks = nextBlocks;
       state = { live, waits: !!nextState.waits, agents: nextState.agents || null };
+      pic.update(blocks.flatMap((b) => picturesOf(b, root)));
       drawLine();
       drawCrew();
       drawTail();

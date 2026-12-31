@@ -327,6 +327,9 @@ pub fn stuck_by_name(name: &str) {
         let all = out("pgrep", &["-x", name]);
         println!("{name} runs as: {:?}", all.split_whitespace().collect::<Vec<_>>());
         all.split_whitespace().filter_map(|p| p.parse().ok()).for_each(stuck);
+        // Terminal was seen to wait for this one for good before it had a
+        // window.
+        out("pgrep", &["iconservices"]).split_whitespace().filter_map(|p| p.parse().ok()).for_each(stuck);
         let log = out("/usr/bin/log", &["show", "--last", "2m", "--style", "compact", "--predicate", &format!("process == \"{name}\"")]);
         let lines: Vec<&str> = log.lines().collect();
         println!("LOG of {name}, its last lines:\n{}", lines[lines.len().saturating_sub(60)..].join("\n"));
