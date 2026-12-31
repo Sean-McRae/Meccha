@@ -28,7 +28,6 @@ const timing = {
 // chat id -> { chat, run, proc, full, quiet, opts, turn, asks, commands, gets, state, queue, connection, closing, stale, last, gone }
 const sessions = new Map();
 const opening = new Map(); // chat id -> promise
-const inTerminal = new Set(); // chats whose session the terminal has
 let runs = 0;
 
 // ── The program ────────────────────────────────────────────────────────────
@@ -91,14 +90,13 @@ function joinDeltas(events) {
 
 const chatId = (value) => (typeof value === 'string' && /^[\w-]{1,100}$/.test(value) ? value : '');
 
-/** The session of a chat, started when there is none: { session } or { error, failure?, inTerminal? }. */
+/** The session of a chat, started when there is none: { session } or { error, failure? }. */
 async function open(opts) {
   const chat = chatId(opts.chat);
   if (!chat) return { error: 'This chat has no name.' };
-  if (inTerminal.has(chat)) return { error: 'This chat is open in the terminal. Close the terminal to go on here.', inTerminal: true };
   if (opening.has(chat)) return opening.get(chat);
   const now = sessions.get(chat);
-  // Changed in the terminal, or by hand: nobody told this window.
+  // Changed by hand, or by another program: nobody told this window.
   if (now && now.connection !== provider.connection()) now.stale = true;
   if (now && !now.closing && !(now.stale && !working(now) && !now.asks.size)) return { session: now };
   const starting = (async () => {
@@ -120,7 +118,7 @@ async function begin(chat, { cwd, sessionId, mode, model, effort }, { quiet = fa
     return failed('No model is connected yet', 'Meccha needs a model: one on this computer, or one from an online service. Connect it in Settings, then send your message again.', 'settings.open');
   }
   const { file, args, full, env = {} } = await program();
-  if (inTerminal.has(chat) || ending) return { error: 'Meccha is closing.' };
+  if (ending) return { error: 'Meccha is closing.' };
   runs += 1;
   const s = {
     chat, run: runs, proc: null, file, args, full, quiet, opts: { cwd, sessionId, mode, model, effort },
@@ -130,7 +128,7 @@ async function begin(chat, { cwd, sessionId, mode, model, effort }, { quiet = fa
   s.gone = new Promise((resolve) => { s.over = resolve; });
   if (full) {
     try {
-      s.proc = start(file, [...args, ...commonArgs(s.opts)], cwd, { ...cli.childEnv({ colour: true }), ...env });
+      s.proc = start(file, [...args, ...commonArgs(s.opts)], cwd, { ...cli.childEnv(), ...env });
     } catch (err) {
       return { error: errorText(err) };
     }
@@ -443,9 +441,9 @@ async function runCommand(opts) {
     write(s, { type: 'command', id, line });
   } else if (line.startsWith('/')) {
     // Skills and commands of the folder work as a message; the program says so of others.
-    s.out.add({ type: 'output', id, text: '', done: true, ok: true });
+    s.out.add({ type: 'output', id, markdown: '', done: true, ok: true });
     once(s, { id, text: line, files: [] });
-  } else s.out.add({ type: 'output', id, text: '', done: true, ok: false, needs_terminal: true });
+  } else s.out.add({ type: 'output', id, markdown: 'This version of the Meccha program can do this only in a terminal. Update it to have it here.', done: true, ok: false });
   return outcome(opened);
 }
 
@@ -464,13 +462,17 @@ function interrupt({ chat }) {
 }
 
 /** Only the process that asked gets an answer, only one, and only one that was offered. */
-function answer({ chat, run, id, choice, note, answers }) {
+function answer({ chat, run, id, choice, note, answers, text: typed }) {
   const s = running(chat);
   const ask = s && s.run === run && typeof id === 'string' && s.asks.get(id);
   if (!ask) return { error: 'This question is no longer open.' };
   const line = { type: 'answer', id };
-  const turnedDown = ask.kind === 'question' && (choice === 'deny' || choice === 'stop'); // closed without an answer
-  if (ask.kind === 'question' && !turnedDown) {
+  const turnedDown = (ask.kind === 'question' || ask.kind === 'input') && (choice === 'deny' || choice === 'stop'); // closed without an answer
+  if (ask.kind === 'input' && !turnedDown) {
+    // Perhaps a key: from here to the process, and nowhere else.
+    if (typeof typed !== 'string' || !typed.trim()) return { error: 'There is nothing to send.' };
+    line.text = typed;
+  } else if (ask.kind === 'question' && !turnedDown) {
     const questions = Array.isArray(ask.questions) ? ask.questions : [];
     if (!Array.isArray(answers) || answers.length !== questions.length) return { error: 'Answer every question.' };
     line.answers = [];
@@ -559,23 +561,6 @@ const simple = (line) => (payload) => {
   return { ok: true };
 };
 
-// ── The terminal beside it ─────────────────────────────────────────────────
-
-/** Give a chat's session to a terminal: { ok } once nothing else writes it. */
-async function toTerminal(chat, { stop = false } = {}) {
-  const id = chatId(chat);
-  if (!id) return { error: 'This chat has no name.' };
-  if (inTerminal.has(id)) return { error: 'This chat is open in the terminal already.' };
-  if (opening.has(id)) await opening.get(id).catch(() => {});
-  const s = sessions.get(id);
-  if (s && !s.closing && working(s) && !stop) return { busy: true, error: 'Meccha is still working in this chat.' };
-  inTerminal.add(id);
-  if (s) await close(s, 'terminal');
-  if (!s || s.closing !== 'terminal') send('live:closed', { chat: id, run: 0, why: 'terminal', code: null, signal: null, error: null });
-  return { ok: true };
-}
-const fromTerminal = (chat) => inTerminal.delete(chat);
-
 // ── The app ────────────────────────────────────────────────────────────────
 
 let ending = false;
@@ -621,8 +606,6 @@ module.exports = {
   settled,
   refresh,
   closeIdle,
-  toTerminal,
-  fromTerminal,
   /** How many chats have something to do. */
   working: () => [...sessions.values()].filter((s) => !s.closing && !s.quiet && working(s)).length,
   running: () => sessions.size,

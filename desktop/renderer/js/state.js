@@ -80,7 +80,7 @@ export function migrate(saved, home = '/') {
   if (!next.workspaces.length) next.workspaces.push({ path: home, name: baseName(home) || home });
   if (!next.workspaces.some((w) => w.path === next.activeWorkspace)) next.activeWorkspace = next.workspaces[0].path;
   if (!PERMISSION_MODES.some((m) => m.value === next.permissionMode)) next.permissionMode = base.permissionMode;
-  delete next.view; // up to 0.23 the terminal was a view of its own
+  delete next.view; // up to 0.23 there was a terminal beside the chat
   const chosen = next.chosen || {};
   next.chosen = { mode: PERMISSION_MODES.some((m) => m.value === chosen.mode) ? chosen.mode : next.permissionMode, model: chosen.model !== undefined ? chosen.model : next.model, effort: chosen.effort !== undefined ? chosen.effort : next.effort };
   next.chats = {};
@@ -128,9 +128,9 @@ function migrateChat(id, chat, workspace) {
 }
 
 /** What a chat has only while its process runs. */
-const unsaved = () => ({ asks: [], live: noLive(), inTerminal: false });
+const unsaved = () => ({ asks: [], live: noLive() });
 export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, context: null, todos: [], tasks: [], agents: [], mission: null, trust: null });
-const saved = ({ asks, live, inTerminal, run, ...chat }) => JSON.stringify(chat);
+const saved = ({ asks, live, run, ...chat }) => JSON.stringify(chat);
 
 export async function loadState({ fresh = false } = {}) {
   let from = null;

@@ -56,37 +56,6 @@ export async function openSession(id, path = state.activeWorkspace) {
   return currentChat() ? null : 'This chat could not be shown.';
 }
 
-/**
- * Add what was said in a chat's session elsewhere (in the drawer). What the
- * window has already stays as it is: it knows more, times and pictures.
- * Answers whether there was anything new.
- */
-export async function catchUp(chat) {
-  if (!chat.sessionId) {
-    // A session the terminal began: the newest of this folder that no chat has.
-    await refreshSessions(chat.workspace);
-    const [newest] = sessionsIn(chat.workspace).sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0));
-    if (!newest || Date.parse(newest.updated_at || 0) < (chat.updatedAt || 0)) return false;
-    chat.sessionId = newest.id;
-    if (chat.title === 'New chat' && newest.title) chat.title = newest.title;
-  }
-  const res = await window.meccha.sessionsShow(chat.sessionId, chat.workspace);
-  if (!res || !res.ok || !res.session) return false;
-  const all = messagesFromCli(res.session);
-  const said = chat.messages.flatMap((m) => (m.role === 'user' ? [m] : (m.blocks || []).filter((b) => b.type === 'user'))).map((m) => m.text);
-  let from = 0;
-  for (let i = said.length - 1; i >= 0 && !from; i -= 1) {
-    const at = all.findLastIndex((m) => m.role === 'user' && (said[i] ? m.text.startsWith(said[i]) : false));
-    // Its reply is here too.
-    if (at >= 0) from = at + (all[at + 1] && all[at + 1].role === 'assistant' ? 2 : 1);
-  }
-  const more = all.slice(from);
-  if (!more.length) return false;
-  chat.messages.push(...more);
-  chat.updatedAt = Date.now();
-  return true;
-}
-
 /** What a helper did, as its session keeps it: one list of steps. */
 function messagesOfHelper({ entries, prompt, report }) {
   const blocks = [];

@@ -26,16 +26,8 @@ const electron = {
   ipcMain: { handle: (channel, fn) => { handlers[channel] = fn; }, on() {} },
   shell: {}, net: {}, dialog: {}, nativeImage: {}, screen: {}, session: {}, nativeTheme: {}, clipboard: {}, Menu: {}, BrowserWindow: class {},
 };
-const terminals = [];
-const pty = {
-  spawn(file, args) {
-    const t = { args, exit: null, onData() {}, onExit(fn) { t.exit = fn; }, write() {}, resize() {}, kill() { setImmediate(t.exit, { exitCode: 0 }); } };
-    terminals.push(t);
-    return t;
-  },
-};
 const load = Module._load;
-Module._load = (name, ...rest) => (name === 'electron' ? electron : name === 'node-pty' ? pty : load(name, ...rest));
+Module._load = (name, ...rest) => (name === 'electron' ? electron : load(name, ...rest));
 
 const ipc = require('../main/ipc.js');
 const webContents = { isDestroyed: () => false, send: (channel, payload) => sent.push([channel, payload]) };
@@ -48,7 +40,6 @@ const live = require('../main/chat.js');
 const { startModelServer } = require('../main/playtest-server.js');
 const fake = { file: process.execPath, args: [path.join(__dirname, 'fake-live.js')] };
 live.installChat();
-require('../main/terminal.js').installTerminal();
 
 let model;
 let script = () => null;
@@ -193,17 +184,24 @@ test('after a crash the next message goes on with the session', async () => {
   assert.strictEqual(events('crash', 'ready')[1].session_id, sessionId);
 });
 
-test('commands print, run in the shell, and say when they need a terminal', async () => {
+test('commands answer, run in the shell, and ask for a key', async () => {
   const command = (id, line) => ask('live:command', { chat: 'commands', id, line, cwd: dir, mode: 'default' });
   assert.match((await command('c0', 'memory')).error, /not a command/);
   assert.ok((await command('c1', '/memory')).ok);
   await command('c2', '!echo from the shell');
-  await command('c3', '/settings');
+  await command('c3', '/key');
+  const key = await until(() => events('commands', 'ask')[0]);
+  assert.deepStrictEqual([key.kind, key.secret], ['input', true]);
+  const type = (text) => ask('live:answer', { chat: 'commands', run: key.run, id: key.id, text });
+  assert.ok((await type(' ')).error);
+  assert.ok((await type('k-0815')).ok);
   await until(() => events('commands', 'output').filter((e) => e.done).length === 3);
   const of = (id) => events('commands', 'output').filter((e) => e.id === id);
-  assert.ok(of('c1')[0].text.includes('\u001b[1m'), 'with its colours');
-  assert.match(of('c2').map((e) => e.text).join(''), /from the shell/);
-  assert.strictEqual(of('c3')[0].needs_terminal, true);
+  assert.match(of('c1')[0].markdown, /\*\*Memory/);
+  assert.ok(of('c1')[0].data);
+  assert.match(of('c2').map((e) => e.markdown).join(''), /^```[^]*from the shell[^]*```$/);
+  assert.match(of('c3')[0].markdown, /6 characters/);
+  assert.ok(!JSON.stringify(sent).includes('k-0815'), 'the key went to the process only');
   const list = await ask('live:get', { chat: 'commands', what: 'commands' });
   assert.ok(list.ok && list.data.some((c) => c.name === 'memory'));
   await ask('live:open', { chat: 'gets', cwd: dir });
@@ -277,26 +275,6 @@ test('a connection changed by hand: the next message goes to the new one', async
   }
 });
 
-test('a terminal has the session alone, then gives it back', async () => {
-  script = () => [{ text: 'word '.repeat(200), pace: 30 }];
-  await say('drawer', 'go');
-  await until(() => events('drawer', 'stream_event').length);
-  const [{ session_id: sessionId }] = events('drawer', 'ready');
-  const request = { chat: 'drawer', sessionId, cwd: dir, cols: 100, rows: 30, permissionMode: 'plan' };
-  assert.strictEqual((await ask('term:create', request)).busy, true);
-  const opened = await ask('term:create', { ...request, stop: true });
-  assert.ok(opened.id, JSON.stringify(opened));
-  assert.strictEqual(closed('drawer')[0].why, 'terminal', 'and its process is gone before');
-  assert.ok(terminals[0].args.includes(`--resume=${sessionId}`));
-  assert.strictEqual((await say('drawer', 'here?')).inTerminal, true);
-  assert.ok((await ask('term:create', request)).error);
-  await ask('term:kill', { id: opened.id });
-  assert.strictEqual((await until(() => sent.find(([channel]) => channel === 'term:exit')))[1].chat, 'drawer');
-  script = () => [{ text: 'ok' }];
-  assert.ok((await say('drawer', 'and here?', { sessionId })).ok);
-  await until(() => events('drawer', 'result').some((r) => r.result === 'ok'));
-});
-
 test('what cannot start says so in words', async () => {
   const gone = await say('gone', 'x', { cwd: path.join(work, 'nowhere') });
   assert.strictEqual(gone.failure.title, 'This folder is no longer there');
@@ -348,7 +326,7 @@ test('a program without `live` still answers, one process per message', async ()
   await ask('live:interrupt', { chat: 'old' });
   await until(() => events('old', 'result').some((r) => r.subtype === 'interrupted'));
   await ask('live:command', { chat: 'old', id: 'c9', line: '!dir', cwd: dir });
-  assert.strictEqual(events('old', 'output')[0].needs_terminal, true);
+  assert.match(events('old', 'output')[0].markdown, /Update it/);
   await say('old', 'die');
   assert.strictEqual((await until(() => closed('old')[0])).why, 'crash');
   live.useStandIn(fake);
