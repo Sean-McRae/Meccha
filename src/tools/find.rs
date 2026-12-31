@@ -489,16 +489,17 @@ mod tests {
     async fn the_documentation_of_this_version_answers() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_context(dir.path());
-        let ask = |input| execute_tool(&ctx, "ToolSearch", input);
-        let page = ask(&json!({"query": "select:docs/permissions.md"})).await.output;
+        let ctx = &ctx;
+        let ask = |input: serde_json::Value| async move { execute_tool(ctx, "ToolSearch", &input).await };
+        let page = ask(json!({"query": "select:docs/permissions.md"})).await.output;
         assert!(page.contains("# docs/permissions.md#") && page.len() > 2_000, "{page}");
-        let said = ask(&json!({"query": "restart the mcp servers from the hooks page"})).await.output;
+        let said = ask(json!({"query": "restart the mcp servers from the hooks page"})).await.output;
         assert!(said.contains("docs/hooks-and-mcp.md#"), "{said}");
         // A command by its name, with its slash and without.
         for name in ["/rename", "rename"] {
-            let said = ask(&json!({"tool": name, "input": {"args": "Trip"}})).await;
+            let said = ask(json!({"tool": name, "input": {"args": "Trip"}})).await;
             assert!(!said.is_error && said.output.contains("ContextStatus {\"title\""), "{}", said.output);
         }
-        assert!(ask(&json!({"tool": "/permissions"})).await.output.contains("stays with the person"));
+        assert!(ask(json!({"tool": "/permissions"})).await.output.contains("stays with the person"));
     }
 }
