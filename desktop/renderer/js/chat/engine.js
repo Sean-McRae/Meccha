@@ -754,6 +754,7 @@ function takeState(chat, event) {
   if (has('autonomy')) life.told = event.autonomy;
   const needs = has('needs') ? Number(event.needs) || 0 : live.needs;
   const waits = needs !== live.needs;
+  if (has('brain')) live.brain = event.brain || null;
   if (has('listening')) live.listening = (Array.isArray(event.listening) ? event.listening : []).filter((name) => typeof name === 'string' && name);
   live.needs = needs;
   if (Array.isArray(event.tasks)) live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));
