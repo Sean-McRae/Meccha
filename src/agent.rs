@@ -7957,7 +7957,9 @@ async fn run_subagent_inner(
         );
     }
     crate::agent_control::begin(&child_session_id);
-    let at_work = (mate && !ctx.state.org.is_blind(&child_session_id)).then(|| crate::tools::tell::join(&child_session_id, &ctx.session_id, &description));
+    // One that judges is no part of the team, also when an agent sent it: it
+    // says what it found to whoever asked, in its report.
+    let at_work = (mate && !ctx.state.org.judges_alone(&child_session_id)).then(|| crate::tools::tell::join(&child_session_id, &ctx.session_id, &description));
     crate::live::view::sent_out(&child_session_id, ctx);
     // Its session view: the main view's renderer, fed its own stream.
     let screen = crate::render::screen::start(&child_session_id, &prompt);

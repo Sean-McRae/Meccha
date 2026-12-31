@@ -245,6 +245,43 @@ async fn first_views_are_exchanged_when_both_are_there() {
     assert_eq!(given(&agent, "is the PUMP"), 1);
 }
 
+/// A reviewer or critic that an agent sent hears nothing from the others while
+/// it judges, and what it found comes to whoever asked.
+#[tokio::test]
+async fn who_judges_is_not_written_to_and_still_reports() {
+    for kind in ["code-reviewer", "critic"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start(vec![]).await;
+        let seen = route(&server, vec![
+            ("REVIEW WORK", vec![tool("Bash", json!({"command": "sleep 2; echo looked"})), text("There is a hole in it.")].into()),
+            ("HELPER WORK", vec![
+                tool("Bash", json!({"command": "sleep 1; echo ready"})),
+                tool("Tell", json!({"to": "all", "text": "It is FINE, I am sure."})),
+                text("Written."),
+            ].into()),
+            ("ROOT WORK", vec![
+                tool("Agent", json!({"description": "judge it", "subagent_type": kind, "prompt": "REVIEW WORK: is it right?", "run_in_background": true})),
+                tool("Agent", json!({"description": "write on", "subagent_type": "general-purpose", "prompt": "HELPER WORK: go on", "run_in_background": true})),
+                tool("Tell", json!({"to": "judge it", "text": "I think it is FINE."})),
+                text("Read it."),
+                text("Read it."),
+                text("Read it."),
+            ].into()),
+        ]);
+        let mut agent = agent_in(dir.path(), &server.url);
+        in_time(&mut agent, "ROOT WORK", &None).await;
+        let judge = asked(&seen, "REVIEW WORK");
+        assert!(judge.len() >= 2, "{kind}: it did its work");
+        for body in &judge {
+            assert!(!body["tools"].to_string().contains("\"Tell\"") && !body.to_string().contains("FINE"), "{kind}: {body}");
+        }
+        assert!(asked(&seen, "HELPER WORK")[0]["tools"].to_string().contains("\"Tell\""), "one that works is in the team");
+        assert_eq!((given(&agent, "It is FINE, I am sure."), given(&agent, "There is a hole in it.")), (1, 1), "{kind}");
+        let sent = agent.messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, Block::ToolResult { content, is_error: true, .. } if content.contains("judge it")));
+        assert!(sent, "{kind}: whoever writes to it is told that it is not reached");
+    }
+}
+
 /// Whoever is to judge alone is not in the team, and one that has nobody to
 /// send is not offered the tool.
 #[tokio::test]
