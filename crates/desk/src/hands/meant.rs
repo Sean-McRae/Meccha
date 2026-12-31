@@ -19,8 +19,41 @@ pub(super) enum Meant {
     Spot(Spot),
 }
 
+/// What it is, its name, and the words it stands with.
+type What = (String, String, String);
+
+fn what(l: &Line) -> What {
+    (l.role.clone(), l.name.clone(), tells(l).to_string())
+}
+
+/// Which of several alike stood where when a picture was taken. A program
+/// says where a row is now before it has drawn it there: then a new place and
+/// an old drawing look like a match, and the row that has just moved in would
+/// be taken for the one that was seen. What was noted then tells them apart.
+#[derive(Clone, Default)]
+pub(super) struct Names {
+    all: Vec<(Rect, What)>,
+    /// Nothing moved while it was noted.
+    sure: bool,
+}
+
+impl Names {
+    /// Whether this is what stood at that place of the desktop then. None:
+    /// that is not known.
+    fn had(&self, (x, y): (i32, i32), l: &Line) -> Option<bool> {
+        let mut there = self.all.iter().filter(|n| n.0.holds(x, y)).peekable();
+        there.peek()?;
+        let is = what(l);
+        if there.any(|n| n.1 == is) {
+            return Some(true);
+        }
+        self.sure.then_some(false)
+    }
+}
+
 /// A picture the agent has seen, and the pixel of it that it named.
 pub(super) struct Then {
+    names: Names,
     number: u32,
     taken: Instant,
     picture: Picture,
@@ -91,6 +124,12 @@ fn line_at(p: &Picture, (x, y): (i32, i32), half: i32, k: f64) -> Option<Rect> {
 /// may be what does not go on.
 const ACROSS: [i32; 3] = [100_000, 300, 150];
 
+/// So wide at most is the frame of a window at its sides.
+const FRAME: i32 = 8;
+
+/// So long at most is noted what stands where in a picture.
+const NOTING: Duration = Duration::from_millis(150);
+
 /// How a note begins that tells where the thing of a picture is now.
 const SHOWED: &str = "in picture";
 
@@ -129,7 +168,38 @@ impl Hands {
         let picture = shot.whole.as_ref().unwrap_or(&shot.picture).clone();
         let (kx, ky) = (picture.w as f64 / shot.frame.w.max(1) as f64, picture.h as f64 / shot.frame.h.max(1) as f64);
         let at = (((x + 0.5) * kx) as i32, ((y + 0.5) * ky) as i32);
-        Ok(Some(Then { number, taken: shot.at, picture, frame: shot.frame.clone(), at }))
+        Ok(Some(Then { names: shot.names.clone(), number, taken: shot.at, picture, frame: shot.frame.clone(), at }))
+    }
+
+    /// Which of several alike stand where now, for a picture just taken: only
+    /// in a window that goes on by itself, of the rows that were read last.
+    pub(super) fn names(&mut self, w: &Window) -> Names {
+        if !self.goes_on(w) {
+            return Names::default();
+        }
+        let rows: Vec<Line> = self.paces.get(&w.id).map(|p| p.rows.iter().filter(|l| row_known(l) && !l.away).cloned().collect()).unwrap_or_default();
+        let (began, mut first, mut names) = (Instant::now(), None, Names { all: Vec::new(), sure: true });
+        for l in &rows {
+            if began.elapsed() > NOTING {
+                names.sure = false;
+                break;
+            }
+            let Ok(now) = self.placed(l) else { return Names::default() };
+            let Some((now, _)) = now.filter(|n| !n.0.rect.meet(&w.rect).empty()) else { continue };
+            first.get_or_insert_with(|| (l.clone(), now.rect, what(&now)));
+            names.all.push((now.rect, what(&now)));
+        }
+        if let Some((l, r, was)) = first {
+            names.sure &= self.placed(&l).ok().flatten().is_some_and(|(o, _)| o.rect == r && what(&o) == was);
+        }
+        names
+    }
+
+    /// Whether this stood at the place that is meant when its picture was
+    /// taken. None: that is not known.
+    fn stood_there(then: &Then, l: &Line) -> Option<bool> {
+        let k = then.picture.w as f64 / then.frame.area.w.max(1) as f64;
+        then.names.had((then.frame.area.x + (then.at.0 as f64 / k) as i32, then.frame.area.y + (then.at.1 as f64 / k) as i32), l)
     }
 
     /// The same as it is now. None: they do not compare.
@@ -181,7 +251,10 @@ impl Hands {
         let columns: BTreeSet<i32> = there.iter().map(|t| pixels(t.1, now.area, now.k).x).collect();
         for (line, head) in there {
             // Room at both ends: "Request 3" is not the start of "Request 39".
-            let part = Rect::new(head.x - head.h, head.y, head.w + 2 * head.h, head.h).meet(&now.area);
+            // The frame of a window lets what is behind it shine through, which
+            // is another thing further down.
+            let inner = Rect::new(now.area.x + FRAME, now.area.y, now.area.w - 2 * FRAME, now.area.h);
+            let part = Rect::new(head.x - head.h, head.y, head.w + 2 * head.h, head.h).meet(&inner).join(&head.meet(&now.area));
             let body = pixels(line.rect, now.area, now.k);
             let look = pixels(part, now.area, now.k);
             if now.picture.cut(look).plain() {
@@ -238,9 +311,10 @@ impl Hands {
                 continue;
             }
             // The picture and the places of the rows have to be of one moment.
+            let (mut before, mut other): (Option<(String, What, i32)>, Option<Line>) = (None, None);
             for _ in 0..5 {
                 self.check(run)?;
-                restless = true;
+                (restless, other) = (true, None);
                 let mut there = Vec::new();
                 for l in &rows {
                     there.extend(self.placed(l)?);
@@ -284,6 +358,22 @@ impl Hands {
                 maybe = seen;
                 if let Some(h) = maybe.first().filter(|h| h.whole && !twice) {
                     let l = h.line.clone();
+                    match Self::stood_there(&then, &l) {
+                        Some(true) => {}
+                        // It is where that one was, and not drawn there yet.
+                        Some(false) => {
+                            (restless, other) = (true, Some(l));
+                            continue;
+                        }
+                        // Nobody noted it: a second look has to say the same.
+                        None => {
+                            let is = (l.node.clone(), what(&l), h.down);
+                            if before.as_ref() != Some(&is) {
+                                (restless, before) = (true, Some(is));
+                                continue;
+                            }
+                        }
+                    }
                     if h.down != 0 {
                         // It may be tried several times.
                         run.notes.retain(|n| !n.starts_with(SHOWED));
@@ -294,6 +384,11 @@ impl Hands {
                     return Ok(Meant::Line(Box::new(l)));
                 }
                 break;
+            }
+            if let Some(l) = other.filter(|_| restless) {
+                self.is_now(&session, w, &l);
+                (run.surprised, run.knows) = (true, run.ask.sees);
+                return Err(format!("at that place picture {} showed another one than {}, which is there now: nothing was pressed. Look again, and take the one you mean by its [index] or by the new picture", then.number, self.brief(&l)));
             }
         }
         if restless {
@@ -313,6 +408,9 @@ impl Hands {
             };
             let here = here.filter(|l| l.role != "document");
             let Some(l) = here else { return Ok(Meant::Here) };
+            if Self::stood_there(&then, &l) == Some(false) {
+                return Err(self.not_there(run, &then, &[]));
+            }
             // Of a row, with the words it stands with. One whose words no
             // picture shows was not looked for above, so that it was not
             // found says nothing: the picture tells whether it is as it was.

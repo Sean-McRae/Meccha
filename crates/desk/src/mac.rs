@@ -6,6 +6,7 @@
 //! the place where it is turned on.
 
 pub mod cursor;
+mod pass;
 
 use crate::patience::{runs, Patience};
 use crate::sweep::{Ask, Is, Kid, Sweep, SOON};
@@ -126,6 +127,8 @@ const DOUBLE: isize = 13;
 /// The program did not answer in time: it is showing a menu or a dialog that
 /// the action itself opened.
 const BUSY: i32 = -25_204;
+/// Where an event says who made it, in a number of their own choice.
+const MARK: u32 = 42;
 
 /// Something of CoreFoundation's, counted.
 pub struct Cf(Ptr);
@@ -431,6 +434,10 @@ pub struct Mac {
     /// Where a pointer of its own was left, there.
     beside: Point,
     own: Vec<u32>,
+    /// What is posted here is marked with this.
+    mark: i64,
+    /// The person's keys go their own way while a list is open.
+    pass: Option<pass::Pass>,
 }
 
 /// Where the key of a sign is on a keyboard with Latin letters.
@@ -676,7 +683,9 @@ impl Mac {
     pub fn open() -> Result<Mac> {
         patient(ANSWER);
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), sweeps: HashMap::new(), bars: HashMap::new(), kids: HashMap::new(), fronts: None, unsaid: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        static COUNT: AtomicU32 = AtomicU32::new(1);
+        let mark = (std::process::id() as i64) << 16 | COUNT.fetch_add(1, Ordering::Relaxed) as i64 & 0xFFFF;
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), sweeps: HashMap::new(), bars: HashMap::new(), kids: HashMap::new(), fronts: None, unsaid: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own(), mark, pass: None })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -988,6 +997,7 @@ impl Mac {
     fn post(&self, e: Ptr, flags: bool) -> Result<()> {
         let e = Cf::own(e).ok_or("macOS did not make the input")?;
         unsafe {
+            CGEventSetIntegerValueField(e.0, MARK, self.mark);
             if flags {
                 CGEventSetFlags(e.0, self.held.iter().map(|k| flag(k)).fold(0, |a, b| a | b));
             }
@@ -1112,6 +1122,10 @@ impl Mac {
     /// then the uppermost window counts, or of a known program its upper one.
     /// Waiting takes no more than a tenth of the time.
     fn front(&mut self) -> (u32, Option<u64>) {
+        // As long as a list is open macOS names the program it is of.
+        if let Some(p) = &self.pass {
+            return p.theirs;
+        }
         if self.unsaid.is_some_and(|again| Instant::now() < again) {
             return (0, None);
         }
@@ -1159,6 +1173,13 @@ impl Mac {
 fn screen_area() -> i64 {
     let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
     rect(b.at, b.size).area()
+}
+
+/// Whatever ends the work here: nothing stays held.
+impl Drop for Mac {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl Desk for Mac {
@@ -1484,6 +1505,17 @@ impl Desk for Mac {
                 done(r)
             }
             Act::Open(open) => {
+                // An open list is a menu inside, and it is this that shuts.
+                let role = |e: &Cf| attribute(e, "AXRole").and_then(|r| r.text());
+                let menu = || attribute(&e, "AXChildren").filter(|_| role(&e).as_deref() != Some("AXMenuBarItem")).and_then(|c| c.list().into_iter().find(|c| role(c).as_deref() == Some("AXMenu")));
+                if let Some(menu) = (!*open).then(menu).flatten() {
+                    let done = done(perform(&menu, "AXCancel"));
+                    let end = Instant::now() + Duration::from_millis(500);
+                    while done && role(&menu).is_some() && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    return Ok(done);
+                }
                 let is = attribute(&e, "AXExpanded").map(|v| v.yes());
                 is == Some(*open) || is.is_some() && put(&e, "AXExpanded", &truth(*open)) == 0 || done(perform(&e, if *open { "AXPress" } else { "AXCancel" }))
             }
@@ -1570,6 +1602,25 @@ impl Desk for Mac {
             return Err("that program does not answer now, so nothing was done there. Look with screenshot, or try again in a moment".into());
         }
         Ok(matches!(kind.as_deref(), Some("AXPopUpButton" | "AXMenuButton" | "AXMenuBarItem")))
+    }
+
+    fn leave_keys(&mut self, opens: Option<u64>) -> Result<bool> {
+        let Some(window) = opens else {
+            self.pass = None;
+            return Ok(true);
+        };
+        let ours = self.there(window)?.pid;
+        self.pass = None;
+        let (theirs, at) = match self.front() {
+            (0, _) => self.windows()?.iter().find(|w| w.front).map_or((0, None), |w| (w.pid, Some(w.id))),
+            known => known,
+        };
+        // Within one program both go the same way.
+        if theirs == 0 || theirs == ours || self.trusted().is_err() {
+            return Ok(false);
+        }
+        self.pass = pass::Pass::start(theirs, at, self.mark);
+        Ok(self.pass.is_some())
     }
 
     /// An event posted to a program is lost without a word when it does not
@@ -1832,6 +1883,7 @@ impl Desk for Mac {
     }
 
     fn release(&mut self) {
+        self.pass = None;
         for (button, count) in std::mem::take(&mut self.down) {
             let _ = self.input(&[Step::Up { button, count }]);
         }
