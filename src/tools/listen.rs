@@ -1115,10 +1115,7 @@ fn about_players(players: &Value) -> String {
     }
     let languages: Vec<&str> = all.iter().flat_map(|p| p["subtitles"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
     if !languages.is_empty() {
-        out += &format!(
-            "\n\nThe page has subtitles ({}). Where only the words matter, reading them is faster than listening; in Browser run: (async () => {{ const t = [...document.querySelectorAll(\"video,audio\")].flatMap(m => [...m.textTracks])[0]; t.mode = \"hidden\"; await new Promise(r => setTimeout(r, 1500)); return [...t.cues].map(c => Math.round(c.startTime) + \" s \" + c.text).join(\"\\n\") }})()",
-            languages.join(", ")
-        );
+        out += &format!("\n\nThe page has subtitles ({}).", languages.join(", "));
     }
     out
 }
@@ -1180,7 +1177,7 @@ mod tests {
     fn subtitles_are_offered_and_a_silent_player_is_said() {
         let players = json!([{"paused": false, "muted": true, "subtitles": ["English", "Deutsch"]}]);
         let said = about_players(&players);
-        assert!(said.contains("is muted") && said.contains("subtitles (English, Deutsch)") && said.contains("textTracks"), "{said}");
+        assert!(said.contains("is muted") && said.contains("subtitles (English, Deutsch)"), "{said}");
         assert!(about_players(&json!([{"paused": true, "muted": false, "subtitles": []}])).contains("is paused"));
         assert_eq!(about_players(&json!([{"paused": false, "muted": false, "subtitles": []}])), "");
         assert_eq!(about_players(&json!([])), "");

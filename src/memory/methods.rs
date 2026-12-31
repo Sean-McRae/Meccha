@@ -81,7 +81,7 @@ fn words(text: &str) -> BTreeSet<String> {
 
 /// The words of a request without the paths and addresses in it, which say
 /// where, not what.
-pub(super) fn subject(request: &str) -> BTreeSet<String> {
+pub(crate) fn subject(request: &str) -> BTreeSet<String> {
     words(&request.split_whitespace().filter(|w| !w.contains('/') && !w.contains('\\')).collect::<Vec<_>>().join(" "))
 }
 
