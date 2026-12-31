@@ -85,6 +85,11 @@ fn model(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
 
 /// Run it, and stop it when it does not end by itself.
 fn run(dir: &Path, address: &str, limit: Option<&str>) -> (Output, Duration) {
+    run_at(dir, address, limit, None)
+}
+
+/// The same with this X display, or without a desktop.
+fn run_at(dir: &Path, address: &str, limit: Option<&str>, display: Option<&str>) -> (Output, Duration) {
     let (config, work) = (dir.join("config"), dir.join("work"));
     std::fs::create_dir_all(&config).unwrap();
     std::fs::create_dir_all(&work).unwrap();
@@ -97,6 +102,9 @@ fn run(dir: &Path, address: &str, limit: Option<&str>) -> (Output, Duration) {
         .current_dir(&work)
         .env("MECCHA_CONFIG_DIR", &config)
         .env("HOME", dir)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .envs(display.map(|d| ("DISPLAY", d)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -135,6 +143,32 @@ fn a_run_with_a_server_left_running_ends_by_itself_after_one_word_about_it() {
     assert_eq!(asked.len(), 3, "told once: {said}");
     assert_eq!(asked[2].matches("It ends with this run.").count(), 1);
     assert!(!still_there(dir.path()), "nothing outlives the run");
+}
+
+#[test]
+fn a_desktop_is_found_by_the_model_itself_and_only_where_there_is_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (address, asked) = model(vec![
+        call("ToolSearch", json!({"query": "work a desktop program"})),
+        call("Computer", json!({"action": "screenshot"})),
+        text("Looked."),
+    ]);
+    // There is no such screen: that is what the tool finds out.
+    let (out, _) = run_at(dir.path(), &address, None, Some(":77"));
+    assert!(out.status.success(), "{out:?}");
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 3);
+    assert!(asked[0].contains("Computer, where there is a desktop") && asked[0].contains("- Computer — "), "named in the prompt and in the catalog");
+    assert!(asked[1].contains("## Computer"), "loaded by what it is for");
+    assert!(!asked[2].contains("Computer needs a desktop"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (address, asked) = model(vec![call("Computer", json!({"action": "screenshot"})), text("By the files, then.")]);
+    let (out, _) = run_at(dir.path(), &address, None, None);
+    assert!(out.status.success(), "{out:?}");
+    let asked = asked.lock().unwrap();
+    assert!(!asked[0].contains("- Computer — "), "not listed on a server");
+    assert!(asked[1].contains("Computer needs a desktop") && asked[1].contains("command line"));
 }
 
 #[test]
