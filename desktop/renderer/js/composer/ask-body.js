@@ -68,7 +68,7 @@ export function askBody(ask, root, cut = {}) {
     const steps = act.title ? act.steps : act.steps.map((s) => (plain(ask.title || '').includes(plain(s.line)) ? { ...s, line: '' } : s)).filter((s) => s.line || Object.keys(s.rest).length);
     const { '@page': page, '@desk': desk, ...given } = input;
     return [
-      ...act.messages.flatMap(({ to, text, short }) => [to ? h('p.ask-to.selectable', { dir: 'auto' }, h('span', 'To '), to) : null, text ? words(text, cut) : null, short ? h('p.ask-by', 'The Meccha program shows only its first 200 characters here.') : null]),
+      ...act.messages.flatMap(({ to, text, short }) => [to ? h('p.ask-to.selectable', { dir: 'auto' }, h('span', 'To '), to) : null, text ? words(text, cut) : null, short ? h('p.ask-by', 'This is only its beginning. The Meccha program does not give the rest here.') : null]),
       act.text ? words(act.text, cut) : null,
       act.code ? block(act.code, 'javascript', cut) : null,
       steps.length ? h('ol.ask-steps.selectable', { class: steps.length > 1 ? 'many' : '' }, steps.map(({ line, rest }) => h('li', { dir: 'auto' }, line || null, values(rest, cut)))) : null,

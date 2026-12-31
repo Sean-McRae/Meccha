@@ -158,6 +158,13 @@ test('the title of an ask is the act, told only from what the program gives as s
   const text = 'word '.repeat(60).trim();
   assert.equal(actOf(web({ action: 'input', target: 'To Anna', text }, sent({ to: 'Anna', what: `${text.slice(0, 200)}…` }))).messages[0].text, text);
   assert.equal(actOf(web(click, sent({ to: 'Anna', what: `${text.slice(0, 200)}…` }))).messages[0].short, true);
+  // A program that says `cut` is believed: a whole message may end in "…" too.
+  const ends = `${'word '.repeat(90)}and so on…`;
+  assert.deepEqual(actOf(web(click, sent({ to: 'Anna', what: ends }))).messages[0], { to: '', text: ends, short: false });
+  assert.equal(actOf(web(click, sent({ to: 'Anna', what: text, cut: true }))).messages[0].short, true);
+  // With its line breaks, and found in the call by its words.
+  assert.equal(actOf(web({ action: 'input', target: 'To Anna', text: 'One.\nTwo.\nThree.' }, sent({ to: 'Anna', what: 'One.\nTwo.…', cut: true }))).messages[0].text, 'One.\nTwo.\nThree.');
+  assert.deepEqual(actOf(web({ action: 'input', target: 'To Anna', text: 'One.' }, sent({ to: 'Anna', what: '', cut: true }))).messages[0], { to: '', text: '', short: true });
 });
 
 test('an option that only closes the question is no second way out', async () => {
