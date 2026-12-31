@@ -25,7 +25,7 @@ const C = {
 const n = (x) => String(+x.toFixed(2));
 const mirror = (axis, points) => points.split(' ').map((p) => p.split(',')).map(([x, y]) => `${n(2 * axis - x)},${y}`).join(' ');
 // What lights up in turn while Meccha works; `at` is its place in the round.
-const light = (at, points, fill = '#c9fff5') => facet(fill, points, `fox-light at-${at}`);
+const light = (at, points, fill = '#dcfff9') => facet(fill, points, `fox-light at-${at}`);
 // The hair of stroke closes the seams between neighbours.
 const facet = (fill, points, cls = '') => `<polygon${cls && ` class="${cls}"`} points="${points}" fill="${fill}" stroke="${fill}" stroke-width=".14" stroke-linejoin="round"/>`;
 const pair = (axis) => (left, right, points) => facet(left, points) + facet(right, mirror(axis, points));
@@ -187,7 +187,8 @@ export function foxMark(size = 20, { mono: oneColour = false } = {}) {
 }
 
 export function foxWorking(size = 20) {
-  return draw(forSize(size), size, 'fox-mark fox-working');
+  const name = forSize(size);
+  return draw(name, size, `fox-mark fox-working fox-${name}`);
 }
 
 export function foxHero(size = 120) {

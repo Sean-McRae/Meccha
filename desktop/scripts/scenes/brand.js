@@ -72,6 +72,6 @@ module.exports = [
   scene('brand-context', context, { size: '1100x420' }),
   scene('brand-context-calm', context, { size: '1100x420', prefs: { motion: 'reduced' } }),
   scene('brand-working', strip('foxWorking', 96, 32, 5600), { size: '1000x620' }),
-  scene('brand-working-small', strip('foxWorking', 20, 32, 5600), { size: '760x200' }),
+  scene('brand-working-small', strip('foxWorking', 20, 32, 5600), { size: '760x240' }),
   scene('brand-hero', strip('foxHero', 280, 3, 7000), { size: '960x360' }),
 ];

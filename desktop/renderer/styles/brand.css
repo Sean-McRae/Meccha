@@ -23,6 +23,11 @@
   animation: fox-light 2.8s linear infinite;
 }
 
+/* A few pixels each: brighter, and lit for longer. */
+.fox-working.fox-small .fox-light {
+  animation-name: fox-light-small;
+}
+
 .fox-working .at-1 { animation-delay: 0.35s; }
 .fox-working .at-2 { animation-delay: 0.7s; }
 .fox-working .at-3 { animation-delay: 1.05s; }
@@ -78,6 +83,18 @@
   }
   12% {
     opacity: 0.85;
+  }
+}
+
+@keyframes fox-light-small {
+  0%,
+  42%,
+  100% {
+    opacity: 0;
+  }
+  10%,
+  22% {
+    opacity: 1;
   }
 }
 
