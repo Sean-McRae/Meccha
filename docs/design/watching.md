@@ -73,9 +73,10 @@ the server. Whom a picture shows is described by what they do, never named.
 In the picture of a screen, windows that are the person's own (password
 managers, questions of the system) are black, and Meccha's too.
 
-**Its end.** The person's stop, a plain "stop watching" before any model reads
-it, `on: false`, the end of the source or of the agent. `sign` shows it in the
-terminal, `watching` and `camera` in `state` of the [live protocol](../LIVE.md).
+**Its end.** The person's stop (the button, or Esc, also between turns), a plain
+"stop watching" before any model reads it, `on: false`, the end of the source
+or of the agent. `sign` shows it in the terminal, `watching` and `camera` in
+`state` of the [live protocol](../LIVE.md).
 
 **The camera itself.** On Windows it is read with the system's own Media
 Foundation (`camera_win.rs`), looked for only when a camera is wanted, since

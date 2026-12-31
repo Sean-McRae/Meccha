@@ -793,6 +793,10 @@ impl Repl {
                     }
                     continue;
                 }
+                Some(Asked::StopWatching) => {
+                    crate::tools::watch::stop(&self.agent.session_id);
+                    continue;
+                }
                 Some(Asked::Transcript) => "/transcript",
                 Some(Asked::Agents) => "/subagents",
                 // Said at the top of the loop.
