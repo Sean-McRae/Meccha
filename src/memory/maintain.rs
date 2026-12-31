@@ -281,6 +281,7 @@ pub fn spawn_due(state_dir: PathBuf, projects: Vec<PathBuf>) {
         return;
     }
     tokio::task::spawn_blocking(move || {
+        let _remembers = super::clear::begins(&crate::config::config_dir());
         for (project, upkeep) in run_due(&state_dir, &projects, Utc::now()) {
             if !upkeep.is_empty() {
                 log::info!("memory upkeep {}: {}", project.display(), upkeep.summary());

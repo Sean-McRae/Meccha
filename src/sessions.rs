@@ -479,6 +479,11 @@ pub(crate) fn begins_empty(path: &Path) -> bool {
     last_line(path).is_none_or(|line| line.is_empty() || line.starts_with(CLEARED_PREFIX) || line.starts_with("{\"type\":\"meta\"")) && path.is_file()
 }
 
+/// Whether nothing was said in this session since it was cleared.
+pub(crate) fn just_cleared(path: &Path) -> bool {
+    last_line(path).is_some_and(|line| line.starts_with(CLEARED_PREFIX))
+}
+
 /// The model begins afresh from here. The session keeps its place in the
 /// list, for nobody said anything in it.
 pub(crate) fn append_cleared(path: &Path) -> Result<()> {

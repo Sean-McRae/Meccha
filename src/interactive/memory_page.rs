@@ -25,6 +25,8 @@ enum What {
     Method(PathBuf),
     /// A skill that waits to be taken up.
     Skill(String, PathBuf),
+    /// A skill Meccha wrote: its name and file.
+    Way(String, PathBuf),
     /// A file of instructions.
     File(PathBuf),
     /// What only this chat knows.
@@ -34,7 +36,7 @@ enum What {
 impl What {
     fn path(&self) -> PathBuf {
         match self {
-            What::Lesson(path, _) | What::Method(path) | What::Skill(_, path) | What::File(path) => path.clone(),
+            What::Lesson(path, _) | What::Method(path) | What::Skill(_, path) | What::Way(_, path) | What::File(path) => path.clone(),
             What::Told(_, path, ..) => path.clone(),
             What::Note(root, rel) => root.join(rel),
             What::Chat(_) => PathBuf::new(),
@@ -172,6 +174,13 @@ fn collect(agent: &Agent) -> Vec<Item> {
             (joined(&[&helped, &day(&method.ts)]), false)
         };
         items.push(Item { section: WORKED, text: clean(&method.request), detail, look, what: What::Method(memory::methods::path(&root, &method.id)) });
+    }
+
+    for skill in remembered(agent).into_iter().filter(|e| e.kind == "skill") {
+        let place = if skill.everywhere { "everywhere" } else { "here" };
+        let look = !skill.doubtful.is_empty();
+        let detail = if look { clean(&skill.doubtful) } else { joined(&["skill", place, &day(&skill.created)]) };
+        items.push(Item { section: WORKED, text: clean(&format!("{}: {}", skill.about, skill.text)), detail, look, what: What::Way(skill.about, skill.file) });
     }
 
     // What loaded at the start, and what was written since.
@@ -324,7 +333,10 @@ fn say_memory(page: &MemoryPage) {
         if let What::Told(_, _, _, all) = &i.what {
             actions.push(md::action(if *all { "Only in this project" } else { "Everywhere" }, format!("/memory reach {id} {}", if *all { "folder" } else { "everywhere" })));
         }
-        if !matches!(i.what, What::File(_) | What::Chat(_)) {
+        if let What::Way(name, _) = &i.what {
+            actions.push(md::action("Remove", format!("/skills remove {name}")));
+        }
+        if !matches!(i.what, What::File(_) | What::Chat(_) | What::Way(..)) {
             actions.push(md::action("Forget", format!("/memory forget {id}")));
         }
         json!({"id": id, "section": i.section, "text": i.text, "about": i.detail, "look": i.look, "path": i.what.path(), "change": matches!(i.what, What::Lesson(..) | What::Told(..)).then(|| format!("/memory change {id} ")), "actions": actions})
@@ -432,6 +444,7 @@ impl<'a> MemoryPage<'a> {
         let read = |path: &PathBuf| std::fs::read(path).ok();
         let before: Vec<_> = paths.iter().map(read).collect();
         let prompt = self.agent.system_prompt.clone();
+        let _hand = memory::clear::by_hand();
         match act(self.agent) {
             Ok(()) => {
                 let files = paths.iter().zip(before).map(|(path, before)| (path.clone(), before, read(path))).collect();
@@ -499,6 +512,7 @@ impl<'a> MemoryPage<'a> {
                 let files = told_files(self.agent);
                 self.change(said, files, move |agent| told_act(agent, &id, &edit::Act::Forget))
             }
+            What::Way(name, _) => self.notice = format!("/skills remove {name} takes it away"),
             What::File(_) => self.notice = "This is a file of its own: e opens it".to_string(),
             What::Chat(_) => self.notice = "It goes with this chat; /rules strikes what you want kept to".to_string(),
         }
@@ -647,7 +661,7 @@ impl Page for MemoryPage<'_> {
                 Some(What::Note(..)) => keys.extend([("enter", "read"), ("e", "edit"), ("d", "forget")]),
                 Some(What::Method(..)) => keys.extend([("enter", "read"), ("d", "forget")]),
                 Some(What::Skill(..)) => keys.extend([("a", "take it up"), ("enter", "read"), ("d", "drop")]),
-                Some(What::File(..)) => keys.extend([("enter", "read"), ("e", "edit")]),
+                Some(What::File(..) | What::Way(..)) => keys.extend([("enter", "read"), ("e", "edit")]),
                 Some(What::Chat(..)) => keys.push(("enter", "read")),
                 None => {}
             }

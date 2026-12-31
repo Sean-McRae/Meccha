@@ -544,6 +544,13 @@ impl SessionMemory {
         self.inner.lock().unwrap().lead.clone()
     }
 
+    /// `session` begins afresh: what it was given once may be given again.
+    pub fn begin_afresh(&self, session: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.delivered.retain(|(of, _)| of != session);
+        inner.instructions.retain(|(of, ..)| of != session);
+    }
+
     /// The open chat's prompt takes this over before its next turn.
     pub fn later(&self, old: Option<crate::evolve::Lesson>, new: Option<crate::evolve::Lesson>) {
         self.inner.lock().unwrap().later.push((old, new));
