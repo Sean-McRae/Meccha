@@ -156,6 +156,8 @@ impl Sending {
         let at = if place.contains('.') || place.contains(':') { "on" } else { "in" };
         let what = if self.what.is_empty() { String::new() } else { format!(": “{}”", self.what) };
         match (self.to.is_empty(), self.unsure, self.title.is_empty()) {
+            // A web hook: whose it is stands in its path.
+            (false, ..) if self.to.starts_with('/') => format!("Sends to {place}{}{what}", self.to),
             (false, ..) => format!("Sends to {} {at} {place}{what}", self.to),
             (true, true, false) => format!("Sends something {at} {place}. Meccha cannot read to whom, only what is open there: “{}”{what}", self.title),
             (true, true, true) => format!("Sends something {at} {place}. Meccha cannot read to whom{what}"),

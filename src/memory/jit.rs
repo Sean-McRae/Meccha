@@ -234,6 +234,24 @@ fn note_pointers(ctx: &ToolContext, name: &str, paths: &[PathBuf]) -> Vec<String
     out
 }
 
+/// The words of a call's arguments, the first few thousand characters.
+fn words_of(input: &Value) -> String {
+    fn gather(value: &Value, out: &mut String) {
+        match value {
+            Value::String(text) => {
+                out.push(' ');
+                out.extend(text.chars().take(4_000usize.saturating_sub(out.len())));
+            }
+            Value::Array(all) => all.iter().for_each(|one| gather(one, out)),
+            Value::Object(all) => all.values().for_each(|one| gather(one, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    gather(input, &mut out);
+    out
+}
+
 /// Text to append to a finished tool call's result: instructions and
 /// pointers it made relevant, and error recall. Computed before the call
 /// is recorded in the episode log, so recall never cites the call itself.
@@ -247,6 +265,10 @@ pub fn attachments(ctx: &ToolContext, name: &str, input: &Value, outcome: &ToolO
         }
     }
     parts.extend(super::recall::error_recall(ctx, name, input, outcome));
+    // Keeping books and searching turn to nothing.
+    if !matches!(name, "GoalUpdate" | "TodoWrite" | "ContextStatus" | "Handoff" | "MemorySearch" | "History" | "ToolSearch") {
+        parts.extend(crate::in_view::touched(&ctx.session_id, &words_of(input)));
+    }
     (!parts.is_empty()).then(|| format!("\n\n{}", parts.join("\n\n")))
 }
 

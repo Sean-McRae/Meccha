@@ -134,6 +134,18 @@ fn subject(section: &str) -> &str {
     line.split([':', '(', '·']).next().unwrap_or(line).trim()
 }
 
+/// What is new in a list the model was told before, where that is much
+/// shorter than the list: a long one said whole at every new line would take
+/// the room of the work.
+fn news_of(before: &str, now: &str) -> Option<String> {
+    let (old, new): (Vec<&str>, Vec<&str>) = (before.lines().skip(1).collect(), now.lines().skip(1).collect());
+    let added = new.iter().filter(|line| !old.contains(line)).map(|line| format!("{line}\n")).collect::<String>();
+    let gone: Vec<&str> = old.iter().filter(|line| !new.contains(line)).map(|line| line.trim_start_matches("- ")).collect();
+    let gone = if gone.is_empty() { String::new() } else { format!(" No longer in it: {}.", gone.join(" | ")) };
+    let news = format!("{}\n{added}(Its other lines still hold.{gone})", now.lines().next()?);
+    (news.len() * 2 < now.len()).then_some(news)
+}
+
 /// The sections of `new` that `old` did not have, whole, and the subjects it
 /// no longer has. `None` when nothing moved but running counts that need not
 /// be said yet (`counts`).
@@ -152,7 +164,7 @@ fn changes(old: &str, new: &str, counts: bool) -> Option<String> {
     if gone.is_empty() && (fresh.is_empty() || only_counts && !counts) {
         return None;
     }
-    let mut lines: Vec<String> = fresh.into_iter().cloned().collect();
+    let mut lines: Vec<String> = fresh.into_iter().map(|s| old.iter().find(|before| subject(before) == subject(s)).and_then(|before| news_of(before, s)).unwrap_or_else(|| s.clone())).collect();
     lines.extend(gone.iter().map(|subj| format!("No longer there: {subj}")));
     Some(lines.join("\n"))
 }
@@ -181,6 +193,10 @@ mod tests {
         let counted = old.replace("3 commands", "4 commands");
         assert_eq!(changes(old, &counted, false), None);
         assert_eq!(changes(old, &counted, true).unwrap(), "Measured by Meccha: 4 commands");
+        // Of a long list, only what is new in it.
+        let facts: String = (1..=20).map(|i| format!("\n- F{i} month {i} is off")).collect();
+        let (before, after) = (format!("{old}\nFacts (n):{facts}"), format!("{old}\nFacts (n):{}\n- F21 May is fine", facts.replacen("\n- F2 month 2 is off", "", 1)));
+        assert_eq!(changes(&before, &after, false).unwrap(), "Facts (n):\n- F21 May is fine\n(Its other lines still hold. No longer in it: F2 month 2 is off.)");
         let new = old.replace("3 commands", "9 commands").replace("- a\n", "").replace("Blockers:\n- no key\n", "");
         let said = changes(old, &new, false).unwrap();
         assert_eq!(said, "Measured by Meccha: 9 commands\nNext steps:\n- b\nNo longer there: Blockers");

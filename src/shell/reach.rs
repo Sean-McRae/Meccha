@@ -59,6 +59,11 @@ impl Val {
         self.text.contains([STAR, ANY, SET])
     }
 
+    /// Its text, where that is certain before it runs.
+    pub fn certain(&self) -> Option<&str> {
+        (self.sure && self.is_known() && !self.has_glob()).then_some(self.text.as_str())
+    }
+
     /// The word as it would be typed.
     pub fn plain(&self) -> String {
         self.text.chars().map(|c| match c { STAR => '*', ANY => '?', SET => '[', UNKNOWN => '\u{FFFD}', c => c }).collect()
@@ -1506,6 +1511,18 @@ impl Step {
     /// The program itself is only known when it runs.
     pub fn program_unknown(&self) -> bool {
         self.program.contains('\u{FFFD}')
+    }
+
+    /// Its words, where every one is certain before it runs, the program is
+    /// given by its name alone, and nothing more arrives.
+    pub fn certain(&self) -> Option<Vec<String>> {
+        if self.open_ended || !self.runs.is_empty() || !self.dirs.known || !self.is_bare() {
+            return None;
+        }
+        self.words.iter().map(|word| match word.as_slice() {
+            [one] => one.certain().map(str::to_string),
+            _ => None,
+        }).collect()
     }
 
     /// A program that does nothing but what its words say, to files that are
