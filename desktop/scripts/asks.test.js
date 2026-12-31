@@ -52,6 +52,28 @@ test('a yes for all a mission sends is no yes to one message, and its no lets th
   assert.equal(isRisky(ask), true, 'nothing is chosen before the person chooses');
 });
 
+test('only what will happen is a warning; what explains an answer stands at that answer', async () => {
+  const { askWords, choicesOf, isRisky } = await load();
+  const sends = { kind: 'permission', tool: 'GoalUpdate', warnings: ['Sends to Anna in Mail: “the weekly report”', 'Yes counts for every message there until this mission ends; other people and places, paying, deleting and sharing are still asked'] };
+  assert.deepEqual(askWords(sends).warnings, ['Sends to Anna in Mail: “the weekly report”']);
+  assert.match(choicesOf(sends).find((c) => c.choice === 'allow').detail, /^Yes counts for every message/);
+  assert.equal(askWords({ ...sends, reason: sends.warnings[1] }).why, '', 'and is said once');
+  const works = { kind: 'permission', tool: 'Browser', always: 'Yes, and let Meccha work there', warnings: ['Sends to Anna', 'A lasting yes is for working there: sending is asked for by itself'] };
+  assert.match(choicesOf(works).find((c) => c.choice === 'always').detail, /^A lasting yes/);
+  assert.match(askWords({ ...works, always: null }).why, /^A lasting yes/, 'nothing the program says is lost');
+  const rule = { kind: 'permission', warnings: ['Your rule Bash(npm publish:*) asks every time'], reason: 'ask rule `Bash(npm publish:*)`' };
+  assert.deepEqual([askWords(rule).warnings, askWords(rule).why], [[], 'Your rule Bash(npm publish:*) asks every time']);
+  assert.equal(askWords({ ...rule, reason: 'writes outside this folder' }).why, 'Your rule Bash(npm publish:*) asks every time. Writes outside this folder', 'another reason is told too');
+  assert.equal(isRisky(rule), true, 'and still nothing is chosen beforehand');
+  // A line that says more than that, or one nobody knows, stays a warning.
+  for (const line of ['Your rule Bash(x) asks every time; get.js came from tides.example in this session', 'Yesterday’s copy is deleted', 'Something new']) assert.deepEqual(askWords({ kind: 'permission', warnings: [line] }).warnings, [line]);
+});
+
+test('a program that waits for a line is never called “false”', async () => {
+  const { askWords } = await load();
+  assert.equal(askWords({ kind: 'input', title: '', tool: 'Bash', prompt: 'Overwrite?' }).title, 'A running command waits for you');
+});
+
 test('what is bought, sent or deleted is named on the button', async () => {
   const { yesWord, askWords, choicesOf } = await load();
   assert.equal(yesWord(['Spends money or places an order']), 'Buy');

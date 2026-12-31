@@ -9,6 +9,7 @@ import { actionsOf, factLists, isFinal, typedOf } from './facts.js';
 import { runQuietly } from './run.js';
 
 const when = (at) => {
+  if (!at) return '';
   const t = /^\d+$/.test(at) ? +at * (at.length < 12 ? 1000 : 1) : Date.parse(at);
   return Number.isFinite(t) ? ago(t) : at;
 };
@@ -105,7 +106,7 @@ export function factsView(list, { after = () => {}, run = runQuietly, whole: wit
               return h(
                 'li.entry',
                 h('div.entry-words', h('div.entry-name', h(row.code ? 'code.selectable' : 'span.selectable', { dir: 'auto' }, row.title), row.current ? h('span.badge', 'In use') : null), row.detail ? h('p.entry-more.selectable', { dir: 'auto' }, row.detail) : null, note),
-                h('div.entry-side', count(row.add, row.del), row.state ? h('span', { class: row.state === 'Failed' ? 'bad' : row.state === 'Waiting for you' ? 'warn' : '' }, row.state) : null, row.at ? h('span.tnum', when(row.at)) : null, small ? own : null),
+                h('div.entry-side', count(row.add, row.del), row.state ? h('span', { class: row.state === 'Failed' ? 'bad' : row.state === 'Waiting for you' ? 'warn' : '' }, row.state) : null, when(row.at) ? h('span.tnum', when(row.at)) : null, small ? own : null),
                 small ? null : own,
                 page
               );

@@ -10,10 +10,11 @@ import { isBeforehand, revealHidden, revealIn } from './ask-rules.js';
 
 const ALL = 400; // lines drawn at once; a button brings the rest
 
-const place = (path, root, title = '') => {
+const place = (path, root, ask) => {
   const shown = relPath(path, root);
-  // Said once: the title often has it whole.
-  return /[\\/]/.test(shown) && !String(title).includes(shown) ? h('p.ask-place', { dir: 'ltr' }, shown) : null;
+  // Said once: the title or the warning often has it whole.
+  const title = [ask.title, ...(ask.warnings || [])].join('\n');
+  return /[\\/]/.test(shown) && !title.includes(shown) ? h('p.ask-place', { dir: 'ltr' }, shown) : null;
 };
 const block = (code, lang) => h('pre.ask-code.selectable', { dir: 'ltr' }, highlightLines(code, lang).flatMap((line, i) => [i ? '\n' : '', ...tokenNodes(line)]));
 
@@ -29,13 +30,16 @@ export function askBody(ask, root) {
     return [block(input.command.replace(/^\n+|\s+$/g, ''), 'bash'), fields(rest)];
   }
   if (/^(Script|Repl)$/.test(tool) && input.code) return [block(input.code, input.language || ''), fields(input, ['code', 'description'])];
-  if (tool === 'Write' && typeof input.content === 'string') return [place(path, root, ask.title), listing(input.content, path, 1, ALL)];
+  if (tool === 'Write' && typeof input.content === 'string') return [place(path, root, ask), listing(input.content, path, 1, ALL)];
   const rows = changesOf({ type: 'tool', name: tool, input, status: 'running', result: '' });
-  if (rows && rows.length) return [place(path, root, ask.title), diffView(null, null, { path, rows, max: ALL, line: 0 }), input.replace_all ? h('p.ask-place', 'Everywhere in the file') : null];
+  if (rows && rows.length) return [place(path, root, ask), diffView(null, null, { path, rows, max: ALL, line: 0 }), input.replace_all ? h('p.ask-place', 'Everywhere in the file') : null];
   if (tool === 'WebFetch' && input.url) return [block(input.url, ''), fields(input, ['url'])];
   if (/^(Agent|Task)$/.test(tool) && input.prompt) return [input.description ? h('p.selectable', input.description) : null, textBox(input.prompt, { max: ALL, cls: 'wrap prose' }), fields(input, ['prompt', 'description'])];
   if (tool === 'Read' && path) return [block(relPath(path, root), '')];
   return [fields(input) || h('p.ask-place', 'Nothing more is given to it.')];
 }
+
+/** Words of the program with its `code` as code. */
+export const withCode = (text) => String(text).split(/`([^`]+)`/).map((part, i) => (i % 2 ? h('code', part) : part));
 
 export const warningsEl = (warnings) => (warnings.length ? h('ul.ask-warnings.selectable', warnings.map((line) => h('li', icon('triangle-alert', 14, 2), h('span', revealHidden(line))))) : null);

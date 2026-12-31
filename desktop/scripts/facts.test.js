@@ -60,3 +60,31 @@ test('a mission is started with all that was filled in', async () => {
   assert.equal(missionLine({ goal: 'Read dates\n the same way ', done: 'the tests pass', time: '3 hours', not: '' }), '/mission Read dates the same way. It is done when: the tests pass. Time for it: 3 hours.');
   assert.equal(missionLine({ goal: 'Look at the orders', sends: 'a report to Anna in Mail' }), '/mission Look at the orders. It is to send: a report to Anna in Mail.');
 });
+
+test('an answer that only says there is nothing is known as such, for every form', async () => {
+  const { saysNothing, factWords } = await facts;
+  const fs = require('node:fs');
+  const lines = fs.readFileSync(require('node:path').join(__dirname, 'fixtures/live/commands.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const answer = (line) => {
+    const { id } = lines.find((l) => l.in && l.in.type === 'command' && l.in.line === line).in;
+    const said = lines.map((l) => l.out).filter((e) => e && e.type === 'output' && e.id === id);
+    return { ok: true, markdown: said.map((e) => e.markdown).join(''), data: said.map((e) => e.data).filter(Boolean) };
+  };
+  for (const line of ['/inbox', '/inbox history', '/inbox who', '/catchup', '/digest', '/subagents', '/org', '/mission decisions', '/mission held']) assert.equal(saysNothing(answer(line)), true, line);
+  for (const line of ['/diff', '/checkpoints', '/context', '/cost', '/status', '/mission config']) assert.equal(saysNothing(answer(line)), false, line);
+  assert.equal(saysNothing({ ok: false, markdown: 'No model is connected', data: [] }), false, 'a fault is told');
+  assert.equal(saysNothing({ ok: true, markdown: 'No tests failed\n\nAll 13 passed', data: [] }), false);
+  for (const line of ['/context', '/cost', '/status', '/mission config']) {
+    const { data, markdown } = answer(line);
+    const rows = factWords(data[0], markdown);
+    assert.ok(rows.length > 1, line);
+    assert.doesNotMatch(JSON.stringify(rows), /undefined|NaN|null|settings\.json|\/compact|\/memory/, line);
+  }
+  // What only the words say is not lost: the price, the branch, a fault in the connection.
+  const priced = Object.fromEntries(factWords({ kind: 'usage', usage: { input_tokens: 6000, output_tokens: 200 } }, '## Tokens\n\n6.0k in · 200 out · $0.12 · since you resumed it'));
+  assert.deepEqual([priced.Price, priced.Counted], ['$0.12', 'Since this chat was opened again']);
+  const status = Object.fromEntries(factWords({ kind: 'status', model: 'large', mode: 'default', folder: '/play', usage: null }, '- **model:** ⚠ No key is set → /provider\n- **folder:** /play · main · 3 files changed'));
+  assert.deepEqual([status.Model, status.Folder], ['⚠ No key is set', '/play, main, 3 files changed']);
+  assert.equal(Object.fromEntries(factWords(answer('/context').data[0], answer('/context').markdown))['Its tools'], '923 tokens, 9 tools');
+  assert.equal(factWords({ kind: 'constructor' }), null);
+});

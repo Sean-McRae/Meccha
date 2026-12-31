@@ -131,6 +131,21 @@ module.exports = [
       await shot('done');
     },
   }),
+  settings('permission-asks', 'capabilities', {
+    commands: { '/plugins add': { markdown: '✓ **Installed map-maker**', ask: { kind: 'permission', tool: 'Bash', title: 'Run a command', input: { command: 'npm install map-maker' }, warnings: ['Runs outside the sandbox: it can change any file and use the network', 'Your rule Bash(npm install:*) asks every time'], reason: 'ask rule `Bash(npm install:*)`' } } },
+    async act({ js, wait, shot }) {
+      await js(press('Plugins'));
+      await wait(300);
+      await js(press('Find'));
+      await wait(300);
+      await js(press('Install'));
+      await wait(250);
+      await js(`[...document.querySelectorAll('dialog:last-of-type .btn.primary')].pop().click(); 1`);
+      await wait(400);
+      if (await js(`document.querySelectorAll('dialog.set-ask .ask-warnings li').length`) !== 1) throw new Error('One warning, and the rule beside it');
+      await shot();
+    },
+  }),
   settings('hooks', 'capabilities', { async act({ js, wait, shot }) { await js(press('Hooks')); await wait(350); await shot(); } }),
   settings('security-restricted', 'security', {
     trust: 'restricted',

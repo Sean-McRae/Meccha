@@ -16,7 +16,7 @@ import { contextOf, helpersOf, missionOf, tokens, activityOf } from '../activity
 import { helperRows, missionView } from '../panel.js';
 import { PAGES } from './pages.js';
 import { factsView } from './rows.js';
-import { factLists, isFinal, proofOf, standsIn } from './facts.js';
+import { factLists, factWords, isFinal, proofOf, saysNothing, standsIn } from './facts.js';
 import { runQuietly } from './run.js';
 import { openRewind } from './rewind.js';
 import { startMission } from './start-mission.js';
@@ -129,19 +129,36 @@ export function openForm(pageId, tabId) {
 
   const listed = h('div.place-read', { 'aria-live': 'polite' });
   let drawn = '';
+  const emptyEl = ([title, words]) => (tab.lead ? h('p.place-none', `${title}.`) : h('div.place-empty', icon(page.icon, 20), h('strong', title), h('p', words)));
+  /** What needs something there is offered when there is something. */
+  const offer = (some) => {
+    for (const button of foot.querySelectorAll('[data-some]')) button.classList.toggle('hidden', !some);
+    foot.classList.toggle('hidden', !foot.querySelector('button:not(.hidden), input'));
+  };
   function show(res, done) {
     // The end often adds nothing: what one already points at stays.
     const now = JSON.stringify([res.ok, res.markdown.trim(), res.data]);
     if (now === drawn && listed.childElementCount && res.data.length) return;
     drawn = now;
+    const topped = !!body.querySelector('.place-top');
+    if (tab.empty && saysNothing(res)) {
+      if (topped) clear(listed);
+      else listed.replaceChildren(emptyEl(tab.empty));
+      return offer(topped);
+    }
+    offer(true);
+    const known = res.data.map((d) => factWords(d, res.markdown)).filter(Boolean);
+    if (known.length) return void listed.replaceChildren(...known.map((rows) => h('dl.fields.place-facts.selectable', rows.map(([name, words]) => [h('dt', name), h('dd', words)]))));
     const mission = tab.top === 'mission' && res.data.find((d) => Array.isArray(d.criteria));
     const facts = mission ? [proofOf(mission)] : res.markdown.trim() ? res.data.filter(standsIn) : res.data;
-    if (mission || (facts.length && factLists(facts[0]).length)) listed.replaceChildren(factsView(facts, { whole: false, after: (r) => r.ok && mine === opened && tab.line && read() }));
+    // Its goal and what it is checked by stand above already.
+    if (mission && !factLists(facts[0]).length) clear(listed);
+    else if (facts.length && factLists(facts[0]).length) listed.replaceChildren(factsView(facts, { whole: false, after: (r) => r.ok && mine === opened && tab.line && read() }));
     else if (res.markdown.trim()) {
       const view = markdownView();
       view.update(res.markdown, !done);
       listed.replaceChildren(view.el);
-    } else if (done && res.ok && body.querySelector('.place-top')) clear(listed);
+    } else if (done && res.ok && topped) clear(listed);
     else if (done) listed.replaceChildren(h('p.place-none', res.ok ? 'Nothing here right now.' : 'This could not be read.'));
     if (done && !res.ok && res.markdown) listed.prepend(h('div.notice.danger', icon('circle-alert', 16), h('span', 'This did not work.')));
   }
@@ -152,11 +169,15 @@ export function openForm(pageId, tabId) {
     const busy = chat && engine.isRunning(chat.id);
     // What is there stays until the new one comes.
     if (!listed.childElementCount) listed.replaceChildren(h('p.place-none', { role: 'status' }, busy ? 'Meccha is at work. It answers this at its next pause.' : 'Reading'));
-    const res = await runQuietly(line, { tell: (part) => now === round && show({ ...part, ok: true }, false) });
+    // What is there at once is drawn once; only what takes its time is shown as it comes.
+    const began = performance.now();
+    const res = await runQuietly(line, { tell: (part) => now === round && performance.now() - began > 400 && show({ ...part, ok: true }, false) });
     if (now === round && mine === opened) show(res, true);
   }
 
   function go(id, focus = false) {
+    // As tall as what it holds, and while one goes from tab to tab never less than it was.
+    if (tab) dialog.style.setProperty('--held', `${dialog.offsetHeight}px`);
     tab = page.tabs.find((t) => t.id === id) || page.tabs[0];
     round += 1;
     drawn = '';
@@ -186,11 +207,10 @@ export function openForm(pageId, tabId) {
       ...[
         more,
         !lacking && tab.fields ? fieldsEl(tab.fields) : null,
-        h('span.grow'),
-        ...(lacking ? [] : (tab.buttons || []).filter((b) => !b.when || WHEN[b.when]()).map((b) => h('button.btn.sm', { type: 'button', class: b.kind || '', dataset: b.tip ? { tip: b.tip, tipSide: 'top' } : {}, onclick: (ev) => press(b, ev.currentTarget) }, b.label))),
+        lacking ? null : h('div.place-buttons', (tab.buttons || []).filter((b) => !b.when || WHEN[b.when]()).map((b) => h('button.btn.sm', { type: 'button', class: b.kind || '', dataset: { ...(b.tip ? { tip: b.tip, tipSide: 'top' } : {}), ...(b.some ? { some: '' } : {}) }, onclick: (ev) => press(b, ev.currentTarget) }, b.label))),
       ].filter(Boolean)
     );
-    foot.classList.toggle('hidden', !foot.querySelector('button, input'));
+    offer(!!top);
     body.scrollTop = 0;
     if (!lacking && tab.line) read();
   }

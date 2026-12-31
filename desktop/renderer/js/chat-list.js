@@ -6,12 +6,15 @@ const HOUR = 60 * MINUTE;
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
+/** Whether a time is one: what was never written down reads as 1970. */
+export const isKnownTime = (at) => Number(at) > 366 * 24 * HOUR;
+
 const midnight = (at) => new Date(at.getFullYear(), at.getMonth(), at.getDate());
 
-/** "now", "5 min", "3 h", "Yesterday", "Mon", "12 Mar", "Mar 2024" */
+/** "now", "5 min", "3 h", "Yesterday", "Mon", "12 Mar", "Mar 2024"; nothing when it is not known */
 export function shortTime(at, now = Date.now()) {
   const when = new Date(at);
-  if (!at || Number.isNaN(when.getTime())) return '';
+  if (!isKnownTime(at)) return '';
   const ago = now - when.getTime();
   if (ago < MINUTE) return 'now';
   if (ago < HOUR) return `${Math.floor(ago / MINUTE)} min`;
@@ -37,7 +40,7 @@ export function briefTime(at, now = Date.now()) {
 /** "Tuesday 3 March 2026, 14:05" for details, the clock as this computer shows it. */
 export function fullTime(at) {
   const when = new Date(at);
-  if (!at || Number.isNaN(when.getTime())) return '';
+  if (!isKnownTime(at)) return '';
   const month = when.toLocaleDateString('en-GB', { month: 'long' });
   return `${DAYS[when.getDay()]} ${when.getDate()} ${month} ${when.getFullYear()}, ${when.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`;
 }

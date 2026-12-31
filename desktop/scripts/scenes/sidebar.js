@@ -59,6 +59,7 @@ module.exports = [
     await wait(600);
     await shot();
   } },
+  { name: 'side-no-time', state: (() => { const s = base(); return { ...s, chats: Object.fromEntries(Object.entries(s.chats).map(([id, c]) => [id, { ...c, updatedAt: 1 }])) }; })(), sessions },
   { name: 'side-empty', state: null, answers: { gitInfo: { ok: true, repo: false } } },
   { name: 'side-states', state: { ...base(), workspaces: [{ path: ATLAS, name: 'atlas' }, { path: HARBOR, name: 'harbor-site', collapsed: true }, { path: HOME, name: 'Robin' }] }, sessions, speed: 0.12, async run({ js, shot, wait }) {
     js(`(() => { const m = window.__meccha; m.engine.send('Go on', { chatId: 'c4' }); m.engine.send('Go on', { chatId: 'h1' }); const c = m.state.chats.c5; c.unread = true; c.messages[1].error = true; m.emit('chats'); m.openChat('c1'); m.engine.send('And the rest?', { chatId: 'c1' }); })()`);

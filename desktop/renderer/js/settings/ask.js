@@ -3,8 +3,9 @@
 // answers it; closing the dialog says no.
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
+import { withCode, warningsEl } from '../composer/ask-body.js';
 import { openDialog } from '../ui/dialog.js';
-import { asQuestion, optionsOf, yesWord } from '../composer/ask-rules.js';
+import { askWords, choicesOf, optionsOf } from '../composer/ask-rules.js';
 
 const NO = { choice: 'deny' };
 const paragraphs = (text) => String(text || '').split(/\n{2,}/).map((p) => p.trim()).filter(Boolean).map((p) => h('p.selectable.q-words', p));
@@ -30,13 +31,16 @@ export function askDialog(ask) {
 
 function permission(ask, shown) {
   const { command, file_path: file } = ask.input || {};
+  const words = askWords(ask);
+  const ways = choicesOf(ask);
+  const label = (choice) => ways.find((w) => w.choice === choice).label;
   return shown(() => ({
-    title: ask.title ? asQuestion(ask.title) : 'Meccha asks',
-    body: [...paragraphs(ask.reason), ...paragraphs(ask.text), command || file ? h('pre.selectable.q-code', String(command || file)) : null, ...(ask.warnings || []).map((w) => h('p.q-warning', icon('triangle-alert', 14), w))].filter(Boolean),
+    title: words.title,
+    body: [warningsEl(words.warnings), ...paragraphs(ask.text), command || file ? h('pre.selectable.q-code', String(command || file)) : null, words.why ? h('p.selectable.q-words', withCode(words.why)) : null, ...ways.filter((w) => w.detail).map((w) => h('p.selectable.q-words', w.detail))].filter(Boolean),
     actions: [
-      { label: 'No', value: NO, autofocus: true },
-      ask.always ? { label: ask.always, value: { choice: 'always' } } : null,
-      { label: yesWord(ask.warnings), kind: 'primary', value: { choice: 'allow' } },
+      { label: label('deny'), value: NO, autofocus: true },
+      ask.always ? { label: label('always').replaceAll('`', ''), value: { choice: 'always' } } : null,
+      { label: label('allow'), kind: 'primary', value: { choice: 'allow' } },
     ].filter(Boolean),
   }));
 }

@@ -2,7 +2,7 @@
 
 // Pictures of the interface, without a CLI or a model:
 //
-//   npm run shots -- --only=home,chat --theme=dark --size=1320x860 --out=DIR
+//   npm run shots -- --only=home,chat --theme=dark --size=1320x860 --zoom=1.5 --out=DIR
 //
 // All of them take a while: `--part=1/4` to `--part=4/4` are four processes
 // that can run side by side.
@@ -27,6 +27,7 @@ const out = path.resolve(arg('out', path.join(__dirname, '..', 'shots-out')));
 const only = arg('only', '').split(',').filter(Boolean);
 const themes = arg('theme', 'light,dark').split(',');
 const forcedSize = arg('size', '');
+const zoom = +arg('zoom', '1'); // 1.5: everything half as large again in the same window
 const platform = arg('platform', process.platform);
 
 app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-shots-')));
@@ -115,6 +116,7 @@ async function shoot(scene, theme) {
   };
   try {
     await win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'), { query: { mock: '1' } });
+    if (zoom !== 1) win.webContents.setZoomFactor(zoom);
     win.webContents.focus();
     // An offscreen window never counts as focused, and focus rings need that.
     win.webContents.debugger.attach('1.3');

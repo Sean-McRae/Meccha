@@ -4,7 +4,9 @@
 // conversation's memory, going back, starting a mission. The commands answer
 // as the program does: Markdown, and the facts behind it with their buttons.
 
-const { fixedDates, now, sessions, withChat } = require('./fixtures.js');
+const fs = require('node:fs');
+const path = require('node:path');
+const { base, fixedDates, now, sessions, withChat } = require('./fixtures.js');
 
 const SIZES = ['1320x860', '900x700', '720x520'];
 const must = async (s, code, else_) => {
@@ -60,7 +62,38 @@ const COMMANDS = {
 };
 const rows = (s) => s.waitFor('!!document.querySelector("dialog.place .entry, dialog.place .place-read .md")', 4000);
 
+// What the program itself says where little or nothing has happened yet, as it was recorded.
+const REAL = {};
+for (const name of ['commands', 'mission']) {
+  const lines = fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'live', `${name}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const ids = new Map(lines.filter((l) => l.in && l.in.type === 'command').map((l) => [l.in.id, l.in.line]));
+  for (const { out } of lines) {
+    if (!out || out.type !== 'output' || !ids.has(out.id)) continue;
+    const said = (REAL[ids.get(out.id)] ||= { markdown: '' });
+    said.markdown += out.markdown || '';
+    if (out.data) said.data = out.data;
+  }
+}
+REAL['/mission status'] = REAL['/mission'];
+REAL['/org status'] = REAL['/org journal'] = REAL['/org'];
+REAL['/digest all'] = REAL['/digest'];
+const said = (...lines) => Object.fromEntries(lines.map((l) => [l, REAL[l]]));
+const LITTLE = { x1: [{ type: 'state', mode: 'default', context: { used: 2341, window: 32768 }, mission: { goal: 'Send the weekly report', phase: 'active', criteria: [{ id: 'C1', text: 'Anna has it', status: 'in_progress' }], next: [], blockers: [], sends: [] }, tasks: [], todos: [], agents: [] }] };
+const tabs = (page) => async (s) => {
+  await open(s, page);
+  for (const id of await s.js('[...document.querySelectorAll(".place-tab")].map((b) => b.dataset.tab)')) {
+    await s.js(`(() => { const b = document.querySelector('[data-tab="${id}"]'); b.focus(); b.click(); })()`);
+    await s.wait(450);
+    await s.shot(id);
+  }
+};
+
 module.exports = [
+  ...each('form-first-mission', tabs('mission.show'), { live: LITTLE, commands: { ...said('/mission decisions', '/mission held', '/mission config'), '/mission status': { markdown: '## Send the weekly report', data: { kind: 'mission', goal: 'Send the weekly report', status: 'active', phase: 'working', criteria: [{ text: 'Anna has it', status: 'in_progress', evidence: '' }], questions: [], decisions: [], held: [], actions: [] } } } }),
+  ...each('form-first-needs', tabs('needs.show'), { commands: said('/inbox', '/inbox history', '/catchup', '/digest all') }),
+  ...each('form-first-team', tabs('team.show'), { commands: said('/subagents', '/inbox who', '/org status', '/org journal') }),
+  ...each('form-first-changes', tabs('changes.show'), { commands: { ...said('/diff', '/checkpoints'), '/diff mission': { markdown: 'No mission' } } }),
+  ...each('form-first-context', tabs('context.show'), { live: LITTLE, commands: said('/context', '/cost', '/status') }),
   ...each('form-mission', async (s) => {
     await open(s, 'mission.show');
     await rows(s);
