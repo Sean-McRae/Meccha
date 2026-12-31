@@ -1,4 +1,4 @@
-// The commands of the session on screen: every one the terminal knows, the
+// The commands of the session on screen: every one it knows, the
 // person's own and the skills. Asked of Meccha once per folder and again when
 // the list has grown old.
 import { state, currentChat } from '../state.js';

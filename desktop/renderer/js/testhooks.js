@@ -5,7 +5,6 @@ import * as engine from './chat/engine.js';
 import * as sessions from './sessions.js';
 import * as updates from './updates.js';
 import * as notify from './notify.js';
-import * as terminal from './terminal.js';
 import { voice } from './voice.js';
 import { emit } from './bus.js';
 import { runAction, allActions } from './actions.js';
@@ -21,7 +20,6 @@ export function installTestHooks() {
     sessions,
     updates,
     notify,
-    terminal,
     voice,
     emit,
     runAction,

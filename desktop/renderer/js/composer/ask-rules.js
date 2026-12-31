@@ -63,9 +63,9 @@ export function askWords(ask) {
   const known = (line) => warnings.some((w) => w.toLowerCase().includes(line.toLowerCase()));
   // "Bash requires approval" says nothing the question itself does not say.
   const why = !reason || /requires approval$/i.test(reason) || /^approve the plan/i.test(reason) || known(reason) ? '' : reason[0].toUpperCase() + reason.slice(1);
-  const icon = ask.kind === 'plan' ? 'list-checks' : ask.kind === 'question' ? 'circle-help' : (ICONS.find(([is]) => is.test(ask.tool || '')) || [0, 'hand'])[1];
+  const icon = ask.kind === 'plan' ? 'list-checks' : ask.kind === 'question' ? 'circle-help' : ask.kind === 'input' ? (ask.secret ? 'key-round' : 'keyboard') : (ICONS.find(([is]) => is.test(ask.tool || '')) || [0, 'hand'])[1];
   const agent = ask.agent && typeof ask.agent === 'object' ? ask.agent.description || ask.agent.type || ask.agent.name : ask.agent;
-  return { icon, title: flat(ask.title) || (ask.kind === 'plan' ? 'Start on this plan?' : ask.kind === 'question' ? 'Meccha asks' : flat(ask.tool) || 'Allow this?'), by: agent ? `Asked by the helper “${flat(agent)}”` : '', warnings, why, said: flat(ask.said) };
+  return { icon, title: flat(ask.title) || (ask.kind === 'plan' ? 'Start on this plan?' : ask.kind === 'question' ? 'Meccha asks' : ask.kind === 'input' ? 'A running command waits for you' : flat(ask.tool) || 'Allow this?'), by: agent ? `Asked by the helper “${flat(agent)}”` : '', warnings, why, said: flat(ask.said) };
 }
 
 /** The ways to answer, in order: [{ choice, key, label }]. */
@@ -101,7 +101,22 @@ export function answersOf(questions, picked) {
   });
 }
 
-export const isAnswered = (answer) => !!answer && (answer.labels.length > 0 || !!answer.other);
+const optionOf = (q, label) => ((q && q.options) || []).find((o) => o.label === label);
+
+/** The option that is chosen and takes a text of its own, or null. */
+export const inputOption = (q, labels = []) => labels.map((l) => optionOf(q, l)).find((o) => o && o.input) || null;
+
+/** Whether there is a field for own words: always without options, else unless the question says no. */
+export const takesWords = (q, labels = []) => !((q && q.options) || []).length || (q && q.other) !== false || !!inputOption(q, labels);
+
+export const isAnswered = (answer, q = null) => !!answer && (!!answer.other || (answer.labels.length > 0 && !inputOption(q, answer.labels)));
+
+/**
+ * Whether closing the ask without an answer leaves everything else running: a
+ * list a command of the person's own shows, or a line a program waits for. What
+ * Meccha asks in the middle of its work is ended by stopping that work.
+ */
+export const canClose = (ask) => ask.kind === 'input' || (ask.kind === 'question' && !ask.toolUseId);
 
 /** Pick or unpick an option. With one allowed, own words give way and the reverse. */
 export function pick({ labels = [], other = '' } = {}, label, multi) {

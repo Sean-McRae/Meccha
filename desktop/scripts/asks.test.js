@@ -70,3 +70,22 @@ test('signs that hide something are written out', async () => {
   assert.equal(revealHidden('a\tb\r\nc'), 'a\tb\nc');
   assert.deepEqual(revealIn({ params: [{ text: '\u200bx' }], n: 3 }), { params: [{ text: '\\u200bx' }], n: 3 });
 });
+
+test('an option that takes a text is an answer only with it', async () => {
+  const { canClose, inputOption, isAnswered, takesWords, askWords } = await import('../renderer/js/composer/ask-rules.js');
+  const q = { other: false, options: [{ label: 'Here' }, { label: 'There', input: { placeholder: 'Key', secret: true } }] };
+  assert.equal(takesWords(q, []), false);
+  assert.equal(takesWords(q, ['There']), true);
+  assert.equal(takesWords({ options: [{ label: 'a' }] }), true, 'own words are there unless the question says no');
+  assert.equal(takesWords({ options: [], other: false }), true);
+  assert.equal(inputOption(q, ['Here']), null);
+  assert.equal(isAnswered({ labels: ['Here'] }, q), true);
+  assert.equal(isAnswered({ labels: ['There'] }, q), false);
+  assert.equal(isAnswered({ labels: ['There'], other: 'x' }, q), true);
+  // What Meccha asks in its work is not closed: the work is stopped.
+  assert.equal(canClose({ kind: 'question', toolUseId: 't' }), false);
+  assert.equal(canClose({ kind: 'question', toolUseId: '' }), true);
+  assert.equal(canClose({ kind: 'input', toolUseId: 't' }), true);
+  assert.equal(canClose({ kind: 'permission' }), false);
+  assert.equal(askWords({ kind: 'input', secret: true }).icon, 'key-round');
+});

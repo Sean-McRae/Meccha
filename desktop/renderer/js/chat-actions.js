@@ -1,4 +1,4 @@
-// What can be done to a chat, a terminal session or a folder. The sidebar,
+// What can be done to a chat, a saved session or a folder. The sidebar,
 // the top bar and the palette offer the same things through these.
 import { state, appInfo, persist, currentChat, updateChat, removeChat, restoreChat, removeWorkspace, openWorkspace, openChat, startNewChat, setView, baseName, shortPath } from './state.js';
 import { emit, on } from './bus.js';
@@ -35,7 +35,7 @@ export function goToChat(id) {
   focusComposer();
 }
 
-/** Shows a conversation the terminal saved. Resolves to true when it is open. */
+/** Shows a conversation Meccha saved. Resolves to true when it is open. */
 export async function goToSession(id, path) {
   const error = await openSession(id, path).catch((err) => String((err && err.message) || err));
   if (error) {
@@ -79,7 +79,7 @@ const stopped = (id) =>
   });
 
 // Deleting a chat here leaves the CLI's own file alone; without this list it
-// would come straight back as a terminal session.
+// would come straight back as a saved session.
 export const hiddenSessions = () => state.hiddenSessions || [];
 
 function hideSession(id) {
@@ -107,7 +107,7 @@ export async function deleteChat(id) {
   const wasOpen = currentChat() === chat;
   hideSession(chat.sessionId);
   removeChat(id);
-  toast(chat.sessionId ? 'Chat deleted here. The terminal still has a copy.' : 'Chat deleted', {
+  toast(chat.sessionId ? 'Chat deleted here. Its saved session is kept.' : 'Chat deleted', {
     action: {
       label: 'Undo',
       run: () => {
@@ -153,8 +153,7 @@ export function showDetails(id) {
       row('Last used', fullTime(chat.updatedAt)),
       row('Messages', `${asked} from you`),
       row('Model', chat.model, true),
-      row('Chat id', chat.sessionId, true),
-      chat.sessionId && [h('dt'), h('dd.details-note', 'To go on in a terminal, run ', h('span.mono.selectable', 'meccha --resume'), ' with this id in the chat’s folder.')]
+      row('Chat id', chat.sessionId, true)
     ),
     actions: [chat.sessionId && { label: 'Copy chat id', run: () => { copy(chat.sessionId, 'Chat id copied'); return false; } }, { label: 'Close', autofocus: true }].filter(Boolean),
   });

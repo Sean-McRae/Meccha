@@ -1,7 +1,7 @@
 'use strict';
 
 // One window: what Meccha asks, commands and their output, steering, the live
-// part of the activity panel, what it sees, and the terminal as a drawer.
+// part of the activity panel, and what it sees.
 // asks and live are not saved with a chat, so they are put in once it is open.
 
 const { ATLAS, fixedDates, now, sessions, withChat } = require('./fixtures.js');
@@ -28,6 +28,7 @@ const MANY = ask({ id: 'a6', kind: 'question', tool: 'AskUserQuestion', title: '
 ] });
 
 const COMMANDS = { commands: [
+  { usage: '/help [name]', group: 'Start', description: 'What you can ask for' },
   { usage: '/clear', group: 'Start', description: 'Begin a new chat', aliases: ['new'] },
   { usage: '/resume', group: 'Start', description: 'Go on with an earlier chat' },
   { usage: '/plan [task]', group: 'Work', description: 'Think it through first, then ask before starting' },
@@ -66,8 +67,32 @@ const view = (fields = {}) => ({ source: 'computer', path: 'C:\\Users\\Robin\\Ap
 const seen = { thumbnail: { ok: true, dataUrl: SCREEN } };
 
 const LOG = Array.from({ length: 46 }, (_, i) => `${E}90m${String(i + 1).padStart(3)}${E}0m  ${i % 9 === 4 ? `${E}33mwarning${E}0m  the date is missing` : `${E}32mok${E}0m       row ${1200 + i} imported`}`).join('\n');
-const command = (line, out, fields = {}) => ({ role: 'command', id: `k${line}`, line, text: out, done: true, ok: true, at: now, endedAt: now, ...fields });
-const CONTEXT = `${E}1mWhat fills the memory${E}0m   ${E}2m124k of 200k${E}0m\n\n${E}36m████████${E}0m${E}34m█████${E}0m${E}35m██${E}0m${E}2m░░░░░░░░░${E}0m\n\n${E}36m■${E}0m The chat          81k\n${E}34m■${E}0m Files it read     32k\n${E}35m■${E}0m Tools and rules   11k\n${E}2m■ Free              76k${E}0m`;
+const command = (line, markdown, fields = {}) => ({ role: 'command', id: `k${line}`, line, text: '', markdown, data: null, done: true, ok: true, at: now, endedAt: now, ...fields });
+const CONTEXT = `### What fills the context
+
+124,000 of 200,000 tokens, 62 % full.
+
+| | Tokens | Share |
+| --- | ---: | ---: |
+| The chat | 81,000 | 41 % |
+| Files it read | 32,000 | 16 % |
+| Tools and rules | 11,000 | 5 % |
+
+\`/compact\` sums up what was said and makes room.`;
+const MEMORY = `### What Meccha remembers here
+
+**You asked for**
+- Dates in this project are always local time.
+- Release notes are written for customers.
+
+**What worked before**
+- Tests in three time zones: set \`TZ\` before \`npm test\`.
+
+\`/memory forget 2\` takes one away, \`/learn <lesson>\` adds one.`;
+const REWIND = ask({ id: 'a7', kind: 'question', tool: '', toolUseId: '', title: 'Go back to an earlier point', text: 'The files Meccha changed since then go back too.', questions: [{ header: '', question: 'Which point?', multi: false, other: false, options: [{ label: 'Now', description: 'Leave everything as it is', current: true }, { label: 'Write the tests too', description: '2 files changed since' }, { label: 'Bookings land on the wrong day', description: '3 files changed since' }] }] });
+const KEY = ask({ id: 'a8', kind: 'question', tool: '', toolUseId: '', title: 'Connect a model', questions: [{ header: '', question: 'Where does the model run?', multi: false, other: false, options: [{ label: 'On this computer', description: 'Nothing leaves it', current: true }, { label: 'At a provider', description: 'Needs a key', input: { placeholder: 'Paste the key', secret: true } }] }] });
+const LINE = ask({ id: 'a9', kind: 'input', tool: 'Bash', title: '', prompt: 'Overwrite dist/report.html? (yes/no)', secret: false, input: { command: 'npm run report' } });
+const SECRET = ask({ id: 'a10', at: now + 1, kind: 'input', tool: 'Bash', title: 'git push waits for you', prompt: 'Passphrase for the key “work”:', secret: true });
 
 const each = (name, state, run, extra = {}) => SIZES.map((size) => ({ name: `${name}-${size.split('x')[0]}`, state, sessions, size, ...extra, async run(s) { await s.wait(500); await run(s, size); } }));
 
@@ -151,8 +176,63 @@ module.exports = [
       await write('/nothing-like-this at all', '6-unknown');
     },
   },
-  ...each('live-output', withChat([...fixedDates, command('/context', CONTEXT), command('!node scripts/import.js --check', LOG), command('!npm test -- map', `${E}31mFAIL${E}0m tests/map.test.ts\n  × draws on a small screen`, { ok: false }), command('/doctor', '', { needsTerminal: true })]), async (s) => {
+  ...each('live-output', withChat([...fixedDates, command('/context', CONTEXT), command('!node scripts/import.js --check', LOG, { at: now - 4200 }), command('!npm test -- map', `${E}31mFAIL${E}0m tests/map.test.ts\n  × draws on a small screen`, { ok: false }), command('#Dates in this project are always local time', ''), command('/memory', MEMORY)]), async (s) => {
+    await s.shot('end');
+    await must(s, '[...document.querySelectorAll(".cmd-chip")].some((b) => b.textContent === "/learn <lesson>")', 'A command named in the text should be a button');
+    await s.js(`document.querySelector('.msg.command').scrollIntoView()`);
+    await s.wait(400);
+    await s.shot('start');
+    await s.js('[...document.querySelectorAll(".cmd-chip")].find((b) => b.textContent.startsWith("/learn")).click()');
+    await must(s, 'document.getElementById("input").value === "/learn "', 'The button should put the command in the message box');
+  }),
+  ...each('live-input', withChat(fixedDates), async (s) => {
+    await give(s, { asks: [LINE, SECRET] });
+    await s.wait(300);
+    await must(s, 'document.activeElement.matches(".ask-line[type=text]")', 'The field should have the keyboard');
+    await s.type('yes');
+    await s.shot('1-line');
+    await give(s, { asks: [SECRET] });
+    await s.wait(300);
+    await must(s, 'document.activeElement.matches(".ask-line[type=password]") && !document.activeElement.value', 'A password is typed in a field of its own');
+    await s.type('not a real one');
+    // Another question comes in: what was typed stays, and stands nowhere but in the field.
+    await give(s, { asks: [SECRET, { ...PUSH, at: now + 5 }] });
+    await s.wait(200);
+    await must(s, 'document.querySelector(".ask-line").value === "not a real one" && !JSON.stringify(window.__meccha.state).includes("not a real one")', 'What is typed should stay in the field alone');
+    await s.shot('2-secret');
+  }),
+  {
+    name: 'live-choose',
+    state: withChat(fixedDates),
+    sessions,
+    async run(s) {
+      await s.wait(500);
+      await give(s, { asks: [REWIND] });
+      await s.wait(300);
+      await must(s, 'document.querySelector(".ask-own").classList.contains("hidden") && document.querySelector(".ask-head .btn").textContent === "Close"', 'A list to choose from has no field, and closes');
+      await s.shot('1-rewind');
+      await give(s, { asks: [KEY] });
+      await s.wait(900);
+      await s.key('2');
+      await must(s, 'document.activeElement.matches(".ask-own[type=password]") && document.querySelector(".ask-foot .primary").disabled', 'An option that takes a text should ask for it');
+      await s.type('invented');
+      await must(s, '!document.querySelector(".ask-foot .primary").disabled && !!document.querySelector(".ask-option[aria-checked=true]")', 'With its text the option is an answer');
+      await s.shot('2-key');
+    },
+  },
+  ...each('live-help', withChat(fixedDates), async (s) => {
+    await commands(s);
+    await s.js('document.getElementById("input").focus()');
+    await s.type('/help');
+    await s.key('Enter');
+    await s.waitFor('!!document.querySelector("dialog.help .help-row")', 3000);
+    await s.wait(300);
     await s.shot();
+    await s.type('mis');
+    await must(s, 'document.querySelector(".help-row .help-name").textContent.startsWith("/mission")', 'The command with that name should be the first');
+    await s.key('Enter');
+    await s.wait(300);
+    await must(s, 'document.getElementById("input").value === "/mission " && document.activeElement.id === "input"', 'Enter should put the command in the message box');
   }),
   {
     // The whole way: asked, answered with one key, something put in meanwhile, and a message for later.
@@ -260,27 +340,27 @@ module.exports = [
     },
   },
   {
-    // A command that runs, and a page that only the terminal has.
+    // A command of the person runs like a step, and opens when it is done.
     name: 'live-command',
     state: withChat(fixedDates),
     sessions,
     speed: 1,
-    commands: { '!node': { pieces: Array.from({ length: 40 }, (_, i) => `${E}32mok${E}0m  row ${1200 + i} imported\n`), text: 'done\n', ms: 60 }, '/doctor': { text: '', needs_terminal: true } },
+    commands: { '!node': { pieces: Array.from({ length: 40 }, (_, i) => `${E}32mok${E}0m  row ${1200 + i} imported\n`), text: 'done\n', ms: 60 } },
     async run(s) {
-      const box = async (words) => { await s.js('document.getElementById("input").focus()'); await s.type(words); await s.key('Enter'); };
       await s.wait(400);
-      await commands(s);
-      await box('!node scripts/import.js');
+      await s.js('document.getElementById("input").focus()');
+      await s.type('!node scripts/import.js');
+      await s.key('Enter');
       await s.wait(2000);
-      await must(s, 'document.querySelector(".cmd-state").textContent === "Running"', 'A running command does not say so');
+      await must(s, 'document.querySelector(".msg.command .work.live .work-tail").textContent.includes("imported")', 'A running command should show its last lines');
       await s.shot('1-running');
       await s.waitFor('window.__meccha.idle()', 6000);
-      await box('/doctor');
-      await s.waitFor('!!document.querySelector(".cmd-page:not([hidden])")', 3000);
-      await s.js('document.querySelector(".cmd-page:not([hidden]) .btn").click()');
-      await s.wait(1200);
-      await must(s, 'window.__meccha.terminal.activeTerminalText().includes("/doctor")', 'The command was not typed in the terminal');
-      await s.shot('2-page');
+      await s.wait(300);
+      await must(s, 'document.querySelector(".msg.command .shell").textContent.includes("done")', 'What came of it should be open');
+      await must(s, '!document.querySelector(".transcript-jump:not(.hidden), .jump:not(.hidden)") && (() => { const e = document.querySelector(".transcript-scroll"); return e.scrollHeight - e.scrollTop - e.clientHeight < 6; })()', 'The end of the conversation should stay in sight');
+      await s.shot('2-done');
+      await s.js('document.querySelector(".msg.command .work-line").click()');
+      await must(s, 'document.querySelector(".msg.command .work-body").hidden', 'It should close again');
     },
   },
   {
@@ -294,11 +374,5 @@ module.exports = [
       await must(s, `!!document.querySelector('[data-mark="asks"]')`, 'A chat that asks should say so in the list');
       await s.shot();
     },
-  },
-  {
-    name: 'live-in-terminal',
-    state: withChat(fixedDates, { inTerminal: true }),
-    sessions,
-    async run(s) { await s.wait(400); await give(s, { inTerminal: true }); await s.js('window.__meccha.emit("live", "x1")'); await s.wait(200); await s.shot(); },
   },
 ];

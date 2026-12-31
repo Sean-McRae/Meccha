@@ -12,10 +12,11 @@ import { keysEl } from '../ui/keys.js';
 import { focusHome } from '../ui/focus.js';
 import { menuIsOpen } from '../ui/menu.js';
 import { say } from '../ui/say.js';
+import { renderMarkdown } from '../chat/markdown.js';
 import { toast } from '../ui/toast.js';
 import { voice } from '../voice.js';
 import { askBody, warningsEl } from './ask-body.js';
-import { LONE_MS, SEEN_MS, answersOf, askWords, choicesOf, isAnswered, loneLetter, openAsks, pick, revealHidden } from './ask-rules.js';
+import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, loneLetter, openAsks, pick, revealHidden, takesWords } from './ask-rules.js';
 
 const given = new Map(); // ask id → what is filled in so far: { note, noteOpen, at, picked }
 const fill = (ask) => {
@@ -34,6 +35,7 @@ export function createAsks({ input, type }) {
   let keys = null;
   let timer = null;
   let sending = '';
+  let line = null; // { id, el }: the field for one line of text; only it knows what is typed
 
   const chat = () => currentChat();
   const list = () => openAsks((chat() || {}).asks);
@@ -60,11 +62,13 @@ export function createAsks({ input, type }) {
       return;
     }
     given.delete(ask.id);
+    if (line) line.el.value = '';
+    line = null;
     if (shown === ask) draw();
   }
 
-  // Denying a question has no meaning; stopping the turn has.
-  const halt = () => send(shown.kind === 'question' ? null : { choice: 'stop' });
+  // Denying what Meccha asks has no meaning; stopping the turn has.
+  const halt = () => send(canClose(shown) ? { choice: 'deny' } : shown.kind === 'question' ? null : { choice: 'stop' });
 
   // ── Yes, no ──
 
@@ -97,6 +101,21 @@ export function createAsks({ input, type }) {
     });
   }
 
+  // ── One line of text ──
+
+  function typed(ask) {
+    if (!line || line.id !== ask.id) {
+      line = {
+        id: ask.id,
+        el: h('input.field.ask-line', { type: ask.secret ? 'password' : 'text', dir: 'auto', autocomplete: 'off', spellcheck: 'false', placeholder: ask.secret ? 'Password or key' : 'Your answer', 'aria-labelledby': 'ask-title ask-prompt' }),
+      };
+    }
+    return [
+      h('div.ask-foot', line.el, h('button.btn.primary', { type: 'button', onclick: () => send({ text: line.el.value }) }, 'Send')),
+      ask.secret ? h('p.ask-by.ask-kept', icon('lock', 12), 'Goes straight to the program. It is not kept here.') : null,
+    ];
+  }
+
   // ── Questions ──
 
   function question(ask) {
@@ -112,19 +131,19 @@ export function createAsks({ input, type }) {
       redraw(true);
     };
     const go = () => {
-      if (!isAnswered(answers()[at])) return;
+      if (!isAnswered(answers()[at], q)) return;
       if (last) send({ answers: answers() });
       else step(at + 1);
     };
     const next = h('button.btn.primary', { type: 'button', onclick: go }, last ? 'Send' : 'Next');
-    const own = h('input.field.ask-own', { type: 'text', dir: 'auto', autocomplete: 'off', placeholder: (q.options || []).length ? 'Something else' : 'Your answer', 'aria-label': (q.options || []).length ? 'Something else, in your own words' : 'Your answer' });
+    const own = h('input.field.ask-own', { type: q.secret ? 'password' : 'text', dir: 'auto', autocomplete: 'off', placeholder: (q.options || []).length ? 'Something else' : 'Your answer', 'aria-label': (q.options || []).length ? 'Something else, in your own words' : 'Your answer' });
     own.value = now().other;
     const rows = (q.options || []).map((o, i) =>
       h(
         'button.ask-option',
         { type: 'button', role: q.multi ? 'checkbox' : 'radio', dataset: { label: o.label }, onclick: () => take(o.label) },
         h('span.ask-tick', icon('check', 12, 3)),
-        h('span.ask-option-text', h('span', revealHidden(o.label)), o.description ? h('span.ask-option-detail', revealHidden(o.description)) : null),
+        h('span.ask-option-text', h('span', revealHidden(o.label), o.current ? h('span.badge', 'In use') : null), o.description ? h('span.ask-option-detail', revealHidden(o.description)) : null),
         i < 9 ? keysEl(String(i + 1)) : null
       )
     );
@@ -132,20 +151,26 @@ export function createAsks({ input, type }) {
       const { labels, other } = now();
       for (const row of rows) row.setAttribute('aria-checked', String(labels.includes(row.dataset.label)));
       if (own.value !== other) own.value = other;
-      next.disabled = !isAnswered(answers()[at]);
+      const takes = inputOption(q, labels);
+      own.classList.toggle('hidden', !takesWords(q, labels));
+      next.classList.toggle('hidden', !q.multi && !takesWords(q, labels)); // the choice itself is the answer
+      if (takes) Object.assign(own, { placeholder: takes.input.placeholder || takes.label, type: takes.input.secret ? 'password' : 'text' });
+      next.disabled = !isAnswered(answers()[at], q);
     };
     const take = (label) => {
       mine.picked[at] = pick(now(), label, q.multi);
       mark();
       // One choice is the answer; with several the person says when it is all.
-      if (!q.multi) go();
+      if (inputOption(q, now().labels)) own.focus({ preventScroll: true });
+      else if (!q.multi) go();
     };
     own.addEventListener('input', () => {
-      mine.picked[at] = { labels: q.multi || !own.value.trim() ? now().labels : [], other: own.value };
+      mine.picked[at] = { labels: q.multi || !own.value.trim() || inputOption(q, now().labels) ? now().labels : [], other: own.value };
       mark();
     });
     mark();
     const body = [
+      ask.text && at === 0 ? h('div.ask-plan.selectable', renderMarkdown(String(ask.text))) : null,
       q.header && all.length > 1 ? h('p.ask-by', q.header) : null,
       h('p.ask-question.selectable', { id: 'ask-question', dir: 'auto' }, revealHidden(q.question)),
     ];
@@ -162,7 +187,7 @@ export function createAsks({ input, type }) {
 
   function drawAnswers() {
     const foot = el.querySelector('.ask-answers');
-    foot.replaceChildren(...(shown.kind === 'question' ? question(shown).choices : yesNo(shown)).filter(Boolean));
+    foot.replaceChildren(...yesNo(shown));
   }
 
   function redraw(keepFocus = false) {
@@ -173,7 +198,10 @@ export function createAsks({ input, type }) {
     const q = ask.kind === 'question' ? question(ask) : null;
     takeOption = q && q.take;
     const folder = (chat() || {}).workspace || state.activeWorkspace;
-    const body = q
+    const text = ask.kind === 'input';
+    const body = text
+      ? [words.by ? h('p.ask-by', words.by) : null, ask.text ? h('div.ask-plan.selectable', renderMarkdown(String(ask.text))) : null, h('p.ask-question.selectable', { id: 'ask-prompt', dir: 'auto' }, revealHidden(ask.prompt || (ask.secret ? 'It asks for a password.' : 'It asks for a line of text.')))]
+      : q
       ? [words.by ? h('p.ask-by', words.by) : null, ...q.body]
       : [
           words.by ? h('p.ask-by', words.by) : null,
@@ -191,10 +219,10 @@ export function createAsks({ input, type }) {
         q && q.aside ? h('span.ask-aside', q.aside) : null,
         h('span.grow'),
         waiting.length > 1 ? h('span.badge.tnum', { 'aria-label': `The first of ${waiting.length} that wait` }, `1 of ${waiting.length}`) : null,
-        h('button.btn.quiet.sm', { type: 'button', dataset: { tip: 'Say no and stop the reply', keys: 'escape', tipSide: 'top' }, onclick: halt }, 'Stop')
+        h('button.btn.quiet.sm', { type: 'button', dataset: { tip: canClose(ask) ? 'Close without an answer' : 'Say no and stop the reply', keys: 'escape', tipSide: 'top' }, onclick: halt }, canClose(ask) ? 'Close' : 'Stop')
       ),
       scroll,
-      h('div.ask-answers', { class: ask.kind }, (q ? q.choices : yesNo(ask)).filter(Boolean))
+      h('div.ask-answers', { class: ask.kind }, (text ? typed(ask) : q ? q.choices : yesNo(ask)).filter(Boolean))
     );
     el.setAttribute('aria-labelledby', 'ask-title');
     el.setAttribute('aria-describedby', 'ask-body');
@@ -205,7 +233,7 @@ export function createAsks({ input, type }) {
     if (had) focus();
   }
 
-  const first = () => el.querySelector('.ask-choice, .ask-option, .ask-own, .ask-note');
+  const first = () => el.querySelector('.ask-choice, .ask-option, .ask-own, .ask-note, .ask-line');
   const focus = () => first() && first().focus({ preventScroll: true });
 
   /** Whether the question may take the keyboard: nobody is in the middle of something. */
@@ -229,6 +257,8 @@ export function createAsks({ input, type }) {
     }
     const had = el.contains(document.activeElement);
     clearTimeout(timer);
+    if (shown && !waiting.some((a) => a.id === shown.id)) given.delete(shown.id); // closed elsewhere
+    if (!next || (line && line.id !== next.id)) line = null;
     shown = next;
     el.classList.toggle('hidden', !next);
     if (!next) {
@@ -238,7 +268,7 @@ export function createAsks({ input, type }) {
     }
     const take = had || free();
     since = performance.now();
-    keys = loneLetter({ letters: next.kind === 'question' ? '' : choicesOf(next).map((c) => c.key).join(''), since });
+    keys = loneLetter({ letters: next.kind === 'question' || next.kind === 'input' ? '' : choicesOf(next).map((c) => c.key).join(''), since });
     redraw();
     el.classList.remove('new');
     void el.offsetWidth; // start the animation again
@@ -268,7 +298,7 @@ export function createAsks({ input, type }) {
     if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
       if (ev.target.classList.contains('ask-body')) return; // it scrolls
       ev.preventDefault();
-      const rows = [...el.querySelectorAll('.ask-choice, .ask-option, .ask-own, .ask-note')];
+      const rows = [...el.querySelectorAll('.ask-choice, .ask-option, .ask-own:not(.hidden), .ask-note, .ask-line')];
       const at = rows.indexOf(ev.target);
       rows[(at + (ev.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length].focus();
       return;

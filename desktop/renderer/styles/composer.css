@@ -930,6 +930,17 @@
   height: var(--control);
 }
 
+.ask-kept {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+}
+
+.ask-option .badge {
+  margin-left: 8px;
+}
+
 .ask-options {
   display: flex;
   flex-direction: column;

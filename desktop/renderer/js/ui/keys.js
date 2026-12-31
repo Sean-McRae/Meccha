@@ -8,7 +8,7 @@ const MAC = { mod: '⌘', shift: '⇧', alt: '⌥', ctrl: '⌃', enter: '↩', e
 const PC = { mod: 'Ctrl', shift: 'Shift', alt: 'Alt', ctrl: 'Ctrl', enter: 'Enter', escape: 'Esc', up: '↑', down: '↓', backspace: 'Backspace' };
 
 export function keyParts(keys) {
-  return keys.split('+').map((k) => (IS_MAC ? MAC : PC)[k] || (k === 'comma' ? ',' : k === 'slash' ? '/' : k === 'backquote' ? '`' : k.length === 1 ? k.toUpperCase() : k));
+  return keys.split('+').map((k) => (IS_MAC ? MAC : PC)[k] || (k === 'comma' ? ',' : k === 'slash' ? '/' : k.length === 1 ? k.toUpperCase() : k));
 }
 
 export function keysEl(keys) {
@@ -24,9 +24,7 @@ export function matches(ev, keys) {
   const parts = keys.split('+');
   const key = parts[parts.length - 1];
   const mod = IS_MAC ? ev.metaKey : ev.ctrlKey;
-  // "ctrl" is Control on every system, "mod" is Command on a Mac.
-  if (IS_MAC && parts.includes('ctrl') !== ev.ctrlKey && (parts.includes('ctrl') || ev.ctrlKey)) return false;
-  if ((parts.includes('mod') || (!IS_MAC && parts.includes('ctrl'))) !== mod) return false;
+  if (parts.includes('mod') !== mod) return false;
   if (parts.includes('shift') !== ev.shiftKey) return false;
   if (parts.includes('alt') !== ev.altKey) return false;
   const pressed = String(ev.key || '').toLowerCase();
@@ -35,8 +33,6 @@ export function matches(ev, keys) {
   if (key === 'comma') return pressed === ',' || (foreign && code === 'Comma');
   // On many layouts "/" needs Shift; the key beside the right Shift will do.
   if (key === 'slash') return pressed === '/' || (code === 'Slash' && !/^[a-z]$/.test(pressed));
-  // The key left of 1, whatever sign the layout gives it.
-  if (key === 'backquote') return code === 'Backquote' || pressed === '`';
   if (key === 'up') return pressed === 'arrowup';
   if (key === 'down') return pressed === 'arrowdown';
   if (/^\d$/.test(key)) return code === `Digit${key}`;

@@ -1,6 +1,6 @@
-// What the first sign of a message makes of it, and the list of commands. The
-// same as in the terminal: "/name" is a command, "!" runs in the shell, "#"
-// keeps a lesson. No page here; scripts/lines.test.js checks it.
+// What the first sign of a message makes of it, and the list of commands:
+// "/name" is a command, "!" runs in the shell, "#" keeps a lesson. No page
+// here; scripts/lines.test.js checks it.
 
 const str = (v) => (typeof v === 'string' ? v.trim() : '');
 
@@ -83,9 +83,13 @@ export function lineKind(text, list = null) {
   return { kind: 'command', name: command ? command.name : name, args: (call[2] || '').trim(), known: list ? !!command : null, command: command || null };
 }
 
+// Two names for one thing: which point to go back to is asked by the other.
+const SAME = { checkpoints: '/rewind' };
+
 /**
- * Commands that have a place of their own in this window: { action, arg }.
- * Only without words after them: "/model x" says all there is to say.
+ * Commands that have a place of their own in this window: { action, arg }, or
+ * { line } where another command does it. Only without words after them:
+ * "/model x" says all there is to say. The rest answers in the conversation.
  */
 const PLACES = {
   model: ['model.pick'],
@@ -112,6 +116,8 @@ const PLACES = {
   export: ['chat.export'],
   copy: ['reply.copy'],
   shortcuts: ['shortcuts.show'],
+  help: ['help.show'],
+  notify: ['settings.open', 'general'],
   tasks: ['panel.show', 'tasks'],
   bashes: ['panel.show', 'tasks'],
   agents: ['panel.show', 'agents'],
@@ -127,6 +133,7 @@ export function placeOf({ kind, name, args, command }) {
   if (kind !== 'command' || args) return null;
   // A command or skill of the person's own keeps its name.
   if (command && (command.skill || /^yours$/i.test(command.group))) return null;
+  if (Object.hasOwn(SAME, name)) return { line: SAME[name] };
   const place = Object.hasOwn(PLACES, name) ? PLACES[name] : null;
   return place && { action: place[0], arg: place[1] };
 }

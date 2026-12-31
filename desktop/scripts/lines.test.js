@@ -68,3 +68,11 @@ test('commands with a place of their own open it, those with words run', async (
   assert.deepEqual(placeOf(lineKind('/tasks', [])), { action: 'panel.show', arg: 'tasks' });
   assert.equal(place('/constructor'), null);
 });
+
+test('one thing under two names, and the help of this window', async () => {
+  const { lineKind, placeOf } = await import('../renderer/js/composer/lines.js');
+  assert.deepEqual(placeOf(lineKind('/checkpoints')), { line: '/rewind' });
+  assert.deepEqual(placeOf(lineKind('/help')), { action: 'help.show', arg: undefined });
+  assert.equal(placeOf(lineKind('/help undo')), null);
+  assert.equal(placeOf(lineKind('/memory')), null);
+});
