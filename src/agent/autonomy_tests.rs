@@ -434,6 +434,40 @@ async fn a_mission_somebody_can_stop_goes_on_with_growing_pauses() {
 }
 
 #[tokio::test]
+async fn a_mission_outlasts_a_model_that_gives_no_answer_for_a_while() {
+    let refused = |code: u16| Reply::Status { code, headers: vec![], body: "{\"error\": {\"message\": \"not now\"}}".into() };
+    let empty = || Reply::Text(String::new());
+    let run = |replies: Vec<Reply>, attended: bool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        repo(dir.path(), &[("a.txt", "a\n")]);
+        let server = MockServer::start(replies).await;
+        let mut agent = agent_in(dir.path(), &server.url, |_| {});
+        agent.set_mission_goal("Prove it").unwrap();
+        agent.interactive = attended;
+        let (tx, mut rx) = unbounded_channel();
+        let some = Some(tx);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(20), agent.run_turn("go", &some)).await.map(|r| r.subtype).unwrap_or_else(|_| "goes on".into());
+        let mut said = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let AgentEvent::Notice(n) = e {
+                said.push(n);
+            }
+        }
+        (ended, said.iter().filter(|n| n.contains("the mission is kept and tries again")).count(), said)
+    };
+    let replies = || vec![refused(401), refused(404), empty(), empty(), empty(), empty(), empty(), Reply::Text("Nothing to prove.".into())];
+    let (ended, pauses, said) = run(replies(), true).await;
+    assert_eq!(pauses, 3, "{ended} {said:?}");
+    assert!(!ended.contains("execution") && !ended.contains("empty"), "{ended}");
+    // Where nobody sits, the turn ends and whoever runs it decides.
+    let (ended, pauses, _) = run(replies(), false).await;
+    assert_eq!((ended.as_str(), pauses), ("error_during_execution", 0));
+    // What the server cannot read is not sent again and again.
+    let (ended, pauses, _) = run(vec![refused(400)], true).await;
+    assert_eq!((ended.as_str(), pauses), ("error_during_execution", 0));
+}
+
+#[tokio::test]
 async fn the_best_version_is_kept_and_named_when_later_attempts_are_worse() {
     let dir = tempfile::tempdir().unwrap();
     repo(dir.path(), &[("a.txt", "a\n")]);

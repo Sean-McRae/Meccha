@@ -72,6 +72,7 @@
 //! declares it in its own directory's `mod.rs`.
 
 // The core.
+pub mod beside;
 pub mod cdp;
 pub mod host;
 pub mod kept;

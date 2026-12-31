@@ -344,9 +344,11 @@ impl Drive<'_> {
         }
     }
 
-    fn shown(&self, v: &Arc<View>) {
+    async fn shown(&self, v: &Arc<View>) {
         if let Some(t) = self.inst.focused_target() {
             self.update(&t, |tab| tab.shown = Some(v.clone()));
+            // The tab as the person left it has been looked at.
+            self.inst.met(&t, true).await;
         }
     }
 
@@ -363,6 +365,9 @@ impl Drive<'_> {
 
     /// `state`: the page, whole.
     async fn state_reply(&self) -> Reply {
+        if let Some(why) = crate::browser::input::dialogs::blocked_by(self.state, &self.inst) {
+            return self.reply(Outcome::failed(why), String::new());
+        }
         let mut held = None;
         if let Ok(page) = self.focused().await {
             held = hold::calm(self.state, &page).await;
@@ -378,7 +383,7 @@ impl Drive<'_> {
             // A dialog in the way, or a page too busy to answer.
             Err(e) => return self.reply(Outcome::failed(e), String::new()),
         };
-        self.shown(&v);
+        self.shown(&v).await;
         let mut head = Map::new();
         head.insert("url".into(), json!(v.url));
         head.insert("title".into(), json!(v.title));
@@ -511,6 +516,11 @@ impl Drive<'_> {
 
     /// Wait for the page to come to rest and say what is different.
     async fn after(&self, page: &Page, before: Option<Arc<View>>, watch: &mut Watch, outcome: &Outcome, notes: Vec<String>) -> String {
+        if watch.blocked(self.state) {
+            let mut out = watch.facts(self.state).await;
+            out.extend(notes);
+            return out.join("\n");
+        }
         let held = hold::calm(self.state, page).await;
         let out = self.settled(page, before, watch, outcome, notes).await;
         if let Some(h) = held {
@@ -527,6 +537,11 @@ impl Drive<'_> {
                 same_tab = false;
                 Watch::open(self.state, &self.inst, &now).arrive(self.state).await;
             }
+        }
+        if watch.blocked(self.state) {
+            let mut out = watch.facts(self.state).await;
+            out.extend(notes);
+            return out.join("\n");
         }
         let mut looked = self.look().await;
         let quiet = |l: &Result<(Arc<View>, Map<String, Value>), String>, before: &Option<Arc<View>>| match (l, before) {
@@ -563,7 +578,7 @@ impl Drive<'_> {
         }
         out.extend(notes);
         let before = if same_tab { before } else { self.inst.focused_target().and_then(|t| self.tab(&t).shown) };
-        self.shown(&v);
+        self.shown(&v).await;
         let around = outcome.body.get("found").and_then(Value::as_str).filter(|_| before.as_ref().is_some_and(|b| b.document == v.document));
         out.push(match around.and_then(|t| near(&v, t)) {
             Some(lines) => lines,

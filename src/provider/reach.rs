@@ -23,6 +23,33 @@ const FIRST: Duration = Duration::from_secs(3);
 const MOST: Duration = Duration::from_secs(20);
 /// A server found shut this short a time ago still is.
 const FRESH: Duration = Duration::from_secs(2);
+/// Servers hold an idle connection at least this long, most much longer.
+const HELD: Duration = Duration::from_secs(20);
+
+impl super::ProviderClient {
+    /// Have a connection to the server ready for a request that is about to
+    /// come (a session was opened, the person begins to type or to speak):
+    /// finding and greeting a server far away takes longer than all Meccha
+    /// does before a request. Costs nothing while one is open, and nothing is
+    /// asked of the model.
+    pub fn come_near(&self) {
+        if !self.reach.is_near() && !crate::swarm::is_local_endpoint(&self.config.base_url) {
+            tokio::spawn(self.connect());
+        }
+    }
+
+    fn connect(&self) -> impl Future<Output = ()> + Send + 'static {
+        let request = self.client.head(super::probe::server_root(&self.config.base_url)).timeout(MOST).send();
+        let reach = self.reach.clone();
+        async move {
+            // Whatever it says to that, it is there.
+            if let Ok(answer) = request.await {
+                let _ = answer.bytes().await;
+                *reach.heard.lock().unwrap() = Some(Instant::now());
+            }
+        }
+    }
+}
 
 /// What went wrong with a call.
 #[derive(Clone, Debug)]
@@ -38,17 +65,52 @@ pub struct Trouble {
 pub struct Reach {
     now: watch::Sender<Option<Trouble>>,
     slow: AtomicU32,
+    /// Requests that have gone out whole.
+    out: watch::Sender<usize>,
+    /// When the server last answered.
+    heard: std::sync::Mutex<Option<Instant>>,
 }
 
 impl Default for Reach {
     fn default() -> Self {
-        Self { now: watch::channel(None).0, slow: AtomicU32::new(0) }
+        Self { now: watch::channel(None).0, slow: AtomicU32::new(0), out: watch::channel(0).0, heard: Default::default() }
+    }
+}
+
+/// See [`Reach::going_out`].
+pub struct GoingOut {
+    seen: watch::Receiver<usize>,
+    from: usize,
+}
+
+impl GoingOut {
+    /// Until `count` have.
+    pub async fn gone(mut self, count: usize) {
+        let from = self.from;
+        let _ = self.seen.wait_for(|n| *n >= from + count).await;
     }
 }
 
 impl Reach {
     pub fn note(&self, model: &str, retry: RetryStatus, shut: bool) {
         self.now.send_replace(Some(Trouble { retry, model: model.to_string(), shut, at: Instant::now() }));
+    }
+
+    /// For somebody whose request is to come after others: counts those that
+    /// go out from now on.
+    pub fn going_out(&self) -> GoingOut {
+        let seen = self.out.subscribe();
+        let from = *seen.borrow();
+        GoingOut { seen, from }
+    }
+
+    /// Whether anybody waits for a request to go out.
+    pub fn awaited(&self) -> bool {
+        self.out.receiver_count() > 0
+    }
+
+    pub fn went_out(&self) {
+        self.out.send_modify(|n| *n += 1);
     }
 
     /// The server was asked something outside of a request and is not there.
@@ -64,7 +126,13 @@ impl Reach {
 
     /// A call was answered.
     pub fn clear(&self) {
+        *self.heard.lock().unwrap() = Some(Instant::now());
         self.now.send_if_modified(|now| now.take().is_some());
+    }
+
+    /// Whether the connection the last answer came on is surely open yet.
+    fn is_near(&self) -> bool {
+        self.heard.lock().unwrap().is_some_and(|at| at.elapsed() < HELD)
     }
 
     /// What keeps calls of `model` from being answered, if that was found
@@ -221,6 +289,39 @@ mod tests {
         assert!(reach.while_open("big", async { 1 }, |_| {}).await.is_err());
         reach.clear();
         assert_eq!(reach.while_open("big", async { 1 }, |_| {}).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_request_after_coming_near_needs_no_new_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let met = Arc::new(AtomicU32::new(0));
+        let count = met.clone();
+        tokio::spawn(async move {
+            while let Ok((mut line, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (mut asked, mut some) = (Vec::new(), [0; 1024]);
+                    while let Ok(n @ 1..) = line.read(&mut some).await {
+                        asked.extend_from_slice(&some[..n]);
+                        if asked.ends_with(b"\r\n\r\n") {
+                            asked.clear();
+                            let _ = line.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+        let config = crate::config::ProviderConfig { base_url: format!("{url}/v1"), ..Default::default() };
+        let provider = super::super::ProviderClient::new(config).unwrap();
+        assert!(!provider.reach.is_near());
+        provider.connect().await;
+        assert!(provider.reach.is_near());
+        // The connection goes back a moment after its answer was read.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        provider.client.get(&url).send().await.unwrap();
+        assert_eq!(met.load(Ordering::SeqCst), 1);
     }
 
     #[test]

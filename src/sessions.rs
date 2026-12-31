@@ -55,6 +55,10 @@ pub enum SessionRecord {
         #[serde(default)]
         over: bool,
     },
+    /// The reply up to and with a call that begins to run while the rest of
+    /// it is still being written. The message with the whole of it follows.
+    #[serde(rename = "begun")]
+    Begun { blocks: Vec<Block> },
 }
 
 /// What a log holds of a step its process did not live to finish.
@@ -62,6 +66,7 @@ pub enum SessionRecord {
 struct Unfinished {
     results: Vec<Block>,
     reply: String,
+    begun: Vec<Block>,
 }
 
 /// Ends a reply that was cut off because the process ended.
@@ -71,6 +76,7 @@ impl Unfinished {
     fn note(&mut self, record: SessionRecord) {
         match record {
             SessionRecord::Result { blocks } => self.results.extend(blocks),
+            SessionRecord::Begun { blocks } => self.begun = blocks,
             SessionRecord::Piece { text, over } => {
                 if over {
                     self.reply.clear();
@@ -84,10 +90,10 @@ impl Unfinished {
     /// Put it at the end of `messages`, ahead of `next` (the message the log
     /// goes on with), unless that one holds it already.
     fn settle(&mut self, messages: &mut Vec<Message>, next: Option<&mut Message>) {
-        if self.results.is_empty() && self.reply.is_empty() {
+        if self.results.is_empty() && self.reply.is_empty() && self.begun.is_empty() {
             return;
         }
-        let Unfinished { mut results, reply } = std::mem::take(self);
+        let Unfinished { mut results, reply, begun } = std::mem::take(self);
         let ids = |m: &Message| -> Vec<String> {
             m.content.iter().filter_map(|b| match b {
                 Block::ToolUse { id, .. } | Block::ToolResult { tool_use_id: id, .. } => Some(id.clone()),
@@ -95,7 +101,17 @@ impl Unfinished {
             }).collect()
         };
         if next.as_ref().is_some_and(|m| m.role == "assistant") {
+            // Results of calls that ran before this message was whole: the
+            // one that holds them is still to come.
+            if !begun.is_empty() {
+                self.results = results;
+            }
             return;
+        }
+        // Calls that ran while their reply was still being written: it is
+        // known what was called, so nothing of it is done a second time.
+        if !begun.is_empty() && next.is_none() && messages.last().is_some_and(|m| m.role == "user") {
+            messages.push(Message::assistant_blocks(begun));
         }
         let open = messages.last().filter(|m| m.role == "assistant").map(ids).unwrap_or_default();
         let known = next.as_ref().map(|m| ids(m)).unwrap_or_default();
@@ -346,7 +362,7 @@ fn parse_records_from(path: &Path, skip_to: Option<usize>) -> Result<Option<Pars
                 unfinished = Unfinished::default();
                 messages = snapshot;
             }
-            loose @ (SessionRecord::Result { .. } | SessionRecord::Piece { .. }) => unfinished.note(loose),
+            loose @ (SessionRecord::Result { .. } | SessionRecord::Piece { .. } | SessionRecord::Begun { .. }) => unfinished.note(loose),
         }
     })?;
     if snapshot_unreadable {
@@ -666,10 +682,9 @@ impl SessionStore {
     /// A session as it goes on from its log: the step it stopped in closed.
     fn loaded(meta: SessionMeta, path: PathBuf, mut messages: Vec<Message>, logged: usize) -> (Self, Vec<Message>) {
         let settled = messages.len() > logged;
-        let unanswered = messages.last().is_some_and(|m| m.role == "assistant" && m.has_tool_use());
         let resumed_mid_turn = ended_mid_turn(&mut messages) || settled;
         tell_commands(&mut messages, &path.with_extension("files"));
-        (Self { meta, path, resumed_mid_turn, not_logged: usize::from(settled || unanswered) }, messages)
+        (Self { meta, path, resumed_mid_turn, not_logged: messages.len().saturating_sub(logged) }, messages)
     }
 
     pub fn latest(cwd: &Path) -> Result<Option<(Self, Vec<Message>)>> {

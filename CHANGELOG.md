@@ -2,12 +2,20 @@
 
 All notable changes to Meccha, newest first.
 
-## v0.23.0 (2026-12-30)
+## Unreleased
 
 ### Agent
 - **Nothing is decided by itself any more.** A mission's question nobody answered in time is decided by the agent, which hears its advisers, says what it chose and how to undo it. What only you may decide keeps waiting while the rest goes on.
 - **What helpers propose to remember is no longer merged into project memory by itself.** The agent sees each proposal with its evidence and keeps the ones it names, or you do with `/memory accept`. The others wait.
 - **A command after `!` can ask you in the app** for a line or a password, and shows what it prints while it runs. A password stays between you and the program.
+
+### Browser
+- **It works behind your windows.** A visible browser opens in the background, takes neither your keyboard nor your pointer, keeps what it copies out of your clipboard, shows no notifications of sites, and runs at full speed there. It comes to the front when you ask to see it. While you are in one of its tabs, Meccha leaves that tab alone and looks at it again before it goes on there.
+- **What a page asks is no longer answered by itself.** Questions such as "Delete all?" or "Leave this page?" wait for the agent, and saying OK to one that deletes, buys or sends is asked about like pressing such a button.
+- **Several steps in one call stop at a surprise**, such as a page that went somewhere else by itself.
+- **Cookie banners are the agent's to answer.** The extension that answers cookie banners by itself is off; `"cookie_banners": true` under `browser` turns it on.
+
+## v0.23.0 (2026-12-30)
 
 ### Security
 - **A rule that allows one tool no longer allows shell commands.** In 0.5.0 to 0.22.5 any allow rule without a command of its own, such as `Read` or `Read(*)` in your settings or after `--allowed-tools`, also let every shell command run without asking. Deny and ask rules were not affected. If you have such rules, update.

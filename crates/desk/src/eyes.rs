@@ -1,0 +1,362 @@
+//! What a reflex sees in a frame: colors, what moved, pieces of an earlier
+//! picture. Everything that has to be quick is here and not in the program
+//! that asks.
+
+use crate::{Picture, Rect};
+
+/// A place in a picture that belongs together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub rect: Rect,
+    /// How many pixels of it fit.
+    pub n: usize,
+}
+
+/// A color, from its darkest to its lightest allowed value in each channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range(pub [u8; 3], pub [u8; 3]);
+
+impl Range {
+    pub fn near(c: [u8; 3], by: u8) -> Range {
+        Range(c.map(|v| v.saturating_sub(by)), c.map(|v| v.saturating_add(by)))
+    }
+
+    fn holds(&self, p: &[u8]) -> bool {
+        p[0] >= self.0[0] && p[0] <= self.1[0] && p[1] >= self.0[1] && p[1] <= self.1[1] && p[2] >= self.0[2] && p[2] <= self.1[2]
+    }
+}
+
+/// `#rgb` or `#rrggbb`.
+pub fn color(text: &str) -> Option<[u8; 3]> {
+    let hex = text.trim().trim_start_matches('#');
+    if !hex.is_ascii() {
+        return None;
+    }
+    let part = |s: &str| u8::from_str_radix(s, 16).ok();
+    match hex.len() {
+        3 => Some([part(&hex[..1])? * 17, part(&hex[1..2])? * 17, part(&hex[2..])? * 17]),
+        6 => Some([part(&hex[..2])?, part(&hex[2..4])?, part(&hex[4..])?]),
+        _ => None,
+    }
+}
+
+fn whole(p: &Picture) -> Rect {
+    Rect::new(0, 0, p.w as i32, p.h as i32)
+}
+
+/// Places whose pixels fit, the largest first. Pixels belong together when
+/// they touch or lie at most `gap` apart.
+fn places(area: Rect, gap: i32, fits: impl Fn(i32, i32) -> bool) -> Vec<Found> {
+    // Runs in a row, joined with those of the rows just above.
+    struct Run {
+        y: i32,
+        from: i32,
+        to: i32,
+    }
+    fn root(of: &mut [usize], mut i: usize) -> usize {
+        while of[i] != i {
+            of[i] = of[of[i]];
+            i = of[i];
+        }
+        i
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    let mut of: Vec<usize> = Vec::new();
+    // Where the runs of the last `gap + 1` rows begin.
+    let mut rows: Vec<usize> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    for y in area.y..area.y + area.h {
+        rows.push(runs.len());
+        let mut x = area.x;
+        let end = area.x + area.w;
+        while x < end {
+            if !fits(x, y) {
+                x += 1;
+                continue;
+            }
+            let from = x;
+            let (mut to, mut n) = (x, 0);
+            while x < end && x - to <= gap + 1 {
+                if fits(x, y) {
+                    to = x;
+                    n += 1;
+                }
+                x += 1;
+            }
+            let me = runs.len();
+            runs.push(Run { y, from, to });
+            of.push(me);
+            counts.push(n);
+        }
+        let above = rows[rows.len().saturating_sub(2 + gap as usize)];
+        let first = rows[rows.len() - 1];
+        let mut low = above;
+        for me in first..runs.len() {
+            for other in low..first {
+                // Rows above are each sorted, all of them together are not.
+                if runs[other].to + gap + 1 >= runs[me].from && runs[other].from <= runs[me].to + gap + 1 {
+                    let (a, b) = (root(&mut of, me), root(&mut of, other));
+                    of[a.max(b)] = a.min(b);
+                }
+                if gap == 0 && other == low && runs[other].to + 1 < runs[me].from {
+                    low += 1;
+                }
+            }
+        }
+    }
+    let mut out: Vec<Option<Found>> = vec![None; runs.len()];
+    for i in 0..runs.len() {
+        let r = root(&mut of, i);
+        let line = Rect::new(runs[i].from, runs[i].y, runs[i].to - runs[i].from + 1, 1);
+        let f = out[r].get_or_insert(Found { rect: line, n: 0 });
+        f.rect = f.rect.join(&line);
+        f.n += counts[i];
+    }
+    let mut out: Vec<Found> = out.into_iter().flatten().collect();
+    out.sort_by_key(|f| std::cmp::Reverse(f.n));
+    out
+}
+
+/// Where a color is.
+pub fn find(p: &Picture, want: Range, area: Rect, gap: i32, least: usize) -> Vec<Found> {
+    let area = area.meet(&whole(p));
+    let w = p.w as usize;
+    let mut out = places(area, gap, |x, y| {
+        let at = (y as usize * w + x as usize) * 3;
+        want.holds(&p.rgb[at..at + 3])
+    });
+    out.retain(|f| f.n >= least);
+    out
+}
+
+fn differs(a: &[u8], b: &[u8]) -> bool {
+    a[0].abs_diff(b[0]) as u16 + a[1].abs_diff(b[1]) as u16 + a[2].abs_diff(b[2]) as u16 > 48
+}
+
+/// How much of a place is not as it was, 0 to 1.
+pub fn changed(was: &Picture, now: &Picture, area: Rect) -> f64 {
+    let area = area.meet(&whole(now));
+    if area.empty() {
+        return 0.0;
+    }
+    if (was.w, was.h) != (now.w, now.h) {
+        return 1.0;
+    }
+    let (w, mut n) = (now.w as usize, 0usize);
+    for y in area.y as usize..(area.y + area.h) as usize {
+        let row = (y * w + area.x as usize) * 3..(y * w + (area.x + area.w) as usize) * 3;
+        n += was.rgb[row.clone()].chunks_exact(3).zip(now.rgb[row].chunks_exact(3)).filter(|(a, b)| differs(a, b)).count();
+    }
+    n as f64 / area.area() as f64
+}
+
+/// The places that are not as they were.
+pub fn moving(was: &Picture, now: &Picture, area: Rect, gap: i32, least: usize) -> Vec<Found> {
+    if (was.w, was.h) != (now.w, now.h) {
+        return Vec::new();
+    }
+    let w = now.w as usize;
+    let mut out = places(area.meet(&whole(now)), gap, |x, y| {
+        let at = (y as usize * w + x as usize) * 3;
+        differs(&was.rgb[at..at + 3], &now.rgb[at..at + 3])
+    });
+    out.retain(|f| f.n >= least);
+    out
+}
+
+/// How far everything in a place slid since the frame before: a camera that
+/// turns, a level that scrolls. From the sums of columns and of rows.
+pub fn shift(was: &Picture, now: &Picture, area: Rect) -> (i32, i32) {
+    let area = area.meet(&whole(now));
+    if (was.w, was.h) != (now.w, now.h) || area.w < 16 || area.h < 16 {
+        return (0, 0);
+    }
+    let sums = |p: &Picture| -> (Vec<i64>, Vec<i64>) {
+        let (mut across, mut down) = (vec![0i64; area.w as usize], vec![0i64; area.h as usize]);
+        for y in 0..area.h as usize {
+            let from = ((area.y as usize + y) * p.w as usize + area.x as usize) * 3;
+            for (x, c) in p.rgb[from..from + area.w as usize * 3].chunks_exact(3).enumerate() {
+                let v = c[0] as i64 * 2 + c[1] as i64 * 5 + c[2] as i64;
+                across[x] += v;
+                down[y] += v;
+            }
+        }
+        (across, down)
+    };
+    // Steps from one to the next, so that a change of light does not count.
+    let steps = |v: Vec<i64>| -> Vec<i64> { v.windows(2).map(|w| w[1] - w[0]).collect() };
+    let best = |a: Vec<i64>, b: Vec<i64>| -> i32 {
+        let (a, b) = (steps(a), steps(b));
+        let n = a.len() as i32;
+        let cost = |d: i32| -> f64 {
+            let (from, to) = (d.max(0), (n + d).min(n));
+            let sum: i64 = (from..to).map(|i| (b[i as usize] - a[(i - d) as usize]).abs()).sum();
+            sum as f64 / (to - from).max(1) as f64
+        };
+        let still = cost(0);
+        let most = n / 3;
+        let (d, c) = (-most..=most).map(|d| (d, cost(d))).fold((0, still), |x, y| if y.1 < x.1 { y } else { x });
+        if c < still * 0.8 { d } else { 0 }
+    };
+    let ((ax, ay), (bx, by)) = (sums(was), sums(now));
+    (best(ax, bx), best(ay, by))
+}
+
+/// Where a piece of an earlier picture is now, the most alike first, with
+/// how alike it is from 0 to 1.
+pub fn alike(p: &Picture, piece: &Picture, area: Rect, least: f64) -> Vec<(Rect, f64)> {
+    let area = area.meet(&whole(p));
+    let (tw, th) = (piece.w as i32, piece.h as i32);
+    if tw < 1 || th < 1 || area.w < tw || area.h < th {
+        return Vec::new();
+    }
+    // Some of its pixels, spread so that a few already tell most places apart.
+    let across = (tw as usize).min(12);
+    let down = (th as usize).min(12);
+    let mut spots: Vec<(usize, [u8; 3])> = Vec::new();
+    for j in 0..down {
+        for i in 0..across {
+            // Its edges among them: they tell a plain piece from its neighbour.
+            let (x, y) = (i * (tw as usize - 1) / (across - 1).max(1), j * (th as usize - 1) / (down - 1).max(1));
+            let at = (y * tw as usize + x) * 3;
+            spots.push(((y * p.w as usize + x) * 3, [piece.rgb[at], piece.rgb[at + 1], piece.rgb[at + 2]]));
+        }
+    }
+    let len = spots.len();
+    let step = (0..len).rev().find(|s| *s > len / 3 && gcd(*s, len) == 1).unwrap_or(1);
+    let order: Vec<(usize, [u8; 3])> = (0..len).map(|i| spots[i * step % len]).collect();
+    let most = |least: f64| ((1.0 - least).max(0.0) * 765.0 * len as f64) as u32;
+    let off = |x: i32, y: i32, limit: u32| -> Option<u32> {
+        let base = (y as usize * p.w as usize + x as usize) * 3;
+        let mut sum = 0u32;
+        for (at, c) in &order {
+            let q = &p.rgb[base + at..base + at + 3];
+            sum += (q[0].abs_diff(c[0]) as u32) + (q[1].abs_diff(c[1]) as u32) + (q[2].abs_diff(c[2]) as u32);
+            if sum > limit {
+                return None;
+            }
+        }
+        Some(sum)
+    };
+    // Every second place first, not too strictly; then around what fits.
+    let coarse = if tw.min(th) >= 8 { 2 } else { 1 };
+    let (limit, loose) = (most(least), most(if coarse > 1 { least - 0.12 } else { least }));
+    let mut hits: Vec<(i32, i32, u32)> = Vec::new();
+    for y in (area.y..=area.y + area.h - th).step_by(coarse) {
+        for x in (area.x..=area.x + area.w - tw).step_by(coarse) {
+            if let Some(s) = off(x, y, loose) {
+                hits.push((x, y, s));
+            }
+        }
+    }
+    hits.sort_by_key(|h| h.2);
+    let mut out: Vec<(Rect, f64)> = Vec::new();
+    for (x, y, _) in hits {
+        if out.iter().any(|(r, _)| (r.x - x).abs() < tw / 2 + 1 && (r.y - y).abs() < th / 2 + 1) {
+            continue;
+        }
+        let mut best: Option<(i32, i32, u32)> = None;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (x, y) = (x + dx, y + dy);
+                if x < area.x || y < area.y || x + tw > area.x + area.w || y + th > area.y + area.h {
+                    continue;
+                }
+                if let Some(s) = off(x, y, best.map_or(limit, |b| b.2)) {
+                    best = Some((x, y, s));
+                }
+            }
+        }
+        if let Some((x, y, s)) = best {
+            out.push((Rect::new(x, y, tw, th), 1.0 - s as f64 / (765.0 * len as f64)));
+            if out.len() >= 100 {
+                break;
+            }
+        }
+    }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paint(p: &mut Picture, r: Rect, c: [u8; 3]) {
+        for y in r.y..r.y + r.h {
+            for x in r.x..r.x + r.w {
+                let at = (y as usize * p.w as usize + x as usize) * 3;
+                p.rgb[at..at + 3].copy_from_slice(&c);
+            }
+        }
+    }
+
+    #[test]
+    fn colors_are_found_with_size_and_place() {
+        let mut p = Picture::new(200, 100);
+        paint(&mut p, Rect::new(10, 10, 20, 10), [250, 10, 10]);
+        paint(&mut p, Rect::new(100, 50, 8, 8), [240, 0, 20]);
+        paint(&mut p, Rect::new(60, 60, 5, 5), [10, 250, 10]);
+        let red = find(&p, Range::near([245, 5, 15], 20), whole(&p), 0, 1);
+        assert_eq!(red, [Found { rect: Rect::new(10, 10, 20, 10), n: 200 }, Found { rect: Rect::new(100, 50, 8, 8), n: 64 }]);
+        assert_eq!(find(&p, Range::near([245, 5, 15], 20), Rect::new(90, 40, 50, 50), 0, 1).len(), 1);
+        assert_eq!(find(&p, Range::near([245, 5, 15], 20), whole(&p), 0, 100).len(), 1);
+        assert_eq!((color("#0af"), color("ff8000"), color("#12"), color("#äöü")), (Some([0, 170, 255]), Some([255, 128, 0]), None, None));
+    }
+
+    #[test]
+    fn a_shape_with_arms_is_one_and_neighbours_join_over_a_gap() {
+        let mut p = Picture::new(60, 60);
+        // A U: two arms that meet only at the bottom.
+        paint(&mut p, Rect::new(10, 10, 4, 30), [255; 3]);
+        paint(&mut p, Rect::new(30, 10, 4, 30), [255; 3]);
+        paint(&mut p, Rect::new(10, 38, 24, 4), [255; 3]);
+        // And two dots three apart, one above the other.
+        paint(&mut p, Rect::new(50, 10, 2, 2), [255; 3]);
+        paint(&mut p, Rect::new(50, 15, 2, 2), [255; 3]);
+        let white = Range::near([255; 3], 5);
+        let apart = find(&p, white, whole(&p), 0, 1);
+        assert_eq!(apart.len(), 3, "{apart:?}");
+        assert_eq!(apart[0].rect, Rect::new(10, 10, 24, 32));
+        assert_eq!(find(&p, white, whole(&p), 3, 1).len(), 2);
+    }
+
+    #[test]
+    fn what_moved_is_told() {
+        let (mut a, mut b) = (Picture::new(120, 80), Picture::new(120, 80));
+        paint(&mut a, Rect::new(20, 20, 10, 10), [200; 3]);
+        paint(&mut b, Rect::new(70, 40, 10, 10), [200; 3]);
+        assert_eq!(moving(&a, &b, whole(&a), 0, 1).len(), 2);
+        assert!((changed(&a, &b, Rect::new(70, 40, 20, 10)) - 0.5).abs() < 1e-9);
+        assert_eq!(changed(&a, &a, whole(&a)), 0.0);
+    }
+
+    /// Pixels that do not repeat.
+    fn noise(w: u32, h: u32, dx: i32, dy: i32) -> Picture {
+        let mut p = Picture::new(w, h);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let (bx, by) = (((x - dx + 1_000) / 9) as u32, ((y - dy + 1_000) / 7) as u32);
+                let v = (bx.wrapping_mul(2_654_435_761) ^ by.wrapping_mul(1_597_334_677)).wrapping_mul(2_246_822_519) >> 24;
+                paint(&mut p, Rect::new(x, y, 1, 1), [v as u8, (v / 2) as u8, 255 - v as u8]);
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn a_view_that_slides_and_a_piece_that_moved() {
+        let (a, b) = (noise(240, 160, 0, 0), noise(240, 160, 11, -6));
+        assert_eq!(shift(&a, &b, whole(&a)), (11, -6));
+        assert_eq!(shift(&a, &a, whole(&a)), (0, 0));
+        let piece = a.cut(Rect::new(100, 60, 24, 20));
+        let hits = alike(&b, &piece, whole(&b), 0.9);
+        assert_eq!(hits.first().map(|h| h.0), Some(Rect::new(111, 54, 24, 20)));
+        assert!(hits[0].1 > 0.99);
+        assert!(alike(&b, &Picture::new(24, 20), whole(&b), 0.95).is_empty());
+    }
+}

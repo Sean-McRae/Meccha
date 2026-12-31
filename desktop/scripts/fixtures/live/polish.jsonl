@@ -1,0 +1,62 @@
+{"in":{"type":"user","id":"m1","text":"PLAY: polish this"}}
+{"out":{"type":"ready","protocol":1,"version":"0.23.0","session_id":"session-1"}}
+{"out":{"type":"turn","id":"m1"}}
+{"out":{"type":"system","subtype":"status","status":"notice","message":"Polished · PLAY: polished words","session_id":"session-1"}}
+{"out":{"type":"system","subtype":"init","session_id":"session-1","model":"play-large","cwd":"/play\\project","tools":["Read","Write","Edit","Bash","Glob","Grep","TodoWrite","ToolSearch","Compare"],"mcp_servers":[],"permissionMode":"bypassPermissions","apiKeySource":"configured","output_style":"default","meccha_version":"0.23.0"}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2358,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":null,"trust":"trusted"}}
+{"out":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"PLAY: polish this"},{"type":"text","text":"<reworded_message>\nPLAY: polished words\n</reworded_message>\nThe message the user just sent, reworded for clarity by Meccha's prompt polish. Where the two differ, the user's own words are what they meant."},{"type":"text","text":"<environment>\n</environment>"}]},"session_id":"session-1","parent_tool_use_id":null}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"POLISH-OK: P"}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"LAY: polish "}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"this"}}}}
+{"out":{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"POLISH-OK: PLAY: polish this"}],"model":"play-large","stop_reason":"end_turn","usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"session-1","parent_tool_use_id":null}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2555,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: polish this","trust":"trusted"}}
+{"out":{"type":"result","subtype":"success","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":1,"result":"POLISH-OK: PLAY: polish this","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{"play-large":{"inputTokens":1200,"outputTokens":40,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0}},"stop_reason":"end_turn","permission_denials":[]}}
+{"in":{"type":"command","id":"c1","line":"/polish preview"}}
+{"out":{"type":"output","id":"c1","markdown":"✓ Prompt polish preview · each polished prompt waits for you\n\n","done":false}}
+{"out":{"type":"output","id":"c1","markdown":"","done":true,"ok":true}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2154,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: polish this","trust":"trusted"}}
+{"in":{"type":"user","id":"m2","text":"PLAY: polish this"}}
+{"out":{"type":"turn","id":"m2"}}
+{"out":{"kind":"question","agent":null,"about":"polish","text":"PLAY: polished words","polished":"PLAY: polished words","original":"PLAY: polish this","questions":[{"header":"Polished prompt","question":"Send the polished prompt?","options":[{"label":"Send polished","description":""},{"label":"Edit polished","description":"open it in the composer"},{"label":"Send as typed","description":""}],"multi":false,"other":false}],"type":"ask","id":"a1"}}
+{"in":{"type":"answer","id":"a1","answers":[{"labels":["Edit polished"]}]}}
+{"out":{"type":"ask_closed","id":"a1","why":"answered"}}
+{"out":{"type":"system","subtype":"status","status":"notice","message":"Edit the polished prompt, then press enter to send it","session_id":"session-1"}}
+{"out":{"type":"draft","text":"PLAY: polished words"}}
+{"out":{"type":"result","subtype":"not_sent","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":0,"result":"","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{},"permission_denials":[]}}
+{"in":{"type":"user","id":"m3","text":"PLAY: hello"}}
+{"out":{"type":"turn","id":"m3"}}
+{"out":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"PLAY: hello"}]},"session_id":"session-1","parent_tool_use_id":null}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"A greeting. "}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Short is rig"}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"ht."}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELLO-OK. **"}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Bold**, `cod"}}}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2156,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: polish this","trust":"trusted"}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"e` and a lis"}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"t:\n\n- one\n- "}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"two"}}}}
+{"out":{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"thinking","thinking":"A greeting. Short is right."},{"type":"text","text":"HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two"}],"model":"play-large","stop_reason":"end_turn","usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"session-1","parent_tool_use_id":null}}
+{"out":{"type":"result","subtype":"success","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":1,"result":"HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":2400,"output_tokens":80,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{"play-large":{"inputTokens":1200,"outputTokens":40,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0}},"stop_reason":"end_turn","permission_denials":[]}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2172,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: polish this","trust":"trusted"}}
+{"in":{"type":"user","id":"m4","text":"PLAY: polish this"}}
+{"out":{"type":"turn","id":"m4"}}
+{"out":{"kind":"question","agent":null,"about":"polish","text":"PLAY: polished words","polished":"PLAY: polished words","original":"PLAY: polish this","questions":[{"header":"Polished prompt","question":"Send the polished prompt?","options":[{"label":"Send polished","description":""},{"label":"Edit polished","description":"open it in the composer"},{"label":"Send as typed","description":""}],"multi":false,"other":false}],"type":"ask","id":"a2"}}
+{"in":{"type":"answer","id":"a2","answers":[{"labels":["Send as typed"]}]}}
+{"out":{"type":"ask_closed","id":"a2","why":"answered"}}
+{"out":{"type":"system","subtype":"status","status":"notice","message":"Sent as typed","session_id":"session-1"}}
+{"out":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"PLAY: polish this"}]},"session_id":"session-1","parent_tool_use_id":null}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2176,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: polish this","trust":"trusted"}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"POLISH-OK: P"}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"LAY: polish "}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"this"}}}}
+{"out":{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"POLISH-OK: PLAY: polish this"}],"model":"play-large","stop_reason":"end_turn","usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"session-1","parent_tool_use_id":null}}
+{"out":{"type":"result","subtype":"success","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":1,"result":"POLISH-OK: PLAY: polish this","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":3600,"output_tokens":120,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{"play-large":{"inputTokens":1200,"outputTokens":40,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0}},"stop_reason":"end_turn","permission_denials":[]}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2182,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: polish this","trust":"trusted"}}
+{"in":{"type":"user","id":"m5","text":"PLAY: polish this"}}
+{"out":{"type":"turn","id":"m5"}}
+{"out":{"kind":"question","agent":null,"about":"polish","text":"PLAY: polished words","polished":"PLAY: polished words","original":"PLAY: polish this","questions":[{"header":"Polished prompt","question":"Send the polished prompt?","options":[{"label":"Send polished","description":""},{"label":"Edit polished","description":"open it in the composer"},{"label":"Send as typed","description":""}],"multi":false,"other":false}],"type":"ask","id":"a3"}}
+{"in":{"type":"answer","id":"a3","choice":"deny"}}
+{"out":{"type":"ask_closed","id":"a3","why":"answered"}}
+{"out":{"type":"system","subtype":"status","status":"notice","message":"Not sent · the prompt is back in the composer","session_id":"session-1"}}
+{"out":{"type":"draft","text":"PLAY: polish this"}}
+{"out":{"type":"result","subtype":"not_sent","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":0,"result":"","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{},"permission_denials":[]}}

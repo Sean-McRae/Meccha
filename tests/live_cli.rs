@@ -151,6 +151,7 @@ impl Live {
             .current_dir(folders.work.path())
             .env("MECCHA_CONFIG_DIR", folders.config.path())
             .envs(env.iter().copied())
+            .env("MECCHA_TEST_RESULT", folders.config.path().join("result"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -686,6 +687,52 @@ fn a_clearer_wording_is_shown_before_it_is_sent() {
     choose(&mut live, "m4", "Send polished");
     live.of("result");
     assert!(last(&asked).contains(CLEAR));
+    live.close();
+}
+
+/// Whoever answers a `result` at once is quicker than Meccha is done with the
+/// turn: that is a prompt of its own. One sent just before it is a remark that
+/// no reply took in any more: it is not lost, and goes out as typed.
+#[test]
+fn a_message_at_the_moment_of_the_result_is_neither_lost_nor_misread() {
+    let (url, asked) = model(vec![text("Done.")]);
+    let folders = folders(&url);
+    let config = folders.config.path().join("config.json");
+    std::fs::write(&config, std::fs::read_to_string(&config).unwrap().replace("\"polish\":\"off\"", "\"polish\":\"preview\"")).unwrap();
+    let points = folders.config.path().join("result");
+    std::fs::create_dir(&points).unwrap();
+    let hold = |point: &str| std::fs::write(points.join(point), "").unwrap();
+    let held = |point: &str| points.join(format!("{point}.held"));
+    let mut live = Live::start(&folders, FREE);
+    let typed = |live: &mut Live| {
+        let ask = live.until(|event| event["type"] == "ask" || event["type"] == "result");
+        assert_eq!((&ask["type"], &ask["about"], &ask["original"]), (&json!("ask"), &json!("polish"), &json!(HASTY)), "{ask}");
+        live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": ["Send as typed"]}]}));
+    };
+
+    // The result is out, the turn is not over yet.
+    hold("after");
+    live.user("m1", HASTY);
+    typed(&mut live);
+    assert_eq!(live.of("result")["result"], "Done.");
+    soon("the turn is held after its result", || held("after").exists());
+    live.user("m2", HASTY);
+    live.until(|event| event["type"] == "queue" && event["ids"] == json!(["m2"]));
+    std::fs::remove_file(held("after")).unwrap();
+    live.until(is("turn", "m2"));
+
+    // The model is done, the result is not out yet.
+    hold("before");
+    typed(&mut live);
+    soon("the turn is held before its result", || held("before").exists());
+    live.user("m3", "and the page behind it");
+    live.until(|event| event["type"] == "queue" && event["ids"] == json!(["m3"]));
+    assert!(!last(&asked).contains("and the page behind it"));
+    std::fs::remove_file(held("before")).unwrap();
+    assert_eq!(live.of("result")["result"], "Done.");
+    live.until(is("turn", "m3"));
+    assert_eq!(live.until(|event| event["type"] == "ask" || event["type"] == "result")["result"], "Done.");
+    assert!(last(&asked).contains("and the page behind it"));
     live.close();
 }
 

@@ -814,9 +814,11 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         if live && (std::mem::replace(&mut told, true) || !crate::live::turn_open()) {
                             continue;
                         }
-                        emit_stream_json(&serde_json::to_value(&result).unwrap_or(serde_json::Value::Null));
+                        let result = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
                         if live {
-                            crate::live::turn_ended();
+                            crate::live::say_result(&result);
+                        } else {
+                            emit_stream_json(&result);
                         }
                     }
                 }
@@ -5057,7 +5059,7 @@ impl InteractiveUi {
             }
             AgentEvent::ToolResult { tool_use_id, name, output, is_error } => {
                 let input = self.tools.iter().find(|t| t.id == tool_use_id).map(|t| &t.input);
-                let hands = |input: &serde_json::Value| name == "Computer" || (name == "Browser" && !crate::tools::browser::is_read_only(input)) || (crate::look::works(&name) && !crate::agent::only_reads(&name, input, &self.cwd()));
+                let hands = |input: &serde_json::Value| (name == "Computer" && !crate::tools::computer::only_looks(input)) || (name == "Browser" && !crate::tools::browser::is_read_only(input)) || (crate::look::works(&name) && !crate::agent::only_reads(&name, input, &self.cwd()));
                 let acts = !is_error && input.is_none_or(hands);
                 self.acted |= acts;
                 self.tool_result(&tool_use_id, &name, &output, is_error)

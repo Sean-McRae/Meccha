@@ -389,7 +389,16 @@ async fn on_go_back(ctx: &ActionCtx) -> BuResult<()> {
     };
     s.send("Page.navigateToHistoryEntry", json!({"entryId": prev.get("id").cloned().unwrap_or(Value::Null)}))
         .await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Until it has left: what the page then needs is waited for as after
+    // every action.
+    let until = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < until {
+        let now = s.send("Page.getNavigationHistory", Value::Null).await;
+        if now.is_err() || now.is_ok_and(|h| h.get("currentIndex").and_then(Value::as_i64) != Some(current)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     Ok(())
 }
 

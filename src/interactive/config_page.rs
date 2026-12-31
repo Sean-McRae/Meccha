@@ -61,6 +61,8 @@ enum What {
     Methods,
     Recheck,
     Memory,
+    OwnCursor,
+    SharedMouse,
 }
 
 pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[("set <setting> <value>", "Change one setting, by its name")];
@@ -129,6 +131,16 @@ const SETTINGS: &[Setting] = &[
         options: &[Opt("true", "keep", "Sites know you again next time; only you can read them"), Opt("false", "keep none", "The browser forgets every sign-in when it closes")],
         opens: Some(("/browser", true)),
         about: "",
+    },
+    Setting { section: "Computer", label: "Own cursor", what: What::OwnCursor, saved: Saved::Config(&["computer", "own_cursor"]), options: ON_OFF, opens: None, about: "Show where Meccha points and clicks on the desktop" },
+    Setting {
+        section: "Computer",
+        label: "Shared mouse",
+        what: What::SharedMouse,
+        saved: Saved::Config(&["computer", "shared_mouse"]),
+        options: &[Opt("\"ask\"", "ask me", ""), Opt("\"idle\"", "when I am idle", "In a pause of yours, for a moment"), Opt("\"never\"", "never", "Meccha says what it could not do")],
+        opens: None,
+        about: "Use my mouse and keyboard when a program listens to nothing else",
     },
     Setting { section: "Look", label: "Theme", what: What::Theme, saved: Saved::ByCommand, options: &[], opens: Some(("/appearance", true)), about: "Colours, light or dark, and the background, with a live preview" },
     Setting {
@@ -267,6 +279,8 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Title => json!(settings.terminal.title.unwrap_or(true)),
         What::Methods => json!(settings.memory.limits().keep_methods),
         What::Recheck => json!(settings.memory.limits().verify_when_idle),
+        What::OwnCursor => json!(crate::tools::computer::own_cursor(&agent.runtime.app_config)),
+        What::SharedMouse => json!(crate::tools::computer::shared_mouse(&agent.runtime.app_config)),
         // Fixed when the session starts: what is saved is what comes.
         What::Effort => files.decided(setting.saved).map(|(v, _)| v).unwrap_or(Value::Null),
         _ => Value::Null,
@@ -331,6 +345,10 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Sandbox => settings.sandbox.mode = text(),
         What::Review => runtime.auto_verify = value.as_bool().unwrap_or(true),
         What::LookFirst => runtime.app_config.look_first = value.as_bool(),
+        What::OwnCursor | What::SharedMouse => {
+            let key = if what == What::OwnCursor { "own_cursor" } else { "shared_mouse" };
+            let _ = crate::config::set_json_key(runtime.app_config.computer.get_or_insert(Value::Null), &[key], Some(value.clone()));
+        }
         What::Questions => settings.missions.question_deadline_secs = value.as_u64(),
         What::Advisers => settings.missions.collective_size = value.as_u64().map(|n| n as usize),
         What::Notify => settings.notify.when = text(),

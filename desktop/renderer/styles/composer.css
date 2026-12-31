@@ -712,10 +712,6 @@
   color: var(--accent);
 }
 
-.control-line .btn > svg {
-  fill: currentColor;
-}
-
 .control-what {
   color: var(--text-2);
   font-size: var(--fs-small);

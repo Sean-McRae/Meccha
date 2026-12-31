@@ -364,11 +364,16 @@ pub struct Agent {
     /// Results of the current batch's calls that already finished: if the
     /// turn is interrupted, they are kept instead of being reported as
     /// interrupted (a todo update that ran stays done).
-    finished_results: std::sync::Mutex<Vec<Block>>,
+    finished_results: Arc<std::sync::Mutex<Vec<Block>>>,
+    /// The reply being written, up to the last of its calls that has begun
+    /// to run ([`ahead`]); empty when none has.
+    begun: Arc<std::sync::Mutex<Vec<Block>>>,
+    /// Set on the copy that runs calls while their reply is being written.
+    hands: Option<ahead::Hands>,
     /// Characters the results of the running batch may still add.
-    room: std::sync::atomic::AtomicUsize,
+    room: Arc<std::sync::atomic::AtomicUsize>,
     /// A result of this batch has been shown.
-    shown: std::sync::atomic::AtomicBool,
+    shown: Arc<std::sync::atomic::AtomicBool>,
     /// The next trimming is near and old tool outputs go with it.
     outputs_go_soon: bool,
     /// Seconds the older pictures have taken on the line since the history
@@ -632,6 +637,14 @@ fn incomplete_call_message(stop_reason: &str, max_tokens: u32, detail: &str) -> 
     }
 }
 
+/// Ends only when what the model still writes has become pointless.
+async fn work_ahead(ahead: &mut Option<ahead::Ahead>) {
+    match ahead {
+        Some(ahead) => ahead.work().await,
+        None => std::future::pending().await,
+    }
+}
+
 fn event_tx(tx: &Option<UnboundedSender<AgentEvent>>, event: AgentEvent) {
     if let Some(tx) = tx {
         let _ = tx.send(event);
@@ -685,9 +698,10 @@ fn no_such_agent(agents: &std::collections::BTreeMap<String, crate::context::Age
 /// The result of a call that a message of the person's came before.
 const HELD_BACK: &str = "Not run, nothing was changed by it: the person sent a message before this call began. It follows. Go on as it says, and make this call again only if it still fits.";
 
-/// The look's question goes first: a server that takes one call at a time
-/// does the answer after it.
-const HEAD_START: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 300 } else { 50 });
+/// The questions beside the answer go first: a server that takes one call at
+/// a time does the answer after them. The answer follows as soon as they are
+/// on the line, and after this long whatever keeps them.
+const HEAD_START: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 5_000 } else { 50 });
 
 enum Heard {
     Delta(Delta),
@@ -695,12 +709,17 @@ enum Heard {
 }
 
 impl Early {
-    fn begin(runtime: Arc<Runtime>, request: ChatRequest, options: crate::models::CallOptions) -> Early {
+    /// After `first`.
+    fn begin(runtime: Arc<Runtime>, request: ChatRequest, options: crate::models::CallOptions, first: impl std::future::Future<Output = ()> + Send + 'static) -> Early {
         let (tx, heard) = tokio::sync::mpsc::unbounded_channel();
         let (done, reply) = tokio::sync::watch::channel(None);
         let (messages, model) = (request.messages.len(), request.model.clone());
         let task = tokio::spawn(async move {
-            tokio::time::sleep(HEAD_START).await;
+            let _ = tokio::time::timeout(HEAD_START, first).await;
+            if cfg!(test) {
+                // The stand-in answers in the order it has read them.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             let retries = tx.clone();
             let on_delta = move |delta: Delta| {
                 let _ = tx.send(Heard::Delta(delta));
@@ -755,6 +774,8 @@ struct Standing {
     begun: std::sync::atomic::AtomicBool,
     /// The server is in trouble and is tried again.
     stuck: std::sync::atomic::AtomicBool,
+    /// More than a thought has arrived.
+    spoke: std::sync::atomic::AtomicBool,
 }
 
 impl Standing {
@@ -904,6 +925,10 @@ fn waits_first(name: &str, input: &Value) -> bool {
     }
 }
 
+fn writes_a_file(name: &str) -> bool {
+    matches!(name, "Write" | "Edit" | "MultiEdit" | "SymbolEdit")
+}
+
 /// How many of the calls at the front of `calls` run at once. Neighbours that
 /// only read do; any other call runs alone, after what comes before it and
 /// before what comes after. From the first Agent call on everything does:
@@ -1000,8 +1025,10 @@ impl Agent {
             polish_original: None,
             typed: None,
             readings: Default::default(),
-            finished_results: std::sync::Mutex::new(Vec::new()),
-            room: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            finished_results: Default::default(),
+            begun: Default::default(),
+            hands: None,
+            room: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
             shown: Default::default(),
             outputs_go_soon: false,
             carried: 0.0,
@@ -1048,9 +1075,9 @@ impl Agent {
         // the list, shaped by the tier, with ToolSearch's catalog.
         let offered = |def: &ToolDef| {
             let name = if def.name == "AgentWait" { "Agent" } else { def.name.as_str() };
-            // Wait is for unattended runs only: an attended session never
-            // sees it, so its tool list is unchanged.
-            (name != "Wait" || self.runtime.unattended)
+            // Wait is for work that goes on by itself: an unattended run, or
+            // a mission. Other sessions' tool lists are unchanged.
+            (name != "Wait" || self.runtime.unattended || self.depth == 0 && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()))
                 // Board exists only while an organization runs, so other
                 // turns' tool lists are unchanged.
                 && (name != "Board" || crate::org::active(&self.state).is_some())
@@ -1675,6 +1702,7 @@ impl Agent {
     /// any dangling tool calls so the next prompt starts from valid history.
     pub fn abort_interrupted_turn(&mut self) {
         self.event_tx = None;
+        crate::tools::computer::let_go(&self.session_id);
         // A command cut short still printed something: the model sees it.
         let reason = match crate::tools::shell::take_partial_output() {
             Some(partial) => format!(
@@ -1682,7 +1710,9 @@ impl Agent {
             ),
             None => "Interrupted by user before this tool finished.".to_string(),
         };
-        self.repair_dangling_tool_uses(&reason);
+        if !self.keep_begun(&None, None, &reason) {
+            self.repair_dangling_tool_uses(&reason);
+        }
         let streamed = std::mem::take(&mut *self.streamed_reply.lock().unwrap());
         if !streamed.trim().is_empty() && self.messages.last().is_some_and(|m| m.role == "user") {
             let message = Message::assistant_text(format!("{}\n\n[The user stopped this reply here.]", streamed.trim_end()));
@@ -1709,6 +1739,7 @@ impl Agent {
             interactive: self.interactive && self.depth == 0,
             event_tx: self.event_tx.clone(),
             long_goes_on: false,
+            steps: None,
             call: String::new(),
         }
     }
@@ -1814,7 +1845,7 @@ impl Agent {
 
     /// Begin the answer to `message` before it is part of the conversation.
     /// None when the conversation has to be made shorter first.
-    fn begin_early(&mut self, message: &Message) -> Option<Early> {
+    fn begin_early(&mut self, message: &Message, first: impl std::future::Future<Output = ()> + Send + 'static) -> Option<Early> {
         if self.estimate_request_tokens() > self.window() / 2 {
             return None;
         }
@@ -1825,7 +1856,7 @@ impl Agent {
         self.messages.pop();
         let effort = self.runtime.provider.models.resolve(&self.model).profile.effort.step(false);
         let options = crate::models::CallOptions { effort, goes_on: true, ..crate::models::CallOptions::lane(crate::models::Lane::Main) };
-        Some(Early::begin(self.runtime.clone(), request, options))
+        Some(Early::begin(self.runtime.clone(), request, options, first))
     }
 
     /// The context window of the model in use now.
@@ -1928,6 +1959,9 @@ impl Agent {
     /// The session log holding every message this agent appended (`None`
     /// when nothing is persisted).
     fn history_log(&self) -> Option<PathBuf> {
+        if let Some(hands) = &self.hands {
+            return hands.log.clone();
+        }
         let path = match &self.session {
             Some(session) => session.path.clone(),
             None if self.depth > 0 => self.session_dir.join(crate::sessions::SUBAGENT_LOG),
@@ -2528,8 +2562,7 @@ impl Agent {
         // has looked again (`held::again`) it does it, checked as ever, and
         // without being asked or held a second time.
         let mut allowed_once = false;
-        let supervised = self.state.daemon.in_daemon() || self.state.mission.lock().unwrap().is_some();
-        if supervised {
+        if self.supervised() {
             let yes = self.allowance(name, &input);
             if let Some((_, Yes::LookFirst(text))) = yes {
                 if !matches!(decision, Decision::Deny(_)) {
@@ -2719,6 +2752,13 @@ impl Agent {
                     let message = crate::ui::unattended_denial_message(&label, &reason, allowed);
                     return call(Some(ToolOutcome::err(message)), input, pre_context);
                 }
+                // A question about a call of a reply that is still being
+                // written waits until the reply can be read.
+                let straight = self.hands.as_ref().map(|hands| hands.tx.clone());
+                if let Some(hands) = &self.hands {
+                    hands.reply_is_shown().await;
+                }
+                let tx = straight.as_ref().unwrap_or(tx);
                 let notification = self
                     .runtime
                     .hooks
@@ -2867,8 +2907,7 @@ impl Agent {
         if !unattended && !bypassed {
             return None;
         }
-        let permissions = self.permissions.clone();
-        let reason = crate::permissions::external_effect(name, input, &self.runtime.cwd, &move |p: &Path| permissions.within_workspace(p))?;
+        let reason = self.effect_of(name, input)?;
         self.hold_for_user(name, input, &reason, Reach::Once)
     }
 
@@ -2894,12 +2933,17 @@ impl Agent {
         commands && self.permissions.project_command(name, input) || !likes.is_empty() && self.permissions.check_with(likes, name, input) == Decision::Allow
     }
 
+    /// What a call does outside the project, on the page it is for.
+    fn effect_of(&self, name: &str, input: &Value) -> Option<String> {
+        let placed = crate::tools::browser::placed(&self.session_id, name, input);
+        crate::permissions::external_effect(name, &placed, &self.runtime.cwd, &|p| self.permissions.within_workspace(p))
+    }
+
     /// How far the user's approval of this call may go.
     fn reach_of(&self, name: &str, input: &Value) -> Reach {
-        let permissions = self.permissions.clone();
         if self.permissions.project_command(name, input) {
             Reach::Project
-        } else if crate::permissions::external_effect(name, input, &self.runtime.cwd, &move |p: &Path| permissions.within_workspace(p)).is_some() {
+        } else if self.effect_of(name, input).is_some() {
             Reach::Once
         } else {
             Reach::Like
@@ -2960,14 +3004,20 @@ impl Agent {
         verdict.release
     }
 
+    /// Whether what it may not do alone is held for the person.
+    fn supervised(&self) -> bool {
+        self.state.daemon.in_daemon() || self.state.mission.lock().unwrap().is_some()
+    }
+
     /// What a yes of the human to a held act says to this call, from this
     /// session's held queue or the root session's.
     fn allowance(&self, name: &str, input: &Value) -> Option<(PathBuf, Yes)> {
         let mut now: Option<again::Stood> = None;
         let mut stood = || now.get_or_insert_with(|| again::stood(&self.session_id, name, input, &self.runtime.cwd)).clone();
         let mut look = None;
+        let messages = self.hands.as_ref().map_or(&self.messages, |hands| &hands.since_yes);
         for dir in [self.session_dir.clone(), self.root_session_dir()] {
-            match again::yes_to(&dir, name, input, &mut stood, &self.messages) {
+            match again::yes_to(&dir, name, input, &mut stood, messages) {
                 Some(Yes::Go(held)) => return Some((dir, Yes::Go(held))),
                 Some(first) => look = Some((dir, first)),
                 None => {}
@@ -2981,7 +3031,7 @@ impl Agent {
     fn hold_for_user(&self, name: &str, input: &Value, reason: &str, reach: Reach) -> Option<String> {
         self.state.mission.lock().unwrap().as_ref().filter(|m| m.is_live())?;
         // Why it waits is what it would do, not that a rule asks.
-        let effect = crate::permissions::external_effect(name, input, &self.runtime.cwd, &|p| self.permissions.within_workspace(p));
+        let effect = self.effect_of(name, input);
         let reason = effect.unwrap_or_else(|| reason.to_string());
         let root = self.root_session_dir();
         let already = self
@@ -3149,7 +3199,10 @@ impl Agent {
         let room = self.room.load(Ordering::SeqCst);
         let asked = prepared.name == "Read" && prepared.input.get("limit").is_some();
         let most = if asked { self.runtime.asked_output_limit() } else { self.runtime.inline_output_limit() };
-        let limit = most.min(room.max(2_000));
+        // While the reply is being written nobody knows whether more follow:
+        // the first one is as good as alone.
+        let alone = self.hands.is_some() && !self.shown.load(Ordering::SeqCst);
+        let limit = if alone { most } else { most.min(room.max(2_000)) };
         // Half a file takes room and is read a second time all the same: it
         // waits until there is room for it. One result always comes.
         let waits = prepared.name == "Read" && !outcome.is_error && room < most && outcome.output.len() > limit;
@@ -3296,6 +3349,7 @@ impl Agent {
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         tool_uses: &[(String, String, Value)],
+        ahead: Option<ahead::Ahead>,
     ) -> (Vec<Block>, bool) {
         let in_background = |input: &Value| input.get("run_in_background").and_then(|v| v.as_bool()).unwrap_or(false);
         let agent_calls = tool_uses.iter().filter(|(_, name, _)| name == "Agent").count();
@@ -3321,12 +3375,12 @@ impl Agent {
         // agent keeps its slot: whoever took it could make them wait.
         let waits_on_tools = !self.person_waits() && tool_uses.iter().all(|(_, name, _)| runs_without_the_model(name));
         match &self.slot {
-            Some(slot) if waits_on_children => slot.lend(self.run_tool_batch(tx, tool_uses)).await,
+            Some(slot) if waits_on_children => slot.lend(self.run_batch(tx, tool_uses, ahead)).await,
             Some(slot) if waits_on_tools => {
                 let patience = slot.patience(self.reading_speed());
-                slot.lend_after(patience, self.run_tool_batch(tx, tool_uses)).await
+                slot.lend_after(patience, self.run_batch(tx, tool_uses, ahead)).await
             }
-            _ => self.run_tool_batch(tx, tool_uses).await,
+            _ => self.run_batch(tx, tool_uses, ahead).await,
         }
     }
 
@@ -3461,16 +3515,51 @@ impl Agent {
     /// Run one batch of tool calls. The flag is true when the user stopped
     /// the turn at a permission dialog: nothing in the batch ran, and every
     /// call has a result explaining why, so the history stays valid.
-    async fn run_tool_batch(
+    #[cfg(test)]
+    async fn run_tool_batch(&self, tx: &Option<UnboundedSender<AgentEvent>>, tool_uses: &[(String, String, Value)]) -> (Vec<Block>, bool) {
+        self.run_batch(tx, tool_uses, None).await
+    }
+
+    /// `ahead`: those at the front that began while the reply was written.
+    async fn run_batch(&self, tx: &Option<UnboundedSender<AgentEvent>>, tool_uses: &[(String, String, Value)], ahead: Option<ahead::Ahead>) -> (Vec<Block>, bool) {
+        let done = match ahead {
+            Some(ahead) => ahead.finish().await,
+            None => ahead::Done { cut: false, ran: Vec::new(), results: Vec::new(), end: ahead::End::On },
+        };
+        if done.ran.is_empty() {
+            self.finished_results.lock().unwrap().clear();
+            self.room.store(if tool_uses.len() > 1 { self.room_for_results() } else { usize::MAX }, Ordering::SeqCst);
+            self.shown.store(false, Ordering::SeqCst);
+        }
+        let rest: Vec<_> = tool_uses.iter().filter(|(id, _, _)| !done.ran.contains(id)).cloned().collect();
+        let (mut results, mut end) = (done.results, done.end);
+        match end {
+            ahead::End::On if rest.is_empty() => {}
+            ahead::End::On => {
+                let (more, ended) = self.run_calls(tx, &rest, done.ran.is_empty(), false).await;
+                results.extend(more);
+                end = ended;
+            }
+            ahead::End::Moved { wrote } => results.extend(self.left_undone(tx, wrote, &[], &rest)),
+            ahead::End::Stopped => results.extend(self.stopped_batch(tx, &[], &rest)),
+        }
+        if end == ahead::End::Stopped {
+            return (results, true);
+        }
+        self.finished_results.lock().unwrap().clear();
+        (self.after_tool_batch(tx, results).await, false)
+    }
+
+    /// Run these calls of a reply, `first` when none came before them. With
+    /// `log` every result goes to the log as it comes, else all but the last.
+    async fn run_calls(
         &self,
         tx: &Option<UnboundedSender<AgentEvent>>,
         tool_uses: &[(String, String, Value)],
-    ) -> (Vec<Block>, bool) {
-        let ctx = ToolContext { long_goes_on: true, ..self.tool_context() };
-        self.finished_results.lock().unwrap().clear();
-        let room = if tool_uses.len() > 1 { (self.window().max(8_000) * 4 / 5).saturating_sub(self.estimate_request_tokens()) * 3 } else { usize::MAX };
-        self.room.store(room, Ordering::SeqCst);
-        self.shown.store(false, Ordering::SeqCst);
+        first: bool,
+        log: bool,
+    ) -> (Vec<Block>, ahead::End) {
+        let ctx = ToolContext { long_goes_on: true, steps: self.hands.as_ref().and_then(ahead::Hands::steps), ..self.tool_context() };
         let mut result_blocks = Vec::with_capacity(tool_uses.len());
         let mut rest = tool_uses;
         while !rest.is_empty() {
@@ -3479,7 +3568,7 @@ impl Agent {
             // Looking goes on; what changes something waits until the model
             // has read it. A file written first is the exception: dear to
             // write again, and it can be taken back.
-            let written = rest.len() == tool_uses.len() && matches!(group[0].1.as_str(), "Write" | "Edit" | "MultiEdit" | "SymbolEdit");
+            let written = first && rest.len() == tool_uses.len() && writes_a_file(&group[0].1);
             let looks = group.iter().all(|(_, name, input)| only_reads(name, input, &self.runtime.cwd));
             if !written && !looks && self.message_waits() {
                 let (count, them) = (rest.len(), if rest.len() == 1 { "it was" } else { "they were" });
@@ -3496,7 +3585,7 @@ impl Agent {
                 prepared.push(call);
                 if stop {
                     result_blocks.extend(self.stopped_batch(tx, &prepared, rest));
-                    return (result_blocks, true);
+                    return (result_blocks, ahead::End::Stopped);
                 }
             }
             for call in prepared.iter().filter(|call| !call.announced) {
@@ -3515,7 +3604,9 @@ impl Agent {
             let costs = &costs;
             let run = |call: &PreparedCall| {
                 let mut ctx = ToolContext { call: call.id.clone(), ..ctx.clone() };
-                if commands > 1 && call.name == "Bash" && !crate::live::on() {
+                // Begun ahead, those that only look run side by side as well.
+                let beside = commands > 1 || (self.hands.is_some() && only_reads(&call.name, &call.input, &ctx.cwd));
+                if beside && call.name == "Bash" && !crate::live::on() {
                     ctx.event_tx = None;
                 }
                 let (id, name, input, known) = (call.id.clone(), call.name.clone(), call.input.clone(), call.pre_outcome.clone());
@@ -3585,6 +3676,8 @@ impl Agent {
                 let outcome = outcomes.next().await.unwrap_or_else(|| ToolOutcome::err("Tool did not run."));
                 let moved = outcome.output.starts_with(crate::tools::behind::LONG);
                 let wrote = outcome.output.starts_with(crate::tools::shell::MOVED);
+                let written = self.as_written(call);
+                let call = written.as_ref().unwrap_or(call);
                 let mut outcome = self.finalize_tool_call(tx, call, outcome).await;
                 let beside = crate::look::after(&ctx, &call.name, &call.input, &mut outcome).await;
                 if let Some(cost) = costs.lock().unwrap().remove(&call.id) {
@@ -3603,21 +3696,19 @@ impl Agent {
                 result_blocks.extend(outcome.image);
                 // The message with all results comes when the last is done;
                 // until then the log has each as it comes.
-                if !(after.is_empty() && at + 1 == prepared.len()) {
+                if log || !(after.is_empty() && at + 1 == prepared.len()) {
                     self.log_result(result_blocks[first..].to_vec());
                 }
                 // The command goes on in the background: what was to follow
                 // it waits for the model.
                 if moved && in_order {
                     result_blocks.extend(self.left_undone(tx, wrote, &prepared[at + 1..], after));
-                    self.finished_results.lock().unwrap().clear();
-                    return (self.after_tool_batch(tx, result_blocks).await, false);
+                    return (result_blocks, ahead::End::Moved { wrote });
                 }
             }
             rest = after;
         }
-        self.finished_results.lock().unwrap().clear();
-        (self.after_tool_batch(tx, result_blocks).await, false)
+        (result_blocks, ahead::End::On)
     }
 
     /// Put a finished call's result in the session log ahead of the message
@@ -3739,6 +3830,24 @@ impl Agent {
         })
     }
 
+    /// What a model hears that worked, stops, and has steps open on its own
+    /// list: many only say what they would do next. Not where it asked the
+    /// person something, nor in a mission, whose own gate sees to it.
+    fn steps_left(&self, said: &str, turn_start: usize) -> Option<String> {
+        let asks = said.trim_end().lines().last().is_some_and(|line| line.contains(['?', '\u{ff1f}']));
+        let worked = self.messages.get(turn_start..).unwrap_or(&[]).iter().any(|m| m.content.iter().any(|b| matches!(b, Block::ToolUse { name, .. } if name != "TodoWrite")));
+        if self.depth > 0 || asks || !worked || self.permissions.current_mode() == PermissionMode::Plan || self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
+            return None;
+        }
+        let todos = self.state.todos.lock().unwrap();
+        let open: Vec<String> = todos
+            .iter()
+            .filter(|t| matches!(t.get("status").and_then(Value::as_str), Some("pending" | "in_progress")))
+            .map(|t| format!("- {}", t.get("content").and_then(Value::as_str).unwrap_or("").trim()))
+            .collect();
+        (!open.is_empty()).then(|| format!("{GO_ON_OPEN}\nThe person has what you wrote. Your own list still has open steps:\n{}\nGo on with the next one now. If a step is done or not wanted any more, say so in the list. If all that was asked for is done, reply with only OK; if only the person can say how it goes on, ask them.\n</work_goes_on>", open.join("\n")))
+    }
+
     /// Check a visual result with a fresh critic before the person sees it;
     /// its findings, if any.
     async fn run_visual_check(&self, tx: &Option<UnboundedSender<AgentEvent>>, job: &visual_check::VisualJob) -> Option<String> {
@@ -3780,6 +3889,7 @@ impl Agent {
     ) -> TurnResult {
         let started = Instant::now();
         let used_before = self.state.total_usage();
+        crate::pace::mark("turn");
         if self.depth == 0 {
             // The person goes first: a review beside the prompt gives up the
             // model now, and its files join the next one.
@@ -3893,22 +4003,26 @@ impl Agent {
         if original.is_some() {
             user_message.content.push(Block::Text { text: crate::polish::reading_block(prompt) });
         }
+        crate::pace::mark("prompt");
+        let mut workspace: Option<crate::envsnap::Snapshot> = None;
         // A session's first prompt carries the one-time workspace snapshot,
         // as its own block (the prompt text stays what was typed). Once in
         // the history it never changes, so it is cached like the rest.
         if self.depth == 0 && self.messages.is_empty() && crate::envsnap::enabled() {
             let (cwd, config) = (self.runtime.cwd.clone(), self.tool_context().config_dir);
             let look = move || {
-                let snapshot = crate::envsnap::snapshot(&cwd);
-                match crate::here::known(&config) {
-                    Some(known) => snapshot.replace(crate::envsnap::ENV_CLOSE, &format!("{known}\n{}", crate::envsnap::ENV_CLOSE)),
-                    None => snapshot,
+                let mut snapshot = crate::envsnap::snapshot(&cwd);
+                if let Some(known) = crate::here::known(&config) {
+                    snapshot.text = snapshot.text.replace(crate::envsnap::ENV_CLOSE, &format!("{known}\n{}", crate::envsnap::ENV_CLOSE));
                 }
+                snapshot
             };
             if let Ok(snapshot) = tokio::task::spawn_blocking(look).await {
-                user_message.content.push(Block::Text { text: snapshot });
+                user_message.content.push(Block::Text { text: snapshot.text.clone() });
+                workspace = Some(snapshot);
             }
         }
+        crate::pace::mark("snapshot");
         if self.depth == 0 {
             crate::judge::Held::next_request(&mut self.state.held.lock().unwrap());
         }
@@ -3917,7 +4031,9 @@ impl Agent {
         let mut looking: Option<crate::first_look::Looking> = None;
         // Whose target it is, when the request attacks one, is asked beside
         // the work; what could try something waits for the answer.
+        let mut beside = (self.depth == 0).then(|| self.runtime.provider.reach.going_out());
         let _whose = if self.depth == 0 { crate::scope::start(&self.tool_context(), &self.model, prompt, &self.messages) } else { None };
+        crate::pace::mark("whose");
         if self.depth == 0 && !instructions {
             if self.messages.is_empty() {
                 let known = crate::memory::pointers::for_prompt(&self.tool_context(), prompt);
@@ -3933,13 +4049,21 @@ impl Agent {
                     method_used = Some(method.id);
                 }
             }
+            crate::pace::mark("remembered");
             if crate::first_look::enabled(&self.runtime.app_config) {
                 if let Some(files) = crate::first_look::handed(&self.tool_context(), prompt).await {
                     user_message.content.push(Block::Text { text: files });
                 }
                 if let Some(mut look) = crate::first_look::start(&self.tool_context(), &self.model, prompt, &self.messages, self.window()) {
                     look.asked_as(request);
-                    early = self.begin_early(&user_message);
+                    crate::pace::mark("look");
+                    let questions = usize::from(_whose.is_some()) + usize::from(look.asks());
+                    let beside = beside.take();
+                    early = self.begin_early(&user_message, async move {
+                        if let Some(beside) = beside {
+                            beside.gone(questions).await;
+                        }
+                    });
                     let (reach, standing) = (self.runtime.provider.reach.clone(), Standing::default());
                     // Nothing to look for on a server that is not there: the
                     // answer's own call says so and waits for it.
@@ -3980,6 +4104,7 @@ impl Agent {
                 }
             }
         }
+        drop(beside);
         if self.depth == 0 {
             let shown = user_message.prompt_shown().unwrap_or_else(|| user_message.prompt_text().trim().to_string());
             self.prompt_states.push((shown, self.harness_state()));
@@ -4058,9 +4183,13 @@ impl Agent {
             .unwrap_or(false);
         let mut criteria_met = self.criteria_met();
         let mut empty_response_retries = 0usize;
+        // Pauses in a row because the model gave no answer.
+        let mut no_answer = 0usize;
         // Replies in a row that were only thought, and whether the last went back.
         let mut only_thought = (0, false);
         let mut overflow_recoveries = 0usize;
+        // The last reply was cut off by an event.
+        let mut cut_in = false;
         let lane = if self.depth == 0 { crate::models::Lane::Main } else { crate::models::Lane::Agent };
 
         let mut stopped = false;
@@ -4160,6 +4289,9 @@ impl Agent {
                 }
             }
             self.meet_late_tools(tx);
+            if let Some(more) = workspace.as_mut().filter(|_| turns > 0).and_then(|w| w.late()) {
+                self.push_harness_message(tx, more);
+            }
             self.inject_talk(tx).await;
             // The human's mission controls and answers, and questions whose
             // deadline passed (the agent is woken to decide them), before the next
@@ -4222,7 +4354,19 @@ impl Agent {
             let streamed = self.streamed_reply.clone();
             let kept = self.history_log().filter(|_| self.unsaved.is_none()).map(crate::sessions::ReplyLog::start);
             let kept_before = kept.clone();
+            let offered: Vec<String> = request.tools.iter().map(|t| t.name.clone()).collect();
+            // After the last word there are no more steps.
+            let (whole_call, calls_so_far) = unbounded_channel();
+            let mut ahead = (!time_up).then(|| self.begin_ahead(tx, offered.clone(), calls_so_far));
+            let announced = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+            let announce = announced.clone();
             let on_delta = move |delta: Delta| match delta {
+                Delta::Call(ref so_far) | Delta::Writing(ref so_far) => {
+                    if let Some(Block::ToolUse { id, .. }) = so_far.last() {
+                        announce.lock().unwrap().insert(id.clone());
+                    }
+                    let _ = whole_call.send(delta);
+                }
                 Delta::Text(text) => {
                     let shown = filter_for_delta.lock().unwrap().push(&text);
                     // Tool-call markup held back from the screen is still
@@ -4248,6 +4392,9 @@ impl Agent {
                 let standing = standing.clone();
                 move |delta: Delta| {
                     standing.set(true, false);
+                    if !matches!(delta, Delta::Thinking(_)) {
+                        standing.spoke.store(true, Ordering::SeqCst);
+                    }
                     on_delta(delta)
                 }
             };
@@ -4282,13 +4429,50 @@ impl Agent {
                     None => self.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry).await,
                 }
             };
-            let response = tokio::select! {
-                response = ask => response,
-                // The time for work is over: there is one more reply, for the person.
-                _ = self.state.clock.work_over(), if !time_up => continue,
-                // Asked again when the command is done.
-                _ = standing.makes_way(self.with_person()) => continue,
+            let response = {
+                let (over, way) = (self.state.clock.work_over(), standing.makes_way(self.with_person()));
+                let sent = tokio::task::yield_now();
+                tokio::pin!(ask, over, way, sent);
+                let mut measured = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        response = &mut ask => break Some(response),
+                        // The time for work is over: there is one more reply, for the person.
+                        _ = &mut over, if !time_up => break None,
+                        // Asked again when the command is done.
+                        _ = &mut way => break None,
+                        // Once the request is on its way.
+                        _ = &mut sent, if !measured => {
+                            measured = true;
+                            // A command may follow: its shell reads the
+                            // settings meanwhile.
+                            if turns == 0 && self.depth == 0 && !cfg!(test) && self.permissions.sandbox().is_none() && self.may_use("Bash") {
+                                crate::tools::ready::hold(&self.tool_context(), &self.runtime.cwd);
+                            }
+                            self.room.store(self.room_for_results(), Ordering::SeqCst);
+                        }
+                        _ = work_ahead(&mut ahead) => break None,
+                        // Something it wanted to know at once: the next reply
+                        // is thought with it, and thought to its end.
+                        _ = crate::tools::registry::cuts_in(&self.session_id), if !cut_in => {
+                            cut_in = true;
+                            if !standing.spoke.load(Ordering::SeqCst) {
+                                break None;
+                            }
+                        }
+                    }
+                }
             };
+            // No more calls come.
+            drop(on_delta);
+            let Some(response) = response.filter(|r| r.is_ok() || self.begun.lock().unwrap().is_empty()) else {
+                if self.keep_begun(tx, ahead.take(), "Not finished: the reply this call belongs to was cut off here.") {
+                    turns += 1;
+                }
+                continue;
+            };
+            cut_in = false;
             api_ms += api_started.elapsed().as_millis() as u64;
             self.state.clock.note_step(api_started.elapsed());
             self.state.memory.note_request();
@@ -4361,6 +4545,18 @@ impl Agent {
                             }
                         }
                     }
+                    // A reply nobody could read, where others could be read
+                    // before it: as an empty one, a bad sample.
+                    let garbled = matches!(err.downcast_ref::<crate::provider::ProviderError>(), Some(crate::provider::ProviderError::Invalid(_)));
+                    if garbled && turns > 0 && empty_response_retries < MAX_EMPTY_RESPONSES {
+                        empty_response_retries += 1;
+                        self.emit_tx(tx, AgentEvent::Notice(format!("The model's reply could not be read · asking again ({empty_response_retries} of {MAX_EMPTY_RESPONSES})…")));
+                        continue;
+                    }
+                    let limits = &self.runtime.provider.retry;
+                    if autonomy::may_pass(&err, limits.max_retries.is_some() || limits.max_retry_time.is_some()) && self.outlast(tx, &mut no_answer, &format!("No answer from the model: {err:#}")).await {
+                        continue;
+                    }
                     subtype = "error_during_execution".to_string();
                     final_text = format!("Provider error: {err:#}");
                     break;
@@ -4412,6 +4608,10 @@ impl Agent {
                     }
                     continue;
                 }
+                if self.outlast(tx, &mut no_answer, &format!("The model returned {empty_response_retries} empty replies in a row")).await {
+                    empty_response_retries = 0;
+                    continue;
+                }
                 subtype = "error_empty_response".to_string();
                 final_text = format!(
                     "Stopped: the model returned {MAX_EMPTY_RESPONSES} empty replies in a row. Session, mission and task state are saved; send another prompt (or resume) to continue."
@@ -4419,6 +4619,7 @@ impl Agent {
                 break;
             }
             empty_response_retries = 0;
+            no_answer = 0;
             only_thought = (0, false);
 
             // A name slightly off (case, a namespace, a leaked template
@@ -4436,41 +4637,16 @@ impl Agent {
                 Block::ToolUse { input, .. } => input.as_object_mut()?.remove(crate::provider::PARTIAL_ARGS_KEY)?.as_str().map(str::to_string),
                 _ => None,
             });
-            let loaded: Vec<String> = self.state.loaded_tools.lock().unwrap().iter().cloned().collect();
-            let available: Vec<&str> = request.tools.iter().map(|t| t.name.as_str()).chain(loaded.iter().map(String::as_str)).collect();
-            let usable = self.definitions(false);
-            let usable_names: Vec<&str> = usable.iter().map(|t| t.name.as_str()).collect();
+            // What ran already is what was called.
+            let begun = std::mem::take(&mut *self.begun.lock().unwrap());
+            let mending = response.content.iter().any(|b| matches!(b, Block::ToolUse { .. })).then(|| self.mending(&offered));
             let mut repairs: Vec<String> = Vec::new();
             for block in response.content.iter_mut() {
-                if let Block::ToolUse { name, input, .. } = block {
-                    // The exact name of a tool that waits for ToolSearch is
-                    // that tool, whatever else goes by the name elsewhere.
-                    if calls.repair && !usable_names.contains(&name.as_str()) {
-                        if let Some(fixed) = crate::models::repair::repair_name(name, &available, &calls.aliases) {
-                            *name = fixed;
-                            repairs.push("name".to_string());
-                        }
-                    }
-                    // Several edits at once under the name of the single one:
-                    // what is meant is plain.
-                    if name == "Edit" && input["edits"].is_array() && input.get("old_string").is_none() {
-                        *name = "MultiEdit".to_string();
-                    }
-                    if let Some(kinds) = crate::models::repair::take_marker(input) {
-                        repairs.extend(kinds.split(',').map(str::to_string));
-                    }
-                }
-                // A loaded tool called through ToolSearch is that tool's
-                // call, if this agent may use it at all.
-                let unwrapped = loaded_tools::unwrap(block, |name| {
-                    let fixed = calls.repair.then(|| crate::models::repair::repair_name(name, &usable_names, &calls.aliases)).flatten();
-                    fixed.or_else(|| usable_names.contains(&name).then(|| name.to_string()))
-                });
-                self.state.loaded_tools.lock().unwrap().extend(unwrapped);
-                if let Block::ToolUse { name, input, .. } = block {
-                    if let Some(def) = usable.iter().find(|t| &t.name == name) {
-                        crate::tools::coerce_to_schema(input, &def.input_schema);
-                    }
+                let Block::ToolUse { id, .. } = &*block else { continue };
+                let own = begun.iter().find(|b| matches!(b, Block::ToolUse { id: own, .. } if own == id));
+                repairs.extend(mending.iter().flat_map(|m| m.mend(block)));
+                if let Some(own) = own {
+                    *block = own.clone();
                 }
             }
             if !repairs.is_empty() {
@@ -4624,6 +4800,12 @@ impl Agent {
                     let text = std::mem::take(&mut final_text);
                     heard = if running.is_some() { told_them(text) } else { crate::last_word::Said::answer(text) };
                     self.push_harness_message(tx, running.or(lost).unwrap_or_default());
+                    continue;
+                }
+                // Its own list says that there is more to do.
+                if let Some(left) = self.steps_left(&final_text, turn_start).filter(|l| !response.cut_off() && told.insert(l.clone())) {
+                    heard = told_them(std::mem::take(&mut final_text));
+                    self.push_harness_message(tx, left);
                     continue;
                 }
                 stop_reason = Some(response.stop_reason.clone());
@@ -4816,12 +4998,12 @@ impl Agent {
             let cut_off = response.cut_off();
             let last_id = tool_uses.last().map(|(id, _, _)| id.clone());
             let (blocked, runnable): (Vec<_>, Vec<_>) = tool_uses.iter().cloned().partition(|(id, _, input)| {
-                input.get(crate::provider::INCOMPLETE_ARGS_KEY).is_some() || (cut_off && Some(id) == last_id.as_ref())
+                input.get(crate::provider::INCOMPLETE_ARGS_KEY).is_some() || (cut_off && Some(id) == last_id.as_ref() && !announced.lock().unwrap().contains(id))
             });
             let (mut result_blocks, stopped) = if runnable.is_empty() {
                 (Vec::new(), false)
             } else {
-                let done = in_time!(self, async { Some(self.execute_tool_batch(tx, &runnable).await) }, None);
+                let done = in_time!(self, async { Some(self.execute_tool_batch(tx, &runnable, ahead.take()).await) }, None);
                 let Some(done) = done else {
                     self.repair_dangling_tool_uses("Not finished: the time for this run is over.");
                     continue;
@@ -5526,7 +5708,8 @@ impl Agent {
             }
             *last_open = signature;
             // Whether anything at all was done since the first nudge: one
-            // that only repeats that it cannot go on is not asked further.
+            // that only repeats that it cannot go on is not asked further,
+            // unless somebody is there to see the pauses and stop it.
             let worked = {
                 let mut guard = self.state.mission.lock().unwrap();
                 guard.as_mut().is_some_and(|m| {
@@ -5568,7 +5751,7 @@ impl Agent {
             }
             // Standing still is no question for the user: begin again another
             // way, and only when that gets nowhere either, end and say so.
-            if !human_blocked && worked {
+            if !human_blocked && (worked || self.goes_on()) {
                 if let Some(next) = self.try_afresh(tx, final_text).await {
                     *nudges = 0;
                     return MissionGateAction::Continue(next);
@@ -5720,7 +5903,7 @@ impl Agent {
             crate::mission::set_waiting_for_answer(true);
         }
         while Instant::now() < until {
-            if crate::mission::has_input(&keys) || !crate::input::queued_steers().is_empty() || self.talk_has_new() {
+            if crate::mission::has_input(&keys) || !crate::input::queued_steers().is_empty() || self.talk_has_new() || watched && crate::input::setup_waits() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -6093,7 +6276,7 @@ pub fn person_waits(ctx: &ToolContext) -> bool {
 /// Resolves once [`person_waits`].
 pub async fn person_wrote(ctx: &ToolContext) {
     while !person_waits(ctx) {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
 }
 
@@ -7145,6 +7328,7 @@ mod visual_check;
 mod fan_out;
 mod live_state;
 mod loaded_tools;
+mod ahead;
 mod steer_reading;
 #[cfg(test)]
 mod mission_tests;
@@ -7168,6 +7352,8 @@ mod look_tests;
 mod polish_tests;
 #[cfg(test)]
 mod keep_tests;
+#[cfg(test)]
+mod ahead_tests;
 #[cfg(test)]
 mod ask_tests;
 #[cfg(test)]
@@ -7849,10 +8035,10 @@ pub(crate) mod tests {
                 look(),
                 look(),
                 todo("second step"),
-                text("planned"),
+                text("planned, shall I begin?"),
                 tool("ToolSearch", json!({"query": "select:TaskCreate"})),
                 tool("ToolSearch", json!({"tool": "TaskCreate", "input": {"subject": "follow-up task", "description": "later"}})),
-                text("ok"),
+                text("ok, anything else?"),
             ])
             .await;
             let mut agent = agent_with(dir.path(), &server.url, 200_000, |runtime| {
@@ -8422,6 +8608,60 @@ pub(crate) mod tests {
         assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
         assert_eq!((&last[1]["content"], &last[3]["content"]), (&json!([{"type": "thinking", "thinking": "", "signature": "all-of-it"}]), &json!([{"type": "thinking", "thinking": "", "signature": "and-more"}])));
         assert!(last[2]["content"].to_string().contains("That thought is kept"));
+    }
+
+    /// A model that says what it would do next, and stops, goes on; one that
+    /// asks the person, or has nothing open, is left alone.
+    #[tokio::test]
+    async fn work_with_open_steps_does_not_end_at_an_announcement() {
+        let list = |status: &str| Reply::Tool { name: "TodoWrite".into(), input: json!({"todos": [{"content": "Write the tests", "status": status, "activeForm": "Writing the tests"}]}) };
+        let look = || Reply::Tool { name: "Glob".into(), input: json!({"pattern": "*.rs"}) };
+        let say = |t: &str| Reply::Text(t.into());
+        let run = |replies: Vec<Reply>| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let server = MockServer::start(replies).await;
+            let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+            let result = agent.run_turn("write it with tests", &None).await;
+            (result.result, agent.messages.iter().filter(|m| m.text().starts_with(GO_ON_OPEN)).count())
+        };
+        let (said, told) = run(vec![list("pending"), look(), say("Next I will write the tests."), list("completed"), say("The tests are written.")]).await;
+        assert_eq!(told, 1, "{said}");
+        assert!(said.contains("The tests are written."), "{said}");
+        // The same list again is not pointed out twice.
+        let (_, told) = run(vec![list("pending"), look(), say("Next I will write the tests."), say("I would write them now.")]).await;
+        assert_eq!(told, 1);
+        for replies in [vec![list("pending"), look(), say("Shall I write the tests too?")], vec![list("completed"), look(), say("Done.")], vec![list("pending"), say("That is the plan.")]] {
+            assert_eq!(run(replies).await.1, 0);
+        }
+    }
+
+    /// A reply nobody can read is one bad sample, not the end of the work.
+    #[tokio::test]
+    async fn garbled_replies_in_the_middle_of_work_are_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let garbled = || Reply::Chunks { content_type: Some("application/json".into()), pieces: vec![b"this is no reply".to_vec()], gap: std::time::Duration::ZERO };
+        let mut replies = vec![Reply::Tool { name: "Glob".into(), input: json!({"pattern": "*.rs"}) }];
+        replies.extend((0..5).map(|_| garbled()));
+        replies.push(Reply::Text("done".into()));
+        let server = MockServer::start(replies).await;
+        let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+        let result = agent.run_turn("go", &None).await;
+        assert_eq!((result.subtype.as_str(), result.result.as_str()), ("success", "done"));
+    }
+
+    /// What is held for the person when it is called directly is not done
+    /// from inside a program that calls tools.
+    #[tokio::test]
+    async fn a_script_does_not_do_what_waits_for_the_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = agent_with(dir.path(), "http://127.0.0.1:9", 100_000, |rt| rt.unattended = true);
+        let push = json!({"command": "git push origin main"});
+        *agent.state.mission.lock().unwrap() = Some(crate::harness::Mission::new("Ship it"));
+        agent.permissions.set_mode(PermissionMode::BypassPermissions);
+        let nested = crate::tools::registry::guarded_call(&agent.tool_context(), "Bash", &push).await;
+        assert!(nested.is_error && nested.output.contains("waits for the person's word"), "{}", nested.output);
+        let quiet = crate::tools::registry::guarded_call(&agent.tool_context(), "Bash", &json!({"command": "echo hi"})).await;
+        assert!(!quiet.output.contains("waits for the person"), "{}", quiet.output);
     }
 
     #[tokio::test]
