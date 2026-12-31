@@ -148,8 +148,8 @@ fn codes_in(input: &Value) -> Vec<String> {
 pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let action = s(input, "action");
     // What was only said in passing is not for every later chat. Asked once
-    // for each; the agent decides.
-    if ctx.state.memory.first_asked(codes_in(input)) {
+    // for each, and answered by a call of a later step; the agent decides.
+    if ctx.state.memory.must_ask(&ctx.session_id, &ctx.call, codes_in(input)) {
         return ToolOutcome::err("Nothing was put down yet: there is a code or a password in it. Did the person want it remembered, or does later work need it? Then make the same call again and it is put down. If it was only said in passing, leave it out: it stays in this chat.");
     }
     if action == "brain" {
@@ -538,6 +538,38 @@ mod tests {
         for value in ["The zip code is 10115", "The exit code is 137", "The door is 4417 millimetres wide"] {
             assert!(!call(json!({"action": "claim", "key": "size", "value": value})).is_error, "{value}");
         }
+    }
+
+    /// Only who has read the question can answer it.
+    #[test]
+    fn a_second_call_of_the_same_step_is_no_answer_about_a_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::tests::test_context(dir.path());
+        let call = |ctx: &ToolContext, id: &str| {
+            let ctx = ToolContext { call: id.to_string(), ..ctx.clone() };
+            memory_tool(&ctx, &json!({"action": "claim", "key": format!("door.{id}"), "value": "The door code is 4417"})).is_error
+        };
+        let results = |ids: &[&str]| {
+            let of = |id: &&str| crate::provider::Block::ToolResult { tool_use_id: id.to_string(), content: "x".into(), is_error: true };
+            vec![crate::provider::Message::user_blocks(ids.iter().map(of).collect())]
+        };
+        let read = |ctx: &ToolContext, ids: &[&str]| ctx.state.memory.has_read(&ctx.session_id, &results(ids));
+        // Two calls of one step: both are asked.
+        assert!(call(&ctx, "a") && call(&ctx, "b"));
+        // The reply broke off and is asked for again without the question.
+        read(&ctx, &["earlier"]);
+        assert!(call(&ctx, "c"));
+        // It has read it, and brings it again.
+        read(&ctx, &["earlier", "c"]);
+        assert!(!call(&ctx, "d") && !call(&ctx, "e"));
+        // A helper of the same work was asked nothing yet, and the answer of
+        // one is not that of another.
+        let helper = ToolContext { session_id: format!("{}-sub-1", ctx.session_id), ..ctx.clone() };
+        assert!(call(&helper, "f"));
+        read(&ctx, &["f"]);
+        assert!(call(&helper, "g"));
+        read(&helper, &["g"]);
+        assert!(!call(&helper, "h"));
     }
 
     #[test]

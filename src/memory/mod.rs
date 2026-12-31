@@ -522,9 +522,10 @@ struct SessionInner {
     /// Whether the history this process started from is known to hold no
     /// third-party content (`None` until the first turn).
     clean_start: Option<bool>,
-    /// Codes and passwords the agent was asked about when it first wanted to
-    /// put them down.
-    asked_about: HashSet<String>,
+    /// Codes and passwords an agent (by session) was asked about when it first
+    /// wanted to put them down, with the call that was answered so until the
+    /// agent has read it.
+    asked_about: HashMap<(String, String), Option<String>>,
     /// Lessons that changed while a turn ran: before and after.
     later: Vec<(Option<crate::evolve::Lesson>, Option<crate::evolve::Lesson>)>,
 }
@@ -539,10 +540,33 @@ impl SessionMemory {
         std::mem::take(&mut self.inner.lock().unwrap().later)
     }
 
-    /// Whether one of `codes` was not asked about yet; from now on all were.
-    pub fn first_asked(&self, codes: Vec<String>) -> bool {
+    /// Whether `session` has yet to be asked about one of `codes`: it was not,
+    /// or it has not read the question. A second call of the same step was
+    /// written before anybody asked, so it is no answer. A `call` without an id
+    /// is no step of an agent's; the next one is the answer to it.
+    pub fn must_ask(&self, session: &str, call: &str, codes: Vec<String>) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        codes.into_iter().fold(false, |first, code| inner.asked_about.insert(code) || first)
+        let mut ask = false;
+        for code in codes {
+            let about = (session.to_string(), code);
+            if !matches!(inner.asked_about.get(&about), Some(None)) {
+                inner.asked_about.insert(about, Some(call).filter(|call| !call.is_empty()).map(str::to_string));
+                ask = true;
+            }
+        }
+        ask
+    }
+
+    /// The model of `session` is asked with these messages: a question in them
+    /// is read, and what it writes next is the answer.
+    pub fn has_read(&self, session: &str, messages: &[crate::provider::Message]) {
+        let mut inner = self.inner.lock().unwrap();
+        for ((_, _), call) in inner.asked_about.iter_mut().filter(|((of, _), call)| of == session && call.is_some()) {
+            let read = messages.iter().rev().flat_map(|m| &m.content).any(|b| matches!(b, crate::provider::Block::ToolResult { tool_use_id, .. } if Some(tool_use_id) == call.as_ref()));
+            if read {
+                *call = None;
+            }
+        }
     }
 
     pub fn taint(&self) {
