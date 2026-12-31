@@ -9,6 +9,7 @@ import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
 import { afterAnswer, checkWords } from './working.js';
 import { webWith } from './web.js';
+import { isWordLine, withWord } from './words.js';
 import { megabytes } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
@@ -727,6 +728,17 @@ const LIVE_LINES = {
     holder.web = webWith(holder.web || [], event, !own && event.agent_id ? { agentId: event.agent_id, helper: (agent && agent.description) || 'A helper' } : {});
     emit('web', { chatId: chat.id, msg, toolId: tool ? tool.id : null });
   },
+  /** An agent at work wrote to another one. */
+  word(chat, event) {
+    const msg = chat.messages.findLast((m) => m.role === 'assistant') || null;
+    if (!withWord(chat, msg, event)) return;
+    // A step says whom it wrote to as the person knows them.
+    const tool = event.tool_use_id && !(event.from || {}).agent_id && toolOf(chat, event.tool_use_id);
+    if (tool) tool.wroteTo = event.all ? 'everyone' : msg.words.at(-1).to.map((p) => p.title).join(', ');
+    persist(chat.id);
+    emit('words', { chatId: chat.id, msg });
+    if (msg && (tool || msg.done)) emit('message', { chatId: chat.id, msg });
+  },
   draft(chat, event) {
     const text = String(event.text || '');
     const at = chat.messages.findLastIndex((m) => m.role === 'user' && (m.text === text || text.startsWith(m.text)));
@@ -1203,7 +1215,7 @@ function addNote(chat, text) {
   const [, clearer] = /^Polished [▸·] ([\s\S]+)$/.exec(line) || [];
   if (clearer) return reworded(chat, clearer);
   const msg = chat.messages.findLast((m) => m.role === 'assistant');
-  if (!msg || !line || msg.notes.includes(line)) return;
+  if (!msg || !line || msg.notes.includes(line) || isWordLine(msg, line)) return;
   msg.notes.push(line);
   if (msg.notes.length > 6) msg.notes.splice(0, msg.notes.length - 6);
   emit('message', { chatId: chat.id, msg });

@@ -1829,6 +1829,40 @@ fn two_helpers_ask_at_once_and_each_hears_its_own_answer() {
     assert_eq!((helpers("start"), helpers("end")), (2, 2));
 }
 
+/// What agents write to each other is told to whoever looks on: who, to whom,
+/// and each word once and before its answer.
+#[test]
+fn what_agents_write_to_each_other_is_told() {
+    let url = model_for_each(|asked| {
+        if asked.contains("You are helper one.") && !asked.contains("Lead them") {
+            return if asked.contains("tool_result") { text("Written with startsAt.") } else { tool("Tell", json!({"to": "main", "text": "What is the field called?", "answer": true})) };
+        }
+        if !asked.contains("tool_result") {
+            tool("Agent", json!({"description": "write the client", "prompt": "You are helper one.", "subagent_type": "general-purpose"}))
+        } else if !asked.contains("It is called startsAt.") {
+            tool("Tell", json!({"to": "h1", "text": "It is called startsAt."}))
+        } else {
+            text("Both parts fit.")
+        }
+    });
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "Lead them");
+    let (main, helper) = (json!({"agent_id": null, "name": "main", "what": ""}), |word: &Value, side: &str| {
+        let who = if side == "from" { &word["from"] } else { &word["to"][0] };
+        assert!(who["agent_id"].as_str().is_some_and(|id| id.contains("-sub-")) && who["name"] == "h1" && who["what"] == "write the client", "{word}");
+    });
+    let question = live.of("word");
+    assert_eq!((&question["text"], &question["to"], &question["first"]), (&json!("What is the field called?"), &json!([main]), &json!(false)), "{question}");
+    helper(&question, "from");
+    let answer = live.of("word");
+    assert_eq!((&answer["text"], &answer["from"]), (&json!("It is called startsAt."), &main), "{answer}");
+    helper(&answer, "to");
+    assert!(question["id"] != answer["id"] && answer["tool_use_id"].as_str().is_some_and(|id| !id.is_empty()), "{answer}");
+    live.of("result");
+    assert_eq!(live.close().iter().filter(|e| e["type"] == "word").count(), 2);
+}
+
 /// Somebody opens a helper's session while it works, and says something to it:
 /// everything it said is there once, whenever they came.
 #[test]

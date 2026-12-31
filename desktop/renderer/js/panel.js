@@ -25,6 +25,7 @@ import { diffView } from './chat/diff.js';
 import { runQuietly } from './forms/run.js';
 import { factsOf, isGoing, jobWords, nowOf, sumWords, targetEl } from './crew.js';
 import { looking } from './look.js';
+import { wordsOf } from './chat/words.js';
 import { openLook } from './look-view.js';
 import { revealHidden } from './composer/ask-rules.js';
 
@@ -454,6 +455,18 @@ function fill(section, items, kindOf, noun) {
 const STEP_ICON = { pending: 'circle', in_progress: 'circle-dot', completed: 'circle-check', stopped: 'circle-x' };
 const STEP_LABEL = { pending: 'To do', in_progress: 'In progress', completed: 'Done', stopped: 'Dropped' };
 
+/** One quiet line over the helpers: how much they wrote to each other, and the way to it. */
+function drawWords(section, words) {
+  if (!section.words) {
+    section.wordsCount = h('span.act-time.tnum');
+    section.words = h('button.act-words', { type: 'button', onclick: () => openLook('words', 'words') }, h('span.act-mark', icon('message-square', 14)), h('span.act-title', 'What they write to each other'), h('span.act-gap'), section.wordsCount);
+    section.list.before(section.words);
+  }
+  section.words.classList.toggle('hidden', !words.length);
+  section.wordsCount.textContent = words.length;
+  section.words.setAttribute('aria-current', String((looking() || {}).kind === 'words'));
+}
+
 function drawPlan(plan, working) {
   const section = ui.sections.plan;
   section.el.classList.toggle('hidden', !plan);
@@ -639,7 +652,8 @@ function draw(force = false) {
   const other = drawnChat !== chat;
   const live = chat && chat.live;
   const web = webOf(chat);
-  const now = `${(chat && chat.id) || ''}${activitySignature(messages)}${liveSignature(live)}${webSignature(web)}`;
+  const words = wordsOf(chat);
+  const now = `${(chat && chat.id) || ''}${activitySignature(messages)}${liveSignature(live)}${webSignature(web)}${words.length}`;
   if (!force && !other && now === signature) return;
   signature = now;
   drawnAt = performance.now();
@@ -684,6 +698,7 @@ function draw(force = false) {
   fill(commands, a.commands, () => 'command', 'commands');
   fill(agents, unfolded(helpers), () => 'agent', 'helpers');
   agents.count.textContent = helpers.length || '';
+  drawWords(agents, words);
   fill(sources, a.sources, (s) => s.kind, 'sources');
   for (const [section, list] of [[background, tasks], [agents, helpers]]) {
     const { words, failed } = sumWords(list);
@@ -967,6 +982,7 @@ export function installPanel() {
   on('look', (what) => what !== 'changed' && drawAgain());
   on('ask', (chatId) => chatId === (currentChat() || {}).id && drawAgain());
   on('live', (chatId) => chatId === (currentChat() || {}).id && drawSoon());
+  on('words', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());
   on('web', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());
   on('chat', () => draw());
   on('message', ({ chatId }) => chatId === (currentChat() || {}).id && drawSoon());

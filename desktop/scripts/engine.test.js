@@ -602,6 +602,37 @@ test('a notice stands under the reply; a helper shows what it does and did', asy
   assert.deepStrictEqual(did.blocks.map((b) => [b.type, b.status, b.result || b.text]), [['tool', 'error', 'x'], ['text', undefined, 'Found']]);
 });
 
+test('what the agents write to each other stays with the reply, once', async () => {
+  const { store, engine, bus } = await parts;
+  const { wordsOf, peopleOf, wordsWith, wordsSum } = await import('../renderer/js/chat/words.js');
+  const { describeStep } = await import('../renderer/js/chat/tools.js');
+  const { chatId } = await engine.send('settle it');
+  const chat = store.state.chats[chatId];
+  const seen = [];
+  const off = bus.on('words', () => seen.push(1));
+  const main = { agent_id: null, name: 'main', what: '' };
+  const one = { agent_id: 's-sub-1', name: 'h1', what: 'write the client' };
+  const two = { agent_id: 's-sub-2', name: 'h2', what: 'write the server' };
+  const word = (id, from, to, text, more = {}) => ({ type: 'word', id, from, to, all: false, first: false, text, ...more });
+  event(chat, { type: 'turn', id: chat.messages[0].id },
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'c1', name: 'Tell', input: { to: 'h1', text: 'It is called startsAt.' } }] } },
+    word('w1', two, [one], 'What is\nthe field called?'), word('w2', one, [main], 'Do you know?'), word('w3', main, [one], 'It is called startsAt.', { tool_use_id: 'c1' }),
+    { type: 'word', id: 'w1', unread_by: one }, { type: 'word', id: 'gone', unread_by: one }, word('w4', one, [], '  '),
+    { type: 'system', subtype: 'status', status: 'notice', message: 'h1 «write the client» ▸ Do you know?' }, { type: 'system', subtype: 'status', status: 'notice', message: 'Something else' });
+  off();
+  const words = wordsOf(chat);
+  assert.deepStrictEqual(words.map((w) => [w.id, w.from.title, w.to.map((p) => p.title).join(), (w.unread || []).map((p) => p.name).join()]), [['w1', 'write the server', 'write the client', 'h1'], ['w2', 'write the client', 'Meccha', ''], ['w3', 'Meccha', 'write the client', '']]);
+  assert.strictEqual(seen.length, 4);
+  assert.deepStrictEqual(peopleOf(words).map((p) => p.name), ['main', 'h1', 'h2']);
+  assert.deepStrictEqual(wordsWith(words, 's-sub-2').map((w) => w.id), ['w1']);
+  assert.deepStrictEqual([wordsSum(words), wordsSum(words.slice(0, 1))], ['3 messages between Meccha and 2 helpers', '1 message between 2 helpers']);
+  // It stands among the words, and not in the notes as well; the step names whom the person knows.
+  assert.deepStrictEqual(chat.messages.at(-1).notes, ['Something else']);
+  const step = describeStep(chat.messages.at(-1).blocks.find((b) => b.id === 'c1'));
+  assert.strictEqual(step.target, 'write the client: It is called startsAt.');
+  event(chat, result());
+});
+
 test('Meccha may begin by itself, and a prompt can come back into the box', async () => {
   const { store, engine, bus } = await parts;
   const drafts = [];

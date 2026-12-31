@@ -72,7 +72,67 @@ const COUNT = '#composer .crew-count';
 const panel = (s) => s.js('window.__meccha.runAction("panel.show", "agents")').then(() => s.wait(400));
 const row = (id) => `[data-id="${id}"] .act-main`;
 
+// Three helpers and Meccha itself settle something between them.
+const MAIN = { agent_id: null, name: 'main', what: '' };
+const [H1, H2, H3] = [['h-1', 'Find every place that reads a date'], ['h-2', 'Check the imports from February'], ['h-4', 'Read how the calendar shows a day']].map(([id, what], i) => ({ agent_id: id, name: `h${i + 1}`, what }));
+const SAID = [
+  [H1, [MAIN, H2, H3], 'I think the fault is in `parseDate`: it takes a plain date for midnight in London, so everybody west of it sees the day before.', { first: true, all: true }],
+  [H2, [MAIN, H1, H3], 'I think the import is wrong, not the reading. In February 31 of 412 rows are a day early, and all of them came in after 18:00.', { first: true, all: true }],
+  [H3, [MAIN, H1, H2], 'I have no view of the cause. What I know: the calendar draws with the local day, and nothing in it changes a date.', { first: true, all: true }],
+  [H1, [H2], 'Which hour do the 31 rows have in the file itself, before the import?'],
+  [H2, [H1], 'None. The file has plain dates only:\n\n```\n2026-02-11;Lisbon;44.10\n2026-02-12;Porto;12.00\n```\n\nThe hour I named is when the import ran.'],
+  [H1, [H2], 'Then your 18:00 is the same fault as mine: `new Date("2026-02-11")` is midnight in London, and shown at UTC-6 it is the 10th.'],
+  [H1, [H2], 'You can check it: run the import with `TZ=UTC`. If I am right, no row is early.'],
+  [H2, [H1], 'Ran it. With `TZ=UTC` 0 of 412 are early, with `TZ=America/Chicago` all 412. So it is not the time of the import, and I was wrong about the evening.'],
+  [H2, [MAIN], 'We agree now: it is `parseDate`. The import itself needs no change.'],
+  [MAIN, [H1, H2, H3], 'Good. I change `parseDate` so that a plain date stays a plain date. Who knows something that would break by that?', { all: true }],
+  [H3, [MAIN], 'The week view adds 24 hours to get the next day. With plain dates that skips a day when the clocks change, on 29 March. `src/calendar/week.ts`, line 57.'],
+  [H1, [MAIN], '`src/api/session.ts` sends full timestamps with a zone. They must go on as they are, so tell the two apart by the letter T.'],
+  [MAIN, [H3], 'Then count in days there, not in hours. Write the test for 29 March first.'],
+  [H3, [MAIN], 'The test is written and fails, as it should.'],
+];
+const words = (n) => Array.from({ length: n }, (_, i) => { const [from, to, text, more = {}] = SAID[i % SAID.length]; return { type: 'word', id: `word-${i}`, from, to, all: false, first: false, text, ...more }; });
+const tell = (s, lines) => s.js(`window.mock.say(window.__meccha.currentChat().id, ${lines.map((l) => JSON.stringify(l)).join(', ')})`);
+
 module.exports = [
+  // Closed it is one line in the panel and one under the reply; open it is one conversation.
+  ...each('crew-words', three, async (s) => {
+    await must(s, '!document.querySelector(".reply-words")', 'Nobody wrote anything yet');
+    await tell(s, words(SAID.length));
+    await panel(s);
+    await must(s, 'document.querySelector(".act-words").textContent === "What they write to each other14"', 'One line says how much was written');
+    await s.shot('closed');
+    await must(s, 'document.querySelector(".reply-words").textContent === "14 messages between Meccha and 3 helpers"', 'And one under the reply');
+    await s.click('.act-words');
+    await s.waitFor('document.querySelectorAll(".word").length === 14', 3000);
+    await must(s, 'document.querySelector(".look-lead").textContent === "14 messages between Meccha and 3 helpers"', 'The bar says between whom');
+    await must(s, '(() => { const b = document.querySelector(".look-words .look-scroll"); return b.scrollHeight - b.scrollTop - b.clientHeight < 5; })()', 'The last words are in sight');
+    await s.shot('open');
+    await s.js('document.querySelector(".look-words .look-scroll").scrollTop = 0');
+    await s.wait(200);
+    await tell(s, [{ ...words(1)[0], id: 'late', first: false, text: 'One more, while the person reads above.' }, { type: 'word', id: 'word-13', unread_by: H1 }]);
+    await s.waitFor('document.querySelectorAll(".word").length === 15', 3000);
+    await must(s, 'document.querySelector(".look-words .look-scroll").scrollTop < 5 && document.querySelector(".look-words .jump").classList.contains("shown")', 'What comes does not move what is read');
+    await s.shot('above');
+    await s.click('.word-who');
+    await s.wait(200);
+    await s.js(`[...document.querySelectorAll('.menu-item')].find((b) => b.textContent.includes('Read how the calendar')).click()`);
+    await s.waitFor('document.querySelectorAll(".word").length < 12', 3000);
+    await must(s, '[...document.querySelectorAll(".word-head")].every((e) => /calendar|everyone/.test(e.textContent))', 'Only what one of them wrote or was written');
+    await s.shot('one');
+    await s.key('Escape');
+    await s.wait(300);
+    await must(s, 'document.querySelector("#look").classList.contains("hidden") && !document.querySelector("#transcript").classList.contains("behind")', 'Esc goes back to the chat');
+  }),
+  scene('crew-words-many', three, async (s) => {
+    await tell(s, words(1500));
+    await s.js('window.__meccha.runAction("panel.show", "agents")');
+    await s.wait(400);
+    const ms = await s.js('(async () => { const t = performance.now(); document.querySelector(".act-words").click(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return performance.now() - t; })()');
+    console.log(`1500 messages opened in ${ms.toFixed(0)} ms`);
+    await must(s, '(() => { const b = document.querySelector(".look-words .look-scroll"); return document.querySelectorAll(".word").length === 1500 && b.scrollHeight - b.scrollTop - b.clientHeight < 60; })()', 'It opens at its end');
+    await s.shot();
+  }),
   // What is there with thoughts shown open, in the chat and for a helper.
   { ...scene('crew-thoughts', three, async (s) => {
     await must(s, '!document.querySelector("#transcript .thought")', 'Thoughts are behind a line until one wants them');

@@ -5,6 +5,8 @@ import { state, currentChat, prefs, persist, setPlace, setPref } from '../state.
 import { atWork } from '../activity.js';
 import { crewButton } from '../crew.js';
 import { looking, pageChat } from '../look.js';
+import { openLook } from '../look-view.js';
+import { wordsSum } from './words.js';
 import { on, emit } from '../bus.js';
 import { action, getAction, runAction } from '../actions.js';
 import { $, h, clear } from '../ui/dom.js';
@@ -374,7 +376,7 @@ function replyView(msg, chat) {
     /** What stands under a finished reply. */
     end() {
       const last = isLast(msg);
-      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, !!msg.meta, !!msg.restsOn].join('|');
+      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, (msg.words || []).length, !!msg.meta, !!msg.restsOn].join('|');
       if (key === endKey) return;
       endKey = key;
       footKey = '';
@@ -471,6 +473,7 @@ function* endingEls(msg, chat, last) {
   if (account.length) yield accountEl(account);
   const basis = basisOf(msg.restsOn);
   if (basis) yield basisEl(basis, (id) => chat.messages.flatMap((m) => m.blocks || []).find((b) => b.type === 'tool' && b.id === id), chat.workspace);
+  if ((msg.words || []).length) yield h('button.disclosure.reply-words', { type: 'button', onclick: () => openLook('words', 'words') }, icon('message-square', 14), h('span', wordsSum(msg.words)));
   if (denials.length && last) yield denialsEl(denials, chat);
   // One that a terminal works on has not stopped: the line over the message box says so.
   if (msg.stopped && !(last && worksElsewhere(chat))) {
@@ -1063,7 +1066,7 @@ export function installTranscript() {
   // Another session comes on the page, or all of its messages did.
   on('look', (what) => {
     const chat = pageChat();
-    $('transcript').classList.toggle('behind', !!(looking() || {}).out);
+    $('transcript').classList.toggle('behind', ['task', 'words'].includes((looking() || {}).kind));
     if (chat !== shown || (what === 'whole' && chat.helper)) show(chat);
     else if (chat && chat.helper) touch(views[views.length - 1]);
   });

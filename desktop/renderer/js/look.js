@@ -12,7 +12,7 @@ let at = null;
 const STEER = 'Said while it worked';
 
 /**
- * Null, or { kind: 'agent' | 'task', id, parent, error, reads } and with it
+ * Null, or { kind: 'agent' | 'task' | 'words', id, parent, error, reads } and with it
  * `chat` (the helper's session: messages as any chat has them, `helper`: its
  * id) or `out` ({ parts: [text], from, to, size, status }).
  */
@@ -21,7 +21,7 @@ export const looking = () => (at && at.parent === currentChat() ? at : null);
 /** The chat on the page: the helper's that is looked at, else the open one. */
 export const pageChat = () => (looking() && at.chat) || currentChat();
 
-const listOf = (here) => (here.kind === 'agent' ? helpersIn(here.parent).filter((a) => a.session) : jobsIn(here.parent));
+const listOf = (here) => (here.kind === 'words' ? [] : here.kind === 'agent' ? helpersIn(here.parent).filter((a) => a.session) : jobsIn(here.parent));
 const idOf = (one) => one.session || one.id;
 
 /** What the session says of it now; null when it does not list it. */
@@ -39,15 +39,21 @@ function leave() {
   if (!at) return;
   const { parent, kind, id } = at;
   at = null;
-  engine.watch(parent, { [kind]: id, on: false });
+  if (kind !== 'words') engine.watch(parent, { [kind]: id, on: false });
 }
 
-/** Look at a helper ('agent') or a background command ('task') of the open chat. */
+/** Look at a helper ('agent') or a background command ('task') of the open chat, or at what they write to each other ('words'). */
 export function look(kind, id) {
   const parent = currentChat();
   if (!parent || !id || (looking() && at.kind === kind && at.id === id)) return;
   leave();
   at = { kind, id, parent, error: '', reads: true, runs: false };
+  // The chat has them itself: nothing is asked for.
+  if (kind === 'words') {
+    at.reads = false;
+    emit('look', 'open');
+    return;
+  }
   if (kind === 'agent') at.chat = { id: `${parent.id}/${id}`, helper: id, parent, title: '', workspace: parent.workspace, sessionId: null, messages: [], live: noLive(), asks: [], queue: [], untrusted: false };
   else at.out = { parts: [], from: 0, to: 0, size: 0, status: 'running' };
   follow(at);

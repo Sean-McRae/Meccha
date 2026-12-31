@@ -679,7 +679,7 @@ export function installFind() {
     group: 'Chat',
     icon: 'search',
     keys: 'mod+f',
-    when: () => !!page.chat() && (page.chat().messages.length > 0 || !!(looking() || {}).out),
+    when: () => (looking() || {}).kind !== 'words' && !!page.chat() && (page.chat().messages.length > 0 || !!(looking() || {}).out),
     run: () => ((looking() || {}).out ? emit('look', 'find') : open()),
   });
   for (const name of ['chat', 'look']) on(name, () => bar && (page.chat() !== chat || (looking() || {}).out) && close(false));

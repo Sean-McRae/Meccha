@@ -55,6 +55,8 @@ pub struct Word {
     pub from: String,
     /// Its id; empty for what Meccha says itself.
     by: String,
+    /// What whoever looks on knows it by; empty for what Meccha says itself.
+    id: String,
     pub text: String,
     /// The session had read something from outside by then.
     outside: bool,
@@ -170,6 +172,7 @@ impl Drop for At {
         let (unread, label, parent) = (std::mem::take(&mut mate.words), mate.label(), mate.parent.clone());
         registry::unring(&self.0);
         for word in unread.into_iter().filter(|w| !w.by.is_empty()) {
+            crate::live::events::word(|| json!({"id": word.id, "unread_by": person(&team, &self.0)}));
             let there = team.get(&word.by).is_some_and(|m| m.works);
             let (to, whose) = if there { (word.by.clone(), "you".to_string()) } else { (parent.clone(), word.from.clone()) };
             let text = format!("{label} ended before it read this from {whose}: {}", word.text);
@@ -256,7 +259,7 @@ pub async fn came(id: &str) {
 
 impl Word {
     fn of_meccha(text: String) -> Self {
-        Self { from: "Meccha".into(), by: String::new(), text, outside: false, at: Instant::now(), asks: None }
+        Self { from: "Meccha".into(), by: String::new(), id: String::new(), text, outside: false, at: Instant::now(), asks: None }
     }
 
     /// As the reader gets it.
@@ -451,9 +454,20 @@ fn names(team: &Team, ids: &[String]) -> String {
     ids.iter().map(|id| team[id].name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
+/// Somebody of the team, for whoever looks on; the one a person talks to is
+/// the session itself and has no `agent_id`.
+fn person(team: &Team, id: &str) -> Value {
+    let mate = team.get(id);
+    json!({
+        "agent_id": (top(id) != id).then_some(id),
+        "name": mate.map(|m| m.name.as_str()),
+        "what": mate.map(|m| m.what.as_str()),
+    })
+}
+
 /// Put the words down for whom they are; whom they reached and what there is
 /// to say about it.
-fn send(me: &str, input: &Value, outside: bool) -> Result<(Vec<String>, String), String> {
+fn send(me: &str, call: &str, input: &Value, outside: bool) -> Result<(Vec<String>, String), String> {
     let text = said(input);
     if text.is_empty() {
         return Err("There is nothing to say: 'text' is empty.".into());
@@ -470,7 +484,19 @@ fn send(me: &str, input: &Value, outside: bool) -> Result<(Vec<String>, String),
         return Err(if told.is_empty() { "Nobody else is at work.".into() } else { told.join("\n") });
     }
     let from = known(&mut team, me).label();
-    let word = Word { from, by: me.to_string(), text: text.to_string(), outside, at: Instant::now(), asks: None };
+    let word = Word { from, by: me.to_string(), id: uuid::Uuid::new_v4().simple().to_string(), text: text.to_string(), outside, at: Instant::now(), asks: None };
+    // Under the lock of the team: no answer is told of before this.
+    crate::live::events::word(|| {
+        json!({
+            "id": word.id,
+            "tool_use_id": call,
+            "from": person(&team, me),
+            "to": there.iter().map(|id| person(&team, id)).collect::<Vec<_>>(),
+            "all": matches!(input["to"].as_str().unwrap_or("").trim().trim_start_matches('@').to_ascii_lowercase().as_str(), "all" | "everyone"),
+            "first": is_first(input),
+            "text": text,
+        })
+    });
     if is_first(input) {
         give(&mut team, me, &there, word);
         told.push(match held(&team, me) {
@@ -496,7 +522,7 @@ fn send(me: &str, input: &Value, outside: bool) -> Result<(Vec<String>, String),
 
 pub async fn tell(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let me = ctx.session_id.as_str();
-    let (asked, told) = match send(me, input, ctx.state.memory.tainted()) {
+    let (asked, told) = match send(me, &ctx.call, input, ctx.state.memory.tainted()) {
         Ok(sent) => sent,
         Err(why) => return ToolOutcome::err(why),
     };
@@ -563,7 +589,7 @@ mod tests {
     }
 
     fn say(me: &str, to: &str, text: &str) -> Result<(Vec<String>, String), String> {
-        send(me, &json!({"to": to, "text": text}), false)
+        send(me, "", &json!({"to": to, "text": text}), false)
     }
 
     fn context(dir: &std::path::Path, id: &str) -> ToolContext {
@@ -670,7 +696,7 @@ mod tests {
     }
 
     fn view(me: &str, to: &str, text: &str) -> String {
-        send(me, &json!({"to": to, "text": text, "first": true}), false).unwrap().1
+        send(me, "", &json!({"to": to, "text": text, "first": true}), false).unwrap().1
     }
 
     #[test]

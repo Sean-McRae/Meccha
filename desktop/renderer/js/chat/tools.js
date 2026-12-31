@@ -171,7 +171,7 @@ export function describeStep(block, root = '') {
   if (own) {
     [step.live, step.done, step.icon] = own;
     if (block.name === 'TaskCreate') step.target = flat(input.subject);
-    else if (block.name === 'Tell') step.target = [flat(input.to), flat(input.text)].filter(Boolean).join(': ');
+    else if (block.name === 'Tell') step.target = [block.wroteTo || flat(input.to), flat(input.text)].filter(Boolean).join(': ') || flat(block.summary);
     else if (block.name === 'LookUp') {
       step.target = lookedUp(input).join(', ');
       if (step.target) step.sum = 'looked things up';
