@@ -1,0 +1,631 @@
+// The picture itself: where the camera stands, what is under the pointer,
+// which names have room, and when there is anything to draw at all. At rest,
+// or while nobody sees it, nothing runs.
+import { h } from '../ui/dom.js';
+import { isCalm } from '../theme.js';
+import { painter, POINT, LINE } from './draw.js';
+import { begin, physics, sphere, radial } from './layout.js';
+import { isBroken, isPlace, nameOf, near } from './model.js';
+
+const FOCAL = 900;
+const EASE = 0.2; // how much of the way a value goes in one frame
+const FOOT = 60; // px at the bottom that the tools stand on
+const FIRST = 40; // ms of physics before the first picture
+
+function colorOf(probe, value) {
+  probe.fillStyle = '#000';
+  probe.fillStyle = value.trim() || '#888';
+  probe.clearRect(0, 0, 1, 1);
+  probe.fillRect(0, 0, 1, 1);
+  const [r, g, b, a] = probe.getImageData(0, 0, 1, 1).data;
+  return [r / 255, g / 255, b / 255, a / 255];
+}
+
+/**
+ * stage({ onpick(node | null), onhover(node | null) }) → { el, show(model), leave(set), choose(node), … }
+ */
+export function stage({ onpick, onhover, label }) {
+  const names = h('canvas.mem-names', { 'aria-hidden': 'true' });
+  const el = h('div.mem-stage', { tabindex: '0', role: 'img', 'aria-label': label });
+  const fresh = () => h('canvas.mem-canvas', { 'aria-hidden': 'true' });
+  let pen = painter(fresh, () => { pen.canvas.remove(); pen = painter(fresh, () => {}); el.prepend(pen.canvas); wake(); });
+  el.append(pen.canvas, names);
+  const text = names.getContext('2d');
+  const probe = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+
+  let model = { nodes: [], links: [], groups: [], byId: new Map() };
+  let kind = 'space'; // space | flat | sphere | radial
+  let pos = new Float32Array(0);
+  let goal = null; // where a chosen layout wants them
+  let vis = new Float32Array(0); // how much each is there: 1, or faint
+  let want = new Float32Array(0);
+  let screen = new Float32Array(0); // x, y, radius, depth
+  let order = [];
+  let points = new Float32Array(0);
+  let lines = new Float32Array(0);
+  let leave = null; // Set of nodes a search left
+  let chosen = null;
+  let hover = null;
+  let born = new Map(); // node → when it came, for a short ring
+  let width = 0;
+  let height = 0;
+  let dpr = 1;
+  let frame = 0;
+  let paused = true;
+  let theme = null;
+  let turning = false;
+  let spin = 0;
+  const cam = { yaw: 0.5, pitch: 0.24, zoom: 1, x: 0, y: 0, z: 0 };
+  const to = { ...cam };
+  const stats = { frames: 0, ms: 0, worst: 0, first: 0 };
+  let asked = 0;
+
+  const flat = () => kind === 'flat' || kind === 'radial';
+  const moves = () => kind === 'space' || kind === 'flat';
+
+  // ── Physics, beside the window where that is possible ──
+  let worker = null;
+  let own = null; // the same in the window, in slices
+  let run = 0;
+  let settling = false;
+  try {
+    worker = new Worker(new URL('./layout-worker.js', import.meta.url), { type: 'module' });
+    worker.onmessage = ({ data }) => {
+      if (data.run !== run || !moves()) return;
+      settling = data.moving;
+      goal = data.positions;
+      if (isCalm() && settling) return;
+      wake();
+    };
+    worker.onerror = (ev) => {
+      ev.preventDefault();
+      worker = null;
+      if (moves() && model.nodes.length) start(false);
+    };
+  } catch {
+    worker = null;
+  }
+  const groupAt = () => Uint8Array.from(model.nodes, (n) => Math.max(0, model.groups.findIndex((g) => g.id === n.group)));
+  const across = (l) => l.from.island !== l.to.island;
+  const input = () => ({
+    count: model.nodes.length,
+    groups: Uint16Array.from(model.nodes, (n) => n.island),
+    rings: model.rings,
+    links: Uint32Array.from(model.links.flatMap((l) => [l.from.at, l.to.at])),
+    strength: Float32Array.from(model.links, (l) => (model.rings ? 0.5 : across(l) ? 0.04 : l.loose ? 0.25 : l.kind === 'folder' ? 0.12 : 1)),
+    sizes: Float32Array.from(model.nodes, (n) => n.size),
+    flat: kind === 'flat',
+  });
+
+  /** Let the layout begin; `known`: from where they stand now. */
+  function start(known) {
+    run += 1;
+    own = null;
+    if (worker) worker.postMessage({ stop: true });
+    const all = input();
+    const n = all.count;
+    if (!moves()) {
+      const hub = chosen ? chosen.at : model.nodes.reduce((best, node) => (node.links.length > model.nodes[best].links.length ? node.at : best), 0);
+      const firm = model.links.filter((l) => !l.loose);
+      goal = kind === 'sphere' ? sphere(all) : radial({ ...all, links: Uint32Array.from(firm.flatMap((l) => [l.from.at, l.to.at])), centre: hub });
+      settling = false;
+      if (!known || isCalm()) pos = Float32Array.from(goal);
+      return wake();
+    }
+    const sim = physics({ ...all, positions: known ? pos : begin(all) });
+    if (known) sim.heat(0.4);
+    // Small ones are done before anybody sees them.
+    const until = performance.now() + (known ? 6 : FIRST);
+    let going = true;
+    while (going && performance.now() < until) going = sim.step() > 0;
+    goal = Float32Array.from(sim.positions);
+    if (!known || isCalm()) pos = Float32Array.from(goal);
+    settling = going;
+    if (going && worker) worker.postMessage({ run, start: { ...all, positions: goal }, heat: 0.5 });
+    else if (going) own = sim;
+    if (!going && n) own = null;
+    wake();
+    return undefined;
+  }
+
+  // ── Camera ──
+  /** So that these are all in sight. */
+  function fit(nodes = null, now = false) {
+    const list = nodes || (leave && leave.size ? [...leave] : model.nodes);
+    const from = goal && goal.length === pos.length ? goal : pos;
+    if (!list.length || !width) return;
+    const mid = [0, 0, 0];
+    // The goal of a brain stays in the middle.
+    if (nodes || !model.rings) for (const n of list) for (let d = 0; d < 3; d += 1) mid[d] += from[n.at * 3 + d] / list.length;
+    const away = list.map((n) => Math.hypot(...mid.map((m, d) => from[n.at * 3 + d] - m))).sort((a, b) => a - b);
+    // A few far out do not make all the others small.
+    const radius = Math.max(60, away[Math.floor((away.length - 1) * (away.length > 60 ? 0.995 : 1))] + 26);
+    [to.x, to.y, to.z] = mid;
+    to.zoom = Math.min(2.6, (Math.min(width / dpr, height / dpr - FOOT) / 2 - 22) / radius);
+    if (now) Object.assign(cam, to);
+    wake();
+  }
+
+  /** The one place where space becomes pixels: picture, names and pointer agree. */
+  function project() {
+    const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const mx = width / 2, my = (height - FOOT * dpr) / 2;
+    const level = flat();
+    for (let i = 0; i < model.nodes.length; i += 1) {
+      let x = pos[i * 3] - cam.x, y = pos[i * 3 + 1] - cam.y, z = pos[i * 3 + 2] - cam.z;
+      let s = cam.zoom * dpr;
+      if (!level) {
+        const rx = x * cy + z * sy, rz = z * cy - x * sy;
+        x = rx;
+        z = rz * cp + y * sp;
+        y = y * cp - rz * sp;
+        // The far side recedes in proportion to what is in sight, near or far.
+        s *= FOCAL / Math.max(200, FOCAL + z * Math.min(1.6, cam.zoom + 0.35));
+      } else z = 0;
+      const k = i * 4;
+      screen[k] = mx + x * s;
+      screen[k + 1] = my + y * s;
+      screen[k + 2] = Math.max(1.5 * dpr, Math.min(26 * dpr, 4.3 * grain * model.nodes[i].size * (0.35 * dpr + s * 0.72)));
+      screen[k + 3] = z;
+    }
+  }
+
+  // ── What stands out ──
+  function weigh() {
+    const around = chosen ? near(chosen, 1, true) : hover ? near(hover, 1, true) : null;
+    for (const n of model.nodes) {
+      const left = !leave || leave.has(n);
+      let w = left ? 1 : 0.07;
+      if (around && !around.has(n)) w = Math.min(w, chosen ? 0.16 : 0.42);
+      if (n === chosen || n === hover) w = 1;
+      want[n.at] = w;
+    }
+  }
+
+  function readTheme() {
+    const css = getComputedStyle(el);
+    const read = (name) => colorOf(probe, css.getPropertyValue(name));
+    theme = { tones: model.groups.map((g) => read(`--mem-${g.tone}`)), line: read('--mem-line'), chosen: read('--text'), warn: read('--warn'), goal: read('--mem-goal'), against: read('--mem-dead'), css: model.islands.map((g) => css.getPropertyValue(g.tone ? `--mem-${g.tone}` : '--text').trim()), accent: read('--accent'), bg: css.getPropertyValue('--bg').trim(), text: css.getPropertyValue('--text').trim(), quiet: css.getPropertyValue('--text-2').trim(), font: css.fontFamily };
+  }
+
+  function paint() {
+    const n = model.nodes.length;
+    const groups = groupIndex;
+    order.sort((a, b) => screen[b * 4 + 3] - screen[a * 4 + 3]);
+    let reach = 1;
+    for (let i = 0; i < n; i += 1) reach = Math.max(reach, Math.abs(screen[i * 4 + 3]));
+    const depth = (i) => (flat() ? 1 : 0.74 - (0.26 * screen[i * 4 + 3]) / reach);
+    let c = 0;
+    const point = (x, y, r, color, a, hollow) => {
+      points.set([x, y, r, color[0], color[1], color[2], a, hollow ? 1 : 0], c * POINT);
+      c += 1;
+    };
+    let l = 0;
+    const many = Math.max(0.3, Math.min(1, 500 / Math.max(1, model.links.length)));
+    for (const link of model.links) {
+      const a = link.from.at, b = link.to.at;
+      const broken = !!model.rings && isBroken(link);
+      const own = chosen && (link.from === chosen || link.to === chosen) || hover && (link.from === hover || link.to === hover);
+      const seen = Math.min(vis[a], vis[b]);
+      const alpha = own ? 0.85 : theme.line[3] * (0.35 + 0.65 * many) * (across(link) ? 0.6 : 1) * seen * seen * (depth(a) + depth(b)) / 2 * (link.loose ? 0.55 : 1);
+      if (alpha < 0.012) continue;
+      const color = broken ? theme.warn : link.kind === 'speaks against' ? theme.against : own ? theme.tones[groups[(link.from === (chosen || hover) ? b : a)]] || theme.line : theme.line;
+      const dash = link.loose || broken;
+      const dx = screen[b * 4] - screen[a * 4], dy = screen[b * 4 + 1] - screen[a * 4 + 1];
+      const long = dash ? Math.hypot(dx, dy) / dpr : -1;
+      lines.set([screen[a * 4], screen[a * 4 + 1], color[0], color[1], color[2], alpha, dash ? 0 : -1, screen[b * 4], screen[b * 4 + 1], color[0], color[1], color[2], alpha, long], l * 2 * LINE);
+      l += 1;
+    }
+    const now = performance.now();
+    for (const i of order) {
+      const node = model.nodes[i];
+      const color = node.group === 'goal' ? theme.goal : theme.tones[groups[i]] || theme.line;
+      const k = i * 4;
+      const x = screen[k], y = screen[k + 1], r = screen[k + 2];
+      // What fell is faded, and what is doubtful is only half there, with a ring.
+      const a = vis[i] * depth(i) * (node.state === 'refuted' ? 0.5 : model.rings && node.doubtful ? 0.45 : 1);
+      if (node === chosen) point(x, y, r + 6 * dpr, theme.chosen, 0.9, true);
+      if (node.doubtful && node.state !== 'refuted' && vis[i] > 0.3) point(x, y, r + 3 * dpr, theme.warn, 0.85 * vis[i], true);
+      const age = born.has(node) ? (now - born.get(node)) / 1400 : 1;
+      if (age < 1) point(x, y, r + (4 + age * 22) * dpr, theme.accent, (1 - age) * 0.8, true);
+      else if (born.size) born.delete(node);
+      point(x, y, r * (isPlace(node) ? 0.82 : 1), color, Math.min(1, a), !!node.gone);
+    }
+    pen.paint({ width, height, points, pointCount: c, lines, lineCount: l });
+  }
+  let groupIndex = new Uint8Array(0);
+  let grain = 1; // of many, each is drawn smaller
+  let heavy = []; // the weightiest first, for the names
+
+  /**
+   * Names. Of many: each island's once in its colour, a few of the weightiest,
+   * and those near enough to read. A name has its own ground, so that no line
+   * runs through it, and stands where no stone is; without such a place it is
+   * left out, and comes with the pointer.
+   */
+  function write() {
+    text.clearRect(0, 0, width, height);
+    text.textBaseline = 'middle';
+    const main = chosen || hover;
+    const close = main ? near(main, 1, true) : new Set();
+    const found = leave && leave.size < 60 ? leave : new Set();
+    const few = model.nodes.length <= 60;
+    const inside = (n) => { const x = screen[n.at * 4], y = screen[n.at * 4 + 1]; return x > 0 && y > 0 && x < width && y < height; };
+    // Which spots have a stone, in squares of CELL pixels.
+    const CELL = 8 * dpr;
+    const across2 = Math.ceil(width / CELL) + 1;
+    const down = Math.ceil(height / CELL) + 1;
+    const stones = new Uint8Array(across2 * down);
+    const mark = (x0, y0, x1, y1, value) => {
+      for (let y = Math.max(0, Math.floor(y0 / CELL)); y <= Math.min(down - 1, Math.floor(y1 / CELL)); y += 1) for (let x = Math.max(0, Math.floor(x0 / CELL)); x <= Math.min(across2 - 1, Math.floor(x1 / CELL)); x += 1) stones[y * across2 + x] = value;
+    };
+    const covered = (x0, y0, x1, y1) => {
+      let sum = 0;
+      for (let y = Math.max(0, Math.floor(y0 / CELL)); y <= Math.min(down - 1, Math.floor(y1 / CELL)); y += 1) for (let x = Math.max(0, Math.floor(x0 / CELL)); x <= Math.min(across2 - 1, Math.floor(x1 / CELL)); x += 1) sum += stones[y * across2 + x] === 2 ? 1000 : stones[y * across2 + x];
+      return sum;
+    };
+    for (const n of model.nodes) if (vis[n.at] > 0.3) {
+      const k = n.at * 4, r = screen[k + 2] * 0.85;
+      mark(screen[k] - r, screen[k + 1] - r, screen[k] + r, screen[k + 1] + r, 1);
+    }
+    /** Put `words` at the first of `tries` that is free, or with `must` at the least covered. */
+    const put = (words, font, size, color, alpha, tries, must) => {
+      text.font = font;
+      const w = text.measureText(words).width;
+      const [px, py] = [5 * dpr, size * 0.75];
+      let best = null;
+      for (const [x, y] of tries(w)) {
+        if (x < px || x + w > width - px || y < py || y > height - py) continue;
+        const on = covered(x - px, y - py, x + w + px, y + py);
+        if (on < (must ? 1000 : 1) && (!best || on < best.on)) best = { x, y, on };
+        if (best && !best.on) break;
+      }
+      if (!best) return false;
+      mark(best.x - px, best.y - py, best.x + w + px, best.y + py, 2);
+      text.globalAlpha = 0.84;
+      text.fillStyle = theme.bg;
+      text.beginPath();
+      text.roundRect(best.x - px, best.y - py, w + px * 2, py * 2, 4 * dpr);
+      text.fill();
+      text.globalAlpha = alpha;
+      text.fillStyle = color;
+      text.fillText(words, best.x, best.y);
+      return true;
+    };
+    const small = 12 * dpr;
+    const beside = (n, far) => (w) => {
+      const k = n.at * 4;
+      const [x, y] = [screen[k], screen[k + 1]];
+      const out = [];
+      for (const more of [0, 14 * dpr, 30 * dpr]) {
+        const r = screen[k + 2] + far + more;
+        out.push([x + r, y], [x - r - w, y], [x - w / 2, y + r + small * 0.6], [x - w / 2, y - r - small * 0.6], [x + r * 0.7, y + r * 0.8], [x + r * 0.7, y - r * 0.8], [x - r * 0.7 - w, y + r * 0.8], [x - r * 0.7 - w, y - r * 0.8]);
+      }
+      return out;
+    };
+    const name = (n, most, must = false) => {
+      const strong = n === chosen || n === hover || n.group === 'goal';
+      const words = nameOf(n, most);
+      return !!words && put(words, `${strong ? 600 : 450} ${small}px ${theme.font}`, small, strong ? theme.text : theme.quiet, Math.min(1, vis[n.at] + 0.1), beside(n, (n === chosen ? 13 : 8) * dpr), must);
+    };
+    // The goal in full, over the middle of everything.
+    const goal = model.rings && model.byId.get('goal');
+    if (goal) {
+      const lines = [''];
+      for (const word of nameOf(goal, 140).split(' ')) {
+        if (`${lines[lines.length - 1]} ${word}`.length > 30) lines.push(word);
+        else lines[lines.length - 1] = `${lines[lines.length - 1]} ${word}`.trim();
+      }
+      const k = goal.at * 4;
+      lines.forEach((line, i) => put(line, `600 ${13 * dpr}px ${theme.font}`, 13 * dpr, theme.text, vis[goal.at], (w) => [[screen[k] - w / 2, screen[k + 1] + screen[k + 2] + (16 + i * 19) * dpr]], true));
+    }
+    for (const n of new Set([chosen, hover])) if (n && n !== goal && inside(n)) name(n, 60, true);
+    if (!few && !chosen) {
+      const boxes = model.islands.map(() => [Infinity, Infinity, -Infinity, -Infinity, 0, 0]);
+      for (const n of model.nodes) if (vis[n.at] > 0.3) {
+        const b = boxes[n.island];
+        const x = screen[n.at * 4], y = screen[n.at * 4 + 1];
+        Object.assign(b, [Math.min(b[0], x), Math.min(b[1], y), Math.max(b[2], x), Math.max(b[3], y), b[4] + 1, b[5] + x]);
+      }
+      const big = 14 * dpr;
+      model.islands.map((g, i) => [g, boxes[i], theme.css[i]]).filter(([g, b]) => g.label && b[4]).sort((a, b) => b[1][4] - a[1][4]).forEach(([g, b, color]) => {
+        const middle = b[5] / b[4];
+        put(g.label, `650 ${big}px ${theme.font}`, big, color, 1, (w) => {
+          const out = [];
+          for (const more of [16, 30, 2, -14, -40, -80]) for (const side of [0, -0.3, 0.3]) out.push([middle - w / 2 + side * w, b[1] - more * dpr], [middle - w / 2 + side * w, b[3] + more * dpr]);
+          out.push([middle - w / 2, (b[1] + b[3]) / 2]);
+          return out;
+        }, true);
+      });
+    }
+    const byWeight = (list) => list.filter((n) => n !== goal && n !== chosen && n !== hover && want[n.at] > 0.3 && inside(n)).sort((a, b) => screen[b.at * 4 + 2] - screen[a.at * 4 + 2]);
+    if (few) for (const n of byWeight([...model.nodes])) name(n, 38);
+    else if (main) for (const n of byWeight([...close])) name(n, 30);
+    if (few || chosen) { text.globalAlpha = 1; return; }
+    for (const n of byWeight([...found])) name(n, 30);
+    if (!leave) for (const n of byWeight([...heavy]).slice(0, 7)) name(n, 28);
+    // Near enough to read: as many as find a place.
+    const readable = byWeight(model.nodes.filter((n) => screen[n.at * 4 + 2] > 11 * dpr && !isPlace(n)));
+    if (cam.zoom > 1.5) for (const n of readable.slice(0, 120)) name(n, 30);
+    text.globalAlpha = 1;
+  }
+
+  // ── Frames, only while something changes ──
+  function draw(at) {
+    frame = 0;
+    if (paused || !width) return;
+    const began = performance.now();
+    const calm = isCalm();
+    let busy = false;
+    if (own) {
+      const until = began + 6;
+      let going = true;
+      while (going && performance.now() < until) going = own.step() > 0;
+      goal = own.positions;
+      settling = going;
+      if (!going) { goal = Float32Array.from(own.positions); own = null; }
+      busy = true;
+    }
+    if (goal && goal.length === pos.length && !(calm && settling)) {
+      let off = 0;
+      const e = calm ? 1 : settling ? 0.35 : EASE;
+      for (let i = 0; i < pos.length; i += 1) {
+        const d = goal[i] - pos[i];
+        off = Math.max(off, Math.abs(d));
+        pos[i] += d * e;
+      }
+      if (off > 0.05) busy = true;
+      else pos.set(goal);
+    }
+    if (turning && !flat() && !calm && !drag) to.yaw += 0.0016;
+    if (spin && !drag) {
+      to.yaw += spin;
+      spin = Math.abs(spin) < 0.0004 ? 0 : spin * 0.94;
+      busy = true;
+    }
+    for (const key of Object.keys(cam)) {
+      const d = to[key] - cam[key];
+      const small = key === 'zoom' ? 1e-4 : key === 'yaw' || key === 'pitch' ? 1e-4 : 0.02;
+      if (Math.abs(d) < small || calm) cam[key] = to[key];
+      else { cam[key] += d * (drag ? 0.55 : EASE); busy = true; }
+    }
+    for (let i = 0; i < vis.length; i += 1) {
+      const d = want[i] - vis[i];
+      if (Math.abs(d) < 0.01 || calm) vis[i] = want[i];
+      else { vis[i] += d * 0.28; busy = true; }
+    }
+    if (!theme) readTheme();
+    project();
+    paint();
+    write();
+    if (!stats.first && asked) stats.first = performance.now() - asked;
+    const ms = performance.now() - began;
+    stats.frames += 1;
+    stats.ms += ms;
+    stats.worst = Math.max(stats.worst, ms);
+    if (busy || born.size || settling && !worker || turning && !flat() && !calm) wake();
+    return at;
+  }
+  function wake() {
+    if (!frame && !paused) frame = requestAnimationFrame(draw);
+  }
+
+  function measure() {
+    const box = el.getBoundingClientRect();
+    dpr = window.devicePixelRatio || 1;
+    const [w, t] = [Math.round(box.width * dpr), Math.round(box.height * dpr)];
+    if (!w || !t || (w === width && t === height && pen.canvas.width === w)) return;
+    const was = width;
+    [width, height] = [w, t];
+    for (const canvas of [pen.canvas, names]) Object.assign(canvas, { width, height });
+    if (!was) fit(null, true);
+    wake();
+  }
+  const watch = new ResizeObserver(measure);
+  watch.observe(el);
+
+  // ── The pointer ──
+  let drag = null;
+  const under = (ev) => {
+    const box = el.getBoundingClientRect();
+    const x = (ev.clientX - box.left) * dpr, y = (ev.clientY - box.top) * dpr;
+    let best = null;
+    let score = Infinity;
+    for (const n of model.nodes) {
+      if (want[n.at] < 0.12) continue;
+      const k = n.at * 4;
+      const d = Math.hypot(screen[k] - x, screen[k + 1] - y) - screen[k + 2];
+      if (d > 7 * dpr) continue;
+      const s = Math.max(0, d) + screen[k + 3] * 0.004 - (want[n.at] > 0.5 ? 3 : 0);
+      if (s < score) [best, score] = [n, s];
+    }
+    return best;
+  };
+  const point = (node) => {
+    if (node === hover) return;
+    hover = node;
+    el.style.cursor = node ? 'pointer' : '';
+    weigh();
+    wake();
+    onhover?.(node);
+  };
+  el.addEventListener('pointerdown', (ev) => {
+    if (ev.button > 1) return;
+    el.setPointerCapture(ev.pointerId);
+    drag = { x: ev.clientX, y: ev.clientY, far: 0, node: ev.button === 0 ? under(ev) : null, slide: flat() || ev.shiftKey || ev.button === 1, at: performance.now(), dx: 0 };
+    spin = 0;
+  });
+  el.addEventListener('pointermove', (ev) => {
+    if (!drag) return point(under(ev));
+    const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+    Object.assign(drag, { x: ev.clientX, y: ev.clientY, dx, far: drag.far + Math.abs(dx) + Math.abs(dy) });
+    if (drag.far < 4) return undefined;
+    if (drag.node && moves()) {
+      // Across the screen, at the depth where it stands.
+      const i = drag.node.at * 3;
+      const s = cam.zoom;
+      const [ux, uy] = [dx / s, dy / s];
+      const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), sp = Math.sin(cam.pitch), cp = Math.cos(cam.pitch);
+      const add = flat() ? [ux, uy, 0] : [ux * cy + uy * sp * sy, uy * cp, ux * sy - uy * sp * cy];
+      for (let d = 0; d < 3; d += 1) pos[i + d] += add[d];
+      if (goal) for (let d = 0; d < 3; d += 1) goal[i + d] = pos[i + d];
+      const pin = [drag.node.at, pos[i], pos[i + 1], pos[i + 2]];
+      if (worker) {
+        if (!drag.held) worker.postMessage({ run: ++run, start: { ...input(), positions: goal || pos }, heat: 0.3 });
+        worker.postMessage({ run, pin, heat: 0.18 });
+      } else {
+        own = own || physics({ ...input(), positions: pos });
+        own.heat(0.18);
+        own.pin(...pin);
+      }
+      drag.held = true;
+    } else if (drag.slide || drag.node) slide(-dx / cam.zoom, -dy / cam.zoom);
+    else {
+      to.yaw -= dx * 0.0062;
+      to.pitch = Math.max(-1.45, Math.min(1.45, to.pitch + dy * 0.0062));
+    }
+    wake();
+    return undefined;
+  });
+  function slide(x, y) {
+    if (flat()) { to.x += x; to.y += y; return; }
+    const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), sp = Math.sin(cam.pitch), cp = Math.cos(cam.pitch);
+    to.x += x * cy + y * sp * sy;
+    to.y += y * cp;
+    to.z += x * sy - y * sp * cy;
+  }
+  const drop = (ev) => {
+    if (!drag) return;
+    const was = drag;
+    drag = null;
+    if (was.held) {
+      if (worker) worker.postMessage({ run, free: true });
+      else own?.free();
+    }
+    if (was.far < 4 && ev.type === 'pointerup') onpick(was.node);
+    else if (!was.node && !was.slide && !isCalm() && Math.abs(was.dx) > 3) spin = Math.max(-0.05, Math.min(0.05, -was.dx * 0.0025));
+    wake();
+  };
+  el.addEventListener('pointerup', drop);
+  el.addEventListener('pointercancel', drop);
+  el.addEventListener('pointerleave', () => !drag && point(null));
+  el.addEventListener('dblclick', (ev) => {
+    const node = under(ev);
+    if (node) focusOn(node);
+    else fit();
+  });
+  el.addEventListener('wheel', (ev) => {
+    ev.preventDefault();
+    const box = el.getBoundingClientRect();
+    const by = Math.exp(-Math.max(-120, Math.min(120, ev.deltaY)) * (ev.ctrlKey ? 0.006 : 0.0016));
+    const next = Math.max(0.12, Math.min(9, to.zoom * by));
+    // What is under the pointer stays there.
+    const x = ev.clientX - box.left - box.width / 2, y = ev.clientY - box.top - (box.height - FOOT) / 2;
+    slide(x / to.zoom - x / next, y / to.zoom - y / next);
+    to.zoom = next;
+    wake();
+  }, { passive: false });
+  el.addEventListener('keydown', (ev) => {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const turn = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[ev.key];
+    if (turn && (flat() || ev.shiftKey)) slide((turn[0] * 60) / cam.zoom, (turn[1] * 60) / cam.zoom);
+    else if (turn) {
+      to.yaw += turn[0] * 0.22;
+      to.pitch = Math.max(-1.45, Math.min(1.45, to.pitch + turn[1] * 0.18));
+    } else if (ev.key === '+' || ev.key === '=') to.zoom = Math.min(9, to.zoom * 1.25);
+    else if (ev.key === '-') to.zoom = Math.max(0.12, to.zoom / 1.25);
+    else if (ev.key === '0') fit();
+    else return;
+    ev.preventDefault();
+    wake();
+  });
+
+  function focusOn(node) {
+    const around = [...near(node, 1)];
+    fit(around.length > 1 ? around : [node]);
+    if (around.length < 3) to.zoom = Math.min(to.zoom, 2.2);
+  }
+
+  return {
+    el,
+    stats,
+    get drawnWith() { return pen.kind; },
+    get layout() { return kind; },
+    get resting() { return !frame; },
+    /** Another answer: what is known stays where it is, what is new comes beside what it hangs on. */
+    show(next, { keep = false } = {}) {
+      const before = keep ? new Map(model.nodes.map((n) => [n.id, [...pos.subarray(n.at * 3, n.at * 3 + 3)]])) : new Map();
+      model = next;
+      asked = performance.now();
+      stats.first = 0;
+      const n = model.nodes.length;
+      groupIndex = groupAt();
+      grain = Math.max(0.58, Math.min(1.45, (400 / Math.max(1, n)) ** 0.2 * (n > 90 ? 0.9 : 0.8)));
+      heavy = [...model.nodes].filter((node) => !isPlace(node)).sort((a, b) => b.size - a.size).slice(0, 160);
+      [vis, want, screen] = [new Float32Array(n).fill(1), new Float32Array(n).fill(1), new Float32Array(n * 4)];
+      points = new Float32Array((n * 3 + 8) * POINT); // each may have two rings
+      lines = new Float32Array((model.links.length + 1) * 2 * LINE);
+      order = [...Array(n).keys()];
+      theme = null;
+      born = new Map();
+      hover = null;
+      chosen = chosen && model.byId.get(chosen.id) || null;
+      const known = model.nodes.filter((node) => before.has(node.id)).length;
+      if (keep && known > n / 2) {
+        const base = begin(input());
+        pos = new Float32Array(n * 3);
+        for (const node of model.nodes) {
+          const friend = node.links.map((l) => (l.from === node ? l.to : l.from)).find((o) => before.has(o.id));
+          const at = before.get(node.id) || (friend && before.get(friend.id).map((v, d) => v + 14 * Math.sin(node.at * 7 + d * 2))) || base.subarray(node.at * 3, node.at * 3 + 3);
+          pos.set(at, node.at * 3);
+          if (!before.has(node.id) && !isCalm()) born.set(node, performance.now());
+        }
+        weigh();
+        if (known !== n || known !== before.size) start(true);
+        else goal = null;
+      } else {
+        // A brain is read from the front: its distances from the goal say something.
+        Object.assign(to, model.rings ? { yaw: 0.16, pitch: 0.12 } : { yaw: 0.5, pitch: 0.24 });
+        start(false);
+        weigh();
+        fit(null, true);
+        if (!isCalm() && !flat() && !model.rings) spin = 0.012;
+      }
+      wake();
+    },
+    leave(set) { leave = set; weigh(); wake(); },
+    choose(node, look = false) {
+      chosen = node;
+      weigh();
+      if (node && look) focusOn(node);
+      if (kind === 'radial' && node) start(true);
+      wake();
+    },
+    arrange(next) {
+      if (next === kind) return;
+      kind = next;
+      start(true);
+      fit();
+    },
+    fit,
+    zoom(by) { to.zoom = Math.max(0.12, Math.min(9, to.zoom * by)); wake(); },
+    turn(on) { turning = on; wake(); },
+    get turning() { return turning; },
+    recolor() { theme = null; wake(); },
+    where(node) { const box = el.getBoundingClientRect(); return { x: box.left + screen[node.at * 4] / dpr, y: box.top + screen[node.at * 4 + 1] / dpr }; },
+    /** Nobody sees it: nothing runs. */
+    pause(on) {
+      paused = on;
+      if (on && frame) { cancelAnimationFrame(frame); frame = 0; }
+      if (on && worker && settling) worker.postMessage({ stop: true });
+      if (!on) { measure(); if (settling && moves() && model.nodes.length && goal) { if (worker) worker.postMessage({ run: ++run, start: { ...input(), positions: goal }, heat: 0.3 }); } wake(); }
+    },
+    end() {
+      paused = true;
+      cancelAnimationFrame(frame);
+      watch.disconnect();
+      if (worker) worker.terminate();
+      pen.end();
+    },
+  };
+}

@@ -737,6 +737,7 @@ function takeState(chat, event) {
   for (const name of ['mode', 'modes', 'model', 'effort', 'context', 'todos', 'mission', 'trust']) if (has(name)) live[name] = event[name] ?? noLive()[name];
   const needs = has('needs') ? Number(event.needs) || 0 : live.needs;
   const waits = needs !== live.needs;
+  if (has('brain')) live.brain = event.brain || null;
   if (has('listening')) live.listening = (Array.isArray(event.listening) ? event.listening : []).filter((name) => typeof name === 'string' && name);
   live.needs = needs;
   if (Array.isArray(event.tasks)) live.tasks = event.tasks.map((t) => ({ ...t, tail: Array.isArray(t.tail) ? t.tail : String(t.tail || '').split('\n').filter(Boolean) }));

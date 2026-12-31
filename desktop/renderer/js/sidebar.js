@@ -694,7 +694,7 @@ function build() {
     h('div.side-top.drag', h('span.side-brand', foxMark(20), h('span', 'Meccha')), hide),
     h('nav.side-head', { 'aria-label': 'Start' }, topRow('chat.new', 'square-pen', 'New chat', 'mod+n'), topRow('chat.search', 'search', 'Search', 'mod+k'), needs),
     list,
-    h('div.side-foot', h('div.side-status', statusRow, statusBar, statusLive), settings),
+    h('div.side-foot', h('div.side-status', statusRow, statusBar, statusLive), topRow('memory.open', 'brain', 'Memory', 'mod+shift+g'), settings),
     edge
   );
   const scrim = h('div', { id: 'sidebar-scrim', onclick: closeOverlay });
