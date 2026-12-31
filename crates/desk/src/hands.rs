@@ -75,6 +75,8 @@ const WAYLAND: &str = "This desktop (Wayland) lets Meccha do less, and none of i
 const STILL: u64 = 700;
 const TURN: Duration = Duration::from_secs(8);
 const LEFT: u64 = 4_000;
+/// How long Meccha's own pointer stays after the last act.
+const SEEN: Duration = Duration::from_secs(15);
 /// Said by a step to whoever runs it, never to the model: only the real mouse
 /// and keyboard reach this; the window has to be read again first.
 const SHARED: &str = "\u{1}shared";
@@ -1004,7 +1006,9 @@ impl Hands {
         if self.desk.person().is_ok_and(|p| p.stop) {
             self.halted = true;
         }
-        if self.drawn.is_some_and(|d| d.elapsed() > Duration::from_secs(3)) {
+        // It stays while the agent thinks about its next step there.
+        let idle = |at: Option<Instant>| at.is_none_or(|t| t.elapsed() > SEEN);
+        if self.drawn.is_some() && (self.halted || idle(self.drawn) && idle(self.last)) {
             self.drawn = None;
             self.desk.cursor(None, 0);
         }

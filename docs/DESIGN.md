@@ -4737,7 +4737,8 @@ command to run; never ask for secrets in chat.
   mouse and keyboard in a pause of theirs, after which pointer, focus and
   order of the windows are put back. A window they are working in is left
   alone until they leave it. Its own pointer is a small window that is in no
-  picture; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
+  picture: a teal arrow with a white rim, and a small fox beside it that goes
+  after a second without movement, so that it covers no text; `/config` has `Own cursor` and `Shared mouse`. Ctrl+Alt+Shift+Esc
   stops it from anywhere. Held keys are always let go.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.
