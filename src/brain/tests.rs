@@ -306,7 +306,7 @@ fn a_brain_is_opened_again_elsewhere_and_another_read_beside_it() {
 }
 
 fn fact(id: &str, text: &str, from: &[&str]) -> Belief {
-    Belief { id: id.into(), text: text.into(), kind: "fact".into(), created_at: crate::evidence::now_iso(), derived_from: from.iter().map(|s| s.to_string()).collect(), ..Default::default() }
+    Belief { id: id.into(), text: text.into(), created_at: crate::evidence::now_iso(), derived_from: from.iter().map(|s| s.to_string()).collect(), ..Default::default() }
 }
 
 fn on_mission(ctx: &ToolContext, goal: &str, facts: Vec<Belief>) {
