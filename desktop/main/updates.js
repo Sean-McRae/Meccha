@@ -14,6 +14,7 @@ const updater = require('../updater.js');
 const { run, findFile, makeExecutable, syncCli } = require('./cli.js');
 const { agreeToStop, closeWithoutAsking } = require('./window.js');
 const { handle, send, errorText } = require('./ipc.js');
+const { flushNow } = require('./store.js');
 
 let stopChildren = async () => {};
 
@@ -70,7 +71,7 @@ async function download({ assetName }) {
           percent: known > 0 ? Math.min(100, Math.round((received * 100) / known)) : null,
         });
       },
-      { expectedBytes: asset.size || 0 }
+      { expectedBytes: asset.size || 0, sha256: asset.sha256 }
     );
     pendingDownload = { path: dest, asset, version: parsed.latest };
     return { ok: true, path: dest, name: asset.name, version: parsed.latest, bytes: size.bytes };
@@ -93,7 +94,7 @@ function launchWindowsInstaller(file) {
     let scriptFile;
     try {
       scriptFile = path.join(path.dirname(file), 'install-update.cmd');
-      fs.writeFileSync(scriptFile, updater.windowsInstallerScript(file), 'utf8');
+      fs.writeFileSync(scriptFile, updater.windowsInstallerScript(path.basename(file)), 'ascii');
     } catch (err) {
       resolve({ started: false, error: errorText(err) });
       return;
@@ -106,7 +107,8 @@ function launchWindowsInstaller(file) {
       resolve(result);
     };
     try {
-      child = spawn(comspec, ['/d', '/c', scriptFile], {
+      child = spawn(comspec, ['/d', '/c', `.\\${path.basename(scriptFile)}`], {
+        cwd: path.dirname(scriptFile),
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
@@ -131,10 +133,34 @@ function launchWindowsInstaller(file) {
   });
 }
 
+// Waits (a minute at most) until this process is gone, then becomes the new one.
+const AFTER = 'i=0; while kill -0 "$0" 2>/dev/null && [ $i -lt 300 ]; do sleep 0.2; i=$((i+1)); done; exec "$@"';
+
+/**
+ * Leave, and have the new version start once this one is gone. So the lock
+ * that keeps a second window from writing over these chats is never given up:
+ * it ends with this process, whether or not the new version starts.
+ */
+async function changeOver(program, args = []) {
+  fs.accessSync(program, fs.constants.X_OK);
+  await new Promise((resolve, reject) => {
+    const child = spawn('/bin/sh', ['-c', AFTER, String(process.pid), program, ...args], { detached: true, stdio: 'ignore' });
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+  setTimeout(() => app.quit(), 500);
+  return { ok: true, quitting: true };
+}
+
 async function installDownload({ path: file, asset, version: nextVersion }) {
-  // The new version starts while this one still runs: it must not take this
-  // one for the only window there may be.
-  app.releaseSingleInstanceLock();
+  if (!flushNow()) return { ok: false, error: 'Your chats could not be saved, so the update was not started. Make room on the disk or start Meccha again, then try once more.' };
+  if (!(await updater.matches(file, asset.sha256))) {
+    pendingDownload = null;
+    return { ok: false, error: 'The downloaded update was changed since. Check for updates again to download it anew.' };
+  }
   const name = String(asset.name || '');
   const lower = name.toLowerCase();
   if (process.platform === 'win32') {
@@ -150,6 +176,8 @@ async function installDownload({ path: file, asset, version: nextVersion }) {
     if (!launched.started) {
       return { ok: false, error: launched.error || `Could not start ${name}. Open ${file} to update.` };
     }
+    // The lock stays here until the end: the installer starts the new version
+    // only when it is done.
     setTimeout(() => app.quit(), 500);
     return { ok: true, quitting: true };
   }
@@ -180,10 +208,7 @@ async function installDownload({ path: file, asset, version: nextVersion }) {
       throw err;
     }
     fs.rmSync(backup, { recursive: true, force: true });
-    const child = spawn('/usr/bin/open', ['-n', currentApp], { detached: true, stdio: 'ignore' });
-    child.unref();
-    setTimeout(() => app.quit(), 800);
-    return { ok: true, quitting: true };
+    return changeOver('/usr/bin/open', ['-n', currentApp]);
   }
   // Linux
   if (asset.kind === 'appimage' && process.env.APPIMAGE) {
@@ -197,10 +222,7 @@ async function installDownload({ path: file, asset, version: nextVersion }) {
       try { fs.rmSync(staged, { force: true }); } catch {}
       return { ok: false, error: `Could not replace ${target}: ${err.message}. The new version is at ${file}.` };
     }
-    const child = spawn(target, [], { detached: true, stdio: 'ignore' });
-    child.unref();
-    setTimeout(() => app.quit(), 800);
-    return { ok: true, quitting: true };
+    return changeOver(target);
   }
   if (asset.kind === 'targz') {
     const target = path.join(app.getPath('userData'), 'versions', nextVersion);
@@ -211,10 +233,7 @@ async function installDownload({ path: file, asset, version: nextVersion }) {
     if (!exec) return { ok: false, error: `The update archive was unpacked to ${target}, but no app was found in it.` };
     fs.chmodSync(exec, 0o755);
     makeExecutable(path.join(path.dirname(exec), 'resources', 'bin', 'meccha'));
-    const child = spawn(exec, [], { detached: true, stdio: 'ignore' });
-    child.unref();
-    setTimeout(() => app.quit(), 800);
-    return { ok: true, quitting: true };
+    return changeOver(exec);
   }
   return { ok: false, error: `Downloaded ${name} to ${file}. Open it to update.` };
 }
@@ -245,4 +264,4 @@ function installUpdates({ stop }) {
   handle('update:install', install);
 }
 
-module.exports = { installUpdates };
+module.exports = { installUpdates, AFTER };

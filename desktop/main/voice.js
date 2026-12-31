@@ -38,7 +38,6 @@ function soundGoesTo() {
 }
 
 async function status() {
-  await cli.whenReady();
   const res = await cli.runCli(['voice', '--status', '--json'], 15000);
   const parsed = lastJsonLine(res.stdout);
   const server = soundGoesTo();
@@ -52,7 +51,6 @@ async function status() {
 }
 
 async function download() {
-  await cli.whenReady();
   return new Promise((resolve) => {
     let proc;
     try {
@@ -102,7 +100,6 @@ function cancelDownload() {
 }
 
 async function listen({ id, silence, language, microphone }) {
-  await cli.whenReady();
   if (!id || typeof id !== 'string') return { error: 'No voice request id.' };
   const args = ['voice', '--json', '--enable'];
   if (typeof silence === 'number' && Number.isFinite(silence)) args.push('--silence', String(silence));
@@ -146,7 +143,6 @@ function say(word) {
 }
 
 async function setMicrophone({ id }) {
-  await cli.whenReady();
   const value = id == null || id === '' ? 'default' : String(id);
   const res = await cli.runCli(['voice', '--set-microphone', value, '--json'], 30000);
   const parsed = lastJsonLine(res.stdout);

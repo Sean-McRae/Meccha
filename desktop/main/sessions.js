@@ -20,7 +20,6 @@ async function show({ id, cwd }) {
 async function trust({ cwd }) {
   // Never the home folder in place of one that is gone.
   if (!cli.isDir(cwd)) return { ok: false, output: '', error: 'This folder is no longer there.' };
-  await cli.whenReady();
   const res = await cli.runCli(['trust', '--cwd', cwd], 15000);
   return { ok: res.ok, output: (res.stdout || res.stderr || '').trim(), error: res.ok ? null : res.error };
 }

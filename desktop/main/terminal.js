@@ -18,7 +18,6 @@ const terminals = new Map(); // id -> { proc }
 const size = (value, least, fallback) => Math.min(1000, Math.max(least, Math.floor(Number(value)) || fallback));
 
 async function create({ cwd, cols, rows, permissionMode }) {
-  await cli.whenReady();
   if (!pty) return { error: ptyError || 'node-pty is not available' };
   if (cwd && !cli.isDir(cwd)) return { error: `The folder ${String(cwd).slice(0, 1000)} is no longer there.` };
   const binary = cli.binaryToStart();

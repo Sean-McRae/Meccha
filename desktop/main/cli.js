@@ -7,7 +7,7 @@ const { app } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
-const { spawn, spawnSync } = require('node:child_process');
+const { execFile, spawn, spawnSync } = require('node:child_process');
 
 const updater = require('../updater.js');
 const { send } = require('./ipc.js');
@@ -17,13 +17,8 @@ const MODES = new Set(['default', 'acceptEdits', 'sandbox', 'plan', 'bypassPermi
 const EFFORTS = new Set(['off', 'low', 'medium', 'high', 'max']);
 const exeName = () => (process.platform === 'win32' ? 'meccha.exe' : 'meccha');
 
-// Commands wait for this before starting a CLI process: on a packaged app it
-// keeps the bundled CLI in sync with the latest release.
-let ready = Promise.resolve();
 let syncing = null;
 let versionNow = null;
-
-const whenReady = () => ready.catch(() => {});
 
 /** The full path of a program on PATH, or null. Never one in the current folder. */
 function onPath(name) {
@@ -143,7 +138,6 @@ function firstError(stderr) {
 
 /** Run the CLI for JSON: { ok, data } or { ok: false, error }. */
 async function cliJson(args, timeoutMs, env) {
-  await whenReady();
   const res = await runCli(args, timeoutMs, env);
   try {
     // `doctor` says what is wrong in its JSON and exits with 1.
@@ -208,30 +202,74 @@ function findFile(dir, name, depth = 0) {
   return null;
 }
 
-function extractArchive(file, dir) {
+/** Run a program to its end without holding up the window. */
+function runQuietly(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { encoding: 'utf8', windowsHide: true, ...opts }, (err, stdout, stderr) => {
+      if (err) reject(new Error(`${stderr || ''}${stdout || ''}`.trim() || err.message));
+      else resolve(stdout || '');
+    });
+  });
+}
+
+async function extractArchive(file, dir) {
   fs.mkdirSync(dir, { recursive: true });
   try {
-    run('tar', ['-xf', file, '-C', dir]);
-    return true;
+    await runQuietly('tar', ['-xf', file, '-C', dir]);
   } catch (err) {
-    if (process.platform === 'win32' && file.toLowerCase().endsWith('.zip')) {
-      const quote = (s) => `'${String(s).replace(/'/g, "''")}'`;
-      run('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `Expand-Archive -LiteralPath ${quote(file)} -DestinationPath ${quote(dir)} -Force`,
-      ]);
-      return true;
-    }
+    if (process.platform !== 'win32' || !file.toLowerCase().endsWith('.zip')) throw err;
+    const quote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+    await runQuietly('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Expand-Archive -LiteralPath ${quote(file)} -DestinationPath ${quote(dir)} -Force`]);
+  }
+}
+
+/** Only trying tells: an AppImage is read-only, and Windows has rights that no flag shows. */
+function canWriteIn(dir) {
+  const file = path.join(dir, `.meccha-try-${process.pid}`);
+  try {
+    fs.writeFileSync(file, '');
+    fs.rmSync(file, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Put `staged` in the place of `target`. The old one may be running: Windows lets it be renamed, not replaced. */
+function takePlace(staged, target) {
+  if (process.platform !== 'win32') {
+    fs.renameSync(staged, target);
+    return;
+  }
+  const old = path.join(path.dirname(target), `.${path.basename(target)}.old-${Date.now()}`);
+  fs.renameSync(target, old);
+  try {
+    fs.renameSync(staged, target);
+  } catch (err) {
+    fs.renameSync(old, target);
     throw err;
+  }
+  try { fs.rmSync(old, { force: true }); } catch {}
+}
+
+/** What earlier syncs left because it was still running; put back if the app ended in the middle of a change. */
+function removeOld(target) {
+  const dir = path.dirname(target);
+  const old = fs.readdirSync(dir).filter((name) => name.startsWith(`.${path.basename(target)}.old-`)).sort().pop();
+  if (old && !fs.existsSync(target)) fs.renameSync(path.join(dir, old), target);
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.startsWith(`.${path.basename(target)}.`)) continue;
+    try { fs.rmSync(path.join(dir, name), { force: true }); } catch {}
   }
 }
 
 async function syncBundledCli(release = null) {
   if (!app.isPackaged) return { ok: true, skipped: true, version: null };
   const target = bundledCliPath();
-  if (!target || !fs.existsSync(target)) return { ok: false, error: 'The bundled meccha was not found.' };
+  // Where it could not be put, nothing is fetched.
+  if (!target || !canWriteIn(path.dirname(target))) return { ok: true, skipped: true, version: null };
+  removeOld(target);
+  if (!fs.existsSync(target)) return { ok: false, error: 'The bundled meccha was not found.' };
   const probed = await runCli(['--version'], 8000);
   let current = probed.ok ? parseCliVersion(probed.stdout) : null;
   try {
@@ -244,41 +282,38 @@ async function syncBundledCli(release = null) {
       arch: process.arch,
     });
     if (!asset) return { ok: false, error: `Release v${latest} has no CLI build for this system.`, version: current };
+    // Not in a folder others can write to: it is checked first and unpacked after.
     const dir = path.join(app.getPath('userData'), 'updates');
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, asset.name);
-    await updater.download(asset.url, file, null, { expectedBytes: asset.size || 0 });
+    await updater.download(asset.url, file, null, { expectedBytes: asset.size || 0, sha256: asset.sha256 });
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-cli-'));
+    const staged = path.join(path.dirname(target), `.${exeName()}.new-${process.pid}`);
     try {
-      extractArchive(file, work);
+      await extractArchive(file, work);
       try { fs.rmSync(file, { force: true }); } catch {}
       const found = findFile(work, exeName());
       if (!found) return { ok: false, error: `The CLI archive ${asset.name} did not contain ${exeName()}.`, version: current };
-      const staged = path.join(path.dirname(target), `.${exeName()}.new-${process.pid}`);
-      fs.copyFileSync(found, staged);
+      await fs.promises.copyFile(found, staged);
       makeExecutable(staged);
-      const probe = spawnSync(staged, ['--version'], { encoding: 'utf8', env: childEnv(), windowsHide: true });
-      if (probe.error || probe.status !== 0) {
-        try { fs.rmSync(staged, { force: true }); } catch {}
+      let said;
+      try {
+        said = await runQuietly(staged, ['--version'], { env: childEnv(), timeout: 20000 });
+      } catch {
         return { ok: false, error: 'The downloaded CLI did not start.', version: current };
       }
       try {
-        fs.renameSync(staged, target);
+        takePlace(staged, target);
       } catch (err) {
-        try {
-          fs.copyFileSync(staged, target);
-          fs.rmSync(staged, { force: true });
-        } catch {
-          try { fs.rmSync(staged, { force: true }); } catch {}
-          return { ok: false, error: `Could not replace the bundled CLI: ${err.message}`, version: current };
-        }
+        return { ok: false, error: `Could not replace the bundled CLI: ${err.message}`, version: current };
       }
       makeExecutable(target);
-      current = parseCliVersion(probe.stdout) || latest;
+      current = parseCliVersion(said) || latest;
       versionNow = current;
       send('cli:updated', { cliVersion: current });
       return { ok: true, updated: true, version: current };
     } finally {
+      try { fs.rmSync(staged, { force: true }); } catch {}
       try { fs.rmSync(work, { recursive: true, force: true }); } catch {}
     }
   } catch (err) {
@@ -294,21 +329,17 @@ function syncCli(release = null) {
   return syncing;
 }
 
-/** At startup: every CLI process waits until the bundled CLI is current. */
+/** At startup, beside everything else: chats start with the CLI that is there. */
 function syncAtStart() {
   if (!app.isPackaged) return;
-  ready = syncCli()
-    .then((res) => {
-      if (res && res.error) console.warn(`CLI sync failed: ${res.error}`);
-      return res;
-    })
-    .catch(() => {});
+  syncCli().then((res) => {
+    if (res && res.error) console.warn(`CLI sync failed: ${res.error}`);
+  }, () => {});
 }
 
 module.exports = {
   MODES,
   EFFORTS,
-  whenReady,
   onPath,
   binaryFound,
   binaryToStart,
