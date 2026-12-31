@@ -222,29 +222,42 @@ function row(name, values, limit, note = '') {
   rows.push({ name, typical: typical(v), worst: worst(v), count: v.length, limit, note });
 }
 
-/// The pixels of a PNG as screenshots are sent: eight bits, three colors.
+/// The pixels of a PNG as screenshots are sent, three bytes each: in full
+/// color, or with a palette where there are few.
 function pixels(file) {
-  const [w, h] = [file.readUInt32BE(16), file.readUInt32BE(20)];
+  const [w, h, bits, type] = [file.readUInt32BE(16), file.readUInt32BE(20), file[24], file[25]];
+  if (!(type === 2 && bits === 8) && !(type === 3 && bits <= 8)) throw new Error(`a PNG of type ${type} with ${bits} bits, which this cannot read`);
   const parts = [];
+  let palette = null;
   for (let at = 8; at < file.length;) {
     const n = file.readUInt32BE(at);
     if (file.toString('latin1', at + 4, at + 8) === 'IDAT') parts.push(file.subarray(at + 8, at + 8 + n));
+    if (file.toString('latin1', at + 4, at + 8) === 'PLTE') palette = file.subarray(at + 8, at + 8 + n);
     at += n + 12;
   }
   const raw = zlib.inflateSync(Buffer.concat(parts));
-  const wide = w * 3;
+  const each = palette && type === 3 ? 1 : 3;
+  const wide = Math.ceil((w * each * bits) / 8);
   const out = Buffer.alloc(wide * h);
   for (let y = 0; y < h; y++) {
     const kind = raw[y * (wide + 1)];
     for (let i = 0; i < wide; i++) {
-      const [left, up, corner] = [i >= 3 ? out[y * wide + i - 3] : 0, y ? out[(y - 1) * wide + i] : 0, y && i >= 3 ? out[(y - 1) * wide + i - 3] : 0];
+      const [left, up, corner] = [i >= each ? out[y * wide + i - each] : 0, y ? out[(y - 1) * wide + i] : 0, y && i >= each ? out[(y - 1) * wide + i - each] : 0];
       const guess = left + up - corner;
       const [a, b, c] = [Math.abs(guess - left), Math.abs(guess - up), Math.abs(guess - corner)];
       const add = [0, left, up, (left + up) >> 1, a <= b && a <= c ? left : b <= c ? up : corner][kind];
       out[y * wide + i] = raw[y * (wide + 1) + 1 + i] + add;
     }
   }
-  return { w, h, out };
+  if (each === 3) return { w, h, out };
+  const full = Buffer.alloc(w * h * 3);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const index = (out[y * wide + ((x * bits) >> 3)] >> (8 - bits - ((x * bits) & 7))) & ((1 << bits) - 1);
+      palette.copy(full, (y * w + x) * 3, index * 3, index * 3 + 3);
+    }
+  }
+  return { w, h, out: full };
 }
 
 /// The middles of the spots of one color in a picture.
@@ -462,7 +475,7 @@ const parts = {
       const wrong = clicks.filter((e) => !['hit', 'no'].includes(e.what));
       const name = how === 'row' ? `Aim, ${n} in one list, a line every 40 ms` : `Aim, model ${first} ms`;
       const before = (times, at) => times.filter((t) => t <= at).at(-1);
-      row(`${name}: line written to click`, hits.map((e, i) => e.at - (how === 'row' ? model.lines.at(i - n - 1) : before(model.lines, e.at))), 400);
+      row(`${name}: line written to click`, hits.map((e, i) => e.at - (how === 'row' ? model.lines.at(i - n - 1) : before(model.lines, e.at))), how === 'row' ? 6000 : 400); // the row waits for the first act: a window somebody may be at work in is left to them for four seconds
       if (how === 'one') row(`${name}: click to next request`, hits.map((e) => model.asked.find((t) => t > e.at) - e.at), 600);
       if (how === 'one') {
         // From the line to the next request, leg by leg.
