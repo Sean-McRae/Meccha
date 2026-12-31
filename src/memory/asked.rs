@@ -1,18 +1,17 @@
 //! What the person has said before, in other chats.
 //!
 //! They ask for the same thing every Monday, and every Monday they have to
-//! add the same sentence afterwards. Or what they correct today they
-//! corrected last week, in other work. No model can know that: it was
-//! another conversation. So a request, and what is said to a result, are
-//! held against the earlier ones of the project, by their words, and what is
-//! found goes along with it: when it was, and what was said then.
+//! add the same sentence afterwards. No model can know that: it was another
+//! conversation. So a request is held against the earlier ones of the
+//! project, by its words, and what they wrote then goes along with it. What
+//! goes on holding whatever the work is kept elsewhere, and not said here.
 //!
 //! - **The same request**: what they wrote after they had seen the result.
 //!   From the third chat on also that this is a habit, which can become a
 //!   skill of their own. That is offered once and never again, whether they
 //!   say no or nothing; where nobody is asked it is done, and said.
-//! - **The same correction**: words did not hold, so it has to stand where
-//!   it takes effect by itself.
+//! - **A correction of what is kept already**: keeping it in mind was not
+//!   enough, so it has to stand where it takes effect by itself.
 //!
 //! Only what this Meccha heard itself is read, never a log that came with a
 //! folder. No model is asked.
@@ -108,12 +107,12 @@ pub fn before(root: &Path, session: &str, mem: &SessionMemory, told: &[String], 
     if now.len() < 2 || crate::again::left_out("asked") {
         return None;
     }
-    let (chats, offers) = chats(root, session);
-    let told: Vec<BTreeSet<String>> = told.iter().map(|t| about(t)).collect();
     // Much is asked in a chat that is going on: it may be new work as well.
-    if let Some(said) = reaction.then(|| corrected(&chats, &told, &now, alone)).flatten() {
+    if let Some(said) = reaction.then(|| did_not_hold(told, &now, alone)).flatten() {
         return Some(said);
     }
+    let (chats, offers) = chats(root, session);
+    let told: Vec<BTreeSet<String>> = told.iter().map(|t| about(t)).collect();
     let mut days: Vec<&str> = Vec::new();
     let mut added: Vec<String> = Vec::new();
     for chat in &chats {
@@ -141,15 +140,12 @@ pub fn before(root: &Path, session: &str, mem: &SessionMemory, told: &[String], 
     Some(format!("<asked_before>\n{out}</asked_before>"))
 }
 
-/// The same was corrected in another chat.
-fn corrected(chats: &[Vec<Event>], told: &[BTreeSet<String>], now: &BTreeSet<String>, alone: bool) -> Option<String> {
-    let before: Vec<&Event> = chats.iter().filter_map(|chat| chat.iter().filter(|e| is_reaction(e)).find(|e| alike(&about(&e.text), now, 2))).collect();
-    if before.is_empty() {
-        return None;
-    }
-    let said: Vec<String> = before.iter().rev().take(SHOWN).rev().map(|e| if is_told(told, &e.text) { format!("- {}: it stands among what they told you to keep in mind, and that did not hold", day(e)) } else { format!("- {}: {}", day(e), quote(e)) }).collect();
+/// They correct what stands among their words already.
+fn did_not_hold(told: &[String], now: &BTreeSet<String>, alone: bool) -> Option<String> {
+    let kept = told.iter().find(|line| alike(&about(line), now, 2))?;
+    let key = kept.trim_start_matches("- ").split(':').next().unwrap_or("").trim();
     let how = if alone { "put it there and say in one line where" } else { "say in one line where you put it, or would put it" };
-    Some(format!("<said_before>\nThe person had to say this before, in {}:\n{}\nPut it right here first. Then let it hold without being said: in a setting, a template, a check or the skill for such work, where it takes effect by itself; only if there is no such place, keep it with Memory action=claim, from_user=true, under the key of the one that says the same. Then {how}.\n</said_before>", if before.len() == 1 { "another chat" } else { "other chats" }, said.join("\n")))
+    Some(format!("<said_before>\nThe person told you this before. It stands among what they told you to keep in mind ({key}), and that did not hold.\nPut it right here first. Then let it hold without being remembered: in a setting, a template, a check or the skill for such work, where it takes effect by itself. Then {how}.\n</said_before>"))
 }
 
 #[cfg(test)]
@@ -204,18 +200,19 @@ mod tests {
     }
 
     #[test]
-    fn a_correction_said_twice_is_to_hold_by_itself() {
+    fn a_correction_of_what_is_kept_is_to_hold_by_itself() {
         let dir = tempfile::tempdir().unwrap();
         let mem = SessionMemory::default();
-        chat(dir.path(), "letter", "2026-12-03", &["write a letter to the landlord about the heating", "write the dates the German way, 3. Mai"]);
-        let react = |text: &str| before(dir.path(), "invoice", &mem, &[], text, true, false);
-        let said = react("no, the dates have to be the German way").unwrap();
-        assert!(said.contains("in another chat:\n- 2026-12-03: “write the dates the German way, 3. Mai”"), "{said}");
+        chat(dir.path(), "letter", "2026-12-03", &["write a letter to the landlord about the heating", "leave out the phone number"]);
+        let told = ["- dates.format: write the dates the German way, 3. Mai (2026-12-03)".to_string()];
+        let react = |text: &str| before(dir.path(), "invoice", &mem, &told, text, true, false);
+        let said = react("no, write the dates the German way").unwrap();
+        assert!(said.contains("(dates.format), and that did not hold") && !said.contains("3. Mai"), "{said}");
         assert_eq!(react("the logo is too large"), None);
         assert_eq!(react("yes, go on, next one"), None);
         // New work in the same chat: what they had to add then comes along.
         let said = react("and a letter to the landlord about the heating").unwrap();
-        assert!(said.starts_with("<asked_before>") && said.contains("the German way"), "{said}");
+        assert!(said.starts_with("<asked_before>") && said.contains("phone number"), "{said}");
     }
 
     #[test]
@@ -228,7 +225,7 @@ mod tests {
         assert_eq!(before(dir.path(), "monday-2", &mem, &told, weekly, false, false), None);
         // Corrected all the same: then keeping it in mind was not enough.
         let said = before(dir.path(), "monday-2", &mem, &told, "no, leave the Sundays out, we are closed", true, false).unwrap();
-        assert!(said.contains("- 2026-12-07: it stands among what they told you to keep in mind, and that did not hold") && !said.contains("“"), "{said}");
+        assert!(said.contains("(kitchen days), and that did not hold"), "{said}");
     }
 
     #[test]

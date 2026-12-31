@@ -498,9 +498,9 @@ the file itself, or with a change that names no reason, are passed over.
 those of the project's earlier chats, by its words. For the same request
 comes along what they wrote after they had seen the result, and from the
 third chat on that it is a habit: a skill for it is offered once (event
-`offer`), or made where nobody is asked. When they correct what they
-corrected in another chat, the agent hears so, and puts it where it takes
-effect by itself. `memory.keepMethods: false` turns this off too.
+`offer`), or made where nobody is asked. When they correct what is
+kept as their word already, the agent hears that keeping it was not enough,
+and puts it where it takes effect by itself. `memory.keepMethods: false` turns this off too.
 
 `scripts/remarks.mjs` runs the same requests with these remarks and without
 them, and judges the files that are left. A remark stays only if it brings
