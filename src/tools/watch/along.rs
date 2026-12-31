@@ -1786,12 +1786,12 @@ pub(super) mod tests {
     async fn a_remark_does_not_tell_what_is_waited_for() {
         let dir = tempfile::tempdir().unwrap();
         let (ctx, server) = at(dir.path(), "along-twice", |body| judged(body).unwrap_or_else(|| match body.contains("You watch this together") {
-            // The remark is there before the yes.
+            // The remark is there before the yes, about a room that is not at rest.
             true => answer(Duration::from_millis(100), "Line 1: The person waves.\nLine 2: They are waving at us twice."),
             false => answer(Duration::from_millis(500), "Line 1: The person waves.\nLine 2: Yes."),
         })).await;
         let wish = wish(&json!({"for": [{"name": "wave", "when": "a person waves", "say": "Hello, only once!"}], "company": "short remarks"})).unwrap();
-        let one = over(&ctx, "camera", "the room for two".into(), true, None, drawn(Instant::now(), |t| Some(room(t, Some(1.0)))), wish).await.unwrap();
+        let one = over(&ctx, "camera", "the room for two".into(), true, None, drawn(Instant::now(), |t| Some(room(t, Some(0.3)))), wish).await.unwrap();
         assert!(until(8.0, || said("Hello, only once!") == 1).await, "{:?}", lock(&voice::SAID));
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(said("They are waving at us twice."), 0, "{:?}", lock(&voice::SAID));
@@ -1815,7 +1815,8 @@ pub(super) mod tests {
     async fn a_remark_about_what_is_gone_is_not_made() {
         let dir = tempfile::tempdir().unwrap();
         let began = Instant::now();
-        // The scene changes while the model writes about the one before.
+        // The scene changes while the model writes about the one before. There
+        // somebody moved: a room at rest would be overtaken by any change.
         let (ctx, server) = at(dir.path(), "along-late", move |body| {
             if body.contains("Before: ") { answer(Duration::from_millis(100), "Line 1: A red bus.\nLine 2: What a big red bus!") } else { answer(Duration::from_millis(1_500), "Line 1: Somebody sits.\nLine 2: That one sits well.") }
         }).await;
@@ -1825,7 +1826,7 @@ pub(super) mod tests {
             if !asked.lock().unwrap().is_empty() {
                 change.store(true, Ordering::SeqCst);
             }
-            Some(if change.load(Ordering::SeqCst) { street() } else { room(t, None) })
+            Some(if change.load(Ordering::SeqCst) { street() } else { room(t, Some(0.3)) })
         }), wish).await.unwrap();
         assert!(until(12.0, || said("What a big red bus!") > 0).await, "{:?}", lock(&voice::SAID));
         assert_eq!(said("That one sits well."), 0);
