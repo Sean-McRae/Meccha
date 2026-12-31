@@ -365,6 +365,8 @@ pub struct AppState {
     pub runs: crate::again::Runs,
     /// Every agent's calls, to tell it when it goes in circles.
     pub calls: crate::again::Calls,
+    /// Why something stood there that a call took out.
+    pub reasons: crate::reason::Reasons,
     /// Shells that wait for the next command.
     pub ready: Mutex<Vec<ready::Ready>>,
     /// Something is to be made: what works on this machine is worth telling.
@@ -425,6 +427,7 @@ impl Default for AppState {
             clock: Default::default(),
             runs: Default::default(),
             calls: Default::default(),
+            reasons: Default::default(),
             ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
@@ -1248,6 +1251,7 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     // stand-ins before anyone sees it.
     let run = crate::security::before_tool(ctx, name, &value);
     let writing = crate::abilities::before(ctx, name, &run);
+    let taken = crate::reason::before(ctx, name, &run);
     crate::input::hold_if_exiting().await;
     let mut outcome = dispatch_tool(ctx, name, &run).await;
     crate::input::hold_if_exiting().await;
@@ -1276,6 +1280,7 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     if let Some(text) = attached {
         outcome.output.push_str(&text);
     }
+    outcome.output.extend(crate::reason::after(ctx, taken.filter(|_| !outcome.is_error)).await);
     outcome
 }
 

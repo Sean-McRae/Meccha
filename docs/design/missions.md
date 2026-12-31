@@ -481,6 +481,19 @@ What failed goes through every compaction word for word (`tried`): the
 summarizer names new ways once, calls seen failing are added, and a line
 goes when the same call later works or the model says so.
 
+**What outlasts several changes** (`again::Stuck`). A check that failed is
+followed by its lines on what is wrong, without their numbers. When all of
+them are still there after three changes, the agent hears once which line it
+is, how many changes it has outlasted and in which files those were. As soon
+as one of them goes, the work gets on and the count begins anew.
+
+**Why something stood there** (`reason`). When a call takes lines out of a
+file, two places are looked through beside the work: earlier sessions of the
+project, for the edit that put the line in and what the person had written
+before it, and the project's history, for the change it came with. What they
+say is told once, with the result or with the next one. Lines that came with
+the file itself, or with a change that names no reason, are passed over.
+
 **What goes wrong in days.** A request the server refuses (400, 413, 422)
 is not sent again: a live mission goes on from a summary of its work once,
 and after that with pauses. Where a call is held back unrun (a message of the

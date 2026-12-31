@@ -71,6 +71,7 @@ pub mod pilot;
 pub mod plugins;
 pub mod polish;
 pub mod provider;
+pub mod reason;
 pub mod render;
 pub mod review;
 pub mod research;
