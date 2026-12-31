@@ -13,6 +13,7 @@ import { markdownView, renderMarkdown } from './markdown.js';
 import { codeBlock, copyButton, highlightLines, languageOf, tokenNodes } from './highlight.js';
 import { diffLines, diffView, giveWay, parseUnified, countChanges } from './diff.js';
 import { duration } from '../activity.js';
+import { viewEl } from './view.js';
 
 // ── Words ────────────────────────────────────────────────────────────────
 
@@ -314,9 +315,9 @@ function lineBox(lines, { max = 12, from = 'start', row = (line) => h('span', li
   return el;
 }
 
-const textBox = (text, options) => lineBox(cleanOutput(text).replace(/\s+$/, '').split('\n'), options);
+export const textBox = (text, options) => lineBox(cleanOutput(text).replace(/\s+$/, '').split('\n'), options);
 
-function listing(text, path, first = 1, max = 16) {
+export function listing(text, path, first = 1, max = 16) {
   const lines = String(text).replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
   const tokens = highlightLines(lines.join('\n'), languageOf(path));
   const digits = String(first + lines.length - 1).length;
@@ -437,7 +438,7 @@ function valueEl(value) {
 }
 
 /** What a tool was given, as names and values instead of JSON. */
-function fields(input, skip = []) {
+export function fields(input, skip = []) {
   const entries = Object.entries(input || {}).filter(([k, v]) => !skip.includes(k) && v != null && v !== '');
   if (!entries.length) return null;
   return h('dl.fields.selectable', entries.map(([k, v]) => [h('dt', upper(spaced(k))), h('dd', valueEl(v))]));
@@ -464,8 +465,23 @@ function picture(path) {
   return img;
 }
 
-/** Everything about one step, made for its kind. */
+/** The last lines a running command wrote. */
+const tailOf = (block) => cleanOutput((block.tail || []).join('\n')).replace(/\s+$/, '').split('\n').filter((line, i, all) => line.trim() || all.length > 1);
+
+const DECIDED = { allow: 'You said yes', always: 'You said yes, and not to ask again', deny: 'You said no', stop: 'You stopped it' };
+
+/** Everything about one step: what the person answered, what it was, what Meccha saw. */
 export function stepDetail(block, root) {
+  const el = detail(block, root);
+  const { decision } = block;
+  if (decision && DECIDED[decision.choice]) el.prepend(h('div.work-step-note.selectable', `${DECIDED[decision.choice]}${decision.note ? `: ${decision.note}` : ''}`));
+  const views = block.views || [];
+  if (views.length) el.append(viewEl(views[views.length - 1], { views }));
+  return el;
+}
+
+/** Made for its kind. */
+function detail(block, root) {
   const input = block.input && typeof block.input === 'object' ? block.input : {};
   const step = describeStep(block, root);
   const el = h('div.work-step-detail');
@@ -480,7 +496,9 @@ export function stepDetail(block, root) {
     const box = h('div.shell', h('div.shell-command', h('span.prompt', { 'aria-hidden': 'true' }, '$'), h('code.selectable', { dir: 'ltr' }, highlightLines(command, 'bash').flatMap((line, i) => [i ? '\n' : '', ...tokenNodes(line)])), copyButton(() => command, { tip: 'Copy command' })));
     if (out.trim()) box.append(textBox(out, { max: 14, from: 'end' }));
     if (err.trim()) box.append(out.trim() ? label('Errors') : '', textBox(err, { max: 14, from: 'end' }));
-    if (!out.trim() && !err.trim()) box.append(h('div.shell-empty', block.status === 'running' ? 'No output yet' : 'No output'));
+    const tail = block.status === 'running' ? tailOf(block) : [];
+    if (tail.length) box.append(lineBox(tail, { max: 14, from: 'end' }));
+    else if (!out.trim() && !err.trim()) box.append(h('div.shell-empty', block.status === 'running' ? 'No output yet' : 'No output'));
     add(box);
     if (exit) add(h('div.work-step-note.bad', `Ended with exit code ${exit}`));
     return el;
@@ -578,7 +596,7 @@ function revealButton(path) {
 // ── Steps ────────────────────────────────────────────────────────────────
 
 const STATUS_WORDS = { error: 'Failed', denied: 'Not allowed', stopped: 'Stopped' };
-const stamp = (b) => (b.type === 'thinking' ? `k${(b.text || '').length}${b.live ? 'l' : ''}` : `${b.status}:${(b.result || '').length}`);
+const stamp = (b) => (b.type === 'thinking' ? `k${(b.text || '').length}${b.live ? 'l' : ''}` : `${b.status}:${(b.result || '').length}:${b.status === 'running' ? (b.tail || []).join('\n') : ''}:${(b.views || []).length}`);
 
 /** A small fact at the end of a step's row: lines changed, lines read, hits. */
 function factEl(block, step) {
@@ -687,8 +705,9 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
   const time = h('span.work-time.tnum');
   const line = h('button.work-line', { type: 'button', 'aria-expanded': String(open) }, mark, words, flags, time, h('span.work-chevron', icon('chevron-right', 14)));
   const crew = h('ul.crew', { hidden: true });
+  const tail = h('pre.work-tail', { hidden: true, 'aria-hidden': 'true', dir: 'ltr' });
   const body = h('div.work-body', { hidden: true });
-  const el = h('div.work', line, crew, body);
+  const el = h('div.work', line, crew, tail, body);
   let blocks = [];
   let state = { live: false, agents: null };
   let key = '';
@@ -752,6 +771,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
   line.addEventListener('click', () => {
     open = !open;
     onToggle(open);
+    drawTail();
     drawBody();
   });
 
@@ -805,6 +825,14 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
     crew.replaceChildren(...(many ? agents.slice(0, 5).map((b) => h('li', { dir: 'auto' }, cut(describeStep(b, root).target, 120))) : []), ...(agents.length > 5 ? [h('li', `and ${agents.length - 5} more`)] : []));
   };
 
+  /** The last lines of a command that runs, under the quiet line. */
+  const drawTail = () => {
+    const running = state.live && !open ? blocks.filter((b) => b.type === 'tool' && b.status === 'running' && kindOf(b) === 'command' && (b.tail || []).length) : [];
+    const text = running.length === 1 ? tailOf(running[0]).slice(-4).map((l) => cut(l, 200)).join('\n') : '';
+    tail.hidden = !text.trim();
+    if (tail.textContent !== text) tail.textContent = text;
+  };
+
   return {
     el,
     update(nextBlocks, nextState) {
@@ -817,6 +845,7 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
       state = { live, agents: nextState.agents || null };
       drawLine();
       drawCrew();
+      drawTail();
       drawBody();
     },
     tick(now) {

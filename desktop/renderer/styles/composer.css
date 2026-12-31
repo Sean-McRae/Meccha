@@ -590,3 +590,391 @@
     margin-top: 8px;
   }
 }
+
+.queue-goes {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+/* The buttons of a row take the place of its words, not more room. */
+.queue-row:is(:hover, :focus-within) > .queue-goes {
+  display: none;
+}
+
+.queue-row:not(:hover, :focus-within) > .queue-goes ~ .icon-btn {
+  display: none;
+}
+
+.btn.after {
+  margin-right: 2px;
+  padding: 0 9px;
+  font-size: var(--fs-small);
+}
+
+@container (max-width: 560px) {
+  .btn.after > span {
+    display: none;
+  }
+}
+
+/* ── What the first sign makes of the line ────────────────────────────── */
+
+.composer-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 5px 0 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.composer-line > .grow {
+  flex: 1;
+}
+
+.line-mark {
+  display: flex;
+  color: var(--text-3);
+}
+
+.line-usage {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  color: var(--text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.line-usage:empty {
+  display: none;
+}
+
+.composer-box[data-line='shell'] #input {
+  font-family: var(--mono);
+  font-size: var(--fs-ui);
+  line-height: 1.7;
+}
+
+/* ── "/" ──────────────────────────────────────────────────────────────── */
+
+.mention.commands .mention-name {
+  flex: none;
+  max-width: 62%;
+}
+
+.mention-args {
+  color: var(--text-3);
+}
+
+.mention .menu-label:not(:first-child) {
+  margin-top: 6px;
+}
+
+/* ── Meccha uses the computer ─────────────────────────────────────────── */
+
+.control-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--raised);
+  font-size: var(--fs-ui);
+  animation: pop-in var(--t-base) var(--ease-out);
+}
+
+.control-line > .grow {
+  display: flex;
+  flex: 1;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.control-line strong {
+  flex: none;
+  font-weight: 500;
+}
+
+.control-mark {
+  display: flex;
+  color: var(--accent);
+}
+
+.control-what {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.notice.away {
+  padding-right: 8px;
+}
+
+/* ── Meccha asks ──────────────────────────────────────────────────────── */
+
+.ask {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--raised);
+  box-shadow: var(--shadow-2);
+}
+
+.ask.new {
+  animation: pop-in var(--t-base) var(--ease-out);
+}
+
+.ask.answering > .ask-answers {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.ask-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 44px;
+  padding: 7px 8px 5px 16px;
+}
+
+.ask-head > svg {
+  flex: none;
+  color: var(--text-2);
+}
+
+.ask-head > h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-body);
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.ask-head > .grow {
+  flex: 1;
+}
+
+.ask-aside {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+}
+
+/* The answers are always in sight; what they are about scrolls above them. */
+.ask-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  max-height: min(42vh, 460px, 100vh - 390px);
+  min-height: 48px;
+  padding: 2px 16px 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: var(--fs-ui);
+  line-height: 1.5;
+}
+
+.ask-body.plan {
+  max-height: min(54vh, 640px, 100vh - 350px);
+}
+
+.ask-body.more {
+  border-bottom: 1px solid var(--line);
+}
+
+.ask-body:focus-visible {
+  outline-offset: -3px;
+}
+
+.ask-body > * {
+  flex: none;
+}
+
+.ask-by,
+.ask-place,
+.ask-said {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  overflow-wrap: anywhere;
+}
+
+.ask-place {
+  font-family: var(--mono);
+}
+
+.ask-said > span {
+  color: var(--text-3);
+}
+
+.ask-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ask-warnings > li {
+  display: flex;
+  gap: 8px;
+  color: var(--warn);
+  font-weight: 500;
+}
+
+.ask-warnings svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+.ask-code {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  background: var(--sunken);
+  color: var(--code-text);
+  font-size: var(--code-size);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+
+.ask-plan .md {
+  font-size: var(--fs-body);
+  line-height: 1.6;
+}
+
+.ask-question {
+  font-size: var(--fs-body);
+  overflow-wrap: anywhere;
+}
+
+.ask-answers {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 8px 8px;
+}
+
+.ask-body.more + .ask-answers {
+  padding-top: 8px;
+}
+
+.ask-choice,
+.ask-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-ui);
+  line-height: 1.4;
+  text-align: start;
+  transition: background var(--t-fast) var(--ease);
+}
+
+.ask-choice > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ask-choice:hover,
+.ask-option:hover {
+  background: var(--hover);
+}
+
+.ask-choice:active,
+.ask-option:active {
+  background: var(--press);
+}
+
+.ask-choice:focus,
+.ask-option:focus {
+  background: var(--selected);
+}
+
+.ask-choice:focus-visible,
+.ask-option:focus-visible {
+  outline-offset: -2px;
+}
+
+.ask-no,
+.ask-foot {
+  display: flex;
+  gap: 6px;
+  padding: 4px 0 0 0;
+}
+
+.ask-no > .field,
+.ask-foot > .field {
+  flex: 1;
+  min-width: 0;
+  height: var(--control);
+}
+
+.ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(34vh, 320px, 100vh - 400px);
+  min-height: 72px;
+  overflow-y: auto;
+}
+
+.ask-option {
+  align-items: flex-start;
+  flex: none;
+}
+
+.ask-option-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ask-option-detail {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.ask-tick {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  border: 1px solid var(--line-control);
+  border-radius: 50%;
+  color: transparent;
+}
+
+.ask-option[role='checkbox'] > .ask-tick {
+  border-radius: 4px;
+}
+
+.ask-option[aria-checked='true'] > .ask-tick {
+  border-color: var(--text);
+  background: var(--text);
+  color: var(--bg);
+}
+
+.ask .kbd {
+  flex: none;
+}

@@ -16,6 +16,7 @@ import { markdownView, plainText } from './markdown.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
 import { workGroup, describeStep, formatDuration, plural } from './tools.js';
+import { commandView, setAnsiColours } from './output.js';
 
 let scroller;
 let column;
@@ -77,6 +78,24 @@ function attachmentEl(file) {
   return el;
 }
 
+/** What was said: files, then the words, long ones folded. */
+function saidEls({ text = '', attachments = [] }) {
+  const out = [attachments.filter((f) => f.kind === 'image'), attachments.filter((f) => f.kind !== 'image')].filter((row) => row.length).map((row) => h('div.attachments', row.map(attachmentEl)));
+  if (!text) return out;
+  const bubble = h('div.bubble', h('div.bubble-text.selectable', { dir: 'auto' }, text));
+  if (text.length > FOLD_CHARS || text.split('\n').length > FOLD_LINES) {
+    bubble.classList.add('folded');
+    const more = h('button.unfold', { type: 'button', 'aria-expanded': 'false' }, 'Show all');
+    more.addEventListener('click', () => {
+      const folded = bubble.classList.toggle('folded');
+      more.textContent = folded ? 'Show all' : 'Show less';
+      more.setAttribute('aria-expanded', String(!folded));
+    });
+    bubble.append(more);
+  }
+  return [...out, bubble];
+}
+
 function userView(msg) {
   const el = h('article.msg.user', { 'aria-label': 'You' });
   return {
@@ -88,22 +107,7 @@ function userView(msg) {
       el.style.removeProperty('height');
       const text = msg.text || '';
       const files = msg.attachments || [];
-      for (const row of [files.filter((f) => f.kind === 'image'), files.filter((f) => f.kind !== 'image')]) if (row.length) el.append(h('div.attachments', row.map(attachmentEl)));
-      if (text) {
-        const words = h('div.bubble-text.selectable', { dir: 'auto' }, text);
-        const bubble = h('div.bubble', words);
-        if (text.length > FOLD_CHARS || text.split('\n').length > FOLD_LINES) {
-          bubble.classList.add('folded');
-          const more = h('button.unfold', { type: 'button', 'aria-expanded': 'false' }, 'Show all');
-          more.addEventListener('click', () => {
-            const folded = bubble.classList.toggle('folded');
-            more.textContent = folded ? 'Show all' : 'Show less';
-            more.setAttribute('aria-expanded', String(!folded));
-          });
-          bubble.append(more);
-        }
-        el.append(bubble);
-      }
+      el.append(...saidEls({ text, attachments: files }));
       el.append(
         h(
           'div.msg-foot',
@@ -124,13 +128,14 @@ function userView(msg) {
 
 const replyText = (msg) => (msg.blocks || []).filter((b) => b.type === 'text').map((b) => b.text.trim()).filter(Boolean).join('\n\n');
 
-/** Blocks → runs: a text on its own, or everything done between two texts. */
+/** Blocks → runs: a text on its own, something the person put in, or everything done between them. */
 export function segments(blocks, { thinking = true } = {}) {
   const out = [];
   for (const block of blocks || []) {
     if (block.type === 'text') {
       if (block.text && block.text.trim()) out.push({ type: 'text', block });
-    } else if (block.type === 'tool' || (block.type === 'thinking' && thinking && block.text)) {
+    } else if (block.type === 'user') out.push({ type: 'said', block });
+    else if (block.type === 'tool' || (block.type === 'thinking' && thinking && block.text)) {
       const last = out[out.length - 1];
       if (last && last.type === 'work') last.blocks.push(block);
       else out.push({ type: 'work', blocks: [block] });
@@ -168,6 +173,17 @@ function textPart(fresh) {
   };
 }
 
+/** A message that went into the running work: said there, not as a new turn. */
+function saidPart({ block }) {
+  return {
+    type: 'said',
+    block,
+    el: h('div.said', { role: 'group', 'aria-label': 'You, while Meccha worked' }, saidEls(block), h('span.said-note', 'Added while Meccha worked')),
+    update: () => false,
+    tick() {},
+  };
+}
+
 function workPart(first, root) {
   const group = workGroup({
     root,
@@ -189,7 +205,7 @@ function replyView(msg, chat) {
   const body = h('div.reply-body');
   const extras = h('div.reply-extras');
   const foot = h('div.reply-foot');
-  const el = h('article.msg.reply', { 'aria-label': 'Meccha' }, body, extras, foot);
+  const el = h('article.msg.reply', { 'aria-label': 'Meccha' }, msg.why ? h('p.reply-why', msg.why) : null, body, extras, foot);
   let parts = [];
   let endKey = '';
   let footKey = '';
@@ -220,13 +236,13 @@ function replyView(msg, chat) {
       let more = false;
       list.forEach((part, i) => {
         const last = i === list.length - 1;
-        if (parts[i] && parts[i].type !== part.type) for (const old of parts.splice(i)) old.el.remove();
+        if (parts[i] && (parts[i].type !== part.type || (part.type === 'said' && parts[i].block !== part.block))) for (const old of parts.splice(i)) old.el.remove();
         if (!parts[i]) {
-          parts[i] = part.type === 'text' ? textPart(live) : workPart(part.blocks[0], chat.workspace);
+          parts[i] = part.type === 'text' ? textPart(live) : part.type === 'said' ? saidPart(part) : workPart(part.blocks[0], chat.workspace);
           body.append(parts[i].el);
         }
         if (part.type === 'text') more = parts[i].update(part, { live: live && last && !!part.block.live, flush: !last, dt }) || more;
-        else parts[i].update(part, { live: live && last, agents: msg.agents });
+        else if (part.type === 'work') parts[i].update(part, { live: live && last, agents: msg.agents });
       });
       for (const old of parts.splice(list.length)) old.el.remove();
       el.classList.toggle('live', live);
@@ -326,7 +342,10 @@ function* endingEls(msg, chat, last) {
   if (!msg.blocks.length && !msg.failure && !msg.stopped) yield h('p.reply-empty', 'Meccha finished without writing a reply.');
   const failure = msg.failure || (msg.error && !msg.stopped ? { title: 'The reply ended with an error', detail: '' } : null);
   if (failure) yield failureEl(failure, msg, chat, last);
-  if ((msg.denials || []).length && last) yield denialsEl(msg.denials, chat);
+  // What the person said no to themselves is not news to them.
+  const answered = new Set(msg.blocks.filter((b) => b.decision).map((b) => b.id));
+  const denials = (msg.denials || []).filter((d) => !answered.has(d.toolUseId));
+  if (denials.length && last) yield denialsEl(denials, chat);
   if (msg.stopped) {
     yield h(
       'div.reply-stopped',
@@ -390,7 +409,7 @@ function failureEl(failure, msg, chat, last) {
 
 const REFUSED = { command: 'Run', edit: 'Edit', create: 'Write', read: 'Read', page: 'Open', web: 'Search the web for', search: 'Search for', find: 'Look for', agent: 'Start a helper:', skill: 'Use the skill' };
 
-/** All of what a yes would let through, uncut: nobody can agree to what they do not see. */
+/** All of what was refused, uncut. */
 function wholeCall({ tool, input }) {
   if (!input || typeof input !== 'object') return '';
   if (typeof input.command === 'string') return input.command;
@@ -398,73 +417,32 @@ function wholeCall({ tool, input }) {
 }
 
 function denialsEl(denials, chat) {
-  const excluded = new Map(); // denial -> the line that says a yes does not cover it
   const row = (d) => {
     const step = describeStep({ type: 'tool', name: d.tool, input: d.input, summary: d.summary, status: 'denied', result: '' }, chat.workspace);
     const whole = wholeCall(d);
     const short = whole && whole.length <= 80 && !/[\r\n]/.test(whole);
     const target = step.kind === 'command' ? (short ? whole : '') : step.target;
-    return h('li', icon(step.icon, 14), h('div.refused', h('div.refused-what', h('span', step.kind === 'command' && !short ? 'Run this command' : REFUSED[step.kind] || step.live.replace(/^Using/, 'Use')), target ? h('span.target', { class: step.mono ? 'mono' : '', dir: step.mono ? 'ltr' : 'auto' }, target) : null), whole && !short ? h('pre.refused-call', { dir: 'ltr', tabindex: '0' }, whole) : null, d.reason && !/ requires approval$/.test(d.reason) ? h('div.refused-why', d.reason) : null, excluded.get(d)));
+    return h('li', icon(step.icon, 14), h('div.refused', h('div.refused-what', h('span', step.kind === 'command' && !short ? 'Run this command' : REFUSED[step.kind] || step.live.replace(/^Using/, 'Use')), target ? h('span.target', { class: step.mono ? 'mono' : '', dir: step.mono ? 'ltr' : 'auto' }, target) : null), whole && !short ? h('pre.refused-call', { dir: 'ltr', tabindex: '0' }, whole) : null, d.reason && !/ requires approval$/.test(d.reason) ? h('div.refused-why', d.reason) : null));
   };
-  for (const d of denials) excluded.set(d, h('div.refused-why', { hidden: true }, 'Not covered by "Allow and continue"'));
-  const actions = h('div.refusal-actions');
-  const hint = h('p.refusal-hint');
   const list = h('ul.selectable', denials.slice(0, 6).map(row));
-  let seen = Math.min(6, denials.length); // a yes covers only what is on the page
-  let rules = [];
   let more = null;
-  if (denials.length > seen) {
+  if (denials.length > 6) {
     more = h('button.unfold', { type: 'button' }, `Show all ${denials.length}`);
     more.addEventListener('click', () => {
-      const rows = denials.slice(seen).map(row);
-      seen = denials.length;
+      const rows = denials.slice(6).map(row);
       list.append(...rows);
       giveWay(more, rows[0]);
-      draw();
     });
   }
-  const card = h('section.refusal', { 'aria-label': 'Not allowed' }, h('div.refusal-title', icon('shield-alert', 16), h('span', denials.length === 1 ? 'Meccha was not allowed to do this' : `Meccha was not allowed to do ${denials.length} things`)), list, more, hint, actions);
-
-  const button = (label, run, cls = '') => h('button.btn.sm', { type: 'button', class: cls, onclick: run }, label);
-  const others = (cls) => [button('Change permissions', () => runAction('mode.pick'), cls), button('Open Terminal', () => runAction('view.terminal'), cls)];
-  const draw = () => {
-    const allowed = denials.filter((_, i) => i < seen && rules[i]);
-    if (!allowed.length) {
-      hint.textContent = 'This cannot be allowed for one reply only. Change the permissions, or ask for it in Terminal, where Meccha asks you before it acts.';
-      actions.replaceChildren(...others(''));
-      return;
-    }
-    const all = allowed.length === denials.length;
-    const open = denials.length - seen;
-    denials.forEach((d, i) => (excluded.get(d).hidden = !!rules[i]));
-    hint.textContent = all ? 'Allowing it counts for the next reply only.' : `${plural(allowed.length, 'of these can', 'of these can')} be allowed for the next reply. ${open ? `${plural(open, 'more is', 'more are')} not shown yet.` : 'The rest needs other permissions.'}`;
-    actions.replaceChildren(
-      button('Allow and continue', async (ev) => {
-        const yes = ev.currentTarget;
-        yes.disabled = true;
-        const res = await engine.allowAndContinue(chat.id, allowed);
-        if (!res || !res.error) {
-          focusHome();
-          return;
-        }
-        yes.disabled = false;
-        yes.focus();
-        toast(res.error, { tone: 'error' });
-      }),
-      ...others('quiet')
-    );
-  };
-  draw();
-  if (typeof engine.allowAndContinue === 'function') {
-    import('./rules.js').then(
-      ({ ruleFor }) => {
-        rules = denials.map((d) => ruleFor(d));
-        draw();
-      },
-      () => {}
-    );
-  }
-  return card;
+  return h(
+    'section.refusal',
+    { 'aria-label': 'Not allowed' },
+    h('div.refusal-title', icon('shield-alert', 16), h('span', denials.length === 1 ? 'Meccha was not allowed to do this' : `Meccha was not allowed to do ${denials.length} things`)),
+    list,
+    more,
+    h('p.refusal-hint', 'The permissions of this chat forbid it without asking.'),
+    h('div.refusal-actions', h('button.btn.sm', { type: 'button', onclick: () => runAction('mode.pick') }, 'Change permissions'))
+  );
 }
 
 // ── The folder is not trusted ────────────────────────────────────────────
@@ -615,6 +593,7 @@ const touch = (view) => {
 /** Room for a message that is not built yet, close to what it will need. */
 function guess(msg) {
   const lines = (text) => String(text || '').split('\n').reduce((sum, l) => sum + 1 + Math.floor(l.length / 95), 0);
+  if (msg.role === 'command') return 60 + Math.min(20, lines(msg.text)) * 19;
   if (msg.role === 'user') return 60 + Math.min(12, lines(msg.text)) * 24 + ((msg.attachments || []).length ? 90 : 0);
   return 70 + segments(msg.blocks).reduce((sum, s) => sum + (s.type === 'text' ? lines(s.block.text) * 25 : 34), 0);
 }
@@ -645,7 +624,7 @@ function fillWhenIdle() {
   );
 }
 
-const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg) : replyView(msg, chat));
+const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg) : msg.role === 'command' ? commandView(msg) : replyView(msg, chat));
 
 function show(chat) {
   if (shown) rememberPlace();
@@ -733,7 +712,7 @@ function onMessage({ chatId, msg, added }) {
     if (added) {
       following = true;
       holdUntil = 0;
-      if (msg.role === 'assistant' && !msg.done && state.view === 'chat') spoken.textContent = 'Meccha is working';
+      if (msg.role === 'assistant' && !msg.done) spoken.textContent = 'Meccha is working';
     }
     startTicking();
   }
@@ -823,13 +802,16 @@ export function installTranscript() {
     title: 'Copy the last reply',
     group: 'Chat',
     icon: 'copy',
-    when: () => state.view === 'chat' && !!shown && shown.messages.some((m) => m.role === 'assistant' && replyText(m)),
+    when: () => !!shown && shown.messages.some((m) => m.role === 'assistant' && replyText(m)),
     run: () => {
       const last = [...shown.messages].reverse().find((m) => m.role === 'assistant' && replyText(m));
       window.meccha.clipboardWrite(replyText(last));
       toast('Reply copied', { tone: 'ok' });
     },
   });
+
+  setAnsiColours(document.documentElement.dataset.theme === 'dark');
+  on('theme', setAnsiColours);
 
   // Once every part has added its actions: what a failed reply offers depends on them.
   queueMicrotask(() => (shown && shown === currentChat() ? null : show(currentChat())));
@@ -844,11 +826,12 @@ export function installTranscript() {
   on('prefs', ({ key }) => {
     if (key === 'showThinking') show(shown);
   });
-  on('view', (view) => {
-    if (view === 'chat' && shown && following) toEnd();
-  });
   on('finished', ({ chatId, msg }) => {
-    if (!shown || shown.id !== chatId || state.view !== 'chat') return;
+    if (!shown || shown.id !== chatId) return;
+    if (msg.role === 'command') {
+      spoken.textContent = msg.ok === false ? 'The command failed.' : 'The command is done.';
+      return;
+    }
     const text = replyText(msg);
     spoken.textContent = msg.stopped ? 'The reply was stopped.' : text ? `Meccha replied: ${plainText(text).slice(0, 1200)}` : 'The reply failed.';
   });

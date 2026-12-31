@@ -1,0 +1,125 @@
+// What a question from Meccha is made of, and which keys answer it. No page
+// here: ask-view.js draws it, scripts/asks.test.js checks it.
+
+/** An ask is not answered by a key pressed before it could be read. */
+export const SEEN_MS = 700;
+/** A letter answers only when no other key follows it for this long. */
+export const LONE_MS = 420;
+
+/**
+ * Letters typed while a question is up. A letter that stands alone is an
+ * answer; the start of a word is not, and goes where it was meant to go.
+ *
+ *   press(key, at) → { type: text } for the message box, { wait: letter }, or null
+ *   settle(at)     → the letter that has stood alone long enough, or ''
+ */
+export function loneLetter({ letters, since }) {
+  let held = null; // { key, at }
+  return {
+    press(key, at) {
+      if ([...key].length !== 1) return null;
+      if (held) {
+        const text = held.key + key;
+        held = null;
+        return { type: text };
+      }
+      if (at - since < SEEN_MS || !letters.includes(key.toLowerCase())) return key.trim() ? { type: key } : null;
+      held = { key, at };
+      return { wait: key.toLowerCase() };
+    },
+    settle(at) {
+      if (!held || at - held.at < LONE_MS) return '';
+      const { key } = held;
+      held = null;
+      return key.toLowerCase();
+    },
+    /** What is held goes to the message box after all (another key came). */
+    drop() {
+      const text = held ? held.key : '';
+      held = null;
+      return text;
+    },
+  };
+}
+
+const flat = (text) => String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+
+const ICONS = [
+  [/^(Bash|Shell|PowerShell|Terminal|Script|Repl)$/, 'terminal'],
+  [/^(Edit|MultiEdit|NotebookEdit|SymbolEdit|ApplyPatch)$/, 'file-pen'],
+  [/^Write$/, 'file-plus'],
+  [/^(WebFetch|WebSearch)$/, 'globe'],
+  [/^Browser$/, 'app-window'],
+  [/^Computer/i, 'monitor'],
+  [/^(Agent|Task)$/, 'bot'],
+  [/^mcp__/, 'plug'],
+  [/^(Read|Glob|Grep)$/, 'file-search'],
+];
+
+/** The words of an ask: { icon, title, by, warnings, why, said }. */
+export function askWords(ask) {
+  const warnings = (ask.warnings || []).map(flat).filter(Boolean);
+  const reason = flat(ask.reason);
+  const known = (line) => warnings.some((w) => w.toLowerCase().includes(line.toLowerCase()));
+  // "Bash requires approval" says nothing the question itself does not say.
+  const why = !reason || /requires approval$/i.test(reason) || /^approve the plan/i.test(reason) || known(reason) ? '' : reason[0].toUpperCase() + reason.slice(1);
+  const icon = ask.kind === 'plan' ? 'list-checks' : ask.kind === 'question' ? 'circle-help' : (ICONS.find(([is]) => is.test(ask.tool || '')) || [0, 'hand'])[1];
+  const agent = ask.agent && typeof ask.agent === 'object' ? ask.agent.description || ask.agent.type || ask.agent.name : ask.agent;
+  return { icon, title: flat(ask.title) || (ask.kind === 'plan' ? 'Start on this plan?' : ask.kind === 'question' ? 'Meccha asks' : flat(ask.tool) || 'Allow this?'), by: agent ? `Asked by the helper “${flat(agent)}”` : '', warnings, why, said: flat(ask.said) };
+}
+
+/** The ways to answer, in order: [{ choice, key, label }]. */
+export function choicesOf(ask) {
+  const always = flat(ask.always);
+  if (ask.kind === 'plan') {
+    return [
+      always && { choice: 'always', key: 'a', label: always },
+      { choice: 'allow', key: 'y', label: always ? 'Yes, and ask me about each edit' : 'Yes, start' },
+      { choice: 'deny', key: 'n', label: 'No, keep planning' },
+    ].filter(Boolean);
+  }
+  return [
+    { choice: 'allow', key: 'y', label: 'Yes' },
+    always && { choice: 'always', key: 'a', label: always },
+    { choice: 'deny', key: 'n', label: 'No' },
+  ].filter(Boolean);
+}
+
+/** Those still open, oldest first; the one on screen and how many there are. */
+export function openAsks(asks) {
+  return [...(asks || [])].filter(Boolean).sort((a, b) => (a.at || 0) - (b.at || 0));
+}
+
+/** Answers of a question being filled in: one { labels, other } per question. */
+export function answersOf(questions, picked) {
+  return questions.map((q, i) => {
+    const { labels = [], other = '' } = picked[i] || {};
+    const known = q.options ? q.options.map((o) => o.label) : [];
+    const out = { labels: known.filter((l) => labels.includes(l)) };
+    if (flat(other)) out.other = other.trim();
+    return out;
+  });
+}
+
+export const isAnswered = (answer) => !!answer && (answer.labels.length > 0 || !!answer.other);
+
+/** Pick or unpick an option. With one allowed, own words give way and the reverse. */
+export function pick({ labels = [], other = '' } = {}, label, multi) {
+  if (!multi) return { labels: [label], other: '' };
+  return { labels: labels.includes(label) ? labels.filter((l) => l !== label) : [...labels, label], other };
+}
+
+// Signs that draw nothing, or turn the reading direction around: with them a
+// command can look like another one. A tab and a line break are what they look like.
+const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
+
+/** The text with its hidden signs written out: nobody can agree to what they do not see. */
+export const revealHidden = (text) => String(text == null ? '' : text).replace(/\r\n/g, '\n').replace(HIDDEN, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
+/** The same for everything a tool is given, however deep it lies. */
+export function revealIn(value) {
+  if (typeof value === 'string') return revealHidden(value);
+  if (Array.isArray(value)) return value.map(revealIn);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [revealHidden(k), revealIn(v)]));
+  return value;
+}
