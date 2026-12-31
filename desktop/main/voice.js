@@ -5,10 +5,11 @@
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const cli = require('./cli.js');
+const chat = require('./chat.js');
 const { handle, send, errorText } = require('./ipc.js');
 const { configFile } = require('./provider.js');
 
-const voices = new Map(); // voice request id -> proc
+const voices = new Map(); // voice request id -> { say(word), stop() }
 const downloads = new Map(); // running `meccha voice --download` process -> cancelled
 
 function lastJsonLine(text) {
@@ -99,20 +100,46 @@ function cancelDownload() {
   return { ok: true };
 }
 
-async function listen({ id, silence, language, microphone }) {
+/**
+ * Speak into the message box of a chat: { id, chat, cwd, sessionId, mode,
+ * model, effort }. The chat's session listens; where there is none yet (no
+ * folder, no model, an older program) the program listens by itself. Both say
+ * the same events.
+ */
+async function listen({ id, ...opts }) {
   if (!id || typeof id !== 'string') return { error: 'No voice request id.' };
-  const args = ['voice', '--json', '--enable'];
-  if (typeof silence === 'number' && Number.isFinite(silence)) args.push('--silence', String(silence));
-  if (language) args.push('--language', String(language));
-  if (microphone) args.push('--microphone', String(microphone));
-  let proc;
+  const one = { said: '', say: (word) => { one.said = word; }, stop() {} };
+  voices.set(id, one);
+  const over = (code = 0, signal = null) => {
+    if (!voices.delete(id)) return;
+    send('voice:done', { id, code, signal });
+  };
+  const tell = (event) => voices.has(id) && send('voice:event', { id, event });
+  let there = null;
   try {
-    proc = startCli(args, 'pipe');
+    there = await chat.dictate(opts, id, { tell, over });
+  } catch {}
+  if (!there && one.said) {
+    // Taken back before anything listened.
+    tell({ type: 'cancelled', text: '' });
+    over();
+    return { ok: true, id };
+  }
+  try {
+    there = there || alone(tell, over);
   } catch (err) {
+    voices.delete(id);
     return { error: errorText(err) };
   }
-  voices.set(id, proc);
-  const tell = (event) => send('voice:event', { id, event });
+  const { said } = one;
+  Object.assign(one, there);
+  if (said) one.say(said);
+  return { ok: true, id, levels: !there.stop };
+}
+
+/** The program listens by itself, without a session. */
+function alone(tell, over) {
+  const proc = startCli(['voice', '--json', '--enable', '--silence', '0'], 'pipe');
   cli.eachLine(proc.stdout, (line) => {
     if (!line.trim()) return;
     try {
@@ -125,19 +152,13 @@ async function listen({ id, silence, language, microphone }) {
   });
   proc.stdin.on('error', () => {});
   proc.on('error', (err) => tell({ type: 'error', message: errorText(err), fix: '', text: '' }));
-  proc.on('close', (code, signal) => {
-    voices.delete(id);
-    send('voice:done', { id, code, signal });
-  });
-  return { ok: true, id };
+  proc.on('close', over);
+  return { say: (word) => proc.stdin.write(`${word}\n`), stop: () => proc.kill() };
 }
 
 function say(word) {
   return ({ id }) => {
-    const proc = voices.get(id);
-    if (proc) {
-      try { proc.stdin.write(`${word}\n`); } catch {}
-    }
+    try { voices.get(id)?.say(word); } catch {}
     return true;
   };
 }
@@ -164,7 +185,10 @@ function installVoice() {
 }
 
 function stopAll() {
-  for (const proc of [...voices.values(), ...downloads.keys()]) {
+  for (const one of voices.values()) {
+    try { one.stop(); } catch {}
+  }
+  for (const proc of downloads.keys()) {
     try { proc.kill(); } catch {}
   }
 }

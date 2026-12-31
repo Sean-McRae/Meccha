@@ -41,7 +41,7 @@ const COMMANDS = {
     const res = await loadCommands(folderNow());
     return { ...res, items: query ? findCommands(res.list, query) : oftenUsed(res.list, usedCommands()), more: query ? 0 : res.list.length };
   },
-  row: ({ command, sub }) => ({ name: `/${command.name}${sub ? ` ${sub.name}` : ''}`, args: sub ? '' : command.args, detail: sub ? sub.what : command.what }),
+  row: ({ command, sub }) => ({ name: `/${command.name}${sub ? ` ${sub.word}` : ''}`, args: (sub || command).takes, detail: sub ? sub.what : command.what }),
   opens: ({ command, sub }) => !sub && command.subs.length > 0,
   text: ({ command, sub }) => `/${command.name}${sub ? ` ${sub.name.replace(/\s*[<[].*$/, '')}` : ''} `,
   // Enter runs what needs nothing more; the rest waits for its words.

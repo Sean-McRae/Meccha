@@ -5,8 +5,6 @@
 {"out":{"type":"system","subtype":"init","session_id":"session-1","model":"play-large","cwd":"/play\\project","tools":["Read","Write","Edit","Bash","Glob","Grep","TodoWrite","ToolSearch","Compare"],"mcp_servers":[],"permissionMode":"bypassPermissions","apiKeySource":"configured","output_style":"default","meccha_version":"0.23.0"}}
 {"out":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"PLAY: slow STEER"},{"type":"text","text":"<environment>\n</environment>"}]},"session_id":"session-1","parent_tool_use_id":null}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"STEER-START "}}}}
-{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"and on it go"}}}}
-{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"es and on it"}}}}
 {"in":{"type":"user","id":"m2","text":"PLAY: steered","when":"now"}}
 {"in":{"type":"user","id":"m3","text":"PLAY: next one","when":"next"}}
 {"in":{"type":"user","id":"m4","text":"PLAY: hello","when":"next"}}
@@ -15,9 +13,11 @@
 {"out":{"type":"queue","ids":["m2","m3"]}}
 {"out":{"type":"queue","ids":["m2","m3","m4"]}}
 {"out":{"type":"queue","ids":["m2","m3"]}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2524,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"and on it go"}}}}
+{"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"es and on it"}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" goes and on"}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" it goes and"}}}}
-{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2505,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" on it goes "}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"and on it go"}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"es and on it"}}}}
@@ -56,54 +56,50 @@
 {"out":{"type":"steered","id":"m2"}}
 {"out":{"type":"queue","ids":["m3"]}}
 {"out":{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"STEER-START and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes and on it goes STEER-END"}],"model":"play-large","stop_reason":"end_turn","usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"session-1","parent_tool_use_id":null}}
-{"out":{"type":"system","subtype":"status","status":"notice","message":"Steer ▸ PLAY: steered","session_id":"session-1"}}
 {"out":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<steer>\nPLAY: steered\n</steer>"}]},"session_id":"session-1","parent_tool_use_id":null}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"STEERED-OK"}}}}
-{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2218,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
 {"out":{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"STEERED-OK"}],"model":"play-large","stop_reason":"end_turn","usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"session-1","parent_tool_use_id":null}}
 {"out":{"type":"result","subtype":"success","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":2,"result":"STEERED-OK","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":2400,"output_tokens":80,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{"play-large":{"inputTokens":2400,"outputTokens":80,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0}},"stop_reason":"end_turn","permission_denials":[]}}
-{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2221,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2234,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
 {"out":{"type":"turn","id":"m3"}}
 {"out":{"type":"queue","ids":[]}}
 {"out":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"PLAY: next one"}]},"session_id":"session-1","parent_tool_use_id":null}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"NEXT-OK"}}}}
 {"out":{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"NEXT-OK"}],"model":"play-large","stop_reason":"end_turn","usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"session-1","parent_tool_use_id":null}}
-{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2224,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
-{"out":{"type":"result","subtype":"success","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":1,"result":"NEXT-OK","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":3600,"output_tokens":120,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{"play-large":{"inputTokens":1200,"outputTokens":40,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0}},"stop_reason":"end_turn","permission_denials":[]}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2237,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
+{"out":{"type":"result","subtype":"success","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":1,"result":"NEXT-OK","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{"play-large":{"inputTokens":1200,"outputTokens":40,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0}},"stop_reason":"end_turn","permission_denials":[]}}
 {"in":{"type":"user","id":"m5","text":"PLAY: endless"}}
 {"out":{"type":"queue","ids":["m5"]}}
 {"out":{"type":"turn","id":"m5"}}
 {"out":{"type":"queue","ids":[]}}
-{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2225,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
 {"out":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"PLAY: endless"}]},"session_id":"session-1","parent_tool_use_id":null}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"STOP-ME: sta"}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"rting a comm"}}}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2242,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"and that run"}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"s for a minu"}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"te."}}}}
-{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2228,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
 {"out":{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"text","text":"STOP-ME: starting a command that runs for a minute."},{"type":"tool_use","id":"toolu_play_1","name":"Bash","input":{"command":"node beat.js"}}],"model":"play-large","stop_reason":"tool_use","usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"session-1","parent_tool_use_id":null}}
 {"in":{"type":"user","id":"m6","text":"PLAY: next one","when":"next"}}
 {"out":{"type":"queue","ids":["m6"]}}
 {"in":{"type":"interrupt"}}
 {"out":{"type":"result","subtype":"interrupted","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":0,"result":"","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{},"permission_denials":[]}}
-{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2255,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
 {"in":{"type":"user","id":"m7","text":"PLAY: hello"}}
 {"out":{"type":"turn","id":"m6"}}
 {"out":{"type":"queue","ids":["m7"]}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2268,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
 {"out":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"PLAY: next one"}]},"session_id":"session-1","parent_tool_use_id":null}}
 {"out":{"type":"steered","id":"m7"}}
 {"out":{"type":"queue","ids":[]}}
-{"out":{"type":"system","subtype":"status","status":"notice","message":"Steer ▸ PLAY: hello","session_id":"session-1"}}
 {"out":{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<steer>\nPLAY: hello\n</steer>"}]},"session_id":"session-1","parent_tool_use_id":null}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"A greeting. "}}}}
-{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2264,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Short is rig"}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"ht."}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELLO-OK. **"}}}}
+{"out":{"type":"state","session_id":"session-1","mode":"bypassPermissions","modes":["default","acceptEdits","plan","bypassPermissions","dontAsk"],"model":"play-large","effort":null,"context":{"used":2277,"window":32768},"todos":[],"tasks":[],"agents":[],"mission":null,"needs":0,"title":"PLAY: slow STEER","trust":"trusted"}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Bold**, `cod"}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"e` and a lis"}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"t:\n\n- one\n- "}}}}
 {"out":{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"two"}}}}
 {"out":{"type":"assistant","message":{"type":"message","role":"assistant","content":[{"type":"thinking","thinking":"A greeting. Short is right."},{"type":"text","text":"HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two"}],"model":"play-large","stop_reason":"end_turn","usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}},"session_id":"session-1","parent_tool_use_id":null}}
-{"out":{"type":"result","subtype":"success","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":1,"result":"HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":6000,"output_tokens":200,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{"play-large":{"inputTokens":1200,"outputTokens":40,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0}},"stop_reason":"end_turn","permission_denials":[]}}
+{"out":{"type":"result","subtype":"success","is_error":false,"duration_ms":1000,"duration_api_ms":1000,"num_turns":1,"result":"HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two","session_id":"session-1","total_cost_usd":0,"usage":{"input_tokens":1200,"output_tokens":40,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"modelUsage":{"play-large":{"inputTokens":1200,"outputTokens":40,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"webSearchRequests":0,"costUSD":0}},"stop_reason":"end_turn","permission_denials":[]}}

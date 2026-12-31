@@ -13,8 +13,9 @@ dialog.first-run {
   overflow: hidden;
 }
 
+/* There at once: whoever comes for the first time sees no window behind it. */
 dialog.first-run[open] {
-  animation: fade-in var(--t-slow) var(--ease);
+  animation: none;
 }
 
 .first-run > .dialog-body {
@@ -238,8 +239,37 @@ dialog.first-run[open] {
   margin-top: var(--s6);
 }
 
-.show-all {
-  margin: calc(-1 * var(--s2)) 0 var(--s4) -9px;
+.more-button {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0 0 var(--s4) -4px;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--fs-ui);
+  text-align: left;
+}
+
+.more-button:hover {
+  color: var(--text);
+}
+
+.more-button > svg {
+  align-self: center;
+  transition: transform var(--t-fast) var(--ease);
+}
+
+.more-button[aria-expanded='true'] > svg {
+  transform: rotate(90deg);
+}
+
+.more-words {
+  color: var(--text-3);
+  font-size: var(--fs-small);
 }
 
 .first-run .form-rest {

@@ -37,7 +37,7 @@ export function shellStep(msg) {
     input: { command: String(msg.line).slice(1).trim() },
     status: status(msg),
     result: msg.done ? out : '',
-    tail: msg.done || !out ? [] : out.split('\n'),
+    tail: msg.done ? [] : msg.tail || (out ? out.split('\n') : []),
     startedAt: msg.at,
     endedAt: msg.endedAt || null,
   };
@@ -103,7 +103,7 @@ function pageView(msg) {
     },
     update() {
       const text = commandText(msg);
-      const next = `${text.length}:${msg.done}:${msg.ok}`;
+      const next = `${text.length}:${msg.done}:${msg.ok}:${msg.tail || ''}`;
       if (next === key) return;
       key = next;
       const failed = msg.done && msg.ok === false;
@@ -120,7 +120,7 @@ function pageView(msg) {
       if (msg.done && !text && !failed) note.append(h('p.cmd-quiet', QUIET[line[0]] || 'Done.'));
       if (msg.done) offerCommands();
       foot.className = `reply-foot ${msg.done ? 'msg-foot' : 'working'}`;
-      clear(foot).append(...(msg.done ? (text ? [copyButton(() => commandText(msg), { tip: 'Copy' })] : []) : [h('span.work-mark', foxWorking(18)), h('span.work-words', 'One moment')]));
+      clear(foot).append(...(msg.done ? (text ? [copyButton(() => commandText(msg), { tip: 'Copy' })] : []) : [h('span.work-mark', foxWorking(18)), h('span.work-words.tnum', (msg.tail || []).at(-1) || 'One moment')]));
     },
     tick() {},
   };

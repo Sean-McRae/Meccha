@@ -153,5 +153,9 @@ test('the voice trail is flat in silence and stands up when words arrive', async
   assert.ok(trail.bars.at(-1) > 0.3);
   for (let i = 0; i < 100; i += 1) trail.tick();
   assert.equal(trail.bars.length, 50);
+  trail.loud([0.1, 0.7, 0.2]);
+  trail.tick();
+  assert.equal(trail.bars.pop(), 0.7, 'how loud it was goes before the words');
+  trail.levels = null;
   assert.equal(trail.bars.at(-1), 0);
 });

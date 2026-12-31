@@ -7,6 +7,12 @@ const path = require('node:path');
 
 const root = path.join(__dirname, '..');
 
+test('macOS says plainly what the microphone and the sound of programs are for', () => {
+  const said = require('../package.json').build.mac.extendInfo;
+  assert.match(said.NSMicrophoneUsageDescription, /only after you press the microphone/);
+  assert.match(said.NSAudioCaptureUsageDescription, /what a program plays.*never uses the microphone/);
+});
+
 test('only vendored files that are still written are packed', () => {
   const { FileMatcher } = require('app-builder-lib/out/fileMatcher');
   const matcher = new FileMatcher(root, path.join(root, 'dist', 'app'), (text) => text, require('../package.json').build.files);
