@@ -247,6 +247,25 @@ command to run; never ask for secrets in chat.
   without their words: the answer says both. Whoever leads a live session gets
   `{"type":"watching","source":"computer","on":true}`. `tests/eye.rs` prints
   how soon a notice is known, which flashes are seen and what it costs.
+- A window is read from what is in view on (`crates/desk/src/sweep.rs`, the
+  same for every system): level by level, in a long list by halving until the
+  part in view is found, for 220 ms at most. The rest is known by its number
+  (`Tree::rest`) and read on in slices of 25 ms between the calls
+  (`Desk::more`), a third of the time at most, so that the program keeps its
+  own; `find` and a name that fits only in part wait for it, up to 6 s. What is
+  out of view is told from memory and asked again right before it is used.
+  UI Automation cannot be told to stop, and takes a millisecond and more for
+  every control when all of a long list is asked for at once. So on Windows
+  (`win/reads.rs`) the places of small windows come from Windows itself, and a
+  long list without them is gone through one by one from a control that lies in
+  view. A small window whose program is too busy to answer is told as Windows
+  knows it: its kind, its label and its place. `tests/many.rs` counts what
+  the window itself knows to be in view against what a look at 3,000 controls,
+  and at a list that grows without end, told of it: what is missing without a
+  word is a fault, however quick the look was. Nothing is put to a program that
+  holds it up for more than 250 ms in a window of a thousand rows, as no time
+  limit of ours ends that: `tests/hold.rs` puts each question alone, and the
+  numbers stand in `win/reads.rs`.
 - `crates/desk`: the trait `Desk` has few plain primitives, one backend per
   system; everything clever is in `hands.rs` and the same everywhere: a
   control is found again when it moved, does its work through its own
