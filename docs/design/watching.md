@@ -37,17 +37,26 @@ trials a stranger was taken for the one who had left each time that question
 stood among others, and never where it was asked alone, so it always is. What
 else is waited for goes into one request, which is quicker than one each.
 
-**What is said is said to them.** Where a look says yes and gives no words, or
-once more what is seen, the words are asked for alone. If none come, the agent
-is asked to say them.
+**What is said is said to them.** `say` holds the very words, and they go out
+with the yes. A model that calls the tool may write what to say instead, "a
+short greeting", and read out that is worse than nothing: it happened in a
+trial. So the looker is asked once, before it is needed, whether these are words
+or only describe them. For those that describe, words are made at that moment
+and judged the same way. If none come, the agent is asked to say them.
 
 **A remark is about what is there.** It is dropped when the scene has changed
-while it was written, or after six seconds. The person has it in the chat. The
+while it was written, when all stood still in its pictures and something moves
+now, or after six seconds. It does not tell what is waited for: that is told
+once. The person has it in the chat. The
 agent reads what happened as a `<monitor-event>`: at once for what it wants to
 act on (`tell`), else along with whatever it reads next, so that hours of
 remarks begin no steps and fill nothing. In voice mode it is spoken too, when
 nobody else has the word, and what Meccha said itself is taken out of what is
 heard.
+
+**Where the time goes.** With `MECCHA_WATCH_STEPS` naming a file, each look
+writes down when it began, when its first word came, when the yes, and when the
+person was told. Nothing that was seen stands in it.
 
 **Its place at the server.** A look goes before quiet work and before helpers'
 next steps, and while something is watched one place stays free for it. At a
