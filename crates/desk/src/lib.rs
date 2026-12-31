@@ -445,6 +445,14 @@ pub enum Backend {
     Wayland,
 }
 
+impl Backend {
+    /// Whether Meccha has a mouse and keyboard of its own there: see
+    /// [`Desk::beside`], which knows it of a desktop that is open.
+    pub fn beside(&self) -> bool {
+        !matches!(self, Backend::X11(_) | Backend::Wayland)
+    }
+}
+
 /// Open a desktop.
 pub fn open(backend: &Backend) -> Result<Box<dyn Desk>> {
     match backend {

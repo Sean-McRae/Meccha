@@ -525,6 +525,16 @@ pub fn asks_for_the_mouse(input: &Value) -> bool {
     programs(input).iter().any(|p| p == hands::MOUSE)
 }
 
+/// Why the person's own mouse and keyboard are asked for, in words for them,
+/// where it is the desktop that leaves no other way.
+pub fn why_the_mouse(input: &Value) -> Option<String> {
+    if !asks_for_the_mouse(input) || pick(input).is_ok_and(|b| b.beside()) {
+        return None;
+    }
+    let there: Vec<String> = programs(input).into_iter().filter(|p| ![hands::MOUSE, hands::DESKTOP, hands::CLIPBOARD].contains(&p.as_str())).collect();
+    (!there.is_empty()).then(|| format!("On this desktop Meccha cannot work beside you in {}.", there.join(" and ")))
+}
+
 /// Bring a window forward that Meccha works in: the `window` of a `view`.
 /// Only for a click of the person; blocks until it is done.
 pub fn show_window(window: u64) -> Result<(), String> {
@@ -756,6 +766,17 @@ pub fn maybe_run_helper() {
 mod tests {
     use super::*;
     use crate::permissions::{session_grant, SessionGrant};
+
+    #[test]
+    fn the_person_is_told_why_their_mouse_is_needed() {
+        let ask = |backend: &str, program: Value| why_the_mouse(&json!({"action": "click", "target": "Save", "by": "shared", "backend": backend, PROGRAM: program}));
+        for backend in ["x11", "wayland"] {
+            assert_eq!(ask(backend, json!(["Chrome", hands::MOUSE])).as_deref(), Some("On this desktop Meccha cannot work beside you in Chrome."));
+            assert_eq!(ask(backend, json!("Chrome")), None, "theirs is not asked for");
+            assert_eq!(ask(backend, json!([hands::DESKTOP, hands::MOUSE])), None);
+        }
+        assert_eq!(ask("windows", json!(["Chrome", hands::MOUSE])), None);
+    }
 
     #[test]
     fn looking_is_free_and_acting_asks() {

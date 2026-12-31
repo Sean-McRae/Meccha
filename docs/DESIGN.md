@@ -4819,6 +4819,13 @@ command to run; never ask for secrets in chat.
   `x11/beside.rs` knows how to use it, but Chromium before the end of 2026
   (Chrome, Electron) heeds only the keyboard made last, so the person could
   no longer write there; and once it is taken away, GTK ends its programs.
+  The question to the person says so (`computer::why_the_mouse`).
+- Open: an X display of Meccha's own for the programs it opens itself. It
+  would work there without asking. It needs an X server and a window manager
+  that few desktops have installed, more memory, and a view of it for the
+  person. What would not work: a browser profile that is open on the person's
+  desktop, programs that run only once, and the graphics card for 3D as a
+  rule; the clipboard has to be carried across. Estimated, not tried.
 - Steps written ahead go on only while the screen is as the model knows it:
   a window that came up unseen ends them.
 - `play` is an order the model gives its hands about what it has just seen,
