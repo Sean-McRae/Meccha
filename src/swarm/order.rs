@@ -12,11 +12,17 @@
 //! - what nobody waits for takes one only where one is left over, is given
 //!   up for anything else, and is asked again later.
 //!
+//! Giving up means hanging up, which frees the place at most servers. Some
+//! write on for nobody. That shows: the next request begins only when another
+//! one ends. There, nothing is begun that may have to be given up while the
+//! person is about ([`Inner::keeps`]).
+//!
 //! A hosted service that runs many at once is left alone.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// What waits for the answer, the least first.
@@ -67,9 +73,21 @@ impl std::fmt::Display for MadeWay {
 
 impl std::error::Error for MadeWay {}
 
+/// So soon after one was hung up on, the next takes its place.
+const NEXT: Duration = Duration::from_secs(2);
+/// A first word later than this has waited for more than the reading of a
+/// short prompt.
+const LATE: Duration = Duration::from_secs(1);
+/// So often in a row it has to look as if the place was kept.
+const SURE: u32 = 2;
+
 struct Out {
     ticket: u64,
     need: Need,
+    since: Instant,
+    /// It took the place of one that was hung up on, at a full server, while
+    /// these went on.
+    beside: Option<Vec<u64>>,
     /// It is not given up: something of it may be done already, or it was
     /// given up just before.
     firm: bool,
@@ -81,9 +99,18 @@ struct Out {
 struct Inner {
     out: Vec<Out>,
     waiting: Vec<(u64, Need)>,
+    /// How many places there were when it was last asked.
+    streams: usize,
+    hung_up: Option<(Instant, Vec<u64>)>,
+    kept: u32,
 }
 
 impl Inner {
+    /// Whether hanging up does not free a place at this server.
+    fn keeps(&self) -> bool {
+        self.kept >= SURE
+    }
+
     fn busy(&self) -> usize {
         self.out.iter().filter(|o| !o.given_up).count()
     }
@@ -113,7 +140,9 @@ impl Inner {
     fn admit(&mut self, ticket: u64, firm: bool, room: Room) -> bool {
         let Some(before) = self.waiting.iter().position(|(t, _)| *t == ticket) else { return false };
         let need = self.waiting[before].1;
+        self.streams = room.streams;
         let place = match need {
+            Need::Quiet | Need::Ahead if self.keeps() && (need == Need::Ahead || room.spare || !self.out.is_empty()) => false,
             Need::Quiet => self.busy() < room.shared() && before == 0 && !self.waiting.iter().any(|(_, n)| *n > Need::Quiet),
             Need::Helper => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() < room.shared() && !self.waiting[..before].iter().any(|(_, n)| *n == Need::Helper),
             Need::Ahead => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() < room.streams,
@@ -129,7 +158,8 @@ impl Inner {
             }
         }
         self.waiting.retain(|(t, _)| *t != ticket);
-        self.out.push(Out { ticket, need, firm, given_up: false });
+        let beside = self.hung_up.take().filter(|(at, _)| at.elapsed() < NEXT).map(|(_, beside)| beside);
+        self.out.push(Out { ticket, need, since: Instant::now(), beside, firm, given_up: false });
         true
     }
 }
@@ -144,11 +174,25 @@ pub struct Order {
 pub struct Place {
     order: Arc<Order>,
     ticket: u64,
+    over: bool,
+}
+
+impl Place {
+    /// The server is through with it: it was not hung up on.
+    pub fn is_over(mut self) {
+        self.over = true;
+    }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.order.lock().out.retain(|o| o.ticket != self.ticket);
+        let mut inner = self.order.lock();
+        inner.out.retain(|o| o.ticket != self.ticket);
+        // One that runs beside it tells whether the place is free now.
+        if !self.over && !inner.out.is_empty() && inner.out.len() + 1 >= inner.streams {
+            inner.hung_up = Some((Instant::now(), inner.out.iter().map(|o| o.ticket).collect()));
+        }
+        drop(inner);
         self.order.changed();
     }
 }
@@ -197,9 +241,22 @@ impl Order {
             news.borrow_and_update();
             if self.lock().admit(ticket, firm, room()) {
                 self.changed();
-                return Place { order: self.clone(), ticket };
+                return Place { order: self.clone(), ticket, over: false };
             }
             let _ = news.changed().await;
+        }
+    }
+
+    /// Its first word is here.
+    pub fn speaks(&self, ticket: u64) {
+        let mut inner = self.lock();
+        let Some(out) = inner.out.iter_mut().find(|o| o.ticket == ticket) else { return };
+        let (Some(beside), late) = (out.beside.take(), out.since.elapsed() >= LATE) else { return };
+        if beside.iter().all(|t| inner.out.iter().any(|o| o.ticket == *t)) {
+            // They still run: it stands where the other one stood.
+            inner.kept = 0;
+        } else if late {
+            inner.kept += 1;
         }
     }
 
@@ -372,6 +429,42 @@ mod tests {
         // Once it is through there is nothing left to raise.
         drop(ahead);
         assert!(!order.rises(ticket, Need::Answer));
+    }
+
+    #[test]
+    fn a_server_that_writes_on_for_nobody_is_noticed() {
+        let order = Order::new();
+        // Hung up on beside one that goes on; the next one's first word comes
+        // `late`, and before the other one's end or after it.
+        let hangs_up = |after_the_other: bool| {
+            let step = now(&order, Need::Step, TWO).unwrap();
+            drop(now(&order, Need::Look, TWO).unwrap());
+            let answer = now(&order, Need::Answer, TWO).unwrap();
+            if after_the_other {
+                step.is_over();
+                order.lock().out.iter_mut().for_each(|o| o.since -= LATE);
+                order.speaks(answer.ticket);
+            } else {
+                order.speaks(answer.ticket);
+                step.is_over();
+            }
+            answer.is_over();
+        };
+        hangs_up(true);
+        hangs_up(false);
+        hangs_up(true);
+        assert!(!order.lock().keeps(), "once may be chance");
+        hangs_up(true);
+        assert!(order.lock().keeps());
+        // Nothing is begun there that may have to make way.
+        assert!(now(&order, Need::Ahead, TALKING).is_none() && now(&order, Need::Quiet, TALKING).is_none());
+        let step = now(&order, Need::Step, TWO).unwrap();
+        assert!(now(&order, Need::Quiet, TWO).is_none());
+        step.is_over();
+        now(&order, Need::Quiet, TWO).unwrap().is_over();
+        // Another server behind the same address.
+        hangs_up(false);
+        assert!(now(&order, Need::Ahead, TALKING).is_some());
     }
 
     #[test]

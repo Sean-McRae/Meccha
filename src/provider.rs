@@ -1316,7 +1316,10 @@ impl ProviderClient {
                 let place = order.enter(ticket, need, opts.firm, || room().unwrap_or(order::Room::MANY)).await;
                 tokio::select! {
                     biased;
-                    reply = self.stream_with_options_unboxed(req, CallOptions { ticket, ..opts }, on_delta, on_retry) => return reply,
+                    reply = self.stream_with_options_unboxed(req, CallOptions { ticket, ..opts }, on_delta, on_retry) => {
+                        place.is_over();
+                        return reply;
+                    }
                     _ = order.given_up(ticket), if opts.ticket == 0 || need == Need::Ahead => {}
                 }
                 // The connection is closed: the server has the place again.
@@ -1384,7 +1387,12 @@ impl ProviderClient {
                     return;
                 }
                 emitted.store(true, Ordering::SeqCst);
-                first_token.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+                first_token.lock().unwrap().get_or_insert_with(|| {
+                    if opts.ticket != 0 {
+                        crate::swarm::order::at(&self.config.base_url).speaks(opts.ticket);
+                    }
+                    std::time::Instant::now()
+                });
                 if !inline_on {
                     tell(delta);
                     return;
