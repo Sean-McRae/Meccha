@@ -13,6 +13,7 @@
 //! | [`dialogs`] | `DIALOG_AUTO_ACCEPT`, `install_dialog_handler`, `reassert_dialog_handler`, `dialog_mode`, `resolve_dialog` |
 //! | [`secret`] | Fields whose text is never repeated |
 //! | [`press`] | What a press does, asked right before it happens |
+//! | [`heard`] | Whether the page took it |
 //! | [`actions`] | `make_tools`' 24 registry entries (`evaluate` override, `batch`; the `screenshot` slot is the capture package's [`ScreenshotAction`](crate::capture::shot::ScreenshotAction)) |
 //! | [`stealth_timer`] | `reset_stealth_timer`, `_report_stealth_delay` |
 //! | [`state`] | `_meccha_mouse_pos`, `_meccha_held_mods` |
@@ -30,6 +31,7 @@ pub mod dialogs;
 pub mod ground;
 pub mod secret;
 pub mod press;
+pub mod heard;
 pub mod actions;
 pub mod stealth_timer;
 pub mod state;

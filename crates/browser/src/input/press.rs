@@ -287,7 +287,7 @@ pub(crate) async fn script(inst: &Arc<BrowserInstance>, sid: &str, code: &str) -
         return Ok(());
     }
     let Some((gate, inst)) = Gates::of(inst).open() else { return Ok(()) };
-    let under = in_script(&inst, sid, code).await;
+    let under = if clicks_by_script(code) { in_script(&inst, sid, code).await } else { None };
     gate.press(&Press { how: How::Script, under, code: code.to_string() }).map_err(|why| refused(How::Script, &why))
 }
 
@@ -423,9 +423,9 @@ fn found(cell: &'static std::sync::OnceLock<regex::Regex>, pattern: &str, code: 
     cell.get_or_init(|| regex::Regex::new(pattern).expect("valid regex")).is_match(code)
 }
 
-/// Whether a script presses or sends something by itself, as it is written.
+/// Whether a script may press or send something by itself, as it is written.
 pub fn presses_by_script(code: &str) -> bool {
-    clicks_by_script(code) || sends_by_script(code)
+    clicks_by_script(code) || sends_by_script(code) || !calls_by_script(code).is_empty()
 }
 
 /// `x.click()`, `f.submit()`, an event made for it.
@@ -436,10 +436,53 @@ pub fn clicks_by_script(code: &str) -> bool {
         || code.contains("dispatchEvent") && found(&EVENTS, r#"['"`](?:(?:dbl)?click|submit|(?:mouse|pointer|key|touch)\w+)['"`]"#, code)
 }
 
-/// A request that changes something where it goes.
+/// A form it sends off, without its button.
+pub fn submits_by_script(code: &str) -> bool {
+    static SUBMITS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    found(&SUBMITS, r#"(?:\.\s*|\[\s*['"`])(?:submit|requestSubmit)(?:['"`]\s*\])?\s*(?:\(|\?\.|\.\s*(?:call|apply|bind)\b)"#, code)
+        || code.contains("dispatchEvent") && ["'submit'", "\"submit\"", "`submit`"].iter().any(|w| code.contains(w))
+}
+
+/// A request that changes something where it goes, wherever in the script its
+/// method is written.
 pub fn sends_by_script(code: &str) -> bool {
-    static SENDS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    found(&SENDS, r#"(?i)\bsendBeacon\b|(?:\$|\bjquery|\baxios)\s*\.\s*(?:post|put|patch|delete)\s*\(|(?:\bfetch\b|\bXMLHttpRequest\b|\baxios\b|\bajax\b)[\s\S]*['"`](?:post|put|patch|delete)['"`]"#, code)
+    static ALONE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ASKS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static METHOD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static SOCKET: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    found(&ALONE, r"(?i)\bsendBeacon\b|(?:\$|\bjquery|\baxios)\s*\.\s*(?:post|put|patch|delete)\s*\(", code)
+        || found(&ASKS, r"(?i)\bfetch\b|\bXMLHttpRequest\b|\baxios\b|\bajax\b|\bnew\s+Request\b", code) && found(&METHOD, r#"(?i)['"`](?:post|put|patch|delete)['"`]"#, code)
+        || code.contains("WebSocket") && found(&SOCKET, r"\.\s*send\s*\(", code)
+}
+
+/// The page's own functions it calls, by the words in their names:
+/// `sendMessage()` is "send message".
+pub fn calls_by_script(code: &str) -> Vec<String> {
+    static CALLS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static WORDS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let calls = CALLS.get_or_init(|| regex::Regex::new(r"([\w$.]+)\s*\(").expect("valid regex"));
+    let words = WORDS.get_or_init(|| regex::Regex::new(r"[A-Z]?[a-z]+|[A-Z]+").expect("valid regex"));
+    let own = |name: &str| ["function ", "const ", "let ", "var "].iter().any(|w| code.contains(&format!("{w}{name}")));
+    let mut out: Vec<String> = Vec::new();
+    let page = |path: &str| ["window.", "globalThis.", "self.", "top.", "parent."].iter().find_map(|w| path.strip_prefix(w)).unwrap_or(path).to_string();
+    // What hangs on something else is not the page's own.
+    for name in calls.captures_iter(code).map(|c| page(&c[1])).filter(|n| !n.contains('.') && !own(n)) {
+        let said: Vec<String> = words.find_iter(&name).map(|w| w.as_str().to_lowercase()).collect();
+        let said = said.join(" ");
+        if said.contains(' ') && !out.contains(&said) {
+            out.push(said);
+        }
+    }
+    out
+}
+
+/// The addresses a script that sends something names, as http ones.
+pub fn sent_to(code: &str) -> Vec<String> {
+    if !sends_by_script(code) {
+        return Vec::new();
+    }
+    let schemes = [("http://", "http://"), ("https://", "https://"), ("ws://", "http://"), ("wss://", "https://")];
+    words_in(code).iter().filter_map(|w| schemes.iter().find_map(|(from, to)| Some(format!("{to}{}", w.strip_prefix(from)?)))).collect()
 }
 
 /// The words in quotes in a script: what it looks for on the page.
@@ -482,13 +525,16 @@ mod tests {
         for code in ["document.querySelector('#buy').click()", "f.submit()", "document.forms[0].requestSubmit()", "b['click']()", "b?.click?.()", "HTMLElement.prototype.click.call(b)", "b.dispatchEvent(new MouseEvent('click'))"] {
             assert!(clicks_by_script(code), "{code}");
         }
-        for code in ["document.querySelector('button[type=submit]').innerText", "x.addEventListener('click', f)", "return document.title", "x.clicks", "el.onclick === null", "f.dispatchEvent(new Event('input'))"] {
-            assert!(!presses_by_script(code), "{code}");
+        for code in ["document.querySelector('button[type=submit]').innerText", "x.addEventListener('click', f)", "return document.title", "x.clicks", "el.onclick === null", "x.removeEventListener('a', f)", "function sendRow(r) { return r } sendRow(1)", "const m = new Map(); m.delete('a')", "f.dispatchEvent(new Event('input'))"] {
+            assert!(!clicks_by_script(code) && !sends_by_script(code) && calls_by_script(code).is_empty(), "{code}");
         }
-        for code in ["fetch('/a', {method: 'POST'})", "navigator.sendBeacon('/a', b)", "$.post('/a')", "const x = new XMLHttpRequest(); x.open(\"put\", u)"] {
+        for code in ["fetch('/a', {method: 'POST'})", "navigator.sendBeacon('/a', b)", "$.post('/a')", "const x = new XMLHttpRequest(); x.open(\"put\", u)", "const how = 'POST'; await fetch(u, {method: how, body})", "fetch(new Request(u, {method: `DELETE`}))", "new WebSocket(u).send('hi')"] {
             assert!(sends_by_script(code), "{code}");
         }
         assert!(!sends_by_script("await (await fetch('/a')).json()"));
+        assert!(submits_by_script("document.forms[0].submit()") && submits_by_script("HTMLFormElement.prototype.submit.call(f)") && !submits_by_script("q('button[type=submit]').click()"));
+        assert_eq!(calls_by_script("await window.sendMessage('hi'); parse(buyNow ()); a.placeOrder(); b[0].sendAll()"), ["send message", "buy now"]);
+        assert_eq!(sent_to("navigator.sendBeacon('https://x.example/a', 'b')"), ["https://x.example/a"]);
         assert_eq!(words_in(r#"q('#buy', "Buy \"now\"")"#), ["#buy", "Buy \"now\""]);
     }
 

@@ -172,12 +172,15 @@ fn told(how: How, u: &Under, does: &str, inner: bool, site: &str, wrote: &[(Stri
     Pressed { how: Some(how), name, effects: kinds, sends, does: does.to_string(), unnamed: u.unknown, inner, field: u.field.is_some(), ..Pressed::default() }
 }
 
-/// What a script presses: the controls its words lead to, or else the words.
+/// What a script presses and sends: the controls its words lead to, or else
+/// the words; the forms it sends off, its own requests, and what the page's
+/// functions it calls are named after.
 fn scripted(code: &str, u: Option<&Under>, does: &str, site: &str) -> Option<Pressed> {
-    if !press::presses_by_script(code) {
+    let (clicks, submits, sends) = (press::clicks_by_script(code), press::submits_by_script(code), press::sends_by_script(code));
+    let called: Vec<(&'static str, String)> = press::calls_by_script(code).into_iter().filter_map(|name| Some((pressed(&name, "")?, name))).collect();
+    if !clicks && !submits && !sends && called.is_empty() {
         return None;
     }
-    let clicks = press::clicks_by_script(code);
     let mut here = Under { title: u.map(|u| u.title.clone()).unwrap_or_default(), ..Under::default() };
     if clicks {
         let words: Vec<String> = press::words_in(code).iter().map(|w| w.trim().to_lowercase()).filter(|w| w.chars().count() > 1).collect();
@@ -190,10 +193,25 @@ fn scripted(code: &str, u: Option<&Under>, does: &str, site: &str) -> Option<Pre
         }
     }
     let mut p = told(How::Script, &here, does, false, site, &[]);
-    p.unnamed = clicks && here.names.is_empty();
-    if press::sends_by_script(code) && !p.effects.contains(&POSTS) {
+    for (effect, name) in called {
+        if !p.effects.contains(&effect) {
+            p.effects.push(effect);
+        }
+        if p.name.is_empty() {
+            p.name = name;
+        }
+    }
+    // A form that only looks for something sends nothing.
+    let form = submits && !u.is_some_and(|u| sends_nothing("", &pairs(&u.near), &u.fields));
+    if (form || sends) && !p.effects.contains(&POSTS) {
         p.effects.push(POSTS);
-        p.sends = Some(Sending { place: site.into(), title: here.title, ..Sending::default() });
+    }
+    p.unnamed = clicks && here.names.is_empty();
+    if p.effects.contains(&POSTS) {
+        // It goes where the script says, which need not be this site.
+        let to = press::sent_to(code).iter().filter_map(|url| site_of(url)).find(|to| to != site && !own_machine(to));
+        let fields = u.map(|u| u.fields.clone()).unwrap_or_default();
+        p.sends = Some(sending("", to.as_deref().unwrap_or(site), &here.title, &[], &fields));
     }
     Some(p)
 }
@@ -429,7 +447,9 @@ pub async fn judge(known: &Known, eye: Option<&Eye>, call: &Call, here: Option<S
         }
         // A page that is being made here buys and sends nothing.
         let place = site.clone().unwrap_or_default();
-        if own_machine(&place) {
+        let code = (kind == Some(Does::Runs)).then(|| c.params.get("code").map(as_text)).flatten().unwrap_or_default();
+        let leaves = press::sent_to(&code).iter().any(|url| !own_machine(&site_of(url).unwrap_or_default()));
+        if own_machine(&place) && !leaves {
             (acted, changed, out.alone) = (true, true, false);
             continue;
         }
@@ -563,9 +583,8 @@ pub async fn judge(known: &Known, eye: Option<&Eye>, call: &Call, here: Option<S
                 }
             }
             Some(Does::Runs) => {
-                let code = c.params.get("code").map(as_text).unwrap_or_default();
                 if press::presses_by_script(&code) {
-                    let u = match eye { Some(e) => e.script(&c, &code).await, None => None };
+                    let u = match eye { Some(e) if press::clicks_by_script(&code) => e.script(&c, &code).await, _ => None };
                     out.presses.extend(scripted(&code, u.as_ref(), &word, &place).map(|p| Pressed { guess: changed, first: !acted, ..p }));
                 }
                 focus = Focus::NotKnown;

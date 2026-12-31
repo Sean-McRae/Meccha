@@ -580,7 +580,7 @@ impl Drive<'_> {
                 let line = call.params.get("index").and_then(aim::as_index).and_then(|i| self.line(i)).filter(|l| !l.name.is_empty());
                 if let (Some(l), Some(Value::String(said))) = (line, o.body.get_mut("extracted_content")) {
                     if let Some(desc) = said.strip_prefix("Clicked ") {
-                        let after = desc.find(". Automatically switched").map_or("", |i| &desc[i..]);
+                        let after = [". Automatically switched", crate::browser::input::heard::UNANSWERED].iter().find_map(|w| desc.find(w)).map_or("", |i| &desc[i..]);
                         *said = format!("Clicked {} \"{}\"{after}", l.role, page::cap(&l.name, 80));
                     }
                 }

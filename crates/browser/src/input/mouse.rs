@@ -8,6 +8,7 @@
 
 use super::super::pyfmt::{py_json, py_repr_str, py_round, truthy};
 use super::super::traits::{ActionCtx, ActionError, ActionResult};
+use super::heard::{Heard, UNANSWERED};
 use super::frames::{deepest_frame_at, frame_world, py_type};
 use super::num::PyNum;
 use super::reach::{pressed, reach};
@@ -197,6 +198,8 @@ pub async fn mouse_click(
     move_to(ctx, &cdp, &sid, cx, cy, 0, straight, mods).await?;
     let (cx, cy, ear) = reach(ctx, &cdp, &sid, t, cx, cy, 0, mods).await?;
     let (x, y) = (cx.to_json(), cy.to_json());
+    // A frame of another site is asked by its own ear.
+    let heard = if ear.is_none() { Heard::page(&cdp, &ctx.instance, &sid).await } else { None };
     for n in 1..=clicks.max(1) {
         mouse_event(
             &cdp,
@@ -213,9 +216,12 @@ pub async fn mouse_click(
         .await?;
     }
     pressed(&ear, cx, cy).await?;
-    Ok(ActionResult::content(format!(
-        "mouse {button} click x{clicks} at ({cx},{cy})"
-    )))
+    let answered = match heard {
+        Some(h) => h.taken(true).await.map_err(ActionError::value)?,
+        None => true,
+    };
+    let after = if answered { "" } else { UNANSWERED };
+    Ok(ActionResult::content(format!("mouse {button} click x{clicks} at ({cx},{cy}){after}")))
 }
 
 /// Approach, press, leave held.

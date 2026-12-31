@@ -13,6 +13,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::cursor;
+use crate::input::heard::{Heard, UNANSWERED};
 use crate::input::{mouse::TargetArgs, num::PyNum, reach::reach};
 use crate::net;
 use crate::net::downloads::{DownloadSignal, FileDownloaded};
@@ -115,7 +116,7 @@ async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
         let tabs_before: HashSet<String> = page_targets(ctx).into_iter().map(|t| t.target_id).collect();
         let expected = leads_to_new_tab(&s, &node).await;
         spawn_highlight(s.clone(), node.backend_node_id);
-        let metadata = with_event_timeout(
+        let mut metadata = with_event_timeout(
             "ClickElementEvent",
             "DefaultActionWatchdog.on_ClickElementEvent",
             15.0,
@@ -136,7 +137,7 @@ async fn click(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
                 ..Default::default()
             });
         }
-        let memory = format!("Clicked {element_desc}") + &detect_new_tab_opened(ctx, &tabs_before, expected).await;
+        let memory = format!("Clicked {element_desc}") + &detect_new_tab_opened(ctx, &tabs_before, expected).await + metadata.as_mut().and_then(|m| m.shift_remove("answered")).filter(|a| a == false).map_or("", |_| UNANSWERED);
         Ok(ActionResult {
             extracted_content: Some(memory),
             metadata: metadata.map(Value::Object),
@@ -632,7 +633,7 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
             Still::Left => return Err(BuError::browser_ltm(LEFT.to_string(), LEFT.to_string())),
         }
     }
-    let Some(Place { x: cx, y: cy, .. }) = at else {
+    let Some(Place { x: cx, y: cy, oid, .. }) = at else {
         // Asked for: a click by script, which nothing on top can stop.
         return match js_click(&s, backend, "Failed to find DOM element based on backendNodeId, maybe page content changed?").await {
             Ok(()) => Ok(None),
@@ -652,9 +653,14 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
     }
     let result: BuResult<Option<Map<String, Value>>> = async {
+        let heard = Heard::on(&s.cdp, &s.session_id, &oid).await;
         let event = |kind: &str| json!({"type": kind, "x": cx, "y": cy, "button": "left", "clickCount": 1});
         let held = Duration::from_secs_f64(FRAME);
-        s.cdp.press_and_release(event("mousePressed"), event("mouseReleased"), held, &s.session_id, Duration::from_secs(5)).await?;
+        let done = s.cdp.press_and_release(event("mousePressed"), event("mouseReleased"), held, &s.session_id, Duration::from_secs(5)).await?;
+        let answered = match heard {
+            Some(h) => h.taken(done).await.map_err(|why| BuError::browser_ltm(why.clone(), why))?,
+            None => done,
+        };
         if let (true, Some(pre), Some(oid)) = (is_toggle, pre_checked.as_ref().filter(|v| !v.is_null()), checkbox_oid.as_deref()) {
             let verify: BuResult<Value> = async {
                 // One that takes a moment is waited for, never clicked again:
@@ -675,18 +681,23 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
                 m.insert("click_x".into(), json!(cx));
                 m.insert("click_y".into(), json!(cy));
                 m.insert("checked".into(), post);
+                m.insert("answered".into(), json!(answered));
                 return Ok(Some(m));
             }
         }
         let mut m = Map::new();
         m.insert("click_x".into(), json!(cx));
         m.insert("click_y".into(), json!(cy));
+        m.insert("answered".into(), json!(answered));
         Ok(Some(m))
     }
     .await;
     // The press may have gone through before the error came: a second click
     // by another way is the agent's to decide.
-    let result = result.map_err(|e| BuError::exception(format!("Failed to click element: {}", e.message())));
+    let result = result.map_err(|e| match e {
+        told @ BuError::Browser { .. } => told,
+        e => BuError::exception(format!("Failed to click element: {}", e.message())),
+    });
     // finally: refocus the agent target and release a paused debugger.
     if let Ok(Ok(page)) = tokio::time::timeout(Duration::from_secs(3), ctx.instance.focused_page()).await {
         let _ = page

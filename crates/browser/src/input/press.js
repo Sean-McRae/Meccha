@@ -52,6 +52,8 @@
   const PRESSABLE = 'button,summary,a[href],area[href],input,select,textarea,[role],[contenteditable=""],[contenteditable=true]';
   const all = (root) => [...root.querySelectorAll(PRESSABLE)].filter((e) => { const r = role(e); return (FIELD.test(r) || PRESSED.test(r)) && shown(e); });
   const said = (e) => [role(e), name(e)];
+  const secret = (e) => e.type === 'password' || /(^|\s)(current|new)-password(\s|$)/i.test(attr(e, 'autocomplete'));
+  const value = (e) => cut(tag(e) === 'select' ? (e.selectedOptions[0] || {}).text : e.value === undefined ? e.innerText : e.value, 300);
   // The button a form is sent with.
   const sends = (f) => f && [...f.elements, ...f.querySelectorAll('input[type=image]')].find((b) => /^(submit|image)$/.test(b.type) && !b.disabled);
 
@@ -60,11 +62,12 @@
     const got = new Set();
     const add = (e) => {
       if (got.size >= 60) return;
-      if (tag(e) === 'form') { const b = sends(e); got.add(b || e); return; }
+      if (tag(e) === 'form') { in_.add(e); const b = sends(e); got.add(b || e); return; }
       const c = e.closest && e.closest('button,summary,a[href],input,[role=button],[role=link],[role=menuitem],label');
       got.add(c || e);
     };
     let forms = false;
+    const in_ = new Set();
     for (const w of words) {
       if (w === '()form') { forms = true; continue; }
       for (const s of [w, '#' + w, '.' + w, '[name="' + w + '"]']) {
@@ -74,7 +77,11 @@
       }
     }
     if (forms) for (const f of document.forms) add(f);
-    return { names: [...got].map((e) => [role(e), tag(e) === 'form' ? '' : name(e)]).filter((n) => n[1]).slice(0, 60), title: cut(document.title, 300) };
+    // What is written in those forms tells a search from a message.
+    const written = [...in_].flatMap((f) => all(f)).filter((e) => /^(textbox|searchbox|combobox)$/.test(role(e))).slice(0, 40);
+    const near = written.map(said);
+    const fields = written.filter((e) => !secret(e)).map((e) => [name(e), value(e)]).filter((f) => f[1]);
+    return { near, fields, names: [...got].map((e) => [role(e), tag(e) === 'form' ? '' : name(e)]).filter((n) => n[1]).slice(0, 60), title: cut(document.title, 300) };
   }
 
   let el = this && this.nodeType === 3 ? this.parentElement : this;
@@ -137,8 +144,8 @@
   for (const e of list) {
     if (out.fields.length >= 40) break;
     if (!/^(textbox|searchbox|combobox)$/.test(role(e))) continue;
-    if (e.type === 'password' || /(^|\s)(current|new)-password(\s|$)/i.test(attr(e, 'autocomplete'))) continue;
-    const v = cut(tag(e) === 'select' ? (e.selectedOptions[0] || {}).text : e.value === undefined ? e.innerText : e.value, 300);
+    if (secret(e)) continue;
+    const v = value(e);
     if (v) out.fields.push([name(e), v]);
   }
   return out;

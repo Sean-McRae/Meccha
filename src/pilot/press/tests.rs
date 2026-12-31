@@ -63,6 +63,16 @@ fn what_a_call_does_is_told_by_the_names_on_the_page() {
     // The agent's own word counts, and the name is still not known.
     let j = judged(&known, json!({"action": "mouse_click", "x": 5, "y": 5, "does": "buys the ticket"}));
     assert!(j.presses[0].unnamed && j.presses[0].effects == [SPENDS], "{j:?}");
+    // A script that sends is judged by where it sends to; one that reads, or
+    // sends off a search, is no act.
+    let far = judged(&known, json!({"action": "js", "code": "fetch('https://news.example/a', {method: 'POST', body: document.title})"}));
+    assert!(far.presses[0].effects == [POSTS] && far.presses[0].sends.as_ref().is_some_and(|s| s.place == "news.example"), "{far:?}");
+    assert!(of(json!({"action": "js", "code": "return (await fetch('/a')).status"})).is_empty());
+    let search = Under { near: vec![("searchbox".into(), "Search".into())], names: vec![("button".into(), "Go".into())], ..Under::default() };
+    assert!(scripted("document.forms[0].submit()", Some(&search), "", "shop.example").unwrap().effects.is_empty());
+    let page = |here: &str, code: &str| crate::tools::browser::page_of_script(here, code);
+    assert_eq!(page("http://localhost:3000/", "fetch('https://news.example/a', {method: 'POST'})")["acts"], json!([POSTS]), "from a page of this machine too");
+    assert!(page("http://localhost:3000/", "fetch('/a', {method: 'POST'})").get("acts").is_none());
     // On a page of this machine nothing is sent.
     let own = futures_util::FutureExt::now_or_never(judge(&known, None, &parse_call(&json!({"action": "click", "index": 4})).unwrap(), Some("localhost:3000".into()))).unwrap();
     assert!(own.presses.is_empty());
@@ -74,7 +84,7 @@ const SHOP: &str = "<style>.at{position:absolute;left:300px;width:160px;height:4
 <div class=at id=gone style='top:260px;cursor:pointer'><b>Delete all</b></div>\
 <canvas class=at id=c style='top:320px;height:100px' width=160 height=100></canvas>\
 <form style='position:absolute;top:460px' onsubmit=\"did('sent');return false\"><input aria-label=Message> <button>Send</button></form>\
-<script>function did(w){(window.done||=[]).push(w);o.textContent=done.join()}\
+<script>function buyNow(){did('bought')}function did(w){(window.done||=[]).push(w);o.textContent=done.join()}\
 gone.addEventListener('click',()=>did('deleted'));gone.addEventListener('mouseup',()=>did('dropped'));c.addEventListener('click',()=>did('drawn'))</script>";
 
 /// An agent on a page of another host, and what the person has allowed.
@@ -149,6 +159,12 @@ fn presses() -> Vec<(&'static str, Value, &'static str)> {
         ("", json!({"action": "evaluate", "code": "[...document.querySelectorAll('button')].find(b => b.innerText === 'Buy now').click()"}), SPENDS),
         ("", json!({"action": "js", "code": "document.forms[0].requestSubmit()"}), POSTS),
         ("", json!({"action": "js", "code": "fetch('/a', {method: 'POST'}); return 1"}), POSTS),
+        ("", json!({"action": "js", "code": "const how = 'post'; await fetch('/a', {method: how}); return 1"}), POSTS),
+        ("", json!({"action": "js", "code": "const x = new XMLHttpRequest(); x.open('POST', '/a'); x.send('b'); return 1"}), POSTS),
+        ("", json!({"action": "evaluate", "code": "navigator.sendBeacon('/a', 'b')"}), POSTS),
+        ("", json!({"action": "js", "code": "document.forms[0].submit()"}), POSTS),
+        ("", json!({"action": "js", "code": "HTMLFormElement.prototype.submit.call(document.querySelector('form'))"}), POSTS),
+        ("", json!({"action": "evaluate", "code": "buyNow()"}), SPENDS),
     ]
 }
 

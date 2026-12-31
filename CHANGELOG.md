@@ -28,6 +28,8 @@ All notable changes to Meccha, newest first.
 - **One way to drag.** Whether a page follows the mouse or uses the browser's own drag and drop no longer has to be known beforehand.
 - **What a page asks is no longer answered by itself.** Questions such as "Delete all?" or "Leave this page?" wait for the agent, and saying OK to one that deletes, buys or sends is asked about like pressing such a button.
 - **Every press is judged by what lies there.** A click by coordinates, a tap, a drop, Enter or Space on a focused button and a script that clicks are asked about like a click on that button by its name. Just before the press Meccha looks again: is something else there by then, nothing is pressed and the agent is told. Where a page names nothing, as in a drawing or a game, the agent says what a press does, and the question says that the name is not known.
+- **"Clicked" means that the page took it.** On a page that draws a button anew while it is pressed, a click could be lost and was still called done. Now the page is listened to, and what it did not take is told.
+- **A script that sends by itself is asked about like the button**: requests that change something, forms it sends off, and functions of the page such as `buyNow()`, by where it sends to.
 - **Several steps in one call stop at a surprise**, such as a page that went somewhere else by itself.
 - **Cookie banners are the agent's to answer.** The extension that answers cookie banners by itself is off; `"cookie_banners": true` under `browser` turns it on.
 

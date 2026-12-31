@@ -451,8 +451,9 @@ impl CdpClient {
     /// Press a button and let it go `held` later, however long the page takes
     /// to answer the press: on a busy one it could draw something else under
     /// the pointer meanwhile, and the click would be lost. Nobody waits longer
-    /// than `patience`; a page that a dialog stops answers neither.
-    pub(crate) async fn press_and_release(&self, down: Value, up: Value, held: Duration, session_id: &str, patience: Duration) -> Result<(), CdpError> {
+    /// than `patience`; a page that a dialog stops answers neither. Gives
+    /// whether both were answered.
+    pub(crate) async fn press_and_release(&self, down: Value, up: Value, held: Duration, session_id: &str, patience: Duration) -> Result<bool, CdpError> {
         const MOUSE: &str = "Input.dispatchMouseEvent";
         let sid = Some(session_id);
         let mut sent = Vec::new();
@@ -467,14 +468,15 @@ impl CdpClient {
             }
             sent.push(self.begin(MOUSE, event, sid)?);
         }
+        let mut answered = true;
         let until = tokio::time::Instant::now() + patience;
         for s in sent {
             match s.answer(MOUSE, until.saturating_duration_since(tokio::time::Instant::now())).await {
                 Err(e) if !e.is_timeout() => return Err(e),
-                _ => {}
+                r => answered &= r.is_ok(),
             }
         }
-        Ok(())
+        Ok(answered)
     }
 
     /// Write a command now; its answer is awaited apart. Commands reach a

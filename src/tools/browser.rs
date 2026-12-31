@@ -936,6 +936,14 @@ fn sites_of(call: &Call, here: Option<String>) -> Vec<String> {
         if (quiet || !looks_only(c)) && !out.contains(&site) {
             out.push(site);
         }
+        // A script may send to another place than the page it runs on.
+        if let ("js" | "evaluate", Some(code)) = (c.action.as_str(), c.params.get("code").and_then(Value::as_str)) {
+            for to in meccha_browser::input::press::sent_to(code).iter().filter_map(|url| site_of(url)) {
+                if !out.contains(&to) {
+                    out.push(to);
+                }
+            }
+        }
     }
     out
 }
@@ -975,6 +983,16 @@ fn page_of(hub: Option<&Arc<Hub>>, client: &str, input: &Value) -> Option<Value>
     }
     page.insert("sites".into(), json!(sites));
     Some(Value::Object(page))
+}
+
+/// What is put on a script that runs on the page `here`.
+#[cfg(test)]
+pub(crate) fn page_of_script(here: &str, code: &str) -> Value {
+    let call = parse_call(&json!({"action": "js", "code": code})).unwrap();
+    let mut page = Map::new();
+    page.insert("sites".into(), json!(sites_of(&call, site_of(here))));
+    now(crate::pilot::press::judge(&Default::default(), None, &call, site_of(here))).unwrap().put(&mut page);
+    Value::Object(page)
 }
 
 /// The answer of something that waits for nothing.
