@@ -492,7 +492,7 @@ mod tests {
     fn what_a_mark_hides_is_said() {
         let at = tempfile::tempdir().unwrap();
         let path = at.path().join("rows.png");
-        let draw = |rows: u32| RgbImage::from_fn(400, 300, |x, y| if (y / 21) < rows && y % 21 >= 5 && y % 21 < 17 && x % 12 < 2 { Rgb([40; 3]) } else { Rgb([245; 3]) }).save(&path).unwrap();
+        let draw = |rows: u32| RgbImage::from_fn(400, 300, |x, y| if (y / 21) < rows && y % 21 >= 5 && y % 21 < 17 && x % 12 < 2 && (12..388).contains(&x) { Rgb([40; 3]) } else { Rgb([245; 3]) }).save(&path).unwrap();
         let rows: Vec<(String, [i32; 4])> = (0..14).map(|n| (format!("Request {n}"), [0, n * 21 + 4, 400, 14])).collect();
         let shown = Shown { words: rows, ..seen((400, 300), &[]) };
         let one = json!({"marks": {"do": "box", "at": [0, 88, 400, 14], "text": "This one"}});
