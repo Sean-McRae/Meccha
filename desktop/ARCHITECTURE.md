@@ -167,6 +167,11 @@ only that one knows. What the program asks on the way (install this? trust
 that?) is a dialog of `settings/ask.js`: only a press on an answer answers it.
 `scripts/mock-answers.js` holds what the pictures show.
 
+`settings/config.js` draws what `/config` names: a page takes the settings it
+wants and changes one with `put(one, label)`. The Computer page takes the
+settings `own-cursor` (on, off) and `shared-mouse` (ask me, when I am idle,
+never) of the section Computer, and says so when the program has neither.
+
 ## The engine (`chat/engine.js`)
 
 | Call | What it does |
