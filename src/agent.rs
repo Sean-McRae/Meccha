@@ -2211,6 +2211,7 @@ impl Agent {
 
     pub async fn compact_now(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Result<String> {
         self.state.review.pause().await;
+        self.state.tidy.pause();
         self.compact_internal("manual", tx, false).await
     }
 
@@ -4386,6 +4387,7 @@ impl Agent {
             // The person goes first: a review beside the prompt gives up the
             // model now, and its files join the next one.
             self.state.review.pause().await;
+            self.state.tidy.pause();
             // Findings that just came in are part of this turn already.
             self.state.review.take_note();
         }
@@ -5830,6 +5832,13 @@ impl Agent {
             }
             let _ = self.persist_harness_state();
             crate::polish::look_around(&self.runtime.cwd);
+            // With a person at the prompt: what was put down twice is drawn
+            // together once they are quiet.
+            if self.interactive && !self.runtime.unattended && !self.state.daemon.in_daemon() && self.runtime.loaded.settings.memory.tidy != Some(false) {
+                let mut ctx = self.tool_context();
+                (ctx.event_tx, ctx.interactive) = (None, false);
+                crate::memory::tidy::when_quiet(ctx, self.model.clone());
+            }
             // What this session observed about the model, for the next one.
             self.runtime.provider.models.flush_ledger();
         }
