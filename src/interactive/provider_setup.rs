@@ -102,6 +102,9 @@ fn address(raw: &str) -> std::result::Result<String, String> {
 /// Ask for an address in a field of its own until it is one; `typed` is what
 /// was written elsewhere already.
 fn ask_address(dialog: &mut Dialog, typed: &str, placeholder: &str, color: bool) -> Option<String> {
+    if crate::live::on() {
+        return ask_address_elsewhere(dialog, typed, placeholder, color);
+    }
     let mut field = LineEditor::default();
     let mut wrong = None;
     if !typed.is_empty() {
@@ -125,6 +128,19 @@ fn ask_address(dialog: &mut Dialog, typed: &str, placeholder: &str, color: bool)
                 wrong = None;
             }
         }
+    }
+}
+
+/// The same as a question, for a program that draws it.
+fn ask_address_elsewhere(dialog: &mut Dialog, typed: &str, placeholder: &str, color: bool) -> Option<String> {
+    let mut text = typed.to_string();
+    loop {
+        let wrong = match address(&text) {
+            Ok(url) => return Some(url),
+            Err(_) if text.is_empty() => Vec::new(),
+            Err(why) => vec![why],
+        };
+        text = step(dialog, &wrong, "Server address", vec![Choice::new("Address").editable(placeholder)], 0, color)?.1;
     }
 }
 

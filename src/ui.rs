@@ -2,6 +2,7 @@
 //! use a deny-only prompter, while the interactive REPL supplies a terminal one.
 
 use anyhow::Result;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +83,26 @@ wait for the user's next message, which says what to do instead."
 /// stopped the turn at an earlier call's dialog.
 pub const NOT_RUN_MESSAGE: &str = "Not run: the user stopped the turn before this tool call ran.";
 
+/// Who asks: the call of the model, and the helper that made it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Asker<'a> {
+    /// The id of the tool call; empty when there is none.
+    pub call: &'a str,
+    /// A helper's type and id; `None` for the agent the person talks to.
+    pub helper: Option<(&'a str, &'a str)>,
+}
+
+/// One call that needs the person's word.
+#[derive(Clone, Copy, Debug)]
+pub struct PermissionAsk<'a> {
+    pub asker: Asker<'a>,
+    pub tool: &'a str,
+    pub input: &'a Value,
+    pub reason: &'a str,
+    /// Give up once they have been away for the away limit.
+    pub while_there: bool,
+}
+
 pub trait Prompter: Send + Sync {
     fn ask_permission(&self, tool: &str, input: &Value, reason: &str) -> PermissionChoice;
     /// A subagent (e.g. `Explore`) needs approval; same dialog, labeled.
@@ -102,6 +123,26 @@ pub trait Prompter: Send + Sync {
     fn ask_question_unless(&self, questions: &Value, gone: &dyn Fn() -> bool) -> Result<(String, usize), String> {
         let _ = gone;
         self.ask_question(questions).map(|answers| (answers, questions.as_array().map_or(0, Vec::len)))
+    }
+
+    /// The question about a call, for one that can wait without holding up
+    /// the rest: two helpers may ask side by side. A terminal has one
+    /// keyboard and asks one after the other.
+    fn permission<'a>(&'a self, ask: PermissionAsk<'a>) -> BoxFuture<'a, PermissionChoice> {
+        Box::pin(async move {
+            let agent = ask.asker.helper.map(|(kind, _)| kind);
+            match agent {
+                _ if ask.while_there => self.ask_permission_while_there(agent, ask.tool, ask.input, ask.reason),
+                Some(agent) => self.ask_subagent_permission(agent, ask.tool, ask.input, ask.reason),
+                None => self.ask_permission(ask.tool, ask.input, ask.reason),
+            }
+        })
+    }
+
+    /// [`Prompter::ask_question_unless`] in the same way.
+    fn questions<'a>(&'a self, asker: Asker<'a>, questions: &'a Value, gone: &'a (dyn Fn() -> bool + Send + Sync)) -> BoxFuture<'a, Result<(String, usize), String>> {
+        let _ = asker;
+        Box::pin(async move { self.ask_question_unless(questions, gone) })
     }
 }
 

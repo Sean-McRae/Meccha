@@ -388,6 +388,10 @@ pub(super) fn adopt_skill(agent: &Agent, name: &str) -> Result<PathBuf> {
 /// wait for it; without one, say where the file is.
 pub(super) fn open_in_editor(path: &Path, cwd: &Path, color: bool) {
     let shown = nice_path(path, cwd);
+    if crate::live::on() {
+        // The editor of a terminal has nowhere to draw.
+        return out_note(&format!("{shown} · open it in your editor; changes load in the next session"), color);
+    }
     let Some(editor) = crate::composer::editor_program() else {
         out_note(&format!("{shown} · set $EDITOR to open it from here"), color);
         return;
@@ -513,7 +517,7 @@ pub(super) fn mode_about(mode: PermissionMode) -> &'static str {
 
 /// True when arrow-key pickers can run (both ends are terminals).
 pub(crate) fn picker_available() -> bool {
-    !crate::bottom::plain() && std::io::stdin().is_terminal()
+    crate::live::on() || !crate::bottom::plain() && std::io::stdin().is_terminal()
 }
 
 fn model_details(model: &crate::provider::ModelInfo) -> String {
@@ -529,13 +533,18 @@ fn model_details(model: &crate::provider::ModelInfo) -> String {
 }
 
 async fn switch_model(agent: &mut Agent, id: &str, color: bool) {
+    use_model(agent, id).await;
+    out_ok(&format!("Switched to {}", agent.model), color);
+}
+
+/// Use the model `id` from the next call on.
+pub(crate) async fn use_model(agent: &mut Agent, id: &str) {
     agent.model = id.to_string();
     // Its window is its own.
     agent.runtime.provider.refresh_window(id).await;
     if let Some(session) = &mut agent.session {
         session.meta.model = agent.model.clone();
     }
-    out_ok(&format!("Switched to {}", agent.model), color);
 }
 
 /// Picker rows for `/resume`. Sessions are titled by their first prompt, so
@@ -960,7 +969,9 @@ pub(crate) async fn handle_slash(
             } else if std::io::stdout().is_terminal() {
                 write_out("\x1b[2J\x1b[3J\x1b[H");
             }
-            print_banner_compact(agent, color);
+            if !crate::live::on() {
+                print_banner_compact(agent, color);
+            }
             *agent.state.usage.lock().unwrap() = Default::default();
             set_resumed(false);
             let short: String = old_id.chars().take(8).collect();
@@ -2060,14 +2071,14 @@ fn permissions_menu(agent: &Agent, color: bool) {
     }
 }
 
-/// The modes this system can hold to.
-fn permission_modes(agent: &Agent) -> Vec<(PermissionMode, &'static str)> {
-    PERMISSION_MODES.into_iter().filter(|(mode, _)| *mode != PermissionMode::Sandbox || agent.permissions.sandbox_available()).collect()
+/// The modes this system can hold to, and what each means.
+pub(crate) fn modes_here(permissions: &crate::permissions::PermissionEngine) -> Vec<(PermissionMode, &'static str)> {
+    PERMISSION_MODES.into_iter().filter(|(mode, _)| *mode != PermissionMode::Sandbox || permissions.sandbox_available()).collect()
 }
 
 fn pick_permission_mode(agent: &Agent, color: bool) {
     let current = agent.permissions.current_mode();
-    let modes = permission_modes(agent);
+    let modes = modes_here(&agent.permissions);
     let picker_rows: Vec<(String, String)> = modes
         .iter()
         .map(|(mode, desc)| (mode_name(*mode).to_string(), desc.to_string()))

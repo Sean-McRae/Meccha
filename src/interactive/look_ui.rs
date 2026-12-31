@@ -123,6 +123,12 @@ fn save_look(agent: &Agent, before: Option<theme::color::Rgb>, choice: &Choice, 
 /// Pick with a live preview: whatever the pointer or a key changes is used
 /// at once. Enter keeps it, Esc brings back what was.
 fn pick_look(agent: &Agent, line: &str, color: bool) -> Result<()> {
+    if crate::live::on() {
+        // It is about the terminal's own colors.
+        crate::live::needs_terminal();
+        print_looks(color);
+        return Ok(());
+    }
     let Some(mut dialog) = crate::select::Dialog::open(color) else { return Ok(()) };
     // The terminal may have changed its colors since the session began.
     theme::backdrop::ask_again();

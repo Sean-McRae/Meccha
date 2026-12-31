@@ -63,7 +63,10 @@ pub(crate) async fn voice_command(args: &str, color: bool) -> Result<()> {
 }
 
 async fn start(color: bool) -> Result<()> {
-    if !picker_available() {
+    if crate::live::on() {
+        crate::live::needs_terminal();
+    }
+    if !picker_available() || crate::live::on() {
         out_note("Voice needs an interactive terminal", color);
         return Ok(());
     }

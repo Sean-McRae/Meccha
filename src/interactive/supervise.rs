@@ -75,7 +75,7 @@ pub(crate) fn start(agent: &Agent) -> Watcher {
     crate::catchup::start(mission.as_ref(), &agent.runtime.cwd);
     crate::presence::enable_reporting();
     let stop = Arc::new(AtomicBool::new(false));
-    let handle = std::io::stdout().is_terminal().then(|| {
+    let handle = (crate::live::on() || std::io::stdout().is_terminal()).then(|| {
         let stop = stop.clone();
         let state = agent.state.clone();
         let hooks = agent.runtime.hooks.clone();

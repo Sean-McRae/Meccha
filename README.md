@@ -291,6 +291,15 @@ When stdin and stdout are both a terminal and `-p` is absent, Meccha opens an in
 
 In print mode the prompt comes from the arguments, stdin, or both. Piped stdin alone is the prompt. Next to a prompt argument it is added after it (`git diff | meccha -p "review this"`); if stdin stays open but sends nothing for 3 seconds, Meccha notes that on stderr and runs without it. With `--input-format stream-json`, it reads one JSON user message per line; consecutive messages share one session.
 
+For a program that wants the whole session and not only answers there is `meccha live`: an interactive session with one JSON object per line both ways, for as long as its input stays open. It sends the events of stream-json with partial messages, and asks for permission, puts questions, can be steered, stopped and switched to another mode or model in the middle of a turn, and runs every slash command. The desktop app is built on it; [docs/LIVE.md](docs/LIVE.md) has every line.
+
+```bash
+meccha live --cwd ~/project --resume 1a2b3c4d
+> {"type":"user","id":"m1","text":"fix the failing test"}
+< {"type":"ask","id":"a1","kind":"permission","title":"Run a command","input":{"command":"cargo test"}, …}
+> {"type":"answer","id":"a1","choice":"allow"}
+```
+
 Text output writes only the final answer to stdout. Errors, warnings, `--verbose` activity, and (when stderr is a terminal) a self-erasing `● Editing app.py · 12s` line go to stderr, so `meccha -p … > answer.md` captures just the answer, byte for byte. When stdout is a terminal, the answer's Markdown is rendered, and one line under it says what changed, how long it took and how to continue. When the reader of the output goes away (`meccha -p … | head`), the run stops with exit code `141`.
 
 Settings that cannot take effect are not passed over in silence. A file or folder named on the command line (`--settings`, `--mcp-config`, `--agents`, `--add-dir`, `--plugin-dir`) that is missing or invalid is an error. A permission rule for a tool that does not exist, or a broken settings file Meccha found by itself, is a warning on stderr.

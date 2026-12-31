@@ -15,6 +15,7 @@
 use super::{persist_state, ToolContext, ToolOutcome};
 use crate::mission::{short_duration, PendingQuestion};
 use crate::agent::AgentEvent;
+use crate::ui::Asker;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -50,7 +51,7 @@ pub(super) async fn ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     // Read now: it is what this conversation was when the agent asked.
     let about = asked_for(ctx);
     let total = questions.as_array().map_or(0, Vec::len);
-    match put(ctx, questions) {
+    match put_and_wait(ctx, questions).await {
         Ok((answers, answered)) if answered >= total => {
             heard(ctx, questions, &answers);
             ToolOutcome::ok(format!("User answers:\n{answers}"))
@@ -100,17 +101,39 @@ fn patience(ctx: &ToolContext) -> Duration {
 /// Open the dialog. The answers, and how many questions got one before
 /// nobody was there any more.
 fn put(ctx: &ToolContext, questions: &Value) -> Result<(String, usize), String> {
-    if let Some(tx) = &ctx.event_tx {
-        crate::dictate::wait_until_finished();
-        let _ = tx.send(AgentEvent::PromptActive(true));
-    }
-    let (opened, patience) = (Instant::now(), patience(ctx));
-    let left = || crate::presence::nobody_answers(opened.elapsed(), crate::presence::idle(), patience);
-    let answer = ctx.prompter.ask_question_unless(questions, &left);
-    if let Some(tx) = &ctx.event_tx {
-        let _ = tx.send(AgentEvent::PromptActive(false));
-    }
+    asking(ctx, true);
+    let answer = ctx.prompter.ask_question_unless(questions, &nobody_there(ctx));
+    asking(ctx, false);
     answer
+}
+
+/// [`put`] by the model's own call, beside which others may run.
+async fn put_and_wait(ctx: &ToolContext, questions: &Value) -> Result<(String, usize), String> {
+    asking(ctx, true);
+    let kind = (ctx.depth > 0).then(|| {
+        let helpers = ctx.state.subagents.lock().unwrap_or_else(|p| p.into_inner());
+        helpers.iter().find(|a| a.id == ctx.session_id).map(|a| a.agent_type.clone()).unwrap_or_default()
+    });
+    let asker = Asker { call: &ctx.call, helper: kind.as_deref().map(|kind| (kind, ctx.session_id.as_str())) };
+    let nobody = nobody_there(ctx);
+    let answer = ctx.prompter.questions(asker, questions, &nobody).await;
+    asking(ctx, false);
+    answer
+}
+
+fn asking(ctx: &ToolContext, on: bool) {
+    if let Some(tx) = &ctx.event_tx {
+        if on {
+            crate::dictate::wait_until_finished();
+        }
+        let _ = tx.send(AgentEvent::PromptActive(on));
+    }
+}
+
+/// Whether a question opened now will find nobody any more.
+fn nobody_there(ctx: &ToolContext) -> impl Fn() -> bool + Send + Sync {
+    let (opened, patience) = (Instant::now(), patience(ctx));
+    move || crate::presence::nobody_answers(opened.elapsed(), crate::presence::idle(), patience)
 }
 
 /// Settle the questions nobody answered, and tell the agent how.

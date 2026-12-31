@@ -814,6 +814,10 @@ pub(crate) fn delivered() {
 /// Print a line above the prompt while it waits for the person. False when
 /// it does not, or nobody would see it.
 pub(crate) fn say(row: &str) -> bool {
+    if crate::live::on() {
+        crate::live::notice(row);
+        return true;
+    }
     if !WAITING.load(Ordering::SeqCst) || crate::bottom::dialog_active() {
         return false;
     }
@@ -824,6 +828,10 @@ pub(crate) fn say(row: &str) -> bool {
 /// Wait for the person: keys go to the session's prompt until one asks for
 /// something. `None`: the terminal is gone.
 pub(crate) fn read() -> Option<Asked> {
+    if crate::live::on() {
+        // Something waits, or is to be said: the caller looks.
+        return crate::live::waiting::wait().then_some(Asked::CatchUp);
+    }
     let composer = session();
     if crate::bottom::plain() {
         return read_line(&composer);
@@ -875,7 +883,7 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// Whether the line just read still has to be shown, asked once a line.
 pub(crate) fn needs_echo() -> bool {
-    !SHOWN.swap(false, Ordering::SeqCst)
+    !crate::live::on() && !SHOWN.swap(false, Ordering::SeqCst)
 }
 
 /// [`read`] where only lines can be read and nothing redrawn.

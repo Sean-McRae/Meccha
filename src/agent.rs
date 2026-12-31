@@ -123,7 +123,23 @@ pub enum AgentEvent {
     /// The last lines a running foreground command printed, or how far a
     /// long call is (main agent only), shown live under its header.
     ToolProgress {
+        /// The id of the call.
+        call: String,
         tail: Vec<String>,
+    },
+    /// What a tool sees of a screen or a page, and where it acts (see
+    /// `ToolContext::show`). Sent only where somebody draws it.
+    View {
+        /// `computer` or `browser`.
+        source: String,
+        tool_use_id: String,
+        /// The picture, as a file of the session.
+        path: Option<PathBuf>,
+        width: u32,
+        height: u32,
+        /// In pixels of the picture.
+        pointer: Option<(i32, i32)>,
+        what: String,
     },
     /// Tokens a subagent streamed so far (cumulative), for the agent panel.
     SubagentTokens {
@@ -1703,6 +1719,7 @@ impl Agent {
             interactive: self.interactive && self.depth == 0,
             event_tx: self.event_tx.clone(),
             long_goes_on: false,
+            call: String::new(),
         }
     }
 
@@ -2731,14 +2748,9 @@ impl Agent {
                 let subagent = self.agent_label.as_deref().filter(|_| self.depth > 0);
                 // During a mission a question nobody answers does not stop
                 // the work: past the away limit it moves to the held queue.
-                let choice = if name != "ExitPlanMode" && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live()) {
-                    self.prompter.ask_permission_while_there(subagent, name, &shown, &reason)
-                } else {
-                    match subagent {
-                        Some(agent) => self.prompter.ask_subagent_permission(agent, name, &shown, &reason),
-                        None => self.prompter.ask_permission(name, &shown, &reason),
-                    }
-                };
+                let while_there = name != "ExitPlanMode" && self.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
+                let asker = crate::ui::Asker { call: id, helper: subagent.map(|kind| (kind, self.session_id.as_str())) };
+                let choice = self.prompter.permission(crate::ui::PermissionAsk { asker, tool: name, input: &shown, reason: &reason, while_there }).await;
                 event_tx(tx, AgentEvent::PromptActive(false));
                 if choice == PermissionChoice::Away {
                     let outcome = if mission_allows(self) {
@@ -3484,8 +3496,8 @@ impl Agent {
             let costs: std::sync::Mutex<std::collections::HashMap<String, String>> = Default::default();
             let costs = &costs;
             let run = |call: &PreparedCall| {
-                let mut ctx = ctx.clone();
-                if commands > 1 && call.name == "Bash" {
+                let mut ctx = ToolContext { call: call.id.clone(), ..ctx.clone() };
+                if commands > 1 && call.name == "Bash" && !crate::live::on() {
                     ctx.event_tx = None;
                 }
                 let (id, name, input, known) = (call.id.clone(), call.name.clone(), call.input.clone(), call.pre_outcome.clone());
@@ -3495,6 +3507,7 @@ impl Agent {
                         None => {
                             let (began, at) = (Instant::now(), std::time::SystemTime::now());
                             let outcome = crate::daemon::journal::run_journaled(&ctx, &id, &name, &input).await;
+                            crate::live::view::after(&ctx, &name, &input, &outcome);
                             // What it cost, for the choice of the next step.
                             if name != "AskUserQuestion" && !outcome.output.starts_with(crate::tools::behind::LONG) {
                                 let reads = only_reads(&name, &input, &ctx.cwd);
@@ -4067,6 +4080,12 @@ impl Agent {
                 came_between |= mid_work;
                 // What comes next is said to the person.
                 heard = None;
+            }
+            if crate::live::on() && self.with_person() {
+                if crate::live::state::apply(self).await {
+                    swarm::prepare(&self.runtime.provider.config, &self.model);
+                }
+                crate::live::state::watch(self);
             }
             // `/provider`, `/model` and the like, typed meanwhile.
             while let Some(line) = self.with_person().then(crate::input::take_setup_command).flatten() {
@@ -6762,7 +6781,7 @@ async fn run_subagent_inner(
             match event {
                 // Scheduling and token counts of nested subagents go up to
                 // the agent panel unchanged (they carry their own ids).
-                event @ (AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. }) => {
+                event @ (AgentEvent::SubagentState { .. } | AgentEvent::SubagentTokens { .. } | AgentEvent::View { .. }) => {
                     emit_optional(&parent_tx_forward, event);
                 }
                 // So do its own subagents' lives, so every agent of the tree

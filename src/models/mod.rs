@@ -67,6 +67,11 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    fn choose(&mut self, effort: Effort) {
+        self.profile.effort.default = Some(effort);
+        self.sources.insert("effort.default".into(), "session".into());
+    }
+
     /// The layer that set `path` (or its nearest parent).
     pub fn source(&self, path: &str) -> &str {
         let mut probe = path;
@@ -204,6 +209,8 @@ pub struct Registry {
     config_layer: Value,
     probe: RwLock<Option<Arc<probe::ProbeReport>>>,
     resolved: Mutex<HashMap<String, Arc<Resolved>>>,
+    /// The effort the person chose while the session runs. It wins.
+    chosen: Mutex<Option<Effort>>,
     learned: Mutex<Learned>,
     /// Ledger observations are kept for the next session (off in tests
     /// and benchmarks that should not teach anything).
@@ -253,6 +260,7 @@ impl Registry {
             config_layer: layer,
             probe: RwLock::new(None),
             resolved: Mutex::new(HashMap::new()),
+            chosen: Mutex::new(None),
             learned: Mutex::new(Learned::default()),
             record: std::sync::atomic::AtomicBool::new(!cfg!(test)),
         }
@@ -331,8 +339,19 @@ impl Registry {
         if let Some(signs) = ledger.as_ref().and_then(|l| l.signs_now()) {
             self.learned.lock().unwrap().signs.get_or_insert(signs);
         }
-        let resolved = Arc::new(self.build(model, probe.as_deref(), ledger.as_ref()));
-        self.resolved.lock().unwrap().entry(model.to_string()).or_insert(resolved).clone()
+        let mut resolved = self.build(model, probe.as_deref(), ledger.as_ref());
+        if let Some(effort) = *self.chosen.lock().unwrap() {
+            resolved.choose(effort);
+        }
+        self.resolved.lock().unwrap().entry(model.to_string()).or_insert(Arc::new(resolved)).clone()
+    }
+
+    /// The effort from the next call on, for every model of this session.
+    pub fn set_effort(&self, effort: Effort) {
+        *self.chosen.lock().unwrap() = Some(effort);
+        for resolved in self.resolved.lock().unwrap().values_mut() {
+            Arc::make_mut(resolved).choose(effort);
+        }
     }
 
     /// As a later session finds it, with what an earlier one wrote down.

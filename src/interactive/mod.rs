@@ -12,6 +12,7 @@ use crate::line::{State, Working};
 use crate::theme;
 use crate::tools::{rewind_checkpoints, undo_last_checkpoint, SubagentRecord};
 use crate::ui::{PermissionChoice, Prompter};
+use meccha_sys::proc::SpawnGroup as _;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::io::IsTerminal;
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::unbounded_channel;
 
 pub fn term_color_enabled(no_color: bool) -> bool {
-    theme::styling_enabled(no_color, std::io::stdout().is_terminal())
+    crate::live::on() || theme::styling_enabled(no_color, std::io::stdout().is_terminal())
 }
 
 pub(crate) fn write_out(text: &str) {
@@ -57,8 +58,9 @@ pub(crate) fn diff_since(cwd: &std::path::Path, base: &str) -> std::result::Resu
 }
 mod polish_ui;
 pub use prompter::InteractivePrompter;
-pub(crate) use prompter::markdown_preview;
+pub(crate) use prompter::{format_answers, markdown_preview, PermissionWords, Question, DISMISSED};
 pub(crate) use views::{expand_command_body, pluralize};
+pub(crate) use commands::{modes_here, use_model};
 use commands::*;
 use look_ui::*;
 use provider_setup::*;
@@ -82,10 +84,14 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
         write_out("\n");
     }
     settle(agent).await;
+    let live = crate::live::on();
+    if live {
+        crate::live::turn_begins();
+    }
     let (tx, rx) = unbounded_channel();
     let opts = RenderOptions {
-        format: OutputFormat::Text,
-        include_partial: false,
+        format: if live { OutputFormat::StreamJson } else { OutputFormat::Text },
+        include_partial: live,
         verbose,
         interactive: true,
         color,
@@ -103,20 +109,25 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     supervise::note_mission_status(agent);
     let started = std::time::Instant::now();
     let mut failed = false;
+    let ends = live.then(|| tx.clone());
     let interrupted = {
         let input = crate::input::TurnInput::start(true);
         let maybe_tx = Some(tx);
+        let mut end = None;
         let mut run = Box::pin(agent.run_turn(prompt, &maybe_tx));
         let interrupted;
         if let Some(input) = input.as_ref() {
             let session = input.session();
             tokio::select! {
+                // Told to stop before it began: it does not begin.
+                biased;
+                _ = session.wait_interrupt() => {
+                    interrupted = true;
+                }
                 result = &mut run => {
                     interrupted = result.subtype == "interrupted";
                     failed = result.is_error && !interrupted;
-                }
-                _ = session.wait_interrupt() => {
-                    interrupted = true;
+                    end = Some(result);
                 }
             }
         } else {
@@ -131,6 +142,12 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
             }
         }
         drop(run);
+        if let Some(ends) = ends {
+            // The last word of the turn, should it not have come to it. One
+            // counts.
+            let end = end.unwrap_or_else(|| crate::agent::TurnResult::new(&crate::live::session(), "interrupted", false));
+            let _ = ends.send(AgentEvent::Result(end));
+        }
         drop(maybe_tx);
         // Restore the terminal before printing the summary or next prompt.
         drop(input);
@@ -138,6 +155,12 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     };
     if interrupted {
         agent.abort_interrupted_turn();
+    }
+    if live {
+        // It goes on for the helpers that work in the background.
+        crate::live::turn_told().await;
+        crate::live::state::watch(agent);
+        return after_turn(agent, started, failed, interrupted, color);
     }
     // Flush the renderer, but never hang if another task still holds a sender.
     match tokio::time::timeout(std::time::Duration::from_millis(600), &mut renderer).await {
@@ -151,11 +174,16 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
     if interrupted {
         write_out(&crate::render::interrupted_line(color));
     }
+    after_turn(agent, started, failed, interrupted, color)
+}
+
+/// What follows every turn. Returns `interrupted`.
+fn after_turn(agent: &mut Agent, started: std::time::Instant, failed: bool, interrupted: bool, color: bool) -> bool {
     // The turn may have created `.meccha/` (notes, skills, agent memory).
     crate::context::exclude_private_dir_from_git(&agent.runtime.cwd);
     // A turn that finished the mission ends review first.
     if let Some(block) = supervise::mission_ending(agent, color) {
-        if let Some(mission) = agent.state.mission.lock().unwrap().clone() {
+        if let Some(mission) = agent.state.mission.lock().unwrap().clone().filter(|_| !crate::live::on()) {
             crate::finish::celebrate(&mission, color);
         }
         write_out(&format!("\n{block}"));
@@ -191,9 +219,13 @@ pub(crate) async fn run_one_interactive_turn_with(
     if let Some(model) = model {
         agent.model = agent.runtime.model_for(Some(&model));
     }
+    let model = agent.model.clone();
     run_command_turn(agent, line, prompt, verbose, color).await;
     agent.allowed_tools = previous_tools;
-    agent.model = previous_model;
+    // Another one chosen meanwhile stays.
+    if agent.model == model {
+        agent.model = previous_model;
+    }
 }
 
 
@@ -203,6 +235,9 @@ fn publish_mode(agent: &Agent) {
     let bypass_allowed = agent.runtime.initial_permission_mode == PermissionMode::BypassPermissions
         || agent.permissions.current_mode() == PermissionMode::BypassPermissions;
     crate::input::set_turn_mode(agent.permissions.clone(), bypass_allowed, mode_label);
+    if crate::live::on() {
+        crate::live::state::watch(agent);
+    }
 }
 
 /// Run `work` with the prompt live under a row that says what goes on;
@@ -436,11 +471,17 @@ fn own_or_builtin(line: &str) -> String {
 /// Run a line that [`sets_up`] in the middle of a turn, between two calls.
 pub(crate) fn set_up_now(agent: &mut Agent, line: &str) {
     let color = crate::panel::color();
-    write_out(&format!("\n{}", user_echo(line, theme::glyph::USER, theme::MUTED, color)));
+    let sent = crate::live::on().then(|| crate::live::command_begins(crate::live::waiting::line_taken(line)));
+    if sent.is_none() {
+        write_out(&format!("\n{}", user_echo(line, theme::glyph::USER, theme::MUTED, color)));
+    }
     let verbose = agent.runtime.verbose;
     let done = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(handle_slash(agent, line, color, verbose)));
     if let Err(err) = done {
         out_failure(&err, color);
+    }
+    if let Some(sent) = sent {
+        sent.end();
     }
     publish_mode(agent);
 }
@@ -532,14 +573,21 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
     }
     publish_commands(&all_slash_entries(&agent));
     let saved = &agent.runtime.app_config;
-    theme::open_session(saved);
+    if !crate::live::on() {
+        theme::open_session(saved);
+    }
     crate::dictate::configure(saved);
     crate::tools::browser::keep_logins(saved.browser.as_ref());
-    if color && theme::active_canvas().is_some() {
-        theme::clear_screen(color);
-    }
     crate::context::exclude_private_dir_from_git(&agent.runtime.cwd);
-    let mut fox = print_banner(&agent, color);
+    let mut fox = if crate::live::on() {
+        crate::live::open(&agent);
+        None
+    } else {
+        if color && theme::active_canvas().is_some() {
+            theme::clear_screen(color);
+        }
+        Some(print_banner(&agent, color))
+    };
     print_config_warnings(&agent, color, &mut fox);
     // A running daemon's missions and agents join this session's views.
     let log = agent.session.as_ref().map(|s| s.path.clone());
@@ -551,7 +599,9 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
     // digest notice.
     if let Some(text) = supervise::opening_note(&agent, color) {
         write_out(&text);
-        fox.printed(&text);
+        if let Some(fox) = &mut fox {
+            fox.printed(&text);
+        }
     }
     tell_unreachable(&agent, color);
     let mut repl = Repl {
@@ -596,7 +646,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
     // Say how to come back: sessions persist, which a new user can't know.
     crate::input::set_exit_note(None);
     agent.save_unsaved();
-    if let Some(line) = session_saved_line(&agent, false, color) {
+    if let Some(line) = session_saved_line(&agent, false, color).filter(|_| !crate::live::on()) {
         write_out(&format!("\n{line}\n"));
     }
     theme::reset_canvas();
@@ -604,8 +654,7 @@ pub async fn run_repl(agent: Agent, verbose: bool, color: bool, mut initial: Opt
 }
 
 impl Repl {
-    async fn run(&mut self, mut initial: Option<String>, fox: WelcomeFox) {
-        let mut fox = Some(fox);
+    async fn run(&mut self, mut initial: Option<String>, mut fox: Option<WelcomeFox>) {
         let mut shown_strip: Option<String> = None;
         let (color, verbose) = (self.color, self.verbose);
         loop {
@@ -630,7 +679,7 @@ impl Repl {
                 }
             }
             let strip = workflow_strip(&self.agent, color);
-            if self.strip_due || strip != shown_strip {
+            if !crate::live::on() && (self.strip_due || strip != shown_strip) {
                 if let Some(strip) = &strip {
                     write_out(strip);
                 }
@@ -702,6 +751,9 @@ impl Repl {
     /// Run what was sent while something else ran: the messages as one turn,
     /// then a command, a `!` line or a lesson. `None`: nothing waits.
     async fn run_waiting(&mut self) -> Option<bool> {
+        if crate::live::on() {
+            return self.run_sent().await;
+        }
         if !self.stopped {
             let messages: Vec<String> = crate::composer::lock(&self.composer).messages.drain(..).collect();
             if !messages.is_empty() {
@@ -710,6 +762,31 @@ impl Repl {
         }
         let next = crate::input::take_first_command()?;
         Some(self.submit(&next, false).await)
+    }
+
+    /// The same for what a program sends, which hears how each thing ended.
+    async fn run_sent(&mut self) -> Option<bool> {
+        use crate::live::{self, waiting::Next};
+        let quit = match live::waiting::next()? {
+            Next::Settings => {
+                live::state::apply(&mut self.agent).await;
+                false
+            }
+            Next::Line { id, line } => {
+                let command = live::command_begins(id);
+                let quit = self.submit(&line, false).await;
+                command.end();
+                quit
+            }
+            Next::Message { text, fresh } => {
+                self.send(&text, fresh).await;
+                // Nothing came of it: it still ends.
+                live::end_turn("not_sent");
+                false
+            }
+        };
+        live::state::watch(&self.agent);
+        Some(quit)
     }
 
     /// Ended while a command ran, or before the prompt was there to say it.
@@ -733,6 +810,9 @@ impl Repl {
         let agent = &self.agent;
         publish_mode(agent);
         publish_commands(&all_slash_entries(agent));
+        if crate::live::on() {
+            return;
+        }
         let files = gather_files(&agent.runtime.cwd);
         let problem = crate::setup::provider_problem(&agent.runtime.provider.config, &agent.runtime.provider_source);
         let around = crate::composer::Around {
@@ -754,6 +834,9 @@ impl Repl {
 
     /// Put a text back into the prompt, before what was typed since.
     fn give_back(&self, text: &str) {
+        if crate::live::on() {
+            return crate::live::draft(text);
+        }
         let mut composer = crate::composer::lock(&self.composer);
         let typed = std::mem::take(&mut composer.editor.text);
         composer.editor.set(if typed.trim().is_empty() { text.to_string() } else { format!("{text}\n{typed}") });
@@ -804,6 +887,12 @@ impl Repl {
                 Ok(false) => {}
                 Err(err) => out_failure(&err, color),
             }
+            if crate::live::on() {
+                if let Some(draft) = take_composer_draft() {
+                    crate::live::draft(&draft);
+                }
+                return false;
+            }
             let mut composer = crate::composer::lock(&self.composer);
             // A rewound prompt comes back for editing.
             if let Some(draft) = take_composer_draft() {
@@ -814,6 +903,15 @@ impl Repl {
             }
             return false;
         }
+        self.send(line, typed).await;
+        false
+    }
+
+    /// Give a message to the agent and let it work.
+    async fn send(&mut self, line: &str, typed: bool) {
+        let (color, verbose) = (self.color, self.verbose);
+        let expanded = expand_pastes(line);
+        let text = expanded.trim();
         // A provider that cannot work would only fail the turn: connect one
         // first, then send. Esc puts the prompt back untouched.
         if crate::setup::provider_problem(&self.agent.runtime.provider.config, &self.agent.runtime.provider_source).is_some()
@@ -821,9 +919,11 @@ impl Repl {
             && !connect_provider(&mut self.agent, Some("Connect a provider to send this prompt"), color).await
         {
             self.give_back(line);
-            return false;
+            return;
         }
-        echo(line);
+        if crate::composer::needs_echo() {
+            write_out(&format!("\n{}", user_echo(line, theme::glyph::USER, theme::MUTED, color)));
+        }
         if typed {
             // Say up front when an @mention names nothing, instead of
             // leaving it to the model to discover.
@@ -851,13 +951,18 @@ impl Repl {
             PolishDecision::Edit { text, original } => {
                 self.polish_edit = Some(original);
                 self.give_back(&text);
-                return false;
+                return;
             }
             PolishDecision::Restore(text) => {
                 self.give_back(&text);
-                return false;
+                return;
             }
         };
+        if crate::live::on() && crate::live::waiting::stopped() {
+            self.agent.polish_original = None;
+            self.give_back(line);
+            return;
+        }
         // The turn reports on its own commands.
         self.watched.clear();
         self.stopped = run_one_interactive_turn(&mut self.agent, &prompt, verbose, color).await;
@@ -865,7 +970,6 @@ impl Repl {
         self.turn += 1;
         self.strip_due = true;
         self.vocabulary_due = true;
-        false
     }
 }
 
@@ -945,6 +1049,12 @@ fn remember(agent: &mut Agent, lesson: &str, echo: bool, color: bool) {
 
 /// Lines of `!` output shown before `… +N lines`.
 const SHELL_PREVIEW_LINES: usize = 10;
+
+/// All of it for a program, which has room and no key to see the rest.
+fn shell_preview_lines() -> usize {
+    if crate::live::on() { usize::MAX } else { SHELL_PREVIEW_LINES }
+}
+
 /// Output larger than this is also saved to a file whose path is shown.
 const SHELL_SAVE_CHARS: usize = 30_000;
 
@@ -967,7 +1077,7 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
-        .spawn();
+        .spawn_group();
     let child = match child {
         Ok(child) => child,
         Err(err) => {
@@ -975,12 +1085,15 @@ async fn run_shell(agent: &mut Agent, command: &str, echo: bool, color: bool) {
             return;
         }
     };
+    // What it started stops with it, now or when Meccha ends.
+    let mut group = crate::tools::shell::GroupGuard::new(child.id());
     let outcome = while_working(child.wait_with_output(), Working::new("Running your command", "esc to stop"), |_| {}).await;
     let Some(outcome) = outcome else {
         write_out(&result_block(&[theme::paint_hex(theme::ERROR, "Interrupted", color)], color));
         agent.add_context_message(shell_context(command, "", "", None, true));
         return;
     };
+    group.finished = true;
     let output = match outcome {
         Ok(output) => output,
         Err(err) => {
@@ -1088,8 +1201,9 @@ pub(crate) fn shell_result_lines(
     let (out, err) = (lines_of(stdout), lines_of(stderr));
     // Errors usually come last and matter most: keep the tail of stderr and
     // give stdout the rest of the preview.
-    let err_show = err.len().min(if out.is_empty() { SHELL_PREVIEW_LINES } else { 4 });
-    let out_show = out.len().min(SHELL_PREVIEW_LINES - err_show);
+    let most = shell_preview_lines();
+    let err_show = err.len().min(if out.is_empty() { most } else { (most - 6).max(4) });
+    let out_show = out.len().min(most - err_show);
     let more = |n: usize| theme::paint_hex(theme::MUTED, &theme::more_lines(n), color);
     let mut lines: Vec<String> = out[..out_show]
         .iter()
@@ -1123,11 +1237,13 @@ pub(crate) fn shell_result_lines(
     lines
 }
 
-fn print_config_warnings(agent: &Agent, color: bool, fox: &mut WelcomeFox) {
+fn print_config_warnings(agent: &Agent, color: bool, fox: &mut Option<WelcomeFox>) {
     for warning in &agent.runtime.loaded.warnings {
         let text = theme::status_warn(&crate::render::capitalize(&crate::cli_out::as_typed(warning)), color);
         write_out(&text);
-        fox.printed(&text);
+        if let Some(fox) = fox {
+            fox.printed(&text);
+        }
     }
 }
 

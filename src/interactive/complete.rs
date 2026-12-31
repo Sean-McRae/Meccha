@@ -1112,7 +1112,7 @@ pub(crate) struct BackgroundWatch {
 impl BackgroundWatch {
     pub(crate) fn start(state: Arc<crate::tools::AppState>, watched: Vec<String>, color: bool) -> Self {
         let (stop, stopped) = std::sync::mpsc::channel();
-        let handle = ((!watched.is_empty() || state.review.is_running()) && std::io::stdout().is_terminal()).then(|| {
+        let handle = ((!watched.is_empty() || state.review.is_running()) && (crate::live::on() || std::io::stdout().is_terminal())).then(|| {
             std::thread::spawn(move || {
                 let mut told: Vec<String> = Vec::new();
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(std::time::Duration::from_millis(200)) {

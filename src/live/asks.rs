@@ -1,0 +1,189 @@
+//! The questions that are open. Each has an id of its own, and only an
+//! `answer` line with that id answers it: not a message, not a text a model
+//! or a tool wrote, not time that passes, and not the end of the input.
+
+use super::{closed, lock};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// How a question ended.
+#[derive(Clone, Debug)]
+pub(crate) enum End {
+    /// The whole `answer` line.
+    Answered(Value),
+    /// Nobody is there.
+    Away,
+    /// What asked was stopped.
+    Stopped,
+}
+
+type Fits = Box<dyn Fn(&Value) -> bool + Send + Sync>;
+
+struct Open {
+    id: String,
+    /// A helper asks: stopping the turn is not about it. One that belongs to
+    /// the turn ends with it.
+    helper: bool,
+    fits: Fits,
+    end: Mutex<Option<End>>,
+    ended: Condvar,
+    told: tokio::sync::Notify,
+}
+
+static OPEN: Mutex<Vec<Arc<Open>>> = Mutex::new(Vec::new());
+static COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// How often is looked whether anybody is there.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// One open question; it closes when this is dropped.
+pub(crate) struct Ask(Arc<Open>);
+
+impl Ask {
+    /// Put `event` (an `ask` without its type and id) to the person. `fits`
+    /// says whether a line answers it at all.
+    pub(crate) fn open(mut event: Value, helper: bool, fits: impl Fn(&Value) -> bool + Send + Sync + 'static) -> Ask {
+        let id = format!("a{}", COUNT.fetch_add(1, Ordering::SeqCst) + 1);
+        let open = Arc::new(Open { id: id.clone(), helper, fits: Box::new(fits), end: Mutex::new(None), ended: Condvar::new(), told: tokio::sync::Notify::new() });
+        event["type"] = json!("ask");
+        event["id"] = json!(id);
+        // Open before it is said: an answer cannot come too early.
+        lock(&OPEN).push(open.clone());
+        super::emit(event);
+        if closed() || (!helper && crate::input::active_session().is_some_and(|session| session.is_interrupted())) {
+            close(&open, End::Stopped);
+        }
+        Ask(open)
+    }
+
+    /// Wait on this thread. `gone`: nobody will answer.
+    pub(crate) fn wait(&self, gone: Option<&dyn Fn() -> bool>) -> End {
+        let wait = || {
+            let mut end = lock(&self.0.end);
+            loop {
+                if let Some(end) = end.as_ref() {
+                    return end.clone();
+                }
+                end = self.0.ended.wait_timeout(end, LOOK).unwrap_or_else(|p| p.into_inner()).0;
+                if end.is_none() && gone.is_some_and(|gone| gone()) {
+                    drop(end);
+                    close(&self.0, End::Away);
+                    end = lock(&self.0.end);
+                }
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(_) => tokio::task::block_in_place(wait),
+            Err(_) => wait(),
+        }
+    }
+
+    /// The same without holding up anything else.
+    pub(crate) async fn answered(&self, gone: Option<&(dyn Fn() -> bool + Send + Sync)>) -> End {
+        loop {
+            if let Some(end) = lock(&self.0.end).as_ref() {
+                return end.clone();
+            }
+            // One permit is kept, so an answer between the two is not missed.
+            let _ = tokio::time::timeout(LOOK, self.0.told.notified()).await;
+            if lock(&self.0.end).is_none() && gone.is_some_and(|gone| gone()) {
+                close(&self.0, End::Away);
+            }
+        }
+    }
+}
+
+impl Drop for Ask {
+    fn drop(&mut self) {
+        close(&self.0, End::Stopped);
+    }
+}
+
+/// End an open question. The first end counts.
+fn close(open: &Arc<Open>, end: End) -> bool {
+    {
+        let mut all = lock(&OPEN);
+        let Some(at) = all.iter().position(|other| Arc::ptr_eq(other, open)) else { return false };
+        all.remove(at);
+    }
+    let why = match &end {
+        End::Answered(_) => "answered",
+        End::Away => "away",
+        End::Stopped => "stopped",
+    };
+    super::emit(json!({"type": "ask_closed", "id": open.id, "why": why}));
+    *lock(&open.end) = Some(end);
+    open.ended.notify_all();
+    open.told.notify_one();
+    true
+}
+
+/// An `answer` line. One for a question that is not open changes nothing;
+/// one that says nothing the question can use leaves it open.
+pub(crate) fn answer(id: &str, line: &Value) {
+    let open = lock(&OPEN).iter().find(|open| open.id == id).cloned();
+    let Some(open) = open else { return };
+    if (open.fits)(line) {
+        close(&open, End::Answered(line.clone()));
+    } else {
+        super::notice("That answer fits none of the choices; the question is still open");
+    }
+}
+
+/// The turn was stopped, or the command that asks.
+pub(crate) fn stop_the_turns() {
+    stop(|open| !open.helper);
+}
+
+pub(crate) fn stop_all() {
+    stop(|_| true);
+}
+
+fn stop(which: impl Fn(&Open) -> bool) {
+    let these: Vec<Arc<Open>> = lock(&OPEN).iter().filter(|open| which(open)).cloned().collect();
+    for open in these {
+        close(&open, End::Stopped);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(helper: bool) -> Ask {
+        Ask::open(json!({"kind": "permission"}), helper, |line| line["choice"] == "allow")
+    }
+
+    /// The questions of one process are one list: these run one at a time.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn only_a_fitting_answer_to_its_own_id_answers() {
+        let _alone = lock(&ALONE);
+        let (one, two) = (asked(false), asked(true));
+        answer("a0", &json!({"choice": "allow"}));
+        answer("", &json!({"choice": "allow"}));
+        answer(&one.0.id, &json!({"choice": "sure"}));
+        assert!(lock(&one.0.end).is_none() && lock(&two.0.end).is_none());
+        answer(&two.0.id, &json!({"choice": "allow", "note": "n"}));
+        assert!(matches!(two.wait(None), End::Answered(line) if line["note"] == "n"));
+        assert!(lock(&one.0.end).is_none());
+        // Nobody there is no yes, and what comes later changes nothing.
+        assert!(matches!(one.wait(Some(&|| true)), End::Away));
+        answer(&one.0.id, &json!({"choice": "allow"}));
+        assert!(matches!(one.wait(None), End::Away));
+    }
+
+    #[test]
+    fn stopping_the_turn_leaves_the_helpers_questions() {
+        let _alone = lock(&ALONE);
+        let (main, helper) = (asked(false), asked(true));
+        stop_the_turns();
+        assert!(matches!(main.wait(None), End::Stopped));
+        assert!(lock(&helper.0.end).is_none());
+        stop_all();
+        assert!(matches!(helper.wait(None), End::Stopped));
+    }
+}

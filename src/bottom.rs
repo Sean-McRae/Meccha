@@ -55,7 +55,7 @@ fn window() -> Option<(usize, usize)> {
 /// is ever redrawn, and what is asked is asked in lines.
 pub(crate) fn plain() -> bool {
     static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PLAIN.get_or_init(|| !std::io::stdout().is_terminal() || std::env::var("TERM").is_ok_and(|term| term == "dumb"))
+    *PLAIN.get_or_init(|| crate::live::on() || !std::io::stdout().is_terminal() || std::env::var("TERM").is_ok_and(|term| term == "dumb"))
 }
 
 /// Terminal height in rows (24 when unknown).
@@ -274,6 +274,9 @@ pub fn write_stdout(text: &str) {
     if text.is_empty() {
         return;
     }
+    if crate::live::on() {
+        return crate::live::print(text);
+    }
     if dialog_active() || (!plain() && unsettled()) {
         DEFERRED.lock().unwrap().push_str(text);
         return;
@@ -449,6 +452,9 @@ pub(crate) fn probe_answered(col: usize) -> bool {
 }
 
 pub(crate) fn write_stdout_raw(seq: &str) {
+    if crate::live::on() {
+        return;
+    }
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(seq.as_bytes());
     let _ = out.flush();

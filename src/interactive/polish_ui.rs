@@ -49,7 +49,7 @@ pub(crate) async fn polish_prompt(
         }
     };
     let width = theme::content_width();
-    if settings.mode == PolishMode::Preview && picker_available() {
+    if settings.mode == PolishMode::Preview && picker_available() && !crate::live::on() {
         // The whole text, so the choice is made on what would be sent.
         let rows = preview_rows(&crate::composer::paste::shown(&polished), width, color);
         write_out(&rows.join("\n"));

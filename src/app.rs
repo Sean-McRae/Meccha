@@ -153,7 +153,9 @@ async fn prepare(cli: &Cli, start_session: bool, probe_model: bool) -> Result<Pr
         trust: None,
     };
     crate::context::check_command_line(&mut options)?;
-    options.trust = decide_trust(cli, &cwd, interactive && start_session);
+    // Nobody hears a live session yet: it says that the folder is restricted,
+    // and `/security trust` asks.
+    options.trust = decide_trust(cli, &cwd, interactive && start_session && !crate::live::on());
     let mut loaded = load_context(&options);
     if !loaded.restricted.is_empty() {
         // The remedy names the command that works where the user is: the
@@ -533,10 +535,11 @@ fn run_audit(verify: bool, lines: usize, json_out: bool, color: bool) -> Result<
 }
 
 pub(crate) fn runs_interactive(cli: &Cli) -> bool {
-    !cli.print
+    let at_terminal = !cli.print
         && cli.input_format == InputFormat::Text
         && std::io::stdin().is_terminal()
-        && (cli.prompt.is_empty() || std::io::stdout().is_terminal())
+        && (cli.prompt.is_empty() || std::io::stdout().is_terminal());
+    at_terminal || crate::live::on()
 }
 
 fn print_json(value: &Value) {
@@ -2215,7 +2218,17 @@ async fn async_main() {
 }
 
 async fn run(mut cli: Cli) -> Result<i32> {
-    let command = cli.command.take();
+    let mut command = cli.command.take();
+    if let Some(CliCommand::Live(args)) = command {
+        // An interactive session in every respect; only who draws it is
+        // another program.
+        crate::live::begin()?;
+        cli.resume = args.resume.or(cli.resume);
+        cli.continue_session |= args.continue_session;
+        cli.fork_session |= args.fork_session;
+        cli.name = args.name.or(cli.name);
+        command = None;
+    }
     let color = cli_out::stdout_color(cli.no_color);
     // Commands that need neither the provider nor MCP run before `prepare`,
     // so they are instant and still work when the config is broken.
@@ -2296,7 +2309,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
     }
     let start_session = command.is_none();
     let probe_model = start_session || matches!(command, Some(CliCommand::Doctor { .. }));
-    let _listening = (start_session && runs_interactive(&cli)).then(theme::backdrop::ask);
+    let _listening = (start_session && runs_interactive(&cli) && !crate::live::on()).then(theme::backdrop::ask);
     let prepared = prepare(&cli, start_session, probe_model).await?;
 
     if let Some(command) = command {
@@ -2410,6 +2423,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
             | CliCommand::Audit { .. }
             | CliCommand::Bench { .. }
             | CliCommand::Voice(_)
+            | CliCommand::Live(_)
             | CliCommand::Version
             | CliCommand::Init
             | CliCommand::Sessions { .. }
@@ -2417,8 +2431,14 @@ async fn run(mut cli: Cli) -> Result<i32> {
         };
     }
 
+    if crate::live::on() {
+        // Files are named and shown from the folder of the session.
+        let _ = std::env::set_current_dir(&prepared.runtime.cwd);
+    }
     let interactive = prepared.runtime.interactive;
-    let prompter: Arc<dyn Prompter> = if interactive {
+    let prompter: Arc<dyn Prompter> = if crate::live::on() {
+        Arc::new(crate::live::prompter::LivePrompter)
+    } else if interactive {
         Arc::new(InteractivePrompter::new(term_color_enabled(cli.no_color)))
     } else {
         Arc::new(DenyPrompter)

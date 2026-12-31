@@ -62,7 +62,9 @@ static LAST: AtomicU8 = AtomicU8::new(0);
 
 /// Print a block for people on stdout.
 pub fn put(text: &str) {
-    if !text.is_empty() {
+    if crate::live::on() {
+        crate::live::print(text);
+    } else if !text.is_empty() {
         open(1, std::io::stdout().is_terminal());
         write_or_leave(&mut std::io::stdout().lock(), text);
     }
@@ -80,6 +82,9 @@ pub fn put_err(text: &str) {
 
 /// Print exactly `text` on stdout: JSON, a document, a path to copy.
 pub fn raw(text: &str) {
+    if crate::live::on() {
+        return crate::live::print(text);
+    }
     write_or_leave(&mut std::io::stdout().lock(), text);
 }
 

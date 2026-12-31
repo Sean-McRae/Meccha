@@ -1917,6 +1917,7 @@ pub(crate) fn out_ok_hint(text: &str, hint: &str, color: bool) {
 
 /// `✗ Text`: failures start with a capital, whatever produced them.
 pub(crate) fn out_err(text: &str, color: bool) {
+    crate::live::command_failed();
     let mut chars = text.chars();
     let text = match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),

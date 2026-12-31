@@ -293,10 +293,11 @@ static DIALOG_LOCK: Mutex<()> = Mutex::new(());
 /// Exclusive, interactive dialog session. Dropping it erases anything still
 /// drawn, shows the cursor, and releases deferred output.
 pub struct Dialog {
-    reader: KeyReader,
+    /// None where the choice goes to a program that draws it (`live`).
+    reader: Option<KeyReader>,
     painter: Painter,
     color: bool,
-    _lock: MutexGuard<'static, ()>,
+    _lock: Option<MutexGuard<'static, ()>>,
 }
 
 /// Keep dialogs from opening while the terminal is lent to another program:
@@ -309,6 +310,9 @@ impl Dialog {
     /// Open a dialog, or `None` when stdin/stdout are not interactive
     /// terminals (callers fall back to a plain numbered prompt).
     pub fn open(color: bool) -> Option<Self> {
+        if crate::live::on() {
+            return Some(Self { reader: None, painter: Painter::new(color), color, _lock: None });
+        }
         if crate::bottom::plain() {
             return None;
         }
@@ -329,22 +333,25 @@ impl Dialog {
         let painter = Painter::new(color);
         painter.write("\r\x1b[K");
         Some(Self {
-            reader,
+            reader: Some(reader),
             painter,
             color,
-            _lock: lock,
+            _lock: Some(lock),
         })
     }
 
     /// The next key, for a dialog that draws its own screen (the Terminal
     /// handover): `Ok(None)` after `timeout`, `Err(())` when input closed.
     pub(crate) fn read_key(&mut self, timeout: Duration) -> Result<Option<crate::input::Key>, ()> {
-        self.reader.read(timeout)
+        self.reader.as_mut().ok_or(())?.read(timeout)
     }
 
     /// Draw a frame of the dialog's own, laid out for the terminal's width
     /// and height now.
     pub(crate) fn draw(&mut self, frame: impl FnOnce(usize, usize) -> Vec<String>) {
+        if self.reader.is_none() {
+            return crate::live::needs_terminal();
+        }
         let (width, height) = screen_size();
         self.painter.draw(frame(width, height));
     }
@@ -352,6 +359,9 @@ impl Dialog {
     /// Print permanent text (e.g. the one-line outcome) after erasing the
     /// current frame. Lines must end with `\n`.
     pub fn print(&mut self, text: &str) {
+        if self.reader.is_none() {
+            return crate::bottom::write_stdout(text);
+        }
         self.painter.erase();
         if !text.is_empty() {
             crate::input::note_scrollback_write();
@@ -370,6 +380,9 @@ impl Dialog {
     }
 
     pub fn select(&mut self, spec: &SelectSpec) -> SelectOutcome {
+        let Some(reader) = self.reader.as_mut() else {
+            return crate::live::prompter::pick(spec);
+        };
         let mut state = State::new(spec);
         // Keys that arrive right as the dialog appears were typed for
         // something else (steering, the composer): never let them answer.
@@ -388,7 +401,7 @@ impl Dialog {
                 Some(Lone { at: Some(at), .. }) => wait(*at).min(Duration::from_millis(100)),
                 _ => Duration::from_millis(100),
             };
-            let read = self.reader.read(tick);
+            let read = reader.read(tick);
             let key = match read {
                 Ok(Some(key)) => key,
                 Ok(None) if state.lone_settled(std::time::Instant::now()) => {
@@ -493,7 +506,7 @@ impl Dialog {
             if let Some(outcome) = state.handle(spec, key) {
                 self.painter.erase();
                 if outcome == SelectOutcome::Interrupted {
-                    self.reader.interrupt_turn();
+                    reader.interrupt_turn();
                 }
                 return outcome;
             }
@@ -503,12 +516,18 @@ impl Dialog {
     /// Ask the running turn to stop (the caller decided an answer means
     /// "stop and let me say what to do instead").
     pub fn interrupt_turn(&self) {
-        self.reader.interrupt_turn();
+        match &self.reader {
+            Some(reader) => reader.interrupt_turn(),
+            None => crate::live::interrupt(),
+        }
     }
 }
 
 impl Drop for Dialog {
     fn drop(&mut self) {
+        if self.reader.is_none() {
+            return;
+        }
         self.painter.erase();
         self.painter.write("\x1b[?25h");
         crate::input::set_dialog_active(false);

@@ -1,0 +1,315 @@
+//! What a session asks, put to the program that leads it: permissions,
+//! plans, questions, and the choices of commands. The words are those of the
+//! terminal's dialogs, from the same code.
+
+use super::asks::{Ask, End};
+use crate::attention::PermissionWait;
+use crate::interactive::{format_answers, PermissionWords, Question, DISMISSED};
+use crate::select::{Choice, SelectOutcome, SelectSpec};
+use crate::theme;
+use crate::ui::{Asker, PermissionAsk, PermissionChoice, Prompter};
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+
+pub(crate) struct LivePrompter;
+
+fn plain(text: &str) -> String {
+    crate::input::strip_terminal_sequences(text).trim_end().to_string()
+}
+
+fn choice(line: &Value) -> &str {
+    line["choice"].as_str().unwrap_or("")
+}
+
+// ── Permission and plan ─────────────────────────────────────────────────
+
+struct Permission {
+    ask: Ask,
+    rule: String,
+    /// While it is open it is something that needs the person.
+    _waiting: PermissionWait,
+}
+
+fn nobody() -> bool {
+    !crate::presence::local().attended()
+}
+
+impl Permission {
+    fn open(ask: &PermissionAsk) -> Self {
+        let (kind, id) = ask.asker.helper.unzip();
+        let words = PermissionWords::new(kind, ask.tool, ask.input, ask.reason);
+        let plan = words.tool == "ExitPlanMode";
+        let label = |meant: PermissionChoice| words.approvals.iter().find(|(_, _, choice)| *choice == meant).map(|(_, label, _)| label.clone());
+        let always = label(PermissionChoice::AllowAlways);
+        let mut event = json!({
+            "kind": if plan { "plan" } else { "permission" },
+            "agent": kind,
+            "agent_id": id,
+            "tool": words.tool,
+            "tool_use_id": (!ask.asker.call.is_empty()).then_some(ask.asker.call),
+            // Nothing hidden: what would not be seen is written out.
+            "input": theme::reveal_controls_in(&words.input),
+            "title": words.title(),
+            "warnings": words.warnings(ask.reason),
+            "said": words.input["description"].as_str().filter(|_| words.tool == "Bash").map(theme::reveal_controls),
+            "reason": ask.reason,
+            "allow": label(PermissionChoice::Allow),
+            "always": always,
+            "deny": words.no_label(),
+        });
+        if plan {
+            event["text"] = json!(words.input["plan"].as_str().unwrap_or(""));
+        }
+        let waiting = crate::attention::permission_waiting(&words.label, kind.unwrap_or(""));
+        let may_always = always.is_some();
+        let fits = move |line: &Value| matches!(choice(line), "allow" | "deny" | "stop") || (may_always && choice(line) == "always");
+        Self { ask: Ask::open(event, ask.asker.helper.is_some(), fits), rule: words.grant.rule_text(), _waiting: waiting }
+    }
+
+    fn settle(&self, end: End) -> PermissionChoice {
+        let line = match end {
+            End::Away => return PermissionChoice::Away,
+            End::Stopped => return PermissionChoice::Interrupt,
+            End::Answered(line) => line,
+        };
+        let note = line["note"].as_str().unwrap_or("").trim().to_string();
+        let always = choice(&line) == "always";
+        let choice = match choice(&line) {
+            "allow" | "always" if !note.is_empty() => PermissionChoice::AllowWithNote { note, always },
+            "always" => PermissionChoice::AllowAlways,
+            "allow" => PermissionChoice::Allow,
+            "deny" if !note.is_empty() => PermissionChoice::DenyWithFeedback(note),
+            "deny" => PermissionChoice::Deny,
+            _ => {
+                super::interrupt();
+                PermissionChoice::Interrupt
+            }
+        };
+        let approved = matches!(choice, PermissionChoice::Allow | PermissionChoice::AllowAlways | PermissionChoice::AllowWithNote { .. });
+        crate::approvals::record(&self.rule, approved);
+        choice
+    }
+}
+
+fn permission_now(ask: PermissionAsk) -> PermissionChoice {
+    let open = Permission::open(&ask);
+    open.settle(open.ask.wait(ask.while_there.then_some(&nobody as &dyn Fn() -> bool)))
+}
+
+// ── Questions ───────────────────────────────────────────────────────────
+
+struct Questions {
+    ask: Ask,
+    all: Vec<Question>,
+    _waiting: PermissionWait,
+}
+
+fn labels(answer: &Value) -> Vec<&str> {
+    answer["labels"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+/// The question is closed without an answer, or everything stops.
+fn turned_down(line: &Value) -> bool {
+    matches!(choice(line), "deny" | "stop")
+}
+
+impl Questions {
+    fn open(asker: Asker, questions: &Value) -> Result<Self, String> {
+        let items = questions.as_array().ok_or("questions must be an array")?;
+        let all: Vec<Question> = items.iter().map(Question::parse).collect();
+        let first = all.first().ok_or("no questions given")?;
+        let shown: Vec<Value> = all
+            .iter()
+            .map(|q| {
+                let options: Vec<Value> = q.options.iter().map(|(label, about)| json!({"label": label, "description": about})).collect();
+                json!({"header": q.header, "question": q.question, "options": options, "multi": q.multi, "other": true, "secret": q.secret})
+            })
+            .collect();
+        let (kind, id) = asker.helper.unzip();
+        let event = json!({
+            "kind": "question",
+            "agent": kind,
+            "agent_id": id,
+            "tool_use_id": (!asker.call.is_empty()).then_some(asker.call),
+            "questions": shown,
+        });
+        let waiting = crate::attention::question_waiting(&first.question);
+        let known: Vec<Vec<String>> = all.iter().map(|q| q.options.iter().map(|(label, _)| label.clone()).collect()).collect();
+        let fits = move |line: &Value| {
+            let given = line["answers"].as_array();
+            turned_down(line) || given.is_some_and(|given| given.len() <= known.len() && given.iter().zip(&known).all(|(answer, known)| labels(answer).iter().all(|label| known.iter().any(|k| k == label))))
+        };
+        Ok(Self { ask: Ask::open(event, asker.helper.is_some(), fits), all, _waiting: waiting })
+    }
+
+    /// The answers, and how many questions they cover.
+    fn settle(&self, end: End) -> Result<(String, usize), String> {
+        let line = match end {
+            End::Away => return Ok((String::new(), 0)),
+            End::Stopped => return Err("Interrupted by user.".to_string()),
+            End::Answered(line) => line,
+        };
+        if choice(&line) == "stop" {
+            super::interrupt();
+            return Err("Interrupted by user.".to_string());
+        }
+        if turned_down(&line) {
+            return Err(DISMISSED.to_string());
+        }
+        let answers: Vec<(String, String, String)> = self
+            .all
+            .iter()
+            .enumerate()
+            .map(|(at, q)| {
+                let answer = &line["answers"][at];
+                let other = answer["other"].as_str().unwrap_or("").trim();
+                let mut picked = labels(answer);
+                if !q.multi {
+                    picked.truncate(1);
+                }
+                if !other.is_empty() && (q.multi || picked.is_empty()) {
+                    picked.push(other);
+                }
+                let picked = if picked.is_empty() { "(no answer)".to_string() } else { picked.join(", ") };
+                (q.header.clone(), q.question.clone(), picked)
+            })
+            .collect();
+        Ok((format_answers(&answers), answers.len()))
+    }
+}
+
+impl Prompter for LivePrompter {
+    fn ask_permission(&self, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+        permission_now(PermissionAsk { asker: Asker::default(), tool, input, reason, while_there: false })
+    }
+
+    fn ask_subagent_permission(&self, agent: &str, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+        permission_now(PermissionAsk { asker: Asker { call: "", helper: Some((agent, "")) }, tool, input, reason, while_there: false })
+    }
+
+    fn ask_permission_while_there(&self, agent: Option<&str>, tool: &str, input: &Value, reason: &str) -> PermissionChoice {
+        permission_now(PermissionAsk { asker: Asker { call: "", helper: agent.map(|agent| (agent, "")) }, tool, input, reason, while_there: true })
+    }
+
+    fn ask_question(&self, questions: &Value) -> Result<String, String> {
+        let open = Questions::open(Asker::default(), questions)?;
+        open.settle(open.ask.wait(None)).map(|(answers, _)| answers)
+    }
+
+    fn ask_question_unless(&self, questions: &Value, gone: &dyn Fn() -> bool) -> Result<(String, usize), String> {
+        let open = Questions::open(Asker::default(), questions)?;
+        open.settle(open.ask.wait(Some(gone)))
+    }
+
+    fn permission<'a>(&'a self, ask: PermissionAsk<'a>) -> BoxFuture<'a, PermissionChoice> {
+        Box::pin(async move {
+            let open = Permission::open(&ask);
+            let end = open.ask.answered(ask.while_there.then_some(&nobody as &(dyn Fn() -> bool + Send + Sync))).await;
+            open.settle(end)
+        })
+    }
+
+    fn questions<'a>(&'a self, asker: Asker<'a>, questions: &'a Value, gone: &'a (dyn Fn() -> bool + Send + Sync)) -> BoxFuture<'a, Result<(String, usize), String>> {
+        Box::pin(async move {
+            let open = Questions::open(asker, questions)?;
+            let end = open.ask.answered(Some(gone)).await;
+            open.settle(end)
+        })
+    }
+}
+
+// ── The choices of commands ─────────────────────────────────────────────
+
+/// The name each row is answered by: its label, with more where two rows
+/// have the same.
+fn names(choices: &[Choice]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for choice in choices {
+        let label = plain(&choice.label);
+        let label = label.strip_suffix(&format!(" {}", theme::glyph::CHECK)).unwrap_or(&label).to_string();
+        let mut name = label.clone();
+        if names.contains(&name) {
+            if let Some(about) = &choice.description {
+                name = format!("{label} · {}", plain(about));
+            }
+        }
+        let mut count = 2;
+        while names.contains(&name) {
+            name = format!("{label} ({count})");
+            count += 1;
+        }
+        names.push(name);
+    }
+    names
+}
+
+/// A list to choose from, as a question.
+pub(crate) fn pick(spec: &SelectSpec) -> SelectOutcome {
+    let names = names(&spec.choices);
+    let options: Vec<Value> = spec
+        .choices
+        .iter()
+        .zip(&names)
+        .map(|(choice, name)| {
+            let mut option = json!({"label": name, "description": choice.description.as_deref().map(plain).unwrap_or_default()});
+            if plain(&choice.label).ends_with(theme::glyph::CHECK) {
+                option["current"] = json!(true);
+            }
+            if let Some(input) = &choice.input {
+                option["input"] = json!({"placeholder": input.placeholder, "secret": input.secret});
+            }
+            option
+        })
+        .collect();
+    let editable = spec.choices.iter().position(|choice| choice.input.is_some());
+    let title = spec.title.as_deref().map(plain).unwrap_or_default();
+    let question = spec.question.as_deref().map_or_else(|| title.clone(), plain);
+    let mut event = json!({
+        "kind": "question",
+        "agent": null,
+        "questions": [{"header": title, "question": question, "options": options, "multi": spec.multi, "other": editable.is_some()}],
+    });
+    if let Some(body) = &spec.body {
+        let text: Vec<String> = body(super::COLUMNS).iter().map(|line| plain(line)).collect();
+        event["text"] = json!(text.join("\n"));
+    }
+    let multi = spec.multi;
+    let read = move |line: &Value| -> Option<SelectOutcome> {
+        let answer = &line["answers"][0];
+        let text = answer["other"].as_str().unwrap_or("").to_string();
+        let mut indices: Vec<usize> = labels(answer).iter().map(|label| names.iter().position(|name| name == label)).collect::<Option<_>>()?;
+        if let Some(editable) = editable.filter(|at| !text.trim().is_empty() && (multi || indices.is_empty()) && !indices.contains(at)) {
+            indices.push(editable);
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        if multi {
+            return line["answers"].is_array().then_some(SelectOutcome::Multi { indices, text });
+        }
+        indices.first().map(|&index| SelectOutcome::Chosen { index, text })
+    };
+    let read = std::sync::Arc::new(read);
+    let fits = read.clone();
+    let ask = Ask::open(event, false, move |line| turned_down(line) || fits(line).is_some());
+    match ask.wait(spec.give_up) {
+        End::Away => SelectOutcome::GaveUp,
+        End::Stopped => SelectOutcome::Interrupted,
+        End::Answered(line) if choice(&line) == "stop" => {
+            super::interrupt();
+            SelectOutcome::Interrupted
+        }
+        End::Answered(line) if turned_down(&line) => SelectOutcome::Cancelled,
+        End::Answered(line) => read(&line).unwrap_or(SelectOutcome::Cancelled),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_with_one_label_have_two_names() {
+        let rows = [Choice::new(format!("fast {}", theme::glyph::CHECK)), Choice::new("fast").describe("remote"), Choice::new("fast")];
+        assert_eq!(names(&rows), ["fast", "fast · remote", "fast (2)"]);
+    }
+}
