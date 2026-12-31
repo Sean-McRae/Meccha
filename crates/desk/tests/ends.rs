@@ -8,6 +8,7 @@ use common::*;
 use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -138,16 +139,31 @@ fn nothing_stays_behind_when_it_is_killed() {
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
         // What it does until then is told, with its time: on macOS that took
         // minutes, and nobody saw why.
-        let (began, mut begun) = (Instant::now(), false);
-        for l in lines.by_ref() {
-            println!("  {} ms, the one to be killed: {l}", began.elapsed().as_millis());
-            begun = l.contains("AT WORK");
-            if begun {
-                break;
+        let began = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let heard = std::thread::spawn(move || {
+            for l in lines.by_ref() {
+                println!("  {} ms, the one to be killed: {l}", began.elapsed().as_millis());
+                if l.contains("AT WORK") {
+                    let _ = tx.send(());
+                    break;
+                }
+            }
+            drop(tx);
+            lines.collect::<Vec<_>>()
+        });
+        let mut begun = rx.recv_timeout(Duration::from_secs(20));
+        for _ in 0..2 {
+            if begun == Err(RecvTimeoutError::Timeout) {
+                stuck(child.id());
+                begun = rx.recv_timeout(Duration::from_secs(20));
             }
         }
-        assert!(begun, "it did not begin");
-        let heard = std::thread::spawn(move || lines.collect::<Vec<_>>());
+        if begun.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("it did not begin within {} s", began.elapsed().as_secs());
+        }
         std::thread::sleep(Duration::from_millis(300 + round * 137));
         let mut before = left();
         // It reads the desktop first, which takes long on a slow one.

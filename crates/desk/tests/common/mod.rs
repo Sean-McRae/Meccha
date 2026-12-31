@@ -304,3 +304,13 @@ pub fn asked() -> bool {
     }
     yes
 }
+
+/// What a program that does not come on waits for, call by call: only macOS
+/// tells it without more tools.
+pub fn stuck(pid: u32) {
+    if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("sudo").args(["-n", "/usr/bin/sample", &pid.to_string(), "2", "-mayDie", "-file", "/dev/stdout"]).output();
+        let out = out.map_or_else(|e| e.to_string(), |o| String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned());
+        println!("WAITING, process {pid}:\n{}", out.lines().take(160).collect::<Vec<_>>().join("\n"));
+    }
+}
