@@ -22,6 +22,14 @@ const middle = '900x700';
 
 const manyModels = Array.from({ length: 64 }, (_, i) => ({ id: `${['etude', 'sonata', 'nocturne', 'prelude'][i % 4]}/${['chat', 'code', 'long-context-instruct'][i % 3]}-${(i + 1) * 2}b` }));
 
+const manySkills = [
+  { name: 'release-notes', description: 'Writes release notes from the merged changes', builtin: false },
+  { name: 'review-imports', description: 'Reads a new import file, compares it with the format in docs/import-format.md and lists every row that would be refused, with the reason and a proposal', builtin: false },
+  { name: 'office:slides', description: 'Makes slides\nfrom notes, tables and pictures', builtin: false },
+  { name: 'expert', description: 'Playbook for expert work in any field', builtin: true },
+  { name: 'research', description: 'Playbook for deep research', builtin: true },
+];
+
 module.exports = [
   // Home
   { name: 'cx-home-documents', state: base({ activeWorkspace: HOME }), answers: { gitInfo: { ok: true, repo: false } } },
@@ -93,6 +101,30 @@ module.exports = [
       await shot('4-none');
     },
   },
+  {
+    name: 'cx-skills',
+    state: chat(),
+    answers: { skillsList: { ok: true, items: manySkills } },
+    async run({ js, shot, type, key, wait }) {
+      await js(`document.getElementById('input').focus()`);
+      await type('/');
+      await wait(250);
+      await shot('1-open');
+      await type('re');
+      await wait(150);
+      await shot('2-typed');
+      await key('Tab');
+      await wait(100);
+      await type('the March release');
+      await shot('3-taken');
+      await js(`import('./js/composer.js').then((m) => m.fillComposer(''))`);
+      await type('/nothing');
+      await wait(250);
+      await shot('4-none');
+    },
+  },
+  { name: 'cx-skills-home', size: small, state: base(), answers: { skillsList: { ok: true, items: manySkills } }, async run({ shot, type, wait }) { await type('/'); await wait(250); await shot(); } },
+  { name: 'cx-skills-failed', state: chat(), answers: { skillsList: { ok: false, items: [], error: 'Meccha took longer than 20 seconds to answer.' } }, async run({ js, shot, type, wait }) { await js(`document.getElementById('input').focus()`); await type('/'); await wait(250); await shot(); } },
   { name: 'cx-mention-home', size: small, state: base(), async run({ shot, type, wait }) { await type('Look at @'); await wait(250); await shot(); } },
   {
     name: 'cx-mode',
@@ -246,6 +278,26 @@ module.exports = [
       await key('Escape');
       await waitFor('m.idle()');
       await check('Esc stopped it and kept the waiting message', `m.currentChat().messages[1].stopped && m.currentChat().queue.length === 1 && !document.querySelector('.queue-head').classList.contains('hidden')`);
+      // "/": Esc closes, Enter takes, a full name is put in words, the rest stays.
+      await js(`m.startNewChat(); document.getElementById('input').focus()`);
+      await type('/exp');
+      await wait(150);
+      await key('Escape');
+      await check('Esc closes the list and keeps the text', `!document.querySelector('.mention') && ${value} === '/exp'`);
+      await js(`c.fillComposer('')`);
+      await type('/exp');
+      await wait(150);
+      await js(`document.getElementById('input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`);
+      await check('Enter takes the skill and sends nothing', `${value} === 'Use the expert skill: ' && !m.currentChat()`);
+      const sends = async (typed, sent) => {
+        await js(`m.startNewChat(); c.fillComposer(${JSON.stringify(typed)}); document.querySelector('.send').click(); document.querySelector('.send').click()`);
+        await wait(200);
+        await check(`${typed} is sent once, as: ${sent}`, `m.currentChat().messages.filter((x) => x.role === 'user').map((x) => x.text).join('|') === ${JSON.stringify(sent)} && !(m.currentChat().queue || []).length`);
+        await js(`m.engine.stop()`);
+        await waitFor('m.idle()');
+      };
+      await sends('/research tides', 'Use the research skill: tides');
+      await sends('/something tides', '/something tides');
       // Files: the limit, a pasted picture, a spreadsheet's text.
       await js(`window.paste = (files, text) => { const d = new DataTransfer(); for (const f of files) d.items.add(f); if (text) d.setData('text/plain', text); document.getElementById('input').dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); }; paste([new File([new Uint8Array(4)], 'image.png', { type: 'image/png' })])`);
       await wait(100);
