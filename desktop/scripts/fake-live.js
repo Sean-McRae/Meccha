@@ -567,6 +567,7 @@ const COMMANDS = [
 
 let lessons = []; // [{ id, text }]
 let before = null; // the lessons before the last change
+let mind = null;
 const lessonOf = (text) => ({ id: require('node:crypto').createHash('sha256').update(text).digest('hex').slice(0, 6), text });
 
 async function command({ id, line }) {
@@ -594,6 +595,16 @@ async function command({ id, line }) {
   if (line.startsWith('#')) return learn(line.slice(1).trim());
   const [, name, rest = ''] = /^\/(\S+)\s*([\s\S]*)$/.exec(line) || [];
   if (name === 'learn') return learn(rest);
+  if (name === 'memory' && process.env.MECCHA_PLAY_MEMORY) {
+    // For the memory view: a whole memory that can be worked with. `/memory play 300` begins another.
+    const [, count] = /^play (\d+)$/.exec(rest) || [];
+    if (count || !mind) mind = require('./memory-graph.js').mind(Number(count || process.env.MECCHA_PLAY_MEMORY));
+    if (count) return good('Begun');
+    const { markdown, data, ok = true } = mind(line);
+    if (markdown) tell(markdown);
+    if (data) facts(data);
+    return done(ok);
+  }
   if (name === 'memory' && /^(forget|change|undo)\b|^$/.test(rest)) {
     const [act, of, ...words] = rest.split(' ');
     const known = lessons.some((l) => l.id === of);

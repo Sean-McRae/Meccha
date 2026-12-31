@@ -19,6 +19,7 @@ import { installComposer, focusComposer } from './composer.js';
 import { installPanel } from './panel.js';
 import { installForms } from './forms/form.js';
 import { installSettings } from './settings.js';
+import { installMemory } from './memory.js';
 import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
 import { installVoice, refreshMicrophones } from './voice.js';
@@ -70,6 +71,7 @@ async function init() {
   installPanel();
   installForms();
   installSettings();
+  installMemory();
   installPalette();
   installOnboarding();
   installShortcuts();
