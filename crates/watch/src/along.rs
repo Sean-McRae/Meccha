@@ -579,7 +579,7 @@ mod tests {
         assert!(!run.turns.iter().any(|t| t.why == Why::NewScene), "a person who goes is no cut");
         // Whenever they go, and once each time.
         for k in 0..6 {
-            let gone = 6.0 + 0.1 * f64::from(k);
+            let gone = 5.95 + 0.05 * f64::from(k);
             let run = self::run(true, 9.0, |t| room(t, (t < gone).then(|| 300.0 + 350.0 * (t - 5.0).max(0.0)), None));
             assert_eq!(run.turns.iter().filter(|t| t.why == Why::Settled && t.to >= gone + 0.3).count(), 1, "{gone}: {:?}", run.turns);
         }
