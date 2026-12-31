@@ -23,6 +23,7 @@
 pub mod atspi;
 #[cfg(unix)]
 mod bus;
+mod eyes;
 pub mod guard;
 pub mod hands;
 pub mod keys;
@@ -31,6 +32,7 @@ pub mod lines;
 pub mod mac;
 #[cfg(unix)]
 mod nix;
+pub mod order;
 pub mod picture;
 pub mod remote;
 mod sprite;
@@ -331,6 +333,12 @@ pub trait Desk {
     fn glimpse(&mut self, area: Rect) -> Result<Vec<u8>> {
         Ok(self.capture(area)?.coarse())
     }
+    /// Wait until something may look different, at most this long.
+    fn next(&mut self, most: std::time::Duration) {
+        std::thread::sleep(most);
+    }
+    /// Nothing is looked at for a while: let go of what that takes.
+    fn rest(&mut self) {}
     /// The window a click at this place would reach, if the system tells.
     fn at(&mut self, x: i32, y: i32) -> Result<Option<u64>> {
         let _ = (x, y);

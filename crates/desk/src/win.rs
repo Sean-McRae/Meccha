@@ -3,6 +3,7 @@
 
 mod beside;
 mod cursor;
+mod eyes;
 mod menus;
 
 use crate::view::squash;
@@ -65,6 +66,9 @@ pub struct Windows {
     woken: Vec<u64>,
     /// The entries of menus handed out: what leads there, by id.
     entries: HashMap<String, String>,
+    /// The copies of the screens, and when they could not be had.
+    eyes: Option<eyes::Eyes>,
+    blind: Option<Instant>,
 }
 
 fn bad(what: &str) -> impl Fn(windows::core::Error) -> String + '_ {
@@ -337,7 +341,7 @@ impl Windows {
             };
             let whole = request(TreeScope_Subtree).map_err(bad("UI Automation"))?;
             let one = request(TreeScope_Element).map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new() })
+            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
         }
     }
 
@@ -1004,7 +1008,7 @@ impl Desk for Windows {
                 Act::Toggle => el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_ok_and(|p| done(p.Toggle())),
                 Act::Select => {
                     let ok = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok_and(|p| done(p.Select()));
-                    if ok && el.CurrentFrameworkId().is_ok_and(|f| matches!(f.to_string().as_str(), "Win32" | "WinForm")) {
+                    if ok {
                         self.chosen(&el);
                     }
                     ok
@@ -1035,12 +1039,39 @@ impl Desk for Windows {
         if area.empty() {
             return Ok(Picture::default());
         }
+        if self.eyes.is_none() && self.blind.is_none_or(|b| b.elapsed() > Duration::from_secs(20)) {
+            match eyes::Eyes::open() {
+                Ok(e) => self.eyes = Some(e),
+                Err(e) => {
+                    self.blind = Some(Instant::now());
+                    if std::env::var_os("MECCHA_DESK_TEST").is_some() {
+                        eprintln!("pictures the old way: {e}");
+                    }
+                }
+            }
+        }
+        if let Some(eyes) = &mut self.eyes {
+            match eyes.see(area) {
+                Ok(p) => return Ok(p),
+                Err(_) => self.eyes = None,
+            }
+        }
         unsafe {
             let screen = GetDC(None);
             let shot = Canvas::new(screen, area.w, area.h).and_then(|c| BitBlt(c.dc, 0, 0, area.w, area.h, Some(screen), area.x, area.y, SRCCOPY).map_err(bad("the screen cannot be read (it may be locked)")).map(|_| c.picture()));
             ReleaseDC(None, screen);
             shot
         }
+    }
+
+    fn next(&mut self, most: Duration) {
+        if !self.eyes.as_mut().is_some_and(|e| e.next(most)) {
+            std::thread::sleep(most);
+        }
+    }
+
+    fn rest(&mut self) {
+        self.eyes = None;
     }
 
     fn portrait(&mut self, window: u64) -> Result<Option<Picture>> {
@@ -1333,5 +1364,19 @@ mod tests {
         }
         assert_eq!(virtual_key("f5"), Some((0x74, false)));
         assert_eq!(virtual_key("a"), None);
+    }
+}
+
+/// What a window is, for the tests: its class, title and program.
+#[doc(hidden)]
+pub fn describe(id: u64) -> String {
+    let w = hwnd(id);
+    let mut title = [0u16; 128];
+    let mut pid = 0;
+    unsafe {
+        GetWindowTextW(w, &mut title);
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        let root = GetAncestor(w, GA_ROOTOWNER);
+        format!("{} {:?} of process {pid}, visible {}, belongs to {}", class(w), wide(&title), IsWindowVisible(w).as_bool(), root.0 as usize)
     }
 }

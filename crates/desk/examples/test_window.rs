@@ -91,7 +91,7 @@ mod app {
             WM_COMMAND => {
                 let (id, what) = ((wp.0 & 0xffff) as i32, (wp.0 >> 16) as u32);
                 match (id, what) {
-                    (GREET, 0) => say(w, &format!("Hello {}", text(w, NAME))),
+                    (GREET, 0 | 1) => say(w, &format!("Hello {}", text(w, NAME))),
                     (WIPE, 0) => say(w, "Wiped"),
                     (LOUD, 0) => {
                         let on = unsafe { SendMessageW(item(w, LOUD), BM_GETCHECK, None, None) }.0 == 1;
@@ -173,8 +173,13 @@ mod app {
             make(w!("STATIC"), w!("Nothing yet"), 0, [20, 350, 560, 24], SAID);
             make(w!("DeskBoard"), w!(""), border, [240, 380, 340, 100], 20);
             let _ = ShowWindow(win, SW_SHOW);
+            // Ctrl+G does what "Greet" does: a key held with another.
+            let keys = CreateAcceleratorTableW(&[ACCEL { fVirt: FCONTROL | FVIRTKEY, key: b'G' as u16, cmd: GREET as u16 }]).unwrap();
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if TranslateAcceleratorW(win, keys, &msg) != 0 {
+                    continue;
+                }
                 if !IsDialogMessageW(win, &msg).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);

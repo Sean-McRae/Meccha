@@ -369,8 +369,12 @@ impl X11 {
     fn mend(&mut self, (window, was): (u32, Option<Vec<u32>>)) -> Result<()> {
         let Some(shape) = self.shape else { return Ok(()) };
         match was {
-            None => self.c.words(shape, 2, &[2 << 8, window, 0, 0])?,
-            Some(all) => self.c.words(shape, 1, &[&[2 << 8, window, 0][..], &all].concat())?,
+            None => {
+                self.c.words(shape, 2, &[2 << 8, window, 0, 0])?;
+            }
+            Some(all) => {
+                self.c.words(shape, 1, &[&[2 << 8, window, 0][..], &all].concat())?;
+            }
         }
         self.c.sync()
     }

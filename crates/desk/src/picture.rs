@@ -219,6 +219,15 @@ impl Picture {
         }
     }
 
+    /// A frame around `r`.
+    pub fn outline(&mut self, r: Rect) {
+        let c = [255, 40, 200];
+        self.fill(Rect::new(r.x, r.y, r.w, 1), c);
+        self.fill(Rect::new(r.x, r.y + r.h - 1, r.w, 1), c);
+        self.fill(Rect::new(r.x, r.y, 1, r.h), c);
+        self.fill(Rect::new(r.x + r.w - 1, r.y, 1, r.h), c);
+    }
+
     /// A frame around `r` with a number at its corner.
     pub fn mark(&mut self, r: Rect, number: u32) {
         const COLORS: [[u8; 3]; 6] = [[214, 40, 40], [20, 110, 220], [10, 130, 60], [170, 60, 190], [190, 90, 0], [0, 120, 130]];

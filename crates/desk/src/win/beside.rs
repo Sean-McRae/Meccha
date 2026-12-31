@@ -6,6 +6,7 @@ use super::*;
 use crate::{Person, Sent};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::Controls::EM_SETSEL;
 
 windows::core::link!("kernel32.dll" "system" fn GetTickCount() -> u32);
 
@@ -266,6 +267,12 @@ impl Windows {
                 }
                 Step::Press { key } => {
                     let (w, _) = self.keys_go(top, node);
+                    let held = |vk: u16| self.handed.keys.iter().any(|k| general(k.1) == Some(vk));
+                    if key == "a" && held(0x11) && !held(0x10) && !held(0x12) && class(w).to_lowercase().contains("edit") {
+                        // Some of them know "select all" only as this.
+                        post(w, EM_SETSEL, 0, -1)?;
+                        continue;
+                    }
                     self.key_down(w, key)?;
                 }
                 Step::Let { key } => {
@@ -392,7 +399,7 @@ impl Windows {
             let mut at = el.clone();
             for _ in 0..4 {
                 at = up.GetParentElement(&at).ok()?;
-                let w = at.CurrentNativeWindowHandle().ok()?;
+                let w = at.CurrentNativeWindowHandle().unwrap_or_default();
                 if !w.is_invalid() {
                     let class = class(w).to_lowercase();
                     return (class.contains("listbox") || class.contains("lbox") || class.contains("combobox")).then_some(w);

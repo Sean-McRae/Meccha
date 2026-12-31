@@ -68,6 +68,8 @@ fn person(ready: Arc<AtomicBool>, stop: Arc<AtomicBool>) -> Told {
             told.lost += 1;
             if !told.who.contains_key(&now) {
                 let name = desk.windows().unwrap().iter().find(|w| w.id == now).map_or("no window".into(), |w| format!("{} {:?}", w.program, w.title));
+                #[cfg(windows)]
+                let name = format!("{name}: {}; theirs is {}: {}", meccha_desk::win::describe(now), w.id, meccha_desk::win::describe(w.id));
                 told.who.insert(now, (i, name));
             }
         }
@@ -150,6 +152,8 @@ fn two_work_at_one_desk() {
     attempt(&mut s, &mut rows, "a row out of view", on(json!({"action": "click", "target": "Fruit 33"})), "Took Fruit 33");
     attempt(&mut s, &mut rows, "several lines", on(json!({"action": "type", "target": "Notes", "text": "one\ntwo"})), "two");
     attempt(&mut s, &mut rows, "a key combination", on(json!({"action": "batch", "steps": [{"action": "key", "window": "Desk test", "target": "Name", "keys": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }}, {"action": "key", "window": "Desk test", "target": "Name", "keys": "delete"}, {"action": "type", "window": "Desk test", "target": "Name", "text": "Eve"}, {"action": "click", "window": "Desk test", "target": "Greet"}]})), "Hello Eve");
+    #[cfg(windows)]
+    attempt(&mut s, &mut rows, "a shortcut", on(json!({"action": "batch", "steps": [{"action": "type", "window": "Desk test", "target": "Name", "text": "Mia", "clear": true}, {"action": "key", "window": "Desk test", "keys": "ctrl+g"}]})), "Hello Mia");
     attempt(&mut s, &mut rows, "an entry of a menu", on(json!({"action": "batch", "steps": [{"action": "click", "window": "Desk test", "target": "Tools"}, {"action": "click", "target": "Wipe board"}]})), "Wiped");
     attempt(&mut s, &mut rows, "a dialog", on(json!({"action": "click", "target": "Ask me"})), "Go on with it?");
     attempt(&mut s, &mut rows, "its answer", json!({"action": "click", "target": "Yes"}), "Said yes");

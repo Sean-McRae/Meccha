@@ -7,7 +7,7 @@ use crate::{Backend, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -39,22 +39,37 @@ fn worker(backend: &Backend) -> Result<Sender<Job>> {
                 }
             };
             let _ = ready.send(Ok(()));
-            let mut awake = false;
+            let mut nap = None;
             loop {
-                // Between calls it hears the stop keys and tidies up.
-                let job = if awake { rx.recv_timeout(Duration::from_millis(80)) } else { rx.recv().map_err(RecvTimeoutError::from) };
+                // Between calls it hears the stop keys, tidies up, and follows
+                // an order: then every millisecond counts, and waiting for a
+                // call takes some systems longer than sleeping.
+                let job = match nap {
+                    None => rx.recv().map_err(RecvTimeoutError::from),
+                    Some(n) if n > Duration::from_millis(20) => rx.recv_timeout(n),
+                    Some(n) => rx.try_recv().map_err(|e| match e {
+                        TryRecvError::Empty => {
+                            std::thread::sleep(n);
+                            RecvTimeoutError::Timeout
+                        }
+                        TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+                    }),
+                };
                 let done = catch_unwind(AssertUnwindSafe(|| match job {
                     Ok(job) => {
                         job(&mut hands);
-                        Some(true)
+                        Some(Some(Duration::ZERO))
                     }
                     Err(RecvTimeoutError::Timeout) => Some(hands.tick()),
                     Err(RecvTimeoutError::Disconnected) => None,
                 }));
                 match done {
-                    Ok(Some(a)) => awake = a,
+                    Ok(Some(n)) => nap = n,
                     Ok(None) => break,
-                    Err(_) => hands.desk().release(),
+                    Err(_) => {
+                        hands.drop_all();
+                        nap = Some(Duration::from_millis(80));
+                    }
                 }
             }
             hands.desk().release();
@@ -111,7 +126,7 @@ pub fn close() {
     for tx in all.into_iter().flatten().map(|(_, tx)| tx) {
         let (done, is_done) = sync_channel(1);
         let _ = tx.send(Box::new(move |hands| {
-            hands.desk().release();
+            hands.drop_all();
             let _ = done.send(());
         }));
         let _ = is_done.recv_timeout(Duration::from_millis(500));
@@ -124,5 +139,14 @@ pub fn forget(session: &str) {
     for tx in open.iter().flatten().map(|(_, tx)| tx) {
         let session = session.to_string();
         let _ = tx.send(Box::new(move |hands| hands.forget(&session)));
+    }
+}
+
+/// The turn of this session was broken off: an order of its own ends now.
+pub fn let_go(session: &str) {
+    let open = OPEN.lock().unwrap_or_else(|p| p.into_inner());
+    for tx in open.iter().flatten().map(|(_, tx)| tx) {
+        let session = session.to_string();
+        let _ = tx.send(Box::new(move |hands| hands.let_go(&session, "the person stopped you")));
     }
 }
