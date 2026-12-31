@@ -212,7 +212,7 @@ async fn a_slow_source_holds_nobody_and_comes_with_the_next_step() {
         }
     }));
     let look = Reply::Tool { name: crate::first_look::TOOL.into(), input: json!({"personal": false, "own": [], "hard": false, "look": [{"for": "lamps of paper", "search": "lamps", "pictures": false}]}) };
-    let wait = Reply::Tool { name: "Bash".into(), input: json!({"command": "sleep 3", "description": "wait"}) };
+    let wait = Reply::Tool { name: "Bash".into(), input: json!({"command": "sleep 2; echo waited", "description": "wait"}) };
     route(&server, "a question beside the answer", vec![look, wait, Reply::Text("Done.".into())]);
     let mut agent = in_line(agent_on(dir.path(), &server.url));
     assert_eq!(agent.run_turn("which lamps are there", &None).await.result, "Done.");

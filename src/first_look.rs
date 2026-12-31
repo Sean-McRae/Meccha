@@ -1740,17 +1740,81 @@ pub fn tool_def() -> ToolDef {
     )
 }
 
-/// The call only says it; the look itself begins before the next step
-/// ([`asked_for`]), where its pictures can go along.
+/// The request the agent may look things up for.
+pub struct About {
+    pub model: String,
+    /// As it is worked on, and in the person's own words.
+    pub prompt: String,
+    pub typed: String,
+    /// The conversation before it.
+    pub recent: Vec<Message>,
+    pub window: usize,
+}
+
+/// The call lasts as long as the look, and says what it is at: somebody
+/// waits. What was found is told before the next step
+/// ([`Looking::opening`]), where its pictures can go along.
 pub fn tool_run<'a>(ctx: &'a ToolContext, input: &'a Value) -> BoxFuture<'a, ToolOutcome> {
     Box::pin(async move {
-        *ctx.state.look_up.lock().unwrap() = Some(input.clone());
-        ToolOutcome::ok(if looks(input).is_empty() { "Noted." } else { "Being looked up. What was found follows." })
+        let Some(about) = ctx.state.look_about.lock().unwrap().clone() else {
+            return ToolOutcome::err("Nothing can be looked up this way here: use WebSearch and WebFetch.");
+        };
+        let mut look = asked_for(ctx, &about, input.clone());
+        let opened = look.gather(|tail| {
+            if let Some(tx) = &ctx.event_tx {
+                let _ = tx.send(AgentEvent::ToolProgress { call: ctx.call.clone(), tail });
+            }
+        }).await;
+        *ctx.state.look_up.lock().unwrap() = Some(look);
+        ToolOutcome::ok(match (looks(input).is_empty() && way(input).is_none(), opened.is_empty()) {
+            (true, _) => "Noted.".to_string(),
+            (_, true) => "Looked. What came of it follows.".to_string(),
+            _ => format!("Opened: {}. What was found follows.", opened.join(", ")),
+        })
     })
 }
 
+/// How many of the last things a look did are shown while it goes on.
+const SHOWN: usize = 5;
+
+/// What a look does, for whoever waits: a line for each thing it is at, put
+/// right when that is done. True when there is something new to show.
+fn doing(event: &AgentEvent, lines: &mut Vec<(String, String)>) -> bool {
+    let of = |input: &Value| match (input["query"].as_str(), input["url"].as_str()) {
+        (Some(words), _) => Some(("Searching for", clip(words, 120))),
+        (_, Some(url)) => Some(("Opening", place(url))),
+        _ => None,
+    };
+    match event {
+        AgentEvent::ToolStart { id, input, .. } => {
+            let Some((at, what)) = of(input) else { return false };
+            lines.push((id.clone(), format!("{at} {what}")));
+        }
+        AgentEvent::ToolResult { tool_use_id, is_error, .. } => {
+            let Some(at) = lines.iter().position(|(id, _)| id == tool_use_id) else { return false };
+            let line = &mut lines[at].1;
+            for (now, then, not) in [("Searching for ", "Searched for ", "Found nothing for "), ("Opening ", "Read ", "Could not open ")] {
+                if let Some(what) = line.strip_prefix(now) {
+                    *line = format!("{}{what}", if *is_error { not } else { then });
+                    break;
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// A page's address as people say it.
+fn place(url: &str) -> String {
+    let bare = url.split_once("://").map_or(url, |(_, rest)| rest);
+    clip(bare.strip_prefix("www.").unwrap_or(bare).split(['?', '#']).next().unwrap_or(bare).trim_end_matches('/'), 100).replace('\n', " ")
+}
+
 /// Begin the look the agent asked for, at what it named in `value`.
-pub fn asked_for(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message], window: usize, value: Value) -> Looking {
+fn asked_for(ctx: &ToolContext, about: &About, value: Value) -> Looking {
+    let About { model, prompt, typed, recent, window } = about;
+    let window = *window;
     let around = Around::of(ctx, prompt, recent);
     *ctx.state.own.lock().unwrap() = Some(own(prompt, recent, &around));
     let board = Arc::new(Board::new(model, false, window, Vec::new(), false));
@@ -1763,7 +1827,9 @@ pub fn asked_for(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message
         run(&own, &shared, &asked, What::Said(value), None).await;
         shared.change(|s| s.over = true);
     });
-    Looking { board, task: Some(task), waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole }
+    let mut look = Looking { board, task: Some(task), waiting: None, events, prompt: prompt.to_string(), ctx: ctx.clone(), opened: crate::compaction::skills_used(recent), window, whole };
+    look.asked_as(typed);
+    look
 }
 
 impl Looking {
@@ -1789,6 +1855,50 @@ impl Looking {
         }
     }
 
+    /// Until there is what the agent asked for, or the person has something to
+    /// say. `show` gets the last things it is at, each time one is new; what
+    /// was opened comes back.
+    async fn gather(&mut self, show: impl Fn(Vec<String>)) -> Vec<String> {
+        let mut lines: Vec<(String, String)> = Vec::new();
+        let board = self.board.clone();
+        let ready = async {
+            board.until(State::ready).await;
+            let _ = tokio::time::timeout(LATE, board.until(|s| s.over || s.settled())).await;
+        };
+        let session = crate::input::active_session();
+        let spoken = async {
+            match &session {
+                Some(session) => session.wait_steer().await,
+                None => std::future::pending().await,
+            }
+        };
+        let late = tokio::time::sleep_until(board.began + HOLD);
+        tokio::pin!(ready, late, spoken);
+        loop {
+            tokio::select! {
+                biased;
+                Some(event) = self.events.recv() => {
+                    if doing(&event, &mut lines) {
+                        show(lines.iter().rev().take(SHOWN).rev().map(|(_, line)| line.clone()).collect());
+                    }
+                }
+                _ = &mut ready => break,
+                _ = &mut late => break,
+                _ = &mut spoken => break,
+            }
+        }
+        while let Ok(event) = self.events.try_recv() {
+            doing(&event, &mut lines);
+        }
+        let mut read: Vec<String> = Vec::new();
+        for page in lines.iter().filter_map(|(_, line)| line.strip_prefix("Read ")) {
+            if !read.iter().any(|r| r == page) {
+                read.push(page.to_string());
+            }
+        }
+        read
+    }
+
     /// What to add to the message that starts the work: the first sight of
     /// the real thing, or that it is still coming. Shown as it happens.
     pub async fn opening(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Vec<Block> {
@@ -1802,17 +1912,12 @@ impl Looking {
             }
             show(event);
         };
-        {
+        // The agent has waited already: its call lasted that long.
+        if self.whole.is_none() {
             let board = self.board.clone();
-            let whole = self.whole.is_some();
-            let ready = async {
-                board.until(State::ready).await;
-                if whole {
-                    let _ = tokio::time::timeout(LATE, board.until(|s| s.over || s.settled())).await;
-                }
-            };
+            let ready = board.until(State::ready);
             tokio::pin!(ready);
-            let late = tokio::time::sleep_until(board.began + if whole { HOLD } else { START });
+            let late = tokio::time::sleep_until(board.began + START);
             tokio::pin!(late);
             loop {
                 tokio::select! {
@@ -1969,6 +2074,18 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join("trips.csv"), "a").unwrap();
         std::fs::create_dir(dir.path().join("old")).unwrap();
         assert!(files(dir.path()).ends_with("read: old/, trips.csv\n"));
+    }
+
+    #[test]
+    fn a_look_says_what_it_is_at_and_then_what_it_did() {
+        let mut lines = Vec::new();
+        let start = |id: &str, input: Value| AgentEvent::ToolStart { id: id.into(), name: "x".into(), input };
+        let end = |id: &str, is_error: bool| AgentEvent::ToolResult { tool_use_id: id.into(), name: "x".into(), output: String::new(), is_error };
+        assert!(doing(&start("1", json!({"query": "paper lamps", "pictures": true})), &mut lines) && doing(&start("2", json!({"url": "https://www.a.example/lamps/?q=1#x", "prompt": "p"})), &mut lines));
+        assert!(doing(&start("3", json!({"url": "https://b.example/"})), &mut lines) && !doing(&start("4", json!({"reference": "a.png"})), &mut lines));
+        assert_eq!(lines[1].1, "Opening a.example/lamps");
+        assert!(doing(&end("1", false), &mut lines) && doing(&end("2", false), &mut lines) && doing(&end("3", true), &mut lines) && !doing(&end("4", false), &mut lines));
+        assert_eq!(lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["Searched for paper lamps", "Read a.example/lamps", "Could not open b.example"]);
     }
 
     #[test]

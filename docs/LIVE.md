@@ -48,7 +48,7 @@ turn used; one that was stopped is no error. And:
 | `{"type":"ask", …}` | Needs the person. The turn waits. |
 | `{"type":"ask_closed","id":"a1","why":"answered\|away\|stopped"}` | No longer needed. |
 | `{"type":"output","id":"c1","markdown":"…","data":{…},"done":false}` | What a command says, see below. |
-| `{"type":"progress","tool_use_id":"…","tail":["…"]}` | Last lines of a running command; with `id` in place of `tool_use_id` for the person's own `!command`, at most 5 a second. |
+| `{"type":"progress","tool_use_id":"…","tail":["…"]}` | Last lines of a running command, or what a running `LookUp` is at (each search and each page it opens, the newest last); with `id` in place of `tool_use_id` for the person's own `!command`, at most 5 a second. |
 | `{"type":"agent","id":"…","parent_id":"…","kind":"start\|activity\|end", …}` | Helpers: type, description, model, what it does now, tokens, summary, duration. |
 | `{"type":"view","source":"computer\|browser","tool_use_id":"…","path":"…","width":0,"height":0,"pointer":[x,y],"click":{"x":0,"y":0},"what":"Click “Save”","app":"Mail","window":7,"wait":null}` | What Meccha sees of the screen or page, as a picture file of the session, with where it acts, in pixels of the picture. An act without a new picture has `path` null. `click` is there when it pressed a button at `pointer`. `app` and `window` are where it works; `window` is only handed back, in `show_window`. `wait` while it waits for the person: `pause`, until they pause, or `window`, until they have left this window. What is not known is null. |
 | `{"type":"dictation","id":"d1","event":{…}}` | What is heard, see below. |

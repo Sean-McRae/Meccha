@@ -4083,6 +4083,13 @@ impl Agent {
                 }
                 crate::pace::mark("handed");
                 *self.state.look_up.lock().unwrap() = None;
+                *self.state.look_about.lock().unwrap() = self.looks_itself().then(|| Arc::new(crate::first_look::About {
+                    model: self.model.clone(),
+                    prompt: prompt.to_string(),
+                    typed: request.to_string(),
+                    recent: self.messages.clone(),
+                    window: self.window(),
+                }));
                 if !self.runtime.provider.at_once(&self.model) {
                     if crate::first_look::asks_something(prompt) && self.looks_itself() {
                         user_message.content.push(Block::Text { text: crate::first_look::DECIDE.into() });
@@ -4299,17 +4306,13 @@ impl Agent {
                 }
             }
             // What it asked to have looked up, before it goes on.
-            let named = self.state.look_up.lock().unwrap().take();
-            if let Some(named) = named.filter(|_| self.depth == 0) {
-                let before = self.messages.get(..turn_start.saturating_sub(1)).unwrap_or(&[]);
-                let mut look = crate::first_look::asked_for(&self.tool_context(), &self.model, prompt, before, self.window(), named);
-                look.asked_as(request);
-                let found = in_time!(self, self.unless_steered(look.opening(tx)), None);
-                if let Some(mut found) = found.filter(|found| !found.is_empty()) {
+            let looked = self.state.look_up.lock().unwrap().take();
+            if let Some(mut look) = looked.filter(|_| self.depth == 0) {
+                let mut found = look.opening(tx).await;
+                if !found.is_empty() {
                     crate::tools::picture::fit(&mut found);
                     self.push_found(tx, Message::user_blocks(found));
                 }
-                came_between |= self.inject_steered_messages(tx) && mid_work;
                 looking = Some(look);
             }
             // What the first look finds after the start. Work that is ahead

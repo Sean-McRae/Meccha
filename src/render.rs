@@ -5092,10 +5092,12 @@ impl InteractiveUi {
             AgentEvent::SubagentState { id, state } => self.subagent_state(&id, state),
             // Drawn by a program that leads the session, not here.
             AgentEvent::View(_) => {}
-            AgentEvent::ToolProgress { tail, .. } => {
-                // Such calls run one at a time: the newest running one owns
-                // the tail.
-                if let Some(tool) = self.tools.iter_mut().rev().find(|t| matches!(t.name.as_str(), "Bash" | "Browser")) {
+            AgentEvent::ToolProgress { call, tail } => {
+                // By its call; what names none belongs to the newest of those
+                // that run one at a time.
+                let of_it = self.tools.iter().rposition(|t| !call.is_empty() && t.id == call && t.name == crate::first_look::TOOL);
+                let at = of_it.or_else(|| self.tools.iter().rposition(|t| matches!(t.name.as_str(), "Bash" | "Browser")));
+                if let Some(tool) = at.map(|at| &mut self.tools[at]) {
                     tool.tail = tail;
                 }
             }
