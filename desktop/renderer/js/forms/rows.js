@@ -29,7 +29,7 @@ function buttons(actions, press, name) {
  * its row what came of it; after(result, action) may read everything again.
  */
 export function factsView(list, { after = () => {}, run = runQuietly } = {}) {
-  const el = h('div.facts');
+  const el = h('div.entries');
   const presser = (name, note, page) => async (action, button) => {
     if (button.getAttribute('aria-expanded') === 'true') {
       page.replaceChildren(); // what it showed is put away again
@@ -38,7 +38,7 @@ export function factsView(list, { after = () => {}, run = runQuietly } = {}) {
     if (button.getAttribute('aria-busy') === 'true') return;
     if (isFinal(action.line) && !(await confirmDialog({ title: `${action.label}: ${name}?`, body: 'This cannot be undone.', confirm: action.label, danger: true }))) return;
     button.setAttribute('aria-busy', 'true');
-    note.className = 'fact-note';
+    note.className = 'entry-note';
     note.textContent = 'One moment';
     const res = await run(action.line, { action });
     button.removeAttribute('aria-busy');
@@ -62,19 +62,19 @@ export function factsView(list, { after = () => {}, run = runQuietly } = {}) {
     for (const { heading, rows } of lists) {
       el.append(
         h(
-          'section.fact-list',
+          'section.entry-list',
           heading && lists.length > 1 ? h('h3', heading) : null,
           h(
             'ul',
             rows.map((row) => {
-              const note = h('p.fact-note', { role: 'status' });
-              const page = h('div.fact-page');
-              const own = row.actions.length ? h('div.fact-do', buttons(row.actions, presser(row.title, note, page), row.title)) : null;
+              const note = h('p.entry-note', { role: 'status' });
+              const page = h('div.entry-page');
+              const own = row.actions.length ? h('div.entry-do', buttons(row.actions, presser(row.title, note, page), row.title)) : null;
               const small = row.actions.length === 1; // stands at the end of its row
               return h(
-                'li.fact',
-                h('div.fact-words', h('div.fact-name', h(row.code ? 'code.selectable' : 'span.selectable', { dir: 'auto' }, row.title), row.current ? h('span.badge', 'In use') : null), row.detail ? h('p.fact-more.selectable', { dir: 'auto' }, row.detail) : null, note),
-                h('div.fact-side', count(row.add, row.del), row.state ? h('span', { class: row.state === 'Failed' ? 'bad' : row.state === 'Waiting for you' ? 'warn' : '' }, row.state) : null, row.at ? h('span.tnum', when(row.at)) : null, small ? own : null),
+                'li.entry',
+                h('div.entry-words', h('div.entry-name', h(row.code ? 'code.selectable' : 'span.selectable', { dir: 'auto' }, row.title), row.current ? h('span.badge', 'In use') : null), row.detail ? h('p.entry-more.selectable', { dir: 'auto' }, row.detail) : null, note),
+                h('div.entry-side', count(row.add, row.del), row.state ? h('span', { class: row.state === 'Failed' ? 'bad' : row.state === 'Waiting for you' ? 'warn' : '' }, row.state) : null, row.at ? h('span.tnum', when(row.at)) : null, small ? own : null),
                 small ? null : own,
                 page
               );
@@ -84,8 +84,8 @@ export function factsView(list, { after = () => {}, run = runQuietly } = {}) {
       );
     }
     if (whole.length) {
-      const note = h('p.fact-note', { role: 'status' });
-      el.append(h('div.fact-whole', buttons(whole, presser(String(data.goal || data.title || 'this'), note), 'this'), note));
+      const note = h('p.entry-note', { role: 'status' });
+      el.append(h('div.entry-whole', buttons(whole, presser(String(data.goal || data.title || 'this'), note), 'this'), note));
     }
   }
   return el;

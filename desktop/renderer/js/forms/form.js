@@ -37,7 +37,7 @@ const TOPS = {
   asks(close) {
     const list = waitingAsks();
     if (!list.length) return null;
-    return h('ul.fact-list', list.map(({ chat, ask }) => h('li.fact', h('div.fact-words', h('div.fact-name', h('span', ask.title || 'Meccha asks')), h('p.fact-more', chat.title)), h('div.fact-do', h('button.btn.sm.primary', { type: 'button', onclick: () => { close(); openChat(chat.id); } }, 'Answer')))));
+    return h('ul.entry-list', list.map(({ chat, ask }) => h('li.entry', h('div.entry-words', h('div.entry-name', h('span', ask.title || 'Meccha asks')), h('p.entry-more', chat.title)), h('div.entry-do', h('button.btn.sm.primary', { type: 'button', onclick: () => { close(); openChat(chat.id); } }, 'Answer')))));
   },
   mission: () => (missionNow() ? missionView(missionNow()) : null),
   helpers() {
@@ -49,7 +49,7 @@ const TOPS = {
     const c = contextOf((currentChat() || {}).live);
     if (!c) return null;
     const percent = Math.round(c.share * 100);
-    return h('div.form-context', h('strong.tnum', `${percent} % in use`), h('span.tnum', `${tokens(c.used)} of ${tokens(c.window)} tokens`), h('div.act-progress', { 'aria-hidden': 'true' }, h('span', { style: { transform: `scaleX(${c.share})` } })), h('p', 'Before it is full, Meccha sums up the older part by itself and goes on.'));
+    return h('div.place-context', h('strong.tnum', `${percent} % in use`), h('span.tnum', `${tokens(c.used)} of ${tokens(c.window)} tokens`), h('div.act-progress', { 'aria-hidden': 'true' }, h('span', { style: { transform: `scaleX(${c.share})` } })), h('p', 'Before it is full, Meccha sums up the older part by itself and goes on.'));
   },
 };
 
@@ -67,9 +67,9 @@ export function openForm(pageId, tabId) {
   const mine = { page };
   let tab = null;
   let round = 0;
-  const strip = h('div.form-tabs', { role: 'tablist', 'aria-label': page.title });
-  const body = h('div.form-scroll', { id: 'form-body', role: 'tabpanel', tabindex: '-1' });
-  const foot = h('div.form-foot');
+  const strip = h('div.place-tabs', { role: 'tablist', 'aria-label': page.title });
+  const body = h('div.place-scroll', { id: 'place-body', role: 'tabpanel', tabindex: '-1' });
+  const foot = h('div.place-foot');
   const close = () => dialog.isConnected && dialog.closeWith();
 
   /** Into the conversation: what follows is work, and belongs there. */
@@ -107,7 +107,7 @@ export function openForm(pageId, tabId) {
     const inputs = spec.names.map((n) => h('input.field', { type: 'text', dir: 'auto', autocomplete: 'off', spellcheck: n.long ? 'true' : 'false', name: n.name, class: n.long ? 'long' : 'short', placeholder: n.placeholder, 'aria-label': n.label }));
     const send = h('button.btn', { type: 'submit' }, spec.send);
     const check = () => { send.disabled = !spec.optional && inputs.some((i) => !i.value.trim()); };
-    const form = h('form.form-fields', { onsubmit: async (ev) => {
+    const form = h('form.place-fields', { onsubmit: async (ev) => {
       ev.preventDefault();
       if (send.disabled) return;
       const line = spec.line(Object.fromEntries(inputs.map((i) => [i.name, i.value])));
@@ -126,7 +126,7 @@ export function openForm(pageId, tabId) {
     return opener;
   }
 
-  const listed = h('div.form-read', { 'aria-live': 'polite' });
+  const listed = h('div.place-read', { 'aria-live': 'polite' });
   function show(res, done) {
     const facts = res.data.filter(showsFacts);
     if (facts.length) listed.replaceChildren(factsView(facts, { after: (r) => r.ok && mine === opened && tab.line && read() }));
@@ -134,8 +134,8 @@ export function openForm(pageId, tabId) {
       const view = markdownView();
       view.update(res.markdown, !done);
       listed.replaceChildren(view.el);
-    } else if (done && res.ok && body.querySelector('.form-top')) clear(listed);
-    else if (done) listed.replaceChildren(h('p.form-none', res.ok ? 'Nothing here right now.' : 'This could not be read.'));
+    } else if (done && res.ok && body.querySelector('.place-top')) clear(listed);
+    else if (done) listed.replaceChildren(h('p.place-none', res.ok ? 'Nothing here right now.' : 'This could not be read.'));
     if (done && !res.ok && res.markdown) listed.prepend(h('div.notice.danger', icon('circle-alert', 16), h('span', 'This did not work.')));
   }
 
@@ -144,7 +144,7 @@ export function openForm(pageId, tabId) {
     const chat = currentChat();
     const busy = chat && engine.isRunning(chat.id);
     // What is there stays until the new one comes.
-    if (!listed.childElementCount) listed.replaceChildren(h('p.form-none', { role: 'status' }, busy ? 'Meccha is at work. It answers this at its next pause.' : 'Reading'));
+    if (!listed.childElementCount) listed.replaceChildren(h('p.place-none', { role: 'status' }, busy ? 'Meccha is at work. It answers this at its next pause.' : 'Reading'));
     const res = await runQuietly(line, { tell: (part) => now === round && show({ ...part, ok: true }, false) });
     if (now === round && mine === opened) show(res, true);
   }
@@ -167,9 +167,9 @@ export function openForm(pageId, tabId) {
     const top = !lacking && tab.top ? TOPS[tab.top](close) : null;
     clear(body).append(
       ...[
-        tab.lead ? h('p.form-lead', tab.lead) : null,
-        lacking ? h('div.form-empty', icon(page.icon, 20), h('strong', 'This chat has no mission'), h('p', 'A mission works towards a goal until it is reached, for hours if it takes that.'), h('button.btn.primary', { type: 'button', onclick: () => { close(); startMission(); } }, 'Start a mission')) : null,
-        top ? h('div.form-top', top) : null,
+        tab.lead ? h('p.place-lead', tab.lead) : null,
+        lacking ? h('div.place-empty', icon(page.icon, 20), h('strong', 'This chat has no mission'), h('p', 'A mission works towards a goal until it is reached, for hours if it takes that.'), h('button.btn.primary', { type: 'button', onclick: () => { close(); startMission(); } }, 'Start a mission')) : null,
+        top ? h('div.place-top', top) : null,
         lacking ? null : listed,
       ].filter(Boolean)
     );
@@ -187,7 +187,7 @@ export function openForm(pageId, tabId) {
     if (!lacking && tab.line) read();
   }
 
-  strip.append(...page.tabs.map((t) => h('button.form-tab', { type: 'button', role: 'tab', dataset: { tab: t.id }, 'aria-controls': 'form-body', onclick: () => go(t.id) }, t.label)));
+  strip.append(...page.tabs.map((t) => h('button.place-tab', { type: 'button', role: 'tab', dataset: { tab: t.id }, 'aria-controls': 'place-body', onclick: () => go(t.id) }, t.label)));
   strip.addEventListener('keydown', (ev) => {
     const at = page.tabs.indexOf(tab);
     const to = { ArrowRight: at + 1, ArrowLeft: at - 1, Home: 0, End: page.tabs.length - 1 }[ev.key];
@@ -208,8 +208,8 @@ export function openForm(pageId, tabId) {
   ];
   const dialog = openDialog({
     label: page.title,
-    className: 'form',
-    body: [h('header.form-head', h('h2', page.title), h('button.icon-btn', { type: 'button', 'data-tip': 'Close', onclick: close }, icon('x'))), strip, body, foot],
+    className: 'place',
+    body: [h('header.place-head', h('h2', page.title), h('button.icon-btn', { type: 'button', 'data-tip': 'Close', onclick: close }, icon('x'))), strip, body, foot],
     onClose: () => {
       off.forEach((fn) => fn());
       if (opened === mine) opened = null;

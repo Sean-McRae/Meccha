@@ -15,7 +15,7 @@ import * as engine from './chat/engine.js';
 import { textBox } from './chat/tools.js';
 import { renderMarkdown } from './chat/markdown.js';
 import { drawMessages } from './chat/transcript.js';
-import { viewEl, viewWords, followView } from './chat/view.js';
+import { viewEl, viewWords, followView, showWindowButton } from './chat/view.js';
 import { messagesFromCli } from './sessions.js';
 import { activityOf, activitySignature, summaryOf, pathInfo, duration, count, contextOf, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
 import { diffView } from './chat/diff.js';
@@ -368,8 +368,10 @@ function makeSection(id, title, limit) {
 }
 
 /** What failed last is worth a look; what runs well under a mission or a plan is not. */
-function isFolded({ id, failing }) {
+function isFolded({ id, failing, content }) {
   if (chosen.has(id)) return !chosen.get(id);
+  // What the person reads or stands on does not close under them.
+  if (content.contains(document.activeElement) || content.querySelector('.act-item.open')) return false;
   return ranked && REST.has(id) && !failing;
 }
 
@@ -515,9 +517,14 @@ function drawScreen(screen, control) {
   if (!section.view) {
     section.view = viewEl(screen.view, { follow: true });
     section.words = h('p.act-note.selectable', { dir: 'auto' });
-    section.list.replaceChildren(h('div.act-screen', section.view, section.words));
+    section.foot = h('div.act-foot');
+    section.list.replaceChildren(h('div.act-screen', section.view, section.words, section.foot));
   } else section.view.update(screen.view);
   section.words.textContent = viewWords(screen.view);
+  if (section.window !== screen.view.window || !section.foot.childElementCount) {
+    section.window = screen.view.window;
+    section.foot.replaceChildren(...[showWindowButton(screen.view, (currentChat() || {}).id)].filter(Boolean));
+  }
 }
 
 /** What draws the panel from the live session, in one string: another one is another drawing. */
@@ -838,6 +845,7 @@ export function installPanel() {
   // Beside the chat Esc closes the panel from inside it; over the chat, from
   // the top bar and from nowhere too, but not from what lies above the panel.
   document.addEventListener('keydown', (ev) => {
+    if (controlOf(currentChat())) return; // Esc stops Meccha then (composer.js)
     if (ev.key !== 'Escape' || ev.defaultPrevented || ev.isComposing || !shown() || menuIsOpen() || document.querySelector('dialog[open]')) return;
     const over = isOverlay() && !('sidebarOver' in document.documentElement.dataset);
     if (!over && !$('panel').contains(ev.target)) return;

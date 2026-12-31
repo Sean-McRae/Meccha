@@ -15,6 +15,7 @@ import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
 import { createAsks } from './composer/ask-view.js';
 import { createControlLine } from './composer/control-line.js';
+import { controlOf } from './activity.js';
 import { countUse, knownCommands, loadCommands } from './composer/commands.js';
 import { installHelp } from './composer/help.js';
 import { lineKind, lineWords, placeOf } from './composer/lines.js';
@@ -390,6 +391,13 @@ export function installComposer() {
   );
   document.addEventListener('keydown', (ev) => {
     if (ev.defaultPrevented || ev.isComposing || menuIsOpen() || document.querySelector('dialog[open]')) return;
+    // While it works on this computer, Esc anywhere in this window ends it.
+    // Only what lies open above the page, or a field that is typed in, closes first.
+    if (ev.key === 'Escape' && controlOf(currentChat()) && !document.documentElement.hasAttribute('data-sidebar-over') && !(ev.target instanceof Element && ev.target.closest('input, textarea'))) {
+      ev.preventDefault();
+      stop();
+      return;
+    }
     const free = document.activeElement === document.body;
     if (voice.active || voice.busy) {
       if (!voice.active || ev.key !== 'Enter' || ev.shiftKey || document.activeElement.tagName === 'BUTTON') return;

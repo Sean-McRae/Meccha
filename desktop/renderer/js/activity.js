@@ -579,7 +579,18 @@ export function screenOf(chat) {
   return null;
 }
 
-/** While the running reply moves the mouse and types on this computer: { what }, else null. */
+/** Meccha asks for the one mouse there is: an ask that the line above the message box holds. */
+export const isMouseAsk = (ask) => !!ask && ask.about === 'mouse';
+
+const WAITS = { pause: 'Waiting until you pause', window: 'Waiting: you are in this window', stop: 'Stopping' };
+
+/** What the line above the message box says of Meccha's work beside the person. */
+export function controlWords({ app = '', wait = '', ask = null } = {}) {
+  if (ask) return 'Needs your mouse for a moment';
+  return WAITS[wait] || `Working in ${app || 'another window'}`;
+}
+
+/** While the running reply works in a window of this computer: { app, what, wait, window }, else null. */
 export function controlOf(chat) {
   const msg = lastReply(chat);
   if (!msg || msg.done) return null;
@@ -589,7 +600,8 @@ export function controlOf(chat) {
   if (msg.blocks[at].status !== 'running' && msg.blocks.slice(at + 1).filter((b) => b.type === 'tool').length > 2) return null;
   const views = (msg.blocks[at].views || []).filter((v) => v.source === 'computer');
   const last = views[views.length - 1];
-  return { what: oneLine(last && last.what) };
+  const { app, what, wait, window } = last || {};
+  return { app: oneLine(app), what: oneLine(what), wait: msg.status === 'Stopping' ? 'stop' : WAITS[wait] ? wait : '', window: window || null };
 }
 
 /** { share: 0..1, used, window } or null. */

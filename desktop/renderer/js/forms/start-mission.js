@@ -19,7 +19,7 @@ export function startMission(goalText = '') {
   const done = line('done', 'What would you check yourself?');
   const time = line('time', 'As long as it needs');
   const not = line('not', 'What should stay as it is?');
-  const label = (el, words, more) => h('div.form-row', h('label', { for: el.id }, words, more ? h('span', more) : null), el);
+  const label = (el, words, more) => h('div.place-row', h('label', { for: el.id }, words, more ? h('span', more) : null), el);
   const start = () => {
     if (!goal.value.trim()) {
       goal.focus();

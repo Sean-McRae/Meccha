@@ -15,6 +15,7 @@ import { say } from '../ui/say.js';
 import { renderMarkdown } from '../chat/markdown.js';
 import { toast } from '../ui/toast.js';
 import { voice } from '../voice.js';
+import { isMouseAsk } from '../activity.js';
 import { askBody, warningsEl } from './ask-body.js';
 import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, isRisky, loneLetter, openAsks, pick, revealHidden, takesWords } from './ask-rules.js';
 
@@ -38,7 +39,9 @@ export function createAsks({ input, type }) {
   let line = null; // { id, el }: the field for one line of text; only it knows what is typed
 
   const chat = () => currentChat();
-  const list = () => openAsks((chat() || {}).asks);
+  // The one for the mouse stands in the line of what Meccha does (control-line.js).
+  const list = () => openAsks((chat() || {}).asks).filter((a) => !isMouseAsk(a));
+  const mouse = () => document.querySelector('.control-line:not(.hidden) .control-allow:not(.hidden)');
   const early = () => performance.now() - since < SEEN_MS;
 
   async function send(answer) {
@@ -359,7 +362,7 @@ export function createAsks({ input, type }) {
     shown = null;
     draw();
   });
-  action({ id: 'ask.focus', title: 'Go to Meccha’s question', group: 'Chat', icon: 'circle-help', keys: 'mod+shift+a', when: () => !!shown, run: focus });
+  action({ id: 'ask.focus', title: 'Go to Meccha’s question', group: 'Chat', icon: 'circle-help', keys: 'mod+shift+a', when: () => !!shown || !!mouse(), run: () => (shown ? focus() : mouse().focus()) });
   draw();
   return { el, waiting: () => !!shown, focus };
 }

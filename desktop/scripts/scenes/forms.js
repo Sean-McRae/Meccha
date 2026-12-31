@@ -54,13 +54,13 @@ const COMMANDS = {
   '/context': { markdown: '| | Tokens | Share |\n|---|---:|---:|\n| The chat | 81,000 | 41 % |\n| Files it read | 32,000 | 16 % |\n| Tools and rules | 11,000 | 5 % |' },
   '/rewind': { ms: 200, markdown: '✓ Rewound to before “Write the tests too” · 1 file', ask: { kind: 'question', title: 'Rewind to before…', questions: [{ header: '', question: 'Which point?', multi: false, other: false, options: [{ label: '14:32 · The import puts bookings on the wrong day for people in t…', description: '2 files' }] }] } },
 };
-const rows = (s) => s.waitFor('!!document.querySelector("dialog.form .fact, dialog.form .form-read .md")', 4000);
+const rows = (s) => s.waitFor('!!document.querySelector("dialog.place .entry, dialog.place .place-read .md")', 4000);
 
 module.exports = [
   ...each('form-mission', async (s) => {
     await open(s, 'mission.show');
     await rows(s);
-    await must(s, 'document.activeElement.matches(".form-tab[aria-selected=true]")', 'The tab should have the keyboard');
+    await must(s, 'document.activeElement.matches(".place-tab[aria-selected=true]")', 'The tab should have the keyboard');
     await s.shot('now');
     await s.key('Right');
     await rows(s);
@@ -70,9 +70,9 @@ module.exports = [
     await rows(s);
     await s.wait(200);
     await s.shot('held');
-    await s.js('document.querySelector("dialog.form .fact .btn").click()');
+    await s.js('document.querySelector("dialog.place .entry .btn").click()');
     await s.wait(300);
-    await must(s, '!!document.querySelector("dialog.form")', 'Approving should not close the form');
+    await must(s, '!!document.querySelector("dialog.place")', 'Approving should not close the form');
   }, { live: LIVE, commands: COMMANDS }),
   ...each('form-needs', async (s) => {
     await open(s, 'needs.show');
@@ -83,7 +83,7 @@ module.exports = [
     await s.wait(300);
     await s.shot('away');
   }, { live: LIVE, commands: COMMANDS }),
-  ...each('form-team', async (s) => { await open(s, 'team.show'); await s.js('[...document.querySelectorAll(".form-foot .btn")].find((b) => b.textContent === "Write to one").click()'); await s.wait(100); await s.shot(); }, { live: LIVE, commands: COMMANDS }),
+  ...each('form-team', async (s) => { await open(s, 'team.show'); await s.js('[...document.querySelectorAll(".place-foot .btn")].find((b) => b.textContent === "Write to one").click()'); await s.wait(100); await s.shot(); }, { live: LIVE, commands: COMMANDS }),
   ...each('form-changes', async (s) => { await open(s, 'changes.show'); await rows(s); await s.shot(); }, { live: LIVE, commands: COMMANDS }),
   ...each('form-context', async (s) => { await open(s, 'context.show'); await rows(s); await s.shot(); }, { live: LIVE, commands: COMMANDS }),
   ...each('form-start', async (s) => {
@@ -106,6 +106,6 @@ module.exports = [
     name: 'form-reply',
     state: withChat([...fixedDates, { role: 'command', id: 'k1', line: '/mission held', markdown: '## Held for you', data: COMMANDS['/mission held'].data, done: true, ok: true, at: now, endedAt: now }]),
     sessions,
-    async run(s) { await s.wait(600); await must(s, 'document.querySelectorAll(".msg.command .fact").length === 2', 'Rows with buttons should stand as rows'); await s.shot(); },
+    async run(s) { await s.wait(600); await must(s, 'document.querySelectorAll(".msg.command .entry").length === 2', 'Rows with buttons should stand as rows'); await s.shot(); },
   },
 ];

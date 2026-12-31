@@ -915,10 +915,6 @@ dialog:is(.settings, .first-run) > .menu {
   color: var(--text-2);
 }
 
-.voice-state {
-  padding: var(--s1) 0;
-}
-
 /* ── Capabilities ─────────────────────────────────────────────────────── */
 
 .cap-bar {

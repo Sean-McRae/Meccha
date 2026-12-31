@@ -1,19 +1,21 @@
 /* The forms (forms/): a mission, what needs the person, helpers, changes,
    going back. Rows here are those of a command's answer in the chat too. */
 
-.dialog.form {
+.dialog.place {
   display: flex;
   flex-direction: column;
   width: min(800px, calc(100vw - 48px));
-  height: min(640px, calc(100vh - 48px));
+  min-height: min(380px, calc(100vh - 48px));
+  max-height: min(640px, calc(100vh - 48px));
+  margin-top: max(24px, calc((100vh - 640px) / 2)); /* it grows downwards: the tabs stay where they are */
   max-width: none;
 }
 
-.dialog.form:not([open]) {
+.dialog.place:not([open]) {
   display: none;
 }
 
-.form > .dialog-body {
+.place > .dialog-body {
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -23,20 +25,20 @@
   color: var(--text);
 }
 
-.form-head {
+.place-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 16px 16px 6px 24px;
 }
 
-.form-head > h2 {
+.place-head > h2 {
   font-size: var(--fs-title);
   font-weight: 600;
   letter-spacing: -0.01em;
 }
 
-.form-tabs {
+.place-tabs {
   display: flex;
   flex: none;
   gap: 2px;
@@ -46,7 +48,7 @@
   scrollbar-width: none;
 }
 
-.form-tab {
+.place-tab {
   position: relative;
   flex: none;
   height: 36px;
@@ -59,24 +61,24 @@
   font-size: var(--fs-ui);
 }
 
-.form-tab:hover {
+.place-tab:hover {
   color: var(--text);
 }
 
-.form-tab:active {
+.place-tab:active {
   color: var(--text-2);
 }
 
-.form-tab:focus-visible {
+.place-tab:focus-visible {
   outline-offset: -4px;
 }
 
-.form-tab[aria-selected='true'] {
+.place-tab[aria-selected='true'] {
   color: var(--text);
   font-weight: 500;
 }
 
-.form-tab[aria-selected='true']::after {
+.place-tab[aria-selected='true']::after {
   content: '';
   position: absolute;
   inset: auto 10px 0;
@@ -85,33 +87,33 @@
   background: var(--text);
 }
 
-.form-scroll {
+.place-scroll {
   flex: 1;
   min-height: 0;
   padding: 18px 24px 24px;
   overflow-y: auto;
 }
 
-.form-scroll:focus {
+.place-scroll:focus {
   outline: none;
 }
 
-.form-lead {
+.place-lead {
   margin-bottom: 12px;
   color: var(--text-2);
 }
 
-.form-none {
+.place-none {
   color: var(--text-2);
 }
 
-.form-top + .form-read:not(:empty) {
+.place-top + .place-read:not(:empty) {
   margin-top: 18px;
   padding-top: 16px;
   border-top: 1px solid var(--line);
 }
 
-.form-empty {
+.place-empty {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -122,20 +124,20 @@
   text-align: center;
 }
 
-.form-empty > strong {
+.place-empty > strong {
   color: var(--text);
   font-weight: 600;
 }
 
-.form-empty > .btn {
+.place-empty > .btn {
   margin-top: 10px;
 }
 
-.form-empty > svg {
+.place-empty > svg {
   color: var(--text-3);
 }
 
-.form-foot {
+.place-foot {
   display: flex;
   flex: none;
   flex-wrap: wrap;
@@ -145,161 +147,161 @@
   border-top: 1px solid var(--line);
 }
 
-.form-foot > .grow {
+.place-foot > .grow {
   flex: 1;
 }
 
-.form-fields + .grow {
+.place-fields + .grow {
   flex: 0;
 }
 
-.form-fields {
+.place-fields {
   display: flex;
   flex: 1 1 320px;
   gap: 8px;
 }
 
-.form-fields > .long {
+.place-fields > .long {
   flex: 1;
   min-width: 0;
 }
 
-.form-fields > .short {
+.place-fields > .short {
   width: 110px;
 }
 
-.form-context {
+.place-context {
   display: grid;
   grid-template-columns: 1fr auto;
   gap: 8px;
   color: var(--text-2);
 }
 
-.form-context > strong {
+.place-context > strong {
   color: var(--text);
   font-weight: 600;
 }
 
-.form-context > .act-progress {
+.place-context > .act-progress {
   grid-column: 1 / -1;
   height: 4px;
   margin: 0;
 }
 
-.form-context > p {
+.place-context > p {
   grid-column: 1 / -1;
   font-size: var(--fs-small);
 }
 
-.form .act-list {
-  --bg: var(--raised); /* its rows cover what scrolls under them */
+.place .act-list {
+  --bg: var(--overlay); /* its rows cover what scrolls under them */
   padding: 0;
 }
 
 /* A mission here has the room its place in the panel has not. */
-.form .mission-view {
+.place .mission-view {
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 
-.form .mission-goal {
+.place .mission-goal {
   padding: 0;
   font-size: var(--fs-body);
   font-weight: 600;
 }
 
-.form .mission-part > p,
-.form .act-step,
-.form .act-label {
+.place .mission-part > p,
+.place .act-step,
+.place .act-label {
   padding-inline: 0;
 }
 
-.form .act-label {
+.place .act-label {
   padding-block: 0 2px;
 }
 
 /* ── Rows ─────────────────────────────────────────────────────────────── */
 
-.facts {
+.entries {
   display: flex;
   flex-direction: column;
   gap: 18px;
 }
 
-.fact-list h3 {
+.entry-list h3 {
   margin-bottom: 4px;
   color: var(--text-2);
   font-size: var(--fs-small);
   font-weight: 500;
 }
 
-.facts ul,
-ul.fact-list {
+.entries ul,
+ul.entry-list {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.fact {
+.entry {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 4px 16px;
   padding: 10px 0;
 }
 
-.fact + .fact {
+.entry + .entry {
   border-top: 1px solid var(--line);
 }
 
-.fact-name {
+.entry-name {
   display: flex;
   align-items: baseline;
   gap: 8px;
   overflow-wrap: anywhere;
 }
 
-.fact-name > code {
+.entry-name > code {
   font-family: var(--mono);
   font-size: var(--code-size);
 }
 
-.fact-more,
-.fact-note,
-.fact-side {
+.entry-more,
+.entry-note,
+.entry-side {
   color: var(--text-2);
   font-size: var(--fs-small);
 }
 
-.fact-more {
+.entry-more {
   overflow-wrap: anywhere;
 }
 
-.fact-note:empty {
+.entry-note:empty {
   display: none;
 }
 
-.fact-note {
+.entry-note {
   color: var(--text);
 }
 
-.fact-side {
+.entry-side {
   display: flex;
   align-items: baseline;
   gap: 10px;
   white-space: nowrap;
 }
 
-.fact-side .warn {
+.entry-side .warn {
   color: var(--warn);
 }
 
-.fact-side .bad,
-.fact-note.bad {
+.entry-side .bad,
+.entry-note.bad {
   color: var(--danger);
 }
 
-.fact-do {
+.entry-do {
   display: flex;
   flex-wrap: wrap;
   grid-column: 1 / -1;
@@ -307,20 +309,20 @@ ul.fact-list {
   padding-top: 4px;
 }
 
-.fact-side > .fact-do {
+.entry-side > .entry-do {
   padding: 0;
 }
 
-.fact-page {
+.entry-page {
   grid-column: 1 / -1;
   min-width: 0;
 }
 
-.fact-page:empty {
+.entry-page:empty {
   display: none;
 }
 
-.fact-whole {
+.entry-whole {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -431,26 +433,26 @@ ul.fact-list {
   max-width: none;
 }
 
-.form-row {
+.place-row {
   display: flex;
   flex-direction: column;
   gap: 5px;
   padding-top: 14px;
 }
 
-.form-row > label {
+.place-row > label {
   color: var(--text);
   font-size: var(--fs-ui);
   font-weight: 500;
 }
 
-.form-row > label > span {
+.place-row > label > span {
   padding-inline-start: 8px;
   color: var(--text-3);
   font-weight: 400;
 }
 
-.form-row > textarea {
+.place-row > textarea {
   height: auto;
   padding: 8px 10px;
   line-height: 1.5;

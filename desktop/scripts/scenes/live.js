@@ -309,14 +309,36 @@ module.exports = [
   ...each('live-screen', withChat([]), async (s) => {
     await s.js('window.__meccha.engine.send("Enter the corrected bookings in the calendar app.")');
     await s.waitFor('!document.querySelector(".control-line").classList.contains("hidden")', 5000);
-    await s.wait(400);
+    // What the session says of the window it works in.
+    const says = (fields) => s.js(`(() => { const m = window.__meccha; const c = m.currentChat(); const t = c.messages.at(-1).blocks.findLast((b) => b.views); t.views = [...t.views, { ...t.views.at(-1), ...${JSON.stringify(fields)} }]; m.emit('view', { chatId: c.id, msg: c.messages.at(-1), toolId: t.id, view: t.views.at(-1) }); })()`);
+    const line = (words, else_) => must(s, `document.querySelector('.control-line strong').textContent === ${JSON.stringify(words)}`, else_);
+    await says({ app: 'Calendar', window: 'w7', click: true });
+    await s.wait(300);
+    await line('Working in Calendar', 'The line should name the app');
     await s.shot('line');
-    await s.js('document.querySelector(".control-line .btn").click()');
+    await says({ wait: 'window' });
+    await line('Waiting: you are in this window', 'It should say that it waits for the person');
+    await s.shot('waiting');
+    await says({ wait: 'pause' });
+    await line('Waiting until you pause', 'It should say that it waits for a pause');
+    await says({ wait: '' });
+    await give(s, { asks: [ask({ id: 'm1', about: 'mouse', tool: 'Computer', title: 'Use your mouse', app: 'Calendar', reason: 'To drag the booking to Monday' })] });
+    await line('Needs your mouse for a moment', 'It should ask for the mouse in the line');
+    await must(s, 'document.querySelector(".ask").classList.contains("hidden") && !document.querySelector(".control-allow").classList.contains("hidden")', 'The line asks, and nothing else');
+    await s.shot('mouse');
+    await give(s, { asks: [] });
+    await s.js('[...document.querySelectorAll(".control-line .btn")].find((b) => b.textContent === "Watch").click()');
     await s.wait(900);
     await s.shot();
     await s.js('document.querySelector("#panel .view-small").click()');
     await s.wait(500);
     await s.shot('large');
+    await s.key('Escape');
+    await s.wait(300);
+    await must(s, 'document.querySelector(".control-line") && !window.__meccha.currentChat().messages.at(-1).done', 'Esc closes the picture first');
+    await s.js('document.activeElement.blur()');
+    await s.key('Escape');
+    await s.waitFor('document.querySelector(".control-line").classList.contains("hidden") || document.querySelector(".control-line strong").textContent === "Stopping"', 3000);
   }, { answers: seen, script: [
     { text: 'I will put them in one by one.' },
     { lines: [{ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'see', name: 'Computer', input: { action: 'click', target: 'Save' } }] } }, { type: 'view', tool_use_id: 'see', ...view() }] },
