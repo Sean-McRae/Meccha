@@ -206,6 +206,40 @@ async fn there_the_agent_says_what_to_look_at_sees_it_and_judges_it_itself() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_work_is_not_over_before_it_has_seen_the_pictures_it_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;
+    let (at, bodies) = (dir.path().join("found"), server.bodies.clone());
+    set_web(dir.path(), Arc::new(move |_, input| {
+        let (nth, seeds): (usize, &[u32]) = match input["query"].as_str().unwrap_or("") {
+            "lamps" => (1, &[1, 2, 3, 4, 5]),
+            "lamp archive" => (2, &[6, 7, 8, 9, 10]),
+            _ => (3, &[21, 22, 23]),
+        };
+        let (at, bodies) = (at.join(format!("s{nth}")), bodies.clone());
+        Some(Box::pin(async move {
+            // The third is back when the agent has long begun to draw.
+            while nth == 3 && bodies.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(if nth == 3 { 500 } else { 0 })).await;
+            let mut sheet = sheet_of(&at, seeds);
+            sheet.output = sheet.output.replace("Piece", "Lamp").replace("a.example", &format!("a{nth}.example"));
+            sheet
+        }))
+    }));
+    let look = Reply::Tool { name: crate::first_look::TOOL.into(), input: json!({"personal": false, "own": [], "hard": false, "look": [{"for": "the lamp", "search": "lamps", "originals": ["lamp archive", "lamp wiki"], "pictures": true}]}) };
+    route(&server, "a question beside the answer", vec![look, Reply::Text("The lamp is drawn and stands in lamp.svg.".into()), Reply::Text("OK".into())]);
+    let mut agent = in_line(agent_on(dir.path(), &server.url));
+    assert_eq!(agent.run_turn("draw a paper lamp", &None).await.result, "The lamp is drawn and stands in lamp.svg.");
+    let sent = work(&server);
+    assert_eq!(sent.len(), 3);
+    assert!(sent[1].contains("Still being looked up: lamp wiki.") && sent[1].contains("Lamp 10") && !sent[1].contains("Lamp 21"), "{}", sent[1]);
+    let late = &sent[2][sent[1].len() - 3..];
+    assert!(late.contains("Lamp 21") && !late.contains("Lamp 10") && late.contains("\"image\""), "{late}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_slow_source_holds_nobody_and_comes_with_the_next_step() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockServer::start(vec![Reply::Text("Done.".into())]).await;

@@ -3532,6 +3532,15 @@ impl Agent {
         }
     }
 
+    /// The pictures that a look the agent asked for has not shown it yet;
+    /// waited for while they come. Whether there were any.
+    async fn last_of(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, look: &mut crate::first_look::Looking) -> bool {
+        in_time!(self, self.unless_steered(look.last()), None);
+        let Some(message) = look.owed(tx) else { return false };
+        self.push_found(tx, message);
+        true
+    }
+
     /// What the first look found, given to the work that is under way.
     fn push_found(&mut self, tx: &Option<UnboundedSender<AgentEvent>>, message: Message) {
         self.emit_tx(tx, AgentEvent::Notice("What Meccha looked up meanwhile is in front of the model now".into()));
@@ -4312,6 +4321,10 @@ impl Agent {
             // What it asked to have looked up, before it goes on.
             let looked = self.state.look_up.lock().unwrap().take();
             if let Some(mut look) = looked.filter(|_| self.depth == 0) {
+                // A second look does not take away what the first still owes.
+                if let Some(mut before) = looking.take() {
+                    self.last_of(tx, &mut before).await;
+                }
                 let mut found = look.opening(tx).await;
                 if !found.is_empty() {
                     crate::tools::picture::fit(&mut found);
@@ -4864,6 +4877,14 @@ impl Agent {
                     heard = if running.is_some() { told_them(text) } else { crate::last_word::Said::answer(text) };
                     self.push_harness_message(tx, running.or(lost).unwrap_or_default());
                     continue;
+                }
+                // Pictures it asked to see and has not: the work is not over
+                // before it has held what it made against them.
+                if let Some(look) = looking.as_mut().filter(|_| !response.cut_off()) {
+                    if self.last_of(tx, look).await {
+                        heard = crate::last_word::Said::answer(std::mem::take(&mut final_text));
+                        continue;
+                    }
                 }
                 // Its own list says that there is more to do.
                 if let Some(left) = self.steps_left(&final_text, turn_start).filter(|l| !response.cut_off() && told.insert(l.clone())) {

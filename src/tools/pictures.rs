@@ -107,6 +107,26 @@ async fn fetch_one(client: &reqwest::Client, picture: Picture) -> Option<Got> {
     Some(Got { bytes, img, about: picture.about, from: picture.page, name: format!("{stem}.{ending}") })
 }
 
+/// Small ones that nothing is said of, each the only one of its size on a
+/// page that shows others: badges and buttons. Pieces of a collection come in
+/// numbers.
+fn odd_ones(all: &[Got], query: &str) -> Vec<usize> {
+    let terms = crate::research::rank::content_terms(query);
+    let near = |a: u32, b: u32| a.max(b) as f32 / a.min(b).max(1) as f32 <= 1.5;
+    (0..all.len())
+        .filter(|&i| {
+            let one = &all[i];
+            let (w, h) = one.img.dimensions();
+            let others: Vec<(u32, u32)> = all.iter().enumerate().filter(|(k, g)| *k != i && g.from == one.from).map(|(_, g)| g.img.dimensions()).collect();
+            w * h < 40_000
+                && one.about.trim().is_empty()
+                && crate::research::rank::coverage(&one.name.to_lowercase(), &terms) == 0.0
+                && others.len() >= 2
+                && !others.iter().any(|o| near(o.0, w) && near(o.1, h))
+        })
+        .collect()
+}
+
 pub(crate) fn folder(ctx: &ToolContext, query: &str) -> std::io::Result<PathBuf> {
     let base = crate::permissions::scratch_dir().map(PathBuf::from).unwrap_or_else(|| ctx.session_dir.clone());
     let slug: String = query.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
@@ -140,7 +160,7 @@ pub async fn gather(ctx: &ToolContext, query: &str, pages: &[String]) -> ToolOut
             open.push(page.clone());
         }
     }
-    let from: Vec<Vec<Picture>> = by(FIND, open
+    let mut from: Vec<Vec<Picture>> = by(FIND, open
         .iter()
         .enumerate()
         .map(|(i, page)| {
@@ -153,13 +173,17 @@ pub async fn gather(ctx: &ToolContext, query: &str, pages: &[String]) -> ToolOut
             }
         })
         .collect(), |lists| lists.iter().any(|l| !l.is_empty())).await.into_iter().flatten().collect();
+    pictures::without_the_sites_own(&mut from, query);
     let mut wanted = pictures::choose(from, SHOWN * 3 / 2);
     wanted.retain(|p| allowed(ctx, &p.url));
     let mut same: Vec<u64> = Vec::new();
-    let got: Vec<Got> = by(GET, wanted.into_iter().map(|p| fetch_one(&client, p)).collect(), Option::is_some)
-        .await
+    let here: Vec<Got> = by(GET, wanted.into_iter().map(|p| fetch_one(&client, p)).collect(), Option::is_some).await.into_iter().flatten().collect();
+    let odd = odd_ones(&here, query);
+    let got: Vec<Got> = here
         .into_iter()
-        .flatten()
+        .enumerate()
+        .filter(|(i, g)| !odd.contains(i) && !pictures::a_strip(g.img.width(), g.img.height()))
+        .map(|(_, g)| g)
         // The same picture from two sites, or in two sizes, is shown once.
         .filter(|g| {
             let looks = pictures::looks(&g.img);
@@ -200,4 +224,24 @@ pub async fn gather(ctx: &ToolContext, query: &str, pages: &[String]) -> ToolOut
         super::paint::attach(png, meccha_sys::path::shown(&path))
     });
     ToolOutcome { output: out, is_error: false, image }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lone_button_is_left_out_and_the_pieces_of_a_collection_stay() {
+        let got = |w: u32, h: u32, name: &str, about: &str, from: &str| Got { bytes: Vec::new(), img: image::RgbaImage::new(w, h), about: about.into(), from: from.into(), name: name.into() };
+        let all = [
+            got(294, 294, "x1.jpg", "Paper lamp", "a"),
+            got(94, 85, "buyonline3.jpg", "", "a"),
+            got(618, 518, "plan.png", "", "a"),
+            got(40, 40, "1.png", "", "b"),
+            got(48, 40, "2.png", "", "b"),
+            got(56, 56, "3.png", "", "b"),
+            got(90, 90, "alone.png", "", "c"),
+        ];
+        assert_eq!(odd_ones(&all, "paper lamp"), [1]);
+    }
 }

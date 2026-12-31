@@ -1852,6 +1852,13 @@ alone:
   judge: the ones it measures together are what its work is held against. It
   goes on some seconds after each thing asked for has something to show; what
   is slower follows with its next step.
+- Pictures of all searches come on one sheet, the best first and each once. It
+  is handed over when there is enough to judge by (eight different ones that go
+  by the name of the thing, from more than one place), else the next search is
+  waited for, 45 s from the start at most. The answer says which searches are
+  still under way. What they bring comes with the next step, only what is new,
+  and an answer does not end the work before the agent has seen it: a sheet it
+  asked for and never saw is a drawing from too little.
 - Whose target it is (`src/scope.rs`) is asked when a call comes that could
   try something. That call waits for the answer, as everywhere.
 - A loosely worded message is read by the agent, not reworded before it.
@@ -1879,7 +1886,9 @@ at a time and reads and writes at the speed of such a machine.
 **Pictures (`src/research/pictures.rs`, `src/tools/pictures.rs`).** `pictures:
 true` on WebSearch and WebFetch opens the pages, finds each picture's
 original address (not the thumbnail), asks a wiki's own API when the site is
-one, drops near-duplicates, keeps no source from filling the sheet, saves
+one, leaves out what the page itself is made of (by where it stands, where a
+click on it leads, its shape, how often it is there and what it is called;
+never by a list of sites), drops near-duplicates, keeps no source from filling the sheet, saves
 the files untouched and returns one numbered sheet. Each address is checked
 like a WebFetch.
 
