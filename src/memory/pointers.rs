@@ -63,6 +63,12 @@ fn being_worked_on(doc: &search::Doc, theirs: &str) -> bool {
     doc.kind == "episode" && said.is_some_and(|said| theirs.contains(said.trim()))
 }
 
+/// The line in the log that an entry was put down: the entry is found
+/// itself, and beside it this would be the same voice a second time.
+fn only_logs(doc: &search::Doc) -> bool {
+    doc.kind == "episode" && ["claim ", "merge ", "question ", "dead_end ", "decision ", "conflict "].iter().any(|kind| doc.text.starts_with(kind))
+}
+
 fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     crate::tools::truncate_text(&flat, max)
@@ -156,7 +162,7 @@ pub fn for_brief(ctx: &ToolContext, code_cwd: &std::path::Path, brief: &str, alo
     if !alone {
         let work = super::works::of(ctx);
         // What a helper proposed and nobody took is no memory yet.
-        lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, &|doc| doc.kind == "inbox" || work.own(doc), &|_| None, |doc| !being_worked_on(doc, &theirs) && !told.iter().any(|line| line.contains(doc.text.trim())));
+        lines = matching(&ctx.cwd, &ctx.config_dir, brief, MEMORY_HITS, &|doc| doc.kind == "inbox" || work.own(doc), &|_| None, |doc| !only_logs(doc) && !being_worked_on(doc, &theirs) && !told.iter().any(|line| line.contains(doc.text.trim())));
         // What did not work so far is told as that, or two of its helpers
         // walk into the same dead end one after the other.
         let tried = |doc: &search::Doc| doc.kind == "dead_end" && work.own(doc);
@@ -305,6 +311,7 @@ mod tests {
         later.session_id = "later".into();
         let (block, seen) = (for_brief(&later, cwd, brief, false).unwrap(), found(&later, "connection pool under load"));
         assert!(block.contains("pool of 128") && !block.contains("in this very work"), "{block}");
+        assert_eq!(block.matches("claim pool.size:").count(), 1, "that it was put down is not told beside it: {block}");
         assert!(block.contains("[claim:pool.timeout]") && seen.contains("[claim:pool.timeout]") && !seen.contains("in this work"), "{block}\n{seen}");
     }
 
