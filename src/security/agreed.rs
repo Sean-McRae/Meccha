@@ -11,7 +11,7 @@
 //! with this machine's key (`talk::auth`) and bound to the folder: a line
 //! written into it by anything else counts for nothing. What was there when
 //! the book began is the person's. A book that is gone although one was begun
-//! (the audit log says so) knows nothing, and does not begin anew as if this
+//! (the audit log or a session says so) knows nothing, and does not begin anew as if this
 //! were the first start.
 //!
 //! What this cannot be: a wall against a program that runs as the person and
@@ -96,9 +96,11 @@ fn mark(place: &str, id: &str, left: bool) -> Option<Mark> {
     Some(Mark { at, left, seal })
 }
 
+/// What is left where the book was taken away: the audit log tells of it, or
+/// there are sessions of a Meccha that kept one.
 fn begun_before(config_dir: &Path) -> bool {
     let logs = std::fs::read_dir(config_dir.join("audit")).into_iter().flatten().flatten();
-    logs.map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl")).any(|p| std::fs::read_to_string(p).is_ok_and(|text| text.contains(BEGAN)))
+    logs.map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "jsonl")).any(|p| std::fs::read_to_string(p).is_ok_and(|text| text.contains(BEGAN))) || crate::sessions::any_with_a_version(config_dir)
 }
 
 impl Book {
@@ -607,6 +609,23 @@ mod tests {
         assert!(holds(dir.path()).permissions.allow.is_empty() && strangers(dir.path()).len() == 1);
         std::fs::write(&book, "{").unwrap();
         assert!(holds(dir.path()).permissions.allow.is_empty());
+    }
+
+    #[test]
+    fn both_files_gone_is_a_first_start_only_where_no_session_is_from_since() {
+        let dir = tempfile::tempdir().unwrap();
+        write_settings(dir.path(), json!({"permissions": {"allow": ["Bash"]}}));
+        let sessions = dir.path().join("projects/work");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut meta = json!({"type": "meta", "meta": {"id": "a", "cwd": "/w", "created_at": "x", "updated_at": "x", "model": "m"}});
+        // Who updates has sessions too: from before.
+        std::fs::write(sessions.join("a.jsonl"), format!("{meta}\n")).unwrap();
+        assert_eq!(holds(dir.path()).permissions.allow, ["Bash"]);
+        meta["meta"]["version"] = json!("0.24.0");
+        std::fs::write(sessions.join("b.jsonl"), format!("{meta}\n")).unwrap();
+        assert!(holds(dir.path()).permissions.allow.is_empty());
+        begin(dir.path());
+        assert_eq!(strangers(dir.path()).len(), 1);
     }
 
     #[test]
