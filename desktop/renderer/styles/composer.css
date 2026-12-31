@@ -23,6 +23,11 @@
   box-shadow: var(--shadow-2);
 }
 
+/* The accent border of every field that has the keyboard. */
+.composer-box:has(> #input:focus) {
+  border-color: var(--accent);
+}
+
 #input {
   display: block;
   width: 100%;
@@ -99,9 +104,8 @@
 .mic-more {
   display: grid;
   place-items: center;
-  width: 16px;
+  width: 24px;
   height: var(--control);
-  margin-left: -3px;
   padding: 0;
   border: none;
   border-radius: var(--r-xs);
@@ -144,7 +148,7 @@
 .composer-files {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 10px;
   max-height: 152px;
   padding: 12px 12px 2px;
   overflow-y: auto;
@@ -200,21 +204,35 @@
   opacity: 0.55;
 }
 
+/* The circle is 18px wide, the place to click 24. */
 .file-remove {
   position: absolute;
-  top: -6px;
-  right: -6px;
+  top: -9px;
+  right: -9px;
   display: grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
   padding: 0;
-  border: 1px solid var(--line-strong);
+  border: none;
   border-radius: 50%;
-  background: var(--overlay);
+  background: none;
   color: var(--text-2);
   opacity: 0;
   transition: opacity var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.file-remove::before {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--overlay);
+}
+
+.file-remove > svg {
+  position: relative;
 }
 
 .file-tile:hover .file-remove,
@@ -371,7 +389,7 @@
   border: none;
   background: none;
   color: var(--text-2);
-  text-align: left;
+  text-align: start;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -547,7 +565,8 @@
 
 /* ── Little room ──────────────────────────────────────────────────────── */
 
-@container (max-width: 340px) {
+/* The icon alone still says it: its tip and its colour stay. */
+@container (max-width: 420px) {
   .composer-tools .mode-chip > span {
     display: none;
   }

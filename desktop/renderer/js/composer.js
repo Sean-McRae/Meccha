@@ -15,6 +15,7 @@ import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
 import { withSkill } from './composer/skills.js';
 import { createQueue } from './composer/queue.js';
+import { filesGiven, missingMarks, withMarks, withoutMarks } from './composer/words.js';
 import { modeChip, modelChip } from './composer/pickers.js';
 import { createListening, createMic, createVoiceCard } from './composer/voice-view.js';
 
@@ -48,11 +49,31 @@ function replaceText(start, end, text) {
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+let filled = null; // what was put in the box last, and what it took the place of
+
+const paths = () => files.list().map((f) => f.path).join('\n');
+
+/** Say that a draft gave way, with the way back; then the one before it. */
+function offerBack(before) {
+  toast('Your draft was replaced', {
+    action: {
+      label: 'Undo',
+      run: () => {
+        writeDraft(before.key, { text: before.text, files: before.files });
+        if (before.key === key) show();
+        if (before.earlier) offerBack(before.earlier);
+      },
+    },
+  });
+}
+
 /**
  * Put words in the message box (suggestions, "send again", a waiting message
- * to edit), and files if given. A draft that was there can be had back.
+ * to edit), and files if given: a list, or { attachments: list }. A draft that
+ * was there can be had back.
  */
-export function fillComposer(text, attachments = null) {
+export function fillComposer(text, given = null) {
+  const attachments = filesGiven(given);
   if (voice.active) {
     // Let the last spoken words land first, then take turns.
     const off = on('voice', () => {
@@ -63,8 +84,9 @@ export function fillComposer(text, attachments = null) {
     stopVoice();
     return;
   }
-  const before = { key, text: input.value, files: files.list() };
-  replaceText(0, input.value.length, String(text || ''));
+  const untouched = filled && filled.key === key && filled.text === input.value && filled.paths === paths();
+  const before = { key, text: input.value, files: files.list(), earlier: untouched ? filled.before : null };
+  replaceText(0, input.value.length, withMarks(String(text || '')));
   if (attachments) {
     files.set(attachments);
     writeDraft(key, { files: files.list() });
@@ -72,16 +94,8 @@ export function fillComposer(text, attachments = null) {
   toEnd();
   redraw();
   const lost = (before.text.trim() && before.text !== input.value) || (attachments && before.files.length);
-  if (!lost) return;
-  toast('Your draft was replaced', {
-    action: {
-      label: 'Undo',
-      run: () => {
-        writeDraft(before.key, before);
-        if (before.key === key) show();
-      },
-    },
-  });
+  filled = { key, text: input.value, paths: paths(), before: lost ? before : before.earlier };
+  if (lost) offerBack(before);
 }
 
 /** Another folder was chosen on the home screen: what is written comes along. */
@@ -112,7 +126,7 @@ async function submit() {
   await files.saved(); // a pasted picture may still be on its way to the disk
   if (key !== at || !hasContent()) return;
   const typed = input.value;
-  const text = await withSkill(typed, (currentChat() || {}).workspace || state.activeWorkspace);
+  const text = await withSkill(withoutMarks(typed), (currentChat() || {}).workspace || state.activeWorkspace);
   // Sent already by a second Enter, or changed or left meanwhile: not this one.
   if (key !== at || input.value !== typed || !hasContent()) return;
   const attachments = files.list().map(({ path, name, kind }) => ({ path, name, kind }));
@@ -206,7 +220,7 @@ function createRecall() {
     const next = at + (ev.key === 'ArrowUp' ? 1 : -1);
     if (next >= list.length) return recalled;
     at = Math.max(-1, next);
-    text = at < 0 ? '' : list[at];
+    text = at < 0 ? '' : withMarks(list[at]);
     replaceText(0, input.value.length, text);
     return true;
   };
@@ -219,6 +233,7 @@ export function installComposer() {
   input = h('textarea', {
     id: 'input',
     rows: '1',
+    dir: 'auto',
     spellcheck: 'true',
     autocomplete: 'off',
     'aria-label': 'Message',
@@ -261,7 +276,19 @@ export function installComposer() {
   };
 
   // ── Typing ──
-  input.addEventListener('input', () => {
+  let marking = false;
+  input.addEventListener('input', (ev) => {
+    // A file named in a line that reads from right to left keeps its order.
+    if (!marking && !voice.active && !ev.isComposing && /^insert/.test(ev.inputType || '')) {
+      marking = true;
+      for (const at of missingMarks(input.value).reverse()) {
+        const caret = input.selectionStart;
+        replaceText(at, at, '\u200e');
+        const now = caret > at ? caret + 1 : caret;
+        input.setSelectionRange(now, now);
+      }
+      marking = false;
+    }
     writeDraft(key, { text: input.value });
     if (voice.tone === 'info') voice.tone = ''; // the hint has done its work
     redraw();
@@ -289,15 +316,26 @@ export function installComposer() {
     ev.preventDefault();
     submit();
   });
+  // Esc closes the microphone wherever the keyboard is, before anything else
+  // on the page takes the key. Only a menu or a dialog comes first.
+  document.addEventListener(
+    'keydown',
+    (ev) => {
+      if (ev.key !== 'Escape' || ev.isComposing || !(voice.active || voice.busy)) return;
+      if (menuIsOpen() || mention.isOpen() || document.querySelector('dialog[open]')) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelVoice();
+    },
+    true
+  );
   document.addEventListener('keydown', (ev) => {
     if (ev.defaultPrevented || ev.isComposing || state.view !== 'chat' || menuIsOpen() || document.querySelector('dialog[open]')) return;
     const free = document.activeElement === document.body;
     if (voice.active || voice.busy) {
+      if (!voice.active || ev.key !== 'Enter' || ev.shiftKey || document.activeElement.tagName === 'BUTTON') return;
       if (!free && !$('composer').contains(document.activeElement)) return;
-      const onButton = document.activeElement.tagName === 'BUTTON';
-      if (ev.key === 'Escape') cancelVoice();
-      else if (voice.active && ev.key === 'Enter' && !ev.shiftKey && !onButton) stopVoice();
-      else return;
+      stopVoice();
       ev.preventDefault();
       return;
     }

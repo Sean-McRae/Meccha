@@ -69,6 +69,39 @@ test('skills are found by name first, then by what they do', async () => {
   assert.deepEqual(found('xyz'), []);
 });
 
+test('files to go with a text come as a list or as { attachments }', async () => {
+  const { filesGiven } = await words;
+  const list = [{ path: 'C:\\a\\b.png' }];
+  const want = [{ path: 'C:\\a\\b.png', name: 'b.png', kind: 'image' }];
+  assert.deepEqual(filesGiven(list), want);
+  assert.deepEqual(filesGiven({ attachments: list }), want);
+  assert.deepEqual(filesGiven({ attachments: [] }), []);
+  assert.deepEqual(filesGiven([null, {}]), []);
+  for (const none of [null, undefined, {}, 'text']) assert.equal(filesGiven(none), null);
+});
+
+test('a file named in a right-to-left line is marked in the box and sent clean', async () => {
+  const { isRtl, mentionAt, mentionParts, mentionText, missingMarks, wantsMark, withMarks, withoutMarks } = await words;
+  const M = '\u200e';
+  assert.equal(isRtl('افتح @src'), true);
+  assert.equal(isRtl('Open افتح'), false);
+  assert.equal(isRtl('Open\nافتح @a', 9), true);
+  assert.equal(isRtl('123 @'), false);
+  assert.equal(wantsMark('افتح @', 5), true);
+  assert.equal(wantsMark(`افتح ${M}@`, 6), false);
+  assert.deepEqual(mentionAt(`افتح ${M}@src`, 10), { start: 6, end: 10, query: 'src' });
+  assert.equal(mentionText('src/', { folder: true, rtl: true }), `@src/${M} `);
+  assert.equal(mentionText('a.ts', { rtl: true, mark: true }), `${M}@a.ts `);
+  for (const text of ['افتح @src/dates.ts ثم @"my file.ts" و @docs/ الآن', 'Open @a.ts now', 'Two\nافتح @a.ts', '']) assert.equal(withoutMarks(withMarks(text)), text);
+  assert.equal(withMarks('Open @a.ts now'), 'Open @a.ts now');
+  assert.deepEqual(missingMarks('افتح @src/ الآن'), [5, 10]);
+  assert.deepEqual(missingMarks(withMarks('افتح @src/ الآن @a.ts')), []);
+  assert.deepEqual(missingMarks('افتح @src/'), [5]);
+  assert.equal(withoutMarks(`افتح ${M}`), 'افتح ');
+  assert.deepEqual(mentionParts('See @a.ts now'), [{ text: 'See ', file: false }, { text: '@a.ts', file: true }, { text: ' now', file: false }]);
+  assert.deepEqual(mentionParts('a@b.c'), [{ text: 'a@b.c', file: false }]);
+});
+
 test('files are taken once and up to the limit', async () => {
   const { mergeFiles } = await words;
   const file = (n) => ({ path: `/f/${n}`, name: String(n), kind: 'file' });
