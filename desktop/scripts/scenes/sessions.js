@@ -53,6 +53,14 @@ const days = `(count) => {
 const press = (js, text, of = '.side-row') => js(`(() => { const el = [...document.querySelectorAll(${JSON.stringify(of)})].find((e) => e.textContent.includes(${JSON.stringify(text)})); if (!el) throw new Error('not there: ' + ${JSON.stringify(text)}); el.click(); })()`);
 
 module.exports = [
+  // A terminal works on one: said on the home screen and over the message box.
+  { name: 'sess-elsewhere', state: base(), sessions: { ...everywhere, [ATLAS]: [{ ...everywhere[ATLAS][0], working: true }, sessions[ATLAS][1]] }, answers: { sessionsShow: whole }, async run({ js, shot, wait }) {
+    await wait(900);
+    await shot('1-home');
+    await js(`window.__meccha.sessions.openSession('cli-1', ${JSON.stringify(ATLAS)})`);
+    await wait(500);
+    await shot('2-chat');
+  } },
   { name: 'sess-list', state: base(), sessions: everywhere, answers: { sessionsShow: whole }, async run({ js, shot, wait }) {
     await wait(900);
     await shot('1-home');

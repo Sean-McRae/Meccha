@@ -119,7 +119,8 @@ async function jump({ win, js, call, get, until, shot, check, wait, project, mod
   await until(`${foot}.startsWith('Checking the result')`, 8000);
   const written = Date.now();
   await send('PLAY: hello', 'now');
-  check('a new message goes at once', (await until(`m.idle() && chat.messages.length === 6 && m.replyText().includes('HELLO-OK')`, 5000)) && (await get(`!chat.messages[3].stopped && chat.messages[3].done`)), await get('chat'));
+  // As the next turn, or in the same one: the program may take it in as its next step.
+  check('a new message goes at once', (await until(`m.idle() && !chat.queue.length && m.replyText().includes('HELLO-OK')`, 5000)) && (await times('PLAY: hello')) === 1 && (await get(`!chat.messages[3].stopped && chat.messages[3].done`)), await get('chat'));
   numbers.afterAnswerMs = Date.now() - written;
 }
 

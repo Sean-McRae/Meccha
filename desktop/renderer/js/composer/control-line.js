@@ -8,6 +8,7 @@ import { answer, isRunning, stopListening } from '../chat/engine.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { toast } from '../ui/toast.js';
+import { worksElsewhere } from '../sessions.js';
 import { controlOf, controlWords, isMouseAsk, listeningOf } from '../activity.js';
 
 export function createControlLine() {
@@ -42,6 +43,15 @@ export function createControlLine() {
   };
   for (const name of ['message', 'busy', 'view', 'ask']) on(name, (it) => (it && it.chatId ? it.chatId : it) === (currentChat() || {}).id && draw());
   on('chat', draw);
+  draw();
+  return { el };
+}
+
+/** Says that this chat is at work in a terminal or another window. */
+export function createElsewhereLine() {
+  const el = h('div.control-line.hidden', { role: 'status' }, h('span.control-mark', icon('square-terminal', 16)), h('span.grow', h('strong', 'At work elsewhere'), h('span.control-what', 'Another window or a terminal works on this chat. What it writes appears here.')));
+  const draw = () => el.classList.toggle('hidden', !worksElsewhere(currentChat()));
+  for (const name of ['chat', 'sessions', 'busy']) on(name, draw);
   draw();
   return { el };
 }
