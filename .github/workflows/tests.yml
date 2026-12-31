@@ -154,4 +154,19 @@ jobs:
           sleep 3; ls -l /dev/video*; cat ffmpeg.log
           echo MECCHA_MADE_UP_CAMERA=1 >> "$GITHUB_ENV"
           echo MECCHA_HAS_FFMPEG=1 >> "$GITHUB_ENV"
+      - name: ffmpeg, which writes and reads films
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            choco install ffmpeg -y --no-progress >/dev/null
+            # The program itself: the one in the path only starts it, and a
+            # test ends it by force.
+            itself=$(find /c/ProgramData/chocolatey/lib -name ffmpeg.exe | head -1)
+            test -n "$itself"
+            cygpath -w "$(dirname "$itself")" >> "$GITHUB_PATH"
+          else
+            brew install --quiet ffmpeg >/dev/null
+          fi
+          echo MECCHA_HAS_FFMPEG=1 >> "$GITHUB_ENV"
       - run: cargo test --locked -p meccha-watch -- --nocapture --test-threads=1 camera film record
