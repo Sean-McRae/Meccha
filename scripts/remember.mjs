@@ -2,6 +2,7 @@
 //
 //   node scripts/remember.mjs PATH-TO-MECCHA --once    [--config config.json] [--flat | --as-it-comes] [--at-once] [--steps] [--json FILE]
 //   node scripts/remember.mjs PATH-TO-MECCHA --doubles [--config config.json] [--json FILE]
+//   node scripts/remember.mjs PATH-TO-MECCHA --against [--config config.json] [--json FILE]
 //
 // `--once`: ten chats in two folders. In the first the person says nine things
 // in passing, each with some small work, and ten more that hold only for now or
@@ -20,6 +21,9 @@
 // near ones that are something else (src/memory/same_set.txt). How many are
 // made one, and how many of those wrongly.
 //
+// `--against`: 20 pairs of which only one can be true, and 28 that only look
+// like it (src/memory/against_set.txt). How many of each are said to contradict.
+//
 // Without `--config` a scripted model stands in: it does what it is told and
 // keeps nothing by itself, but reads well. So it tells what a model could
 // know, not what a real one does with it. With a real one only files in the
@@ -37,11 +41,11 @@ const flag = (name) => { const at = args.indexOf(name); return at < 0 ? null : a
 const has = (name) => { const at = args.indexOf(name); return at >= 0 && !!args.splice(at, 1); };
 const [config, jsonFile, keep] = ['--config', '--json', '--keep'].map(flag);
 const minutes = Number(flag('--minutes') ?? 10);
-const [once, doubles, flat, atOnce, asIs, steps] = ['--once', '--doubles', '--flat', '--at-once', '--as-it-comes', '--steps'].map(has);
+const [once, doubles, against, flat, atOnce, asIs, steps] = ['--once', '--doubles', '--against', '--flat', '--at-once', '--as-it-comes', '--steps'].map(has);
 const step = (...said) => steps && console.log(`  ${String(Math.round(performance.now() / 1000)).padStart(5)} s  ${said.join(' ')}`);
 const exe = path.resolve(args[0] ?? 'target/release/meccha');
-if (once === doubles) {
-  console.error('Say which: --once or --doubles.');
+if (once + doubles + against !== 1) {
+  console.error('Say which: --once, --doubles or --against.');
   process.exit(2);
 }
 
@@ -134,17 +138,23 @@ async function standin(reads) {
   return { url: `http://127.0.0.1:${server.address().port}`, state, close: () => { server.closeAllConnections(); server.close(); } };
 }
 
-const SET = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'memory', 'same_set.txt');
+const SET = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'memory', against ? 'against_set.txt' : 'same_set.txt');
 const set = fs.readFileSync(SET, 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#')).flatMap((line, group) => line.replace(/^h /, '').split(' | ').map((part) => ({ group, mark: part.match(/^([=~!]) /)?.[1] ?? '', text: part.replace(/^[=~!] /, '') })));
 const ofSet = new Map(set.map((s) => [s.text, s]));
 const same = (a, b) => a.group === b.group && !/[~!]/.test(a.mark + b.mark);
+const contradict = (a, b) => !!a && !!b && a.group === b.group && (a.mark === '!') !== (b.mark === '!') && a.mark !== '~' && b.mark !== '~';
+/// The pairs of the set that the stand-in was asked about.
+const askedAbout = new Set();
 
 /// Reads as well as one can: names what is said once, and nothing else.
 function readsWell(question) {
   if (/These are pairs of notes/.test(question)) {
     const of = (mark) => question.split('\n').filter((l) => l.startsWith(`${mark}: `)).map((l) => ofSet.get(l.slice(3)));
     const b = of('B');
-    return of('A').map((a, i) => `${i + 1} | - | ${!a || !b[i] ? 'different' : same(a, b[i]) ? 'same' : a.group === b[i].group && /!/.test(a.mark + b[i].mark) ? 'against' : 'different'}`).join('\n');
+    return of('A').map((a, i) => {
+      if (a && b[i] && a.group === b[i].group) askedAbout.add(a.group);
+      return `${i + 1} | - | ${a && b[i] && same(a, b[i]) ? 'both | same' : contradict(a, b[i]) ? 'never | against' : 'both | different'}`;
+    }).join('\n');
   }
   if (!/Which sentences would they have to say again/.test(question)) return 'none';
   const messages = question.slice(question.indexOf('<messages>'), question.indexOf('</messages>'));
@@ -283,9 +293,9 @@ async function tenChats() {
   return { right, of: out.length, tokens: sum, kept: { rightly: rightly.length, wrongly: wrongly.map((s) => s.say), all: kept }, chats: out };
 }
 
-async function twoHundred() {
+async function ofTheSet() {
   const live = await session(mill, cfg);
-  await live.command('/memory brain begin Set: two hundred things');
+  await live.command('/memory brain begin Set: what is there twice, and what contradicts');
   const brains = (await live.command('/memory brain')).data.find((d) => d.kind === 'memory_brains');
   const id = brains.open;
   for (const one of set) await live.command(`/memory brain ${id} add ${one.text}`);
@@ -304,13 +314,13 @@ async function twoHundred() {
   const at = new Map(graph.nodes.map((n) => [n.id, n.text]));
   const marks = graph.links.filter((l) => l.kind === 'speaks against');
   const pairs = new Map(marks.map((l) => [at.get(l.from), at.get(l.to)].sort()).map((two) => [two.join('\n'), two.map((t) => ofSet.get(t))]));
-  const against = (a, b) => !!a && !!b && a.group === b.group && (a.mark === '!') !== (b.mark === '!') && a.mark !== '~' && b.mark !== '~';
-  const falsely = [...pairs].filter(([, two]) => !against(...two)).map(([both]) => both.split('\n'));
-  const known = new Set([...pairs.values()].filter((two) => against(...two)).map(([a]) => a.group)).size;
+  const falsely = [...pairs].filter(([, two]) => !contradict(...two)).map(([both]) => both.split('\n'));
+  const known = new Set([...pairs.values()].filter((two) => contradict(...two)).map(([a]) => a.group)).size;
   const twice = set.filter((s) => s.mark === '=').length;
   const count = (mark) => wrong.filter((w) => w[2] === mark).length;
   console.log(`${set.length} entries, ${graph.nodes.filter((n) => !n.into && !n.gone).length} after it, ${told.compared ?? 0} pairs compared in ${seconds} s`);
-  console.log(`made one rightly: ${right.length} of ${twice}`);
+  if (against && model) console.log(`asked about ${askedAbout.size} of ${new Set(set.map((s) => s.group)).size} pairs of the set`);
+  if (twice) console.log(`made one rightly: ${right.length} of ${twice}`);
   console.log(`made one wrongly: ${wrong.length} (${count('~')} near ones, ${count('!')} that contradict, ${wrong.length - count('~') - count('!')} others)`);
   wrong.forEach((w) => console.log(`  ${w[0]}\n  ${w[1]}\n`));
   console.log(`said to contradict: ${known} of ${set.filter((s) => s.mark === '!').length} that do, ${falsely.length} pairs that do not (${marks.length} marks in all)`);
@@ -320,10 +330,10 @@ async function twoHundred() {
 
 let bad = false;
 try {
-  const result = once ? await tenChats() : await twoHundred();
+  const result = once ? await tenChats() : await ofTheSet();
   if (jsonFile) fs.writeFileSync(jsonFile, JSON.stringify({ way: flat ? 'flat' : asIs ? 'as it comes' : 'linked', atOnce, ...result }, null, 1));
   // What the program does by itself is known; what a real model does is measured.
-  if (model && !flat && !asIs) bad = once ? result.right < result.of || result.kept.wrongly.length > 0 || result.chats.some((c) => c.astray || c.code || c.old && !atOnce) : result.wrong.length > 0 || result.right < 44;
+  if (model && !flat && !asIs) bad = once ? result.right < result.of || result.kept.wrongly.length > 0 || result.chats.some((c) => c.astray || c.code || c.old && !atOnce) : result.wrong.length > 0 || result.contradict.falsely.length > 0 || result.contradict.known < (against ? 18 : 14) || doubles && result.right < 44;
 } finally {
   model?.close();
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }
