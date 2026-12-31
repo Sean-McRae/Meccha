@@ -43,10 +43,12 @@ pub mod own;
 pub mod pointers;
 pub mod recall;
 pub mod registers;
+pub mod same;
 pub mod search;
 pub mod skills;
 #[cfg(test)]
 mod tenure_tests;
+pub mod tidy;
 pub mod tool;
 pub mod usage;
 pub mod verify;
@@ -121,6 +123,10 @@ pub struct MemorySettings {
     /// Extract up to three verified learnings at compaction (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consolidate_at_compaction: Option<bool>,
+    /// Draw together what was put down twice while nobody waits (default
+    /// true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tidy: Option<bool>,
     /// Notes outside INDEX.md shown in the loaded view, by activation
     /// (default 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,7 +205,8 @@ impl MemorySettings {
             skill_dormant_sessions,
             dormant_after_days,
             verify_when_idle,
-            keep_methods
+            keep_methods,
+            tidy
         );
     }
 

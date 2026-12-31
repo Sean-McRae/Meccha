@@ -49,7 +49,7 @@ fn only_looks(command: &str, args: &str) -> bool {
     // What is done to memory by hand changes files, each under its own guard,
     // and the open chat takes it over before its next turn: nobody waits
     // hours for a long turn to have something forgotten.
-    let by_hand = ["graph", "brain", "add", "forget", "reach", "move", "change", "link", "unlink", "join", "keep", "undo"];
+    let by_hand = ["graph", "brain", "add", "forget", "reach", "move", "change", "link", "unlink", "join", "apart", "keep", "undo"];
     if command == "memory" && by_hand.contains(&first.as_str()) {
         return true;
     }

@@ -296,7 +296,7 @@ fn keep_in(open: &Open, path: &Path, mission: &mut Mission, by: &str, task: &str
     }
     for criterion in &mut mission.criteria {
         let belief = &mut criterion.belief;
-        let weak = belief.derived_from.iter().filter_map(|id| brain.at(id)).find(|i| brain.entries[*i].gone || brain.entries[*i].state == "refuted" || brain.doubt[*i].is_some());
+        let weak = belief.derived_from.iter().filter_map(|id| brain.place(id)).find(|i| brain.entries[*i].gone || brain.entries[*i].state == "refuted" || brain.doubt[*i].is_some());
         match weak {
             Some(i) if belief.status == BeliefStatus::Current => belief.mark_suspect(&format!("{THROUGH}rests on {}, which no longer holds", brain.entries[i].id)),
             None if belief.status == BeliefStatus::Suspect && belief.note.starts_with(THROUGH) => (belief.status, belief.note) = (BeliefStatus::Current, String::new()),

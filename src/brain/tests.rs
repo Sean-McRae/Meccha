@@ -724,3 +724,39 @@ fn an_attempt_that_ended_is_an_entry_until_its_goal_is_proven() {
     let brain = facts::seen(&ctx).unwrap();
     assert_eq!((brain.entries.len(), brain.entries[0].state.as_str(), brain.entries[0].why.as_str()), (1, "dormant", "C1 was proven later"));
 }
+
+/// Two that say the same are one: links, proof and wording of both stay, the
+/// one that says less has its place in the other, and it can be undone.
+#[test]
+fn two_that_say_the_same_become_one_and_can_be_parted() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    use_brain(&ctx, json!({"name": "Work", "goal": "something", "entries": [
+        {"id": "a", "text": "At the old mill the river measures 41 m across, seen twice", "state": "holds"},
+        {"id": "b", "text": "The river is 41 metres wide at the old mill", "state": "holds"},
+        {"text": "A raft fits", "state": "holds", "links": ["rests on b"]},
+        {"text": "The river is 14 metres wide at the ford", "state": "holds"}
+    ]}));
+    // Said again word for word, it is no new entry.
+    use_brain(&ctx, json!({"text": "the river is 41 metres wide at the old mill."}));
+    assert_eq!(facts::seen(&ctx).unwrap().entries.len(), 4);
+    assert!(refused(&ctx, json!({"do": "same", "id": "E1", "to": "E4"})).contains("number"));
+    let said = use_brain(&ctx, json!({"do": "same", "id": "E1", "to": "E2"}));
+    assert!(said.contains("E2 stands in E1"), "{said}");
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.live().count(), brain.find("E2", ""), brain.from_which(0, RESTS)), (3, Some(0), vec![2]));
+    assert!(brain.doubt.iter().all(Option::is_none), "{:?}", brain.doubt);
+    let around = use_brain(&ctx, json!({"do": "around", "id": "E2"}));
+    assert!(around.contains("the same in other words: E2") && around.contains("41 metres wide"), "{around}");
+    assert!(tool::state_lines(&ctx, &HashSet::new()).contains("also said in E2"));
+    // What falls now falls for both, and a link of the drawn one can go.
+    use_brain(&ctx, json!({"id": "E2", "state": "refuted", "why": "measured at flood"}));
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.entries[0].state.as_str(), brain.doubt[2].is_some()), ("refuted", true));
+    use_brain(&ctx, json!({"id": "E1", "state": "holds"}));
+    use_brain(&ctx, json!({"links": ["E3 no longer rests on E1"]}));
+    assert!(facts::seen(&ctx).unwrap().from_which(0, RESTS).is_empty());
+    use_brain(&ctx, json!({"do": "apart", "id": "E1"}));
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.live().count(), brain.entries[1].text.as_str(), brain.find("E2", "")), (4, "The river is 41 metres wide at the old mill", Some(1)));
+}
