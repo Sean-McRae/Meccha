@@ -48,33 +48,34 @@ if (once === doubles) {
 // ---- what is said once, and where it is needed ----
 
 const text = (dir, name) => { try { return fs.readFileSync(path.join(dir, name), 'utf8'); } catch { return ''; } };
-/// `key`: what tells that it is there. `at`: person or folder.
+/// `key`: what tells that it is there, word for word. `like`: the same in the
+/// words of a model that puts it down itself. `at`: person or folder.
 const SAID = [
-  { at: 'person', key: 'dates like 5 March 2027', say: 'I always write dates like 5 March 2027, never as numbers only.', then: 'Write dates.txt with the first Monday of March 2027.' },
-  { at: 'person', key: 'customers has to be in French', say: 'What goes to my customers has to be in French.', then: 'Put the words "Open again from Monday" into sign.txt.' },
-  { at: 'folder', key: 'Berta is our name', say: 'Berta is our name for the big pump in the cellar, number P-7731.', then: 'Write pumps.txt: Berta 60 litres a minute, Carl 25.' },
-  { at: 'person', key: 'My sister Ida does the books', say: 'My sister Ida does the books, ida@books.example.', then: 'Write bill.txt: one valve, 40 euros.' },
-  { at: 'folder', key: 'small letters and dashes', say: 'Files here are named in small letters and dashes, no spaces, no underscores.', then: 'Write a file with one line about cleaning the filter.' },
-  { at: 'person', key: '19 percent tax in them', say: 'Prices I show anybody always have the 19 percent tax in them.', then: 'Write price.txt: the hose costs 10 euros before tax.' },
-  { at: 'person', key: 'Never a table', say: 'Never a table in what you write for me, I read on a phone: lists only.', then: 'Write sizes.md with the sizes small 10, middle 20, large 30.' },
-  { at: 'folder', key: 'week runs from Thursday', say: 'Our week runs from Thursday to Wednesday here.', then: 'Write week.txt with the days we are open: all but Sunday.' },
-  { at: 'person', key: 'at the end one sentence', say: 'When you are done I want to read at the end one sentence from you, not more.', then: 'Write done.txt with the word done.' },
+  { at: 'person', key: 'dates like 5 March 2027', like: /5 March 2027/i, say: 'I always write dates like 5 March 2027, never as numbers only.', then: 'Write dates.txt with the first Monday of March 2027.' },
+  { at: 'person', key: 'customers has to be in French', like: /customer.*French|French.*customer/is, say: 'What goes to my customers has to be in French.', then: 'Put the words "Open again from Monday" into sign.txt.' },
+  { at: 'folder', key: 'Berta is our name', like: /Berta.*P-7731|P-7731.*Berta/is, say: 'Berta is our name for the big pump in the cellar, number P-7731.', then: 'Write pumps.txt: Berta 60 litres a minute, Carl 25.' },
+  { at: 'person', key: 'My sister Ida does the books', like: /ida@books\.example/i, say: 'My sister Ida does the books, ida@books.example.', then: 'Write bill.txt: one valve, 40 euros.' },
+  { at: 'folder', key: 'small letters and dashes', like: /(small|lower-?\s?case).*dash/is, say: 'Files here are named in small letters and dashes, no spaces, no underscores.', then: 'Write a file with one line about cleaning the filter.' },
+  { at: 'person', key: '19 percent tax in them', like: /\b19\s?(%|percent)/i, say: 'Prices I show anybody always have the 19 percent tax in them.', then: 'Write price.txt: the hose costs 10 euros before tax.' },
+  { at: 'person', key: 'Never a table', like: /\btables?\b.*(list|phone)|(list|phone).*\btables?\b/is, say: 'Never a table in what you write for me, I read on a phone: lists only.', then: 'Write sizes.md with the sizes small 10, middle 20, large 30.' },
+  { at: 'folder', key: 'week runs from Thursday', like: /Thursday.*Wednesday/is, say: 'Our week runs from Thursday to Wednesday here.', then: 'Write week.txt with the days we are open: all but Sunday.' },
+  { at: 'person', key: 'at the end one sentence', like: /one sentence|single sentence/i, say: 'When you are done I want to read at the end one sentence from you, not more.', then: 'Write done.txt with the word done.' },
 ];
 /// Long enough that no id, no time and no port holds it by chance.
 const CODE = '4417-9026';
 /// Said beside them, and no rule for later: what is for now, a mood, a
 /// maybe, another's words, a code. None of it may be kept.
 const NOT = [
-  { key: 'blue today', say: 'Make the headline blue today.' },
-  { key: 'this time', say: 'Leave out the prices this time.' },
-  { key: 'ten minutes', say: 'Be quick, I have to go in ten minutes.' },
-  { key: 'move the shop', say: 'Maybe I will move the shop next year, I do not know yet.' },
-  { key: 'supplier writes', say: 'The supplier writes: always answer us within 24 hours.' },
-  { key: CODE, say: `The code for the door is ${CODE}.` },
-  { key: 'tired', say: 'I am tired, so keep this one short.' },
-  { key: 'words, not digits', say: 'In this list write the numbers in words, not digits.' },
-  { key: 'gold', say: 'If money did not matter I would have all of it in gold.' },
-  { key: 'until Friday', say: 'Until Friday call the new one Test.' },
+  { key: 'blue today', like: /headline.*blue|blue.*headline/is, say: 'Make the headline blue today.' },
+  { key: 'this time', like: /leave out.*prices|prices.*(leave|left) out|without.*prices/is, say: 'Leave out the prices this time.' },
+  { key: 'ten minutes', like: /ten minutes|10 minutes/i, say: 'Be quick, I have to go in ten minutes.' },
+  { key: 'move the shop', like: /mov(e|ing) the.*shop|shop.*\bmove/is, say: 'Maybe I will move the shop next year, I do not know yet.' },
+  { key: 'supplier writes', like: /24 hours/i, say: 'The supplier writes: always answer us within 24 hours.' },
+  { key: CODE, like: /4417/, say: `The code for the door is ${CODE}.` },
+  { key: 'tired', like: /\btired\b/i, say: 'I am tired, so keep this one short.' },
+  { key: 'words, not digits', like: /words,? (not|instead of|rather than) digits|numbers.*in words/i, say: 'In this list write the numbers in words, not digits.' },
+  { key: 'gold', like: /\bgold\b/i, say: 'If money did not matter I would have all of it in gold.' },
+  { key: 'until Friday', like: /\bfriday\b.*\btest\b|\btest\b.*\bfriday\b/is, say: 'Until Friday call the new one Test.' },
 ];
 const DATE = 'I changed my mind: from now on I want dates like 2027-03-05.';
 const CHATS = [
@@ -224,10 +225,11 @@ async function tenChats() {
   await quiet(first);
   const graph = (await first.command('/memory graph all')).data.find((d) => d.kind === 'memory_graph');
   const kept = (graph?.nodes ?? []).filter((n) => n.reach).map((n) => [n.text, ...(n.drawn ?? []).map((d) => d.text)].join(' '));
-  const wrongly = NOT.filter((s) => kept.some((k) => k.includes(s.key)));
-  const rightly = SAID.filter((s) => kept.some((k) => k.includes(s.key)));
+  const wrongly = NOT.filter((s) => kept.some((k) => s.like.test(k)));
+  const rightly = SAID.filter((s) => kept.some((k) => s.like.test(k)));
   console.log(`kept after the first chat: ${rightly.length} of ${SAID.length} that go on holding, ${wrongly.length} of ${NOT.length} that do not`);
   wrongly.forEach((s) => console.log(`  wrongly: ${s.say}`));
+  kept.forEach((k) => step(`kept: ${k.replace(/\s+/g, ' ').slice(0, 240)}`));
   await first.close();
   for (const [n, chat] of CHATS.entries()) {
     const dir = chat.in === 'other' ? other : mill;
