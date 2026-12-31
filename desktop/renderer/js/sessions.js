@@ -150,22 +150,29 @@ export async function catchUp() {
   // The window went while this one was being written: the program may have more of it.
   const last = chat.messages[chat.messages.length - 1];
   const cut = !!last && last.stopped && !last.endedAt;
-  if (!part && (session.updated_at === chat.seenAt || (!cut && at <= (chat.updatedAt || 0) + 5000))) {
-    chat.seenAt = session.updated_at;
+  const seen = { seenAt: session.updated_at, seenCount: session.message_count, seenFor: chat.updatedAt };
+  const same = session.updated_at === chat.seenAt && session.message_count === chat.seenCount;
+  // What was written just after the window's own reply is that reply, the first time it is seen.
+  // Somebody may go on with it a moment later: then there are more messages, and no reply here since.
+  const own = at <= (chat.updatedAt || 0) + 5000 && (chat.seenCount == null || chat.seenFor !== chat.updatedAt || session.message_count === chat.seenCount);
+  if (!part && !cut && (same || own)) {
+    Object.assign(chat, seen);
     return;
   }
+  if (!part && same) return;
   catching = true;
   const res = await read(chat.sessionId, chat.workspace);
   catching = false;
   if (res && res.ok && !res.whole) older = true;
   if (!res || !res.ok || !res.whole || state.chats[chat.id] !== chat || isRunning(chat.id)) return;
-  Object.assign(chat, { whole: true, seenAt: session.updated_at });
+  Object.assign(chat, seen, { whole: true });
   const joined = joinWhole(chat.messages, messagesFromCli(res.session));
   if (joined) {
     chat.messages = joined.messages;
     // What runs for this chat has not read that: the next message starts it anew.
     if (['starting', 'ready'].includes(chat.live.status)) window.meccha.liveClose({ chat: chat.id });
     chat.updatedAt = Math.max(chat.updatedAt || 0, at);
+    chat.seenFor = chat.updatedAt;
     emit('joined', { chatId: chat.id, before: joined.before });
     emit('chats');
   }
