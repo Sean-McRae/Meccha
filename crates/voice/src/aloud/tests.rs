@@ -145,7 +145,7 @@ fn markdown_is_said_without_its_marks() {
             "The result.",
             "The tests are green again.",
             "I changed app dot R S, see the page.",
-            "It took 3 * 4 minutes.",
+            "It took 3 × 4 minutes.",
             "First the parser is right.",
             "Then nothing.",
             "Rust code on the screen, 2 lines.",

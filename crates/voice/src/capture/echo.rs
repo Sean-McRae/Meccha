@@ -210,22 +210,31 @@ mod tests {
         out
     }
 
+    /// The loudspeaker is silent from second 10 to 13. The person speaks from
+    /// 11 to 13, and from 14 to 16 over it.
     #[test]
     fn what_is_played_is_taken_out_and_the_person_stays() {
-        let played = speech(12, 7);
+        let seconds = |from: usize, to: usize| from * RATE..to * RATE;
+        let only = |sound: Vec<f32>, when: &dyn Fn(usize) -> bool| sound.into_iter().enumerate().map(|(n, s)| if when(n) { s } else { 0.0 }).collect::<Vec<f32>>();
+        let played = only(speech(16, 7), &|n| !seconds(10, 13).contains(&n));
+        let person = only(speech(16, 99), &|n| seconds(11, 13).contains(&n) || n >= 14 * RATE);
+        let mut seen = Vec::new();
         for late in [300, 1500, 3200] {
             let echo = at_the_microphone(&played, late);
-            let left = goes_through(&echo, &played);
-            let end = 8 * RATE..11 * RATE;
-            let less = power(&echo[end.clone()]) - power(&left[end.clone()]);
-            println!("{} ms later: {less:.0} dB less", late * 1000 / RATE);
-            assert!(less > 20.0, "only {less:.0} dB less, {late} samples later");
-            // The person speaks in the pauses of it and over it.
-            let person: Vec<f32> = speech(12, 99).into_iter().enumerate().map(|(n, s)| if n > 8 * RATE { s } else { 0.0 }).collect();
             let both: Vec<f32> = echo.iter().zip(&person).map(|(a, b)| a + b).collect();
-            let left = goes_through(&both, &played);
-            let lost = power(&person[end.clone()]) - power(&left[end]);
-            assert!(lost < 6.0, "{lost:.0} dB of the person were lost");
+            let (alone, left) = (goes_through(&echo, &played), goes_through(&both, &played));
+            let over = seconds(14, 16).start..left.len();
+            let less = power(&echo[seconds(6, 10)]) - power(&alone[seconds(6, 10)]);
+            let lost = power(&person[seconds(11, 13)]) - power(&left[seconds(11, 13)]);
+            let above = power(&left[over.clone()]) - power(&alone[over]);
+            seen.push((late * 1000 / RATE, less, lost, above));
+        }
+        let table: String = seen.iter().map(|(late, less, lost, above)| format!("\n| {late} ms | {less:.0} dB | {lost:.0} dB | {above:.0} dB |")).collect();
+        let table = format!("| the room is late by | the loudspeaker got quieter by | the person lost in its pauses | over it they are above what is left of it by |\n|---|---|---|---|{table}\n");
+        // Into the log also when it passes.
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), table.as_bytes());
+        for (_, less, lost, above) in seen {
+            assert!(less > 20.0 && lost < 6.0 && above > 6.0, "\n{table}");
         }
     }
 
