@@ -192,7 +192,7 @@ const missingFrom = (all, said) => {
 function trouble(res, all, voices) {
   if (res && res.error) return { text: `This cannot be read aloud. ${res.error}`, tone: 'error' };
   if (!all.length) return { text: 'There is nothing to read aloud here.', tone: '' };
-  if (!voices.length) return { text: 'This computer has no voice of its own. Add one in the settings of the system.', tone: 'error' };
+  if (!voices.length) return { text: `This computer has no voice of its own. ${own.known && !own.downloaded ? 'Download Meccha’s in Settings, Voice, or add' : 'Add'} one in the settings of the system.`, tone: 'error' };
   return { text: `This computer has no ${missingFrom(all, [])} voice. Add one in the settings of the system, under language or speech.`, tone: 'error' };
 }
 

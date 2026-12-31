@@ -821,6 +821,7 @@ function installChat() {
   handle('live:get', get);
   handle('live:watch', watch);
   handle('live:tell', tell);
+  handle('live:unwatch', simple(({ id }) => ({ type: 'unwatch', id: Number.isSafeInteger(id) ? id : 0 })));
   handle('live:unqueue', simple(({ id }) => ({ type: 'unqueue', id: text(id, 100) })));
   handle('live:stopTask', simple(({ id }) => ({ type: 'stop', task_id: text(id, 200) })));
   handle('live:showWindow', showWindow);

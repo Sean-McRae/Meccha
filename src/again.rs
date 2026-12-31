@@ -306,7 +306,7 @@ const KEPT_CALLS: usize = 4_000;
 
 /// Waiting, and keeping one's own books: the same again is what they are for.
 fn keeps_books(name: &str) -> bool {
-    matches!(name, "BashOutput" | "AgentWait" | "Wait" | "Monitor" | "ContextStatus" | "Handoff" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskGet" | "TaskList" | "GoalUpdate" | "Talk" | "AskUserQuestion")
+    matches!(name, "BashOutput" | "AgentWait" | "Tell" | "Wait" | "Monitor" | "ContextStatus" | "Handoff" | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskGet" | "TaskList" | "GoalUpdate" | "Talk" | "AskUserQuestion")
 }
 
 pub(crate) fn hash(of: impl Hash) -> u64 {

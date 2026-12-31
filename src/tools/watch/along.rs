@@ -57,7 +57,7 @@ pub(super) fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 // ── What a call means ───────────────────────────────────────────────────
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum Source {
+pub(in crate::tools) enum Source {
     Camera,
     Screen(String),
     Address(String),
@@ -67,7 +67,7 @@ pub(super) enum Source {
 
 /// What `live` names. Only by the words: a rule about files or addresses is
 /// asked for what it says before anything is opened.
-pub(super) fn source(live: &str) -> Source {
+pub(in crate::tools) fn source(live: &str) -> Source {
     let live = live.trim();
     let plain = live.to_lowercase();
     let plain = plain.trim_start_matches("the ").trim_start_matches("my ").trim_start_matches("your ");
@@ -1258,7 +1258,7 @@ pub(crate) fn close_all() {
 
 // ── The call ────────────────────────────────────────────────────────────
 
-pub(super) type Opens = Box<dyn FnOnce() -> Result<Box<dyn Views>, String> + Send>;
+pub(in crate::tools) type Opens = Box<dyn FnOnce() -> Result<Box<dyn Views>, String> + Send>;
 
 pub(super) async fn run(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     match run_or(ctx, input).await {
@@ -1413,7 +1413,7 @@ async fn begin(ctx: &ToolContext, input: &Value, source: Source, wish: Wish) -> 
         }
         Source::Screen(_) | Source::Window(_) => {
             let crop: Option<[i32; 4]> = input["crop"].as_array().and_then(|c| c.iter().map(|v| v.as_i64().map(|n| n as i32)).collect::<Option<Vec<i32>>>()?.try_into().ok());
-            let (name, opens) = shown::find(&source, crop).await?;
+            let (name, opens, _) = shown::find(&source, crop, Some(shown::WIDE)).await.map_err(|why| if why.ends_with('.') { format!("{why} A film can also be watched by its file or address.") } else { why })?;
             (name, None, opens)
         }
     };

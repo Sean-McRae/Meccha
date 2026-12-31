@@ -591,6 +591,7 @@ impl Hub {
             r.acts
         });
         self.provenance.lock().unwrap().clear();
+        crate::pilot::looked(self.state());
         let had_session = self.state().instance().is_some();
         let mut reopened = None;
         if !NO_SESSION_NEEDED.contains(&call.action.as_str()) {
@@ -657,6 +658,7 @@ impl Hub {
             reply.output.insert_str(at, &format!("\n{}", told.join("\n")));
         }
         reply.provenance = std::mem::take(&mut *self.provenance.lock().unwrap());
+        reply.looked = crate::pilot::looked(self.state());
         meccha_browser::capture::rest::rest(self.state()).await;
         reply
     }
@@ -1368,6 +1370,8 @@ pub struct Reply {
     /// Web-derived content the call returned, as the packages reported it
     /// (the net package's provenance hook): for Meccha's untrusted-content tracking.
     pub provenance: Vec<Provenance>,
+    /// The pages it looked at, whole, whatever of them the reply tells.
+    pub looked: Vec<crate::pilot::Looked>,
 }
 
 impl Reply {
@@ -1537,8 +1541,12 @@ async fn browser_tool_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let keep = crate::kept::asked(&mut given);
     let input = &given;
     crate::kept::begin(ctx);
+    if !parse_call(input).is_ok_and(|c| looks_only(&c)) {
+        super::record::acts(&ctx.session_id);
+    }
     let reply = super::so_far::watched(ctx, hub.call_with(&client, input, Some(Rights { files: openable(ctx), acts: may_act(ctx) }))).await;
     note_provenance(ctx, input, &reply);
+    note_pages(ctx, &reply);
     let (picture, failed) = (reply.image_path.clone(), reply.is_error);
     let mut out = reply.into_outcome();
     let looks = parse_call(input).is_ok_and(|c| looks_only(&c));
@@ -1624,6 +1632,22 @@ fn note_provenance(ctx: &ToolContext, input: &Value, reply: &Reply) {
         o.source = source;
         o.content = Some(content.clone());
         log.record(o);
+    }
+}
+
+/// A page the agent saw in the browser is one it opened, as a page fetched by
+/// any other tool is: its answer may name it and quote what stood on it.
+fn note_pages(ctx: &ToolContext, reply: &Reply) {
+    use crate::research::citations::record_page;
+    for page in &reply.looked {
+        record_page(&ctx.session_id, &page.url, page.status, &page.text);
+    }
+    // What a script read, or a request with the page's cookies: the reply has it.
+    for p in reply.provenance.iter().filter(|p| !reply.is_error && matches!(p.endpoint, "POST /js" | "GET /fetch")) {
+        let answered = serde_json::Deserializer::from_str(&reply.output).into_iter::<Value>().next().and_then(Result::ok);
+        let status = answered.filter(|_| p.endpoint == "GET /fetch").and_then(|v| v["status"].as_u64()).and_then(|s| u16::try_from(s).ok());
+        // The address asked for and the one it led to.
+        p.sources.iter().for_each(|url| record_page(&ctx.session_id, url, status, &reply.output));
     }
 }
 
@@ -2444,15 +2468,21 @@ mod tests {
             tool(json!({"action": "navigate", "params": {"url": format!("{fx}/normal.html")}})),
             tool(json!({"action": "state"})),
             tool(json!({"action": "act", "params": {"action": "key_press", "params": {"key": "a"}}})),
-            Mock::Text("The page is open.".into()),
+            Mock::Text(format!("The page is open: {fx}/normal.html says \"normal page: hello\".")),
         ])
         .await;
         let dir = tempfile::tempdir().unwrap();
         let runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 200_000, usize::MAX);
         let mut agent = crate::agent::create_main_agent(runtime, None, Vec::new(), Arc::new(crate::ui::DenyPrompter), None, None, Vec::new(), false).unwrap();
         agent.session_dir = dir.path().join(".meccha-test/session");
+        // A command without the page's cookies was turned away before.
+        crate::research::citations::record_failure(&agent.session_id, &format!("{fx}/normal.html"), Some(401), "Bash (curl)");
         let result = agent.run_turn("Open the fixture page.", &None).await;
         assert_eq!(result.subtype, "success");
+        // What it saw in the browser it has fetched: nothing is asked back.
+        let asked_back = agent.messages.iter().flat_map(|m| &m.content).any(|b| matches!(b, crate::provider::Block::Text { text } if text.contains("<citation_check>")));
+        assert!(!asked_back, "{:?}", agent.messages);
+        assert!(result.result.contains("1 of 1 quote found"), "{}", result.result);
         let results: Vec<(String, bool)> = agent
             .messages
             .iter()

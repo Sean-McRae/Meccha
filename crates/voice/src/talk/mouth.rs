@@ -60,6 +60,8 @@ fn can(speaker: &Speaker, language: &str) -> Result<(), String> {
         Err(format!("{} speaks only English", speaker.name))
     } else if !natural::installed() {
         Err(format!("{} is not downloaded", speaker.name))
+    } else if natural::too_slow() {
+        Err(format!("this computer is too slow for {}", speaker.name))
     } else {
         Ok(())
     }

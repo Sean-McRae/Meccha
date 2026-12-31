@@ -9,7 +9,7 @@ import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
 import { afterAnswer, checkWords } from './working.js';
 import { webWith } from './web.js';
-import { megabytes } from '../composer/words.js';
+import { megabytes, takenApart } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
 
@@ -255,6 +255,9 @@ export const stopListening = (chatId) => (isRunning(chatId) ? stop(chatId) : cal
 
 /** The person's own click, and nothing else: it opens their camera, or closes it. */
 export const setCamera = (chatId, on) => call('liveCamera', { chat: chatId, on: !!on });
+
+/** One of the things that are watched along ends; the others go on. */
+export const stopWatching = (chatId, id) => call('liveUnwatch', { chat: chatId, id });
 
 export const stopTask = (chatId, taskId) => call('liveStopTask', { chat: chatId, id: taskId });
 
@@ -732,7 +735,10 @@ const LIVE_LINES = {
   },
   draft(chat, event) {
     const text = String(event.text || '');
-    const at = chat.messages.findLastIndex((m) => m.role === 'user' && (m.text === text || text.startsWith(m.text)));
+    // Its message, with those that went into the same prompt.
+    const said = (i) => [chat.messages[i], ...((chat.messages[i + 1] || {}).blocks || []).filter((b) => b.type === 'user')];
+    const at = chat.messages.findLastIndex((m, i) => m.role === 'user' && (m.text ? text.startsWith(m.text) : takenApart(text, said(i))));
+    const own = at >= 0 && takenApart(text, said(at));
     if (at >= 0) {
       // What was said since is no longer part of the session. Commands are not a part of it.
       chat.messages = chat.messages.filter((m, i) => i < at || m.role === 'command');
@@ -741,7 +747,7 @@ const LIVE_LINES = {
     persist(chat.id);
     const turn = turns.get(chat.id);
     if (turn) turn.drafted = true;
-    emit('draft', { chatId: chat.id, text });
+    emit('draft', { chatId: chat.id, text, ...(own && own.files.length ? own : {}) });
   },
 };
 
@@ -992,7 +998,7 @@ function takeBack(chat, ctx) {
   persist(chat.id);
   emit('chat', currentChat());
   emit('chats');
-  if (said && !ctx.drafted) emit('draft', { chatId: chat.id, text: said.text });
+  if (said && !ctx.drafted) emit('draft', { chatId: chat.id, text: said.text, files: said.attachments || [] });
 }
 
 /** What a result says beyond what was written: the report of a mission stands only there. */

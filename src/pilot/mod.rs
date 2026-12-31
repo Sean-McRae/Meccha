@@ -51,9 +51,11 @@ use std::time::{Duration, Instant};
 use watch::Watch;
 
 /// Whether the page as a whole, not one field in it, listens to the
-/// keyboard: a person finds that out by trying, the agent is told.
-const TAKES_KEYS_JS: &str = "typeof getEventListeners === 'function' && [window, document, document.documentElement, document.body]\
-    .some(t => t && ['keydown', 'keyup', 'keypress'].some(k => (getEventListeners(t)[k] || []).length > 0))";
+/// keyboard: a person finds that out by trying, the agent is told. And the
+/// status its document was answered with.
+const ABOUT_JS: &str = "[typeof getEventListeners === 'function' && [window, document, document.documentElement, document.body]\
+    .some(t => t && ['keydown', 'keyup', 'keypress'].some(k => (getEventListeners(t)[k] || []).length > 0)),\
+    (performance.getEntriesByType('navigation')[0] || {}).responseStatus || null]";
 
 /// What the browser itself has against a form: it tells it in a bubble that is
 /// no part of the page. (`:user-invalid`: only what was filled in or sent.)
@@ -117,6 +119,22 @@ struct Tab {
 #[derive(Default)]
 pub struct Pilot {
     tabs: Mutex<HashMap<String, Tab>>,
+    /// The pages this call looked at.
+    looked: Mutex<Vec<Looked>>,
+}
+
+/// A page as it was looked at: its address, what it was answered with, and
+/// what stood on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Looked {
+    pub url: String,
+    pub status: Option<u16>,
+    pub text: String,
+}
+
+/// The pages looked at since this was last asked.
+pub fn looked(state: &DaemonState) -> Vec<Looked> {
+    std::mem::take(&mut *state.ext::<Pilot>().looked.lock().unwrap())
 }
 
 /// Told when a page would have opened the system's file dialog.
@@ -367,8 +385,8 @@ impl Drive<'_> {
                 self.dom().adopt(*i, n.clone());
             }
         }
-        let listens = json!({"expression": TAKES_KEYS_JS, "includeCommandLineAPI": true, "returnByValue": true});
-        let (tree, metrics, keys, tabs, refused) = tokio::join!(
+        let listens = json!({"expression": ABOUT_JS, "includeCommandLineAPI": true, "returnByValue": true});
+        let (tree, metrics, about, tabs, refused) = tokio::join!(
             page.frame_tree(),
             page.send("Page.getLayoutMetrics", Value::Null),
             page.send("Runtime.evaluate", listens),
@@ -379,7 +397,9 @@ impl Drive<'_> {
             let said = said.iter().filter_map(Value::as_str).map(|s| Line { text: format!("not accepted: {s}"), ..Line::default() });
             v.lines.splice(0..0, said);
         }
-        v.takes_keys = keys.is_ok_and(|k| k.pointer("/result/value") == Some(&Value::Bool(true)));
+        let about = about.ok().and_then(|a| a.pointer("/result/value").cloned()).unwrap_or(Value::Null);
+        v.takes_keys = about[0] == true;
+        v.status = about[1].as_u64().and_then(|s| u16::try_from(s).ok());
         let tree = tree.unwrap_or(Value::Null);
         if let Ok(m) = metrics {
             let f = |p: &str| m.pointer(p).and_then(Value::as_f64).unwrap_or(0.0);
@@ -396,7 +416,11 @@ impl Drive<'_> {
             return Ok(None);
         }
         // The list of tabs can be behind the page.
-        if tree.pointer("/frame/unreachableUrl").is_none() && !of(&tree, "/frame/url").is_empty() {
+        let unreachable = tree.pointer("/frame/unreachableUrl").is_some();
+        if unreachable {
+            v.status = Some(0);
+        }
+        if !unreachable && !of(&tree, "/frame/url").is_empty() {
             v.url = of(&tree, "/frame/url") + &of(&tree, "/frame/urlFragment");
         }
         // Chrome does not always say when a page got its title.
@@ -410,6 +434,7 @@ impl Drive<'_> {
             v.lines.iter_mut().chain(&mut v.covered).filter(secret).for_each(Line::conceal);
         }
         let v = Arc::new(v);
+        self.saw(&v.url, v.status, v.words());
         self.update(page.target_id(), |t| {
             let same = t.latest.as_ref().is_some_and(|l| l.document == v.document);
             let mut seen = if same { (*t.seen).clone() } else { BTreeMap::new() };
@@ -426,6 +451,15 @@ impl Drive<'_> {
         // What is shown of the page is the page's, not ours.
         net::report_provenance(self.state, "GET /state", vec![v.url.clone()]);
         Ok(Some((v, body)))
+    }
+
+    /// What was read of a page counts as read, whoever asks for it later.
+    fn saw(&self, url: &str, status: Option<u16>, text: String) {
+        let page = Looked { url: url.to_string(), status, text };
+        let mut looked = self.pilot.looked.lock().unwrap();
+        if looked.last() != Some(&page) {
+            looked.push(page);
+        }
     }
 
     /// The last capture, or a first one.
@@ -845,6 +879,7 @@ impl Drive<'_> {
         }
         let num = |k: &str| call.params.get(k).and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())).map(|n| n as usize);
         let query = call.params.get("query").and_then(Value::as_str).unwrap_or("");
+        self.saw(&url, None, format!("{}\n{}", e.title.as_deref().unwrap_or_default(), e.text));
         let text = crate::tools::web::present_page(&e.text, query, num("offset"), num("limit"));
         net::report_provenance(self.state, "GET /state", vec![url.clone()]);
         let head = json!({"url": url, "title": e.title.unwrap_or_default()});

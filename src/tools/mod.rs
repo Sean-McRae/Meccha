@@ -21,6 +21,7 @@ pub mod pages;
 pub mod picture;
 pub mod readers;
 pub mod ready;
+pub mod record;
 pub mod registry;
 pub mod repl;
 pub mod running;
@@ -30,6 +31,7 @@ pub mod shell;
 pub mod so_far;
 pub mod solid;
 pub mod stops;
+pub mod tell;
 pub mod terminal;
 pub mod watch;
 pub mod web;
@@ -1268,6 +1270,7 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     // stand-ins before anyone sees it.
     let run = crate::security::before_tool(ctx, name, &value);
     let writing = crate::abilities::before(ctx, name, &run);
+    let for_all = (name == "Bash").then(|| crate::abilities::for_all(ctx));
     let taken = crate::reason::before(ctx, name, &run);
     crate::input::hold_if_exiting().await;
     let mut outcome = dispatch_tool(ctx, name, &run).await;
@@ -1275,6 +1278,9 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
     if name == "Bash" {
         crate::security::rewind::after_bash(ctx);
         outcome.output.extend(crate::abilities::strangers(ctx));
+    }
+    if let Some(before) = for_all {
+        outcome.output.push_str(&crate::abilities::came(ctx, &before));
     }
     if let Some(writing) = writing.filter(|_| !outcome.is_error) {
         outcome.output.push_str(&writing.done(ctx));
@@ -1365,6 +1371,7 @@ async fn dispatch_tool(ctx: &ToolContext, name: &str, value: &Value) -> ToolOutc
         "TaskUpdate" => handle_task_update(ctx, &value),
         "TaskStop" => handle_task_stop(ctx, &value),
         "AgentWait" => ToolOutcome::ok(agent::agent_wait(ctx, &value).await),
+        tell::TOOL => tell::tell(ctx, &value).await,
         "GoalUpdate" => handle_goal_update(ctx, &value).await,
         "BashOutput" => handle_bash_output(ctx, &value).await,
         "Skill" => handle_skill(ctx, &value).await,
@@ -2008,6 +2015,8 @@ async fn handle_skill(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let mut out = crate::skill_text::skill(ctx, &skill, args).await;
     if let Some(caution) = crate::skill_record::caution(ctx, &skill) {
         out.insert_str(0, &caution);
+        // What is written after it may say what the web said.
+        ctx.state.memory.taint();
     }
     crate::abilities::opened(&ctx.runtime, &skill);
     // The skill a plugin is named after stands for all of it.
@@ -2249,6 +2258,7 @@ fn core_tool_defs() -> Vec<ToolDef> {
                 }
             }),
         ),
+        tell::tool_def(),
         ToolDef::new(
             "TodoWrite",
             "Replace the session todo list. Keep exactly one item in_progress when working. Meccha looks up each item's search before the step begins.",

@@ -6,8 +6,11 @@
 // answer comes back the same way. Only on such a machine
 // (.github/workflows/talk.yml), never where a person could be in the room.
 
+const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+
+const { everly } = require('./playtest-everly.js');
 
 function play(file) {
   const windows = process.platform === 'win32';
@@ -17,7 +20,8 @@ function play(file) {
   return new Promise((resolve) => child.once('exit', resolve).once('error', resolve));
 }
 
-async function voice({ js, call, get, until, shot, check, wait, project, numbers }) {
+async function voice(t) {
+  const { js, call, get, until, shot, check, wait, project, numbers } = t;
   const speech = process.env.MECCHA_TALK_SPEECH;
   if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.MECCHA_VOICE_TEST || !speech) {
     check('a machine with a made-up microphone', false, 'this part opens the microphone and runs only in .github/workflows/talk.yml');
@@ -33,6 +37,11 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
 
   await call('openWorkspace', project());
   await call('createChat');
+  // The machine may still have her from the last run.
+  const own = (expr) => js(`import('./js/aloud/own.js').then(({ own, lookUp }) => lookUp().then(() => ${expr}))`).catch(() => null);
+  const folder = await own('own.offer.folder');
+  if (/phonon/.test(folder || '')) fs.rmSync(folder, { recursive: true, force: true });
+
   await js(`window.__meccha.runAction('talk.start'); 1`);
   const press = (label) => `[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.trim() === '${label}')`;
   check('it asks once whether a voice is to be downloaded', await until(`!!(${press('Not now')})`), (await page()).slice(-400));
@@ -78,6 +87,17 @@ async function voice({ js, call, get, until, shot, check, wait, project, numbers
   await call('runAction', 'talk.end');
   check('it ends, and the microphone with it', await holds('!talk.on'), await talk('talk'));
   check('its own voice never became a message', (await get(`chat.messages.filter((x) => x.role === 'user').length`)) === 4, await get(`chat.messages.filter((x) => x.role === 'user').map((x) => x.text)`));
+
+  // Meccha's own voice: fetched by a click, it reads, and then it talks.
+  await everly({ ...t, asked: true });
+
+  await js(`window.__meccha.runAction('talk.start'); 1`);
+  check('voice mode begins without asking again', await holds('talk.on && talk.state === "listening"', 60000), (await page()).slice(-400));
+  await wait(2000);
+  play(question(1));
+  check('it answers in that voice', await holds('talk.speaks && talk.own.includes("four")', 30000), await talk('talk'));
+  check('and is heard to its end', await holds('!talk.speaks && talk.state === "listening"', 40000), await talk('talk'));
+  await call('runAction', 'talk.end');
 }
 
 module.exports = { voice };

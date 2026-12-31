@@ -126,6 +126,30 @@ module.exports = [
       await shot('2-switch');
     },
   },
+  ...['1320x860', '720x520'].map((at) => ({
+    // Two things at once: each ends alone, by the mouse and the keyboard, and Stop ends all.
+    name: `watching-two-${at.split('x')[0]}`, state: base(), sessions, size: at,
+    async run({ js, wait, waitFor, shot }) {
+      const row = '.composer-above [aria-label="What Meccha watches"]';
+      const names = `[...document.querySelectorAll('${row} .control-one')].map((b) => b.textContent).join('|')`;
+      const all = [{ id: 3, name: 'the film in Firefox', camera: false, to: 'api.example.com', tokens_a_minute: 12000 }, { id: 4, name: 'the log of the nightly import', camera: false, to: 'api.example.com', tokens_a_minute: 3000 }, { id: 5, name: 'Harbor bookings', camera: false, unseen: 'its window is minimized', to: null, tokens_a_minute: 0 }];
+      await js(`window.__meccha.engine.send('Watch these for me'); 1`);
+      await waitFor('window.__meccha.idle() && window.__meccha.currentChat().messages.length > 0', 20000);
+      await js(`window.mock.keep(window.__meccha.currentChat().id, ${JSON.stringify({ watching: all })}); 1`);
+      await waitFor(`${names} === 'the film in Firefox|the log of the nightly import|Harbor bookings'`);
+      await js(must('Stop says that it ends all', `[...document.querySelectorAll('${row} button')].at(-1).textContent === 'Stop all'`));
+      await wait(400);
+      await shot('0-three');
+      await js(`document.querySelector('${row} .control-one').focus(); document.activeElement.click(); 1`);
+      await waitFor(`${names} === 'the log of the nightly import|Harbor bookings'`);
+      await js(must('the keyboard stays at the next one', `document.activeElement.textContent === 'the log of the nightly import'`));
+      await js(`document.activeElement.click(); 1`);
+      await waitFor(`${names} === ''`);
+      await js(must('one alone stands as it always did', `document.querySelector('${row} strong').textContent === 'Watching Harbor bookings' && !document.querySelector('${row} strong').classList.contains('sr-only')`));
+      await js(must('and the keyboard is at its Stop', `document.activeElement.textContent === 'Stop'`));
+      await shot('1-one');
+    },
+  })),
   {
     // Only a film goes on: no reply, nothing heard or watched.
     name: 'recording', state: base(), sessions, size: small,
