@@ -16,19 +16,36 @@ use super::*;
 const NOT_YET: &str = "(The person is still typing.)";
 
 /// Until dropped, the server is kept ready for the next message.
-pub(crate) struct Warming(tokio::task::JoinHandle<()>);
+pub(crate) struct Warming {
+    task: tokio::task::JoinHandle<()>,
+    now: Arc<std::sync::Mutex<Now>>,
+}
+
+#[derive(Default)]
+struct Now {
+    reading: bool,
+    /// Nobody waits at the prompt any more.
+    over: bool,
+}
 
 impl Drop for Warming {
     fn drop(&mut self) {
-        self.0.abort();
+        let mut now = self.now.lock().unwrap();
+        now.over = true;
+        // What is being read is what the message begins with: its request
+        // waits for that (`Reach::read_out`).
+        if !now.reading {
+            self.task.abort();
+        }
     }
 }
 
 impl Agent {
     /// The person has the prompt before them. `None` where there is nothing
-    /// to gain by it.
+    /// to gain by it, and where reading has a price.
     pub(crate) fn keep_warm(&self) -> Option<Warming> {
-        if !self.with_person() || !swarm::is_local_endpoint(&self.runtime.provider.config.base_url) {
+        let config = &self.runtime.provider.config;
+        if !self.with_person() || !swarm::is_local_endpoint(&config.base_url) || config.pricing.as_ref().is_some_and(|p| p.configured()) {
             return None;
         }
         let mut own = self.hands(None, None);
@@ -37,8 +54,9 @@ impl Agent {
         own.system_prompt = self.system_prompt.clone();
         own.output_schema = self.output_schema.clone();
         own.opening = self.opening.clone();
-        let mut typing = Some(crate::presence::typing());
-        Some(Warming(tokio::spawn(async move {
+        let now = Arc::new(std::sync::Mutex::new(Now::default()));
+        let shared = now.clone();
+        let task = tokio::spawn(async move {
             if let Some(opening) = &own.opening {
                 opening.answered().await;
             }
@@ -47,20 +65,35 @@ impl Agent {
             if provider.at_once(&own.model) {
                 return;
             }
+            let mut typed = false;
             loop {
                 provider.reach.cold().await;
                 let read = async {
                     if !provider.tells_of_others().await {
-                        match typing.take() {
-                            Some(typing) => typing.await,
-                            None => std::future::pending().await,
+                        if std::mem::replace(&mut typed, true) {
+                            std::future::pending::<()>().await;
                         }
+                        crate::presence::typing().await;
                     }
                     loop {
                         provider.left_alone().await;
-                        tokio::select! {
-                            _ = own.read_ahead() => return,
-                            _ = provider.others_wait() => {}
+                        {
+                            let mut now = shared.lock().unwrap();
+                            if now.over {
+                                return;
+                            }
+                            now.reading = true;
+                        }
+                        let ahead = provider.reach.reads_ahead();
+                        let done = tokio::select! {
+                            _ = own.read_ahead() => true,
+                            _ = provider.others_wait() => false,
+                        };
+                        drop(ahead);
+                        let mut now = shared.lock().unwrap();
+                        now.reading = false;
+                        if done || now.over {
+                            return;
                         }
                     }
                 };
@@ -68,26 +101,35 @@ impl Agent {
                     _ = read => {}
                     _ = provider.reach.needed() => return,
                 }
+                if shared.lock().unwrap().over {
+                    return;
+                }
             }
-        })))
+        });
+        Some(Warming { task, now })
     }
 
     /// Have the next request read as far as it is known. It ends with the
-    /// first sign of an answer, which nobody needs.
+    /// first sign of an answer, which nobody needs, or of trouble: a message
+    /// may be waiting for it.
     async fn read_ahead(&self) {
-        let (tx, mut begun) = unbounded_channel();
+        let (tx, mut over) = unbounded_channel();
+        let trouble = tx.clone();
         let on_delta = move |delta: Delta| {
             if !matches!(delta, Delta::Reading(..)) {
                 let _ = tx.send(());
             }
+        };
+        let on_retry = move |_: crate::provider::RetryStatus| {
+            let _ = trouble.send(());
         };
         let mut request = self.build_request();
         request.messages.push(Message::user_text(NOT_YET));
         let effort = self.runtime.provider.models.resolve(&self.model).profile.effort.step(false);
         let options = crate::models::CallOptions { effort, goes_on: true, ..crate::models::CallOptions::lane(crate::models::Lane::SideShared) };
         tokio::select! {
-            _ = self.runtime.provider.stream_with_options(&request, options, &on_delta, &|_| {}) => {}
-            _ = begun.recv() => {}
+            _ = self.runtime.provider.stream_with_options(&request, options, &on_delta, &on_retry) => {}
+            _ = over.recv() => {}
         }
     }
 }

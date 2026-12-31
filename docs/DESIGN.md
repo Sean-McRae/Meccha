@@ -1862,7 +1862,9 @@ alone:
   every session and folder: paths stand in `<turn_context>`. Other programs
   at that server come first: it waits until none is served (`/slots`) and
   stops when one waits (`/metrics`). Where the server does not tell both, it
-  reads only once, as the person begins to type. Keeping several
+  reads only once, as the person begins to type. A message sent meanwhile
+  waits for what is being read and goes on from there: it begins with just
+  that, and a server that is stopped may forget it. Keeping several
   beginnings beside each other is the server's own work, not Meccha's:
   llama.cpp puts what it has read aside in memory (`--cache-ram`, on by
   default) or on disk (`--cache-disk`, also over a restart) and takes back

@@ -1313,6 +1313,9 @@ impl ProviderClient {
         let mut gone = 0;
         let resolved = self.profile(&req.model);
         self.reach.begin();
+        if opts.lane == Lane::Main {
+            self.reach.read_out().await;
+        }
         let _out = self.reach.takes(opts.lane);
         loop {
             let emitted = AtomicBool::new(false);

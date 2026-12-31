@@ -202,6 +202,10 @@ fn heard(line: &str) {
     if matches!(kind, "user" | "unqueue" | "interrupt" | "answer" | "command" | "dictate" | "typing" | "set" | "stop" | "show_window") {
         crate::presence::note_key();
     }
+    // What was being written is here now.
+    if matches!(kind, "user" | "command") {
+        crate::presence::types(false);
+    }
     match kind {
         "user" => {
             let files: Vec<&str> = said["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -217,11 +221,11 @@ fn heard(line: &str) {
         "command" => waiting::command(id, text("line").trim()),
         "dictate" => {
             if text("do") == "start" {
-                crate::presence::types();
+                crate::presence::types(true);
             }
             dictation::heard(id, &said)
         }
-        "typing" => crate::presence::types(),
+        "typing" => crate::presence::types(true),
         "set" => state::set(&said),
         "get" => state::get(said["id"].clone(), text("what"), text("agent_id")),
         "stop" => state::stop(text("task_id")),

@@ -910,6 +910,7 @@ fn read_from(composer: &Mutex<Composer>, reader: &mut KeyReader) -> Option<Asked
             return Some(asked);
         }
         let speaking = lock(composer).voice.is_some();
+        crate::presence::types(speaking || !lock(composer).editor.text.is_empty());
         let returns = crate::presence::returns();
         let key = reader.read(if speaking { dictate::FRAME } else { FOREVER }).ok()?;
         if crate::presence::returns() != returns && crate::catchup::due_now() {
@@ -931,9 +932,6 @@ fn read_from(composer: &Mutex<Composer>, reader: &mut KeyReader) -> Option<Asked
             composer.key(key);
         }
         composer.tick();
-        if composer.voice.is_some() || !composer.editor.text.is_empty() {
-            crate::presence::types();
-        }
         refresh(&composer);
     }
 }

@@ -67,19 +67,17 @@ pub const RECENT_KEY: Duration = Duration::from_secs(120);
 /// focused or not.
 pub const DEFAULT_AWAY_AFTER: Duration = Duration::from_secs(600);
 
-static TYPING: std::sync::LazyLock<tokio::sync::watch::Sender<()>> = std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(()));
+static TYPING: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> = std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(false));
 
-/// The person writes or speaks a message.
-pub fn types() {
-    TYPING.send_replace(());
+/// Whether a message is being written or spoken: from its first letter until
+/// it is sent or gone.
+pub fn types(now: bool) {
+    TYPING.send_if_modified(|was| std::mem::replace(was, now) != now);
 }
 
-/// Until they do, from now on.
-pub fn typing() -> impl std::future::Future<Output = ()> + Send {
-    let mut typing = TYPING.subscribe();
-    async move {
-        let _ = typing.changed().await;
-    }
+/// Until one is.
+pub async fn typing() {
+    let _ = TYPING.subscribe().wait_for(|typing| *typing).await;
 }
 
 /// The pure rule. `focused` is the last focus report (`None` when the

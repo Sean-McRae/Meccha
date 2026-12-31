@@ -70,6 +70,8 @@ pub struct Reach {
     /// When the server last answered.
     heard: std::sync::Mutex<Option<Instant>>,
     line: watch::Sender<Line>,
+    /// How many readings ahead are under way.
+    ahead: watch::Sender<usize>,
     /// For tests: a server that does one thing at a time.
     pub in_line: std::sync::atomic::AtomicBool,
 }
@@ -201,7 +203,16 @@ impl super::ProviderClient {
 
 impl Default for Reach {
     fn default() -> Self {
-        Self { now: watch::channel(None).0, slow: AtomicU32::new(0), out: watch::channel(0).0, heard: Default::default(), line: watch::channel(Line::default()).0, in_line: Default::default() }
+        Self { now: watch::channel(None).0, slow: AtomicU32::new(0), out: watch::channel(0).0, heard: Default::default(), line: watch::channel(Line::default()).0, ahead: watch::channel(0).0, in_line: Default::default() }
+    }
+}
+
+/// See [`Reach::reads_ahead`].
+pub struct Ahead(Arc<Reach>);
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.0.ahead.send_modify(|n| *n -= 1);
     }
 }
 
@@ -239,6 +250,19 @@ impl Reach {
 
     pub fn went_out(&self) {
         self.out.send_modify(|n| *n += 1);
+    }
+
+    /// The start of the next request is being read ahead, until this is dropped.
+    pub fn reads_ahead(self: &Arc<Self>) -> Ahead {
+        self.ahead.send_modify(|n| *n += 1);
+        Ahead(self.clone())
+    }
+
+    /// Until nothing is read ahead any more. The work's own request begins
+    /// with just that: a server that is let finish goes on from there, and
+    /// one that is stopped may forget it all.
+    pub async fn read_out(&self) {
+        let _ = self.ahead.subscribe().wait_for(|n| *n == 0).await;
     }
 
     /// A call goes out.
@@ -497,6 +521,10 @@ mod tests {
         assert!(reach.cold().now_or_never().is_some());
         drop(reach.takes(Lane::SideShared));
         assert!(reach.cold().now_or_never().is_none());
+        let ahead = reach.reads_ahead();
+        assert!(reach.read_out().now_or_never().is_none());
+        drop(ahead);
+        assert!(reach.read_out().now_or_never().is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -41,7 +41,7 @@ const NOT_YET = '(The person is still typing.)';
 // A server on one graphics card: one thing at a time, tokens of four
 // characters, so many read and written a second, and what it read last is
 // what it knows.
-const READS = 5000;
+const READS = Number(process.env.PACE_READS ?? 5000);
 const WRITES = 60;
 const THOUGHT = 250;
 
@@ -501,33 +501,41 @@ const parts = {
     row("Program started to first word, a server of one's own, another folder", all.slice(1), 1500);
     model.close();
 
-    const place = workplace();
-    const live = await new Model(() => null, { slot: true }).open();
-    const run = start(place, live, ['live'], 'pipe');
-    run.child.stdin.on('error', () => {});
-    await run.until((out) => out.includes('"type":"ready"'));
-    const words = [];
-    // Other programs may use that server: nothing is read before the person
-    // writes, which takes them longer than the server to read the start.
-    await wait(1000);
-    const unasked = live.warmed;
-    run.child.stdin.write('{"type":"typing"}\n');
-    await wait(4000);
-    for (let i = 0; i < 4; i++) {
-      const from = run.said().out.length;
-      const over = (out) => (out.match(/"type":"result"/g) ?? []).length >= i + 1;
-      const sent = now();
-      run.child.stdin.write(`${JSON.stringify({ type: 'user', id: `m${i}`, text: `What stands in line ${i + 1} of a.txt?` })}\n`);
-      await run.until((out) => out.includes('"text_delta"', from) || over(out));
-      words.push(now() - sent);
-      await run.until(over);
-      await wait(400);
-    }
-    run.child.stdin.end();
-    await run.over;
-    live.close();
-    sweep(place);
-    notes.push(`A server of one's own, live: ${live.sides.length} questions beside, read ahead ${unasked} times before the person typed and ${live.warmed - unasked} times after, tokens read for each answer: ${live.read.join(', ')}`);
+    // A session in the app. Other programs may use that server: nothing is
+    // read before the person writes. `head`: how long before sending that is
+    // told; what is being read then is finished and used, not begun again.
+    const session = async (head, messages) => {
+      const place = workplace();
+      const live = await new Model(() => null, { slot: true }).open();
+      const run = start(place, live, ['live'], 'pipe');
+      run.child.stdin.on('error', () => {});
+      await run.until((out) => out.includes('"type":"ready"'));
+      await wait(1000);
+      const unasked = live.warmed;
+      if (head !== null) run.child.stdin.write('{"type":"typing"}\n');
+      await wait(head ?? 0);
+      const words = [];
+      for (let i = 0; i < messages; i++) {
+        const from = run.said().out.length;
+        const over = (out) => (out.match(/"type":"result"/g) ?? []).length >= i + 1;
+        const sent = now();
+        run.child.stdin.write(`${JSON.stringify({ type: 'user', id: `m${i}`, text: `What stands in line ${i + 1} of a.txt?` })}\n`);
+        await run.until((out) => out.includes('"text_delta"', from) || over(out));
+        words.push(now() - sent);
+        await run.until(over);
+        await wait(400);
+      }
+      run.child.stdin.end();
+      await run.over;
+      live.close();
+      sweep(place);
+      const how = head === null ? 'typing not told' : `typing told ${head / 1000} s before`;
+      notes.push(`A server of one's own, live, ${how}: ${live.sides.length} questions beside, read ahead ${unasked} times before and ${live.warmed - unasked} times after, tokens read for each answer: ${live.read.join(', ')}`);
+      return words;
+    };
+    row("First message to first word, a server of one's own, typing not told", await session(null, 1), 9000);
+    row("First message to first word, a server of one's own, sent while it is read ahead", await session(1000, 1), 9000);
+    const words = await session(5000, 4);
     row("First message to first word, a server of one's own", words.slice(0, 1), 800);
     row("Message to first word, a server of one's own", words.slice(1), 800);
   },
