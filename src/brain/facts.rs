@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub const FILE: &str = "brain.json";
 /// Starts the note of a belief that is doubtful only through a link.
 const THROUGH: &str = "doubtful: ";
+/// So many notes and failures are worth a brain of their own.
+const WORTH: usize = 3;
 /// The kind of the ledger's facts.
 pub const FACT: &str = "fact";
 
@@ -205,12 +207,14 @@ fn take(belief: &mut Belief, entry: &Entry, doubt: Option<&String>) {
 /// Says what became doubtful in the brain by it.
 pub fn keep(ctx: &ToolContext) -> Vec<String> {
     let (by, task) = (super::tool::who(ctx), super::tool::task(ctx));
+    let trust = if ctx.state.memory.tainted() { Trust::Untrusted } else { Trust::Trusted };
     let mut guard = ctx.state.mission.lock().unwrap();
     let Some(mission) = guard.as_mut() else { return Vec::new() };
-    if mission.facts.is_empty() && ctx.state.brain.path().is_none() {
+    if mission.facts.is_empty() && mission.autonomy.attempts.is_empty() && ctx.state.brain.path().is_none() {
         return Vec::new();
     }
     let Some(path) = of_mission(ctx, Some(&*mission)) else { return Vec::new() };
+    attempts(&path, mission, trust);
     match keep_in(&ctx.state.brain, &path, mission, &by, &task) {
         Ok(lines) => lines,
         Err(err) => vec![format!("The brain could not be written: {err:#}")],
@@ -305,13 +309,49 @@ fn keep_in(open: &Open, path: &Path, mission: &mut Mission, by: &str, task: &str
     Ok(lines)
 }
 
+/// Attempts that a check or a standstill ended are entries: refuted, with
+/// what failed, and laid aside once what they were about is proven.
+fn attempts(path: &Path, mission: &Mission, trust: Trust) {
+    let Some(brain) = super::load(path) else { return };
+    let proven = |ids: &[String]| !ids.is_empty() && ids.iter().all(|id| mission.criteria.iter().any(|c| c.id == *id && c.is_met()));
+    let changed: Vec<Entry> = mission.autonomy.attempts.iter().filter_map(|a| {
+        let name = format!("{}:{}", mission.created_at, a.id);
+        let (state, why) = if proven(&a.criteria) { ("dormant", format!("{} was proven later", a.criteria.join(", "))) } else { ("refuted", if a.untried.is_empty() { a.failure.clone() } else { format!("{} · untried: {}", a.failure, a.untried.join("; ")) }) };
+        let old = brain.entries.iter().find(|e| e.also.contains(&name));
+        // What somebody said of it since stands.
+        if old.is_some_and(|e| e.gone || e.state != "refuted" || e.state == state) {
+            return None;
+        }
+        let text = [&a.approach, &a.hypothesis].into_iter().find(|t| !t.is_empty()).cloned().unwrap_or_else(|| format!("attempt at {}", a.criteria.join(", ")));
+        let new = || Entry { text, kind: "attempt".into(), trust, also: vec![name], created: a.ended.clone(), ..Default::default() };
+        Some(Entry { state: state.into(), why, ..old.cloned().unwrap_or_else(new) })
+    }).collect();
+    if !changed.is_empty() {
+        let _ = super::change(path, "Meccha", |draft| {
+            changed.into_iter().for_each(|entry| { draft.put(entry); });
+            Ok(())
+        });
+    }
+}
+
 /// The notes to self and what failed, as a compaction leaves them: entries
-/// too, so that a later chat or a helper has them.
-pub fn take_notes(ctx: &ToolContext, kept: &crate::in_view::Kept) {
+/// too, so that a later chat or a helper has them. Work that is summed up has
+/// grown: it gets its brain here when it has none, for `asked`, what the
+/// person asked for first.
+pub fn take_notes(ctx: &ToolContext, kept: &crate::in_view::Kept, asked: &str) {
     if ctx.depth > 0 {
         return;
     }
-    let Some(path) = ctx.state.brain.path() else { return };
+    let begun = || {
+        if kept.notes.len() + kept.failed.len() < WORTH || asked.trim().is_empty() {
+            return None;
+        }
+        let name = crate::memory::entries::short(asked, 60);
+        let path = super::begin(&super::root(&ctx.config_dir), &name, &crate::memory::entries::short(asked, 600), "Meccha", &ctx.cwd).ok()?;
+        ctx.state.brain.set(&ctx.session_dir, Some(path.clone()), "");
+        Some(path)
+    };
+    let Some(path) = ctx.state.brain.path().or_else(begun) else { return };
     let session = &ctx.session_id;
     let untrusted = ctx.state.memory.tainted();
     let _ = super::change(&path, "main", |draft| {

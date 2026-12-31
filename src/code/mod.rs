@@ -125,7 +125,7 @@ pub fn authorize_run(ctx: &ToolContext, command: &str) -> Result<(), String> {
                 crate::dictate::wait_until_finished();
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
             }
-            let runs = ctx.permissions.as_if_free().check("Bash", &input) == Decision::Allow;
+            let runs = ctx.permissions.runs_if_free("Bash", &input);
             let choice = ctx.prompter.permission_now(crate::ui::PermissionAsk { asker: Default::default(), tool: "Bash", input: &input, reason: &reason, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) });
             if let Some(tx) = &ctx.event_tx {
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(false));

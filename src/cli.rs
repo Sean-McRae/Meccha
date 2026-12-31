@@ -497,6 +497,12 @@ pub enum SessionsAction {
         /// With --json: every message from the first on, also what summaries replaced
         #[arg(long, requires = "json")]
         whole: bool,
+        /// With --json: the helpers it had, and theirs, in place of its messages
+        #[arg(long, requires = "json", conflicts_with = "whole")]
+        helpers: bool,
+        /// With --json: everything one of its helpers did
+        #[arg(long, value_name = "AGENT_ID", requires = "json", conflicts_with_all = ["whole", "helpers"])]
+        helper: Option<String>,
     },
     /// Export a session to a Markdown file
     Export {

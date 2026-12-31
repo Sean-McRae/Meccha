@@ -842,7 +842,7 @@ async fn may_keep(ctx: &ToolContext, path: &std::path::Path, name: &str) -> Resu
                 helpers.iter().find(|a| a.id == ctx.session_id).map(|a| a.agent_type.clone()).unwrap_or_default()
             });
             let asker = crate::ui::Asker { call: &ctx.call, helper: helper.as_deref().map(|kind| (kind, ctx.session_id.as_str())) };
-            let runs = ctx.permissions.as_if_free().check("Write", &input) == Decision::Allow;
+            let runs = ctx.permissions.runs_if_free("Write", &input);
             let choice = ctx.prompter.permission(crate::ui::PermissionAsk { asker, tool: "Write", input: &input, reason: &why, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) }).await;
             tell(false);
             match choice {

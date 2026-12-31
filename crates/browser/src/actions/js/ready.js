@@ -1,12 +1,23 @@
 async function (o) {
   // Brings an element into view and waits until a click on it would land:
   // it is attached, holds still, is enabled, and is what the point hits.
-  const el = this;
+  // `o.here` gives the element that is in its place where the page has drawn
+  // it anew, so that all of this is one step in the page.
+  let el = this, anew = false;
+  const doc = el.ownerDocument, win = doc.defaultView || window;
+  const here = () => {
+    if (el.isConnected) return true;
+    const n = o.here && o.here();
+    if (!n) return false;
+    anew = true;
+    el = n;
+    return true;
+  };
   const until = performance.now() + o.timeout;
   const frame = () => new Promise((r) => {
     let ran = false;
     const go = () => { if (!ran) { ran = true; r(); } };
-    requestAnimationFrame(go);
+    win.requestAnimationFrame(go);
     setTimeout(go, 50);
   });
   const text = (e, n) => ((e.getAttribute && (e.getAttribute('aria-label') || e.getAttribute('title'))) || e.innerText || e.textContent || '')
@@ -31,7 +42,7 @@ async function (o) {
   const about = (top) => {
     // The outermost box the cover belongs to that does not hold the target.
     let box = top;
-    for (let x = top; x && x !== document.body && x !== document.documentElement; x = up(x)) {
+    for (let x = top; x && x !== doc.body && x !== doc.documentElement; x = up(x)) {
       if (inside(el, x)) break;
       box = x;
     }
@@ -65,17 +76,18 @@ async function (o) {
   const same = (a, b) => a.length === b.length && a.every((r, i) => Math.abs(r.x - b[i].x) < 0.5 && Math.abs(r.y - b[i].y) < 0.5 && Math.abs(r.width - b[i].width) < 0.5);
   let why = { state: 'hidden' };
   for (let turn = 0; ; turn++) {
-    if (!el.isConnected) return { state: 'gone' };
+    if (!here()) return { state: 'gone' };
     let rs = rects();
     const seen = (r) => {
       const x = r.x + r.width / 2, y = r.y + r.height / 2;
-      return x >= 0 && y >= 0 && x < innerWidth && y < innerHeight;
+      return x >= 0 && y >= 0 && x < win.innerWidth && y < win.innerHeight;
     };
     if (rs.length && (!seen(rs[0]) || (turn > 0 && why.state === 'covered' && turn % 4 === 1))) {
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       rs = rects();
     }
     await frame();
+    if (!here()) return { state: 'gone' };
     const now = rects();
     const still = same(rs, now);
     rs = now;
@@ -87,15 +99,15 @@ async function (o) {
     } else if (still || late) {
       let top = null, ancestor = null;
       for (const r of rs.slice(0, 4)) {
-        const l = Math.max(r.left, 0), t = Math.max(r.top, 0), R = Math.min(r.right, innerWidth), B = Math.min(r.bottom, innerHeight);
+        const l = Math.max(r.left, 0), t = Math.max(r.top, 0), R = Math.min(r.right, win.innerWidth), B = Math.min(r.bottom, win.innerHeight);
         if (R - l < 1 || B - t < 1) continue;
         for (const [fx, fy] of [[.5, .5], [.25, .5], [.75, .5], [.5, .25], [.5, .75], [.1, .5], [.9, .5]]) {
           const x = l + (R - l) * fx, y = t + (B - t) * fy;
-          const h = hit(document, x, y);
+          const h = hit(doc, x, y);
           if (!h) continue;
           if (h === el || inside(h, el) || twin(h)) {
             // Same-origin parents must show this point too.
-            let X = x, Y = y, w = window, blocked = null, cross = false;
+            let X = x, Y = y, w = win, blocked = null, cross = false;
             try {
               while (w !== w.parent) {
                 const f = w.frameElement;
@@ -107,7 +119,7 @@ async function (o) {
                 if (ph && ph !== f) { blocked = ph; break; }
               }
             } catch (_) { cross = true; }
-            if (!blocked) return { state: 'ready', x: X, y: Y, lx: x, ly: y, cross, still, ...corner() };
+            if (!blocked) return { state: 'ready', x: X, y: Y, lx: x, ly: y, cross, still, anew, ...corner() };
             top = top || blocked;
           } else if (inside(el, h)) {
             ancestor = ancestor || { x, y };
@@ -117,7 +129,7 @@ async function (o) {
         }
       }
       if (!top && ancestor) {
-        return { state: 'ready', x: ancestor.x, y: ancestor.y, lx: ancestor.x, ly: ancestor.y, cross: window !== window.parent, still, ...corner() };
+        return { state: 'ready', x: ancestor.x, y: ancestor.y, lx: ancestor.x, ly: ancestor.y, cross: win !== win.parent, still, anew, ...corner() };
       }
       why = top ? { state: 'covered', by: about(top) } : { state: 'offscreen' };
     } else {

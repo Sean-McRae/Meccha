@@ -1063,7 +1063,7 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
                 crate::security::prepare_grant(name, &shown, ask);
             }
             let placed = crate::tools::browser::placed(&ctx.session_id, name, &input);
-            let runs = ctx.permissions.as_if_free().check(name, &placed) == Decision::Allow && leaving.as_ref().is_none_or(|ask| !ask.stays(name, &ctx.state));
+            let runs = ctx.permissions.runs_if_free(name, &placed) && leaving.as_ref().is_none_or(|ask| !ask.stays(name, &ctx.state));
             let choice = ctx.prompter.permission_now(crate::ui::PermissionAsk { asker: Default::default(), tool: name, input: &shown, reason: &reason, while_there: false, judge: Some((ctx.permissions.as_ref(), runs)) });
             if let Some(tx) = &ctx.event_tx {
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(false));

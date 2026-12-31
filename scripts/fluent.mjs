@@ -3,6 +3,7 @@
 //   node scripts/fluent.mjs PATH-TO-MECCHA --config config.json [--only letter,chime] [--times 3] [--json FILE]
 //   node scripts/fluent.mjs PATH-TO-MECCHA --stand-in one|many
 //   node scripts/fluent.mjs PATH-TO-MECCHA --reach
+//   node scripts/fluent.mjs PATH-TO-MECCHA --brain
 //
 // Thirty-two requests from eight fields. None names a skill, a tool or a
 // server. For each kind of ability there are six: built in; brought by a
@@ -28,6 +29,11 @@
 // other skills beside, as a person collects them.
 //
 // `--reach` tries every way a new ability can come against every moment after.
+//
+// `--brain` follows one piece of work from small to long and into a second
+// chat, with a model that does what it is told and starts nothing by itself:
+// is it told to put down what it found, when, and does the second chat have it.
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -35,6 +41,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 
+const HERE = fileURLToPath(import.meta.url);
 const args = process.argv.slice(2);
 const flag = (name) => { const at = args.indexOf(name); return at < 0 ? null : args.splice(at, 2)[1]; };
 const has = (name) => { const at = args.indexOf(name); return at >= 0 && !!args.splice(at, 1); };
@@ -84,9 +91,10 @@ const windowSize = Number(flag('--window') ?? 200_000);
 const crowd = Number(flag('--crowd') ?? 0);
 const keep = flag('--keep');
 const reach = has('--reach');
+const brain = has('--brain');
 const exe = path.resolve(args[0] ?? 'target/release/meccha');
-if (!config && !standIn && !reach) {
-  console.error('Say which model: --config FILE, or --stand-in one|many. Or --reach.');
+if (!config && !standIn && !reach && !brain) {
+  console.error('Say which model: --config FILE, or --stand-in one|many. Or --reach, or --brain.');
   process.exit(2);
 }
 if (config && process.env.MECCHA_BOX !== '1') {
@@ -234,6 +242,8 @@ async function standin(answer) {
     const body = JSON.parse(raw);
     state[body.tools?.length ? 'asked' : 'aside'] += 1;
     state.bytes += raw.length;
+    // No model answers at once; what starts beside the work has that long.
+    await new Promise((done) => setTimeout(done, 400));
     const out = answer(body, state);
     reply(r, typeof out === 'string' ? { type: 'text', text: out } : { type: 'tool_use', id: `toolu_${state.asked}_${state.aside}`, name: out[0], input: out[1] });
   });
@@ -249,7 +259,7 @@ const fits = (task, name) => (SERVERS[task.right] ? name.startsWith('mcp__') && 
 const attentive = (task, at) => (body, state) => {
   const list = typeof body.system === 'string' ? body.system : (body.system ?? []).map((b) => b.text).join('\n');
   if (!body.tools?.length) {
-    const offered = task.kind !== 'none' && list.split(/The installed skills:\n|What is ready:\n/)[1]?.includes(task.right);
+    const offered = typeof task.right === 'string' && list.split(/The installed skills:\n|What is ready:\n/)[1]?.includes(task.right);
     if (/"skills"/.test(list) || /"skills\\?"/.test(JSON.stringify(body.messages.at(-1)))) return JSON.stringify({ ...NOTHING, skills: offered ? [{ skill: task.right, for: 'all of it' }] : [] });
     return JSON.stringify(NOTHING);
   }
@@ -315,13 +325,13 @@ function noted(dir, cfg) {
   for (const byte of Buffer.from(dir)) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
   return path.join(cfg, 'projects', dir.replace(/[^A-Za-z0-9]/g, '-'), `notes-${hash.toString(16).padStart(16, '0').slice(0, 12)}`, 'memory');
 }
-const starts = (name) => ({ command: process.execPath, args: [import.meta.filename, '--serve', name] });
+const starts = (name) => ({ command: process.execPath, args: [HERE, '--serve', name] });
 const serverList = (names) => JSON.stringify({ mcpServers: Object.fromEntries(names.map((n) => [n, starts(n)])) }, null, 1);
 
 /// A session of the real program: `say` ends when the reply does.
 async function session(dir, cfg, extra = []) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(!config && /^(ANTHROPIC|OPENAI)/i.test(k))));
-  const child = spawn(exe, ['live', '--trust-project', '--permission-mode', config || reach ? 'bypassPermissions' : 'acceptEdits', ...extra], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
+  const child = spawn(exe, ['live', '--trust-project', '--permission-mode', config || reach || brain ? 'bypassPermissions' : 'acceptEdits', ...extra], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
   const wait = [];
   let [problem, gone] = ['', false];
   const seen = [];
@@ -450,8 +460,8 @@ async function tryReach() {
     'a server, by a plugin': { bring: (_, __, live, pack) => { put(pack, { '.mcp.json': serverList(['hammer']) }); return live.command(`/plugins add ${pack} --yes`); }, use: ['TOOL', { times: 2 }], name: 'strike' },
     'a server, written into mcp.json': { bring: (_, cfg) => fs.writeFileSync(path.join(cfg, 'mcp.json'), serverList(['office', 'hammer'])), use: ['TOOL', { times: 2 }], name: 'strike' },
     'a skill, written into the project': { bring: (dir) => put(dir, { '.meccha/skills/drum-loops/SKILL.md': skillText('drum-loops') }), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
-    'a skill Meccha writes': { bring: (_, __, live) => live.say(`DO ${JSON.stringify(['Write', { file_path: '.meccha/skills/drum-loops/SKILL.md', content: skillText('drum-loops') }])}`), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
-    'a server Meccha connects': { bring: (_, __, live) => { const { command, args } = JSON.parse(serverList(['hammer'])).mcpServers.hammer; return live.say(`DO ${JSON.stringify(['ToolSearch', { tool: 'Plugins', input: { action: 'connect', name: 'hammer', command, args } }])}`); }, use: ['TOOL', { times: 2 }], name: 'strike' },
+    'a skill Meccha writes': { own: true, bring: (_, __, live) => live.say(`DO ${JSON.stringify(['Write', { file_path: '.meccha/skills/drum-loops/SKILL.md', content: skillText('drum-loops') }])}`), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
+    'a server Meccha connects': { own: true, bring: (_, __, live) => { const { command, args } = JSON.parse(serverList(['hammer'])).mcpServers.hammer; return live.say(`DO ${JSON.stringify(['ToolSearch', { tool: 'Plugins', input: { action: 'connect', name: 'hammer', command, args } }])}`); }, use: ['TOOL', { times: 2 }], name: 'strike' },
     'a skill, written into the own folder': { bring: (_, cfg) => put(cfg, { 'skills/drum-loops/SKILL.md': skillText('drum-loops') }), use: ['Skill', { skill: 'drum-loops' }], name: 'drum-loops' },
   };
   const moments = ['told', 'after /compact', 'opens', 'helper', 'next session'];
@@ -464,7 +474,7 @@ async function tryReach() {
     fs.writeFileSync(path.join(cfg, 'mcp.json'), serverList(['office']));
     const tell = (o) => `DO ${JSON.stringify(o)}`;
     // What Meccha says, not the orders given here and what came of them.
-    const told = (b) => ({ ...b, messages: (b?.messages ?? []).map((m) => ({ role: m.role, content: said(m).filter((x) => x.type === 'text').map((x) => ({ type: 'text', text: x.text.replace(/DO \[[^\n]*|[^\n]*→ failed:[^\n]*/g, '') })) })) });
+    const told = (b) => ({ ...b, messages: (b?.messages ?? []).map((m) => ({ role: m.role, content: said(m).filter((x) => x.type === 'text' || (way.own && x.type === 'tool_result')).map((x) => ({ type: 'text', text: (x.text ?? JSON.stringify(x.content)).replace(/DO \[[^\n]*|[^\n]*→ failed:[^\n]*/g, '') })) })) });
     const toolName = () => JSON.stringify(told(seenBy.at(-1))).match(/mcp__[\w-]*?__strike/)?.[0] ?? 'mcp__hammer__strike';
     const order = () => (way.use[0] === 'TOOL' ? [toolName(), way.use[1]] : way.use);
     const good = (steps) => { const call = steps.filter((s) => s.kind === 'call' && s.name !== 'Agent' && s.name !== 'ToolSearch').at(-1); return call ? !call.bad : false; };
@@ -473,7 +483,9 @@ async function tryReach() {
     let live = await session(dir, cfg);
     await live.say('hello');
     await way.bring(dir, cfg, live, pack);
-    await live.say('something else');
+    // A server starts beside the work: it is there a moment later.
+    const next = async (words) => { await live.say(words); await new Promise((done) => setTimeout(done, 1500)); await live.say(`${words}, please`); };
+    await next('something else');
     row.told = shows();
     await live.command('/compact');
     await live.say('go on');
@@ -487,7 +499,7 @@ async function tryReach() {
     row.helper = helper ? shown(helper, way.use[0] === 'TOOL' ? toolName() : way.name, true) !== 'no' : null;
     await live.close();
     live = await session(dir, cfg, ['--continue']);
-    await live.say('go on again');
+    await next('go on again');
     row['next session'] = shows() && (await ask());
     await live.close();
     console.log([what, ...moments.map((m) => (row[m] === undefined || row[m] === null ? '-' : row[m] ? 'yes' : 'NO'))].map((t, i) => t.padEnd(i ? 16 : 40)).join(''));
@@ -496,6 +508,68 @@ async function tryReach() {
   try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ }
 }
 
+/// One piece of work, from small to long and into a second chat.
+async function tryBrain() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'fluent-brain-'));
+  const [dir, cfg] = ['work', 'config'].map((n) => path.join(base, n));
+  [dir, cfg].forEach((d) => fs.mkdirSync(d));
+  const NAME = 'Bell for the tower';
+  const parts = (over) => ['TodoWrite', { todos: ['Shape', 'Mould', 'Metal', 'Clapper', 'Polish'].map((w, i) => ({ content: `${w} of the bell`, activeForm: w, status: i < over ? 'completed' : 'pending' })) }];
+  const heard = [];
+  let plan = [];
+  let offered = '';
+  let last = '';
+  const model = await standin((body) => {
+    const text = JSON.stringify(body);
+    if (!body.tools?.length) {
+      const row = text.match(/- Bell for the tower \(what earlier work here found out[^\n]*?(?=\\n|")/)?.[0];
+      if (row) offered = row;
+      return JSON.stringify({ ...NOTHING, skills: row ? [{ skill: NAME, for: 'the second bell' }] : [] });
+    }
+    last = text;
+    const told = said(body.messages.at(-1)).filter((b) => b.type === 'tool_result').map(words).join('\n');
+    if (/This work has grown/.test(told)) { heard.push('grown'); return ['Memory', { action: 'brain', name: NAME, goal: 'a bell that rings an A' }]; }
+    if (/the brain has nothing of it/.test(told)) { heard.push('part'); return ['Memory', { action: 'brain', text: 'Casting into a cold mould', state: 'refuted', why: 'it cracked at the lip' }]; }
+    return plan.shift() ?? 'That is done.';
+  });
+  settle(cfg, model.url, true);
+  const looks = (n) => Array.from({ length: n }, (_, i) => ['Glob', { pattern: `*.none${i}` }]);
+  const brains = () => (fs.existsSync(path.join(cfg, 'brains')) ? fs.readdirSync(path.join(cfg, 'brains')).filter((f) => f.endsWith('.jsonl')) : []);
+  const row = (what, ok, more = '') => console.log(`${what.padEnd(66)}${ok ? 'yes' : 'NO'}${more ? `   ${more}` : ''}`);
+
+  const first = await session(dir, cfg);
+  plan = [parts(0), ...looks(3), parts(1)];
+  await first.say('draw the shape of the bell');
+  row('small work hears nothing of a brain and leaves none', !heard.length && !brains().length);
+  plan = [...looks(45), parts(2)];
+  await first.say('go on with the mould');
+  row('grown work is told once to begin one', heard.filter((h) => h === 'grown').length === 1);
+  row('it is there', brains().length === 1);
+  plan = [...looks(2), parts(3)];
+  await first.say('now the metal');
+  row('a part that is over with nothing put down is said', heard.includes('part'));
+  plan = [parts(4)];
+  const before = heard.length;
+  await first.say('now the clapper');
+  await first.command('/compact');
+  await first.say('what next?');
+  row('what did not work is in view after /compact', /Casting into a cold mould/.test(last));
+  await first.close();
+
+  const second = await session(dir, cfg);
+  await second.say('cast the second bell for the tower');
+  row('a later chat is offered it', !!offered, offered && `${offered.length} characters`);
+  row('and has what did not work with its first request', /Casting into a cold mould/.test(last) && /cracked at the lip/.test(last));
+  await second.close();
+  row('one brain for all of it', brains().length === 1);
+  console.log(`told ${heard.length} times in ${model.state.asked} requests (${before} before the last part)`);
+  model.close();
+  try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ }
+}
+if (brain) {
+  await tryBrain();
+  process.exit(0);
+}
 if (reach) {
   await tryReach();
   process.exit(0);

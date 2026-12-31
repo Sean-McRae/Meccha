@@ -57,3 +57,9 @@
 .fox-hero > g {
   pointer-events: auto;
 }
+
+/* It follows a voice: 20 times a second. */
+.fox-talks .fox-look,
+.fox-talks .fox-glow {
+  transition: transform 80ms linear, opacity 80ms linear;
+}

@@ -467,7 +467,7 @@ fn a_new_chat_begins_from_the_goal_what_holds_what_is_refuted_and_what_is_open()
     ]}));
     let mut kept = crate::in_view::Kept::default();
     kept.notes.push((1, "look at the table again".into()));
-    facts::take_notes(&ctx, &kept);
+    facts::take_notes(&ctx, &kept, "");
     let mut later = context(dir.path());
     later.session_dir = dir.path().join("later");
     later.session_id = "later".into();
@@ -521,4 +521,82 @@ fn five_thousand_entries_are_quick_to_read_and_to_look_at() {
     println!("5000 entries: read in {read:?}, chosen in {chosen:?}, all in {:?}", start.elapsed());
     assert!(moved.doubtful.len() > 2_000 && aside.len() > 4_800);
     assert!(start.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// The agent hears of the brain when its work shows that it is time, and
+/// never in small work.
+#[tokio::test]
+async fn grown_work_is_put_down_without_being_asked_and_small_work_hears_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let steps = |done: usize| json!({"todos": (0..4).map(|n| json!({"content": format!("Part {n}"), "activeForm": "At it", "status": if n < done { "completed" } else { "pending" }})).collect::<Vec<_>>()});
+    let run = |name: &'static str, input: Value| { let ctx = &ctx; async move { crate::tools::execute_tool(ctx, name, &input).await.output } };
+    assert!(!run("TodoWrite", steps(1)).await.contains("brain"), "small work");
+    for _ in 0..due::GROWN {
+        assert!(!run("Glob", json!({"pattern": "*.none"})).await.contains("brain"), "no part is over");
+    }
+    let told = run("TodoWrite", steps(2)).await;
+    assert!(told.contains("This work has grown: 42 calls") && told.contains("name and goal"), "{told}");
+    assert!(!run("TodoWrite", steps(3)).await.contains("grown"), "once");
+
+    use_brain(&ctx, json!({"name": "Work", "goal": "something"}));
+    let told = run("TodoWrite", steps(4)).await;
+    assert!(told.contains("“Part 3” is over, and the brain has nothing of it"), "{told}");
+    // What was put down for a part is enough, and a part is over once.
+    run("Memory", json!({"action": "brain", "text": "Part 4 needs the long way", "state": "holds"})).await;
+    let next = json!({"todos": [{"content": "Part 4", "activeForm": "At it", "status": "completed"}, {"content": "Part 3", "activeForm": "At it", "status": "completed"}]});
+    assert!(!run("TodoWrite", next.clone()).await.contains("is over") && !run("TodoWrite", next).await.contains("is over"));
+}
+
+/// Work that was summed up has a brain from then on: what it noted and what
+/// failed are in it, and a later request that goes on from it finds it.
+#[tokio::test]
+async fn summed_up_work_begins_its_brain_and_a_later_chat_is_offered_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    let mut kept = crate::in_view::Kept::default();
+    kept.notes.push((1, "the mould has to be warm".into()));
+    facts::take_notes(&ctx, &kept, "Cast the bell for the tower");
+    assert!(ctx.state.brain.path().is_none(), "one note is no brain");
+    kept.failed.extend([(1, "cold mould: it cracked".into()), (2, "thin wax: it ran".into())]);
+    facts::take_notes(&ctx, &kept, "Cast the bell for the tower");
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.about.name.as_str(), brain.live().count()), ("Cast the bell for the tower", 3));
+    assert_eq!(brain.entries.iter().filter(|e| e.state == "refuted").count(), 2);
+
+    let mut later = context(dir.path());
+    later.session_dir = dir.path().join("later");
+    later.session_id = "later".into();
+    std::fs::create_dir_all(&later.session_dir).unwrap();
+    let ready = crate::skill_list::ready(&later, "cast the second bell", 200_000);
+    assert!(ready.all.contains("- Cast the bell for the tower (what earlier work here found out"), "{}", ready.all);
+    let name = crate::skill_list::tool_named(&later, "“Cast the bell for the tower”").unwrap();
+    crate::skill_due::add(&later, name, "the mould".into());
+    let told = crate::skill_due::hand_over(&later, &None, 200_000, &[]).await.unwrap();
+    assert!(told.contains("goes on from earlier work here"), "{told}");
+    assert!(tool::state_lines(&later, &HashSet::new()).contains("cold mould: it cracked"));
+    assert!(!crate::skill_list::ready(&later, "cast the second bell", 200_000).all.contains("earlier work here"), "it is open");
+}
+
+#[test]
+fn an_attempt_that_ended_is_an_entry_until_its_goal_is_proven() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = context(dir.path());
+    on_mission(&ctx, "Make it quick", Vec::new());
+    let attempt = crate::autonomy::attempts::AttemptSummary { id: "A1".into(), criteria: vec!["C1".into()], approach: "Keep all in memory".into(), failure: "it ran out of memory".into(), untried: vec!["read in parts".into()], ended: "2026-12-30T10:00:00Z".into(), ..Default::default() };
+    ctx.state.mission.lock().unwrap().as_mut().unwrap().autonomy.attempts.push(attempt);
+    for _ in 0..2 {
+        facts::keep(&ctx);
+        let brain = facts::seen(&ctx).unwrap();
+        let entry = &brain.entries[0];
+        assert_eq!((brain.entries.len(), entry.kind.as_str(), entry.state.as_str(), entry.text.as_str()), (1, "attempt", "refuted", "Keep all in memory"));
+        assert!(entry.why.contains("ran out of memory") && entry.why.contains("untried: read in parts"), "{}", entry.why);
+    }
+    let evidence = vec![Evidence::Command { command: "bench".into(), exit_code: Some(0), excerpt: String::new(), call_id: "t1".into(), by_harness: true }];
+    let proven = crate::harness::Criterion { id: "C1".into(), status: "done".into(), belief: Belief { kind: crate::evidence::BeliefKind::Observed, evidence, ..Default::default() }, ..crate::harness::Criterion::new("It takes a second") };
+    assert!(proven.is_met());
+    ctx.state.mission.lock().unwrap().as_mut().unwrap().criteria.push(proven);
+    facts::keep(&ctx);
+    let brain = facts::seen(&ctx).unwrap();
+    assert_eq!((brain.entries.len(), brain.entries[0].state.as_str(), brain.entries[0].why.as_str()), (1, "dormant", "C1 was proven later"));
 }
