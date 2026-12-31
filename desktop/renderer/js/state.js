@@ -5,12 +5,12 @@ import { emit } from './bus.js';
 const OLD_STORE_KEY = 'meccha.desktop.v1'; // localStorage, before the file store
 
 export const PERMISSION_MODES = [
-  { value: 'default', label: 'Ask first', detail: 'Reads freely. Edits, and commands that change something, need your yes.', icon: 'hand' },
-  { value: 'acceptEdits', label: 'Accept edits', detail: 'Edits files in this folder. Commands that change something need your yes.', icon: 'file-pen' },
-  { value: 'sandbox', label: 'Sandbox', detail: 'Commands run without asking, but write only in this folder and have no network.', icon: 'box' },
+  { value: 'default', label: 'Ask first', detail: 'Reads freely. Every change needs your yes.', icon: 'hand' },
+  { value: 'acceptEdits', label: 'Accept edits', detail: 'Edits files in this folder. Other changes need your yes.', icon: 'file-pen' },
+  { value: 'sandbox', label: 'Sandbox', detail: 'Runs commands closed off: writes only here, no network.', icon: 'box' },
   { value: 'plan', label: 'Plan only', detail: 'Reads and thinks, changes nothing.', icon: 'notebook-pen' },
   { value: 'dontAsk', label: 'Refuse, don’t ask', detail: 'Reads freely. Whatever would need your yes is refused.', icon: 'shield' },
-  { value: 'bypassPermissions', label: 'Full access', detail: 'Changes files and runs commands anywhere without asking.', icon: 'shield-off', warn: true },
+  { value: 'bypassPermissions', label: 'Full access', detail: 'Changes and runs anything without asking.', icon: 'shield-off', warn: true },
 ];
 /** There is no sandbox on Windows; the CLI then works as in Accept edits. */
 export function fitModesTo(platform) {
