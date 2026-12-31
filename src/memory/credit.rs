@@ -180,8 +180,9 @@ pub fn in_context(runtime: &Runtime, system_prompt: &str, messages: &[Message]) 
             out.insert(note_id(rel, &current));
         }
     }
+    let now = runtime.now();
     for name in skills {
-        let Some(skill) = runtime.loaded.skills.get(&name).filter(|s| !s.builtin) else { continue };
+        let Some(skill) = now.skills.get(&name).filter(|s| !s.builtin) else { continue };
         if let Some(text) = super::read(&skill.path) {
             out.insert(file_id("skill", &name, &text));
         }
