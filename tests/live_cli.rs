@@ -566,7 +566,7 @@ fn a_rule_written_by_hand_counts_once_the_person_takes_it() {
     live.until(|e| e["status"] == "notice" && e["message"].as_str().unwrap().contains("left out: allows Bash(git init:*)"));
     live.send(json!({"type": "command", "id": "c1", "line": "/security settings"}));
     let ask = live.of("ask");
-    assert!(ask["text"].as_str().unwrap().contains("Bash(git init:*)") && ask["questions"][0]["options"][1]["label"] == "Take them", "{ask}");
+    assert!(ask["text"].as_str().unwrap().contains("allows Bash(git init:") && ask["questions"][0]["options"][1]["label"] == "Take them", "{ask}");
     live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": ["Take them"]}]}));
     let (said, _) = live.output("c1");
     assert!(said.contains("Taken"), "{said}");
