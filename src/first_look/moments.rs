@@ -369,7 +369,7 @@ impl Moments {
         }
         // A word on the way that did not make it into the answer is gone.
         let open: Vec<Claim> = std::mem::take(&mut self.open).into_iter().filter(|c| !self.seen.is_settled(c)).filter(|c| answer.contains(c.said.as_str()) || same(answer).contains(&same(&c.said))).collect();
-        const HOW: &str = "Look now, with what fits: WebSearch, the official page, the project's source and its issues, a forum, a paper, the Browser for a page that needs one. What you write now stands right behind your answer, in the same reply";
+        const HOW: &str = "Look now. What you write now stands right behind your answer, in the same reply";
         if !open.is_empty() {
             self.answered = true;
             let what = list(&open);

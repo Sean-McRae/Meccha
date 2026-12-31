@@ -45,6 +45,7 @@ use super::session::BrowserInstance;
 use stand::Stand;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -115,6 +116,8 @@ pub struct Beside {
     pid: u32,
     dir: PathBuf,
     worker: tokio::sync::Mutex<Worker>,
+    /// How often in a row it did not say whether the person is in a tab.
+    silent: AtomicU32,
     /// Held while a link's new tab is on its way.
     pub(crate) opening: Arc<tokio::sync::Mutex<()>>,
     stand: Option<Arc<Stand>>,
@@ -142,7 +145,7 @@ pub(crate) fn rests(url: &str) -> bool {
 
 impl Beside {
     pub(crate) fn new(pid: u32, profile: &Path, stand: Option<Arc<Stand>>) -> Beside {
-        Beside { pid, dir: profile.join("meccha-tabs"), worker: Default::default(), opening: Default::default(), stand }
+        Beside { pid, dir: profile.join("meccha-tabs"), worker: Default::default(), silent: Default::default(), opening: Default::default(), stand }
     }
 
     /// The session to the extension; else why not, and whether this Chrome
@@ -262,15 +265,21 @@ impl Beside {
         }
         let met = self.ask(inst, &format!("met({}, {seen}, {front}, {name})", json!(target))).await;
         match met.filter(Value::is_object) {
-            Some(met) => Met { here: met["here"] == true, been: met["been"] == true, unsure: false },
+            Some(met) => {
+                self.silent.store(0, Ordering::Relaxed);
+                Met { here: met["here"] == true, been: met["been"] == true, unsure: false }
+            }
             None => self.unanswered(inst, target, &front).await,
         }
     }
 
     /// The extension does not say it: no answer is not a no.
     async fn unanswered(&self, inst: &BrowserInstance, target: &str, front: &Value) -> Met {
+        let silent = self.silent.fetch_add(1, Ordering::Relaxed) + 1;
         let here = match front {
             Value::Null => Some(false),
+            // A window that was left in front is nobody's, as in worker.js.
+            _ if away() => Some(false),
             Value::String(window) => {
                 let told = inst.cdp().send("Target.getTargetInfo", json!({"targetId": target}), None).await.unwrap_or_default();
                 let of = |k: &str| told.pointer(&format!("/targetInfo/{k}")).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -278,10 +287,19 @@ impl Beside {
             }
             // Where neither the system nor an extension ever says it, the
             // work goes on.
-            _ => matches!(&*self.worker.lock().await, Worker::Failed(n) if *n >= TRIES).then_some(false),
+            _ => (silent >= TRIES as u32 || matches!(&*self.worker.lock().await, Worker::Failed(n) if *n >= TRIES)).then_some(false),
         };
         Met { here: here.unwrap_or(true), been: false, unsure: here.is_none() }
     }
+}
+
+/// Whether nobody has touched the computer in the last minute. False where
+/// that is not known.
+fn away() -> bool {
+    #[cfg(windows)]
+    return meccha_sys::proc::untouched().is_some_and(|t| t > Duration::from_secs(60));
+    #[cfg(not(windows))]
+    false
 }
 
 /// Whether the window with this title shows the tab, by the tab's title. None
