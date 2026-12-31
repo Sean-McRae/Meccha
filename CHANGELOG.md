@@ -15,8 +15,12 @@ All notable changes to Meccha, newest first.
 - **A picture right after a quick click shows what came of it.** On Windows it could still be the screen from before the click, and the agent clicked the same place again. When nothing has changed there, the answer says so.
 - **A look right after a click is quick again.** What the click changed was taken for something that moves and watched for up to 0.3 s. Now it is over as soon as the picture stays the same; what does move is still told with its speed.
 - **A program that hangs no longer slows Meccha down on macOS.** With one in front, every look at the desktop waited three seconds for it. The answer also no longer claims that such a program waits for an answer: it may only be busy.
+- **A picture that hangs no longer holds the hands up on macOS.** The system's service for pictures could keep one waiting for thirty seconds. After two Meccha takes it another way and says so.
+- **Looking at a program no longer opens its submenus on macOS.** Chrome could hang when its Share menu was read. A submenu is listed as closed now and read when the agent wants it: by a click, or by its way, as in "File > Share > Mail".
+- **A row that is there is pressed, also when the program was slow to name it.** Meccha compares what it shows with the picture the agent chose it from.
+- **Under full autonomy Meccha's own settings are not changed by way of an editor window either.** A protected file named by its path is left to you, as with the file tools, and named at the end.
 - **Full autonomy for work in programs and the browser.** Switched on by you in `/config`, in the app or with `--autonomy full`, Meccha works there to the end without one question, sending, deleting, sharing and buying included, and uses your mouse in a pause of yours where nothing else works. Commands and files keep the mode you chose. The answer ends with what was done, what is left for you and what it decided; the audit log has each act.
-- **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so.
+- **With bypass permissions nothing waits for an answer any more.** What Meccha would have asked it decides, and says so. Only what needs your own yes, such as installing a plugin, is still asked; under full autonomy it is left and named.
 - **Listening never holds up the reply.** Where the computer does not open its sound, for example while macOS waits for your answer to its question, the agent reads that after two seconds and goes on. Listening begins by itself once you say yes, and Stop ends the waiting at once.
 
 ### Speed

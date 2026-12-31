@@ -7,10 +7,13 @@
 
 pub mod cursor;
 
+use crate::patience::{runs, Patience};
 use crate::{run_in, run_out, Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 type Ptr = *const c_void;
@@ -382,6 +385,10 @@ pub struct Mac {
     /// they were read, for they are many.
     entries: HashMap<u64, String>,
     menus: HashMap<u32, (Instant, Vec<Node>)>,
+    /// Submenus that were not read: their program, what leads there and what
+    /// to ask; and the entries of those the agent wanted to know.
+    folds: HashMap<u64, (u32, String, Vec<Cf>)>,
+    unfolded: HashMap<(u32, String), Vec<Node>>,
     natives: HashMap<u32, bool>,
     /// Whether a window has to be answered before the others of its program,
     /// and how often that is still asked: a new one may not be known at once.
@@ -393,6 +400,8 @@ pub struct Mac {
     deaf: HashSet<u32>,
     /// The program in front that last let itself be waited for, and when.
     slow: Option<(u32, Instant)>,
+    /// Programs that did not say which windows they have, and when.
+    mute: HashMap<u32, Instant>,
     /// When what was handed to a window last began and ended: the system
     /// counts it among what the person did.
     posted: std::cell::RefCell<Vec<(Instant, Instant)>>,
@@ -591,7 +600,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), slow: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), folds: HashMap::new(), unfolded: HashMap::new(), mute: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), hints: Vec::new(), deaf: HashSet::new(), slow: None, posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -744,6 +753,24 @@ impl Mac {
         }
     }
 
+    /// The windows a program names. One that hangs is not waited for at every
+    /// look at the desktop.
+    fn named(&mut self, pid: u32) -> Vec<Cf> {
+        if self.deaf.contains(&pid) || self.mute.get(&pid).is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+            return Vec::new();
+        }
+        let Some(a) = app(pid) else { return Vec::new() };
+        unsafe { AXUIElementSetMessagingTimeout(a.0, 0.5) };
+        let began = Instant::now();
+        let all = attribute(&a, "AXWindows");
+        if all.is_none() && began.elapsed() > Duration::from_millis(400) {
+            self.mute.insert(pid, Instant::now());
+        } else {
+            self.mute.remove(&pid);
+        }
+        all.map(|l| l.list()).unwrap_or_default()
+    }
+
     /// The window as the Accessibility API knows it.
     fn element(&self, w: &Window) -> Option<Cf> {
         let all = attribute(&app(w.pid)?, "AXWindows")?.list();
@@ -789,6 +816,7 @@ impl Mac {
         let is = attribute(&a, "AXRole").is_some();
         if is {
             self.deaf.remove(&pid);
+            self.mute.remove(&pid);
         } else {
             self.deaf.insert(pid);
         }
@@ -871,8 +899,11 @@ impl Mac {
         found && self.deliver(window, None, &[Step::Move { x, y }, Step::Down { button: left, count: 1 }, Step::Up { button: left, count: 1 }]).is_ok()
     }
 
-    /// The entries of closed menus, with what leads to them.
-    fn below(&mut self, menu: &Cf, path: &str, end: Instant, out: &mut Vec<Node>) {
+    /// The entries of a closed menu, with what leads to them. To read a menu
+    /// is to open it for its program, which then fills it: Chrome asks the
+    /// system for all there is to share with, and hangs when that hangs. So
+    /// the menus within it stay shut until one is wanted.
+    fn below(&mut self, menu: &Cf, pid: u32, path: &str, end: Instant, out: &mut Vec<Node>) {
         let Some((_, items)) = self.read(menu, 1) else { return };
         for i in items {
             if Instant::now() > end {
@@ -883,15 +914,15 @@ impl Mac {
                 continue;
             }
             let path = format!("{path} > {}", n.name);
-            if !menus.is_empty() {
-                for m in menus {
-                    self.below(&m, &path, end, out);
-                }
-                continue;
-            }
             (n.help, n.name) = (std::mem::take(&mut n.name), path.clone());
             (n.rect, n.away) = (Rect::default(), true);
             let id = self.number(&i);
+            if menus.is_empty() {
+                self.folds.remove(&id);
+            } else {
+                n.open = Some(false);
+                self.folds.insert(id, (pid, path.clone(), menus));
+            }
             self.entries.insert(id, path);
             out.push(n);
         }
@@ -1108,7 +1139,7 @@ impl Desk for Mac {
             let mut title = d.at("kCGWindowName").and_then(|v| v.text()).unwrap_or_default();
             if title.is_empty() && !popup && !self.deaf.contains(&pid) {
                 // Told only to who may see the screen; the program tells it too.
-                title = titles.entry(pid).or_insert_with(|| app(pid).and_then(|a| attribute(&a, "AXWindows")).map(|l| l.list().iter().filter_map(|w| Some((number_of(w)?, attribute(w, "AXTitle")?.text()?))).collect()).unwrap_or_default()).get(&id).cloned().unwrap_or_default();
+                title = titles.entry(pid).or_insert_with(|| self.named(pid).iter().filter_map(|w| Some((number_of(w)?, attribute(w, "AXTitle")?.text()?))).collect()).get(&id).cloned().unwrap_or_default();
             }
             let front = !popup && pid == front_pid && front_window.is_none_or(|w| w == id) && !out.iter().any(|w| w.front);
             // A question that has to be answered first lies on a level of its own.
@@ -1127,7 +1158,7 @@ impl Desk for Mac {
             known.1 = known.1.saturating_sub(1);
         }
         for pid in new {
-            for e in app(pid).and_then(|a| attribute(&a, "AXWindows")).map(|l| l.list()).unwrap_or_default() {
+            for e in self.named(pid) {
                 let Some(id) = number_of(&e) else { continue };
                 let is = |k: &str| attribute(&e, k).is_some_and(|v| v.yes());
                 let shut = || attribute(&e, "AXSubrole").and_then(|s| s.text()).as_deref() == Some("AXDialog") && attribute(&e, "AXCloseButton").is_none() && attribute(&e, "AXMinimizeButton").is_none();
@@ -1172,6 +1203,9 @@ impl Desk for Mac {
         if self.next > 60_000 {
             self.els.clear();
             self.by_id.clear();
+            self.folds.clear();
+            self.unfolded.clear();
+            self.menus.clear();
         }
         let end = Instant::now() + Duration::from_millis(3_000);
         let mut out = Tree::default();
@@ -1206,7 +1240,7 @@ impl Desk for Mac {
                 let end = Instant::now() + Duration::from_millis(1_200);
                 for (name, menus) in closed {
                     for m in menus {
-                        self.below(&m, &name, end, &mut all);
+                        self.below(&m, w.pid, &name, end, &mut all);
                     }
                 }
                 self.menus.insert(w.pid, (Instant::now(), all.clone()));
@@ -1214,7 +1248,26 @@ impl Desk for Mac {
             }
         };
         out.nodes.extend(all);
+        out.nodes.extend(self.unfolded.iter().filter(|((pid, _), _)| *pid == w.pid).flat_map(|(_, all)| all.iter().cloned()));
         Ok(out)
+    }
+
+    fn unfold(&mut self, id: &str) -> Result<bool> {
+        let Some((pid, path, menus)) = id.parse().ok().and_then(|id: u64| self.folds.get(&id)).cloned() else { return Ok(false) };
+        let (mut all, end) = (Vec::new(), Instant::now() + Duration::from_millis(1_500));
+        for m in &menus {
+            unsafe { AXUIElementSetMessagingTimeout(m.0, 1.5) };
+            self.below(m, pid, &path, end, &mut all);
+        }
+        if all.is_empty() && !self.answers(pid) {
+            return Err(format!("the program stopped answering when it was asked what \"{path}\" holds: it may come back in a while. Go on another way, and look with screenshot"));
+        }
+        self.unfolded.insert((pid, path), all);
+        Ok(true)
+    }
+
+    fn trouble(&mut self) -> Option<String> {
+        SLOW.swap(false, Ordering::SeqCst).then(|| "macOS did not give a picture of the screen in time (its service for that hangs): it is taken another way, which is slower, until it answers again.".into())
     }
 
     fn node(&mut self, id: &str) -> Result<Option<Node>> {
@@ -1223,6 +1276,9 @@ impl Desk for Mac {
         if let Some(path) = self.entries.get(&id.parse().unwrap_or(0)) {
             (n.help, n.name) = (std::mem::take(&mut n.name), path.clone());
             (n.rect, n.away) = (Rect::default(), true);
+            if self.folds.contains_key(&id.parse().unwrap_or(0)) {
+                n.open = Some(false);
+            }
             return Ok(Some(n));
         }
         if n.role == "menu item" && attribute(&e, "AXRole").and_then(|r| r.text()).as_deref() == Some("AXMenuBarItem") {
@@ -1321,12 +1377,7 @@ impl Desk for Mac {
         if let Some(p) = image(area, 1, 0, 0) {
             return Ok(p);
         }
-        let file = std::env::temp_dir().join(format!("meccha-desk-{}.png", std::process::id()));
-        let r = format!("-R{},{},{},{}", area.x, area.y, area.w, area.h);
-        run_out(Command::new("/usr/sbin/screencapture").args(["-x", "-t", "png", &r]).arg(&file))?;
-        let bytes = std::fs::read(&file).map_err(|e| format!("the screen cannot be read: {e}"));
-        let _ = std::fs::remove_file(&file);
-        Picture::read(&bytes?)
+        by_program(&[&format!("-R{},{},{},{}", area.x, area.y, area.w, area.h)])
     }
 
     fn notices(&mut self) -> Result<Vec<Window>> {
@@ -1336,7 +1387,11 @@ impl Desk for Mac {
     fn portrait(&mut self, window: u64) -> Result<Option<Picture>> {
         self.sees()?;
         // Only this window, without its shadow.
-        Ok(image(Rect::default(), 8, window as u32, 1))
+        match image(Rect::default(), 8, window as u32, 1) {
+            // Not a window that has none: the way to it hangs.
+            None if SHOTS.hangs() => by_program(&["-o", &format!("-l{window}")]).map(Some),
+            p => Ok(p),
+        }
     }
 
     fn pointer(&mut self) -> Result<Pointer> {
@@ -1652,8 +1707,51 @@ impl Desk for Mac {
     }
 }
 
-/// A picture as CoreGraphics takes it, where it still does.
+/// Pictures CoreGraphics is asked for. It hands that on to a service of the
+/// system, and when this hangs it waits for thirty seconds.
+static SHOTS: Patience = Patience::new();
+/// That it took too long is still to be told.
+static SLOW: AtomicBool = AtomicBool::new(false);
+/// Until when nothing gives a picture.
+static BLIND: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// A picture usually takes 20 ms, the first of a program some more.
+const PICTURE: Duration = Duration::from_secs(2);
+
+/// None: there is none, or it takes too long.
 fn image(area: Rect, list: u32, window: u32, options: u32) -> Option<Picture> {
+    let hung = SHOTS.hangs();
+    let picture = SHOTS.wait(PICTURE, move || shot(area, list, window, options));
+    if picture.is_none() && !hung {
+        SLOW.store(true, Ordering::SeqCst);
+    }
+    picture.flatten()
+}
+
+/// The same from the system's own program for pictures.
+fn by_program(what: &[&str]) -> Result<Picture> {
+    const NONE: &str = "macOS gives no picture of the screen just now: its service for that does not answer. Controls can still be read with state and worked by their [index]; try a picture again in a moment";
+    let mut blind = BLIND.lock().unwrap_or_else(|p| p.into_inner());
+    if blind.is_some_and(|until| Instant::now() < until) {
+        return Err(NONE.into());
+    }
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let file = std::env::temp_dir().join(format!("meccha-desk-{}-{}.png", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    let done = runs(Command::new("/usr/sbin/screencapture").args(["-x", "-t", "png"]).args(what).arg(&file), PICTURE);
+    let bytes = std::fs::read(&file);
+    let _ = std::fs::remove_file(&file);
+    match bytes {
+        Ok(bytes) if done => Picture::read(&bytes),
+        _ if !SHOTS.hangs() => Err("macOS gives no picture of that place".into()),
+        _ => {
+            *blind = Some(Instant::now() + Duration::from_secs(5));
+            Err(NONE.into())
+        }
+    }
+}
+
+/// A picture as CoreGraphics takes it, where it still does.
+fn shot(area: Rect, list: u32, window: u32, options: u32) -> Option<Picture> {
     let f = symbol("CGWindowListCreateImage")?;
     let f: unsafe extern "C" fn(Place, u32, u32, u32) -> Ptr = unsafe { std::mem::transmute(f) };
     // Null: as large as the window is.
