@@ -45,6 +45,13 @@ test('"don’t ask again" is offered only where Meccha offers it', async () => {
   assert.deepEqual(say({ kind: 'plan', always: null }), ['y allow: Yes', 'n deny: No']);
 });
 
+test('a yes for all a mission sends is no yes to one message, and its no lets the work go on', async () => {
+  const { choicesOf, isRisky } = await load();
+  const ask = { kind: 'permission', tool: 'GoalUpdate', always: null, deny: 'No, ask me each time', warnings: ['Sends to Anna in Mail: “the weekly report”'] };
+  assert.deepEqual(choicesOf(ask).map((c) => c.label), ['Yes', 'No, ask me each time']);
+  assert.equal(isRisky(ask), true, 'nothing is chosen before the person chooses');
+});
+
 test('what is bought, sent or deleted is named on the button', async () => {
   const { yesWord, askWords, choicesOf } = await load();
   assert.equal(yesWord(['Spends money or places an order']), 'Buy');

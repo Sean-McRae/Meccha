@@ -271,9 +271,19 @@ const TOOLS = {
     if (!name.text) throw new Error('The user ended the handover.');
     return `The program exited during the handover (exited 0). They typed 2 lines; what it was is not recorded.\nPassword:\nName: ${name.text}\nfor ${name.text}: ${word.text.length} letters`;
   },
-  async GoalUpdate({ goal, criteria = [], status = 'active' }) {
+  async GoalUpdate({ goal, criteria = [], status = 'active', sends = [] }, id) {
     const before = more.mission || { goal: '', criteria: [] };
-    more.mission = { goal: goal || before.goal, criteria: criteria.map((c, i) => ({ id: `C${i + 1}`, text: c.text, status: c.status })), phase: status, next: [], blockers: [] };
+    const allowed = [...(before.sends || [])];
+    if (sends.length) {
+      const note = 'yes counts for every message there until this mission ends; other people and places, paying, deleting and sharing are still asked';
+      const answer = await ask({
+        kind: 'permission', tool: 'GoalUpdate', tool_use_id: id, input: { sends }, title: 'Let this mission send without asking you each time?',
+        warnings: [...sends.map((s) => `Sends to ${s.recipient} in ${s.place}: “${s.what}”`), `Y${note.slice(1)}`], said: null, reason: note, allow: 'Yes', always: null, deny: 'No, ask me each time',
+      });
+      if (answer.choice === 'allow') allowed.push(...sends.map(({ place, recipient }) => ({ place, recipient })));
+      if (answer.choice === 'stop') turn.stop();
+    }
+    more.mission = { goal: goal || before.goal, criteria: criteria.map((c, i) => ({ id: `C${i + 1}`, text: c.text, status: c.status })), phase: status, next: [], blockers: [], sends: allowed };
     state();
     return `Mission: ${more.mission.goal}\nStatus: ${status}`;
   },
@@ -619,6 +629,11 @@ async function command({ id, line }) {
     more.mission = { goal: rest, criteria: [], phase: 'active', next: [], blockers: [] };
     await take({ id, text: rest, when: 'next' });
     return done();
+  }
+  if (name === 'mission' && rest === 'sending off' && more.mission) {
+    more.mission = { ...more.mission, sends: [] };
+    good('Everything this mission sends waits for you again');
+    return state();
   }
   if (name === 'mission' && rest === 'clear' && more.mission) {
     more.mission = null;

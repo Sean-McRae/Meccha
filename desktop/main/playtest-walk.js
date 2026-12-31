@@ -114,6 +114,26 @@ async function walk(t) {
   await say('/mission clear');
   check('and it can be put away', await until('!chat.live.mission', 5000), await get('chat.live.mission'));
 
+  // What a mission may send is asked once, stands in its page, and can be taken back while it works.
+  await call('setPermissionMode', 'default');
+  await call('createChat');
+  await call('engine.send', '/mission PLAY: sending');
+  check('a mission asks what it may send', (await until('chat.asks.length === 1', 30000)) && (await get(`chat.asks[0].tool === 'GoalUpdate' && /Anna/.test(chat.asks[0].warnings[0])`)), await get('chat.asks'));
+  check('with a yes for all of it, and a no that lets it go on', (await js(`[...document.querySelectorAll('.ask-choice')].map((b) => b.firstChild.textContent).join('|')`)) === 'Yes|No, ask me each time', await js(`document.querySelector('.ask').innerText`));
+  await shot('25-may-send');
+  await answer({ choice: 'allow' });
+  await until(`m.replyText().includes('SENDING-START')`);
+  check('and then says whom it may send to', await until(`chat.live.mission && (chat.live.mission.sends || []).some((s) => s.place === 'Mail' && s.recipient === 'Anna')`, 5000), await get('chat.live.mission'));
+  await call('runAction', 'mission.show');
+  await until(`document.querySelector('dialog.place [data-focus-key="sends"]')`, 3000);
+  await shot('26-may-send-page');
+  await js(`(document.querySelector('dialog.place [data-focus-key="sends"]') || document.body).click()`);
+  check('taken back at once, while the reply goes on', (await until(`!(chat.live.mission.sends || []).length`, 3000)) && !(await get('m.idle()')), await get('chat.live.mission'));
+  await js(`(document.querySelector('dialog.place') || { close() {} }).close()`);
+  await call('engine.stop');
+  await until('m.idle()', 8000);
+  await say('/mission clear');
+
   // Two helpers, each with a question of its own, answered the other way round.
   await call('setPermissionMode', 'default');
   await call('createChat');

@@ -63,6 +63,11 @@ const scriptFor = (dir) => ({ ask, results }) => {
     const [, name] = /PLAY: folder (\w+)/.exec(ask);
     return results.length ? [{ text: `FOLDER-${name}` }] : [{ tool: 'Bash', input: { command: `node make.js of-${name}`, description: `Make a folder for ${name}` } }];
   }
+  if (said('sending')) {
+    const sends = [{ place: 'Mail', recipient: 'Anna', what: 'the weekly report' }];
+    if (!results.length) return [{ tool: 'GoalUpdate', input: { goal: 'Send the weekly report', criteria: [{ text: 'Anna has it', status: 'in_progress' }], next: ['Write it'], sends } }];
+    return [{ text: `SENDING-START ${'and on it goes '.repeat(200)}`, pace: 40 }];
+  }
   if (said('mission')) {
     const criteria = (status) => [{ text: 'answer.txt holds the answer', status, ...(status === 'done' ? { proof: [{ file: 'answer.txt', quote: 'forty-two' }] } : {}) }];
     if (!results.length) return [{ text: 'First what done means.' }, { tool: 'GoalUpdate', input: { goal: 'Write the answer down', criteria: criteria('in_progress'), next: ['Write answer.txt'] } }];

@@ -695,6 +695,13 @@ export function phaseWords(phase, { blocked = false } = {}) {
   return 'Working';
 }
 
+/** Where a mission may send without asking, and to whom: "To Anna in Mail". */
+export function sendWords({ place, recipient }) {
+  const where = oneLine(place);
+  const at = `${/[.:]/.test(where) ? 'on' : 'in'} ${where}`;
+  return oneLine(recipient) ? `To ${oneLine(recipient)} ${at}` : `Whatever it publishes ${at}`;
+}
+
 /** The mission in the panel's words, or null. */
 export function missionOf(live) {
   const m = live && live.mission;
@@ -706,7 +713,8 @@ export function missionOf(live) {
   }).filter((c) => c.text);
   const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(line).filter(Boolean);
   const blockers = list(m.blockers);
-  return { goal: oneLine(m.goal), phase: phaseWords(m.phase || m.status), criteria, done: criteria.filter((c) => c.status === 'completed').length, next: list(m.next), blockers };
+  const sends = (Array.isArray(m.sends) ? m.sends : []).filter((s) => s && oneLine(s.place)).map(sendWords);
+  return { goal: oneLine(m.goal), phase: phaseWords(m.phase || m.status), criteria, done: criteria.filter((c) => c.status === 'completed').length, next: list(m.next), blockers, sends };
 }
 
 /** The plan the session keeps itself, in the same shape as planOf. */
