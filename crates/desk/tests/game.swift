@@ -20,6 +20,24 @@ final class Game: NSView {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for e: NSEvent?) -> Bool { true }
 
+    // "still": the target stays, and every event is written down.
+    var events: [String] = [], lit = false
+
+    func note(_ line: String) {
+        if kind != "still" { return }
+        events.append(line)
+        try? (events.joined(separator: "\n") + "\n").write(toFile: out, atomically: true, encoding: .utf8)
+        needsDisplay = true
+    }
+
+    func place(_ e: NSEvent) -> String {
+        let p = convert(e.locationInWindow, from: nil)
+        return String(format: "%.0f %.0f count=%d key=%d active=%d", p.x, p.y, e.clickCount, win.isKeyWindow ? 1 : 0, app.isActive ? 1 : 0)
+    }
+
+    override func mouseUp(with e: NSEvent) { note("up " + place(e)) }
+    override func flagsChanged(with e: NSEvent) { note("flags \(e.keyCode) \(e.modifierFlags.contains(.shift) ? "shift" : "none")") }
+
     func end(_ line: String) {
         over = true
         try? line.write(toFile: out, atomically: true, encoding: .utf8)
@@ -27,6 +45,10 @@ final class Game: NSView {
     }
 
     override func mouseDown(with e: NSEvent) {
+        if kind == "still" {
+            lit.toggle()
+            return note("down " + place(e))
+        }
         if kind != "aim" || over { return }
         let p = convert(e.locationInWindow, from: nil)
         if abs(p.x - target.x) <= 12 && abs(p.y - target.y) <= 12 {
@@ -45,8 +67,14 @@ final class Game: NSView {
         needsDisplay = true
     }
 
-    override func keyDown(with e: NSEvent) { held.insert(e.keyCode) }
-    override func keyUp(with e: NSEvent) { held.remove(e.keyCode) }
+    override func keyDown(with e: NSEvent) {
+        held.insert(e.keyCode)
+        if !e.isARepeat { note("keydown \(e.keyCode)") }
+    }
+    override func keyUp(with e: NSEvent) {
+        held.remove(e.keyCode)
+        note("keyup \(e.keyCode)")
+    }
 
     func tick() {
         let t = now(), dt = t - last
@@ -70,7 +98,10 @@ final class Game: NSView {
         }
         if over { return box(W / 2, H / 2, W, H, [32, 64, 192]) }
         box(W / 2, H / 2, W, H, [32, 40, 48])
-        if kind == "aim" {
+        if kind == "still" {
+            // What a click does is seen at the spot.
+            box(W / 2, H / 2, 24, 24, lit ? [255, 200, 48] : [255, 48, 48])
+        } else if kind == "aim" {
             box(target.x, target.y, 24, 24, [255, 48, 48])
         } else {
             box(thing.x, thing.y, 20, 20, [255, 48, 48])
