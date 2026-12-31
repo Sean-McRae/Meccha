@@ -6,7 +6,7 @@ or moves the pointer is written down. Commands by line on stdin:
 import ctypes, faulthandler, json, sys, threading, time
 
 # Where it hangs, should it hang.
-faulthandler.dump_traceback_later(60, repeat=True)
+faulthandler.dump_traceback_later(30)
 
 W, H = 1200, 820
 wrong, typed, got = [], 0, ""
@@ -126,14 +126,20 @@ class Windows:
     def front(self):
         self.tk.update()
         self.top = self.u.GetAncestor(ctypes.c_void_p(self.tk.winfo_id()), 2)
-        # A key of the person's own lets a program come to the front.
-        self.u.keybd_event(0x12, 0, 0, 0)
-        self.u.keybd_event(0x12, 0, 2, 0)
-        self.u.SetForegroundWindow(ctypes.c_void_p(self.top))
-        self.tk.lift()
-        self.text.focus_force()
+        # As a person does: a click into the window, which is on top for it.
+        # (A program may not come to the front by itself, and Alt alone, which
+        # would let it, opens the window's menu and waits there.)
+        self.u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 4 + [ctypes.c_uint]
+        self.u.SetWindowPos(self.top, ctypes.c_void_p(-1), 0, 0, 0, 0, 3)
         self.u.SetCursorPos(600, 400)
-        for _ in range(20):
+        self.u.mouse_event(2, 0, 0, 0, 0)
+        self.u.mouse_event(4, 0, 0, 0, 0)
+        for _ in range(10):
+            self.tk.update()
+            time.sleep(0.02)
+        self.u.SetWindowPos(self.top, ctypes.c_void_p(-2), 0, 0, 0, 0, 3)
+        self.text.focus_set()
+        for _ in range(10):
             self.tk.update()
             time.sleep(0.02)
         self.text.delete("1.0", "end")
@@ -204,6 +210,7 @@ sent, last = "", 0
 while True:
     if time.time() - last > 0.04:
         last = time.time()
+        faulthandler.dump_traceback_later(30)
         c = "abcdefghijklmnopqrstuvwxyz"[len(sent) % 26]
         sent += c
         me.key(c)
