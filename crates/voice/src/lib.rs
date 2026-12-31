@@ -143,6 +143,8 @@ pub enum NoticeKind {
     MicrophoneChanged,
     /// Sound was lost between the microphone and Meccha.
     SoundLost,
+    /// What the computer plays is not known, and is heard as speech.
+    LoudspeakerUnknown,
 }
 
 /// One 20 ms slice of sound for the waveform.
@@ -216,6 +218,9 @@ pub struct Listen {
     /// microphone stays open. Given the words so far, this says how long a
     /// silence means that they are finished ([`talk::turn::pause`]).
     pub goes_on: Option<fn(&str) -> Duration>,
+    /// Opens what this computer plays, to be taken out of what the
+    /// microphone hears.
+    pub played: Option<capture::echo::Played>,
 }
 
 /// What it takes to write down a sound that comes from no microphone (what

@@ -9,6 +9,7 @@
 //! A [`Source`] is open from [`open`] until it is dropped, and the system
 //! closes it when the process dies, however it dies.
 
+pub mod echo;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "linux")]

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::capture::{self, Heard, Source};
+use super::capture::{self, echo::Echo, Heard, Source};
 use super::condition::Condition;
 use super::error::{ErrorKind, VoiceError};
 use super::features::RATE;
@@ -17,7 +17,7 @@ use super::recognizer::Recognizer;
 use super::settings::Settings;
 use super::sound::{level, OneChannel, Resampler, LEVEL};
 use super::vad::{Memory, SpeechDetector, FRAME};
-use super::{download, env, server, Backend, DownloadEvent, Event, Listen, Microphone, Output, Readiness, Scribe, State, Transcript, Word};
+use super::{download, env, server, Backend, DownloadEvent, Event, Listen, Microphone, Notice, NoticeKind, Output, Readiness, Scribe, State, Transcript, Word};
 
 /// Recording goes on this long after stop: people press the key while the
 /// last syllable is still in the air.
@@ -208,6 +208,7 @@ impl<P: Parts> Engine<P> {
         let mut condition = Condition::new(source.name());
         let mut channel = OneChannel::default();
         let mut resampler = Resampler::new(source.rate());
+        let mut echo = options.played.map(Echo::new);
         let (mut levels, mut frames): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
         // Speech starts at once and ends after a moment without it, so the
         // state does not flicker between words.
@@ -240,6 +241,16 @@ impl<P: Parts> Engine<P> {
                     condition.happened(&Heard::Moved(source.name().to_string()), Instant::now());
                     rest
                 }
+            };
+            let new = match &mut echo {
+                Some(echo) => {
+                    if let Some(why) = echo.unknown() {
+                        let message = format!("What this computer plays is heard as well, use a headset ({why})");
+                        out.send(Event::Notice(Some(Notice { kind: NoticeKind::LoudspeakerUnknown, message })));
+                    }
+                    echo.take(&new)
+                }
+                None => new,
             };
             levels.extend_from_slice(&new);
             for part in levels.chunks_exact(LEVEL) {

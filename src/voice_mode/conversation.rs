@@ -8,6 +8,7 @@ use crate::voice::aloud::{markdown::Reading, Sentence};
 use crate::voice::talk::hears::{self, Heard};
 use crate::voice::talk::mouth::{Mouth, System};
 use crate::voice::talk::says::{Opens, Says, Told};
+use crate::voice::{features::RATE, sound::Resampler};
 use crate::voice::{play, talk, Event, Listen, Session, State, VoiceError};
 use crate::voice_cli::{error_json, not_ready};
 use serde_json::{json, Value};
@@ -24,6 +25,14 @@ const LEVELS: Duration = Duration::from_millis(50);
 const LATE: Duration = Duration::from_millis(300);
 /// It is silent sooner than this once it was told to be.
 const SILENT: Duration = Duration::from_millis(200);
+
+/// What this computer plays, for taking it out of what the microphone hears.
+fn played() -> Result<Box<dyn FnMut() -> Result<Vec<f32>, String>>, String> {
+    let mut ears = meccha_ears::open(&meccha_ears::Target::Everything)?;
+    let mut slower = Resampler::between(meccha_ears::RATE, RATE as u32);
+    let mono = |sound: Vec<f32>| sound.chunks_exact(meccha_ears::CHANNELS).map(|both| both.iter().sum::<f32>() / meccha_ears::CHANNELS as f32).collect::<Vec<_>>();
+    Ok(Box::new(move || Ok(slower.push(&mono(ears.read()?)))))
+}
 
 /// Whom a sentence belongs to.
 enum Whose {
@@ -194,7 +203,7 @@ impl Talk<'_> {
         // While a key is held, no pause is the end.
         let goes_on: Option<fn(&str) -> Duration> = (self.hands == Hands::Free).then_some(talk::turn::pause);
         self.opening = true;
-        self.session = Some(dictate::engine().start(Listen { goes_on, ..dictate::listen(&self.settings) }));
+        self.session = Some(dictate::engine().start(Listen { goes_on, played: Some(played), ..dictate::listen(&self.settings) }));
     }
 
     /// Dropping the session closes the microphone and forgets what was said.

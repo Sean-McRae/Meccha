@@ -1,0 +1,219 @@
+//! Takes out of what the microphone hears what this computer plays: its own
+//! voice, a film, a call. What is played is known exactly (`Played`), the
+//! room between the loudspeaker and the microphone is learned while it plays.
+//! Nothing of it is kept, and it leaves the machine as little as the
+//! microphone's sound does.
+//!
+//! What it cannot take out is somebody else in the room, and what other
+//! devices play.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use sonora::config::EchoCanceller;
+use sonora::{AudioProcessing, Config, StreamConfig};
+
+use crate::features::RATE;
+
+/// Opens what this computer plays, on the thread that then reads it: mono at
+/// [`RATE`], in step with the clock, silence included.
+pub type Played = fn() -> Result<Box<dyn FnMut() -> Result<Vec<f32>, String>>, String>;
+
+/// A hundredth of a second, the canceller's step.
+const PART: usize = RATE / 100;
+/// What was played goes in so much earlier than the sound that reached the
+/// machine with it: the canceller finds an echo after its cause, never before.
+const LEAD: usize = PART * 8;
+/// More than this waiting has lost its time (the machine stood still).
+const LATE: usize = PART * 25;
+
+/// Both sounds side by side, and what is left of the microphone's.
+struct Clear {
+    canceller: AudioProcessing,
+    mic: Vec<f32>,
+    began: bool,
+}
+
+impl Clear {
+    fn new() -> Clear {
+        let mono = StreamConfig::new(RATE as u32, 1);
+        let config = Config { echo_canceller: Some(EchoCanceller::default()), ..Default::default() };
+        Clear { canceller: AudioProcessing::builder().config(config).capture_config(mono).render_config(mono).build(), mic: Vec::new(), began: false }
+    }
+
+    /// What came from the microphone now, and what was played up to now.
+    fn take(&mut self, new: &[f32], played: &mut VecDeque<f32>) -> Vec<f32> {
+        self.mic.extend_from_slice(new);
+        let parts = self.mic.len() / PART;
+        let needs = parts * PART;
+        if parts == 0 {
+            return Vec::new();
+        }
+        if !self.began || played.len() < needs || played.len() > needs + LATE {
+            self.began = true;
+            let level = needs + LEAD;
+            while played.len() > level {
+                played.pop_front();
+            }
+            while played.len() < level {
+                played.push_front(0.0);
+            }
+        }
+        let mut left = Vec::with_capacity(needs);
+        let (mut heard, mut gone) = ([0.0f32; PART], [0.0f32; PART]);
+        for mic in self.mic[..needs].chunks_exact(PART) {
+            let sounds: Vec<f32> = played.drain(..PART).collect();
+            let taken = self.canceller.process_render_f32(&[&sounds], &mut [&mut gone]).is_ok() && self.canceller.process_capture_f32(&[mic], &mut [&mut heard]).is_ok();
+            left.extend_from_slice(if taken { &heard } else { mic });
+        }
+        self.mic.drain(..needs);
+        left
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    played: Mutex<VecDeque<f32>>,
+    /// Why nothing is known of what is played.
+    unknown: Mutex<Option<String>>,
+    over: AtomicBool,
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The canceller of one session, with a thread that listens to what is
+/// played for as long as it lasts.
+pub struct Echo {
+    shared: Arc<Shared>,
+    clear: Clear,
+}
+
+impl Echo {
+    pub fn new(open: Played) -> Echo {
+        let shared = Arc::new(Shared::default());
+        let to = shared.clone();
+        crate::spawn("voice-played", move || {
+            let read = || -> Result<(), String> {
+                let mut read = open()?;
+                while !to.over.load(Ordering::SeqCst) {
+                    let sound = read()?;
+                    let mut played = lock(&to.played);
+                    played.extend(sound);
+                    // Nobody takes it before the microphone is open.
+                    let most = played.len().saturating_sub(RATE);
+                    played.drain(..most);
+                }
+                Ok(())
+            };
+            if let Err(why) = read() {
+                *lock(&to.unknown) = Some(why);
+                lock(&to.played).clear();
+            }
+        });
+        Echo { shared, clear: Clear::new() }
+    }
+
+    /// The microphone's sound without what was played.
+    pub fn take(&mut self, sound: &[f32]) -> Vec<f32> {
+        self.clear.take(sound, &mut lock(&self.shared.played))
+    }
+
+    /// Told once: why what is played stays in.
+    pub fn unknown(&self) -> Option<String> {
+        lock(&self.shared.unknown).take()
+    }
+}
+
+impl Drop for Echo {
+    fn drop(&mut self) {
+        self.shared.over.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Something like speech: noise in syllables, the same each time.
+    fn speech(seconds: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        let mut low = 0.0;
+        (0..seconds * RATE)
+            .map(|n| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let noise = (state >> 40) as f32 / (1u64 << 23) as f32 - 1.0;
+                low = 0.7 * low + 0.3 * noise;
+                let syllable = (n as f32 / RATE as f32 * 4.0 * std::f32::consts::PI).sin().max(0.0);
+                low * syllable * 0.4
+            })
+            .collect()
+    }
+
+    fn power(sound: &[f32]) -> f32 {
+        10.0 * (sound.iter().map(|s| s * s).sum::<f32>() / sound.len() as f32).max(1e-12).log10()
+    }
+
+    /// The loudspeaker at the microphone, `late` samples after it was played.
+    fn at_the_microphone(played: &[f32], late: usize) -> Vec<f32> {
+        let of = |n: usize, by: usize| n.checked_sub(by).map_or(0.0, |n| played[n]);
+        (0..played.len()).map(|n| 0.5 * of(n, late) + 0.2 * of(n, late + 90) - 0.1 * of(n, late + 400)).collect()
+    }
+
+    /// Both arrive in pieces, the loudspeaker's unevenly.
+    fn goes_through(mic: &[f32], played: &[f32]) -> Vec<f32> {
+        let (mut clear, mut waits, mut out, mut given) = (Clear::new(), VecDeque::new(), Vec::new(), 0);
+        for (n, piece) in mic.chunks(330).enumerate() {
+            let upto = ((n + 1) * 330 - (n % 3) * 100).min(played.len());
+            waits.extend(&played[given..upto.max(given)]);
+            given = given.max(upto);
+            out.extend(clear.take(piece, &mut waits));
+        }
+        out
+    }
+
+    #[test]
+    fn what_is_played_is_taken_out_and_the_person_stays() {
+        let played = speech(12, 7);
+        for late in [300, 1500, 3200] {
+            let echo = at_the_microphone(&played, late);
+            let left = goes_through(&echo, &played);
+            let end = 8 * RATE..11 * RATE;
+            let less = power(&echo[end.clone()]) - power(&left[end.clone()]);
+            println!("{} ms later: {less:.0} dB less", late * 1000 / RATE);
+            assert!(less > 20.0, "only {less:.0} dB less, {late} samples later");
+            // The person speaks in the pauses of it and over it.
+            let person: Vec<f32> = speech(12, 99).into_iter().enumerate().map(|(n, s)| if n > 8 * RATE { s } else { 0.0 }).collect();
+            let both: Vec<f32> = echo.iter().zip(&person).map(|(a, b)| a + b).collect();
+            let left = goes_through(&both, &played);
+            let lost = power(&person[end.clone()]) - power(&left[end]);
+            assert!(lost < 6.0, "{lost:.0} dB of the person were lost");
+        }
+    }
+
+    #[test]
+    fn nothing_is_lost_where_nothing_plays() {
+        let person = speech(4, 5);
+        let left = goes_through(&person, &[]);
+        assert!(person.len() - left.len() < PART);
+        assert!((power(&person[RATE..]) - power(&left[RATE..])).abs() < 3.0);
+    }
+
+    #[test]
+    fn why_it_is_not_known_is_told_once() {
+        let echo = Echo::new(|| Err("no permission".into()));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < until {
+            if let Some(why) = echo.unknown() {
+                assert_eq!(why, "no permission");
+                return assert_eq!(echo.unknown(), None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("never told");
+    }
+}

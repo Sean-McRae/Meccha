@@ -173,7 +173,7 @@ into the message box. `event` is what `meccha voice --json` prints:
 | `state`: `state` | `preparing`, `listening` and `speech` (the microphone is open), `finishing` (it is closed, the last words are worked out) |
 | `text`: `settled`, `changing`, `text` | Everything heard so far. `changing` may still be another word |
 | `levels`: `levels` | How loud it was, 0 to 1, one for every 20 ms since the last one; 20 lines a second. None when the waveform is off |
-| `notice`: `kind`, `message` | Something about the microphone (`Silent`, `TooQuiet`, `Clipping`, `MicrophoneChanged`, `SoundLost`), or `Silence`: it stops after a minute in which nobody speaks. `kind` null: that is over |
+| `notice`: `kind`, `message` | Something about the microphone (`Silent`, `TooQuiet`, `Clipping`, `MicrophoneChanged`, `SoundLost`, and in `talk` `LoudspeakerUnknown`: what this computer plays is not taken out), or `Silence`: it stops after a minute in which nobody speaks. `kind` null: that is over |
 | `final`: `text`, `doubts`, `send` | The end. `doubts` `[[from, to]]` are words it was unsure of, counted as in JavaScript. `send` true: the person wants it sent at once; leave it when a command stands in the box |
 | `cancelled`: `text` | The end; `text` is what was heard, to bring back |
 | `needs_model`: `offer` | The end: the speech model is missing. The command `/voice` asks for it; while it loads there are `progress` events (`done`, `total`), with `id` null |
