@@ -21,6 +21,7 @@ const { walk } = require('./playtest-walk.js');
 const { measure } = require('./playtest-measure.js');
 const { long } = require('./playtest-long.js');
 const { first } = require('./playtest-first.js');
+const { madeForMac } = require('./made-for-mac.js');
 const chat = require('./chat.js');
 
 let work = null; // everything this run writes, removed at the end
@@ -258,17 +259,8 @@ async function run(win) {
   app.exit(failed ? 1 : 0);
 }
 
-/** What the built app says of itself to macOS, which shows it when it asks the person. */
-function madeForMac(check) {
-  const { execFileSync } = require('node:child_process');
-  const file = path.join(path.dirname(app.getPath('exe')), '..', 'Info.plist');
-  const said = JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', file], { encoding: 'utf8' }));
-  const wanted = require('../package.json').build?.mac.extendInfo;
-  for (const [name, words] of Object.entries(wanted || { NSMicrophoneUsageDescription: 'Meccha ', NSAudioCaptureUsageDescription: 'Meccha ' })) check(`the app has its ${name}`, String(said[name]).startsWith(words), said[name]);
-}
-
 async function basics({ js, call, get, check, shot }) {
-  if (process.platform === 'darwin' && app.isPackaged) madeForMac(check);
+  if (process.platform === 'darwin' && app.isPackaged) madeForMac(path.join(path.dirname(app.getPath('exe')), '..', '..'), check);
   const info = await js('window.meccha.info()');
   check('the meccha program is found and says its version', info.binaryFound && !!info.cliVersion, info);
   check('the page has no way to the system', await js(`typeof require === 'undefined' && typeof process === 'undefined'`));

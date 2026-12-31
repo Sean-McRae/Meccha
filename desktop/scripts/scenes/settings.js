@@ -131,6 +131,21 @@ module.exports = [
       await shot('done');
     },
   }),
+  settings('permission-asks', 'capabilities', {
+    commands: { '/plugins add': { markdown: '✓ **Installed map-maker**', ask: { kind: 'permission', tool: 'Bash', title: 'Run a command', input: { command: 'npm install map-maker' }, warnings: ['Runs outside the sandbox: it can change any file and use the network', 'Your rule Bash(npm install:*) asks every time'], reason: 'ask rule `Bash(npm install:*)`' } } },
+    async act({ js, wait, shot }) {
+      await js(press('Plugins'));
+      await wait(300);
+      await js(press('Find'));
+      await wait(300);
+      await js(press('Install'));
+      await wait(250);
+      await js(`[...document.querySelectorAll('dialog:last-of-type .btn.primary')].pop().click(); 1`);
+      await wait(400);
+      if (await js(`document.querySelectorAll('dialog.set-ask .ask-warnings li').length`) !== 1) throw new Error('One warning, and the rule beside it');
+      await shot();
+    },
+  }),
   settings('hooks', 'capabilities', { async act({ js, wait, shot }) { await js(press('Hooks')); await wait(350); await shot(); } }),
   settings('security-restricted', 'security', {
     trust: 'restricted',
@@ -147,6 +162,32 @@ module.exports = [
   settings('checkup-bad', 'checkup', { answers: { checkUp: { ok: true, well: false, version: '0.23.0', server: { ok: false, address: 'http://127.0.0.1:8080/v1', models: 0, error: 'network error: error sending request for url (http://127.0.0.1:8080/v1/models): Connection refused (os error 10061)' }, model: { name: 'etude-code-32b', listed: true }, chat: { ok: null }, tools: { ok: false }, connectors: { ok: true, count: 0, servers: [] }, counts: { skills: 3, helpers: 10, commands: 0, instructions: 0 }, warnings: ['Restricted folder: its hooks and skills are ignored until you trust it · meccha trust'] } } }),
   settings('voice-language', 'voice', { async act({ js, wait, shot }) { await js(press('Choose')); await wait(400); await shot(); } }),
 
+  // With one column the pages are a page of their own: there and back by keyboard, and the search leads to its hit.
+  settings('one-column', 'general', { size: '480x620', async act({ js, wait, shot, type, key, win, zoom }) {
+    win.setContentSize(Math.round(480 * zoom), Math.round(620 * zoom));
+    await wait(200);
+    await js(`document.querySelector('.settings-main h2').focus(); 1`);
+    const must = async (test, words) => { if (!(await js(test))) throw new Error(words); };
+    await must(`document.activeElement.matches('.settings-main h2') && !document.querySelector('.settings-side').offsetWidth`, 'The page should have the room to itself');
+    await shot();
+    await js(`document.querySelector('.settings-list').focus(); 1`);
+    await key('Space');
+    await wait(80);
+    await must(`document.activeElement.dataset.page === 'general' && !document.querySelector('.settings-main').offsetWidth`, 'The list should come in the place of the page');
+    await shot('list');
+    await key('Down');
+    await wait(80);
+    await must(`document.activeElement.dataset.page === 'appearance' && !!document.querySelector('.settings-side').offsetWidth`, 'The arrow keys should stay in the list');
+    await key('Space');
+    await wait(80);
+    await must(`document.activeElement.matches('.settings-main h2') && document.activeElement.textContent === 'Appearance'`, 'The chosen page should open');
+    await js(`document.querySelector('.settings-list').click(); document.querySelector('.settings-side input').focus(); 1`);
+    await type('size');
+    await js(`document.querySelector('.nav-item.hit').click(); 1`);
+    await wait(250);
+    await must(`!document.querySelector('.settings-side').offsetWidth && !!document.activeElement.closest('[data-setting="textSize"]')`, 'A hit should lead to its setting');
+    await shot('found');
+  } }),
   settings('search', 'general', { async act({ js, shot, type, key, wait }) {
     await js(`document.querySelector('.settings-side input').focus(); 1`);
     await type('size');
@@ -159,7 +200,9 @@ module.exports = [
     await shot('none');
   } }),
   settings('focus', 'general', { async act({ js, wait, shot, key }) {
-    await key('Down');
+    // With one column the arrow back stands where the list was.
+    if (await js(`!!document.querySelector('.settings-nav').offsetWidth`)) await key('Down');
+    else await js(`window.__meccha.runAction('settings.open', 'appearance'); document.querySelector('.settings-list').focus(); 1`);
     await wait(300);
     await shot('nav');
     await key('Tab');

@@ -130,7 +130,7 @@ module.exports = [
       for (const type of ['mouseDown', 'mouseUp']) s.win.webContents.sendInputEvent({ type, x: 8, y: Math.round(y) + 90, button: 'left', clickCount: 1 });
       await s.wait(150);
       await isTrue(s, `${hidden} && !${inert}`, 'A click on the chat did not close the panel');
-      s.win.setContentSize(1320, 700);
+      s.win.setContentSize(Math.round(1320 * s.zoom), 700); // wide enough for both, however large it is drawn
       await s.wait(200);
       await s.js(`window.__meccha.runAction('composer.focus')`);
       await s.key('j', ['control']);
@@ -246,6 +246,8 @@ module.exports = [
       await flood(s, 300);
       await quiet(s);
       await s.shot('1-top');
+      // In a low window the long parts are folded.
+      await s.js(`(() => { const head = document.querySelector('.act-section[aria-label="Files"] [aria-expanded]'); if (head.getAttribute('aria-expanded') === 'false') head.click(); })()`);
       await s.js(`document.querySelector('.act-section[aria-label="Files"] .act-more').click()`);
       await s.js(`document.querySelector('.panel-scroll').scrollTop = 4000`);
       await s.wait(100);

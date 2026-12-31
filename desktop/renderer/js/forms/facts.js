@@ -3,7 +3,9 @@
 // are found by the names the program uses, and what can be done about a row
 // stands in its `actions` ({ label, line }). A kind nobody thought of here
 // still shows. No page in the first half: scripts/facts.test.js checks it.
-import { yesWord } from '../composer/ask-rules.js';
+import { duration, tokens } from '../activity.js';
+import { isCommand, yesWord } from '../composer/ask-rules.js';
+import { modeInfo } from '../state.js';
 
 const str = (v) => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '').trim();
 const first = (row, keys) => keys.map((k) => str(row[k])).find(Boolean) || '';
@@ -50,7 +52,7 @@ export function factRow(row) {
 
 // What was held for the person is answered with the words of every other question.
 const ANSWERS = [
-  [/^\/mission approve \S/, (row) => yesWord([row.reason])],
+  [/^\/mission approve \S/, (row) => (isCommand(row.tool) ? 'Yes' : yesWord([row.reason]))],
   [/^\/mission always \S/, () => 'Yes, and don’t ask again in this mission'],
   [/^\/mission deny \S/, () => 'No'],
 ];
@@ -78,6 +80,56 @@ export const isFinal = (line) => /^\/\S+\s+(clear|forget|unseal|remove|delete)\b
  * Else the words say it whole. A goal has more to say than its lists.
  */
 export const standsIn = (data) => !!data && !str(data.goal) && factLists(data).some((l) => l.rows.some((r) => r.actions.length || r.type));
+
+/**
+ * Whether an answer only says that there is nothing: all its lists are empty,
+ * or it is one line that says no. The form then says it in its own words.
+ */
+export function saysNothing({ ok, markdown, data }) {
+  if (!ok) return false;
+  if (!data.length) return /^\W*(no|nothing)\b[^\n]*$/i.test(markdown.trim());
+  const lists = data.flatMap((d) => (str(d && d.goal) ? [[d]] : Object.entries(d || {}).filter(([key, v]) => key !== 'actions' && Array.isArray(v)).map(([, v]) => v)));
+  return lists.length > 0 && lists.every((l) => !l.length);
+}
+
+const read = (n) => `${tokens(n)} tokens`;
+/** What a line of the answer says, `- **folder:** …`, without the hints for a terminal. */
+const line = (markdown, name) => ((new RegExp(`^- \\*\\*${name}:\\*\\* (.*)$`, 'm').exec(markdown) || [])[1] || '').replace(/\\(?=[^\w\s])/g, '').split(' · ').filter((part) => !/^\//.test(part) || name === 'folder');
+const withCount = (n, markdown, name) => [read(n), ...line(markdown, name).slice(1)].join(', ');
+const usage = (u, markdown) => [
+  ['Read by the model', read((u || {}).input_tokens)],
+  u && u.cache_read_input_tokens ? ['Of it read before', read(u.cache_read_input_tokens)] : null,
+  ['Written by it', read((u || {}).output_tokens)],
+  ['Price', (/\$[\d.,]*\d/.exec(markdown) || [])[0]],
+  ['Counted', /since you resumed/.test(markdown) && 'Since this chat was opened again'],
+];
+const FACTS = {
+  context: (d, md) => [['This chat', withCount(d.conversation, md, 'conversation')], ['What it remembers', withCount(d.memory, md, 'memory')], ['Its tools', withCount(d.tools, md, 'tools')], ['How Meccha works', read(d.own)]],
+  usage: (d, md) => usage(d.usage, md),
+  status: (d, md) => [
+    // What is wrong with the connection stands there in place of the name.
+    ['Model', line(md, 'model').join(' at ').replace(/\s*→.*$/, '') || str(d.model)],
+    ['Permissions', modeInfo(d.mode).label],
+    ['Folder', line(md, 'folder').join(', ') || str(d.folder)],
+    ['Mission', line(md, 'mission').join(', ')],
+    d.context && d.context.window ? ['In view of the model', `${tokens(d.context.used)} of ${read(d.context.window)}`] : null,
+    ...usage(d.usage, md),
+  ],
+  mission_settings: (d) => [
+    ['A question waits for you', d.questions_wait_secs ? duration(d.questions_wait_secs * 1000) : 'Not at all, Meccha decides'],
+    ['While you are away', d.unattended_wait_secs ? `It waits ${duration(d.unattended_wait_secs * 1000)}` : 'Meccha decides at once'],
+    ['You count as away', `After ${duration(d.away_after_secs * 1000)} without a key pressed or a look at Meccha`],
+    ['Before Meccha decides', `It hears ${d.advisers} advisers, each on its own`],
+    ['Their model', (d.models || []).join(', ')],
+    ['Now', d.unattended && 'It treats you as away'],
+  ],
+};
+
+/** An answer about this chat as names and words, [[name, words]], or null for a kind it does not know. */
+export function factWords(data, markdown = '') {
+  const of = data && Object.hasOwn(FACTS, data.kind) && FACTS[data.kind];
+  return of ? of(data, markdown).filter((row) => row && row[1]) : null;
+}
 
 /** What is proven of a mission so far, and what it asks: the rest of it stands elsewhere. */
 export function proofOf(data) {

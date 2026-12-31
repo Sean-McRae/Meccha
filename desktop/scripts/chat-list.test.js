@@ -14,6 +14,7 @@ test('in the sidebar a time is as short as it can be', async () => {
   assert.equal(briefTime(at(2026, 2, 12, 8, 0), NOW), '6 d');
   assert.equal(briefTime(at(2026, 1, 2, 8, 0), NOW), '2 Feb');
   assert.equal(briefTime(0, NOW), '');
+  assert.equal(briefTime(1, NOW), '', 'a time that was never written down is no year 1969');
 });
 
 test('times are relative while recent and dates when old', async () => {

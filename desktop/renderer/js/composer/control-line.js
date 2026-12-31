@@ -29,6 +29,8 @@ export function createControlLine() {
     const now = controlOf(chat);
     ask = ((chat && chat.asks) || []).find((a) => isMouseAsk(a) && !a.answering) || null;
     el.classList.toggle('hidden', !now && !ask);
+    el.classList.toggle('asks', !!ask); // what it asks for is there to the last word
+    what.classList.toggle('truncate', !ask);
     if (!now && !ask) return;
     const app = (ask && ask.app) || (now && now.app) || '';
     const words = [controlWords({ ...now, app, ask }), ask ? ask.reason || (app && `For ${app}`) || '' : now.wait ? app : now.what];

@@ -49,6 +49,17 @@ struct Program {
     raised: bool,
 }
 
+/// A text, as UI Automation compares it.
+fn words_in(text: &str) -> VARIANT {
+    let mut v = VARIANT::default();
+    unsafe {
+        let inner = &mut *v.Anonymous.Anonymous;
+        inner.vt = VT_BSTR;
+        inner.Anonymous.bstrVal = std::mem::ManuallyDrop::new(BSTR::from(text));
+    }
+    v
+}
+
 pub struct Windows {
     uia: IUIAutomation,
     /// Everything of a control and all below it; the same of one alone.
@@ -1033,6 +1044,14 @@ impl Desk for Windows {
                 Act::Focus => el.SetFocus().is_ok(),
                 Act::Mark => el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).and_then(|p| p.DocumentRange()).is_ok_and(|all| done(all.Select())),
                 Act::Write(text) => self.write_over(&el, text).is_some_and(done),
+                Act::Bring(name) => el.GetCurrentPatternAs::<IUIAutomationItemContainerPattern>(UIA_ItemContainerPatternId).is_ok_and(|p| {
+                    let next = |after: Option<&IUIAutomationElement>| p.FindItemByProperty(after, UIA_NamePropertyId, &words_in(name)).ok();
+                    let Some(one) = next(None).filter(|one| next(Some(one)).is_none()) else { return false };
+                    if let Ok(p) = one.GetCurrentPatternAs::<IUIAutomationVirtualizedItemPattern>(UIA_VirtualizedItemPatternId) {
+                        let _ = p.Realize();
+                    }
+                    one.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).is_ok_and(|p| done(p.ScrollIntoView()))
+                }),
                 Act::Set(text) => {
                     if self.choose(&el, text) {
                         return Ok(true);

@@ -52,6 +52,28 @@ test('a yes for all a mission sends is no yes to one message, and its no lets th
   assert.equal(isRisky(ask), true, 'nothing is chosen before the person chooses');
 });
 
+test('only what will happen is a warning; what explains an answer stands at that answer', async () => {
+  const { askWords, choicesOf, isRisky } = await load();
+  const sends = { kind: 'permission', tool: 'GoalUpdate', warnings: ['Sends to Anna in Mail: “the weekly report”', 'Yes counts for every message there until this mission ends; other people and places, paying, deleting and sharing are still asked'] };
+  assert.deepEqual(askWords(sends).warnings, ['Sends to Anna in Mail: “the weekly report”']);
+  assert.match(choicesOf(sends).find((c) => c.choice === 'allow').detail, /^Yes counts for every message/);
+  assert.equal(askWords({ ...sends, reason: sends.warnings[1] }).why, '', 'and is said once');
+  const works = { kind: 'permission', tool: 'Browser', always: 'Yes, and let Meccha work there', warnings: ['Sends to Anna', 'A lasting yes is for working there: sending is asked for by itself'] };
+  assert.match(choicesOf(works).find((c) => c.choice === 'always').detail, /^A lasting yes/);
+  assert.match(askWords({ ...works, always: null }).why, /^A lasting yes/, 'nothing the program says is lost');
+  const rule = { kind: 'permission', warnings: ['Your rule Bash(npm publish:*) asks every time'], reason: 'ask rule `Bash(npm publish:*)`' };
+  assert.deepEqual([askWords(rule).warnings, askWords(rule).why], [[], 'Your rule Bash(npm publish:*) asks every time']);
+  assert.equal(askWords({ ...rule, reason: 'writes outside this folder' }).why, 'Your rule Bash(npm publish:*) asks every time. Writes outside this folder', 'another reason is told too');
+  assert.equal(isRisky(rule), true, 'and still nothing is chosen beforehand');
+  // A line that says more than that, or one nobody knows, stays a warning.
+  for (const line of ['Your rule Bash(x) asks every time; get.js came from tides.example in this session', 'Yesterday’s copy is deleted', 'Something new']) assert.deepEqual(askWords({ kind: 'permission', warnings: [line] }).warnings, [line]);
+});
+
+test('a program that waits for a line is never called “false”', async () => {
+  const { askWords } = await load();
+  assert.equal(askWords({ kind: 'input', title: '', tool: 'Bash', prompt: 'Overwrite?' }).title, 'A running command waits for you');
+});
+
 test('what is bought, sent or deleted is named on the button', async () => {
   const { yesWord, askWords, choicesOf } = await load();
   assert.equal(yesWord(['Spends money or places an order']), 'Buy');
@@ -64,6 +86,31 @@ test('what is bought, sent or deleted is named on the button', async () => {
   assert.equal(askWords({ kind: 'permission', title: 'Run a command' }).title, 'Run a command?');
   assert.equal(askWords({ kind: 'plan', title: 'Start on this plan?' }).title, 'Start on this plan?');
   assert.equal(askWords({ kind: 'question', title: 'Connect a provider' }).title, 'Connect a provider');
+});
+
+test('the yes to a command is Yes; Send belongs to a message', async () => {
+  const { choicesOf, yesWord } = await load();
+  const yes = (fields) => choicesOf({ kind: 'permission', ...fields })[0].label;
+  assert.equal(yes({ tool: 'Bash', warnings: ['Pushes to a remote repository'] }), 'Yes');
+  assert.equal(yes({ tool: 'Bash', warnings: ['Sends email'] }), 'Yes');
+  assert.equal(yes({ tool: 'Browser', warnings: ['Sends to Anna on mail.example: “At one?”'] }), 'Send');
+  assert.equal(yesWord(['pushes to a remote']), 'Yes');
+});
+
+test('what the browser and the computer do is said in words, with the names of the page', async () => {
+  const { stepsOf } = await load();
+  const lines = (tool, input, title = '') => stepsOf({ tool, input, title }).map((s) => s.line);
+  assert.deepEqual(lines('Browser', { action: 'click', index: 4, '@page': { names: { 4: 'Send' } } }), ['Click “Send”']);
+  assert.deepEqual(lines('Browser', { action: 'click', params: { index: 4 } }), ['Click something that has no name']);
+  assert.deepEqual(lines('Browser', { action: 'click', target: 'Delete Invoice 47', '@page': { names: { 'Delete Invoice 47': 'Delete' } } }), ['Click “Delete” (Delete Invoice 47)']);
+  assert.deepEqual(lines('Computer', { action: 'type', target: 3, text: 'At one?', '@desk': { names: { 3: 'Message Anna' } } }), ['Type “At one?” into “Message Anna”']);
+  assert.deepEqual(lines('Computer', { action: 'click', x: 1, y: 2, '@desk': { names: { '1, 2': 'Delete all' } } }), ['Click “Delete all”']);
+  assert.deepEqual(lines('Computer', { action: 'set', target: 'Volume', value: 0 }), ['Set “Volume” to “0”']);
+  assert.deepEqual(lines('Browser', { action: 'batch', steps: [{ action: 'key_press', key: 'Enter' }, { action: 'navigate', url: 'https://a.example' }] }), ['Press Enter', 'Open https://a.example']);
+  // What cannot be said in the line stands beside it, never only behind "Details".
+  assert.deepEqual(stepsOf({ tool: 'Browser', title: '', input: { action: 'fill', fields: { Card: '••••' }, submit: 'Book', timeout: 5 } }), [{ line: 'Fill in', rest: { fields: { Card: '••••' }, submit: 'Book' } }]);
+  assert.deepEqual(stepsOf({ tool: 'Browser', title: '', input: { action: 'some_new_act', note: 'x' } }), [{ line: 'Some new act', rest: { note: 'x' } }]);
+  assert.equal(stepsOf({ tool: 'mcp__mail__send', input: { to: 'Anna' } }), null);
 });
 
 test('an option that only closes the question is no second way out', async () => {

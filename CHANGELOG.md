@@ -27,6 +27,8 @@ All notable changes to Meccha, newest first.
 - **Games that do not wait.** The agent hears at once what moves on the screen, in which color, where and how fast. It can give its hands an order before a game starts, let the order start it, and replace it with a better one while the hands go on. The answer says what came of it: how many were caught, lost or never seen.
 - **Hands that hear.** While the agent listens to a program, an order can act on a beep at once.
 - **Places in one reply are all of the picture seen before it.** Several calls in one reply no longer read their numbers in each other's new pictures; `"picture": 5` names another one.
+- **The right row, also in a list that moves.** Where several buttons or fields have the same name, Meccha tells them by their row: it looks once more right before it presses or types, follows the row when a new one came in above it, and names it in the answer: Clicked "Accept" (Request 39). When the row is gone, nothing is pressed.
+- **A list is chosen from its own entries only**, not from those of another list in the window.
 - **Enter in a field no longer presses the button used last** in classic Windows programs.
 
 ### Permissions

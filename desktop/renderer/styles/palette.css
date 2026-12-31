@@ -278,6 +278,14 @@ dialog.help {
   overflow-y: auto;
 }
 
+/* In a low window the whole of it scrolls, not a strip of two rows. */
+@media (max-height: 560px) {
+  .help-rows {
+    height: auto;
+    overflow: visible;
+  }
+}
+
 .help-rows h3 {
   padding: 10px 10px 4px;
   color: var(--text-3);

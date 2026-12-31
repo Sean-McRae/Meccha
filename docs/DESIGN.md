@@ -4868,6 +4868,15 @@ command to run; never ask for secrets in chat.
   `wait` and `batch` join them. `screenshot` shows the screen, a window or
   a region in full detail. Pictures are at most 1568 px long; points are
   scaled back and follow a window that has moved.
+- Several alike are told apart by what they stand with (`hands/same.rs`): a
+  line keeps the words of its row and the control that says the first of
+  them, not only its own identity, since some programs hand their controls on
+  from row to row. An index means the control the model saw when it wrote the
+  call. Right before a press or a letter both are asked for once more; if the
+  row has moved it is found again, if it is gone nothing is done, and a place
+  in a picture whose row has changed since is not pressed. Between that look
+  and the act nothing can be stopped: `tests/moving.rs` prints how long it is,
+  and the answer says so when the window moved in just that time.
 - `crates/desk`: the trait `Desk` has few plain primitives, one backend per
   system; everything clever is in `hands.rs` and the same everywhere: a
   control is found again when it moved, does its work through its own

@@ -469,7 +469,7 @@ async function tellMission(line) {
   return res.ok;
 }
 
-const part = (label, lines, kind = '') => (lines.length ? h('div.mission-part', { class: kind }, h('p.act-label', label), lines.map((l) => h('p.selectable', { dir: 'auto' }, l))) : null);
+const part = (label, lines) => (lines.length ? h('div.mission-part', h('p.act-label', label), lines.map((l) => h('p.selectable', { dir: 'auto' }, l))) : null);
 
 /** What it is about, what stands in its way, what comes next, and what has to be true at the end. */
 export function missionView(mission) {
@@ -489,7 +489,7 @@ export function missionView(mission) {
   return h(
     'div.mission-view',
     h('p.mission-goal.selectable', mission.goal),
-    part('What it needs', mission.blockers, 'warn'),
+    part('What it needs', mission.blockers),
     part('Next', mission.next),
     sends,
     mission.criteria.length ? h('div', h('p.act-label', 'Done when'), mission.criteria.map((c) => stepRow(c.status, c.text, { completed: 'Met', stopped: 'Not met', in_progress: 'Being checked', pending: 'Open' }[c.status]))) : null
