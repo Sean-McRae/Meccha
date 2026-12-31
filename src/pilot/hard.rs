@@ -311,6 +311,28 @@ else if(on==='between')l.addEventListener('keydown',e=>{{if(e.target.value.lengt
     c.a.stop().await;
 }
 
+/// What is far below the view is in no list of the agent's, and drawn anew
+/// before anything can be done with it: it is known by what it was when it
+/// was found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_below_the_view_is_followed_too() {
+    let page = "<h1>Queue</h1><div id=l></div><script>let did=[];const notes={},l=document.querySelector('#l');const draw=()=>{l.innerHTML='';for(let i=70;i>28;i--){const r=document.createElement('p');\
+r.innerHTML='Request '+i+' <button>Accept</button> <input aria-label=\"Note '+i+'\">';const f=r.querySelector('input');f.value=notes[i]||'';f.oninput=()=>notes[i]=f.value;r.querySelector('button').onclick=()=>did.push(i);l.append(r)}};draw();setInterval(draw,60)</script>";
+    let Some(c) = Counted::on(&[("/", page)]).await else { return };
+    c.go("/").await;
+    let mut said = Vec::new();
+    for _ in 0..4 {
+        said.push(c.call("input", json!({"target": "Note 31", "text": "call back"})).await);
+        if noted(&c, 31).await == "call back" {
+            break;
+        }
+    }
+    assert_eq!(noted(&c, 31).await, "call back", "{}", said.join("\n~~ "));
+    assert!(said.last().unwrap().contains("Typed"), "{}", said.join("\n~~ "));
+    println!("a field below the view: {} calls", c.calls());
+    c.a.stop().await;
+}
+
 /// The keyboard goes on by itself from a box that is full, and to an editor
 /// that a key opens; what takes it away gets nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

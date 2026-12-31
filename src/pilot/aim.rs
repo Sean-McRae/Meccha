@@ -20,7 +20,15 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-const FIND_JS: &str = include_str!("find.js");
+/// What the last search found stays known until the next one, also where the
+/// page has drawn it anew since.
+const FOUND: &str = "meccha-found";
+
+/// `find.js` with what it takes from `who.js`.
+fn find_js() -> &'static str {
+    static ALL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| include_str!("find.js").replacen("WHO", crate::browser::input::heard::who_js(), 1))
+}
 /// How long a described target is waited for.
 const APPEAR: Duration = Duration::from_millis(2_500);
 
@@ -253,13 +261,15 @@ pub(super) struct Seen {
     with: String,
 }
 
-/// Something [`FIND_JS`] found.
+/// Something [`find_js`] found.
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub rank: i64,
     pub control: bool,
     pub about: String,
     pub node: EnhancedNode,
+    /// What it was when it was found, as the listener keeps it.
+    pub is: Value,
 }
 
 impl Drive<'_> {
@@ -335,7 +345,7 @@ impl Drive<'_> {
         }
         let about = seen.line.as_ref().map(|l| l.name.clone()).unwrap_or_default();
         let node = self.node(&page, page.session_id(), json!({"backendNodeId": index}), &about).await?;
-        self.adopt(&Hit { rank: 0, control: true, about, node }).await.map(Some)
+        self.adopt(&Hit { rank: 0, control: true, about, node, is: Value::Null }).await.map(Some)
     }
 
     /// An index as the last view has it.
@@ -493,10 +503,17 @@ impl Drive<'_> {
         }
         let (Ok(node), Ok(page)) = (dom.engine_node(index), self.focused().await) else { return false };
         let sid = crate::browser::input::targeting::session_for_node(&page, &node).await;
-        let want = was.line.as_ref().map_or(Value::Null, |l| {
-            let lines: Vec<&str> = was.with.lines().collect();
-            json!({"name": l.name, "lines": lines[lines.len().saturating_sub(3)..]})
-        });
+        // One that is in no view is compared with what it was when found.
+        let found = self.state.ext::<Meant>().take(node.backend_node_id);
+        let want = match (&was.line, found) {
+            (Some(l), _) => {
+                let lines: Vec<&str> = was.with.lines().collect();
+                json!({"name": l.name, "lines": lines[lines.len().saturating_sub(3)..]})
+            }
+            (None, Some(is)) => json!({"is": is}),
+            (None, None) => Value::Null,
+        };
+        let follow = follow || want["is"].is_object();
         let is = match fits(self.inst.cdp(), &self.inst, &sid, node.backend_node_id, &want, follow).await {
             Fits::Yes(is) => is,
             Fits::Gone => return false,
@@ -607,6 +624,9 @@ impl Drive<'_> {
     async fn adopt(&self, h: &Hit) -> Result<u64, String> {
         let id = h.node.backend_node_id;
         let page = self.focused().await?;
+        if h.is.is_object() {
+            self.state.ext::<Meant>().put(id, h.is.clone());
+        }
         let of = |d: &crate::browser::dom::selector_map::DomState| {
             d.engine_items().into_iter().find(|(_, n)| n.backend_node_id == id && n.session_id == h.node.session_id).map(|(i, _)| i)
         };
@@ -631,6 +651,7 @@ impl Drive<'_> {
     pub(super) async fn search(&self, q: &str, limit: usize) -> Result<(usize, Vec<Hit>), String> {
         let page = self.focused().await?;
         let e = |e: crate::browser::BrowserError| e.to_string();
+        let _ = page.send("Runtime.releaseObjectGroup", json!({"objectGroup": FOUND})).await;
         let world = page
             .send("Page.createIsolatedWorld", json!({"frameId": page.target_id(), "worldName": "meccha"}))
             .await
@@ -638,7 +659,7 @@ impl Drive<'_> {
         let found = page
             .send(
                 "Runtime.evaluate",
-                json!({"expression": format!("({FIND_JS})({},{limit})", json!(q)), "contextId": world["executionContextId"]}),
+                json!({"expression": format!("({})({},{limit})", find_js(), json!(q)), "contextId": world["executionContextId"], "objectGroup": FOUND}),
             )
             .await
             .map_err(e)?;
@@ -657,14 +678,14 @@ impl Drive<'_> {
         let values: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
         let total = values.first().and_then(|v| v["value"].as_u64()).unwrap_or(0) as usize;
         let mut hits = Vec::new();
-        for c in values.get(1..).unwrap_or_default().chunks(4) {
-            let [rank, control, about, el] = c else { break };
+        for c in values.get(1..).unwrap_or_default().chunks(5) {
+            let [rank, control, about, el, is] = c else { break };
             let Some(oid) = el["objectId"].as_str() else { continue };
             let about = about["value"].as_str().unwrap_or("").to_string();
             let node = self.node(&page, page.session_id(), json!({"objectId": oid}), &about).await?;
-            hits.push(Hit { rank: rank["value"].as_i64().unwrap_or(9), control: control["value"].as_bool().unwrap_or(false), about, node });
+            let is = is["value"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            hits.push(Hit { rank: rank["value"].as_i64().unwrap_or(9), control: control["value"].as_bool().unwrap_or(false), about, node, is });
         }
-        let _ = page.send("Runtime.releaseObject", json!({"objectId": list})).await;
         Ok((total, hits))
     }
 

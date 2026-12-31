@@ -1,6 +1,8 @@
 (q, limit) => {
+  const W = WHO;
   // Everything on the page, on screen or not, that answers to `q`:
-  // controls by their name, and text. Ranked; elements come back as objects.
+  // controls by their name, and text. Ranked; elements come back as objects,
+  // each with what it is at this moment.
   const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const want = norm(q), words = want.split(' ').filter(Boolean);
   const control = 'a[href],button,input:not([type=hidden]),select,textarea,summary,[contenteditable]:not([contenteditable=false]),[onclick],[tabindex]:not([tabindex="-1"]),' +
@@ -85,5 +87,5 @@
     const r = row(e);
     return r && o.k > 0 || keep.length > 1 && r ? `${s} in "${r.slice(0, 80)}"` : s;
   };
-  return [keep.length + out.length - best.length, ...keep.slice(0, limit).flatMap((o) => [o.k, o.c, about(o), o.e])];
+  return [keep.length + out.length - best.length, ...keep.slice(0, limit).flatMap((o) => [o.k, o.c, about(o), o.e, JSON.stringify(W.kept(W.who(o.e)))])];
 }

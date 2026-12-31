@@ -15,7 +15,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::actions::registry::py_strip;
-use crate::input::heard::{has_moved, AtOnce, Heard, Meant, Put, NOT_TYPED};
+use crate::input::heard::{has_moved, AtOnce, Heard, Meant, Put, MOVED, NOT_TYPED};
 use crate::input::secret::{is_secret_node, DOTS};
 use crate::pyfmt::{py_json, py_str, truthy};
 use crate::traits::{ActionCtx, ActionResult, EnhancedNode, ParamKind, ParamSpec};
@@ -176,6 +176,9 @@ pub async fn on_type_text(
                 .map_err(|_| BuError::browser("the field did not answer in time; nothing was typed"))??;
             let page = &ctx.page;
             let heard = Heard::active(page.cdp(), &ctx.instance, page.session_id()).await;
+            if heard.is_none() && matches!(node.tag.as_str(), "input" | "textarea") && !something_has_the_focus(page).await {
+                return Err(moved(format!("{MOVED}typed: nothing has the keyboard after a click on the field. Look at the page as it is now and decide")));
+            }
             type_guarded(ctx, text, &heard).await?;
             Ok(None)
         }

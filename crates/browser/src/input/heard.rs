@@ -47,6 +47,11 @@ pub fn has_moved(error: &str) -> bool {
     error.contains(MOVED) || error.contains(MOVED_ON)
 }
 
+/// What a thing on the page is, for other scripts of Meccha's.
+pub fn who_js() -> &'static str {
+    WHO_JS.trim()
+}
+
 fn setup() -> &'static str {
     static ALL: OnceLock<String> = OnceLock::new();
     ALL.get_or_init(|| HEARD_JS.replacen("WHO", WHO_JS.trim(), 1).trim().to_string())
@@ -112,7 +117,8 @@ pub enum Fits {
 }
 
 /// Whether a node still is what a view showed: `{name, lines}`, its words and
-/// the last ones it stood with. `follow`: where the page has drawn it anew,
+/// the last ones it stood with, or `{is}`, what it was when it was found.
+/// `follow`: where the page has drawn it anew,
 /// the one that is the same counts, and the action finds it by what it is.
 pub async fn fits(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, node: i64, want: &Value, follow: bool) -> Fits {
     let asked = tokio::time::timeout(PATIENCE, on_node(cdp, inst, sid, node, "fits(this, a, b)", &[want.clone(), json!(follow)], true)).await;
