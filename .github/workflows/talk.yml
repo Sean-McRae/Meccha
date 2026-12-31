@@ -8,6 +8,7 @@ on:
     paths:
       - "crates/voice/**"
       - "src/voice_mode/**"
+      - "desktop/main/playtest-voice.js"
       - ".github/workflows/talk.yml"
   workflow_dispatch:
 
@@ -46,6 +47,14 @@ jobs:
           flite -voice slt -t "$MECCHA_EARS_TEXT" -o "$RUNNER_TEMP/whole.wav"
           n=0
           while read -r line; do n=$((n+1)); flite -voice slt -t "$line" -o "$RUNNER_TEMP/speech/$n.wav"; done < tests/spoken/questions.txt
+          flite -voice slt -t "Stop." -o "$RUNNER_TEMP/stop.wav"
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci
+        working-directory: desktop
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -62,6 +71,7 @@ jobs:
           MECCHA_VOICE_TEST: speaker_booth
           MECCHA_TALK_SPEECH: ${{ runner.temp }}/speech
           MECCHA_EARS_SPEECH: ${{ runner.temp }}/whole.wav
+          MECCHA_TALK_STOP: ${{ runner.temp }}/stop.wav
         run: |
           cat > "$RUNNER_TEMP/sound.sh" <<'EOS'
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/run"
@@ -71,10 +81,21 @@ jobs:
           pactl set-default-sink booth
           pactl load-module module-remap-source master=booth.monitor source_name=speaker_booth
           pactl set-default-source speaker_booth
-          cargo test --locked -p meccha-voice --test whole_way -- --nocapture
-          cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture
+          cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
+          cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture || failed=1
+          export MECCHA_BIN="$PWD/target/debug/meccha"
+          cd desktop
+          xvfb-run -a node_modules/electron/dist/electron . --no-sandbox --playtest="$PWD/playtest-out" --part=voice || failed=1
+          exit ${failed:-0}
           EOS
-          dbus-run-session -- bash -e "$RUNNER_TEMP/sound.sh"
+          dbus-run-session -- bash "$RUNNER_TEMP/sound.sh"
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: talk-linux
+          path: desktop/playtest-out
+          if-no-files-found: ignore
+          retention-days: 7
 
   windows:
     name: Windows
@@ -103,10 +124,20 @@ jobs:
               $s.SetOutputToWaveFile("$env:RUNNER_TEMP\speech\$n.wav")
               $s.Speak($line)
             }
+            $s.SetOutputToWaveFile("$env:RUNNER_TEMP\stop.wav")
+            $s.Speak("Stop.")
             $s.Dispose()
           }
           "MECCHA_EARS_SPEECH=$env:RUNNER_TEMP\whole.wav" >> $env:GITHUB_ENV
           "MECCHA_TALK_SPEECH=$env:RUNNER_TEMP\speech" >> $env:GITHUB_ENV
+          "MECCHA_TALK_STOP=$env:RUNNER_TEMP\stop.wav" >> $env:GITHUB_ENV
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci
+        working-directory: desktop
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -119,3 +150,18 @@ jobs:
       - run: cargo test --locked -p meccha --test live_cli --no-run
       - run: cargo test --locked -p meccha-voice --test whole_way -- --nocapture
       - run: cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture
+      - name: The whole app
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: desktop
+        run: |
+          export MECCHA_BIN="$(cygpath -w "$GITHUB_WORKSPACE/target/debug/meccha.exe")"
+          node_modules/electron/dist/electron.exe . --playtest="$(cygpath -w "$PWD/playtest-out")" --part=voice | cat
+          exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: talk-windows
+          path: desktop/playtest-out
+          if-no-files-found: ignore
+          retention-days: 7
