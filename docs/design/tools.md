@@ -448,7 +448,8 @@ same picture to whoever reads it.
 - A place is said in the pixels of the picture **as the agent saw it**. The
   store knows that size, so it holds for a window that was made smaller, a part
   that was shown larger and a screen of any scaling. In a picture of our own the
-  words on a control do as well; several that fit are listed with their places.
+  words on a control do as well: a field and the label beside it are one thing,
+  and several that fit are listed with their places.
 - Sizes go by the picture's: a pen of a 320th of its longer side, letters of a
   52nd. Every line has a light and a dark edge, so that it is seen on both.
   Labels keep clear of the places that are marked.

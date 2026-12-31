@@ -91,6 +91,19 @@ fn numbers(at: &Value) -> Option<Vec<f32>> {
     (matches!(all.len(), 2 | 4) && all.iter().all(|n| n.is_finite())).then_some(all)
 }
 
+/// In one line and next to each other, or one in the other.
+fn together(a: &[i32; 4], b: &[i32; 4]) -> bool {
+    let high = a[3].min(b[3]).max(1);
+    let shared = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
+    let gap = a[0].max(b[0]) - (a[0] + a[2]).min(b[0] + b[2]);
+    shared * 2 >= high && gap <= high * 2
+}
+
+fn around(a: &[i32; 4], b: &[i32; 4]) -> [i32; 4] {
+    let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));
+    [x, y, (a[0] + a[2]).max(b[0] + b[2]) - x, (a[1] + a[3]).max(b[1] + b[3]) - y]
+}
+
 /// Where the words are in the picture as it was seen.
 fn by_words(words: &str, shown: Option<&Shown>) -> Result<[f32; 4], String> {
     let Some(shown) = shown.filter(|s| !s.words.is_empty()) else {
@@ -103,17 +116,24 @@ fn by_words(words: &str, shown: Option<&Shown>) -> Result<[f32; 4], String> {
     if found.is_empty() {
         found = pick(&|n| n.contains(&want));
     }
-    // A control and the words in it often have the same place.
-    found.dedup_by_key(|f| f.1);
-    match found[..] {
+    // A field and the label beside it, a button and the words on it have one
+    // name and are one thing.
+    let mut places: Vec<(&str, [i32; 4])> = Vec::new();
+    for (name, at) in found {
+        match places.iter_mut().find(|p| plain(p.0) == plain(name) && together(&p.1, at)) {
+            Some(p) => p.1 = around(&p.1, at),
+            None => places.push((name, *at)),
+        }
+    }
+    match places[..] {
         [(_, at)] => Ok(at.map(|n| n as f32)),
         [] => {
             let some: Vec<String> = shown.words.iter().take(12).map(|(name, _)| format!("\"{}\"", super::truncate_text(name, 40))).collect();
             Err(format!("\"{words}\" is not among what was read there. There is: {}. Or say its place as [x, y, width, height]", some.join(", ")))
         }
         _ => {
-            let all: Vec<String> = found.iter().take(8).map(|(name, at)| format!("\"{}\" at {at:?}", super::truncate_text(name, 40))).collect();
-            Err(format!("\"{words}\" fits {} places: {}. Say which one by its place", found.len(), all.join(", ")))
+            let all: Vec<String> = places.iter().take(8).map(|(name, at)| format!("\"{}\" at {at:?}", super::truncate_text(name, 40))).collect();
+            Err(format!("\"{words}\" fits {} places: {}. Say which one by its place", places.len(), all.join(", ")))
         }
     }
 }
@@ -391,7 +411,12 @@ mod tests {
         let shown = seen((400, 300), &[("Save booking", [10, 10, 90, 20]), ("Save", [10, 40, 40, 20]), ("Delete", [10, 70, 40, 20]), ("Delete all", [60, 70, 60, 20])]);
         assert_eq!(by_words("save", Some(&shown)), Ok([10.0, 40.0, 40.0, 20.0]));
         assert_eq!(by_words("booking", Some(&shown)), Ok([10.0, 10.0, 90.0, 20.0]));
+        // Two buttons beside each other are not one: they have other names.
         assert!(by_words("elete", Some(&shown)).unwrap_err().contains("fits 2 places"));
+        assert!(by_words("Edit", Some(&seen((400, 300), &[("Edit", [10, 70, 40, 20]), ("Edit", [10, 170, 40, 20])]))).unwrap_err().contains("fits 2 places"));
+        // A label, its field beside it, and the words in the field's button.
+        let form = seen((400, 300), &[("Berth", [10, 40, 60, 20]), ("Berth", [90, 36, 200, 28]), ("Save", [10, 90, 80, 30]), ("Save", [30, 96, 40, 18])]);
+        assert_eq!((by_words("Berth", Some(&form)), by_words("Save", Some(&form))), (Ok([10.0, 36.0, 280.0, 28.0]), Ok([10.0, 90.0, 80.0, 30.0])));
         assert!(by_words("Print", Some(&shown)).unwrap_err().contains("There is: \"Save booking\""));
         assert!(by_words("Save", None).unwrap_err().contains("[x, y, width, height]"));
     }
