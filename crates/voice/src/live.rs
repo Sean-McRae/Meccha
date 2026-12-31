@@ -230,7 +230,7 @@ impl<L: Listener> Dictation<L> {
 
     /// Forgets all that was heard and not taken yet.
     pub fn drop_all(self) -> Dictation<L> {
-        Dictation { along: self.along, took: self.took, gone: self.gone + self.speech.len(), ..Dictation::new(self.listener) }
+        Dictation { along: self.along, answers: self.answers, took: self.took, gone: self.gone + self.speech.len(), ..Dictation::new(self.listener) }
     }
 
     /// Takes whole frames of sound with the detector's verdict on each.
@@ -751,6 +751,9 @@ mod tests {
                 .unwrap()
         };
         assert_eq!((heard_after(false), heard_after(true)), (BREATH, SOON));
+        let mut dictation = Dictation::new(Numbers { passes: Vec::new(), live: true });
+        dictation.answers = true;
+        assert!(dictation.drop_all().answers, "also after something was played");
 
         // After a pass of a second it rests for one.
         let passes = |took: f64| {
