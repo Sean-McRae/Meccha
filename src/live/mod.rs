@@ -123,9 +123,10 @@ pub(crate) fn notice(text: &str) {
     }
 }
 
-/// A key of the terminal has a command that does the same.
+/// A key of the terminal has a command that does the same, or means nothing
+/// here.
 fn keys_as_commands(text: &str) -> String {
-    text.replace("ctrl+g", "/inbox")
+    [("ctrl+g", "/inbox"), (", full screen (ctrl+o)", ""), ("; ctrl+t does nothing again", "")].iter().fold(text.to_string(), |text, (key, instead)| text.replace(key, instead))
 }
 
 /// The session's id, as the events carry it.

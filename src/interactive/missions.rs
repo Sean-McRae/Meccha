@@ -83,6 +83,7 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
         shows::say(&shown);
         let mut facts = mission_facts(mission);
         facts["phase"] = json!(shown.face.stage);
+        facts["held"] = json!(crate::daemon::held::pending(&agent.session_dir).iter().map(held_facts).collect::<Vec<_>>());
         return page::data("mission", facts);
     }
     let width = out_width();
@@ -123,12 +124,12 @@ fn mission_facts(mission: &crate::harness::Mission) -> Value {
         "goal": mission.goal, "status": mission.status, "started_at": mission.created_at, "criteria": mission.criteria,
         "next": mission.next_steps, "blockers": mission.blockers, "outcome": mission.outcome, "charter": mission.ext.charter,
         "decisions": mission.ext.decisions.iter().map(decision_facts).collect::<Vec<_>>(),
-        "questions": mission.ext.pending_questions(), "held": mission.ext.pending_held().into_iter().map(held_facts).collect::<Vec<_>>(),
+        "questions": mission.ext.pending_questions(),
         "actions": actions,
     })
 }
 
-fn held_facts(h: &m::HeldAction) -> Value {
+fn held_facts(h: &crate::daemon::held::HeldAction) -> Value {
     let mut actions = vec![page::action("Approve and run it now", format!("/mission approve {}", h.id))];
     if !h.reach.is_once() {
         actions.push(page::action("Approve calls like it for this mission", format!("/mission always {}", h.id)));

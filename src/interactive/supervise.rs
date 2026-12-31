@@ -288,6 +288,14 @@ pub(crate) fn notify_command(args: &str, color: bool) {
         out_usage("/notify · /notify test", color);
         return;
     }
+    if live::on() {
+        // The program that leads the session knows what waits, and tells.
+        let sends = crate::alerts::describe();
+        page::heading("Notifications", "This session tells the app that leads it when something needs you, and the app tells you.");
+        page::facts(&[("Meccha's own", sends.clone().unwrap_or_else(|| "off in this session".into()))]);
+        page::note("/config notify changes what is told.");
+        return page::data("notify", json!({"sends": sends, "actions": [page::action("Change it", "/config notify")]}));
+    }
     let Some(terminal) = crate::alerts::terminal() else {
         out_note("Notifications are off in this session", color);
         return;
@@ -301,9 +309,7 @@ pub(crate) fn notify_command(args: &str, color: bool) {
     if terminal.progress {
         how.push("taskbar progress".into());
     }
-    if !live::on() {
-        rows.push(("terminal", how.join(" · ")));
-    }
+    rows.push(("terminal", how.join(" · ")));
     rows.push(("presence", if crate::presence::reporting() { "focus reports".to_string() } else { "keystrokes (no focus reports)".to_string() }));
     out_kv(&rows, color);
     write_out("\n");

@@ -1689,6 +1689,10 @@ pub(crate) async fn print_doctor(agent: &Agent, color: bool) {
         ("tuned to", commands::model_adaptivity_line(agent)),
     ];
     out_kv(&rows, color);
+    if live::on() {
+        let plain = |text: &str| crate::input::strip_terminal_sequences(text);
+        page::data("doctor", json!({"checks": rows.iter().map(|(name, said)| json!({"name": name, "said": plain(said), "ok": !plain(said).starts_with(theme::glyph::CROSS)})).collect::<Vec<_>>(), "warnings": warnings}));
+    }
     let hint = match (&problem, &models) {
         (Some(problem), _) => Some(problem.repl_step()),
         (None, Err(err)) => Some(crate::setup::repl_provider_hint(err)),

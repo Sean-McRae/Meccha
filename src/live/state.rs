@@ -239,8 +239,8 @@ pub(crate) fn commands() -> Value {
     let all = crate::interactive::complete::published();
     all.iter()
         .map(|entry| {
-            let subcommands: Vec<Value> = entry.subcommands.iter().map(|(name, about)| json!({"name": name, "description": about})).collect();
-            json!({"name": entry.name, "description": entry.description, "group": entry.group, "subcommands": subcommands})
+            let subcommands: Vec<Value> = entry.subcommands.iter().map(|(name, about)| json!({"name": name, "description": super::keys_as_commands(about)})).collect();
+            json!({"name": entry.name, "description": super::keys_as_commands(&entry.description), "group": entry.group, "subcommands": subcommands})
         })
         .collect()
 }

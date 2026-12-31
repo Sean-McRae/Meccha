@@ -220,7 +220,7 @@ pub(crate) async fn inbox_command(agent: &mut Agent, args: &str, verbose: bool, 
     let args = args.trim();
     let (sub, rest) = args.split_once(char::is_whitespace).map(|(a, b)| (a, b.trim())).unwrap_or((args, ""));
     match sub {
-        "" => waiting(agent, &store, verbose, color).await,
+        "" if !live::on() => waiting(agent, &store, verbose, color).await,
         "" | "history" | "all" if live::on() => {
             say_inbox(agent, &store, !sub.is_empty());
             Ok(())

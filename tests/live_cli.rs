@@ -59,8 +59,12 @@ fn model_for_each(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> St
             let (mut stream, answer) = (stream.unwrap(), answer.clone());
             std::thread::spawn(move || {
                 let asked = request(&mut stream);
-                let body = if asked.contains("\"tools\":[{") { answer(&asked) } else { text("{}") };
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let (kind, body) = if asked.starts_with("GET ") {
+                    ("application/json", json!({"data": [{"id": "test"}, {"id": "other"}]}).to_string())
+                } else {
+                    ("text/event-stream", if asked.contains("\"tools\":[{") { answer(&asked) } else { text("{}") })
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             });
         }
     });
@@ -219,19 +223,25 @@ impl Live {
         self.send(json!({"type": "answer", "id": ask["id"], "choice": choice}));
     }
 
-    /// Run a command: what it printed, and its last line.
+    /// Run a command: what it said, joined, and its last line with its data.
     fn command(&mut self, id: &str, line: &str) -> (String, Value) {
         self.send(json!({"type": "command", "id": id, "line": line}));
         self.output(id)
     }
 
     fn output(&mut self, id: &str) -> (String, Value) {
-        let mut printed = String::new();
+        let (mut said, mut data) = (String::new(), Value::Null);
         loop {
-            let event = self.until(|event| event["type"] == "output" && event["id"] == id);
-            printed.push_str(event["text"].as_str().unwrap());
+            let mut event = self.until(|event| event["type"] == "output" && event["id"] == id);
+            said.push_str(event["markdown"].as_str().unwrap());
+            if event["data"].is_object() {
+                assert!(data.is_null() && event["data"]["kind"].is_string(), "{data} and {event}");
+                data = event["data"].take();
+            }
             if event["done"] == true {
-                return (printed, event);
+                assert!(event["ok"].is_boolean(), "{event}");
+                event["data"] = data;
+                return (said, event);
             }
         }
     }
@@ -343,23 +353,29 @@ fn a_question_and_a_plan_wait_for_the_person() {
     assert!(last(&asked).contains("Blue") && last(&asked).contains("Zoë 🎨"));
     assert_eq!((ask["kind"].as_str(), ask["text"].as_str()), (Some("plan"), Some("1. Paint it")), "{ask}");
     live.answer(&ask, "allow");
-    live.until(|e| e["type"] == "state" && e["mode"] == "default");
     assert_eq!(live.of("result")["result"], "Painted.");
+    assert_eq!(live.get("state")["mode"], "default");
     live.close();
 }
 
 #[test]
 fn messages_steer_wait_and_come_back_and_a_turn_stops() {
-    let (url, asked) = model(vec![
-        tool("Bash", json!({"command": LONG})),
-        text("First done."),
-        text("Second done."),
-        tool("Bash", json!({"command": LONG})),
-        text("Third done."),
-    ]);
+    let asked: Asked = Asked::default();
+    let seen = asked.clone();
+    // What it says goes by what it heard last: a steered command may end by
+    // itself and be told in a request of its own.
+    let url = model_for_each(move |request| {
+        seen.lock().unwrap().push(request.to_string());
+        let said = [("work the first", None), ("steer to the left", Some("First done.")), ("after that", Some("Second done.")), ("work the second", None), ("go on", Some("Third done."))];
+        let latest = said.iter().filter_map(|(word, answer)| Some((request.rfind(word)?, answer))).max_by_key(|(at, _)| *at);
+        match latest {
+            Some((_, Some(answer))) => text(answer),
+            _ => tool("Bash", json!({"command": LONG})),
+        }
+    });
     let folders = folders(&url);
     let mut live = Live::start(&folders, FREE);
-    live.user("m1", "work");
+    live.user("m1", "work the first");
     live.until(|e| e["type"] == "assistant");
     live.send(json!({"type": "user", "id": "m2", "text": "after that", "when": "next"}));
     assert_eq!(live.of("queue")["ids"], json!(["m2"]));
@@ -373,8 +389,8 @@ fn messages_steer_wait_and_come_back_and_a_turn_stops() {
     assert!(last(&asked).contains("steer to the left"));
     live.until(is("turn", "m2"));
     assert_eq!(live.of("result")["result"], "Second done.");
-    assert!(last(&asked).contains("after that") && !last(&asked).contains("and this"));
-    live.user("m5", "work again");
+    assert!(last(&asked).contains("after that") && !asked.lock().unwrap().iter().any(|a| a.contains("and this")));
+    live.user("m5", "work the second");
     live.until(|e| e["type"] == "assistant");
     let began = Instant::now();
     live.send(json!({"type": "interrupt"}));
@@ -420,52 +436,255 @@ fn commands_print_ask_and_say_how_they_ended() {
     let folders = folders(&url);
     let mut live = Live::start(&folders, &[]);
     let (help, done) = live.command("c1", "/help");
-    assert!(help.contains("/rewind") && help.contains("\u{1b}[") && done["ok"] == true, "{help}");
+    assert!(help.contains("| /rewind") && done["data"]["kind"] == "help" && done["ok"] == true, "{help}");
     let (said, done) = live.command("c2", "/nosuchthing");
     assert!(said.contains("nosuchthing") && done["ok"] == false, "{said}");
     let (printed, done) = live.command("c3", "!echo grüße 日本");
-    assert!(printed.contains("grüße 日本") && done["ok"] == true, "{printed}");
-    assert!(live.command("c4", "/voice").1["needs_terminal"] == true);
-    // One that lets you choose asks.
-    live.send(json!({"type": "command", "id": "c5", "line": "/permissions"}));
-    let ask = live.of("ask");
-    assert_eq!(ask["kind"], "question", "{ask}");
-    let first = ask["questions"][0]["options"][0]["label"].clone();
-    live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": [first]}]}));
-    let ask = live.of("ask");
-    let plan = ask["questions"][0]["options"].as_array().unwrap().iter().find(|o| o["label"] == "plan").unwrap_or_else(|| panic!("{ask}"))["label"].clone();
-    live.send(json!({"type": "answer", "id": ask["id"], "answers": [{"labels": [plan]}]}));
-    assert_eq!(live.output("c5").1["ok"], true);
+    assert!(printed.trim().starts_with("```") && printed.contains("\ngrüße 日本\n") && done["ok"] == true, "{printed}");
+    assert_eq!((&done["data"]["kind"], &done["data"]["exit_code"]), (&json!("shell"), &json!(0)), "{done}");
+    let (_, done) = live.command("c4", "!exit 3");
+    assert_eq!((&done["ok"], &done["data"]["exit_code"]), (&json!(false), &json!(3)), "{done}");
+    // What a page offers is a command line.
+    let (said, done) = live.command("c5", "/permissions");
+    assert!(said.contains("### Modes"), "{said}");
+    let mode = rows(&done["data"]["modes"]).iter().find(|m| m["mode"] == "plan").unwrap_or_else(|| panic!("{done}")).clone();
+    assert_eq!(live.command("c5a", line(&mode, 0)).1["ok"], true);
     assert_eq!(live.get("state")["mode"], "plan");
+    assert_eq!(live.command("c5b", "/permissions allow Bash(ls *)").1["ok"], true);
+    let (_, done) = live.command("c5c", "/permissions");
+    let rule = rows(&done["data"]["rules"]).iter().find(|r| r["rule"] == "Bash(ls *)").unwrap_or_else(|| panic!("{done}")).clone();
+    assert_eq!(live.command("c5d", line(&rule, 0)).1["ok"], true);
+    assert!(!live.command("c5e", "/permissions").1["data"].to_string().contains("Bash(ls *)"));
     let commands = live.get("commands");
     assert!(commands.as_array().unwrap().iter().any(|c| c["name"].as_str().unwrap().contains("rewind")), "{commands}");
     // A prompt that is taken back comes as a draft.
     live.user("m1", "say hello");
     live.of("result");
     assert!(last(&asked).contains("grüße 日本"), "the model knows what the person ran");
-    live.send(json!({"type": "command", "id": "c6", "line": "/rewind"}));
-    let mut drafted = false;
-    loop {
-        let event = live.until(|e| matches!(e["type"].as_str(), Some("ask" | "draft" | "output")));
-        match event["type"].as_str() {
-            Some("ask") => {
-                let first = event["questions"][0]["options"][0]["label"].clone();
-                live.send(json!({"type": "answer", "id": event["id"], "answers": [{"labels": [first]}]}));
-            }
-            Some("draft") => {
-                assert_eq!(event["text"], "say hello");
-                drafted = true;
-            }
-            _ if event["done"] == true => break,
-            _ => {}
-        }
-    }
-    assert!(drafted);
+    let (_, done) = live.command("c6", "/rewind");
+    let point = done["data"]["points"][0].clone();
+    assert_eq!(point["prompt"], "say hello", "{done}");
+    // Without the last word it asks.
+    live.send(json!({"type": "command", "id": "c6a", "line": format!("/rewind {}", point["id"].as_str().unwrap())}));
+    let ask = live.of("ask");
+    assert_eq!(ask["kind"], "question", "{ask}");
+    live.answer(&ask, "deny");
+    live.output("c6a");
+    live.send(json!({"type": "command", "id": "c6b", "line": line(&point, 0)}));
+    assert_eq!(live.of("draft")["text"], "say hello");
+    assert_eq!(live.output("c6b").1["ok"], true);
+    assert_eq!(live.command("c6c", line(&point, 0)).1["ok"], false, "the point is gone");
     let before = live.get("state")["session_id"].clone();
     live.command("c7", "/clear");
     assert_ne!(live.get("state")["session_id"], before);
     assert_eq!(live.command("c8", "/exit").1["done"], true);
     live.close();
+}
+
+fn rows(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_else(|| panic!("no list: {value}"))
+}
+
+/// The command line of a row's action.
+fn line(row: &Value, at: usize) -> &str {
+    row["actions"][at]["line"].as_str().unwrap_or_else(|| panic!("no action {at}: {row}"))
+}
+
+/// Markdown for a proportional font: nothing of a terminal in it.
+fn is_clean(command: &str, said: &str) {
+    let mut fenced = false;
+    for row in said.lines() {
+        if row.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        assert!(!row.contains('\u{1b}'), "{command}: colours: {row:?}");
+        if fenced {
+            continue;
+        }
+        assert!(!row.chars().any(|c| ('\u{2500}'..='\u{259f}').contains(&c)), "{command}: drawn: {row:?}");
+        assert!(!row.trim().contains("   "), "{command}: padded: {row:?}");
+        for key in ["ctrl+", "shift+tab", "esc to", "enter to", "tab to"] {
+            assert!(!row.contains(key), "{command}: a key: {row:?}");
+        }
+    }
+    assert!(!fenced, "{command}: a fence stays open: {said}");
+}
+
+#[test]
+fn every_command_speaks_markdown_and_gives_its_facts() {
+    let (url, _asked) = model(vec![
+        tool("TodoWrite", json!({"todos": [{"content": "Write it", "status": "in_progress", "activeForm": "Writing it"}, {"content": "Read it", "status": "pending", "activeForm": "Reading it"}]})),
+        tool("Write", json!({"file_path": "note.txt", "content": "one\n"})),
+        text("Written."),
+    ]);
+    let folders = folders(&url);
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(folders.work.path()).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "write a note");
+    live.of("result");
+    let commands = [
+        ("/help", "help"), ("/help all", "help"), ("/help mission", ""), ("/status", "status"), ("/context", "context"), ("/cost", "usage"), ("/model", "models"),
+        ("/permissions", "permissions"), ("/config", "config"), ("/config voice", "config"), ("/skills", "skills"), ("/agents", "agents"), ("/plugins", ""), ("/mcp", ""), ("/hooks", ""),
+        ("/security", "security"), ("/security secrets", ""), ("/security audit", ""), ("/swarm", "swarm"), ("/browser", "browser"), ("/polish", "polish"), ("/appearance", "appearance"),
+        ("/voice settings", ""), ("/notify", "notify"), ("/inbox", "inbox"), ("/inbox history", "inbox"), ("/inbox who", ""), ("/checkpoints", "checkpoints"), ("/rewind", "rewind"),
+        ("/diff", "diff"), ("/sessions", "sessions"), ("/resume", ""), ("/doctor", "doctor"), ("/tasks", ""), ("/todos", "todos"), ("/subagents", ""), ("/org", ""), ("/mission", ""),
+        ("/mission decisions", ""), ("/mission held", ""), ("/catchup", ""), ("/digest", ""), ("/transcript", ""), ("/workflow", ""), ("/memory index", ""), ("/memory open", ""),
+        ("/memory credit", ""), ("/provider now", ""), ("/undo", "restored"),
+    ];
+    for (at, (command, kind)) in commands.iter().enumerate() {
+        let (said, done) = live.command(&format!("c{at}"), command);
+        is_clean(command, &said);
+        assert!(!said.trim().is_empty(), "{command} said nothing: {done}");
+        assert!(done.get("needs_terminal").is_none() && done["markdown"] == "", "{command}: {done}");
+        assert!(kind.is_empty() || done["data"]["kind"] == *kind, "{command}: {} not {kind}\n{said}", done["data"]);
+    }
+    live.close();
+}
+
+#[test]
+fn what_a_page_does_is_a_command_line() {
+    let (url, _asked) = model(vec![tool("Write", json!({"file_path": "note.txt", "content": "one\n"})), text("Written.")]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, FREE);
+    // Remembered, read, changed, forgotten, and taken back.
+    assert_eq!(live.command("a1", "#Prefer tabs").1["ok"], true);
+    let memory = |live: &mut Live, id: &str| live.command(id, "/memory").1["data"].clone();
+    let found = |data: &Value, text: &str| rows(&data["items"]).iter().find(|i| i["text"].as_str().unwrap().contains(text)).cloned();
+    let now = memory(&mut live, "a2");
+    let item = found(&now, "Prefer tabs").unwrap_or_else(|| panic!("{now}"));
+    assert!(live.command("a3", line(&item, 0)).0.contains("Prefer tabs"));
+    let change = format!("{}Prefer spaces", item["change"].as_str().unwrap());
+    assert_eq!(live.command("a4", &change).1["ok"], true);
+    let item = found(&memory(&mut live, "a5"), "Prefer spaces").unwrap();
+    let forget = rows(&item["actions"]).iter().find(|a| a["label"] == "Forget").unwrap()["line"].as_str().unwrap().to_string();
+    assert_eq!(live.command("a6", &forget).1["ok"], true);
+    assert_eq!(live.command("a7", &forget).1["ok"], false, "it is gone");
+    assert_eq!(live.command("a8", "/memory undo").1["ok"], true);
+    assert!(found(&memory(&mut live, "a9"), "Prefer spaces").is_some());
+    // A setting.
+    let (_, done) = live.command("b1", "/config");
+    let polish = rows(&done["data"]["settings"]).iter().find(|s| s["actions"].to_string().contains("/config set") && s["name"].as_str().unwrap().contains("polish")).unwrap_or_else(|| panic!("{done}")).clone();
+    let other = rows(&polish["actions"]).iter().find(|a| a["label"] != polish["value"]).unwrap().clone();
+    assert_eq!(live.command("b2", other["line"].as_str().unwrap()).1["ok"], true);
+    assert_eq!(live.command("b3", "/config set nothing on").1["ok"], false);
+    assert_eq!(live.command("b4", "/polish off").1["ok"], true);
+    // Back to before a message, files and all.
+    live.user("m1", "write a note");
+    live.of("result");
+    let (_, done) = live.command("d1", "/rewind");
+    let point = done["data"]["points"][0].clone();
+    assert!(point["files"][0]["created"] == true && point["changes"] == 1, "{point}");
+    let act = |label: &str| rows(&point["actions"]).iter().find(|a| a["label"] == label).unwrap_or_else(|| panic!("{point}"))["line"].as_str().unwrap().to_string();
+    let (said, _) = live.command("d2", &act("Show what changed"));
+    assert!(said.contains("+one"), "{said}");
+    assert_eq!(live.command("d3", &act("Conversation and files")).1["ok"], true);
+    assert!(!folders.work.path().join("note.txt").exists());
+    live.close();
+}
+
+/// The app looks for these words to know that this program can do it.
+#[test]
+fn the_help_names_it() {
+    let out = Command::new(env!("CARGO_BIN_EXE_meccha")).args(["live", "--help"]).output().unwrap();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("meccha live"));
+}
+
+/// The files under `dir`, with what is in them.
+fn files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(files(&path));
+        } else {
+            found.push((path.to_string_lossy().into_owned(), std::fs::read(&path).unwrap_or_default()));
+        }
+    }
+    found
+}
+
+#[test]
+fn a_session_without_a_message_leaves_no_file() {
+    let (url, _asked) = model(vec![text("Hello.")]);
+    let folders = folders(&url);
+    let kept = |id: &str| files(folders.config.path()).into_iter().any(|(path, _)| path.ends_with(&format!("{id}.jsonl")));
+    let mut live = Live::start(&folders, &[]);
+    let id = live.said[0]["session_id"].as_str().unwrap().to_string();
+    assert!(!rows(&live.get("commands")).is_empty());
+    live.command("c1", "/help");
+    live.close();
+    assert!(!kept(&id));
+    let mut live = Live::start(&folders, &[]);
+    let id = live.said[0]["session_id"].as_str().unwrap().to_string();
+    live.user("m1", "hello");
+    live.of("result");
+    live.close();
+    assert!(kept(&id));
+}
+
+#[test]
+fn null_is_the_usual_model_and_effort() {
+    let (url, _asked) = model(vec![text("Hello.")]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &["--model", "other", "--effort", "high"]);
+    let state = live.get("state");
+    assert_eq!((&state["model"], &state["effort"]), (&json!("other"), &json!("high")), "{state}");
+    live.send(json!({"type": "set", "effort": null}));
+    let state = live.until(|e| e["type"] == "state" && e["effort"] != "high");
+    assert_eq!(state["model"], "other", "what is not named stays: {state}");
+    live.send(json!({"type": "set", "model": null}));
+    live.until(|e| e["type"] == "state" && e["model"] == "test");
+    live.send(json!({"type": "set", "effort": "low"}));
+    live.until(|e| e["type"] == "state" && e["effort"] == "low" && e["model"] == "test");
+    live.close();
+}
+
+/// A program that asks for a password and a name: the person types them, and
+/// the password stays between the two.
+#[cfg(unix)]
+#[test]
+fn a_program_asks_and_a_password_stays_with_it() {
+    const SECRET: &str = "correct horse 7Zq";
+    let script = "printf 'Password: '; stty -echo; read -r p; stty echo; echo; printf 'Name: '; read -r n; echo \"for $n: ${#p} and $p\"; sleep 20";
+    let asked: Asked = Asked::default();
+    let seen = asked.clone();
+    let url = model_for_each(move |request| {
+        seen.lock().unwrap().push(request.to_string());
+        match request.matches("\"tool_result\"").count() {
+            0 => tool("Terminal", json!({"action": "start", "command": script, "wait_for": "Password", "wait_seconds": 20})),
+            1 => {
+                let at = request.find("Started terminal session ").map(|at| at + "Started terminal session ".len()).unwrap_or_else(|| panic!("{request}"));
+                tool("Terminal", json!({"action": "handover", "id": request[at..].split_whitespace().next()}))
+            }
+            _ => text("Signed in."),
+        }
+    });
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, FREE);
+    live.user("m1", "sign in");
+    let ask = live.of("ask");
+    assert_eq!((&ask["kind"], &ask["secret"], &ask["prompt"]), (&json!("input"), &json!(true), &json!("Password:")), "{ask}");
+    // Neither is an answer; what is no line of JSON is not repeated.
+    live.answer(&ask, "allow");
+    live.raw(&format!("{{\"type\":\"answer\",\"text\":\"{SECRET}\""));
+    live.send(json!({"type": "answer", "id": ask["id"], "text": SECRET}));
+    let ask = live.of("ask");
+    assert_eq!((&ask["kind"], &ask["secret"], &ask["prompt"]), (&json!("input"), &json!(false), &json!("Name:")), "{ask}");
+    live.send(json!({"type": "answer", "id": ask["id"], "text": "Zoë"}));
+    let result = live.of("result");
+    assert_eq!(result["result"], "Signed in.", "{result}");
+    assert!(last(&asked).contains("for Zoë: 17"), "{}", last(&asked));
+    let errors = live.errors.clone();
+    let said = live.close();
+    let nowhere = |place: &str, text: &str| assert!(!text.contains(SECRET), "the password is in {place}");
+    said.iter().for_each(|event| nowhere("a line", &event.to_string()));
+    asked.lock().unwrap().iter().for_each(|request| nowhere("a request", request));
+    nowhere("the error stream", &errors.lock().unwrap());
+    for (path, content) in files(folders.config.path()).into_iter().chain(files(folders.work.path())) {
+        nowhere(&path, &String::from_utf8_lossy(&content));
+    }
 }
 
 #[test]
