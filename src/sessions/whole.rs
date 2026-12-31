@@ -212,6 +212,20 @@ pub fn whole(path: &Path) -> Result<Vec<Said>> {
     Ok(whole.finished(path))
 }
 
+/// Of a helper's log: what it was asked, without what Meccha adds for the
+/// model, its last answer, and how many replies it wrote.
+pub(crate) fn asked_and_answered(said: &[Said]) -> (String, String, usize) {
+    let messages = || said.iter().filter_map(|one| match one {
+        Said::Message { message, .. } => Some(message),
+        Said::Summary { .. } => None,
+    });
+    let asked = messages().find_map(Message::person_said).unwrap_or_default();
+    let asked = asked.split(&format!("\n\n{}", crate::memory::pointers::HEADING)).next().unwrap_or_default().trim().to_string();
+    let replies = || messages().filter(|message| message.role == "assistant");
+    let answer = replies().map(|message| message.text().trim().to_string()).filter(|text| !text.is_empty() && !crate::last_word::stands(text)).next_back().unwrap_or_default();
+    (asked, answer, replies().count())
+}
+
 /// The same of one that still goes on: every whole message, and what is not
 /// finished is not called so.
 pub(crate) fn so_far(path: &Path) -> Result<Vec<Said>> {

@@ -740,7 +740,7 @@ fn run_sessions(action: SessionsAction, cwd: &Path, color: bool) -> Result<()> {
             if helpers || helper.is_some() {
                 let all = crate::agent::saved_helpers(&store.files_dir(), store.id());
                 let Some(wanted) = helper else {
-                    print_json(&json!(all.iter().map(crate::live::state::about).collect::<Vec<_>>()));
+                    print_json(&json!(all.iter().map(crate::live::state::told).collect::<Vec<_>>()));
                     return Ok(());
                 };
                 let record = all.iter().find(|record| record.id == wanted).ok_or_else(|| anyhow!("session {} had no helper {wanted}", short_id(store.id())))?;
