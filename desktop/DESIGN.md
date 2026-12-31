@@ -37,6 +37,8 @@ missing, use the closest one and say so in your report.
   `--raised` (things you type in or press) · `--sunken` (code, wells) ·
   `--overlay` (menus, dialogs). Hover, press and selection are layers over any
   of them: `--hover`, `--press`, `--selected`.
+- **Edges:** `--line` between parts, `--line-strong` for what floats,
+  `--line-control` around what can be typed in or switched (3:1).
 - **Words:** `--text` to read, `--text-2` for secondary, `--text-3` for
   metadata. All three reach 4.5:1 on every surface. Never dim words with
   opacity.
