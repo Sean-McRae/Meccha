@@ -128,6 +128,8 @@ All notable changes to Meccha, newest first.
 - **Where Meccha cannot tell which tab you are in**, it may leave its browser's tab alone longer than needed. It goes on in a new tab, or after its browser was started again.
 - **A page that redraws itself several times a second** can win against the browser: a text may not go in, or a press is not made. Look at the field after typing.
 - **In a game, a button that looks just like the target** and comes up in the moment of a click can still be pressed.
+- **A link you click in Meccha's browser that opens a new tab may not tell the new page where you came from.** A site that checks this may refuse to open it or send you back to its start page.
+- **After a sign-in window closes itself, Meccha sometimes pauses for about 15 seconds** before it goes on.
 - **On Windows, letters can be lost** if Meccha is held up just while it holds Shift, Ctrl or Alt in a window and you go into that same window and type. They may also act as shortcuts there.
 - **On macOS, in a browser, a click on something scrolled out of view may miss.** Scroll to it first. What a long page says it shows can also be wrong there after scrolling.
 - **In a slow program Meccha may switch a checkbox back**, because it presses again when the box does not look changed yet. Seen once, in Chrome on macOS. Look at the box afterwards.
