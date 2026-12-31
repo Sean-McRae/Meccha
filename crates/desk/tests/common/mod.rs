@@ -66,6 +66,9 @@ fn presses(steps: &[Step]) -> bool {
     steps.iter().any(|s| matches!(s, Step::Down { .. } | Step::Text { .. }))
 }
 
+/// When the last picture was begun and done.
+pub static TAKEN: Mutex<Option<(Instant, Instant)>> = Mutex::new(None);
+
 /// A desktop that is timed.
 pub struct Timed(Box<dyn Desk>);
 
@@ -114,6 +117,9 @@ macro_rules! timed {
                 if stringify!($name) == "node" {
                     LOOKED.lock().unwrap().0 = Some(Instant::now());
                 }
+                if matches!(stringify!($name), "capture" | "portrait") {
+                    *TAKEN.lock().unwrap() = Some((began, Instant::now()));
+                }
                 lap(stringify!($name), began);
                 out
             })*
@@ -126,6 +132,7 @@ timed! {
     windows() -> Got<Vec<Window>>;
     tree(window: u64, most: usize) -> Got<Tree>;
     node(id: &str) -> Got<Option<Node>>;
+    under(window: u64, x: i32, y: i32, until: &str) -> Got<Option<Vec<Node>>>;
     focus() -> Got<Focus>;
     capture(area: Rect) -> Got<Picture>;
     portrait(window: u64) -> Got<Option<Picture>>;

@@ -352,6 +352,14 @@ pub trait Desk {
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree>;
     /// One control as it is now; `None` when it is gone.
     fn node(&mut self, id: &str) -> Result<Option<Node>>;
+    /// What lies at a place of a window at this moment, asked for that one
+    /// place and not looked up in what was read before: the innermost control,
+    /// then what it is in, as far as the one with the id `until`. None where
+    /// nobody can tell, for example as another window covers it.
+    fn under(&mut self, window: u64, x: i32, y: i32, until: &str) -> Result<Option<Vec<Node>>> {
+        let _ = (window, x, y, until);
+        Ok(None)
+    }
     fn focus(&mut self) -> Result<Focus>;
     /// Whether the control did it. `false`: it cannot, use the mouse.
     fn act(&mut self, id: &str, act: &Act) -> Result<bool>;

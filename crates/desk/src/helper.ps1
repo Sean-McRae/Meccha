@@ -325,6 +325,23 @@ public static class Desk {
         try { return Node(e.GetUpdatedCache(one), id, 0); } catch { return null; }
     }
 
+    // What lies at a place of a window that nothing covers there.
+    static object Under(long window, int x, int y, string until) {
+        var p = new POINT(); p.X = x; p.Y = y;
+        if (GetAncestor(WindowFromPoint(p), 2).ToInt64() != window) return null;
+        try {
+            AutomationElement e; using (one.Activate()) e = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+            var all = new List<object>();
+            for (int i = 0; i < 24 && e != null; i++) {
+                var id = Id(e); if (id == null) break;
+                els[id] = e; all.Add(Node(e, id, 0));
+                if (id == until || (Got(e, AutomationElement.NativeWindowHandleProperty) as int?) == window) break;
+                e = TreeWalker.ControlViewWalker.GetParent(e, one);
+            }
+            return all;
+        } catch { return null; }
+    }
+
     static object Focus() {
         Json n = null;
         try { AutomationElement e; using (one.Activate()) e = AutomationElement.FocusedElement; if (e != null) { var id = Id(e) ?? "focus"; els[id] = e; n = Node(e, id, 0); } } catch { }
@@ -657,6 +674,7 @@ public static class Desk {
             case "windows": return Windows();
             case "tree": return Tree(L(q["window"]), I(q["most"]));
             case "node": return One((string)q["id"]);
+            case "under": return Under(L(q["window"]), I(q["x"]), I(q["y"]), (string)q["until"]);
             case "focus": return Focus();
             case "act": return Act((string)q["id"], q["act"]);
             case "capture": return Png(Shot((Json)q["area"]));

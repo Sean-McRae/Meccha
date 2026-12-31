@@ -97,6 +97,11 @@ fn other(was: &Line, from: (i32, i32), now: &Line, at: (i32, i32)) -> bool {
     tells(was) != tells(now) || !was.rect.empty() && !now.rect.empty() && off(&was.rect, from) != off(&now.rect, at)
 }
 
+/// One of several alike, with what it stands with.
+fn brief_of(l: &Line) -> String {
+    format!("{} \"{}\" ({})", l.role, cap(&l.name, 60), cap(tells(l), 60))
+}
+
 /// What takes longer to read may be of several moments.
 pub(super) const ONE_MOMENT: Duration = Duration::from_millis(50);
 
@@ -135,20 +140,40 @@ impl Hands {
         Ok(went)
     }
 
+    /// Whether `l` is what lies at a place at this moment; for none, whether
+    /// nothing lies there that works. The window is asked for that one place:
+    /// what was read of it before may be older than a row that came since.
+    /// None: nobody can tell.
+    pub(super) fn is_there(&mut self, w: &Window, x: i32, y: i32, l: Option<&Line>) -> Option<bool> {
+        if self.odd.contains(&w.id) {
+            return None;
+        }
+        let all = self.desk.under(w.id, x, y, l.map_or("", |l| &l.node)).ok().flatten().filter(|a| !a.is_empty())?;
+        if l.is_some_and(|l| all.iter().any(|n| n.id == l.node)) {
+            return Some(true);
+        }
+        let works = all.iter().any(|n| n.role != "document" && WORKS.contains(&n.role.as_str()));
+        Some(!works && l.is_none_or(|l| l.role == "document" || !WORKS.contains(&l.role.as_str())))
+    }
+
     /// The control at a place right now. A window that moves is read until
-    /// it is certain what lies there: a button that is just on its way must
-    /// not pass for a place where nothing is.
+    /// it is certain what lies there: a button that is just on its way, or
+    /// came while the window was read, must not pass for a place where nothing
+    /// is.
     pub(super) fn lies_now(&mut self, run: &mut Run, w: &Window, x: i32, y: i32) -> Result<(Option<Line>, Option<Seen>)> {
         let session = run.ask.session.clone();
         let began = Instant::now();
+        let (mut went, mut last) = (false, None);
         for turn in 0..4 {
             if turn > 1 && began.elapsed() > Duration::from_millis(2_500) {
                 break;
             }
             let (line, seen) = self.lies_at(&session, w, x, y);
+            went |= self.went;
             let near = |l: &Line| l.alike && Rect::new(l.rect.x, l.rect.y - l.rect.h, l.rect.w, l.rect.h * 3).holds(x, y);
-            let sure = match &line {
-                Some(l) if l.alike || l.role != "document" && WORKS.contains(&l.role.as_str()) => self.desk.node(&l.node)?.is_none_or(|n| n.lies(x, y)),
+            let sure = match (self.is_there(w, x, y, line.as_ref()), &line) {
+                (Some(told), _) => told,
+                (None, Some(l)) if l.alike || l.role != "document" && WORKS.contains(&l.role.as_str()) => self.desk.node(&l.node)?.is_none_or(|n| n.lies(x, y)),
                 // A row that came while a list was read is not in what was
                 // read: something may well be there.
                 _ if self.went && seen.as_ref().is_some_and(|s| s.view.lines.iter().any(|l| l.alike && !l.rect.empty())) => false,
@@ -159,15 +184,47 @@ impl Hands {
                     for l in seen.iter().flat_map(|s| &s.view.lines).filter(|l| near(l)) {
                         still &= self.desk.node(&l.node)?.is_some_and(|n| n.rect == l.rect);
                     }
+                    went |= !still;
                     still
                 }
             };
             if sure {
                 return Ok((line, seen));
             }
+            last = Some((line, seen));
             self.pause(run, 15)?;
         }
-        Err(RESTLESS.into())
+        match last {
+            // It stands still, and its program names another control there
+            // every time: such a one cannot be asked.
+            Some(found) if !went => {
+                self.odd.insert(w.id);
+                Ok(found)
+            }
+            _ => Err(RESTLESS.into()),
+        }
+    }
+
+    /// The last look before a press at a place of a picture: what lies there
+    /// has to be what was judged, in the row it was judged in and that the
+    /// picture showed. In a list that goes on the moment is chosen.
+    pub(super) fn aim_at(&mut self, run: &mut Run, step: &Value, w: &Window, (x, y): (i32, i32), l: Option<&Line>) -> Result<()> {
+        if let Some(l) = l.filter(|l| l.alike) {
+            let mut now = l.clone();
+            let n = self.aim(run, w, &mut now, For::Mouse)?;
+            if now.node != l.node || !n.lies(x, y) || self.gone_on(&run.ask.session, step, w, l)? {
+                return Err(MOVED.into());
+            }
+        }
+        if self.is_there(w, x, y, l) == Some(false) {
+            return Err(MOVED.into());
+        }
+        if let Some(l) = l.filter(|l| l.alike) {
+            if self.stands(l)?.is_none() {
+                return Err(MOVED.into());
+            }
+        }
+        Ok(())
     }
 
     /// A control as it is now, if it still stands where it stood. None: it or
@@ -210,6 +267,32 @@ impl Hands {
                 (p.last, p.live) = (Some(Instant::now()), false);
             }
         }
+    }
+
+    /// The same cut of the same window as it is now, in the same size, and
+    /// where that is. None: there is no such cut any more.
+    fn once_more(&mut self, frame: &Frame) -> Result<Option<(Picture, Rect)>> {
+        let all = self.desk.windows()?;
+        let window = frame.window.and_then(|(id, was)| all.iter().find(|o| o.id == id).map(|o| (o.clone(), was)));
+        let (now, area) = match window {
+            Some((w, was)) => {
+                let area = Rect::new(frame.area.x + w.rect.x - was.x, frame.area.y + w.rect.y - was.y, frame.area.w, frame.area.h);
+                let (whole, r) = self.window_picture(&w, &all)?;
+                if r == area {
+                    (whole, area)
+                } else if area.meet(&r) == area {
+                    (whole.of(&r, &area), area)
+                } else {
+                    return Ok(None);
+                }
+            }
+            None => (self.desk.capture(frame.area)?, frame.area),
+        };
+        Ok(Some((legible(now).within(SIDE), area)))
+    }
+
+    pub(super) fn goes_on(&self, w: &Window) -> bool {
+        self.went || self.paces.get(&w.id).is_some_and(|p| p.last.is_some())
     }
 
     fn stood(&mut self, l: &Line) -> Result<Option<Stood>> {
@@ -383,14 +466,6 @@ impl Hands {
         Ok(now)
     }
 
-    /// The last look before something is done to a control: how it is now.
-    /// [`MOVED`]: it is another by now, and has to be found again.
-    pub(super) fn yet(&mut self, run: &mut Run, w: &Window, l: &Line) -> Result<Node> {
-        let mut now = l.clone();
-        let n = self.aim(run, w, &mut now, For::Change)?;
-        if now.node == l.node { Ok(n) } else { Err(MOVED.into()) }
-    }
-
     fn yet_there(&mut self, run: &mut Run, w: &Window, l: &Line) -> Result<Node> {
         if let Some(n) = self.stands(l)? {
             return Ok(n);
@@ -420,6 +495,7 @@ impl Hands {
             self.glide(run, x, y, 3, 1)?;
         }
         let line = &line;
+        self.pause(run, if run.shared { 8 } else { 0 })?;
         for _ in 0..5 {
             let now = self.yet_there(run, &place.window.clone(), line)?;
             let Some(l) = place.line.as_mut().filter(|l| now.rect != l.rect && !now.rect.empty()) else { break };
@@ -428,7 +504,7 @@ impl Hands {
             self.glide(run, x, y, 3, 1)?;
         }
         let looked = Instant::now();
-        self.click_at(run, x, y, button, times, with)?;
+        self.click_here(run, button, times, with)?;
         self.needed(line, For::Mouse, looked.elapsed());
         self.took(run, line, Some((x, y)))
     }
@@ -496,21 +572,17 @@ impl Hands {
             return Ok(false);
         }
         let Some(number) = self.base(session, step)?.map(|b| b.0) else { return Ok(false) };
-        let Some(shot) = self.session(session).shots.iter().find(|s| s.number == number).map(|s| (s.picture.clone(), s.frame.clone())) else { return Ok(false) };
+        let old = || format!("picture {number} is too old, shows too little of it, or the window has another size now, so it cannot be told whether it showed {} at that place. Nothing was pressed. Take the one you mean by its [index], or by a new picture", brief_of(l));
+        let Some((shot, frame)) = self.session(session).shots.iter().find(|s| s.number == number).map(|s| (s.picture.clone(), s.frame.clone())) else { return Err(old()) };
         let Some(head) = self.desk.node(&l.head)?.map(|n| n.rect).filter(|r| !r.empty()) else { return Ok(false) };
-        let all = self.desk.windows()?;
-        let (now, area) = match shot.1.window {
-            Some(_) => self.window_picture(w, &all)?,
-            None => (self.desk.capture(shot.1.area)?, shot.1.area),
-        };
-        let now = now.within(SIDE);
-        // Another cut of it: the two cannot be laid side by side.
-        if (area.w, area.h) != (shot.1.area.w, shot.1.area.h) || (now.w, now.h) != (shot.0.w, shot.0.h) {
-            return Ok(false);
+        let Some((now, area)) = self.once_more(&frame)?.filter(|(p, _)| (p.w, p.h) == (shot.w, shot.h)) else { return Err(old()) };
+        if head.meet(&area).empty() {
+            // It never showed the words of that row.
+            return if self.goes_on(w) { Err(old()) } else { Ok(false) };
         }
         let k = now.w as f64 / area.w.max(1) as f64;
         let at = |n: i32| (n as f64 * k) as i32;
         let strip = Rect::new(at(head.x - area.x), at(head.y - area.y), at(head.w).max(1), at(head.h).max(1));
-        Ok(now.changes(&shot.0).iter().any(|r| !r.meet(&strip).empty()))
+        Ok(now.changes(&shot).iter().any(|r| !r.meet(&strip).empty()))
     }
 }

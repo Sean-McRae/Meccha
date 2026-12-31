@@ -917,6 +917,11 @@ impl Desk for X11 {
         Ok(self.at().ok().and_then(|a| a.node(id)))
     }
 
+    fn under(&mut self, window: u64, x: i32, y: i32, until: &str) -> Result<Option<Vec<Node>>> {
+        let Some(frame) = self.frames.get(&window).cloned() else { return Ok(None) };
+        Ok(self.at().ok().and_then(|a| a.under(&frame, x, y, until)))
+    }
+
     fn focus(&mut self) -> Result<Focus> {
         let window = self.active() as u64;
         if std::env::var_os("MECCHA_DESK_TEST").is_some() {

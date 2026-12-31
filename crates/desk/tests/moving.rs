@@ -7,6 +7,7 @@
 mod common;
 
 use common::*;
+use meccha_desk::hands::Ask;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -56,12 +57,12 @@ enum Came {
 /// how many another row got, and how many were held back. After one that was
 /// held back a stand-in for the model does what the answer says, and it is
 /// counted whether it gets there.
-fn presses(kind: &str) {
-    let (_app, out) = list(kind, "wild");
+fn presses(kind: &str, beat: &str, many: usize) {
+    let (_app, out) = list(kind, beat);
     let did = || -> Vec<u32> { std::fs::read_to_string(&out).unwrap_or_default().lines().filter_map(|l| l.strip_prefix("accept ")?.parse().ok()).collect() };
     let mut s = hands();
     s.ok(json!({"action": "wait", "window": LIST, "seconds": 60}));
-    s.ok(json!({"action": "wait", "window": LIST, "text": if kind == "still" { "Request 39" } else { "Request 40" }, "seconds": 30}));
+    s.ok(json!({"action": "wait", "window": LIST, "text": if kind == "still" { "Request 39" } else if beat == "quick" { "Request " } else { "Request 40" }, "seconds": 30}));
     gaps();
     // Some chance, the same each time.
     let mut seed = 11u64;
@@ -97,7 +98,6 @@ fn presses(kind: &str) {
             }
         }
     };
-    let many = if kind == "still" { 40 } else { 200 };
     let (mut right, mut wrong, mut silent, mut none) = (0, 0, 0, 0);
     let (mut held, mut by_mouse, mut tries, mut took) = (Vec::new(), 0, [0; 4], Vec::new());
     for i in 0..many {
@@ -156,23 +156,25 @@ fn presses(kind: &str) {
     let mut gaps = gaps();
     gaps.sort_by(f64::total_cmp);
     println!(
-        "\nPRESSES {kind}, {}: of {many}: {right} right, {wrong} at another row ({silent} of them without a word), {none} without effect, {} held back ({by_mouse} of them with the mouse); a call took {} ms as a rule, {} ms for one in ten, at worst {} ms; from the last look to the act {:.1} ms, at worst {:.1} ms",
+        "\nPRESSES {kind}, {beat}, {}: of {many}: {right} right, {wrong} at another row ({silent} of them without a word), {none} without effect, {} held back ({by_mouse} of them with the mouse); a call took {} ms as a rule, {} ms for one in ten, at worst {} ms; from the last look to the act {:.1} ms, at worst {:.1} ms",
         std::env::consts::OS,
         held.len(),
-        took[took.len() / 2],
-        took[took.len() * 9 / 10],
-        took[took.len() - 1],
+        at(&took, 5),
+        at(&took, 9),
+        at(&took, 10),
         gaps[gaps.len() / 2],
         gaps[gaps.len() - 1]
     );
-    println!("AFTER one held back, {kind}, {}: the stand-in did as the answer said and got there at the first try {}, the second {}, the third {}, not at all {}", std::env::consts::OS, tries[0], tries[1], tries[2], tries[3]);
+    println!("AFTER one held back, {kind}, {beat}, {}: the stand-in did as the answer said and got there at the first try {}, the second {}, the third {}, not at all {}", std::env::consts::OS, tries[0], tries[1], tries[2], tries[3]);
     held.sort();
     held.dedup();
     held.iter().take(6).for_each(|h| println!("HELD BACK: {h}"));
     assert_eq!((wrong, none, tries[3]), (0, 0, 0));
     if kind == "still" {
         assert!(held.is_empty(), "a clock makes no list go on");
-        assert!(took[took.len() / 2] < 1_000, "it waited for nothing");
+        assert!(at(&took, 5) < 1_000, "it waited for nothing");
+    } else if beat == "quick" {
+        assert!(!held.is_empty(), "nobody can be sure of a row in so quick a list");
     } else {
         assert!(right > many / 2, "too many were held back");
     }
@@ -181,28 +183,188 @@ fn presses(kind: &str) {
 #[test]
 fn two_hundred_presses_where_rows_keep_their_controls() {
     if asked() && !cfg!(target_os = "macos") {
-        presses("kept");
+        presses("kept", "wild", 200);
     }
 }
 
 #[test]
 fn two_hundred_presses_where_they_hand_them_on() {
     if asked() && !cfg!(target_os = "macos") {
-        presses("reused");
+        presses("reused", "wild", 200);
     }
 }
 
 #[test]
 fn a_clock_and_a_progress_bar_make_no_list_go_on() {
     if asked() && !cfg!(target_os = "macos") {
-        presses("still");
+        presses("still", "wild", 40);
+    }
+}
+
+/// Rows come so quickly that no press can be sure of one: then the way is the
+/// one the answer names.
+#[test]
+fn a_list_too_quick_for_a_press_is_paused_first() {
+    if asked() && !cfg!(target_os = "macos") {
+        presses("kept", "quick", 30);
+        presses("reused", "quick", 30);
+    }
+}
+
+/// Presses by their place in pictures that are one to five seconds old. What
+/// a picture shows there is known from the program itself.
+fn by_place(kind: &str, many: usize) {
+    let (_app, out) = list(kind, "wild");
+    let told = |what: &str| -> Vec<u32> { std::fs::read_to_string(&out).unwrap_or_default().lines().filter_map(|l| l.strip_prefix(what)?.parse().ok()).collect() };
+    // Which row was on top since when, noted all the while.
+    let tops: std::sync::Arc<std::sync::Mutex<Vec<(Instant, u32)>>> = Default::default();
+    let (note, from) = (tops.clone(), out.clone());
+    std::thread::spawn(move || {
+        while std::sync::Arc::strong_count(&note) > 1 {
+            let top = std::fs::read_to_string(&from).unwrap_or_default().lines().rev().find_map(|l| l.strip_prefix("top ")?.parse().ok());
+            let mut all = note.lock().unwrap();
+            if let Some(top) = top.filter(|t| all.last().is_none_or(|l| l.1 != *t)) {
+                all.push((Instant::now(), top));
+            }
+            drop(all);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    });
+    let mut s = hands();
+    s.ok(json!({"action": "wait", "window": LIST, "seconds": 60}));
+    let pause = |s: &mut Session, on: bool| {
+        if kind != "still" {
+            s.ok(json!({"action": "set", "target": "Pause", "value": on, "window": LIST}));
+        }
+    };
+    // Where the rows are: always the same places, whatever stands there.
+    pause(&mut s, true);
+    std::thread::sleep(Duration::from_millis(500));
+    let w = window(s.0.desk(), LIST);
+    let nodes = s.0.desk().tree(w.id, 4_000).unwrap().nodes;
+    let mut places: Vec<(i32, i32)> = nodes.iter().filter(|n| n.name == "Accept" && n.role == "button" && !n.rect.empty()).map(|n| n.rect.center()).collect();
+    places.sort_by_key(|p| p.1);
+    assert!(places.len() > 5, "{places:?}");
+    pause(&mut s, false);
+    gaps();
+    let mut seed = 23u64;
+    let mut chance = |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    // The number of a picture, when it was taken, its scale and the top row.
+    let mut shots: std::collections::VecDeque<(u32, Instant, f64, u32)> = Default::default();
+    let (mut right, mut wrong, mut silent, mut none, mut held, mut took, mut ages) = (0, 0, 0, 0, Vec::new(), Vec::new(), Vec::new());
+    while right + wrong + none + held.len() < many {
+        let r = s.0.run(&ask(json!({"action": "screenshot", "window": LIST})), &mut All);
+        std::thread::sleep(Duration::from_millis(40));
+        if let (Some(p), Some((began, taken))) = (&r.shown.picture, *TAKEN.lock().unwrap()) {
+            // Not one that was taken just as a row came.
+            let near = |t: Instant| t + Duration::from_millis(120) > began && t < taken + Duration::from_millis(30);
+            let all = tops.lock().unwrap().clone();
+            if let Some((_, first)) = all.iter().rev().find(|t| t.0 <= began).filter(|_| !all.iter().any(|t| near(t.0))) {
+                let number = r.text.split("Picture ").nth(1).and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or_else(|| panic!("{}", r.text));
+                shots.push_back((number, taken, p.w as f64 / w.rect.w as f64, *first));
+            }
+        }
+        shots.retain(|s| s.1.elapsed() < Duration::from_secs(5));
+        let old: Vec<_> = shots.iter().filter(|s| s.1.elapsed() > Duration::from_secs(1)).copied().collect();
+        if old.is_empty() {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        let (number, taken, k, first) = old[chance(old.len() as u64) as usize];
+        let row = chance(5) as usize;
+        let (n, at) = (first - row as u32, places[row]);
+        let had = told("accept ").len();
+        // Its answer brings no new picture.
+        let input = json!({"action": "click", "x": (at.0 - w.rect.x) as f64 * k, "y": (at.1 - w.rect.y) as f64 * k, "picture": number});
+        let began = Instant::now();
+        ages.push(taken.elapsed().as_millis());
+        let r = s.0.run(&Ask { sees: false, ..ask(input.clone()) }, &mut All);
+        took.push(began.elapsed().as_millis());
+        let end = Instant::now() + Duration::from_millis(if r.error { 200 } else { 3_000 });
+        while told("accept ").len() == had && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let now = told("accept ")[had..].to_vec();
+        match now.as_slice() {
+            [d] if *d == n && !r.error => right += 1,
+            [] if r.error => held.push(r.text.lines().next().unwrap_or("").to_string()),
+            [] => {
+                none += 1;
+                println!("NOTHING came of {input}: {}", r.text);
+            }
+            _ => {
+                wrong += 1;
+                silent += usize::from(!r.text.contains("another row may have got it") && !r.text.contains("the WRONG row") && !r.text.contains("may have got this"));
+                println!("WRONG ROW, {input}: the picture showed {n} there, done was {now:?}: {}", r.text);
+            }
+        }
+    }
+    took.sort_unstable();
+    ages.sort_unstable();
+    let mut gaps = gaps();
+    gaps.sort_by(f64::total_cmp);
+    println!(
+        "\nBY PLACE {kind}, {}: of {many} from pictures {} to {} ms old: {right} right, {wrong} at another row ({silent} of them without a word), {none} without effect, {} held back; a call took {} ms as a rule, {} ms for one in ten, at worst {} ms; from the last look to the act {:.1} ms, at worst {:.1} ms",
+        std::env::consts::OS,
+        ages[0],
+        ages[ages.len() - 1],
+        held.len(),
+        at(&took, 5),
+        at(&took, 9),
+        at(&took, 10),
+        gaps.get(gaps.len() / 2).unwrap_or(&0.0),
+        gaps.last().unwrap_or(&0.0)
+    );
+    let mut why: std::collections::BTreeMap<String, usize> = Default::default();
+    held.iter().for_each(|h| *why.entry(h.chars().filter(|c| !c.is_ascii_digit()).take(150).collect()).or_default() += 1);
+    why.iter().for_each(|(h, n)| println!("HELD BACK {n} times: {h}"));
+    assert_eq!((wrong, none), (0, 0));
+    if kind == "still" {
+        assert!(held.is_empty(), "what stands still is pressed where the picture shows it");
+    }
+}
+
+/// Of what is sorted, the one so many tenths up.
+fn at(all: &[u128], tenths: usize) -> u128 {
+    all.get((all.len() * tenths / 10).min(all.len().saturating_sub(1))).copied().unwrap_or(0)
+}
+
+#[test]
+fn places_in_old_pictures_where_nothing_moves() {
+    if asked() && !cfg!(target_os = "macos") {
+        by_place("still", 40);
+    }
+}
+
+#[test]
+fn places_in_old_pictures_where_rows_keep_their_controls() {
+    if asked() && !cfg!(target_os = "macos") {
+        by_place("kept", 200);
+    }
+}
+
+#[test]
+fn places_in_old_pictures_where_they_hand_them_on() {
+    if asked() && !cfg!(target_os = "macos") {
+        by_place("reused", 200);
+    }
+}
+
+/// Ninety rows: on Windows new ones come while they are read.
+#[test]
+fn places_in_old_pictures_of_a_list_that_takes_long_to_read() {
+    if asked() && !cfg!(target_os = "macos") {
+        by_place("crowd", 60);
     }
 }
 
 fn work(kind: &str) {
     let (_app, out) = list(kind, "steady");
     // The numbers it was really done to.
-    let did = || -> Vec<u32> { std::fs::read_to_string(&out).unwrap_or_default().lines().filter_map(|l| l.split(' ').nth(1)?.parse().ok()).collect() };
+    let did = || -> Vec<u32> { std::fs::read_to_string(&out).unwrap_or_default().lines().filter(|l| !l.starts_with("top ")).filter_map(|l| l.split(' ').nth(1)?.parse().ok()).collect() };
     let mut s = hands();
     s.ok(json!({"action": "wait", "window": LIST, "seconds": 60}));
     s.ok(json!({"action": "wait", "window": LIST, "text": "Request 40", "seconds": 30}));

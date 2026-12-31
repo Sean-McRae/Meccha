@@ -90,6 +90,12 @@ impl Picture {
         Picture { w: r.w as u32, h: r.h as u32, rgb: out }
     }
 
+    /// The part of a picture of `all` that shows `part`.
+    pub fn of(&self, all: &Rect, part: &Rect) -> Picture {
+        let (kx, ky) = (self.w as f64 / all.w.max(1) as f64, self.h as f64 / all.h.max(1) as f64);
+        self.cut(Rect::new(((part.x - all.x) as f64 * kx) as i32, ((part.y - all.y) as f64 * ky) as i32, (part.w as f64 * kx) as i32, (part.h as f64 * ky) as i32))
+    }
+
     /// At most `side` pixels on the longer side; never larger than it is.
     pub fn within(self, side: u32) -> Picture {
         let long = self.w.max(self.h);

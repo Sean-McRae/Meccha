@@ -130,6 +130,36 @@ fn yes() -> VARIANT {
 }
 
 impl Windows {
+    /// Where the window is covered, only controls that are windows themselves
+    /// can be told.
+    pub(super) fn lies_under(&mut self, top: HWND, x: i32, y: i32, until: &str) -> Option<Vec<Node>> {
+        let place = POINT { x, y };
+        let open = unsafe { GetAncestor(WindowFromPoint(place), GA_ROOT) } == top;
+        let mut el = if open {
+            unsafe { self.uia.ElementFromPointBuildCache(place, &self.one) }.ok()?
+        } else {
+            let h = aim(top, x, y);
+            unsafe { self.uia.ElementFromHandleBuildCache(h, &self.one) }.ok().filter(|_| h != top)?
+        };
+        let up = unsafe { self.uia.ControlViewWalker() }.ok()?;
+        let mut out = Vec::new();
+        for _ in 0..24 {
+            let id = runtime_id(&el)?;
+            let n = node(&el, id.clone(), 0);
+            if out.is_empty() && !open && (n.role == "document" || !crate::view::WORKS.contains(&n.role.as_str())) {
+                return None;
+            }
+            self.els.insert(id.clone(), el.clone());
+            out.push(n);
+            if id == until || unsafe { el.CachedNativeWindowHandle() }.is_ok_and(|h| h == top) {
+                break;
+            }
+            let Ok(next) = (unsafe { up.GetParentElementBuildCache(&el, &self.one) }) else { break };
+            el = next;
+        }
+        Some(out)
+    }
+
     pub(super) fn now(&self) -> Person {
         let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
         let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };

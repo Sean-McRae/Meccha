@@ -3,7 +3,9 @@ button called like all the others. "kept": every row has controls of its own
 that move down. "reused": the controls stay where they are, and the next
 request gets them. What was really done is written to a file. "wild": not in a
 beat, but after 200 to 1500 ms, and no more than 14 rows; it can be paused.
-"still": no new rows, only a clock and a progress bar go on."""
+"quick": the same after 70 to 150 ms. "crowd": "kept" with ninety rows, which
+take long to read. "still": no new rows, only a clock and a progress bar go
+on. Which row is on top is written to the file too, once it is."""
 import random
 import sys
 
@@ -12,7 +14,11 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import GLib, Gtk  # noqa: E402
 
-kind, out, wild = sys.argv[1], sys.argv[2], "wild" in sys.argv[3:]
+kind, out, beat = sys.argv[1], sys.argv[2], sys.argv[3]
+wild = beat != "steady"
+between = (70, 150) if beat == "quick" else (200, 1500) if wild else (700, 700)
+many, most = (90, 90) if kind == "crowd" else (10, 14)
+coming = 140 if kind == "crowd" else 40
 chance = random.Random(7)
 GLib.set_prgname("desk-requests")
 win = Gtk.Window(title="Desk requests")
@@ -61,11 +67,11 @@ class Row:
             did("note %d" % self.request["n"])
 
 
-requests = [{"n": n, "note": ""} for n in range(39, 29, -1)]
+requests = [{"n": n, "note": ""} for n in range(coming - 1, coming - 1 - many, -1)]
 rows = [Row(r) for r in requests]
 for row in rows:
     whole.pack_start(row.box, False, False, 0)
-coming = 40
+did("top %d" % (coming - 1))
 
 
 def turn():
@@ -85,13 +91,13 @@ def tick():
         return False
     request = {"n": coming, "note": ""}
     coming += 1
-    if kind == "kept":
+    if kind != "reused":
         row = Row(request)
         whole.pack_start(row.box, False, False, 0)
         whole.reorder_child(row.box, 0)
         row.box.show_all()
         rows.insert(0, row)
-        if wild and len(rows) > 14:
+        if wild and len(rows) > most:
             whole.remove(rows.pop().box)
     else:
         requests.insert(0, request)
@@ -99,7 +105,8 @@ def tick():
         for row, r in zip(rows, requests):
             row.show(r)
         own = False
-    GLib.timeout_add(chance.randint(200, 1500) if wild else 700, tick)
+    did("top %d" % request["n"])
+    GLib.timeout_add(chance.randint(*between), tick)
     return False
 
 

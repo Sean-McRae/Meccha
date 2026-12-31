@@ -1026,6 +1026,10 @@ impl Desk for Windows {
         }
     }
 
+    fn under(&mut self, window: u64, x: i32, y: i32, until: &str) -> Result<Option<Vec<Node>>> {
+        Ok(self.lies_under(hwnd(window), x, y, until))
+    }
+
     fn focus(&mut self) -> Result<Focus> {
         let front = beside::front();
         let node = unsafe { self.uia.GetFocusedElementBuildCache(&self.one) }.ok().map(|el| {

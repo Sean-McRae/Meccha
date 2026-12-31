@@ -549,6 +549,33 @@ impl Atspi {
         Some(node)
     }
 
+    /// What lies at a place of the screen in this frame now, the innermost
+    /// first, whatever covers it.
+    pub fn under(&mut self, frame: &Ref, x: i32, y: i32, until: &str) -> Option<Vec<Node>> {
+        let mut deep = frame.clone();
+        let mut seen: HashSet<Ref> = HashSet::from([deep.clone()]);
+        for _ in 0..40 {
+            let Ok(v) = self.bus.ask(Self::call(&deep, COMPONENT, "GetAccessibleAtPoint").with("iiu", vec![V::I32(x), V::I32(y), V::U32(0)])) else { break };
+            let Some(next) = refs(&V::List(vec![v])).pop().filter(|r| seen.insert(r.clone())) else { break };
+            deep = next;
+        }
+        if deep == *frame {
+            return None;
+        }
+        let mut out = Vec::new();
+        for _ in 0..24 {
+            let Some(n) = self.node(&id(&deep)) else { break };
+            out.push(n);
+            if deep == *frame || id(&deep) == until {
+                break;
+            }
+            let known = self.parents.get(&id(&deep)).cloned();
+            let Some(up) = known.or_else(|| refs(&V::List(vec![self.bus.ask(Call::property(&deep.0, &deep.1, ON, "Parent")).ok()?])).pop()) else { break };
+            deep = up;
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     pub fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
         let Some(r) = of(id) else { return Ok(false) };
         let mut ask = |c: Call| -> bool {

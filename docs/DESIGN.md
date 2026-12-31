@@ -4748,8 +4748,11 @@ command to run; never ask for secrets in chat.
   them, not only its own identity, since some programs hand their controls on
   from row to row. An index means the control the model saw when it wrote the
   call. Right before a press or a letter both are asked for once more; if the
-  row has moved it is found again, if it is gone nothing is done, and a place
-  in a picture whose row has changed since is not pressed. Between that look
+  row has moved it is found again, if it is gone nothing is done. A place in a
+  picture is not judged by the list as it was read, which may be older than a
+  row that came since: the system is asked what lies at that one point
+  (`Desk::under`), right before the press and right after, and the words of
+  that row have to look as they did in the picture. Between that last look
   and the act nothing can be stopped: `tests/moving.rs` prints how long it is,
   and the answer says so when the window moved in just that time.
 - `crates/desk`: the trait `Desk` has few plain primitives, one backend per

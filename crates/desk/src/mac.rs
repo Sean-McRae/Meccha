@@ -1211,6 +1211,31 @@ impl Desk for Mac {
         Ok(Some(n))
     }
 
+    fn under(&mut self, window: u64, x: i32, y: i32, until: &str) -> Result<Option<Vec<Node>>> {
+        let pid = self.there(window)?.pid;
+        let mut at = app(pid).and_then(|a| {
+            let mut out = std::ptr::null();
+            let r = unsafe { AXUIElementCopyElementAtPosition(a.0, x as f32, y as f32, &mut out) };
+            Cf::own(out).filter(|_| r == 0)
+        });
+        // Another window of that program may lie over it.
+        if at.as_ref().is_none_or(|e| attribute(e, "AXWindow").as_ref().and_then(number_of).is_none_or(|w| w != window)) {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for _ in 0..24 {
+            let Some(e) = at else { break };
+            let Some((n, _)) = self.read(&e, 0) else { break };
+            let last = n.id == until || n.role == "window";
+            out.push(n);
+            if last {
+                break;
+            }
+            at = attribute(&e, "AXParent");
+        }
+        Ok((!out.is_empty()).then_some(out))
+    }
+
     fn focus(&mut self) -> Result<Focus> {
         let window = self.windows()?.into_iter().find(|w| w.front).map_or(0, |w| w.id);
         let node = Cf::own(unsafe { AXUIElementCreateSystemWide() }).and_then(|a| attribute(&a, "AXFocusedUIElement")).and_then(|e| self.read(&e, 0)).map(|n| n.0);
