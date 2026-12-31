@@ -82,9 +82,16 @@ export function modeChip(done) {
     chip.setAttribute('aria-label', `What Meccha may do: ${info.label}`);
     chip.replaceChildren(icon(info.icon, 14), h('span', info.label), icon('chevron-down', 12));
   };
+  // In a low window an open ask has its place: the menu is still at the message box.
+  const place = () => {
+    const box = chip.closest('#composer');
+    if (chip.offsetParent || !box) return chip;
+    const { left, bottom } = box.getBoundingClientRect();
+    return { x: left, y: bottom };
+  };
   const open = () =>
     showMenu(
-      chip,
+      place(),
       [
         { heading: 'What Meccha may do without asking' },
         ...modeItems(done),

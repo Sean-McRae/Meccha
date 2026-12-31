@@ -69,7 +69,7 @@ export default {
             const show = (full) => {
               for (const input of group.querySelectorAll('input')) input.checked = (input.value === 'full') === full;
             };
-            if (value === 'full' && !(await agreeToAutonomy())) {
+            if (value === 'full' && !(await agreeToAutonomy({ every: true }))) {
               show(false);
               group.querySelector('input:checked').focus();
               return;
@@ -80,7 +80,7 @@ export default {
             drawMore(value === 'full');
           },
         });
-        how = section('In every chat', group, only, h('div.autonomy-covers', h('h4', 'What full autonomy covers'), coversEl(), still, h('p.set-text', 'In the terminal, files and commands keep the mode chosen there.')));
+        how = section('In every chat', group, only, h('div.autonomy-covers', h('h4', 'What full autonomy covers'), coversEl(), still));
         how.dataset.setting = SETTING;
         drawOnly();
       }

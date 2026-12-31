@@ -2,7 +2,7 @@
 // by the main process: this turns its lines into messages, blocks, questions
 // and state, and what the person does into calls. Nothing here touches the
 // DOM; the parts listen to 'message', 'ask', 'live' and 'view'.
-import { state, noLive, persist, persistSoon, createChat, currentChat, newId, settingsOf, takeSettings, chatAutonomy, setChatAutonomy, workingMode } from '../state.js';
+import { state, noLive, persist, persistSoon, createChat, currentChat, newId, settingsOf, takeSettings, chatAutonomy, setChatAutonomy, autonomyFull, asks, holdsBack } from '../state.js';
 import { emit, on } from '../bus.js';
 import { describeTool } from './describe.js';
 import { explainFailure } from './failures.js';
@@ -55,12 +55,9 @@ const sessionFor = (chat) => (chat && !chat.sessionId && chat.copyOf ? { session
 /** What the main process needs to start the chat's session, or to start it again. */
 function startOf(chat) {
   if (!chat.settings) chat.settings = settingsOf(chat);
-  const { model, effort } = chat.settings;
-  const mode = workingMode(chat);
+  const { mode, model, effort } = settingsOf(chat);
   return { chat: chat.id, cwd: chat.workspace, ...sessionFor(chat), mode, model, effort, autonomy: chatAutonomy(chat) };
 }
-
-const FULL = 'bypassPermissions';
 
 const call = async (name, payload) => {
   try {
@@ -76,8 +73,7 @@ let startedAt = 0;
 /** The session of the chat on the screen, or of the new one that would be made. */
 export function sessionHere() {
   const chat = currentChat();
-  const { model, effort } = settingsOf(chat);
-  const mode = workingMode(chat);
+  const { mode, model, effort } = settingsOf(chat);
   return { chat: chat ? chat.id : null, cwd: chat ? chat.workspace : state.activeWorkspace, ...sessionFor(chat), mode, model, effort, autonomy: chatAutonomy(chat) };
 }
 
@@ -598,7 +594,7 @@ const LIVE_LINES = {
   ask(chat, event) {
     const { type, tool_use_id: toolUseId = null, ...rest } = event;
     for (const name of Object.keys(rest)) if (rest[name] === null && name !== 'always' && name !== 'agent') delete rest[name];
-    const ask = { agent: null, tool: '', input: {}, title: '', warnings: [], said: '', reason: '', always: null, text: '', questions: [], prompt: '', secret: false, ...rest, id: String(event.id), run: chat.run, toolUseId, at: Date.now(), answering: false };
+    const ask = { agent: null, tool: '', input: {}, title: '', warnings: [], said: '', reason: '', always: null, text: '', questions: [], prompt: '', secret: false, ...rest, id: String(event.id), run: chat.run, toolUseId, at: Date.now(), answering: false, held: holdsBack(settingsOf(chat).mode) };
     // Helpers of one kind are told apart by what they do.
     const helper = ask.agent_id && chat.live.agents.find((a) => a.id === ask.agent_id);
     if (helper && helper.description) ask.agent = { type: ask.agent, description: helper.description };
@@ -612,7 +608,8 @@ const LIVE_LINES = {
     if (!ask) return;
     chat.asks = chat.asks.filter((a) => a !== ask);
     const tool = ask.toolUseId && toolOf(chat, ask.toolUseId);
-    if (tool && ask.given) tool.decision = ask.given;
+    // Closed by full autonomy the call was judged again: that is no yes of the person's.
+    if (tool && ask.given && event.why !== 'autonomy') tool.decision = ask.given;
     emit('ask', chat.id);
     emit('chats');
   },
@@ -738,12 +735,11 @@ function takeState(chat, event) {
   const own = {};
   // What the first line says is what it was started with, except that a mode may not be possible here.
   const names = life.first ? [] : ['mode', 'model', 'effort'];
-  if (life.first && life.sent.mode && has('mode') && event.mode !== life.sent.mode) {
-    own.mode = event.mode;
-    live.refused = life.sent.mode === FULL;
-  }
+  if (life.first && life.sent.mode && has('mode') && event.mode !== life.sent.mode) own.mode = event.mode;
   life.first = false;
   for (const name of names) if (has(name) && live[name] !== null && event[name] !== live[name] && event[name] !== life.sent[name] && !life.reset.delete(name)) own[name] = event[name];
+  // It ended there, by a mode that asks: it must not come back with the next start.
+  const ended = live.autonomy === 'full' && event.autonomy === 'ask' && !life.waits;
   for (const name of ['mode', 'modes', 'model', 'effort', 'context', 'todos', 'mission', 'trust', 'autonomy']) if (has(name)) live[name] = event[name] ?? noLive()[name];
   if (live.context) chat.context = live.context; // for when the chat is opened again
   if (has('autonomy')) life.told = event.autonomy;
@@ -759,6 +755,11 @@ function takeState(chat, event) {
   if (Object.keys(own).length) {
     Object.assign(life.sent, own);
     takeSettings(chat, own);
+  }
+  if (ended) {
+    life.sent.autonomy = 'ask';
+    setChatAutonomy(chat, 'ask');
+    emit('autonomy-ended', chat.id);
   }
   if (event.title && event.title !== chat.title && (chat.title === 'New chat' || chat.title === life.title)) {
     nameIt(chat, String(event.title));
@@ -988,14 +989,18 @@ function letGo(chat, { lost = () => true, text = '' } = {}) {
   emit('queue', chat.id);
 }
 
-/** What the person chose reaches the session that runs. */
+/**
+ * What the person chose reaches the session that runs. A mode that asks would
+ * end its full autonomy, so it waits until that is off (`setPermissionMode`).
+ */
 function pushSettings() {
   const chat = currentChat();
   if (!chat || !['starting', 'ready'].includes(chat.live.status)) return;
   const { sent, reset } = lifeOf(chat.id);
-  const now = { ...settingsOf(chat), mode: workingMode(chat) };
+  const now = settingsOf(chat);
   const changes = {};
   for (const name of ['mode', 'model', 'effort']) if (now[name] !== sent[name]) changes[name] = now[name];
+  if (changes.mode && asks(changes.mode) && autonomyFull(chat)) delete changes.mode;
   if (!Object.keys(changes).length) return;
   Object.assign(sent, changes);
   for (const name of Object.keys(changes)) if (changes[name] === null) reset.add(name);
@@ -1010,26 +1015,15 @@ function checkMode(chat) {
   life.check = setTimeout(() => {
     const { mode, status } = chat.live;
     if (status !== 'ready' || !mode || mode === life.sent.mode) return;
-    chat.live.refused = life.sent.mode === FULL;
     life.sent.mode = mode;
     takeSettings(chat, { mode });
   }, 1500);
 }
 
-/** { mode } when the session has another one than it should work in. */
-function modeOf(chat) {
-  const { sent } = lifeOf(chat.id);
-  const mode = workingMode(chat);
-  if (mode === sent.mode) return {};
-  sent.mode = mode;
-  checkMode(chat);
-  return { mode };
-}
-
 /**
  * Full autonomy reaches the sessions that run: `null` is what the configuration
  * says. `again`: that has changed, to `now`. What a session then says of itself
- * is what holds: it may refuse.
+ * is what holds: it may refuse. The mode stays as it is, there and here.
  */
 export function pushAutonomy({ again = false, now = 'ask' } = {}) {
   for (const [chatId, life] of lives) {
@@ -1042,16 +1036,15 @@ export function pushAutonomy({ again = false, now = 'ask' } = {}) {
     const wish = own || now;
     chat.live.autonomy = wish; // until it answers
     life.told = null;
-    call('liveSet', { chat: chatId, autonomy: own, ...modeOf(chat) });
+    call('liveSet', { chat: chatId, autonomy: own });
     emit('live', chatId);
-    clearTimeout(life.autonomy);
-    life.autonomy = setTimeout(() => {
+    clearTimeout(life.waits);
+    life.waits = setTimeout(() => {
+      life.waits = null;
       if (chat.live.status !== 'ready') return;
       chat.live.autonomy = life.told || (before === wish ? wish : 'ask');
       const refused = wish === 'full' && chat.live.autonomy === 'ask';
       if (refused && own) setChatAutonomy(chat, life.sent.autonomy = null);
-      const back = modeOf(chat);
-      if (back.mode) call('liveSet', { chat: chatId, ...back });
       emit('live', chatId);
       if (refused && chat === currentChat()) emit('autonomy-refused');
     }, 1500);

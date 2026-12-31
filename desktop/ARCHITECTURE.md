@@ -81,7 +81,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `sessions` | | the CLI's saved sessions were read, of all folders at once, or could not be (`reading` in sessions.js) |
 | `joined` | `{ chatId, before }` | a chat got messages only the program had; `before` of them stand in front |
 | `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |
-| `autonomy` | | full autonomy went on or off, here or for every chat; `autonomy-refused`: the session said no; `autonomy-ends`: a mode that asks was chosen |
+| `autonomy` | | full autonomy went on or off, here or for every chat; `autonomy-refused`: the session said no; `autonomy-ended` (chat id): the session ended it by itself; `autonomy-ends`: a mode that asks was chosen |
 | `prefs` | `{ key, value }` | a preference changed |
 | `theme` | dark? | light became dark or the reverse |
 | `voice` | voice | microphone state or its line of text changed |
@@ -242,10 +242,16 @@ as `chat.context`, for a chat that is opened again before its session runs.
 
 ## Full autonomy (`autonomy.js`)
 
-Meccha asks nothing. While it is on, a chat works in Full access: `workingMode(chat)`
-in `state.js` is what its session is told and what the pickers show, and the mode
-that was chosen comes back when it is off. Choosing a mode that asks turns it off
-in that chat; Plan only and “Refuse, don’t ask” hold it back. The sign is in the
+Meccha asks nothing. While it is on, the pickers show Full access (`shownMode` in
+`state.js`). The session is only told `autonomy`, never another mode: it keeps the
+one that was chosen, which counts again when it is off. A mode that asks, sent to
+a session, ends its full autonomy there, so one is sent only when the person picks
+it; Plan only and “Refuse, don’t ask” hold it back. A session that ends it by
+itself says so (`autonomy-ended`), and it does not come back with the next start.
+Switching it on settles what is open, as `ask.autonomy` says (`runs`, `left`,
+`decided`). `agreeToAutonomy` names these each time, also when it was explained
+before, and keeps the lines true while they are read. An ask without the field, or
+with `waits`, stays open and is not named. The sign is in the
 top bar and at the message box. For every chat it is the setting `autonomy` of `/config` (kept as
 `computer.autonomy`, which `autonomyGet` reads before any session runs). For one
 chat it is `chat.settings.autonomy` (`full`, `ask` or null: as for every chat),

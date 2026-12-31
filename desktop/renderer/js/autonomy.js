@@ -1,12 +1,13 @@
 // Full autonomy: Meccha asks nothing, neither for files and commands nor in
 // programs and in the browser. It is on for one chat, or for every chat (then it
-// stands in Meccha's own configuration). While it is on the chat works in Full
-// access (`workingMode` in state.js), and the chosen mode comes back after it.
+// stands in Meccha's own configuration). While it is on the window shows Full
+// access, and the mode that was chosen stays as it is and counts again after it.
 // Whether it is on is what the session says (`state.autonomy`), never what was
 // wished.
-import { state, currentChat, chatAutonomy, setChatAutonomy, autonomyFull, autonomyEverywhere, setAutonomyEverywhere, modeInfo, prefs, setPref } from './state.js';
+import { state, currentChat, chatAutonomy, setChatAutonomy, autonomyFull, autonomyEverywhere, setAutonomyEverywhere, settingsOf, holdsBack, modeInfo, prefs, setPref } from './state.js';
 import { emit, on } from './bus.js';
 import { pushAutonomy } from './chat/engine.js';
+import { SEEN_MS, askLine, openAsks } from './composer/ask-rules.js';
 import { runQuietly } from './forms/run.js';
 import { h } from './ui/dom.js';
 import { icon } from './ui/icon.js';
@@ -33,7 +34,7 @@ export function autonomyHere(chat = currentChat()) {
 }
 
 /** Plan only and Refuse hold everything back: full autonomy does nothing there. */
-export const autonomyRests = () => ['plan', 'dontAsk'].includes(state.permissionMode);
+export const autonomyRests = () => holdsBack(state.permissionMode);
 
 export async function readAutonomy() {
   let res;
@@ -78,32 +79,71 @@ export const coversEl = () => h('ul.covers', COVERS.map(([name, text]) => h('li'
 /** What holds it back all the same. */
 export function stillAsks() {
   if (autonomyRests()) return `It rests while “${modeInfo(state.permissionMode).label}” is chosen, which holds everything back.`;
-  return 'Your own rules still hold, and a few commands are always refused, such as wiping a disk.';
+  return 'Your own rules still hold, Meccha’s own settings stay as they are, and a few commands are always refused, such as wiping a disk.';
 }
 
-/** Explained once, before it is first on. Answers whether to go on. */
-export function agreeToAutonomy() {
-  if (prefs().autonomyExplained) return Promise.resolve(true);
-  return new Promise((resolve) =>
-    openDialog({
+// What becomes of an open ask when it is switched on, as the program says it in
+// `ask.autonomy`. `waits`, or nothing from an older program: it stays open.
+// `held`: asked in a mode that holds everything back, and that is over now.
+const BECOMES = {
+  runs: ['play', (where, line) => `The open question${where} goes ahead too: ${line}`],
+  held: ['play', (where, line) => `The open question${where} may go ahead too: ${line}`],
+  left: ['shield', (where, line) => `The open question${where} is not done, one of your rules or a safety check holds it: ${line}`],
+  decided: ['circle-help', (where, line) => `Meccha answers its open question${where} itself: ${line}`],
+};
+const NAMED = 3;
+
+/** What is settled with the switch: [{ icon, text }], what goes ahead first. */
+export function settledWith({ every = false, chat = currentChat() } = {}) {
+  const chats = every ? Object.values(state.chats).filter((c) => c === chat || !chatAutonomy(c)) : [chat];
+  const all = chats.filter((c) => c && c.asks && c.asks.length && !holdsBack(settingsOf(c).mode)).flatMap((c) =>
+    openAsks(c.asks).filter((ask) => !ask.answering).map((ask) => ({ ask, becomes: ask.autonomy === 'waits' && ask.held ? 'held' : ask.autonomy, where: c === chat ? '' : ` in “${c.title}”` })));
+  return Object.entries(BECOMES).flatMap(([name, [sign, words]]) => all.filter((one) => one.becomes === name).map(({ ask, where }) => ({ icon: sign, text: words(where, askLine(ask)) })));
+}
+
+/** Explained once, before it is first on, and asked again when something open is settled with it. Answers whether to go on. */
+export function agreeToAutonomy({ every = false, chat = currentChat() } = {}) {
+  const explained = !!prefs().autonomyExplained;
+  const settled = () => settledWith({ every, chat });
+  if (explained && !settled().length) return Promise.resolve(true);
+  const open = h('ul.covers', { id: 'autonomy-open', 'aria-live': 'polite' });
+  let shown = '';
+  let since = -Infinity; // when the lines last changed under the person's eyes
+  const draw = () => {
+    const lines = settled();
+    const now = JSON.stringify(lines);
+    if (now === shown) return;
+    if (open.isConnected) since = performance.now();
+    shown = now;
+    const more = lines.length - NAMED;
+    open.classList.toggle('hidden', !lines.length);
+    open.replaceChildren(...lines.slice(0, NAMED).map((l) => h('li', icon(l.icon, 16), h('span.selectable', { dir: 'auto' }, l.text))), ...(more > 0 ? [h('li', icon('ellipsis', 16), h('span', `And ${more} more.`))] : []));
+  };
+  draw();
+  const offs = ['ask', 'live', 'mode', 'autonomy'].map((name) => on(name, draw));
+  return new Promise((resolve) => {
+    const el = openDialog({
       title: 'Turn on full autonomy?',
       className: 'autonomy-dialog',
-      body: ['Meccha then works from start to finish and asks you nothing.', coversEl(), h('p', stillAsks()), h('p', 'The top of the window and the message box show that it is on. One click there turns it off, and Stop always stops the work.')],
+      body: ['Meccha then works from start to finish and asks you nothing.', open, ...(explained ? [] : [coversEl(), h('p', stillAsks()), h('p', 'The top of the window and the message box show that it is on. One click there turns it off, and Stop always stops the work.')])],
       actions: [
         { label: 'Cancel', autofocus: true },
-        { label: 'Turn on full autonomy', kind: 'danger', value: true },
+        // A yes is for what could be read: not for a line that has just come.
+        { label: 'Turn on full autonomy', kind: 'danger', value: true, run: () => performance.now() - since >= SEEN_MS },
       ],
       onClose: (yes) => {
+        for (const off of offs) off();
         if (yes) setPref('autonomyExplained', true);
         resolve(!!yes);
       },
-    })
-  );
+    });
+    el.setAttribute('aria-describedby', `${el.getAttribute('aria-describedby')} autonomy-open`);
+  });
 }
 
 export async function turnOn({ every = false } = {}) {
   const chat = currentChat();
-  if (!(await agreeToAutonomy())) return;
+  if (!(await agreeToAutonomy({ every, chat }))) return;
   if (every) {
     if (!(await saveEverywhere(true))) return;
   } else {
@@ -135,6 +175,13 @@ export function installAutonomy() {
     pushAutonomy();
     emit('autonomy');
     toast(`Full autonomy is off in this chat. ${modeInfo(state.permissionMode).detail}`);
+  });
+  // The session ended it by itself, as by a mode chosen in the chat's own words.
+  on('autonomy-ended', async (id) => {
+    emit('autonomy');
+    await readAutonomy();
+    const chat = state.chats[id];
+    if (chat && !autonomyEverywhere() && chatAutonomy(chat) === 'ask') setChatAutonomy(chat, null);
   });
   on('autonomy-refused', () => toast('Full autonomy did not come on here: the Meccha program of this chat does not allow it. It goes on asking.', { tone: 'error' }));
 }

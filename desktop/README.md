@@ -21,7 +21,7 @@ The button in the message box says what Meccha may do without asking: **Ask firs
 
 Meccha asks in the chat before an action that needs a yes, with the whole command or change, and waits for your answer: once, always for exactly this, or no. When the window is not in front, a notification says that it waits. There is no sandbox on Windows; that choice then works like Accept edits.
 
-**Full autonomy**, in the same menu and under Settings > Computer, lets Meccha work from start to finish and ask nothing: it changes files and runs commands, uses programs and the browser, and also sends, buys, shares and deletes there. It is on for one chat or for every chat, the top of the window and the message box show it, and one click there turns it off. Then the mode chosen before is back. At its end a reply lists what was done without asking and what was left for you. Full access covers programs and the browser too.
+**Full autonomy**, in the same menu and under Settings > Computer, lets Meccha work from start to finish and ask nothing: it changes files and runs commands, uses programs and the browser, and also sends, buys, shares and deletes there. It is on for one chat or for every chat, the top of the window and the message box show it, and one click there turns it off. Then the mode chosen before is back. A question that is open when you turn it on is settled with it, and Meccha says beforehand how. Meccha's own settings are not changed in it. At its end a reply lists what was done without asking and what was left for you. Full access covers programs and the browser too.
 
 A folder that is new to Meccha is not trusted yet: its settings, skills, helpers and connectors stay off until you press **Trust folder**.
 
