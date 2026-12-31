@@ -250,6 +250,10 @@ const live = {
     else if (/mute$/.test(opts.do)) say(talking.chat, { type: 'talk', id: talking.id, event: { type: 'state', state: opts.do === 'mute' ? 'muted' : 'listening' } });
     return { ok: true, full: true };
   },
+  liveCamera: async ({ chat, on: open }) => {
+    say(chat, { type: 'state', camera: { on: open, allowed: true, asked: false }, watching: open ? [{ name: 'the camera', camera: true, for: [], company: false, unseen: null, to: 'api.example.com', tokens_a_minute: 9000 }] : [] });
+    return { ok: true };
+  },
   talkSign: async (shows) => { fire('mock:sign', shows); return true; },
   onTalkAct: on('talk:act'),
   liveInterrupt: async ({ chat }) => {

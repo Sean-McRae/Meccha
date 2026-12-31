@@ -14,7 +14,7 @@ globalThis.window = {
   addEventListener() {},
   meccha: {
     initial: { platform: 'linux', prefs: {} },
-    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveTalk', 'liveUnqueue', 'liveClose'].map((name) => [name, async (p) => { calls.push([name, p]); return { ok: true, run: 1, full: true, ...answer }; }])),
+    ...Object.fromEntries(['liveOpen', 'liveAhead', 'liveSend', 'liveTalk', 'liveCamera', 'liveUnqueue', 'liveClose'].map((name) => [name, async (p) => { calls.push([name, p]); return { ok: true, run: 1, full: true, ...answer }; }])),
     onLiveEvent: hear('event'),
     onLiveStderr: hear('stderr'),
     onLiveClosed: hear('closed'),
@@ -88,6 +88,27 @@ test('its states, words and questions are known, another talk is not listened to
   assert.strictEqual(talk.on, true);
   say({ type: 'ended' });
   assert.deepStrictEqual([talk.on, talk.question], [false, null]);
+});
+
+test('the camera opens at a click only, and an open one is known in every chat', async () => {
+  const { chat, say, store } = await talking();
+  const { cameraChat } = await import('../renderer/js/camera.js');
+  const { setCamera } = await import('../renderer/js/chat/engine.js');
+  const clicks = () => calls.filter(([n]) => n === 'liveCamera').map(([, p]) => [p.chat, p.on]);
+  assert.strictEqual(chat.live.camera, null, 'a program without one shows no button');
+  tells(chat, { type: 'state', camera: { on: false, allowed: false, asked: false } });
+  assert.strictEqual(cameraChat(), null);
+  say({ type: 'said', message: 'said-1', text: 'Open the camera and look' });
+  tells(chat, { type: 'state', camera: { on: false, allowed: false, asked: true } });
+  assert.strictEqual(cameraChat(), chat, 'it waits for the click');
+  assert.deepStrictEqual(clicks(), [], 'what was said opened nothing');
+  await setCamera(chat.id, true);
+  assert.deepStrictEqual(clicks(), [[chat.id, true]]);
+  tells(chat, { type: 'state', camera: { on: true, allowed: true, asked: false }, watching: [{ name: 'the camera', camera: true, to: 'api.example.com' }] });
+  store.createChat();
+  assert.strictEqual(cameraChat(), chat, 'also while another chat is on the screen');
+  listeners.closed({ chat: chat.id, run: 1, why: 'crash', code: 1, signal: null, error: null });
+  assert.strictEqual(cameraChat(), null, 'it went with its program');
 });
 
 test('when it breaks off, what was heard and not sent is given back', async () => {

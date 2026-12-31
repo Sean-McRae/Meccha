@@ -53,6 +53,31 @@ module.exports = [
     },
   },
   {
+    name: 'talk-camera', state: base(), sessions, size: small,
+    async run({ js, wait, waitFor, shot }) {
+      const button = `document.querySelector('#talk .camera-btn')`;
+      await js(`window.__meccha.runAction('talk.start'); 1`);
+      await waitFor(`${text('.talk-state')} === 'Listening'`);
+      await js(must('a program without a camera has no button', `${button}.classList.contains('hidden')`));
+      await line(js, { type: 'state', camera: { on: false, allowed: false, asked: true } });
+      await talk(js, { type: 'speaks', n: 1, text: 'Click the camera, then I see you.' });
+      await waitFor(`${button}.classList.contains('primary')`);
+      await wait(300);
+      await shot('1-asked');
+      await js(`${button}.click(); 1`);
+      await waitFor(`${button}.getAttribute('aria-pressed') === 'true'`);
+      await wait(200);
+      await shot('2-open');
+      await js(`window.__meccha.runAction('talk.start'); 1`);
+      await waitFor(`${text('.camera-line strong')} === 'Your camera is open'`);
+      await js(must('it says where pictures go', `${text('.camera-line')}.includes('api.example.com')`));
+      await wait(300);
+      await shot('3-in-the-chat');
+      await js(`document.querySelector('.camera-line button').click(); 1`);
+      await waitFor(`document.querySelector('.camera-line').classList.contains('hidden')`);
+    },
+  },
+  {
     name: 'talk-asks', state: base(), sessions, size: small,
     async run({ js, wait, waitFor, shot }) {
       await js(`window.__meccha.runAction('talk.start'); 1`);
