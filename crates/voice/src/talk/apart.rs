@@ -56,7 +56,7 @@ const CLEAR: f32 = 20.0;
 /// Decibels over what may be left, in hundredths of a second: so much beyond
 /// what is usual is somebody.
 const USUAL: f32 = 8.0;
-const SOMEBODY: f32 = 90.0;
+const SOMEBODY: f32 = 75.0;
 /// And so much while its own voice is quiet.
 const SOMEBODY_QUIET: f32 = 20.0;
 /// So much beyond a little less, and its own voice becomes quieter; each time
