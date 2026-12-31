@@ -542,10 +542,13 @@ impl SessionMemory {
 
     /// Whether `session` has yet to be asked about one of `codes`: it was not,
     /// or it has not read the question. A second call of the same step was
-    /// written before anybody asked, so it is no answer. A `call` without an id
+    /// written before anybody asked, so it is no answer, and until then the
+    /// code counts as one in whatever `words` it stands. A `call` without an id
     /// is no step of an agent's; the next one is the answer to it.
-    pub fn must_ask(&self, session: &str, call: &str, codes: Vec<String>) -> bool {
+    pub fn must_ask(&self, session: &str, call: &str, mut codes: Vec<String>, words: &[&str]) -> bool {
         let mut inner = self.inner.lock().unwrap();
+        let unread = inner.asked_about.iter().filter(|((of, _), call)| of == session && call.is_some()).map(|((_, code), _)| code);
+        codes.extend(unread.filter(|code| words.iter().any(|text| codes::stands_in(text, code))).cloned());
         let mut ask = false;
         for code in codes {
             let about = (session.to_string(), code);

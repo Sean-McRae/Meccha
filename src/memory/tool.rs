@@ -122,21 +122,30 @@ fn log(ctx: &ToolContext, kind: &str, text: String, evidence: &[String], trust: 
     episodes::append(ctx, event);
 }
 
-/// The codes and passwords that a call would put down.
-fn codes_in(input: &Value) -> Vec<String> {
+/// The words that a call would put down.
+fn words_in(input: &Value) -> Vec<&str> {
     const WORDS: [&str; 9] = ["text", "value", "why", "tried", "title", "context", "decision", "consequences", "goal"];
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<&str> = Vec::new();
     for (field, value) in input.as_object().into_iter().flatten() {
         match value {
-            Value::String(text) if WORDS.contains(&field.as_str()) => out.extend(super::codes::said_in(text)),
+            Value::String(text) if WORDS.contains(&field.as_str()) => out.push(text),
             Value::Array(items) if matches!(field.as_str(), "entries" | "links") => {
                 for item in items {
-                    out.extend(item.as_str().map(super::codes::said_in).unwrap_or_else(|| codes_in(item)));
+                    match item.as_str() {
+                        Some(text) => out.push(text),
+                        None => out.extend(words_in(item)),
+                    }
                 }
             }
             _ => {}
         }
     }
+    out
+}
+
+/// The codes and passwords that a call would put down.
+fn codes_in(input: &Value) -> Vec<String> {
+    let mut out: Vec<String> = words_in(input).into_iter().flat_map(super::codes::said_in).collect();
     // The key says what the value is: `door.code`, `4417`.
     let key = s(input, "key").replace(['.', '_', '-', '/'], " ");
     if !key.is_empty() {
@@ -149,7 +158,7 @@ pub fn memory_tool(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     let action = s(input, "action");
     // What was only said in passing is not for every later chat. Asked once
     // for each, and answered by a call of a later step; the agent decides.
-    if ctx.state.memory.must_ask(&ctx.session_id, &ctx.call, codes_in(input)) {
+    if ctx.state.memory.must_ask(&ctx.session_id, &ctx.call, codes_in(input), &words_in(input)) {
         return ToolOutcome::err("Nothing was put down yet: there is a code or a password in it. Did the person want it remembered, or does later work need it? Then make the same call again and it is put down. If it was only said in passing, leave it out: it stays in this chat.");
     }
     if action == "brain" {
@@ -554,14 +563,17 @@ mod tests {
             vec![crate::provider::Message::user_blocks(ids.iter().map(of).collect())]
         };
         let read = |ctx: &ToolContext, ids: &[&str]| ctx.state.memory.has_read(&ctx.session_id, &results(ids));
-        // Two calls of one step: both are asked.
+        // Two calls of one step: both are asked, also one that has the code in
+        // words which do not say what it is.
         assert!(call(&ctx, "a") && call(&ctx, "b"));
+        let other = |id: &str| memory_tool(&ToolContext { call: id.to_string(), ..ctx.clone() }, &json!({"action": "claim", "key": "shop.evening", "value": "In the evening they type 4417 and go in"})).is_error;
+        assert!(other("b2"));
         // The reply broke off and is asked for again without the question.
         read(&ctx, &["earlier"]);
         assert!(call(&ctx, "c"));
         // It has read it, and brings it again.
         read(&ctx, &["earlier", "c"]);
-        assert!(!call(&ctx, "d") && !call(&ctx, "e"));
+        assert!(!call(&ctx, "d") && !call(&ctx, "e") && !other("e2"));
         // A helper of the same work was asked nothing yet, and the answer of
         // one is not that of another.
         let helper = ToolContext { session_id: format!("{}-sub-1", ctx.session_id), ..ctx.clone() };
