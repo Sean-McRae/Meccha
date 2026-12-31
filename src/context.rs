@@ -1899,7 +1899,6 @@ For work that spans sessions, keep concise notes and decisions in files (docs/ o
     }
 
     out.push_str("\n\n# Environment\n");
-    out.push_str("- Your folders are named in <turn_context>: the working directory, where deliverables belong; the scratch directory, for throwaway files such as probe scripts, test output and previews (writing there never needs approval); the memory directory.\n");
     out.push_str(&format!("- Platform: {}\n", std::env::consts::OS));
     if let Some(shell) = meccha_sys::shell::about() {
         out.push_str(&format!("- Shell: {shell}\n"));
@@ -1911,7 +1910,7 @@ For work that spans sessions, keep concise notes and decisions in files (docs/ o
     // servers reuse their cache only for an identical prefix. The date and
     // live state arrive in <turn_context> blocks; the workspace (git, manifests, commands) in the one-time
     // <environment> snapshot attached to the first prompt.
-    out.push_str("- The current date and the live mission/task state arrive in <turn_context> blocks when they change (the latest counts); a one-time <environment> snapshot (git status, project manifests, likely build and test commands) is attached to the first prompt.\n");
+    out.push_str("- The current date, your folders (working directory: deliverables; scratch directory: throwaway files, needs no approval; memory directory) and the live mission/task state arrive in <turn_context> blocks when they change (the latest counts); a one-time <environment> snapshot is attached to the first prompt.\n");
 
 
     if !ctx.loaded.agents.is_empty() {

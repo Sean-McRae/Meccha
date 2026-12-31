@@ -97,7 +97,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
     },
     ExtTool {
         name: crate::first_look::TOOL,
-        summary: "open the real things a request rests on, side by side, before you work or answer",
+        summary: "see the real things a request rests on before you start",
         def: crate::first_look::tool_def,
         run: crate::first_look::tool_run,
         // Its searches go by the rules for searches.
