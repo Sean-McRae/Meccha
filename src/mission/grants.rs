@@ -7,7 +7,6 @@
 use super::*;
 use crate::permissions::acts::{self, sending::Sending};
 use crate::permissions::SessionGrant;
-use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -205,10 +204,9 @@ fn same_place(a: &str, b: &str) -> bool {
     plain(a) == plain(b)
 }
 
-/// The same people in any order.
+/// The same people in any order; an address counts before the name beside it.
 fn same_people(a: &str, b: &str) -> bool {
-    let each = |t: &str| t.split([',', ';']).map(|one| one.trim().to_lowercase()).filter(|one| !one.is_empty()).collect::<BTreeSet<_>>();
-    a.is_empty() == b.is_empty() && each(a) == each(b)
+    acts::whom::covers(a, b) && acts::whom::covers(b, a)
 }
 
 /// Where the user said this mission may send, and to whom.
@@ -323,6 +321,7 @@ mod tests {
         let posts = [acts::POSTS];
         // As the page shows them, in any order.
         assert!(given(&m, "Browser", &posts, json!([{"place": "mail.example", "to": "Ben@example.com, Anna"}])));
+        assert!(given(&m, "Browser", &posts, json!([{"place": "mail.example", "to": "Anna, \"Smith, Ben\" <ben@example.com>"}])));
         assert!(given(&m, "Computer", &posts, json!([{"place": "Mail", "to": "Anna"}])));
         assert!(given(&m, "Browser", &posts, json!([{"place": "blog.example"}])));
         for (tool, acts, sends) in [
