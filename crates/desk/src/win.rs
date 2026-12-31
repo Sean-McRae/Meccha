@@ -60,6 +60,8 @@ pub struct Windows {
     own: Vec<u32>,
     raised: bool,
     held: Vec<Step>,
+    /// Who lets go of it if Meccha is killed, once something was held.
+    keeper: Option<Option<crate::keeper::Keeper>>,
     handed: beside::Handed,
     cursor: Option<cursor::Cursor>,
     /// Browser windows that have been asked for their page before.
@@ -318,6 +320,17 @@ fn words(el: &IUIAutomationElement) -> Option<String> {
 }
 
 impl Windows {
+    /// Tell the one who outlives Meccha what is held down now: a key before
+    /// it is pressed, and after it is let go.
+    fn owe(&mut self) {
+        if !self.held.is_empty() {
+            self.keeper.get_or_insert_with(crate::keeper::Keeper::start);
+        }
+        if let Some(Some(keeper)) = &mut self.keeper {
+            keeper.holds(&self.held);
+        }
+    }
+
     pub fn open() -> Result<Windows> {
         unsafe {
             // Coordinates are real pixels on every monitor, for this thread
@@ -342,7 +355,7 @@ impl Windows {
             };
             let whole = request(TreeScope_Subtree).map_err(bad("UI Automation"))?;
             let one = request(TreeScope_Element).map_err(bad("UI Automation"))?;
-            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
+            Ok(Windows { uia, whole, one, els: HashMap::new(), programs: HashMap::new(), own: own(), raised: raised(None), held: Vec::new(), keeper: None, handed: beside::Handed::new(), cursor: None, entries: HashMap::new(), woken: Vec::new(), eyes: None, blind: None })
         }
     }
 
@@ -1084,6 +1097,9 @@ impl Desk for Windows {
 
     fn rest(&mut self) {
         self.eyes = None;
+        if self.held.is_empty() {
+            self.keeper = None;
+        }
     }
 
     fn portrait(&mut self, window: u64) -> Result<Option<Picture>> {
@@ -1162,10 +1178,14 @@ impl Desk for Windows {
                         (Button::Middle, _, true) => MOUSEEVENTF_MIDDLEDOWN,
                         (Button::Middle, _, false) => MOUSEEVENTF_MIDDLEUP,
                     };
-                    self.send(&[self.mouse(0, 0, 0, flags)])?;
-                    self.held.retain(|h| !matches!(h, Step::Down { button: b, .. } if b == button));
                     if down {
                         self.held.push(s.clone());
+                        self.owe();
+                    }
+                    self.send(&[self.mouse(0, 0, 0, flags)])?;
+                    if !down {
+                        self.held.retain(|h| !matches!(h, Step::Down { button: b, .. } if b == button));
+                        self.owe();
                     }
                 }
                 Step::Wheel { down, right } => {
@@ -1179,12 +1199,14 @@ impl Desk for Windows {
                 Step::Press { key } => {
                     let keys = self.keys(key, false)?;
                     self.held.push(s.clone());
+                    self.owe();
                     self.send(&keys)?;
                 }
                 Step::Let { key } => {
                     let keys = self.keys(key, true)?;
                     self.held.retain(|h| !matches!(h, Step::Press { key: k } if k == key));
                     self.send(&keys)?;
+                    self.owe();
                 }
                 Step::Text { text } => {
                     let all: Vec<INPUT> = text.encode_utf16().flat_map(|u| [unicode(u, false), unicode(u, true)]).collect();

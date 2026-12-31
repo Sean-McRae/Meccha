@@ -367,6 +367,8 @@ pub struct Mac {
     hidden: (Option<Instant>, Vec<Window>),
     down: Vec<(Button, u8)>,
     held: Vec<String>,
+    /// Who lets go of it if Meccha is killed, once something was held.
+    keeper: Option<Option<crate::keeper::Keeper>>,
     at: Point,
     /// What is posted goes to this program and window alone.
     to: Option<(u32, u64, Rect)>,
@@ -557,12 +559,29 @@ fn who(own: &[u32]) -> String {
 }
 
 impl Mac {
+    /// Tell the one who outlives Meccha what is held down now: a key before
+    /// it is pressed, and after it is let go. What went to one program alone
+    /// is not the person's.
+    fn owe(&mut self) {
+        let mut all: Vec<Step> = Vec::new();
+        if self.to.is_none() {
+            all.extend(self.held.iter().map(|key| Step::Press { key: key.clone() }));
+            all.extend(self.down.iter().map(|(button, count)| Step::Down { button: *button, count: *count }));
+        }
+        if !all.is_empty() {
+            self.keeper.get_or_insert_with(crate::keeper::Keeper::start);
+        }
+        if let Some(Some(keeper)) = &mut self.keeper {
+            keeper.holds(&all);
+        }
+    }
+
     pub fn open() -> Result<Mac> {
         if let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -1402,10 +1421,14 @@ impl Desk for Mac {
                         (Button::Middle, true) => (25, 2),
                         (Button::Middle, false) => (26, 2),
                     };
-                    self.post(self.mouse(kind, b, *count), true)?;
-                    self.down.retain(|d| d.0 != *button);
                     if down {
                         self.down.push((*button, *count));
+                        self.owe();
+                    }
+                    self.post(self.mouse(kind, b, *count), true)?;
+                    if !down {
+                        self.down.retain(|d| d.0 != *button);
+                        self.owe();
                     }
                 }
                 Step::Wheel { down, right } => {
@@ -1424,8 +1447,13 @@ impl Desk for Mac {
                     }
                     if flag(key) != 0 {
                         self.held.push(key.clone());
+                        self.owe();
                         self.key(key, true)?;
                     } else {
+                        // Known before it is down, held once it is.
+                        self.held.push(key.clone());
+                        self.owe();
+                        self.held.pop();
                         self.key(key, true)?;
                         self.held.push(key.clone());
                     }
@@ -1433,6 +1461,7 @@ impl Desk for Mac {
                 Step::Let { key } => {
                     self.held.retain(|k| k != key);
                     self.key(key, false)?;
+                    self.owe();
                 }
                 Step::Text { text } => {
                     for c in text.chars() {

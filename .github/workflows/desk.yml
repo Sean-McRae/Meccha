@@ -41,13 +41,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.3
       - run: cargo test --locked -p meccha-desk --no-run
       - run: cargo test --locked -p meccha-desk --lib
-      - run: cargo build --locked -p meccha-desk --example test_window --example test_game
+      - run: cargo build --locked -p meccha-desk --example test_window --example test_game --example keeper
       - name: A real window
         if: ${{ !cancelled() }}
         shell: bash
         env:
           MECCHA_DESK_TEST: "1"
         run: cargo test --locked -p meccha-desk --no-fail-fast --test press --test real_window --test beside --test games -- --nocapture --test-threads=1
+      - name: The desktop outlives Meccha
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          export MECCHA_DESK_KEEPER="$PWD/target/debug/examples/keeper.exe"
+          cargo test --locked -p meccha-desk --test ends -- --nocapture --test-threads=1
       - name: A form in a browser
         if: ${{ !cancelled() }}
         shell: bash
@@ -132,9 +140,16 @@ jobs:
           swiftc -O -o "$RUNNER_TEMP/DeskTest" crates/desk/tests/window.swift
           swiftc -O -o "$RUNNER_TEMP/DeskGame" crates/desk/tests/game.swift
           export MECCHA_DESK_GAME="$RUNNER_TEMP/DeskGame"
-          cargo build --locked -p meccha-desk --example pointer
+          cargo build --locked -p meccha-desk --example pointer --example keeper
           export MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
           MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" cargo test --locked -p meccha-desk --no-fail-fast --test real_window --test beside --test games -- --nocapture --test-threads=1
+      - name: The desktop outlives Meccha
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer" MECCHA_DESK_KEEPER="$PWD/target/debug/examples/keeper"
+          cargo test --locked -p meccha-desk --test ends -- --nocapture --test-threads=1
       - name: A form in a browser
         if: ${{ !cancelled() }}
         # Chrome itself hangs on this machine and answers nobody; Electron below

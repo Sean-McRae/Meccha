@@ -50,12 +50,14 @@ fn one_that_is_killed() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn xinput(args: &[&str]) -> String {
     String::from_utf8_lossy(&Command::new("xinput").args(args).output().expect("xinput").stdout).into_owned()
 }
 
 /// What a Meccha that was killed left behind: a pointer of its own, a key or
 /// a button of the person's that is down.
+#[cfg(target_os = "linux")]
 fn left() -> Vec<String> {
     let all = xinput(&["list", "--name-only"]);
     let mut out: Vec<String> = all.lines().filter(|l| l.contains("Meccha")).map(str::to_string).collect();
@@ -65,9 +67,34 @@ fn left() -> Vec<String> {
     out
 }
 
+#[cfg(windows)]
+fn left() -> Vec<String> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    let all = [(1, "left button"), (2, "right button"), (0x10, "Shift"), (0x11, "Ctrl"), (0x12, "Alt")];
+    all.iter().filter(|(key, _)| unsafe { GetAsyncKeyState(*key) } < 0).map(|(_, name)| format!("{name}=down")).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn left() -> Vec<String> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    }
+    let mut out: Vec<String> = [(56, "Shift"), (59, "Ctrl"), (55, "Cmd")].iter().filter(|(key, _)| unsafe { CGEventSourceKeyState(0, *key) }).map(|(_, name)| format!("{name}=down")).collect();
+    if unsafe { CGEventSourceButtonState(0, 0) } {
+        out.push("left button=down".into());
+    }
+    out.extend(meccha_desk::mac::cursor::seen().map(|at| format!("Meccha's pointer at {at:?}")));
+    out
+}
+
 #[test]
 fn nothing_stays_behind_when_it_is_killed() {
-    if !asked() || !cfg!(target_os = "linux") {
+    if !asked() {
         return;
     }
     let _app = app(&[]);
@@ -81,7 +108,7 @@ fn nothing_stays_behind_when_it_is_killed() {
         let heard = std::thread::spawn(move || lines.count());
         std::thread::sleep(Duration::from_millis(if at == "holding" { 2_500 } else { 300 + round * 137 }));
         let before = left();
-        seen |= before.iter().any(|l| l.contains("Meccha")) && (at == "moving" || before.iter().any(|l| l.contains("=down")));
+        seen |= at == "holding" && before.iter().any(|l| l.contains("=down"));
         // Kill -9: it gets no word in.
         child.kill().unwrap();
         child.wait().unwrap();
@@ -96,5 +123,5 @@ fn nothing_stays_behind_when_it_is_killed() {
         // The next one works as ever.
         hands().ok(json!({"action": "click", "target": "Greet", "window": "Desk test"}));
     }
-    assert!(seen, "it was never in the middle of something");
+    assert!(seen, "it never held anything");
 }

@@ -28,7 +28,7 @@ impl Keeper {
         // program with several threads, on memory that is its own copy, and
         // never comes back.
         let child = unsafe {
-            if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            if pipe(&mut ends) != 0 {
                 return Err(std::io::Error::last_os_error().to_string());
             }
             match libc::fork() {
@@ -69,6 +69,32 @@ impl Drop for Keeper {
     }
 }
 
+/// A pipe that no program started meanwhile gets hold of.
+#[cfg(target_os = "linux")]
+unsafe fn pipe(ends: &mut [RawFd; 2]) -> i32 {
+    libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC)
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe fn pipe(ends: &mut [RawFd; 2]) -> i32 {
+    let made = libc::pipe(ends.as_mut_ptr());
+    for end in ends.iter().filter(|_| made == 0) {
+        libc::fcntl(*end, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    made
+}
+
+/// Close all that is open from here to there.
+unsafe fn close(from: u32, to: u32) {
+    #[cfg(target_os = "linux")]
+    if libc::syscall(libc::SYS_close_range, from, to, 0) == 0 {
+        return;
+    }
+    for fd in from..=to.min(4096) {
+        libc::close(fd as RawFd);
+    }
+}
+
 fn interrupted() -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
 }
@@ -86,13 +112,13 @@ unsafe fn keep(pipe: RawFd, x: RawFd, mut owed: *mut u8, mut next: *mut u8) -> !
     libc::signal(libc::SIGALRM, libc::SIG_DFL);
     // Nothing else of Meccha's stays open here: others wait for its end.
     let (low, high) = (pipe.min(x) as u32, pipe.max(x) as u32);
-    for (from, to) in [(0, low.wrapping_sub(1)), (low + 1, high - 1), (high + 1, u32::MAX)] {
-        if from <= to && !(from == 0 && low == 0) && libc::syscall(libc::SYS_close_range, from, to, 0) != 0 {
-            (from..=to.min(4096)).for_each(|fd| {
-                libc::close(fd as RawFd);
-            });
-        }
+    if low > 0 {
+        close(0, low - 1);
     }
+    if high > low + 1 {
+        close(low + 1, high - 1);
+    }
+    close(high + 1, u32::MAX);
     let mut len = 0;
     loop {
         let mut head = [0u8; 4];

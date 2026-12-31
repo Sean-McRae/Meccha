@@ -24,6 +24,8 @@ pub mod atspi;
 #[cfg(unix)]
 mod bus;
 mod eyes;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod keeper;
 pub mod guard;
 pub mod hands;
 pub mod keys;

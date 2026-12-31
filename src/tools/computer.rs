@@ -703,6 +703,7 @@ pub fn release_all() {
 #[cfg(windows)]
 pub fn maybe_run_helper() {
     let mut args = std::env::args().skip(1);
+    keep_for_another();
     if args.next().as_deref() == Some(meccha_desk::remote::FLAG) {
         if args.next().as_deref() == Some("wsl") {
             std::env::set_var("MECCHA_DESK_FOR_WSL", "1");
@@ -711,9 +712,20 @@ pub fn maybe_run_helper() {
     }
 }
 
+/// `meccha --desk-keeper` lets go of what another Meccha held down when that
+/// one is killed.
+#[cfg(any(windows, target_os = "macos"))]
+fn keep_for_another() {
+    if std::env::args().nth(1).as_deref() == Some(meccha_desk::keeper::FLAG) {
+        meccha_desk::keeper::run();
+        std::process::exit(0);
+    }
+}
+
 /// `meccha --desk-pointer` is Meccha's own pointer on macOS.
 #[cfg(target_os = "macos")]
 pub fn maybe_run_helper() {
+    keep_for_another();
     if std::env::args().nth(1).as_deref() == Some(meccha_desk::mac::cursor::FLAG) {
         meccha_desk::mac::cursor::run();
         std::process::exit(0);
