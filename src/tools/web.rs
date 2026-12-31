@@ -1063,17 +1063,19 @@ async fn fetch_page(
 /// (or the start of the page). Always ends with a footer saying what was
 /// shown and how to get more.
 pub fn present_page(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>) -> String {
-    page_shown(text, prompt, offset, limit, &mut Vec::new())
+    page_shown(text, prompt, offset, limit, usize::MAX, &mut Vec::new())
 }
 
-/// The same, and in `given` which parts of the page these are, in chars.
-fn page_shown(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>, given: &mut Vec<(usize, usize)>) -> String {
+/// The same within `room` chars, as more would be cut out of the middle for a
+/// small context window, and in `given` which parts of the page these are, in
+/// chars.
+fn page_shown(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>, room: usize, given: &mut Vec<(usize, usize)>) -> String {
     let total = text.chars().count();
     let total_label = research::group_digits(total);
     let headings = chunks::headings_from_markdown(text);
     if offset.is_some() || limit.is_some() {
         let start = offset.unwrap_or(0).min(total);
-        let len = limit.unwrap_or(READ_WINDOW).clamp(200, MAX_READ);
+        let len = limit.unwrap_or(READ_WINDOW).clamp(200, MAX_READ).min(room);
         let end = (start + len).min(total);
         let body = chunks::slice_chars(text, start, end - start);
         given.push((start, end));
@@ -1088,15 +1090,18 @@ fn page_shown(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usi
         };
         return format!("{body}\n\n{footer}");
     }
-    if total <= WHOLE_PAGE {
+    if total <= WHOLE_PAGE.min(room) {
         given.push((0, total));
         return text.to_string();
     }
-    let outline = chunks::outline(&headings, 40);
+    // Of little room the outline takes little.
+    let outline = chunks::outline(&headings, (room / 200).clamp(5, 40));
     let outline_block = if outline.is_empty() { String::new() } else { format!("Outline (offsets are char positions):\n{outline}\n") };
     if !prompt.trim().is_empty() {
         let all = chunks::chunk_text(text, &headings, CHUNK_TARGET);
-        let best = chunks::best_chunks(&all, prompt, CHUNK_BUDGET);
+        // Beside the outline, the footer and the line above each section.
+        let left = room.saturating_sub(outline_block.chars().count() + 600);
+        let best = chunks::best_chunks(&all, prompt, CHUNK_BUDGET.min(left / 5 * 4));
         if !best.is_empty() {
             let shown: usize = best.iter().map(|c| c.end - c.start).sum();
             let mut out = outline_block;
@@ -1115,13 +1120,14 @@ fn page_shown(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usi
             return out;
         }
     }
-    given.push((0, READ_WINDOW));
-    let body = chunks::slice_chars(text, 0, READ_WINDOW);
+    let window = READ_WINDOW.min(room.saturating_sub(outline_block.chars().count() + 200).max(500)).min(total);
+    given.push((0, window));
+    let body = chunks::slice_chars(text, 0, window);
     let mut out = outline_block;
     out.push_str(&body);
     out.push_str(&format!(
-        "\n\n[Showed chars 0–{} of {total_label}. Continue with offset={READ_WINDOW}, or give a prompt to get the sections that best match it.]",
-        research::group_digits(READ_WINDOW)
+        "\n\n[Showed chars 0–{} of {total_label}. Continue with offset={window}, or give a prompt to get the sections that best match it.]",
+        research::group_digits(window)
     ));
     out
 }
@@ -1208,12 +1214,12 @@ fn listings_elsewhere(text: &str, shown: &[chunks::Chunk]) -> String {
 }
 
 /// A program is read from its start on, in long pieces that end with a line.
-fn present_program(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>, given: &mut Vec<(usize, usize)>) -> String {
+fn present_program(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>, room: usize, given: &mut Vec<(usize, usize)>) -> String {
     let total = text.chars().count();
     let start = offset.unwrap_or(0).min(total);
     // A rest that is short is not worth another read.
     let piece = if total - start <= MAX_READ * 3 / 2 { MAX_READ * 3 / 2 } else { MAX_READ };
-    let mut body = chunks::slice_chars(text, start, limit.map_or(piece, |l| l.clamp(200, MAX_READ)));
+    let mut body = chunks::slice_chars(text, start, limit.map_or(piece, |l| l.clamp(200, MAX_READ)).min(room));
     let mut end = start + body.chars().count();
     if end < total {
         if let Some(line) = body.rfind('\n') {
@@ -1365,10 +1371,12 @@ async fn web_fetch_unboxed(ctx: &ToolContext, input: &Value) -> ToolOutcome {
     }
     out.push('\n');
     let mut given = Vec::new();
+    // Beside what stands above and below it.
+    let room = super::fs_tools::output_budget(ctx, usize::MAX).saturating_sub(900).max(1_000);
     if is_program(&entry.content_type, &entry.final_url) || offset.is_none() && limit.is_none() && mostly_listings(&text) {
-        out.push_str(&present_program(&text, &prompt, offset, limit, &mut given));
+        out.push_str(&present_program(&text, &prompt, offset, limit, room, &mut given));
     } else {
-        out.push_str(&page_shown(&text, &prompt, offset, limit, &mut given));
+        out.push_str(&page_shown(&text, &prompt, offset, limit, room, &mut given));
     }
     if let Some(web) = shown_live::now() {
         web.read(entry.title.clone(), entry.final_url.clone(), text, given);
@@ -1387,14 +1395,14 @@ mod tests {
     use super::*;
 
     fn present_program(text: &str, prompt: &str, offset: Option<usize>, limit: Option<usize>) -> String {
-        super::present_program(text, prompt, offset, limit, &mut Vec::new())
+        super::present_program(text, prompt, offset, limit, usize::MAX, &mut Vec::new())
     }
 
     #[test]
     fn what_was_given_of_a_page_is_known_by_its_place() {
         let given = |text: &str, prompt: &str, offset| {
             let mut given = Vec::new();
-            page_shown(text, prompt, offset, None, &mut given);
+            page_shown(text, prompt, offset, None, usize::MAX, &mut given);
             given
         };
         assert_eq!(given("short page", "", None), [(0, 10)]);
@@ -1403,6 +1411,22 @@ mod tests {
         assert_eq!(given(&long, "", Some(200)), [(200, 200 + READ_WINDOW)]);
         let best = given(&long, "when do plums ripen", None);
         assert!(best.iter().any(|(start, end)| chunks::slice_chars(&long, *start, end - start).contains("ripen late")), "{best:?}");
+    }
+
+    #[test]
+    fn a_small_window_gets_the_part_that_was_asked_for() {
+        let page: String = (0..60).map(|i| format!("## Pier {i}\n\n{}\n\n", if i == 40 { "The harbor opens at nine on public holidays.".to_string() } else { format!("Boats of pier {i} are painted in spring. ").repeat(6) })).collect();
+        assert!(page.chars().count() < WHOLE_PAGE);
+        for room in [2_700, 5_200, 11_800] {
+            let mut given = Vec::new();
+            let shown = page_shown(&page, "when does the harbor open on public holidays", None, None, room, &mut given);
+            assert!(shown.chars().count() <= room && shown.contains("opens at nine"), "{room}: {} {shown}", shown.chars().count());
+            assert!(given.iter().any(|(start, end)| chunks::slice_chars(&page, *start, end - start).contains("opens at nine")));
+            // Without a question it is the start, and where to go on.
+            let start = page_shown(&page, "", None, None, room, &mut Vec::new());
+            assert!(start.chars().count() <= room && start.contains("Continue with offset="), "{room}: {}", start.chars().count());
+        }
+        assert_eq!(page_shown(&page, "", None, None, 20_000, &mut Vec::new()), page);
     }
 
     #[test]
