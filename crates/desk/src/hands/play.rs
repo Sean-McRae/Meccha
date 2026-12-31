@@ -947,7 +947,7 @@ impl Hands {
         }
         out.push_str(&format!("Seen: {}.\nDone: {}{}.\n", p.order.seen(), p.done(), if p.shared { ", with the person's mouse and keyboard" } else { "" }));
         if p.frames > 0 {
-            out.push_str(&format!("Speed: {:.0} new pictures a second; from a picture to the act {}, of it taking the picture {}, looking and deciding {}.\n", p.frames as f64 / time.max(0.05), p.hand.said(), p.eye.said(), p.mind.said()));
+            out.push_str(&format!("Speed: the picture changed {:.0} times a second; from a change to the act {}, of it taking the picture {}, looking and deciding {}.\n", p.frames as f64 / time.max(0.05), p.hand.said(), p.eye.said(), p.mind.said()));
         }
         if p.aim.0.len() + p.fence.0.len() > 0 {
             let back = std::mem::take(&mut p.back);

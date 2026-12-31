@@ -3958,8 +3958,12 @@ impl Hands {
         }
         reply.beside = run.beside;
         // What its own acts still change in there is no news of others.
+        let acted = self.did.is_some_and(|d| d >= self.began);
         let s = self.session(&ask.session);
         s.told.done = s.window.map(|w| (w, Instant::now()));
+        if acted {
+            s.told.acted = Some(Instant::now());
+        }
         self.last = Some(Instant::now());
         reply
     }
