@@ -1030,6 +1030,10 @@ fn a_camera_picture_is_sent_and_never_written() {
         }
     });
     let folders = folders(&url);
+    let config = folders.config.path().join("config.json");
+    let mut chosen: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    chosen["camera"] = json!(true);
+    std::fs::write(&config, chosen.to_string()).unwrap();
     let film = tempfile::tempdir().unwrap();
     let film = film.path().join("room.png");
     // Every place looks different, so that a part of it is known again.

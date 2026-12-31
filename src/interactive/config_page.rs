@@ -42,6 +42,7 @@ enum What {
     Model,
     Effort,
     LookFirst,
+    Camera,
     Permissions,
     Sandbox,
     Review,
@@ -86,6 +87,7 @@ const SETTINGS: &[Setting] = &[
         about: "How long the model thinks before it acts, from the next session on",
     },
     Setting { section: "Work", label: "Look first", what: What::LookFirst, saved: Saved::Config(&["lookFirst"]), options: ON_OFF, opens: None, about: "Look at the real thing on the web before starting work that rests on it" },
+    Setting { section: "Work", label: "Camera", what: What::Camera, saved: Saved::Config(&["camera"]), options: OFF_ON, opens: None, about: "New: see you through your camera when you ask for it, and never without your word" },
     Setting { section: "Work", label: "Second opinion", what: What::Review, saved: Saved::Either(&["autoVerify"], &["auto_verify"]), options: ON_OFF, opens: None, about: "Have larger changes reviewed by a separate agent" },
     Setting {
         section: "Work",
@@ -280,6 +282,7 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Sandbox => json!(settings.sandbox.mode.as_deref().unwrap_or("off")),
         What::Review => json!(agent.runtime.auto_verify),
         What::LookFirst => json!(agent.runtime.app_config.look_first.unwrap_or(true)),
+        What::Camera => json!(agent.runtime.app_config.camera.unwrap_or(false)),
         What::Agents => crate::swarm::limit().to_value(),
         What::Logins => json!(crate::browser::kept::logins_kept_in().is_some()),
         What::Questions => json!(settings.missions.deadline_secs(false)),
@@ -367,6 +370,7 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Sandbox => settings.sandbox.mode = text(),
         What::Review => runtime.auto_verify = value.as_bool().unwrap_or(true),
         What::LookFirst => runtime.app_config.look_first = value.as_bool(),
+        What::Camera => runtime.app_config.camera = value.as_bool(),
         What::OwnCursor | What::SharedMouse | What::Autonomy => {
             let key = match what {
                 What::OwnCursor => "own_cursor",
@@ -395,6 +399,8 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
             }
         }
         What::Notify | What::Desktop | What::Title => supervise::configure_notices(agent),
+        // One that is open is shut with it.
+        What::Camera if value != true => crate::tools::watch::stop_camera(&agent.session_id),
         _ => {}
     }
     None

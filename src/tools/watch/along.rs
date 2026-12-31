@@ -192,7 +192,8 @@ struct Standing {
     /// about how it was then.
     turned: f64,
     /// What one look has seen that counts only when a second one sees it too.
-    once: HashMap<String, f64>,
+    /// With it whether one after that saw nothing.
+    once: HashMap<String, (f64, bool)>,
 }
 
 impl Standing {
@@ -237,7 +238,7 @@ impl Standing {
         }
         // Right after somebody has left, a look now and then says that they
         // are back: they are when the next one says so as well.
-        if e.after.is_some() && self.can(wish, e) && *self.once.entry(e.name.clone()).or_insert(at) >= at {
+        if e.after.is_some() && self.can(wish, e) && self.once.entry(e.name.clone()).or_insert((at, false)).0 >= at {
             return false;
         }
         self.once.remove(&e.name);
@@ -255,7 +256,12 @@ impl Standing {
 
     /// It is not there, or no more: the next time is news again.
     fn no(&mut self, wish: &Wish, e: &Awaited, at: f64) {
-        self.once.remove(&e.name);
+        // One look against another: a third one decides.
+        match self.once.get_mut(&e.name) {
+            Some((seen, _)) if *seen >= at => {}
+            Some((_, doubted)) if !*doubted => *doubted = true,
+            _ => _ = self.once.remove(&e.name),
+        }
         if !Self::leads(wish, e) && self.on.get(&e.name).is_some_and(|seen| *seen < at) {
             self.on.remove(&e.name);
         }
@@ -862,15 +868,20 @@ async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> 
     for e in asked {
         match read(&answer, e) {
             (Some(Plain::Yes), say) if lock(&news).contains(&e.name) && !e.say.is_empty() => {
-                // They wait for a word: then what is seen, if it gave none.
-                let seen = || lines(&answer).first().map(|l| sentence(l)).filter(|l| begins(l).is_none()).unwrap_or_else(|| e.when.clone());
-                says(it, job, if say.is_empty() { seen() } else { say }, true);
+                // What is seen is no greeting, and often it stands there again.
+                let seen = lines(&answer).first().filter(|l| begins(l).is_none()).map(|l| sentence(l)).unwrap_or_default();
+                let say = if is_said(&say, &seen) { Some(say) } else { words_for(it, by, e, &seen).await };
+                match say {
+                    Some(say) => says(it, job, say, true),
+                    None => it.tells(Instant::now(), &format!("they were told nothing, because no words came for {}: say it to them yourself, if it still fits", e.name), true),
+                }
             }
             // Another look, at once, for what counts only with two.
             (Some(Plain::Yes), _) => unsure |= lock(&it.notes).standing.once.contains_key(&e.name),
             (Some(Plain::No), _) => {
                 let mut notes = lock(&it.notes);
                 notes.standing.no(&job.wish, e, job.turn.to);
+                unsure |= notes.standing.once.contains_key(&e.name);
                 if Standing::leads(&job.wish, e) {
                     notes.before = job.last.clone();
                 }
@@ -882,6 +893,23 @@ async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> 
         it.unsure.store(true, Ordering::SeqCst);
     }
     Ok(())
+}
+
+/// Whether these are words to the person, and not once more what is seen.
+fn is_said(say: &str, seen: &str) -> bool {
+    let plain = |text: &str| text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    !plain(say).is_empty() && plain(say) != plain(seen)
+}
+
+/// What is said to the person, where the look gave no words for it: asked
+/// for alone and without pictures, which takes a moment only.
+async fn words_for(it: &Arc<Along>, by: &By, e: &Awaited, seen: &str) -> Option<String> {
+    let question = format!("Somebody is watched, and just now this has happened: {}. Speak to them now. What you say is: {}. Write only the words you say to them, one short sentence, in the language of that wish. Do not describe what is seen.", e.when, e.say);
+    let content = vec![Block::Text { text: question }];
+    let (answer, tokens) = by.ask(Need::Look, "You speak to a person.", content, 60, FRESH, &|_| {}).await.ok()?;
+    it.spends(tokens);
+    let say = sentence(lines(&answer).first()?);
+    is_said(&say, seen).then_some(say)
 }
 
 /// Whether there is a word to say about it.
@@ -1005,7 +1033,7 @@ pub(crate) fn heed(session: &str, said: &str) {
 }
 
 /// The person closed the camera, and nothing else.
-pub(super) fn stop_camera(session: &str) {
+pub(crate) fn stop_camera(session: &str) {
     for one in here(session).into_iter().filter(|one| one.camera) {
         let awaited = one.wakes();
         one.end();
@@ -1378,6 +1406,7 @@ pub(super) mod tests {
         *server.router.lock().unwrap() = Some(Box::new(move |body| Some(answers(&body.to_string()))));
         let mut ctx = crate::tools::tests::test_context(dir);
         ctx.runtime = crate::tools::tests::test_runtime(dir, &server.url, 200_000, 5);
+        Arc::get_mut(&mut ctx.runtime).expect("fresh").app_config.camera = Some(true);
         ctx.permissions = ctx.runtime.permissions.clone();
         ctx.session_id = session.to_string();
         (ctx, server)
@@ -1458,6 +1487,31 @@ pub(super) mod tests {
         // A look that has made way is no fault of the model.
         assert_eq!(said("Watching the crowd: the model does not answer"), 0);
         one.end();
+    }
+
+    /// Told as a greeting, "The person waves a hand" is worse than nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_seen_is_not_said_as_the_greeting() {
+        for (session, look, greets) in [("along-words", "Line 1: The person waves a hand.\nLine 2: Yes.", true), ("along-again", "Line 1: The person waves a hand.\nLine 2: Yes. The person waves a hand", true), ("along-none", "Line 1: The person waves a hand.\nLine 2: Yes.", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let words = format!("Hello, dear {session}!");
+            let (ctx, _server) = at(dir.path(), session, move |body| match body.contains("Speak to them now") {
+                true if greets => answer(Duration::ZERO, &format!("\"{words}\"")),
+                true => answer(Duration::ZERO, "The person waves a hand."),
+                false => answer(Duration::ZERO, look),
+            }).await;
+            let wish = wish(&json!({"for": [{"name": "wave", "when": "a person waves", "say": "a short greeting"}]})).unwrap();
+            let one = over(&ctx, "camera", format!("the room of {session}"), true, None, drawn(Instant::now(), |t| Some(room(t, Some(1.0)))), wish).await.unwrap();
+            if greets {
+                assert!(until(8.0, || said(&format!("Hello, dear {session}!")) == 1).await, "{:?}", lock(&voice::SAID));
+            } else {
+                // Then the agent is asked to say it.
+                assert!(until(8.0, || registry::urgent(session)).await);
+                assert!(registry::take_notices(session).join("").contains("say it to them yourself"));
+            }
+            one.end();
+        }
+        assert_eq!(said("The person waves a hand"), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1549,12 +1603,19 @@ pub(super) mod tests {
         assert!(!run(&ctx, &call).await.is_error);
         heed("along-camera", "Camera off.");
         assert!(!camera_is_on("along-camera"));
+        // Not where they have not switched it on, whatever they said.
+        let mut off = ctx.clone();
+        let mut runtime = crate::tools::tests::test_runtime(dir.path(), &server.url, 200_000, 5);
+        Arc::get_mut(&mut runtime).expect("fresh").app_config.camera = None;
+        off.runtime = runtime;
+        let out = run(&off, &call).await;
+        assert!(out.is_error && out.output.contains("off until they switch it on") && camera::state(&off).is_null(), "{}", out.output);
         // Their hand opens it, and closes it.
         let (ctx, _server) = at(dir.path(), "along-click", |_| answer(Duration::ZERO, "nothing")).await;
-        assert_eq!(camera::state(&ctx.state, "along-click"), json!({"on": false, "allowed": false, "asked": false}));
+        assert_eq!(camera::state(&ctx), json!({"on": false, "allowed": false, "asked": false}));
         camera::click(&ctx, true);
         assert!(until(10.0, || camera_is_on("along-click")).await);
-        assert_eq!(camera::state(&ctx.state, "along-click"), json!({"on": true, "allowed": true, "asked": false}));
+        assert_eq!(camera::state(&ctx), json!({"on": true, "allowed": true, "asked": false}));
         camera::click(&ctx, false);
         assert!(!camera_is_on("along-click"));
         // A voice may come from a loudspeaker: it asks, and their hand opens
@@ -1566,7 +1627,7 @@ pub(super) mod tests {
         let out = run(&ctx, &call).await;
         assert!(out.is_error && out.output.contains("by voice") && !camera_is_on("along-by-voice"), "{}", out.output);
         assert_eq!(server.bodies.lock().unwrap().len(), 1);
-        assert_eq!(camera::state(&ctx.state, "along-by-voice"), json!({"on": false, "allowed": false, "asked": true}));
+        assert_eq!(camera::state(&ctx), json!({"on": false, "allowed": false, "asked": true}));
         camera::click(&ctx, true);
         assert!(until(10.0, || camera_is_on("along-by-voice")).await);
         let when = lock(&here("along-by-voice")[0].wish).1.events[0].when.clone();
@@ -1644,10 +1705,15 @@ pub(super) mod tests {
         assert_eq!(requests(now.asked(&wish)), [[back], [wave]]);
         assert_eq!(requests(vec![left, wave]), [[left, wave]]);
         assert!(question(&[back]).contains("is this what is waited for: the same person is there") && question(&[back]).contains("somebody or something else is not it"));
-        // One look is not enough for that, nor two with a no between them.
+        // One look is not enough for that; where two do not agree, a third
+        // one decides.
         assert!(!now.yes(&wish, back, 6.0, false) && !now.yes(&wish, back, 6.0, false) && now.once.contains_key("back"));
+        now.no(&wish, back, 5.9);
         now.no(&wish, back, 7.0);
+        assert!(now.once.contains_key("back"));
+        now.no(&wish, back, 7.5);
         assert!(!now.yes(&wish, back, 8.4, false) && names(&now) == ["back", "event3"]);
+        now.no(&wish, back, 8.7);
         assert!(now.yes(&wish, back, 9.0, false) && now.once.is_empty() && !now.yes(&wish, back, 9.1, false));
         // A look from before they were back is no second going.
         assert!(!now.yes(&wish, left, 8.9, false));

@@ -37,6 +37,10 @@ trials a stranger was taken for the one who had left each time that question
 stood among others, and never where it was asked alone, so it always is. What
 else is waited for goes into one request, which is quicker than one each.
 
+**What is said is said to them.** Where a look says yes and gives no words, or
+once more what is seen, the words are asked for alone. If none come, the agent
+is asked to say them.
+
 **A remark is about what is there.** It is dropped when the scene has changed
 while it was written, or after six seconds. The person has it in the chat. The
 agent reads what happened as a `<monitor-event>`: at once for what it wants to
@@ -51,7 +55,8 @@ full server a new look ends the one before it, so only one is out there at a
 time, and a remark waits for a free place. A look that had to make way is not
 asked again: its moment is over.
 
-**Whose camera.** It opens on the person's own typed words in this session, on
+**Whose camera.** It is off until the person switches it on in the settings
+(`camera`), as long as it is new. Then it opens on the person's own typed words in this session, on
 their click, or on their yes to a question. Their words are those the program
 was given as theirs; what a page, a file or a film says is not among them. A
 short question to the model reads whether they ask for it; no answer is no.

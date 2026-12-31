@@ -201,7 +201,7 @@ fn now() -> Option<Value> {
         "listening": crate::tools::listen::now_here(&seen.ctx.session_id),
         "listening_waits": crate::tools::listen::waits_here(&seen.ctx.session_id),
         "watching": crate::tools::watch::now_here(&seen.ctx.session_id),
-        "camera": crate::tools::watch::camera_state(state, &seen.ctx.session_id),
+        "camera": crate::tools::watch::camera_state(&seen.ctx),
     }))
 }
 

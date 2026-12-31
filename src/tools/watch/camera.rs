@@ -11,7 +11,7 @@ use super::voice;
 use crate::config::PermissionMode;
 use crate::provider::Block;
 use crate::swarm::order::Need;
-use crate::tools::{AppState, ToolContext};
+use crate::tools::ToolContext;
 use crate::ui::PermissionChoice;
 use meccha_watch::stream::Views;
 use serde_json::{json, Value};
@@ -72,6 +72,13 @@ pub(super) fn open() -> Result<Box<dyn Views>, String> {
     Ok(Box::new(super::along::tests::Drawn::empty()))
 }
 
+const OFF: &str = "The camera is new and off until they switch it on: in the app under Settings, Way of working, Camera; in the terminal with /config.";
+
+/// Whether the person has switched it on in their settings at all.
+fn is_chosen(ctx: &ToolContext) -> bool {
+    ctx.runtime.app_config.camera == Some(true)
+}
+
 /// They no longer want what they asked for by voice. False: nothing waited.
 pub(super) fn withdrawn(ctx: &ToolContext) -> bool {
     lock(&ctx.state.camera.wish).take();
@@ -80,6 +87,9 @@ pub(super) fn withdrawn(ctx: &ToolContext) -> bool {
 
 /// Whether it may be opened now. An error is what the agent reads.
 pub(super) async fn yes(ctx: &ToolContext, input: &Value) -> Result<(), String> {
+    if !is_chosen(ctx) {
+        return Err(format!("{OFF} Tell them that in one line, and go on without."));
+    }
     let state = &ctx.state.camera;
     if state.allowed.load(Ordering::SeqCst) {
         return Ok(());
@@ -199,6 +209,9 @@ pub(crate) fn click(ctx: &ToolContext, on: bool) {
     if !on {
         return along::stop_camera(&ctx.session_id);
     }
+    if !is_chosen(ctx) {
+        return voice::chat("The camera is off in the settings.".into());
+    }
     state.allowed.store(true, Ordering::SeqCst);
     if along::camera_is_on(&ctx.session_id) {
         return;
@@ -216,9 +229,13 @@ pub(crate) fn click(ctx: &ToolContext, on: bool) {
 }
 
 /// `camera` in `state` of docs/LIVE.md.
-pub(crate) fn state(state: &AppState, session: &str) -> Value {
+pub(crate) fn state(ctx: &ToolContext) -> Value {
+    if !is_chosen(ctx) {
+        return Value::Null;
+    }
+    let state = &ctx.state;
     json!({
-        "on": along::camera_is_on(session),
+        "on": along::camera_is_on(&ctx.session_id),
         "allowed": state.camera.allowed.load(Ordering::SeqCst),
         "asked": state.camera.asked.load(Ordering::SeqCst),
     })
