@@ -18,6 +18,10 @@ All notable changes to Meccha, newest first.
 ### Security
 - **Rules on files hold for every name a tool takes them under**, and for a folder that is opened on the desktop. A field a tool does not know is left out of the call, and the model is told.
 
+### Long missions
+- **What you said early still counts late.** After 300 entries in a mission's log the oldest were dropped, your own directions among them, and the audit at the end no longer went by them. Yours are kept now. "What happened since" shows new entries beyond the 300th too.
+- **No attempt is forgotten.** After 40 attempts the oldest were dropped and new ones shared one name.
+
 ## v0.23.0 (2026-12-30)
 
 ### Security
