@@ -1270,6 +1270,16 @@ fn room() -> Box<dyn FnMut() -> Vec<f32>> {
         .spawn()
         .unwrap();
     let mut sound = hears.stdout.take().unwrap();
+    /// Ends with the recording: left behind, it would keep the test's output
+    /// open.
+    struct Ends(std::process::Child);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let hears = Ends(hears);
     Box::new(move || {
         let _running = &hears;
         let mut part = vec![0; meccha_ears::RATE as usize / 50 * 8];
