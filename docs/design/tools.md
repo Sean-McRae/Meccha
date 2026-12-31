@@ -466,6 +466,38 @@ same picture to whoever reads it.
   page of an encyclopedia or a handbook, 6 to 30 ms later). Of a page that moves,
   or a picture taken of a copy, none are kept: they would be of another moment.
 
+## Record (`src/tools/record.rs`, `crates/watch/src/record.rs`)
+
+The agent works with its other tools; the film runs beside them, on a thread of
+its own.
+
+- Its pictures are any `Views`: a window alone, also where others cover it, or
+  the screen (`src/tools/watch/shown.rs`), or the page the agent works in
+  (`src/tools/record/page.rs`), which goes along to another tab and needs no
+  window. The camera is refused: its pictures are never kept.
+- The film has its own clock. A standstill is two seconds long in it, a chapter
+  at least as long as its sentence, as reading its caption takes, or as the
+  agent asks (`seconds`). The answer to `end` says what was left out,
+  held and not seen, with the reason. `real_time` leaves nothing out.
+- `captions` puts the title of each chapter into a strip under the picture, so
+  that nothing of it is hidden.
+- One film for an agent at a time. It ends with the agent's reply, with the
+  person's Stop or "stop recording", with the chat and with Meccha;
+  `goes_on` is for what the person does themselves, and then only the reply does
+  not end it. Each of these finishes the file.
+- The person reads where it goes when it begins, and a sign stays as long as it
+  lasts (`recording` in docs/LIVE.md).
+- The file goes by the rules for writing one, and one that is there already is
+  never written over.
+- The hands say where the pointer is and when it presses (`Watch::at`), in
+  places of the desktop; it is put into the picture's own points. A film that is
+  busy goes without it: the hands never wait for one.
+- Menus and lists that drop down are laid into the picture of their window; what
+  reaches out of it is cut off at its edge.
+- `cover` writes a second film with solid black in the places and seconds named.
+  A list that is not understood in every part covers nothing and says so. What a
+  title, a caption or a sentence tells is not covered by it.
+
 ## ContextStatus and Handoff (`src/tools/context_tools.rs`)
 
 - `ContextStatus` reports `Context: 41,200 of 200,000 tokens used (21%),

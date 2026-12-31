@@ -314,6 +314,13 @@ there, or of the camera. `Mark` covers with solid black before anything else
 is drawn or enlarged, and writes pixels only, without what the file said
 beside them.
 
+**Films (`src/tools/record.rs`).** `Record` films a window, the page or the
+screen into a file the agent may write. A password program and questions of the
+system are left out: a film of a window stands still there, in one of the screen
+they are blackened. Everything else that is shown is in the film, keys and names
+too; `cover` writes a second one with solid black over them, and the first stays. The person is told when it begins, sees a sign as long as it lasts, and
+ends it at any moment. The camera is never recorded.
+
 **What the browser keeps (`crates/browser/src/kept.rs`).** In a session at the
 terminal Chrome's profile stays in `browser/profile` in Meccha's config
 folder: cookies, logins, site data, history and cache, for every site. A

@@ -138,6 +138,8 @@ pub trait Watch {
     }
     /// What was just done, and where.
     fn shown(&mut self, shown: &Shown);
+    /// The pointer is at this place of the desktop now, and presses or not.
+    fn at(&mut self, _x: i32, _y: i32, _pressed: bool) {}
 }
 
 /// What a person who follows along is shown.
@@ -1026,6 +1028,9 @@ impl Hands {
     /// keyboard when it is their turn.
     fn send(&mut self, run: &mut Run, steps: &[Step]) -> Result<()> {
         self.acted |= steps.iter().any(|s| !matches!(s, Step::Move { .. }));
+        if let Some((x, y)) = run.pointer.filter(|_| steps.iter().any(|s| matches!(s, Step::Down { .. }))) {
+            run.watch.at(x, y, true);
+        }
         if run.shared {
             self.unmixed(steps)?;
             self.ours = Some(Instant::now());
@@ -1363,6 +1368,7 @@ impl Hands {
     fn point(&mut self, run: &mut Run, x: i32, y: i32) {
         self.own = (x, y);
         run.pointer = Some((x, y));
+        run.watch.at(x, y, run.dragging);
         if !run.shared && run.ask.pointer {
             self.drawn = Some(Instant::now());
             self.desk.cursor(Some((x, y)), run.window);
@@ -2272,6 +2278,7 @@ impl Hands {
                     if !n.rect.empty() {
                         let (x, y) = n.rect.center();
                         self.point(run, x, y);
+                        run.watch.at(x, y, true);
                     }
                     let done = match &was {
                         Some(was) => self.selected(run, &line.node, &place.window, was)?,

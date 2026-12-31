@@ -677,6 +677,10 @@ impl Watch for Guard {
         Err(format!("{what} {}, and the person was not asked about that. {look}; if it is right, make it a call of its own: then they are asked", new.join(" and ")))
     }
 
+    fn at(&mut self, x: i32, y: i32, pressed: bool) {
+        super::record::pointer(&self.ctx.session_id, x, y, pressed);
+    }
+
     fn shown(&mut self, shown: &hands::Shown) {
         // With a picture it is shown at the end, as the model gets it.
         if shown.picture.is_none() {
@@ -1001,6 +1005,7 @@ pub fn forget(session_id: &str) {
 /// Meccha ends: every key and button is let go.
 pub fn release_all() {
     super::watch::close_all();
+    super::record::close_all();
     super::listen::close_all();
     worker::close();
 }

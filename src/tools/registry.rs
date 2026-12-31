@@ -151,6 +151,15 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         label: |i| ("Mark".into(), field(i, "to").rsplit('/').next().unwrap_or_default().to_string()),
     },
     ExtTool {
+        name: super::record::NAME,
+        summary: "film a window, the browser's page or the screen while you work in it, with chapters and spoken sentences: walkthroughs, how-tos, proof of what happened",
+        def: super::record::tool_def,
+        run: super::record::run,
+        access: super::record::access,
+        parallel: false,
+        label: |i| ("Record".into(), super::record::label(i)),
+    },
+    ExtTool {
         name: "Terminal",
         summary: "interactive PTY sessions (REPLs, TUIs, git rebase -i, prompts) with keys, screens and handover to the user",
         def: super::terminal::tool_def,

@@ -795,6 +795,7 @@ impl Repl {
                 }
                 Some(Asked::StopWatching) => {
                     crate::tools::watch::stop(&self.agent.session_id);
+                    crate::tools::record::stop(&self.agent.session_id);
                     continue;
                 }
                 Some(Asked::Transcript) => "/transcript",

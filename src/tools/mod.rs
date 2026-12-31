@@ -21,6 +21,7 @@ pub mod pages;
 pub mod picture;
 pub mod readers;
 pub mod ready;
+pub mod record;
 pub mod registry;
 pub mod repl;
 pub mod running;

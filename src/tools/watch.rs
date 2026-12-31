@@ -7,6 +7,9 @@ mod shown;
 mod voice;
 
 pub(crate) use along::{awaits, close_all, heed, leave, now_here, sign, stop, stop_camera};
+pub(super) use along::{source, Opens, Source};
+pub(super) use shown::{find as window_or_screen, Sits};
+pub(super) use voice::chat;
 pub(crate) use camera::{click, question, state as camera_state, Yes};
 
 use super::{ToolContext, ToolOutcome};

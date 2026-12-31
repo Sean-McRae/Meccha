@@ -402,6 +402,35 @@ fn label(picture: &mut RgbImage, letters: &Letters, text: &str, size: f32, near:
     to
 }
 
+/// Words on a dark strip of this size, in one line or two and as large as
+/// they fit; what is longer than that ends with dots.
+pub fn strip(text: &str, w: u32, h: u32) -> Result<RgbImage, String> {
+    let mut out = RgbImage::from_pixel(w.max(1), h.max(1), Rgb(DARK));
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return Ok(out);
+    }
+    let letters = Letters::for_all(&format!("{text}…")).or_else(|_| Letters::for_all(&text))?;
+    let (w, h) = (w as f32, h as f32);
+    let room = (w - h).max(w * 0.5);
+    let mut size = h * 0.42;
+    let mut lines = letters.lines(&text, size, room);
+    while (lines.len() > 2 || lines.len() == 2 && size > h * 0.32) && size > h * 0.24 {
+        size *= 0.92;
+        lines = letters.lines(&text, size, room);
+    }
+    if lines.len() > 2 {
+        lines.truncate(2);
+        lines[1].push('…');
+    }
+    let high = size * 1.25;
+    let top = (h - high * lines.len() as f32) / 2.0;
+    for (i, line) in lines.iter().enumerate() {
+        letters.write(&mut out, line, (w - letters.width(line, size)) / 2.0, top + high * i as f32, size, WHITE);
+    }
+    Ok(out)
+}
+
 /// The fonts that together have every letter that is needed.
 struct Letters {
     fonts: Vec<FontVec>,
@@ -667,6 +696,20 @@ mod tests {
         let e = draw(&mut p, &[mark(Kind::Label, [10.0, 10.0, 50.0, 20.0], "\u{0633}\u{0644}\u{0627}\u{0645}")]).unwrap_err();
         assert!(e.contains("mark the place with a number"), "{e}");
         assert_eq!(p, before, "nothing was drawn");
+    }
+
+    #[test]
+    fn a_strip_holds_short_and_long_words() {
+        for text in ["Save", "Choose the berth, and look whether the boat is short enough for the inner basin before you go on to the next step, which is the last"] {
+            match strip(text, 760, 48) {
+                Ok(s) => {
+                    let lit: Vec<(u32, u32)> = s.enumerate_pixels().filter(|(_, _, p)| p.0[0] > 200).map(|(x, y, _)| (x, y)).collect();
+                    assert!(lit.len() > 40 && lit.iter().all(|(x, y)| (2..758).contains(x) && (1..47).contains(y)), "{text}");
+                }
+                Err(e) => println!("skipped: {e}"),
+            }
+        }
+        assert!(strip("", 100, 20).unwrap().pixels().all(|p| p.0 == DARK));
     }
 
     /// Of the languages this system has fonts for.

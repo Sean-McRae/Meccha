@@ -146,6 +146,22 @@ fn two_work_at_one_desk() {
         let theirs = window(s.0.desk(), "Person").id;
         assert_eq!(s.0.desk().person().unwrap().window, theirs, "their window has the keyboard again");
     }
+    // What an open menu adds to each picture of its window, when one is watched
+    // or recorded: only told.
+    s.call(on(json!({"action": "click", "target": "Tools"})));
+    let w = window(s.0.desk(), "Desk test");
+    let menu = s.0.desk().windows().unwrap().into_iter().find(|m| m.popup && m.pid == w.pid);
+    for (what, id) in [("window", Some(w.id)), ("open menu", menu.map(|m| m.id))] {
+        let mut took = Vec::new();
+        let mut size = None;
+        for _ in 0..if id.is_some() { 10 } else { 0 } {
+            let t = Instant::now();
+            size = s.0.desk().portrait(id.unwrap()).ok().flatten().map(|p| (p.w, p.h));
+            took.push(t.elapsed().as_millis());
+        }
+        println!("PORTRAIT of the {what}: {size:?}, ms {took:?}");
+    }
+    s.call(on(json!({"action": "key", "keys": "escape"})));
     println!("\nBESIDE {} ({})", std::env::consts::OS, s.0.desk().kind());
     table(&rows);
     println!("PERSON typed {} letters, {} arrived in order; pointer pushed {} times; keyboard lost {} of {} times", told.typed.len(), told.read.len(), told.pushed.len(), told.lost, told.looked);
