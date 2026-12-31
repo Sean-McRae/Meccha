@@ -300,6 +300,23 @@ const LONG: &str = "Start-Sleep 30";
 
 // ── The tests ───────────────────────────────────────────────────────────
 
+/// A warning about a part of a long command says which.
+#[test]
+fn a_warning_says_which_part_of_the_command_it_is_about() {
+    let (url, _) = model(vec![tool("Bash", json!({"command": "echo one; git push origin main; echo two"})), tool("Bash", json!({"command": "git push origin main"})), text("Fine.")]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &[]);
+    live.user("m1", "begin");
+    let ask = live.of("ask");
+    assert_eq!((&ask["warnings"], &ask["parts"]), (&json!(["Pushes to a remote repository"]), &json!([{"warning": 0, "text": "git push origin main"}])), "{ask}");
+    live.send(json!({"type": "answer", "id": ask["id"], "choice": "deny", "note": "Alone"}));
+    let ask = live.of("ask");
+    assert!(ask["warnings"][0].is_string() && ask.get("parts").is_none(), "{ask}");
+    live.send(json!({"type": "answer", "id": ask["id"], "choice": "deny", "note": "No"}));
+    live.of("result");
+    live.close();
+}
+
 #[test]
 fn permissions_are_asked_and_only_an_answer_answers() {
     let (url, asked) = model(vec![

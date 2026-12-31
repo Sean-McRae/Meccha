@@ -59,6 +59,7 @@ impl Permission {
         let plan = words.tool == "ExitPlanMode";
         let label = |meant: PermissionChoice| words.approvals.iter().find(|(_, _, choice)| *choice == meant).map(|(_, label, _)| label.clone());
         let always = label(PermissionChoice::AllowAlways);
+        let warned = words.warned(ask.reason);
         let mut event = json!({
             "kind": if plan { "plan" } else { "permission" },
             "agent": kind,
@@ -68,13 +69,17 @@ impl Permission {
             // Nothing hidden: what would not be seen is written out.
             "input": theme::reveal_controls_in(&words.input),
             "title": words.title(),
-            "warnings": words.warnings(ask.reason),
+            "warnings": warned.iter().map(|(text, _)| text).collect::<Vec<_>>(),
             "said": words.input["description"].as_str().filter(|_| words.tool == "Bash").map(theme::reveal_controls),
             "reason": ask.reason,
             "allow": label(PermissionChoice::Allow),
             "always": always,
             "deny": words.no_label(),
         });
+        let parts: Vec<Value> = warned.iter().enumerate().flat_map(|(at, (_, parts))| parts.iter().map(move |text| json!({"warning": at, "text": text}))).collect();
+        if !parts.is_empty() {
+            event["parts"] = json!(parts);
+        }
         if plan {
             event["text"] = json!(words.input["plan"].as_str().unwrap_or(""));
         }

@@ -19,6 +19,7 @@ mod mixtures;
 pub mod acts;
 mod fetched;
 mod files;
+pub(crate) mod parts;
 mod project;
 mod reached;
 use files::files_of;
@@ -619,24 +620,7 @@ pub fn external_effects(tool: &str, input: &Value, cwd: &Path, inside: &dyn Fn(&
         return acts::of_call(tool, input);
     }
     let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    // What it runs in the end, whatever stands before that or around it.
-    let reach = crate::shell::reach::reach(command, cwd);
-    let mut lines: Vec<Vec<String>> = reach.steps.iter().flat_map(|step| step.lines()).collect();
-    if reach.cut {
-        let words = crate::shell::loose_words(command);
-        lines.extend((0..words.len()).map(|at| words[at..].to_vec()));
-    }
-    let mut effects: Vec<String> = Vec::new();
-    for effect in lines.iter().filter_map(|line| line_external_effect(line)) {
-        if !effects.contains(&effect) {
-            effects.push(effect);
-        }
-    }
-    let outside = |path: &PathBuf| !inside(path) && !project::in_temp(path);
-    if reach.steps.iter().any(|step| step.deletes().iter().any(outside)) {
-        effects.push("deletes files outside the project".to_string());
-    }
-    effects
+    parts::effects(command, cwd, inside).into_iter().map(|(effect, _)| effect).collect()
 }
 
 /// The same for the words of one simple command.
@@ -1900,7 +1884,7 @@ impl PermissionEngine {
                         return Decision::Allow;
                     }
                     return Decision::Ask(format!(
-                        "write outside the working directory: {}",
+                        "write outside the folder: {}",
                         path.display()
                     ));
                 }

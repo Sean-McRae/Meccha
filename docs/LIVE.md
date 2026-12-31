@@ -68,6 +68,18 @@ turn used; one that was stopped is no error. And:
 - `permission`: `choice` is `allow`, `always` (only when `always` is not null) or
   `deny`, each with an optional `note`; `stop` denies and ends the turn. The words
   are those of the terminal's dialog, from the same code.
+- `parts` `[{"warning":0,"text":"git push origin main"}]`: the parts of the command,
+  script or message a warning speaks of, by its place in `warnings`, letter for
+  letter as they stand in `input`; a warning may have several. A warning about the
+  whole has none, and without any `parts` is absent. Keep them in sight where a
+  long command is cut.
+- In `input` of a `Browser` call `@page` says what the page is known for, in that
+  of a `Computer` call `@desk`. Each of these is absent when it is not known:
+  - `of` `{"4":"Request 39"}`: what a control stands with, by the control's key;
+  - `steps` `[{"at":2,"key":"4","acts":["…"]}]`: which step of a batch does what,
+    `at` counted from 0 within the batch;
+  - `sends[].what`: what is sent, whole up to 100,000 characters, with `cut` true
+    where there is more.
 - A `permission` with `tool` `GoalUpdate` is a mission's question at its start
   whether it may send without asking each time. `warnings` name every place and
   who gets it there; `always` is null, and `deny` ("No, ask me each time") lets

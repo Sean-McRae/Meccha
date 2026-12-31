@@ -29,7 +29,7 @@ fn parse_split(value: &str) -> Result<Split, String> {
 pub enum BenchAction {
     /// Mine tasks from a repository's history (fixes that came with tests)
     Mine {
-        /// Repository to mine [default: the working directory]
+        /// Repository to mine [default: this folder]
         #[arg(long, value_name = "DIR")]
         repo: Option<PathBuf>,
         /// Suite to add the tasks to [default: the repository's name]
@@ -118,7 +118,7 @@ pub enum BenchAction {
         #[arg(long, value_name = "MIN")]
         timeout: Option<u64>,
     },
-    /// Run one practice cycle on the working directory's history now
+    /// Run one practice cycle on this folder's history now
     Practice {
         /// Tasks to run
         #[arg(long, default_value_t = 2)]

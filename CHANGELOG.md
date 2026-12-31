@@ -13,6 +13,7 @@ All notable changes to Meccha, newest first.
 - **A search with a number, a version or a name like Node.js in it starts at once.** Such words were taken for addresses, and Meccha first asked the model whose system that was.
 
 ### Agent
+- **A warning says which part of a command it is about.** The app keeps that part in sight, also in a long command it shows shortened.
 - **An agent hears when it goes in circles.** The same search, edit, command or click with the same result is said to it as a fact, and it decides on another way. A mission that brings nothing new begins another attempt.
 - **What failed is not tried again after days.** Ways that did not work, facts with their source and what is still open go through every shortening of a long conversation; what no longer fits is counted, not dropped in silence. On a small context window, files put back after a shortening were kept as the agent's own notes and grew until every step shortened the conversation again and lost its own result; that is mended.
 - **A mission gives up less easily.** A request the model's server refuses, a helper that never answers and an audit without a verdict no longer end it or hold it up, and gaps found in the last audit are worked on. After a crash, Meccha says that the mission is not finished and that `/mission resume` goes on with it.
