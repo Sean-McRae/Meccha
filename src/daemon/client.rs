@@ -481,6 +481,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn it_comes_back_for_a_waiting_mission_unless_the_person_stopped_it() {
+        use crate::daemon::mission::{save, MissionRecord, MissionSpec, Status};
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!super::wants_back(dir.path()), "nothing waits");
+        let mut record = MissionRecord::new(&MissionSpec { goal: "every Monday".into(), cwd: dir.path().into(), ..Default::default() });
+        record.status = Status::Parked;
+        save(dir.path(), &record).unwrap();
+        assert!(super::wants_back(dir.path()));
+        super::stay_away(dir.path()).unwrap();
+        assert!(!super::wants_back(dir.path()), "they stopped it");
+        std::fs::remove_file(dir.path().join(super::STOPPED)).unwrap();
+        record.status = Status::NeedsHuman;
+        save(dir.path(), &record).unwrap();
+        assert!(!super::wants_back(dir.path()), "it waits for them, not for time");
+    }
+
+    #[test]
     fn a_daemon_whose_answer_to_stop_is_lost_still_counts_as_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().to_path_buf();
