@@ -6,7 +6,7 @@ import { section, row, select, notice, waiting, errorText } from './kit.js';
 import { hostOf, shownModel } from './connection.js';
 
 const EFFORTS = [
-  { value: null, label: 'Up to the model', detail: 'The model’s own default' },
+  { value: null, label: 'Default', detail: 'The model’s own default' },
   { value: 'off', label: 'Off', detail: 'Answers at once, without thinking first' },
   { value: 'low', label: 'Low', detail: 'Quick, for small questions' },
   { value: 'medium', label: 'Medium', detail: 'For everyday work' },

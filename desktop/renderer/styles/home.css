@@ -12,7 +12,7 @@
 
 #home {
   flex: none;
-  width: min(var(--reading), 100% - 40px);
+  width: min(calc(var(--reading) + 32px), 100% - 40px);
   margin: 0 auto;
   padding: clamp(20px, 17vh, 210px) 0 24px;
   text-align: center;
@@ -50,7 +50,7 @@
 
 #home-below {
   flex: none;
-  width: min(var(--reading), 100% - 40px);
+  width: min(calc(var(--reading) + 32px), 100% - 40px);
   margin: 0 auto;
   padding-bottom: 32px;
   container-type: inline-size;
@@ -111,6 +111,13 @@
 
 .home-recent {
   margin-top: 34px;
+}
+
+/* The sidebar beside it already lists them. */
+@media (min-width: 900px) {
+  :root:not([data-sidebar='collapsed']) .home-recent {
+    display: none;
+  }
 }
 
 .home-recent > h2 {

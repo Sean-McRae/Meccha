@@ -36,7 +36,7 @@ export function updateView(u, version) {
     case 'current':
       return { icon: 'circle-check', tone: 'ok', title: 'You have the latest version.', text: u.checkedAt ? `Checked ${when(u.checkedAt)}.` : '', action: 'Check again' };
     default:
-      return { icon: 'refresh-cw', title: 'Meccha looks for new versions when it starts.', action: 'Check now' };
+      return { icon: 'refresh-cw', title: 'Meccha looks for new versions by itself.', text: 'The Meccha program inside the app updates itself. The app asks first.', action: 'Check now' };
   }
 }
 
@@ -57,7 +57,7 @@ export default {
     let fill = null;
     let percent = null;
     const draw = () => {
-      versions.textContent = `Version ${appInfo.appVersion || 'unknown'}${appInfo.binaryFound === false ? ' · CLI not found' : appInfo.cliVersion && appInfo.cliVersion !== appInfo.appVersion ? ` · CLI ${appInfo.cliVersion}` : ''}`;
+      versions.textContent = `Version ${appInfo.appVersion || 'unknown'}${appInfo.binaryFound === false ? ' · Meccha program not found' : appInfo.cliVersion && appInfo.cliVersion !== appInfo.appVersion ? ` · Meccha program ${appInfo.cliVersion}` : ''}`;
       const view = updateView(update, appInfo.appVersion);
       if (update.status === 'downloading' && drawn === 'downloading') {
         percent.textContent = `${view.percent}%`;
@@ -89,7 +89,7 @@ export default {
     const data = h('div');
     readProvider().then((saved) => {
       if (!ctx.alive() || !saved.configPath) return;
-      data.append(place('Configuration', 'The model connection and your own settings for the CLI.', saved.configPath));
+      data.append(place('Configuration', 'The model connection and other settings of the Meccha program.', saved.configPath));
     });
     const place = (label, detail, path) =>
       row({ label, detail: [detail, h('span.set-path.selectable', path)], control: h('button.btn.sm', { type: 'button', onclick: () => window.meccha.showItem(path) }, 'Show') });
@@ -109,7 +109,7 @@ export default {
       line,
       h('div.about-links', link('Release notes', update.url || RELEASES), link('Report a problem', RELEASES.replace(/releases$/, 'issues'))),
       section('Your data',
-        h('p.set-text', { dataset: { setting: 'data' } }, 'Chats, preferences and configuration stay in your user folder on this computer. What you write, and the files Meccha reads for it, go to the model server you connected.'),
+        h('p.set-text', { dataset: { setting: 'data' } }, 'Chats, preferences and configuration stay in your user folder on this computer. What you write, and the files Meccha reads for it, go to the model server you connected. Web searches, web pages and connectors receive what Meccha asks them.'),
         data),
       section('Help', row({ id: 'diagnostics', label: 'Diagnostics for a bug report', detail: 'Versions and the kind of system. No keys, no paths, nothing from your chats.', control: copy })),
       section('Licences', h('p.set-text', { dataset: { setting: 'licences' } }, 'Meccha is open source under the Apache License 2.0. It includes the Geist and JetBrains Mono typefaces (SIL Open Font License), Lucide icons (ISC), and xterm.js, highlight.js, Electron and parts of browser-use (MIT and BSD).')),

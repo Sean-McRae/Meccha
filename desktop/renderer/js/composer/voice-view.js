@@ -180,7 +180,7 @@ export function createVoiceCard(done) {
       const e = voice.modelError || {};
       return card(
         icon('circle-alert'),
-        'The speech model is not here yet',
+        'The speech model was not downloaded',
         [h('p.selectable', e.message), e.fix ? h('p.selectable', e.fix) : null],
         [h('button.btn.sm.quiet', { type: 'button', onclick: close }, 'Close'), h('button.btn.sm', { type: 'button', onclick: download }, 'Try again')],
         'danger'

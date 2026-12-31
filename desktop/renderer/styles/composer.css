@@ -4,7 +4,7 @@
   position: relative;
   z-index: 2;
   flex: none;
-  width: min(var(--reading), 100% - 40px);
+  width: min(calc(var(--reading) + 32px), 100% - 40px);
   margin: 0 auto;
   padding-bottom: 24px;
   container-type: inline-size;
@@ -286,6 +286,12 @@
   flex: 1;
   color: var(--text-3);
   font-size: var(--fs-small);
+}
+
+/* A skill's name is read whole; what it does takes the room that is left. */
+.mention.skills .mention-name {
+  flex: none;
+  max-width: 60%;
 }
 
 /* The list has one highlight, moved by the keys and the mouse alike. */

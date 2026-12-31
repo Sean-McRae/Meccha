@@ -1,5 +1,5 @@
 // Starts the window: loads what was saved, then lets each part build itself.
-import { state, appInfo, loadState, currentChat, baseName, startNewChat, setView } from './state.js';
+import { state, appInfo, fitModesTo, loadState, currentChat, baseName, startNewChat, setView } from './state.js';
 import { on, emit } from './bus.js';
 import { action, installShortcuts, runAction } from './actions.js';
 import { h } from './ui/dom.js';
@@ -50,6 +50,7 @@ async function init() {
   } catch (err) {
     Object.assign(appInfo, { binaryFound: false, pty: false, ptyError: String(err) });
   }
+  fitModesTo(appInfo.platform);
   await loadState({ fresh: query.has('playtest') });
 
   installTheme();
@@ -98,6 +99,6 @@ async function init() {
 init().catch((err) => {
   console.error(err);
   document.body.replaceChildren(
-    h('div.selectable', { style: { padding: '56px 40px', maxWidth: '680px' } }, h('h2', 'Meccha could not start'), h('p', { style: { margin: '8px 0 16px' } }, 'Your chats are safe on disk. Restarting usually helps; if not, please report the text below.'), h('pre', { style: { whiteSpace: 'pre-wrap' } }, String((err && err.stack) || err)))
+    h('div.selectable', { style: { padding: '56px 40px', maxWidth: '680px' } }, h('h2', 'Meccha could not start'), h('p', { style: { margin: '8px 0 16px' } }, 'Close Meccha and open it again. If this comes back, report the text below.'), h('pre', { style: { whiteSpace: 'pre-wrap' } }, String((err && err.stack) || err)))
   );
 });

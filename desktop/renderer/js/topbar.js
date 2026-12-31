@@ -23,6 +23,10 @@ function render() {
   const path = state.activeWorkspace;
   const name = folderName(path);
   const info = git.get(path);
+  // At home the folder and its branch stand under the message box.
+  const home = state.view === 'chat' && !chat;
+  ui.title.classList.toggle('hidden', home);
+  ui.context.classList.toggle('hidden', home);
   setText(ui.text, chat ? chat.title || 'New chat' : name);
   ui.title.setAttribute('aria-label', `${chat ? chat.title || 'New chat' : name}: menu`);
   ui.folder.classList.toggle('hidden', !chat);
@@ -127,8 +131,9 @@ export function installTopbar() {
   window.addEventListener('focus', () => readGit());
   // A line under the bar only while something has scrolled beneath it.
   const bar = $('topbar');
-  const mark = () => bar.classList.toggle('scrolled', state.view === 'chat' && $('transcript').scrollTop > 0);
-  $('transcript').addEventListener('scroll', mark, { passive: true });
+  const mark = () => bar.classList.toggle('scrolled', state.view === 'chat' && (($('transcript').querySelector('.transcript-scroll') || {}).scrollTop || 0) > 0);
+  // The part that scrolls is inside, and scroll events do not bubble.
+  $('transcript').addEventListener('scroll', mark, { capture: true, passive: true });
   on('view', mark);
   on('chat', () => requestAnimationFrame(mark));
 }

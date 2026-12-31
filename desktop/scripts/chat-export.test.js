@@ -3,6 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
+// The clock is written as this computer writes it.
+const clock = (h, m) => new Date(2026, 2, 4, h, m).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 const load = () => import('../renderer/js/chat-export.js');
 
 const chat = {
@@ -36,7 +38,7 @@ test('a chat reads well as Markdown', async () => {
     md,
     [
       '# Bookings land on the wrong day',
-      '- Folder: `C:\\code\\atlas`\n- Started: Tuesday 3 March 2026, 09:05\n- Model: sonata-large\n- Saved from Meccha: Wednesday 4 March 2026, 10:00',
+      `- Folder: \`C:\\code\\atlas\`\n- Started: Tuesday 3 March 2026, ${clock(9, 5)}\n- Model: sonata-large\n- Saved from Meccha: Wednesday 4 March 2026, ${clock(10, 0)}`,
       '## You',
       '### Look\nWhy is it off by one?',
       '- Attached: `C:\\a\\error.png`',

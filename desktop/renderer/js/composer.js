@@ -13,6 +13,7 @@ import { voice, startVoice, stopVoice, cancelVoice, setVoiceBox } from './voice.
 import { draftKey, homeKey, moveDraft, readDraft, writeDraft } from './composer/drafts.js';
 import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
+import { withSkill } from './composer/skills.js';
 import { createQueue } from './composer/queue.js';
 import { modeChip, modelChip } from './composer/pickers.js';
 import { createListening, createMic, createVoiceCard } from './composer/voice-view.js';
@@ -110,7 +111,10 @@ async function submit() {
   const at = key;
   await files.saved(); // a pasted picture may still be on its way to the disk
   if (key !== at || !hasContent()) return;
-  const text = input.value;
+  const typed = input.value;
+  const text = await withSkill(typed, (currentChat() || {}).workspace || state.activeWorkspace);
+  // Sent already by a second Enter, or changed or left meanwhile: not this one.
+  if (key !== at || input.value !== typed || !hasContent()) return;
   const attachments = files.list().map(({ path, name, kind }) => ({ path, name, kind }));
   const box = $('composer').querySelector('.composer-box');
   const from = currentChat() ? null : box.getBoundingClientRect();
@@ -165,7 +169,7 @@ function sendButtons() {
 
 function placeholder() {
   if (voice.active) return voice.phase === 'preparing' ? 'One moment' : 'Speak. Your words appear here.';
-  if (!currentChat()) return 'Describe a task. Type @ to name a file.';
+  if (!currentChat()) return 'Describe a task. Type @ for files, / for skills.';
   return runningHere() ? 'Write the next message' : 'Reply to Meccha';
 }
 
@@ -351,9 +355,9 @@ export function installComposer() {
     },
     focus: (where) => where === key && state.view === 'chat' && focusComposer(),
     discarded: ({ key: where, value, end }) =>
-      toast('Voice cancelled', {
+      toast('Your spoken words were removed', {
         action: {
-          label: 'Keep the words',
+          label: 'Put them back',
           run: () => {
             if (where === key) {
               replaceText(0, input.value.length, value);

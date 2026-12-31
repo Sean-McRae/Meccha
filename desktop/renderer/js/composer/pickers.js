@@ -7,6 +7,7 @@ import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { showMenu, closeMenu } from '../ui/menu.js';
 import { openDialog } from '../ui/dialog.js';
+import { shownModel } from '../settings/connection.js';
 
 const EFFORTS = [
   { value: null, label: 'Default' },
@@ -30,7 +31,7 @@ export function choosePermissionMode(mode) {
     title: 'Turn on full access?',
     body: [
       'Meccha will change files and run commands without asking you first. That includes deleting files, installing programs and using the network, also outside this folder.',
-      h('p', { style: { marginTop: 'var(--s2)' } }, 'It suits work you can undo, such as a folder under version control. The message box shows that it is on, and you can switch back there at any time.'),
+      h('p', { style: { marginTop: 'var(--s2)' } }, 'Use it for work you can restore, such as a folder with a backup or in Git. The message box shows that it is on, and you can switch back there at any time.'),
     ],
     actions: [
       { label: 'Cancel', autofocus: true },
@@ -45,6 +46,21 @@ export function choosePermissionMode(mode) {
     ],
   });
 }
+
+/** The modes as menu rows, here and in the terminal's bar. */
+export const MODE_MENU_WIDTH = 380;
+export const modeItems = (done = () => {}) =>
+  PERMISSION_MODES.map((m) => ({
+    label: m.label,
+    detail: m.detail,
+    icon: m.icon,
+    node: m.warn ? h('span.warn-ink', icon(m.icon)) : null,
+    checked: m.value === state.permissionMode,
+    run: () => {
+      done();
+      choosePermissionMode(m.value);
+    },
+  }));
 
 export function modeChip(done) {
   const chip = h('button.chip.mode-chip', { type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false' });
@@ -61,19 +77,9 @@ export function modeChip(done) {
       chip,
       [
         { heading: 'What Meccha may do without asking' },
-        ...PERMISSION_MODES.map((m) => ({
-          label: m.label,
-          detail: m.detail,
-          icon: m.icon,
-          node: m.warn ? h('span.warn-ink', icon(m.icon)) : null,
-          checked: m.value === state.permissionMode,
-          run: () => {
-            done();
-            choosePermissionMode(m.value);
-          },
-        })),
+        ...modeItems(done),
       ],
-      { side: 'top', width: 340 }
+      { side: 'top', width: MODE_MENU_WIDTH }
     );
   chip.addEventListener('click', open);
   on('mode', draw);
@@ -98,7 +104,7 @@ export function modelChip(done) {
     const name = short(state.model || configured) || (ready ? 'Model' : 'Connect a model');
     chip.dataset.tip = state.model || configured || 'Choose a model';
     chip.dataset.tipSide = 'top';
-    chip.setAttribute('aria-label', `Model: ${name}${state.effort ? `, effort ${effortLabel(state.effort)}` : ''}`);
+    chip.setAttribute('aria-label', `Model: ${name}${state.effort ? `, thinking effort ${effortLabel(state.effort)}` : ''}`);
     chip.replaceChildren(h('span', name), state.effort ? h('em', effortLabel(state.effort)) : '', icon('chevron-down', 12));
   };
 
@@ -106,7 +112,7 @@ export function modelChip(done) {
     try {
       const p = await window.meccha.providerGet();
       if (p && p.ok !== false) {
-        configured = p.model || '';
+        configured = shownModel(p.model);
         ready = p.configured !== false;
       }
     } catch {}
@@ -126,7 +132,7 @@ export function modelChip(done) {
       loading = null;
       if (res && res.ok) {
         list = { models: (res.models || []).filter((m) => m && m.id), at: Date.now() };
-        if (res.current) configured = res.current;
+        if (shownModel(res.current)) configured = res.current;
       } else {
         trouble = (res && res.error) || 'The model server is not answering.';
       }
@@ -147,23 +153,27 @@ export function modelChip(done) {
       setModel({ model });
       done();
     };
-    const out = [{ label: configured ? `Default (${short(configured)})` : 'Default', detail: 'The model from settings', checked: !state.model, run: pick(null) }];
     const models = list ? list.models : [];
+    const known = models.some((m) => m.id === configured);
+    const out = known ? [] : [{ label: configured || 'Default', detail: 'From settings', checked: !state.model, run: pick(null) }];
     if (state.model && !models.some((m) => m.id === state.model)) {
       out.push({ label: state.model, detail: list ? 'The server does not offer it now' : '', checked: true, run: pick(state.model) });
     }
-    for (const m of models) out.push({ label: m.id, checked: state.model === m.id, run: pick(m.id) });
+    for (const m of models) {
+      const own = m.id === configured;
+      out.push({ label: m.id, detail: own ? 'From settings' : '', checked: state.model ? state.model === m.id : own, run: pick(own ? null : m.id) });
+    }
     if (loading && !list) out.push({ label: 'Asking the server for its models…', node: h('span.spin', icon('loader-circle')), disabled: true });
     if (trouble) {
       out.push({ separator: true }, { heading: 'The server did not send its list of models' }, { label: 'Try again', detail: trouble, icon: 'refresh-cw', run: () => { load(); show(); } });
     } else if (list && !models.length) {
       out.push({ label: 'The server lists no models', detail: 'The one from settings is used.', disabled: true });
     }
-    out.push({ separator: true }, { label: 'Model settings', icon: 'settings-2', run: settings });
     return out;
   };
 
   // How much the model thinks, at the foot of the menu: a click, or ← and →.
+  // Under it the way to the settings, a row like the others.
   const effortRow = () => {
     const set = (value) => {
       setModel({ effort: value });
@@ -171,7 +181,7 @@ export function modelChip(done) {
     };
     const row = h(
       'div.segmented',
-      { role: 'radiogroup', 'aria-label': 'Effort' },
+      { role: 'radiogroup', 'aria-label': 'Thinking effort' },
       EFFORTS.map((e) => h('button', { type: 'button', role: 'radio', tabindex: '-1', dataset: { value: String(e.value) }, 'aria-checked': String(state.effort === e.value), onclick: () => set(e.value) }, e.label))
     );
     const move = (ev) => {
@@ -181,7 +191,8 @@ export function modelChip(done) {
       const at = EFFORTS.findIndex((e) => e.value === state.effort) + (ev.key === 'ArrowRight' ? 1 : -1);
       if (EFFORTS[at]) set(EFFORTS[at].value);
     };
-    return { el: h('div.menu-effort', h('div.menu-label', 'Effort'), row), move };
+    const more = h('button.menu-item', { type: 'button', role: 'menuitem', tabindex: '-1', onclick: () => { closeMenu(); settings(); } }, icon('settings-2'), h('span.menu-text', h('span', 'Model settings')));
+    return { el: h('div.menu-effort', h('div.menu-label', 'Thinking effort'), row, h('div.menu-sep', { role: 'separator' }), more), move };
   };
 
   function show(again = false) {
