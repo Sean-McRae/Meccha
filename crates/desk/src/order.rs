@@ -663,11 +663,11 @@ const PRELUDE: &str = r#"
   };
   G.__kept = () => JSON.stringify(G.state);
   // Whether to act now so as to act `lead` seconds before it is there: at the
-  // next picture it would be too late, and that may take as long as the
-  // longest of the last ones did.
+  // next picture it would be too late, and that may take as long as the last
+  // ones did. One of them that took very long says nothing of the next.
   G.due = (it, lead) => {
     if (!it || it.in === undefined) return false;
-    const now = it.in - Math.max(...waits, every) < (lead === undefined ? 0.15 : lead);
+    const now = it.in - Math.max([...waits].sort((a, b) => b - a)[1] || 0, every) < (lead === undefined ? 0.15 : lead);
     if (it.id !== undefined) ask("due", it.name, it.id, it.in, now);
     return now;
   };
@@ -1775,6 +1775,17 @@ mod tests {
             println!("a picture every {every} s: {left:.2} s before it is there");
             assert!((0.12..0.45).contains(&left), "{left} at {every}");
         }
+    }
+
+    /// One long wait among short ones does not make it act long before.
+    #[test]
+    fn one_long_wait_does_not_make_it_act_too_early() {
+        let o = catches("const n = first(stone, basket); if (due(n) && !state.did) { state.did = 1; hold('left') }");
+        let there = 1.25;
+        let times = (0..30).map(|i| i as f64 * 0.05 + if i > 10 { 0.2 } else { 0.0 });
+        let acted = times.take_while(|t| *t < there).find(|t| !o.step(falls(&[], &[(180, 20 + (200.0 * t) as i32)], 170), *t).wants.is_empty());
+        let left = there - acted.expect("it acts");
+        assert!((0.12..0.35).contains(&left), "{left}");
     }
 
     /// The pictures of a busy machine: one every 65 ms, each read 30 to 90 ms

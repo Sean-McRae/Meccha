@@ -399,7 +399,8 @@ command to run; never ask for secrets in chat.
   picture is on its way for 20 to 90 ms, each for another time. In a page the
   browser tells when it drew it, on all systems. A picture that is looked at again tells nothing new until the next
   one is overdue, or a slow page would seem to stand still between two pictures.
-  `due` counts on the longest of the last eight waits for a picture.
+  `due` counts on the second longest of the last eight waits for a picture: one
+  that took very long says nothing of the next.
 - For programs outside the browser the moment a picture was asked for is taken
   instead. What is new in it came after the look before, so it may be older by
   the time between the two looks, and by the time the system took to bring the
