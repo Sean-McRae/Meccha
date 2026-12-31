@@ -3,7 +3,7 @@
 
 use crate::view::squash;
 use crate::{Act, Button, Can, Desk, Focus, Node, Picture, Pointer, Rect, Result, Screen, Step, Tree, Window, WindowDo};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, BOOL, BSTR, HSTRING, PCWSTR, PWSTR};
@@ -77,6 +77,7 @@ fn wide(buf: &[u16]) -> String {
 
 const PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_RuntimeIdPropertyId,
+    UIA_NativeWindowHandlePropertyId,
     UIA_BoundingRectanglePropertyId,
     UIA_ControlTypePropertyId,
     UIA_NamePropertyId,
@@ -264,6 +265,37 @@ fn node(el: &IUIAutomationElement, id: String, depth: usize) -> Node {
     n
 }
 
+/// Whether an element belongs to another window than `root` with its menus
+/// and lists. Below an open drop-down list the system names the whole
+/// desktop, and in it this window once more.
+fn foreign(el: &IUIAutomationElement, root: HWND) -> bool {
+    unsafe {
+        let Ok(w) = el.CachedNativeWindowHandle() else { return false };
+        if w.is_invalid() || w == root || GetAncestor(w, GA_ROOT) == root || GetAncestor(w, GA_ROOTOWNER) == GetAncestor(root, GA_ROOTOWNER) {
+            return false;
+        }
+        !(pid(w) == pid(root) && matches!(class(w).as_str(), "ComboLBox" | "#32768"))
+    }
+}
+
+fn pid(w: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
+    pid
+}
+
+/// Whether a drop-down list of the old kind is open in this window's program.
+fn dropped(w: HWND) -> bool {
+    let mut last = None;
+    while let Ok(l) = unsafe { FindWindowExW(None, last, windows::core::w!("ComboLBox"), PCWSTR::null()) } {
+        if unsafe { IsWindowVisible(l) }.as_bool() && pid(l) == pid(w) {
+            return true;
+        }
+        last = Some(l);
+    }
+    false
+}
+
 /// The words of a document that gives them only as text.
 fn words(el: &IUIAutomationElement) -> Option<String> {
     unsafe {
@@ -340,7 +372,7 @@ impl Windows {
         (pid, name, file, raised)
     }
 
-    fn collect(&mut self, el: &IUIAutomationElement, depth: usize, most: usize, out: &mut Tree) {
+    fn collect(&mut self, el: &IUIAutomationElement, root: HWND, depth: usize, most: usize, out: &mut Tree) {
         if out.nodes.len() >= most {
             out.cut = true;
             return;
@@ -358,8 +390,8 @@ impl Windows {
         }
         if let Ok(all) = unsafe { el.GetCachedChildren() } {
             for i in 0..unsafe { all.Length() }.unwrap_or(0) {
-                if let Ok(c) = unsafe { all.GetElement(i) } {
-                    self.collect(&c, depth + 1, most, out);
+                if let Some(c) = unsafe { all.GetElement(i) }.ok().filter(|c| !foreign(c, root)) {
+                    self.collect(&c, root, depth + 1, most, out);
                 }
             }
         }
@@ -367,7 +399,7 @@ impl Windows {
 
     /// Piece by piece, for as long as there is time: what a window that is too
     /// large or too slow gives.
-    fn pieces(&mut self, root: IUIAutomationElement, most: usize) -> Result<Tree> {
+    fn pieces(&mut self, w: HWND, root: IUIAutomationElement, most: usize) -> Result<Tree> {
         let end = Instant::now() + PIECES;
         let all = unsafe { self.uia.ControlViewCondition() }.map_err(bad("UI Automation"))?;
         struct Piece {
@@ -375,6 +407,7 @@ impl Windows {
             below: Vec<usize>,
         }
         let mut pieces: Vec<Piece> = Vec::new();
+        let mut seen: HashSet<String> = runtime_id(&root).into_iter().collect();
         let mut els = vec![root];
         let mut parents = vec![None];
         let mut cut = false;
@@ -391,7 +424,7 @@ impl Windows {
             if els.len() < most && Instant::now() < end {
                 if let Ok(below) = unsafe { el.FindAllBuildCache(TreeScope_Children, &all, &self.one) } {
                     for i in 0..unsafe { below.Length() }.unwrap_or(0) {
-                        if let Ok(c) = unsafe { below.GetElement(i) } {
+                        if let Some(c) = unsafe { below.GetElement(i) }.ok().filter(|c| !foreign(c, w) && runtime_id(c).is_none_or(|id| seen.insert(id))) {
                             els.push(c);
                             parents.push(Some(at));
                         }
@@ -888,11 +921,12 @@ impl Desk for Windows {
         let mut tries = 0;
         loop {
             let mut out = Tree::default();
-            match unsafe { self.uia.ElementFromHandleBuildCache(w, &self.whole) } {
-                Ok(root) => self.collect(&root, 0, most, &mut out),
-                Err(_) => {
+            let whole = if dropped(w) { None } else { unsafe { self.uia.ElementFromHandleBuildCache(w, &self.whole) }.ok() };
+            match whole {
+                Some(root) => self.collect(&root, w, 0, most, &mut out),
+                None => {
                     let root = unsafe { self.uia.ElementFromHandleBuildCache(w, &self.one) }.map_err(bad("the window does not say what is in it"))?;
-                    out = self.pieces(root, most)?;
+                    out = self.pieces(w, root, most)?;
                 }
             }
             // A browser makes its page readable only when it is first asked.
@@ -951,6 +985,9 @@ impl Desk for Windows {
             Ok(match act {
                 Act::Press => el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok_and(|p| done(p.Invoke())),
                 Act::Toggle => el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_ok_and(|p| done(p.Toggle())),
+                // The system's old lists take a choice made this way without
+                // telling their program: the mouse does it there.
+                Act::Select if el.CurrentFrameworkId().is_ok_and(|f| matches!(f.to_string().as_str(), "Win32" | "WinForm")) => false,
                 Act::Select => el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok_and(|p| done(p.Select())),
                 Act::Open(open) => el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).is_ok_and(|p| done(if *open { p.Expand() } else { p.Collapse() })),
                 Act::Show => el.GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId).is_ok_and(|p| done(p.ScrollIntoView())),

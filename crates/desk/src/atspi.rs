@@ -416,6 +416,8 @@ impl Atspi {
     /// its program says.
     fn clip(n: &mut Node, pane: Option<Rect>) {
         n.within = pane;
+        // Without a place it is not drawn at all.
+        n.away |= pane.is_some() && n.rect.empty();
         if let Some(p) = pane.filter(|p| !p.empty() && !n.rect.empty()) {
             let seen = n.rect.meet(&p);
             n.away |= seen.w < n.rect.w.min(8) || seen.h < n.rect.h.min(p.h) / 2;

@@ -854,6 +854,25 @@ impl Hands {
         let (x, y) = pane.center();
         self.glide(run, x, y, 4, 4)?;
         let far = |n: &Node| (n.rect.center().0 - x).abs() + (n.rect.center().1 - y).abs();
+        // Some programs give what is out of view no place: down to the end,
+        // then up to the other.
+        let mut blind = 1;
+        while node.away && node.rect.empty() {
+            self.check(run)?;
+            let was = self.desk.glimpse(pane)?;
+            self.desk.input(&[Step::Wheel { down: blind * 2, right: 0 }])?;
+            self.pause(run, 80)?;
+            match self.desk.node(&node.id)? {
+                Some(n) => node = n,
+                None => return Ok(None),
+            }
+            if node.rect.empty() && differing(&was, &self.desk.glimpse(pane)?) == 0 {
+                if blind < 0 {
+                    return Ok(Some(node));
+                }
+                blind = -1;
+            }
+        }
         while node.away {
             let (cx, cy) = node.rect.center();
             let (down, right) = if cy < pane.y + pane.h / 4 { (-1, 0) } else if cy >= pane.y + pane.h * 3 / 4 { (1, 0) } else { (0, if cx < pane.x { -1 } else { 1 }) };
@@ -861,7 +880,7 @@ impl Hands {
             self.desk.input(&[Step::Wheel { down, right }])?;
             self.pause(run, 80)?;
             let Some(now) = self.desk.node(&node.id)? else { return Ok(None) };
-            let nearer = far(&now) < far(&node);
+            let nearer = !now.rect.empty() && far(&now) < far(&node);
             node = now;
             if !nearer {
                 break;
@@ -878,7 +897,7 @@ impl Hands {
                 self.desk.act(&line.node, &Act::Show)?;
                 self.pause(run, 120)?;
                 let mut now = self.desk.node(&line.node)?;
-                if let Some((n, pane)) = now.clone().and_then(|n| Some((n.clone(), n.within.filter(|_| n.away && !n.rect.empty())?))) {
+                if let Some((n, pane)) = now.clone().and_then(|n| Some((n.clone(), n.within.filter(|_| n.away)?))) {
                     self.front(run, &place.window.clone())?;
                     now = self.wheel_to(run, n, pane)?;
                 }

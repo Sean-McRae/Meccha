@@ -58,6 +58,7 @@ public static class Desk {
     [DllImport(U)] static extern bool PrintWindow(IntPtr w, IntPtr dc, uint f);
     [DllImport(U)] static extern IntPtr WindowFromPoint(POINT p);
     [DllImport(U)] static extern IntPtr GetAncestor(IntPtr w, uint f);
+    [DllImport(U, CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport(U)] static extern uint SendInput(uint n, INPUT[] i, int size);
     [DllImport(U)] static extern bool GetCursorInfo(ref CURSORINFO c);
     [DllImport(U)] static extern bool GetCursorPos(out POINT p);
@@ -201,7 +202,7 @@ public static class Desk {
         {0,"button"},{1,"calendar"},{2,"checkbox"},{3,"combo box"},{4,"text box"},{5,"link"},{6,"image"},{7,"list item"},{8,"list"},{9,"menu"},{10,"menu bar"},{11,"menu item"},{12,"progress bar"},{13,"radio button"},{14,"scroll bar"},{15,"slider"},{16,"spinner"},{17,"status bar"},{18,"tab list"},{19,"tab"},{20,"text"},{21,"tool bar"},{22,"tooltip"},{23,"tree"},{24,"tree item"},{26,"group"},{27,"thumb"},{28,"table"},{29,"row"},{30,"document"},{31,"split button"},{32,"window"},{33,"pane"},{34,"header"},{35,"column header"},{36,"table"},{37,"title bar"},{38,"separator"},{40,"tool bar"} };
 
     static readonly AutomationProperty[] props = {
-        AutomationElement.RuntimeIdProperty, AutomationElement.BoundingRectangleProperty, AutomationElement.ControlTypeProperty, AutomationElement.NameProperty, AutomationElement.AutomationIdProperty, AutomationElement.HelpTextProperty,
+        AutomationElement.RuntimeIdProperty, AutomationElement.NativeWindowHandleProperty, AutomationElement.BoundingRectangleProperty, AutomationElement.ControlTypeProperty, AutomationElement.NameProperty, AutomationElement.AutomationIdProperty, AutomationElement.HelpTextProperty,
         AutomationElement.AcceleratorKeyProperty, AutomationElement.HasKeyboardFocusProperty, AutomationElement.IsEnabledProperty, AutomationElement.IsPasswordProperty, AutomationElement.IsOffscreenProperty,
         ValuePattern.ValueProperty, ValuePattern.IsReadOnlyProperty, RangeValuePattern.ValueProperty, RangeValuePattern.MinimumProperty, RangeValuePattern.MaximumProperty, TogglePattern.ToggleStateProperty, SelectionItemPattern.IsSelectedProperty,
         ExpandCollapsePattern.ExpandCollapseStateProperty, AutomationElement.IsInvokePatternAvailableProperty, AutomationElement.IsScrollItemPatternAvailableProperty, AutomationElement.IsGridItemPatternAvailableProperty, AutomationElement.IsTextPatternAvailableProperty };
@@ -260,13 +261,33 @@ public static class Desk {
         return n;
     }
 
+    // Below an open drop-down list the system names the whole desktop, and in
+    // it this window once more: what belongs to other windows is left out.
+    static bool Foreign(AutomationElement e) {
+        var v = Got(e, AutomationElement.NativeWindowHandleProperty);
+        var w = v is int ? new IntPtr((int)v) : IntPtr.Zero;
+        if (w == IntPtr.Zero || w == top || GetAncestor(w, 2) == top || GetAncestor(w, 3) == GetAncestor(top, 3)) return false;
+        return !(Pid(w) == Pid(top) && (Class(w) == "ComboLBox" || Class(w) == "#32768"));
+    }
+
+    static IntPtr top;
+    static uint Pid(IntPtr w) { uint p; GetWindowThreadProcessId(w, out p); return p; }
+
+    // Whether a drop-down list of the old kind is open in this window's program.
+    static bool Dropped(IntPtr w) {
+        for (var l = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "ComboLBox", null); l != IntPtr.Zero; l = FindWindowEx(IntPtr.Zero, l, "ComboLBox", null)) if (IsWindowVisible(l) && Pid(l) == Pid(w)) return true;
+        return false;
+    }
+
+    static readonly HashSet<string> seen = new HashSet<string>();
+
     static void Collect(AutomationElement e, int depth, int most, List<object> res, ref bool cut) {
         if (res.Count >= most) { cut = true; return; }
         var id = Id(e) ?? "at." + res.Count; els[id] = e;
         var n = Node(e, id, depth); res.Add(n);
         if ((string)n["role"] == "scroll bar" || (string)n["role"] == "title bar") return;
         AutomationElementCollection kids; try { kids = e.CachedChildren; } catch { return; }
-        foreach (AutomationElement k in kids) Collect(k, depth + 1, most, res, ref cut);
+        foreach (AutomationElement k in kids) if (!Foreign(k)) Collect(k, depth + 1, most, res, ref cut);
     }
 
     // Piece by piece, for as long as there is time.
@@ -274,7 +295,7 @@ public static class Desk {
         if (res.Count >= most || t.ElapsedMilliseconds > 2500) { cut = true; return; }
         var id = Id(e) ?? "at." + res.Count; els[id] = e; res.Add(Node(e, id, depth));
         AutomationElementCollection kids; try { using (one.Activate()) kids = e.FindAll(TreeScope.Children, Automation.ControlViewCondition); } catch { return; }
-        foreach (AutomationElement k in kids) Pieces(k, depth + 1, most, res, t, ref cut);
+        foreach (AutomationElement k in kids) if (!Foreign(k) && (Id(k) == null || seen.Add(Id(k)))) Pieces(k, depth + 1, most, res, t, ref cut);
     }
 
     static object Tree(long window, int most) {
@@ -283,12 +304,13 @@ public static class Desk {
         if (els.Count > 60000) els.Clear();
         var browser = Class(w).StartsWith("Chrome_WidgetWin") && !woken.Contains(window);
         for (int i = 0; ; i++) {
-            var res = new List<object>(); var cut = false;
-            try { AutomationElement root; using (whole.Activate()) root = AutomationElement.FromHandle(w); Collect(root, 0, most, res, ref cut); }
+            var res = new List<object>(); var cut = false; top = w; seen.Clear();
+            try { if (Dropped(w)) throw new InvalidOperationException(); AutomationElement root; using (whole.Activate()) root = AutomationElement.FromHandle(w); Collect(root, 0, most, res, ref cut); }
             catch (Refused) { throw; }
             catch (Exception) {
                 res.Clear(); AutomationElement root;
                 try { using (one.Activate()) root = AutomationElement.FromHandle(w); } catch (Exception e) { throw new Refused("the window does not say what is in it: " + e.Message); }
+                seen.Add(Id(root) ?? "");
                 Pieces(root, 0, most, res, Stopwatch.StartNew(), ref cut);
             }
             if (!browser || i >= 5 || res.Count > 25 && res.Any(n => (string)((Json)n)["role"] == "document")) { if (browser) woken.Add(window); return Of("nodes", res, "cut", cut); }
@@ -317,7 +339,9 @@ public static class Desk {
             switch (what) {
                 case "press": if (!e.TryGetCurrentPattern(InvokePattern.Pattern, out p)) return false; ((InvokePattern)p).Invoke(); return true;
                 case "toggle": if (!e.TryGetCurrentPattern(TogglePattern.Pattern, out p)) return false; ((TogglePattern)p).Toggle(); return true;
-                case "select": if (!e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) return false; ((SelectionItemPattern)p).Select(); return true;
+                // The system's old lists take a choice made this way without
+                // telling their program: the mouse does it there.
+                case "select": var kind = e.Current.FrameworkId; if (kind == "Win32" || kind == "WinForm") return false; if (!e.TryGetCurrentPattern(SelectionItemPattern.Pattern, out p)) return false; ((SelectionItemPattern)p).Select(); return true;
                 case "open": if (!e.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out p)) return false; if ((bool)d["open"]) ((ExpandCollapsePattern)p).Expand(); else ((ExpandCollapsePattern)p).Collapse(); return true;
                 case "show": if (!e.TryGetCurrentPattern(ScrollItemPattern.Pattern, out p)) return false; ((ScrollItemPattern)p).ScrollIntoView(); return true;
                 case "focus": e.SetFocus(); return true;

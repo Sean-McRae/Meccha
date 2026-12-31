@@ -69,6 +69,7 @@ extern "C" {
     fn CGEventCreateScrollWheelEvent2(source: Ptr, units: u32, n: u32, a: i32, b: i32, c: i32) -> Ptr;
     fn CGEventCreateKeyboardEvent(source: Ptr, key: u16, down: bool) -> Ptr;
     fn CGEventKeyboardSetUnicodeString(e: Ptr, n: usize, s: *const u16);
+    fn CGEventKeyboardGetUnicodeString(e: Ptr, most: usize, n: *mut usize, s: *mut u16);
     fn CGEventSetIntegerValueField(e: Ptr, field: u32, v: i64);
     fn CGEventSetFlags(e: Ptr, flags: u64);
     fn CGEventPost(tap: u32, e: Ptr);
@@ -403,6 +404,22 @@ fn code(key: &str) -> Option<u16> {
     })
 }
 
+/// Where a sign is on the keyboard as it is set now, and whether with Shift.
+fn on_layout(sign: &str) -> Option<(u16, bool)> {
+    [0u64, flag("shift")].into_iter().find_map(|flags| {
+        // The keypad and what comes after it are not meant.
+        (0u16..=50).find_map(|at| {
+            let e = Cf::own(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), at, true) })?;
+            let (mut n, mut s) = (0usize, [0u16; 4]);
+            unsafe {
+                CGEventSetFlags(e.0, flags);
+                CGEventKeyboardGetUnicodeString(e.0, s.len(), &mut n, s.as_mut_ptr());
+            }
+            (String::from_utf16_lossy(&s[..n.min(4)]) == sign).then_some((at, flags != 0))
+        })
+    })
+}
+
 fn flag(key: &str) -> u64 {
     match key {
         "shift" | "rightshift" => 0x20000,
@@ -618,8 +635,9 @@ impl Mac {
 
     fn key(&mut self, key: &str, down: bool) -> Result<()> {
         let one = key.chars().count() == 1;
-        let (at, shifted) = match code(key) {
-            Some(c) => (c, false),
+        let known = if one { on_layout(key) } else { None };
+        let (at, shifted) = match known.or_else(|| code(key).map(|c| (c, false))) {
+            Some(c) => c,
             None if one && key.chars().all(|c| c.is_ascii_uppercase()) => (code(&key.to_lowercase()).unwrap_or(0), true),
             None if one => (0, false),
             None => return Err(format!("macOS has no key \"{key}\"")),
@@ -629,8 +647,8 @@ impl Mac {
             if e.is_null() {
                 return Err("macOS did not make the input".into());
             }
-            if one {
-                // Also where the layout has the sign somewhere else.
+            // Sent as a sign where no key has it; a shortcut is the key alone.
+            if one && known.is_none() && !self.held.iter().any(|k| flag(k) & 0x140000 != 0) {
                 let s: Vec<u16> = key.encode_utf16().collect();
                 CGEventKeyboardSetUnicodeString(e, s.len(), s.as_ptr());
             }
