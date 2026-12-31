@@ -378,6 +378,7 @@ pub struct AppState {
     pub silent: Mutex<HashMap<String, u64>>,
     /// The automatic review that runs beside the prompt (attended sessions).
     pub review: crate::agent::side_review::SideReview,
+    pub tidy: crate::memory::tidy::Beside,
     /// What every tool call returned, for confirming evidence (see `evidence`).
     pub observations: Mutex<crate::evidence::ObservationLog>,
     /// Durable-memory bookkeeping: episode ids, command outcomes, taint.
@@ -434,6 +435,7 @@ impl Default for AppState {
             background_agents: crate::swarm::BackgroundAgents::default(),
             silent: Mutex::new(HashMap::new()),
             review: Default::default(),
+            tidy: Default::default(),
             observations: Mutex::new(crate::evidence::ObservationLog::default()),
             memory: crate::memory::SessionMemory::default(),
             daemon: crate::daemon::AgentHooks::default(),

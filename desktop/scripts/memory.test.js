@@ -26,6 +26,14 @@ test('links are looked up from both ends, and guesses stand apart', async () => 
   assert.equal(nameOf(a), 'How dates work');
 });
 
+test('what was merged is one entry that says so, and is found by the words of each', async () => {
+  const { modelOf, mergedFrom, found } = await load('model.js');
+  const model = modelOf({ scope: 'brain', brain: { id: 'b', name: 'Mill' }, nodes: [{ id: 'E1', kind: 'result', text: 'The river is 41 metres wide', reach: 'brain', drawn: [{ id: 'E2', text: '41 m from bank to bank' }] }, { id: 'E2', kind: 'result', text: '41 m from bank to bank', gone: true, into: 'E1', reach: 'brain' }, { id: 'E3', kind: 'idea', text: 'A raft', gone: true, reach: 'brain' }], links: [] });
+  assert.deepEqual(model.nodes.map((n) => n.id), ['goal', 'E1', 'E3']);
+  assert.deepEqual(model.nodes.map(mergedFrom), ['', 'merged from 2', '']);
+  assert.deepEqual([...found(model, { query: 'bank to bank' })].map((n) => n.id), ['E1']);
+});
+
 test('a search and the filters leave what fits all of them', async () => {
   const { modelOf, found } = await load('model.js');
   const now = Date.parse('2026-12-31T12:00:00Z');

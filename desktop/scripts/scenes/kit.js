@@ -95,7 +95,7 @@ module.exports = [
     async run(s) {
       const items = `[{ label: 'Rename', detail: 'Only the name in this list', icon: 'pencil' }, { label: 'Export', detail: 'As Markdown, with the pictures beside it', icon: 'download' }, { label: 'Delete', icon: 'trash-2', danger: true }]`;
       const open = async () => {
-        await s.js(`{ const b = document.querySelector('.side-foot > button'); b.focus(); window.__meccha.showMenu(b, ${items}, { side: 'top' }); } 1`);
+        await s.js(`{ const b = [...document.querySelectorAll('.side-foot > button')].at(-1); b.focus(); window.__meccha.showMenu(b, ${items}, { side: 'top' }); } 1`);
         await s.key('Down');
       };
       await open();

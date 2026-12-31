@@ -24,7 +24,7 @@ Then write what you want in your own words. When Meccha needs a yes, it shows th
 
 - **Chat.** Replies as prose, tables and highlighted code, written live. Work shows as one quiet line that opens into its steps: commands with their output, changes as diffs, searches with their hits. Several chats can work at the same time, in the same folder or in others.
 - **Commands.** Everything the program can do is in the chat: `/` lists the commands and skills, `!` runs one for the shell, `#` notes a lesson. Their answers stand in the chat.
-- **Activity** (Ctrl+J). The plan, the changed files with their diffs, the commands, the helpers and the sources of the chat on screen.
+- **Activity** (Ctrl+J). The plan, the changed files with their diffs, the commands and the sources of the chat on screen, and who works for it: every helper with what it does right now, and every background command. A click opens a helper's whole session, live, with its thoughts and steps, to follow, talk to or stop; or all a command printed, to search and copy.
 - **Search** (Ctrl+K) over chats and commands, and find in the open chat (Ctrl+F).
 - **Settings** (Ctrl+,). Look, model connection, permissions, voice, skills, helpers and connectors, shortcuts, updates. The first start asks for a model and a folder and tests the connection before it saves it.
 - **The message box.** `@` names a file, `/` picks a command or a skill, files and pictures can be attached, dropped or pasted. A message written while Meccha works goes into the work at its next step, or waits for its end if you say so.

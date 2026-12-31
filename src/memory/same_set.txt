@@ -1,0 +1,83 @@
+# 200 entries as people and agents write them. One group a line, parts with |:
+# what is said | the same in other words (=) | near, but not the same (~) | it speaks against it (!)
+# h: two helpers found the same, each in its own words. Single lines have no partner.
+h The river is 41 metres wide at the old mill | = At the old mill the river measures 41 m across | ~ The river is 41 metres wide at the new bridge
+The database listens on port 5433 | = Postgres runs on port 5433 here, not on the usual one | ~ The test database listens on port 5434
+Always use metric units | = I want all measurements in metric | ! Always use imperial units
+Anna Berger is the contact at the print shop | = Contact person at the print shop: Anna Berger | ~ Anna Bergmann is the contact at the paint shop
+h The login fails because the session cookie has no SameSite attribute | = Cause of the failed login: SameSite is missing on the session cookie | ~ The logout fails because the session cookie has no SameSite attribute
+Tests are run with npm test in the desktop folder | = To run the tests: go into desktop and call npm test | ~ The play tests are run with npm run play in the desktop folder
+The budget for 2025 is 48,000 euros | = We have a budget of 48000 € for 2025 | ~ The budget for 2024 is 48,000 euros
+Do not deploy on Fridays | = No deployments on a Friday | ! Deploy on Fridays
+h Sample 7 cracked at 320 degrees | = At 320 °C sample 7 broke with a crack | ~ Sample 8 cracked at 320 degrees
+The logo stays blue | = Keep the logo blue | ~ The logo background stays white
+Reports are written in French | = Write the reports in French | ~ Mails to customers are written in French
+The CSV export uses semicolons as separators | = Columns in the exported CSV are separated by semicolons | ! The CSV export uses commas as separators
+h Induction fails at n = 7 | = For n = 7 the induction step does not hold | ~ Induction fails at n = 11
+Mum's birthday is on 14 March | = 14 March is Mum's birthday | ~ Dad's birthday is on 14 May
+The API key is read from the environment, never from a file | = Never read the API key from a file; it comes from the environment | ~ The API address is read from a file, never from the environment
+Backups run every night at 2:30 | = There is a nightly backup at 02:30 | ~ Backups run every Sunday at 2:30
+h The memory leak comes from listeners that are never removed | = Event listeners are not removed, and that leaks memory | ~ The memory leak comes from images that are never released
+Images are saved as WebP with quality 80 | = Save images in WebP format, quality 80 | ~ Images are saved as WebP with quality 60 for thumbnails
+The kitchen is 3.40 m by 2.80 m | = Kitchen size: 2.80 x 3.40 metres | ~ The bathroom is 3.40 m by 2.80 m
+No dairy in any recipe | = Recipes must be free of milk products | ~ No gluten in any recipe
+h Compressing the index made queries slower, 41 ms instead of 18 ms | = Queries got slower with the compressed index: 18 ms before, 41 ms after | ~ Compressing the index made queries faster, 18 ms instead of 41 ms
+The main branch is protected | = Nobody can push to main directly, the branch is protected | ! The main branch is not protected
+Use the serif font only for headings | = Serif is for headings only | ~ Use the serif font only for body text
+The customer wants the draft by Tuesday | = Draft is due on Tuesday, says the customer | ~ The customer wants the final version by Tuesday
+h The old valve leaks when the pressure is above 6 bar | = Above 6 bar of pressure the old valve is not tight | ~ The new valve leaks when the pressure is above 9 bar
+Commit messages are written in the imperative | = Write commit messages in the imperative mood | ~ Commit messages are written in English
+The dog is called Bruno | = Our dog's name is Bruno | ! The dog is called Otto
+The build needs Node 22 | = Node version 22 is required to build | ~ The build needs Node 20 on the server
+h The dataset has 1,204 rows with a missing date | = 1204 rows of the dataset have no date | ~ The dataset has 1,402 rows with a missing price
+Short answers, please | = Keep your answers brief | ! Long and detailed answers, please
+The invoice number starts with the year | = Invoice numbers begin with the year | ~ The customer number starts with the country
+Rate limiting is done in the gateway | = The gateway takes care of rate limiting | ~ Authentication is done in the gateway
+h Three of the five sensors report the same value all day | = 3 out of 5 sensors are stuck at one value the whole day | ~ Two of the five sensors report no value at all
+Call me Sam | = I'd like to be called Sam | ~ Call my boss Sam Miller
+The chapter on tides comes before the one on storms | = Tides first, then storms: that is the order of the chapters | ~ The chapter on storms comes before the one on tides
+Python files are formatted with black | = We format Python code using black | ~ Python imports are sorted with isort
+h The page is slow because the font is loaded from outside | = Loading the font from an external server slows the page down | ~ The page is slow because the pictures are not compressed
+The meeting is on Monday at 10 | = Monday, 10:00: the meeting | ! The meeting is on Monday at 11
+Passwords are hashed with argon2 | = We use argon2 for hashing passwords | ~ Tokens are hashed with sha256
+The concrete must dry for 28 days | = Leave the concrete to dry 28 days | ~ The plaster must dry for 14 days
+h The function returns null when the list is empty | = An empty list makes the function return null | ~ The function returns an empty list when the input is null
+Ask before you delete anything | = Never delete something without asking first | ! Delete things without asking
+Flights only in the morning | = Book flights in the morning only | ~ No flights in the morning
+The staging server is at 10.0.4.12 | = 10.0.4.12 is the address of the staging server | ~ The production server is at 10.0.4.21
+h Learning rate 0.003 gave the best score, 0.871 | = Best score so far is 0.871, with a learning rate of 0.003 | ~ Learning rate 0.03 gave the worst score, 0.517
+The song is in D minor | = Key of the song: D minor | ~ The second song is in D major
+Paul reviews the contracts, Lena the invoices | = Contracts are reviewed by Paul and invoices by Lena | ~ Lena reviews the contracts, Paul the invoices
+The colour of the walls is RAL 9010 | = Walls are painted in RAL 9010 | ~ The colour of the doors is RAL 9016
+h Retrying three times did not help, the server closes the connection | = The server drops the connection; 3 retries changed nothing | ~ Retrying with a longer timeout did help
+Dates are written as 2026-12-31 | = Date format is year-month-day, such as 2026-12-31 | ! Dates are written as 31.12.2026
+All prices include VAT | = Prices are shown with VAT included | ~ All prices for companies exclude VAT
+The garden faces south-west | = Our garden is on the south-west side | ~ The balcony faces north-east
+h Caching the tiles brought 40 % less load on the server | = With cached tiles the server load drops by 40 percent | ~ Caching the tiles brought 4 % less load on the client
+Subtitles are white with a black outline | = White subtitles, outlined in black | ~ Titles are black with a white outline
+The licence is MIT | = It is under the MIT licence | ~ The licence of the fonts is OFL
+I am allergic to nuts | = I can't eat nuts, I have an allergy | ~ My son is allergic to eggs
+h The second experiment failed because the probe was wet | = Experiment 2 went wrong due to a wet probe | ~ The third experiment failed because the probe was dirty
+The release goes out at the end of March | = We release at the end of March | ! The release goes out at the end of April
+Feature flags live in config/flags.yaml | = All feature flags are in config/flags.yaml | ~ Feature flags are explained in docs/flags.md
+The heating is serviced every two years | = Service for the heating: every 2 years | ~ The chimney is swept every year
+Whales sleep with one half of the brain at a time
+The stairs have 14 steps of 18.2 cm
+Lena prefers calls over mails
+The renderer draws in WebGL2
+Bread bakes at 230 degrees for 45 minutes
+The train to Lyon leaves from platform 6
+Search results are cached for ten minutes
+The novel is told by three voices
+Unit tests must not touch the network
+The second derivative changes its sign at 3.2
+The grant covers travel but no equipment
+Bruno needs his tablets twice a day
+Error E-4021 means the licence has run out
+The roof carries 210 kg per square metre
+Slides have at most five lines
+The parser is written by hand
+Tomatoes are planted after the last frost
+The court accepted the appeal on 3 June 2023
+Tooltips appear after half a second
+The podcast is recorded in one take

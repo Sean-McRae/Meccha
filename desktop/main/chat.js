@@ -74,20 +74,27 @@ const withFiles = (words, files) => [words, files.map((f) => `@${/\s/.test(f) ? 
 
 const failed = (title, detail, action) => ({ error: `${title}. ${detail}`, failure: { title, detail, action } });
 
-/** Text that arrived within one frame becomes one event. */
+/** Text that arrived within one frame becomes one event, also that of a helper. */
 function joinDeltas(events) {
   const out = [];
+  const inner = (event) => (event.type === 'helper' ? event.event || {} : event);
+  const deltaOf = (event) => inner(event).type === 'stream_event' && inner(event).event && inner(event).event.delta;
   for (const event of events) {
-    const delta = event.type === 'stream_event' && event.event && event.event.delta;
+    const delta = deltaOf(event);
     const last = out[out.length - 1];
-    const before = last && last.type === 'stream_event' && last.event && last.event.delta;
+    const before = last && last.type === event.type && last.agent_id === event.agent_id && deltaOf(last);
     const key = delta && (delta.type === 'text_delta' ? 'text' : delta.type === 'thinking_delta' ? 'thinking' : null);
     if (key && before && before.type === delta.type) {
-      out[out.length - 1] = { ...last, event: { ...last.event, delta: { ...before, [key]: before[key] + delta[key] } } };
+      const line = inner(last);
+      const joined = { ...line, event: { ...line.event, delta: { ...before, [key]: before[key] + delta[key] } } };
+      out[out.length - 1] = last.type === 'helper' ? { ...last, event: joined } : joined;
     } else out.push(event);
   }
   return out;
 }
+
+/** Comes many times a second, and may wait for the next frame. */
+const flows = (event) => ['stream_event', 'progress', 'job'].includes(event.type) || (event.type === 'agent' && event.kind === 'activity') || (event.type === 'helper' && !!event.event && flows(event.event));
 
 // ── Starting and ending ────────────────────────────────────────────────────
 
@@ -226,7 +233,7 @@ function batch(chat, run, quiet) {
     add(event) {
       pending.push(event);
       // The first word goes at once; what follows it closely goes together.
-      if ((event.type !== 'stream_event' && event.type !== 'progress') || performance.now() - last > timing.frame) flush();
+      if (!flows(event) || performance.now() - last > timing.frame) flush();
       else if (!timer) timer = setTimeout(flush, timing.frame);
     },
     stderr(line) {
@@ -658,9 +665,42 @@ async function showWindow({ chat, window }) {
   return event && !event.error ? { ok: true } : { ok: false, error: event ? text(event.error, 1000) : 'Meccha gave no answer.' };
 }
 
-async function get({ chat, cwd, what, agent }) {
-  if (!['commands', 'state', 'models', 'agent'].includes(what)) return { ok: false, error: 'Meccha does not know this.' };
+/** What the files of a session have of its helpers, when it does not run: all of them, or all one did. */
+async function saved(session, cwd, agent) {
+  if (typeof session !== 'string' || !/^[\w-]+$/.test(session)) return { ok: false, ...NOT_RUNNING };
+  const res = await cli.cliJson(['sessions', 'show', session, '--json', ...(agent ? [`--helper=${agent}`] : ['--helpers']), '--cwd', cli.existingDir(cwd)], 60000);
+  // An older program does not know the words.
+  return res.ok ? { ok: true, data: res.data } : { ok: false, error: res.code === 2 ? 'This version of the Meccha program cannot say.' : res.error };
+}
+
+/**
+ * Follow what a helper does or a background command prints: `helper` and `job`
+ * lines tell it. `whole` instead, when only the files are left of it.
+ */
+async function watch({ chat, session, cwd, agent, task, on }) {
+  const s = running(chat);
+  const line = { type: 'watch', ...(agent ? { agent_id: text(agent, 300) } : { task_id: text(task, 200) }), ...(on === false ? { on: false } : {}) };
+  if (s && s.full) return write(s, line);
+  if (on === false) return { ok: true };
+  if (!agent) return { ok: false, ...NOT_RUNNING };
+  const res = await saved(session, cwd, text(agent, 300));
+  return res.ok ? { ok: true, whole: res.data } : res;
+}
+
+/** The person says something to a helper that works. */
+async function tell({ chat, agent, text: words }) {
+  const s = running(chat);
+  if (!s || !s.full) return { ok: false, ...NOT_RUNNING };
+  if (typeof words !== 'string' || !words.trim()) return { ok: false, error: 'There is nothing to send.' };
+  const event = await got(s, { type: 'tell', agent_id: text(agent, 300), text: words });
+  if (event && !event.error) return { ok: true };
+  return { ok: false, error: event ? text(event.error, 1000) : 'This version of the Meccha program cannot do this.' };
+}
+
+async function get({ chat, session, cwd, what, agent, task, before }) {
+  if (!['commands', 'state', 'models', 'agent', 'agents', 'output'].includes(what)) return { ok: false, error: 'Meccha does not know this.' };
   let s = running(chat);
+  if (!s && what === 'agents') return saved(session, cwd);
   let own = false;
   const next = sessions.get(AHEAD);
   if (!s && what === 'commands' && next && !next.closing && next.opts.cwd === cwd) s = next;
@@ -677,7 +717,7 @@ async function get({ chat, cwd, what, agent }) {
     if (own) close(s, 'idle');
     return { ok: false, error: 'This version of the Meccha program cannot say.' };
   }
-  const event = await got(s, { type: 'get', what, ...(what === 'agent' ? { agent_id: text(agent, 200) } : {}) });
+  const event = await got(s, { type: 'get', what, ...(what === 'agent' ? { agent_id: text(agent, 300) } : {}), ...(what === 'output' ? { task_id: text(task, 200), ...(Number.isSafeInteger(before) ? { before } : {}) } : {}) });
   if (own) close(s, 'idle');
   if (!event || event.error) return { ok: false, error: event ? text(event.error, 1000) : 'Meccha gave no answer.' };
   const result = { ok: true, data: event.value };
@@ -752,6 +792,8 @@ function installChat() {
   handle('live:answer', answer);
   handle('live:set', set);
   handle('live:get', get);
+  handle('live:watch', watch);
+  handle('live:tell', tell);
   handle('live:unqueue', simple(({ id }) => ({ type: 'unqueue', id: text(id, 100) })));
   handle('live:stopTask', simple(({ id }) => ({ type: 'stop', task_id: text(id, 200) })));
   handle('live:showWindow', showWindow);
