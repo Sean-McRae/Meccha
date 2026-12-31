@@ -65,6 +65,8 @@ test('the other names are those of the program', async () => {
 
 test('every form leads to something that is there', async () => {
   const { FORMS } = await forms;
+  const { PAGES } = await import('../renderer/js/forms/pages.js');
+  const FORM_PAGE = { 'needs.show': 'needs', 'mission.show': 'mission', 'team.show': 'team', 'changes.show': 'changes', 'context.show': 'memory' };
   const code = files(RENDERER, '.js').join('\n');
   const pages = new Map(files(path.join(RENDERER, 'settings'), '.js')
     .map((text) => [(/export default \{\s*id: '([\w-]+)'/.exec(text) || [])[1], text]).filter(([id]) => id));
@@ -75,12 +77,17 @@ test('every form leads to something that is there', async () => {
       return pages.has(page) && (!setting || new RegExp(`['"]${setting}['"]`).test(pages.get(page)));
     },
     panel: (target) => sections.includes(target),
-    menu: (target) => code.includes(`id: '${target}'`),
+    menu: (target) => {
+      const [id, tab] = target.split('#');
+      const page = PAGES[FORM_PAGE[id]];
+      return code.includes(`id: '${id}'`) && (!tab || (!!page && page.tabs.some((t) => t.id === tab)));
+    },
     turn: () => true,
     reply: () => true,
   };
   const wrong = [];
-  for (const [name, { form, target, planned }] of Object.entries(FORMS)) {
+  for (const [name, { form, target, planned, at }] of Object.entries(FORMS)) {
+    if (at && !there.menu(at)) wrong.push(`${name}: its button is not at ${at}`);
     assert.ok(there[form], `${name}: ${form} is no form`);
     if (there[form](target) === Boolean(planned)) wrong.push(`${name}: ${form} ${target} ${planned ? 'is there, so no longer planned' : 'does not exist'}`);
   }
@@ -95,4 +102,13 @@ test('a line finds its form, by its other names too', async () => {
   assert.equal(formOf('/research how tides work').rest, 'how tides work');
   assert.equal(formOf('/my-own-skill'), null);
   assert.equal(formOf('/constructor'), null);
+});
+
+test('what is done with a button really has one', async () => {
+  const { FORMS } = await forms;
+  const { PAGES } = await import('../renderer/js/forms/pages.js');
+  const lines = Object.values(PAGES).flatMap((p) => p.tabs).flatMap((t) => [t.line, ...(t.buttons || []).map((b) => b.line), ...(t.more || []).map((m) => m.line), t.fields && t.fields.line({ thread: 'x', text: 'x', id: 'x', name: 'x', ref: 'x', keep: 'x' })]).filter(Boolean);
+  const rows = new Set(['mission approve', 'mission always', 'mission deny', 'inbox approve', 'inbox deny', 'inbox press', 'undo force', 'tasks stop', 'mission overrule']); // the program gives each row its own
+  const missing = Object.entries(FORMS).filter(([name, f]) => f.at && !rows.has(name) && !lines.some((l) => l.slice(1).startsWith(name))).map(([name]) => name);
+  assert.deepEqual(missing, []);
 });

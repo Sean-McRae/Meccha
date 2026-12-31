@@ -298,7 +298,7 @@ module.exports = [
         await js(`m.engine.stop()`);
         await waitFor('m.idle()');
       };
-      await sends('/context', 'command');
+      await sends('/compact', 'command');
       await sends('!git status', 'command');
       await sends('#Dates here are local time', 'command');
       await sends('/something tides', 'user');

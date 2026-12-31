@@ -153,7 +153,7 @@ async function submit(when = 'now') {
   if (line.kind === 'message' && replying()) setPref('hintsSeen', { ...prefs().hintsSeen, steer: ((prefs().hintsSeen || {}).steer || 0) + 1 });
   if (line.kind === 'command' && line.command) countUse(line.name);
   if (place) {
-    runAction(place.action, ...(place.arg ? [place.arg] : []));
+    runAction(place.action, ...place.args);
     return;
   }
   if (line.kind === 'lesson') engine.command(text.trim());

@@ -62,19 +62,21 @@ test('commands with a place of their own open it, those with words run', async (
   const { commandList, lineKind, placeOf } = await load();
   const list = commandList(LISTED);
   const place = (t) => placeOf(lineKind(t, list));
-  assert.deepEqual(place('/model'), { action: 'model.pick', arg: undefined });
+  assert.deepEqual(place('/model'), { action: 'model.pick', args: [] });
   assert.equal(place('/model sonata'), null);
   assert.equal(place('/tasks'), null, 'the person has their own command of that name');
-  assert.deepEqual(placeOf(lineKind('/tasks', [])), { action: 'panel.show', arg: 'tasks' });
+  assert.deepEqual(placeOf(lineKind('/tasks', [])), { action: 'panel.show', args: ['background'] });
   assert.equal(place('/constructor'), null);
 });
 
 test('what has a form opens it, and words behind a command go to the command', async () => {
   const { lineKind, placeOf } = await import('../renderer/js/composer/lines.js');
-  assert.deepEqual(placeOf(lineKind('/checkpoints')), { action: 'changes.show', arg: 'prompts' });
-  assert.deepEqual(placeOf(lineKind('/help')), { action: 'help.show', arg: undefined });
+  assert.deepEqual(placeOf(lineKind('/checkpoints')), { action: 'changes.show', args: ['prompts'] });
+  assert.deepEqual(placeOf(lineKind('/help')), { action: 'help.show', args: [] });
   assert.equal(placeOf(lineKind('/help undo')), null);
-  assert.equal(placeOf(lineKind('/memory')), null);
+  assert.equal(placeOf(lineKind('/mission pause')), null, 'said in so many words, it is done');
+  assert.deepEqual(placeOf(lineKind('/mission held')), { action: 'mission.show', args: ['held'] });
+  assert.deepEqual(placeOf(lineKind('/skills')), { action: 'settings.open', args: ['capabilities', 'skills'] });
 });
 
 test('a bare "/" offers what this person uses, then what most do', async () => {

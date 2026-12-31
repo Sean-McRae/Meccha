@@ -4,9 +4,11 @@
 //
 //   screen  a page of the settings; target 'page' or 'page#setting'
 //   panel   a part of the activity panel; target its id
-//   menu    an action of the window (a menu, a dialog, a button); its id
+//   menu    an action of the window (a menu, a dialog, a button); its id, or
+//           'id#tab' for a tab of a form (forms/pages.js)
 //   turn    goes to the model and is answered like a message
-//   reply   runs in the chat, and what it says stands there
+//   reply   runs in the chat, and what it says stands there; `at` is the form
+//           that has a button for it
 //
 // `words` are what a person may look for instead of the command's name.
 // `planned`: the target is not built yet; until then the command replies.
@@ -16,7 +18,7 @@ const screen = form('screen');
 const panel = form('panel');
 const menu = form('menu');
 const turn = (words = '') => ({ form: 'turn', target: '', words });
-const reply = (words = '') => ({ form: 'reply', target: '', words });
+const reply = (words = '', at = '') => ({ form: 'reply', target: '', words, ...(at && { at }) });
 const planned = { planned: true };
 
 export const FORMS = {
@@ -31,28 +33,28 @@ export const FORMS = {
 
   // Work
   plan: menu('mode.pick', 'plan first agree before editing'),
-  diff: panel('files', 'changes changed files edited'),
-  'diff mission': panel('files', 'changes of the mission'),
-  'diff since': reply('changes since commit'),
+  diff: menu('changes.show', 'changes changed files edited diff commit'),
+  'diff mission': menu('changes.show#mission', 'changes of the mission'),
+  'diff since': reply('changes since commit', 'changes.show#since'),
   review: turn('second opinion check changes'),
-  undo: menu('chat.rewind', 'take back last change', planned),
-  'undo force': reply(''),
-  rewind: menu('chat.rewind', 'go back earlier restore checkpoint', planned),
+  undo: reply('take back last change', 'changes.show'),
+  'undo force': reply('', 'changes.show'),
+  rewind: menu('rewind.show', 'go back earlier restore checkpoint undo'),
   ship: turn('commit push git'),
   'ship push': turn('commit and push'),
   research: turn('web sources report look up'),
   verify: turn('checks tests evidence'),
   spec: turn('specification acceptance criteria'),
   ux: turn('interface audit design review'),
-  checkpoints: menu('chat.rewind', 'file changes by prompt', planned),
+  checkpoints: menu('changes.show#prompts', 'file changes by prompt'),
   workflow: reply('steps from idea to commit'),
 
   // Session
-  status: panel('context', 'where things stand', planned),
+  status: menu('context.show#status', 'where things stand'),
   resume: menu('chat.search', 'open earlier chat continue history'),
-  'resume all': reply('continue every paused mission'),
+  'resume all': reply('continue every paused mission', 'needs.show#others'),
   clear: menu('chat.new', 'new chat start over fresh'),
-  compact: reply('summarize shorten free context room'),
+  compact: reply('summarize shorten free context room', 'context.show'),
   rename: menu('chat.rename', 'title name'),
   copy: menu('reply.copy', 'clipboard answer code'),
   'copy all': menu('reply.copy', 'copy the whole answer'),
@@ -63,57 +65,57 @@ export const FORMS = {
   exit: menu('window.close', 'quit leave close'),
   transcript: menu('chat.search', 'whole conversation read'),
   sessions: menu('chat.search', 'earlier chats history list'),
-  context: panel('context', 'window memory full tokens', planned),
-  cost: panel('context', 'tokens used price', planned),
+  context: menu('context.show', 'window memory full tokens'),
+  cost: menu('context.show#cost', 'tokens used price'),
 
   // Long runs
-  mission: panel('mission', 'goal long run autonomous'),
-  'mission status': panel('mission', 'how far'),
-  'mission edit': reply('goal budget done when'),
-  'mission pause': reply('halt'),
-  'mission resume': reply('go on'),
-  'mission tighten': reply('finish up final report'),
-  'mission stop': reply('end'),
-  'mission decisions': reply('decided by itself'),
-  'mission overrule': reply('change a decision'),
-  'mission held': reply('waiting for approval'),
-  'mission approve': reply('allow'),
-  'mission always': reply('allow from now on'),
-  'mission deny': reply('refuse'),
-  'mission commands': reply('run without asking'),
-  'mission unattended': reply('decide without me'),
-  'mission config': reply('mission settings'),
-  'mission seal': reply('hidden check audit'),
-  'mission unseal': reply('remove hidden checks'),
-  'mission clear': reply('remove'),
-  inbox: panel('needs', 'needs me questions waiting approvals', planned),
-  'inbox history': reply('all messages'),
-  'inbox reply': reply('answer a thread'),
-  'inbox approve': reply('allow a held action'),
-  'inbox deny': reply('refuse a held action'),
-  'inbox press': reply('choose'),
-  'inbox post': reply('ask a helper'),
-  'inbox close': reply('close a thread'),
-  'inbox reopen': reply('open a thread again'),
-  'inbox redeliver': reply('undelivered messages'),
-  'inbox adopt': reply('vouch for records'),
-  'inbox who': reply('who is there'),
-  catchup: menu('chat.catchup', 'what changed while away', planned),
+  mission: menu('mission.show', 'goal long run autonomous'),
+  'mission status': menu('mission.show', 'how far'),
+  'mission edit': reply('goal budget done when', 'mission.show'),
+  'mission pause': reply('halt', 'mission.show'),
+  'mission resume': reply('go on', 'mission.show'),
+  'mission tighten': reply('finish up final report', 'mission.show'),
+  'mission stop': reply('end', 'mission.show'),
+  'mission decisions': menu('mission.show#decisions', 'decided by itself'),
+  'mission overrule': reply('change a decision', 'mission.show#decisions'),
+  'mission held': menu('mission.show#held', 'waiting for approval'),
+  'mission approve': reply('allow', 'mission.show#held'),
+  'mission always': reply('allow from now on', 'mission.show#held'),
+  'mission deny': reply('refuse', 'mission.show#held'),
+  'mission commands': reply('run without asking', 'mission.show'),
+  'mission unattended': reply('decide without me', 'mission.show'),
+  'mission config': menu('mission.show#settings', 'mission settings'),
+  'mission seal': reply('hidden check audit', 'mission.show'),
+  'mission unseal': reply('remove hidden checks', 'mission.show'),
+  'mission clear': reply('remove', 'mission.show'),
+  inbox: menu('needs.show', 'needs me questions waiting approvals'),
+  'inbox history': menu('needs.show#history', 'all messages'),
+  'inbox reply': reply('answer a thread', 'needs.show'),
+  'inbox approve': reply('allow a held action', 'needs.show'),
+  'inbox deny': reply('refuse a held action', 'needs.show'),
+  'inbox press': reply('choose', 'needs.show'),
+  'inbox post': reply('ask a helper', 'team.show'),
+  'inbox close': reply('close a thread', 'needs.show'),
+  'inbox reopen': reply('open a thread again', 'needs.show'),
+  'inbox redeliver': reply('undelivered messages', 'needs.show'),
+  'inbox adopt': reply('vouch for records', 'needs.show'),
+  'inbox who': menu('team.show#who', 'who is there'),
+  catchup: menu('needs.show#away', 'what changed while away'),
   tasks: panel('background', 'background commands running'),
-  'tasks stop': reply('end a background command'),
-  subagents: panel('agents', 'helpers at work'),
+  'tasks stop': reply('end a background command', 'panel.show'),
+  subagents: menu('team.show', 'helpers at work'),
   todos: panel('plan', 'steps progress'),
   rules: screen('memory#rules', 'keep to instructions standing'),
   'rules remove': screen('memory#rules', 'strike a rule'),
   quick: reply('side question by the way'),
-  answer: reply('answer mission questions'),
-  digest: menu('chat.catchup', 'background missions news', planned),
-  'digest all': reply('every background mission'),
-  org: panel('team', 'team board organization', planned),
-  'org status': panel('team', 'team board', planned),
-  'org start': reply('make a team'),
-  'org journal': reply('team journal'),
-  'pause all': reply('halt every mission'),
+  answer: reply('answer mission questions', 'needs.show'),
+  digest: menu('needs.show#others', 'background missions news'),
+  'digest all': menu('needs.show#others', 'every background mission'),
+  org: menu('team.show#board', 'team board organization'),
+  'org status': menu('team.show#board', 'team board'),
+  'org start': reply('make a team', 'team.show#board'),
+  'org journal': menu('team.show#journal', 'team journal'),
+  'pause all': reply('halt every mission', 'needs.show#others'),
 
   // Setup
   memory: screen('memory', 'remember lessons notes knowledge'),
