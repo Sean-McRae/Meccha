@@ -10,7 +10,7 @@
 
 use crate::mix::Mixer;
 use crate::who::{heads, means, under, Process};
-use crate::{Played, Result, Running, Target};
+use crate::{Doubt, Played, Result, Running, Target};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::ptr::null;
@@ -291,8 +291,9 @@ pub fn running() -> Result<Vec<Running>> {
 
 // ── A tap ───────────────────────────────────────────────────────────────
 
-/// Sound of one tap: which, its rate, its channels, the samples.
-type Part = (u32, u32, usize, Vec<f32>);
+/// Sound of one tap: which, its rate, its channels, the samples, and when it
+/// came: whoever takes it may have been held up.
+type Part = (u32, u32, usize, Vec<f32>, Instant);
 
 struct Feed {
     key: u32,
@@ -317,7 +318,7 @@ unsafe extern "C" fn deliver(_: u32, _: Ptr, sound: *const Buffers, _: Ptr, _: *
             // A buffer for each channel.
             [left, right, ..] => (2, samples(left).iter().zip(samples(right)).flat_map(|(l, r)| [*l, *r]).collect()),
         };
-        let _ = feed.to.send((feed.key, feed.rate, channels, all));
+        let _ = feed.to.send((feed.key, feed.rate, channels, all, Instant::now()));
     }
     0
 }
@@ -325,7 +326,7 @@ unsafe extern "C" fn deliver(_: u32, _: Ptr, sound: *const Buffers, _: Ptr, _: *
 /// Runs on a thread of the system when the list of players changes.
 unsafe extern "C" fn news(_: u32, _: u32, _: *const Address, user: *mut c_void) -> Status {
     // SAFETY: `user` is the sender that `News` made and never frees.
-    let _ = unsafe { &*user.cast::<Sender<Part>>() }.send((NEWS, 0, 0, Vec::new()));
+    let _ = unsafe { &*user.cast::<Sender<Part>>() }.send((NEWS, 0, 0, Vec::new(), Instant::now()));
     0
 }
 
@@ -450,6 +451,8 @@ struct Trust {
     sounded: bool,
     /// So often new taps were made since.
     tried: u32,
+    /// A doubtful time that ended with sound and was not told yet.
+    past: Option<(Instant, Instant, &'static str)>,
 }
 
 /// A program may be silent for so long before that is odd.
@@ -459,6 +462,9 @@ impl Trust {
     /// A piece of sound came.
     fn came(&mut self, loud: bool, now: Instant) {
         if loud {
+            if let Some((since, why)) = self.odd(now) {
+                self.past = Some((self.past.map_or(since, |p| p.0), now, why));
+            }
             self.sounded = true;
             (self.lost, self.tried) = (false, 0);
             self.silent = self.silent.map(|_| now);
@@ -485,14 +491,23 @@ impl Trust {
         due
     }
 
-    fn doubt(&self, now: Instant) -> Option<(Duration, &'static str)> {
-        let ago = now.saturating_duration_since(self.silent?);
+    /// Since when nothing came that should have, seen from `now`.
+    fn odd(&self, now: Instant) -> Option<(Instant, &'static str)> {
+        let since = self.silent?;
         let why = match (self.lost, self.sounded) {
             (true, _) => "macOS stopped passing the sound on for that time.",
             (false, true) => "It says that it played on, but macOS gave only silence: either it played silence, or macOS stopped passing its sound on. Only a look at the program tells which.",
             (false, false) => "It says that it plays, but macOS gave only silence. It does so where Meccha was not allowed to hear the system's sound: the person allows it in System Settings, Privacy & Security, Screen & System Audio Recording, for Meccha or the terminal it runs in.",
         };
-        (self.lost || ago >= ODD).then_some((ago, why))
+        (self.lost || now.saturating_duration_since(since) >= ODD).then_some((since, why))
+    }
+
+    fn doubt(&mut self, now: Instant) -> Option<Doubt> {
+        let ago = |at: Instant| now.saturating_duration_since(at);
+        if let Some((from, to, why)) = self.past.take() {
+            return Some(Doubt { from: ago(from), to: ago(to).max(Duration::from_nanos(1)), why });
+        }
+        self.odd(now).map(|(from, why)| Doubt { from: ago(from), to: Duration::ZERO, why })
     }
 }
 
@@ -528,13 +543,15 @@ impl Mac {
 
     /// Taps what belongs to the program and is not tapped yet.
     fn look(&mut self) -> Result<()> {
-        self.looked = Instant::now();
+        let looked = Instant::now();
+        self.looked = looked;
         let players = players();
         let plays = players.iter().any(|(o, _, playing)| *playing && (self.taps.contains_key(o) || self.taps.contains_key(&ALL)));
         let mixer = &mut self.mixer;
         let mut last: Option<Instant> = None;
         self.taps.retain(|o, tap| {
-            let lives = tap.last.elapsed() < STILL;
+            // Not by the time the questions above took.
+            let lives = looked.saturating_duration_since(tap.last) < STILL;
             if !lives {
                 mixer.remove(*o as u64);
                 last = Some(last.map_or(tap.last, |l| l.min(tap.last)));
@@ -585,12 +602,12 @@ impl Played for Mac {
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
         };
         let mut news = false;
-        while let Some((key, rate, channels, sound)) = next {
+        while let Some((key, rate, channels, sound, at)) = next {
             news |= key == NEWS;
             if let Some(tap) = self.taps.get_mut(&key) {
-                tap.last = Instant::now();
-                self.trust.came(sound.iter().any(|s| *s != 0.0), tap.last);
-                self.mixer.add(key as u64, rate, channels, &sound, self.began.elapsed());
+                tap.last = at;
+                self.trust.came(sound.iter().any(|s| *s != 0.0), at);
+                self.mixer.add(key as u64, rate, channels, &sound, at.saturating_duration_since(self.began));
             }
             next = self.sound.try_recv().ok();
         }
@@ -604,7 +621,7 @@ impl Played for Mac {
         self.open
     }
 
-    fn doubt(&self) -> Option<(Duration, &'static str)> {
+    fn doubt(&mut self) -> Option<Doubt> {
         self.trust.doubt(Instant::now())
     }
 }
@@ -617,23 +634,27 @@ mod tests {
     fn silence_is_believed_only_where_nothing_plays() {
         let start = Instant::now();
         let at = |s: f64| start + Duration::from_secs_f64(s);
-        let why = |t: &Trust, s: f64| t.doubt(at(s)).map(|d| (d.0.as_secs_f64().round(), d.1));
+        let why = |t: &mut Trust, s: f64| t.doubt(at(s)).map(|d| (d.from.as_secs_f64().round(), d.why));
         let mut t = Trust::default();
         t.looked(false, None, at(0.0));
-        assert!(why(&t, 60.0).is_none(), "nothing plays: that is silence");
+        assert!(why(&mut t, 60.0).is_none(), "nothing plays: that is silence");
         t.looked(true, None, at(60.0));
-        assert!(why(&t, 61.0).is_none());
-        assert!(why(&t, 63.0).is_some_and(|(ago, why)| ago == 3.0 && why.contains("System Settings")));
+        assert!(why(&mut t, 61.0).is_none());
+        assert!(why(&mut t, 63.0).is_some_and(|(ago, why)| ago == 3.0 && why.contains("System Settings")));
         t.came(true, at(64.0));
         t.came(false, at(65.0));
-        assert!(why(&t, 65.0).is_none());
-        assert!(why(&t, 70.0).is_some_and(|(ago, why)| ago == 6.0 && why.contains("either it played silence")));
+        // What is over is told once, with its end.
+        let over = t.doubt(at(65.0)).unwrap();
+        assert_eq!((over.from.as_secs_f64().round(), over.to.as_secs_f64().round()), (5.0, 1.0));
+        assert!(why(&mut t, 65.0).is_none());
+        assert!(why(&mut t, 70.0).is_some_and(|(ago, why)| ago == 6.0 && why.contains("either it played silence")));
         t.looked(false, None, at(71.0));
-        assert!(why(&t, 90.0).is_none(), "it has ended");
+        assert!(why(&mut t, 90.0).is_none(), "it has ended");
         t.looked(true, Some(at(91.0)), at(92.0));
-        assert!(why(&t, 92.0).is_some_and(|(ago, why)| ago == 1.0 && why.contains("stopped passing")));
+        assert!(why(&mut t, 92.0).is_some_and(|(ago, why)| ago == 1.0 && why.contains("stopped passing")));
         t.came(true, at(92.5));
-        assert!(why(&t, 93.0).is_none());
+        assert!(t.doubt(at(93.0)).is_some_and(|d| !d.to.is_zero()));
+        assert!(why(&mut t, 93.0).is_none());
         // New taps after 2, 4, 8 seconds of zeros, and from the start again
         // once something came.
         let tried: Vec<u32> = (93..110).filter(|s| t.again(at(*s as f64))).collect();

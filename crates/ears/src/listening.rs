@@ -6,7 +6,7 @@
 //! recogniser lies in a file once it is more than ten minutes.
 
 use crate::keep::{Backlog, Wav};
-use crate::{Played, Result, Target, CHANNELS, RATE};
+use crate::{Doubt, Played, Result, Target, CHANNELS, RATE};
 use meccha_voice::live::{Dictation, Listener, Timed, Upto, SPEECH};
 use meccha_voice::model::Error;
 use meccha_voice::sound::Resampler;
@@ -396,16 +396,17 @@ impl Listening {
 
 impl State {
     /// Notes since when what comes is not known to be silence.
-    fn doubted(&mut self, doubt: Option<(Duration, &'static str)>) {
+    fn doubted(&mut self, doubt: Option<Doubt>) {
         let now = seconds(self.frames);
-        if let Some((ago, why)) = doubt {
+        if let Some(d) = doubt {
+            let to = (now - d.to.as_secs_f64()).max(0.0);
             match self.unsure.last_mut().filter(|_| self.doubt.is_some()) {
-                Some(last) => last.1 = now,
-                None => self.unsure.push(((now - ago.as_secs_f64()).max(0.0), now)),
+                Some(last) => last.1 = to,
+                None => self.unsure.push(((now - d.from.as_secs_f64()).max(0.0), to)),
             }
-            self.why = Some(why);
+            self.why = Some(d.why);
         }
-        self.doubt = doubt.map(|d| d.1);
+        self.doubt = doubt.filter(|d| d.to.is_zero()).map(|d| d.why);
     }
 
     /// Ends the piece that is being measured, puts it in short, and gives it.
@@ -623,12 +624,12 @@ mod tests {
         fn open(&self) -> Option<bool> {
             Some(self.seconds.get(self.at / RATE as usize).is_some_and(|v| *v > 0.0))
         }
-        fn doubt(&self) -> Option<(Duration, &'static str)> {
+        fn doubt(&mut self) -> Option<Doubt> {
             let last = (self.at - 1) / RATE as usize;
             let silent = self.seconds[..=last].iter().rev().take_while(|v| **v == 0.0).count();
             let since = (last + 1 - silent).max(self.deaf) * RATE as usize;
             // Known a second after it began.
-            (silent > 0 && self.at > since + RATE as usize).then(|| (Duration::from_secs_f64((self.at - since) as f64 / RATE as f64), "The tape hung."))
+            (silent > 0 && self.at > since + RATE as usize).then(|| Doubt { from: Duration::from_secs_f64((self.at - since) as f64 / RATE as f64), to: Duration::ZERO, why: "The tape hung." })
         }
     }
 
