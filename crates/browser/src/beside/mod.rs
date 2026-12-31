@@ -157,11 +157,11 @@ impl Beside {
     /// Before something is done in the tab: it is not the one shown, unless
     /// the person has it in front.
     pub(crate) async fn work(&self, inst: &BrowserInstance, target: &str) {
-        self.ask(inst, &format!("rest({})", json!(target))).await;
+        self.ask(inst, &format!("rest({}, {})", json!(target), in_front(inst.pid()))).await;
     }
 
     pub(crate) async fn met(&self, inst: &BrowserInstance, target: &str, seen: bool) -> Met {
-        let met = self.ask(inst, &format!("met({}, {seen})", json!(target))).await.unwrap_or_default();
+        let met = self.ask(inst, &format!("met({}, {seen}, {})", json!(target), in_front(inst.pid()))).await.unwrap_or_default();
         Met { here: met["here"] == true, been: met["been"] == true }
     }
 }
@@ -171,6 +171,27 @@ impl Beside {
 pub(crate) fn behind(pid: u32) {
     #[cfg(windows)]
     meccha_sys::proc::send_behind(pid as i32);
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// False when the person is surely in another program.
+fn in_front(pid: u32) -> bool {
+    #[cfg(windows)]
+    return meccha_sys::proc::in_front(pid as i32);
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Where a program may not come to the front by itself, it is put there.
+pub(crate) fn forward(pid: u32) {
+    #[cfg(windows)]
+    if !in_front(pid) {
+        meccha_sys::proc::bring_forward(pid as i32);
+    }
     #[cfg(not(windows))]
     let _ = pid;
 }

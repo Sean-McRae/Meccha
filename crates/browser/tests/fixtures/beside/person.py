@@ -1,8 +1,9 @@
 """The person's window: it holds the focus, covers the screen's middle and is
 typed into with real keys the whole time. Whatever takes the focus, covers it
 or moves the pointer is written down. Commands by line on stdin:
-`say NAME` answers with one JSON line of what happened since the last one,
-`end` stops. Linux (X11) and Windows, with what the system has."""
+`NAME` answers with one JSON line of what happened since the last one, after
+which they are in their window again; `visit` is a click into whatever is on
+top; `end` stops. Linux (X11) and Windows, with what the system has."""
 import ctypes, faulthandler, json, sys, threading, time
 
 # Where it hangs, should it hang.
@@ -39,6 +40,7 @@ class X11:
         x.XQueryPointer.argtypes = [c_void_p, c_ulong] + [c_void_p] * 7
         x.XLookupString.argtypes = [c_void_p, c_void_p, c_int, c_void_p, c_void_p]
         t.XTestFakeKeyEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
+        t.XTestFakeButtonEvent.argtypes = [c_void_p, c_uint, c_int, c_ulong]
         t.XTestFakeMotionEvent.argtypes = [c_void_p, c_int, c_int, c_int, c_ulong]
         self.d = x.XOpenDisplay(None)
         assert self.d, "no X display"
@@ -69,6 +71,11 @@ class X11:
         self.x.XSync(self.d, 0)
         time.sleep(0.3)
         self.events(False)
+
+    def click(self):
+        self.t.XTestFakeButtonEvent(self.d, 1, 1, 0)
+        self.t.XTestFakeButtonEvent(self.d, 1, 0, 0)
+        self.x.XSync(self.d, 0)
 
     def key(self, c):
         code = self.x.XKeysymToKeycode(self.d, ord(c))
@@ -132,8 +139,7 @@ class Windows:
         self.u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 4 + [ctypes.c_uint]
         self.u.SetWindowPos(self.top, ctypes.c_void_p(-1), 0, 0, 0, 0, 3)
         self.u.SetCursorPos(600, 400)
-        self.u.mouse_event(2, 0, 0, 0, 0)
-        self.u.mouse_event(4, 0, 0, 0, 0)
+        self.click()
         for _ in range(10):
             self.tk.update()
             time.sleep(0.02)
@@ -144,6 +150,10 @@ class Windows:
             time.sleep(0.02)
         self.text.delete("1.0", "end")
         self.clip = self.u.GetClipboardSequenceNumber()
+
+    def click(self):
+        self.u.mouse_event(2, 0, 0, 0, 0)
+        self.u.mouse_event(4, 0, 0, 0, 0)
 
     def key(self, c):
         k = ord(c.upper())
@@ -217,6 +227,10 @@ while True:
     me.look()
     if asked:
         what = asked.pop(0)
+        if what == "visit":
+            me.click()
+            print(json.dumps({"at": what}), flush=True)
+            continue
         time.sleep(0.05)
         me.look()
         if got != sent:

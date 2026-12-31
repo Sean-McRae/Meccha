@@ -1503,7 +1503,9 @@ impl Page {
         if self.instance.headless {
             return Err(BrowserError::Launch("this browser has no window; start {headless: false, force: true} opens one".into()));
         }
-        self.send("Page.bringToFront", Value::Null).await.map(drop)
+        self.send("Page.bringToFront", Value::Null).await?;
+        super::beside::forward(self.instance.pid);
+        Ok(())
     }
 
     /// Close the tab and wait (briefly) for Chrome to confirm it is gone.

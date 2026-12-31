@@ -38,6 +38,12 @@ impl Person {
         serde_json::from_str(&line).unwrap_or(Value::Null)
     }
 
+    /// A click into the window that is before them.
+    fn visits(&mut self) {
+        writeln!(self.to, "visit").unwrap();
+        assert_eq!(self.line()["at"], "visit");
+    }
+
     /// What was wrong for them since they were last asked; then they are in
     /// their own window again.
     fn met_with(&mut self, during: &str) -> Vec<String> {
@@ -202,7 +208,9 @@ async fn a_tab_the_person_is_in_is_theirs() {
 
     // They want to see it, and are in it from then on.
     desk.does("show_window", json!({})).await;
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    person.visits();
+    tokio::time::sleep(Duration::from_millis(400)).await;
     let why = desk.refused("mouse_click", json!({"x": 100, "y": 100})).await;
     assert!(why.contains("the person is in this tab"), "{why}");
     assert_eq!(desk.ask("seen.clicks").await, 0);

@@ -22,16 +22,18 @@ chrome.tabs.onRemoved.addListener((tab) => {
 });
 
 // The tab in front of the person, when one of these windows is in front and
-// somebody has touched the computer in the last minute.
-async function front() {
+// somebody has touched the computer in the last minute. (On Windows a window
+// counts as focused that asked for it and was not let; `real` is the truth.)
+async function front(real = true) {
+  if (!real) return undefined;
   const window = (await chrome.windows.getAll({ populate: true })).find((w) => w.focused);
   const tab = window?.tabs?.find((t) => t.active);
   if (!tab || (await chrome.idle.queryState(60)) !== "active") return undefined;
   visited.add(tab.id);
   return tab.id;
 }
-chrome.windows.onFocusChanged.addListener(front);
-chrome.tabs.onActivated.addListener(front);
+chrome.windows.onFocusChanged.addListener(() => front());
+chrome.tabs.onActivated.addListener(() => front());
 
 // The tab a window shows while the work goes on in the others: a press or a
 // dialog in the one that is shown brings its window to the front.
@@ -44,12 +46,12 @@ globalThis.room = async () => {
   return true;
 };
 
-globalThis.rest = async (target) => {
+globalThis.rest = async (target, real) => {
   const id = await tabOf(target);
   if (id === undefined) return "gone";
   const tab = await chrome.tabs.get(id);
   if (!tab.active) return "rests";
-  if ((await chrome.windows.get(tab.windowId)).focused) return "theirs";
+  if (real && (await chrome.windows.get(tab.windowId)).focused) return "theirs";
   const tabs = await chrome.tabs.query({ windowId: tab.windowId });
   const resting = tabs.find((t) => (t.url || t.pendingUrl) === RESTING)
     ?? (await chrome.tabs.create({ windowId: tab.windowId, url: RESTING, index: 0, active: false }));
@@ -59,10 +61,10 @@ globalThis.rest = async (target) => {
 
 // Whether the person is in a tab, or was since it was last looked at; `seen`
 // says that it is looked at now.
-globalThis.met = async (target, seen) => {
+globalThis.met = async (target, seen, real) => {
   const id = await tabOf(target);
   if (id === undefined) return { here: false, been: false };
-  const here = (await front()) === id;
+  const here = (await front(real)) === id;
   const been = visited.has(id);
   if (seen && !here) visited.delete(id);
   return { here, been };

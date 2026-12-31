@@ -344,9 +344,11 @@ impl Drive<'_> {
         }
     }
 
-    fn shown(&self, v: &Arc<View>) {
+    async fn shown(&self, v: &Arc<View>) {
         if let Some(t) = self.inst.focused_target() {
             self.update(&t, |tab| tab.shown = Some(v.clone()));
+            // The tab as the person left it has been looked at.
+            self.inst.met(&t, true).await;
         }
     }
 
@@ -381,7 +383,7 @@ impl Drive<'_> {
             // A dialog in the way, or a page too busy to answer.
             Err(e) => return self.reply(Outcome::failed(e), String::new()),
         };
-        self.shown(&v);
+        self.shown(&v).await;
         let mut head = Map::new();
         head.insert("url".into(), json!(v.url));
         head.insert("title".into(), json!(v.title));
@@ -576,7 +578,7 @@ impl Drive<'_> {
         }
         out.extend(notes);
         let before = if same_tab { before } else { self.inst.focused_target().and_then(|t| self.tab(&t).shown) };
-        self.shown(&v);
+        self.shown(&v).await;
         let around = outcome.body.get("found").and_then(Value::as_str).filter(|_| before.as_ref().is_some_and(|b| b.document == v.document));
         out.push(match around.and_then(|t| near(&v, t)) {
             Some(lines) => lines,
