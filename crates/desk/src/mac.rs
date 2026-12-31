@@ -377,6 +377,9 @@ pub struct Mac {
     entries: HashMap<u64, String>,
     menus: HashMap<u32, (Instant, Vec<Node>)>,
     natives: HashMap<u32, bool>,
+    /// Whether a window has to be answered before the others of its program,
+    /// and how often that is still asked: a new one may not be known at once.
+    modal: HashMap<u64, (bool, u8)>,
     /// Programs that did not answer: they show a question of
     /// their own and say nothing before it is answered.
     deaf: HashSet<u32>,
@@ -559,7 +562,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -679,6 +682,11 @@ impl Mac {
             }
             kids.truncate(300);
         }
+        // Entries of web pages carry their words as a value, or in a text of
+        // their own.
+        if n.name.is_empty() && raw == "AXMenuItem" {
+            n.name = value.and_then(Cf::text).filter(|v| !v.is_empty()).or_else(|| kids.iter().take(3).find_map(|k| attribute(k, "AXValue").or_else(|| attribute(k, "AXTitle"))?.text().filter(|t| !t.is_empty()))).unwrap_or_default();
+        }
         Some((n, kids))
     }
 
@@ -688,6 +696,10 @@ impl Mac {
             return;
         }
         let Some((mut n, kids)) = self.read(e, depth) else { return };
+        // What a web page's list holds is no menu.
+        if n.role == "menu item" && out.nodes.iter().rev().find(|p| p.depth < depth).is_some_and(|p| matches!(p.role.as_str(), "list" | "combo box")) {
+            n.role = "list item".into();
+        }
         // Menus lie over the window, wherever they open.
         let over = matches!(n.role.as_str(), "menu" | "menu item" | "menu bar");
         n.away = !over && !n.rect.empty() && n.rect.meet(&clip).empty();
@@ -1041,6 +1053,24 @@ impl Desk for Mac {
             }
             out.push(Window { id, title, program, file: file_of(pid), pid, rect: place, front, popup, ..Window::default() });
         }
+        // Others say so of themselves, or leave no way out but an answer.
+        self.modal.retain(|id, _| out.iter().any(|w| w.id == *id));
+        let several = |w: &Window| !w.popup && out.iter().any(|o| !o.popup && o.pid == w.pid && o.id != w.id);
+        let mut new: Vec<u32> = out.iter().filter(|w| several(w) && self.modal.get(&w.id).is_none_or(|m| m.1 > 0) && !self.deaf.contains(&w.pid)).map(|w| w.pid).collect();
+        new.dedup();
+        for w in out.iter().filter(|w| new.contains(&w.pid)) {
+            let known = self.modal.entry(w.id).or_insert((false, 4));
+            known.1 = known.1.saturating_sub(1);
+        }
+        for pid in new {
+            for e in app(pid).and_then(|a| attribute(&a, "AXWindows")).map(|l| l.list()).unwrap_or_default() {
+                let Some(id) = number_of(&e) else { continue };
+                let is = |k: &str| attribute(&e, k).is_some_and(|v| v.yes());
+                let shut = || attribute(&e, "AXSubrole").and_then(|s| s.text()).as_deref() == Some("AXDialog") && attribute(&e, "AXCloseButton").is_none() && attribute(&e, "AXMinimizeButton").is_none();
+                self.modal.insert(id, (is("AXModal") || shut(), 0));
+            }
+        }
+        asks.extend(out.iter().filter(|w| several(w) && self.modal.get(&w.id).is_some_and(|m| m.0)).map(|w| (w.pid, w.id)));
         for w in out.iter_mut().filter(|w| !w.popup) {
             w.blocked = asks.iter().any(|a| a.0 == w.pid) && !asks.iter().any(|a| a.1 == w.id);
         }
@@ -1259,7 +1289,13 @@ impl Desk for Mac {
             return Ok(Sent::No);
         }
         let w = self.there(window)?;
-        let kind = if *self.natives.entry(w.pid).or_insert_with(|| native(w.pid)) && symbol("CGEventSetWindowLocation").is_some() { Sent::Yes } else { Sent::Perhaps };
+        let native = *self.natives.entry(w.pid).or_insert_with(|| native(w.pid));
+        let kind = if native && symbol("CGEventSetWindowLocation").is_some() { Sent::Yes } else { Sent::Perhaps };
+        // Browser engines spend a click on a window that is not in use on
+        // looking at it.
+        if !native && matches!(step, Step::Down { .. } | Step::Up { .. }) && self.front().0 != w.pid {
+            return Ok(Sent::No);
+        }
         if matches!(step, Step::Move { .. } | Step::Down { .. } | Step::Up { .. } | Step::Wheel { .. }) {
             return Ok(kind);
         }
