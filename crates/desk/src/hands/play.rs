@@ -196,7 +196,8 @@ impl Hands {
         let how = if std::mem::replace(&mut self.session(&session).taught, true) { String::new() } else { format!("{HOW}\n") };
         let mut failed = None;
         if get(step, &["code"]).is_some() {
-            failed = self.begin(run, step).err();
+            // The person may be about to leave this window.
+            failed = (0..4).find_map(|_| Some(self.begin(run, step)).filter(|r| r.as_ref().err().is_none_or(|e| e != AGAIN))).unwrap_or_else(|| Err("the person keeps going back to that window: try again later".into())).err();
         } else if !own {
             failed = Some(if how.is_empty() { "no order runs. One needs: order (in words), see, keys or clicks, and code".into() } else { "no order runs".into() });
         } else if yes(step, "stop") {

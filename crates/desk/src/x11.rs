@@ -898,7 +898,9 @@ impl Desk for X11 {
     fn act(&mut self, id: &str, act: &Act) -> Result<bool> {
         // What it brings up must not take the person's keyboard.
         if !matches!(act, Act::Focus | Act::Show) && self.alone.is_none() {
-            let _ = self.lend_manager();
+            let bus = id.split('|').next().unwrap_or_default();
+            let window = self.frames.iter().find(|(_, f)| f.0 == bus).map_or(0, |(w, _)| *w as u32);
+            let _ = self.lend(window);
         }
         match self.at() {
             Ok(a) => a.act(id, act),

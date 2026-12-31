@@ -37,13 +37,14 @@ pub(super) struct Second {
     told: Vec<u32>,
     /// Where it last clicked, and in which window.
     clicked: Option<(u32, i32, i32)>,
-    /// The window manager while it takes this pointer for the person's, with
-    /// theirs, and since when.
-    manager: Option<(u32, u16, Instant)>,
+    /// Who takes this pointer for the person's now, by a window of theirs and
+    /// with what they had before, and since when.
+    guests: Vec<(u32, u16)>,
+    since: Instant,
 }
 
-/// How long the window manager's doings are kept from the person's keyboard:
-/// a dialog that an act brings up would take it.
+/// How long the doings of the window manager and of the program are kept from
+/// the person's keyboard: a click or a dialog that comes up would take it.
 const LENT: Duration = Duration::from_millis(300);
 
 /// Every master pointer and keyboard, with its name.
@@ -129,7 +130,7 @@ impl Second {
         c.sync()?;
         c.events.clear();
         let looks = looks(&mut c).ok();
-        Ok(Second { c, xinput, pointer, keyboard, held: Vec::new(), down: Vec::new(), lent: Vec::new(), at: (0, 0), focus: 0, looks, told: Vec::new(), clicked: None, manager: None })
+        Ok(Second { c, xinput, pointer, keyboard, held: Vec::new(), down: Vec::new(), lent: Vec::new(), at: (0, 0), focus: 0, looks, told: Vec::new(), clicked: None, guests: Vec::new(), since: Instant::now() })
     }
 
     /// Show it, or not, wherever it has been and over this window.
@@ -210,8 +211,8 @@ impl X11 {
         if self.heard.is_none() {
             self.heard = Some(Heard::listen(&self.display));
         }
-        if self.second.as_ref().and_then(|s| s.manager).is_some_and(|m| m.2.elapsed() > LENT) {
-            self.return_manager()?;
+        if self.second.as_ref().is_some_and(|s| !s.guests.is_empty() && s.since.elapsed() > LENT) {
+            self.take_back()?;
         }
         let window = self.active() as u64;
         let keys = self.c.ask(44, 0, &[])?;
@@ -379,31 +380,38 @@ impl X11 {
         self.c.sync()
     }
 
-    /// From now on, and for a moment, the window manager takes the second
-    /// pointer for the person's: whatever it gives the keyboard to does not
-    /// get theirs.
-    pub(super) fn lend_manager(&mut self) -> Result<()> {
+    /// From now on, and for a moment, the window manager and the program of
+    /// this window take the second pointer for the person's: whatever they
+    /// give the keyboard to does not get theirs.
+    pub(super) fn lend(&mut self, window: u32) -> Result<()> {
         self.second()?;
         let root = self.c.root;
         let manager = self.c.numbers(root, "_NET_SUPPORTING_WM_CHECK").first().copied();
-        let (Some(m), Some(s)) = (manager, &mut self.second) else { return Ok(()) };
-        let theirs = match s.manager {
-            Some((had, theirs, _)) if had == m => theirs,
-            _ => le16(&s.c.ask(s.xinput, 45, &[m])?, 10),
-        };
-        s.c.words(s.xinput, 44, &[m, s.pointer as u32])?;
-        s.c.sync()?;
-        s.manager = Some((m, theirs, Instant::now()));
+        let Some(s) = &mut self.second else { return Ok(()) };
+        for w in [manager, Some(window)].into_iter().flatten().filter(|w| *w != 0) {
+            if s.guests.iter().any(|g| g.0 == w) {
+                continue;
+            }
+            // A window that has closed meanwhile has nobody to tell.
+            let Ok(theirs) = s.c.ask(s.xinput, 45, &[w]).map(|r| le16(&r, 10)) else { continue };
+            s.c.words(s.xinput, 44, &[w, s.pointer as u32])?;
+            s.guests.push((w, theirs));
+        }
+        let _ = s.c.sync();
+        s.since = Instant::now();
         Ok(())
     }
 
-    /// The window manager serves the person again, and shows their window as
-    /// the one in use.
-    fn return_manager(&mut self) -> Result<()> {
+    /// They serve the person again, whose window is shown as the one in use.
+    fn take_back(&mut self) -> Result<()> {
         let Some(s) = &mut self.second else { return Ok(()) };
-        let Some((m, theirs, _)) = s.manager.take() else { return Ok(()) };
-        s.c.words(s.xinput, 44, &[m, theirs as u32])?;
-        s.c.sync()?;
+        for (w, theirs) in std::mem::take(&mut s.guests) {
+            // None was chosen, or two windows are of one program: the server's
+            // first pointer is always 2.
+            let theirs = if theirs == 0 || theirs == s.pointer { 2 } else { theirs };
+            s.c.words(s.xinput, 44, &[w, theirs as u32])?;
+            let _ = s.c.sync();
+        }
         let (root, theirs) = (self.c.root, self.active());
         if theirs != 0 && self.c.numbers(root, "_NET_ACTIVE_WINDOW").first().is_some_and(|w| *w != theirs) {
             self.c.message(theirs, "_NET_ACTIVE_WINDOW", [2, 0, theirs, 0, 0])?;
@@ -427,7 +435,7 @@ impl X11 {
         }
         let root = self.c.root;
         let before = self.c.numbers(root, "_NET_CLIENT_LIST_STACKING");
-        self.lend_manager()?;
+        self.lend(w)?;
         self.as_second(step)?;
         // It hears of the click before the window does.
         std::thread::sleep(Duration::from_millis(12));
