@@ -714,7 +714,9 @@ const parts = {
     const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
     const kinds = process.platform === 'win32'
       ? [['WinForms', 'forms'], ['WPF', 'wpf']].map(([name, of]) => [name, (n) => ['powershell', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', path.join(own, 'many.ps1'), of, String(n), '0']]])
-      : process.platform === 'linux' ? [['GTK', (n) => ['python3', [path.join(own, 'many.py'), String(n), '0']]]] : [];
+      : process.platform === 'linux' ? [['GTK', (n) => ['python3', [path.join(own, 'many.py'), String(n), '0']]]]
+      // The program made of many.swift.
+      : process.env.PACE_MANY ? [['AppKit', (n) => [process.env.PACE_MANY, [String(n), '0']]]] : [];
     if (fs.existsSync(edge)) kinds.push(['a browser', (n, place) => [edge, [`--app=file:///${page}#${n},0`, `--user-data-dir=${path.join(place.work, 'web')}`, '--no-first-run', '--no-default-browser-check', '--window-position=120,90', '--window-size=640,600']]]);
     const names = ['look', 'write into a field', 'press a button', 'look again'];
     for (const n of [12, 100, 1000]) {
