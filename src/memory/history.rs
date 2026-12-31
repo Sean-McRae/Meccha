@@ -618,6 +618,9 @@ pub fn tool_def() -> crate::provider::ToolDef {
 
 pub fn history_tool(ctx: &crate::tools::ToolContext, input: &serde_json::Value) -> crate::tools::ToolOutcome {
     use crate::tools::ToolOutcome;
+    if ctx.judges_alone() {
+        return ToolOutcome::ok("You judge this for yourself: the conversations in which others worked on it are not shown to you. Look at the thing itself; what the person said about it is in your brief, and MemorySearch finds more of it.");
+    }
     let s = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let n = |k: &str| input.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
     let logs = project_logs(&ctx.session_dir, &ctx.session_id);
