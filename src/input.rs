@@ -896,7 +896,7 @@ impl SessionState {
         if crate::mission::quick_request(&message).is_some() {
             // `/quick …` (`/btw …`): a side request, delivered now.
             self.composer().messages.push_back(message);
-            self.steers_notify.notify_one();
+            self.steers_notify.notify_waiters();
         } else if let Some(applied) = crate::mission::live_command(&expand_pastes(&message)) {
             // `/mission pause|resume|stop|tighten`, what it takes back and
             // `/answer` reach the running mission at once. Incomplete ones run after the turn,
@@ -914,7 +914,7 @@ impl SessionState {
         } else {
             sent(&message);
             self.composer().messages.push_back(message);
-            self.steers_notify.notify_one();
+            self.steers_notify.notify_waiters();
         }
         self.with_composer(|_| {});
     }
@@ -1163,6 +1163,11 @@ impl InputSession {
 
     pub fn has_pending_steer(&self) -> bool {
         !self.state.composer().messages.is_empty()
+    }
+
+    /// Told of every steering message.
+    pub(crate) fn steers(&self) -> &Notify {
+        &self.state.steers_notify
     }
 
     /// Resolve as soon as a steering message has been submitted.
@@ -1985,7 +1990,7 @@ pub fn steer(text: &str) -> bool {
     let Some(session) = active_session() else { return false };
     sent(text);
     session.state.composer().messages.push_back(text.to_string());
-    session.state.steers_notify.notify_one();
+    session.state.steers_notify.notify_waiters();
     session.state.with_composer(|_| {});
     true
 }
@@ -1995,7 +2000,7 @@ pub(crate) fn put_message(text: &str) {
     crate::composer::lock(&crate::composer::session()).messages.push_back(text.to_string());
     if let Some(session) = active_session() {
         sent(text);
-        session.state.steers_notify.notify_one();
+        session.state.steers_notify.notify_waiters();
     }
 }
 

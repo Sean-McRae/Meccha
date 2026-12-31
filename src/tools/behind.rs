@@ -175,8 +175,8 @@ pub fn look_after(ctx: &ToolContext, task: &BackgroundTask, reads: bool, began: 
     });
 }
 
-/// Do `work`, and once it takes long, let it go on in the background: its
-/// result then comes as a notice. `make` gets the place where it says how far
+/// Do `work`, and once it takes long, or the person writes meanwhile, let it
+/// go on in the background: its result then comes as a notice. `make` gets the place where it says how far
 /// it is. Only for a call of the model's own; others wait for the end.
 pub async fn unless_long<F>(ctx: &ToolContext, what: &str, make: impl FnOnce(Arc<Going>) -> F) -> ToolOutcome
 where
@@ -184,14 +184,57 @@ where
 {
     let going = Arc::new(Going::default());
     let work = make(going.clone());
+    goes_on(ctx, what, going, work, patience(ctx, None), None).await
+}
+
+/// Do `work` to its end, and only when the person writes meanwhile let it go
+/// on in the background: a search that hangs does not keep their words back.
+/// What it brings are a stranger's words, whenever they come: `from` says
+/// whose, and which call asked for them.
+pub async fn unless_told(ctx: &ToolContext, what: &str, from: Foreign, work: impl std::future::Future<Output = ToolOutcome> + Send + 'static) -> ToolOutcome {
+    goes_on(ctx, what, Default::default(), work, Duration::from_secs(365 * 86_400), Some(from)).await
+}
+
+/// Where a result from outside comes from, and the call that asked for it.
+pub struct Foreign {
+    pub source: String,
+    pub call: String,
+}
+
+impl Foreign {
+    /// The session has read it from here on, as with a result that comes at
+    /// once (`Agent::observe_call`).
+    fn note(&self, ctx: &ToolContext, output: &str) {
+        ctx.state.memory.taint();
+        ctx.state.security.note_untrusted(&self.source, output);
+    }
+
+    fn fence(&self, output: &str) -> String {
+        if output.is_empty() || !crate::security::settings().tags_on() {
+            return output.to_string();
+        }
+        crate::security::provenance::envelope(&self.source, &self.call, output)
+    }
+}
+
+async fn goes_on<F>(ctx: &ToolContext, what: &str, going: Arc<Going>, work: F, patience: Duration, from: Option<Foreign>) -> ToolOutcome
+where
+    F: std::future::Future<Output = ToolOutcome> + Send + 'static,
+{
     if !ctx.long_goes_on {
         return work.await;
     }
     let (began, since) = (Instant::now(), SystemTime::now());
     // Dropped (an interrupt), the work stops with the call.
     let mut work: std::pin::Pin<Box<F>> = Box::pin(work);
-    if let Ok(done) = tokio::time::timeout(patience(ctx, None), &mut work).await {
-        return done;
+    tokio::select! {
+        biased;
+        done = &mut work => return done,
+        _ = tokio::time::sleep(patience) => {}
+        _ = async {
+            crate::agent::person_wrote(ctx).await;
+            tokio::time::sleep(super::shell::STEER_GRACE).await;
+        } => {}
     }
     let Ok((id, output_path)) = new_task(ctx) else { return work.await };
     let _ = std::fs::write(&output_path, "");
@@ -218,7 +261,11 @@ where
             }
         };
         let done = tokio::select! { done = &mut work => done, _ = stopped => return };
-        let _ = std::fs::write(&task.output_path, &done.output);
+        let fence = |text: &str| from.as_ref().map_or_else(|| text.to_string(), |from| from.fence(text));
+        if let Some(from) = &from {
+            from.note(&ctx, &done.output);
+        }
+        let _ = std::fs::write(&task.output_path, fence(&done.output));
         let status = if done.is_error { "failed" } else { "done" };
         {
             let mut shown = task.status.lock().unwrap();
@@ -228,7 +275,7 @@ where
             *shown = status.into();
         }
         if !going.told.swap(true, Ordering::SeqCst) {
-            super::registry::post_notice(&ctx.state.hears(&ctx.session_id), notice(&task, status, &format!("{} after {}:\n{}", task.command, clock::say(began.elapsed()), shown(&done.output, &task.output_path))));
+            super::registry::post_notice(&ctx.state.hears(&ctx.session_id), notice(&task, status, &format!("{} after {}:\n{}", task.command, clock::say(began.elapsed()), fence(&shown(&done.output, &task.output_path)))));
         }
     });
     told
@@ -282,6 +329,28 @@ mod tests {
     /// As if `command` had run for ten minutes before.
     fn known(ctx: &ToolContext, command: &str) {
         ctx.state.runs.note(&ctx.cwd, command, false, Duration::from_secs(600), false, "");
+    }
+
+    #[tokio::test]
+    async fn a_search_that_hangs_does_not_keep_their_words_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(dir.path(), "behind-told");
+        let slow = || async {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            ToolOutcome::ok("found it")
+        };
+        // Nobody writes: it is waited for.
+        let from = || Foreign { source: "search".into(), call: "c1".into() };
+        assert_eq!(unless_told(&ctx, "WebSearch heron", from(), slow()).await.output, "found it");
+        crate::agent_control::steer("behind-told", "the grey one");
+        let (began, out) = (Instant::now(), unless_told(&ctx, "WebSearch heron", from(), slow()).await);
+        assert!(out.output.starts_with(LONG) && began.elapsed() < Duration::from_millis(1_200), "{} {:?}", out.output, began.elapsed());
+        // What comes later is marked as a stranger's words like any other.
+        assert!(!ctx.state.memory.tainted());
+        let later = told("behind-told").await;
+        assert!(later.contains(&crate::security::provenance::envelope("search", "c1", "found it")), "{later}");
+        assert!(ctx.state.memory.tainted());
+        crate::agent_control::drain_steers("behind-told");
     }
 
     async fn told(session: &str) -> String {

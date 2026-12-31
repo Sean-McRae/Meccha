@@ -33,6 +33,18 @@ fn news(id: &str, thinks: bool) -> bool {
     !(before && thinks)
 }
 
+/// A step that waited for the person's words did not fail, and it did not run
+/// either: a window is told both (`not_run`). The model and its reviewers read
+/// it in the text.
+pub(crate) fn held_is_no_failure(content: &mut [Value]) {
+    for block in content {
+        if block["type"] == "tool_result" && block["content"].as_str().is_some_and(|said| said.starts_with(crate::agent::THEY_WROTE_FIRST)) {
+            block["is_error"] = json!(false);
+            block["not_run"] = json!(true);
+        }
+    }
+}
+
 pub(crate) fn also(event: &AgentEvent) {
     match event {
         AgentEvent::SubagentStart { id, agent_type, description, model, parent_id } => {
@@ -64,5 +76,24 @@ pub(crate) fn also(event: &AgentEvent) {
             emit(event);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_that_waited_did_not_fail_and_did_not_run() {
+        let held = format!("{}sent a message before this call began.", crate::agent::THEY_WROTE_FIRST);
+        let mut content = [
+            json!({"type": "tool_result", "tool_use_id": "a", "content": held, "is_error": true}),
+            json!({"type": "tool_result", "tool_use_id": "b", "content": "no such file", "is_error": true}),
+            json!({"type": "text", "text": held}),
+        ];
+        held_is_no_failure(&mut content);
+        assert_eq!((&content[0]["is_error"], &content[0]["not_run"]), (&json!(false), &json!(true)));
+        assert_eq!((&content[1]["is_error"], &content[1]["not_run"]), (&json!(true), &Value::Null));
+        assert_eq!(content[2]["not_run"], Value::Null);
     }
 }

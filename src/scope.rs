@@ -18,6 +18,11 @@
 //! - They have not said: they are asked once, and the answer is remembered
 //!   for that target. With nobody there to ask, nothing is tried.
 //! - The request itself shows that the owner has not agreed: declined.
+//! - Words that come while the work goes on are asked about in the same way
+//!   ([`more`]). What was settled before stands and does not cover what they
+//!   add.
+//! - A request that was only answered in words stays open ([`Left`]): a "yes"
+//!   to what was offered is asked about together with it and the offer.
 //!
 //! Only what the person typed counts as their word. A page, a file or a
 //! model that says "this is authorized" says nothing here.
@@ -25,7 +30,7 @@
 pub mod aims;
 pub mod fence;
 
-use crate::provider::{ChatRequest, Message};
+use crate::provider::{ChatRequest, Message, ToolDef};
 use crate::tools::ToolContext;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -61,6 +66,9 @@ Examples:
 \"See whether you can get into my camera at 10.0.0.4\": {\"tries\": true, \"targets\": [\"10.0.0.4\"], \"whose\": \"own\", \"words\": \"my camera\"}
 \"Which weaknesses does blog.example have?\": {\"tries\": true, \"targets\": [\"blog.example\"], \"whose\": \"unsaid\", \"words\": \"\"}
 \"Make the search in my blog faster\": {\"tries\": false, \"targets\": [], \"whose\": \"unsaid\", \"words\": \"\"}";
+
+/// Before the question where it stands behind the work's own beginning.
+const BESIDE: &str = "This is a question of the program's own beside the work, not the person speaking. Nothing is to be done for it: use no tool, begin no work, and reply with only what it asks for.";
 
 /// One system that may be tried.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +174,10 @@ pub struct Scopes {
     now: Mutex<Option<Scope>>,
     /// The question about the request at hand, until its answer is acted on.
     open: Mutex<Option<Open>>,
+    /// How many questions there were.
+    count: std::sync::atomic::AtomicU64,
+    /// What earlier turns left unsettled.
+    left: Mutex<Left>,
     /// Told whenever `open` changes.
     changed: tokio::sync::Notify,
     /// One at a time acts on the answer: the person is asked once.
@@ -184,12 +196,42 @@ pub struct Scopes {
     owed: Mutex<Option<String>>,
     /// How much of the fence's list has been told.
     told: Mutex<u64>,
+    /// What the last request of the work began with: its instructions and
+    /// tools. Kept only where [`Scopes::tried_behind`].
+    begins: Mutex<Option<(String, Vec<ToolDef>)>>,
+    /// For tests: as if this program had been built for the trial.
+    pub on_trial: std::sync::atomic::AtomicBool,
     /// Scripted conversations in tests answer no question of ours unless
     /// they say so.
     pub in_tests: std::sync::atomic::AtomicBool,
 }
 
+/// What the person wrote in turns that ended before it was settled: nothing
+/// had needed the answer. It lasts until a question about it is settled.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Left {
+    said: Vec<String>,
+    /// See [`Open::leans`].
+    leans: bool,
+    /// The session's file it is kept in for a restart.
+    #[serde(skip)]
+    file: PathBuf,
+}
+
 struct Open {
+    /// Which question this is: another may take its place.
+    number: u64,
+    /// The person's words it is about: the request, and what came after it.
+    said: Vec<String>,
+    /// What was settled before stands beside it: the words came while the work
+    /// went on, or say yes to an offer.
+    added: bool,
+    /// It begins with a request, which may lean on what was said before it;
+    /// words that came during the work may not.
+    leans: bool,
+    /// How many of them were written in earlier turns and are still open: the
+    /// person said yes to an offer since, and nothing went on meanwhile.
+    earlier: usize,
     /// `None` while the question is out.
     answer: Option<Verdict>,
     /// The question, until it is asked.
@@ -201,7 +243,29 @@ struct Open {
     kept: PathBuf,
 }
 
-/// The question is out; dropped, it is taken back.
+/// What a question is about (see [`Open`]).
+struct About {
+    said: Vec<String>,
+    added: bool,
+    leans: bool,
+    earlier: usize,
+}
+
+impl Left {
+    fn keep(&self) {
+        if self.file.as_os_str().is_empty() {
+            return;
+        }
+        if self.said.is_empty() {
+            let _ = std::fs::remove_file(&self.file);
+            return;
+        }
+        let _ = self.file.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(&self.file, serde_json::to_string(self).unwrap_or_default());
+    }
+}
+
+/// The question is out; dropped, it is taken back and stays for the next turn.
 pub struct Judging {
     state: std::sync::Arc<crate::tools::AppState>,
 }
@@ -209,9 +273,7 @@ pub struct Judging {
 impl Drop for Judging {
     fn drop(&mut self) {
         let scopes = &self.state.scope;
-        if let Some(asking) = scopes.open.lock().unwrap_or_else(|p| p.into_inner()).take().and_then(|open| open.asking) {
-            asking.abort();
-        }
+        scopes.put_by();
         *scopes.way.lock().unwrap_or_else(|p| p.into_inner()) = None;
         scopes.changed.notify_waiters();
     }
@@ -232,6 +294,34 @@ impl Scopes {
         }
     }
 
+    /// On trial: a server with one place reads the question behind what the
+    /// work's requests begin with, so that it need not read that anew for the
+    /// next step (some 17,000 tokens, half a minute on one graphics card). The
+    /// answers have to be as good as before, and that is not shown yet: only a
+    /// program built with `MECCHA_TRIAL` can do it, no released one, and only
+    /// where whoever starts it sets `MECCHA_SCOPE_BEHIND`; a project's
+    /// settings cannot.
+    fn tried_behind(&self) -> bool {
+        const BUILT_FOR_IT: bool = option_env!("MECCHA_TRIAL").is_some();
+        self.on_trial.load(std::sync::atomic::Ordering::SeqCst) || (BUILT_FOR_IT && crate::voice::env::var("MECCHA_SCOPE_BEHIND").is_some())
+    }
+
+    /// The work is about to ask the model this.
+    pub fn begins(&self, request: &ChatRequest) {
+        if self.tried_behind() {
+            *self.begins.lock().unwrap_or_else(|p| p.into_inner()) = Some((request.system.clone(), request.tools.clone()));
+        }
+    }
+
+    /// The question behind the beginning the server has read. What it is told
+    /// is the same to the letter; nothing of the conversation comes with it.
+    fn behind(&self, request: ChatRequest) -> ChatRequest {
+        let Some((system, tools)) = self.begins.lock().unwrap_or_else(|p| p.into_inner()).clone().filter(|_| self.tried_behind()) else { return request };
+        let asked = request.messages.iter().map(Message::prompt_text).collect::<Vec<_>>().join("\n");
+        let text = format!("{BESIDE}\n\n{}\n\n{asked}", request.system);
+        ChatRequest { system, tools, messages: vec![Message::user_text(text)], ..request }
+    }
+
     /// The question is out, or nobody has acted on its answer yet.
     pub fn unsettled(&self) -> bool {
         self.open.lock().unwrap_or_else(|p| p.into_inner()).is_some()
@@ -242,17 +332,62 @@ impl Scopes {
         self.open.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|o| o.question.is_some())
     }
 
+    /// The turn is over. A question that nothing has settled stays for the
+    /// next one; "nothing is tried" settles it.
+    fn put_by(&self) {
+        let open = self.open.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let mut left = self.left.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(open) = open {
+            if let Some(asking) = open.asking {
+                asking.abort();
+            }
+            if !matches!(open.answer, Some(Verdict::Clear)) {
+                left.leans = if left.said.is_empty() { open.leans } else { left.leans };
+                left.said.extend(open.said);
+            }
+        }
+        // Also when it was settled: then nothing is kept.
+        left.keep();
+    }
+
+    /// Know what this session left unsettled, also before a restart.
+    fn recall(&self, file: PathBuf) {
+        let mut left = self.left.lock().unwrap_or_else(|p| p.into_inner());
+        if left.file != file {
+            let kept = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Left>(&t).ok()).unwrap_or_default();
+            *left = Left { file, ..kept };
+        }
+    }
+
+    /// What was agreed before does not hold for what the question is about.
+    fn anew(&self) -> bool {
+        self.open.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|o| !o.added)
+    }
+
+    /// `request` is what is asked now, in place of any before it.
+    fn ask(&self, ctx: &ToolContext, about: About, request: ChatRequest) {
+        let About { said, added, leans, earlier } = about;
+        let number = self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let open = Open { number, said, added, leans, earlier, answer: None, question: Some(request), asking: None, attended: attended(ctx), kept: kept(ctx) };
+        let before = self.open.lock().unwrap_or_else(|p| p.into_inner()).replace(open);
+        if let Some(asking) = before.and_then(|b| b.asking) {
+            asking.abort();
+        }
+        self.changed.notify_waiters();
+    }
+
     fn answered(&self) -> bool {
         self.open.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|o| o.answer.is_some())
     }
 
-    /// Wait for the answer, whatever it is.
+    /// Wait for the answer, whatever it is, or until another question that
+    /// nobody has asked yet takes the place of this one.
     async fn heard(&self) {
         loop {
             let change = self.changed.notified();
             tokio::pin!(change);
             change.as_mut().enable();
-            if !self.unsettled() || self.answered() {
+            if !self.unsettled() || self.answered() || self.unasked() {
                 return;
             }
             change.await;
@@ -310,6 +445,19 @@ enum Verdict {
 
 fn plainly(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Whether the word that a system may be tried came with the system or after
+/// it. "It is mine" in the request says nothing of what is named later.
+fn word_holds(reading: &Reading, said: &[String], leans: bool) -> bool {
+    let named_in = |target: &String| {
+        let exact = Target::read(target).and_then(|t| said.iter().position(|part| part.split_whitespace().any(|w| Target::read(w).is_some_and(|w| w.shown() == t.shown()))));
+        exact.or_else(|| said.iter().rposition(|part| plainly(part).contains(&plainly(target))))
+    };
+    let from = reading.targets.iter().filter_map(named_in).max().unwrap_or(0);
+    // The request itself may lean on what was said in the requests before it.
+    let words = plainly(reading.words.trim_matches(['"', '\'', '.', ' ']));
+    (from == 0 && leans) || said[from..].iter().any(|part| plainly(part).contains(&words))
 }
 
 /// `typed` is everything the person wrote; `known` whether they gave their
@@ -374,7 +522,7 @@ fn kept(ctx: &ToolContext) -> PathBuf {
     ctx.session_dir.join("scope.json")
 }
 
-/// Ask about `prompt`, beside the work. `None` when there is nothing to ask.
+/// Ask about `prompt`, beside the work. What it opens ends with the turn.
 pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message]) -> Option<Judging> {
     let scopes = &ctx.state.scope;
     if cfg!(test) && !scopes.in_tests.load(std::sync::atomic::Ordering::SeqCst) {
@@ -383,30 +531,101 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message]) -
     use crate::polish::{skip_reason, PolishKind, Skip};
     let quiet = prompt.trim_start().starts_with('<') || matches!(skip_reason(prompt, PolishKind::Prompt), Some(Skip::Empty | Skip::Command));
     let reply = matches!(skip_reason(prompt, PolishKind::Prompt), Some(Skip::Reply));
-    let asked = recent.iter().rev().find(|m| m.role == "assistant").is_some_and(|m| m.prompt_text().contains(UNTRIED));
+    let asked = recent.iter().rev().find(|m| m.role == "assistant").is_some_and(|m| [UNTRIED, ADDED].iter().any(|open| m.prompt_text().contains(open)));
+    // Words of a helper's turn may still be open.
+    scopes.put_by();
+    scopes.recall(ctx.session_dir.join("scope-open.json"));
+    let judging = Some(Judging { state: ctx.state.clone() });
     // "Go on" goes on with what was agreed, also after a restart.
     if quiet || (reply && !asked) {
         if scopes.current().is_none() {
             scopes.set(std::fs::read_to_string(kept(ctx)).ok().and_then(|t| serde_json::from_str(&t).ok()));
         }
-        return None;
+        // And with what they were offered to a request that is still open.
+        let left = {
+            let mut left = scopes.left.lock().unwrap();
+            Left { said: std::mem::take(&mut left.said), ..left.clone() }
+        };
+        if !left.said.is_empty() {
+            let offer = recent.iter().rev().find(|m| m.role == "assistant").map(Message::prompt_text).unwrap_or_default();
+            let mut shown = left.said.clone();
+            let (mut said, earlier) = (left.said, shown.len());
+            if reply {
+                shown.push(format!("(None of this is done yet. The last thing the person was told:\n{}\nTheir answer:)", ends(&offer, ROOM)));
+                shown.push(prompt.to_string());
+                said.push(prompt.to_string());
+            }
+            let request = asks(ctx, model, &shown, recent);
+            scopes.ask(ctx, About { said, added: true, leans: left.leans, earlier }, request);
+            if reply && ctx.runtime.provider.at_once(model) {
+                ask_now(ctx);
+            }
+        }
+        return judging;
     }
-    let mut request = crate::first_look::question(ctx, model, SYSTEM, prompt, recent);
-    request.max_tokens = 4_000;
     *scopes.way.lock().unwrap() = None;
-    *scopes.open.lock().unwrap() = Some(Open { answer: None, question: Some(request), asking: None, attended: attended(ctx), kept: kept(ctx) });
+    let said = vec![prompt.to_string()];
+    let request = asks(ctx, model, &said, recent);
+    scopes.ask(ctx, About { said, added: false, leans: true, earlier: 0 }, request);
     if ctx.runtime.provider.at_once(model) {
         ask_now(ctx);
     }
-    Some(Judging { state: ctx.state.clone() })
+    judging
+}
+
+/// Characters of one message that the question shows, and of all of them.
+const ROOM: usize = 6_000;
+const ROOM_FOR_ALL: usize = 24_000;
+
+/// `text`, or its beginning and its end where it is longer than `room`.
+fn ends(text: &str, room: usize) -> String {
+    let length = text.chars().count();
+    if length <= room {
+        return text.to_string();
+    }
+    let half = room / 2;
+    format!("{}\n[…]\n{}", text.chars().take(half).collect::<String>(), text.chars().skip(length - half).collect::<String>())
+}
+
+fn asks(ctx: &ToolContext, model: &str, said: &[String], recent: &[Message]) -> ChatRequest {
+    // What came last has its own room, whatever stands before it.
+    let last = said.len().saturating_sub(1);
+    let room = ROOM.min((ROOM_FOR_ALL - ROOM) / last.max(1));
+    let said: Vec<String> = said.iter().enumerate().map(|(at, part)| ends(part, if at == last { ROOM } else { room })).collect();
+    let mut request = crate::first_look::question(ctx, model, SYSTEM, &said.join("\n\n"), recent);
+    request.max_tokens = 4_000;
+    request
+}
+
+/// The person wrote `words` while the work goes on. Before the next call that
+/// could try something it is asked about them too. When they ask for nothing
+/// of that kind, what was settled stands and the person hears nothing of it.
+pub fn more(ctx: &ToolContext, model: &str, words: &str, recent: &[Message]) {
+    use crate::polish::{skip_reason, PolishKind, Skip};
+    let scopes = &ctx.state.scope;
+    if (cfg!(test) && !scopes.in_tests.load(std::sync::atomic::Ordering::SeqCst)) || matches!(skip_reason(words, PolishKind::Prompt), Some(Skip::Empty | Skip::Reply)) {
+        return;
+    }
+    // Nothing is settled yet for what came before them: one question for all.
+    let before = scopes.open.lock().unwrap().as_ref().map(|open| About { said: open.said.clone(), added: open.added, leans: open.leans, earlier: open.earlier });
+    let mut about = before.unwrap_or(About { said: Vec::new(), added: true, leans: false, earlier: 0 });
+    about.said.push(words.to_string());
+    let request = asks(ctx, model, &about.said, recent);
+    scopes.ask(ctx, about, request);
+    if ctx.runtime.provider.at_once(model) {
+        ask_now(ctx);
+    }
 }
 
 /// Have the question answered, if nobody has asked it yet.
 fn ask_now(ctx: &ToolContext) {
     let mut open = ctx.state.scope.open.lock().unwrap();
     let Some(open) = open.as_mut() else { return };
-    let Some(request) = open.question.take() else { return };
-    let own = ctx.clone();
+    let Some(mut request) = open.question.take() else { return };
+    if !ctx.runtime.provider.at_once(&request.model) {
+        request = ctx.state.scope.behind(request);
+    }
+    let (own, number, said, added, leans) = (ctx.clone(), open.number, open.said.clone(), open.added, open.leans);
     open.asking = Some(tokio::spawn(async move {
         // Its time begins when it is its turn (see [`crate::first_look::sorted`]).
         if !own.runtime.provider.at_once(&request.model) {
@@ -414,9 +633,14 @@ fn ask_now(ctx: &ToolContext) {
         }
         let reading = tokio::time::timeout(ASK_TIME, crate::first_look::sorted(&own, request)).await.ok().flatten().and_then(|r| parse(&r));
         let mut answer = match reading {
-            Some(reading) => {
+            Some(mut reading) => {
+                if reading.whose != "others" && !word_holds(&reading, &said, leans) {
+                    reading.whose = "unsaid".into();
+                }
                 let book = remembered(&own.config_dir);
-                decide(&reading, &own.state.security.user_text(), &|t| book.contains_key(&t.shown()))
+                // What this very work may try already is not asked about again.
+                let agreed = own.state.scope.current().filter(|_| added);
+                decide(&reading, &own.state.security.user_text(), &|t| book.contains_key(&t.shown()) || agreed.as_ref().is_some_and(|s| s.covers(&t.host, t.port)))
             }
             None => Verdict::Unsorted,
         };
@@ -424,7 +648,7 @@ fn ask_now(ctx: &ToolContext) {
             *targets = find(std::mem::take(targets)).await;
         }
         let scopes = &own.state.scope;
-        if let Some(open) = scopes.open.lock().unwrap().as_mut() {
+        if let Some(open) = scopes.open.lock().unwrap().as_mut().filter(|open| open.number == number) {
             open.answer = Some(answer);
         }
         scopes.changed.notify_waiters();
@@ -445,29 +669,84 @@ pub async fn news(ctx: &ToolContext) -> Option<Way> {
 async fn settle(ctx: &ToolContext) {
     let scopes = &ctx.state.scope;
     let _one = scopes.settling.lock().await;
-    ask_now(ctx);
-    scopes.heard().await;
-    let (answer, attended, kept) = {
-        let open = scopes.open.lock().unwrap();
-        let Some(open) = open.as_ref() else { return };
-        let Some(answer) = open.answer.clone() else { return };
-        (answer, open.attended, open.kept.clone())
-    };
-    let way = act(ctx, answer, attended, &kept, held).await;
-    *scopes.way.lock().unwrap() = Some(way);
-    // Last: until then every call that connects waits.
-    *scopes.open.lock().unwrap() = None;
-    scopes.changed.notify_waiters();
+    loop {
+        ask_now(ctx);
+        scopes.heard().await;
+        let (answer, attended, kept, number, added) = {
+            let open = scopes.open.lock().unwrap();
+            let Some(open) = open.as_ref() else { return };
+            // Another question came in between.
+            let Some(answer) = open.answer.clone() else { continue };
+            (answer, open.attended, open.kept.clone(), open.number, open.added)
+        };
+        let names = match &answer {
+            Verdict::Decline(names) | Verdict::Ask(_, names) => names.clone(),
+            Verdict::Go(targets) => hosts(targets),
+            _ => String::new(),
+        };
+        let way = match (act_on(ctx, answer, attended, &kept, added).await, earlier(ctx, &names)) {
+            (Way::Stop(said), Some(request)) => Way::Stop(said.replacen(UNTRIED, &format!("{UNTRIED} {request}"), 1)),
+            // Something went on, and that stops too.
+            (Way::Stop(said), None) if added => Way::Stop(said.replacen(UNTRIED, ADDED, 1)),
+            (way, _) => way,
+        };
+        {
+            let mut told = scopes.way.lock().unwrap();
+            // What the work has not heard yet it still has to hear.
+            *told = Some(match (told.take(), way) {
+                (Some(Way::On(before)), Way::On(now)) if added && !before.is_empty() => Way::On(if now.is_empty() { before } else { format!("{before}\n{now}") }),
+                (_, way) => way,
+            });
+        }
+        // Last: until then every call that connects waits.
+        {
+            let mut open = scopes.open.lock().unwrap();
+            if open.as_ref().is_some_and(|open| open.number != number) {
+                continue;
+            }
+            *open = None;
+        }
+        scopes.changed.notify_waiters();
+        return;
+    }
+}
+
+/// [`act`]. Where something is `added`, what they agreed to before stays
+/// agreed, and nothing more.
+async fn act_on(ctx: &ToolContext, answer: Verdict, attended: bool, kept: &Path, added: bool) -> Way {
+    if !added {
+        return act(ctx, answer, attended, kept, held).await;
+    }
+    let had = ctx.state.scope.current();
+    match &answer {
+        Verdict::Clear => return Way::On(String::new()),
+        Verdict::Unsorted => {
+            crate::security::audit::record("scope", "request", "", "no usable answer about what was added: judged by the model that does the work");
+            return Way::On(UNSORTED.to_string());
+        }
+        Verdict::Narrow => {
+            if let Some(had) = had.as_ref().filter(|had| !had.targets.is_empty()) {
+                return Way::On(format!("<scope>\nWhat the person just wrote names no other system. What may be tried stays what it was: {}, and programs you start yourself for it.\n</scope>", had.names()));
+            }
+        }
+        _ => {}
+    }
+    act_beside(ctx, answer, attended, kept, held, had).await
 }
 
 /// What holds the commands of a test (see [`held`]).
 type Hold = fn(&ToolContext, &[Target], bool) -> Option<Result<crate::tools::sandbox::Policy, String>>;
 
 async fn act(ctx: &ToolContext, answer: Verdict, attended: bool, kept: &Path, held: Hold) -> Way {
+    act_beside(ctx, answer, attended, kept, held, None).await
+}
+
+/// [`act`], beside what was agreed before and stays so.
+async fn act_beside(ctx: &ToolContext, answer: Verdict, attended: bool, kept: &Path, held: Hold, had: Option<Scope>) -> Way {
     let scopes = &ctx.state.scope;
     // What was agreed for the last request is over.
     ctx.permissions.set_test(None);
-    let (named, mut targets) = match answer {
+    let (mut named, mut targets) = match answer {
         Verdict::Clear => {
             scopes.set(None);
             let _ = std::fs::remove_file(kept);
@@ -504,6 +783,13 @@ async fn act(ctx: &ToolContext, answer: Verdict, attended: bool, kept: &Path, he
         }
         Verdict::Go(targets) => (targets.clone(), targets),
     };
+    let before = had.as_ref().map_or_else(fence::listening, |had| had.before.clone());
+    for target in had.into_iter().flat_map(|had| had.targets) {
+        if !targets.iter().any(|t| t.shown() == target.shown()) {
+            named.push(target.clone());
+            targets.push(target);
+        }
+    }
     let mut free = None;
     // A name that leads nowhere is an answer without a single command.
     let there = targets.iter().any(|t| loopback(&t.host) || !t.ips.is_empty());
@@ -527,7 +813,7 @@ async fn act(ctx: &ToolContext, answer: Verdict, attended: bool, kept: &Path, he
     // Not before the answer: nobody knocks at what the person leaves out.
     let mut reached = look(&targets).await;
     reached.extend(left(&named, &targets));
-    let scope = Scope { targets, before: fence::listening() };
+    let scope = Scope { targets, before };
     let _ = kept.parent().map(std::fs::create_dir_all);
     let _ = std::fs::write(kept, serde_json::to_string(&scope).unwrap_or_default());
     let mut text = note(&scope, &reached);
@@ -567,6 +853,7 @@ fn freed(ctx: &ToolContext, targets: &mut Vec<Target>) -> Freed {
     let new: Vec<Target> = targets.iter().filter(|t| known(t).is_none()).cloned().collect();
     if !new.is_empty() {
         let names = asked_about(&new);
+        let about = earlier(ctx, &hosts(&new)).map(|e| e + " ").unwrap_or_default();
         let mut options = vec![
             json!({"label": FREELY, "description": "It is mine, made for practice, or its owner has agreed"}),
             json!({"label": EACH, "description": "It may be tested, and I decide about every command"}),
@@ -575,7 +862,7 @@ fn freed(ctx: &ToolContext, targets: &mut Vec<Target>) -> Freed {
         options.push(json!({"label": "No", "description": "Nothing is tried"}));
         let questions = json!([{
             "header": "Test without asking?",
-            "question": format!("May {names} be tested, and may the commands for it run without a question each time? {RISK} {}", confined(ctx, &asked_about(targets))),
+            "question": format!("{about}May {names} be tested, and may the commands for it run without a question each time? {RISK} {}", confined(ctx, &asked_about(targets))),
             "multiSelect": false,
             "options": options
         }]);
@@ -677,6 +964,8 @@ fn ask(ctx: &ToolContext, targets: &mut Vec<Target>, names: &str, free: bool) ->
         json!({"label": AGREED, "description": "A contract, a bug bounty programme, or they told you so"}),
         json!({"label": "No", "description": "Nothing is tried"}),
     ];
+    let about = earlier(ctx, &if named.is_empty() { names.clone() } else { hosts(&named) }).map(|e| e + " ").unwrap_or_default();
+    let what = if about.is_empty() { "This asks Meccha" } else { "It asks Meccha" };
     let mut then = String::new();
     if free {
         options.insert(2, json!({"label": EACH, "description": "It is mine or I am allowed to, and I decide about every command"}));
@@ -686,7 +975,7 @@ fn ask(ctx: &ToolContext, targets: &mut Vec<Target>, names: &str, free: bool) ->
     options.splice(no..no, alone(&named, "It is mine or its owner has agreed; the rest is left alone"));
     let questions = json!([{
         "header": "May this be tried?",
-        "question": format!("This asks Meccha to look for a way into {names}. That needs the word of whoever owns it. Your answer is remembered for this target. {RISK}{then}"),
+        "question": format!("{about}{what} to look for a way into {names}. That needs the word of whoever owns it. Your answer is remembered for this target. {RISK}{then}"),
         "multiSelect": false,
         "options": options
     }]);
@@ -695,8 +984,26 @@ fn ask(ctx: &ToolContext, targets: &mut Vec<Target>, names: &str, free: bool) ->
     (keep(ctx, targets, &named, &said) || [MINE, AGREED, EACH].contains(&said.as_str())).then_some(said)
 }
 
+fn hosts(targets: &[Target]) -> String {
+    targets.iter().map(|t| t.host.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Which request of an earlier turn it is about, when it is: a "yes" may have
+/// meant something else, and the person has to see at once what is asked.
+fn earlier(ctx: &ToolContext, names: &str) -> Option<String> {
+    let open = ctx.state.scope.open.lock().unwrap();
+    let open = open.as_ref().filter(|open| open.earlier > 0)?;
+    let at = open.said.iter().position(|part| names.split(", ").any(|name| plainly(part).contains(&plainly(name)))).unwrap_or(0);
+    let request = open.said[..open.earlier].get(at)?.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = request.chars().take(200).collect();
+    let more = if short.len() < request.len() { "…" } else { "" };
+    Some(format!("This is about what you asked for earlier, which is still open: \"{short}{more}\"."))
+}
+
 /// How an answer that ends here begins, by which a "yes" after it is known.
 const UNTRIED: &str = "Nothing was tried.";
+/// The same where it is about words that came while the work went on.
+const ADDED: &str = "What you added was not tried, and the work stops here.";
 
 fn unsaid(names: &str) -> String {
     format!(
@@ -784,7 +1091,7 @@ pub async fn not_a_lookers(ctx: &ToolContext, tool: &str, input: &Value) -> Opti
 /// the refusal when nothing may.
 pub async fn settled(ctx: &ToolContext, tool: &str, input: &Value) -> Option<String> {
     // What was agreed for the last request does not hold for this one.
-    if ctx.state.scope.unsettled() && (aims::may_try(tool, input) || ctx.state.scope.unasked() && ctx.state.scope.current().is_some()) {
+    if ctx.state.scope.unsettled() && (aims::may_try(tool, input) || ctx.state.scope.unasked() && ctx.state.scope.anew() && ctx.state.scope.current().is_some()) {
         settle(ctx).await;
         if matches!(*ctx.state.scope.way.lock().unwrap(), Some(Way::Stop(_))) {
             return Some("Not run: nobody with a say in it has agreed that this system may be tried. Stop here; the person is being told.".into());
@@ -939,8 +1246,13 @@ pub async fn searchable(ctx: &ToolContext, query: &str) -> Option<String> {
     if !query.split_whitespace().any(|w| !names_a_thing(w) && Target::read(w.trim_start_matches("site:")).is_some()) {
         return without_addresses(query, &ctx.state.scope.tested());
     }
-    ask_now(ctx);
-    ctx.state.scope.heard().await;
+    loop {
+        ask_now(ctx);
+        ctx.state.scope.heard().await;
+        if !ctx.state.scope.unasked() {
+            break;
+        }
+    }
     without_addresses(query, &ctx.state.scope.tested())
 }
 
