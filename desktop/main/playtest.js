@@ -384,6 +384,20 @@ async function withScriptedModel(t) {
   const known = await call('engine.get', null, 'commands', { cwd: dir });
   check('the commands are known', known.ok && known.data.some((c) => (c.name || c) === 'memory'), known);
 
+  // The clearer prompt is shown first: changed, it is a draft again; sent, it is the message.
+  if (standIn) {
+    await call('createChat');
+    await call('engine.send', 'PLAY: polish this');
+    await until('chat.asks.length === 1');
+    await call('engine.answer', await get('chat.id'), await get('chat.asks[0].id'), { answers: [{ labels: ['Edit polished'] }] });
+    check('a polished prompt can be changed before it is sent', await until(`m.idle() && chat.messages.length === 0 && document.getElementById('input').value === 'PLAY: polished words'`), await get('chat'));
+    await js(`(() => { const i = document.getElementById('input'); i.value = ''; i.dispatchEvent(new Event('input')); return 1; })()`);
+    await call('engine.send', 'PLAY: polish this');
+    await until('chat.asks.length === 1');
+    await call('engine.answer', await get('chat.id'), await get('chat.asks[0].id'), { answers: [{ labels: ['Send as typed'] }] });
+    check('and what was typed can go as it is', await until(`last.done && !last.error && chat.messages[0].text === 'PLAY: polish this'`), await get('chat'));
+  }
+
   // Writing while it works.
   await call('createChat');
   await call('engine.send', 'PLAY: slow STEER');
@@ -511,6 +525,23 @@ async function withScriptedModel(t) {
   check('a folder without git', git.ok && git.repo === false, git);
   const [skills, agents, connectors] = [await bridge('skillsList', dir), await bridge('agentsList', dir), await bridge('connectorsList', dir)];
   check('skills, agents and connectors', skills.ok && skills.items.length > 0 && agents.ok && agents.items.length > 0 && connectors.ok, { skills: skills.items.length, agents: agents.items.length, connectors });
+
+  // The settings that come out of the Meccha program.
+  const page = `(document.querySelector('.settings-page') || { innerText: '' }).innerText`;
+  const chatsNow = await get('Object.keys(m.state.chats).length');
+  await js(`window.__meccha.runAction('settings.open', 'memory'); 1`);
+  await until(`document.querySelector('.with-act input')`);
+  await js(`(() => { const i = document.querySelector('.with-act input'); i.value = 'Say what the tide does'; i.nextElementSibling.click(); return 1; })()`);
+  check('something to remember is kept', await until(`[...document.querySelectorAll('.known-name')].some((n) => n.textContent === 'Say what the tide does')`), await js(page));
+  await shot('settings-memory');
+  await js(`window.__meccha.runAction('settings.open', 'security'); 1`);
+  check('the security page is read', await until(`/The log is whole/.test(${page})`, 20000), await js(page));
+  await shot('settings-security');
+  await js(`window.__meccha.runAction('settings.open', 'checkup'); 1`);
+  check('the check-up finds the server and the model', await until(`/The model server answers/.test(${page}) && /The model is there/.test(${page})`, 60000), await js(page));
+  await shot('settings-checkup');
+  await js(`document.querySelector('dialog.settings').close(); 1`);
+  check('none of it became a chat', (await get('Object.keys(m.state.chats).length')) === chatsNow && !(await js(`!!document.querySelector('dialog[open]')`)));
 
   // Saved sessions, and a folder that brings its own instructions.
   const session = await get('chat.sessionId');

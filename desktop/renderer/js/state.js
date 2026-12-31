@@ -125,7 +125,7 @@ function migrateChat(id, chat, workspace) {
 
 /** What a chat has only while its process runs. */
 const unsaved = () => ({ asks: [], live: noLive() });
-export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, context: null, todos: [], tasks: [], agents: [], mission: null, trust: null });
+export const noLive = () => ({ status: 'none', full: true, mode: null, modes: [], model: null, effort: null, context: null, todos: [], tasks: [], agents: [], mission: null, trust: null, needs: 0 });
 const saved = ({ asks, live, run, ...chat }) => JSON.stringify(chat);
 
 export async function loadState({ fresh = false } = {}) {

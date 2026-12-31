@@ -6,12 +6,16 @@ import { foxWorking } from '../brand.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { fillComposer } from '../composer.js';
+import { missedTerminal, titleOfLine } from '../composer/lines.js';
+import { terminalOffer } from './own-terminal.js';
 import { copyButton } from './highlight.js';
 import { markdownView } from './markdown.js';
-import { cleanOutput, textBox, workGroup } from './tools.js';
+import { cleanOutput, workGroup } from './tools.js';
+import { actionsOf, standsIn, typedOf } from '../forms/facts.js';
+import { factsView } from '../forms/rows.js';
 
 /** All a command said, as text. */
-export const commandText = (msg) => String(msg.markdown || cleanOutput(msg.text)).trimEnd();
+export const commandText = (msg) => cleanOutput(msg.markdown).trimEnd();
 
 const isShell = (msg) => String(msg.line || '')[0] === '!';
 
@@ -40,6 +44,7 @@ const closed = new WeakSet(); // finished commands whose output the person put a
 
 function shellView(msg, root) {
   let group = null;
+  let offered = false;
   const el = h('article.msg.command', { 'aria-label': 'Command' });
   return {
     el,
@@ -52,17 +57,28 @@ function shellView(msg, root) {
       const live = !msg.done;
       group.update([shellStep(msg)], { live });
       if (!live && !closed.has(msg)) group.open();
+      if (!live && !offered && missedTerminal(commandText(msg))) {
+        offered = true;
+        el.append(terminalOffer(shellStep(msg).input.command, root));
+      }
     },
     tick: (now) => group && !msg.done && group.tick(now),
   };
 }
 
-const QUIET = { '#': 'Kept as a lesson.' };
+const QUIET = { '#': 'Kept. Meccha follows it from now on.' };
+
+/** What the person asked for, in words, and the line as typed where it says more. */
+function askedFor(line) {
+  if (line[0] === '#') return h('div.cmd-title', h('span.cmd-kind', 'Lesson'), h('span.selectable', { dir: 'auto' }, line.slice(1).trim()));
+  return h('div.cmd-title', h('span', titleOfLine(line)), h('code.cmd-typed.selectable', { dir: 'ltr' }, line));
+}
 
 function pageView(msg) {
   const line = String(msg.line || '');
   const page = markdownView();
-  const plain = h('div');
+  const note = h('div');
+  const rows = h('div');
   const foot = h('div.reply-foot');
   const el = h('article.msg.command', { 'aria-label': 'Command' });
   let key = '';
@@ -80,7 +96,7 @@ function pageView(msg) {
   return {
     el,
     fill() {
-      el.append(h('div.cmd-said', h('div.bubble', h('div.bubble-text.selectable', { dir: 'auto' }, line))), h('div.reply-body', page.el, plain), foot);
+      el.append(askedFor(line), h('div.reply-body', note, page.el, rows), foot);
     },
     update() {
       const text = commandText(msg);
@@ -88,12 +104,17 @@ function pageView(msg) {
       if (next === key) return;
       key = next;
       const failed = msg.done && msg.ok === false;
-      if (msg.markdown) page.update(msg.markdown, !msg.done);
-      clear(plain);
-      if (failed) plain.append(h('div.notice.danger', { role: 'alert' }, icon('circle-alert', 16), h('span', text ? 'This did not work.' : 'This did not work, and it did not say why.')));
-      // Words without a form of their own keep their lines.
-      if (!msg.markdown && text) plain.append(text.includes('\n') ? textBox(text, { max: 18, cls: 'wrap' }) : h('p.selectable', text));
-      if (msg.done && !text && !failed) plain.append(h('p.cmd-quiet', QUIET[line[0]] || 'Done.'));
+      page.update(text, !msg.done);
+      // Rows one can do something about stand as rows with their buttons.
+      const data = msg.done && !failed ? msg.data : null;
+      const facts = standsIn(data);
+      page.el.hidden = facts;
+      clear(rows);
+      if (facts) rows.append(factsView([data]));
+      else if (actionsOf(data).length || typedOf(data)) rows.append(factsView([{ goal: data.goal, title: data.title, actions: data.actions, reply: data.reply }]));
+      clear(note);
+      if (failed) note.append(h('div.notice.danger', { role: 'alert' }, icon('circle-alert', 16), h('span', text ? 'This did not work.' : 'This did not work, and it did not say why.')));
+      if (msg.done && !text && !failed) note.append(h('p.cmd-quiet', QUIET[line[0]] || 'Done.'));
       if (msg.done) offerCommands();
       foot.className = `reply-foot ${msg.done ? 'msg-foot' : 'working'}`;
       clear(foot).append(...(msg.done ? (text ? [copyButton(() => commandText(msg), { tip: 'Copy' })] : []) : [h('span.work-mark', foxWorking(18)), h('span.work-words', 'One moment')]));

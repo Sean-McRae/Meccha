@@ -582,10 +582,22 @@
   padding-top: var(--s4);
 }
 
-.cmd-said {
+.cmd-title {
   display: flex;
-  justify-content: flex-end;
-  padding-bottom: var(--s4);
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  padding-bottom: 6px;
+  color: var(--text-2);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.cmd-typed,
+.cmd-kind {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  font-weight: 400;
 }
 
 .cmd-quiet {

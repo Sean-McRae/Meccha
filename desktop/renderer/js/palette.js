@@ -2,7 +2,8 @@
 // words said in any chat. And the sheet with all keyboard shortcuts.
 import { state, prefs, setPref, currentChat, baseName, shortPath } from './state.js';
 import { on } from './bus.js';
-import { action, allActions, everyAction, runAction } from './actions.js';
+import { action, allActions, everyAction, getAction, runAction } from './actions.js';
+import { commandPlaces, lineKind, placeOf } from './composer/lines.js';
 import { allSessionsIn, sessionsIn, refreshSessions } from './sessions.js';
 import { isRunning } from './chat/engine.js';
 import { chatEntry, sessionEntry, shortTime } from './chat-list.js';
@@ -31,7 +32,17 @@ const sessionItems = () => {
 const actionItems = () =>
   allActions()
     .filter((a) => !a.hidden)
-    .map((a) => ({ kind: 'action', key: a.id, id: a.id, title: a.title, icon: a.icon || 'command', keys: a.keys, group: a.group }));
+    .map((a) => ({ kind: 'action', key: a.id, id: a.id, title: a.title, icon: a.icon || 'command', keys: a.keys, group: a.group, words: wordsOf(a.id) }))
+    .concat(placeItems());
+
+// The commands that lead somewhere, by the names people have for them. One
+// that is an action already only lends it its words.
+const places = commandPlaces().map((p) => ({ ...p, place: placeOf(lineKind(p.line)) }));
+const wordsOf = (id) => places.filter((p) => p.place.action === id && !p.place.args.length).map((p) => p.words).join(' ');
+const placeItems = () =>
+  places
+    .filter((p) => p.place.args.length && getAction(p.place.action))
+    .map((p) => ({ kind: 'action', key: p.line, id: p.line, title: p.title, words: p.words, icon: p.place.action === 'settings.open' ? 'settings' : getAction(p.place.action).icon || 'command', run: () => runAction(p.place.action, ...p.place.args) }));
 
 const folderItems = () => state.workspaces.map((ws) => ({ kind: 'folder', key: `folder:${ws.path}`, title: ws.name || baseName(ws.path), path: ws.path }));
 
@@ -266,7 +277,8 @@ function open(item) {
   else if (item.kind === 'folder') newChatIn(item.path);
   else {
     setPref('paletteUsed', [item.id, ...used().filter((id) => id !== item.id)].slice(0, 6));
-    runAction(item.id);
+    if (item.run) item.run();
+    else runAction(item.id);
   }
 }
 
