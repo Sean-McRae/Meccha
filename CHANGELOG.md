@@ -89,8 +89,8 @@ All notable changes to Meccha, newest first.
 - **If Meccha itself is killed while it holds a key** in one window on macOS or Windows, that key can stay down there until it is pressed once.
 - **On the shared keyboard** a key that you and Meccha hold at the same moment is let go for both.
 - **Linux with X11:** Meccha's own pointer is not drawn there for now. It hung on a second mouse, which kept people from typing in Chrome. The app still shows in which program it is at work.
-- **macOS, listening to a program:** as long as the system's question whether Meccha may record sound is not answered, listening hangs and the app becomes slow. Answer it first, or start Meccha again.
-- **macOS** builds are tested by machines only, not by hand. On **Linux with Wayland** working beside you is not proven.
+- **macOS, listening to a program:** on the test machine listening never began, its Stop did not end it, and what came after was slow. The cause is not known yet; one that is likely is the system's question whether Meccha may record sound, left unanswered. If it hangs, look for that question, or start Meccha again.
+- **macOS** builds are tested by machines only, not by hand, and not every test passes there: the app passed 139 of 143 checks in one run and ended early in another, and one test of working in a real window failed. Working with programs on a Mac is new and the least proven part. On **Linux with Wayland** working beside you is not proven.
 
 ## v0.23.0 (2026-12-30)
 
