@@ -17,7 +17,7 @@ import { renderMarkdown } from '../chat/markdown.js';
 import { toast } from '../ui/toast.js';
 import { voice } from '../voice.js';
 import { isMouseAsk } from '../activity.js';
-import { askBody, warningsEl } from './ask-body.js';
+import { askBody, warningsEl, withCode } from './ask-body.js';
 import { LONE_MS, SEEN_MS, answersOf, askWords, canClose, choicesOf, inputOption, isAnswered, isBeforehand, isRisky, loneLetter, openAsks, optionsOf, pick, revealHidden, takesWords } from './ask-rules.js';
 
 const given = new Map(); // ask id → what is filled in so far: { note, noteOpen, at, picked }
@@ -94,14 +94,14 @@ export function createAsks({ input, type }) {
 
   function yesNo(ask) {
     const mine = fill(ask);
-    return choicesOf(ask).map(({ choice, key, label, quiet }) => {
+    return choicesOf(ask).map(({ choice, key, label, detail, quiet }) => {
       if (choice === 'deny' && mine.noteOpen) {
         const note = h('input.field.ask-note', { type: 'text', dir: 'auto', autocomplete: 'off', placeholder: 'What should Meccha do instead? You can leave this empty.', 'aria-label': `${label}. What should Meccha do instead? You can leave this empty.` });
         note.value = mine.note;
         note.addEventListener('input', () => (mine.note = note.value));
         return h('div.ask-no', note, h('button.btn', { type: 'button', onclick: deny }, 'Send no'), h('button.btn.quiet', { type: 'button', onclick: () => openNote(false) }, 'Back'));
       }
-      return h('button.ask-choice', { type: 'button', dataset: { choice }, class: quiet ? 'quiet' : '', onclick: () => choose(choice) }, h('span', label), isRisky(ask) ? h('span.ask-enter', keysEl('enter')) : null, keysEl(key));
+      return h('button.ask-choice', { type: 'button', dataset: { choice }, class: quiet ? 'quiet' : '', onclick: () => choose(choice) }, h('span', withCode(revealHidden(label)), detail ? h('span.ask-option-detail', revealHidden(detail)) : null), isRisky(ask) ? h('span.ask-enter', keysEl('enter')) : null, keysEl(key));
     });
   }
 
@@ -214,9 +214,11 @@ export function createAsks({ input, type }) {
           warningsEl(words.warnings),
           ...askBody(ask, folder),
           words.said ? h('p.ask-said.selectable', h('span', 'Meccha says: '), revealHidden(words.said)) : null,
-          words.why ? h('p.ask-by', words.why) : null,
+          words.why ? h('p.ask-by', withCode(revealHidden(words.why))) : null,
         ];
     const scroll = h('div.ask-body', { id: 'ask-body', class: ask.kind }, body.filter(Boolean));
+    const toEnd = () => scroll.classList.toggle('end', scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 2);
+    scroll.addEventListener('scroll', toEnd, { passive: true });
     clear(el).append(
       h(
         'header.ask-head',
@@ -229,6 +231,7 @@ export function createAsks({ input, type }) {
         canClose(ask) || !engine.isRunning(chat().id) ? h('button.btn.quiet.sm', { type: 'button', dataset: { tip: canClose(ask) ? 'Close without an answer' : 'Say no and stop', keys: 'escape', tipSide: 'top' }, onclick: halt }, canClose(ask) ? 'Close' : 'Stop') : null
       ),
       scroll,
+      h('div.ask-more', { 'aria-hidden': 'true' }, icon('chevron-down', 12), 'More below'),
       h('div.ask-answers', { class: ask.kind }, (text ? typed(ask) : q ? q.choices : yesNo(ask)).filter(Boolean))
     );
     el.setAttribute('aria-labelledby', 'ask-title');
@@ -237,6 +240,7 @@ export function createAsks({ input, type }) {
     // Only what scrolls needs the keyboard to get to it.
     if (scroll.scrollHeight > scroll.clientHeight + 1) Object.assign(scroll, { tabIndex: 0 });
     scroll.classList.toggle('more', scroll.scrollHeight > scroll.clientHeight + 1);
+    toEnd();
     if (had) focus();
   }
 

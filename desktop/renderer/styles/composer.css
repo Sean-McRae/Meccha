@@ -779,6 +779,87 @@
   white-space: nowrap;
 }
 
+/* In a low window the question goes first: the message box is one line, and the
+   answers stand side by side, so that what is asked about stays in sight. */
+@media (max-height: 560px) {
+  #composer:has(.ask:not(.hidden)) {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 52px);
+    padding-bottom: 12px;
+  }
+
+  #composer:has(.ask:not(.hidden)) .composer-above {
+    min-height: 0;
+  }
+
+  #composer:has(.ask:not(.hidden)) .composer-box {
+    flex: none;
+  }
+
+  #composer:has(.ask:not(.hidden)) .composer-box {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  #composer:has(.ask:not(.hidden)) .composer-box > * {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  #composer:has(.ask:not(.hidden)) #input {
+    flex: 1 1 0;
+    width: auto;
+    padding-block: 8px;
+  }
+
+  #composer:has(.ask:not(.hidden)) .composer-tools {
+    flex: none;
+  }
+
+  #composer:has(.ask:not(.hidden)) .composer-tools > :not(:last-child) {
+    display: none;
+  }
+
+  #composer .ask-body:not(.question) {
+    max-height: none;
+  }
+
+  .ask-head,
+  .ask-answers {
+    flex: none;
+  }
+
+  #composer .ask-body.question {
+    flex: none;
+    max-height: none;
+  }
+
+  #composer .ask-options {
+    min-height: 60px;
+    max-height: calc(100vh - 270px);
+  }
+
+  #composer .ask-answers:has(> .ask-choice) {
+    flex-flow: row wrap;
+  }
+
+  .ask-answers > .ask-choice {
+    flex: 1 1 auto;
+    width: auto;
+  }
+
+  .ask-choice > .ask-enter {
+    display: none;
+  }
+
+  .ask-answers > .ask-choice:has(.ask-option-detail),
+  .ask-answers > .ask-no {
+    flex-basis: 100%;
+  }
+}
+
 /* The answers are always in sight; what they are about scrolls above them. */
 .ask-body {
   display: flex;
@@ -804,6 +885,27 @@
 
 .ask-body.more {
   border-bottom: 1px solid var(--line);
+}
+
+/* Nobody should agree to what ends exactly at the edge without knowing that it goes on. */
+.ask-more {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 20px;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.ask-body.more + .ask-more {
+  display: flex;
+}
+
+/* Read to the end, its room stays: the answers must not move under the pointer. */
+.ask-body.end + .ask-more {
+  visibility: hidden;
 }
 
 .ask-body:focus-visible {
@@ -881,10 +983,6 @@
   padding: 0 8px 8px;
 }
 
-.ask-body.more + .ask-answers {
-  padding-top: 8px;
-}
-
 .ask-choice,
 .ask-option {
   display: flex;
@@ -907,6 +1005,17 @@
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+/* What this answer covers, in the words of the program. */
+.ask-choice .ask-option-detail {
+  display: block;
+}
+
+.ask-choice code,
+.ask-by code {
+  font-family: var(--mono);
+  font-size: 0.92em;
 }
 
 /* Beside a thing that cannot be undone. */

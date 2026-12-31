@@ -1426,13 +1426,6 @@ dialog.set-ask {
   overflow-wrap: anywhere;
 }
 
-.set-ask .q-warning {
-  display: flex;
-  gap: 6px;
-  color: var(--warn);
-  font-size: var(--fs-small);
-}
-
 .q-own {
   display: flex;
   gap: var(--s2);

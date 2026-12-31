@@ -131,7 +131,8 @@ async function walk(t) {
     await until(`chat.asks.length === 1 && chat.asks[0].kind === 'permission'`, 30000);
   }
   check('a mission asks what it may send', await get(`chat.asks.length === 1 && chat.asks[0].tool === 'GoalUpdate' && /Anna/.test(chat.asks[0].warnings[0])`), await get('chat.asks'));
-  check('with a yes for all of it, and a no that lets it go on', (await js(`[...document.querySelectorAll('.ask-choice')].map((b) => b.firstChild.textContent).join('|')`)) === 'Yes|No, ask me each time', await js(`document.querySelector('.ask').innerText`));
+  check('with a yes for all of it, and a no that lets it go on', (await js(`[...document.querySelectorAll('.ask-choice')].map((b) => b.firstChild.firstChild.textContent).join('|')`)) === 'Yes|No, ask me each time', await js(`document.querySelector('.ask').innerText`));
+  check('what will be sent is the one warning, and what the yes covers stands at the yes', await js(`document.querySelectorAll('.ask-warnings li').length === 1 && /every message there/.test(document.querySelector('[data-choice=allow] .ask-option-detail').textContent) && document.querySelector('.ask').textContent.split('every message there').length === 2`), await js(`document.querySelector('.ask').textContent`));
   await shot('25-may-send');
   await answer({ choice: 'allow' });
   await until(`m.replyText().includes('SENDING-START')`);

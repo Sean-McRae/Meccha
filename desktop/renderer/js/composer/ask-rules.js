@@ -57,18 +57,28 @@ const ICONS = [
   [/^GoalUpdate$/, 'rocket'],
 ];
 
+// What the program says beside its warnings: what an answer covers, and why it
+// asks at all. Only a line that is known to say no more than that is one of
+// them; every other line tells what will happen, and is a warning.
+const OF_YES = /^yes counts for\b/i;
+const OF_ALWAYS = /^a lasting yes\b/i;
+const OF_ASKING = /^your rule .+ asks every time$/i;
+const linesOf = (ask, is) => (ask.warnings || []).map(flat).filter((w) => w && is(w));
+const explains = (w) => OF_YES.test(w) || OF_ALWAYS.test(w) || OF_ASKING.test(w);
+
 /** The words of an ask: { icon, title, by, warnings, why, said }. */
 export function askWords(ask) {
-  const warnings = (ask.warnings || []).map(flat).filter(Boolean);
+  const warnings = linesOf(ask, (w) => !explains(w));
+  const notes = linesOf(ask, (w) => OF_ASKING.test(w) || (OF_ALWAYS.test(w) && !flat(ask.always)));
   const reason = flat(ask.reason);
-  const known = (line) => warnings.some((w) => w.toLowerCase().includes(line.toLowerCase()));
+  const known = (line) => (ask.warnings || []).map(flat).some((w) => w.toLowerCase().includes(line.toLowerCase()));
   // "Bash requires approval" says nothing the question itself does not say.
-  const why = !reason || /requires approval$/i.test(reason) || /^approve the plan/i.test(reason) || known(reason) ? '' : reason[0].toUpperCase() + reason.slice(1);
+  const why = !reason || /requires approval$/i.test(reason) || /^approve the plan/i.test(reason) || known(reason) || (/^ask rule `[^`]*`$/i.test(reason) && notes.length) ? '' : reason[0].toUpperCase() + reason.slice(1);
   const icon = ask.kind === 'plan' ? 'list-checks' : ask.kind === 'question' ? 'circle-help' : ask.kind === 'input' ? (ask.secret ? 'key-round' : 'keyboard') : (ICONS.find(([is]) => is.test(ask.tool || '')) || [0, 'hand'])[1];
   const agent = ask.agent && typeof ask.agent === 'object' ? ask.agent.description || ask.agent.type || ask.agent.name : ask.agent;
   const asked = ask.kind !== 'question' && ask.kind !== 'input';
-  const title = flat(ask.title) || flat(asked && ask.kind !== 'plan' && ask.tool);
-  return { icon, title: (asked && title ? asQuestion(title) : title) || (ask.kind === 'plan' ? 'Start on this plan?' : ask.kind === 'question' ? 'Meccha asks' : ask.kind === 'input' ? 'A running command waits for you' : 'Allow this?'), by: agent ? `Asked by the helper “${flat(agent)}”` : '', warnings, why, said: flat(ask.said) };
+  const title = flat(ask.title) || (asked && ask.kind !== 'plan' ? flat(ask.tool) : '');
+  return { icon, title: (asked && title ? asQuestion(title) : title) || (ask.kind === 'plan' ? 'Start on this plan?' : ask.kind === 'question' ? 'Meccha asks' : ask.kind === 'input' ? 'A running command waits for you' : 'Allow this?'), by: agent ? `Asked by the helper “${flat(agent)}”` : '', warnings, why: [...notes, why].filter(Boolean).join('. '), said: flat(ask.said) };
 }
 
 /** It says what cannot be taken back: nothing is chosen until the person chooses. */
@@ -97,8 +107,13 @@ export const isBeforehand = (ask) => ask.kind === 'permission' && ask.tool === '
 /** A title that is answered with yes or no is a question. */
 export const asQuestion = (title) => (/[?!.:…]$/.test(title) ? title : `${title}?`);
 
-/** The ways to answer, in order: [{ choice, key, label }]. */
+/** The ways to answer, in order: [{ choice, key, label, detail?, quiet? }]. */
 export function choicesOf(ask) {
+  const detail = { allow: linesOf(ask, (w) => OF_YES.test(w)).join('. '), always: linesOf(ask, (w) => OF_ALWAYS.test(w)).join('. ') };
+  return waysOf(ask).map((way) => (detail[way.choice] ? { ...way, detail: detail[way.choice] } : way));
+}
+
+function waysOf(ask) {
   const always = flat(ask.always);
   if (ask.kind === 'plan') {
     return [
