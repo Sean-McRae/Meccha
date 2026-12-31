@@ -24,6 +24,25 @@ export function commandList(data) {
   return out;
 }
 
+const TITLES = { rewind: 'Go back', undo: 'Undo', compact: 'Sum up the chat', cost: 'Tokens used', diff: 'Changes', inbox: 'Needs you', catchup: 'While you were away', digest: 'What missions did', org: 'The team', subagents: 'Helpers', agents: 'Kinds of helpers', todos: 'Plan', tasks: 'In the background', mcp: 'Connectors', swarm: 'Helpers at once', doctor: 'Is everything working', quick: 'A side question', ship: 'Review and commit', init: 'Learn this project', evolve: 'Turn into a skill', checkpoints: 'Files changed' };
+
+/** "/memory search dates" → "Memory": what a line is called when it stands in the conversation. */
+export function titleOfLine(line) {
+  const name = ((/^\/(\S+)/.exec(line) || [])[1] || '').toLowerCase();
+  const words = (Object.hasOwn(TITLES, name) && TITLES[name]) || name.replace(/[-_:]+/g, ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+// What people ask for most, until this person's own use says otherwise.
+const OFTEN = ['mission', 'plan', 'review', 'diff', 'rewind', 'inbox', 'memory', 'model', 'resume', 'help'];
+
+/** What a bare "/" offers: this person's commands of late, then the common ones. */
+export function oftenUsed(list, used = [], most = 9) {
+  const names = [...new Set([...used, ...OFTEN])];
+  const found = names.map((name) => list.find((c) => c.name === name)).filter((c) => c && !NOT_HERE.has(c.name)).slice(0, most);
+  return found.length > 3 ? found.map((command) => ({ command })) : findCommands(list, '').slice(0, most);
+}
+
 // What the window does itself in another way, or does not need.
 const NOT_HERE = new Set(['exit', 'transcript']);
 

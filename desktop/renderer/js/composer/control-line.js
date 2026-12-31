@@ -15,7 +15,7 @@ export function createControlLine() {
     { role: 'status' },
     h('span.control-mark', icon('monitor', 16)),
     h('span.grow', h('strong', 'Meccha is using your computer'), what),
-    h('button.btn.quiet.sm', { type: 'button', onclick: () => runAction('panel.show', 'screen') }, 'Watch'),
+    h('button.btn.quiet.sm', { type: 'button', onclick: () => runAction('panel.show', 'screen', { wide: true }) }, 'Watch'),
     h('button.btn.sm', { type: 'button', onclick: () => stop() }, icon('square', 11, 0), 'Stop')
   );
   const draw = () => {

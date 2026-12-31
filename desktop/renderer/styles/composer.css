@@ -656,17 +656,26 @@
 
 /* ── "/" ──────────────────────────────────────────────────────────────── */
 
+/* Names in one column, what they do in the other, as in the list of all of them. */
+.mention.commands .menu-text {
+  display: grid;
+  grid-template-columns: minmax(130px, 38%) 1fr;
+  gap: 12px;
+}
+
 .mention.commands .mention-name {
-  flex: none;
-  max-width: 62%;
+  font-weight: 500;
 }
 
 .mention-args {
   color: var(--text-3);
+  font-weight: 400;
 }
 
-.mention .menu-label:not(:first-child) {
-  margin-top: 6px;
+.mention-more {
+  padding: 7px 8px 5px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
 }
 
 /* ── Meccha uses the computer ─────────────────────────────────────────── */
@@ -894,6 +903,20 @@
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+/* Beside a thing that cannot be undone. */
+.ask-choice.quiet {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.ask-enter {
+  opacity: 0;
+}
+
+.ask-choice:focus > .ask-enter {
+  opacity: 1;
 }
 
 .ask-choice:hover,

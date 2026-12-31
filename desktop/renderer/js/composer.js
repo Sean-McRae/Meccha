@@ -1,7 +1,7 @@
 // The message box. One element for the home screen and for a chat: it keeps a
 // draft for each of them, and everything that can go with a message.
 import * as engine from './chat/engine.js';
-import { state, currentChat, prefs, baseName } from './state.js';
+import { state, currentChat, prefs, setPref, baseName } from './state.js';
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
 import { $, h } from './ui/dom.js';
@@ -15,7 +15,7 @@ import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
 import { createAsks } from './composer/ask-view.js';
 import { createControlLine } from './composer/control-line.js';
-import { knownCommands, loadCommands } from './composer/commands.js';
+import { countUse, knownCommands, loadCommands } from './composer/commands.js';
 import { installHelp } from './composer/help.js';
 import { lineKind, lineWords, placeOf } from './composer/lines.js';
 import { createQueue } from './composer/queue.js';
@@ -148,6 +148,8 @@ async function submit(when = 'now') {
   asWritten = false;
   writeDraft(key, { text: '', files: [] });
   redraw();
+  if (line.kind === 'message' && replying()) setPref('hintsSeen', { ...prefs().hintsSeen, steer: ((prefs().hintsSeen || {}).steer || 0) + 1 });
+  if (line.kind === 'command' && line.command) countUse(line.name);
   if (place && place.action) {
     runAction(place.action, ...(place.arg ? [place.arg] : []));
     return;
@@ -213,7 +215,7 @@ function hintText() {
   const full = hasContent();
   const sendKeys = keyParts(prefs().sendKey).join(IS_MAC ? '' : '+');
   if (voice.tone === 'info' && full) return `${voice.text}. ${sendKeys} sends.`;
-  if (full && replying() && lineNow().kind === 'message') return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
+  if (full && replying() && lineNow().kind === 'message' && ((prefs().hintsSeen || {}).steer || 0) < 4) return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
   if (input.value.trim() && prefs().sendKey === 'mod+enter') return `${sendKeys} sends`;
   return '';
 }

@@ -89,7 +89,7 @@ const MEMORY = `### What Meccha remembers here
 - Tests in three time zones: set \`TZ\` before \`npm test\`.
 
 \`/memory forget 2\` takes one away, \`/learn <lesson>\` adds one.`;
-const REWIND = ask({ id: 'a7', kind: 'question', tool: '', toolUseId: '', title: 'Go back to an earlier point', text: 'The files Meccha changed since then go back too.', questions: [{ header: '', question: 'Which point?', multi: false, other: false, options: [{ label: 'Now', description: 'Leave everything as it is', current: true }, { label: 'Write the tests too', description: '2 files changed since' }, { label: 'Bookings land on the wrong day', description: '3 files changed since' }] }] });
+const REWIND = ask({ id: 'a7', kind: 'question', tool: '', toolUseId: '', title: 'Go back to an earlier point', text: 'The files Meccha changed since then go back too.', questions: [{ header: '', question: 'Which point?', multi: false, other: false, options: [{ label: '14:32 · Write the tests too', description: '2 files changed since' }, { label: '14:05 · Bookings land on the wrong day', description: '3 files changed since' }] }] });
 const KEY = ask({ id: 'a8', kind: 'question', tool: '', toolUseId: '', title: 'Connect a model', questions: [{ header: '', question: 'Where does the model run?', multi: false, other: false, options: [{ label: 'On this computer', description: 'Nothing leaves it', current: true }, { label: 'At a provider', description: 'Needs a key', input: { placeholder: 'Paste the key', secret: true } }] }] });
 const LINE = ask({ id: 'a9', kind: 'input', tool: 'Bash', title: '', prompt: 'Overwrite dist/report.html? (yes/no)', secret: false, input: { command: 'npm run report' } });
 const SECRET = ask({ id: 'a10', at: now + 1, kind: 'input', tool: 'Bash', title: 'git push waits for you', prompt: 'Passphrase for the key “work”:', secret: true });
@@ -100,8 +100,16 @@ module.exports = [
   ...each('live-ask', withChat(fixedDates), async (s) => {
     await give(s, { asks: [PUSH, EDIT], live: live() });
     await s.wait(300);
-    await must(s, 'document.activeElement.matches("[data-choice=allow]")', 'The question should have the keyboard');
+    await must(s, 'document.activeElement.matches(".ask")', 'A question with a warning should have the keyboard, and no answer chosen');
+    await s.wait(500);
+    await s.key('Enter');
+    await s.wait(100);
+    await must(s, '!document.querySelector(".ask").matches(".answering, .hidden")', 'A stray Enter answered a question that cannot be undone');
+    await must(s, '[...document.querySelectorAll(".ask-choice")].map((b) => b.dataset.choice).join() === "allow,deny,always"', 'Not asking again should stand last');
     await s.shot();
+    await s.key('y');
+    await s.wait(700);
+    await must(s, '!document.querySelector(".ask").matches(".answering, .hidden") && document.activeElement.matches("[data-choice=allow]")', 'A letter should only choose the row');
   }),
   ...each('live-ask-edit', withChat(fixedDates), async (s) => { await give(s, { asks: [EDIT] }); await s.wait(300); await s.shot(); }),
   ...each('live-ask-plan', withChat(fixedDates), async (s) => { await give(s, { asks: [PLAN] }); await s.wait(300); await s.shot(); }),

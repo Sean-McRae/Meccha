@@ -6,6 +6,7 @@ import { foxWorking } from '../brand.js';
 import { h, clear } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { fillComposer } from '../composer.js';
+import { titleOfLine } from '../composer/lines.js';
 import { copyButton } from './highlight.js';
 import { markdownView } from './markdown.js';
 import { cleanOutput, workGroup } from './tools.js';
@@ -57,7 +58,13 @@ function shellView(msg, root) {
   };
 }
 
-const QUIET = { '#': 'Kept as a lesson.' };
+const QUIET = { '#': 'Kept. Meccha follows it from now on.' };
+
+/** What the person asked for, in words, and the line as typed where it says more. */
+function askedFor(line) {
+  if (line[0] === '#') return h('div.cmd-title', h('span.cmd-kind', 'Lesson'), h('span.selectable', { dir: 'auto' }, line.slice(1).trim()));
+  return h('div.cmd-title', h('span', titleOfLine(line)), h('code.cmd-typed.selectable', { dir: 'ltr' }, line));
+}
 
 function pageView(msg) {
   const line = String(msg.line || '');
@@ -80,7 +87,7 @@ function pageView(msg) {
   return {
     el,
     fill() {
-      el.append(h('div.cmd-said', h('div.bubble', h('div.bubble-text.selectable', { dir: 'auto' }, line))), h('div.reply-body', note, page.el), foot);
+      el.append(askedFor(line), h('div.reply-body', note, page.el), foot);
     },
     update() {
       const text = commandText(msg);

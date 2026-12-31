@@ -659,6 +659,19 @@ export function helpersOf(live, fromMessages) {
 const DONE = /^(met|done|passed|pass|complete|completed|verified|ok|true)$/i;
 const FAILED = /^(failed|fail|unmet|broken)$/i;
 
+/** Where a mission stands, for people: the machine has a word for each step. */
+export function phaseWords(phase, { blocked = false } = {}) {
+  const word = oneLine(phase).toLowerCase();
+  if (blocked || /wait|block|held|question/.test(word)) return 'Waiting for you';
+  if (/pause/.test(word)) return 'Paused';
+  if (/stop|cancel/.test(word)) return 'Stopped';
+  if (/^(done|complete|completed|finished|met)$/.test(word)) return 'Done';
+  if (/fail/.test(word)) return 'Not reached';
+  if (/verif|audit|check|review|test/.test(word)) return 'Checking';
+  if (/plan|understand|chart|spec|research|explore/.test(word)) return 'Planning';
+  return 'Working';
+}
+
 /** The mission in the panel's words, or null. */
 export function missionOf(live) {
   const m = live && live.mission;
@@ -669,7 +682,8 @@ export function missionOf(live) {
     return { text: line(c), status: DONE.test(state) ? 'completed' : FAILED.test(state) ? 'stopped' : /progress|active|working|checking/i.test(state) ? 'in_progress' : 'pending' };
   }).filter((c) => c.text);
   const list = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(line).filter(Boolean);
-  return { goal: oneLine(m.goal), phase: oneLine(m.phase).replace(/_/g, ' '), criteria, done: criteria.filter((c) => c.status === 'completed').length, next: list(m.next), blockers: list(m.blockers) };
+  const blockers = list(m.blockers);
+  return { goal: oneLine(m.goal), phase: phaseWords(m.phase || m.status), criteria, done: criteria.filter((c) => c.status === 'completed').length, next: list(m.next), blockers };
 }
 
 /** The plan the session keeps itself, in the same shape as planOf. */

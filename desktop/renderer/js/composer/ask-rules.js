@@ -68,6 +68,9 @@ export function askWords(ask) {
   return { icon, title: flat(ask.title) || (ask.kind === 'plan' ? 'Start on this plan?' : ask.kind === 'question' ? 'Meccha asks' : ask.kind === 'input' ? 'A running command waits for you' : flat(ask.tool) || 'Allow this?'), by: agent ? `Asked by the helper “${flat(agent)}”` : '', warnings, why, said: flat(ask.said) };
 }
 
+/** It says what cannot be taken back: nothing is chosen until the person chooses. */
+export const isRisky = (ask) => (ask.warnings || []).some((w) => flat(w));
+
 /** The ways to answer, in order: [{ choice, key, label }]. */
 export function choicesOf(ask) {
   const always = flat(ask.always);
@@ -78,11 +81,9 @@ export function choicesOf(ask) {
       { choice: 'deny', key: 'n', label: 'No, keep planning' },
     ].filter(Boolean);
   }
-  return [
-    { choice: 'allow', key: 'y', label: 'Yes' },
-    always && { choice: 'always', key: 'a', label: always },
-    { choice: 'deny', key: 'n', label: 'No' },
-  ].filter(Boolean);
+  const [yes, more, no] = [{ choice: 'allow', key: 'y', label: 'Yes' }, always && { choice: 'always', key: 'a', label: always }, { choice: 'deny', key: 'n', label: 'No' }];
+  // Not asking again about what cannot be taken back is no equal of the other two.
+  return (isRisky(ask) ? [yes, no, more && { ...more, quiet: true }] : [yes, more, no]).filter(Boolean);
 }
 
 /** Those still open, oldest first; the one on screen and how many there are. */

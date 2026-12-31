@@ -31,7 +31,9 @@ let drawnChat = null;
 let timer = null;
 let clock = null;
 const memory = new Map(); // chat id -> { open: Set of row ids, all: Set of sections, scroll }
-const folded = new Set(); // sections closed by the person, in every chat
+const chosen = new Map(); // section -> open or not, as the person left it, in every chat
+const REST = new Set(['background', 'files', 'commands', 'agents', 'sources']);
+let ranked = false; // a mission or a plan leads: what is under it is one line each
 
 const shown = () => open;
 const isOverlay = () => ['absolute', 'fixed'].includes(getComputedStyle($('panel')).position);
@@ -342,8 +344,7 @@ function makeSection(id, title, limit) {
       type: 'button',
       'aria-expanded': 'true',
       onclick: () => {
-        if (folded.has(id)) folded.delete(id);
-        else folded.add(id);
+        chosen.set(id, isFolded(section));
         foldSection(section);
       },
     },
@@ -365,8 +366,14 @@ function makeSection(id, title, limit) {
   return section;
 }
 
+/** What failed last is worth a look; what runs well under a mission or a plan is not. */
+function isFolded({ id, failing }) {
+  if (chosen.has(id)) return !chosen.get(id);
+  return ranked && REST.has(id) && !failing;
+}
+
 function foldSection(section) {
-  const closed = folded.has(section.id);
+  const closed = isFolded(section);
   section.content.classList.toggle('hidden', closed);
   section.head.setAttribute('aria-expanded', String(!closed));
 }
@@ -450,15 +457,16 @@ function drawMission(mission) {
 }
 
 function drawContext(context) {
-  ui.context.el.classList.toggle('hidden', !context);
+  // Under half there is nothing to think about.
+  ui.context.el.classList.toggle('hidden', !context || context.share < 0.5);
   if (!context) return;
   const percent = Math.round(context.share * 100);
-  const text = `${percent}% full`;
+  const text = `Memory ${percent}% full`;
   if (ui.context.text.textContent === text) return;
   ui.context.text.textContent = text;
   ui.context.bar.style.transform = `scaleX(${context.share})`;
-  ui.context.el.dataset.tip = `${tokens(context.used)} of ${tokens(context.window)} tokens. When it is full, Meccha sums up the older part and goes on.`;
-  ui.context.el.setAttribute('aria-label', `The model’s memory of this chat is ${percent} percent full`);
+  ui.context.el.dataset.tip = `How much of this conversation the model still has in view: ${tokens(context.used)} of ${tokens(context.window)} tokens. Before it is full, Meccha sums up the older part by itself and goes on.`;
+  ui.context.el.setAttribute('aria-label', `The model’s memory of this conversation is ${percent} percent full. Before it is full, Meccha sums up the older part by itself.`);
 }
 
 function drawScreen(screen, control) {
@@ -533,6 +541,10 @@ function draw(force = false) {
   ui.empty.classList.toggle('hidden', !a.empty || !!(tasks.length || helpers.length || mission || screen || plan));
   ui.summary.textContent = summaryOf(a);
   const { files, commands, agents, sources, background } = ui.sections;
+  ranked = !!(mission || plan) && [tasks, a.files, a.commands, helpers, a.sources].filter((l) => l.length).length > 1;
+  background.failing = tasks.some((t) => t.status === 'error');
+  agents.failing = helpers.some((g) => g.status === 'error');
+  commands.failing = a.commands.length > 0 && a.commands[a.commands.length - 1].status === 'error' && !a.working;
   drawMission(mission);
   drawContext(contextOf(live));
   drawScreen(screen, controlOf(chat));
@@ -544,6 +556,11 @@ function draw(force = false) {
   fill(commands, a.commands, () => 'command', 'commands');
   fill(agents, helpers, () => 'agent', 'helpers');
   fill(sources, a.sources, (s) => s.kind, 'sources');
+  for (const [section, list] of [[background, tasks], [agents, helpers]]) {
+    const going = list.filter(isLive).length;
+    section.side.textContent = going ? (going === 1 && list.length === 1 ? 'Running' : `${going} running`) : '';
+  }
+  for (const section of Object.values(ui.sections)) foldSection(section);
 
   if (other) ui.scroll.scrollTop = remembered().scroll;
   else if (hold && hold.el.isConnected) ui.scroll.scrollTop += hold.el.getBoundingClientRect().top - hold.top;
@@ -581,7 +598,7 @@ function showSection(id) {
     toast(NOTHING[id] || 'There is nothing to show here yet.');
     return;
   }
-  folded.delete(id);
+  chosen.set(id, true);
   foldSection(section);
   ui.scroll.scrollTop += section.el.getBoundingClientRect().top - ui.scroll.getBoundingClientRect().top;
   section.head.focus({ preventScroll: true });
@@ -614,7 +631,7 @@ function showFocus(focus) {
   const mine = remembered();
   mine.open.add(id);
   if (a[where].findIndex((i) => i.id === id) >= section.limit) mine.all.add(where);
-  folded.delete(where);
+  chosen.set(where, true);
   foldSection(section);
   draw(true);
   const row = section.rows.get(id);
@@ -628,6 +645,7 @@ function showFocus(focus) {
 
 let returnFocus = null;
 let changedAt = 0;
+let wide = false; // half the window, for a picture; until the panel closes or is dragged
 
 function apply({ open: want, focus } = {}) {
   changedAt = performance.now();
@@ -639,6 +657,14 @@ function apply({ open: want, focus } = {}) {
     show();
     if (open && isOverlay() && !focus) ui.close.focus({ preventScroll: true });
     if (!open && (panel.contains(document.activeElement) || document.activeElement === document.body)) giveFocusBack();
+  }
+  // Watching needs room: half the window, not more than stays readable beside it.
+  if (open && focus && focus.wide && !isOverlay()) {
+    wide = true;
+    setWidth(Math.round(Math.max(prefs().panelWidth, window.innerWidth / 2)));
+  } else if (!open && wide) {
+    wide = false;
+    setWidth(clampWidth(prefs().panelWidth));
   }
   if (open) showFocus(focus);
   cover();
@@ -717,6 +743,7 @@ function installHandle() {
     if (!from) return;
     from = null;
     handle.classList.remove('dragging');
+    wide = false;
     setPref('panelWidth', width);
   };
   handle.addEventListener('pointerup', end);
@@ -762,7 +789,7 @@ export function installPanel() {
   installHandle();
 
   action({ id: 'panel.toggle', title: 'Show or hide activity', group: 'View', icon: 'panel-right', keys: 'mod+j', run: () => emit('panel', { open: !open }) });
-  action({ id: 'panel.show', title: 'Show a part of the activity', group: 'View', hidden: true, run: (section) => emit('panel', { open: true, focus: { section: section === 'tasks' ? 'background' : section } }) });
+  action({ id: 'panel.show', title: 'Show a part of the activity', group: 'View', hidden: true, run: (section, { wide: roomy = false } = {}) => emit('panel', { open: true, focus: { section: section === 'tasks' ? 'background' : section, wide: roomy } }) });
 
   // Links and copy buttons inside a helper's report.
   ui.scroll.addEventListener('click', (ev) => {
