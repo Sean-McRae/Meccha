@@ -2,7 +2,7 @@
 // words said in any chat. And the sheet with all keyboard shortcuts.
 import { state, prefs, setPref, currentChat, baseName, shortPath } from './state.js';
 import { on } from './bus.js';
-import { action, allActions, runAction } from './actions.js';
+import { action, allActions, everyAction, runAction } from './actions.js';
 import { allSessionsIn, sessionsIn, refreshSessions } from './sessions.js';
 import { isRunning } from './chat/engine.js';
 import { chatEntry, sessionEntry, shortTime } from './chat-list.js';
@@ -288,7 +288,7 @@ function shortcutGroups() {
   const newline = prefs().sendKey === 'mod+enter' ? 'enter' : 'shift+enter';
   add('Writing', 'Send the message', prefs().sendKey === 'mod+enter' ? 'mod+enter' : 'enter');
   add('Writing', 'New line', newline);
-  for (const a of allActions()) if (a.keys) add(/^composer|^mode|^model/.test(a.id) ? 'Writing' : a.group || 'More', a.title, a.keys);
+  for (const a of everyAction()) if (a.keys) add(/^composer|^mode|^model/.test(a.id) ? 'Writing' : a.group || 'More', a.title, a.keys);
   add('List of chats', 'Move', ['up', 'down']);
   add('List of chats', 'Open', 'enter');
   add('List of chats', 'Rename', 'F2');
