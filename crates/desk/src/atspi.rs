@@ -398,7 +398,9 @@ impl Atspi {
             if let Some(p) = pane {
                 self.panes.insert(n.id.clone(), p);
             }
-            let pane = if n.role == "scroll area" && !n.rect.empty() { Some(pane.map_or(n.rect, |p: Rect| p.meet(&n.rect))) } else { pane };
+            // A list may scroll without anything around it that says so.
+            let scrolls = matches!(n.role.as_str(), "scroll area" | "list" | "table" | "tree");
+            let pane = if scrolls && !n.rect.empty() { Some(pane.map_or(n.rect, |p: Rect| p.meet(&n.rect))) } else { pane };
             nodes.push((n, all[i].text));
             // Some programs name what they hold from the last to the first.
             let mut kids = all[i].kids.clone();

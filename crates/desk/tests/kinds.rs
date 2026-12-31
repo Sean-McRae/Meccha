@@ -42,7 +42,7 @@ fn work(kind: &str, open: impl FnOnce(&mut Session) -> Option<App>) {
     go(&mut s, "clear and type", json!({"action": "type", "target": "Name", "text": "Bob", "clear": true}), "Bob");
     go(&mut s, "aim at a button", json!({"action": "click", "target": "Greet", "by": "mouse"}), "Hello Bob");
     go(&mut s, "a key combination", json!({"action": "key", "target": "Name", "keys": if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" }}), "Pressed");
-    go(&mut s, "write over it", json!({"action": "type", "text": "Eve"}), "\"Eve\"");
+    go(&mut s, "write over it", json!({"action": "type", "text": "Eve"}), "= \"Eve\"");
     go(&mut s, "tick a box", json!({"action": "set", "target": "Loud", "value": true}), "Loud on");
     go(&mut s, "choose from a list", json!({"action": "set", "target": "Color", "value": "Blue"}), "Color Blue");
     go(&mut s, "take a row", json!({"action": "click", "target": "Fruit 2"}), "Took Fruit 2");

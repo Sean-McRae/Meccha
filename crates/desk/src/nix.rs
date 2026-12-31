@@ -92,9 +92,21 @@ fn split(exec: &str) -> Vec<String> {
     out
 }
 
+/// Whether a program is made of Chromium: its resources lie beside it, or
+/// beside the folder its start script is in.
+fn chromes(program: &Path) -> bool {
+    let at = std::fs::canonicalize(program).unwrap_or_else(|_| program.into());
+    at.ancestors().skip(1).take(2).any(|d| d.join("chrome_100_percent.pak").is_file())
+}
+
 fn start(program: &Path, args: &[String]) -> Result<()> {
     use std::os::unix::process::CommandExt;
     let mut c = Command::new(program);
+    // Chrome, Electron and all that is made of them name what a page holds
+    // only when they are told so.
+    if chromes(program) {
+        c.arg("--force-renderer-accessibility");
+    }
     c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(home) = std::env::var_os("HOME") {
         c.current_dir(home);

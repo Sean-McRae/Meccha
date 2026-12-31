@@ -351,6 +351,7 @@ impl X11 {
                 }
                 Step::MoveBy { .. } => return Err("a turn of the view needs the real mouse".into()),
                 _ => {
+                    self.lend_own(w, false)?;
                     if let Some(s) = self.second.as_mut().filter(|s| s.held.is_empty()) {
                         // Its keyboard goes there; the person's stays.
                         s.c.words(s.xinput, 49, &[w, 0, s.keyboard as u32])?;
@@ -412,15 +413,16 @@ impl X11 {
         self.c.sync()
     }
 
-    /// From now on, and for a moment, the window manager and the program of
-    /// this window take the second pointer for the person's: whatever they
-    /// give the keyboard to does not get theirs.
-    pub(super) fn lend_own(&mut self, window: u32) -> Result<()> {
+    /// From now on, and for a moment, the program of this window, and the
+    /// window manager when something is clicked, take the second pointer and
+    /// keyboard for the person's: whatever they give the keyboard to does not
+    /// get theirs, and Shift is the second one's.
+    pub(super) fn lend_own(&mut self, window: u32, clicked: bool) -> Result<()> {
         self.second()?;
         let root = self.c.root;
         let manager = self.c.numbers(root, "_NET_SUPPORTING_WM_CHECK").first().copied();
         let Some(s) = &mut self.second else { return Ok(()) };
-        for w in [manager, Some(window)].into_iter().flatten().filter(|w| *w != 0) {
+        for w in [manager.filter(|_| clicked), Some(window)].into_iter().flatten().filter(|w| *w != 0) {
             if s.guests.iter().any(|g| g.0 == w) {
                 continue;
             }
@@ -467,7 +469,7 @@ impl X11 {
         }
         let root = self.c.root;
         let before = self.c.numbers(root, "_NET_CLIENT_LIST_STACKING");
-        self.lend_own(w)?;
+        self.lend_own(w, true)?;
         self.as_second(step)?;
         // It hears of the click before the window does.
         std::thread::sleep(Duration::from_millis(12));
