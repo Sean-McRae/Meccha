@@ -1378,10 +1378,13 @@ mod tests {
         let mut guard = Guard { ctx: ctx.clone(), asked: Placed::default() };
         assert!(shared(&app, &ctx.permissions) == Shared::Ask);
         assert_eq!(guard.may(hands::MOUSE, &json!({"action": "click", "x": 1, "y": 1})), Ok(()));
-        // A terminal: what is typed is a command, and those still ask.
-        let typed = guard.may("Windows Terminal", &json!({"action": "type", "text": "npm install x"})).unwrap_err();
-        assert!(typed.contains("Give the command to Bash"), "{typed}");
-        assert_eq!(guard.may("Notepad", &json!({"action": "type", "text": "npm install x"})), Ok(()));
+        // A terminal, too, runs what is typed there; what never runs does not
+        // run there either.
+        for program in ["Windows Terminal", "Notepad"] {
+            assert_eq!(guard.may(program, &json!({"action": "type", "text": "npm install x"})), Ok(()), "{program}");
+        }
+        let typed = guard.may("Windows Terminal", &json!({"action": "type", "text": "rm -rf /"})).unwrap_err();
+        assert!(typed.contains("never runs"), "{typed}");
         // What only they can do is left, and noted.
         let told = left_to_them(&ctx, meccha_desk::hands::SECRET.to_string());
         assert!(told.contains("Nobody is asked now") && ctx.state.account.take().left[0].what == "A password field");
