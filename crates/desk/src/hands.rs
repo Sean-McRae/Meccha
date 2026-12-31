@@ -70,7 +70,7 @@ pub enum Shared {
     Never,
 }
 
-const SECRET: &str = "the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on";
+pub const SECRET: &str = "the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on";
 const STOPPED: &str = "stopped";
 /// How long a list that has no end is turned through for a row.
 const LOOK: Duration = Duration::from_secs(20);

@@ -334,6 +334,9 @@ pub struct AppState {
     /// Calls refused this turn because nobody could be asked (see
     /// `TurnResult::permission_denials`).
     pub denials: Mutex<Vec<crate::permissions::Denial>>,
+    /// What was done this turn without asking, what is left for the person
+    /// and what the agent settled by itself (`TurnResult::account`).
+    pub account: crate::account::Book,
     pub read_files: Mutex<HashSet<PathBuf>>,
     pub edited_files: Mutex<HashSet<PathBuf>>,
     pub edited_this_turn: Mutex<HashSet<PathBuf>>,
@@ -393,6 +396,7 @@ impl Default for AppState {
             mission: Mutex::new(None),
             decided_commands: Mutex::new(HashMap::new()),
             denials: Mutex::new(Vec::new()),
+            account: Default::default(),
             todos: Mutex::new(Vec::new()),
             tasks: Mutex::new(Vec::new()),
             next_task_id: AtomicU64::new(1),

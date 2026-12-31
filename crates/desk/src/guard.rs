@@ -40,6 +40,17 @@ pub fn persons(w: &Window) -> Option<String> {
     None
 }
 
+/// What the hands left to the person, where that is why they did not act.
+pub fn is_the_persons(told: &str) -> Option<&'static str> {
+    [
+        ("only the person types there", "A password field"),
+        ("is where the system asks the person themselves", "A question of the system"),
+        ("holds the person's passwords", "Something in the password manager"),
+    ]
+    .into_iter()
+    .find_map(|(says, what)| told.contains(says).then_some(what))
+}
+
 /// Whether what is typed here runs as a command.
 pub fn runs_commands(w: &Window) -> bool {
     is(w, SHELLS)
@@ -81,6 +92,10 @@ mod tests {
         assert!(persons(&window("Consent UI for administrative applications", "consent")).unwrap().contains("the system asks"));
         assert!(persons(&window("1Password", "1Password")).unwrap().contains("passwords"));
         assert!(persons(&window("Windows Security", "SecHealthUI")).is_some());
+        for w in [window("Consent UI for administrative applications", "consent"), window("1Password", "1Password")] {
+            assert!(is_the_persons(&persons(&w).unwrap()).is_some());
+        }
+        assert!(is_the_persons(crate::hands::SECRET).is_some() && is_the_persons("there is no such button").is_none());
         assert!(persons(&window("Notepad", "notepad")).is_none());
         assert!(persons(&window("Terminal", "gnome-terminal-server")).is_none());
         assert!(runs_commands(&window("Windows Terminal", "WindowsTerminal")) && !runs_commands(&window("Paint", "mspaint")));
