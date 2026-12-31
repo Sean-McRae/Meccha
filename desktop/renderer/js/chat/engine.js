@@ -305,9 +305,10 @@ function handleSystem(ctx, chat, msg, event) {
   }
 }
 
-function finish(id, { code = 0, signal = null, failed = false } = {}) {
+function finish(id, { code = 0, signal = null, failed = false, stopped = false } = {}) {
   const ctx = running.get(id);
   if (!ctx) return;
+  if (stopped) ctx.stopping = true; // the app ended it, for an update say
   running.delete(id);
   const chat = state.chats[ctx.chatId];
   const msg = ctx.msg;
@@ -380,7 +381,7 @@ function note(id, raw) {
 export function installEngine() {
   window.meccha.onChatEvent(({ id, events }) => handleAll(id, events || []));
   window.meccha.onChatStderr(({ id, line }) => note(id, line));
-  window.meccha.onChatDone(({ id, code, signal }) => finish(id, { code, signal }));
+  window.meccha.onChatDone(({ id, code, signal, stopped }) => finish(id, { code, signal, stopped }));
   // Nobody waits for the reply of a deleted chat.
   on('chats', () => {
     for (const { chatId } of running.values()) if (!state.chats[chatId]) stop(chatId);

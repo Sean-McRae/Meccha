@@ -58,6 +58,12 @@ jobs:
             echo "::error::Cargo.toml has version $crate but the tag is $TAG"
             exit 1
           fi
+          # Unequal, the app would offer the same update for ever.
+          app=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' desktop/package.json | head -n 1)
+          if [ "$app" != "$crate" ]; then
+            echo "::error::desktop/package.json has version $app but Cargo.toml has $crate"
+            exit 1
+          fi
           echo "version=$crate" >> "$GITHUB_OUTPUT"
 
   installer:

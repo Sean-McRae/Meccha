@@ -307,3 +307,19 @@ test('notices say what the person would come back for', async () => {
   assert.strictEqual(plain('snake_case_name stays', 100), 'snake_case_name stays');
   assert.ok(plain('word '.repeat(100)).length <= 161);
 });
+
+test('a reply that the app itself ended is stopped, not crashed, and nothing waiting goes out', async () => {
+  const { store, engine } = await parts;
+  for (const code of [1, 0]) {
+    sent.length = 0;
+    const chat = store.createChat();
+    await engine.send('first', { chatId: chat.id });
+    chat.queue = [{ id: 'q', text: 'later', attachments: [] }];
+    listeners.done({ id: sent[0].id, code, stopped: true });
+    const msg = chat.messages.at(-1);
+    assert.strictEqual(msg.stopped, true);
+    assert.ok(!msg.error && !msg.failure);
+    assert.strictEqual(sent.length, 1, 'the waiting message stays');
+    assert.strictEqual(chat.queue.length, 1);
+  }
+});

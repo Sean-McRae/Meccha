@@ -313,6 +313,37 @@ module.exports = [
       ],
     }),
   ]),
+  // A yes covers only what is on the page.
+  scene('denied-many', [
+    user('Clean up.'),
+    reply([text('These steps need your yes.')], {
+      denials: [...Array.from({ length: 7 }, (_, i) => `git tag -d v1.${i}.0`), 'git push --force origin main'].map((command, i) => ({ tool: 'Bash', input: { command }, reason: 'Bash requires approval', summary: command, toolUseId: `d${i}` })),
+    }),
+  ], {
+    async run({ js, shot, wait }) {
+      const card = `document.querySelector('.refusal')`;
+      await wait(200);
+      await check(js, 'what is not shown is said', `/6 of these can.*2 more are not shown/.test(${card}.textContent) && !${card}.textContent.includes('--force') && !!${card}.querySelector('.unfold')`);
+      await shot();
+      await press(js, '.refusal .unfold');
+      await check(js, 'all of them are on the page', `${card}.querySelectorAll('li').length === 8 && ${card}.textContent.includes('--force') && !/not shown/.test(${card}.textContent)`);
+      await shot('all');
+    },
+  }),
+  scene('denied-many-part', [
+    user('Clean up.'),
+    reply([text('These steps need your yes.')], {
+      denials: [...Array.from({ length: 7 }, (_, i) => `git tag -d v1.${i}.0`), 'git push --force origin main'].map((command, i) => ({ tool: 'Bash', input: { command }, reason: 'Bash requires approval', summary: command, toolUseId: `d${i}` })),
+    }),
+  ], {
+    async run({ js, shot, wait }) {
+      await wait(200);
+      await press(js, '.refusal-actions .btn');
+      await wait(300);
+      await check(js, 'only what was shown is allowed', `(() => { const said = [...document.querySelectorAll('.transcript-scroll *')].filter((e) => !e.children.length && e.textContent.startsWith('I allow these')).at(-1); const all = said ? said.parentElement.textContent : ''; return all.includes('v1.5.0') && !all.includes('v1.6.0') && !all.includes('--force'); })()`);
+      await shot();
+    },
+  }),
   scene('focus', [user('Do one of everything.'), reply([...kinds, text('Half of it is')], { stopped: true, meta: null })], {
     chat: { untrusted: true },
     script: [{ wait: 600 }, { tools: [{ name: 'Bash', input: { command: 'npm test' }, result: longLog, ms: 1800 }] }, { wait: 1200 }, { text: 'Done.' }],

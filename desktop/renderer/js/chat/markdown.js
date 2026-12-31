@@ -55,10 +55,12 @@ function trimUrl(url) {
   return out;
 }
 
-/** The `]` that closes the `[` at `from`, or -1. */
+/** The `]` that closes the `[` at `from`, or -1. No label is longer than LABEL. */
+const LABEL = 1000;
 function closeBracket(s, from) {
   let depth = 0;
-  for (let i = from; i < s.length; i += 1) {
+  const last = Math.min(s.length, from + LABEL);
+  for (let i = from; i < last; i += 1) {
     if (s[i] === '\\') i += 1;
     else if (s[i] === '`') {
       const run = /^`+/.exec(s.slice(i, i + 40))[0];
@@ -352,7 +354,7 @@ function table(lines, i, live) {
   };
 }
 
-function list(lines, start, live) {
+function list(lines, start, live, depth) {
   const first = ITEM.exec(expand(lines[start]));
   const base = first[1].length;
   const ordered = /\d/.test(first[2]);
@@ -392,7 +394,7 @@ function list(lines, start, live) {
     if (blank && following && following[1].length <= base + 1 && /\d/.test(following[2]) === ordered) loose = true;
     const task = /^\[([ xX])\](?:\s+|$)/.exec(own[0]);
     if (task) own[0] = own[0].slice(task[0].length);
-    const children = blocks(own, live && j >= lines.length);
+    const children = blocks(own, live && j >= lines.length, depth + 1);
     if (children.some((c, k) => k && c.at && !own[c.at - 1].trim() && c.t !== 'ul' && c.t !== 'ol')) loose = true;
     items.push({ task, children });
     i = j;
@@ -414,8 +416,12 @@ function list(lines, start, live) {
 
 const ALERTS = { NOTE: 'Note', TIP: 'Tip', IMPORTANT: 'Important', WARNING: 'Warning', CAUTION: 'Caution' };
 
+// Quotes and lists deeper than this are shown as the words they are.
+const DEEPEST = 40;
+
 /** Lines → block nodes; `at` on each is its first line. */
-function blocks(lines, live = false) {
+function blocks(lines, live = false, depth = 0) {
+  if (depth > DEEPEST) return [{ ...n('p', { dir: 'auto' }, [lines.join('\n')]), at: 0 }];
   const out = [];
   const push = (node, at) => {
     node.at = at;
@@ -470,12 +476,12 @@ function blocks(lines, live = false) {
       }
       const alert = /^\[!([A-Z]+)\]\s*$/.exec(own[0]);
       const label = alert && ALERTS[alert[1]];
-      const inner = blocks(label ? own.slice(1) : own, live && i >= lines.length);
+      const inner = blocks(label ? own.slice(1) : own, live && i >= lines.length, depth + 1);
       push(n('blockquote', rtl(inner), label ? [n('p', { class: 'alert-label' }, [label]), ...inner] : inner), at);
       continue;
     }
     if (ITEM.test(line) && depthOf(line) < 4) {
-      const { node, end } = list(lines, i, live);
+      const { node, end } = list(lines, i, live, depth);
       push(node, at);
       i = end;
       continue;

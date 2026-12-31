@@ -410,29 +410,34 @@ function denialsEl(denials, chat) {
   const actions = h('div.refusal-actions');
   const hint = h('p.refusal-hint');
   const list = h('ul.selectable', denials.slice(0, 6).map(row));
-  if (denials.length > 6) {
-    const more = h('button.unfold', { type: 'button' }, `Show all ${denials.length}`);
+  let seen = Math.min(6, denials.length); // a yes covers only what is on the page
+  let rules = [];
+  let more = null;
+  if (denials.length > seen) {
+    more = h('button.unfold', { type: 'button' }, `Show all ${denials.length}`);
     more.addEventListener('click', () => {
-      const rows = denials.slice(6).map(row);
+      const rows = denials.slice(seen).map(row);
+      seen = denials.length;
       list.append(...rows);
       giveWay(more, rows[0]);
+      draw();
     });
-    hint.before(more);
   }
-  const card = h('section.refusal', { 'aria-label': 'Not allowed' }, h('div.refusal-title', icon('shield-alert', 16), h('span', denials.length === 1 ? 'Meccha was not allowed to do this' : `Meccha was not allowed to do ${denials.length} things`)), list, hint, actions);
+  const card = h('section.refusal', { 'aria-label': 'Not allowed' }, h('div.refusal-title', icon('shield-alert', 16), h('span', denials.length === 1 ? 'Meccha was not allowed to do this' : `Meccha was not allowed to do ${denials.length} things`)), list, more, hint, actions);
 
   const button = (label, run, cls = '') => h('button.btn.sm', { type: 'button', class: cls, onclick: run }, label);
   const others = (cls) => [button('Change permissions', () => runAction('mode.pick'), cls), button('Open Terminal', () => runAction('view.terminal'), cls)];
-  const draw = (rules) => {
-    const allowed = denials.filter((_, i) => rules[i]);
+  const draw = () => {
+    const allowed = denials.filter((_, i) => i < seen && rules[i]);
     if (!allowed.length) {
       hint.textContent = 'This cannot be allowed for one reply only. Change the permissions, or ask for it in Terminal, where Meccha asks you before it acts.';
       actions.replaceChildren(...others(''));
       return;
     }
     const all = allowed.length === denials.length;
+    const open = denials.length - seen;
     denials.forEach((d, i) => (excluded.get(d).hidden = !!rules[i]));
-    hint.textContent = all ? 'Allowing it counts for the next reply only.' : `${plural(allowed.length, 'of these can', 'of these can')} be allowed for the next reply. The rest needs other permissions.`;
+    hint.textContent = all ? 'Allowing it counts for the next reply only.' : `${plural(allowed.length, 'of these can', 'of these can')} be allowed for the next reply. ${open ? `${plural(open, 'more is', 'more are')} not shown yet.` : 'The rest needs other permissions.'}`;
     actions.replaceChildren(
       button('Allow and continue', async (ev) => {
         const yes = ev.currentTarget;
@@ -449,10 +454,13 @@ function denialsEl(denials, chat) {
       ...others('quiet')
     );
   };
-  draw([]);
+  draw();
   if (typeof engine.allowAndContinue === 'function') {
     import('./rules.js').then(
-      ({ ruleFor }) => draw(denials.map((d) => ruleFor(d))),
+      ({ ruleFor }) => {
+        rules = denials.map((d) => ruleFor(d));
+        draw();
+      },
       () => {}
     );
   }
