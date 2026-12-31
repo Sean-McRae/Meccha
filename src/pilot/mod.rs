@@ -812,7 +812,7 @@ impl Drive<'_> {
             }
             // A machine too busy to look often enough: not known, and said so.
             Ok(change::Rest::Moves(_, ago, looks)) if ago.as_secs_f64() >= rest.min(limit) => {
-                Outcome::failed(format!("{what} may be at rest: nothing changed in the last {:.1} s, but only {looks} pictures could be taken in that time, too few to be sure{more}", ago.as_secs_f64()))
+                Outcome::failed(format!("{what} may be at rest: nothing changed in the last {:.1} s, but only {looks} picture{} could be taken in that time, too few to be sure{more}", ago.as_secs_f64(), if looks == 1 { "" } else { "s" }))
             }
             Ok(change::Rest::Moves(last, ago, _)) => {
                 let last = last.map(|c| {
