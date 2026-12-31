@@ -410,10 +410,13 @@ impl CdpClient {
             None => None,
         };
         let clipboard = self.inner.clipboard.get();
-        let pressed = clipboard.and_then(|c| c.before(self, method, &params, session_id));
+        let pressed = match clipboard {
+            Some(c) => c.before(self, method, &params, session_id, timeout).await?,
+            None => None,
+        };
         let done = self.begin(method, params, session_id)?.answer(method, timeout).await;
         if let (Some(clipboard), Some(pressed)) = (clipboard, pressed) {
-            clipboard.after(pressed).await;
+            clipboard.after(self, pressed, session_id).await;
         }
         done
     }

@@ -2,7 +2,7 @@
 //! here, because the system's clipboard is the person's. Without a window
 //! Chrome has one of its own.
 
-use super::super::cdp::{CdpClient, Sent};
+use super::super::cdp::{CdpClient, CdpError};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -33,21 +33,25 @@ fn use_of(method: &str, params: &Value) -> Option<&'static str> {
     }
 }
 
-/// A press on its way, and what it does.
-pub(crate) struct Pressed(&'static str, Sent);
+/// A press on its way: what it does, and the script that waits for it.
+pub(crate) struct Pressed(&'static str, Value);
 
 impl Clipboard {
     /// Called before a command is sent: a key press that would use the
-    /// clipboard uses this one.
-    pub(crate) fn before(&self, cdp: &CdpClient, method: &str, params: &Value, session: Option<&str>) -> Option<Pressed> {
-        let kind = use_of(method, params)?;
+    /// clipboard uses this one. The script stands before the key goes out (a
+    /// key overtakes what is only sent before it); on an error it must not.
+    pub(crate) async fn before(&self, cdp: &CdpClient, method: &str, params: &Value, session: Option<&str>, timeout: Duration) -> Result<Option<Pressed>, CdpError> {
+        let Some(kind) = use_of(method, params) else { return Ok(None) };
         let held = self.0.lock().unwrap().clone();
-        let run = json!({"expression": format!("({SCRIPT})({}, {held})", json!(kind)), "awaitPromise": true, "returnByValue": true, "userGesture": true});
-        Some(Pressed(kind, cdp.begin("Runtime.evaluate", run, session).ok()?))
+        let run = json!({"expression": format!("({SCRIPT})({}, {held})", json!(kind)), "userGesture": true});
+        let stands = cdp.begin("Runtime.evaluate", run, session)?.answer("Runtime.evaluate", timeout).await?;
+        Ok(stands.pointer("/result/objectId").map(|script| Pressed(kind, script.clone())))
     }
 
-    pub(crate) async fn after(&self, Pressed(kind, sent): Pressed) {
-        let done = sent.answer("Runtime.evaluate", LIMIT).await.unwrap_or_default();
+    pub(crate) async fn after(&self, cdp: &CdpClient, Pressed(kind, script): Pressed, session: Option<&str>) {
+        let wait = json!({"promiseObjectId": script, "returnByValue": true});
+        let Ok(sent) = cdp.begin("Runtime.awaitPromise", wait, session) else { return };
+        let done = sent.answer("Runtime.awaitPromise", LIMIT).await.unwrap_or_default();
         if let Some(taken) = done.pointer("/result/value").filter(|v| kind != "paste" && v.is_object()) {
             *self.0.lock().unwrap() = taken.clone();
         }
