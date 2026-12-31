@@ -1,0 +1,112 @@
+# The Computer tool's hands on real desktops: a small window of the system's
+# own controls is opened on each and worked with as a model does it.
+name: Desk
+
+on:
+  push:
+    branches: [main, "try/**"]
+    paths:
+      - "crates/desk/**"
+      - "src/tools/computer.rs"
+      - ".github/workflows/desk.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo test --locked -p meccha-desk --no-run
+      - run: cargo test --locked -p meccha-desk --lib
+      - name: A real window
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: cargo test --locked -p meccha-desk --test real_window -- --nocapture --test-threads=1
+      # What reaches Windows from inside WSL without Meccha for Windows.
+      - name: A real window through the PowerShell helper
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+          MECCHA_DESK_HELPER: powershell
+        run: cargo test --locked -p meccha-desk --test real_window -- --nocapture --test-threads=1
+
+  macos:
+    name: macOS
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo test --locked -p meccha-desk --no-run
+      - run: cargo test --locked -p meccha-desk --lib
+      - name: A real window
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          swiftc -O -o "$RUNNER_TEMP/DeskTest" crates/desk/tests/window.swift
+          MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" cargo test --locked -p meccha-desk --test real_window -- --nocapture --test-threads=1
+
+  linux:
+    name: Linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: A desktop
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends xvfb openbox xclip dbus-x11 at-spi2-core python3-gi gir1.2-gtk-3.0 fonts-dejavu-core
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - run: cargo test --locked -p meccha-desk --no-run
+      - run: cargo test --locked -p meccha-desk --lib
+      - name: A real window
+        env:
+          MECCHA_DESK_TEST: "1"
+          MECCHA_DESK_APP: python3|crates/desk/tests/window.py
+        run: |
+          cat > "$RUNNER_TEMP/desktop.sh" <<'EOF'
+          openbox &
+          sleep 1
+          export MECCHA_DESK_APP="python3|$GITHUB_WORKSPACE/crates/desk/tests/window.py"
+          exec cargo test --locked -p meccha-desk --test real_window -- --nocapture --test-threads=1
+          EOF
+          xvfb-run -a -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh"

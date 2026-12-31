@@ -1,0 +1,2092 @@
+//! What a call of the tool does: it finds its target, acts as a person would
+//! or lets the control act by itself, waits until the screen is at rest, sees
+//! whether it took effect and says what changed.
+//!
+//! The person comes first: when they move the mouse or press Esc while
+//! something is being done, it ends there and every key is let go. Meccha's
+//! own windows, password fields and the system's security questions are
+//! never worked in ([`guard`]).
+
+use crate::picture::{differing, Picture};
+use crate::view::{cap, squash, Line, Picked, View, Want};
+use crate::{guard, keys, Act, Button, Can, Desk, Focus, Rect, Result, Step, Tree, Window, WindowDo};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Characters of a whole window, of a new one, of what changed.
+const WHOLE: usize = 16_000;
+const FRESH: usize = 8_000;
+const CHANGED: usize = 4_000;
+/// Controls read of one window.
+const MOST: usize = 4_000;
+/// Longest side of a picture that is given out, as models take them.
+const SIDE: u32 = 1_568;
+/// How long a described control, a window, a program is waited for.
+const APPEAR: Duration = Duration::from_millis(2_500);
+const START: Duration = Duration::from_secs(12);
+/// At rest: this long without a change.
+const REST: Duration = Duration::from_millis(130);
+/// How long something that seems to do nothing is given to show an effect.
+const PATIENCE: Duration = Duration::from_millis(300);
+const LONGEST: Duration = Duration::from_millis(2_500);
+/// Further than this from where it was left, the person moved the pointer.
+const NUDGE: i32 = 12;
+
+/// What acts on the desktop as a whole is asked for under this name.
+pub const DESKTOP: &str = "the desktop";
+pub const CLIPBOARD: &str = "the clipboard";
+
+const SECRET: &str = "the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on";
+const STOPPED: &str = "stopped";
+
+/// One call.
+pub struct Ask {
+    pub session: String,
+    pub input: Value,
+    /// The model takes pictures.
+    pub sees: bool,
+    /// Set when nobody waits for the answer any more.
+    pub stop: Arc<AtomicBool>,
+}
+
+/// Who watches over a call.
+pub trait Watch {
+    /// Whether Meccha may do this step in this program; else why not.
+    fn may(&mut self, program: &str, step: &Value) -> Result<()>;
+    /// What was just done, and where.
+    fn shown(&mut self, shown: &Shown);
+}
+
+/// What a person who follows along is shown.
+#[derive(Clone, Debug, Default)]
+pub struct Shown {
+    /// In words: `Click "Save"`.
+    pub what: String,
+    /// Where it acted, in the picture's pixels, or the desktop's where there
+    /// is no picture.
+    pub pointer: Option<(i32, i32)>,
+    pub picture: Option<Picture>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Reply {
+    pub text: String,
+    pub error: bool,
+    pub shown: Shown,
+    /// It holds words from the screen: somebody else's.
+    pub quotes: bool,
+}
+
+/// A picture that was given out: how its pixels lie on the desktop.
+#[derive(Clone, Debug)]
+struct Frame {
+    area: Rect,
+    w: u32,
+    h: u32,
+    /// The window it shows and where that was.
+    window: Option<(u64, Rect)>,
+}
+
+impl Frame {
+    fn point(&self, x: f64, y: f64, now: Option<Rect>) -> (i32, i32) {
+        let (kx, ky) = (self.area.w as f64 / self.w.max(1) as f64, self.area.h as f64 / self.h.max(1) as f64);
+        let (mut px, mut py) = (self.area.x + ((x + 0.5) * kx).floor() as i32, self.area.y + ((y + 0.5) * ky).floor() as i32);
+        // The window has moved since.
+        if let (Some((_, was)), Some(now)) = (self.window, now) {
+            if (was.w, was.h) == (now.w, now.h) {
+                (px, py) = (px + now.x - was.x, py + now.y - was.y);
+            }
+        }
+        (px, py)
+    }
+
+    fn back(&self, x: i32, y: i32) -> (i32, i32) {
+        let (kx, ky) = (self.w as f64 / self.area.w.max(1) as f64, self.h as f64 / self.area.h.max(1) as f64);
+        (((x - self.area.x) as f64 * kx) as i32, ((y - self.area.y) as f64 * ky) as i32)
+    }
+}
+
+/// What a session knows of the desktop.
+#[derive(Default)]
+struct Session {
+    /// The window it works in.
+    window: Option<u64>,
+    /// `w1` is the first of these.
+    order: Vec<u64>,
+    /// Index by control, and the control and its window by index.
+    numbers: HashMap<String, u32>,
+    seen: HashMap<u32, (u64, Line)>,
+    view: Option<View>,
+    frame: Option<Frame>,
+}
+
+/// Where something is done.
+struct Place {
+    window: Window,
+    line: Option<Line>,
+    point: Option<(i32, i32)>,
+}
+
+/// One call as it runs.
+struct Run<'a> {
+    ask: &'a Ask,
+    watch: &'a mut dyn Watch,
+    /// Where the pointer was left; elsewhere, the person moved it.
+    at: Option<(i32, i32)>,
+    /// Esc is held by Meccha itself.
+    own_esc: bool,
+    notes: Vec<String>,
+    /// Where the last step acted.
+    pointer: Option<(i32, i32)>,
+    /// The program an `open` of this very call brought up.
+    opened: Vec<u32>,
+}
+
+pub struct Hands {
+    desk: Box<dyn Desk>,
+    sessions: HashMap<String, Session>,
+}
+
+fn text_of(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        v => v.to_string(),
+    }
+}
+
+fn get<'v>(step: &'v Value, names: &[&str]) -> Option<&'v Value> {
+    names.iter().find_map(|n| step.get(*n)).filter(|v| !v.is_null())
+}
+
+fn number(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())
+}
+
+fn num(step: &Value, name: &str) -> Option<f64> {
+    get(step, &[name]).and_then(number)
+}
+
+fn word(step: &Value, name: &str) -> Option<String> {
+    get(step, &[name]).map(text_of).filter(|s| !s.trim().is_empty())
+}
+
+fn yes(step: &Value, name: &str) -> bool {
+    get(step, &[name]).is_some_and(|v| v.as_bool().unwrap_or_else(|| matches!(v.as_str(), Some("true" | "yes" | "1"))))
+}
+
+/// `true`, `"on"`, `"checked"`.
+fn on_off(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n.as_f64().map(|n| n != 0.0),
+        Value::String(s) => match s.trim().to_lowercase().as_str() {
+            "true" | "yes" | "on" | "checked" | "check" | "1" => Some(true),
+            "false" | "no" | "off" | "unchecked" | "not checked" | "uncheck" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `12`, `"[12]"`, `"12"`.
+fn as_index(v: &Value) -> Option<u32> {
+    match v {
+        Value::Number(n) => n.as_f64().filter(|n| *n >= 1.0 && n.fract() == 0.0).map(|n| n as u32),
+        Value::String(s) => s.trim().trim_start_matches('[').trim_end_matches(']').parse().ok().filter(|n| *n > 0),
+        _ => None,
+    }
+}
+
+/// The names of what can be done, for a word that is none of them.
+pub const ACTIONS: &[&str] = &[
+    "state", "find", "screenshot", "click", "double", "right", "hover", "drag", "scroll", "type", "set", "key", "hold", "wait", "open", "window", "clipboard", "batch",
+];
+
+/// What a call is, whichever of its many names it goes by, and what a name
+/// says beyond that (`left_click`, `double_click`).
+pub fn action(input: &Value) -> String {
+    let said = input.get("action").and_then(Value::as_str).unwrap_or("").trim().to_lowercase().replace([' ', '-'], "_");
+    let name = match said.as_str() {
+        "" if input.get("steps").is_some() => "batch",
+        "" => "state",
+        "double_click" | "doubleclick" | "triple_click" => "double",
+        "right_click" | "rightclick" | "context_menu" => "right",
+        "left_click" | "press_button" | "tap" | "middle_click" => "click",
+        "move" | "mouse_move" | "move_mouse" => "hover",
+        "mouse_drag" | "left_click_drag" | "drag_and_drop" => "drag",
+        "mouse_wheel" | "wheel" => "scroll",
+        "type_text" | "input" | "write" => "type",
+        "set_value" | "fill" | "select" | "choose" | "check" => "set",
+        "press" | "keys" | "press_key" | "send_keys" | "hotkey" | "key_press" | "shortcut" => "key",
+        "hold_key" | "key_hold" => "hold",
+        "launch" | "start" | "open_application" | "open_app" | "run" => "open",
+        "windows" | "list_windows" | "controls" | "read" => "state",
+        "focus" | "activate" | "close" | "minimise" | "minimize" | "maximise" | "maximize" | "restore" | "resize" | "focus_window" | "close_window" => "window",
+        "zoom" | "shot" | "capture" | "look" => "screenshot",
+        "search" => "find",
+        "sleep" | "wait_for" => "wait",
+        "copy" | "read_clipboard" | "write_clipboard" => "clipboard",
+        "cursor_position" => "cursor",
+        "steps" | "sequence" => "batch",
+        other => other,
+    };
+    name.to_string()
+}
+
+fn steps_of(input: &Value) -> Vec<Value> {
+    match get(input, &["steps", "actions"]) {
+        Some(Value::Array(a)) => a.clone(),
+        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a call only looks.
+pub fn only_looks(input: &Value) -> bool {
+    match action(input).as_str() {
+        "state" | "find" | "screenshot" | "wait" | "cursor" => true,
+        "clipboard" => get(input, &["text", "value"]).is_none(),
+        "batch" => {
+            let steps = steps_of(input);
+            !steps.is_empty() && steps.iter().all(|s| action(s) != "batch" && only_looks(s))
+        }
+        _ => false,
+    }
+}
+
+fn target_of(step: &Value) -> Option<&Value> {
+    get(step, &["target", "index", "element", "on"])
+}
+
+/// A step in words, for people: `Click "Save"`.
+pub fn said(input: &Value) -> String {
+    let act = action(input);
+    let at = target_of(input).map(|v| as_index(v).map_or_else(|| format!("\"{}\"", cap(&squash(&text_of(v)), 60)), |i| format!("[{i}]"))).or_else(|| Some(format!("at {}, {}", num(input, "x")?, num(input, "y")?))).unwrap_or_default();
+    let text = |n: &str| word(input, n).map(|t| format!("\"{}\"", cap(&squash(&t), 60))).unwrap_or_default();
+    let put = |s: String| squash(&s);
+    match act.as_str() {
+        "click" => put(format!("Click {at}")),
+        "double" => put(format!("Double-click {at}")),
+        "right" => put(format!("Right-click {at}")),
+        "hover" => put(format!("Point {at}")),
+        "drag" => put(format!("Drag {at} {}", get(input, &["to"]).map(|t| format!("to {}", cap(&text_of(t), 60))).unwrap_or_default())),
+        "scroll" => put(format!("Scroll {} {at}", word(input, "direction").unwrap_or_else(|| "down".into()))),
+        "type" => put(format!("Type {} {}", text("text"), if at.is_empty() { String::new() } else { format!("into {at}") })),
+        "set" => match input.get("fields").and_then(Value::as_object) {
+            Some(f) => format!("Fill in {}", f.keys().map(|k| cap(k, 30)).collect::<Vec<_>>().join(", ")),
+            None => put(format!("Set {at} to {}", get(input, &["value", "text"]).map(|v| cap(&squash(&text_of(v)), 60)).unwrap_or_default())),
+        },
+        "key" => format!("Press {}", keys_of(input).map(|k| k.iter().map(|k| keys::said(k)).collect::<Vec<_>>().join(" ")).unwrap_or_default()),
+        "hold" => put(format!("Hold {}", word(input, "keys").or_else(|| word(input, "key")).unwrap_or_else(|| "the mouse button".into()))),
+        "open" => put(format!("Open {}", word(input, "name").or_else(|| word(input, "path")).or_else(|| word(input, "text")).unwrap_or_default())),
+        "window" => put(format!("{} {}", { let d = doing(input); d[..1].to_uppercase() + &d[1..] }, word(input, "window").or_else(|| word(input, "name")).unwrap_or_else(|| "the window".into()))),
+        "clipboard" if get(input, &["text", "value"]).is_some() => "Put text on the clipboard".into(),
+        "clipboard" => "Read the clipboard".into(),
+        "batch" => {
+            let steps = steps_of(input);
+            let mut said: Vec<String> = steps.iter().take(4).map(said).collect();
+            if steps.len() > 4 {
+                said.push(format!("{} more", steps.len() - 4));
+            }
+            said.join(", ")
+        }
+        "find" => put(format!("Find {}", text("query"))),
+        "wait" => put(format!("Wait {}", ["text", "gone", "window"].iter().find_map(|k| word(input, k)).map(|t| format!("for \"{}\"", cap(&t, 60))).unwrap_or_default())),
+        "screenshot" => "Look at the screen".into(),
+        "state" => put(format!("Read {}", word(input, "window").unwrap_or_else(|| "the windows".into()))),
+        "cursor" => "Find the pointer".into(),
+        other => other.into(),
+    }
+}
+
+/// What `window` does.
+fn doing(step: &Value) -> String {
+    let raw = step.get("action").and_then(Value::as_str).unwrap_or("").to_lowercase();
+    let named = word(step, "do").or_else(|| word(step, "state")).unwrap_or_default().to_lowercase();
+    let said = if named.is_empty() { raw.replace("_window", "") } else { named };
+    match said.as_str() {
+        "minimize" | "minimise" | "hide" => "minimise",
+        "maximize" | "maximise" | "fullscreen" => "maximise",
+        "restore" | "normal" => "restore",
+        "close" | "quit" => "close",
+        "resize" | "size" => "resize",
+        "move" => "move",
+        "focus" | "front" | "activate" => "focus",
+        _ if num(step, "x").is_some() => "move",
+        _ if num(step, "w").or_else(|| num(step, "width")).is_some() => "resize",
+        _ => "focus",
+    }
+    .into()
+}
+
+fn keys_of(step: &Value) -> Result<Vec<Vec<String>>> {
+    match get(step, &["keys", "key", "text"]) {
+        Some(Value::Array(a)) => {
+            // ["ctrl","s"] is one combination, ["down","enter"] two.
+            let names: Vec<String> = a.iter().map(text_of).collect();
+            let held = names.iter().take(names.len().saturating_sub(1)).all(|n| keys::key(n).is_ok_and(|k| keys::is_modifier(&k)));
+            keys::sequence(&if held && names.len() > 1 { names.join("+") } else { names.join(" ") })
+        }
+        Some(v) => keys::sequence(&text_of(v)),
+        None => Err("key needs keys, for example \"ctrl+s\" or \"down down enter\"".into()),
+    }
+}
+
+/// A path, or an address: opened by whatever program does that here.
+fn is_document(name: &str) -> bool {
+    name.contains("://") || name.contains(['/', '\\']) || name.starts_with('~') || name.starts_with("mailto:") || std::path::Path::new(name).extension().is_some_and(|e| !e.eq_ignore_ascii_case("exe") && !e.eq_ignore_ascii_case("app") && e.len() <= 5)
+}
+
+impl Hands {
+    pub fn new(desk: Box<dyn Desk>) -> Hands {
+        Hands { desk, sessions: HashMap::new() }
+    }
+
+    pub fn desk(&mut self) -> &mut dyn Desk {
+        self.desk.as_mut()
+    }
+
+    /// Forget a session that has ended.
+    pub fn forget(&mut self, session: &str) {
+        self.sessions.remove(session);
+    }
+
+    fn session(&mut self, name: &str) -> &mut Session {
+        self.sessions.entry(name.to_string()).or_default()
+    }
+
+    // ── What is there ──────────────────────────────────────────────────
+
+    /// Every window, each with its number for this session.
+    fn windows(&mut self, session: &str) -> Result<Vec<Window>> {
+        let all = self.desk.windows()?;
+        let s = self.session(session);
+        for w in all.iter().filter(|w| !w.popup) {
+            if !s.order.contains(&w.id) {
+                s.order.push(w.id);
+            }
+        }
+        Ok(all)
+    }
+
+    fn mine(&mut self, w: &Window) -> bool {
+        !w.shell && (w.file.to_lowercase().starts_with("meccha") || self.desk.own().contains(&w.pid))
+    }
+
+    /// The window being worked in: the one last worked in or the dialog it
+    /// opened, else the front one, never Meccha's own.
+    fn current(&mut self, session: &str) -> Result<Window> {
+        let all = self.windows(session)?;
+        self.current_of(session, &all)
+    }
+
+    fn current_of(&mut self, session: &str, all: &[Window]) -> Result<Window> {
+        let was = self.session(session).window;
+        let usable: Vec<Window> = all.iter().filter(|w| !w.popup).filter(|w| !self.mine(w)).cloned().collect();
+        let front = usable.iter().find(|w| w.front);
+        let mut chosen = None;
+        if let Some(w) = was.and_then(|id| usable.iter().find(|w| w.id == id)).filter(|w| !w.minimised) {
+            chosen = match front {
+                Some(f) if f.pid == w.pid => Some(f),
+                _ if w.blocked => usable.iter().find(|o| o.pid == w.pid && !o.blocked && !o.minimised).or(Some(w)),
+                _ => Some(w),
+            };
+        }
+        let chosen = chosen.or(front.filter(|w| !w.shell)).or_else(|| usable.iter().find(|w| !w.shell && !w.minimised)).or(front);
+        match chosen {
+            Some(w) => {
+                self.session(session).window = Some(w.id);
+                Ok(w.clone())
+            }
+            None => Err("there is no window to work in: open{\"name\":\"…\"} starts a program".into()),
+        }
+    }
+
+    fn label(&mut self, session: &str, w: &Window) -> String {
+        let n = self.session(session).order.iter().position(|id| *id == w.id).map_or(0, |i| i + 1);
+        let mut out = format!("w{n} {}", if w.program.is_empty() { &w.file } else { &w.program });
+        if !w.title.is_empty() && w.title != w.program {
+            out.push_str(&format!(" \"{}\"", cap(&squash(&w.title), 100)));
+        }
+        out
+    }
+
+    /// The window a value names: `3`, `"w3"`, a title or a program.
+    fn named(&mut self, session: &str, v: &Value) -> Result<Window> {
+        let all = self.windows(session)?;
+        let said = squash(&text_of(v));
+        let digits = said.strip_prefix(['w', 'W']).unwrap_or(&said);
+        if let Ok(n) = digits.parse::<usize>() {
+            let id = self.session(session).order.get(n.wrapping_sub(1)).copied();
+            return match id.and_then(|id| all.iter().find(|w| w.id == id)) {
+                Some(w) => Ok(w.clone()),
+                None if id.is_some() => Err(format!("window w{n} is closed. {}", self.which_windows(session, &all))),
+                None => Err(format!("there is no window w{n}. {}", self.which_windows(session, &all))),
+            };
+        }
+        let low = said.to_lowercase();
+        let open: Vec<&Window> = all.iter().filter(|w| !w.popup).collect();
+        let tests: [&dyn Fn(&Window) -> bool; 5] = [
+            &|w| w.title.to_lowercase() == low,
+            &|w| w.program.to_lowercase() == low || w.file.to_lowercase() == low,
+            &|w| guard::same_program(&said, &w.program) || guard::same_program(&said, &w.file),
+            &|w| !low.is_empty() && w.title.to_lowercase().contains(&low),
+            // "Notepad notes.txt": program and title together.
+            &|w| low.split(' ').all(|x| w.title.to_lowercase().contains(x) || w.program.to_lowercase().contains(x)),
+        ];
+        for fits in tests {
+            let hits: Vec<&&Window> = open.iter().filter(|w| fits(w)).collect();
+            if let Some(first) = hits.first() {
+                // Of several of one program the topmost; of several programs none.
+                if hits.iter().all(|w| w.pid == first.pid || w.program == first.program) {
+                    return Ok((**first).clone());
+                }
+                let hits: Vec<Window> = hits.into_iter().map(|w| (*w).clone()).collect();
+                return Err(format!("several windows match \"{said}\". {}", self.which_windows(session, &hits)));
+            }
+        }
+        Err(format!("no window matches \"{said}\". {}", self.which_windows(session, &all)))
+    }
+
+    fn which_windows(&mut self, session: &str, all: &[Window]) -> String {
+        let list: Vec<String> = all.iter().filter(|w| !w.popup && !w.shell).take(20).cloned().map(|w| self.label(session, &w)).collect();
+        if list.is_empty() { "No window is open.".into() } else { format!("Open are: {}", list.join(", ")) }
+    }
+
+    /// Read a window: its controls, those of its open menus first.
+    fn look(&mut self, session: &str, w: &Window) -> Result<View> {
+        if let Some(why) = guard::persons(w) {
+            return Err(why);
+        }
+        if self.mine(w) {
+            return Err(format!("{} is Meccha itself or the terminal it runs in: it is not worked in from here", w.program));
+        }
+        let popups: Vec<u64> = self.desk.windows()?.iter().filter(|p| p.popup && p.pid == w.pid && p.id != w.id).map(|p| p.id).collect();
+        let main = self.desk.tree(w.id, MOST)?;
+        let mut had: HashSet<String> = main.nodes.iter().map(|n| n.id.clone()).collect();
+        let mut tree = Tree { nodes: Vec::new(), cut: main.cut };
+        for p in popups {
+            if let Ok(t) = self.desk.tree(p, MOST) {
+                tree.nodes.extend(t.nodes.into_iter().filter(|n| had.insert(n.id.clone())));
+            }
+        }
+        tree.nodes.extend(main.nodes);
+        let s = self.session(session);
+        let mut next = s.numbers.len() as u32;
+        let numbers = &mut s.numbers;
+        let view = View::of(w.id, &tree, &mut |n| {
+            *numbers.entry(n.id.clone()).or_insert_with(|| {
+                next += 1;
+                next
+            })
+        });
+        for l in view.lines.iter().chain(&view.away) {
+            if let Some(i) = l.index {
+                s.seen.insert(i, (w.id, l.clone()));
+            }
+        }
+        s.window = Some(w.id);
+        s.view = Some(view.clone());
+        Ok(view)
+    }
+
+    // ── The person ─────────────────────────────────────────────────────
+
+    /// Stop when the call is over, or the person wants their computer back.
+    fn check(&mut self, run: &mut Run) -> Result<()> {
+        if run.ask.stop.load(Ordering::Relaxed) {
+            return Err(STOPPED.into());
+        }
+        let p = self.desk.pointer()?;
+        if p.esc && !run.own_esc {
+            return Err(taken("pressed Esc"));
+        }
+        if let Some((x, y)) = run.at.filter(|_| !p.hidden) {
+            if (p.x - x).abs().max((p.y - y).abs()) > NUDGE {
+                // What Meccha sent may not have arrived yet.
+                std::thread::sleep(Duration::from_millis(20));
+                let p = self.desk.pointer()?;
+                if !p.hidden && (p.x - x).abs().max((p.y - y).abs()) > NUDGE {
+                    return Err(taken("moved the mouse"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self, run: &mut Run, ms: u64) -> Result<()> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        loop {
+            self.check(run)?;
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(15)));
+        }
+    }
+
+    /// Before anything is done: nobody else can act now, or somebody is.
+    fn courteous(&mut self, run: &mut Run) -> Result<()> {
+        if let Some(why) = self.desk.closed() {
+            return Err(format!("{why}. Only the person can go on from there: tell them"));
+        }
+        let began = Instant::now();
+        let mut last = self.desk.pointer()?;
+        let mut still = began;
+        let mut need = Duration::from_millis(12);
+        loop {
+            std::thread::sleep(Duration::from_millis(6));
+            let p = self.desk.pointer()?;
+            if p.esc {
+                return Err(taken("pressed Esc"));
+            }
+            if (p.x, p.y) != (last.x, last.y) && !p.hidden {
+                (last, still, need) = (p, Instant::now(), Duration::from_millis(700));
+            }
+            if still.elapsed() >= need {
+                run.at = Some((p.x, p.y));
+                return Ok(());
+            }
+            if began.elapsed() > Duration::from_secs(6) {
+                return Err("the person is using the mouse. Nothing was done: wait a little, or ask them".into());
+            }
+            if run.ask.stop.load(Ordering::Relaxed) {
+                return Err(STOPPED.into());
+            }
+        }
+    }
+
+    // ── Hands ──────────────────────────────────────────────────────────
+
+    /// Whether Meccha may work in this window at all, and in this program.
+    fn allowed(&mut self, run: &mut Run, w: &Window, step: &Value) -> Result<()> {
+        if self.mine(w) {
+            return Err(format!("{} is Meccha itself or the terminal it runs in: only the person answers it", w.program));
+        }
+        if let Some(why) = guard::persons(w) {
+            return Err(why);
+        }
+        if w.raised {
+            return Err(format!("{} runs with administrator rights and Meccha does not: the system lets no other program act in it. The person can do this part, or start Meccha as administrator", w.program));
+        }
+        if run.opened.contains(&w.pid) && !guard::runs_commands(w) {
+            return Ok(());
+        }
+        run.watch.may(if w.shell { DESKTOP } else { &w.program }, step)
+    }
+
+    /// Bring a window to the front; whether it is there.
+    fn front(&mut self, run: &mut Run, w: &Window) -> Result<bool> {
+        let there = |all: &[Window]| all.iter().any(|o| o.front && (o.id == w.id || o.pid == w.pid && !w.blocked && o.popup));
+        let all = self.desk.windows()?;
+        if there(&all) && !w.minimised {
+            return Ok(true);
+        }
+        self.desk.window(w.id, WindowDo::Focus)?;
+        let end = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < end {
+            self.pause(run, 20)?;
+            if there(&self.desk.windows()?) {
+                // It has only just come up: a window still being drawn
+                // loses the first key.
+                self.pause(run, 60)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Move as a hand does, quickly but not at once: menus and drags follow.
+    fn glide(&mut self, run: &mut Run, x: i32, y: i32, steps: i32, ms: u64) -> Result<()> {
+        let p = self.desk.pointer()?;
+        let steps = if (p.x, p.y) == (x, y) { 1 } else { steps.max(1) };
+        for i in 1..=steps {
+            // Slow at both ends.
+            let t = i as f64 / steps as f64;
+            let t = t * t * (3.0 - 2.0 * t);
+            let to = (p.x + ((x - p.x) as f64 * t).round() as i32, p.y + ((y - p.y) as f64 * t).round() as i32);
+            self.desk.input(&[Step::Move { x: to.0, y: to.1 }])?;
+            run.at = Some(to);
+            if i < steps {
+                std::thread::sleep(Duration::from_millis(ms));
+                self.check(run)?;
+            }
+        }
+        // At the edge of a screen it stops short: that is where it is left.
+        std::thread::sleep(Duration::from_millis(3));
+        let p = self.desk.pointer()?;
+        if !p.hidden && (p.x - x).abs().max((p.y - y).abs()) <= NUDGE * 4 {
+            run.at = Some((p.x, p.y));
+        }
+        run.pointer = Some((x, y));
+        Ok(())
+    }
+
+    fn click_at(&mut self, run: &mut Run, x: i32, y: i32, button: Button, times: u8, with: &[String]) -> Result<()> {
+        self.glide(run, x, y, 6, 2)?;
+        self.pause(run, 8)?;
+        for k in with {
+            self.desk.input(&[Step::Press { key: k.clone() }])?;
+        }
+        for count in 1..=times {
+            self.desk.input(&[Step::Down { button, count }])?;
+            std::thread::sleep(Duration::from_millis(12));
+            self.desk.input(&[Step::Up { button, count }])?;
+            if count < times {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        for k in with.iter().rev() {
+            self.desk.input(&[Step::Let { key: k.clone() }])?;
+        }
+        Ok(())
+    }
+
+    fn press(&mut self, run: &mut Run, combo: &[String], ms: u64) -> Result<()> {
+        run.own_esc = combo.iter().any(|k| k == "esc");
+        for k in combo {
+            self.desk.input(&[Step::Press { key: k.clone() }])?;
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let held = self.pause(run, ms);
+        for k in combo.iter().rev() {
+            self.desk.input(&[Step::Let { key: k.clone() }])?;
+        }
+        if run.own_esc {
+            std::thread::sleep(Duration::from_millis(20));
+            run.own_esc = false;
+        }
+        held
+    }
+
+    /// The keyboard's place, unless a secret is typed there.
+    fn keyboard(&mut self) -> Result<Focus> {
+        let f = self.desk.focus()?;
+        if f.secret || f.node.as_ref().is_some_and(|n| n.secret) {
+            return Err(SECRET.into());
+        }
+        Ok(f)
+    }
+
+    /// Type text into whatever has the keyboard, as long as that is `w`.
+    fn write(&mut self, run: &mut Run, w: &Window, text: &str) -> Result<()> {
+        let mut since = Instant::now();
+        let mut some = String::new();
+        let all: Vec<char> = text.replace("\r\n", "\n").chars().collect();
+        for (i, c) in all.iter().enumerate() {
+            match c {
+                '\n' | '\r' | '\t' => {
+                    self.send(&mut some)?;
+                    let key = if *c == '\t' { "tab" } else { "enter" };
+                    self.desk.input(&[Step::Press { key: key.into() }, Step::Let { key: key.into() }])?;
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                c => some.push(*c),
+            }
+            if some.chars().count() >= 16 || i + 1 == all.len() {
+                self.send(&mut some)?;
+                std::thread::sleep(Duration::from_millis(3));
+                self.check(run)?;
+            }
+            // A window that comes up in between must not get the rest.
+            if since.elapsed() > Duration::from_millis(120) && i + 1 < all.len() {
+                since = Instant::now();
+                if let Some(f) = self.desk.windows()?.iter().find(|o| o.front).filter(|o| o.pid != w.pid) {
+                    let rest: String = all[i + 1..].iter().collect();
+                    return Err(format!("{} \"{}\" came to the front while typing; stopped before \"{}\"", f.program, cap(&f.title, 60), cap(&rest, 60)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, some: &mut String) -> Result<()> {
+        if some.is_empty() {
+            return Ok(());
+        }
+        self.desk.input(&[Step::Text { text: std::mem::take(some) }])
+    }
+
+    // ── Which one is meant ─────────────────────────────────────────────
+
+    /// The control a value names, as it is now, and its window.
+    fn meant(&mut self, run: &mut Run, step: &Value, v: &Value, want: Want) -> Result<(Window, Line)> {
+        let session = run.ask.session.clone();
+        if let Some(i) = as_index(v) {
+            let Some((window, line)) = self.session(&session).seen.get(&i).cloned() else {
+                return Err(format!("there is no control [{i}]: state lists them"));
+            };
+            let all = self.windows(&session)?;
+            let Some(w) = all.iter().find(|w| w.id == window).cloned() else {
+                return Err(format!("[{i}] {} was in a window that is closed. state shows what there is now", cap(&line.text, 80)));
+            };
+            return match self.desk.node(&line.node)? {
+                Some(n) => Ok((w, Line { rect: n.rect, disabled: n.disabled, away: n.away, ..line })),
+                // The window was built anew: the one control like it.
+                None => {
+                    let view = self.look(&session, &w)?;
+                    let like: Vec<&Line> = view.lines.iter().chain(&view.away).filter(|l| l.index.is_some() && l.same(&line)).collect();
+                    match like.as_slice() {
+                        [one] => {
+                            run.notes.push(format!("[{i}] is now [{}]", one.index.unwrap_or(0)));
+                            Ok((w, (*one).clone()))
+                        }
+                        _ => Err(format!("[{i}] {} is gone. The window now:\n{}", cap(&line.text, 80), view.show(0, CHANGED))),
+                    }
+                }
+            };
+        }
+        let q = v.as_str().map(squash).filter(|q| !q.is_empty()).ok_or("target must be an [index] or a description of the control")?;
+        let w = match get(step, &["window"]) {
+            Some(name) => self.named(&session, name)?,
+            None => self.current(&session)?,
+        };
+        // What was read last may be behind the window.
+        if let Some(view) = self.session(&session).view.clone().filter(|v| v.window == w.id) {
+            if let Picked::One(l) = view.pick(&q, want) {
+                if let Some(n) = self.desk.node(&l.node)?.filter(|n| squash(&n.name) == l.name || l.name.is_empty()) {
+                    return Ok((w, Line { rect: n.rect, disabled: n.disabled, away: n.away, ..l.clone() }));
+                }
+            }
+        }
+        let end = Instant::now() + APPEAR;
+        loop {
+            let view = self.look(&session, &w)?;
+            match view.pick(&q, want) {
+                Picked::One(l) => return Ok((w, l.clone())),
+                Picked::Many(ls) => {
+                    let list: Vec<String> = ls
+                        .iter()
+                        .take(10)
+                        .map(|l| {
+                            let near = view.before(l);
+                            let near = if near.is_empty() { String::new() } else { format!(" (after \"{near}\")") };
+                            format!("{}{near}", Line { depth: 0, ..(*l).clone() }.show())
+                        })
+                        .collect();
+                    return Err(format!("{} controls match \"{q}\"; nothing done. Use one's index:\n{}", ls.len(), list.join("\n")));
+                }
+                Picked::None if Instant::now() > end => {
+                    let close: Vec<String> = view.find(q.split(' ').max_by_key(|x| x.len()).unwrap_or(&q)).into_iter().take(6).map(|l| Line { depth: 0, ..l.clone() }.show()).collect();
+                    let near = if close.is_empty() { format!("The window has:\n{}", view.show(0, CHANGED)) } else { format!("Close to it:\n{}", close.join("\n")) };
+                    return Err(format!("nothing in {} matches \"{q}\". {near}", self.label(&session, &w)));
+                }
+                Picked::None => self.pause(run, 200)?,
+            }
+        }
+    }
+
+    fn on_screen(&mut self, session: &str, x: f64, y: f64) -> Result<(i32, i32)> {
+        let Some(frame) = self.session(session).frame.clone() else {
+            return Err("take a screenshot first: x and y are pixels of the latest picture. Or name the control: {\"target\":\"Save\"}".into());
+        };
+        let now = match frame.window {
+            Some((id, _)) => self.desk.windows()?.iter().find(|w| w.id == id).map(|w| w.rect),
+            None => None,
+        };
+        Ok(frame.point(x, y, now))
+    }
+
+    /// The topmost window at a place.
+    fn window_at(&mut self, session: &str, x: i32, y: i32) -> Result<Option<Window>> {
+        let all = self.windows(session)?;
+        if let Some(id) = self.desk.at(x, y)? {
+            if let Some(w) = all.iter().find(|w| w.id == id) {
+                return Ok(Some(w.clone()));
+            }
+        }
+        Ok(all.into_iter().find(|w| !w.minimised && w.rect.holds(x, y)))
+    }
+
+    /// Where a step acts: the control or point it names. `slot`: the names of
+    /// the target and of its x and y.
+    fn place(&mut self, run: &mut Run, step: &Value, slot: (&[&str], &str, &str), want: Want) -> Result<Option<Place>> {
+        let session = run.ask.session.clone();
+        let named = get(step, slot.0).filter(|v| !v.is_array() && !v.is_object());
+        if let Some(v) = named {
+            let (window, line) = self.meant(run, step, v, want)?;
+            return Ok(Some(Place { window, line: Some(line), point: None }));
+        }
+        // {"to":[10,20]}, {"to":{"x":10,"y":20}}, {"coordinate":[10,20]}.
+        let pair = get(step, slot.0).or_else(|| if slot.1 == "x" { get(step, &["coordinate", "point", "position"]) } else { None });
+        let xy = match pair {
+            Some(Value::Array(a)) if a.len() >= 2 => number(&a[0]).zip(number(&a[1])),
+            Some(o @ Value::Object(_)) => num(o, "x").zip(num(o, "y")),
+            _ => num(step, slot.1).zip(num(step, slot.2)),
+        };
+        let Some((x, y)) = xy else { return Ok(None) };
+        let (px, py) = self.on_screen(&session, x, y)?;
+        let Some(window) = self.window_at(&session, px, py)? else {
+            return Err(format!("there is nothing at {x}, {y}"));
+        };
+        Ok(Some(Place { window, line: None, point: Some((px, py)) }))
+    }
+
+    /// A point of the control the mouse can reach, brought into view.
+    fn reach(&mut self, run: &mut Run, place: &mut Place) -> Result<(i32, i32)> {
+        let session = run.ask.session.clone();
+        if let Some(line) = &mut place.line {
+            if line.away || line.rect.empty() {
+                self.desk.act(&line.node, &Act::Show)?;
+                self.pause(run, 120)?;
+                match self.desk.node(&line.node)? {
+                    Some(n) if !n.away && !n.rect.empty() => line.rect = n.rect,
+                    _ => return Err(format!("{} is out of view and could not be brought into view: scroll to it first", cap(&line.text, 80))),
+                }
+            }
+        }
+        // Windows with nothing in front of them need not be moved.
+        let was = place.window.clone();
+        let up = self.front(run, &was)?;
+        if let Some(w) = self.desk.windows()?.into_iter().find(|w| w.id == was.id) {
+            place.window = w;
+        }
+        if let (Some(line), true) = (&mut place.line, place.window.rect != was.rect) {
+            // It was minimised, or moved: the control is elsewhere now.
+            if let Some(n) = self.desk.node(&line.node)? {
+                line.rect = n.rect;
+            }
+        }
+        let point = match (&place.line, place.point) {
+            (Some(l), _) => {
+                let seen = l.rect.meet(&place.window.rect);
+                let r = if seen.empty() { l.rect } else { seen };
+                // Long rows and links are reached near their words.
+                if r.w > 400 && matches!(l.role.as_str(), "row" | "list item" | "tree item" | "link") { (r.x + 60, r.y + r.h / 2) } else { r.center() }
+            }
+            (None, Some(p)) => p,
+            _ => place.window.rect.center(),
+        };
+        if let Some(top) = self.window_at(&session, point.0, point.1)? {
+            if top.id != place.window.id && top.pid != place.window.pid {
+                if self.mine(&top) {
+                    return Err("Meccha's own window or terminal lies over that place, and only the person answers it. Move the other window away from under it (window with x and y)".into());
+                }
+                let how = if up { "covers" } else { "is in front and covers" };
+                return Err(format!("{} {how} that place: minimise or move it first", self.label(&session, &top)));
+            }
+        }
+        Ok(point)
+    }
+
+    // ── What is done ───────────────────────────────────────────────────
+
+    /// One step; what was done, in words.
+    fn step(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let act = action(step);
+        run.pointer = None;
+        self.check(run)?;
+        match act.as_str() {
+            "click" | "double" | "right" => self.click(run, step, &act),
+            "hover" => self.hover(run, step),
+            "drag" => self.drag(run, step),
+            "scroll" => self.scroll(run, step),
+            "type" => self.type_text(run, step),
+            "set" => self.set(run, step),
+            "key" => self.key(run, step),
+            "hold" => self.hold(run, step),
+            "open" => self.open(run, step),
+            "window" => self.window(run, step),
+            "clipboard" => self.put(run, step),
+            "batch" => Err("a batch cannot hold another batch".into()),
+            other => Err(format!("there is no action \"{other}\". There are: {}", ACTIONS.join(", "))),
+        }
+    }
+
+    fn click(&mut self, run: &mut Run, step: &Value, act: &str) -> Result<String> {
+        let mut place = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)?.ok_or("click needs a target (an [index] or a description), or x and y")?;
+        self.allowed(run, &place.window.clone(), step)?;
+        let raw = step.get("action").and_then(Value::as_str).unwrap_or("");
+        let button = match word(step, "button").as_deref() {
+            Some("right") => Button::Right,
+            Some("middle") => Button::Middle,
+            _ if act == "right" => Button::Right,
+            _ if raw == "middle_click" => Button::Middle,
+            _ => Button::Left,
+        };
+        let times = match num(step, "clicks").or_else(|| num(step, "times")) {
+            Some(n) => n.clamp(1.0, 3.0) as u8,
+            None if raw == "triple_click" => 3,
+            None if act == "double" || yes(step, "double") => 2,
+            None => 1,
+        };
+        let with = match word(step, "with") {
+            Some(k) => keys::sequence(&k)?.concat(),
+            None => Vec::new(),
+        };
+        let how = match (button, times) {
+            (Button::Right, _) => "Right-clicked",
+            (Button::Middle, _) => "Middle-clicked",
+            (_, 2) => "Double-clicked",
+            (_, 3) => "Triple-clicked",
+            _ => "Clicked",
+        };
+        let Some(line) = place.line.clone() else {
+            let (x, y) = self.reach(run, &mut place)?;
+            self.click_at(run, x, y, button, times, &with)?;
+            return Ok(format!("{how} in {}", place.window.program));
+        };
+        let what = format!("{how} {}", self.brief(&line));
+        if line.disabled {
+            return Err(format!("{} is disabled: nothing was clicked", self.brief(&line)));
+        }
+        // The control does it by itself where it can: no aim, nothing in the way.
+        if button == Button::Left && times == 1 && with.is_empty() && word(step, "by").as_deref() != Some("mouse") {
+            let row = matches!(line.role.as_str(), "row" | "list item" | "tree item" | "tab" | "radio button");
+            let order: &[Can] = if row { &[Can::Select, Can::Press, Can::Toggle, Can::Open] } else { &[Can::Press, Can::Toggle, Can::Select, Can::Open] };
+            let node = self.desk.node(&line.node)?;
+            let can = node.as_ref().and_then(|n| order.iter().find(|c| n.can(**c)).copied());
+            if let (Some(can), Some(n)) = (can, node.as_ref()) {
+                // Menus open only in the front window.
+                let _ = self.front(run, &place.window)?;
+                let act = match can {
+                    Can::Press => Act::Press,
+                    Can::Toggle => Act::Toggle,
+                    Can::Select => Act::Select,
+                    _ => Act::Open(n.open != Some(true)),
+                };
+                if self.desk.act(&line.node, &act)? {
+                    run.pointer = Some(n.rect.center()).filter(|_| !n.rect.empty());
+                    return Ok(what);
+                }
+            }
+        }
+        let (x, y) = self.reach(run, &mut place)?;
+        self.click_at(run, x, y, button, times, &with)?;
+        Ok(what)
+    }
+
+    fn brief(&self, line: &Line) -> String {
+        let index = line.index.map(|i| format!("[{i}] ")).unwrap_or_default();
+        if line.name.is_empty() { format!("{index}{}", line.role) } else { format!("{index}{} \"{}\"", line.role, cap(&line.name, 60)) }
+    }
+
+    fn hover(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let mut place = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)?.ok_or("hover needs a target, or x and y")?;
+        self.allowed(run, &place.window.clone(), step)?;
+        let (x, y) = self.reach(run, &mut place)?;
+        self.glide(run, x, y, 8, 4)?;
+        // Tooltips and menus come after a moment.
+        self.pause(run, (num(step, "seconds").unwrap_or(0.5) * 1_000.0).max(0.0) as u64)?;
+        Ok(match &place.line {
+            Some(l) => format!("Pointed at {}", self.brief(l)),
+            None => format!("Moved the pointer in {}", place.window.program),
+        })
+    }
+
+    fn drag(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let mut from = self.place(run, step, (&["target", "from", "index", "element"], "x", "y"), Want::Any)?.ok_or("drag needs where from (target, or x and y) and where to (to, or to_x and to_y)")?;
+        self.allowed(run, &from.window.clone(), step)?;
+        let mut to = self.place(run, step, (&["to"], "to_x", "to_y"), Want::Any)?.ok_or("drag needs where to: to (an [index] or a description), or to_x and to_y")?;
+        self.allowed(run, &to.window.clone(), step)?;
+        let end = if to.window.id == from.window.id && to.line.is_none() { to.point.unwrap_or_default() } else { self.reach(run, &mut to)? };
+        let start = self.reach(run, &mut from)?;
+        self.glide(run, start.0, start.1, 6, 2)?;
+        self.pause(run, 30)?;
+        self.desk.input(&[Step::Down { button: Button::Left, count: 1 }])?;
+        self.pause(run, 80)?;
+        // The first few pixels tell the program that this is a drag.
+        let nudge = |a: i32, b: i32| a + (b - a).signum() * 6.min((b - a).abs());
+        self.glide(run, nudge(start.0, end.0), nudge(start.1, end.1), 3, 12)?;
+        let far = (end.0 - start.0).abs().max((end.1 - start.1).abs());
+        let ms = (num(step, "seconds").unwrap_or(0.3) * 1_000.0).max(0.0) as u64;
+        let steps = (far / 12).clamp(12, 60);
+        self.glide(run, end.0, end.1, steps, (ms / steps as u64).max(3))?;
+        self.pause(run, 120)?;
+        self.desk.input(&[Step::Up { button: Button::Left, count: 1 }])?;
+        let said = |hands: &Self, p: &Place| p.line.as_ref().map_or_else(|| "there".to_string(), |l| hands.brief(l));
+        Ok(format!("Dragged {} to {}", from.line.as_ref().map_or_else(|| "from there".to_string(), |l| self.brief(l)), said(self, &to)))
+    }
+
+    fn scroll(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let session = run.ask.session.clone();
+        let mut place = match self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)? {
+            Some(p) => p,
+            None => Place { window: if let Some(w) = get(step, &["window"]) { self.named(&session, w)? } else { self.current(&session)? }, line: None, point: None },
+        };
+        self.allowed(run, &place.window.clone(), step)?;
+        let direction = word(step, "direction").unwrap_or_else(|| "down".into()).to_lowercase();
+        if let (Some(line), "into view" | "here" | "to") = (&place.line, direction.as_str()) {
+            self.desk.act(&line.node, &Act::Show)?;
+            return Ok(format!("Brought {} into view", self.brief(line)));
+        }
+        let amount = num(step, "amount").or_else(|| num(step, "steps")).unwrap_or(3.0).abs().max(1.0) as i32;
+        let (down, right) = match direction.as_str() {
+            "up" => (-1, 0),
+            "left" => (0, -1),
+            "right" => (0, 1),
+            "top" | "start" => (-1, 0),
+            _ => (1, 0),
+        };
+        let amount = if matches!(direction.as_str(), "top" | "bottom" | "start" | "end") { 200 } else { amount };
+        let (x, y) = self.reach(run, &mut place)?;
+        self.glide(run, x, y, 4, 2)?;
+        let area = place.window.rect;
+        let before = self.desk.glimpse(area)?;
+        let mut left = amount;
+        while left > 0 {
+            let some = left.min(if amount > 50 { 10 } else { 2 });
+            self.desk.input(&[Step::Wheel { down: down * some, right: right * some }])?;
+            left -= some;
+            self.pause(run, 12)?;
+        }
+        self.pause(run, 120)?;
+        if differing(&before, &self.desk.glimpse(area)?) == 0 {
+            run.notes.push("nothing moved: it is at its end, or this part does not scroll".into());
+        }
+        Ok(format!("Scrolled {direction} in {}", place.line.as_ref().map_or_else(|| place.window.program.clone(), |l| self.brief(l))))
+    }
+
+    /// Put the keyboard into a control.
+    fn enter(&mut self, run: &mut Run, place: &mut Place) -> Result<()> {
+        let Some(line) = place.line.clone() else {
+            let (x, y) = self.reach(run, place)?;
+            return self.click_at(run, x, y, Button::Left, 1, &[]);
+        };
+        if line.disabled {
+            return Err(format!("{} is disabled: nothing was typed", self.brief(&line)));
+        }
+        if line.role == "password box" || self.desk.node(&line.node)?.is_some_and(|n| n.secret) {
+            return Err(SECRET.replace("the keyboard is in", "this is"));
+        }
+        self.front(run, &place.window)?;
+        if self.desk.act(&line.node, &Act::Focus)? {
+            self.pause(run, 30)?;
+            if self.desk.node(&line.node)?.is_some_and(|n| n.focused) {
+                run.pointer = Some(line.rect.center()).filter(|_| !line.rect.empty());
+                return Ok(());
+            }
+        }
+        let (x, y) = self.reach(run, place)?;
+        self.click_at(run, x, y, Button::Left, 1, &[])?;
+        self.pause(run, 50)
+    }
+
+    fn type_text(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let session = run.ask.session.clone();
+        let text = get(step, &["text", "value"]).map(text_of).filter(|t| !t.is_empty()).ok_or("type needs text")?;
+        let place = self.place(run, step, (&["target", "index", "element", "into", "on"], "x", "y"), Want::Field)?;
+        let window = match (&place, get(step, &["window"])) {
+            (Some(p), _) => p.window.clone(),
+            (None, Some(w)) => self.named(&session, w)?,
+            (None, None) => self.current(&session)?,
+        };
+        let step_said = json!({"action": "type", "text": text});
+        self.allowed(run, &window, &step_said)?;
+        let mut into = String::new();
+        if let Some(mut p) = place {
+            self.enter(run, &mut p)?;
+            into = p.line.as_ref().map(|l| format!(" into {}", self.brief(l))).unwrap_or_default();
+        } else if !self.front(run, &window)? {
+            return Err(format!("{} could not be brought to the front: nothing was typed", self.label(&session, &window)));
+        }
+        self.keyboard()?;
+        if yes(step, "clear") || yes(step, "replace") {
+            let all = if self.desk.kind() == "macOS" { ["win", "a"] } else { ["ctrl", "a"] };
+            self.press(run, &all.map(String::from), 5)?;
+            self.press(run, &["delete".into()], 5)?;
+        }
+        if yes(step, "paste") {
+            self.paste(run, &text)?;
+        } else {
+            self.write(run, &window, &text)?;
+        }
+        // Read back: a field that drops or changes letters is told of.
+        std::thread::sleep(Duration::from_millis(30));
+        if let Some(n) = self.desk.focus()?.node.filter(|n| n.role == "text box" || n.role == "combo box" || n.role == "document") {
+            let last = text.trim_end().lines().last().unwrap_or("").trim().to_string();
+            if let Some(v) = n.value.as_ref().filter(|v| !last.is_empty() && !squash(v).contains(&squash(&last)) && v.len() < 100_000) {
+                let mut end: Vec<char> = v.chars().rev().take(80).collect();
+                end.reverse();
+                run.notes.push(format!("the field does not show what was typed; it now reads \"{}\"", end.iter().collect::<String>()));
+            }
+        }
+        if yes(step, "enter") || yes(step, "submit") {
+            self.press(run, &["enter".into()], 8)?;
+        }
+        Ok(format!("Typed \"{}\"{}", cap(&squash(&text), 60), if into.is_empty() { format!(" in {}", window.program) } else { into }))
+    }
+
+    fn paste(&mut self, run: &mut Run, text: &str) -> Result<()> {
+        let had = self.desk.clipboard().ok();
+        self.desk.set_clipboard(text)?;
+        let key = if self.desk.kind() == "macOS" { "win" } else { "ctrl" };
+        let done = self.press(run, &[key.into(), "v".into()], 20);
+        // The program fetches it only now.
+        std::thread::sleep(Duration::from_millis(250));
+        if let Some(had) = had {
+            let _ = self.desk.set_clipboard(&had);
+        }
+        done
+    }
+
+    fn set(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        if let Some(fields) = step.get("fields").and_then(Value::as_object) {
+            let mut done = Vec::new();
+            for (name, value) in fields {
+                let mut one = Map::new();
+                one.insert("target".into(), json!(name));
+                one.insert("value".into(), value.clone());
+                if let Some(w) = step.get("window") {
+                    one.insert("window".into(), w.clone());
+                }
+                match self.set_one(run, &Value::Object(one)) {
+                    Ok(said) => done.push(said),
+                    Err(e) if done.is_empty() => return Err(e),
+                    Err(e) => return Err(format!("\"{name}\": {e}. Before that: {}", done.join("; "))),
+                }
+            }
+            if done.is_empty() {
+                return Err("fields is empty: {\"fields\":{\"Name\":\"Ada\",\"Wrap lines\":true}}".into());
+            }
+            return Ok(done.join("; "));
+        }
+        self.set_one(run, step)
+    }
+
+    fn set_one(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let value = get(step, &["value", "text", "option", "checked", "to"]).cloned().ok_or("set needs a value")?;
+        let mut place = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Field)?.ok_or("set needs a target: an [index] or a description")?;
+        self.allowed(run, &place.window.clone(), step)?;
+        let line = place.line.clone().ok_or("set needs a control: use its [index] or a description, or click the place and type")?;
+        let brief = self.brief(&line);
+        let node = self.desk.node(&line.node)?.ok_or_else(|| format!("{brief} is gone"))?;
+        if node.disabled {
+            return Err(format!("{brief} is disabled: nothing was changed"));
+        }
+        if node.secret {
+            return Err(SECRET.replace("the keyboard is in", "this is"));
+        }
+        run.pointer = Some(node.rect.center()).filter(|_| !node.rect.empty());
+        let text = text_of(&value);
+        // On or off.
+        if node.checked.is_some() || node.can(Can::Toggle) {
+            let want = on_off(&value).ok_or_else(|| format!("{brief} is on or off: set it to true or false"))?;
+            for _ in 0..3 {
+                let now = self.desk.node(&line.node)?.ok_or_else(|| format!("{brief} is gone"))?;
+                if now.checked == Some(want) && !now.mixed {
+                    return Ok(format!("{brief} is {}", if want { "checked" } else { "not checked" }));
+                }
+                let act = if now.can(Can::Toggle) { Act::Toggle } else if now.can(Can::Select) { Act::Select } else { Act::Press };
+                if !self.desk.act(&line.node, &act)? {
+                    let (x, y) = self.reach(run, &mut place)?;
+                    self.click_at(run, x, y, Button::Left, 1, &[])?;
+                }
+                self.pause(run, 80)?;
+            }
+            return Err(format!("{brief} does not stay {}", if want { "checked" } else { "unchecked" }));
+        }
+        let got = |hands: &mut Self| -> Result<Option<String>> { Ok(hands.desk.node(&line.node)?.and_then(|n| n.value)) };
+        let same = |v: &Option<String>| v.as_ref().is_some_and(|v| squash(v) == squash(&text) || v.trim().parse::<f64>().ok().zip(text.trim().parse::<f64>().ok()).is_some_and(|(a, b)| (a - b).abs() < 1e-6));
+        // One of several.
+        if node.role == "combo box" && (node.can(Can::Open) || !node.can(Can::Set)) {
+            if same(&node.value) {
+                return Ok(format!("{brief} is \"{}\"", cap(&text, 60)));
+            }
+            match self.choose(run, &mut place, &text) {
+                Ok(()) => return Ok(format!("Chose \"{}\" in {brief}", cap(&text, 60))),
+                Err(why) if node.fixed || !node.can(Can::Set) => return Err(why),
+                Err(_) => {}
+            }
+        }
+        if node.fixed {
+            return Err(format!("{brief} is read-only: nothing was changed"));
+        }
+        if node.can(Can::Set) && self.desk.act(&line.node, &Act::Set(text.clone()))? {
+            self.pause(run, 40)?;
+            let now = got(self)?;
+            if same(&now) || now.is_none() {
+                return Ok(format!("Set {brief} to \"{}\"", cap(&squash(&text), 60)));
+            }
+        }
+        // As a person does it: into the field, everything out, the new text in.
+        self.enter(run, &mut place)?;
+        self.keyboard()?;
+        let all = if self.desk.kind() == "macOS" { ["win", "a"] } else { ["ctrl", "a"] };
+        self.press(run, &all.map(String::from), 5)?;
+        if text.is_empty() {
+            self.press(run, &["delete".into()], 5)?;
+        } else {
+            self.write(run, &place.window.clone(), &text)?;
+        }
+        self.pause(run, 60)?;
+        let now = got(self)?;
+        if now.is_some() && !same(&now) {
+            run.notes.push(format!("{brief} now reads \"{}\"", cap(&squash(&now.unwrap_or_default()), 100)));
+        }
+        Ok(format!("Typed \"{}\" into {brief}", cap(&squash(&text), 60)))
+    }
+
+    /// Open a list and take the entry that is called so.
+    fn choose(&mut self, run: &mut Run, place: &mut Place, text: &str) -> Result<()> {
+        let session = run.ask.session.clone();
+        let line = place.line.clone().unwrap_or_default();
+        self.front(run, &place.window)?;
+        if !self.desk.act(&line.node, &Act::Open(true))? {
+            let (x, y) = self.reach(run, place)?;
+            self.click_at(run, x, y, Button::Left, 1, &[])?;
+        }
+        let end = Instant::now() + Duration::from_millis(1_500);
+        let want = squash(text).to_lowercase();
+        loop {
+            self.pause(run, 80)?;
+            let view = self.look(&session, &place.window)?;
+            let options: Vec<&Line> = view.lines.iter().chain(&view.away).filter(|l| matches!(l.role.as_str(), "list item" | "menu item" | "radio button" | "row") && l.node != line.node).collect();
+            let fits = |f: &dyn Fn(&str) -> bool| options.iter().find(|l| f(&l.name.to_lowercase())).map(|l| (*l).clone());
+            let hit = fits(&|n| n == want).or_else(|| fits(&|n| n.starts_with(&want))).or_else(|| fits(&|n| n.contains(&want)));
+            if let Some(hit) = hit {
+                let can = self.desk.node(&hit.node)?;
+                let mut done = false;
+                if can.as_ref().is_some_and(|n| n.can(Can::Select)) {
+                    done = self.desk.act(&hit.node, &Act::Select)?;
+                }
+                if !done && can.as_ref().is_some_and(|n| n.can(Can::Press)) {
+                    done = self.desk.act(&hit.node, &Act::Press)?;
+                }
+                if !done {
+                    let mut at = Place { window: place.window.clone(), line: Some(hit), point: None };
+                    let (x, y) = self.reach(run, &mut at)?;
+                    self.click_at(run, x, y, Button::Left, 1, &[])?;
+                }
+                self.pause(run, 60)?;
+                // Some lists stay open until they are told.
+                if self.desk.node(&line.node)?.is_some_and(|n| n.open == Some(true)) {
+                    self.press(run, &["enter".into()], 5)?;
+                }
+                return Ok(());
+            }
+            if Instant::now() > end {
+                let names: Vec<String> = options.iter().take(40).map(|l| format!("\"{}\"", cap(&l.name, 40))).collect();
+                let _ = self.desk.act(&line.node, &Act::Open(false));
+                return Err(if names.is_empty() { format!("{} showed no entries to choose from", self.brief(&line)) } else { format!("{} has no \"{text}\". It has: {}", self.brief(&line), names.join(", ")) });
+            }
+        }
+    }
+
+    fn key(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let session = run.ask.session.clone();
+        let all = keys_of(step)?;
+        let times = num(step, "times").or_else(|| num(step, "repeat")).unwrap_or(1.0).max(1.0) as u32;
+        let ms = num(step, "seconds").map_or(8, |s| (s * 1_000.0).max(0.0) as u64);
+        let program = self.for_keys(run, step, &all, &session)?;
+        let quiet = ["tab", "enter", "esc", "up", "down", "left", "right", "home", "end", "f5", "pageup", "pagedown"];
+        if all.iter().any(|c| c.last().is_some_and(|k| !quiet.contains(&k.as_str()))) && !global(&all) {
+            self.keyboard()?;
+        }
+        for i in 0..times {
+            for combo in &all {
+                self.press(run, combo, ms)?;
+                self.pause(run, 15)?;
+            }
+            if i % 8 == 7 && !global(&all) {
+                self.still_there(&program)?;
+            }
+        }
+        let said = all.iter().map(|k| keys::said(k)).collect::<Vec<_>>().join(" ");
+        Ok(format!("Pressed {said}{}{}", if times > 1 { format!(" {times} times") } else { String::new() }, program.map_or_else(String::new, |w| format!(" in {}", w.program))))
+    }
+
+    /// The window keys go to, brought to the front; none for what the desktop
+    /// itself takes.
+    fn for_keys(&mut self, run: &mut Run, step: &Value, all: &[Vec<String>], session: &str) -> Result<Option<Window>> {
+        if global(all) {
+            if all.iter().any(|c| c.contains(&"delete".to_string()) && c.contains(&"alt".to_string()) && c.contains(&"ctrl".to_string())) {
+                return Err("only the person can press Ctrl+Alt+Delete".into());
+            }
+            run.watch.may(DESKTOP, step)?;
+            return Ok(None);
+        }
+        if let Some(mut p) = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)? {
+            self.allowed(run, &p.window.clone(), step)?;
+            self.enter(run, &mut p)?;
+            return Ok(Some(p.window));
+        }
+        let w = match get(step, &["window"]) {
+            Some(w) => self.named(session, w)?,
+            None => self.current(session)?,
+        };
+        self.allowed(run, &w, step)?;
+        if !self.front(run, &w)? {
+            return Err(format!("{} could not be brought to the front: no key was pressed", self.label(session, &w)));
+        }
+        Ok(Some(w))
+    }
+
+    fn still_there(&mut self, w: &Option<Window>) -> Result<()> {
+        let Some(w) = w else { return Ok(()) };
+        match self.desk.windows()?.iter().find(|o| o.front) {
+            Some(f) if f.pid != w.pid => Err(format!("{} \"{}\" came to the front: stopped", f.program, cap(&f.title, 60))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Keep keys or a mouse button down for a time, or while other steps run.
+    fn hold(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let session = run.ask.session.clone();
+        let seconds = num(step, "seconds");
+        let steps = steps_of(step);
+        if seconds.is_none() && steps.is_empty() {
+            return Err("hold needs seconds, or steps to do meanwhile".into());
+        }
+        let keys = get(step, &["keys", "key"]).map(|_| keys_of(step)).transpose()?.map(|k| k.concat());
+        let said = match &keys {
+            Some(k) => {
+                self.for_keys(run, step, std::slice::from_ref(k), &session)?;
+                self.keyboard()?;
+                for k in k {
+                    self.desk.input(&[Step::Press { key: k.clone() }])?;
+                }
+                run.own_esc = k.iter().any(|k| k == "esc");
+                keys::said(k)
+            }
+            None => {
+                let mut place = self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)?.ok_or("hold needs keys, or a place to hold the mouse button at (target, or x and y)")?;
+                self.allowed(run, &place.window.clone(), step)?;
+                let (x, y) = self.reach(run, &mut place)?;
+                self.glide(run, x, y, 6, 2)?;
+                let button = if word(step, "button").as_deref() == Some("right") { Button::Right } else { Button::Left };
+                self.desk.input(&[Step::Down { button, count: 1 }])?;
+                "the mouse button".into()
+            }
+        };
+        let mut done = Vec::new();
+        let mut went = Ok(());
+        for s in &steps {
+            if action(s) == "hold" || action(s) == "batch" {
+                went = Err("steps of a hold are single steps".into());
+                break;
+            }
+            match if action(s) == "wait" { self.pause(run, (num(s, "seconds").unwrap_or(0.5) * 1_000.0) as u64).map(|_| "waited".to_string()) } else { self.step(run, s) } {
+                Ok(s) => done.push(s),
+                Err(e) => {
+                    went = Err(e);
+                    break;
+                }
+            }
+        }
+        if went.is_ok() {
+            went = self.pause(run, (seconds.unwrap_or(0.0) * 1_000.0).max(0.0) as u64);
+        }
+        self.desk.release();
+        run.own_esc = false;
+        went?;
+        Ok(format!("Held {said}{}{}", seconds.map(|s| format!(" for {s} s")).unwrap_or_default(), if done.is_empty() { String::new() } else { format!(" and meanwhile: {}", done.join("; ")) }))
+    }
+
+    fn open(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let session = run.ask.session.clone();
+        let name = get(step, &["name", "path", "url", "program", "text", "target"]).map(text_of).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).ok_or("open needs a name: a program, a file or an address")?;
+        let args: Vec<String> = match get(step, &["args", "arguments"]) {
+            Some(Value::Array(a)) => a.iter().map(text_of).collect(),
+            Some(v) => text_of(v).split_whitespace().map(str::to_string).collect(),
+            None => Vec::new(),
+        };
+        run.watch.may(&opened_as(&name), step)?;
+        let before = self.windows(&session)?;
+        let known: HashSet<u64> = before.iter().map(|w| w.id).collect();
+        let front = before.iter().find(|w| w.front).map(|w| w.id);
+        self.desk.open(&name, &args)?;
+        let began = Instant::now();
+        let document = is_document(&name);
+        loop {
+            self.pause(run, 60)?;
+            let all = self.windows(&session)?;
+            let mut hit = None;
+            for w in all.iter().filter(|w| !w.popup && !w.shell && !w.minimised && !w.rect.empty()) {
+                let ours = document || guard::same_program(&name, &w.program) || guard::same_program(&name, &w.file) || w.title.to_lowercase().contains(&name.to_lowercase());
+                let new = !known.contains(&w.id);
+                // A new window, or the one that program had already, now in front.
+                if !self.mine(w) && (new && (ours || w.front && began.elapsed() > Duration::from_secs(1)) || ours && w.front && (Some(w.id) != front || began.elapsed() > Duration::from_millis(1_500))) {
+                    hit = Some(w.clone());
+                    break;
+                }
+            }
+            if let Some(w) = hit {
+                self.session(&session).window = Some(w.id);
+                run.opened.push(w.pid);
+                // Until it has drawn itself.
+                self.settle(run, w.rect, Duration::from_millis(400))?;
+                let _ = self.front(run, &w)?;
+                return Ok(format!("Opened {}", self.label(&session, &w)));
+            }
+            if let Some(why) = self.desk.closed() {
+                return Err(format!("{why}. The person has to answer it"));
+            }
+            if began.elapsed() > START {
+                run.notes.push(format!("no window came up within {} seconds: it may still be starting (wait{{\"window\":\"{name}\"}}), or it has none", START.as_secs()));
+                return Ok(format!("Started {name}"));
+            }
+        }
+    }
+
+    fn window(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let session = run.ask.session.clone();
+        let w = match get(step, &["window", "name", "target"]) {
+            Some(w) => self.named(&session, w)?,
+            None => self.current(&session)?,
+        };
+        self.allowed(run, &w, step)?;
+        let label = self.label(&session, &w);
+        let what = doing(step);
+        let int = |n: &str, m: &str| num(step, n).or_else(|| num(step, m)).map(|v| v as i32);
+        match what.as_str() {
+            "focus" => {
+                if !self.front(run, &w)? {
+                    return Err(format!("{label} could not be brought to the front"));
+                }
+                self.session(&session).window = Some(w.id);
+                return Ok(format!("{label} is in front"));
+            }
+            "move" | "resize" => {
+                if w.maximised || w.minimised {
+                    self.desk.window(w.id, WindowDo::Restore)?;
+                    self.pause(run, 200)?;
+                }
+                if let (Some(x), Some(y)) = (int("x", "left"), int("y", "top")) {
+                    self.desk.window(w.id, WindowDo::Move { x, y })?;
+                }
+                if let (Some(a), Some(b)) = (int("w", "width"), int("h", "height")) {
+                    self.desk.window(w.id, WindowDo::Size { w: a.max(1), h: b.max(1) })?;
+                } else if what == "resize" {
+                    return Err("resize needs w and h".into());
+                }
+            }
+            "minimise" => self.desk.window(w.id, WindowDo::Minimise)?,
+            "maximise" => self.desk.window(w.id, WindowDo::Maximise)?,
+            "restore" => self.desk.window(w.id, WindowDo::Restore)?,
+            _ => self.desk.window(w.id, WindowDo::Close)?,
+        }
+        // Animations of the desktop.
+        self.pause(run, 250)?;
+        let now = self.desk.windows()?.into_iter().find(|o| o.id == w.id);
+        Ok(match (what.as_str(), now) {
+            ("close", None) => format!("Closed {label}"),
+            ("close", Some(_)) => {
+                self.session(&session).window = Some(w.id);
+                run.notes.push("it is still open: it may be asking something".into());
+                format!("Asked {label} to close")
+            }
+            (_, Some(n)) if n.minimised => format!("{label} is minimised"),
+            (_, Some(n)) if n.maximised => format!("{label} is maximised"),
+            (_, Some(n)) => format!("{label} is at {}, {}, {} wide and {} high", n.rect.x, n.rect.y, n.rect.w, n.rect.h),
+            (_, None) => format!("{label} is gone"),
+        })
+    }
+
+    fn put(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        match get(step, &["text", "value"]) {
+            Some(v) => {
+                run.watch.may(CLIPBOARD, step)?;
+                let text = text_of(v);
+                self.desk.set_clipboard(&text)?;
+                Ok(format!("Put {} characters on the clipboard", text.chars().count()))
+            }
+            None => {
+                let text = self.desk.clipboard()?;
+                Ok(if text.is_empty() { "The clipboard holds no text".into() } else { format!("The clipboard holds:\n{}", cap(&text, WHOLE)) })
+            }
+        }
+    }
+
+    // ── Waiting and telling ────────────────────────────────────────────
+
+    /// Wait until a place is at rest. Whether it was still moving at the end.
+    fn settle(&mut self, run: &mut Run, area: Rect, patience: Duration) -> Result<bool> {
+        let began = Instant::now();
+        let mut last = self.desk.glimpse(area).unwrap_or_default();
+        let (mut since, mut moved) = (began, false);
+        loop {
+            if run.ask.stop.load(Ordering::Relaxed) {
+                return Err(STOPPED.into());
+            }
+            std::thread::sleep(Duration::from_millis(35));
+            let now = self.desk.glimpse(area).unwrap_or_default();
+            // A blinking caret is no movement.
+            if differing(&last, &now) > 2 {
+                (last, since, moved) = (now, Instant::now(), true);
+            }
+            if since.elapsed() >= REST && (moved || began.elapsed() >= patience) {
+                return Ok(false);
+            }
+            if began.elapsed() > LONGEST {
+                return Ok(true);
+            }
+        }
+    }
+
+    fn wait(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let session = run.ask.session.clone();
+        let seconds = num(step, "seconds").or_else(|| num(step, "timeout"));
+        let limit = Duration::from_secs_f64(seconds.unwrap_or(10.0).clamp(0.0, 86_400.0));
+        let began = Instant::now();
+        let took = |b: Instant| format!("after {:.1} s", b.elapsed().as_secs_f64());
+        let stopped = |run: &Run| if run.ask.stop.load(Ordering::Relaxed) { Err(STOPPED.to_string()) } else { Ok(()) };
+        let nap = |run: &Run, ms: u64| -> Result<()> {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                stopped(run)?;
+                std::thread::sleep(Duration::from_millis(ms.min(25)));
+            }
+            Ok(())
+        };
+        let (text, gone, window) = (word(step, "text"), word(step, "gone"), word(step, "window"));
+        if text.is_some() || gone.is_some() {
+            let said = text.clone().or(gone.clone()).unwrap_or_default();
+            loop {
+                let w = match &window {
+                    Some(w) => self.named(&session, &json!(w)),
+                    None => self.current(&session),
+                };
+                let there = match w.and_then(|w| Ok((self.look(&session, &w)?.says(&said), w.title))) {
+                    Ok((says, title)) => says || title.to_lowercase().contains(&said.to_lowercase()),
+                    Err(e) if e == STOPPED => return Err(e),
+                    Err(_) => false,
+                };
+                if there == text.is_some() {
+                    return Ok(format!("\"{}\" is {} {}", cap(&said, 60), if there { "there" } else { "gone" }, took(began)));
+                }
+                if began.elapsed() >= limit {
+                    return Err(format!("\"{}\" is {} after {} s", cap(&said, 60), if there { "still there" } else { "not there" }, limit.as_secs_f64()));
+                }
+                nap(run, 250)?;
+            }
+        }
+        if let Some(name) = window {
+            loop {
+                if let Ok(w) = self.named(&session, &json!(name)) {
+                    self.session(&session).window = Some(w.id);
+                    return Ok(format!("{} is there {}", self.label(&session, &w), took(began)));
+                }
+                if began.elapsed() >= limit {
+                    return Err(format!("no window \"{name}\" after {} s", limit.as_secs_f64()));
+                }
+                nap(run, 200)?;
+            }
+        }
+        if yes(step, "change") || yes(step, "still") {
+            let area = self.current(&session)?.rect;
+            let mut last = self.desk.glimpse(area)?;
+            let mut since = Instant::now();
+            loop {
+                nap(run, 100)?;
+                let now = self.desk.glimpse(area)?;
+                let moved = differing(&last, &now) > 2;
+                if yes(step, "change") && moved {
+                    return Ok(format!("It changed {}", took(began)));
+                }
+                if moved {
+                    (last, since) = (now, Instant::now());
+                }
+                if yes(step, "still") && since.elapsed() >= Duration::from_millis(800) {
+                    return Ok(format!("It is still {}", took(began)));
+                }
+                if began.elapsed() >= limit {
+                    return Err(format!("{} after {} s", if yes(step, "change") { "nothing changed" } else { "it still moves" }, limit.as_secs_f64()));
+                }
+            }
+        }
+        nap(run, (seconds.unwrap_or(1.0).max(0.0) * 1_000.0) as u64)?;
+        Ok(format!("Waited {} s", seconds.unwrap_or(1.0)))
+    }
+
+    /// A picture of a window with its open menus, as it lies on the screen.
+    fn window_area(&mut self, w: &Window) -> Result<Rect> {
+        let screens = self.desk.screens()?;
+        let whole = screens.iter().fold(Rect::default(), |a, s| a.join(&s.rect));
+        let popups = self.desk.windows()?.into_iter().filter(|p| p.popup && p.pid == w.pid).fold(Rect::default(), |a, p| a.join(&p.rect));
+        Ok(w.rect.join(&popups).meet(&whole))
+    }
+
+    fn give(&mut self, session: &str, picture: Picture, area: Rect, window: Option<&Window>) -> Picture {
+        let small = picture.within(SIDE);
+        self.session(session).frame = Some(Frame { area, w: small.w, h: small.h, window: window.map(|w| (w.id, w.rect)) });
+        small
+    }
+
+    fn screenshot(&mut self, run: &mut Run, step: &Value) -> Result<(String, Picture)> {
+        let session = run.ask.session.clone();
+        if let Some(why) = self.desk.closed() {
+            return Err(why);
+        }
+        let screens = self.desk.screens()?;
+        let whole = screens.iter().fold(Rect::default(), |a, s| a.join(&s.rect));
+        let mut window = match get(step, &["window"]) {
+            Some(w) => Some(self.named(&session, w)?),
+            None => None,
+        };
+        let region = get(step, &["region", "clip"]).and_then(|r| match r {
+            Value::Array(a) if a.len() == 4 => Some([number(&a[0])?, number(&a[1])?, number(&a[2])?, number(&a[3])?]),
+            Value::Object(_) => Some([num(r, "x")?, num(r, "y")?, num(r, "w").or_else(|| num(r, "width"))?, num(r, "h").or_else(|| num(r, "height"))?]),
+            _ => None,
+        });
+        let (mut area, mut what) = (whole, String::from("the whole desktop"));
+        let mut portrait = None;
+        if let Some(v) = target_of(step) {
+            let (w, line) = self.meant(run, step, v, Want::Any)?;
+            let r = line.rect;
+            area = Rect::new(r.x - 12, r.y - 12, r.w + 24, r.h + 24).meet(&whole);
+            what = self.brief(&line);
+            window = Some(w);
+        } else if let Some([x, y, w, h]) = region {
+            // In the latest picture's pixels, or the desktop's before one.
+            let r = match self.session(&session).frame.clone().filter(|_| window.is_none()) {
+                Some(f) => {
+                    let (a, b) = (f.point(x, y, None), f.point(x + w, y + h, None));
+                    Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1)
+                }
+                None => {
+                    let o = window.as_ref().map(|w| w.rect).unwrap_or_default();
+                    Rect::new(o.x + x as i32, o.y + y as i32, w as i32, h as i32)
+                }
+            };
+            area = r.meet(&whole);
+            what = "that part".into();
+        } else if let Some(w) = &window {
+            if w.minimised {
+                return Err(format!("{} is minimised: bring it back with window{{\"window\":\"{}\",\"do\":\"restore\"}}", w.program, cap(&w.title, 60)));
+            }
+            area = self.window_area(w)?;
+            what = self.label(&session, w);
+            if !w.front {
+                portrait = self.desk.portrait(w.id)?.filter(|p| !p.plain());
+                if portrait.is_some() {
+                    area = w.rect;
+                }
+            }
+        } else if let Some(n) = num(step, "screen") {
+            let s = screens.get((n as usize).saturating_sub(1)).ok_or_else(|| format!("there are {} screens", screens.len()))?;
+            (area, what) = (s.rect, format!("screen {}", n as usize));
+        }
+        if let Some(w) = window.as_ref() {
+            if let Some(why) = guard::persons(w) {
+                return Err(why);
+            }
+        }
+        if area.empty() {
+            return Err("that place is outside the screens".into());
+        }
+        let mut pic = match portrait {
+            Some(p) => p,
+            None => self.desk.capture(area)?,
+        };
+        if pic.plain() && region.is_none() && target_of(step).is_none() {
+            run.notes.push("it is all one color: a program can keep itself out of pictures, or the screen is off".into());
+        }
+        if yes(step, "marks") {
+            let w = match &window {
+                Some(w) => w.clone(),
+                None => self.current(&session)?,
+            };
+            let view = self.look(&session, &w)?;
+            let f = Frame { area, w: pic.w, h: pic.h, window: None };
+            for l in &view.lines {
+                if let Some(i) = l.index.filter(|_| !l.rect.empty() && !l.rect.meet(&area).empty()) {
+                    let (a, b) = (f.back(l.rect.x, l.rect.y), f.back(l.rect.x + l.rect.w, l.rect.y + l.rect.h));
+                    pic.mark(Rect::new(a.0, a.1, b.0 - a.0, b.1 - a.1), i);
+                }
+            }
+        }
+        // A small part is shown larger, so that it can be read.
+        let long = pic.w.max(pic.h).max(1);
+        if long < 500 {
+            pic = pic.larger((1_000 / long).clamp(1, 4));
+        }
+        let size = (area.w, area.h);
+        let pic = self.give(&session, pic, area, window.as_ref());
+        let shown = if (pic.w as i32, pic.h as i32) == size { String::new() } else { format!(", shown at {}x{}", pic.w, pic.h) };
+        let hint = if pic.w < size.0 as u32 { " Small text: screenshot{\"region\":[x,y,w,h]} shows a part in full." } else { "" };
+        Ok((format!("Picture of {what} (screen {}x{}{shown}). x and y of the next action are pixels of this picture.{hint}", size.0, size.1), pic))
+    }
+
+    fn state(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let session = run.ask.session.clone();
+        let mut out = String::new();
+        if let Some(why) = self.desk.closed() {
+            out.push_str(&format!("{why}.\n"));
+        }
+        let from = num(step, "from").unwrap_or(0.0).max(0.0) as usize;
+        let named = get(step, &["window"]).or_else(|| get(step, &["target"]));
+        let current = match named {
+            Some(w) => Ok(self.named(&session, w)?),
+            None => self.current(&session),
+        };
+        if named.is_none() && from == 0 {
+            let screens = self.desk.screens()?;
+            if screens.len() > 1 {
+                let list: Vec<String> = screens.iter().enumerate().map(|(i, s)| format!("{} is {}x{} at {}, {}", i + 1, s.rect.w, s.rect.h, s.rect.x, s.rect.y)).collect();
+                out.push_str(&format!("Screens: {}\n", list.join("; ")));
+            }
+            out.push_str("Windows, the topmost first:\n");
+            let all = self.windows(&session)?;
+            for w in all.iter().filter(|w| !w.popup && !w.shell) {
+                let label = self.label(&session, w);
+                let mut more = String::new();
+                for (is, word) in [(w.front, "in front"), (w.minimised, "minimised"), (w.blocked, "waits for its dialog"), (w.raised, "runs as administrator: only the person works in it")] {
+                    if is {
+                        more.push_str(&format!(", {word}"));
+                    }
+                }
+                if self.mine(w) {
+                    more.push_str(", Meccha itself: not to be worked in");
+                } else if guard::persons(w).is_some() {
+                    more.push_str(", only the person works in it");
+                }
+                out.push_str(&format!("  {label}{more}\n"));
+            }
+        }
+        match current {
+            Ok(w) => {
+                let label = self.label(&session, &w);
+                match self.look(&session, &w) {
+                    Ok(view) => out.push_str(&format!("Controls of {label}:\n{}", view.show(from, WHOLE))),
+                    Err(e) => out.push_str(&format!("{label}: {e}\n")),
+                }
+            }
+            Err(e) => out.push_str(&format!("Now {e}\n")),
+        }
+        Ok(out)
+    }
+
+    fn find(&mut self, run: &mut Run, step: &Value) -> Result<String> {
+        let session = run.ask.session.clone();
+        let q = get(step, &["query", "text", "target", "name"]).map(text_of).filter(|q| !q.trim().is_empty()).ok_or("find needs a query")?;
+        let limit = num(step, "limit").unwrap_or(25.0).max(1.0) as usize;
+        let first = match get(step, &["window"]) {
+            Some(w) => self.named(&session, w)?,
+            None => self.current(&session)?,
+        };
+        let mut look = vec![first.clone()];
+        if get(step, &["window"]).is_none() {
+            let all = self.windows(&session)?;
+            look.extend(all.into_iter().filter(|w| !w.popup && !w.shell && !w.minimised && w.id != first.id).take(12));
+        }
+        let mut out = String::new();
+        let mut found = first.id;
+        let began = Instant::now();
+        for (i, w) in look.iter().enumerate() {
+            // The others only when the one worked in has nothing.
+            if i > 0 && (!out.is_empty() || began.elapsed() > Duration::from_secs(4) || run.ask.stop.load(Ordering::Relaxed)) {
+                break;
+            }
+            let Ok(view) = self.look(&session, w) else { continue };
+            let hits = view.find(&q);
+            if hits.is_empty() {
+                continue;
+            }
+            found = w.id;
+            out.push_str(&format!("In {}:\n", self.label(&session, w)));
+            for l in hits.iter().take(limit) {
+                let near = view.before(l);
+                let near = if near.is_empty() || near == l.text { String::new() } else { format!(" (after \"{near}\")") };
+                out.push_str(&format!("  {}{}{near}\n", Line { depth: 0, ..(*l).clone() }.show(), if l.away { ", out of view" } else { "" }));
+            }
+            if hits.len() > limit {
+                out.push_str(&format!("  … {} more\n", hits.len() - limit));
+            }
+        }
+        self.session(&session).window = Some(found);
+        if out.is_empty() {
+            return Err(format!("nothing on the screen matches \"{q}\". A program that draws everything itself names no controls: look with screenshot"));
+        }
+        Ok(out)
+    }
+
+    /// What is different on the desktop since `before`.
+    fn news(&mut self, run: &mut Run, before: &Before) -> Result<(String, Option<Window>)> {
+        let session = run.ask.session.clone();
+        let all = self.windows(&session)?;
+        let mut out = String::new();
+        for w in all.iter().filter(|w| !w.popup && !w.shell) {
+            match before.windows.iter().find(|o| o.id == w.id) {
+                None => out.push_str(&format!("New window: {}{}\n", self.label(&session, w), if w.front { ", in front" } else { "" })),
+                Some(o) if o.title != w.title => out.push_str(&format!("Window title now: {}\n", self.label(&session, w))),
+                _ => {}
+            }
+        }
+        for o in before.windows.iter().filter(|o| !o.popup && !o.shell && !all.iter().any(|w| w.id == o.id)) {
+            out.push_str(&format!("Closed: {}\n", self.label(&session, o)));
+        }
+        let Ok(now) = self.current_of(&session, &all) else { return Ok((out, None)) };
+        if let Some(why) = guard::persons(&now) {
+            out.push_str(&format!("In front now: {why}\n"));
+            return Ok((out, None));
+        }
+        let view = match self.look(&session, &now) {
+            Ok(v) => v,
+            Err(e) => {
+                out.push_str(&format!("{e}\n"));
+                return Ok((out, Some(now)));
+            }
+        };
+        match before.view.as_ref().filter(|v| v.window == now.id) {
+            Some(old) => match view.since(old, CHANGED) {
+                Some(changes) => out.push_str(&changes),
+                None if out.is_empty() => {
+                    let moved = before.window == Some(now.id) && differing(&before.glimpse, &self.desk.glimpse(now.rect).unwrap_or_default()) > 2;
+                    out.push_str(if moved { "The picture changed, though no named control did: look with screenshot.\n" } else { "Nothing changed that can be seen. If something should have: wait, or act another way (click with \"by\":\"mouse\").\n" });
+                }
+                None => {}
+            },
+            None => out.push_str(&format!("Controls of {}:\n{}", self.label(&session, &now), view.show(0, FRESH))),
+        }
+        Ok((out, Some(now)))
+    }
+
+    /// Which programs a call acts in, for the person who is asked; `None`
+    /// where it cannot be known yet.
+    pub fn programs(&mut self, session: &str, input: &Value) -> Vec<Option<String>> {
+        let steps = if action(input) == "batch" { steps_of(input) } else { vec![input.clone()] };
+        let mut out: Vec<Option<String>> = Vec::new();
+        let mut now: Option<String> = None;
+        for step in &steps {
+            if only_looks(step) {
+                continue;
+            }
+            let place = match action(step).as_str() {
+                "open" => {
+                    let name = get(step, &["name", "path", "url", "program", "text", "target"]).map(text_of).unwrap_or_default();
+                    let running = self.desk.windows().ok().and_then(|all| all.into_iter().find(|w| !is_document(&name) && !w.shell && (guard::same_program(&name, &w.program) || guard::same_program(&name, &w.file))));
+                    let called = running.map_or_else(|| opened_as(&name), |w| w.program);
+                    now = Some(called.clone());
+                    // A file or an address is its own question.
+                    if is_document(&name) || get(step, &["args", "arguments"]).is_some() { None } else { Some(called) }
+                }
+                "clipboard" => Some(CLIPBOARD.into()),
+                "key" | "hold" if keys_of(step).is_ok_and(|k| global(&k)) => Some(DESKTOP.into()),
+                // In whatever the call itself has opened by then.
+                _ if now.is_some() && target_of(step).and_then(as_index).is_none() && get(step, &["window", "x"]).is_none() => now.clone(),
+                _ => self.program_of(session, step),
+            };
+            if !out.contains(&place) {
+                out.push(place);
+            }
+        }
+        out
+    }
+
+    fn program_of(&mut self, session: &str, step: &Value) -> Option<String> {
+        let called = |w: &Window| if w.shell { DESKTOP.to_string() } else { w.program.clone() };
+        if let Some(i) = target_of(step).and_then(as_index) {
+            let id = self.session(session).seen.get(&i)?.0;
+            return self.desk.windows().ok()?.iter().find(|w| w.id == id).map(called);
+        }
+        if let Some(w) = get(step, &["window"]) {
+            return self.named(session, w).ok().map(|w| called(&w));
+        }
+        if action(step) == "window" {
+            if let Some(w) = get(step, &["name", "target"]) {
+                return self.named(session, w).ok().map(|w| called(&w));
+            }
+        }
+        if target_of(step).is_none() {
+            if let Some((x, y)) = num(step, "x").zip(num(step, "y")).filter(|_| action(step) != "window") {
+                let (x, y) = self.on_screen(session, x, y).ok()?;
+                return self.window_at(session, x, y).ok()?.map(|w| called(&w));
+            }
+        }
+        self.current(session).ok().map(|w| called(&w))
+    }
+
+    // ── The call ───────────────────────────────────────────────────────
+
+    pub fn run(&mut self, ask: &Ask, watch: &mut dyn Watch) -> Reply {
+        let mut run = Run { ask, watch, at: None, own_esc: false, notes: Vec::new(), pointer: None, opened: Vec::new() };
+        let reply = self.answer(&mut run);
+        self.desk.release();
+        reply
+    }
+
+    fn answer(&mut self, run: &mut Run) -> Reply {
+        let input = run.ask.input.clone();
+        let act = action(&input);
+        let what = said(&input);
+        let session = run.ask.session.clone();
+        let fine = |text: String| Reply { text, quotes: true, shown: Shown { what: what.clone(), ..Shown::default() }, ..Reply::default() };
+        let bad = |text: String| Reply { error: true, ..fine(sentence(&text)) };
+        match act.as_str() {
+            "state" => return self.state(run, &input).map_or_else(bad, fine),
+            "find" => return self.find(run, &input).map_or_else(bad, fine),
+            "clipboard" if only_looks(&input) => return self.put(run, &input).map_or_else(bad, fine),
+            "cursor" => {
+                let p = match self.desk.pointer() {
+                    Ok(p) => p,
+                    Err(e) => return bad(e),
+                };
+                let (x, y) = self.session(&session).frame.as_ref().map_or((p.x, p.y), |f| f.back(p.x, p.y));
+                return Reply { quotes: false, ..fine(format!("Cursor at {x}, {y} (in the latest picture; on the desktop {}, {}).", p.x, p.y)) };
+            }
+            "screenshot" => {
+                return match self.screenshot(run, &input) {
+                    Ok((text, picture)) => {
+                        let shown = Shown { what: what.clone(), pointer: None, picture: Some(picture) };
+                        run.watch.shown(&shown);
+                        Reply { shown, ..fine(with_notes(text, &mut run.notes)) }
+                    }
+                    Err(e) => bad(e),
+                };
+            }
+            _ => {}
+        }
+        // Everything else may change something: what was there before it.
+        let steps = if act == "batch" { steps_of(&input) } else { vec![input.clone()] };
+        if steps.is_empty() {
+            return bad("batch needs steps: [{\"action\":\"click\",\"target\":\"File\"},{\"action\":\"click\",\"target\":\"Save\"}]".into());
+        }
+        let acts = !only_looks(&input);
+        if acts {
+            if let Err(e) = self.courteous(run) {
+                return bad(e);
+            }
+        }
+        let mut before = Before { view: self.session(&session).view.clone(), ..Before::default() };
+        before.windows = match self.windows(&session) {
+            Ok(w) => w,
+            Err(e) => return bad(e),
+        };
+        if let Ok(w) = self.current_of(&session, &before.windows.clone()) {
+            before.window = Some(w.id);
+            before.glimpse = self.desk.glimpse(w.rect).unwrap_or_default();
+            // The first call of a session: what is there now is what changes.
+            if acts && before.view.as_ref().is_none_or(|v| v.window != w.id) && action(&steps[0]) != "open" {
+                before.view = self.look(&session, &w).ok();
+            }
+        }
+        let mut told = Vec::new();
+        let mut picture = None;
+        let mut failed = None;
+        for (i, step) in steps.iter().enumerate() {
+            let name = action(step);
+            let done = match name.as_str() {
+                "state" => self.state(run, step),
+                "find" => self.find(run, step),
+                "wait" => self.wait(run, step),
+                "clipboard" if only_looks(step) => self.put(run, step),
+                "screenshot" => self.screenshot(run, step).map(|(text, p)| {
+                    picture = Some(p);
+                    text
+                }),
+                _ => self.step(run, step),
+            };
+            let nth = if steps.len() > 1 { format!("{}. ", i + 1) } else { String::new() };
+            match done {
+                Ok(text) => {
+                    told.push(format!("{nth}{}", with_notes(sentence(&text), &mut run.notes)));
+                    if steps.len() > 1 {
+                        run.watch.shown(&Shown { what: said(step), pointer: run.pointer, picture: None });
+                    }
+                }
+                Err(e) => {
+                    let left = steps.len() - i - 1;
+                    let rest = if left > 0 { format!(" The {left} steps after it were not done.") } else { String::new() };
+                    told.push(format!("{nth}{}{rest}", with_notes(sentence(&e), &mut run.notes)));
+                    failed = Some(e);
+                    break;
+                }
+            }
+            // The next step finds what this one brought up.
+            if i + 1 < steps.len() && !only_looks(step) {
+                let area = self.current(&session).map(|w| w.rect).unwrap_or_default();
+                if let Err(e) = self.settle(run, area, Duration::from_millis(150)) {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        self.desk.release();
+        let mut text = told.join("\n");
+        text.push('\n');
+        // Stopped, taken over, or nothing was done: nothing to look for.
+        if failed.as_deref().is_some_and(|e| e == STOPPED || e.starts_with("the person took over") || told.len() == 1 && run.pointer.is_none() && act != "wait") {
+            return Reply { error: true, ..fine(text) };
+        }
+        let mut shown = Shown { what: what.clone(), pointer: run.pointer, picture: None };
+        if acts || act == "wait" {
+            let area = self.current(&session).map(|w| w.rect).unwrap_or_default();
+            if acts {
+                match self.settle(run, area, PATIENCE) {
+                    Ok(true) => text.push_str("(still moving)\n"),
+                    Ok(false) => {}
+                    Err(_) => return Reply { error: true, ..fine(text) },
+                }
+            }
+            match self.news(run, &before) {
+                Ok((news, now)) => {
+                    text.push_str(&news);
+                    let wanted = run.ask.sees && picture.is_none() && get(&input, &["screenshot_after"]).is_none_or(|v| on_off(v) != Some(false));
+                    if let Some(w) = now.filter(|_| wanted) {
+                        if let Ok(area) = self.window_area(&w) {
+                            if let Ok(p) = self.desk.capture(area) {
+                                let p = self.give(&session, p, area, Some(&w));
+                                text.push_str(&format!("A picture of the window is attached ({}x{}): x and y are its pixels.\n", p.w, p.h));
+                                picture = Some(p);
+                            }
+                        }
+                    }
+                }
+                Err(e) => text.push_str(&format!("{e}\n")),
+            }
+        }
+        if let (Some(p), Some(f)) = (shown.pointer, self.session(&session).frame.as_ref().filter(|_| picture.is_some())) {
+            shown.pointer = Some(f.back(p.0, p.1));
+        }
+        shown.picture = picture;
+        run.watch.shown(&shown);
+        Reply { text, error: failed.is_some(), shown, quotes: true }
+    }
+}
+
+/// What a call finds before it acts.
+#[derive(Default)]
+struct Before {
+    windows: Vec<Window>,
+    window: Option<u64>,
+    view: Option<View>,
+    glimpse: Vec<u8>,
+}
+
+/// Keys the desktop takes, whatever is in front.
+fn global(all: &[Vec<String>]) -> bool {
+    let mac = cfg!(target_os = "macos");
+    all.iter().any(|c| {
+        let has = |k: &str| c.iter().any(|x| x == k);
+        !mac && has("win") || has("alt") && (has("tab") || has("esc")) || has("ctrl") && has("alt") && has("delete") || mac && has("win") && (has("tab") || has("space")) || c.len() == 1 && has("printscreen")
+    })
+}
+
+/// The name a program goes by before it runs.
+fn opened_as(name: &str) -> String {
+    if is_document(name) {
+        return cap(name, 120);
+    }
+    let bare = name.trim_end_matches(".exe").trim_end_matches(".app");
+    let mut c = bare.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str())
+}
+
+fn taken(how: &str) -> String {
+    format!("the person took over: they {how}. Stopped, and every key and button is let go. Their work comes first: ask them, or wait until they are done, before you go on")
+}
+
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    let mut out = c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str());
+    if !out.ends_with(['.', '\n', ':', '!', '?', ')', '"']) {
+        out.push('.');
+    }
+    out
+}
+
+fn with_notes(mut text: String, notes: &mut Vec<String>) -> String {
+    for n in notes.drain(..) {
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        text.push_str(&format!(" ({n})"));
+    }
+    text
+}
