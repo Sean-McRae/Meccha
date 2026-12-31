@@ -139,15 +139,15 @@ pub fn look_after(ctx: &ToolContext, task: &BackgroundTask, reads: bool, began: 
     let _ = task.going.owner.set(ctx.session_id.clone());
     tokio::spawn(async move {
         let what = first_words(&task.command);
-        let (mut warned, mut turns) = (false, 0u32);
+        let (mut warned, mut looked) = (false, Instant::now());
         let status = loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            super::registry::stir(Duration::from_millis(250)).await;
             let status = task.status.lock().unwrap().clone();
             if status != "running" {
                 break status;
             }
-            turns += 1;
-            if turns % 8 == 0 {
+            if looked.elapsed() >= Duration::from_secs(2) {
+                looked = Instant::now();
                 let tail = String::from_utf8_lossy(&file_tail(&task.output_path, 4_096)).into_owned();
                 task.going.progress.lock().unwrap_or_else(|p| p.into_inner()).look(&tail);
                 let left = clock::limit(&ctx.state).map(|l| l.left());

@@ -16,6 +16,7 @@ mod office;
 pub mod pages;
 pub mod picture;
 pub mod readers;
+pub mod ready;
 pub mod registry;
 pub mod repl;
 pub mod running;
@@ -352,6 +353,8 @@ pub struct AppState {
     pub clock: crate::clock::Clock,
     /// How earlier runs of a command went.
     pub runs: crate::again::Runs,
+    /// Shells that wait for the next command.
+    pub ready: Mutex<Vec<ready::Ready>>,
     /// Something is to be made: what works on this machine is worth telling.
     pub making: std::sync::atomic::AtomicBool,
     /// Subagents started with `run_in_background` and their unread reports.
@@ -401,6 +404,7 @@ impl Default for AppState {
             so_far: Default::default(),
             clock: Default::default(),
             runs: Default::default(),
+            ready: Default::default(),
             making: Default::default(),
             background_agents: crate::swarm::BackgroundAgents::default(),
             review: Default::default(),
@@ -730,9 +734,13 @@ pub struct ToolContext {
     /// The model itself made this call: one that takes long may go on in the
     /// background. A program or another tool that called needs the result.
     pub long_goes_on: bool,
+    /// What follows of a call that runs while it is written.
+    pub steps: Option<Steps>,
     /// The id of the model's call that runs; empty outside one.
     pub call: String,
 }
+
+pub type Steps = Arc<Mutex<Option<std::sync::mpsc::Receiver<meccha_desk::hands::Next>>>>;
 
 impl ToolContext {
     /// A live mission nobody is attending.
@@ -1826,8 +1834,9 @@ async fn handle_bash_output(ctx: &ToolContext, input: &Value) -> ToolOutcome {
         && task.status.lock().unwrap().as_str() == "running"
         // What the person writes goes before what is waited for.
         && !agent::person_waits(ctx)
+        && !registry::urgent(&ctx.session_id)
     {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        registry::stir(std::time::Duration::from_millis(50)).await;
     }
     let status = watched.end(&task);
     let total = size(&task.output_path);
@@ -2490,6 +2499,7 @@ pub(crate) mod tests {
             interactive: false,
             event_tx: None,
             long_goes_on: false,
+            steps: None,
             call: String::new(),
         }
     }

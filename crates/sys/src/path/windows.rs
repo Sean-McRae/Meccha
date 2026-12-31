@@ -152,6 +152,59 @@ pub fn program_endings() -> Vec<String> {
     std::iter::once(String::new()).chain(list.split(';').filter(|e| !e.is_empty()).map(str::to_ascii_lowercase)).collect()
 }
 
+/// The names in a folder of programs, small. A `PATH` of Windows has some
+/// fifty folders and a program a dozen endings: asked for one by one, each
+/// program that is not there cost 70 ms, and a list of them seconds.
+pub(super) struct Held(Option<std::sync::Arc<Listing>>);
+
+struct Listing {
+    /// When the folder last changed, as it says itself.
+    changed: Option<std::time::SystemTime>,
+    listed: std::time::Instant,
+    /// `None`: it does not say.
+    names: Option<std::collections::HashSet<String>>,
+}
+
+/// So long nothing is asked again.
+const FRESH: std::time::Duration = std::time::Duration::from_millis(200);
+/// A disk that does not note when a folder changes is read anew after this.
+const LISTED_FOR: std::time::Duration = std::time::Duration::from_secs(20);
+
+impl Held {
+    pub(super) fn of(dir: &Path) -> Held {
+        type Known = std::collections::HashMap<PathBuf, (std::time::Instant, std::sync::Arc<Listing>)>;
+        static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+        // Another folder tomorrow.
+        if !dir.is_absolute() {
+            return Held(None);
+        }
+        let known = || KNOWN.lock().unwrap_or_else(|p| p.into_inner());
+        let before = known().get_or_insert_with(Known::new).get(dir).cloned();
+        if let Some((asked, listing)) = &before {
+            if asked.elapsed() < FRESH {
+                return Held(Some(listing.clone()));
+            }
+        }
+        // Not under the lock: a folder on a slow drive holds up nobody else.
+        let changed = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+        let same = before.map(|(_, listing)| listing).filter(|l| l.changed == changed && l.listed.elapsed() < LISTED_FOR);
+        let listing = same.unwrap_or_else(|| {
+            let names = match std::fs::read_dir(dir) {
+                Ok(all) => Some(all.flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Default::default()),
+                Err(_) => None,
+            };
+            std::sync::Arc::new(Listing { changed, listed: std::time::Instant::now(), names })
+        });
+        known().get_or_insert_with(Known::new).insert(dir.to_path_buf(), (std::time::Instant::now(), listing.clone()));
+        Held(Some(listing))
+    }
+
+    pub(super) fn may_hold(&self, file: &str) -> bool {
+        self.0.as_ref().and_then(|l| l.names.as_ref()).is_none_or(|names| names.contains(&file.to_lowercase()))
+    }
+}
+
 /// Windows can start it: `npm` beside `npm.cmd` is a script for bash.
 pub(super) fn is_program(path: &Path) -> bool {
     let ending = path.extension().map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()));

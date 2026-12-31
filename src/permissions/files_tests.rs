@@ -61,6 +61,22 @@ fn a_file_that_may_not_be_read_is_not_uploaded_however_the_call_is_written() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `open` finds its file under any of these names.
+#[test]
+fn a_file_that_may_not_be_read_is_not_opened_on_the_desktop() {
+    let (_dir, cwd) = project();
+    let e = engine(&cwd, PermissionMode::BypassPermissions, json!({"deny": ["Read(private/**)"]}));
+    for field in ["name", "path", "url", "program", "text", "target"] {
+        for call in [json!({"action": "open", field: "private/pay.txt"}), json!({"action": "batch", "steps": [{"action": "wait", "seconds": 1}, {"action": "open", field: "private/pay.txt"}]})] {
+            assert!(matches!(e.check("Computer", &call), Decision::Deny(_)), "{call}");
+        }
+        let other = json!({"action": "open", field: "open.txt"});
+        assert!(!matches!(e.check("Computer", &other), Decision::Deny(_)), "{other}");
+    }
+    let click = json!({"action": "click", "target": "Save"});
+    assert!(!matches!(e.check("Computer", &click), Decision::Deny(_)), "{click}");
+}
+
 #[test]
 fn a_command_started_in_another_folder_reads_from_there() {
     let (_dir, cwd) = project();

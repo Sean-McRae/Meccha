@@ -33,6 +33,16 @@ pub fn run(line: &str) -> Vec<String> {
     vec!["bash".into(), "-lc".into(), line.into()]
 }
 
+/// Moves its input out of the way of the settings, then becomes the shell the
+/// command would have had.
+const MOVED: &str = r#"exec 9<&0 </dev/null; exec -a "$0" "$BASH" -lc "$1""#;
+
+/// A shell like [`run`]'s that has read the settings and then takes one
+/// command line, up to a zero byte, from its input.
+pub fn waiting() -> Option<Vec<String>> {
+    Some(vec!["bash".into(), "-c".into(), MOVED.into(), "bash".into(), super::TAKES_ONE.into()])
+}
+
 /// What to put before a command line that is to find programs in these
 /// folders too.
 pub fn also_on_path(dirs: &[&Path]) -> String {
