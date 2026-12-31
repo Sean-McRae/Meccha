@@ -69,7 +69,7 @@ const SAID: &[(&str, &str, &str)] = &[
     ("to_y", "number", ""),
     ("direction", "=up|down|left|right|top|bottom", ""),
     ("amount", "number", "scroll: notches of the wheel (default 3)."),
-    ("do", "=focus|front|move|resize|minimise|maximise|restore|close", "window: what to do with it."),
+    ("do", "=focus|front|move|resize|minimise|maximise|restore|close|go on|put back|drop", "window: what to do with it. drag: what becomes of the one you hold: go on, put back or drop."),
     ("w", "number", ""),
     ("h", "number", ""),
     ("gone", "string", "wait: until these words are gone."),
@@ -603,10 +603,20 @@ fn shared(app: &crate::config::AppConfigFile) -> Shared {
 
 async fn once(ctx: &ToolContext, backend: &Backend, input: Value, asked: &Placed) -> Result<Reply, String> {
     let stop = Stop(Arc::new(AtomicBool::new(false)));
-    let ask = Ask { session: ctx.session_id.clone(), input, sees: ctx.runtime.provider.images_allowed(), pointer: own_cursor(&ctx.runtime.app_config), shared: shared(&ctx.runtime.app_config), stop: stop.0.clone(), more: ctx.steps.as_ref().and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).take()) };
+    let hold = Arc::new(AtomicBool::new(false));
+    let ask = Ask { session: ctx.session_id.clone(), input, sees: ctx.runtime.provider.images_allowed(), pointer: own_cursor(&ctx.runtime.app_config), shared: shared(&ctx.runtime.app_config), stop: stop.0.clone(), hold: hold.clone(), more: ctx.steps.as_ref().and_then(|s| s.lock().unwrap_or_else(|p| p.into_inner()).take()) };
     let watch = Box::new(Guard { ctx: ctx.clone(), asked: asked.clone() });
     let backend = backend.clone();
-    tokio::task::spawn_blocking(move || worker::run(&backend, ask, watch)).await.unwrap_or_else(|e| Err(e.to_string()))
+    let mut answer = tokio::task::spawn_blocking(move || worker::run(&backend, ask, watch));
+    let answer = tokio::select! {
+        done = &mut answer => done,
+        // What goes on ends where nothing is left half done, and says so.
+        () = crate::agent::person_wrote(ctx) => {
+            hold.store(true, Ordering::Relaxed);
+            answer.await
+        }
+    };
+    answer.unwrap_or_else(|e| Err(e.to_string()))
 }
 
 /// Notes each step in `log.txt` instead of doing it, `stop` ends the list.

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 /// A call as Meccha makes it: orders go on between calls.
 fn call(input: Value) -> Reply {
-    let ask = Ask { session: "g".into(), input, sees: true, pointer: false, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None };
+    let ask = Ask { session: "g".into(), input, sees: true, pointer: false, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), hold: Arc::default(), more: None };
     worker::run(&backend(), ask, Box::new(All)).unwrap()
 }
 

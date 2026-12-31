@@ -187,6 +187,7 @@ pub fn let_go(session: &str) {
         let session = session.to_string();
         let _ = tx.send(Box::new(move |hands| {
             hands.let_go(&session, "the person stopped you");
+            hands.put_down(&session, "the person stopped you");
             hands.close_eye(&session);
         }));
     }

@@ -11,7 +11,7 @@ pub const GRAMMAR: &str = "\
 click 511,413 | click \"Save\" | click 12 (also double, right, hover; with ctrl; if same; does \"sends it\")
 type hello | type \"Name\": Ada | set \"Name\" = Ada | set \"Loud\" on
 key ctrl+s | key down x5 | hold shift 2
-drag 10,10 200,80 | scroll down 3 | scroll down 3 at \"List\"
+drag 10,10 200,80 | drag put back | scroll down 3 | scroll down 3 at \"List\"
 wait 0.5 | wait change | wait still | wait \"Saved\" | wait gone \"Saving\"
 open notepad | focus \"Untitled\" | close \"Untitled\" | find words | state";
 
@@ -91,6 +91,8 @@ pub fn step(line: &str) -> Result<Option<Value>> {
                 Place::On(v) => put("target", v),
             }
         }
+        // One that is held.
+        "drag" if matches!(r.0, "go on" | "put back" | "drop") => put("do", json!(std::mem::take(&mut r.0))),
         "drag" => {
             let from = r.next().ok_or_else(|| needs("two places"))?;
             r.skip("to");
@@ -326,6 +328,7 @@ mod tests {
         same("key down down x5", json!({"action": "key", "keys": "down down", "times": 5}));
         same("hold shift+w 1.5", json!({"action": "hold", "keys": "shift+w", "seconds": 1.5}));
         same("drag 10,10 200,80", json!({"action": "drag", "x": 10.0, "y": 10.0, "to_x": 200.0, "to_y": 80.0}));
+        same("drag put back", json!({"action": "drag", "do": "put back"}));
         same("drag \"a.txt\" to \"Bin\"", json!({"action": "drag", "target": "a.txt", "to": "Bin"}));
         same("scroll down 3", json!({"action": "scroll", "direction": "down", "amount": 3.0}));
         same("scroll down at \"List\"", json!({"action": "scroll", "direction": "down", "target": "List"}));
@@ -341,7 +344,7 @@ mod tests {
         for wrong in ["fly 3", "click", "type", "drag 1,2"] {
             assert!(step(wrong).unwrap_err().contains("click \"Save\""), "{wrong}");
         }
-        assert_eq!(steps(GRAMMAR.replace(" (also double, right, hover; with ctrl; if same; does \"sends it\")", "").replace(" | ", "\n").as_str()).unwrap().len(), 23);
+        assert_eq!(steps(GRAMMAR.replace(" (also double, right, hover; with ctrl; if same; does \"sends it\")", "").replace(" | ", "\n").as_str()).unwrap().len(), 24);
     }
 
     #[test]

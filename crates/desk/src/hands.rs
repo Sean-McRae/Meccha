@@ -22,12 +22,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod eye;
+mod hung;
 mod play;
 mod press;
 mod same;
 pub use eye::{Opener, WATCHING};
 pub use play::{events, Event};
 pub use press::{judged_by, Press};
+use hung::HELD;
 use press::At;
 use same::{For, ONE_MOMENT};
 
@@ -106,6 +108,9 @@ pub struct Ask {
     pub shared: Shared,
     /// Set when nobody waits for the answer any more.
     pub stop: Arc<AtomicBool>,
+    /// Set when the person has written something: what goes on ends where
+    /// nothing is left half done.
+    pub hold: Arc<AtomicBool>,
     /// The call is still being written: what follows of it.
     pub more: Option<Receiver<Next>>,
 }
@@ -292,6 +297,12 @@ struct Run<'a> {
     rule: bool,
     /// A button is held down.
     dragging: bool,
+    /// What follows of a drag once it is there, in ms: so near its end it is
+    /// not held any more. And it is there.
+    tail: Option<u64>,
+    nearly: bool,
+    /// A step within another one: a drag in it cannot stand still.
+    within: bool,
     /// The window the person works in, as far as they chose it.
     theirs: u64,
     /// The windows there were before something is opened.
@@ -345,6 +356,12 @@ pub struct Hands {
     theirs: Option<Instant>,
     /// Still to be put back: a menu is open that this would close.
     owed: Option<Turn>,
+    /// A drag that stands still until the agent says what becomes of it, and
+    /// what came of one, for the next answer of its session.
+    hung: Option<hung::Hung>,
+    later: Vec<(String, String)>,
+    /// The step that is being done has done something already.
+    acted: bool,
     /// Where Meccha's own pointer is, and since when.
     own: (i32, i32),
     drawn: Option<Instant>,
@@ -640,7 +657,7 @@ fn is_document(name: &str) -> bool {
 
 impl Hands {
     pub fn new(desk: Box<dyn Desk>) -> Hands {
-        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, own: (0, 0), drawn: None, moved: false, halted: false, last: None, began: Instant::now(), sight: eye::Sight::default(), wrote: None, lively: HashSet::new(), went: false, odd: HashSet::new(), paces: HashMap::new(), did: None, needed: Default::default(), playing: None }
+        Hands { desk, sessions: HashMap::new(), heeds: HashMap::new(), ours: None, theirs: None, owed: None, hung: None, later: Vec::new(), acted: false, own: (0, 0), drawn: None, moved: false, halted: false, last: None, began: Instant::now(), sight: eye::Sight::default(), wrote: None, lively: HashSet::new(), went: false, odd: HashSet::new(), paces: HashMap::new(), did: None, needed: Default::default(), playing: None }
     }
 
     pub fn desk(&mut self) -> &mut dyn Desk {
@@ -650,6 +667,7 @@ impl Hands {
     /// Forget a session that has ended.
     pub fn forget(&mut self, session: &str) {
         self.let_go(session, "the session ended");
+        self.put_down(session, "the session ended");
         self.sessions.remove(session);
         if self.sessions.is_empty() {
             self.sight.rest("the session ended");
@@ -816,6 +834,9 @@ impl Hands {
         if run.ask.stop.load(Ordering::Relaxed) {
             return Err(STOPPED.into());
         }
+        if run.ask.hold.load(Ordering::Relaxed) && !run.nearly {
+            return Err(HELD.into());
+        }
         let (person, _) = self.person()?;
         if person.stop {
             return Err(taken(&format!("pressed {STOP}")));
@@ -915,6 +936,7 @@ impl Hands {
     /// Hand steps to the window worked in, or use the shared mouse and
     /// keyboard when it is their turn.
     fn send(&mut self, run: &mut Run, steps: &[Step]) -> Result<()> {
+        self.acted |= steps.iter().any(|s| !matches!(s, Step::Move { .. }));
         if run.shared {
             self.ours = Some(Instant::now());
             let done = self.desk.input(steps);
@@ -1038,7 +1060,7 @@ impl Hands {
             (run.unsure, run.was, run.field) = (None, None, None);
             tries += 1;
             let done = f(self, run);
-            self.desk.release();
+            self.loose();
             run.dragging = false;
             if !matches!(&done, Err(e) if e == MOVED || e == AGAIN) {
                 self.did = Some(Instant::now());
@@ -1195,6 +1217,7 @@ impl Hands {
         if self.playing_on() {
             return Some(self.beat());
         }
+        self.hangs();
         if self.last.is_some_and(|l| l.elapsed() > eye::IDLE) {
             self.sight.rest("the computer was not used for some minutes");
         }
@@ -1211,6 +1234,7 @@ impl Hands {
         if self.desk.person().is_ok_and(|p| p.stop) {
             self.halted = true;
             self.sight.rest("the person stopped you");
+            self.unhang(None, "the person stopped you");
         }
         // It stays while the agent thinks about its next step there.
         let idle = |at: Option<Instant>| at.is_none_or(|t| t.elapsed() > SEEN);
@@ -1277,6 +1301,9 @@ impl Hands {
             }
             if run.ask.stop.load(Ordering::Relaxed) {
                 return Err(STOPPED.into());
+            }
+            if run.ask.hold.load(Ordering::Relaxed) {
+                return Err(HELD.into());
             }
         }
     }
@@ -1419,6 +1446,7 @@ impl Hands {
             }
             if i < steps {
                 std::thread::sleep(Duration::from_millis(ms));
+                run.nearly = run.tail.is_some_and(|t| t + (steps - i) as u64 * ms < hung::NEARLY);
                 self.check(run)?;
             }
         }
@@ -1511,7 +1539,7 @@ impl Hands {
             if !some.is_empty() && (key.is_some() || some.chars().count() >= 16 || i + 1 == all.len()) {
                 self.send(run, &[Step::Text { text: std::mem::take(&mut some) }])?;
                 std::thread::sleep(Duration::from_millis(3));
-                self.check(run)?;
+                self.check(run).map_err(|e| if e == HELD { format!("{HELD}. Typed {} of {} characters", if key.is_some() { i } else { i + 1 }, all.len()) } else { e })?;
             }
             if let Some(key) = key {
                 self.send(run, &[Step::Press { key: key.into() }, Step::Let { key: key.into() }])?;
@@ -1601,7 +1629,7 @@ impl Hands {
         }
         self.allowed(run, w, step)?;
         for list in lists {
-            if self.desk.act(&list.node, &Act::Bring(name.into()))? {
+            if self.tell(&list.node, &Act::Bring(name.into()))? {
                 self.did = Some(Instant::now());
                 return Ok(true);
             }
@@ -1668,7 +1696,7 @@ impl Hands {
         self.check(run)?;
         let pane = list.rect.meet(&w.rect);
         let ((x, y), some) = (pane.center(), (pane.h / 90).max(1));
-        if !run.shared && self.desk.act(&list.node, &Act::Scroll { down: way * some, right: 0 })? {
+        if !run.shared && self.tell(&list.node, &Act::Scroll { down: way * some, right: 0 })? {
             self.point(run, x, y);
         } else {
             let wheel = self.glide(run, x, y, 1, 0).and_then(|()| self.send(run, &[Step::Wheel { down: way * (pane.h / 180).max(1), right: 0 }]));
@@ -1846,7 +1874,7 @@ impl Hands {
         let session = run.ask.session.clone();
         if let Some(line) = &mut place.line {
             if line.away || line.rect.empty() {
-                self.desk.act(&line.node, &Act::Show)?;
+                self.tell(&line.node, &Act::Show)?;
                 self.pause(run, 120)?;
                 self.did = Some(Instant::now());
                 let mut now = self.desk.node(&line.node)?;
@@ -1903,7 +1931,11 @@ impl Hands {
     /// One step; what was done, in words.
     fn step(&mut self, run: &mut Run, step: &Value) -> Result<String> {
         run.pointer = None;
+        self.acted = false;
         self.check(run)?;
+        if let Some(done) = self.onward(run, step) {
+            return done;
+        }
         self.ways(run, step, &mut |hands, run| hands.once(run, step))
     }
 
@@ -2071,7 +2103,7 @@ impl Hands {
                 self.aim(run, &place.window, &mut line, if act == Act::Press { For::Press } else { For::Change })?;
                 (what, place.line) = (format!("{how} {}", self.brief(&line)), Some(line.clone()));
                 let looked = Instant::now();
-                let done = self.desk.act(&line.node, &act)?;
+                let done = self.tell(&line.node, &act)?;
                 self.needed(&line, For::Press, looked.elapsed());
                 if !done {
                     (run.unsure, run.was) = (None, None);
@@ -2139,35 +2171,6 @@ impl Hands {
         })
     }
 
-    fn drag(&mut self, run: &mut Run, step: &Value) -> Result<String> {
-        let mut from = self.place(run, step, (&["target", "from", "index", "element"], "x", "y"), Want::Any)?.ok_or("drag needs where from (target, or x and y) and where to (to, or to_x and to_y)")?;
-        self.allowed(run, &from.window.clone(), step)?;
-        let mut to = self.place(run, step, (&["to"], "to_x", "to_y"), Want::Any)?.ok_or("drag needs where to: to (an [index] or a description), or to_x and to_y")?;
-        self.allowed(run, &to.window.clone(), step)?;
-        if !run.shared && to.window.id != from.window.id {
-            return Err(SHARED.into());
-        }
-        let end = if to.window.id == from.window.id && to.line.is_none() { to.point.unwrap_or_default() } else { self.reach(run, &mut to)? };
-        let start = self.reach(run, &mut from)?;
-        self.glide(run, start.0, start.1, 6, 2)?;
-        self.pause(run, 30)?;
-        self.send(run, &[Step::Down { button: Button::Left, count: 1 }])?;
-        run.dragging = true;
-        self.pause(run, 80)?;
-        // The first few pixels tell the program that this is a drag.
-        let nudge = |a: i32, b: i32| a + (b - a).signum() * 6.min((b - a).abs());
-        self.glide(run, nudge(start.0, end.0), nudge(start.1, end.1), 3, 12)?;
-        let far = (end.0 - start.0).abs().max((end.1 - start.1).abs());
-        let ms = (num(step, "seconds").unwrap_or(0.3) * 1_000.0).max(0.0) as u64;
-        let steps = (far / 12).clamp(12, 60);
-        self.glide(run, end.0, end.1, steps, (ms / steps as u64).max(3))?;
-        self.pause(run, 120)?;
-        self.send(run, &[Step::Up { button: Button::Left, count: 1 }])?;
-        run.dragging = false;
-        let said = |hands: &Self, p: &Place| p.line.as_ref().map_or_else(|| "there".to_string(), |l| hands.brief(l));
-        Ok(format!("Dragged {} to {}", from.line.as_ref().map_or_else(|| "from there".to_string(), |l| self.brief(l)), said(self, &to)))
-    }
-
     fn scroll(&mut self, run: &mut Run, step: &Value) -> Result<String> {
         let session = run.ask.session.clone();
         let mut place = match self.place(run, step, (&["target", "index", "element", "on"], "x", "y"), Want::Any)? {
@@ -2177,7 +2180,7 @@ impl Hands {
         self.allowed(run, &place.window.clone(), step)?;
         let direction = word(step, "direction").unwrap_or_else(|| "down".into()).to_lowercase();
         if let (Some(line), "into view" | "here" | "to") = (&place.line, direction.as_str()) {
-            self.desk.act(&line.node, &Act::Show)?;
+            self.tell(&line.node, &Act::Show)?;
             return Ok(format!("Brought {} into view", self.brief(line)));
         }
         let amount = num(step, "amount").or_else(|| num(step, "steps")).unwrap_or(3.0).abs().max(1.0) as i32;
@@ -2197,7 +2200,7 @@ impl Hands {
             None => self.look(&session, &place.window)?.lines.iter().rev().find(|l| l.rect.holds(x, y)).map(|l| l.node.clone()),
         };
         if let Some(id) = holder.filter(|_| !run.shared) {
-            if self.desk.act(&id, &Act::Scroll { down: down * amount, right: right * amount })? {
+            if self.tell(&id, &Act::Scroll { down: down * amount, right: right * amount })? {
                 self.point(run, x, y);
                 self.pause(run, 60)?;
                 if differing(&before, &self.glance(&place.window)) > 0 {
@@ -2243,7 +2246,7 @@ impl Hands {
             run.field = Some(line.node);
             return Ok(());
         }
-        if self.desk.act(&line.node, &Act::Focus)? {
+        if self.tell(&line.node, &Act::Focus)? {
             self.pause(run, 30)?;
             if self.desk.node(&line.node)?.is_some_and(|n| n.focused) {
                 return Ok(());
@@ -2276,7 +2279,7 @@ impl Hands {
         } else if let Some(id) = self.left_off(run, &window)? {
             // Only over what is marked: where else the letters belong, the
             // field alone knows.
-            over = !clear && self.desk.act(&id, &Act::Write(text.clone()))?;
+            over = !clear && self.tell(&id, &Act::Write(text.clone()))?;
             if over || clear {
                 run.field = Some(id);
             }
@@ -2381,7 +2384,7 @@ impl Hands {
         if !matches!(all, [combo] if combo.len() == 2 && combo[0] == key && combo[1] == "a") {
             return Ok(false);
         }
-        Ok(self.desk.takes(run.window, Some(&id), &Step::Press { key: "a".into() })? == Sent::No && self.desk.act(&id, &Act::Mark)?)
+        Ok(self.desk.takes(run.window, Some(&id), &Step::Press { key: "a".into() })? == Sent::No && self.tell(&id, &Act::Mark)?)
     }
 
     /// A field that is only drawn takes keys once a click put the program's own
@@ -2407,7 +2410,7 @@ impl Hands {
             return Ok(false);
         }
         let Some(node) = self.desk.node(&id)?.filter(|n| n.can(Can::Set) && !n.fixed && !n.disabled) else { return Ok(false) };
-        if !clear && self.desk.act(&id, &Act::Write(text.into()))? {
+        if !clear && self.tell(&id, &Act::Write(text.into()))? {
             for _ in 0..10 {
                 if self.desk.node(&id)?.and_then(|n| n.value).is_some_and(|v| squash(&v).contains(&squash(text))) {
                     return Ok(true);
@@ -2417,7 +2420,7 @@ impl Hands {
             return Ok(false);
         }
         let whole = if clear { text.to_string() } else { node.value.unwrap_or_default() + text };
-        if !self.desk.act(&id, &Act::Set(whole.clone()))? {
+        if !self.tell(&id, &Act::Set(whole.clone()))? {
             return Ok(false);
         }
         for _ in 0..10 {
@@ -2470,7 +2473,7 @@ impl Hands {
             Ok(false)
         };
         if let Some(id) = node {
-            if !left(self, run, 0)? || self.desk.act(id, &Act::Set(String::new()))? && !left(self, run, 150)? {
+            if !left(self, run, 0)? || self.tell(id, &Act::Set(String::new()))? && !left(self, run, 150)? {
                 return Ok(());
             }
         }
@@ -2566,7 +2569,7 @@ impl Hands {
                     return Ok(format!("{brief} is {}", if want { "checked" } else { "not checked" }));
                 }
                 let act = if now.can(Can::Toggle) { Act::Toggle } else if now.can(Can::Select) { Act::Select } else { Act::Press };
-                if !self.desk.act(&line.node, &act)? {
+                if !self.tell(&line.node, &act)? {
                     let (x, y) = self.reach(run, &mut place)?;
                     self.click_at(run, x, y, Button::Left, 1, &[])?;
                 }
@@ -2590,7 +2593,7 @@ impl Hands {
             }
             self.pressing(run, &place.window, step, At::Words(&text), true)?;
             // The list need not be opened where it takes a choice by itself.
-            if self.desk.act(&line.node, &Act::Set(text.clone()))? {
+            if self.tell(&line.node, &Act::Set(text.clone()))? {
                 self.pause(run, 40)?;
                 if same(&got(self)?) {
                     self.took(run, &line, None)?;
@@ -2612,7 +2615,7 @@ impl Hands {
         }
         // Programs read numbers with a point.
         let put = node.number.and(amount(&text)).map_or_else(|| text.clone(), |n| n.to_string());
-        if node.can(Can::Set) && self.desk.act(&line.node, &Act::Set(put))? {
+        if node.can(Can::Set) && self.tell(&line.node, &Act::Set(put))? {
             self.pause(run, 40)?;
             let now = self.desk.node(&line.node)?;
             let took = now.as_ref().and_then(&held);
@@ -2690,7 +2693,7 @@ impl Hands {
                     self.pressing(run, &place.window, &Value::Null, At::Words(&hit.name), false)?;
                 }
                 let press = self.desk.node(&hit.node)?.is_some_and(|n| n.can(Can::Press));
-                if self.desk.act(&hit.node, &if press { Act::Press } else { Act::Select })? {
+                if self.tell(&hit.node, &if press { Act::Press } else { Act::Select })? {
                     let end = Instant::now() + Duration::from_millis(300);
                     while Instant::now() < end {
                         self.pause(run, 30)?;
@@ -2708,8 +2711,8 @@ impl Hands {
         }
         // Without the keyboard in it an opened list takes no choice. One that
         // does not take it when asked gets it with a click.
-        let has_keys = !run.shared || self.desk.act(&line.node, &Act::Focus)?;
-        if !has_keys || !self.desk.act(&line.node, &Act::Open(true))? {
+        let has_keys = !run.shared || self.tell(&line.node, &Act::Focus)?;
+        if !has_keys || !self.tell(&line.node, &Act::Open(true))? {
             let (x, y) = self.reach(run, place)?;
             self.click_at(run, x, y, Button::Left, 1, &[])?;
         }
@@ -2733,14 +2736,14 @@ impl Hands {
                 let mut done = false;
                 // Some that can do neither by their word can be chosen all the same.
                 if can.as_ref().is_none_or(|n| n.can(Can::Select) || !n.can(Can::Press)) {
-                    done = self.desk.act(&hit.node, &Act::Select)?;
+                    done = self.tell(&hit.node, &Act::Select)?;
                 }
                 if !done && can.as_ref().is_some_and(|n| n.can(Can::Press)) {
-                    done = self.desk.act(&hit.node, &Act::Press)?;
+                    done = self.tell(&hit.node, &Act::Press)?;
                 }
                 // What is seen may be a mere picture of what the list holds.
                 if !done {
-                    done = self.desk.act(&line.node, &Act::Set(hit.name.clone()))?;
+                    done = self.tell(&line.node, &Act::Set(hit.name.clone()))?;
                 }
                 if !done {
                     let mut at = Place { window: place.window.clone(), line: Some(hit.clone()), point: None };
@@ -2768,7 +2771,7 @@ impl Hands {
                             return Ok(());
                         }
                         run.field = Some(line.node.clone());
-                        if !has_keys || !self.desk.act(&line.node, &Act::Open(true))? {
+                        if !has_keys || !self.tell(&line.node, &Act::Open(true))? {
                             let (x, y) = self.reach(run, place)?;
                             self.click_at(run, x, y, Button::Left, 1, &[])?;
                         }
@@ -2782,7 +2785,7 @@ impl Hands {
                         }
                         return Err(if run.shared { format!("{} holds \"{now}\": \"{}\" was not chosen", self.brief(&line), cap(&hit.name, 60)) } else { SHARED.into() });
                     }
-                    if close == 1 && !self.desk.act(&line.node, &Act::Open(false))? {
+                    if close == 1 && !self.tell(&line.node, &Act::Open(false))? {
                         self.press(run, &["enter".into()], 5)?;
                     }
                     self.pause(run, 80)?;
@@ -2791,10 +2794,10 @@ impl Hands {
             }
             if Instant::now() > end {
                 let names: Vec<String> = options.iter().take(40).map(|l| format!("\"{}\"", cap(&l.name, 40))).collect();
-                let _ = self.desk.act(&line.node, &Act::Open(false));
+                let _ = self.tell(&line.node, &Act::Open(false));
                 // It shows its entries to nobody, but goes to the one whose
                 // name is typed, as a web page's lists do.
-                if names.len() < 2 && self.desk.act(&line.node, &Act::Focus)? {
+                if names.len() < 2 && self.tell(&line.node, &Act::Focus)? {
                     self.pause(run, 60)?;
                     if self.desk.node(&line.node)?.is_some_and(|n| n.focused && n.open != Some(true)) {
                         run.field = Some(line.node.clone());
@@ -2937,6 +2940,7 @@ impl Hands {
         let mut done = Vec::new();
         let mut went = Ok(());
         run.first = false;
+        run.within = true;
         for s in &steps {
             if action(s) == "hold" || action(s) == "batch" {
                 went = Err("steps of a hold are single steps".into());
@@ -2956,6 +2960,7 @@ impl Hands {
         self.desk.release();
         run.dragging = false;
         run.own_esc = false;
+        run.within = false;
         went?;
         Ok(format!("Held {said}{}{}", seconds.map(|s| format!(" for {s} s")).unwrap_or_default(), if done.is_empty() { String::new() } else { format!(" and meanwhile: {}", done.join("; ")) }))
     }
@@ -2971,6 +2976,7 @@ impl Hands {
         let front = before.iter().find(|w| w.front).map(|w| w.id);
         run.known = Some(known.clone());
         self.desk.open(&name, &args)?;
+        self.acted = true;
         let began = Instant::now();
         let document = is_document(&name);
         loop {
@@ -3042,6 +3048,7 @@ impl Hands {
                 return if up? { Ok(format!("{label} is in front")) } else { Err(format!("{label} could not be brought to the front")) };
             }
             "move" | "resize" => {
+                self.acted = true;
                 if w.maximised || w.minimised {
                     self.desk.window(w.id, WindowDo::Restore)?;
                     self.pause(run, 200)?;
@@ -3061,6 +3068,7 @@ impl Hands {
             _ => self.desk.window(w.id, WindowDo::Close)?,
         }
         // Animations of the desktop.
+        self.acted = true;
         self.pause(run, 250)?;
         let now = self.desk.windows()?.into_iter().find(|o| o.id == w.id);
         Ok(match (what.as_str(), now) {
@@ -3174,7 +3182,7 @@ impl Hands {
         let limit = Duration::from_secs_f64(seconds.unwrap_or(10.0).clamp(0.0, 86_400.0));
         let began = Instant::now();
         let took = |b: Instant| format!("after {:.1} s", b.elapsed().as_secs_f64());
-        let stopped = |run: &Run| if run.ask.stop.load(Ordering::Relaxed) { Err(STOPPED.to_string()) } else { Ok(()) };
+        let stopped = |run: &Run| if run.ask.stop.load(Ordering::Relaxed) { Err(STOPPED.to_string()) } else if run.ask.hold.load(Ordering::Relaxed) { Err(format!("{HELD}. The wait ended before its time")) } else { Ok(()) };
         let nap = |run: &Run, ms: u64| -> Result<()> {
             let end = Instant::now() + Duration::from_millis(ms);
             while Instant::now() < end {
@@ -3217,6 +3225,10 @@ impl Hands {
                     // A question of that program comes in a window of its own.
                     Ok((says, w)) => says || w.title.to_lowercase().contains(&said.to_lowercase()) || self.asked_in(&w, &had, &said),
                     Err(e) if e == STOPPED => return Err(e),
+                    Err(e) if e.starts_with(HELD) => {
+                        stopped(run)?;
+                        false
+                    }
                     Err(_) => false,
                 };
                 if there == text.is_some() {
@@ -3715,19 +3727,27 @@ impl Hands {
         self.began = Instant::now();
         self.sight.wake();
         self.session(&ask.session).sees = ask.sees;
-        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, rule: false, dragging: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, clicked: 0, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None, beside: Vec::new() };
+        let mut run = Run { ask, watch, window: 0, program: String::new(), field: None, shared: false, turn: None, unsure: None, was: None, rule: false, dragging: false, tail: None, nearly: false, within: false, theirs: 0, known: None, at: None, own_esc: false, notes: Vec::new(), missed: false, first: true, clicked: 0, surprised: false, pointer: None, opened: Vec::new(), come: VecDeque::new(), looked: None, glimpse: None, beside: Vec::new() };
         self.last = Some(Instant::now());
         // An order goes on only while it is looked at: hands cannot do two
         // things.
         self.catch_up(&ask.session);
         let act = action(&ask.input);
+        // What only looks is finished as it is.
+        run.nearly = only_looks(&ask.input) && !matches!(act.as_str(), "wait" | "batch");
         if self.playing_on() && !(matches!(act.as_str(), "play" | "state" | "find" | "screenshot" | "cursor") || act == "clipboard" && only_looks(&ask.input)) {
             let own = self.playing.as_ref().is_some_and(|p| p.session == ask.session);
             self.over(false, if own { "you went on to something else" } else { "another session needed the hands" });
         }
+        // While a drag stands still one may look, and say what becomes of it.
+        let onward = |s: &Value| action(s) == "drag" && get(s, &["do"]).is_some();
+        if !only_looks(&ask.input) && !onward(&ask.input) && !steps_of(&ask.input).first().is_some_and(onward) {
+            self.unhang(Some(&ask.session), "you went on to something else");
+            self.unhang(None, "another session needed the hands");
+        }
         let mut reply = self.answer(&mut run);
         if !self.playing_on() {
-            self.desk.release();
+            self.loose();
         }
         self.back(&mut run, false);
         if let Some(turn) = run.turn.take() {
@@ -3735,6 +3755,11 @@ impl Hands {
         }
         if let Some(note) = if act == "play" { None } else { self.ended(&ask.session) } {
             reply.text.insert_str(0, &note);
+        }
+        let since = self.meanwhile(&ask.session);
+        if !since.is_empty() {
+            let at = if reply.text.starts_with("Held:") { reply.text.len() } else { 0 };
+            reply.text.insert_str(at, &since);
         }
         reply.beside = run.beside;
         // What its own acts still change in there is no news of others.
@@ -3855,13 +3880,22 @@ impl Hands {
         let mut told = Vec::new();
         let mut picture = None;
         let mut failed = None;
+        let mut stays = None;
         let mut i = 0;
         crate::mark("hands ready");
         loop {
+            if i < steps.len() && acts && run.ask.hold.load(Ordering::Relaxed) {
+                stays = Some(hung::held(None, i, steps.len(), going));
+                break;
+            }
             if i == steps.len() {
                 match self.next(run, &mut steps, &mut input) {
                     Ok(true) => {}
                     Ok(false) => break,
+                    Err(e) if e == HELD => {
+                        stays = Some(hung::held(None, i, steps.len(), true));
+                        break;
+                    }
                     Err(e) => {
                         told.push(sentence(&e));
                         failed = Some(e);
@@ -3902,6 +3936,18 @@ impl Hands {
                         run.watch.shown(&Shown { what: said(step), pointer: run.pointer, click: clicks(step), app: run.program.clone(), window: run.window, ..Shown::default() });
                     }
                 }
+                Err(e) if e.starts_with(HELD) => {
+                    let how = e[HELD.len()..].trim_start_matches(['.', ' ']);
+                    let how = if !how.is_empty() {
+                        how.to_string()
+                    } else if self.acted {
+                        format!("\"{}\" had begun: look what came of it", said(step))
+                    } else {
+                        format!("\"{}\" was not done", said(step))
+                    };
+                    stays = Some(hung::held(Some(with_notes(how, &mut run.notes)), i, steps.len(), going));
+                    break;
+                }
                 Err(e) => {
                     let left = steps.len() - i - 1;
                     let rest = if going { " Nothing after it was done.".into() } else if left > 0 { format!(" The {left} steps after it were not done.") } else { String::new() };
@@ -3913,23 +3959,37 @@ impl Hands {
             // The next step finds what this one brought up.
             if (going || i + 1 < steps.len()) && !only_looks(step) && !brief && !waits(steps.get(i + 1)) {
                 let w = self.current(&session).ok();
-                if let Err(e) = self.settle(run, w.as_ref(), Duration::from_millis(150)) {
-                    failed = Some(e);
-                    break;
+                match self.settle(run, w.as_ref(), Duration::from_millis(150)) {
+                    // The next step is not begun.
+                    Err(e) if e != HELD => {
+                        failed = Some(e);
+                        break;
+                    }
+                    _ => {}
                 }
             }
             i += 1;
         }
         let what = if going { said(&json!({"action": "batch", "steps": steps})) } else { what.clone() };
         let brief = brief || acts && get(&input, &["wait"]).is_some_and(|v| on_off(v) == Some(false));
-        self.desk.release();
+        self.loose();
+        // At once: what the person wrote is waiting.
+        if let Some(mut text) = stays {
+            let done = merged(&told).join("\n");
+            if !done.is_empty() {
+                text.push_str(&format!("Before that:\n{done}\n"));
+            }
+            let shown = Shown { what, pointer: run.pointer, app: run.program.clone(), window: run.window, ..Shown::default() };
+            run.watch.shown(&shown);
+            return Reply { text, shown, quotes: true, ..Reply::default() };
+        }
         let click = steps.iter().take(told.len()).rev().find(|s| !only_looks(s)).is_some_and(clicks);
         let mut text = merged(&told).join("\n");
         text.push('\n');
         let waited = steps.get(i.min(steps.len() - 1)).is_some_and(|s| action(s) == "wait");
         // Stopped, taken over, or nothing was done: nothing to look for. Who
         // waited in vain has to see why.
-        if failed.as_deref().is_some_and(|e| e == STOPPED || e.starts_with("the person took over") || told.len() == 1 && run.pointer.is_none() && !waited && !run.surprised) {
+        if failed.as_deref().is_some_and(|e| e.starts_with(STOPPED) || e.starts_with("the person took over") || told.len() == 1 && run.pointer.is_none() && !waited && !run.surprised) {
             return Reply { error: true, ..fine(text) };
         }
         if brief && !run.surprised {
@@ -3955,9 +4015,13 @@ impl Hands {
                 match self.settle(run, w.as_ref(), PATIENCE) {
                     Ok(true) => text.push_str("(still moving)\n"),
                     Ok(false) => {}
+                    // All was done; it only was not waited for what comes of it.
+                    Err(e) if e == HELD => {}
                     Err(_) => return Reply { error: true, ..fine(text) },
                 }
             }
+            // Only looked at from here on.
+            run.nearly = true;
             crate::mark("at rest");
             match self.news(run, &input, &before) {
                 Ok((news, now)) => {
@@ -4170,6 +4234,8 @@ mod tests {
         tells: bool,
         /// A row comes at the bottom in the middle of this reading from now.
         comes: usize,
+        /// The person writes after so many pieces of text, or moves of a drag.
+        holds: Option<(usize, Arc<AtomicBool>)>,
         /// The screens, where there is not just one.
         screens: Vec<Rect>,
         /// Notices, and what windows other than the first say.
@@ -4179,6 +4245,18 @@ mod tests {
         paint: Vec<(Rect, [u8; 3])>,
         /// How bright a window is by itself.
         portraits: HashMap<u64, u8>,
+    }
+
+    impl State {
+        /// Something is done; `had`: what was before it.
+        fn went_on(&mut self, handed: bool, step: &Step) {
+            let had = if handed { &self.handed } else { &self.steps };
+            let drags = had.iter().rev().find(|s| matches!(s, Step::Down { .. } | Step::Up { .. })).is_some_and(|s| matches!(s, Step::Down { .. }));
+            if let Some((n, hold)) = self.holds.as_mut().filter(|h| h.0 > 0 && (matches!(step, Step::Text { .. }) || drags && matches!(step, Step::Move { .. }))) {
+                *n -= 1;
+                hold.store(*n == 0, Ordering::Relaxed);
+            }
+        }
     }
 
     #[derive(Clone, Default)]
@@ -4331,7 +4409,11 @@ mod tests {
             !self.0.borrow().vague
         }
         fn deliver(&mut self, _: u64, _: Option<&str>, steps: &[Step]) -> Result<()> {
-            self.0.borrow_mut().handed.extend(steps.iter().cloned());
+            let mut s = self.0.borrow_mut();
+            for step in steps {
+                s.went_on(true, step);
+                s.handed.push(step.clone());
+            }
             Ok(())
         }
         fn glimpse(&mut self, _: Rect) -> Result<Vec<u8>> {
@@ -4352,6 +4434,7 @@ mod tests {
             self.goes_on();
             let mut s = self.0.borrow_mut();
             for step in steps {
+                s.went_on(false, step);
                 if let (Step::Down { .. }, true) = (step, s.crowd.is_some()) {
                     let at = s.at;
                     let row = s.nodes.iter().find(|n| n.role == "button" && n.id != "s" && n.id != "d" && n.rect.holds(at.0, at.1)).map(|n| format!("Request {}", &n.id[1..]));
@@ -4424,7 +4507,7 @@ mod tests {
     }
 
     fn call(h: &mut Hands, input: Value) -> Reply {
-        h.run(&Ask { session: "a".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), more: None }, &mut Only(&["Writer", "Paint"]))
+        h.run(&Ask { session: "a".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), hold: Arc::default(), more: None }, &mut Only(&["Writer", "Paint"]))
     }
 
     #[test]
@@ -4834,7 +4917,7 @@ mod tests {
     fn the_shared_mouse_is_asked_for_and_can_be_kept() {
         for (shared, says) in [(Shared::Ask, "the person is asked for theirs"), (Shared::Never, "keeps theirs to themselves")] {
             let (mut h, d) = desk();
-            let r = h.run(&Ask { session: "a".into(), input: json!({"action": "click", "target": "Save", "by": "mouse"}), sees: false, pointer: true, shared, stop: Arc::default(), more: None }, &mut Only(&["Writer"]));
+            let r = h.run(&Ask { session: "a".into(), input: json!({"action": "click", "target": "Save", "by": "mouse"}), sees: false, pointer: true, shared, stop: Arc::default(), hold: Arc::default(), more: None }, &mut Only(&["Writer"]));
             assert!(r.error && r.text.contains(says) && d.0.borrow().steps.is_empty(), "{}", r.text);
         }
     }
@@ -4894,7 +4977,7 @@ mod tests {
             let (to, more) = std::sync::mpsc::channel();
             then.into_iter().for_each(|n| to.send(n).unwrap());
             drop(to);
-            h.run(&Ask { session: "a".into(), input: json!({"action": "batch", "steps": [first]}), sees: false, pointer: true, shared: Shared::Idle, stop: Arc::default(), more: Some(more) }, &mut Only(&["Writer"]))
+            h.run(&Ask { session: "a".into(), input: json!({"action": "batch", "steps": [first]}), sees: false, pointer: true, shared: Shared::Idle, stop: Arc::default(), hold: Arc::default(), more: Some(more) }, &mut Only(&["Writer"]))
         };
         let step = |s: &str| Next::Step(json!(s));
         let (mut h, d) = desk();
@@ -4978,7 +5061,7 @@ mod tests {
     #[test]
     fn places_in_one_reply_are_of_the_picture_seen_before_it() {
         let (mut h, d) = desk();
-        let said = |session: &str, input: Value| Ask { session: session.into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), more: None };
+        let said = |session: &str, input: Value| Ask { session: session.into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), hold: Arc::default(), more: None };
         let mut all = Only(&["Writer", "Paint"]);
         has_read("reply", "1");
         // Nothing seen yet: a place in the same reply can be of no picture.
@@ -5040,7 +5123,7 @@ mod tests {
         let (mut h, d) = desk();
         let run = |h: &mut Hands, input: Value| {
             let mut keeper = Keeper(Vec::new(), &["Send"]);
-            let r = h.run(&Ask { session: "a".into(), input, sees: true, pointer: false, shared: Shared::Idle, stop: Arc::default(), more: None }, &mut keeper);
+            let r = h.run(&Ask { session: "a".into(), input, sees: true, pointer: false, shared: Shared::Idle, stop: Arc::default(), hold: Arc::default(), more: None }, &mut keeper);
             (r, keeper.0)
         };
         d.0.borrow_mut().nodes[4].disabled = false;
@@ -5342,5 +5425,112 @@ mod tests {
         let mut h = h.unwatched("it is shy");
         assert!(call(&mut h, json!({"action": "state"})).text.contains("nobody watches this desktop: it is shy"));
         assert!(!call(&mut h, json!({"action": "state"})).text.contains("shy"), "said once");
+    }
+
+    // ── The person writes while the hands are at work ──────────────────
+
+    /// The person writes after so many letters' pieces or moves of a drag.
+    fn held_after(h: &mut Hands, d: &Fake, n: usize, input: Value) -> Reply {
+        let hold = Arc::new(AtomicBool::new(n == 0));
+        d.0.borrow_mut().holds = Some((n, hold.clone()));
+        h.run(&Ask { session: "a".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), hold, more: None }, &mut Only(&["Writer", "Paint"]))
+    }
+
+    #[test]
+    fn what_goes_on_ends_when_the_person_writes_and_says_how_far_it_came() {
+        let text = "x".repeat(100);
+        let steps = json!({"action": "batch", "steps": [{"action": "click", "target": "Save"}, {"action": "type", "target": "Title", "text": text, "by": "shared"}, {"action": "click", "target": "Save"}, "wait 1"]});
+        let (mut h, d) = desk();
+        let r = held_after(&mut h, &d, 3, steps.clone());
+        assert!(!r.error && r.text.starts_with("Held: the person wrote. Step 2: Typed 48 of 100 characters"), "{}", r.text);
+        assert!(r.text.contains("Steps 3 to 4 were not begun.") && r.text.contains("1. Clicked"), "{}", r.text);
+        assert_eq!(d.0.borrow().acts.iter().filter(|a| *a == "s Press").count(), 1);
+        // Before anything was begun.
+        let (mut h, d) = desk();
+        let r = held_after(&mut h, &d, 0, steps);
+        assert!(!r.error && r.text.contains("Steps 1 to 4 were not begun."), "{}", r.text);
+        let r = held_after(&mut h, &d, 0, json!({"action": "click", "target": "Save"}));
+        assert!(!r.error && r.text.starts_with("Held: the person wrote. Nothing was done."), "{}", r.text);
+        assert!(d.0.borrow().acts.is_empty() && d.0.borrow().steps.is_empty());
+        // A wait ends, a look is finished.
+        let began = Instant::now();
+        let r = held_after(&mut h, &d, 0, json!({"action": "wait", "text": "never", "seconds": 9}));
+        assert!(!r.error && r.text.contains("The wait ended before its time") && began.elapsed() < Duration::from_secs(4), "{}", r.text);
+        assert!(!held_after(&mut h, &d, 0, json!({"action": "state"})).text.contains("Held"));
+    }
+
+    #[test]
+    fn a_drag_stands_still_until_the_agent_says_what_becomes_of_it() {
+        let ups = |d: &Fake| d.0.borrow().handed.iter().filter(|s| matches!(s, Step::Up { .. })).count();
+        let last = |d: &Fake| d.0.borrow().handed.iter().rev().find_map(|s| if let Step::Move { x, y } = s { Some((*x, *y)) } else { None });
+        let hung = || {
+            let (mut h, d) = desk();
+            d.0.borrow_mut().takes = Some(Sent::Yes);
+            let r = held_after(&mut h, &d, 6, json!({"action": "drag", "target": "Save", "to": "Title"}));
+            assert!(!r.error && r.text.starts_with("Held: the person wrote. I hold button \"Save\"") && r.text.contains("the button still down"), "{}", r.text);
+            assert_eq!((ups(&d), d.0.borrow().released), (0, 0), "{:?}", d.0.borrow().handed);
+            // One may look at it.
+            call(&mut h, json!({"action": "screenshot"}));
+            h.tick();
+            assert_eq!((ups(&d), d.0.borrow().released), (0, 0));
+            (h, d)
+        };
+        let (mut h, d) = hung();
+        let r = call(&mut h, json!({"action": "drag", "do": "go on"}));
+        assert!(!r.error && r.text.contains("Dragged button \"Save\" to"), "{}", r.text);
+        assert_eq!((ups(&d), last(&d)), (1, Some((60, 50))));
+        let r = call(&mut h, json!({"action": "drag", "do": "drop"}));
+        assert!(r.error && r.text.contains("o drag is held"), "{}", r.text);
+
+        let (mut h, d) = hung();
+        let there = last(&d);
+        let r = call(&mut h, json!({"action": "batch", "steps": ["drag drop"]}));
+        assert!(!r.error && r.text.contains("Dropped button \"Save\""), "{}", r.text);
+        assert_eq!((ups(&d), last(&d)), (1, there));
+
+        // Back to where it began, and nothing is dropped on the way.
+        let back = |d: &Fake| {
+            assert_eq!((ups(d), last(d)), (1, Some((60, 110))));
+            assert!(d.0.borrow().handed.iter().any(|s| matches!(s, Step::Press { key } if key == "esc")));
+        };
+        let (mut h, d) = hung();
+        let r = call(&mut h, json!({"action": "drag", "do": "put back"}));
+        assert!(!r.error && r.text.contains("put back") && r.text.contains("looks as before"), "{}", r.text);
+        back(&d);
+        let (mut h, d) = hung();
+        let r = call(&mut h, json!({"action": "click", "target": "Save"}));
+        assert!(!r.error && r.text.starts_with("The drag you held has ended: you went on to something else."), "{}", r.text);
+        back(&d);
+        let (mut h, d) = hung();
+        h.hung.as_mut().unwrap().since = Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
+        h.tick();
+        back(&d);
+        let r = call(&mut h, json!({"action": "state"}));
+        assert!(r.text.contains("you said nothing of it for 30 s"), "{}", r.text);
+        let (mut h, d) = hung();
+        h.put_down("a", "the person stopped you");
+        back(&d);
+
+        // Esc would close a question instead.
+        let (mut h, d) = hung();
+        d.0.borrow_mut().windows.push(Window { id: 12, pid: 1, blocked: true, program: "Writer".into(), rect: Rect::new(0, 700, 90, 90), ..Window::default() });
+        call(&mut h, json!({"action": "drag", "do": "put back"}));
+        assert_eq!((ups(&d), last(&d)), (1, Some((60, 110))));
+        assert!(!d.0.borrow().handed.iter().any(|s| matches!(s, Step::Press { .. })));
+
+        // Nearly there: it is done.
+        let (mut h, d) = desk();
+        d.0.borrow_mut().takes = Some(Sent::Yes);
+        let r = held_after(&mut h, &d, 15, json!({"action": "drag", "target": "Save", "to": "Title"}));
+        assert!(!r.error && r.text.contains("Dragged") && !r.text.contains("Held"), "{}", r.text);
+        assert_eq!((ups(&d), last(&d)), (1, Some((60, 50))));
+
+        // With the person's mouse it does not stand still, and is not dropped.
+        let (mut h, d) = desk();
+        let r = held_after(&mut h, &d, 6, json!({"action": "drag", "target": "Save", "to": "Title", "by": "shared"}));
+        assert!(!r.error && r.text.contains("put back") && h.hung.is_none(), "{}", r.text);
+        let steps = d.0.borrow().steps.clone();
+        let up = steps.iter().position(|s| matches!(s, Step::Up { .. })).unwrap();
+        assert!(matches!(steps[up - 1], Step::Move { x: 60, y: 110 }), "{steps:?}");
     }
 }

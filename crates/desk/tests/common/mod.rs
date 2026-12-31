@@ -194,7 +194,7 @@ impl Drop for App {
 }
 
 pub fn ask(input: Value) -> Ask {
-    Ask { session: "t".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None }
+    Ask { session: "t".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), hold: Arc::default(), more: None }
 }
 
 /// The test window, or its twin with a name and a place of its own.
