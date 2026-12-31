@@ -26,6 +26,7 @@ Then write what you want in your own words. When Meccha needs a yes, it shows th
 - **Commands.** Everything the program can do is in the chat: `/` lists the commands and skills, `!` runs one for the shell, `#` notes a lesson. Their answers stand in the chat.
 - **Activity** (Ctrl+J). The plan, the changed files with their diffs, the commands and the sources of the chat on screen, and who works for it: every helper with what it does right now, and every background command. A click opens a helper's whole session, live, with its thoughts and steps, to follow, talk to or stop; or all a command printed, to search and copy.
 - **Search** (Ctrl+K) over chats and commands, and find in the open chat (Ctrl+F).
+- **Memory** (in the side bar). What Meccha remembers, as a picture or a list; see below.
 - **Settings** (Ctrl+,). Look, model connection, permissions, voice, skills, helpers and connectors, shortcuts, updates. The first start asks for a model and a folder and tests the connection before it saves it.
 - **The message box.** `@` names a file, `/` picks a command or a skill, files and pictures can be attached, dropped or pasted. A message written while Meccha works goes into the work at its next step, or waits for its end if you say so.
 
@@ -40,6 +41,14 @@ Meccha asks in the chat before an action that needs a yes, with the whole comman
 A folder that is new to Meccha is not trusted yet: its settings, skills, helpers and connectors stay off until you press **Trust folder**.
 
 The same modes in detail: [Permissions](permissions.md).
+
+## Memory
+
+Three parts, at the top: **Long-term** (what holds everywhere, or in one folder), **This chat**, and **Brains** (what a long piece of work found out, and how it hangs together). The picture and the list show the same. A click opens an entry: what it says, where it comes from, what it is linked with, and what can be done with it. Everything done there has an Undo.
+
+What you say in passing and what goes on holding, a wish, a correction, a name, is kept by itself while you are quiet, in your own words. **New since yesterday** lists it, with Change, Forget and, where two that said the same became one, Take apart. What holds only for now, and codes and passwords, are not meant to be kept; if something is wrong there, one press takes it away. Settings, Way of working, "Remember by itself" switches it off.
+
+By keys: Tab and Enter, + and - to come nearer or go back, 0 for everything, Esc closes.
 
 ## Voice
 

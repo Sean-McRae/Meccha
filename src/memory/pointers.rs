@@ -72,7 +72,9 @@ fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, lim
     for hit in hits.iter().filter(|h| h.doc.trust == Trust::Trusted && h.score >= best * RELATIVE_FLOOR && wanted(&h.doc)).take(limit) {
         let date = hit.doc.ts.get(..10).map(|d| format!(" {d}")).unwrap_or_default();
         let flags = if hit.doc.flags.is_empty() { String::new() } else { format!(" {}", hit.doc.flags) };
-        let line = format!("- [{}] {}{date}{flags}: {}", hit.doc.id, hit.doc.kind.replace('_', " "), one_line(&hit.snippet, 300));
+        // Nobody asked for a door code that was said once; what was put down to be remembered stays whole.
+        let said = if hit.doc.kind == "episode" { super::codes::without_in(&hit.snippet, &hit.doc.text) } else { hit.snippet.clone() };
+        let line = format!("- [{}] {}{date}{flags}: {}", hit.doc.id, hit.doc.kind.replace('_', " "), one_line(&said, 300));
         if used + line.len() > MEMORY_CHARS {
             break;
         }
@@ -86,7 +88,7 @@ fn matching(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str, lim
 /// they asked or settled then and what was found out, not each command run.
 /// What loads anyway (`told`) is left out, and so is what no longer holds.
 fn earlier(cwd: &std::path::Path, config_dir: &std::path::Path, text: &str) -> Vec<String> {
-    let told: std::collections::HashSet<String> = super::registers::told(&super::own::written(cwd)[0]).into_iter().map(|(c, _)| format!("claim:{}", c.key)).collect();
+    let told: std::collections::HashSet<String> = super::view::told_shown(&super::own::written(cwd)[0]).1.into_iter().map(|key| format!("claim:{key}")).collect();
     matching(cwd, config_dir, text, MEMORY_HITS, |doc| {
         let kept = doc.kind != "episode" || ["user ", "steer ", "decision ", "learning ", "lesson "].iter().any(|k| doc.text.starts_with(k));
         kept && !doc.superseded && !being_worked_on(doc, text) && !told.contains(&doc.id)
