@@ -116,5 +116,10 @@ An installed ffmpeg is given one picture after the other.
   at all could be. Only a proper end makes the MP4 of it and takes the part away.
 - **Pace.** 15 pictures a second up to about 1920 by 1200 points, fewer for
   larger ones, 5 at least: a slow computer must not fall behind what happens.
+- **The pointer** is drawn into the pictures where the hands say it is, with a
+  ring where it presses, since the pictures of a window have none.
+- **Covering.** `cover` writes a second film with solid boxes at the places and
+  times it is told. The first stays, and shows them still. A box that would
+  cover nothing is refused: somebody would rely on it.
 - **Files.** Nothing is written over, neither a film nor what is left of one.
   No title of a window and no path is in its data.

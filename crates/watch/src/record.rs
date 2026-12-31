@@ -8,6 +8,7 @@
 //! into a file that can be played also when it breaks off in the middle.
 
 use crate::stream::{ffmpeg, last_words, not_started, Look, Views};
+use crate::source::Source;
 use image::{imageops, Rgb, RgbImage};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,9 @@ const SOUND: u32 = 24_000;
 const BREATH: f64 = 0.3;
 /// The film ends no sooner than this after its last picture came.
 const LAST: f64 = 0.5;
+/// How long the pointer stays after it did something, and its ring.
+const POINTS_FOR: f64 = 3.0;
+const RING_FOR: f64 = 0.6;
 /// Around a picture that has another shape than the first.
 const EDGE: Rgb<u8> = Rgb([24, 24, 24]);
 
@@ -78,6 +82,7 @@ pub struct Done {
 
 enum Order {
     Chapter { title: String, sound: Option<(u32, Vec<f32>)>, tell: Sender<Result<f64, String>> },
+    Pointer { x: i32, y: i32, pressed: bool },
     End,
 }
 
@@ -152,6 +157,13 @@ impl Recording {
         told.recv().map_err(|_| gone(()))?
     }
 
+    /// The pointer is here now, in points of the source's picture, and
+    /// presses or not. It stays for a moment, and what it does is shown also
+    /// where nothing else changes. It does not wait.
+    pub fn pointer(&self, x: i32, y: i32, pressed: bool) {
+        let _ = self.orders.send(Order::Pointer { x, y, pressed });
+    }
+
     /// Ends it and puts the film together.
     pub fn end(mut self) -> Result<Done, String> {
         let _ = self.orders.send(Order::End);
@@ -195,6 +207,10 @@ fn makes(mut views: Box<dyn Views>, mut film: Making, orders: &Receiver<Order>, 
                     Err(why) => return Err(film.broke(why)),
                 }
             }
+            Ok(Order::Pointer { x, y, pressed }) => {
+                film.points(x, y, pressed);
+                continue;
+            }
             Ok(Order::End) | Err(true) => return film.finish(over),
             Err(false) => {}
         }
@@ -232,6 +248,9 @@ struct Making {
     writer: Writer,
     /// What is there now, in the shape of the film.
     image: RgbImage,
+    /// The size it came in.
+    came: (u32, u32),
+    pointer: Option<Pointer>,
     /// How it was when something changed last.
     mark: RgbImage,
     still_for: f64,
@@ -259,7 +278,7 @@ impl Making {
         let writer = Writer::start(&part(path, "mkv"), how, size, rate)?;
         let image = shaped(first, size);
         Ok(Making {
-            path: path.to_path_buf(), size, rate, how, writer, mark: image.clone(), image, still_for: 0.0, written: 0, credit: 0.0, chapters: Vec::new(), spoken: Vec::new(),
+            path: path.to_path_buf(), size, rate, how, writer, came: first.dimensions(), pointer: None, mark: image.clone(), image, still_for: 0.0, written: 0, credit: 0.0, chapters: Vec::new(), spoken: Vec::new(),
             speaks_until: 0.0, left_out: 0.0, held: 0.0, unseen: Vec::new(), seen_for: 0.0, pictures: 1,
         })
     }
@@ -271,10 +290,25 @@ impl Making {
 
     fn writes(&mut self, pictures: u64) -> Result<(), String> {
         for _ in 0..pictures {
-            self.writer.write(self.image.as_raw())?;
+            let at = self.at();
+            match self.pointer.as_ref().filter(|p| at < p.until) {
+                Some(pointer) => {
+                    let mut with = self.image.clone();
+                    pointer.draw(&mut with, at);
+                    self.writer.write(with.as_raw())?;
+                }
+                None => self.writer.write(self.image.as_raw())?,
+            }
             self.written += 1;
         }
         Ok(())
+    }
+
+    fn points(&mut self, x: i32, y: i32, pressed: bool) {
+        let (at, (x, y)) = (self.at(), placed((x, y), self.came, self.size));
+        let ring = if pressed { Some((x, y, at + RING_FOR)) } else { self.pointer.take().and_then(|p| p.ring) };
+        self.pointer = Some(Pointer { x, y, until: at + POINTS_FOR, ring });
+        self.still_for = 0.0;
     }
 
     /// The last picture stays until the film is this long.
@@ -302,6 +336,7 @@ impl Making {
 
     fn shows(&mut self, image: &RgbImage) {
         self.pictures += 1;
+        self.came = image.dimensions();
         self.image = shaped(image, self.size);
         if changed(&self.mark, &self.image) {
             self.mark = self.image.clone();
@@ -330,7 +365,10 @@ impl Making {
         if let Some((rate, samples)) = sound.filter(|(rate, samples)| *rate > 0 && !samples.is_empty()) {
             let samples = to_rate(&samples, rate);
             self.speaks_until = at + samples.len() as f64 / f64::from(SOUND) + BREATH;
-            self.spoken.push(((at * f64::from(SOUND)).round() as u64, samples));
+            // Silence only says how long: a film nobody speaks in has no sound.
+            if samples.iter().any(|s| *s != 0) {
+                self.spoken.push(((at * f64::from(SOUND)).round() as u64, samples));
+            }
         }
         self.still_for = 0.0;
         Ok(begins)
@@ -401,6 +439,66 @@ fn shaped(image: &RgbImage, (w, h): (u32, u32)) -> RgbImage {
     let middle = |all: u32, part: u32| i64::from(all.saturating_sub(part) / 2);
     imageops::replace(&mut out, image, middle(w, image.width()), middle(h, image.height()));
     out
+}
+
+/// Where a place of a picture of this size is in the film: as [`shaped`] puts it.
+fn placed((x, y): (i32, i32), came: (u32, u32), (w, h): (u32, u32)) -> (i32, i32) {
+    let (sw, sh) = if came.0 > w + 1 || came.1 > h + 1 { crate::source::fit(came.0, came.1, w, h) } else { came };
+    let one = |v: i32, from: u32, to: u32, all: u32| (f64::from(v) * f64::from(to) / f64::from(from.max(1))).round() as i32 + (all.saturating_sub(to) / 2) as i32;
+    (one(x, came.0, sw, w), one(y, came.1, sh, h))
+}
+
+struct Pointer {
+    x: i32,
+    y: i32,
+    until: f64,
+    /// Where it pressed, and until when that is shown.
+    ring: Option<(i32, i32, f64)>,
+}
+
+impl Pointer {
+    /// The arrow, its tip at 0, 0, in twentieths of its height.
+    const SHAPE: [(f64, f64); 7] = [(0.0, 0.0), (0.0, 16.5), (3.8, 12.9), (6.4, 19.0), (9.2, 17.8), (6.6, 11.9), (11.7, 11.7)];
+
+    fn draw(&self, image: &mut RgbImage, at: f64) {
+        let scale = (f64::from(image.height()) / 36.0).max(18.0) / 20.0;
+        if let Some((x, y, _)) = self.ring.filter(|(.., until)| at < *until) {
+            let (outer, inner) = (13.0 * scale, 10.0 * scale);
+            paint(image, x, y, outer.ceil() as i32, |dx, dy| {
+                let away = dx.hypot(dy);
+                (inner..outer).contains(&away).then_some(Rgb([235, 90, 30]))
+            });
+        }
+        paint(image, self.x, self.y, (21.0 * scale).ceil() as i32, |dx, dy| {
+            let (px, py) = (dx / scale, dy / scale);
+            let (mut inside, mut near) = (false, f64::MAX);
+            for (n, a) in Pointer::SHAPE.iter().enumerate() {
+                let b = Pointer::SHAPE[(n + 1) % Pointer::SHAPE.len()];
+                if (a.1 > py) != (b.1 > py) && px < (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0 {
+                    inside = !inside;
+                }
+                let (vx, vy) = (b.0 - a.0, b.1 - a.1);
+                let along = (((px - a.0) * vx + (py - a.1) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+                near = near.min((px - a.0 - along * vx).hypot(py - a.1 - along * vy));
+            }
+            // White on dark and dark on white: seen on every page.
+            if near < 1.1 { Some(Rgb([20, 20, 20])) } else { inside.then_some(Rgb([255, 255, 255])) }
+        });
+    }
+}
+
+/// Colors the points around a place that `color` has one for.
+fn paint(image: &mut RgbImage, x: i32, y: i32, reach: i32, color: impl Fn(f64, f64) -> Option<Rgb<u8>>) {
+    for dy in -reach..=reach {
+        for dx in -reach..=reach {
+            let (Ok(px), Ok(py)) = (u32::try_from(x + dx), u32::try_from(y + dy)) else { continue };
+            if px < image.width() && py < image.height() {
+                if let Some(color) = color(f64::from(dx), f64::from(dy)) {
+                    image.put_pixel(px, py, color);
+                }
+            }
+        }
+    }
 }
 
 /// Whether something happened between two pictures. A caret that blinks is
@@ -610,6 +708,83 @@ fn silence(to: &mut impl Write, samples: u64) -> std::io::Result<()> {
     std::io::copy(&mut std::io::repeat(0).take(samples * 2), to).map(|_| ())
 }
 
+// ── Covering ────────────────────────────────────────────────────────────
+
+/// A place of a film that is not to be seen, and when.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hidden {
+    /// Seconds of the film.
+    pub from: f64,
+    pub until: f64,
+    /// x, y, width, height in points of the film.
+    pub place: [u32; 4],
+}
+
+/// Writes a second film in which these places are solid. The first one stays
+/// as it is, and shows them still. Chapters and sound are kept as they are:
+/// what is said or written there is not covered.
+pub fn cover(film: &Path, to: &Path, hidden: &[Hidden]) -> Result<(), String> {
+    if to.exists() {
+        return Err(format!("There is a {} already, and it is left as it is. Give another name.", to.display()));
+    }
+    let source = Source::open(film, &crate::Options::default(), None)?;
+    let Some(sight) = &source.sight else { return Err(format!("{} has no pictures.", film.display())) };
+    let boxes = boxes(hidden, (sight.w, sight.h), source.seconds)?;
+    let how = Encoder::find()?;
+    // Under another name until it is whole: half a film is not one.
+    let whole = part(to, "mp4");
+    if whole.exists() {
+        return Err(format!("There is a {} already, and it is left as it is. Give another name.", whole.display()));
+    }
+    let out = ffmpeg()
+        .args(["-hide_banner", "-v", "error", "-n", "-protocol_whitelist", "file", "-i"])
+        .arg(source.named())
+        .args(["-map", "0:v:0", "-map", "0:a?", "-map_chapters", "0", "-vf", &boxes])
+        .args(how.words())
+        .args(["-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(&whole)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| not_started(&e, "this"))?;
+    let failed = |why: &str| {
+        let _ = std::fs::remove_file(&whole);
+        format!("The places could not be covered, and there is no new film: {}.", why.trim_end_matches('.'))
+    };
+    if !out.status.success() {
+        return Err(failed(String::from_utf8_lossy(&out.stderr).trim().lines().last().unwrap_or("ffmpeg gave no reason")));
+    }
+    if to.exists() {
+        return Err(failed("something else has its name by now"));
+    }
+    std::fs::rename(&whole, to).map_err(|e| failed(&e.to_string()))
+}
+
+/// The places as ffmpeg takes them, a little larger and longer than asked:
+/// the colors of a point reach into its neighbors.
+fn boxes(hidden: &[Hidden], (w, h): (u32, u32), seconds: f64) -> Result<String, String> {
+    if hidden.is_empty() {
+        return Err("Say what is to be covered: from when until when, and where.".into());
+    }
+    let mut out = Vec::new();
+    for Hidden { from, until, place: [x, y, width, height] } in hidden {
+        // One that covers nothing is a mistake somebody relies on.
+        if !(from.is_finite() && until.is_finite() && *from >= 0.0 && from < until && *from < seconds) {
+            return Err(format!("From {from} to {until} s is no time in this film: it is {seconds:.1} s long."));
+        }
+        let (right, bottom) = (x.saturating_add(*width), y.saturating_add(*height));
+        if *width == 0 || *height == 0 || right > w || bottom > h {
+            return Err(format!("{x}, {y}, {width}x{height} is no place in this film: its pictures are {w}x{h}."));
+        }
+        let (left, top) = (x.saturating_sub(4), y.saturating_sub(4));
+        let (right, bottom) = ((right + 4).min(w), (bottom + 4).min(h));
+        out.push(format!(
+            "drawbox=x={left}:y={top}:w={}:h={}:color=black:t=fill:enable='between(t,{:.3},{:.3})'",
+            right - left, bottom - top, (from - 0.25).max(0.0), until + 0.25
+        ));
+    }
+    Ok(out.join(","))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,6 +895,63 @@ mod tests {
         assert!((0.8..1.3).contains(&unseen.seconds) && unseen.at < 1.3 && unseen.why == "it is minimised");
         assert_eq!(done.over.as_deref(), Some("it was closed"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_covered_place_is_gone_from_the_new_film_and_only_there() {
+        let Some(dir) = folder("cover") else { return };
+        let (first, second) = (dir.join("first.mp4"), dir.join("second.mp4"));
+        let film = Recording::begin(&first, drawn(|_| Look::New(Instant::now(), page(640, 360, 100, [220, 30, 30]))), None).unwrap();
+        // Silence only holds the picture: three seconds, and no sound.
+        film.chapter("All of it", Some((8_000, vec![0.0; 24_000]))).unwrap();
+        let done = film.end().unwrap();
+        assert!((3.0..4.5).contains(&done.seconds), "{done:?}");
+        cover(&first, &second, &[Hidden { from: 1.5, until: 2.0, place: [100, 40, 80, 80] }]).unwrap();
+        // The square is there before and after, and black in between, also
+        // at its edges.
+        for (when, x, y, seen) in [(0.5, 140, 80, [220, 30, 30]), (1.7, 140, 80, [0; 3]), (1.7, 101, 41, [0; 3]), (1.7, 178, 118, [0; 3]), (1.7, 400, 80, [240; 3]), (2.8, 140, 80, [220, 30, 30])] {
+            let is = color(&second, when, x, y);
+            assert!(near(is, seen), "{when} {x} {y} {is:?}");
+        }
+        assert!(near(color(&first, 1.7, 140, 80), [220, 30, 30]), "the first one stays");
+        let all = told(&second);
+        assert_eq!((all["chapters"][0]["tags"]["title"].as_str(), all["streams"].as_array().unwrap().iter().filter(|s| s["codec_type"] == "audio").count()), (Some("All of it"), 0));
+        assert!(cover(&first, &second, &[Hidden { from: 0.0, until: 1.0, place: [0, 0, 9, 9] }]).is_err_and(|why| why.contains("already")));
+        // One that would cover nothing is refused, and leaves no film.
+        let third = dir.join("third.mp4");
+        for (from, until, place) in [(60.0, 61.0, [0, 0, 9, 9]), (2.0, 1.0, [0, 0, 9, 9]), (0.0, 1.0, [636, 0, 9, 9]), (0.0, 1.0, [5, 5, 0, 9])] {
+            assert!(cover(&first, &third, &[Hidden { from, until, place }]).is_err() && !third.exists());
+        }
+        assert!(cover(&first, &third, &[]).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_pointer_is_drawn_where_it_is_and_goes_again() {
+        let Some(dir) = folder("pointer") else { return };
+        let path = dir.join("pointer.mp4");
+        let film = Recording::begin(&path, drawn(|_| Look::New(Instant::now(), RgbImage::from_pixel(640, 360, Rgb([120, 120, 200])))), None).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        film.pointer(300, 200, true);
+        std::thread::sleep(Duration::from_millis(4200));
+        film.end().unwrap();
+        // Inside the arrow, a little below its tip.
+        let at = |second: f64| color(&path, second, 303, 208);
+        assert!(near(at(0.3), [120, 120, 200]) && at(1.5).iter().all(|c| *c > 200) && near(at(4.6), [120, 120, 200]), "{:?} {:?} {:?}", at(0.3), at(1.5), at(4.6));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_place_is_the_same_place_in_a_film_of_another_size() {
+        assert_eq!(placed((10, 20), (641, 361), (640, 360)), (10, 20));
+        // Half as large, and in the middle.
+        assert_eq!(placed((100, 40), (1000, 200), (500, 400)), (50, 170));
+        // Smaller than the film.
+        assert_eq!(placed((0, 0), (300, 200), (500, 400)), (100, 100));
+        let mut image = RgbImage::from_pixel(200, 100, Rgb([120, 120, 200]));
+        Pointer { x: 195, y: 95, until: 9.0, ring: Some((2, 2, 1.0)) }.draw(&mut image, 0.0);
+        assert!(image.pixels().any(|p| p.0 == [20, 20, 20]) && image.pixels().any(|p| p.0 == [235, 90, 30]));
     }
 
     #[test]
