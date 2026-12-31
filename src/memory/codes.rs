@@ -41,9 +41,15 @@ const GOES_ON: &[&str] = &["for", "but", "at", "on", "since", "until", "so", "if
 /// Codes that everybody may know.
 const PUBLIC: &[&str] = &[
     "error", "exit", "status", "return", "response", "http", "zip", "post", "postal", "country", "area", "dialling", "dialing", "source", "colour", "color", "hex", "promo", "discount", "product", "article", "language", "currency", "airport", "bar", "qr", "uni", "op", "geo",
-    "fehler", "quell", "länder", "farb",
+    "fehler", "quell", "länder", "farb", "if", "let", "while", "when",
 ];
 const PASSWORDS: &[&str] = &["password", "passcode", "passphrase", "passwort", "kennwort", "wachtwoord", "contraseña", "senha", "hasło", "пароль", "パスワード", "密码", "密碼", "비밀번호"];
+/// Before the word, it is one certain password and not passwords in general.
+const THE: &[&str] = &["the", "my", "our", "your", "his", "her", "their", "new", "old", "das", "mein", "unser", "dein", "ihr", "neue", "neues", "la", "mi", "tu", "minha", "il", "het", "mijn"];
+/// "It is 4417", after a sentence that names a code.
+const THEY: &[&str] = &["it", "that", "es", "das", "sie", "er"];
+const THEY_ARE: &[&str] = &["it's", "that's", "c'est", "it’s", "that’s", "c’est"];
+const OPENS: &[&str] = &["opens", "unlocks", "öffnet", "ouvre", "abre", "apre"];
 /// "The password is wrong" says none.
 const NONE: &[&str] = &["not", "never", "always", "wrong", "right", "required", "needed", "missing", "asked", "stored", "kept", "set", "empty", "expired", "gone", "too", "in", "on", "for", "from", "with", "the", "a", "nicht", "nie", "immer", "falsch", "richtig", "nötig", "im", "für", "von"];
 
@@ -113,7 +119,10 @@ fn is_code(words: &[Word], i: usize) -> bool {
     }
     let Some(front) = word.low.strip_suffix("codes").or_else(|| word.low.strip_suffix("code")) else { return false };
     let front = front.trim_end_matches('-');
-    !PUBLIC.contains(&if front.is_empty() { before } else { front })
+    // `Status { code: 400 }` and `matches!(code, 408)` are lines of a program.
+    let front = if front.is_empty() { before } else { front };
+    let ended = before == "with" && words[..i].iter().any(|w| w.is(&["exit", "exits", "exited", "ended", "failed", "fails", "error", "crashed", "returned", "stopped"]));
+    !ended && front.chars().all(|c| c.is_alphabetic() || c == '-') && !PUBLIC.contains(&front)
 }
 
 fn found(words: &[Word]) -> Vec<Range<usize>> {
@@ -128,17 +137,21 @@ fn found(words: &[Word]) -> Vec<Range<usize>> {
         }
         // A password may be any word: after "to" it is one only with a digit.
         let digit = |n: usize| (password && words.get(n).is_some_and(|w| w.digits() > 0)).then_some(n + 1);
-        if let Some(end) = code_at(words, i + 1).or_else(|| digit(i + 1)) {
+        if let Some(end) = code_at(words, i + 1).or_else(|| digit(i + 1)).filter(|_| !words[i].stops) {
             out.push(words[i + 1].at..words[end - 1].end());
         }
+        // Any word may be a password, but "a password is typed" gives none.
+        let certain = words[i].points || i == 0 || words[i - 1].is(THE) || words[i].low == "passe";
         // "… is 4417", over all that says what it is for.
         for link in i..words.len() {
-            if !(words[link].points || link > i && words[link].is(LINKS)) {
+            // A colon after a comma belongs to something else.
+            let points = words[link].points && !words[i..link].iter().any(|w| w.stops);
+            if !(points || link > i && words[link].is(LINKS)) {
                 continue;
             }
             let from = (link + 1..words.len()).find(|n| !words[*n].is(FILLERS)).unwrap_or(words.len());
             let end = match words.get(from) {
-                Some(first) if password && !first.is(NONE) && !words[link].is(&["to", "auf"]) => Some(words.len()),
+                Some(first) if password && certain && !words[i].low.ends_with('s') && !first.is(NONE) && !words[link].is(&["to", "auf"]) => Some(words.len()),
                 _ => code_at(words, from).or_else(|| digit(from)),
             };
             if let Some(end) = end {
@@ -153,17 +166,38 @@ fn found(words: &[Word]) -> Vec<Range<usize>> {
             }
         }
     }
+    // "4417 opens the door".
+    if let Some(end) = value(words, 0).filter(|end| words[0].digits() == words[0].bare.len() && words.get(*end).is_some_and(|w| w.is(OPENS)) && words.len() > end + 1) {
+        out.push(words[0].at..words[end - 1].end());
+    }
     out
+}
+
+/// The sentence before names a code and does not say it; this one does.
+fn said_after(words: &[Word]) -> Option<Range<usize>> {
+    let from = match words.first()? {
+        first if first.is(THEY_ARE) => 1,
+        first if first.is(THEY) && words.get(1).is_some_and(|w| w.is(LINKS)) => 2,
+        _ => return value(words, 0).filter(|end| *end == words.len()).map(|end| words[0].at..words[end - 1].end()),
+    };
+    let from = (from..words.len()).find(|n| !words[*n].is(FILLERS))?;
+    code_at(words, from).map(|end| words[from].at..words[end - 1].end())
 }
 
 fn ranges(text: &str) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut at = 0;
+    let mut named = false;
     for line in text.split_inclusive('\n') {
         let all = words(line);
         // A sentence at a time: a number in the next one is another matter.
         for sentence in all.split_inclusive(|w| line[w.end()..].starts_with(['.', '!', '?', ';'])) {
-            out.extend(found(sentence).into_iter().map(|r| at + r.start..at + r.end));
+            let mut here = found(sentence);
+            if named && here.is_empty() {
+                here.extend(said_after(sentence));
+            }
+            named = here.is_empty() && (0..sentence.len()).any(|i| is_password(sentence, i) || is_code(sentence, i));
+            out.extend(here.into_iter().map(|r| at + r.start..at + r.end));
         }
         at += line.len();
     }
@@ -213,6 +247,11 @@ mod tests {
             ("password: hunter2\nThe list is for Monday.", "password: (left out)\nThe list is for Monday."),
             ("Le mot de passe est soleil", "Le mot de passe est (left out)"),
             ("Set the password to hunter2, then send it to Kim", "Set the password to (left out), then send it to Kim"),
+            ("You get in with code 4417.", "You get in with code (left out)."),
+            ("4417 opens the door to the cellar.", "(left out) opens the door to the cellar."),
+            ("The door has a code. It's 4417.", "The door has a code. It's (left out)."),
+            ("Das Tor hat einen Code. Es ist jetzt 0815.", "Das Tor hat einen Code. Es ist jetzt (left out)."),
+            ("You need the PIN for it. 2580.", "You need the PIN for it. (left out)."),
             ("Change the code to 5521 please", "Change the code to (left out) please"),
         ] {
             assert_eq!(without(said), left);
@@ -232,6 +271,20 @@ mod tests {
             "Send the passwords to Kim.",
             "Write the code in two files. Use port 8080.",
             "Pin the version to 2024.",
+            "It is for passwords, 2FA and the like.",
+            "It shows the code as a diff, with width=820.",
+            "Passwords are hashed with argon2, and a password inside an address is hidden.",
+            "A password or a line that a program waits for stays open: only you have it.",
+            "return Status { code: 400, body: None }",
+            "matches!(code, 408 | 409) || code >= 500",
+            "{\"code\": 404, \"message\": \"not found\"}",
+            "Look at the code. It is 300 lines and does too much.",
+            "What does the error code mean? It is 404.",
+            "Fix the code. It took 300 ms before.",
+            "Our postcode is 90210. It is 1200 people strong.",
+            "The shop 365 opens at nine.",
+            "The build exited with code 137.",
+            "If code is 401, ask for the key again.",
             "I always want metric units, by the way.",
         ] {
             assert!(matches!(without(said), Cow::Borrowed(_)), "{said}: {}", without(said));
