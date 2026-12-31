@@ -2,6 +2,15 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Watching along
+- **Meccha watches with you, as it happens**: your camera, a window, the screen, a film or a stream. "Open my webcam and greet me when I wave", "tell me when he scores", or "watch this with me and say what you think of it". It answers what you wait for in about a second and a half, keeps quiet while nothing happens, and goes on with other work beside it. Say something else to look for and it does, without opening anything anew.
+- **The camera is new, and off until you switch it on**: in the app under Settings, Way of working, in the terminal with `/config`. In two runs of a drawn film with a model at home, 7 of 8 moments were told in time, one return was missed for a while, and one hand at the head was greeted as a wave.
+- **Your camera opens only on your own word or click**, never because a page or a film says so, and not in full autonomy by its own idea. You see that it is on for as long as it is, and "stop watching", Stop or Esc ends it at once. No picture of it is kept anywhere, not in the chat's file either; say "keep this picture" and that one is saved where you want it. When your model is not on your own network, Meccha names the server the small pictures go to.
+- In voice mode what it sees and says is spoken, when nobody else has the word. While a film can be heard it does not hear you, and says so: Stop, Esc or a written "stop watching" ends it. A voice alone does not open the camera, for it may come from a loudspeaker: one click does, or in the terminal one written word.
+- The camera needs nothing installed. Films and streams need ffmpeg; a film that is open in a window can be watched without it.
+
 ## v0.25.0 (2026-12-31)
 
 ### Agent
@@ -22,13 +31,6 @@ All notable changes to Meccha, newest first.
 - **A tool server that does not run says why**, in the words of the program, in `/mcp`, `meccha mcp list` and to the agent.
 - **A skill file that comes with a download instructs nobody.** Only what you installed, what lies in a folder you trust from the start, or what Meccha wrote itself is used.
 - **A model with a small window gets the part of a page it asked for.** A page a little too long for it was cut in the middle, also where the answer stood. Now Meccha picks the parts that fit the question and the window, and the app marks exactly those.
-
-### Watching along
-- **Meccha watches with you, as it happens**: your camera, a window, the screen, a film or a stream. "Open my webcam and greet me when I wave", "tell me when he scores", or "watch this with me and say what you think of it". It answers what you wait for in about a second and a half, keeps quiet while nothing happens, and goes on with other work beside it. Say something else to look for and it does, without opening anything anew.
-- **The camera is new, and off until you switch it on**: in the app under Settings, Way of working, in the terminal with `/config`. In two runs of a drawn film with a model at home, 7 of 8 moments were told in time, one return was missed for a while, and one hand at the head was greeted as a wave.
-- **Your camera opens only on your own word or click**, never because a page or a film says so, and not in full autonomy by its own idea. You see that it is on for as long as it is, and "stop watching", Stop or Esc ends it at once. No picture of it is kept anywhere, not in the chat's file either; say "keep this picture" and that one is saved where you want it. When your model is not on your own network, Meccha names the server the small pictures go to.
-- In voice mode what it sees and says is spoken, when nobody else has the word. While a film can be heard it does not hear you, and says so: Stop, Esc or a written "stop watching" ends it. A voice alone does not open the camera, for it may come from a loudspeaker: one click does, or in the terminal one written word.
-- The camera needs nothing installed. Films and streams need ffmpeg; a film that is open in a window can be watched without it.
 
 ### Voice mode
 - **Talk with Meccha and it talks back**, with the same session, model, tools, permissions, helpers and memory as in writing. In the app: Ctrl+Shift+J or the button with the sound lines, a calm view with the fox that listens, works and speaks. In the terminal: `/talk`. What was said and answered stands in the chat, and you can type at any moment, also in the middle of a turn.
