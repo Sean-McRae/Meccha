@@ -437,10 +437,12 @@ async fn a_link_tells_where_it_came_from() {
         let id = crate::session::tab_id(from.target_id());
         for who in ["Meccha", "the person", "nobody hears of it"] {
             for (rel, policy, told) in [("", "", url.clone()), ("noreferrer", "", String::new()), ("", "no-referrer", String::new()), ("", "origin", format!("{}/", desk.base))] {
+                let t0 = Instant::now();
                 desk.does("switch", json!({"tab_id": id})).await;
                 // Looked at anew, by a worker that is there; and the page is
                 // one that worker knows.
                 inst.met(from.target_id(), true).await.unwrap();
+                println!("the extension answers after {} ms", t0.elapsed().as_millis());
                 from.navigate(&url).await.unwrap();
                 let t0 = Instant::now();
                 while !from.evaluate("document.readyState + typeof seen").await.is_ok_and(|s| s == "completeobject") {
@@ -455,6 +457,13 @@ async fn a_link_tells_where_it_came_from() {
                         tokio::time::sleep(Duration::from_millis(400)).await;
                         person.visits();
                         desk.is_entered().await;
+                        // Their click is over before the next one.
+                        let t0 = Instant::now();
+                        while from.evaluate("seen.pressed || 0").await.unwrap() == 0 {
+                            assert!(t0.elapsed() < Duration::from_secs(10), "the person's click never came to the page");
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        from.evaluate("seen.pressed = 0").await.unwrap();
                     }
                     "nobody hears of it" => desk.worker_ends().await,
                     _ => {}
@@ -464,19 +473,24 @@ async fn a_link_tells_where_it_came_from() {
                     from.send("Input.dispatchMouseEvent", json!({"type": kind, "x": 490, "y": 220, "button": "left", "clickCount": 1})).await.unwrap();
                 }
                 let case = format!("{who}, rel {rel:?}, policy {policy:?}, {logins}");
-                match tokio::time::timeout(Duration::from_secs(8), desk.opened(&before)).await {
-                    Ok(new) => {
-                        let is = new.evaluate("[!!opener, document.referrer, document.cookie]").await.unwrap();
-                        println!("{case}: {is}");
-                        if is != json!([false, told, logins]) {
-                            wrong.push(format!("{case}: {is}"));
-                        }
+                // Only looked at: what an agent does would wake the extension.
+                let t0 = Instant::now();
+                let mut is = Value::Null;
+                while is.is_null() && t0.elapsed() < Duration::from_secs(8) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let Some(new) = desk.tabs().into_iter().find(|t| !before.contains(t)) else { continue };
+                    let Ok(new) = inst.page(&new).await else { continue };
+                    if new.evaluate("document.readyState + document.title").await.is_ok_and(|t| t == "completeSign in") {
+                        is = new.evaluate("[!!opener, document.referrer, document.cookie]").await.unwrap();
                     }
-                    Err(_) => {
-                        let page = from.evaluate("[seen.pressed, document.visibilityState, document.hasFocus()]").await;
-                        let tabs: Vec<_> = inst.targets().into_iter().filter(|t| t.is_page()).map(|t| (before.contains(&t.target_id), t.url, t.title)).collect();
-                        wrong.push(format!("{case}: no page came; the click was {page:?}, in front {}, tabs {tabs:?}", inst.beside.as_ref().unwrap().front()));
-                    }
+                }
+                println!("{case}: {is} after {} ms", t0.elapsed().as_millis());
+                if is.is_null() {
+                    let page = from.evaluate("[seen.pressed, document.visibilityState, document.hasFocus()]").await;
+                    let tabs: Vec<_> = inst.targets().into_iter().filter(|t| t.is_page()).map(|t| (before.contains(&t.target_id), t.url)).collect();
+                    wrong.push(format!("{case}: no page came; the click was {page:?}, in front {}, tabs {tabs:?}", inst.beside.as_ref().unwrap().front()));
+                } else if is != json!([false, told, logins]) {
+                    wrong.push(format!("{case}: {is}"));
                 }
                 person.met_with(who);
                 for new in desk.tabs().iter().filter(|t| !before.contains(t)) {
