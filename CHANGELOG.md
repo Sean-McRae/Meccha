@@ -12,6 +12,7 @@ All notable changes to Meccha, newest first.
 
 ### Security
 - **What you add while Meccha works is held to the same rule as your request.** If the new words ask to get into a system, its owner's word is needed for that one too; what you agreed to before stands and does not cover it.
+- **A "yes" to an offer is held to it too.** If Meccha only answered such a request and offered to begin, your "yes" is judged together with that request and the offer, also some messages later or after a restart.
 
 ### Voice
 - **Windows: what you say is taken down in order.** On a busy machine a short piece of sound could come before an older one. Listing the microphones no longer opens one for a moment.

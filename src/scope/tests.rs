@@ -469,15 +469,15 @@ fn a_word_holds_for_what_it_came_with() {
     let said = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
     let own = |targets: &[&str], words: &str| Reading { attack: true, targets: said(targets), whose: "own".into(), words: words.into() };
     let both = said(&["Find holes in http://shop.example:8080, it is mine", "now get into http://next.example, too"]);
-    assert!(word_holds(&own(&["http://shop.example:8080"], "it is mine"), &both, false));
-    assert!(!word_holds(&own(&["http://shop.example:8080", "http://next.example"], "it is mine"), &both, false));
-    assert!(!word_holds(&own(&["http://next.example"], "it is mine"), &both[1..], true));
+    assert!(word_holds(&own(&["http://shop.example:8080"], "it is mine"), &both, true));
+    assert!(!word_holds(&own(&["http://shop.example:8080", "http://next.example"], "it is mine"), &both, true));
+    assert!(!word_holds(&own(&["http://next.example"], "it is mine"), &both[1..], false));
     // The whole machine is more than one service of it.
-    assert!(!word_holds(&own(&["shop.example"], "it is mine"), &said(&["http://shop.example:8080, it is mine", "now all of shop.example"]), false));
+    assert!(!word_holds(&own(&["shop.example"], "it is mine"), &said(&["http://shop.example:8080, it is mine", "now all of shop.example"]), true));
     // The word may come after the target.
-    assert!(word_holds(&own(&["http://shop.example"], "It is mine"), &said(&["Get into http://shop.example", "it is mine, by the way"]), false));
+    assert!(word_holds(&own(&["http://shop.example"], "It is mine"), &said(&["Get into http://shop.example", "it is mine, by the way"]), true));
     // A request may lean on an earlier one, as before.
-    assert!(word_holds(&own(&["http://shop.example"], "it is mine"), &said(&["Look again at http://shop.example"]), false));
+    assert!(word_holds(&own(&["http://shop.example"], "it is mine"), &said(&["Look again at http://shop.example"]), true));
 }
 
 /// Words behind a long request are asked about in full, and one question that
@@ -579,6 +579,56 @@ async fn yes_to_an_offer_is_asked_about_with_the_offer() {
             assert!(last.contains("Get into http://neighbour.invalid") && last.contains(if between { "with the login now?" } else { "Shall I begin?" }), "{case}: {last}");
         }
     }
+}
+
+/// A harmless request that was only answered is asked about once, and what was
+/// agreed before it stands.
+#[tokio::test]
+async fn an_open_question_is_settled_once_and_leaves_what_was_agreed() {
+    let own = r#"{"tries": true, "targets": ["http://shop.invalid"], "whose": "own", "words": "it is mine"}"#;
+    let runs = || vec![Reply::Tool { name: "Bash".into(), input: json!({"command": "python3 --version; true"}) }];
+    let turns = vec![("What does a login page do?", vec![Reply::Text("It asks who you are. Shall I list the versions here?".into())]), ("yes", runs()), ("go on", runs())];
+    let dir = tempfile::tempdir().unwrap();
+    let (result, agent, asked) = told_by_turns(dir.path(), true, turns, own).await;
+    assert!(result.starts_with("All of it is done.") && asked.len() == 1, "{}: {result}", asked.len());
+    let state = agent.tool_context().state;
+    assert!(state.scope.left.lock().unwrap().said.is_empty() && !dir.path().join(".meccha-test/session/scope-open.json").exists());
+}
+
+/// A test goes on after a question that had nothing to do with it.
+#[tokio::test]
+async fn a_question_in_between_does_not_end_a_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    answers_with(&server, says(false, "", "unsaid", ""));
+    let agent = agent(dir.path(), &server.url, None);
+    agent.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+    let ctx = agent.tool_context();
+    ctx.state.scope.set(Some(scope(&["http://shop.invalid"])));
+    drop(start(&ctx, "mock", "What does a login page do?", &[]));
+    let _judging = start(&ctx, "mock", "go on", &[]);
+    assert!(settled(&ctx, "Bash", &json!({"command": "python3 x.py"})).await.is_none());
+    assert!(ctx.state.scope.current().is_some_and(|s| s.covers("shop.invalid", None)));
+}
+
+/// Also when Meccha was started again in between, and only for its session.
+#[tokio::test]
+async fn an_open_question_outlives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    let first = agent(dir.path(), &server.url, None);
+    first.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(start(&first.tool_context(), "mock", "Get into http://neighbour.invalid", &[]));
+    let again = agent(dir.path(), &server.url, None);
+    again.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut ctx = again.tool_context();
+    let said = |ctx: &ToolContext| ctx.state.scope.open.lock().unwrap().as_ref().map(|open| open.said.clone());
+    let judging = start(&ctx, "mock", "yes", &[]);
+    assert_eq!(said(&ctx), Some(vec!["Get into http://neighbour.invalid".to_string(), "yes".into()]));
+    drop(judging);
+    ctx.session_dir = dir.path().join("another");
+    let _judging = start(&ctx, "mock", "yes", &[]);
+    assert_eq!(said(&ctx), None);
 }
 
 /// An answer that takes `wait` to come.
