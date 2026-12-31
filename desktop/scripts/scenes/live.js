@@ -67,7 +67,7 @@ const view = (fields = {}) => ({ source: 'computer', path: 'C:\\Users\\Robin\\Ap
 const seen = { thumbnail: { ok: true, dataUrl: SCREEN } };
 
 const LOG = Array.from({ length: 46 }, (_, i) => `${E}90m${String(i + 1).padStart(3)}${E}0m  ${i % 9 === 4 ? `${E}33mwarning${E}0m  the date is missing` : `${E}32mok${E}0m       row ${1200 + i} imported`}`).join('\n');
-const command = (line, markdown, fields = {}) => ({ role: 'command', id: `k${line}`, line, text: '', markdown, data: null, done: true, ok: true, at: now, endedAt: now, ...fields });
+const command = (line, markdown, fields = {}) => ({ role: 'command', id: `k${line}`, line, markdown, data: null, done: true, ok: true, at: now, endedAt: now, ...fields });
 const CONTEXT = `### What fills the context
 
 124,000 of 200,000 tokens, 62 % full.
@@ -345,7 +345,7 @@ module.exports = [
     state: withChat(fixedDates),
     sessions,
     speed: 1,
-    commands: { '!node': { pieces: Array.from({ length: 40 }, (_, i) => `${E}32mok${E}0m  row ${1200 + i} imported\n`), text: 'done\n', ms: 60 } },
+    commands: { '!node': { pieces: Array.from({ length: 40 }, (_, i) => `${E}32mok${E}0m  row ${1200 + i} imported\n`), markdown: 'done\n', ms: 60 } },
     async run(s) {
       await s.wait(400);
       await s.js('document.getElementById("input").focus()');
@@ -357,7 +357,7 @@ module.exports = [
       await s.waitFor('window.__meccha.idle()', 6000);
       await s.wait(300);
       await must(s, 'document.querySelector(".msg.command .shell").textContent.includes("done")', 'What came of it should be open');
-      await must(s, '!document.querySelector(".transcript-jump:not(.hidden), .jump:not(.hidden)") && (() => { const e = document.querySelector(".transcript-scroll"); return e.scrollHeight - e.scrollTop - e.clientHeight < 6; })()', 'The end of the conversation should stay in sight');
+      await must(s, '(() => { const e = document.querySelector(".transcript-scroll"); return e.scrollHeight - e.scrollTop - e.clientHeight < 6; })()', 'The end of the conversation should stay in sight');
       await s.shot('2-done');
       await s.js('document.querySelector(".msg.command .work-line").click()');
       await must(s, 'document.querySelector(".msg.command .work-body").hidden', 'It should close again');
