@@ -608,6 +608,9 @@ pub struct VoiceArgs {
     /// Save a microphone choice and exit ("default" clears it)
     #[arg(long = "set-microphone", value_name = "ID")]
     pub set_microphone: Option<String>,
+    /// Say how texts are read aloud: a request on stdin, the sentences on stdout, line by line
+    #[arg(long)]
+    pub aloud: bool,
 }
 
 #[derive(Args, Debug)]
