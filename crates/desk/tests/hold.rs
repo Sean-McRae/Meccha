@@ -142,6 +142,7 @@ impl Uia {
 const PUT: &[&str] = &[
     "the window by its number",
     "one by its number",
+    "one far below by its number",
     "one asked again",
     "what lies at a place",
     "what one is in",
@@ -186,6 +187,10 @@ fn put(u: &Uia, what: &str, top: HWND, calm: &dyn Fn()) -> Option<(Instant, Stri
         Some(r) => unsafe { GetParent(r) }.ok().and_then(number),
         None => one.as_ref().and_then(up),
     };
+    let far = row.and_then(|w| {
+        let all = unsafe { GetParent(w) }.map(|p| kids(p)).unwrap_or_default();
+        all.into_iter().filter(|(k, _)| class(*k) == class(w)).max_by_key(|(_, r)| r.top).map(|k| k.0)
+    });
     let last = row.and_then(|w| unsafe { GetWindow(w, GW_HWNDLAST) }.ok()).and_then(number);
     let page = || {
         let mut at = one.clone()?;
@@ -205,6 +210,7 @@ fn put(u: &Uia, what: &str, top: HWND, calm: &dyn Fn()) -> Option<(Instant, Stri
         match what {
             "the window by its number" => u.uia.ElementFromHandleBuildCache(top, &u.one),
             "one by its number" => u.uia.ElementFromHandleBuildCache(row?, &u.one),
+            "one far below by its number" => u.uia.ElementFromHandleBuildCache(far?, &u.one),
             "one asked again" => one?.BuildUpdatedCache(&u.one),
             "what lies at a place" => u.uia.ElementFromPointBuildCache(place(60, 230), &u.one),
             "what one is in" => u.walk.GetParentElementBuildCache(&one?, &u.one),
@@ -232,7 +238,7 @@ fn put(u: &Uia, what: &str, top: HWND, calm: &dyn Fn()) -> Option<(Instant, Stri
         }
     };
     let told = match got {
-        Ok(_) => format!("answered in {} ms", ms(began)),
+        Ok(e) => format!("answered in {} ms: {:?} {:?} {:?}", ms(began), unsafe { e.CachedControlType() }.map(|t| t.0), unsafe { e.CachedName() }.map(|n| n.to_string()), unsafe { e.CachedBoundingRectangle() }.map(|r| (r.left, r.top, r.right, r.bottom))),
         Err(e) if e.code().is_ok() => format!("answered in {} ms that there is none", ms(began)),
         Err(e) => format!("{:#x} after {} ms", e.code().0, ms(began)),
     };
