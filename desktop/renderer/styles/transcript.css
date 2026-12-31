@@ -1,1 +1,450 @@
-/* transcript */
+/* The conversation: what the person said, what Meccha answered, and what
+   stands under a reply. Prose is in markdown.css, work in tools.css. */
+
+#transcript {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.transcript-frame {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.transcript-scroll {
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable both-edges;
+}
+
+.transcript-scroll:focus-visible {
+  outline-offset: -2px;
+}
+
+.transcript-column {
+  width: min(var(--reading), 100% - 2 * var(--s6));
+  margin: 0 auto;
+  padding: var(--s4) 0 var(--s6);
+}
+
+/* Far from the screen a message costs no layout. The negative margin of .msg
+   gives focus rings room inside its own box. */
+.msg.far {
+  content-visibility: auto;
+}
+
+.msg {
+  margin: 0 calc(-1 * var(--s2));
+  padding: 0 var(--s2);
+}
+
+.msg.new {
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+/* ── The person ───────────────────────────────────────────────────────── */
+
+.msg.user {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  padding-top: var(--s4);
+}
+
+.bubble {
+  max-width: min(86%, 600px);
+  border-radius: var(--r-lg);
+  background: var(--selected);
+  overflow: hidden;
+}
+
+.bubble-text {
+  padding: 9px 14px;
+  font-size: var(--chat-size);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bubble.folded .bubble-text {
+  max-height: calc(var(--chat-size) * 1.55 * 9);
+  overflow: hidden;
+  mask-image: linear-gradient(#000 60%, transparent 97%);
+}
+
+.bubble > .show-all {
+  padding-inline: 14px;
+}
+
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--s2);
+  max-width: 86%;
+  margin-bottom: 6px;
+}
+
+.thumb {
+  width: 132px;
+  height: 96px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+.thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity var(--t-base) var(--ease);
+}
+
+.thumb.ready img {
+  opacity: 1;
+}
+
+.thumb:hover {
+  border-color: var(--line-strong);
+}
+
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 260px;
+  height: 34px;
+  padding: 0 11px 0 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: transparent;
+  font-size: var(--fs-ui);
+  transition: background var(--t-fast) var(--ease);
+}
+
+.file-chip > svg {
+  color: var(--text-2);
+}
+
+.file-chip:hover {
+  background: var(--hover);
+}
+
+/* ── Under a message ──────────────────────────────────────────────────── */
+
+.msg-foot {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  margin-top: 2px;
+  color: var(--text-3);
+}
+
+.msg-foot > * {
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease), background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+
+.msg:hover > .msg-foot > *,
+.msg:focus-within > .msg-foot > *,
+.msg-foot.last > *,
+.msg-foot > [aria-expanded='true'] {
+  opacity: 1;
+}
+
+.msg-foot .icon-btn {
+  color: var(--text-3);
+}
+
+.msg-foot .icon-btn:hover,
+.msg-foot .icon-btn[aria-expanded='true'] {
+  color: var(--text);
+}
+
+.icon-btn.copied,
+.msg-foot .icon-btn.copied {
+  color: var(--ok);
+}
+
+.msg-time {
+  padding: 0 6px;
+  font-size: var(--fs-small);
+}
+
+.reply .msg-foot {
+  margin-left: -6px;
+}
+
+.reply .msg-foot.last > .msg-time {
+  opacity: 0;
+}
+
+.reply:hover .msg-foot.last > .msg-time,
+.reply:focus-within .msg-foot.last > .msg-time {
+  opacity: 1;
+}
+
+/* ── Meccha ───────────────────────────────────────────────────────────── */
+
+.msg.reply {
+  padding-top: var(--s1);
+}
+
+.reply-body > * + * {
+  margin-top: var(--s3);
+}
+
+.reply-body > .work + .work {
+  margin-top: 0;
+}
+
+.reply-body:not(:empty) + .reply-extras:not(:empty) {
+  margin-top: var(--s3);
+}
+
+.reply-foot {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+  margin-top: 4px;
+}
+
+.reply-body:empty + .reply-extras + .reply-foot.working {
+  margin-top: 0;
+}
+
+.reply-foot.working {
+  gap: var(--s2);
+  color: var(--text-2);
+  font-size: var(--fs-ui);
+}
+
+.reply-foot.working .work-words {
+  animation: fade-in var(--t-slow) var(--ease);
+}
+
+.reply-extras {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s2);
+}
+
+.reply-empty {
+  color: var(--text-3);
+  font-size: var(--fs-body);
+}
+
+.reply-stopped {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  color: var(--text-3);
+  font-size: var(--fs-ui);
+}
+
+.reply-stopped .btn {
+  margin-left: 2px;
+}
+
+.reply-failure {
+  align-self: stretch;
+  align-items: flex-start;
+}
+
+.reply-failure > svg {
+  margin-top: 5px;
+}
+
+.reply-failure .failure-title {
+  line-height: 26px;
+  font-weight: 500;
+}
+
+.failure-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.disclosed {
+  max-width: 100%;
+}
+
+.disclosure {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.reply-failure .disclosure {
+  color: var(--text-2);
+}
+
+.disclosure:hover {
+  color: var(--text);
+}
+
+.reply-notes {
+  margin: 2px 0 4px;
+  max-height: 240px;
+  overflow: auto;
+  color: var(--text-2);
+  font-size: var(--code-size);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.menu-label:has(> .reply-facts) {
+  padding: 8px 8px 6px;
+}
+
+.reply-facts {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 7px 18px;
+  font-size: var(--fs-small);
+  font-weight: 400;
+}
+
+.reply-facts dt {
+  color: var(--text-3);
+}
+
+.reply-facts dd {
+  color: var(--text);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* ── Not allowed ──────────────────────────────────────────────────────── */
+
+.refusal {
+  align-self: stretch;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--warn-line);
+  border-radius: var(--r-md);
+  font-size: var(--fs-ui);
+}
+
+.refusal-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 500;
+}
+
+.refusal-title > svg {
+  color: var(--warn);
+}
+
+.refusal ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+  margin: 10px 0 0 25px;
+  padding: 0;
+  list-style: none;
+}
+
+.refusal li {
+  display: flex;
+  gap: var(--s2);
+}
+
+.refusal li > svg {
+  margin-top: 3px;
+  color: var(--text-3);
+}
+
+.refused {
+  min-width: 0;
+}
+
+.refused-what {
+  overflow-wrap: anywhere;
+}
+
+.refused-what .target {
+  margin-left: 5px;
+}
+
+.refused-why {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 1.5;
+}
+
+.refusal > .show-all {
+  margin-left: 25px;
+  width: auto;
+}
+
+.refusal-hint {
+  margin: 10px 0 0 25px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.refusal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 10px 0 0 25px;
+}
+
+/* ── Around the conversation ──────────────────────────────────────────── */
+
+.trust-bar {
+  flex: none;
+  width: min(var(--reading), 100% - 2 * var(--s6));
+  margin: var(--s1) auto var(--s2);
+}
+
+.trust-bar strong {
+  font-weight: 500;
+}
+
+.trust-bar .notice {
+  padding-right: 8px;
+}
+
+.jump {
+  position: absolute;
+  bottom: var(--s3);
+  left: 50%;
+  height: 32px;
+  padding: 0 14px 0 11px;
+  border-color: var(--line);
+  border-radius: 99px;
+  background: var(--overlay);
+  box-shadow: var(--shadow-2);
+  opacity: 0;
+  transform: translate(-50%, 6px);
+  pointer-events: none;
+  transition: opacity var(--t-base) var(--ease), transform var(--t-base) var(--ease);
+}
+
+.jump.shown {
+  opacity: 1;
+  transform: translate(-50%, 0);
+  pointer-events: auto;
+}
