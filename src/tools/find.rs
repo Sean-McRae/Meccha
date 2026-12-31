@@ -130,6 +130,12 @@ impl Entry {
     }
 }
 
+/// The tools a line shows a call of: `Checkpoint {"action": …`.
+fn calls(how: &str) -> impl Iterator<Item = &str> {
+    let words: Vec<&str> = how.split_whitespace().collect();
+    (1..words.len()).filter(|at| words[*at].starts_with("{\"")).map(|at| words[at - 1]).collect::<Vec<_>>().into_iter()
+}
+
 fn rows() -> impl Iterator<Item = (&'static str, &'static str, &'static str, &'static str)> {
     WAYS.lines().map(str::trim_end).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(|line| {
         let mut parts = line.splitn(4, " | ");
@@ -282,6 +288,9 @@ fn whole(ctx: &ToolContext, what: &What, tools: &[&Entry], waits: &HashSet<Strin
             format!("{}It is not in your tool list: call it as ToolSearch {CARRY}.\n", tool_whole(def))
         }
         What::Way(way) if way.theirs => format!("{} stays with the person: tell them of it, you cannot start it. {}\n", way.name, way.how),
+        What::Way(way) if ctx.can.as_ref().is_some_and(|can| calls(way.how).next().is_some_and(|tool| !can.all.contains(tool))) => {
+            format!("{} is not yours to do: say in your report that it is wanted, and the agent that started you does it. {}\n", way.name, way.how)
+        }
         What::Way(way) => {
             let mut out = format!("What {} does for the person you do yourself. {}\n", way.name, way.how);
             // The tool it begins with, when that is one that waits: usable at
@@ -407,9 +416,8 @@ mod tests {
         for (name, who, how, said) in rows() {
             assert!(matches!(who, "you" | "person" | "tool") && !said.is_empty(), "{name}");
             assert!(who != "tool" || tools.contains(name), "{name}");
-            let words: Vec<&str> = how.split_whitespace().collect();
-            for pair in words.windows(2).filter(|p| p[1].starts_with("{\"")) {
-                assert!(tools.contains(pair[0]), "{name} speaks of {}", pair[0]);
+            for tool in calls(how) {
+                assert!(tools.contains(tool), "{name} speaks of {tool}");
             }
         }
     }
@@ -462,6 +470,8 @@ mod tests {
         let said = look(&ctx, "jupyter notebook", 5);
         assert!(said.starts_with("## NotebookEdit") && said.contains("It is not in your tool list"), "{said}");
         assert!(named(&ctx, "Paint").is_none());
+        let said = look(&ctx, "undo my last change", 5);
+        assert!(said.starts_with("/undo is not yours to do"), "{said}");
     }
 
     #[tokio::test]
