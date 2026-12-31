@@ -616,6 +616,7 @@ impl Hands {
             }
             old => {
                 self.playing = old;
+                self.gives_way(&new.session);
                 self.over(false, "another order was given");
             }
         }
@@ -1317,6 +1318,14 @@ impl Hands {
     pub fn drop_all(&mut self) {
         self.over(false, "Meccha ended or something went wrong inside");
         self.desk.release();
+    }
+
+    /// The hands go to the agent of this session. Whoever had them hears of
+    /// it now: it did not end its order, and would think that it runs.
+    pub fn gives_way(&mut self, to: &str) {
+        if self.playing_on() && self.playing.as_ref().is_some_and(|p| p.session != to) {
+            self.ends(false, "another agent gave an order of its own, and only one runs at a time");
+        }
     }
 
     /// The agent of this session no longer follows its order.
