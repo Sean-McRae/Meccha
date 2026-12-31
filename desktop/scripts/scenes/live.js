@@ -245,6 +245,26 @@ module.exports = [
     await must(s, 'document.getElementById("input").value === "/mission " && document.activeElement.id === "input"', 'Enter should put the command in the message box');
   }),
   {
+    // A look before the work: what it is about, and how far it is.
+    name: 'live-lookup',
+    state: withChat(fixedDates),
+    sessions,
+    script: [{ tools: [{ id: 'look', name: 'LookUp', input: { personal: false, own: [], hard: false, look: [{ for: 'the newest release of the runtime' }, { for: 'its known faults' }] }, ms: 60000, tail: ['Searched for runtime latest release', 'Read example.com/blog/release', 'Opening example.com/changelog'] }] }],
+    async run(s) {
+      await s.wait(400);
+      await s.js('window.__meccha.engine.send("Which release should we take?")');
+      await s.waitFor('document.querySelector(".work-tail.in-words:not([hidden])")?.textContent.includes("Opening example.com")', 5000);
+      await must(s, 'document.querySelector(".work.live").textContent.includes("Looking up")', 'It should say that it looks something up');
+      await s.wait(300);
+      await s.shot('1-closed');
+      await s.js('document.querySelector(".work.live button[aria-expanded]").click()');
+      await s.js('document.querySelector(".work.live .work-step-main").click()');
+      await s.wait(400);
+      await must(s, 'document.querySelector(".work.live .work-step-detail")?.textContent.includes("Opening example.com")', 'Opened, it should say the same');
+      await s.shot('2-open');
+    },
+  },
+  {
     // The whole way: asked, answered with one key, something put in meanwhile, and a message for later.
     name: 'live-steer',
     state: withChat(fixedDates),
