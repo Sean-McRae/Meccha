@@ -255,11 +255,16 @@ impl Drive<'_> {
                 }
             }
         };
-        let mut c = call("input", json!({"index": index}));
-        if let Err(e) = self.aim(&mut c, notes).await {
-            return Outcome::failed(e);
-        }
-        let index = c.params.get("index").and_then(as_index).unwrap_or(index);
+        // One found by its words has just been looked at.
+        let index = if as_index(target).is_some() {
+            let mut c = call("input", json!({"index": index}));
+            if let Err(e) = self.aim(&mut c, notes).await {
+                return Outcome::failed(e);
+            }
+            c.params.get("index").and_then(as_index).unwrap_or(index)
+        } else {
+            index
+        };
         let line = self.line(index).unwrap_or_default();
         match line.role.as_str() {
             "checkbox" | "switch" | "radio" | "menuitemcheckbox" | "menuitemradio" => match yes_no(value) {

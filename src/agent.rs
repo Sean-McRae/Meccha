@@ -50,6 +50,8 @@ pub enum AgentEvent {
         model: String,
         stop_reason: String,
         usage: Usage,
+        /// In the main conversation: where the time of this step went.
+        step: Option<String>,
     },
     AssistantMessage(Message),
     UserMessage(Message),
@@ -1862,6 +1864,7 @@ impl Agent {
     pub fn abort_interrupted_turn(&mut self) {
         self.event_tx = None;
         crate::tools::computer::let_go(&self.session_id);
+        crate::pilot::order::let_go(&self.session_id);
         crate::tools::listen::stop(&self.session_id);
         // A command cut short still printed something: the model sees it.
         let reason = match crate::tools::shell::take_partial_output() {
@@ -5314,6 +5317,7 @@ impl Agent {
                     model: response.model.clone(),
                     stop_reason: response.stop_reason.clone(),
                     usage: response.usage.clone(),
+                    step: if main { self.runtime.provider.models.last_step() } else { None },
                 },
             );
             self.emit_tx(tx, AgentEvent::AssistantMessage(assistant_message));

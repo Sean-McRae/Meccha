@@ -609,9 +609,9 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 }
             }
             AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::AssistantMessage(_) | AgentEvent::UserMessage(_) => {}
-            AgentEvent::AssistantMeta { usage, .. } => {
+            AgentEvent::AssistantMeta { usage, step, .. } => {
                 if verbose_text {
-                    if let Some(line) = cache_line(&usage) {
+                    if let Some(line) = step.or_else(|| cache_line(&usage)) {
                         stderr_write(&format!("{}\n", muted(&format!("· {line}"))));
                     }
                 }

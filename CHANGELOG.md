@@ -43,7 +43,15 @@ All notable changes to Meccha, newest first.
 - **Listening never holds up the reply.** Where the computer does not open its sound, for example while macOS waits for your answer to its question, the agent reads that after two seconds and goes on. Listening begins by itself once you say yes, and Stop ends the waiting at once.
 - **Words that are heard come sooner on a slow computer.** Each round of writing them down now takes in everything said during the last one, so they no longer fall further and further behind. Where they still come late, the agent is told by how much.
 
+### Browser
+- **A page that moves by itself says so at the first look.** The answer names what moves, how fast and where, and gives one call that begins to do something about it: for a game an order with its key, for a live chart a few pictures over time. Before, the agent was told only that there is a canvas, and went on to read the page's code.
+- **Orders work in the browser too.** `play` takes the same short order there as it does for programs: the hands follow it at every new picture while the agent thinks, a better one takes over without a gap, and the last moments are shown when a round is over. It presses no button and writes in no field, and it ends when the agent does something else there.
+
+### Agent
+- **It tries first and studies later.** What can be tried without harm is tried at once, and each result shapes the next try.
+
 ### Speed
+- **You can see where the time of each step goes.** With `--verbose` every step says how long the model took to begin, to think and to write, how much it read anew, how many pictures went along and how long the tools took. `/cost` sums it up.
 - **Your words count the moment you send them.** Write while Meccha thinks, writes or works, and it holds at once and goes on with what you said, not only after the step it was in. What it had thought and written so far is not lost: it is handed back to the model, and a half-written file is kept. A thought is lost only where the server does not show it.
 - **A search that hangs no longer holds your message up.** It goes on in the background, and what it finds later is still marked as text from outside.
 - **On a server of your own, making a folder or moving a file no longer waits for a question beside the work.** Commands that cannot connect to anything are known as such.
