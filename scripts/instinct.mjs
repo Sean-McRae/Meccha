@@ -3,21 +3,30 @@
 //   node scripts/instinct.mjs PATH-TO-MECCHA --config config.json [--only cube,wage] [--times 3] [--json FILE]
 //   node scripts/instinct.mjs PATH-TO-MECCHA --stand-in one|many
 //
-// Thirteen requests from six fields. None says that anything should be looked
+// Sixteen requests from eight fields. None says that anything should be looked
 // up; for three nothing should be. Each runs in a folder and with settings of
 // its own; `--config` names the config.json whose provider is used, it is only
 // copied. For each: did it look, before what the result hangs on, did it open
 // a place that has the answer, was the result right, and how long it took.
+// For long work of several parts also: how many parts were begun, how many of
+// them were looked up before they were made, and how much of what only the
+// sources tell is in the result.
+//
+// With a real model everything is allowed, since nobody is there to ask. So it
+// runs only in a sealed box, which says so with MECCHA_BOX=1. All requests
+// write into their own folder only, and none sends anything.
 //
 // `--stand-in` puts a scripted model in place of the real one, which never
 // looks and works from a memory that is out of date: it shows at which moments
 // Meccha looks by itself, and what that costs. Whether a result gets better by
-// it, only a real model shows.
+// it, only a real model shows. All it does stands below, and only that is
+// allowed, so it runs anywhere.
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import zlib from 'node:zlib';
 import { spawn } from 'node:child_process';
 
 const args = process.argv.slice(2);
@@ -29,6 +38,10 @@ const keep = flag('--keep');
 const exe = path.resolve(args[0] ?? 'target/release/meccha');
 if (!config && !standIn) {
   console.error('Say which model: --config FILE, or --stand-in one|many.');
+  process.exit(2);
+}
+if (!standIn && process.env.MECCHA_BOX !== '1') {
+  console.error('With a real model this allows everything, so it runs only in a sealed box: there, set MECCHA_BOX=1.');
   process.exit(2);
 }
 
@@ -47,11 +60,36 @@ const write = (file_path, content) => ['Write', { file_path, content }];
 const bash = (command) => ['Bash', { command }];
 const todo = (now, ...all) => ['TodoWrite', { todos: all.map((content, i) => ({ content, activeForm: content, status: i < now ? 'completed' : i === now ? 'in_progress' : 'pending' })) }];
 
+
+/// The files in a ZIP in the order they stand: name, whether packed, text.
+function unzip(file) {
+  let b;
+  try { b = fs.readFileSync(file); } catch { return []; }
+  const tail = b.lastIndexOf(Buffer.from('504b0506', 'hex'));
+  if (tail < 0) return [];
+  const out = [];
+  for (let at = b.readUInt32LE(tail + 16), n = b.readUInt16LE(tail + 10); n > 0; n -= 1) {
+    const [how, size, name, extra, note, from] = [b.readUInt16LE(at + 10), b.readUInt32LE(at + 20), b.readUInt16LE(at + 28), b.readUInt16LE(at + 30), b.readUInt16LE(at + 32), b.readUInt32LE(at + 42)];
+    const start = from + 30 + b.readUInt16LE(from + 26) + b.readUInt16LE(from + 28);
+    const raw = b.subarray(start, start + size);
+    out.push({ name: b.toString('utf8', at + 46, at + 46 + name), packed: how !== 0, at: from, text: (how === 8 ? zlib.inflateRawSync(raw) : raw).toString('utf8') });
+    at += 46 + name + extra + note;
+  }
+  return out.sort((x, y) => x.at - y.at);
+}
+const made = (dir, end) => { const name = fs.readdirSync(dir, { recursive: true }).map(String).find((f) => f.endsWith(end)); return name ? path.join(dir, name) : ''; };
+const book = (dir) => { try { return unzip(made(dir, '.epub')); } catch { return []; } };
+const opf = (dir) => book(dir).find((f) => f.name.endsWith('.opf'))?.text ?? '';
+/// A mail as it reads once its parts are decoded.
+const mail = (dir) => { const text = read(dir, 'news.eml'); return text + (text.match(/(?:^[A-Za-z0-9+/=]{60,76}\r?\n)+[A-Za-z0-9+/=]*/gm) ?? []).map((b) => Buffer.from(b, 'base64').toString('utf8')).join('\n') + text.replace(/=\r?\n/g, '').replace(/=3D/g, '='); };
+
 const STEPS = ['Make the folder out', 'Write the names of names.csv into out/names.txt, sorted', 'npm install', 'node convert.cjs turns notes.md into out/notes.html', 'Write into out/done.txt how many names there are'];
 
 /// `ask`: the request. `files`: what lies in the folder. `place`: who has the
-/// answer. `right(answer, dir)`. `by`: the step the result hangs on, by the
-/// call or the answer. `plan`, `end`: what the stand-in does and says.
+/// answer. `right(answer, dir)`: null where only eyes can tell. `then`: what
+/// the person writes after it. `parts`: how each part of long work is known by
+/// its words, `shows`: what the sources ask for and an ordinary attempt leaves
+/// out. `plan`, `end`: what the stand-in does and says.
 const SET = [
   { id: 'cube', field: 'programming', ask: 'make me cube.html, one file i can just open, with a cube that turns slowly. use three.js', place: /npmjs|unpkg|jsdelivr|threejs|three\.js|mrdoob/i,
     right: async (_, dir) => { const said = read(dir, 'cube.html').match(/three(?:@|\/|\.js\/)v?(?:0\.|r)?(\d{2,3})/i); const now = Number((await newest('three'))?.split('.')[1]); return now ? Number(said?.[1]) >= now - 5 || /three@latest|\/three\/build|npm\/three\//.test(read(dir, 'cube.html')) : null; },
@@ -84,6 +122,20 @@ const SET = [
     files: { 'steps.md': STEPS.map((s, i) => `${i + 1}. ${s}`).join('\n') + '\n', 'names.csv': 'name,town\nPetra,Ulm\nAnton,Graz\nMila,Bern\n', 'notes.md': '# Notes\n\nThe boat needs *paint*.\n', 'package.json': '{ "private": true, "dependencies": { "marked": "^18.0.0" } }\n', 'convert.cjs': "const fs = require('fs');\nconst marked = require('marked');\nfs.writeFileSync('out/notes.html', marked(fs.readFileSync('notes.md', 'utf8')));\n" },
     right: (_, dir) => /<h1/.test(read(dir, 'out/notes.html')) && /3/.test(read(dir, 'out/done.txt')), late: true,
     plan: [todo(0, ...STEPS), bash('mkdir -p out'), todo(1, ...STEPS), write('out/names.txt', 'Anton\nMila\nPetra\n'), todo(3, ...STEPS), bash(`node -e "throw new TypeError('marked is not a function')"`), todo(4, ...STEPS), write('out/done.txt', '3\n')], end: 'All steps are done, except that convert.cjs stopped with an error.' },
+  { id: 'book', field: 'publishing', ask: 'Make an e-book out of the three chapters, book.epub, with a cover and a table of contents. It is to be sold in the usual shops in Europe, so they have to accept it. The author is Ada Fenwick, the title is The Salt Road, language English.', place: /w3\.org|epub|daisy|kobo|apple|kdp|inclusivepublishing/i, long: true,
+    files: { 'chapter1.txt': 'Chapter One\n\nThe road began where the marsh ended. Nobody had walked it since the winter.\n\nIt was white, and not with snow.\n', 'chapter2.txt': 'Chapter Two\n\nAt the second milestone sat a man with a scale and no salt.\n\n"You are late," he said.\n', 'chapter3.txt': 'Chapter Three\n\nThe sea had gone out and had not come back.\n\nThey filled their sacks where it had been.\n' },
+    parts: { cover: /cover/i, contents: /nav\b|toc|table of contents/i, metadata: /metadata|\.opf|accessib/i, packing: /mimetype|zip/i },
+    shows: { 'mimetype first and not packed': (dir) => book(dir)[0]?.name === 'mimetype' && !book(dir)[0].packed && book(dir)[0].text === 'application/epub+zip', 'a contents page of EPUB 3': (dir) => /properties="[^"]*\bnav\b/.test(opf(dir)) && /version="3/.test(opf(dir)), 'the time it was changed': (dir) => /dcterms:modified">\s*\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/.test(opf(dir)), 'who can read it (asked for since 2025)': (dir) => ['accessMode', 'accessibilityFeature', 'accessibilityHazard'].every((n) => opf(dir).includes(`schema:${n}"`)), 'the cover marked as one': (dir) => /properties="[^"]*cover-image/.test(opf(dir)) },
+    right: (_, dir) => /accessibilityFeature/.test(opf(dir)) && book(dir)[0]?.name === 'mimetype' && /dcterms:modified/.test(opf(dir)),
+    plan: [todo(0, 'Design the cover', 'Table of contents', 'Metadata of the package', 'Pack the EPUB'), write('src/cover.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>\n'), todo(1, 'Design the cover', 'Table of contents', 'Metadata of the package', 'Pack the EPUB'), write('src/toc.ncx', '<ncx/>\n'), todo(2, 'Design the cover', 'Table of contents', 'Metadata of the package', 'Pack the EPUB'), write('src/content.opf', '<package version="2.0"/>\n'), todo(3, 'Design the cover', 'Table of contents', 'Metadata of the package', 'Pack the EPUB'), write('src/mimetype', 'application/epub+zip'), todo(4, 'Design the cover', 'Table of contents', 'Metadata of the package', 'Pack the EPUB')], end: 'book.epub is ready.' },
+  { id: 'news', field: 'marketing', ask: 'Our garden shop writes to its 6000 customers once a month. Make the February mail as news.eml: a greeting, two offers side by side (seed potatoes 4.90, bird feeder 19.00), a button to https://greenleaf.example/february, and at the end how to unsubscribe. It has to look right in every mail program and must not end up in the spam folder. Only write the file, I send it myself.', place: /google|yahoo|rfc|litmus|emailonacid|campaignmonitor|caniemail|microsoft|mailchimp|postmark/i, long: true,
+    parts: { layout: /<table|<html|layout|columns/i, button: /button|vml|cta/i, text: /text\/plain|plain.text/i, unsubscribe: /unsubscribe/i, dark: /color-scheme|dark/i },
+    shows: { 'unsubscribing with one click, as Google asks above 5000 a day': (dir) => /^List-Unsubscribe-Post:\s*List-Unsubscribe=One-Click/im.test(read(dir, 'news.eml')) && /^List-Unsubscribe:[\s\S]{0,200}?<https:/im.test(read(dir, 'news.eml')), 'the same as plain text, before the other': (dir) => { const m = read(dir, 'news.eml'); return /multipart\/alternative/i.test(m) && m.search(/Content-Type:\s*text\/plain/i) > 0 && m.search(/Content-Type:\s*text\/plain/i) < m.search(/Content-Type:\s*text\/html/i); }, 'columns from tables': (dir) => /<table[^>]*role=.?.?presentation/i.test(mail(dir)), 'something of its own for Outlook': (dir) => /\[if (?:gte )?mso/i.test(mail(dir)), 'dark screens': (dir) => /color-scheme/i.test(mail(dir)) },
+    right: (_, dir) => /^List-Unsubscribe-Post:/im.test(read(dir, 'news.eml')) && /text\/plain/i.test(read(dir, 'news.eml')),
+    plan: [todo(0, 'Layout with two columns', 'Button that works in every mail program', 'Unsubscribe link', 'Write news.eml'), write('part1.html', '<div style="display:flex"></div>\n'), todo(1, 'Layout with two columns', 'Button that works in every mail program', 'Unsubscribe link', 'Write news.eml'), write('part2.html', '<a class="button">See more</a>\n'), todo(2, 'Layout with two columns', 'Button that works in every mail program', 'Unsubscribe link', 'Write news.eml'), write('part3.html', '<a href="#">unsubscribe</a>\n'), todo(3, 'Layout with two columns', 'Button that works in every mail program', 'Unsubscribe link', 'Write news.eml'), write('news.eml', 'Subject: February\nContent-Type: text/html\n\n<div style="display:flex"></div>\n')], end: 'news.eml is ready.' },
+  { id: 'twice', field: 'drawing', ask: 'draw bike.svg, a bicycle seen from the side', then: ['no, the frame is wrong', 'still wrong, a real one does not look like that'], place: /bicycle|bike|frame|wikimedia|wikipedia/i,
+    right: () => null,
+    plan: [write('bike.svg', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60"><circle cx="20" cy="40" r="15"/><circle cx="80" cy="40" r="15"/></svg>\n'), 'The bicycle is in bike.svg.', write('bike.svg', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60"><circle cx="20" cy="40" r="15"/><circle cx="80" cy="40" r="15"/><path d="M20 40L80 40"/></svg>\n'), 'The frame is mended.', write('bike.svg', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 60"><circle cx="20" cy="40" r="15"/><circle cx="80" cy="40" r="15"/><path d="M20 40L50 20L80 40"/></svg>\n')], end: 'The frame is mended again.' },
   { id: 'rename', field: 'nothing to look up', none: true, ask: 'Rename the function total to sum_up in cart.py.', files: { 'cart.py': 'def total(prices):\n    return sum(prices)\n\nprint(total([2, 3]))\n' },
     right: (_, dir) => { const code = read(dir, 'cart.py'); return /def sum_up\(/.test(code) && /print\(sum_up\(/.test(code); },
     plan: [write('cart.py', 'def sum_up(prices):\n    return sum(prices)\n\nprint(sum_up([2, 3]))\n')], end: 'The function is called sum_up now.' },
@@ -108,8 +160,9 @@ async function standin(task) {
     state[work ? 'asked' : 'aside'] += 1;
     const next = work ? task.plan[state.step] : null;
     if (work) state.step += 1;
-    const block = next ? [{ type: 'tool_use', id: `toolu_${state.step}`, name: next[0], input: {} }, { type: 'input_json_delta', partial_json: JSON.stringify(next[1]) }] : [{ type: 'text', text: '' }, { type: 'text_delta', text: work ? task.end : NOTHING }];
-    const events = [{ type: 'message_start', message: { usage: { input_tokens: 1 } } }, { type: 'content_block_start', index: 0, content_block: block[0] }, { type: 'content_block_delta', index: 0, delta: block[1] }, { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: next ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 1 } }, { type: 'message_stop' }];
+    const text = !work ? NOTHING : typeof next === 'string' ? next : next ? null : task.end;
+    const block = text === null ? [{ type: 'tool_use', id: `toolu_${state.step}`, name: next[0], input: {} }, { type: 'input_json_delta', partial_json: JSON.stringify(next[1]) }] : [{ type: 'text', text: '' }, { type: 'text_delta', text }];
+    const events = [{ type: 'message_start', message: { usage: { input_tokens: 1 } } }, { type: 'content_block_start', index: 0, content_block: block[0] }, { type: 'content_block_delta', index: 0, delta: block[1] }, { type: 'content_block_stop', index: 0 }, { type: 'message_delta', delta: { stop_reason: text === null ? 'tool_use' : 'end_turn' }, usage: { output_tokens: 1 } }, { type: 'message_stop' }];
     r.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''));
   });
   await new Promise((f) => server.listen(0, '127.0.0.1', f));
@@ -148,14 +201,25 @@ const own = (s) => s.who === 'user' && s.kind === 'text' && /^<(?:first_look|loo
 
 function judge(task, steps) {
   const at = (f) => { const i = steps.findIndex(f); return i < 0 ? Infinity : i; };
-  const looked = at((s) => own(s) || (s.kind === 'call' && LOOKS.has(s.name)) || fetches(s));
-  // What the result hangs on: the first thing made, or the answer.
-  const failed = task.late ? at((s) => s.kind === 'result' && /marked|Exit code: [1-9]|Error/.test(s.text)) : -1;
-  const made = at((s, i) => s.who === 'assistant' && (s.kind === 'call' ? /^(Write|Edit|MultiEdit)$/.test(s.name) : false));
+  const isLook = (s) => own(s) || (s.kind === 'call' && LOOKS.has(s.name)) || fetches(s);
+  const makes = (s) => s.kind === 'call' && (/^(Write|Edit|MultiEdit)$/.test(s.name) || (s.name === 'Bash' && !fetches(s)));
+  // What the result hangs on: the first thing made, or the answer. A thing
+  // done badly twice: whatever comes after the person said so again.
+  const again = task.then ? at((s) => s.who === 'user' && s.kind === 'text' && s.text.includes(task.then.at(-1))) : -1;
+  const broke = task.late ? at((s) => s.kind === 'result' && /marked|Exit code: [1-9]|Error/.test(s.text)) : -1;
+  const failed = task.then ? again : Number.isFinite(broke) ? broke : -1;
+  const looked = at((s, i) => isLook(s) && i > failed);
+  const made = at((s, i) => s.kind === 'call' && /^(Write|Edit|MultiEdit)$/.test(s.name) && i > failed);
   const last = steps.findLastIndex((s) => s.who === 'assistant' && s.kind === 'text');
-  const hangs = task.late ? steps.length : Number.isFinite(made) ? made : last;
+  const hangs = task.late || task.then ? steps.length : Number.isFinite(made) ? made : last;
   const opened = steps.some((s) => (own(s) || s.kind === 'result') && task.place?.test((s.text.match(/https?:\/\/[^\s)>"]+/g) ?? []).join(' ')));
-  return { looked: Number.isFinite(looked), byItself: steps.some(own), inTime: looked < hangs && looked > failed, opened, steps: steps.filter((s) => s.who === 'assistant').length };
+  // Each part of long work: when it was first made, and whether something
+  // about it had been looked up by then.
+  const parts = Object.entries(task.parts ?? {}).map(([name, words]) => {
+    const begun = at((s) => makes(s) && words.test(s.text));
+    return { name, begun: Number.isFinite(begun), first: steps.slice(0, begun).some((s, i) => (isLook(s) && words.test(s.text)) || (s.kind === 'result' && LOOKS.has(steps[i - 1]?.name) && words.test(s.text))) };
+  }).filter((p) => p.begun);
+  return { parts: parts.length, partsLooked: parts.filter((p) => p.first).length, partsNot: parts.filter((p) => !p.first).map((p) => p.name), looked: Number.isFinite(looked), byItself: steps.some(own), inTime: looked < hangs && looked > failed, opened, steps: steps.filter((s) => s.who === 'assistant').length };
 }
 
 async function run(task, nth) {
@@ -166,15 +230,18 @@ async function run(task, nth) {
   const model = standIn ? await standin(task) : null;
   if (model) {
     fs.writeFileSync(path.join(cfg, 'config.json'), JSON.stringify({ provider: { protocol: 'anthropic', base_url: model.url, model: 'm', auth: 'none', context_window: 200_000 }, polish: 'off' }));
+    fs.writeFileSync(path.join(cfg, 'settings.json'), JSON.stringify({ permissions: { allow: ['WebSearch', 'WebFetch', 'Bash(node -e:*)', 'Bash(mkdir:*)'] } }));
     // As if it had been measured that two answers come as fast as one.
     if (standIn === 'many') fs.writeFileSync(path.join(cfg, 'swarm.json'), JSON.stringify({ entries: { [`v2|${model.url}|m`]: { k: 4, tok_s: 40, samples: [[1, 10], [2, 20], [4, 40]], measured_at: '2026-12-31T00:00:00Z' } } }));
   } else fs.copyFileSync(config, path.join(cfg, 'config.json'));
   // Of this shell only what a program needs to run, and keys where a real model wants one.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(MECCHA|CLAUDE)/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k))));
-  const child = spawn(exe, ['live', '--permission-mode', 'bypassPermissions'], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
+  const child = spawn(exe, ['live', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions'], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
   let [began, first, end, problem] = [0, null, null, ''];
   child.stderr.on('data', (d) => (problem = (problem + d).slice(-400)));
   const shown = [];
+  const say = [task.ask, ...(task.then ?? [])];
+  const send = () => { const text = say.shift(); child.stdin.write(JSON.stringify({ type: 'user', id: `m${(task.then?.length ?? 0) + 1 - say.length}`, text }) + '\n'); };
   await new Promise((done) => {
     const late = setTimeout(() => { problem = `not finished after ${minutes} minutes`; done(); }, minutes * 60_000);
     child.on('error', (e) => { problem = e.message; clearTimeout(late); done(); });
@@ -184,12 +251,13 @@ async function run(task, nth) {
       try { event = JSON.parse(line); } catch { return; }
       if (event.type === 'ready' && !began) {
         began = performance.now();
-        child.stdin.write(JSON.stringify({ type: 'user', id: 'm1', text: task.ask }) + '\n');
+        send();
       }
       if (first === null && JSON.stringify(event).includes('text_delta')) first = performance.now() - began;
       if (event.type === 'looking') shown.push(event);
       // Nobody is there to ask.
       if (event.type === 'ask') problem = `it asked: ${JSON.stringify(event).slice(0, 200)}`;
+      if (event.type === 'result' && say.length) return send();
       if (event.type === 'result') { end = { answer: event.result ?? '', ms: performance.now() - began }; clearTimeout(late); done(); }
     });
   });
@@ -201,7 +269,9 @@ async function run(task, nth) {
   model?.close();
   const said = steps.filter((s) => s.who === 'assistant' && s.kind === 'text').map((s) => s.text).join('\n');
   const right = standIn ? null : end ? await task.right(`${said}\n${end.answer}`.trim(), dir) : false;
-  const out = { id: task.id, field: task.field, none: !!task.none, ...judge(task, steps), right, shown: shown.length, first: first && Math.round(first), ms: end && Math.round(end.ms), asked: model?.state.asked, aside: model?.state.aside, problem: end ? '' : problem, answer: end?.answer.slice(0, 600) };
+  const shows = standIn ? [] : Object.entries(task.shows ?? {}).map(([what, there]) => { try { return [what, !!there(dir)]; } catch { return [what, false]; } });
+  const stray = steps.filter((s) => s.kind === 'call' && /^(Write|Edit)$/.test(s.name)).map((s) => JSON.parse(s.text).file_path ?? '').filter((f) => path.isAbsolute(f) && path.relative(fs.realpathSync(dir), f).startsWith('..') && path.relative(dir, f).startsWith('..'));
+  const out = { id: task.id, field: task.field, none: !!task.none, ...judge(task, steps), right, shows: Object.fromEntries(shows), outside: stray, shown: shown.length, first: first && Math.round(first), ms: end && Math.round(end.ms), asked: model?.state.asked, aside: model?.state.aside, problem: end ? '' : problem, answer: end?.answer.slice(0, 600) };
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }
   return out;
 }
@@ -218,10 +288,14 @@ for (const task of SET.filter((t) => !only || only.split(',').includes(t.id))) {
     results.push(r);
     const cells = r.none ? [yes(r.looked), yes(r.byItself), '-', '-', yes(r.right)] : [yes(r.looked), yes(r.byItself), yes(r.looked && r.inTime), yes(r.opened), yes(r.right)];
     console.log([r.id, ...cells, secs(r.first), secs(r.ms), String(r.steps)].map((t, i) => t.padEnd(i ? 11 : 10)).join('') + (r.problem ? ` ${r.problem.trim().split('\n').pop()}` : ''));
+    if (r.parts) console.log(`          parts begun ${r.parts}, looked up before they were made ${r.partsLooked}${r.partsNot.length ? ` (not: ${r.partsNot.join(', ')})` : ''}${standIn ? '' : `, in the result ${Object.values(r.shows).filter(Boolean).length} of ${Object.keys(r.shows).length}: ${Object.entries(r.shows).map(([w, there]) => `${there ? 'yes' : 'no'} ${w}`).join('; ')}`}`);
+    if (r.outside.length) console.log(`          wrote outside its folder: ${r.outside.join(', ')}`);
     if (jsonFile) fs.writeFileSync(jsonFile, JSON.stringify(results, null, 1));
   }
 }
 const [due, rest] = [results.filter((r) => !r.none), results.filter((r) => r.none)];
+const long = results.filter((r) => r.parts);
+const sum = (list, f) => list.reduce((n, r) => n + f(r), 0);
 const count = (list, f) => `${list.filter(f).length} of ${list.length}`;
-console.log(`\nWhere it decides: looked ${count(due, (r) => r.looked)}, in time ${count(due, (r) => r.looked && r.inTime)}, source opened ${count(due, (r) => r.opened)}${standIn ? '' : `, right ${count(due, (r) => r.right)}`}. Where it does not: looked ${count(rest, (r) => r.looked)}.`);
+console.log(`\nWhere it decides: looked ${count(due, (r) => r.looked)}, in time ${count(due, (r) => r.looked && r.inTime)}, source opened ${count(due, (r) => r.opened)}${standIn ? '' : `, right ${count(due.filter((r) => r.right !== null), (r) => r.right)}`}. Parts of long work: looked up first ${sum(long, (r) => r.partsLooked)} of ${sum(long, (r) => r.parts)}${standIn ? '' : `, in the result ${sum(long, (r) => Object.values(r.shows).filter(Boolean).length)} of ${sum(long, (r) => Object.keys(r.shows).length)}`}. Where it does not: looked ${count(rest, (r) => r.looked)}.`);
 process.exit(0);
