@@ -51,6 +51,8 @@ All notable changes to Meccha, newest first.
 
 ### Agent
 - **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, with its files, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
+- **What Meccha learned in one folder is there in every other.** A way of working it wrote down while it learned is found, offered and opened from any folder, with where it comes from and how it was tried. One that speaks of a single project stays in that project. Learned from the web, it counts as information until you confirm it, in every folder.
+- **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
 - **Stop counts from the moment you send**, also while Meccha is still starting. What you write after it goes out as usual.
 
 ### Desktop app

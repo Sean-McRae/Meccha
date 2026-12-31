@@ -2050,6 +2050,7 @@ pub fn places(cwd: &Path) -> String {
         out.push_str(&format!("\nScratch directory: {}", meccha_sys::path::shown(scratch)));
     }
     out.push_str(&format!("\nMemory directory: {}", meccha_sys::path::shown(&crate::memory::project_root(cwd))));
+    out.push_str(&format!("\nSkills directory: {}", meccha_sys::path::shown(&crate::config::config_dir().join("skills"))));
     out
 }
 
@@ -2071,7 +2072,7 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>) -> String {
 - Supply the field's standards and terms wherever the person has not. Deliver what they want to end up with (an answer, an approach, a decision, a change, a finished thing), however it is worded. The expert skill has the playbook for big work.
 - Novel work starts from the closest solved instance: find where that work left off, then extend, combine or adapt it. Search before calling anything new. The research skill has the full playbook.
 - A claim counts once a real check backs it: a test, a measurement, a page you fetched. Cite only pages you fetched, each claim with a short verbatim quote and its URL; WebFetch with quote checks one. Back what matters with two independent sources, the original first, dated. Say what is evidence and what is inference.
-- Record what a later session could reuse (methods, tools, traps, sources) with FieldNotes, once the result shows it holds. If a capability is missing, get it (Plugins finds and installs ready ones) or build it: a script, a tool server (Plugins connects it), or a skill (.meccha/skills/NAME/SKILL.md). Both work at once.
+- Record what a later session could reuse (methods, tools, traps, sources) with FieldNotes, once the result shows it holds. If a capability is missing, get it (Plugins finds and installs ready ones) or build it: a script, a tool server (Plugins connects it), or a skill: NAME/SKILL.md with the way, its sources, how it was tried and what is still unsure, in the skills directory if it holds in any folder, in .meccha/skills if it speaks of this project. Both work at once.
 
 # Match effort to the task
 - Simple questions and small changes: answer or do them directly and stop. No plan, todos, mission, or subagents.
@@ -2145,7 +2146,7 @@ For work that spans sessions, keep concise notes and decisions in files (docs/ o
     // servers reuse their cache only for an identical prefix. The date and
     // live state arrive in <turn_context> blocks; the workspace (git, manifests, commands) in the one-time
     // <environment> snapshot attached to the first prompt.
-    out.push_str("- The current date, your folders (working directory: deliverables; scratch directory: throwaway files, needs no approval; memory directory) and the live mission/task state arrive in <turn_context> blocks when they change (the latest counts); a one-time <environment> snapshot is attached to the first prompt.\n");
+    out.push_str("- The current date, your folders (working directory: deliverables; scratch directory: throwaway files, needs no approval; memory directory; skills directory: what lies there every folder has) and the live mission/task state arrive in <turn_context> blocks when they change (the latest counts); a one-time <environment> snapshot is attached to the first prompt.\n");
 
 
     if !ctx.loaded.agents.is_empty() {
@@ -2438,7 +2439,7 @@ mod tests {
         let (one, other) = (tempdir().unwrap(), tempdir().unwrap());
         assert_eq!(bare_prompt(one.path()).1, bare_prompt(other.path()).1);
         let said = places(one.path());
-        assert!(said.starts_with(&format!("\nWorking directory: {}", meccha_sys::path::shown(one.path()))) && said.contains("\nMemory directory: "), "{said}");
+        assert!(said.starts_with(&format!("\nWorking directory: {}", meccha_sys::path::shown(one.path()))) && said.contains("\nMemory directory: ") && said.contains("\nSkills directory: "), "{said}");
     }
 
     /// The default prompt sits in every request's cached prefix: it grows

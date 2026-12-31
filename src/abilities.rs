@@ -506,12 +506,24 @@ fn wrote(ctx: &ToolContext, path: &Path, was: Option<&str>) -> String {
     }
     let Some(skill) = crate::context::skill_at(path) else { return String::new() };
     let (name, torn, about) = (skill.name.clone(), skill.torn, skill.description.clone());
-    if rt.loaded.found.own && path.starts_with(rt.config_dir.join("skills")) {
+    let key = path.parent().and_then(Path::file_name).unwrap_or_default().to_os_string();
+    let holds_a_code = crate::code::read_to_string(path).is_ok_and(|text| crate::memory::codes::for_another_chat(&text) != text);
+    let everywhere = rt.config_dir.join("skills");
+    let here = !path.starts_with(&everywhere);
+    if rt.loaded.found.own && !here {
         inner.skills.insert(path.to_path_buf(), skill.mark());
     }
     let record = crate::skill_record::written(ctx, &skill, was, &now.skills);
     inner.put(rt, skill);
     let mut out = format!("\nThe skill {name} is in use from now on, also by helpers: Skill {{\"skill\": \"{name}\"}} opens it.{record}");
+    if here && was.is_none() {
+        out.push_str(&format!(" Only this folder has it. If it holds for such work anywhere, its place is {} instead.", meccha_sys::path::shown(&everywhere.join(key).join("SKILL.md"))));
+    } else if !here {
+        out.push_str(" Every folder has it.");
+        if holds_a_code {
+            out.push_str(" It seems to hold a code, a password or a key, and every folder reads it whole: if so, take that out now.");
+        }
+    }
     if torn {
         out.push_str(" Its header has no closing `---` line: put one above the text.");
     }
@@ -550,6 +562,20 @@ pub fn take_up(rt: &Runtime, path: &Path) {
     if let Some(skill) = crate::context::skill_at(path) {
         rt.abilities.lock().put(rt, skill);
     }
+}
+
+/// The skills for every folder with their texts, before a command runs.
+pub fn for_all(ctx: &ToolContext) -> BTreeMap<PathBuf, String> {
+    if !ctx.runtime.loaded.found.own {
+        return BTreeMap::new();
+    }
+    crate::context::skill_files(&ctx.runtime.config_dir.join("skills")).into_iter().filter_map(|p| Some((p.clone(), crate::code::read_to_string(&p).ok()?))).collect()
+}
+
+/// After a command: what it wrote, moved or copied to them is the agent's work
+/// like what a file tool writes. Otherwise it would pass for the person's own.
+pub fn came(ctx: &ToolContext, before: &BTreeMap<PathBuf, String>) -> String {
+    for_all(ctx).iter().filter(|(path, text)| before.get(*path) != Some(*text)).map(|(path, _)| wrote(ctx, path, before.get(path).map(String::as_str))).collect()
 }
 
 /// After a command: skill files that lie in the folder since, and that no
