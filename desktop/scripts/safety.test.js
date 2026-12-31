@@ -162,6 +162,24 @@ test('trust is read as the CLI writes it', { skip: !fs.existsSync(path.join(__di
   assert.ok(!isTrusted(dir));
 });
 
+test('with the book and the log gone, a session since then says that there was one', () => {
+  const { isTrusted } = require('../main/trust.js');
+  const dir = path.join(work, 'began');
+  const sessions = path.join(config, 'projects', '-harbor');
+  fs.mkdirSync(dir);
+  fs.mkdirSync(sessions, { recursive: true });
+  for (const name of ['agreed.json', 'audit']) fs.rmSync(path.join(config, name), { recursive: true, force: true });
+  trust(dir); // by whoever wrote the file
+  const session = (id, meta) => fs.writeFileSync(path.join(sessions, `${id}.jsonl`), `${JSON.stringify({ type: 'meta', meta: { id, cwd: dir, ...meta } })}\n{"type":"message","version":"9"}\n`);
+  session('old', {});
+  session('older', { version: '' });
+  fs.writeFileSync(path.join(sessions, 'broken.jsonl'), 'not a line of ours');
+  assert.ok(isTrusted(dir), 'the first start after an update: those trusted before stay trusted');
+  session('since', { version: '0.25.0' });
+  assert.ok(!isTrusted(dir), 'the entry is nobody’s yes');
+  fs.rmSync(path.join(config, 'projects'), { recursive: true });
+});
+
 test('.gitignore without git', () => {
   const { parseRules, ignored } = require('../main/gitignore.js');
   const says = (text, name, folder = false) => ignored([{ depth: 0, rules: parseRules(text) }], name.split('/'), folder);
