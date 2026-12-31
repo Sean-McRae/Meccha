@@ -4,6 +4,7 @@
 //! other languages.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
@@ -121,6 +122,8 @@ const LITTLE: u64 = 1_500_000_000;
 
 struct Loaded {
     synth: Synth,
+    /// The voices it has read. Reading one again makes it prepare them anew.
+    known: Vec<&'static str>,
     /// Voices that are ready to speak and do not speak now.
     ready: Vec<(&'static str, Session)>,
     used: Instant,
@@ -168,11 +171,44 @@ fn damaged(folder: &Path, error: impl std::fmt::Display) -> VoiceError {
     VoiceError::new(ErrorKind::ModelDamaged, format!("Meccha's voice cannot be used ({error})"), format!("Remove {} and download it again", folder.display()))
 }
 
+/// Found out on this computer: it would fall silent in every sentence.
+static TOO_SLOW: AtomicBool = AtomicBool::new(false);
+/// Times real time. Voice mode needs what is above one for the recognizer.
+const ENOUGH: f64 = 1.5;
+
+pub fn too_slow() -> bool {
+    TOO_SLOW.load(Ordering::Relaxed)
+}
+
+/// Without this arithmetic (processors from before 2013, and small ones much
+/// later) it can be too slow. Only there it is tried before it speaks.
+fn needs_trial() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"));
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// How many times faster than it is heard a sentence is made here, the better
+/// of two: the computer may be busy for a moment.
+fn trial(session: &Session) -> ptts::Result<f64> {
+    let mut best = 0f64;
+    for _ in 0..2 {
+        let (began, mut long) = (Instant::now(), 0);
+        for sound in session.stream("It works as it should.")? {
+            long += sound?.len();
+        }
+        best = best.max(long as f64 / f64::from(session.sample_rate()) / began.elapsed().as_secs_f64());
+    }
+    Ok(best)
+}
+
 /// This voice, ready to speak.
 fn session(speaker: &'static Speaker, folder: &Path) -> Result<Session, VoiceError> {
     let mut all = loaded();
-    if all.is_none() {
-        *all = Some(Loaded { synth: load(folder).map_err(|e| damaged(folder, e))?, ready: Vec::new(), used: Instant::now() });
+    let new = all.is_none();
+    if new {
+        *all = Some(Loaded { synth: load(folder).map_err(|e| damaged(folder, e))?, known: Vec::new(), ready: Vec::new(), used: Instant::now() });
         spawn("voice-unload", unload);
     }
     let Some(now) = all.as_mut() else { return Err(damaged(folder, "it is not there")) };
@@ -181,10 +217,19 @@ fn session(speaker: &'static Speaker, folder: &Path) -> Result<Session, VoiceErr
         return Ok(now.ready.swap_remove(at).1);
     }
     let mut begin = || -> ptts::Result<Session> {
-        now.synth.add_voice_file(speaker.name, &folder.join(speaker.file))?;
+        if !now.known.contains(&speaker.name) {
+            now.synth.add_voice_file(speaker.name, &folder.join(speaker.file))?;
+            now.known.push(speaker.name);
+        }
         now.synth.session_default(&SpeechOptions::default().voice(speaker.name))
     };
-    begin().map_err(|e| damaged(folder, e))
+    let session = begin().map_err(|e| damaged(folder, e))?;
+    if new && needs_trial() && trial(&session).map_err(|e| damaged(folder, e))? < ENOUGH {
+        TOO_SLOW.store(true, Ordering::Relaxed);
+        *all = None;
+        return Err(VoiceError::new(ErrorKind::Internal, "this computer is too slow for it", "Choose this computer's own voice in the settings under Voice"));
+    }
+    Ok(session)
 }
 
 /// Goes when nothing was said for a while, and the model with it.
@@ -267,12 +312,13 @@ struct Hand {
     held: Vec<f32>,
     /// When everything given so far will have been heard.
     heard: Option<Instant>,
+    /// How long it was silent in between, all in all.
     late: Duration,
 }
 
 /// What the sentences before have taught.
 static WAIT: Mutex<Duration> = Mutex::new(Duration::ZERO);
-const LONGEST_WAIT: Duration = Duration::from_millis(400);
+const LONGEST_WAIT: Duration = Duration::from_millis(600);
 
 impl Hand {
     fn new(wait: Duration) -> Hand {
@@ -287,7 +333,8 @@ impl Hand {
             return None;
         }
         if let Some(heard) = self.heard {
-            self.late = self.late.max(now.saturating_duration_since(heard));
+            // All of it together would have had to be in hand at the start.
+            self.late += now.saturating_duration_since(heard);
         }
         self.heard = Some(self.heard.map_or(now, |heard| heard.max(now)) + long);
         Some(std::mem::take(&mut self.held))
@@ -352,10 +399,11 @@ mod tests {
             assert_eq!(hand.give(1000, &tenth, false, begin + ms(50 * n)).map(|s| s.len()), Some(100));
         }
         assert_eq!(hand.next(), Duration::ZERO);
-        // The second piece comes 200 ms after the first was heard to its end.
+        // The second piece comes 150 ms too late, the third 50.
         let mut hand = Hand::new(Duration::ZERO);
         assert!(hand.give(1000, &tenth, false, begin).is_some());
-        assert!(hand.give(1000, &tenth, false, begin + ms(300)).is_some());
+        assert!(hand.give(1000, &tenth, false, begin + ms(250)).is_some());
+        assert!(hand.give(1000, &tenth, false, begin + ms(400)).is_some());
         assert_eq!(hand.next(), ms(200));
         // So the next sentence begins with 200 ms in hand, and unlearns it slowly.
         let mut hand = Hand::new(ms(200));

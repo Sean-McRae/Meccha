@@ -123,7 +123,9 @@ One place decides, `talk/mouth.rs`: Meccha's own voice where the language is Eng
   The recognizer reads her as well as the voices of the systems: 7 of 168 words other than written, most of them another spelling, against 4 to 19. How natural she sounds a machine cannot say.
 - Text is cut into the model's pieces by `talk/pieces.rs`, which a trial compared with the crate everybody uses.
 
-A stop is answered at once: what the library is in the middle of (up to 1.3 s of sound in one go) ends beside the next sentence. On a slow computer a sentence that fell silent in between makes the next ones begin with that much more sound in hand, 0.4 s at the most.
+On a processor without AVX2 the first loading tries how fast it is. Below 1.5 times real time the system's voice speaks, and `who()` says why.
+
+A stop is answered at once: what the library is in the middle of (up to 1.3 s of sound in one go) ends beside the next sentence. On a slow computer a sentence that fell silent in between makes the next ones begin with that much more sound in hand, 0.6 s at the most.
 
 ### Privacy
 
