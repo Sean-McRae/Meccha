@@ -473,7 +473,8 @@ async function withScriptedModel(t) {
   await until(`m.replyText().includes('STEER-START')`);
   await call('engine.send', 'PLAY: steered');
   await call('engine.send', 'PLAY: next one', { when: 'next' });
-  check('one goes into the reply, one waits', await get(`chat.queue.map((q) => q.when).join() === 'now,next'`), await get('chat.queue'));
+  // The program may have read the first one already.
+  check('one goes into the reply, one waits', await get(`['now,next', 'next'].includes(chat.queue.map((q) => q.when).join()) && (chat.queue.length === 2 || chat.messages[1].blocks.some((b) => b.type === 'user' && b.text === 'PLAY: steered'))`), await get('[chat.queue, chat.messages]'));
   check('and each comes where it belongs', (await until(`m.idle() && m.replyText().includes('NEXT-OK')`)) && (await get(`chat.messages.length === 4 && chat.messages[1].blocks.some((b) => b.type === 'user' && b.text === 'PLAY: steered') && chat.queue.length === 0`)), await get('chat.messages'));
 
   // Two chats at once.
