@@ -215,7 +215,7 @@ impl Hands {
         if let Some(e) = failed {
             // One that ran before goes on or has ended: that is told too.
             let rest = if own { self.report(run, false).0 } else { String::new() };
-            return Reply { text: format!("{}\n{rest}{how}", sentence(&e)), error: true, quotes: true, shown: Shown { what, ..Shown::default() } };
+            return Reply { text: format!("{}\n{rest}{how}", sentence(&e)), error: true, quotes: true, shown: Shown { what, ..Shown::default() }, ..Reply::default() };
         }
         // The hands go on while the model waits for the answer, and after it.
         let away = self.playing.as_ref().map_or(0.0, |p| p.away.as_secs_f64());
