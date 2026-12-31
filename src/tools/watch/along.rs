@@ -495,6 +495,9 @@ pub(super) struct Along {
     began: Instant,
     stop: AtomicBool,
     over: Mutex<Option<String>>,
+    /// The call that began it has answered that it goes on: from then on its
+    /// end is told.
+    given: AtomicBool,
     changed: tokio::sync::Notify,
     wish: Mutex<(u64, Wish)>,
     sees: Mutex<Sees>,
@@ -529,12 +532,22 @@ impl Along {
 
     /// No picture is taken any more, and none is kept.
     fn end(&self) {
+        self.shut();
+        self.leaves();
+    }
+
+    fn shut(&self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(ears) = lock(&self.ears).take() {
             ears.end();
         }
         self.forget();
         lock(&self.spare).take();
+    }
+
+    /// Nobody waits for it any more. What there is to tell of its end is told
+    /// before: an agent that waits for nothing ends its turn.
+    fn leaves(&self) {
         lock(&GOING).retain(|one| !std::ptr::eq(one.as_ref(), self));
         self.changed.notify_one();
         registry::bump();
@@ -571,20 +584,42 @@ impl Along {
 
     /// The source itself has ended.
     fn gone(&self, why: String) {
-        if !self.is_on() {
-            return;
-        }
         let why = why.trim().trim_end_matches('.').to_string();
-        *lock(&self.over) = Some(why.clone());
-        let began = lock(&self.sees).pictures > 0;
-        let awaited = self.wakes();
-        self.end();
+        // Another wish comes before the end or is told of it.
+        let wish = lock(&self.wish);
+        let given = {
+            let mut over = lock(&self.over);
+            if self.stop.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            *over = Some(why.clone());
+            self.given.load(Ordering::SeqCst)
+        };
+        let awaited = wish.1.events.iter().any(|e| e.tell);
+        drop(wish);
+        self.shut();
         // What never began is the answer to the call.
-        if began {
+        if given {
             let why = if why.is_empty() { String::new() } else { format!(": {why}") };
             self.tells(Instant::now(), &format!("it is over{why}. Watching {} has ended.", self.name), awaited);
             voice::chat(format!("Watching {} has ended{why}.", self.name));
         }
+        self.leaves();
+    }
+
+    /// Another wish for the same source. Not where that has just ended: then
+    /// it says so.
+    fn wishes(&self, wish: Wish) -> Result<(), String> {
+        let mut now = lock(&self.wish);
+        if !self.is_on() {
+            let why = lock(&self.over).clone().filter(|why| !why.is_empty()).map(|why| format!(": {why}")).unwrap_or_default();
+            return Err(format!("Watching {} has just ended{why}. So nothing is watched for this. Begin again if it still matters.", self.name));
+        }
+        *now = (now.0 + 1, wish);
+        let mut notes = lock(&self.notes);
+        notes.standing = Standing::default();
+        notes.came = None;
+        Ok(())
     }
 
     /// Whether the agent wants to act on something of it itself.
@@ -1095,8 +1130,11 @@ pub(crate) fn stop(session: &str) {
     sessions.sort();
     sessions.dedup();
     for of in sessions {
-        for name in leave(&of) {
-            registry::post_notice(&of, format!("<monitor-event id=\"watching {}\">\nThe person ended the watching.\n</monitor-event>", name.replace('"', "'")));
+        for one in mine(&of) {
+            one.shut();
+            registry::drop_live(&of, &one.source_id());
+            registry::post_notice(&of, format!("<monitor-event id=\"watching {}\">\nThe person ended the watching.\n</monitor-event>", one.name.replace('"', "'")));
+            one.leaves();
         }
     }
 }
@@ -1130,8 +1168,9 @@ pub(crate) fn heed(session: &str, said: &str) {
 pub(crate) fn stop_camera(session: &str) {
     for one in here(session).into_iter().filter(|one| one.camera) {
         let awaited = one.wakes();
-        one.end();
+        one.shut();
         one.tells(Instant::now(), "The person closed the camera.", awaited);
+        one.leaves();
     }
 }
 
@@ -1207,13 +1246,7 @@ async fn run_or(ctx: &ToolContext, input: &Value) -> Result<ToolOutcome, String>
     }
     if let Some(one) = going {
         // Another wish: the source stays open and nobody is asked again.
-        let mut now = lock(&one.wish);
-        *now = (now.0 + 1, wish);
-        drop(now);
-        let mut notes = lock(&one.notes);
-        notes.standing = Standing::default();
-        notes.came = None;
-        drop(notes);
+        one.wishes(wish)?;
         settles(&one, &By::of(ctx));
         registry::bump();
         return Ok(ToolOutcome::ok(format!("Still watching {}, from now on for this. {}", one.name, goes_on(&one))));
@@ -1335,6 +1368,7 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
         began: Instant::now(),
         stop: AtomicBool::new(false),
         over: Mutex::default(),
+        given: AtomicBool::new(false),
         changed: tokio::sync::Notify::new(),
         wish: Mutex::new((1, wish)),
         sees: Mutex::default(),
@@ -1359,9 +1393,13 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
     settles(&one, &by);
     tokio::spawn(looks(one.clone(), by, jobs));
     let it = one.clone();
-    let thread = std::thread::Builder::new().name("watching".into()).spawn(move || match opens() {
-        Ok(views) => watches(&it, views, &give, most, &has_place),
-        Err(why) => it.gone(why),
+    let thread = std::thread::Builder::new().name("watching".into()).spawn(move || {
+        // However this comes to its end, it is told.
+        let it = Ends(it);
+        match opens() {
+            Ok(views) => watches(&it.0, views, &give, most, &has_place),
+            Err(why) => it.0.gone(why),
+        }
     });
     if let Err(e) = thread {
         one.end();
@@ -1372,12 +1410,16 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
     let mut held = Held(Some(one.clone()));
     loop {
         let late = tokio::time::timeout_at(until, one.changed.notified()).await.is_err();
-        if let Some(why) = lock(&one.over).clone() {
-            return Err(if why.is_empty() { format!("{name} has nothing to see.") } else { format!("{name} cannot be watched: {why}.") });
-        }
-        let (pictures, unseen) = { let sees = lock(&one.sees); (sees.pictures, sees.unseen.clone()) };
-        if pictures > 0 || unseen.is_some() {
-            break;
+        let seen = { let sees = lock(&one.sees); sees.pictures > 0 || sees.unseen.is_some() };
+        {
+            let over = lock(&one.over);
+            if let Some(why) = over.as_ref() {
+                return Err(if why.is_empty() { format!("{name} has nothing to see.") } else { format!("{name} cannot be watched: {why}.") });
+            }
+            if seen {
+                one.given.store(true, Ordering::SeqCst);
+                break;
+            }
         }
         if late || !one.is_on() {
             one.end();
@@ -1391,6 +1433,14 @@ async fn over(ctx: &ToolContext, live: &str, name: String, camera: bool, sound: 
     let sent = to.map(|to| format!(" Small pictures of it go to {to}, your model's server.")).unwrap_or_default();
     voice::chat(format!("Watching {name}. Stop, or \"stop watching\", ends it at once.{sent}"));
     Ok(one)
+}
+
+struct Ends(Arc<Along>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.gone("something in it failed".into());
+    }
 }
 
 struct Held(Option<Arc<Along>>);
@@ -1715,11 +1765,67 @@ pub(super) mod tests {
         assert!(!out.is_error && out.output.starts_with("Still watching match.mp4") && out.output.contains("<monitor-event>"), "{}", out.output);
         assert_eq!(mine("along-wish").len(), 1);
         assert!(until(5.0, || registry::urgent("along-wish")).await);
-        assert!(registry::take_notices("along-wish").join("").contains("goal: the ball is in the goal"));
+        // On a slow machine both may come in one.
+        let mut told = registry::take_notices("along-wish").join("");
+        assert!(told.contains("goal: the ball is in the goal"), "{told}");
         assert!(until(12.0, || !awaits("along-wish")).await, "it goes on after its end");
-        assert!(registry::take_notices("along-wish").join("").contains("it is over: the film is over"));
+        told += &registry::take_notices("along-wish").join("");
+        assert!(told.contains("it is over: the film is over"), "{told}");
         let out = run(&ctx, &json!({"on": false})).await;
         assert!(out.is_error && out.output.contains("Nothing"), "{}", out.output);
+    }
+
+    /// Goes on until the test says so, and then ends in its way.
+    struct Until(Arc<AtomicBool>, fn(bool) -> Look);
+
+    impl Views for Until {
+        fn next(&mut self) -> Look {
+            std::thread::sleep(Duration::from_millis(20));
+            (self.1)(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    /// Whoever sees that nothing is waited for any more has been told of the
+    /// end, however it came: at no moment is there neither.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_end_is_told_before_nobody_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _server) = at(dir.path(), "along-end", |_| answer(Duration::ZERO, "Line 1: A field.\nLine 2: no")).await;
+        let ways: [(&str, fn(bool) -> Look); 3] = [
+            ("the film is over", |ends| if ends { Look::Gone("the film is over".into()) } else { Look::New(Instant::now(), room(1.0, None)) }),
+            // It was never to be seen.
+            ("its window was closed", |ends| if ends { Look::Gone("its window was closed.".into()) } else { Look::Unseen(Instant::now(), "it is hidden".into()) }),
+            ("something in it failed", |ends| if ends { panic!("made up by a test") } else { Look::Same(Instant::now()) }),
+        ];
+        for (why, way) in ways.into_iter().cycle().take(12) {
+            // One that shows nothing new still has to begin.
+            let begins: fn(bool) -> Look = if why == "something in it failed" { ways[0].1 } else { way };
+            let (go, mut first) = (Arc::new(AtomicBool::new(false)), true);
+            let views = Until(go.clone(), way);
+            struct Then(Until, fn(bool) -> Look, bool);
+            impl Views for Then {
+                fn next(&mut self) -> Look {
+                    if std::mem::take(&mut self.2) { (self.1)(false) } else { self.0.next() }
+                }
+            }
+            let opens: Opens = Box::new(move || Ok(Box::new(Then(views, begins, std::mem::take(&mut first))) as Box<dyn Views>));
+            let one = over(&ctx, "it", "it".into(), false, None, opens, wish(&json!({"for": [{"when": "a goal"}]})).unwrap()).await.unwrap();
+            assert!(awaits("along-end"));
+            let told = tokio::task::spawn_blocking(move || {
+                go.store(true, Ordering::SeqCst);
+                let from = Instant::now();
+                while awaits("along-end") && from.elapsed() < Duration::from_secs(20) {
+                    std::hint::spin_loop();
+                }
+                registry::take_notices("along-end").join("")
+            });
+            let told = told.await.unwrap();
+            assert!(told.contains(&format!("it is over: {why}. Watching it has ended.")), "{why}: {told}");
+            // Another wish that comes too late is told so.
+            let late = one.wishes(wish(&json!({"for": [{"when": "a fall"}]})).unwrap()).unwrap_err();
+            assert!(late.contains(&format!("has just ended: {why}. So nothing is watched")), "{late}");
+        }
+        assert_eq!(said("Watching it has ended: the film is over."), 4);
     }
 
     #[tokio::test(flavor = "multi_thread")]

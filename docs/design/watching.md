@@ -88,6 +88,9 @@ or of the agent. `sign` shows it in the terminal, `watching` and `camera` in
 `state` of the [live protocol](../LIVE.md). A spoken "stop" is not heard while
 the film can be: voice mode hears nothing as long as this computer plays
 something, and says so.
+An end is told before anybody can see that nothing is waited for any more, also
+the end of what was never to be seen and of what failed on its way; a wish that
+comes too late is answered with it.
 
 **The camera itself.** On Windows it is read with the system's own Media
 Foundation (`camera_win.rs`), looked for only when a camera is wanted, since
