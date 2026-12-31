@@ -288,7 +288,7 @@ fn whole(ctx: &ToolContext, what: &What, tools: &[&Entry], waits: &HashSet<Strin
             format!("{}It is not in your tool list: call it as ToolSearch {CARRY}.\n", tool_whole(def))
         }
         What::Way(way) if way.theirs => format!("{} stays with the person: tell them of it, you cannot start it. {}\n", way.name, way.how),
-        What::Way(way) if ctx.can.as_ref().is_some_and(|can| calls(way.how).next().is_some_and(|tool| !can.all.contains(tool))) => {
+        What::Way(way) if ctx.depth > 0 && ctx.can.as_ref().is_some_and(|can| calls(way.how).next().is_some_and(|tool| !can.all.contains(tool))) => {
             format!("{} is not yours to do: say in your report that it is wanted, and the agent that started you does it. {}\n", way.name, way.how)
         }
         What::Way(way) => {
@@ -470,6 +470,7 @@ mod tests {
         let said = look(&ctx, "jupyter notebook", 5);
         assert!(said.starts_with("## NotebookEdit") && said.contains("It is not in your tool list"), "{said}");
         assert!(named(&ctx, "Paint").is_none());
+        ctx.depth = 1;
         let said = look(&ctx, "undo my last change", 5);
         assert!(said.starts_with("/undo is not yours to do"), "{said}");
     }
