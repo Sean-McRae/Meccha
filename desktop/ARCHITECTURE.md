@@ -80,7 +80,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `workspace` | path | another folder is current |
 | `sessions` | path | the CLI's saved sessions of a folder were read |
 | `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |
-| `autonomy` | | full autonomy went on or off, here or for every chat; `autonomy-refused`: the session said no |
+| `autonomy` | | full autonomy went on or off, here or for every chat; `autonomy-refused`: the session said no; `autonomy-ends`: a mode that asks was chosen |
 | `prefs` | `{ key, value }` | a preference changed |
 | `theme` | dark? | light became dark or the reverse |
 | `voice` | voice | microphone state or its line of text changed |
@@ -236,8 +236,11 @@ as `chat.context`, for a chat that is opened again before its session runs.
 
 ## Full autonomy (`autonomy.js`)
 
-Meccha works in programs and in the browser without asking; files and commands
-keep the mode. For every chat it is the setting `autonomy` of `/config` (kept as
+Meccha asks nothing. While it is on, a chat works in Full access: `workingMode(chat)`
+in `state.js` is what its session is told and what the pickers show, and the mode
+that was chosen comes back when it is off. Choosing a mode that asks turns it off
+in that chat; Plan only and “Refuse, don’t ask” hold it back. The sign is in the
+top bar and at the message box. For every chat it is the setting `autonomy` of `/config` (kept as
 `computer.autonomy`, which `autonomyGet` reads before any session runs). For one
 chat it is `chat.settings.autonomy` (`full`, `ask` or null: as for every chat),
 sent as `{"type":"set","autonomy":…}`: the first line a new process reads, and at

@@ -249,7 +249,11 @@ export function setPref(key, value) {
 
 export function setPermissionMode(mode) {
   if (!PERMISSION_MODES.some((m) => m.value === mode) || state.permissionMode === mode) return;
+  // Whoever picks a mode that asks wants to be asked.
+  const ends = autonomyFull(currentChat()) && !HOLDS.includes(mode);
+  if (ends) setChatAutonomy(currentChat(), 'ask');
   choose({ mode });
+  if (ends) emit('autonomy-ends');
 }
 
 /** The chat on screen gets it, and every new one. */
@@ -279,6 +283,27 @@ export function setChatAutonomy(chat, value) {
   persist(chat.id);
 }
 
+// Whether it is on in every chat, as Meccha's own configuration says.
+let everywhere = false;
+export const autonomyEverywhere = () => everywhere;
+export const setAutonomyEverywhere = (full) => (everywhere = full);
+
+/** Is it on in this chat, or in the new one? A session that runs knows best. */
+export function autonomyFull(chat) {
+  const own = chatAutonomy(chat);
+  const live = chat && chat.live.status === 'ready' ? chat.live.autonomy : null;
+  return live ? live === 'full' : own ? own === 'full' : everywhere;
+}
+
+const HOLDS = ['plan', 'dontAsk']; // nothing is done in them that would have to ask
+
+/** The mode a chat works in: with full autonomy files and commands do not ask either. What was chosen is kept for later. */
+export function workingMode(chat) {
+  const { mode } = settingsOf(chat);
+  const open = autonomyFull(chat) && !HOLDS.includes(mode) && !(chat && chat.live.refused);
+  return open ? 'bypassPermissions' : mode;
+}
+
 /** A running session changed them itself, by a command or an approved plan. */
 export function takeSettings(chat, fields) {
   chat.settings = { ...settingsOf(chat), ...fields };
@@ -288,13 +313,16 @@ export function takeSettings(chat, fields) {
 
 /** The pickers show the chat on screen. */
 function showSettings() {
-  const { mode, model, effort } = settingsOf(currentChat());
+  const { model, effort } = settingsOf(currentChat());
+  const mode = workingMode(currentChat());
   const [a, b] = [state.permissionMode !== mode, state.model !== model || state.effort !== effort];
   Object.assign(state, { permissionMode: mode, model, effort });
   if (a) emit('mode', mode);
   if (b) emit('model');
 }
 on('chat', showSettings);
+on('autonomy', showSettings);
+on('live', (id) => id === (currentChat() || {}).id && showSettings());
 
 /** model or effort for the next messages; null goes back to the default. */
 export function setModel({ model, effort }) {

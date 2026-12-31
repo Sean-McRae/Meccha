@@ -55,7 +55,7 @@ export default {
         return row({ label: 'Commands are held back', detail: sandbox.from === 'this folder' ? 'Set by this folder.' : 'With “Write here only” they have no network either.', control: configControl(sandbox, put, 'Commands are held back') });
       }, () => 'Hold commands back')) })),
       section('In programs and in the browser',
-        h('p.set-text', 'Full autonomy lets Meccha work there from start to finish without asking, while files and commands keep the choice above. Full access covers both.'),
+        h('p.set-text', 'There Meccha asks before it sends, buys, shares or deletes something. With Full access it does not. Full autonomy asks nothing at all, here or there, for one chat or for every one.'),
         h('div.set-act', h('button.btn', { type: 'button', onclick: () => runAction('settings.open', 'computer', 'autonomy') }, 'Open Computer'))
       ),
       section('How asking works',

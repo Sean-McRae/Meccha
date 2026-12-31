@@ -63,7 +63,7 @@ export default {
           value: found.on ? 'full' : 'ask',
           options: [
             { value: 'ask', label: 'Ask before important steps', icon: 'hand', detail: 'Meccha works by itself, and stops for your yes before it sends, buys, shares or deletes something.' },
-            { value: 'full', label: 'Full autonomy', icon: 'zap', warn: true, detail: 'In programs and in the browser, Meccha works from start to finish without asking you.' },
+            { value: 'full', label: 'Full autonomy', icon: 'zap', warn: true, detail: 'Meccha works from start to finish and asks you nothing, not for files and commands either.' },
           ],
           async onchange(value) {
             const show = (full) => {

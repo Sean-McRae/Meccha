@@ -82,12 +82,13 @@ test('full autonomy: for one chat, told to its session, and shown as that sessio
   assert.strictEqual(store.chatAutonomy(null), null);
   await engine.send('go', { chatId: chat.id });
   assert.strictEqual(asked('liveSend')[0].autonomy, 'full');
+  assert.strictEqual(asked('liveSend')[0].mode, 'bypassPermissions', 'nor do files and commands ask');
   event(chat, { type: 'ready', protocol: 1, session_id: 's1' }, { type: 'state', autonomy: 'full' });
   assert.ok(on());
   // Off, in the middle of the reply.
   store.setChatAutonomy(chat, null);
   engine.pushAutonomy();
-  assert.deepStrictEqual(asked('liveSet'), [{ chat: chat.id, autonomy: null }]);
+  assert.deepStrictEqual(asked('liveSet'), [{ chat: chat.id, autonomy: null, mode: 'acceptEdits' }], 'the mode that was chosen is back');
   assert.ok(!on());
   event(chat, { type: 'state', autonomy: 'ask' });
   // A session may refuse: then it is not on, and is not wished again.
@@ -97,15 +98,25 @@ test('full autonomy: for one chat, told to its session, and shown as that sessio
   await tick(1600);
   assert.ok(!on());
   assert.strictEqual(store.chatAutonomy(chat), null);
+  assert.strictEqual(asked('liveSet').at(-1).mode, 'acceptEdits', 'and the mode goes back with it');
   // On for every chat: those without a choice of their own read it again.
   calls.length = 0;
   autonomy.everywhereIs(true);
-  assert.deepStrictEqual(asked('liveSet'), [{ chat: chat.id, autonomy: null }]);
+  assert.deepStrictEqual(asked('liveSet'), [{ chat: chat.id, autonomy: null, mode: 'bypassPermissions' }]);
   assert.deepStrictEqual(autonomy.autonomyHere(), { on: true, chat: false, everywhere: true });
   event(chat, { type: 'state', autonomy: 'full' }, result({ account: { did: [{ kind: 'sent', what: 'Hello', to: 'Robin' }], left: [] } }));
   assert.strictEqual(chat.messages.at(-1).account.did[0].what, 'Hello');
   autonomy.everywhereIs(false);
   assert.ok(!on());
+  // Whoever chooses a mode that asks is asked; one that only plans holds it back.
+  store.setChatAutonomy(chat, 'full');
+  engine.pushAutonomy();
+  store.setPermissionMode('plan');
+  assert.deepStrictEqual([on(), store.workingMode(chat)], [true, 'plan']);
+  store.setPermissionMode('default');
+  engine.pushAutonomy();
+  assert.deepStrictEqual([on(), store.workingMode(chat), store.chatAutonomy(chat)], [false, 'default', 'ask']);
+  store.setPermissionMode('acceptEdits');
   assert.strictEqual(store.createChat().settings, undefined, 'the next chat does not take it over');
 });
 

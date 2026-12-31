@@ -89,7 +89,7 @@ export function modeChip(done) {
         { heading: 'What Meccha may do without asking' },
         ...modeItems(done),
         { separator: true },
-        { heading: 'In programs and in the browser' },
+        { heading: 'How far it goes by itself' },
         ...autonomyItems(done),
       ],
       { side: 'top', width: MODE_MENU_WIDTH, tall: true }

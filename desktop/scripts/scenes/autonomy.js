@@ -23,6 +23,9 @@ const SMALL = { '900': '900x700', '720': '720x520' };
 const must = (what, js) => `(() => { if (!(${js})) throw new Error('not so: ' + ${JSON.stringify(what)}); return 1; })()`;
 const press = (words, within = 'dialog[open] button, .menu button') => `(() => { const b = [...document.querySelectorAll(${JSON.stringify(within)})].findLast((b) => b.textContent.includes(${JSON.stringify(words)})); if (!b) throw new Error('no button ' + ${JSON.stringify(words)}); b.click(); return 1; })()`;
 const shows = (sel) => `(() => { const e = document.querySelector(${JSON.stringify(sel)}); return !!e && e.offsetParent !== null; })()`;
+const mode = (value) => must(`it works in ${value}`, `window.__meccha.state.permissionMode === '${value}'`);
+const TOP = '.topbar-autonomy .autonomy-chip';
+const BOX = '.composer-tools .autonomy-chip';
 const pick = (value) => `document.querySelector('.settings-page .choice input[value="${value}"]').click(); 1`;
 const open = `window.__meccha.runAction('settings.open', 'computer'); 1`;
 
@@ -55,7 +58,7 @@ const page = (name, extra = {}) => ({
     await js(must('it is explained only once', `document.querySelectorAll('dialog[open]').length === 1`));
     await key('Escape');
     await wait(300);
-    await js(must('the sign is at the message box', shows('.autonomy-chip')));
+    await js(must('the sign is at the message box', shows(TOP)));
   },
 });
 
@@ -74,23 +77,46 @@ module.exports = [
       await shot('2-sure');
       await js(press('Turn on full autonomy'));
       await wait(300);
-      await js(must('the sign says so', shows('.autonomy-chip')));
+      await js(must('the sign says so, here and at the top', `${shows(BOX)} && ${shows(TOP)}`));
+      await js(mode('bypassPermissions'));
       await js(must('it is this chat only', `document.querySelector('.autonomy-chip').ariaLabel.includes('this chat')`));
       await shot('3-on');
       await js(`document.querySelector('.autonomy-chip').focus(); 1`);
-      await click('.autonomy-chip');
+      await click(BOX);
       await wait(200);
-      await js(must('one click turned it off', `!(${shows('.autonomy-chip')})`));
+      await js(must('one click turned it off', `!(${shows(BOX)}) && !(${shows(TOP)})`));
+      await js(mode('acceptEdits'));
       await js(must('the message box has the focus', `document.activeElement.id === 'input'`));
       await shot('4-off');
       await key('Escape');
     },
   })),
   {
+    // Choosing a mode that asks is choosing to be asked; one that only plans holds it back.
+    name: 'autonomy-mode', state: chat(), sessions, prefs: { autonomyExplained: true },
+    async run({ js, wait, click, shot }) {
+      const choose = async (words) => {
+        await click('.mode-chip');
+        await wait(150);
+        await js(press(words));
+        await wait(250);
+      };
+      await choose('Full autonomy in this chat');
+      await choose('Plan only');
+      await js(mode('plan'));
+      await js(must('it stays on for later', shows(TOP)));
+      await shot('1-rests');
+      await choose('Ask first');
+      await js(mode('default'));
+      await js(must('it is off', `!(${shows(TOP)})`));
+      await shot('2-asks');
+    },
+  },
+  {
     name: 'autonomy-every', state: chat(), sessions, answers: EVERY, prefs: { autonomyExplained: true },
     async run({ js, wait, shot, click, hover }) {
-      await js(must('it is on from the start', shows('.autonomy-chip')));
-      await hover('.autonomy-chip');
+      await js(must('it is on from the start', shows(TOP)));
+      await hover(TOP);
       await wait(700);
       await shot('1-tip');
       await click('.mode-chip');
@@ -99,7 +125,7 @@ module.exports = [
       await shot('2-menu');
       await js(press('Ask before important steps'));
       await wait(600);
-      await js(must('it is off everywhere', `!(${shows('.autonomy-chip')})`));
+      await js(must('it is off everywhere', `!(${shows(TOP)})`));
       await shot('3-off');
     },
   },
@@ -111,16 +137,16 @@ module.exports = [
       await wait(150);
       await js(press('Full autonomy in this chat'));
       await wait(150);
-      await js(must('on for the new chat', shows('.autonomy-chip')));
+      await js(must('on for the new chat', shows(TOP)));
       await shot('1-home');
       await js(`document.getElementById('input').focus(); 1`);
       await type('Tidy the calendar');
       await click('.send');
       await wait(900);
-      await js(must('on in the chat', shows('.autonomy-chip')));
+      await js(must('on in the chat', shows(TOP)));
       await js(`window.__meccha.runAction('chat.new'); 1`);
       await wait(300);
-      await js(must('not in the next one', `!(${shows('.autonomy-chip')})`));
+      await js(must('not in the next one', `!(${shows(TOP)})`));
     },
   },
   {
@@ -132,7 +158,7 @@ module.exports = [
       await wait(150);
       await js(press('Full autonomy in this chat'));
       await wait(1900);
-      await js(must('it is not on', `!(${shows('.autonomy-chip')})`));
+      await js(must('it is not on', `!(${shows(TOP)})`));
       await shot();
     },
   },
