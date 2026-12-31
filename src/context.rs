@@ -2166,7 +2166,7 @@ mod tests {
     /// moved by that much and keep the earlier headroom, no more.
     // Room for the built-in skill list (research, expert, visual-3d) and the
     // rule that real assets are built on, never avoided.
-    const PROMPT_BUDGET: usize = 18_100;
+    const PROMPT_BUDGET: usize = 17_350;
     const STANCE_BUDGET: usize = 3_250;
 
     #[test]
