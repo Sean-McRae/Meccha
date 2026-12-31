@@ -11,6 +11,7 @@ struct Helper {
     parent: String,
     /// It has been told that this one thinks; more of the same is no news.
     thinks: bool,
+    tokens: u64,
 }
 
 static HELPERS: Mutex<Option<HashMap<String, Helper>>> = Mutex::new(None);
@@ -23,6 +24,17 @@ fn agent(id: &str, kind: &str, more: Value) {
         event.extend(more);
     }
     emit(event);
+}
+
+/// How much a helper of this process wrote, in tokens.
+pub(super) fn tokens(id: &str) -> Option<u64> {
+    lock(&HELPERS).as_ref()?.get(id).map(|helper| helper.tokens)
+}
+
+/// The last lines of a running command.
+pub(super) fn progress(call: &str, tail: &[String]) -> Value {
+    let tail: Vec<String> = tail.iter().map(|line| crate::input::strip_terminal_sequences(line)).collect();
+    json!({"type": "progress", "tool_use_id": call, "tail": tail})
 }
 
 /// Whether this is news of the helper: every piece of a thought is not.
@@ -48,7 +60,7 @@ pub(crate) fn held_is_no_failure(content: &mut [Value]) {
 pub(crate) fn also(event: &AgentEvent) {
     match event {
         AgentEvent::SubagentStart { id, agent_type, description, model, parent_id } => {
-            lock(&HELPERS).get_or_insert_with(HashMap::new).insert(id.clone(), Helper { parent: parent_id.clone(), thinks: false });
+            lock(&HELPERS).get_or_insert_with(HashMap::new).insert(id.clone(), Helper { parent: parent_id.clone(), thinks: false, tokens: 0 });
             agent(id, "start", json!({"agent_type": agent_type, "description": description, "model": model}));
         }
         AgentEvent::SubagentActivity { id, agent_type, kind, name, text, is_error } => {
@@ -59,14 +71,16 @@ pub(crate) fn also(event: &AgentEvent) {
                 agent(id, "activity", json!({"agent_type": agent_type, "what": kind, "name": name, "now": now, "is_error": is_error}));
             }
         }
-        AgentEvent::SubagentTokens { id, tokens } => agent(id, "activity", json!({"tokens": tokens})),
+        AgentEvent::SubagentTokens { id, tokens } => {
+            if let Some(helper) = lock(&HELPERS).as_mut().and_then(|all| all.get_mut(id)) {
+                helper.tokens = *tokens;
+            }
+            agent(id, "activity", json!({"tokens": tokens}));
+        }
         AgentEvent::SubagentEnd { id, agent_type, description, status, summary, duration_ms, turns, tool_calls } => {
             agent(id, "end", json!({"agent_type": agent_type, "description": description, "status": status, "summary": summary, "duration_ms": duration_ms, "turns": turns, "tool_calls": tool_calls}));
         }
-        AgentEvent::ToolProgress { call, tail } => {
-            let tail: Vec<String> = tail.iter().map(|line| crate::input::strip_terminal_sequences(line)).collect();
-            emit(json!({"type": "progress", "tool_use_id": call, "tail": tail}));
-        }
+        AgentEvent::ToolProgress { call, tail } => emit(progress(call, tail)),
         AgentEvent::Reading(far) => emit(json!({"type": "reading", "read": far.map(|f| f.0), "of": far.map(|f| f.1)})),
         AgentEvent::Looking { id, why, what, lines, over } => emit(json!({"type": "looking", "id": id, "why": why, "what": what, "lines": lines, "over": over})),
         AgentEvent::View(view) => {

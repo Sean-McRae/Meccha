@@ -7,8 +7,9 @@ use crate::attention::Kind;
 use crate::config::PermissionMode;
 use crate::filling::Filling;
 use crate::models::Effort;
-use crate::tools::ToolContext;
+use crate::tools::{SubagentRecord, ToolContext};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -125,6 +126,32 @@ fn tail(path: &std::path::Path) -> Vec<String> {
     lines[lines.len().saturating_sub(TAIL)..].to_vec()
 }
 
+/// When a background command was first seen to have ended.
+fn ended_at(task: &crate::tools::BackgroundTask, status: &str) -> Option<String> {
+    static ENDED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    if status == "running" {
+        return None;
+    }
+    let mut ended = lock(&ENDED);
+    if let Some((_, at)) = ended.iter().find(|(path, _)| *path == task.output_path) {
+        return Some(at.clone());
+    }
+    let at = chrono::Utc::now().to_rfc3339();
+    ended.push((task.output_path.clone(), at.clone()));
+    Some(at)
+}
+
+/// What is told of a helper beside its session. Its tokens only when it is
+/// done: until then its `agent` lines count them, and each would be a change.
+pub(crate) fn about(a: &SubagentRecord) -> Value {
+    let mut facts = json!({"id": a.id, "parent_id": a.parent_id, "agent_type": a.agent_type, "description": a.description, "model": a.model, "status": a.status, "started_at": a.started_at, "tool_calls": a.tool_calls});
+    if a.status != "running" {
+        facts["duration_ms"] = json!(a.duration_ms);
+        facts["tokens"] = json!(super::events::tokens(&a.id));
+    }
+    facts
+}
+
 fn now() -> Option<Value> {
     let seen = seen()?;
     let (state, permissions) = (&seen.ctx.state, &seen.ctx.permissions);
@@ -134,12 +161,12 @@ fn now() -> Option<Value> {
     background.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
     let tasks: Vec<Value> = background
         .iter()
-        .map(|task| json!({"id": task.id, "command": task.command, "description": task.description, "status": lock(&task.status).clone(), "started_at": task.started_at, "tail": tail(&task.output_path)}))
+        .map(|task| {
+            let status = lock(&task.status).clone();
+            json!({"id": task.id, "command": task.command, "description": task.description, "status": status, "started_at": task.started_at, "ended_at": ended_at(task, &status), "tail": tail(&task.output_path)})
+        })
         .collect();
-    let agents: Vec<Value> = lock(&state.subagents)
-        .iter()
-        .map(|a| json!({"id": a.id, "parent_id": a.parent_id, "agent_type": a.agent_type, "description": a.description, "model": a.model, "status": a.status, "started_at": a.started_at, "tool_calls": a.tool_calls}))
-        .collect();
+    let agents: Vec<Value> = lock(&state.subagents).iter().map(about).collect();
     let mission = lock(&state.mission).as_ref().map(|m| {
         let criteria: Vec<Value> = m.criteria.iter().map(|c| json!({"id": c.id, "text": c.text, "status": c.status})).collect();
         let sends = crate::mission::grants::sends_facts(m, &seen.ctx.session_dir);
@@ -289,15 +316,18 @@ fn usual_model(agent: &Agent) -> Option<String> {
 
 // ── `get` and `stop` ────────────────────────────────────────────────────
 
-pub(super) fn get(id: Value, what: &str, agent_id: &str) {
-    let (what, agent_id) = (what.to_string(), agent_id.to_string());
+pub(super) fn get(id: Value, said: &Value) {
+    let text = |key: &str| said[key].as_str().unwrap_or("").to_string();
+    let (what, agent_id, task_id, before) = (text("what"), text("agent_id"), text("task_id"), said["before"].as_u64());
     tokio::spawn(async move {
         let found = match what.as_str() {
             "commands" => Ok(commands()),
             "state" => now().ok_or_else(|| "the session has not begun".to_string()),
             "models" => models().await,
-            "agent" => helper(&agent_id),
-            other => Err(format!("'{other}' is none of commands, state, models, agent")),
+            "agent" => helper_record(&agent_id).map(|record| super::helper::session(&record).0),
+            "agents" => helpers().map(|all| all.iter().map(about).collect()),
+            "output" => job(&task_id).and_then(|task| super::job::output(&task, before)),
+            other => Err(format!("'{other}' is none of commands, state, models, agent, agents, output")),
         };
         let mut event = json!({"type": "got", "id": id, "what": what});
         match found {
@@ -324,14 +354,41 @@ async fn models() -> Result<Value, String> {
     serde_json::to_value(&list.models).map_err(|err| err.to_string())
 }
 
-fn helper(id: &str) -> Result<Value, String> {
-    let state = lock(&SEEN).as_ref().map(|seen| seen.ctx.state.clone()).ok_or("the session has not begun")?;
+/// One helper of this session, also one from before it was opened again.
+pub(super) fn helper_record(id: &str) -> Result<SubagentRecord, String> {
+    let ctx = lock(&SEEN).as_ref().map(|seen| seen.ctx.clone()).ok_or("the session has not begun")?;
     if id.is_empty() {
         return Err("say which helper in agent_id".into());
     }
-    let records = lock(&state.subagents);
-    let record = records.iter().find(|record| record.id == id).ok_or_else(|| format!("there is no helper {id}"))?;
-    serde_json::to_value(record).map_err(|err| err.to_string())
+    let running = lock(&ctx.state.subagents).iter().find(|record| record.id == id).cloned();
+    running
+        .or_else(|| crate::agent::saved_helpers(&ctx.session_dir, &ctx.session_id).into_iter().find(|record| record.id == id))
+        .ok_or_else(|| format!("there is no helper {id}"))
+}
+
+/// Every helper this session ever had, the oldest first.
+fn helpers() -> Result<Vec<SubagentRecord>, String> {
+    let ctx = lock(&SEEN).as_ref().map(|seen| seen.ctx.clone()).ok_or("the session has not begun")?;
+    let now = lock(&ctx.state.subagents).clone();
+    let mut all = crate::agent::saved_helpers(&ctx.session_dir, &ctx.session_id);
+    all.retain(|saved| !now.iter().any(|record| record.id == saved.id));
+    all.extend(now);
+    Ok(all)
+}
+
+fn job(id: &str) -> Result<crate::tools::BackgroundTask, String> {
+    let state = lock(&SEEN).as_ref().map(|seen| seen.ctx.state.clone()).ok_or("the session has not begun")?;
+    let task = lock(&state.background).get(id).cloned();
+    task.ok_or_else(|| format!("there is no background command {id}"))
+}
+
+/// Tell what a background command prints, or no longer.
+pub(super) fn watch_job(id: &str, on: bool) {
+    match job(id) {
+        Ok(task) => super::job::watch(task, on),
+        Err(why) if on => super::emit(json!({"type": "job", "task_id": id, "error": why})),
+        Err(_) => {}
+    }
 }
 
 /// Stop one background command or one helper.
