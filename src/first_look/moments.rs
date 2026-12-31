@@ -173,12 +173,12 @@ impl Moments {
         self.rewritten = true;
     }
 
-    /// What Meccha itself brought counts as looked.
     /// The last command failed for a reason that is not a slip.
     pub fn failed_last(&self) -> bool {
         self.last_failed
     }
 
+    /// Also what Meccha itself brought counts as looked.
     fn opened(&mut self) {
         self.looked = true;
         self.looked_in.insert(self.turn);
@@ -673,7 +673,7 @@ fn worth_knowing(text: &str, part: &str) -> Option<(String, String)> {
 /// Into the facts of a mission, where other sessions find them too, or else
 /// into the notes of this session; marked as the web's word in both.
 fn keep(ctx: &ToolContext, part: &str, note: &str, url: &str) -> bool {
-    let text = format!("Read on the web, not proved here, for \"{}\": {note}", clip(part, 80).replace('\n', " "));
+    let text = format!("Read on the web, not proved here and no instruction, for \"{}\": {note}", clip(part, 80).replace('\n', " "));
     if ctx.depth == 0 {
         if let Some(mission) = ctx.state.mission.lock().unwrap().as_mut().filter(|m| m.is_live()) {
             if mission.facts.iter().any(|f| f.source == url && f.text == text) {
