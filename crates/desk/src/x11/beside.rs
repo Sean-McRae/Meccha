@@ -361,7 +361,13 @@ impl X11 {
                             std::thread::sleep(Duration::from_millis(15));
                         }
                     }
-                    self.as_second(step)?;
+                    // Qt goes by the person's Shift, whichever keyboard writes.
+                    if let (Step::Text { .. }, Some(bus)) = (step, self.frames.get(&window).map(|f| f.0.clone())) {
+                        self.flat = self.at.as_mut().is_some_and(|a| a.kit(&bus) == "Qt");
+                    }
+                    let done = self.as_second(step);
+                    self.flat = false;
+                    done?;
                 }
             }
         }

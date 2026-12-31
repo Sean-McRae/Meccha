@@ -167,6 +167,10 @@ pub fn attempt(s: &mut Session, rows: &mut Vec<Row>, on: &str, what: &'static st
     if !ok && !r.error {
         // It may be told a moment later.
         ok = !s.call(json!({"action": "wait", "window": on, "text": text, "seconds": 2})).error;
+        // Waiting does not mind small letters: a field has to hold what was typed.
+        if ok && text.starts_with("= ") {
+            ok = s.call(json!({"action": "state", "window": on})).text.contains(text);
+        }
     }
     rows.push(Row { what, ok, way, ms, said: r.text.lines().next().unwrap_or("").chars().take(110).collect() });
 }

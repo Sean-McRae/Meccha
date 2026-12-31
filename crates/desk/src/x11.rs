@@ -475,6 +475,9 @@ pub struct X11 {
     map: Vec<(u8, Vec<u32>)>,
     /// Keys without a letter, lent to letters the layout does not have.
     lent: Vec<(u8, u32)>,
+    /// The program written in hears no Shift of the second keyboard: signs
+    /// that need it get a key of their own.
+    flat: bool,
     held: Vec<(String, Vec<u8>)>,
     down: Vec<u8>,
     own: Vec<u32>,
@@ -585,7 +588,7 @@ impl X11 {
         if let Some(w) = std::env::var("WINDOWID").ok().and_then(|w| w.parse::<u32>().ok()) {
             own.extend(c.numbers(w, "_NET_WM_PID"));
         }
-        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: None, heard: None, composite, shape, apart: Vec::new() })
+        Ok(X11 { c, display: display.into(), xtest, randr, at: None, looked: None, frames: HashMap::new(), map, lent: Vec::new(), flat: false, held: Vec::new(), down: Vec::new(), own, lock: (None, false), second: None, alone: None, heard: None, composite, shape, apart: Vec::new() })
     }
 
     fn let_all_go(&mut self) {
@@ -704,7 +707,7 @@ impl X11 {
         // Letters the layout does not have get a key that has none.
         let mut missing: Vec<u32> = Vec::new();
         for s in text.chars().map(letter) {
-            if key_for(&self.map, group, s).is_none() && !self.lent.iter().any(|(_, l)| *l == s) && !missing.contains(&s) {
+            if key_for(&self.map, group, s).is_none_or(|k| k.1 && self.flat) && !self.lent.iter().any(|(_, l)| *l == s) && !missing.contains(&s) {
                 missing.push(s);
             }
         }
@@ -733,7 +736,7 @@ impl X11 {
         for (i, ch) in text.char_indices() {
             let s = letter(ch);
             let lent = self.lent.iter().find(|(_, l)| *l == s).map(|(c, _)| (*c, false));
-            let Some((code, shifted)) = key_for(&self.map, group, s).or(lent) else {
+            let Some((code, shifted)) = lent.or_else(|| key_for(&self.map, group, s).filter(|k| !(k.1 && self.flat))) else {
                 // The rest, with other keys lent.
                 self.c.sync()?;
                 return self.write(&text[i..]);

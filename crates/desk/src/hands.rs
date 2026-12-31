@@ -1912,6 +1912,10 @@ impl Hands {
         if self.desk.takes(w.id, Some(&id), &Step::Text { text: String::new() })? != Sent::No {
             return Ok(None);
         }
+        // Unless the window itself says that something else has its keyboard.
+        if self.desk.tree(w.id, MOST)?.nodes.iter().any(|n| n.focused && n.id != id && n.role != "window") {
+            return Ok(None);
+        }
         Ok(self.desk.node(&id)?.filter(|n| !n.secret && !n.disabled).map(|_| id))
     }
 
@@ -1978,14 +1982,20 @@ impl Hands {
             return Err("clear needs a text field, and none that can be read has the keyboard: nothing was deleted. Name the field with target, or look first and mark the text yourself (key ctrl+a)".into());
         };
         let had = squash(had.value.as_deref().unwrap_or(""));
-        let left = |hands: &mut Self| -> Result<bool> {
-            Ok(match node {
-                Some(id) => hands.desk.node(id)?.and_then(|n| n.value).is_some_and(|v| !v.trim().is_empty()),
-                None => false,
-            })
+        // Some programs say what is in it now a moment later.
+        let left = |hands: &mut Self, run: &mut Run, wait: u64| -> Result<bool> {
+            let Some(id) = node else { return Ok(false) };
+            let end = Instant::now() + Duration::from_millis(wait);
+            while hands.desk.node(id)?.and_then(|n| n.value).is_some_and(|v| !v.trim().is_empty()) {
+                if Instant::now() >= end {
+                    return Ok(true);
+                }
+                hands.pause(run, 20)?;
+            }
+            Ok(false)
         };
         if let Some(id) = node {
-            if !left(self)? || self.desk.act(id, &Act::Set(String::new()))? && !left(self)? {
+            if !left(self, run, 0)? || self.desk.act(id, &Act::Set(String::new()))? && !left(self, run, 150)? {
                 return Ok(());
             }
         }
@@ -1996,8 +2006,7 @@ impl Hands {
                 self.press(run, &combo.iter().map(|k| k.to_string()).collect::<Vec<_>>(), 5)?;
             }
             self.press(run, &["delete".into()], 5)?;
-            self.pause(run, 40)?;
-            if !left(self)? {
+            if !left(self, run, 400)? {
                 return Ok(());
             }
         }

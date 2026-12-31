@@ -53,6 +53,8 @@ fn work(kind: &str, open: impl FnOnce(&mut Session) -> Option<App>) {
     let k = shot.w as f64 / w.rect.w as f64;
     let (x, y) = (300, w.rect.h - 110);
     go(&mut s, "draw by dragging", json!({"action": "drag", "x": x as f64 * k, "y": y as f64 * k, "to_x": (x + 100) as f64 * k, "to_y": (y + 20) as f64 * k}), "Drew ");
+    // Then the person goes on there themselves, with their own keyboard.
+    attempt(&mut s, &mut rows, FORM, "real keys afterwards", json!({"action": "type", "window": FORM, "target": "Name", "text": "Zoe Q", "clear": true, "by": "shared"}), "= \"Zoe Q\"");
     println!("\nKIND {kind} on {}", std::env::consts::OS);
     table(&rows);
     println!("KEPT for the person: window in front and pointer{}", if lost.is_empty() { String::new() } else { format!(", but not after: {lost:?}") });
@@ -91,4 +93,33 @@ fn a_form_in_wpf() {
 #[test]
 fn a_form_in_qt() {
     work("Qt", |_| run("python3", &[file("form_qt.py")]));
+}
+
+/// The program that the workflow has put there for this.
+fn given(named: &str) -> Option<String> {
+    std::env::var(named).ok().filter(|_| asked())
+}
+
+#[test]
+fn a_form_in_electron() {
+    let Some(program) = given("MECCHA_DESK_ELECTRON") else { return };
+    let mut args = vec![file("electron")];
+    if cfg!(target_os = "macos") {
+        args.push("--use-mock-keychain".into());
+    }
+    work("Electron", |s| {
+        if cfg!(target_os = "linux") {
+            args.push("--no-sandbox".into());
+            s.0.desk().open(&program, &args).unwrap();
+            return None;
+        }
+        run(&program, &args)
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn a_form_in_winui() {
+    let Some(program) = given("MECCHA_DESK_WINUI") else { return };
+    work("WinUI", |_| run(&program, &[]));
 }

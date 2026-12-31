@@ -44,6 +44,8 @@ pub struct Atspi {
     parents: HashMap<String, Ref>,
     /// The pane a control scrolls in.
     panes: HashMap<String, Rect>,
+    /// What each program draws its controls with.
+    kits: HashMap<String, String>,
 }
 
 fn id(r: &Ref) -> String {
@@ -169,7 +171,7 @@ impl Atspi {
             address = session.ask(Call::new("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress"));
         }
         let address = address.map_err(|e| format!("the service that names controls (AT-SPI, package at-spi2-core) is not here: {e}"))?;
-        Ok(Atspi { bus: Bus::open(address.text())?, pids: HashMap::new(), parents: HashMap::new(), panes: HashMap::new() })
+        Ok(Atspi { bus: Bus::open(address.text())?, pids: HashMap::new(), parents: HashMap::new(), panes: HashMap::new(), kits: HashMap::new() })
     }
 
     fn call(r: &Ref, on: &'static str, what: &'static str) -> Call {
@@ -183,6 +185,15 @@ impl Atspi {
         let p = self.bus.ask(Call::new("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID").with("s", vec![V::Str(name.into())])).ok().and_then(|v| v.number()).unwrap_or(0.0) as u32;
         self.pids.insert(name.into(), p);
         p
+    }
+
+    /// What a program draws its controls with: "gtk", "Qt", "Chromium".
+    pub fn kit(&mut self, name: &str) -> &str {
+        if !self.kits.contains_key(name) {
+            let told = self.bus.ask(Call::property(name, "/org/a11y/atspi/accessible/root", "org.a11y.atspi.Application", "ToolkitName"));
+            self.kits.insert(name.into(), told.map(|t| t.text().to_string()).unwrap_or_default());
+        }
+        &self.kits[name]
     }
 
     /// Every window of every program, or of one.
