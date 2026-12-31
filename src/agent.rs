@@ -1698,6 +1698,16 @@ impl Agent {
         self.interactive && self.depth == 0 && !self.runtime.unattended && !self.state.daemon.in_daemon() && self.runtime.loaded.settings.memory.tidy != Some(false)
     }
 
+    /// The chat opens: what an earlier one was closed on is read now.
+    pub(crate) fn hear_what_was_left(&self) {
+        if self.keeps_what_is_said() {
+            let mut ctx = self.tool_context();
+            (ctx.event_tx, ctx.interactive) = (None, false);
+            crate::memory::heard::opens(&ctx.state, &ctx.config_dir, &ctx.cwd);
+            crate::memory::tidy::when_opened(ctx, self.model.clone());
+        }
+    }
+
     fn hear_for_good(&self, said: &str) {
         if self.keeps_what_is_said() {
             crate::memory::heard::hear(&self.runtime.cwd, &self.session_id, said);
@@ -4572,6 +4582,10 @@ impl Agent {
                 if self.keeps_what_is_said() {
                     user_message.content.extend(crate::memory::heard::waiting(&self.runtime.cwd, &self.session_id).map(|text| Block::Text { text }));
                 }
+            }
+            if self.keeps_what_is_said() {
+                let since = crate::memory::heard::since(&self.state, &self.runtime.config_dir, &self.runtime.cwd, &self.session_id, &self.runtime.loaded.memory);
+                user_message.content.extend(since.map(|text| Block::Text { text }));
             }
             // How similar work went well before, once.
             if self.runtime.loaded.settings.memory.limits().keep_methods {

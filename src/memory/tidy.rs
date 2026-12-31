@@ -66,6 +66,24 @@ pub fn when_quiet(ctx: ToolContext, model: String) {
     *state.tidy.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(task);
 }
 
+/// A chat opens: what the last one was closed on is read at once, so that it
+/// holds here already.
+pub fn when_opened(ctx: ToolContext, model: String) {
+    if super::heard::unread(&ctx.cwd).is_empty() {
+        return;
+    }
+    let state = ctx.state.clone();
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    let task = runtime.spawn(async move {
+        let done = heard(&ctx, &model).await;
+        if let Some(said) = done.said() {
+            crate::composer::say(&format!("{said} · /memory undo takes it back"));
+        }
+        crate::interactive::memory_entries::tidied(&ctx, done);
+    });
+    *state.tidy.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(task);
+}
+
 /// What was done, and what takes it back.
 #[derive(Default)]
 pub struct Done {
@@ -129,15 +147,18 @@ impl Done {
 
 /// Go through this folder's memory, what holds everywhere, and the open brain.
 pub async fn now(ctx: &ToolContext, model: &str) -> Done {
+    let mut done = heard(ctx, model).await;
     let ask = |question: String| ask(ctx, model, question);
-    let mut done = Done::default();
-    done.entries = super::heard::read(&ctx.config_dir, &ctx.cwd, &ask).await;
-    done.kept = done.entries.len();
     long_term(&ctx.config_dir, &ctx.cwd, &ask, &mut done).await;
     if let Some(path) = ctx.state.brain.path() {
         web(&path, &ask, &mut done).await;
     }
     done
+}
+
+async fn heard(ctx: &ToolContext, model: &str) -> Done {
+    let entries = super::heard::read(&ctx.config_dir, &ctx.cwd, &|question: String| ask(ctx, model, question)).await;
+    Done { kept: entries.len(), entries, ..Done::default() }
 }
 
 async fn ask(ctx: &ToolContext, model: &str, question: String) -> Option<String> {
