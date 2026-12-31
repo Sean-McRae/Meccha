@@ -32,7 +32,7 @@ export default {
     { id: 'search', label: 'Search what is remembered', words: 'find memory notes' },
     { id: 'proposals', label: 'What helpers proposed', words: 'inbox suggestion skill accept take up' },
     { id: 'rules', label: 'Rules of this chat', words: 'keep to standing instructions strike' },
-    { id: 'credit', label: 'How lessons did', words: 'worked checks credit' },
+    { id: 'credit', label: 'Did the lessons help?', words: 'worked checks credit' },
     { id: 'registers', label: 'Questions, dead ends and decisions', words: 'claims open register' },
     { id: 'loads', label: 'What every chat begins with', words: 'index context loads tidy consolidate merge' },
   ],
@@ -99,7 +99,7 @@ export default {
       const field = h('textarea.field', { rows: 4, 'aria-label': 'What to remember', dir: 'auto' });
       field.value = item.text;
       openDialog({
-        title: 'Say it anew',
+        title: 'Change what is remembered',
         body: field,
         actions: [{ label: 'Cancel' }, { label: 'Save', kind: 'primary', run: () => {
           const text = field.value.trim().replace(/\s+/g, ' ');
@@ -114,14 +114,15 @@ export default {
       const yes = await confirmDialog({ title: 'Take up this skill?', body: [h('p.selectable', item.text), 'From the next chat on, Meccha works by it whenever a task calls for it. “Read” shows the whole of it.'], confirm: 'Take it up' });
       if (yes) await act(line);
     }
-    const ICONS = { Read: 'book-open', Forget: 'trash-2' };
+    const ICONS = { Read: 'book-open', Forget: 'trash-2', move: 'folder', Everywhere: 'globe' };
     function actionsOf(item) {
       const offered = item.actions || [];
       const list = offered.map((a) => {
-        if (a.label === 'Read') return { label: 'Read', run: () => read(item) };
-        if (/^\/memory adopt /.test(a.line)) return { label: 'Take it up', run: () => takeUp(item, a.line) };
+        if (a.label === 'Read') return { label: 'Read', icon: ICONS.Read, run: () => read(item) };
+        if (/^\/memory adopt /.test(a.line)) return { label: 'Take it up', icon: 'check', run: () => takeUp(item, a.line) };
         const done = a.label === 'Forget' ? `Forgot “${short(item.text)}”` : /\/memory move /.test(a.line) ? (a.label === 'Everywhere' ? 'Now it holds in every folder' : 'Now it holds in this folder only') : '';
-        return { label: /\/memory move /.test(a.line) ? (a.label === 'Everywhere' ? 'Keep to it in every folder' : 'Keep to it in this folder only') : a.label, icon: ICONS[a.label], danger: a.label === 'Forget', run: () => act(a.line, done) };
+        const move = /\/memory move /.test(a.line);
+        return { label: move ? (a.label === 'Everywhere' ? 'Use in every folder' : 'Use in this folder only') : a.label, icon: ICONS[a.label] || (move ? ICONS.move : undefined), danger: a.label === 'Forget', run: () => act(a.line, done) };
       });
       if (item.change) list.splice(1, 0, { label: 'Change', icon: 'pencil', run: () => change(item) });
       // A proposal waits for a yes: that stands in front.
@@ -211,7 +212,7 @@ export default {
         fold({ id: 'proposals', title: 'What helpers proposed', detail: 'Notes that helpers want kept. They count once you take them in.', load: (body) => body.append(
           h('p.set-text', 'Taking them in adds the notes that agree with what is known, and says which contradict each other. Proposed skills stand in the list above and wait for you there.'),
           go('Take them in', 'Taking them in', '/memory inbox', () => list.read())) }),
-        fold({ id: 'credit', title: 'How lessons did', detail: 'How checks went when a lesson, a skill or a note was in use.', load: answer('/memory credit') }),
+        fold({ id: 'credit', title: 'Did the lessons help?', detail: 'How checks went when a lesson, a skill or a note was in use.', load: answer('/memory credit') }),
         fold({ id: 'registers', title: 'Questions, dead ends and decisions', detail: 'What is still open, what did not work, and what was settled.', load: answer('/memory open') }),
         fold({ id: 'loads', title: 'What every chat begins with', detail: 'The part of the memory that is read into each new chat.', load: answer('/memory index', {}, (spot) => go('Tidy up now', 'Tidying up', '/memory consolidate', () => { list.read(); spot.read(); })) })),
     ];

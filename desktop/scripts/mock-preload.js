@@ -31,6 +31,7 @@ const on = (name) => (cb) => {
 const fire = (name, payload) => (listeners[name] || []).forEach((cb) => cb(payload));
 const later = (value, ms = 20) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
 const answer = (name, value) => async () => later(scene.answers && name in scene.answers ? scene.answers[name] : value);
+let provider = (scene.answers && scene.answers.providerGet) || { ok: true, configured: true, protocol: 'anthropic', baseUrl: 'https://models.example.com/v1', model: 'sonata-large', smallModel: 'sonata-mini', auth: 'x-api-key', hasKey: true, keyEnv: 'EXAMPLE_API_KEY', configPath: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\config.json' };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ── Live sessions ────────────────────────────────────────────────────────
@@ -322,9 +323,17 @@ contextBridge.exposeInMainWorld('meccha', {
   storeSave: answer('storeSave', true),
   storeSaveNow: () => true,
 
-  providerGet: answer('providerGet', { ok: true, configured: true, protocol: 'anthropic', baseUrl: 'https://models.example.com/v1', model: 'sonata-large', smallModel: 'sonata-mini', auth: 'x-api-key', hasKey: true, keyEnv: 'EXAMPLE_API_KEY', configPath: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\config.json' }),
-  providerSet: answer('providerSet', { ok: true }),
-  providerTest: async () => later(scene.answers && scene.answers.providerTest ? scene.answers.providerTest : { ok: true, model: 'sonata-large', ms: 412, checks: [{ name: 'Server answers', ok: true }, { name: 'Model found', ok: true }] }, 900 / speed),
+  // What was saved is what is read afterwards, as with the real program.
+  providerGet: async () => later({ ...provider }),
+  providerSet: async (change) => {
+    const done = (scene.answers && scene.answers.providerSet) || { ok: true };
+    if (done.ok) {
+      const { apiKey, apiKeyEnv, ...rest } = change || {};
+      provider = { ...provider, ok: true, configured: true, ...rest, ...(apiKey ? { hasKey: true, keyEnv: null } : {}), ...(apiKeyEnv ? { hasKey: true, keyEnv: apiKeyEnv } : {}) };
+    }
+    return later(done);
+  },
+  providerTest: async (change) => later(scene.answers && scene.answers.providerTest ? scene.answers.providerTest : { ok: true, model: (change && change.model) || provider.model, ms: 412, checks: [{ name: 'Server answers', ok: true }, { name: 'Model found', ok: true }] }, 900 / speed),
   modelsList: answer('modelsList', { ok: true, current: 'sonata-large', models: [{ id: 'sonata-large' }, { id: 'sonata-medium' }, { id: 'sonata-mini' }, { id: 'etude-code-32b' }] }),
   skillsList: answer('skillsList', { ok: true, items: [{ name: 'expert', description: 'Playbook for expert work in any field', builtin: true }, { name: 'research', description: 'Playbook for deep research', builtin: true }, { name: 'release-notes', description: 'Writes release notes from the merged changes', builtin: false }] }),
   agentsList: answer('agentsList', { ok: true, items: [{ name: 'Explore', description: 'Fast read-only codebase explorer', builtin: true }, { name: 'Plan', description: 'Architect for implementation plans', builtin: true }] }),

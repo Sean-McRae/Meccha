@@ -855,7 +855,7 @@ export const page = {
 export function installTranscript() {
   trustBar = h('div.trust-bar', { hidden: true });
   column = h('div.transcript-column');
-  scroller = h('div.transcript-scroll', { tabindex: '0', role: 'region', 'aria-label': 'Conversation' }, column);
+  scroller = h('div.transcript-scroll', { tabindex: '0', role: 'region', 'aria-label': 'Chat' }, column);
   jump = h('button.btn.jump', { type: 'button', inert: true }, icon('arrow-down', 14), 'Jump to latest');
   spoken = h('div.sr-only', { 'aria-live': 'polite' });
   $('transcript').append(trustBar, h('div.transcript-frame', scroller, jump), spoken);
