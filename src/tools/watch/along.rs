@@ -1210,7 +1210,7 @@ async fn begin(ctx: &ToolContext, input: &Value, source: Source, wish: Wish) -> 
         }
         Source::Screen(_) | Source::Window(_) => {
             let crop: Option<[i32; 4]> = input["crop"].as_array().and_then(|c| c.iter().map(|v| v.as_i64().map(|n| n as i32)).collect::<Option<Vec<i32>>>()?.try_into().ok());
-            let (name, opens) = shown::find(&source, crop).await?;
+            let (name, opens) = shown::find(&source, crop, Some(shown::WIDE)).await?;
             (name, None, opens)
         }
     };

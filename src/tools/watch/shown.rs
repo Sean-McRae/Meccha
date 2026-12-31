@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 /// Between two pictures. A film shows more; a look does not need them.
 const APART: Duration = Duration::from_millis(80);
-const WIDE: u32 = 640;
+/// As wide as a look needs it.
+pub(super) const WIDE: u32 = 640;
 
 #[derive(Clone, Debug, PartialEq)]
 enum What {
@@ -27,8 +28,8 @@ pub(super) fn means(name: &str, asked: &str) -> bool {
 }
 
 /// The window or screen a call names, by its name for the person, and how it
-/// is opened.
-pub(super) async fn find(source: &Source, crop: Option<[i32; 4]>) -> Result<(String, Opens), String> {
+/// is opened. Its pictures are at most `wide`; `None`: as large as it is.
+pub(super) async fn find(source: &Source, crop: Option<[i32; 4]>, wide: Option<u32>) -> Result<(String, Opens), String> {
     let backend = computer::pick(&serde_json::json!({}))?;
     if backend == Backend::Wayland {
         return Err("This desktop (Wayland) lets no program look at windows all the time. A film can be watched by its file or address.".into());
@@ -42,7 +43,7 @@ pub(super) async fn find(source: &Source, crop: Option<[i32; 4]>) -> Result<(Str
     let opens: Opens = Box::new(move || {
         let mut desk = meccha_desk::open(&backend)?;
         let own = desk.own();
-        Ok(Box::new(Shown { desk, own, what, crop, next: Instant::now() }) as Box<dyn Views>)
+        Ok(Box::new(Shown { desk, own, what, crop, wide, next: Instant::now() }) as Box<dyn Views>)
     });
     Ok((name, opens))
 }
@@ -85,6 +86,7 @@ struct Shown {
     own: Vec<u32>,
     what: What,
     crop: Option<[i32; 4]>,
+    wide: Option<u32>,
     next: Instant,
 }
 
@@ -135,7 +137,10 @@ impl Shown {
         if picture.w == 0 || picture.h == 0 {
             return Look::Unseen(at, "nothing of it is on the screen".into());
         }
-        let small = picture.within(WIDE);
+        let small = match self.wide {
+            Some(wide) => picture.within(wide),
+            None => picture,
+        };
         match RgbImage::from_raw(small.w, small.h, small.rgb) {
             Some(image) => Look::New(at, image),
             None => Look::Same(at),

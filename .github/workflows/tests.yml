@@ -154,4 +154,4 @@ jobs:
           sleep 3; ls -l /dev/video*; cat ffmpeg.log
           echo MECCHA_MADE_UP_CAMERA=1 >> "$GITHUB_ENV"
           echo MECCHA_HAS_FFMPEG=1 >> "$GITHUB_ENV"
-      - run: cargo test --locked -p meccha-watch -- --nocapture --test-threads=1 camera film
+      - run: cargo test --locked -p meccha-watch -- --nocapture --test-threads=1 camera film record
