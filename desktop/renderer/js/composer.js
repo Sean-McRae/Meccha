@@ -403,8 +403,14 @@ export function installComposer() {
       stop();
       return;
     }
-    if (ev.key !== 'Enter' || ev.shiftKey) return;
     const mod = IS_MAC ? ev.metaKey : ev.ctrlKey;
+    if (ev.key === 'Enter' && ev.shiftKey && mod) {
+      ev.preventDefault();
+      if (hasContent()) submit('first');
+      else queue.first();
+      return;
+    }
+    if (ev.key !== 'Enter' || ev.shiftKey) return;
     if (prefs().sendKey === 'mod+enter' && !mod && !ev.altKey) return;
     ev.preventDefault();
     submit(ev.altKey ? 'next' : 'now');

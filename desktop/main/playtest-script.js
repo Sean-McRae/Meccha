@@ -86,6 +86,7 @@ const scriptFor = (dir) => ({ ask, results }) => {
   if (said('slow')) return [{ text: `${/slow (\w+)/.exec(ask)[1]}-START ${'and on it goes '.repeat(30)}${/slow (\w+)/.exec(ask)[1]}-END`, pace: 40 }];
   if (said('endless')) return results.length ? [{ text: LONG, pace: 60 }] : [{ text: 'STOP-ME: starting a command that runs for a minute.' }, { tool: 'Bash', input: { command: BEAT } }];
   if (said('after the stop')) return [{ text: 'AFTER-STOP-OK' }];
+  if (said('hangs')) return [{ text: 'HANGS-START' }, { wait: 9000 }, { text: 'HANGS-END' }];
   if (said('no key')) return [{ status: 401, body: '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}' }];
   return null;
 };

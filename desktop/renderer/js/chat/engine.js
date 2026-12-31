@@ -11,14 +11,17 @@ import { megabytes } from '../composer/words.js';
 
 export { ruleFor, rulesFor } from './rules.js';
 
-// chat id -> the turn that runs: { id, chatId, msg, subagents, stopping, begun }
+// chat id -> the turn that runs: { id, chatId, msg, subagents, stopping, begun,
+// slow: the clock after a stop }
 const turns = new Map();
 // chat id -> what is known of its process: { sent: settings it has, reset: those
 // set back to the configuration, runs: which process has a message or command,
-// closed: the last one that ended, errors, gone: messages taken back }
+// closed: the last one that ended, errors, gone: messages taken back, sending:
+// the last message on its way there, jumping: waiting messages are being taken
+// back so that one can go first, jumped: that one's id }
 const lives = new Map();
 const lifeOf = (chatId) => {
-  if (!lives.has(chatId)) lives.set(chatId, { chat: null, sent: {}, reset: new Set(), session: null, first: true, check: null, runs: new Map(), closed: null, errors: [], gone: new Map(), title: null, missing: null });
+  if (!lives.has(chatId)) lives.set(chatId, { chat: null, sent: {}, reset: new Set(), session: null, first: true, check: null, runs: new Map(), closed: null, errors: [], gone: new Map(), title: null, missing: null, sending: null, jumping: false, jumped: null });
   return lives.get(chatId);
 };
 
@@ -119,7 +122,7 @@ const isCommand = (text) => /^(\/[A-Za-z][\w:.-]*(\s|$)|!\s*\S)/.test(text);
 /**
  * Send a message in a chat (default: the one on screen; none: a new one).
  * While that chat is still answering, it goes into the reply (when: 'now'), or
- * waits for its end ('next'). options: chatId, when, plain (never a command),
+ * waits for its end ('next'), or ends it and is the next turn ('first'). options: chatId, when, plain (never a command),
  * attachments [{ path, name, kind: 'image' | 'file' | 'folder' }].
  * Answers { ok, chatId, queued?, command? } or { error }.
  */
@@ -130,16 +133,26 @@ export async function send(text, options = {}) {
   if (!options.plain && !attachments.length && isCommand(prompt)) return command(prompt, options);
   let chat = options.chatId ? state.chats[options.chatId] : currentChat();
   if (!chat) chat = createChat();
-  const id = newId('m');
+  const id = options.id || newId('m');
   const files = attachments.map((a) => a.path);
   const turn = turns.get(chat.id);
   if (turn) {
+    // Before one that is to go first the session does not get it: here is
+    // known when it begins.
+    const jumps = options.when === 'first';
+    if (jumps || queued(chat.id).some((q) => q.first || q.again)) {
+      chat.queue = [...queued(chat.id), { id, text: prompt, attachments, when: 'next', sent: false, ...(jumps ? {} : { again: true }) }];
+      persist(chat.id);
+      emit('queue', chat.id);
+      if (jumps) await interruptWith(chat.id, id);
+      return { ok: true, chatId: chat.id, queued: true };
+    }
     // Written after Stop was pressed: meant to go out as soon as it has stopped.
     const when = options.when === 'next' || turn.stopping ? 'next' : 'now';
     chat.queue = [...(chat.queue || []), { id, text: prompt, attachments, when, sent: true }];
     persist(chat.id);
     emit('queue', chat.id);
-    const res = await toSession('liveSend', chat, { id, text: prompt, files, when });
+    const res = await (lifeOf(chat.id).sending = toSession('liveSend', chat, { id, text: prompt, files, when }));
     if (!res.error) return { ok: true, chatId: chat.id, queued: true };
     forget(chat, id);
     return { error: res.error };
@@ -211,6 +224,8 @@ export async function answer(chatId, askId, given) {
   return { error: res.error };
 }
 
+const SLOW = 4000; // a step that has not ended by then is spoken of
+
 /** End the turn, or the command that runs. The session stays. */
 export function stop(chatId = (currentChat() || {}).id) {
   if (!isRunning(chatId)) return;
@@ -218,6 +233,10 @@ export function stop(chatId = (currentChat() || {}).id) {
   if (turn && !turn.stopping) {
     turn.stopping = true;
     turn.msg.status = 'Stopping';
+    turn.slow = setTimeout(() => {
+      turn.msg.slow = true;
+      emit('message', { chatId, msg: turn.msg });
+    }, SLOW);
     emit('message', { chatId, msg: turn.msg });
   }
   call('liveInterrupt', { chat: chatId });
@@ -234,6 +253,91 @@ export async function get(chatId, what, { agent, cwd = state.activeWorkspace } =
   const res = await call('liveGet', { chat: chat ? chatId : null, cwd: chat ? chat.workspace : cwd, what, agent });
   if (res.ok && what === 'agent' && res.data && res.data.messages) res.messages = messagesFromCli(res.data);
   return res.ok ? res : { ok: false, error: res.error || 'Meccha gave no answer.' };
+}
+
+/** A step does not listen to the stop: its process ends, with everything it started. The next message starts it again. */
+export const endByForce = (chatId) => call('liveClose', { chat: chatId, force: true });
+
+/**
+ * Stop the turn and begin the next one with this waiting message; the others
+ * keep their order behind it. The session gives back all that waits before it
+ * is told to stop: so it cannot begin with another, or have one twice.
+ */
+export async function interruptWith(chatId, queueId) {
+  const chat = state.chats[chatId];
+  const item = chat && queued(chatId).find((q) => q.id === queueId);
+  if (!item) return { error: 'empty' };
+  if (!isRunning(chatId)) return sendQueued(chatId, queueId);
+  if (item.first) return { ok: true };
+  const others = queued(chatId).filter((q) => q !== item);
+  for (const other of others) delete other.first;
+  item.first = true;
+  chat.queue = [item, ...others];
+  persist(chatId);
+  emit('queue', chatId);
+  const life = lifeOf(chatId);
+  if (life.jumping) return { ok: true }; // whichever is first when that is done
+  life.jumping = true;
+  await takeAllBack(chat);
+  life.jumping = false;
+  // Taken in at this very moment: the model reads it as its next step.
+  if (isRunning(chatId) && queued(chatId).some((q) => q.first)) stop(chatId);
+  goOn(chat);
+  return { ok: true };
+}
+
+/** What waits in the session waits here again. One it has begun with, or taken in, stays its own: a line says so. */
+async function takeAllBack(chat) {
+  await lifeOf(chat.id).sending;
+  const ids = queued(chat.id).filter((q) => q.sent).map((q) => q.id);
+  if (!ids.length) return;
+  const { free = [], taken = [] } = await call('liveTakeBack', { chat: chat.id, ids });
+  for (const item of queued(chat.id)) {
+    if (free.includes(item.id)) Object.assign(item, { sent: false, known: false, again: true });
+    else if (taken.includes(item.id)) delete item.first;
+  }
+  persist(chat.id);
+  emit('queue', chat.id);
+}
+
+/** Nothing runs any more: begin with the message that was to go first. */
+async function goOn(chat) {
+  const life = lifeOf(chat.id);
+  const first = () => queued(chat.id).find((q) => q.first);
+  if (!first() || life.jumping || turns.has(chat.id) || !state.chats[chat.id]) return;
+  if (first().sent) {
+    // The session was too busy to give it back before.
+    life.jumping = true;
+    await takeAllBack(chat);
+    life.jumping = false;
+  }
+  const item = first();
+  if (!item || item.sent || turns.has(chat.id)) return;
+  forget(chat, item.id);
+  life.jumped = item.id;
+  send(item.text, { chatId: chat.id, attachments: item.attachments, plain: true, id: item.id });
+}
+
+/** The message that went first has its turn: the others wait behind it, in their order. */
+async function sendAgain(chat) {
+  for (let item; (item = queued(chat.id).find((q) => q.again)); ) {
+    delete item.again;
+    if (!turns.has(chat.id)) continue;
+    Object.assign(item, { sent: true, when: 'next' });
+    const sending = toSession('liveSend', chat, { id: item.id, text: item.text, files: (item.attachments || []).map((a) => a.path), when: 'next' });
+    lifeOf(chat.id).sending = sending;
+    if ((await sending).error) item.sent = false;
+  }
+  persist(chat.id);
+  emit('queue', chat.id);
+}
+
+/** A turn has a message: is it the one the others waited behind? */
+function wentFirst(chat, id) {
+  const life = lifeOf(chat.id);
+  if (!id || id !== life.jumped) return;
+  life.jumped = null;
+  Promise.resolve().then(() => sendAgain(chat));
 }
 
 /** Send a waiting message now: into the reply that runs, or as the next turn. */
@@ -321,8 +425,10 @@ function finish(chatId, { failed = false, stopped = false } = {}) {
   if (!ctx) return;
   if (stopped) ctx.stopping = true; // the app ended it, for an update say
   turns.delete(chatId);
+  clearTimeout(ctx.slow);
   const chat = state.chats[chatId];
   const { msg } = ctx;
+  delete msg.slow;
   msg.done = true;
   msg.status = '';
   msg.endedAt = Date.now();
@@ -352,6 +458,8 @@ function finish(chatId, { failed = false, stopped = false } = {}) {
   emit('busy', chatId);
   emit('chats');
   emit('finished', { chatId, msg });
+  // Not before whoever ends it here is done: its process may be gone as well.
+  Promise.resolve().then(() => goOn(chat));
 }
 
 // ── Lines of the session ─────────────────────────────────────────────────
@@ -431,6 +539,7 @@ const LIVE_LINES = {
     emit('live', chat.id);
   },
   turn(chat, event) {
+    wentFirst(chat, event.id);
     // Before anything was said there is nothing to go on with.
     chat.sessionId = lifeOf(chat.id).session || chat.sessionId;
     const now = turns.get(chat.id);
@@ -453,6 +562,7 @@ const LIVE_LINES = {
     turns.get(chat.id).run = chat.run;
   },
   steered(chat, event) {
+    wentFirst(chat, event.id);
     const ctx = turns.get(chat.id);
     const said = takeWaiting(chat, event.id);
     if (!ctx || !said) return;

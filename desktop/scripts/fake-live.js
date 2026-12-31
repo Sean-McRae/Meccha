@@ -421,7 +421,7 @@ async function run(message) {
     for (const step of steps) {
       if (now.stopped) break;
       if (step.crash !== undefined) process.exit(step.crash);
-      if (step.wait) await wait(step.wait);
+      if (step.wait) await wait(step.wait); // deaf to a stop, as a step that hangs
       if (step.state) {
         Object.assign(more, step.state);
         state();
