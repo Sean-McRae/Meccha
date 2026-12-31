@@ -664,6 +664,16 @@ const LIVE_LINES = {
     entry.tail = [`Downloading the speech model: ${Math.floor(event.done / 1e6)} of ${megabytes(event.total)}`];
     emit('message', { chatId: chat.id, msg: entry });
   },
+  /** Voice mode. What was said is a message of theirs that is on its way; the rest is for its view. */
+  talk(chat, { id, event }) {
+    if (!event) return;
+    if (event.type === 'said' && event.message) {
+      chat.queue = [...queued(chat.id), { id: event.message, text: String(event.text || ''), attachments: [], when: 'now', sent: true }];
+      persist(chat.id);
+      emit('queue', chat.id);
+    }
+    emit('talk-event', { chatId: chat.id, id, event });
+  },
   /** The model says nothing yet: it reads what it was sent, for minutes on a slow computer. The first word ends it. */
   reading(chat, { read, of }) {
     const ctx = turns.get(chat.id);

@@ -8,7 +8,7 @@ import { isRunning, send, stop } from './chat/engine.js';
 import { findById, knownIds, openSession, reading, refreshSessions } from './sessions.js';
 import { terminalCommand } from './chat-id.js';
 import { chatToMarkdown, exportName } from './chat-export.js';
-import { fullTime, moveItem } from './chat-list.js';
+import { folderKey, fullTime, moveItem } from './chat-list.js';
 import { confirmDialog, openDialog } from './ui/dialog.js';
 import { toast } from './ui/toast.js';
 import { h } from './ui/dom.js';
@@ -23,7 +23,7 @@ export const canRun = (id) => {
   return !!a && (!a.when || !!a.when());
 };
 
-export const folderOf = (path) => state.workspaces.find((w) => w.path === path) || null;
+export const folderOf = (path) => state.workspaces.find((w) => w.path === path) || state.workspaces.find((w) => folderKey(w.path) === folderKey(path)) || null;
 export const folderName = (path) => (folderOf(path) || {}).name || baseName(path);
 
 const FILES_APP = { darwin: 'Finder', win32: 'Explorer' };
@@ -263,7 +263,7 @@ export function moveFolder(ws, to) {
   emit('chats');
 }
 
-const busyIn = (path) => Object.values(state.chats).some((c) => c.workspace === path && isRunning(c.id));
+const busyIn = (path) => Object.values(state.chats).some((c) => folderKey(c.workspace) === folderKey(path) && isRunning(c.id));
 
 export function removeFolder(ws) {
   const before = [...state.workspaces];
@@ -279,7 +279,7 @@ export function removeFolder(ws) {
         const since = state.workspaces.filter((w) => !before.some((b) => b.path === w.path) && before.length > 1);
         state.workspaces = [...before, ...since];
         state.removedFolders = state.removedFolders.filter((path) => path !== ws.path);
-        if (active === ws.path || !folderOf(state.activeWorkspace)) openWorkspace(ws.path);
+        if (folderKey(active) === folderKey(ws.path) || !folderOf(state.activeWorkspace)) openWorkspace(ws.path);
         else {
           persist();
           emit('chats');

@@ -144,11 +144,11 @@ fn a_failure_keeps_what_was_recognized_and_says_what_to_do() {
 fn an_empty_last_pass_keeps_the_live_words() {
     let mut d = Dictation::scripted(Script::saying(""));
     d.live = LiveText { settled: "fix the".into(), changing: " parser".into() };
-    let landing = d.landed(Transcript { text: String::new(), words: Vec::new(), recorded: Duration::ZERO });
+    let landing = d.landed(Transcript { text: String::new(), ..Transcript::default() });
     assert_eq!(landing.words, "fix the parser");
     assert_eq!(landing.note, None);
     d.live = LiveText::default();
-    let landing = d.landed(Transcript { text: " ".into(), words: Vec::new(), recorded: Duration::ZERO });
+    let landing = d.landed(Transcript { text: " ".into(), ..Transcript::default() });
     assert!(landing.note.unwrap().text.starts_with("Heard nothing"));
 }
 
@@ -157,7 +157,7 @@ fn heard(words: &[(&str, f32)]) -> Landing {
     d.landed(Transcript {
         text: words.iter().map(|w| w.0).collect::<Vec<_>>().join(" "),
         words: words.iter().map(|w| Word { text: w.0.into(), confidence: Some(w.1) }).collect(),
-        recorded: Duration::ZERO,
+        ..Transcript::default()
     })
 }
 

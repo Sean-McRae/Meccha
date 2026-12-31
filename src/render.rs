@@ -560,6 +560,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
         if live {
             crate::live::events::also(&event);
         }
+        crate::voice_mode::also(&event);
         if opts.format == OutputFormat::StreamJson {
             let hidden = match &event {
                 AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) => !opts.include_partial,
@@ -5186,12 +5187,14 @@ async fn render_interactive_events(mut rx: UnboundedReceiver<AgentEvent>, opts: 
                         // sustained stream waits for frames.
                         let quiet = event_at.elapsed() >= FRAME;
                         event_at = tokio::time::Instant::now();
+                        crate::voice_mode::also(&event);
                         if ui.handle_event(event) {
                             break;
                         }
                         // Drain whatever else is ready before redrawing.
                         let mut done = false;
                         while let Ok(event) = rx.try_recv() {
+                            crate::voice_mode::also(&event);
                             if ui.handle_event(event) {
                                 done = true;
                                 break;

@@ -5,7 +5,7 @@ import { icon } from '../ui/icon.js';
 import { showMenu } from '../ui/menu.js';
 import { keysEl } from '../ui/keys.js';
 import { getAction } from '../actions.js';
-import { prefs } from '../state.js';
+import { prefs, setPref } from '../state.js';
 import { setSpeed } from '../aloud.js';
 import { SPEEDS, readyVoices, systemVoices, languageOf, voiceFor, chooseVoice, speak, hush } from '../aloud/voices.js';
 import { section, row, select, notice, waiting, errorText } from './kit.js';
@@ -70,6 +70,17 @@ function readingAloud(ctx) {
   return section('Reading aloud', h('p.set-detail', 'The speaker under a reply reads it to you, and so does the one beside text you have marked. The voices are those of this computer, and no text leaves it. Space or Esc stops.'), box);
 }
 
+const HANDS = [
+  { value: 'free', label: 'All the time', detail: 'You speak, and it answers when you are done' },
+  { value: 'key', label: 'While I hold Space', detail: 'Or the button with the microphone' },
+];
+
+function voiceMode() {
+  const hands = select({ label: 'It listens', value: prefs().talkHands, options: HANDS, width: 300, onchange: (value) => setPref('talkHands', value) });
+  return section('Voice mode', h('p.set-detail', 'A conversation: you speak, Meccha works and answers aloud. The microphone is open only while voice mode is on.'),
+    row({ id: 'talk', label: 'It listens', detail: 'Counts from the next time you begin.', control: hands }));
+}
+
 export default {
   id: 'voice',
   title: 'Voice',
@@ -78,6 +89,7 @@ export default {
     { id: 'speech', label: 'Speech model', words: 'voice dictation download recognition' },
     { id: 'microphone', label: 'Microphone', words: 'voice input headset sound device' },
     { id: 'language', label: 'Spoken language', words: 'voice speech english detect' },
+    { id: 'talk', label: 'Voice mode', words: 'talk conversation hands free hold key push to talk' },
     { id: 'aloud', label: 'Reading aloud', words: 'text to speech voice speaker listen speed fast slow' },
   ],
   build(ctx) {
@@ -200,11 +212,12 @@ export default {
     if (downloading()) drawProgress();
     else check();
 
-    const keys = [['Start and stop speaking', 'composer.voice'], ['Read aloud what is marked, or the last reply', 'aloud.read']].map(([label, id]) => [label, (getAction(id) || {}).keys]).filter(([, k]) => k);
+    const keys = [['Start and stop speaking', 'composer.voice'], ['Voice mode', 'talk.start'], ['Read aloud what is marked, or the last reply', 'aloud.read']].map(([label, id]) => [label, (getAction(id) || {}).keys]).filter(([, k]) => k);
     return [
       h('p.set-lead', 'Say a message instead of typing it. Your words land in the message box, and nothing is sent until you send it.'),
       section('Speech', ready, row({ id: 'microphone', label: 'Microphone', control: h('div.set-group', again, microphone) }), muted, problem,
         row({ id: 'language', label: 'Spoken language', detail: 'Meccha hears by itself which language you speak. Choose one when it gets that wrong.', control: language }), said),
+      voiceMode(),
       readingAloud(ctx),
       keys.length ? section('Shortcuts', keys.map(([label, k]) => row({ label, control: keysEl(k) }))) : null,
     ];

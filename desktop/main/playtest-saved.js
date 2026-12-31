@@ -7,7 +7,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, execFileSync } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 
 const cli = require('./cli.js');
@@ -196,6 +196,36 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
     const short = await cli.runCli(['-p', 'PLAY: hello right after', '--resume', cut, '--cwd', project()], 40000);
     check('a short turn elsewhere right after a reply here comes too', short.ok && (await until(`chat.messages.length === ${had + 6} && ${page}.includes('hello right after')`, 8000)), await get('chat.messages.length'));
   }
+
+  // One folder by other names: its real one, a link to it, and the short one Windows may have.
+  const real = path.join(path.dirname(project()), 'A harbor with a long name');
+  fs.mkdirSync(real);
+  write(fs.realpathSync.native(real), [said('Which boats are red?'), answer('Two of them.')]);
+  const link = path.join(path.dirname(project()), 'quay');
+  fs.symlinkSync(real, link, 'junction');
+  let short = '';
+  if (process.platform === 'win32') short = execFileSync('cmd.exe', ['/d', '/s', '/c', `"for %I in ("${real}") do @echo %~sI"`], { windowsVerbatimArguments: true, encoding: 'utf8' }).trim();
+  const names = [link, short !== real && short].filter(Boolean);
+  const known = await js(`window.meccha.sessionsList({ folders: ${JSON.stringify(names)} }).then((r) => r.names)`);
+  check('the first reading knows the real names already', names.every((name) => known.some(([from, to]) => from === name && to === fs.realpathSync.native(real))), [names, known]);
+  const seenIn = `[...document.querySelectorAll('#sidebar .side-row')].filter((r) => r.textContent.includes('Which boats are red?')).length`;
+  const seen = `[...document.querySelectorAll('#sidebar .chat-row')].filter((r) => r.textContent.includes('Which boats are red?')).length`;
+  const folderRows = `[...document.querySelectorAll('#sidebar .folder-row')].map((r) => (r.classList.contains('current') ? '> ' : '') + r.textContent)`;
+  const isHere = (rows) => rows.filter((t) => /quay|harbor|AHARBO/i.test(t));
+  for (const name of names) {
+    await call('openWorkspace', name);
+    const shown = await until(`m.sessions.sessionsIn(${JSON.stringify(name)}).length === 1 && ${seen} === 1`, 8000);
+    const rows = await js(folderRows);
+    check(`opened as ${path.basename(name)}, a folder shows its saved chats, once`, shown && isHere(rows).length === 1 && isHere(rows)[0].startsWith('> '), [await js(seen), rows]);
+    await shot(`saved-7-${name === link ? 'link' : 'short'}`);
+  }
+  await call('openWorkspace', real);
+  await wait(300);
+  check('with all its names open it stands there once', (await js(seen)) === 1 && isHere(await js(folderRows)).length === 1 && (await get('m.state.workspaces.length')) > (await js(folderRows)).length, [await js(seen), await js(folderRows)]);
+  await call('openWorkspace', names[names.length - 1]);
+  await press(row('Which boats are red?'));
+  check('its chat opens, and is still there once', (await until(`!!chat && ${page}.includes('Two of them.')`, 8000)) && (await js(seen)) === 1 && isHere(await js(folderRows)).length === 1, [await js(seen), await js(folderRows)]);
+  await shot('saved-8-names');
 
   // Taken off the list: the chats stay findable.
   await js(`(() => { const m = window.__meccha; const ws = m.state.workspaces.find((w) => w.name === 'boat-yard'); m.state.removedFolders.push(ws.path); m.removeWorkspace(ws.path); return 1; })()`);

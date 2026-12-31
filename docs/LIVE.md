@@ -26,6 +26,7 @@ It never denies because "nobody can be asked": it asks.
 | `{"type":"answer","id":"a1","choice":"allow"}` | The answer to an `ask`, see below. |
 | `{"type":"command","id":"c1","line":"/memory"}` | A slash command, `!shell command` or `#lesson`, as typed in the terminal. While a turn runs, one that only looks (`/status`, `/context`, `/tasks`, `/memory search …`, `/mission status`, `/help` and the like) is answered at once, beside it, and so is what a person does to memory by hand (`/memory forget …`, `/memory brain …`); one that changes something waits for the end of the turn, in the `queue`. |
 | `{"type":"dictate","id":"d1","do":"start"}` | The person wants to speak: the microphone opens, with the settings of `/voice`. `stop` finishes, `cancel` throws the words away. Answered by `dictation`. Send it only at the person's own act; nothing else opens the microphone. |
+| `{"type":"talk","id":"t1","do":"start","hands":"free"}` | The person switches voice mode on: they speak and hear instead of writing and reading, with everything this session can do. `hands`: `free`, the microphone is open until the mode ends, or `key`, only between `press` and `release`. `do` is also `stop` (the end), `mute` and `unmute` (the microphone closes and opens), `hush` (silent now; it goes on listening), `press` and `release`. Answered by `talk`. Send it only at the person's own act. |
 | `{"type":"set","mode":"acceptEdits","model":"…","effort":"high"}` | Change what is given. `null` for `model` or `effort` is the default again. `"autonomy":"full"` lets everything run without a question: files, commands, programs, the browser and listening, sending, deleting, giving access and buying included; `"ask"` ends it, `null` is the setting again. The mode from before comes back by itself, so none has to be sent with it; a `mode` that asks (`default`, `acceptEdits`, `sandbox`) ends it. It settles the open `ask`s too, each as its `autonomy` says: say so before the person switches. Send it only at the person's own act. Answered by `state`. Counts at once, also in a turn. Where the shell of an agent started this Meccha, full autonomy is refused with a `notice`. |
 | `{"type":"get","id":"g1","what":"commands"}` | `commands`, `state`, `models`, `agent` (with `agent_id`: that helper's whole session, see `helper` below), `agents` (every helper this session ever had, as in `state`, with `summary`, the beginning of its answer), `output` (with `task_id`: the end of what a background command printed, `{"text":"…","from":0,"to":920,"size":920}` in bytes; with `before`, a `from`, what stands before that). Answered by `{"type":"got","id":"g1","what":"…","value":…}`, or `error` in place of `value`. |
 | `{"type":"stop","task_id":"…"}` | Stop one background command or helper. |
@@ -63,6 +64,7 @@ turn used; one that was stopped is no error. And:
 | `{"type":"view","source":"computer\|browser\|step","tool_use_id":"…","agent_id":null,"in_call":null,"path":"…","width":0,"height":0,"pointer":[x,y],"click":{"x":0,"y":0},"what":"Click “Save”","app":"Mail","window":7,"wait":null}` | What Meccha sees of the screen or page, as a picture file of the session, with where it acts, in pixels of the picture. An act without a new picture has `path` null. `click` is there when it pressed a button at `pointer`. `app` and `window` are where it works; `window` is only handed back, in `show_window`. `wait` while it waits for the person: `pause`, until they pause, or `window`, until they have left this window. What is not known is null. `source` is `step` for the picture any other step brought (a file it read, one it made, one of a connector); it comes after the step's result as often as before it. For a helper, `agent_id` is the helper and `in_call` the step of the session itself that it all comes from. |
 | `{"type":"web","id":"web_…","kind":"search\|page","state":"…","tool_use_id":"…","agent_id":null,"in_call":null, …}` | A search or a page that is read, as it goes on, see below. |
 | `{"type":"dictation","id":"d1","event":{…}}` | What is heard, see below. |
+| `{"type":"talk","id":"t1","event":{…}}` | What happens in voice mode, see below. |
 | `{"type":"draft","text":"…"}` | Put this in the message box (a rewound prompt). |
 
 ### `web`
@@ -195,13 +197,62 @@ into the message box. `event` is what `meccha voice --json` prints:
 | `state`: `state` | `preparing`, `listening` and `speech` (the microphone is open), `finishing` (it is closed, the last words are worked out) |
 | `text`: `settled`, `changing`, `text` | Everything heard so far. `changing` may still be another word |
 | `levels`: `levels` | How loud it was, 0 to 1, one for every 20 ms since the last one; 20 lines a second. None when the waveform is off |
-| `notice`: `kind`, `message` | Something about the microphone (`Silent`, `TooQuiet`, `Clipping`, `MicrophoneChanged`, `SoundLost`), or `Silence`: it stops after a minute in which nobody speaks. `kind` null: that is over |
+| `notice`: `kind`, `message` | Something about the microphone (`Silent`, `TooQuiet`, `Clipping`, `MicrophoneChanged`, `SoundLost`, and in `talk` `LoudspeakerUnknown`: what this computer plays is not taken out), or `Silence`: it stops after a minute in which nobody speaks. `kind` null: that is over |
 | `final`: `text`, `doubts`, `send` | The end. `doubts` `[[from, to]]` are words it was unsure of, counted as in JavaScript. `send` true: the person wants it sent at once; leave it when a command stands in the box |
 | `cancelled`: `text` | The end; `text` is what was heard, to bring back |
 | `needs_model`: `offer` | The end: the speech model is missing. The command `/voice` asks for it; while it loads there are `progress` events (`done`, `total`), with `id` null |
 | `error`: `kind`, `message`, `fix`, `text` | The end; `text` is what was heard before. `busy`: one is running already |
 
 The microphone closes with `stop`, `cancel` and the end of the session.
+
+### `talk`
+
+Voice mode: the same session, spoken. What the person says is a message of theirs,
+what Meccha writes is said aloud sentence by sentence while it is being written,
+and everything else on this page goes on as ever, so they can write a message, look
+at a file or answer on the screen at any moment. One at a time in a session, and
+not beside a `dictate`: there is one microphone.
+
+| `event` | Meaning |
+| --- | --- |
+| `state`: `state` | `preparing`, `listening`, `hearing` (the person speaks), `thinking` (a turn runs), `speaking`, `muted` (the microphone is closed). In every other state but `preparing` it is open with `hands` `free` |
+| `text`: `text` | What the person is saying now, as far as it was heard; it may still change. Empty once it is over |
+| `levels`: `levels`, `voice` | How loud the microphone was, as in `dictation`, and how loud Meccha's own voice is; 20 lines a second. None when the waveform is off |
+| `said`: `message`, `text` | They have finished. It goes on as the message with the id `message`, with its `turn`, `holding` and `steered` like one that was written |
+| `speaks`: `n`, `text` | This sentence begins to sound. The same `n` again: it was held up and is said once more |
+| `spoken`: `n`, `heard` | It is over; `heard` below 1: it was cut off there |
+| `question`: `ask`, `say`, `aloud` | An `ask` is put in words. `aloud` true: it can be answered by speaking. False: only the screen answers it |
+| `heard`: `ask`, `text`, `means` | What was said to it: `answer`, `allow` (this once), `deny`, or `unclear`, which changes nothing |
+| `notice`: `kind`, `message` | As in `dictation`, and `NoVoice`: this computer has no voice that can speak; the answers are on the screen |
+| `needs_model`: `offer` | The end: the speech model is missing, as in `dictation` |
+| `error`: `kind`, `message`, `fix`, `text` | The end; `text` is what was heard and not sent |
+| `ended` | The end, by `stop` or with the session |
+
+- When the person speaks, Meccha falls silent. A sound, a "mhm" or its own voice
+  from the loudspeaker is no interruption: then it goes on where it was. The model is told how far it was heard.
+- "Stop" ends the turn like `interrupt`. "Quiet" silences the voice and the work goes
+  on; it speaks again when they speak to it.
+- A question of the agent's own is answered by speaking. A password, what a command
+  asks, a mission that is to send by itself and the person's mouse are answered on
+  the screen; only a "no" can be said there. In full autonomy nothing is asked,
+  aloud neither.
+- What allows something can be allowed by speaking, once and never for good, if
+  Meccha could say it in whole: the file, the short command, the message and who gets
+  it. A longer or joined command, what a press on a page buys or deletes, and a tool
+  Meccha does not know are for the screen. A "yes" counts when all of this is true,
+  else it is `unclear` and Meccha says what is missing:
+  - The question was said to its end, and the words began after it, not later than
+    45 seconds. Questions are put one at a time.
+  - They are a plain "yes", "go ahead", "do it". "Okay" and "mhm" are none.
+  - What has a warning (it deletes, sends, publishes, leaves the project) needs the
+    words that Meccha names: "To allow it, say: push it."
+  - The computer played nothing while they were said. Where that cannot be known (a
+    Mac without the permission to hear what it plays), the screen answers.
+  A "no" or "stop" counts at any time and from anybody. What cannot be told apart:
+  another person in the room, and a loudspeaker of another device. Somebody who
+  cannot rule that out answers on the screen.
+- The microphone is open only while the mode is on, and closes with `mute`, `stop`
+  and the session. The sound stays on this computer.
 
 ### `output`
 

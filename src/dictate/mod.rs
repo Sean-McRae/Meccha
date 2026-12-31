@@ -142,7 +142,7 @@ pub(crate) fn note_use() {
 
 /// How to listen to this person.
 pub(crate) fn listen(settings: &Settings) -> Listen {
-    Listen { microphone: settings.microphone.clone(), language: settings.language.clone(), vocabulary: vocabulary::terms(), stop_after_silence: None }
+    Listen { microphone: settings.microphone.clone(), language: settings.language.clone(), vocabulary: vocabulary::terms(), stop_after_silence: None, goes_on: None, played: None }
 }
 
 /// Where in `text` the words stand that the engine was unsure of, counted as
@@ -548,6 +548,8 @@ impl Dictation {
                     self.spoke = now;
                 }
                 Some(Event::Notice(notice)) => self.notice = notice,
+                // Only a conversation goes on after one.
+                Some(Event::SoFar(_) | Event::Said(..)) => {}
                 Some(Event::Final(transcript)) => return Some(self.landed(transcript)),
                 Some(Event::Cancelled) => return Some(self.cancel()),
                 Some(Event::Failed(failure)) => {
@@ -755,6 +757,10 @@ fn refresh_settings() {
 
 /// Start a dictation in a field, or say under it why not.
 pub(crate) fn begin(slot: &mut Option<Dictation>, editor: &LineEditor, pressed: bool) {
+    // Voice mode has the microphone.
+    if crate::voice_mode::on() {
+        return;
+    }
     match Dictation::start(pressed, Instant::now()) {
         Ok(dictation) => *slot = Some(dictation),
         Err(note) => post(Some(note), &editor.text),

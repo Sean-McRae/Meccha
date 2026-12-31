@@ -21,6 +21,10 @@ const scriptFor = (dir) => ({ ask, results, all = '' }) => {
   const said = (name) => ask.slice(ask.indexOf('PLAY: ')).startsWith(`PLAY: ${name}`);
   // `meccha doctor` tries whether the model uses tools at all.
   if (/^Call the ping tool/.test(ask)) return [{ tool: 'ping', input: { value: 7 } }];
+  // Spoken words come without the first one (playtest-voice.js).
+  if (/what time is it/i.test(ask)) return [{ text: 'It is four o\'clock in the afternoon.' }];
+  if (/files did you change/i.test(ask)) return results.length ? [{ text: /harbor/.test(results[0]) ? 'The notes speak of a harbor. I changed nothing.' : 'The notes were not there.' }] : [{ text: 'I look into the notes.' }, { tool: 'Read', input: { file_path: path.join(dir, 'notes.txt') } }];
+  if (/tests take/i.test(ask)) return [{ text: 'That depends on how many of them are run at the same time. '.repeat(8) }];
   if (/Read the file word\.txt/.test(ask)) return results.length ? [{ text: `It says ${/harbor-\w+/.exec(results[0])}.` }] : [{ tool: 'Read', input: { file_path: 'word.txt' } }];
   if (/^You are an independent auditor/.test(ask)) return [{ text: 'AUDIT: MET\nVerified: all' }];
   if (said('hello')) return [{ think: 'A greeting. Short is right.' }, { text: 'HELLO-OK. **Bold**, `code` and a list:\n\n- one\n- two' }];

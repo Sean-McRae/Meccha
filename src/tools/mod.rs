@@ -352,6 +352,8 @@ pub struct AppState {
     pub look_up: Mutex<Option<crate::first_look::Looking>>,
     /// The request it would look things up for.
     pub look_about: Mutex<Option<Arc<crate::first_look::About>>>,
+    /// The answer to words that are not sent yet.
+    pub(crate) thought: Mutex<Option<crate::agent::thinks_ahead::Thought>>,
     /// Installed skills that wait for their part of the work.
     pub skills_due: Mutex<Vec<crate::skill_due::Due>>,
     /// Whether something should go into the brain.
@@ -420,6 +422,7 @@ impl Default for AppState {
             own: Mutex::new(None),
             look_up: Mutex::new(None),
             look_about: Mutex::new(None),
+            thought: Mutex::new(None),
             skills_due: Mutex::default(),
             brain_due: Mutex::default(),
             looks: Default::default(),

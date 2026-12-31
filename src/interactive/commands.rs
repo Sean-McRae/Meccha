@@ -1584,7 +1584,7 @@ pub(crate) async fn handle_slash(
         "goal" | "mission" => mission_command(agent, args, verbose, color).await?,
         "org" => org::org_command(agent, args, color)?,
         "answer" => answer_command(agent, args, verbose, color).await?,
-        "inbox" | "talk" => super::inbox::inbox_command(agent, args, verbose, color).await?,
+        "inbox" => super::inbox::inbox_command(agent, args, verbose, color).await?,
         "quick" => {
             if args.trim().is_empty() {
                 out_usage("/quick <request> · a side request: answered at once, and the work goes on after it", color);
@@ -1596,6 +1596,7 @@ pub(crate) async fn handle_slash(
         "polish" => polish_command(agent, args, color).await?,
         "rules" => rules_command(agent, args, color).await,
         "voice" => voice_command(args, color).await?,
+        "talk" => super::talk_ui::talk_command(args, color).await?,
         "browser" => super::browser_ui::browser_command(args, color).await?,
         "swarm" => swarm_command(agent, args, color).await?,
         "appearance" => look_command(agent, args.trim(), line.trim(), color)?,

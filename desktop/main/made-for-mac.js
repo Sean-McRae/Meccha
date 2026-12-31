@@ -2,7 +2,7 @@
 
 // What the built app says of itself to macOS, which shows it when it asks the
 // person. Without these words macOS ends the app at its first use of a
-// microphone. The playtest checks it, and so does a release, which has none:
+// microphone or a camera. The playtest checks it, and so does a release, which has none:
 //
 //   node main/made-for-mac.js dist/mac/Meccha.app
 
@@ -15,7 +15,7 @@ const read = (file) => JSON.parse(execFileSync('plutil', ['-convert', 'json', '-
 function madeForMac(bundle, check, plist = read) {
   const said = plist(path.join(bundle, 'Contents', 'Info.plist'));
   // The packed app has no build section of its own to compare with.
-  const wanted = require('../package.json').build?.mac.extendInfo || { NSMicrophoneUsageDescription: 'Meccha ', NSAudioCaptureUsageDescription: 'Meccha ' };
+  const wanted = require('../package.json').build?.mac.extendInfo || { NSMicrophoneUsageDescription: 'Meccha ', NSAudioCaptureUsageDescription: 'Meccha ', NSCameraUsageDescription: 'Meccha ' };
   for (const [name, words] of Object.entries(wanted)) check(`the app has its ${name}`, String(said[name]).startsWith(words), said[name]);
 }
 

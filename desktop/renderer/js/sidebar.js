@@ -9,10 +9,10 @@ import { crewOfChat } from './crew.js';
 import { isRunning } from './chat/engine.js';
 import { allSessionsIn, reading, sessionFolders, sessionsIn, refreshSessions } from './sessions.js';
 import { update, advanceUpdate } from './updates.js';
-import { listModel, chatOrder, cutEntries, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
+import { listModel, chatOrder, folderKey, cutEntries, neighbour, nextLimit, briefTime, PAGE } from './chat-list.js';
 import {
   tryAction, goToChat, goToSession, renameChat, togglePin, exportChat, deleteChat, goOnInCopy, hiddenSessions, hideFromList, chatMenu, sessionMenu,
-  newChatIn, openFolder, renameFolder, moveFolder, removeFolder, folderMenu, editInPlace,
+  newChatIn, openFolder, folderOf, renameFolder, moveFolder, removeFolder, folderMenu, editInPlace,
 } from './chat-actions.js';
 import { foxMark } from './brand.js';
 import { showMenu } from './ui/menu.js';
@@ -157,7 +157,7 @@ function drawFolder(part, currentId, now) {
   folder.ws = ws;
   const { row, seen } = folder;
   const mark = open ? '' : entries.map((e) => markOf(e, false)).filter((m) => m && m !== 'session').sort()[0] || '';
-  const current = ws.path === state.activeWorkspace;
+  const current = folderKey(ws.path) === folderKey(state.activeWorkspace);
   if (seen.name !== ws.name) {
     row.title.textContent = ws.name;
     row.title.dataset.tip = breakable(ws.path); // not on the row: an open one shows no tip
@@ -799,7 +799,7 @@ export function installSidebar() {
   });
   on('chat', (chat) => {
     // Where the person is has to be visible in the list.
-    const ws = chat && chat !== lastChat && state.workspaces.find((w) => w.path === chat.workspace);
+    const ws = chat && chat !== lastChat && folderOf(chat.workspace);
     if (ws && ws.collapsed && !chat.pinned) {
       ws.collapsed = false;
     }

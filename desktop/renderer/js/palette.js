@@ -7,7 +7,7 @@ import { commandPlaces, lineKind, placeOf } from './composer/lines.js';
 import { chatIdIn } from './chat-id.js';
 import { findById, refreshSessions, sessionsEverywhere } from './sessions.js';
 import { isRunning } from './chat/engine.js';
-import { chatEntry, sessionEntry, shortTime } from './chat-list.js';
+import { chatEntry, eachOnce, sessionEntry, shortTime } from './chat-list.js';
 import { createContentIndex, rank, pieces } from './palette-search.js';
 import { goToChat, goToId, goToSession, newChatIn, hiddenSessions, folderName } from './chat-actions.js';
 import { openDialog } from './ui/dialog.js';
@@ -51,7 +51,7 @@ const placeItems = () =>
     .filter((p) => p.place.args.length && getAction(p.place.action))
     .map((p) => ({ kind: 'action', key: p.line, id: p.line, title: p.title, words: p.words, icon: p.place.action === 'settings.open' ? 'settings' : getAction(p.place.action).icon || 'command', run: () => runAction(p.place.action, ...p.place.args) }));
 
-const folderItems = () => state.workspaces.map((ws) => ({ kind: 'folder', key: `folder:${ws.path}`, title: ws.name || baseName(ws.path), path: ws.path }));
+const folderItems = () => eachOnce(state.workspaces).map((ws) => ({ kind: 'folder', key: `folder:${ws.path}`, title: ws.name || baseName(ws.path), path: ws.path }));
 
 const used = () => prefs().paletteUsed || [];
 
