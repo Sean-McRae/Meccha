@@ -49,7 +49,7 @@ jobs:
           while read -r line; do n=$((n+1)); flite -voice slt -t "$line" -o "$RUNNER_TEMP/speech/$n.wav"; done < tests/spoken/questions.txt
           # Somebody who stops to think: each part is a file, the test puts the silence between.
           mkdir "$RUNNER_TEMP/halts"; n=0
-          while IFS='|' read -r one two; do n=$((n+1)); flite -voice slt -t "$one" -o "$RUNNER_TEMP/halts/$n-1.wav"; flite -voice slt -t "$two" -o "$RUNNER_TEMP/halts/$n-2.wav"; done < tests/spoken/halts.txt
+          while IFS='|' read -r one two; do n=$((n+1)); flite -voice slt -t "$one" -o "$RUNNER_TEMP/halts/$n-1.wav"; flite -voice slt -t "$two" -o "$RUNNER_TEMP/halts/$n-2.wav"; flite -voice slt -t "${one% } ${two# }" -o "$RUNNER_TEMP/halts/$n-whole.wav"; done < tests/spoken/halts.txt
           flite -voice slt -t "Stop." -o "$RUNNER_TEMP/stop.wav"
       - uses: actions/setup-node@v7.2.0
         with:
@@ -100,7 +100,7 @@ jobs:
           pactl list short source-outputs; pactl list short sink-inputs; pactl list short sources
           timeout -k 10 600 cargo test --locked -p meccha-voice --test whole_way -- --nocapture || failed=1
           timeout -k 10 600 cargo test --locked -p meccha --test live_cli a_spoken_question -- --nocapture || failed=1
-          timeout -k 10 600 cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture || failed=1
+          timeout -k 10 1200 cargo test --locked -p meccha --test live_cli who_stops_to_think -- --nocapture || failed=1
           export MECCHA_BIN="$PWD/target/debug/meccha"
           cd desktop
           timeout -k 10 600 xvfb-run -a node_modules/electron/dist/electron . --no-sandbox --playtest="$PWD/playtest-out" --part=voice || failed=1
@@ -150,6 +150,8 @@ jobs:
             foreach ($line in Get-Content tests\spoken\halts.txt) {
               $n++; $k = 0
               foreach ($part in $line.Split('|')) { $k++; $s.SetOutputToWaveFile("$env:RUNNER_TEMP\halts\$n-$k.wav"); $s.Speak($part) }
+              $s.SetOutputToWaveFile("$env:RUNNER_TEMP\halts\$n-whole.wav")
+              $s.Speak(($line -replace ' *\| *', ' '))
             }
             $s.SetOutputToWaveFile("$env:RUNNER_TEMP\stop.wav")
             $s.Speak("Stop.")

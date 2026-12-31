@@ -1397,10 +1397,33 @@ fn what_a_pass_costs(speech: &str) -> String {
     table
 }
 
-/// Two sound files as one, with so much silence between the last sound of the
-/// first and the first of the second.
-fn with_halt(one: &Path, two: &Path, halt: Duration, to: &Path) {
-    let ((rate, mut sound), (_, second)) = (samples(one), samples(two));
+/// Where one spoken sentence is cut between two of its words: where it is
+/// quietest there. None when they are not heard as they were said.
+fn between(rate: u32, sound: &[i16], last: &str, next: &str) -> Option<usize> {
+    use meccha_voice::live::{Dictation, Upto, SPEECH};
+    use meccha_voice::vad::FRAME;
+    let heard: Vec<f32> = sound.iter().map(|s| f32::from(*s) / 32_768.0).collect();
+    let mut heard = meccha_voice::sound::Resampler::between(rate, meccha_voice::features::RATE as u32).push(&heard);
+    heard.resize((heard.len() + meccha_voice::features::RATE).next_multiple_of(FRAME), 0.0);
+    let Ok(meccha_voice::Scribe { mut detector, listener }) = meccha_voice::Voice::new().scribe(None) else { panic!("the speech model is here") };
+    let speech: Vec<bool> = heard.chunks_exact(FRAME).map(|f| detector(f) > SPEECH).collect();
+    let mut dictation = Dictation::new(listener);
+    dictation.add(&heard, &speech);
+    let words = dictation.take(Upto::End).unwrap();
+    let plain = |text: &str| text.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "");
+    let at = words.windows(2).position(|w| plain(&w[0].word.text) == plain(last) && plain(&w[1].word.text) == plain(next))?;
+    // In hundredths of a second.
+    let (a, b) = (words[at].to, words[at + 1].from);
+    let piece = rate as usize / 100;
+    let (from, to) = (((a.min(b) - 0.06).max(0.0) * 100.0) as usize, (((a.max(b) + 0.06) * 100.0) as usize).min(sound.len() / piece));
+    let loud = |n: &usize| sound[n * piece..(n + 1) * piece].iter().map(|s| i64::from(*s).pow(2)).sum::<i64>();
+    (from..to).min_by_key(loud).map(|n| n * piece + piece / 2)
+}
+
+/// Two sounds as one, with so much silence between the last of the first and
+/// the first of the second.
+fn with_halt(rate: u32, one: &[i16], second: &[i16], halt: Duration, to: &Path) {
+    let mut sound = one.to_vec();
     let loud = |s: &i16| s.unsigned_abs() > 200;
     sound.truncate(sound.iter().rposition(loud).unwrap() + 1);
     sound.extend(std::iter::repeat_n(0, (rate as f64 * halt.as_secs_f64()) as usize));
@@ -1423,14 +1446,26 @@ fn with_halt(one: &Path, two: &Path, halt: Duration, to: &Path) {
 /// sentence. Whatever shortens the wait for an answer is held against this.
 /// Nothing is heard while the answer sounds, so what comes after the halt may
 /// make no second message: whoever's last word is not in the first was cut off.
+/// Two ways to stop: each half spoken as a sentence, whose voice falls as at
+/// an end, and one sentence with the silence put between two of its words.
 #[test]
 fn who_stops_to_think_is_not_cut_off() {
     let Some(parts) = with_made_up_microphone("MECCHA_TALK_HALTS") else { return };
     let parts = Path::new(&parts);
     let plain = |text: &str| text.to_lowercase().replace(|c: char| !c.is_alphanumeric(), " ");
-    let last: Vec<String> = include_str!("spoken/halts.txt").lines().map(|line| plain(line).split_whitespace().next_back().unwrap().to_string()).collect();
-    let sentences = std::fs::read_dir(parts).unwrap().count() / 2;
-    assert_eq!(sentences, last.len());
+    let lines: Vec<&str> = include_str!("spoken/halts.txt").lines().collect();
+    let last: Vec<String> = lines.iter().map(|line| plain(line).split_whitespace().next_back().unwrap().to_string()).collect();
+    let halves = (1..=lines.len()).map(|n| {
+        let ((rate, one), (_, two)) = (samples(&parts.join(format!("{n}-1.wav"))), samples(&parts.join(format!("{n}-2.wav"))));
+        Some((rate, one, two))
+    });
+    let cut = lines.iter().enumerate().map(|(n, line)| {
+        let (rate, one) = samples(&parts.join(format!("{}-whole.wav", n + 1)));
+        let (first, second) = line.split_once('|').unwrap();
+        let at = between(rate, &one, first.split_whitespace().next_back().unwrap(), second.split_whitespace().next().unwrap())?;
+        Some((rate, one[..at].to_vec(), one[at..].to_vec()))
+    });
+    let ways = [("each half a sentence of its own", halves.collect::<Vec<_>>()), ("one sentence, cut between two words", cut.collect::<Vec<_>>())];
     let (url, _) = model(vec![text("Good.")]);
     let folders = folders(&url);
     let mut talk = Talks(Live::start(&folders, &[]));
@@ -1438,26 +1473,29 @@ fn who_stops_to_think_is_not_cut_off() {
     talk.0.until(|e| e["type"] == "talk" && (e["event"]["state"] == "listening" || e["event"]["type"] == "error"));
     std::thread::sleep(Duration::from_secs(4));
     let whole = folders.config.path().join("whole.wav");
-    let mut table = String::from("| halt in the middle | cut off | the rest was lost | what was heard then |\n|---|---|---|---|\n");
-    let mut cut_soon = 0;
-    for halt in [700, 1200, 2000] {
+    let mut table = String::from("| spoken as | halt in the middle | cut off | the rest was lost | what was heard then |\n|---|---|---|---|---|\n");
+    let mut too_many = false;
+    for ((way, sounds), halt) in ways.iter().flat_map(|way| [700, 1200, 2000].map(|halt| (way, halt))) {
+        let sentences = sounds.iter().flatten().count();
+        assert!(sentences * 4 >= sounds.len() * 3, "only {sentences} could be cut");
         let (mut cut, mut lost) = (Vec::new(), 0);
-        for n in 1..=sentences {
-            with_halt(&parts.join(format!("{n}-1.wav")), &parts.join(format!("{n}-2.wav")), Duration::from_millis(halt), &whole);
+        for (n, sound) in sounds.iter().enumerate() {
+            let Some((rate, one, two)) = sound else { continue };
+            with_halt(*rate, one, two, Duration::from_millis(halt), &whole);
             let before = talk.all("said").len();
             plays(&whole).wait().unwrap();
             std::thread::sleep(Duration::from_secs(5));
             talk.0.get("state");
             let said: Vec<String> = talk.all("said")[before..].iter().map(|s| s["text"].as_str().unwrap().to_string()).collect();
-            assert!(!said.is_empty(), "sentence {n} was not heard");
-            let whole = |text: &String| plain(text).split_whitespace().any(|word| word == last[n - 1]);
+            assert!(!said.is_empty(), "{way}: {} was not heard", lines[n]);
+            let whole = |text: &String| plain(text).split_whitespace().any(|word| word == last[n]);
             if !whole(&said[0]) {
                 lost += usize::from(!said.iter().any(whole));
                 cut.push(said.join(" / "));
             }
         }
-        cut_soon += if halt == 700 { cut.len() } else { 0 };
-        table += &format!("| {halt} ms | {} of {sentences} | {lost} | {} |\n", cut.len(), cut.join("; "));
+        too_many |= halt == 700 && cut.len() * 4 > sentences;
+        table += &format!("| {way} | {halt} ms | {} of {sentences} | {lost} | {} |\n", cut.len(), cut.join("; "));
     }
     println!("{table}");
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
@@ -1465,7 +1503,7 @@ fn who_stops_to_think_is_not_cut_off() {
         writeln!(file, "### Who stops to think, {}\n\n{table}", std::env::consts::OS).unwrap();
     }
     talk.end();
-    assert!(cut_soon * 4 <= sentences, "{table}");
+    assert!(!too_many, "{table}");
 }
 
 /// From the last sound of a question to the first sound of its answer, on a
