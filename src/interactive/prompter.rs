@@ -149,6 +149,7 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
         "Browser" => {
             let sites = crate::tools::browser::site_names(input);
             view.title = "Use the browser".into();
+            view.allow_always = crate::permissions::acts::may_last(tool, input);
             match sites.as_slice() {
                 [] => {}
                 [a, b] => view.aside.push(format!("{a}, {b}")),
@@ -162,6 +163,7 @@ fn permission_view(tool: &str, input: &Value) -> PermissionView {
             view.aside.push(more);
             view.allow_always = !crate::tools::listen::asks_each_time(input);
         }
+        "Computer" => view.allow_always = crate::permissions::acts::may_last(tool, input),
         "Agent" => view.title = "Start another agent".into(),
         "Skill" => view.title = format!("Use the skill {}", str_field(input, "skill")),
         "ExitPlanMode" => {
@@ -198,7 +200,12 @@ fn warnings(tool: &str, input: &Value, reason: &str) -> Vec<String> {
         let mut chars = text.chars();
         chars.next().map(|first| first.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
     };
-    let effects = crate::permissions::external_effects(tool, input, &cwd, &inside).into_iter().map(|effect| sentence(&effect));
+    // What is sent is said with whom it goes to.
+    use crate::permissions::acts::{sending, POSTS};
+    let sends = sending::of_call(tool, input);
+    let more = (!sends.is_empty() && !sending::alone(tool, input) && !sending::works(tool, input)).then(|| "A lasting yes is for working there: sending is asked for by itself".to_string());
+    let effects = crate::permissions::external_effects(tool, input, &cwd, &inside).into_iter().filter(|effect| sends.is_empty() || effect != POSTS).map(|effect| sentence(&effect));
+    let effects = sends.iter().map(|s| s.sentence()).chain(effects).chain(more);
     let unconfined = (tool == "Bash" && crate::tools::sandbox::leaves(input)).then(|| "Runs outside the sandbox: it can change any file and use the network".to_string());
     let stays = (tool == "Bash" && crate::tools::shell::stays(input)).then(|| "Goes on running after Meccha exits".to_string());
     let unread = (tool == "Computer" && crate::tools::computer::unread(input)).then(|| "Nothing there has a name: Meccha cannot tell you what a press does".to_string());
@@ -1083,6 +1090,30 @@ mod tests {
             permission_body("Browser", &batch, "", 60, false)[1..],
             ["steps:", "  1. action: click · index: 4", "  2. action: input · target: City · text: Oslo"]
         );
+    }
+
+    /// Sending is asked for with what goes to whom, and a yes to it may last;
+    /// one to buying never does.
+    #[test]
+    fn what_is_sent_is_said_and_who_gets_it() {
+        for (tool, place) in [("Computer", "Mail"), ("Browser", "mail.example")] {
+            let call = |acts: Value, more: Value| {
+                let mut put = json!({"acts": acts, "sites": [place], "sends": [{"place": place, "to": "Anna", "what": "At one?"}]});
+                more.as_object().unwrap().iter().for_each(|(k, v)| put[k] = v.clone());
+                json!({"action": "click", "index": 3, "program": place, (if tool == "Browser" { "@page" } else { "@desk" }): put})
+            };
+            let labels = |input: &Value| PermissionWords::new(None, tool, input, "requires approval").approvals.into_iter().map(|a| a.1).collect::<Vec<_>>();
+            let sends = crate::permissions::acts::POSTS;
+            let one = call(json!([sends]), json!({"alone": true}));
+            let at = if tool == "Browser" { "on" } else { "in" };
+            assert_eq!(warnings(tool, &one, ""), [format!("Sends to Anna {at} {place}: “At one?”")]);
+            assert_eq!(labels(&one), ["Yes".to_string(), format!("Yes, and send to Anna {at} {place} without asking for this session")]);
+            // What comes with it is asked for first.
+            let both = call(json!([sends]), json!({}));
+            assert!(warnings(tool, &both, "")[1].contains("sending is asked for by itself") && !labels(&both)[1].contains("send"), "{:?}", labels(&both));
+            assert!(labels(&call(json!([sends]), json!({"works": true})))[1].contains("send to Anna"));
+            assert_eq!(labels(&call(json!([sends, crate::permissions::acts::SPENDS]), json!({"alone": true}))), ["Yes"]);
+        }
     }
 
     #[test]

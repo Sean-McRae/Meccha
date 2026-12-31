@@ -1931,6 +1931,44 @@ mod tests {
         assert_eq!(crate::permissions::permission_target(TOOL_NAME, &click), "click [3]");
     }
 
+    /// Acting on a site is one yes, sending from it another, and buying there
+    /// is asked each time.
+    #[test]
+    fn sending_is_asked_for_by_itself_once_a_site() {
+        use crate::permissions::acts::{DELETES, POSTS, SPENDS};
+        use crate::permissions::{Decision, SessionGrant};
+        let e = engine(&[], &[]);
+        let allows = |v: &Value| matches!(e.check(TOOL_NAME, v), Decision::Allow);
+        let act = |site: &str, acts: Value, sends: Value, alone: bool| json!({"action": "click", "index": 3, "@page": {"sites": [site], "acts": acts, "sends": sends, "alone": alone}});
+        let form = |site: &str| act(site, json!([POSTS]), json!([{"place": site, "what": "Ada"}]), true);
+        let chat = |to: &str| act("chat.example", json!([POSTS]), json!([{"place": "chat.example", "to": to}]), true);
+        let work = |site: &str| json!({"action": "click", "index": 1, "@page": {"sites": [site]}});
+        for site in ["forms.example", "chat.example"] {
+            e.remember_session(TOOL_NAME, &work(site));
+        }
+        assert!(allows(&work("forms.example")) && !allows(&form("forms.example")));
+        let grant = crate::permissions::session_grant(TOOL_NAME, &form("forms.example"), Path::new("/w"));
+        assert_eq!(grant.option_label(), "Yes, and send here without asking for this session");
+        assert_eq!(grant, SessionGrant::Sending { tool: TOOL_NAME.into(), to: vec![("forms.example".into(), String::new())] });
+        // Ten pages of a form are one question.
+        e.remember_session(TOOL_NAME, &form("forms.example"));
+        assert!((0..10).all(|_| allows(&form("forms.example"))) && !allows(&form("other.example")));
+        e.remember_session(TOOL_NAME, &chat("Anna"));
+        assert!(allows(&chat("Anna")) && !allows(&chat("Bob")));
+        for each_time in [SPENDS, DELETES] {
+            let buy = act("forms.example", json!([each_time]), json!([]), true);
+            e.remember_session(TOOL_NAME, &buy);
+            assert!(!allows(&buy), "{each_time}");
+        }
+        let by = |rule: &str, v: &Value| matches!(engine(&[rule], &[]).check(TOOL_NAME, v), Decision::Allow);
+        assert!(!by("Browser(domain:forms.example)", &form("forms.example")) && by("Browser(send:forms.example)", &form("forms.example")) && by("Browser", &form("forms.example")));
+        assert!(matches!(engine(&["Browser"], &["Browser(send:forms.example)"]).check(TOOL_NAME, &form("forms.example")), Decision::Deny(_)));
+        assert!(!matches!(engine(&["Browser"], &["Browser(send:forms.example)"]).check(TOOL_NAME, &work("forms.example")), Decision::Deny(_)));
+        // On a page of this machine nothing is sent.
+        let own = placed("nobody", TOOL_NAME, &json!({"action": "batch", "steps": [{"action": "navigate", "url": "http://localhost:3000/"}, {"action": "click", "target": "Submit"}]}));
+        assert!(crate::permissions::external_effect(TOOL_NAME, &own, Path::new("/w"), &|_| true).is_none(), "{own}");
+    }
+
     #[test]
     fn a_rule_for_a_site_allows_only_when_it_covers_the_whole_call() {
         use crate::permissions::Decision;

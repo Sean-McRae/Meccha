@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 mod play;
 mod press;
 pub use play::{events, Event};
-pub use press::Press;
+pub use press::{judged_by, Press};
 use press::At;
 
 /// Characters of a whole window, of a new one, of what changed.
@@ -4035,6 +4035,10 @@ mod tests {
         // goes by the call's words.
         let all = h.presses("a", &json!({"action": "batch", "steps": ["type \"Title\": hello", "click \"Save\"", {"action": "click", "target": "Delete all"}]}));
         assert!(matches!(all.as_slice(), [a, b] if a.names == ["Save"] && !a.first && b.names == ["Delete all"] && b.guess), "{all:?}");
+        // With what it sends, as it will stand there then, and nothing else.
+        let all = h.presses("a", &json!({"action": "batch", "steps": ["type \"Title\": hello", "click \"Send\""]}));
+        assert!(matches!(all.as_slice(), [p] if p.alone && p.fields == [("Title".to_string(), "hello".to_string())] && p.near.iter().map(|n| n.1.as_str()).eq(["Save", "Password", "Title"])), "{all:?}");
+        assert!(h.presses("a", &json!({"action": "batch", "steps": ["scroll down 3", "click \"Send\""]})).iter().all(|p| !p.alone));
         // Enter goes to the field, and what follows it may be pressed.
         for input in [json!({"action": "key", "target": "Title", "keys": "enter"}), json!({"action": "type", "target": "Title", "text": "x", "enter": true}), json!({"action": "type", "target": "Title", "text": "x\ny"})] {
             let all = h.presses("a", &input);

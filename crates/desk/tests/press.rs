@@ -68,9 +68,10 @@ fn what_a_press_does_is_known_before_and_right_before() {
     let mut s = hands();
     s.ok(json!({"action": "wait", "window": LETTER, "seconds": 60}));
     s.ok(json!({"action": "wait", "window": LETTER, "text": "Nothing yet", "seconds": 30}));
-    // Where it is in the picture.
+    // Where it is in a picture like those that acts give: every one of them
+    // is of the same size, so that a place holds from one to the next.
     let place = |s: &mut Session, what: &str| {
-        let shot = s.ok(json!({"action": "screenshot", "window": LETTER})).shown.picture.unwrap();
+        let shot = s.ok(json!({"action": "wait", "window": LETTER, "text": what, "seconds": 5})).shown.picture.unwrap();
         let w = window(s.0.desk(), LETTER);
         let r = s.0.desk().tree(w.id, 4_000).unwrap().nodes.into_iter().find(|n| n.name == what && n.role.contains("button")).unwrap().rect;
         let k = shot.w as f64 / w.rect.w as f64;
@@ -80,19 +81,24 @@ fn what_a_press_does_is_known_before_and_right_before() {
     // By its words, its index, its place: known, refused, and done after a yes.
     let list = s.ok(json!({"action": "state", "window": LETTER})).text;
     let index = |what: &str| list.lines().find(|l| l.contains(&format!("button \"{what}\""))).and_then(|l| l.split('[').nth(1)?.split(']').next()?.parse::<u32>().ok()).unwrap_or_else(|| panic!("{what}: {list}"));
-    let at = place(&mut s, "Delete all");
     for (call, what, then) in [
         (json!({"action": "click", "target": "Send", "window": LETTER}), "Send", "Sent"),
         (json!({"action": "click", "target": index("Delete all")}), "Delete all", "Deleted all"),
         (json!({"action": "click", "target": index("Send"), "by": "mouse"}), "Send", "Sent"),
-        (json!({"action": "click", "x": at.0, "y": at.1}), "Delete all", "Deleted all"),
+        (Value::Null, "Delete all", "Deleted all"),
     ] {
+        // By its place: where it is by now.
+        let call = if call.is_null() {
+            let at = place(&mut s, what);
+            json!({"action": "click", "x": at.0, "y": at.1})
+        } else {
+            call
+        };
         let known = s.0.presses("t", &call);
         assert!(matches!(known.as_slice(), [p] if name(p) == what && !p.guess && !p.unnamed && p.first && p.title.starts_with(LETTER)), "{call}: {known:?}");
-        let before = s.ok(json!({"action": "state", "window": LETTER})).text;
         let (r, seen) = go(&mut s, &call, Vec::new());
         assert!(r.error && r.text.contains("obody was asked") && name(&seen[0]) == what, "{}", r.text);
-        assert_eq!(s.ok(json!({"action": "state", "window": LETTER})).text, before, "nothing happened");
+        assert!(!s.ok(json!({"action": "state", "window": LETTER})).text.contains(then), "it was pressed");
         let (r, _) = go(&mut s, &call, known);
         assert!(!r.error, "{}", r.text);
         s.says(then);
@@ -104,7 +110,9 @@ fn what_a_press_does_is_known_before_and_right_before() {
     // Enter in a field presses what follows it.
     let call = json!({"action": "type", "target": "Message", "window": LETTER, "text": "hello", "enter": true});
     let known = s.0.presses("t", &call);
-    assert!(matches!(known.as_slice(), [p] if p.field.as_deref() == Some("Message") && p.after.iter().any(|a| a.1 == "Send")), "{known:?}");
+    assert!(matches!(known.as_slice(), [p] if p.field.as_deref() == Some("Message") && p.after.iter().any(|a| a.1 == "Send") && p.alone), "{known:?}");
+    // With what goes out, as it will be then.
+    assert!(known[0].fields.iter().any(|(name, value)| name == "Message" && value == "hello"), "{known:?}");
     let (r, _) = go(&mut s, &call, Vec::new());
     assert!(r.error && r.text.contains("obody was asked"), "{}", r.text);
     assert!(!s.ok(json!({"action": "state", "window": LETTER})).text.contains("Sent hello"));

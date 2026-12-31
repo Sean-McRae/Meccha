@@ -4764,13 +4764,21 @@ command to run; never ask for secrets in chat.
   of it is looked up: the name of the control at the index, the words or the
   point, for Enter the buttons that follow the field, for a shortcut the
   control that goes by it (`hands/press.rs`). `computer::placed` writes it on
-  the call as `@desk` (whatever a caller wrote there is dropped), so that
-  buying, deleting and giving access are asked each time, also where the
-  program is allowed. Right before the press it is looked at again
-  (`Watch::press`): under another name, or with an effect nobody was asked
-  about, nothing is pressed. Where the program names nothing, the question
-  says so, and `does` in the call says what the press does. An order of
-  `play` ends when a control comes up where it clicks.
+  the call as `@desk` (whatever a caller wrote there is dropped). Right
+  before the press it is looked at again (`Watch::press`): under another
+  name, to somebody else, or with an effect nobody was asked about, nothing
+  is pressed. Where the program names nothing, the question says so, and
+  `does` in the call says what the press does. An order of `play` ends when a
+  control comes up where it clicks.
+- For pages and programs alike, a yes to working there is none to sending
+  there (`permissions/acts/sending.rs`). Sending is asked for by itself, with
+  what goes out, to whom and where, once for every place; somebody else to
+  send to is another place. Who gets it is read from the field for it, from
+  the field written in ("Message Anna"), else only the title is known, and
+  the question says so. The lasting yes is `SessionGrant::Sending`, the
+  person's rule `Computer(send:Mail)` or `Browser(send:example.com)`. A form
+  that only searches or filters sends nothing. Buying, deleting for good and
+  giving access are asked each time, also where the program is allowed.
 - Password fields, password managers, the system's security questions,
   Meccha's own windows and its terminal are never acted on.
 - Meccha works beside the person. An act is done the first way that shows an

@@ -1003,7 +1003,7 @@ pub async fn guarded_call(ctx: &ToolContext, name: &str, input: &Value) -> ToolO
                 crate::dictate::wait_until_finished();
                 let _ = tx.send(crate::agent::AgentEvent::PromptActive(true));
             }
-            let shown = crate::tools::browser::shown(&ctx.session_id, name, &input).await;
+            let shown = ctx.permissions.as_asked(name, crate::tools::browser::shown(&ctx.session_id, name, &input).await);
             if let Some(ask) = &leaving {
                 crate::security::prepare_grant(name, &shown, ask);
             }

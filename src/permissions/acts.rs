@@ -5,6 +5,9 @@
 
 use serde_json::Value;
 
+pub mod sending;
+pub use sending::{sending, sends_nothing, Sending};
+
 pub const SPENDS: &str = "spends money or places an order";
 pub const POSTS: &str = "sends or publishes something";
 pub const DELETES: &str = "deletes something for good";
@@ -105,7 +108,7 @@ pub fn agreed(question: &str) -> Option<&'static str> {
 /// `after`, those that follow it (its role and its name), would do that
 /// does anything.
 pub fn entered<'a>(field: &str, after: impl IntoIterator<Item = (&'a str, &'a str)>, place: &str) -> Option<&'static str> {
-    if plain(field).split(' ').any(|w| matches!(w, "search" | "find" | "filter" | "suche" | "suchen" | "rechercher" | "buscar" | "cerca" | "zoeken")) {
+    if sending::seeks(field) {
         return None;
     }
     after.into_iter().take(12).filter(|(role, _)| role.contains("button")).find_map(|(_, name)| pressed(name, place))
@@ -151,10 +154,12 @@ pub(super) fn of_call(tool: &str, input: &Value) -> Vec<String> {
     out
 }
 
-/// What of these is asked each time, however freely the site or the program
-/// may be used: a yes to working there is not one to paying there.
-pub(super) fn asks_each_time(tool: &str, input: &Value) -> bool {
-    of_call(tool, input).iter().any(|effect| effect != POSTS)
+/// Whether a yes to this may last: one to working somewhere may, and one to
+/// sending there, each by itself. Paying, deleting for good and giving
+/// access are asked each time, and so is what goes nobody knows where.
+pub fn may_last(tool: &str, input: &Value) -> bool {
+    let effects = of_call(tool, input);
+    effects.iter().all(|effect| effect == POSTS) && (effects.is_empty() || sending::of_call(tool, input).iter().all(|s| !s.place.is_empty()))
 }
 
 /// Whether `text` is the number of a payment card or a bank account.

@@ -33,6 +33,24 @@ pub struct Press {
     pub guess: bool,
     /// The call does nothing before it.
     pub first: bool,
+    /// The call does nothing but write and press.
+    pub alone: bool,
+    /// What stands before it in the window, the nearest first: role and name.
+    /// Like `fields` only of a press that counts (see [`judged_by`]).
+    pub near: Vec<(String, String)>,
+    /// What the window's fields hold, by their names; no secrets.
+    pub fields: Vec<(String, String)>,
+    /// The control itself.
+    pub node: String,
+}
+
+/// Whether a press does something that is asked about.
+static COUNTS: std::sync::OnceLock<fn(&Press) -> bool> = std::sync::OnceLock::new();
+
+/// Says of which presses it is worth knowing what they send, and to whom.
+/// Without it, of all.
+pub fn judged_by(counts: fn(&Press) -> bool) {
+    let _ = COUNTS.set(counts);
 }
 
 /// What is pressed, before its name is known.
@@ -144,6 +162,7 @@ impl Hands {
                     return Ok(None);
                 }
                 let now = self.desk.node(&line.node)?.map(|n| (squash(&n.name), squash(&n.help))).unwrap_or_default();
+                out.node = line.node.clone();
                 out.names = match now {
                     // It has no name of its own: the words in it.
                     (name, _) if name.is_empty() => self.seen_in(w, known)?.view.lines.iter().find(|l| l.node == line.node).map_or_else(|| words_on(line), words_on),
@@ -176,6 +195,7 @@ impl Hands {
                         out.names = said();
                     }
                     Some(top) => {
+                        out.node = top.node.clone();
                         out.names = words_on(top);
                         let more = works[1..].iter().filter(|l| !QUIET.contains(&l.role.as_str()) && !TAKEN.contains(&l.role.as_str()));
                         out.names.extend(more.flat_map(|l| words_on(l)));
@@ -223,9 +243,25 @@ impl Hands {
                 } else {
                     return Ok(None);
                 }
+                out.node = on.map(|l| l.node.clone()).unwrap_or_default();
             }
         }
+        if w.id != 0 && COUNTS.get().is_none_or(|counts| counts(&out)) {
+            self.around(w, known, &mut out)?;
+        }
         Ok(Some(out))
+    }
+
+    /// What it sends, and to whom, stands in the fields around it.
+    fn around(&mut self, w: &Window, known: &mut Option<Seen>, out: &mut Press) -> Result<()> {
+        let seen = self.seen_in(w, known)?;
+        let lines = &seen.view.lines;
+        // Of a key: from the field it goes to, that one too.
+        let end = lines.iter().position(|l| l.node == out.node).map_or(lines.len(), |i| if out.field.is_some() { i + 1 } else { i });
+        out.near = lines[..end].iter().rev().filter(|l| l.index.is_some()).take(12).map(|l| (l.role.clone(), l.name.clone())).collect();
+        let holds = |n: &&Node| !n.secret && !n.fixed && matches!(n.role.as_str(), "text box" | "combo box" | "document") && n.value.as_deref().is_some_and(|v| !v.trim().is_empty());
+        out.fields = seen.nodes.iter().filter(holds).take(40).map(|n| (squash(&n.name), cap(&squash(n.value.as_deref().unwrap_or("")), 300))).collect();
+        Ok(())
     }
 
     /// Right before something is pressed: whether it still is what was
@@ -254,20 +290,54 @@ impl Hands {
         let steps = if action(input) == "batch" { steps_of(input) } else { vec![input.clone()] };
         let (mut out, mut known) = (Vec::new(), None);
         // In a program that the call itself opens nothing is known yet.
-        let (mut first, mut opened) = (true, false);
+        let (mut first, mut opened, mut alone) = (true, false, true);
+        // What the call writes before it presses.
+        let mut wrote: Vec<(String, String, bool)> = Vec::new();
         for step in steps.iter().filter(|s| !only_looks(s)) {
             let had = out.len();
+            self.writes_of(session, step, opened, &mut wrote);
             self.presses_of(session, step, opened, &mut known, &mut out);
+            alone &= out.len() > had || matches!(action(step).as_str(), "type" | "set");
             let does = word(step, "does").unwrap_or_default();
             if out.len() == had && !does.is_empty() {
                 out.push(Press { program: self.program_of(session, step).unwrap_or_default(), ..Press::default() });
             }
             for (i, p) in out[had..].iter_mut().enumerate() {
                 (p.does, p.first) = (does.clone(), first && i == 0);
+                for (name, text, over) in &wrote {
+                    match p.fields.iter_mut().find(|(n, _)| n == name) {
+                        Some((_, had)) if *over => *had = text.clone(),
+                        Some((_, had)) => had.push_str(text),
+                        None => p.fields.push((name.clone(), text.clone())),
+                    }
+                }
             }
             (first, opened) = (false, opened || action(step) == "open");
         }
+        out.iter_mut().for_each(|p| p.alone = alone);
         out
+    }
+
+    /// What a step writes, and into which field; whether over what it holds.
+    fn writes_of(&mut self, session: &str, step: &Value, opened: bool, out: &mut Vec<(String, String, bool)>) {
+        let act = action(step);
+        let all: Vec<(Value, Value)> = match (act.as_str(), step.get("fields").and_then(Value::as_object)) {
+            ("set", Some(fields)) => fields.iter().map(|(k, v)| (json!(k), v.clone())).collect(),
+            ("set" | "type", _) => target_of(step).or_else(|| step.get("into")).cloned().zip(get(step, &["value", "text", "option", "to"]).cloned()).into_iter().collect(),
+            _ => return,
+        };
+        let over = act == "set" || yes(step, "clear") || yes(step, "replace");
+        for (target, value) in all {
+            let Some((_, line)) = self.there(session, step, &target, Want::Field, opened) else { continue };
+            if matches!(line.role.as_str(), "text box" | "combo box" | "document") {
+                let text = cap(&squash(&text_of(&value)), 300);
+                match out.iter_mut().find(|(name, ..)| *name == line.name) {
+                    Some(had) if over => *had = (line.name, text, true),
+                    Some(had) => had.1.push_str(&text),
+                    None => out.push((line.name, text, over)),
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

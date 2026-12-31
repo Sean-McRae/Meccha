@@ -178,7 +178,8 @@ fn every_call() -> Vec<(String, Value)> {
 }
 
 /// Whichever tool acts on a page or a screen: a yes to working there covers
-/// nothing that buys, deletes or gives access, and a mission holds all of it.
+/// nothing that sends, buys, deletes or gives access, and a mission holds all
+/// of it. Only a yes to sending lasts.
 #[test]
 fn what_cannot_be_taken_back_is_asked_each_time() {
     use super::acts::{ADMITS, DELETES, POSTS, SPENDS};
@@ -211,7 +212,10 @@ fn what_cannot_be_taken_back_is_asked_each_time() {
         tried.insert(tool.clone());
         for act in [SPENDS, DELETES, ADMITS, POSTS] {
             assert_eq!(super::external_effect(&tool, &with(&[act]), &cwd, &|_| true).as_deref(), Some(act), "{tool} {call}");
-            assert!(act == POSTS || !allowed(&e, &tool, &with(&[act])), "{tool}: {act}: {call}");
+            assert!(!allowed(&e, &tool, &with(&[act])), "{tool}: {act}: {call}");
+            let asked = e.as_asked(&tool, with(&[act]));
+            e.remember_session(&tool, &asked);
+            assert_eq!(allowed(&e, &tool, &with(&[act])), act == POSTS, "{tool}: {act} after a lasting yes: {call}");
         }
     }
     assert_eq!(tried.len(), 2, "{tried:?}");
