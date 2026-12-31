@@ -641,6 +641,15 @@ export function watchingOf(chat, camera = false) {
   };
 }
 
+/**
+ * Those that can be ended one by one: [{ id, name }], when more than one thing
+ * is watched. The camera has a button of its own; an older program names no ids.
+ */
+export function watchedApart(chat) {
+  const all = (chat && chat.live && chat.live.watching) || [];
+  return all.length > 1 ? all.filter((w) => !w.camera && Number.isSafeInteger(w.id)).map((w) => ({ id: w.id, name: oneLine(w.name) })) : [];
+}
+
 /** What Meccha films just now: { names, what: the files }, else null. */
 export function recordingOf(chat) {
   const all = (chat && chat.live && chat.live.recording) || [];

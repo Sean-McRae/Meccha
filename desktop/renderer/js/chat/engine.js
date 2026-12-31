@@ -256,6 +256,9 @@ export const stopListening = (chatId) => (isRunning(chatId) ? stop(chatId) : cal
 /** The person's own click, and nothing else: it opens their camera, or closes it. */
 export const setCamera = (chatId, on) => call('liveCamera', { chat: chatId, on: !!on });
 
+/** One of the things that are watched along ends; the others go on. */
+export const stopWatching = (chatId, id) => call('liveUnwatch', { chat: chatId, id });
+
 export const stopTask = (chatId, taskId) => call('liveStopTask', { chat: chatId, id: taskId });
 
 /** What a session can tell: 'commands' (also without a chat, for a folder), 'state', 'models', 'agent', 'output' of a background command. */
