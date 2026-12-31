@@ -102,6 +102,17 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.ref }}
           persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+      - name: Test the parts
+        working-directory: desktop
+        run: npm test
       - name: Install Rust
         shell: bash
         run: |
@@ -129,17 +140,6 @@ jobs:
             cp target/release/meccha desktop/vendor/meccha
           fi
           ./desktop/vendor/meccha --version || ./desktop/vendor/meccha.exe --version
-      - uses: actions/setup-node@v7.2.0
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: desktop/package-lock.json
-      - name: Install desktop dependencies
-        working-directory: desktop
-        run: npm ci
-      - name: Test the parts
-        working-directory: desktop
-        run: npm test
       - name: Package
         working-directory: desktop
         shell: bash
