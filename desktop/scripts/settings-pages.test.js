@@ -92,10 +92,24 @@ test('what is remembered stands in its sections, and the search keeps those that
 test('the settings of the program show without those that have a page of their own', async () => {
   const { workSections } = await import('../renderer/js/settings/work.js');
   const set = (name, section) => ({ name, section, label: name, value: 'on', actions: [{ label: 'on', line: `/config set ${name} on` }, { label: 'More', line: `/${name}` }] });
-  const sections = workSections([set('model', 'Model'), set('look-first', 'Work'), set('theme', 'Look'), set('something-new', 'Work'), set('prompt-polish', 'Input')]);
+  const sections = workSections([set('model', 'Model'), set('look-first', 'Work'), set('theme', 'Look'), set('something-new', 'Work'), set('prompt-polish', 'Input'), set('own-cursor', 'Computer')]);
   assert.deepEqual(sections.map((s) => [s.title, s.rows.map((r) => r.name)]), [['Work', ['look-first', 'something-new']], ['Writing', ['prompt-polish']]]);
   assert.deepEqual(sections[0].rows[0].options.map((o) => o.label), ['on']);
   assert.deepEqual(sections[0].rows[0].more.map((o) => o.line), ['/look-first']);
+});
+
+test('the computer page has its two settings, or says that the program has none', async () => {
+  const { computerSettings } = await import('../renderer/js/settings/computer.js');
+  const set = (name, ...values) => ({ name, section: 'Computer', label: name, value: values[0], actions: values.map((v) => ({ label: v, line: `/config set ${name} ${v}` })) });
+  const { cursor, mouse } = computerSettings([set('own-cursor', 'on', 'off'), set('shared-mouse', 'ask me', 'when I am idle', 'never')]);
+  assert.deepEqual([cursor.value, mouse.options.length], ['on', 3]);
+  assert.deepEqual(computerSettings([set('theme', 'auto')]), { cursor: null, mouse: null });
+});
+
+test('a folder and its secrets read without commands, and without values', async () => {
+  const { folderRows, secretRows } = await import('../renderer/js/settings/security.js');
+  assert.deepEqual(folderRows({ facts: [{ name: 'this session', value: 'x' }, { name: 'secrets', value: '2 hidden from the model · /security secrets' }] }), [{ name: 'Secrets', detail: '2 hidden from the model' }]);
+  assert.deepEqual(secretRows({ secrets: [{ name: 'A_KEY', source: '.env', hosts: [] }, { name: 'B_KEY', source: 'environment', hosts: ['api.example.com'] }] }).map((r) => r.detail), ['.env · you are asked for each host', 'environment · goes to api.example.com']);
 });
 
 test('events of the log read as words, also those nobody named yet', async () => {

@@ -15,6 +15,7 @@ import appearance from './settings/appearance.js';
 import model from './settings/model.js';
 import permissions from './settings/permissions.js';
 import work from './settings/work.js';
+import computer from './settings/computer.js';
 import memory from './settings/memory.js';
 import security from './settings/security.js';
 import checkup from './settings/checkup.js';
@@ -23,7 +24,7 @@ import capabilities from './settings/capabilities.js';
 import keyboard from './settings/keyboard.js';
 import about from './settings/about.js';
 
-const PAGES = [general, appearance, model, permissions, work, memory, capabilities, security, voice, keyboard, checkup, about];
+const PAGES = [general, appearance, model, permissions, work, computer, memory, capabilities, security, voice, keyboard, checkup, about];
 const pageOf = (id) => PAGES.find((p) => p.id === id);
 
 let opened = null; // { go } while the dialog is open

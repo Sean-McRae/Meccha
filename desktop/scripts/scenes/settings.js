@@ -2,7 +2,7 @@
 
 const { base, sessions } = require('./fixtures.js');
 
-const PAGES = ['general', 'appearance', 'model', 'permissions', 'work', 'memory', 'capabilities', 'security', 'voice', 'keyboard', 'checkup', 'about'];
+const PAGES = ['general', 'appearance', 'model', 'permissions', 'work', 'computer', 'memory', 'capabilities', 'security', 'voice', 'keyboard', 'checkup', 'about'];
 const SMALL = { '900': '900x700', '720': '720x520' };
 
 const open = (page) => `window.__meccha.runAction('settings.open', ${JSON.stringify(page)}); 1`;
@@ -81,6 +81,13 @@ module.exports = [
     await js(bottom);
     await shot();
   } }),
+  settings('computer-turns', 'computer', { async act({ js, wait, shot }) {
+    await js(`[...document.querySelectorAll('.choice input')].find((i) => i.value === 'when I am idle').click(); 1`);
+    await js(`document.querySelector('.segmented [aria-checked="false"]').click(); 1`);
+    await wait(400);
+    await shot();
+  } }),
+  settings('computer-old', 'computer', { commands: { '/config': { markdown: '', data: { kind: 'config', settings: [] } } } }),
   settings('work-old', 'work', { commands: { '/config': { markdown: 'This version of the Meccha program can do this only in a terminal. Update it to have it here.', ok: false } } }),
   settings('plugins', 'capabilities', { async act({ js, wait, shot, type, key }) {
     await js(press('Plugins'));
