@@ -4682,7 +4682,12 @@ mod tests {
         drop(s);
         // Nothing runs any more.
         assert!(call(&mut h, json!({"action": "play"})).error);
-        assert!(call(&mut h, order(json!({"clicks": true}))).text.contains("without controls"));
+        // A click on free ground goes there, one on a control never does.
+        fake.0.borrow_mut().handed.clear();
+        let r = call(&mut h, order(json!({"clicks": true, "code": "if (t < 0.1) click(500, 400); else click(50, 110)", "look": 2})));
+        assert!(r.text.contains("its click at 50, 110 would have pressed button \"Save\""), "{}", r.text);
+        let s = fake.0.borrow();
+        assert!(s.handed.contains(&Step::Move { x: 500, y: 400 }) && !s.handed.contains(&Step::Move { x: 50, y: 110 }), "{:?}", s.handed);
     }
 
     #[test]
@@ -4769,7 +4774,7 @@ mod tests {
         h.run(&said(order(json!({"code": "if (heard('beep')) done('it beeped')", "look": 0.1}))), &mut all);
         assert!(h.playing_on());
         let began = Instant::now();
-        heard("hears", "beep", Some(880.0), began);
+        heard("hears", &meccha_watch::moments::What::Tone { hz: vec![880.0] }, began);
         while h.playing_on() && began.elapsed() < Duration::from_secs(3) {
             h.tick();
         }

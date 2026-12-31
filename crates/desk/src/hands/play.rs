@@ -9,6 +9,7 @@
 use super::*;
 use crate::moves::{self, Moves};
 use crate::order::{Came, Do, Order, Sound};
+use meccha_watch::moments::{Side, What};
 use std::collections::BTreeMap;
 
 /// How long the model may look away: it thinks for half a minute at times.
@@ -36,16 +37,17 @@ const FILM: f64 = 0.12;
 const THUMB: usize = 420;
 
 /// Told with a session's first order.
-const HOW: &str = r##"play gives your hands one short order; they follow it at every new picture while you think. A game that does not wait goes best in this order:
+const HOW: &str = r##"play gives your hands one short order; they follow it at every new picture while you think. What waits for you needs none: look, judge and act yourself. A game that does not wait goes best in this order:
 1. At once, before it starts, from what you know. "start" (a key, or [x,y] in the picture) begins the game, and what is named may still be out of sight:
 {"action":"play","order":"catch the fish, let the stones fall","start":"space","see":{"basket":"teal","fish*":"orange","stone*":"grey"},"keys":"left right","code":"gather(basket, fish, stone, 'left', 'right')"}
 2. {"action":"play"} again: how it goes, what came of each thing, and what else moves. Then a better order while this one runs, with the colors it tells: it takes over without a gap and state stays.
 3. {"action":"play","stop":true}, or it ends by itself when a thing you named is gone, another window or screen comes up (sudden:true: the picture may change as a whole), its acts have no effect, or you have not looked for "seconds" (30).
-see: each thing by a color ("orange", "#ff8c1a") or by its place [x,y,w,h] in the picture you have; "name?" may go out of sight, "name*" is a list of all of that kind. keys, clicks:true: all the order may use. region [x,y,w,h]: only there.
-code: JavaScript, run for every new picture. Each thing is null or {x, y (its middle), left, top, w, h, vx, vy (a second)}; t: seconds so far; state: an object that stays.
+region [x,y,w,h]: where the game is in the picture. Without it the window's frame and its letters count too, and they have colors as well.
+see: each thing by a color ("orange", "#ff8c1a") or by its place [x,y,w,h] in the picture you have; "name?" may go out of sight, "name*" is a list of all of that kind; {} if all is told by sound. keys, clicks:true: all the order may use.
+code: JavaScript, run for every new picture. Each thing is null or {x, y (its middle), left, top, w, h, vx, vy (a second), grow (by which part of its size a second: it comes nearer)}, in a list, oldest first, also id, which stays with it; t: seconds so far; state: an object that stays.
 Hands: hold(key) release(key) press(key, ms) click(x, y) move(x, y) moveBy(dx, dy).
-Words: gather(me, good, bad, less, more) meets the good ones and keeps clear of the bad; follow(me, it, less, more, slack) away(me, it, less, more, reach) within(value, low, high, less, more) ahead(it, seconds). less and more are the keys for left and right, or up and down.
-Eyes: find(color or place, {in, near, least}) findAll(...) color(x, y) changed(place) moving(place) slid(place). Ears, while listen is on: heard("beep") is null or {what, hz, ago}.
+Words: gather(me, good, bad, less, more) meets the good ones and keeps clear of the bad; follow(me, it, less, more, slack) away(me, it, less, more, reach) within(value, low, high, less, more) ahead(it, seconds). first(list, me): the one that reaches me first, first(list): the one that comes nearest first as it grows; its in and out are the seconds until it is there and until it is past, from when a key pressed now takes effect. less and more are the keys for left and right, or up and down.
+Eyes: find(color or place, {in, near, least}) findAll(...) color(x, y) changed(place) moving(place) slid(place). Ears, while listen is on: heard("beep"), heard("left") is null or {what, side, hz, ago}.
 For you: log(...), tell(...) calls you at once, done(why), stop(why)."##;
 
 /// Something an order tells while the model is busy elsewhere.
@@ -71,31 +73,35 @@ fn tell(session: &str, what: &str, over: bool) {
     HEARD.lock().unwrap_or_else(|p| p.into_inner()).retain(|tx| tx.send(Event { session: session.into(), at: Instant::now(), what: what.into(), over }).is_ok());
 }
 
-/// What each session hears while it listens: none, nobody listens.
-static EARS: std::sync::Mutex<BTreeMap<String, Vec<Sound>>> = std::sync::Mutex::new(BTreeMap::new());
+/// What each session hears while it listens, and on which side the last of it
+/// was: none, nobody listens.
+static EARS: std::sync::Mutex<BTreeMap<String, (Side, Vec<Sound>)>> = std::sync::Mutex::new(BTreeMap::new());
 
 /// Whether this session listens to something: its orders can hear it then.
 pub fn listens(session: &str, on: bool) {
     let mut all = EARS.lock().unwrap_or_else(|p| p.into_inner());
     if on {
-        all.entry(session.into()).or_default();
+        all.entry(session.into()).or_insert((Side::Middle, Vec::new()));
     } else {
         all.remove(session);
     }
 }
 
 /// Something this session listens to was heard at this time.
-pub fn heard(session: &str, what: &str, hz: Option<f64>, at: Instant) {
-    if let Some(all) = EARS.lock().unwrap_or_else(|p| p.into_inner()).get_mut(session) {
+pub fn heard(session: &str, what: &What, at: Instant) {
+    if let Some((side, all)) = EARS.lock().unwrap_or_else(|p| p.into_inner()).get_mut(session) {
         // Old ones that no order asked for are of no use to the next.
         all.retain(|s| s.at.elapsed() < Duration::from_secs(1));
-        all.push(Sound { what: what.into(), hz, at });
+        if let What::Starts { side: new, .. } | What::Moves { to: new } = what {
+            *side = *new;
+        }
+        all.push(Sound { what: what.clone(), side: *side, at });
     }
 }
 
 /// What was heard since this was last asked; none, nobody listens.
 pub fn sounds(session: &str) -> Option<Vec<Sound>> {
-    EARS.lock().unwrap_or_else(|p| p.into_inner()).get_mut(session).map(std::mem::take)
+    EARS.lock().unwrap_or_else(|p| p.into_inner()).get_mut(session).map(|ears| std::mem::take(&mut ears.1))
 }
 
 /// Times in milliseconds.
@@ -157,6 +163,8 @@ pub(super) struct Playing {
     rounds: Instant,
     /// When the window's controls were last looked over.
     fenced: Instant,
+    /// Where they are, on the desktop, and what they are called.
+    controls: Vec<(Rect, String)>,
     covered: bool,
     known: HashSet<u64>,
     /// Since when acts have shown no effect.
@@ -258,11 +266,20 @@ fn ordinary(n: &Node) -> bool {
     !(n.name.trim().is_empty() && n.help.trim().is_empty()) && !n.away && ["button", "split button", "toggle button", "checkbox", "switch", "radio button", "combo box", "text box", "password box", "link", "menu item", "tab", "list item", "tree item", "row", "icon"].contains(&n.role.as_str())
 }
 
+/// In words, a control.
+fn called(n: &Node) -> String {
+    format!("{} \"{}\"", n.role, cap(&squash(if n.name.trim().is_empty() { &n.help } else { &n.name }), 40))
+}
+
 /// The part of the window an order may click in, on the desktop.
 fn region_of(order: &Order, area: Rect, inner: Rect) -> Rect {
     let k = (area.w as f64 / inner.w.max(1) as f64, area.h as f64 / inner.h.max(1) as f64);
     let r = order.region();
     Rect::new(area.x + ((r.x - inner.x) as f64 * k.0) as i32, area.y + ((r.y - inner.y) as f64 * k.1) as i32, (r.w as f64 * k.0) as i32, (r.h as f64 * k.1) as i32)
+}
+
+fn controls_of(nodes: &[Node]) -> Vec<(Rect, String)> {
+    nodes.iter().filter(|n| ordinary(n)).map(|n| (n.rect, called(n))).collect()
 }
 
 /// What begins the game: a key, or a place in the picture.
@@ -279,14 +296,10 @@ fn start_of(step: &Value) -> Result<Option<Do>> {
     }
 }
 
-/// The control an order would press or write in, if there is one: that is a
-/// decision, and never the hands'.
-fn in_the_way(order: &Order, there: Rect, nodes: &[Node], start: Option<&Do>) -> Option<String> {
+/// The control the keys of an order would press or write in, if there is one:
+/// that is a decision, and never the hands'.
+fn in_the_way(order: &Order, nodes: &[Node], start: Option<&Do>) -> Option<String> {
     let keys = !order.keys().is_empty() || matches!(start, Some(Do::Press(..)));
-    let called = |n: &Node| format!("{} \"{}\"", n.role, cap(&squash(if n.name.trim().is_empty() { &n.help } else { &n.name }), 40));
-    if let Some(n) = nodes.iter().find(|n| order.clicks() && ordinary(n) && !n.rect.meet(&there).empty()) {
-        return Some(format!("{} lies in the place this order may click in. An order is only for what moves in a picture: give it a region without controls, and press such a control yourself with click", called(n)));
-    }
     // A button minds only what presses it; an arrow key goes past it.
     let presses = order.keys().iter().any(|k| matches!(k.as_str(), "enter" | "space")) || matches!(start, Some(Do::Press(k, _)) if matches!(k.as_str(), "enter" | "space"));
     let past = |n: &Node| !presses && ["button", "split button", "toggle button", "checkbox", "switch", "link"].contains(&n.role.as_str());
@@ -381,7 +394,7 @@ impl Hands {
         };
         // Colors are the same in any picture. Only places are not, and then it
         // must be the one that was meant.
-        let places = get(step, &["region"]).is_some() || get(step, &["picture"]).is_some() || get(step, &["see"]).and_then(Value::as_object).is_none_or(|o| o.values().any(|v| !v.is_string())) || matches!(start, Some(Do::Click(..)));
+        let places = get(step, &["region"]).is_some() || get(step, &["picture"]).is_some() || get(step, &["see"]).and_then(Value::as_object).is_some_and(|o| o.values().any(|v| !v.is_string())) || matches!(start, Some(Do::Click(..)));
         let shots = &self.session(&session).shots;
         let had = shots.iter().rev().find(|s| if places { Some(s.number) == meant } else { Some(s.number) <= meant } && shows(&s.frame)).map(|s| (s.number, s.picture.clone(), s.frame.clone()));
         let (number, base, frame) = had.ok_or_else(|| format!("look first: an order is about what you see, in the pixels of the last picture you had seen when you wrote it, and that must show the whole window. screenshot {} and then give the order", window.program))?;
@@ -402,19 +415,21 @@ impl Hands {
         // Never in ordinary programs: what a control does is a decision.
         let there = region_of(&order, area, inner);
         // An order that may do no more than the one before has been looked at.
+        let mut controls = Vec::new();
         let known = self.playing.as_ref().filter(|_| running).is_some_and(|p| start.is_none() && !order.clicks() && order.keys().iter().all(|k| p.order.keys().contains(k)));
         if !known {
             let nodes = self.desk.tree(window.id, MOST).map(|t| t.nodes).unwrap_or_default();
-            if let Some(why) = in_the_way(&order, there, &nodes, start.as_ref()) {
+            if let Some(why) = in_the_way(&order, &nodes, start.as_ref()) {
                 return Err(why);
             }
             if let Some(Do::Click(x, y)) = start {
                 let k = (area.w as f64 / inner.w as f64, area.h as f64 / inner.h as f64);
                 let (x, y) = (area.x + ((x - inner.x as f64) * k.0) as i32, area.y + ((y - inner.y as f64) * k.1) as i32);
                 if let Some(n) = nodes.iter().find(|n| ordinary(n) && n.rect.holds(x, y)) {
-                    return Err(format!("{} \"{}\" begins it, and pressing a control is an act of its own. In one reply: first click it with \"wait\":false, then play without start", n.role, cap(&squash(if n.name.trim().is_empty() { &n.help } else { &n.name }), 40)));
+                    return Err(format!("{} begins it, and pressing a control is an act of its own. In one reply: first click it with \"wait\":false, then play without start", called(n)));
                 }
             }
+            controls = controls_of(&nodes);
         }
         if running {
             self.beat();
@@ -479,6 +494,7 @@ impl Hands {
             held: Vec::new(),
             rounds: now,
             fenced: now,
+            controls,
             known: all.iter().filter(|w| w.pid == window.pid).map(|w| w.id).collect(),
             vain: None,
             stir: 0.05,
@@ -649,10 +665,17 @@ impl Hands {
         };
         if presses && p.fenced.elapsed() > FENCE {
             let nodes = self.desk.tree(p.window.id, MOST)?.nodes;
-            if let Some(why) = in_the_way(&p.order, region_of(&p.order, p.area, p.inner), &nodes, None) {
+            if let Some(why) = in_the_way(&p.order, &nodes, None) {
                 return Err(why);
             }
-            p.fenced = Instant::now();
+            (p.controls, p.fenced) = (controls_of(&nodes), Instant::now());
+        }
+        // Each click is looked at where it goes: a control is never pressed.
+        if let Do::Click(x, y) = what {
+            let (dx, dy) = p.on_desktop(x, y);
+            if let Some((_, name)) = p.controls.iter().find(|c| c.0.holds(dx, dy)) {
+                return Err(format!("its click at {x:.0}, {y:.0} would have pressed {name}. An order is only for what moves in a picture: give it the region of the game, and press such a control yourself with click"));
+            }
         }
         let now = Instant::now();
         // A press that is still down ends before the next of the same.
@@ -756,7 +779,7 @@ impl Hands {
         let eye = began.elapsed().as_secs_f64() * 1_000.0;
         let same = p.last.as_ref() == Some(&shot);
         if same {
-            if p.vain.is_some_and(|v| v.elapsed() > IDLE) {
+            if !p.order.by_ear() && p.vain.is_some_and(|v| v.elapsed() > IDLE) {
                 return Ok(Err((false, format!("its acts had no effect: nothing in the picture changed for {:.1} s", IDLE.as_secs_f64()))));
             }
             // The lines may count on time as well, and a sound is for them at
