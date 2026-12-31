@@ -175,7 +175,7 @@ fn asked_for(logs: &[PathBuf], taken: &TakenOut, until: Instant) -> Option<(Stri
                 continue;
             }
             let day = day.get(..10).unwrap_or("").to_string();
-            let said = (format!("said {line}"), told(taken, line, &format!("It came in on {day}, after the person had written: “{}”.", clip(&words, 260))));
+            let said = (format!("said {line}"), told(taken, line, &format!("It came in on {day}, after the person had written: “{}”.", clip(&crate::memory::codes::without(&words), 260))));
             if !whole {
                 return Some(said);
             }

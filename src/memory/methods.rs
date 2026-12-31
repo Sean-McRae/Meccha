@@ -251,13 +251,14 @@ pub fn find(root: &Path, request: &str) -> Option<Method> {
 /// The block a request carries.
 pub fn block(method: &Method) -> String {
     let mut out = format!("Similar work was done here before, and a real check proved it. Reuse what fits this request, leave what does not, and check your own result all the same.\nThe request then: {}\n", super::codes::without(&method.request));
+    // The agent may have repeated a code the person said, or typed it.
     for (i, step) in method.steps.iter().enumerate() {
-        out.push_str(&format!("{}. {step}\n", i + 1));
+        out.push_str(&format!("{}. {}\n", i + 1, super::codes::without(step)));
     }
     for dead in &method.dead_ends {
-        out.push_str(&format!("Did not work: {dead}\n"));
+        out.push_str(&format!("Did not work: {}\n", super::codes::without(dead)));
     }
-    out.push_str(&format!("Proved by: {}\n", method.proof.join("; ")));
+    out.push_str(&format!("Proved by: {}\n", super::codes::without(&method.proof.join("; "))));
     // Said once it came back often enough to be worth it, and only where no
     // skill leads the way already.
     if method.helped >= 2 && !method.steps.iter().any(|s| s.contains("used the skill")) {
@@ -329,6 +330,18 @@ mod tests {
         assert!(text.starts_with(OPEN) && text.contains("1. I'll find the original first.") && text.contains("Did not work: read https://a.example/missing") && text.contains("Proved by: Compare out.png"), "{text}");
         assert!(find(dir.path(), "why does the login page return an error after the update").is_none());
         assert!(find(dir.path(), "hi").is_none());
+    }
+
+    /// The agent repeats what the person said, and that goes into the steps.
+    #[test]
+    fn a_door_code_on_the_way_is_not_handed_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut work = work();
+        work.push(said("The code for the door is 4417, I put it on the plan.", vec![call("6", "Write", json!({"file_path": "/x/plan.md", "content": "…"}))]));
+        work.push(result("6", "ok", false));
+        let kept = keep(dir.path(), &turn("draw an exact replica of the old tower logo", &work)).unwrap();
+        let text = block(&kept);
+        assert!(text.contains("I put it on the plan") && !text.contains("4417"), "{text}");
     }
 
     #[test]
