@@ -236,15 +236,18 @@ async fn listening_goes_on_after_each_thing_said() {
     let fake = Fake { seconds: vec![0.0, 0.1, 0.0, 0.0, 0.0, 0.2, 0.3, 0.0, 0.0, 0.0], ..Fake::default() };
     let before = Instant::now();
     let mut session = fake.start(Listen { goes_on: Some(|_| Duration::from_millis(1500)), ..Listen::default() });
-    let mut said = Vec::new();
+    let (mut said, mut halts) = (Vec::new(), Vec::new());
     while said.len() < 2 {
         match session.next().await.expect("it ended") {
+            Event::SoFar(text) => halts.push((said.len(), text)),
             Event::Said(transcript, _) => said.push(transcript.text),
             Event::Final(_) | Event::Failed(_) | Event::Cancelled => panic!("it ended by itself"),
             _ => {}
         }
     }
     assert_eq!(said, ["1", "2 3"], "after {:?}", before.elapsed());
+    // Each was told once before it was known to be the end.
+    assert_eq!(halts, [(0, "1".to_string()), (1, "2 3".to_string())]);
     fake.all_played().await;
     session.stop();
     assert_eq!(final_text(&rest(&mut session).await), "");

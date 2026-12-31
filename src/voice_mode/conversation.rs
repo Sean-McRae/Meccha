@@ -4,7 +4,7 @@
 use super::consent::{self, Needs};
 use super::{lock, own, Do, Hands, News, Port, Remark, HEARD, REMARKS};
 use crate::dictate;
-use crate::pace;
+use crate::{pace, presence};
 use crate::voice::aloud::{markdown::Reading, Sentence};
 use crate::voice::talk::hears::{self, Heard};
 use crate::voice::talk::mouth::{Mouth, System};
@@ -94,6 +94,8 @@ struct Talk<'a> {
     /// Since when something is heard, and what of it is the person's.
     since: Option<Instant>,
     live: String,
+    /// All that was said, while it is not known whether that is the end.
+    so_far: Option<String>,
     says: Says,
     told: UnboundedReceiver<Told>,
     count: u64,
@@ -147,6 +149,7 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
     let (tell, told) = unbounded_channel();
     // What the person says finds the model free.
     let _spare = crate::swarm::order::spare();
+    let _unsaid = Unsaid;
     let (mouth, opens) = voice();
     let mut talk = Talk {
         port,
@@ -159,6 +162,7 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
         beside: Beside::default(),
         since: None,
         live: String::new(),
+        so_far: None,
         says: Says::new(mouth, opens, tell),
         told,
         count: 0,
@@ -208,6 +212,16 @@ pub(super) async fn hold(hands: Hands, port: &dyn Port, mut news: UnboundedRecei
     }
 }
 
+/// Nothing is being said any more when this goes.
+struct Unsaid;
+
+impl Drop for Unsaid {
+    fn drop(&mut self) {
+        presence::says(None);
+        presence::types(false);
+    }
+}
+
 async fn heard(session: &mut Option<Session>) -> Option<Event> {
     match session {
         Some(session) => session.next().await,
@@ -229,6 +243,7 @@ impl Talk<'_> {
     fn close(&mut self) {
         self.session = None;
         (self.opening, self.speech, self.since) = (false, false, None);
+        self.goes_on();
         self.shows(String::new());
     }
 
@@ -244,11 +259,15 @@ impl Talk<'_> {
                 self.opening = state == State::Preparing;
                 self.speech = state == State::Speech;
                 if self.speech {
+                    presence::types(true);
                     self.since.get_or_insert_with(Instant::now);
                 }
             }
             Some(Event::Text(live)) => {
                 let text = live.text();
+                if self.so_far.as_deref() != Some(text.trim()) {
+                    self.goes_on();
+                }
                 let own = Self::own(*self.since.get_or_insert_with(Instant::now));
                 let theirs = match hears::heard(&text, &own, !own.is_empty()) {
                     Heard::Words(words) => words,
@@ -264,6 +283,10 @@ impl Talk<'_> {
             }
             Some(Event::Notice(notice)) => {
                 self.port.tell(json!({"type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone())}));
+            }
+            Some(Event::SoFar(text)) => {
+                let began = *self.since.get_or_insert_with(Instant::now);
+                self.halts(text, began);
             }
             Some(Event::Said(said, began)) => {
                 self.beside = said.beside;
@@ -296,14 +319,38 @@ impl Talk<'_> {
         }
     }
 
+    /// It may be all they wanted to say. Where it would be a message, the
+    /// answer is begun meanwhile (`crate::agent::thinks_ahead`).
+    fn halts(&mut self, text: String, began: Instant) {
+        if self.port.works() || !self.line.is_empty() || !self.asks.is_empty() {
+            return;
+        }
+        let own = Self::own(began);
+        if let Heard::Words(words) = hears::heard(&text, &own, !own.is_empty()) {
+            self.so_far = Some(text);
+            presence::says(Some(words));
+        }
+    }
+
+    /// It was not all, or it is none of a message.
+    fn goes_on(&mut self) {
+        self.so_far = None;
+        presence::says(None);
+    }
+
     /// One thing was said to its end.
     async fn said(&mut self, text: &str, began: Instant) {
         let own = Self::own(began);
         let heard = hears::heard(text, &own, !own.is_empty());
         self.since = None;
+        presence::types(false);
+        if !matches!(heard, Heard::Words(_)) || self.so_far.as_deref() != Some(text) {
+            self.goes_on();
+        }
+        self.so_far = None;
         self.shows(String::new());
         if !matches!(heard, Heard::Nothing) {
-            crate::presence::note_key();
+            presence::note_key();
         }
         match heard {
             // "Yes" is also what a listener says; as one of the answers it is one.

@@ -218,6 +218,11 @@ pub(crate) fn note() -> Option<String> {
     Some(format!("<spoken_aloud>\n{SPOKEN}{heard}\n</spoken_aloud>"))
 }
 
+/// The same for words that are not sent yet, where nothing was cut off.
+pub(crate) fn note_so_far() -> Option<String> {
+    on().then(|| format!("<spoken_aloud>\n{SPOKEN}\n</spoken_aloud>"))
+}
+
 /// Something to say that comes from watching or listening along, not from
 /// the person's words.
 #[allow(dead_code)] // For who watches along with the person.

@@ -22,6 +22,9 @@ use super::{download, env, server, Backend, Beside, DownloadEvent, Event, Listen
 /// Recording goes on this long after stop: people press the key while the
 /// last syllable is still in the air.
 const TAIL: Duration = Duration::from_millis(250);
+/// Silence that may be the end: what was said so far is told
+/// ([`Event::SoFar`]). The last pass over the words begins then as well.
+const HALT: Duration = Duration::from_millis(250);
 /// Nobody has spoken for this long: the microphone does not stay open.
 const ABANDONED: Duration = Duration::from_secs(300);
 /// The model leaves memory after this long without use.
@@ -335,6 +338,8 @@ impl<P: Parts> Engine<P> {
         };
         let mut samples = 0;
         let mut said = Said::default();
+        // The last speech before the halt that was told.
+        let mut told = None;
         loop {
             let (sound, speech, beside, closed, at) = {
                 let mut queue = locked(queue);
@@ -375,6 +380,10 @@ impl<P: Parts> Engine<P> {
                     close(out, queue);
                     return out.fail(recognition(error), dictation.shown().text());
                 }
+            }
+            if options.goes_on.is_some() && told != Some(said.last) && said.quiet().is_some_and(|quiet| quiet >= HALT) && dictation.heard_all() {
+                told = Some(said.last);
+                out.send(Event::SoFar(dictation.shown().text().trim().to_string()));
             }
         }
         out.send(Event::State(State::Finishing));

@@ -74,6 +74,10 @@ pub enum Event {
     /// The microphone's condition: something to tell the person, or `None`
     /// once it is over.
     Notice(Option<Notice>),
+    /// With [`Listen::goes_on`]: a halt, and these words are all that was said
+    /// before it. Whether it is the end is not known yet: [`Event::Said`]
+    /// follows, or more of the text.
+    SoFar(String),
     /// With [`Listen::goes_on`]: one thing was said to its end, and when the
     /// person began with it. Listening goes on, and the live text begins anew.
     Said(Transcript, std::time::Instant),

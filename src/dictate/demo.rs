@@ -8,7 +8,7 @@
 //!
 //! `~word` is a word the engine is unsure of; `heard>meant` is shown as
 //! `heard` until it settles. Directions: `[pause:SECONDS]`, `[muted]`,
-//! `[said]` (the end of one thing said, in voice mode), `[quiet]`, `[clipping]`, `[ok]` (the notice is over), `[unplugged]`,
+//! `[halt]` (a silence that may be the end) and `[said]` (the end of one thing said), both in voice mode, `[quiet]`, `[clipping]`, `[ok]` (the notice is over), `[unplugged]`,
 //! `[none]` (no microphone), `[download:MB]`, `[download-fails]`,
 //! `[opening:SECONDS]`, `[finishing:SECONDS]`.
 
@@ -68,6 +68,11 @@ pub(super) fn script(text: &str) -> crate::voice::script::Script {
                     settled = words.len();
                     steps.push(Step::Text(live(&words, settled)));
                     steps.push(Step::Pause(time));
+                }
+                "halt" => {
+                    settled = words.len();
+                    steps.push(Step::Text(live(&words, settled)));
+                    steps.push(Step::SoFar);
                 }
                 "said" => {
                     let text = words.iter().map(|w| w.1.as_str()).collect::<Vec<_>>().join(" ");

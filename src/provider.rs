@@ -675,6 +675,17 @@ pub struct ChatRequest {
 }
 
 impl ChatRequest {
+    /// Whether the server would be asked exactly the same.
+    pub fn same_as(&self, other: &ChatRequest) -> bool {
+        self.model == other.model
+            && self.system == other.system
+            && (self.max_tokens, self.temperature) == (other.max_tokens, other.temperature)
+            && (self.messages.len(), self.tools.len()) == (other.messages.len(), other.tools.len())
+            && self.tools.iter().zip(&other.tools).all(|(a, b)| format!("{a:?}") == format!("{b:?}"))
+            // The newest first: that is where two differ.
+            && self.messages.iter().zip(&other.messages).rev().all(|(a, b)| format!("{a:?}") == format!("{b:?}"))
+    }
+
     pub fn new(model: &str, system: &str, messages: Vec<Message>, tools: Vec<ToolDef>, max_tokens: u32) -> Self {
         Self {
             model: model.to_string(),
@@ -1306,11 +1317,11 @@ impl ProviderClient {
                 tokio::select! {
                     biased;
                     reply = self.stream_with_options_unboxed(req, CallOptions { ticket, ..opts }, on_delta, on_retry) => return reply,
-                    _ = order.given_up(ticket), if opts.ticket == 0 => {}
+                    _ = order.given_up(ticket), if opts.ticket == 0 || need == Need::Ahead => {}
                 }
                 // The connection is closed: the server has the place again.
                 drop(place);
-                if need == Need::Look {
+                if matches!(need, Need::Look | Need::Ahead) {
                     return Err(anyhow::Error::new(order::MadeWay));
                 }
             }

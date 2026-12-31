@@ -549,7 +549,7 @@ impl Dictation {
                 }
                 Some(Event::Notice(notice)) => self.notice = notice,
                 // Only a conversation goes on after one.
-                Some(Event::Said(..)) => {}
+                Some(Event::SoFar(_) | Event::Said(..)) => {}
                 Some(Event::Final(transcript)) => return Some(self.landed(transcript)),
                 Some(Event::Cancelled) => return Some(self.cancel()),
                 Some(Event::Failed(failure)) => {

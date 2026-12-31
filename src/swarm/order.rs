@@ -27,6 +27,9 @@ pub enum Need {
     Helper,
     /// The main agent, for its next step.
     Step,
+    /// Nobody yet: the answer to words that may go on. It takes a free place
+    /// only and becomes an [`Need::Answer`] with [`Order::rises`].
+    Ahead,
     /// The person asked to be told of something they both watch.
     Look,
     /// The person, for the answer to what they have just said or written.
@@ -50,8 +53,9 @@ impl Room {
     }
 }
 
-/// A look was given up for a newer one or for the person's answer. It is not
-/// asked again: what it was to look at is over.
+/// A look was given up for a newer one or for the person's answer, or an
+/// answer begun ahead for either. It is not asked again: what it was to look
+/// at is over.
 #[derive(Debug)]
 pub struct MadeWay;
 
@@ -91,7 +95,7 @@ impl Inner {
                 && match (o.need, need) {
                     (Need::Quiet, _) => need > Need::Quiet,
                     // A newer look says more than an older one.
-                    (Need::Look, Need::Look | Need::Answer) => true,
+                    (Need::Look | Need::Ahead, Need::Look | Need::Answer) => true,
                     (Need::Helper, Need::Answer) => !o.firm,
                     _ => false,
                 }
@@ -99,18 +103,20 @@ impl Inner {
         // A look is done again in a moment; what a helper wrote is not.
         let cost = |o: &Out| match o.need {
             Need::Quiet => 0,
-            Need::Look => 1,
+            Need::Look | Need::Ahead => 1,
             _ => 2,
         };
         self.out.iter_mut().filter(|o| gives_way(o)).min_by_key(|o| (cost(o), o.ticket))
     }
 
     /// Lets it go out now, or says that it has to wait.
-    fn admit(&mut self, ticket: u64, need: Need, firm: bool, room: Room) -> bool {
-        let before = self.waiting.iter().position(|(t, _)| *t == ticket).unwrap_or(self.waiting.len());
+    fn admit(&mut self, ticket: u64, firm: bool, room: Room) -> bool {
+        let Some(before) = self.waiting.iter().position(|(t, _)| *t == ticket) else { return false };
+        let need = self.waiting[before].1;
         let place = match need {
             Need::Quiet => self.busy() < room.shared() && before == 0 && !self.waiting.iter().any(|(_, n)| *n > Need::Quiet),
             Need::Helper => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() < room.shared() && !self.waiting[..before].iter().any(|(_, n)| *n == Need::Helper),
+            Need::Ahead => self.out.iter().filter(|o| !o.given_up && o.need > Need::Quiet).count() < room.streams,
             _ => true,
         };
         if !place {
@@ -189,7 +195,7 @@ impl Order {
         self.lock().waiting.push((ticket, need));
         loop {
             news.borrow_and_update();
-            if self.lock().admit(ticket, need, firm, room()) {
+            if self.lock().admit(ticket, firm, room()) {
                 self.changed();
                 return Place { order: self.clone(), ticket };
             }
@@ -202,6 +208,21 @@ impl Order {
         if let Some(out) = self.lock().out.iter_mut().find(|o| o.ticket == ticket) {
             out.firm = true;
         }
+    }
+
+    /// It is wanted for more than it was sent for. False when it is not out
+    /// and does not wait: it is through, or was given up.
+    pub fn rises(&self, ticket: u64, need: Need) -> bool {
+        let mut inner = self.lock();
+        if let Some(out) = inner.out.iter_mut().find(|o| o.ticket == ticket) {
+            out.need = need;
+            return !out.given_up;
+        }
+        let Some(waits) = inner.waiting.iter_mut().find(|(t, _)| *t == ticket) else { return false };
+        waits.1 = need;
+        drop(inner);
+        self.changed();
+        true
     }
 
     /// Until it has to make way.
@@ -316,6 +337,41 @@ mod tests {
         let _step = now(&order, Need::Step, TWO).unwrap();
         let _answer = now(&order, Need::Answer, TWO).unwrap();
         assert!(!ends(&order, &helper));
+    }
+
+    #[test]
+    fn an_answer_begun_ahead_takes_a_free_place_only_until_it_is_wanted() {
+        // The place that is kept for the person is there for it.
+        let order = Order::new();
+        let helper = now(&order, Need::Helper, TALKING).unwrap();
+        let ahead = now(&order, Need::Ahead, TALKING).unwrap();
+        assert!(!ends(&order, &helper) && !ends(&order, &ahead));
+        // The person's words were others in the end.
+        let _answer = now(&order, Need::Answer, TALKING).unwrap();
+        assert!(ends(&order, &ahead) && !ends(&order, &helper));
+        assert!(!order.rises(ahead.ticket, Need::Answer), "it is given up already");
+
+        // Taken up, it gives way to nothing any more.
+        let order = Order::new();
+        let _helper = now(&order, Need::Helper, TALKING).unwrap();
+        let ahead = now(&order, Need::Ahead, TALKING).unwrap();
+        assert!(order.rises(ahead.ticket, Need::Answer));
+        let _look = now(&order, Need::Look, TALKING).unwrap();
+        assert!(!ends(&order, &ahead));
+
+        // With no place free it waits, and takes nobody's until it is wanted.
+        let order = Order::new();
+        let helper = now(&order, Need::Helper, TWO).unwrap();
+        let _step = now(&order, Need::Step, TWO).unwrap();
+        let ticket = ticket();
+        let mut waits = Box::pin(order.enter(ticket, Need::Ahead, false, || TWO));
+        assert!((&mut waits).now_or_never().is_none() && !ends(&order, &helper));
+        assert!(order.rises(ticket, Need::Answer));
+        let ahead = waits.now_or_never().unwrap();
+        assert!(ends(&order, &helper));
+        // Once it is through there is nothing left to raise.
+        drop(ahead);
+        assert!(!order.rises(ticket, Need::Answer));
     }
 
     #[test]

@@ -1406,11 +1406,21 @@ fn who_stops_to_think_is_not_cut_off() {
 /// default (`.github/workflows/ears.yml`); no other is ever opened.
 #[test]
 fn a_spoken_question_is_answered_aloud_soon() {
+    for takes in [0, 400] {
+        spoken_questions(Duration::from_millis(takes));
+    }
+}
+
+/// With a model whose first word takes so long.
+fn spoken_questions(takes: Duration) {
     let Some(speech) = with_made_up_microphone("MECCHA_TALK_SPEECH") else { return };
     let mut questions: Vec<std::path::PathBuf> = std::fs::read_dir(speech).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "wav")).collect();
     questions.sort();
     assert!(!questions.is_empty());
-    let (url, _) = model(vec![text("It is done. Nothing else has changed.")]);
+    let url = model_for_each(move |_| {
+        std::thread::sleep(takes);
+        text("It is done. Nothing else has changed.")
+    });
     let folders = folders(&url);
     let marks = folders.config.path().join("marks");
     let mut live = Live::with(&folders, &[], &[("MECCHA_PACE", marks.to_str().unwrap())]);
@@ -1449,7 +1459,9 @@ fn a_spoken_question_is_answered_aloud_soon() {
         // Its own voice is speech as well, but makes no message.
         let message = after("a message", from);
         let before = |what: &str| marks[..message].iter().rfind(|m| m.1 == what).unwrap().0;
-        let sent = after("sent", message);
+        // Begun before the end was certain, it is taken up here.
+        let next = marks[message + 1..].iter().position(|m| m.1 == "a message").map_or(marks.len(), |n| message + 1 + n);
+        let sent = marks[message..next].iter().position(|m| m.1 == "thought ahead").map_or_else(|| after("sent", message), |n| message + n);
         let words = after("words", sent);
         let to_say = after("to say", words);
         let sounds = after("sounds", to_say);
@@ -1476,17 +1488,60 @@ fn a_spoken_question_is_answered_aloud_soon() {
     line("the last sound until the detector's last speech", 0, 1);
     line("until it counts as the end, with the words", 1, 2);
     line("until the request goes out", 2, 3);
-    line("until the first words of the answer (a model that answers at once)", 3, 4);
+    line(&format!("until the first words of the answer (a model that takes {} ms)", takes.as_millis()), 3, 4);
     line("until the first sentence is whole", 4, 5);
     line("until its sound is made", 5, 6);
     line("until it is heard", 6, 7);
     let whole = line("**from the end of the question to the answer**", 0, 7);
+    let times = |what: &str| marks.iter().filter(|m| m.1 == what).count();
+    table += &format!("\nOf {} answers {} were begun before the end was certain, {} thoughts were thrown away.\n", questions.len(), times("thought ahead"), times("thought in vain"));
     println!("{table}");
     if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).unwrap();
         writeln!(file, "### A spoken question, {}\n\n{table}\n{passes}", std::env::consts::OS).unwrap();
     }
     assert!(whole < 10_000.0);
+}
+
+/// At a halt the answer is begun; it counts only when they had finished.
+#[test]
+fn the_answer_is_begun_at_a_halt_and_thrown_away_when_they_go_on() {
+    const TAKES: Duration = Duration::from_millis(700);
+    let asked: Asked = Asked::default();
+    let seen = asked.clone();
+    let url = model_for_each(move |request| {
+        seen.lock().unwrap().push(request.to_string());
+        std::thread::sleep(TAKES);
+        text("There are three.")
+    });
+    let folders = folders(&url);
+    let marks = folders.config.path().join("marks");
+    let script = "What is in the folder? [halt] [said] [pause:4] And which one is new [halt] [pause:1] [said] [pause:4] \
+        Tell me about the old [halt] [pause:0.4] one with the lamps [halt] [pause:1] [said] [pause:60]";
+    let mut live = Live::with(&folders, &[], &[("MECCHA_VOICE_SCRIPT", script), ("MECCHA_PACE", marks.to_str().unwrap())]);
+    live.send(json!({"type": "talk", "id": "t1", "do": "start", "hands": "free"}));
+    let mut talk = Talks(live);
+    for words in ["What is in the folder?", "And which one is new", "Tell me about the old one with the lamps"] {
+        assert_eq!(talk.of("said")["text"], words);
+        assert_eq!(talk.of("spoken")["heard"], 1.0);
+    }
+    talk.end();
+    let marks = std::fs::read_to_string(marks).unwrap();
+    let marks: Vec<(f64, &str)> = marks.lines().filter_map(|l| l.split_once('\t')).map(|(at, what)| (at.parse().unwrap(), what)).collect();
+    let times = |what: &str| marks.iter().filter(|m| m.1 == what).count();
+    assert_eq!((times("thinks ahead"), times("thought ahead"), times("thought in vain")), (3, 2, 1), "{marks:?}");
+    // One of the thoughts was for half a sentence: it is in no conversation.
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 4);
+    let half = |request: &String| request.contains("Tell me about the old\"");
+    assert_eq!(asked.iter().filter(|a| half(a)).count(), 1);
+    assert!(!half(asked.last().unwrap()));
+    // What the model took was over before the end was certain.
+    let messages: Vec<usize> = (0..marks.len()).filter(|n| marks[*n].1 == "a message").collect();
+    let waited = |message: usize| marks[message..].iter().find(|m| m.1 == "words").unwrap().0 - marks[message].0;
+    let waits: Vec<f64> = messages.iter().map(|m| waited(*m)).collect();
+    println!("from the message to the first word: {waits:.0?} ms, the model takes {} ms", TAKES.as_millis());
+    assert!(waits[0] >= 700.0 && waits[1] < 350.0 && waits[2] < 350.0, "{waits:?}");
 }
 
 #[test]

@@ -101,6 +101,7 @@ impl Teller {
             Some(Event::Notice(notice)) => {
                 (json!({ "type": "notice", "kind": notice.as_ref().map(|n| format!("{:?}", n.kind)), "message": notice.as_ref().map(|n| n.message.clone()) }), None)
             }
+            Some(Event::SoFar(text)) => (json!({ "type": "halt", "text": text }), None),
             Some(Event::Said(transcript, _)) => {
                 self.live = LiveText::default();
                 (json!({ "type": "said", "text": transcript.text }), None)

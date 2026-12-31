@@ -40,6 +40,8 @@ pub enum Step {
     Notice(Option<Notice>),
     /// From now on the computer plays something, or nothing any more.
     Plays(bool),
+    /// A halt after what was said since the last [`Step::Said`].
+    SoFar,
     /// One thing is said to its end, where listening goes on.
     Said(Transcript),
     /// The session breaks here.
@@ -165,6 +167,7 @@ impl Backend for Script {
                     stage.live = live.clone();
                     out.send(Event::Text(live.clone()));
                 }
+                Step::SoFar => out.send(Event::SoFar(stage.live.text().trim().to_string())),
                 Step::Said(said) => {
                     stage.live = LiveText::default();
                     let began = stage.began.take().unwrap_or_else(std::time::Instant::now);
