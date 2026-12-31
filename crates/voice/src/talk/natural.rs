@@ -196,6 +196,11 @@ fn unload() {
     }
 }
 
+/// The memory is given back now. What is being said is said to its end.
+pub fn let_go() {
+    *loaded() = None;
+}
+
 fn give_back(speaker: &'static Speaker, session: Session) {
     if let Some(now) = loaded().as_mut() {
         now.used = Instant::now();

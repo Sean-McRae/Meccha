@@ -448,6 +448,10 @@ fn sentences(line: &str) -> Value {
             let set = settings::Settings::load().unwrap_or_default();
             // For these the voice is Meccha's: it is asked for with "say".
             let own = mouth::is_natural(&set, natural::LANGUAGE).then_some(natural::LANGUAGE);
+            if let Some(speaker) = mouth::speaker(&set).filter(|_| own.is_some()) {
+                // The first sentence does not wait for the voice to load.
+                std::thread::spawn(move || natural::warm_up(speaker));
+            }
             json!({ "type": "sentences", "id": id, "sentences": aloud::sentences(&blocks, language.as_deref(), chosen), "own": own })
         }
         Err(error) => json!({ "type": "error", "message": format!("This is no text to read aloud ({error})"), "fix": "" }),

@@ -59,6 +59,18 @@ fn hear(ears: &mut Scribe, rate: u32, sound: &[f32]) -> String {
     ears.listener.transcribe(&heard, &speech).expect("it is heard").iter().map(|w| w.text.as_str()).collect::<String>().trim().to_string()
 }
 
+/// Megabytes of memory this program holds now.
+fn memory() -> u64 {
+    let pid = std::process::id().to_string();
+    let (program, args) = if cfg!(windows) {
+        ("powershell", vec!["-NoProfile".into(), "-Command".into(), format!("[int]((Get-Process -Id {pid}).WorkingSet64 / 1024)")])
+    } else {
+        ("ps", vec!["-o".into(), "rss=".into(), "-p".into(), pid])
+    };
+    let out = std::process::Command::new(program).args(args).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap() / 1024
+}
+
 struct Said {
     rate: u32,
     sound: Vec<f32>,
@@ -118,10 +130,26 @@ async fn what_it_says_is_understood_and_comes_soon() {
 fn listen(voice: &Voice, folder: &Path) -> ((usize, usize), f64) {
     std::fs::create_dir_all(folder).unwrap();
     let mut ears = voice.scribe(Some("en".into())).unwrap_or_else(|why| panic!("{why:?}"));
+    hear(&mut ears, 16_000, &vec![0.01; 160_000]);
+    let ears_only = memory();
     let began = Instant::now();
     let mut own = Chosen::of(natural::DEFAULT, 1.0);
     own.warm_up();
-    println!("ready after {} ms", began.elapsed().as_millis());
+    println!("| ready to speak after {} ms |", began.elapsed().as_millis());
+    say(&mut own, TEXTS[9].1);
+    let both = memory();
+    natural::let_go();
+    println!("| memory: the recognizer {ears_only} MB, the voice as well {both} MB, the voice let go {} MB |", memory());
+    let mut cold = Vec::new();
+    let mut warm = Vec::new();
+    for _ in 0..5 {
+        natural::let_go();
+        cold.extend(say(&mut own, "Yes.").first);
+        natural::let_go();
+        own.warm_up();
+        warm.extend(say(&mut own, "Yes.").first);
+    }
+    println!("| first sound after it was let go: loaded only then {:.0} ms, worst {:.0} | loaded beforehand {:.0} ms, worst {:.0} |", middle_and_worst(cold.clone()).0, middle_and_worst(cold).1, middle_and_worst(warm.clone()).0, middle_and_worst(warm).1);
     let mut all = Vec::new();
     for (whose, mouth) in [("Everly", &mut own as &mut dyn Mouth), ("system", &mut System::new())] {
         let (mut bad, mut of, mut first, mut long, mut took) = (0, 0, Vec::new(), 0.0, 0.0);
