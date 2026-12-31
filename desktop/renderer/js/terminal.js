@@ -23,6 +23,9 @@ const theme = (entry) => ({
   ...terminalTheme(isDark(), token),
   ...(ui.find && ui.findFor === entry.ws ? { selectionInactiveBackground: findColours(isDark()).activeMatchBackground } : {}),
 });
+// Rows a screen reader can walk through and hear cost time on every output, so
+// they are there when one is running, or as the person chose ('on' or 'off').
+const forReader = () => ({ on: true, off: false }[state.prefs.terminalScreenReader] ?? appInfo.accessibility === true);
 const blinks = () => root.dataset.motion !== 'reduced';
 
 let ui = null;
@@ -60,6 +63,7 @@ async function open(entry) {
     scrollback: 20000,
     minimumContrastRatio: MIN_CONTRAST,
     rightClickSelectsWord: false,
+    screenReaderMode: forReader(),
     windowsPty,
     linkHandler: { activate: openLink },
     theme: theme(entry),
@@ -81,6 +85,7 @@ async function open(entry) {
     console.info('A terminal addon is missing', err);
   }
   term.open(entry.el);
+  term.textarea.setAttribute('aria-describedby', 'term-keys');
   term.attachCustomKeyEventHandler((ev) => onKey(entry, ev));
   term.onData((data) => {
     if (entry.id) window.meccha.termWrite(entry.id, data);
@@ -348,11 +353,14 @@ export async function activateTerminal() {
   // A terminal that ended or failed waits for the person, with its last words on screen.
   const entry = known && (known.phase === 'exited' || known.phase === 'failed') ? known : await startTerminal(ws, false);
   if (state.activeWorkspace !== ws) return;
+  if (entry.term) entry.term.options.screenReaderMode = forReader();
   showTerminalFor(ws);
   draw();
   requestAnimationFrame(() => {
     fit(entry);
-    if (state.view === 'terminal' && !document.querySelector('dialog[open]')) focusTerminal(entry);
+    // Someone who walks the tabs with the keyboard stays there; a click goes in.
+    const onTab = !!document.querySelector('[role="tab"]:focus-visible');
+    if (state.view === 'terminal' && !onTab && !document.querySelector('dialog[open]')) focusTerminal(entry);
   });
 }
 
@@ -607,7 +615,10 @@ export function installTerminal() {
   };
   ui.ended = h('div.term-ended.hidden', { role: 'status' }, h('div.notice', ui.endedText, h('button.btn.sm', { type: 'button', onclick: () => restart(active()) }, 'Start again', keysEl('enter'))));
   ui.stage = h('div.term-stage', ui.host, ui.waiting, ui.failed);
-  $('terminal-view').append(h('div.term-bar', { role: 'toolbar', 'aria-label': 'Terminal' }, ui.mode, ui.stale, h('span.term-gap'), ui.voice, ui.search, ui.restart), ui.stage, ui.ended);
+  // Tab and the other keys belong to the CLI, so how to get out is said in both ways.
+  const leave = h('span.term-leave', { 'aria-hidden': 'true' }, 'Back to Chat', keysEl('mod+1'));
+  const keys = h('p.sr-only', { id: 'term-keys' }, `Every key goes to Meccha, Tab too. ${IS_MAC ? 'Command' : 'Control'}+1 goes back to Chat.`);
+  $('terminal-view').append(h('div.term-bar', { role: 'toolbar', 'aria-label': 'Terminal' }, ui.mode, ui.stale, h('span.term-gap'), leave, ui.voice, ui.search, ui.restart), ui.stage, ui.ended, keys);
 
   // The right button opens our menu; a CLI that follows the mouse need not hear of it.
   ui.host.addEventListener('mousedown', (ev) => ev.button === 2 && ev.stopPropagation(), true);
@@ -644,6 +655,8 @@ export function installTerminal() {
       fitActiveTerminal();
     } else if (key === 'motion') {
       for (const { term } of terms.values()) if (term) term.options.cursorBlink = blinks();
+    } else if (key === 'terminalScreenReader') {
+      for (const { term } of terms.values()) if (term) term.options.screenReaderMode = forReader();
     }
   });
   draw();

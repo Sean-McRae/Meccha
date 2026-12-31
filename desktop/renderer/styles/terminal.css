@@ -26,6 +26,24 @@
   flex: 1;
 }
 
+.term-leave {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-right: var(--s2);
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+}
+
+/* With the restart button there is no room for it in a small window. */
+@media (max-width: 760px) {
+  .term-bar:has(> .btn:not(.hidden)) > .term-leave {
+    display: none;
+  }
+}
+
 .term-stage {
   position: relative;
   display: flex;

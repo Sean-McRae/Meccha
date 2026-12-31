@@ -28,10 +28,18 @@ const work = [
 ];
 
 const openPanel = (s, focus) => s.js(`window.__meccha.emit('panel', { open: true${focus ? `, focus: ${JSON.stringify(focus)}` : ''} })`);
-// Until shell.css lays the panel over the chat in a narrow window, the scene does.
-const overlay = (s) => s.js(`(() => { const p = document.getElementById('panel'); if (getComputedStyle(p).position !== 'static') return; const st = document.createElement('style'); st.textContent = '#content{position:relative}#panel{position:absolute;inset:0 0 0 auto;z-index:var(--z-panel)}'; document.head.append(st); })()`);
 const quiet = async (s) => { await s.wait(350); };
 const row = (i, section = 'Files') => `.act-section[aria-label="${section}"] .act-item:nth-child(${i}) .act-main`;
+
+/** What a screen reader hears: [role, name, expanded] of every button in the panel. */
+async function heard(s) {
+  const { nodes } = await s.win.webContents.debugger.sendCommand('Accessibility.getFullAXTree');
+  const prop = (n, name) => ((n.properties || []).find((p) => p.name === name) || { value: {} }).value.value;
+  return nodes.filter((n) => !n.ignored && n.role.value === 'button').map((n) => [n.name.value.replace(/\s+/g, ' ').trim(), prop(n, 'expanded')]);
+}
+const isTrue = async (s, code, else_) => {
+  if (!(await s.js(code))) throw new Error(`${else_}; the focus is on ${await s.js('document.activeElement.outerHTML.slice(0, 160)')}`);
+};
 
 /** Many calls, made in the page: too much for a scene's own data. */
 const flood = (s, n) => s.js(`(() => {
@@ -45,6 +53,93 @@ const flood = (s, n) => s.js(`(() => {
 })()`);
 
 module.exports = [
+  {
+    name: 'panel-heard',
+    state: withChat(work),
+    sessions,
+    async run(s) {
+      await openPanel(s);
+      await quiet(s);
+      const all = await heard(s);
+      const is = (start, whole, expanded) => {
+        const hit = all.find(([name]) => name.includes(start));
+        if (!hit || (whole && hit[0] !== whole) || hit[1] !== expanded) throw new Error(`Heard ${JSON.stringify(hit)} for ${start}`);
+      };
+      is('Run the date tests', 'Run the date tests Failed', false);
+      is('Correct the rows', 'Correct the rows Not allowed', false);
+      is('dates.ts', 'Changed dates.ts src 4 added, 0 removed', false);
+      is('Which date formats', 'Done Which date formats come in Explore 45 s', false);
+      is('docs.example.com', '', undefined); // opens the browser, nothing here
+      await s.click(row(3));
+      const [name, expanded] = (await heard(s)).find(([n]) => n.includes('dates.ts src'));
+      if (expanded !== true) throw new Error(`${name} does not say that it is open`);
+    },
+  },
+  {
+    // A file changes again and again while the keyboard is on its buttons.
+    name: 'panel-focus-kept',
+    state: withChat(work),
+    sessions,
+    async run(s) {
+      const change = (name, input) => s.js(`(() => { const m = window.__meccha, chat = m.currentChat(); chat.messages[1].blocks.push({ type: 'tool', id: 'n' + Math.random(), name: ${JSON.stringify(name)}, status: 'ok', startedAt: 1, endedAt: 2, result: '', input: ${JSON.stringify(input)} }); m.emit('finished', { chatId: chat.id, msg: chat.messages[1] }); })()`);
+      const mine = `[...document.querySelectorAll('.act-item')].find((e) => e.querySelector('.act-title').textContent === 'dates.ts')`;
+      await openPanel(s);
+      for (const button of ['.act-tools > :first-child', '.act-tools > :last-child']) {
+        await s.js(`${mine}.querySelector('.act-main').focus()`);
+        await s.js(`(window.kept = ${mine}.querySelector('${button}')).focus()`);
+        await change('Edit', { file_path: at('src\\dates.ts'), old_string: 'a', new_string: 'b\nc' });
+        await isTrue(s, 'document.activeElement === window.kept', 'A change to the file took the focus from its button');
+      }
+      await s.shot();
+      await s.js(`${mine}.querySelector('.act-tools > :first-child').focus()`);
+      await change('ApplyPatch', { patch: `*** Begin Patch\n*** Delete File: ${at('src\\dates.ts')}\n*** End Patch` });
+      await isTrue(s, `document.activeElement === ${mine}.querySelector('.act-main')`, 'A deleted file has nothing to open, so its row should have the focus');
+    },
+  },
+  {
+    // Over the chat, the panel closes what it covers; beside it, it does not.
+    name: 'panel-over-focus',
+    state: withChat(work),
+    sessions,
+    size: '720x520',
+    async run(s) {
+      const hidden = `document.getElementById('panel').classList.contains('hidden')`;
+      const inert = `document.getElementById('chat-view').inert`;
+      const inChat = `document.getElementById('chat-view').contains(document.activeElement)`;
+      await s.js(`window.__meccha.runAction('composer.focus')`);
+      await isTrue(s, inChat, 'The message box did not take the focus');
+      await s.key('j', ['control']);
+      await isTrue(s, `${inert} && document.getElementById('panel').contains(document.activeElement)`, 'The open panel did not take the focus');
+      for (let i = 0; i < 40; i += 1) {
+        await s.key('Tab');
+        if (await s.js(inChat)) throw new Error('Tab reached the covered chat');
+      }
+      await s.js(`document.activeElement.blur()`);
+      await s.key('Escape');
+      await isTrue(s, `${hidden} && !${inert} && ${inChat}`, 'Esc did not close the panel and go back to the message box');
+      await s.key('j', ['control']);
+      await s.js(`window.__meccha.runAction('view.terminal')`);
+      await s.wait(400);
+      await isTrue(s, `!${inert}`, 'The chat stayed closed behind the terminal');
+      await s.key('1', ['control']);
+      await isTrue(s, `${inert} && document.getElementById('panel').contains(document.activeElement)`, 'Back in the chat the focus was lost');
+      // Taking the focus while the panel slides in must not pull the window along.
+      const { x, y } = await s.js(`document.getElementById('content').getBoundingClientRect().toJSON()`);
+      if (x !== 0) throw new Error(`The page moved sideways by ${x}`);
+      for (const type of ['mouseDown', 'mouseUp']) s.win.webContents.sendInputEvent({ type, x: 8, y: Math.round(y) + 90, button: 'left', clickCount: 1 });
+      await s.wait(150);
+      await isTrue(s, `${hidden} && !${inert}`, 'A click on the chat did not close the panel');
+      s.win.setContentSize(1320, 700);
+      await s.wait(200);
+      await s.js(`window.__meccha.runAction('composer.focus')`);
+      await s.key('j', ['control']);
+      await isTrue(s, `!${hidden} && !${inert} && ${inChat}`, 'Beside the chat the panel took the focus or closed the chat');
+      s.win.setContentSize(720, 520);
+      await s.wait(200);
+      await isTrue(s, `${inert} && document.getElementById('panel').contains(document.activeElement)`, 'The window became narrow and the focus stayed under the panel');
+      await s.shot();
+    },
+  },
   {
     name: 'panel-keys',
     state: withChat(work),
@@ -194,7 +289,6 @@ module.exports = [
     sessions,
     size: '900x700',
     async run(s) {
-      await overlay(s);
       await openPanel(s, { path: 'src/dates.ts' });
       await quiet(s);
       await s.shot();
@@ -202,7 +296,7 @@ module.exports = [
       if (!(await s.js(`document.getElementById('panel').classList.contains('hidden')`))) throw new Error('Esc did not close the panel');
     },
   },
-  { name: 'panel-small', state: withChat(work), sessions, size: '720x520', async run(s) { await overlay(s); await openPanel(s); await quiet(s); await s.shot(); } },
+  { name: 'panel-small', state: withChat(work), sessions, size: '720x520', async run(s) { await openPanel(s); await quiet(s); await s.shot(); } },
   {
     name: 'panel-width',
     state: withChat(work, {}),
