@@ -58,9 +58,39 @@ const open = base({ view: 'terminal' });
 const say = (s, text) => s.js(`window.mock.fire('term:data', { id: 'mock-term', data: ${JSON.stringify(text)} })`);
 const end = (s, exitCode) => s.js(`window.mock.fire('term:exit', { id: 'mock-term', exitCode: ${exitCode} })`);
 const many = Array.from({ length: 400 }, (_, i) => `\r\n${E}90m${String(i + 1).padStart(4)}${E}0m  row ${i + 1} imported${i % 7 ? '' : `  ${E}33mwarning${E}0m the date is missing`}`).join('');
-const ready = (s) => s.waitFor('window.__meccha.terminal.activeTerminalText().length > 20');
+const ready = async (s) => {
+  await s.waitFor('window.__meccha.terminal.activeTerminalText().length > 20');
+  await s.waitFor('!!document.activeElement.closest(".xterm")');
+};
 
 module.exports = [
+  {
+    // The mock CLI echoes what reaches it.
+    name: 'terminal-keys',
+    state: open,
+    sessions,
+    async run(s) {
+      await ready(s);
+      const lines = async () => (await s.js('window.__meccha.terminal.activeTerminalText()')).split('\n').map((l) => l.trim());
+      const view = () => s.js('window.__meccha.state.view');
+      await s.key('a');
+      await s.key('j', ['control']); // opens the panel in Chat; here it is the CLI's new line
+      await s.key('b');
+      await s.wait(100);
+      const now = await lines();
+      if (!now.some((l) => /❯ *a$/.test(l)) || !now.includes('b')) throw new Error(`The CLI got ${JSON.stringify(now.filter(Boolean))}`);
+      await s.key('v', ['control']);
+      await s.wait(200);
+      if (!(await lines()).some((l) => l.includes('pasted text'))) throw new Error('Ctrl+V did not paste');
+      await s.key('1', ['control']);
+      if ((await view()) !== 'chat') throw new Error('Ctrl+1 did not show the chat');
+      await s.key('2', ['control']);
+      await s.wait(300);
+      if ((await view()) !== 'terminal') throw new Error('Ctrl+2 did not show the terminal');
+      if (!(await lines()).includes('b') && !(await lines()).some((l) => l.startsWith('b'))) throw new Error('The terminal lost its text');
+      if (!(await s.js('!!document.activeElement.closest(".xterm")'))) throw new Error('The terminal did not get the keyboard back');
+    },
+  },
   { name: 'terminal-session', state: open, sessions, terminal: session, async run(s) { await ready(s); await s.shot(); } },
   { name: 'terminal-colours', state: open, sessions, terminal: colours, async run(s) { await ready(s); await s.shot(); } },
   {

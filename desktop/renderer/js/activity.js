@@ -92,6 +92,15 @@ const failed = (call) => call.status === 'error' || call.status === 'denied';
 
 const STEP = new Set(['pending', 'in_progress', 'completed', 'stopped']);
 
+function subjectIn(result) {
+  const quoted = /"subject": ("(?:[^"\\]|\\.)*")/.exec(result);
+  try {
+    return quoted ? JSON.parse(quoted[1]) : '';
+  } catch {
+    return '';
+  }
+}
+
 /** The list the model keeps: TodoWrite, or the Task tools, whichever was touched last. */
 export function planOf(calls) {
   let todos = null;
@@ -116,7 +125,7 @@ export function planOf(calls) {
       tasksAt = at;
     } else if (name === 'TaskUpdate' && str(input.taskId)) {
       // A task from before this chat's first message is known from the answer.
-      if (!tasks.has(input.taskId)) set(input.taskId, { text: (/"subject": "((?:[^"\\]|\\.)*)"/.exec(result) || [])[1] });
+      if (!tasks.has(input.taskId)) set(input.taskId, { text: subjectIn(result) });
       set(input.taskId, { text: input.subject, active: input.activeForm, status: input.status });
       tasksAt = at;
     } else if (name === 'TaskList') {
@@ -391,7 +400,7 @@ export function filesOf(calls, cwd = '') {
       if (file.kind === 'created' && file.text) {
         return { ...file, changes: [{ parts: [{ old: '', new: file.text, line: 1 }], add: linesOf(file.text).length, del: 0, partial: false, at: file.at }], add: linesOf(file.text).length, del: 0, version: `${file.changes.length}` };
       }
-      const sum = (k) => file.changes.reduce((n, c) => n + c[k], 0);
+      const sum = (k) => (file.kind === 'deleted' ? 0 : file.changes.reduce((n, c) => n + c[k], 0));
       return { ...file, add: sum('add'), del: sum('del'), version: `${file.changes.length}` };
     })
     .sort((a, b) => b.last - a.last);
