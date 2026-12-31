@@ -145,6 +145,7 @@ async function mayI(tool, input, id) {
 
 // ── Tools ──────────────────────────────────────────────────────────────────
 
+const alive = new Set(); // commands that have not ended
 function shell(command, { onLine = () => {}, colour = false } = {}) {
   const proc = spawn(command, { cwd: options.cwd, shell: true, windowsHide: true, detached: process.platform !== 'win32', env: { ...process.env, ...(colour ? {} : { NO_COLOR: '1' }) } });
   let out = '';
@@ -157,7 +158,8 @@ function shell(command, { onLine = () => {}, colour = false } = {}) {
   const done = new Promise((resolve) => {
     proc.on('error', (err) => resolve({ code: 1, out: String(err) }));
     proc.on('close', (code) => resolve({ code, out }));
-  });
+  }).finally(() => alive.delete(done));
+  alive.add(done);
   const kill = () => {
     if (process.platform !== 'win32') {
       try { process.kill(-proc.pid, 'SIGKILL'); } catch {}
@@ -477,7 +479,7 @@ function leave() {
   if (turn) turn.stop();
   for (const kill of commands.values()) kill();
   for (const task of tasks.values()) if (task.status === 'running') task.kill();
-  setTimeout(() => process.exit(0), 150);
+  Promise.race([Promise.all([wait(150), ...alive]), wait(4000)]).then(() => process.exit(0));
 }
 
 load();
