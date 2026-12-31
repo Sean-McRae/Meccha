@@ -364,6 +364,8 @@ pub struct AppState {
     pub making: std::sync::atomic::AtomicBool,
     /// Subagents started with `run_in_background` and their unread reports.
     pub background_agents: crate::swarm::BackgroundAgents,
+    /// Helpers whose silence was told, and their last sign then (`agent::quiet`).
+    pub silent: Mutex<HashMap<String, u64>>,
     /// The automatic review that runs beside the prompt (attended sessions).
     pub review: crate::agent::side_review::SideReview,
     /// What every tool call returned, for confirming evidence (see `evidence`).

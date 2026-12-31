@@ -1104,13 +1104,21 @@ fn a_helper_that_gives_no_sign_does_not_hold_the_work_up() {
 /// has decided: its answer does not wait for the helper either.
 #[test]
 fn an_answer_does_not_wait_for_a_helper_it_goes_without() {
-    let url = model_for_each(|asked| {
+    // Told in the result of the call that started it, or while it waits.
+    for behind in [false, true] {
+        goes_without_a_silent_helper(behind);
+    }
+}
+
+fn goes_without_a_silent_helper(behind: bool) {
+    let url = model_for_each(move |asked| {
         if asked.contains("You are helper one.") && !asked.contains("Lead them") {
             std::thread::sleep(Duration::from_secs(300));
         }
-        match asked.contains("the helper you wait for:") {
-            true => text("I did its part myself."),
-            false => tool("Agent", json!({"description": "one", "prompt": "You are helper one.", "subagent_type": "general-purpose"})),
+        match (asked.contains("the helper you wait for:"), asked.contains("You are helper one.")) {
+            (true, _) => text("I did its part myself."),
+            (_, true) => text("It is at work."),
+            _ => tool("Agent", json!({"description": "one", "prompt": "You are helper one.", "subagent_type": "general-purpose", "run_in_background": behind})),
         }
     });
     let folders = folders(&url);
@@ -1118,9 +1126,13 @@ fn an_answer_does_not_wait_for_a_helper_it_goes_without() {
     let began = Instant::now();
     live.user("m1", "Lead them");
     let result = live.of("result");
-    assert_eq!(result["result"], "I did its part myself.", "{result}");
-    assert!(began.elapsed() < Duration::from_secs(40), "{:?}", began.elapsed());
-    live.close();
+    assert!(result["result"].as_str().unwrap().ends_with("I did its part myself."), "{result}");
+    assert!(began.elapsed() < Duration::from_secs(40), "behind {behind}: {:?}", began.elapsed());
+    // Told once: the answer did not wait for a second telling.
+    let said = live.close();
+    let told = said.iter().filter(|e| e["type"] == "user" && e.to_string().contains("the helper you wait for:")).count();
+    assert_eq!(told, 1, "behind {behind}");
+    assert!(said.iter().any(|e| e["message"].as_str().is_some_and(|m| m.starts_with("Answered without waiting"))), "behind {behind}");
 }
 
 /// A mission that is going to send asks for it once at its start, with place
