@@ -88,6 +88,7 @@ fn the_delay_is_short() {
     let mut to = player.0.stdin.take().unwrap();
     let options = Options { words: false, keep: None, scratch: std::env::temp_dir() };
     let ears = Listening::start(program("EarsDelay"), options, Box::new(|| unreachable!())).unwrap();
+    assert!(ears.until_open(Duration::from_secs(60)));
     let known = follow(&ears);
     let mut delays = Vec::new();
     for _ in 0..8 {
@@ -138,6 +139,7 @@ fn the_delay_is_short() {
     let options = Options { words: false, keep: None, scratch: std::env::temp_dir() };
     let asked = Instant::now();
     let ears = Listening::start(Target::Own { name: "it".into(), pid: player.pid() }, options, Box::new(|| unreachable!())).unwrap();
+    assert!(ears.until_open(Duration::from_secs(60)));
     println!("open after {} ms", asked.elapsed().as_millis());
     let known = follow(&ears);
     let mut delays = Vec::new();
@@ -272,6 +274,7 @@ fn speech_becomes_timed_lines() {
     let one = play(&later(&file, 3), "EarsAlpha");
     let asked = Instant::now();
     let ears = Arc::new(Listening::start(Target::Own { name: "it".into(), pid: one.pid() }, options, Box::new(move || scribes.scribe(None))).unwrap());
+    assert!(ears.until_open(Duration::from_secs(60)));
     println!("open after {} ms", asked.elapsed().as_millis());
     let seen = read_along(&ears);
     let last: String = text.split_whitespace().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" ");

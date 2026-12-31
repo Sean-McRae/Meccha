@@ -7,6 +7,7 @@
 //! matter. The findings go back to the maker to fix; nothing is shown to the
 //! person as done while the maker already knows it falls short.
 
+use crate::provider::{Block, Message};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,40 @@ pub(crate) fn deliverables(paths: &[PathBuf]) -> Vec<PathBuf> {
     out.dedup();
     out.truncate(6);
     out
+}
+
+/// Which of the files that changed on disk are this turn's own work. A
+/// screenshot taken to look, a browser's picture store, something the person
+/// saves meanwhile: none of these is a result.
+pub(crate) struct Own {
+    /// What the turn told its tools, and its answer.
+    said: String,
+    /// It ran a command in a project folder. What that wrote is its own
+    /// without being named; in the home folder every program writes.
+    commands: bool,
+}
+
+impl Own {
+    pub fn of(turn: &[Message], answer: &str, home: bool) -> Own {
+        let mut own = Own { said: answer.to_string(), commands: false };
+        for block in turn.iter().flat_map(|m| &m.content) {
+            let Block::ToolUse { name, input, .. } = block else { continue };
+            own.said.push('\n');
+            own.said.push_str(&input.to_string());
+            let command = input.get("command").and_then(Value::as_str).unwrap_or("");
+            own.commands |= !home && name == "Bash" && !crate::shell::is_read_only(command);
+        }
+        own
+    }
+
+    /// Whether there is anything to look for on the disk.
+    pub fn any(&self) -> bool {
+        self.commands || self.said.contains('.')
+    }
+
+    pub fn made(&self, path: &Path) -> bool {
+        self.commands || path.file_name().and_then(|n| n.to_str()).is_some_and(|name| self.said.contains(name))
+    }
 }
 
 /// The check a fresh critic runs on a finished visual result.
@@ -132,6 +167,24 @@ mod tests {
         let lib = make("vendor/lib.png");
         let got = deliverables(&[page.clone(), shot.clone(), model.clone(), clip.clone(), sound.clone(), code, dep, lib]);
         assert_eq!(got, [page, clip, model, shot, sound].into_iter().map(|p: PathBuf| p).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn only_what_the_turn_made_is_a_result() {
+        let call = |name: &str, input: Value| Message { role: "assistant".into(), content: vec![Block::ToolUse { id: "1".into(), name: name.into(), input }], said: None };
+        let shot = Path::new("/home/a/Pictures/shot_12.png");
+        // A program was opened and looked at: no result, wherever it was.
+        for home in [true, false] {
+            let turn = [call("mcp__desk__open", json!({"app": "chrome"})), call("mcp__desk__screenshot", json!({}))];
+            assert!(!Own::of(&turn, "Done. Chrome is open.", home).made(shot), "home: {home}");
+            assert!(!Own::of(&[call("Bash", json!({"command": "ls -la"}))], "There are 3 files.", home).made(shot));
+        }
+        // A command's own output: in a project always, at home when named.
+        let made = [call("Bash", json!({"command": "python render.py"}))];
+        assert!(Own::of(&made, "Done.", false).made(shot) && !Own::of(&made, "Done.", true).made(shot));
+        assert!(Own::of(&made, "It is saved as Pictures/shot_12.png.", true).made(shot));
+        assert!(Own::of(&[call("mcp__blender__run", json!({"code": "render('shot_12.png')"}))], "Done.", true).made(shot));
+        assert!(!Own::of(&[], "Hello", true).any());
     }
 
     #[test]

@@ -20,13 +20,13 @@ It never denies because "nobody can be asked": it asks.
 
 | Line | Meaning |
 | --- | --- |
-| `{"type":"user","id":"m1","text":"…","files":["C:\\a.png"],"when":"now"}` | A message. Nothing runs: a turn begins. A turn runs: `now` (default) steers it as typing in the terminal does; `next` waits for its end. |
+| `{"type":"user","id":"m1","text":"…","files":["C:\\a.png"],"when":"now"}` | A message. Nothing runs: a turn begins. A turn runs: `now` (default) reaches it at once: its hands hold, and a reply being written may be broken off; `next` waits for its end. |
 | `{"type":"unqueue","id":"m1"}` | Take back a message or command that waits. Answered by `queue`. |
 | `{"type":"interrupt"}` | Stop the turn (Esc). The session stays. Without a running turn it ends listening to this computer, if that goes on. |
 | `{"type":"answer","id":"a1","choice":"allow"}` | The answer to an `ask`, see below. |
 | `{"type":"command","id":"c1","line":"/memory"}` | A slash command, `!shell command` or `#lesson`, as typed in the terminal. While a turn runs, one that only looks (`/status`, `/context`, `/tasks`, `/memory search …`, `/mission status`, `/help` and the like) is answered at once, beside it; one that changes something waits for the end of the turn, in the `queue`. |
 | `{"type":"dictate","id":"d1","do":"start"}` | The person wants to speak: the microphone opens, with the settings of `/voice`. `stop` finishes, `cancel` throws the words away. Answered by `dictation`. Send it only at the person's own act; nothing else opens the microphone. |
-| `{"type":"set","mode":"acceptEdits","model":"…","effort":"high"}` | Change what is given. `null` for `model` or `effort` is the default again. Answered by `state`. Counts at once, also in a turn. |
+| `{"type":"set","mode":"acceptEdits","model":"…","effort":"high"}` | Change what is given. `null` for `model` or `effort` is the default again. `"autonomy":"full"` lets programs, the browser and listening run without a question, sending, deleting, giving access and buying included; `"ask"` ends it, `null` is the setting again. Send it only at the person's own act. Answered by `state`. Counts at once, also in a turn. Where the shell of an agent started this Meccha, full autonomy is refused with a `notice`. |
 | `{"type":"get","id":"g1","what":"commands"}` | `commands`, `state`, `models`, `agent` (with `agent_id`: that helper's own transcript). Answered by `{"type":"got","id":"g1","what":"…","value":…}`, or `error` in place of `value`. |
 | `{"type":"stop","task_id":"…"}` | Stop one background command or helper. |
 | `{"type":"show_window","id":"g2","window":7}` | The person wants to see the window a `view` named. Answered by `got` with that id, `value` true or an `error`. |
@@ -35,17 +35,19 @@ It never denies because "nobody can be asked": it asks.
 
 ## From Meccha
 
-Every event of `--output-format stream-json` with partial messages (README,
-"Headless"), where `result` ends a turn and not the process, and counts what that
+Every event of `--output-format stream-json` with partial messages
+([Scripting](scripting.md#input-and-output)), where `result` ends a turn and not the process, and counts what that
 turn used; one that was stopped is no error. And:
 
 | Line | Meaning |
 | --- | --- |
 | `{"type":"ready","protocol":1,"version":"…","session_id":"…"}` | First line. |
-| `{"type":"turn","id":"m1"}` | The turn for that message or command began (`id` null: Meccha began it itself, `why` says for what). Exactly one `result` ends it, with the `subtype` `interrupted` when it was stopped, or `not_sent` when the message never reached the model (a `draft` gives it back). |
+| `{"type":"turn","id":"m1"}` | The turn for that message or command began (`id` null: Meccha began it itself, `why` says for what). Exactly one `result` ends it, with the `subtype` `interrupted` when it was stopped, or `not_sent` when the message never reached the model (a `draft` gives it back). Where nobody was asked, by the person's choice (full autonomy or bypass), it has `account`: `{"did":[{"kind":"sent\|bought\|deleted\|shared","what":"…","where":"Mail","to":"Anna"}],"left":[{"what":"…","why":"…"}],"decided":[{"question":"…"}]}`. Empty parts are not there, nor is an empty `account`. |
+| `{"type":"holding","id":"m1"}` | The running turn has heard that message and holds its hands until it has taken it in. `"at":"step 3 of 7"` says what is held, and is left out when nothing was going on. It always ends: with `steered`, with the turn's `result`, or, when the message was taken back and the work goes on, with a `queue` that does not name it. An open `ask` stays open: only an `answer` answers it. A reply that is broken off ends with its `assistant` line as far as it was shown. A call of it that had not begun is not in there, and the `tool_result` of one that waited for the message says `is_error` false and `not_run` true: it did not fail, and nothing was changed by it. |
 | `{"type":"steered","id":"m1"}` | The running turn took that message in. |
+| `{"type":"system","subtype":"status","status":"notice","checking":true,"message":"…"}` | The answer is there and a helper looks at the result. A message written now ends that and is taken in; `interrupt` ends it too, and the answer stays. Without `checking` a notice is a word to the person. |
 | `{"type":"queue","ids":["m2"]}` | Messages and commands that wait. After an `interrupt` the messages stay until the person writes again. |
-| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `model`, `effort`, `context` `{used, window}`, `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers, and `sends`: what it may send without asking, as `[{"place":"Mail","recipient":"Anna"}]`, `recipient` `""` for nobody in particular) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `needs`, `title`, `trust`, `listening`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
+| `{"type":"state", …}` | On any change, at most 5 a second: `mode`, `modes` (those possible here), `autonomy` (`"ask"`, or `"full"`: it does nothing while `mode` is `plan` or `dontAsk`), `model`, `effort`, `context` (see below), `todos`, `tasks` (background commands: id, command, status, tail), `agents`, `mission` (goal, criteria with their state, phase, next, blockers, and `sends`: what it may send without asking, as `[{"place":"Mail","recipient":"Anna"}]`, `recipient` `""` for nobody in particular) or null (one that is `active` while no turn runs was cut off: `/mission resume` goes on with it), `needs`, `title`, `trust`, `listening`, `listening_waits`. `listening` names whose sound Meccha hears beside its work, `["Firefox"]`, also "Meccha's browser" and "everything this computer plays", those of its helpers too; `[]` when it hears nothing. `interrupt` ends it. `listening_waits` are those names in `listening` of whom nothing is heard yet, because the system has not opened the sound: on macOS its question to the person may be waiting for an answer. Usually `[]`; it empties by itself once the sound is there. `needs` is one number: everything that waits for the person anywhere, the open `ask`s of this session and what its mission and all others left for them, each once. |
 | `{"type":"ask", …}` | Needs the person. The turn waits. |
 | `{"type":"ask_closed","id":"a1","why":"answered\|away\|stopped"}` | No longer needed. |
 | `{"type":"output","id":"c1","markdown":"…","data":{…},"done":false}` | What a command says, see below. |
@@ -55,6 +57,19 @@ turn used; one that was stopped is no error. And:
 | `{"type":"view","source":"computer\|browser","tool_use_id":"…","path":"…","width":0,"height":0,"pointer":[x,y],"click":{"x":0,"y":0},"what":"Click “Save”","app":"Mail","window":7,"wait":null}` | What Meccha sees of the screen or page, as a picture file of the session, with where it acts, in pixels of the picture. An act without a new picture has `path` null. `click` is there when it pressed a button at `pointer`. `app` and `window` are where it works; `window` is only handed back, in `show_window`. `wait` while it waits for the person: `pause`, until they pause, or `window`, until they have left this window. What is not known is null. |
 | `{"type":"dictation","id":"d1","event":{…}}` | What is heard, see below. |
 | `{"type":"draft","text":"…"}` | Put this in the message box (a rewound prompt). |
+
+### `context` in `state`
+
+```json
+{"used":38000,"window":200000,"compacts_at":160000,"answer":32000,"compacted":0,
+ "parts":[{"name":"messages","tokens":9000,"count":14},{"name":"own","tokens":6000}]}
+```
+
+All are tokens, estimated. Past `compacts_at` the older part of the conversation
+is summed up; `compacted` says how often it was. `answer` is kept free for the
+reply. The `parts` add up to `used`: `messages`, `tool_results`, `pictures`,
+`memory`, `tools`, `servers` (tools of connected servers), `skills` and `own` (how
+Meccha works), each with its `count` except `own`. An empty part is left out.
 
 ### `ask`
 

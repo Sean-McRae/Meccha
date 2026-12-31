@@ -27,7 +27,38 @@ pub const UNANSWERED: &str = "No one answered";
 /// What becomes of an unanswered question only the person may decide.
 const THEIRS: &str = "It cannot be undone, so it stays theirs: leave that step, do everything else, and ask it at the end.";
 
+/// The person chose that nothing waits for them: each question is the
+/// agent's to decide, but for what only they can give.
+fn unasked(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    let Some(questions) = input.get("questions").and_then(Value::as_array) else {
+        return ToolOutcome::err("AskUserQuestion requires 'questions'.");
+    };
+    let mut rows = Vec::new();
+    for item in questions {
+        let words = item["question"].as_str().unwrap_or("").trim();
+        if item["secret"] == true {
+            ctx.state.account.left(words, "only you can give it");
+            rows.push(format!("- {words} Only they can give this: leave what needs it."));
+            continue;
+        }
+        ctx.state.account.decided(words);
+        rows.push(match item["default"].as_str().filter(|lean| !lean.is_empty()) {
+            Some(lean) => format!("- {words} Yours to decide; you lean to \"{lean}\"."),
+            None => format!("- {words} Yours to decide."),
+        });
+    }
+    ToolOutcome::ok(format!(
+        "{}\n{}\nTake the reading that fits best what they asked for, go on, and say in your report what you assumed and how it is undone. {}",
+        crate::account::UNASKED,
+        rows.join("\n"),
+        crate::account::LEFT
+    ))
+}
+
 pub(super) async fn ask_user(ctx: &ToolContext, input: &Value) -> ToolOutcome {
+    if ctx.permissions.nothing_waits() {
+        return unasked(ctx, input);
+    }
     let live = ctx.state.mission.lock().unwrap().as_ref().is_some_and(|m| m.is_live());
     if live {
         return ask_during_mission(ctx, input);
@@ -99,6 +130,12 @@ fn heard(ctx: &ToolContext, questions: &Value, answers: &str) {
 /// Put a question that only the person can settle, and wait as long for it
 /// as for any other. No answer is an error, never a yes.
 pub(crate) fn ask_person(ctx: &ToolContext, questions: &Value) -> Result<String, String> {
+    if ctx.permissions.full_autonomy() {
+        for question in questions.as_array().into_iter().flatten().filter_map(|q| q["question"].as_str()) {
+            ctx.state.account.left(question, "this needs your own yes");
+        }
+        return Err("nobody is asked in full autonomy, and that is not a yes".into());
+    }
     match put(ctx, questions)? {
         (answers, answered) if answered >= questions.as_array().map_or(0, Vec::len) => Ok(answers),
         _ => Err("no one answered, and that is not a yes".into()),
@@ -119,7 +156,7 @@ pub(super) async fn may_send(ctx: &ToolContext, sends: &[ToSend]) -> String {
         let Some(mission) = guard.as_ref().filter(|m| m.is_live()) else { return "Sending: no mission runs, so nothing was asked.".into() };
         for one in sends {
             let (tool, call) = one.as_call();
-            if grants::may_send(mission, &ctx.session_dir, one) || ctx.permissions.users_bypass() || ctx.permissions.given_beforehand(tool, &call) {
+            if grants::may_send(mission, &ctx.session_dir, one) || ctx.permissions.unasked(tool) && ctx.permissions.check(tool, &call) == Decision::Allow || ctx.permissions.given_beforehand(tool, &call) {
                 said.push(format!("You may {} without asking.", one.goes()));
             } else if let Decision::Deny(why) = ctx.permissions.check(tool, &call) {
                 said.push(format!("You may not {} now: {why}.", one.goes()));
@@ -135,6 +172,10 @@ pub(super) async fn may_send(ctx: &ToolContext, sends: &[ToSend]) -> String {
         return said.join("\n");
     }
     let named = open.iter().map(|one| one.goes()).collect::<Vec<_>>().join("; ");
+    if ctx.permissions.nothing_waits() {
+        said.push(format!("{} Whether you {named} is judged when you do it. In a program or in the browser it needs no yes.", crate::account::UNASKED));
+        return said.join("\n");
+    }
     let nobody = format!("Nobody was there to allow beforehand that you {named}. Go on with the work: what you send is held for the person until they say yes.");
     if !ctx.interactive || ctx.unattended_mission() {
         said.push(nobody);

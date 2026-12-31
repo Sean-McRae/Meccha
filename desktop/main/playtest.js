@@ -21,6 +21,8 @@ const { walk } = require('./playtest-walk.js');
 const { measure } = require('./playtest-measure.js');
 const { long } = require('./playtest-long.js');
 const { first } = require('./playtest-first.js');
+const { saved } = require('./playtest-saved.js');
+const { jump } = require('./playtest-jump.js');
 const { madeForMac } = require('./made-for-mac.js');
 const chat = require('./chat.js');
 
@@ -238,6 +240,8 @@ async function run(win) {
     if (!realModel && part('walk')) await walk(t);
     if (!realModel && part('measure')) await measure(t);
     if (!realModel && part('long')) await long(t);
+    if (!realModel && part('saved')) await saved(t);
+    if (!realModel && part('jump')) await jump({ ...t, standIn, breakDown: chat.breakDown });
     // Needs a start of its own, with nothing saved.
     if (!realModel && playtestPart === 'first') await first(t);
   } catch (err) {
@@ -334,6 +338,16 @@ async function withScriptedModel(t) {
   check('an answer that was not offered counts for nothing', !!(await answerIt({ choice: 'sure' })).error && (await get('chat.asks.length')) === 1);
   await answerIt({ choice: 'deny', note: 'Not now' });
   check('no means no', (await until(`last.done && m.replyText().includes('WAS-REFUSED')`)) && !fs.existsSync(made) && (await get('chat.asks.length')) === 0, await get('last'));
+  await call('engine.send', 'PLAY: long and dangerous');
+  await asking();
+  const cut = () => js(`[...document.querySelectorAll('.ask-window')].map((w) => { const box = w.getBoundingClientRect(); const lines = []; const walk = document.createTreeWalker(w, NodeFilter.SHOW_TEXT); while (walk.nextNode()) { const r = document.createRange(); r.selectNodeContents(walk.currentNode); for (const at of r.getClientRects()) if (at.top >= box.top - 1 && at.bottom <= box.bottom + 1) { lines.push(walk.currentNode.data); break; } } return lines.join(''); }).join(' ... ')`);
+  const inSight = await cut();
+  check('of a long command both ends are in sight', /before 1\b/.test(inSight) && /after 40\b/.test(inSight) && !/after 20\b/.test(inSight), inSight);
+  // The stand-in does not know what is dangerous.
+  if (!standIn) check('and the part a warning is about', /git push/.test(inSight) && (await get(`chat.asks[0].parts.every((p) => chat.asks[0].input.command.includes(p.text))`)), [inSight, await get('chat.asks')]);
+  await shot('04-asks-long');
+  await answerIt({ choice: 'deny' });
+  await until(`last.done && m.replyText().includes('WAS-REFUSED')`);
   await call('engine.send', 'PLAY: needs a yes');
   await asking();
   await answerIt({ choice: 'allow' });
@@ -591,7 +605,7 @@ async function withScriptedModel(t) {
   // Saved sessions, and a folder that brings its own instructions.
   const session = await get('chat.sessionId');
   await call('sessions.refreshSessions');
-  check('sessions of the CLI are listed', (await call('sessions.allSessionsIn', dir)).some((s) => s.id === session));
+  check('sessions of the CLI are listed', (await call('sessions.allSessionsIn', project())).some((s) => s.id === session));
   await call('removeChat', await get('chat.id'));
   await call('sessions.openSession', session);
   check('a session opens as a chat', await get(`chat && chat.fromCli && m.replyText().includes('HELLO-OK')`), await get('chat'));

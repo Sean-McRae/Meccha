@@ -20,7 +20,7 @@ fn call(name: &str, input: Value) -> Value {
     json!({"type": "tool_use", "id": "", "name": name, "input": input})
 }
 
-/// The reply as the server of a Claude model streams it.
+/// The reply as an Anthropic-protocol server streams it.
 fn stream(n: usize, block: &Value) -> String {
     let (start, delta, stop) = if block["type"] == "text" {
         (text(""), json!({"type": "text_delta", "text": block["text"]}), "end_turn")

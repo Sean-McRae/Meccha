@@ -19,6 +19,8 @@ const { handle, send, text, errorText } = require('./ipc.js');
 
 const timing = {
   frame: 16, // ms between two messages to the window while text streams
+  force: 500, // one that is ended by force may save what it has
+  fence: 3000, // it says in this time what of the waiting messages it still has
   grace: 5000, // a process has to stop its commands and save its session
   interrupt: 12000, // a turn has to end after it was told to stop
   idle: 30 * 60000, // nothing asked, said or running: the process may go
@@ -180,7 +182,7 @@ async function begin(chat, { cwd, sessionId, mode, model, effort, autonomy }, { 
   runs += 1;
   const s = {
     chat, run: runs, proc: null, file, args, full, quiet, opts: { cwd, sessionId, mode, model, effort, autonomy: AUTONOMY.includes(autonomy) ? autonomy : null },
-    turn: false, asks: new Map(), commands: new Set(), gets: new Map(), state: {}, queue: [],
+    turn: false, asks: new Map(), commands: new Set(), gets: new Map(), state: {}, queue: [], taken: new Set(),
     connection: provider.connection(), closing: null, stale: false, last: Date.now(), stopTimer: null, killing: null, later: [], unheard: [], out: batch(chat, runs, quiet),
   };
   s.gone = new Promise((resolve) => { s.over = resolve; });
@@ -281,6 +283,7 @@ function heard(s, event) {
   }
   // Said before anybody listened: told when a chat takes it over.
   if (s.quiet) s.unheard = [...s.unheard.filter((e) => e.type !== event.type || e.type !== 'state'), event];
+  if ((event.type === 'turn' || event.type === 'steered') && event.id) s.taken.add(event.id);
   if (event.type === 'turn') s.turn = true;
   else if (event.type === 'result') {
     s.turn = false;
@@ -499,6 +502,7 @@ async function sendMessage(opts) {
   else {
     s.turn = true; // it will be: nothing may close it in between
     s.held = false;
+    s.taken.delete(id); // one that was taken back comes again under its id
     write(s, { type: 'user', id, text: words, files, when: opts.when === 'next' ? 'next' : 'now' });
   }
   return outcome(opened);
@@ -572,7 +576,7 @@ function interrupt({ chat }) {
   write(s, { type: 'interrupt' });
   clearTimeout(s.stopTimer);
   // It does not listen any more: the next message starts it again.
-  s.stopTimer = setTimeout(() => s.turn && close(s, 'stopped'), timing.interrupt);
+  if (s.turn) s.stopTimer = setTimeout(() => s.turn && close(s, 'stopped'), timing.interrupt);
   return { ok: true };
 }
 
@@ -632,12 +636,12 @@ function set({ chat, mode, model, effort, autonomy }) {
 const lists = new Map(); // folder -> { at, answer }: the commands, for the home screen
 
 /** A line that a `got` answers; null when none came in time. */
-async function got(s, line) {
+async function got(s, line, ms = timing.answer) {
   runs += 1;
   const id = `g${runs}`;
   const event = await new Promise((resolve) => {
     s.gets.set(id, resolve);
-    setTimeout(resolve, timing.answer, null).unref();
+    setTimeout(resolve, ms, null).unref();
     write(s, { ...line, id });
   });
   s.gets.delete(id);
@@ -681,6 +685,29 @@ async function get({ chat, cwd, what, agent }) {
   return result;
 }
 
+/**
+ * Take back messages that wait: { free: those the session has no more, taken:
+ * those it has begun with or takes in now }. It does what it is told in order,
+ * so its answer to a question asked after them settles it.
+ */
+async function takeBack({ chat, ids }) {
+  const s = running(chat);
+  if (!s) return NOT_RUNNING;
+  const these = (Array.isArray(ids) ? ids : []).map((id) => text(id, 100)).filter(Boolean);
+  if (!s.full) {
+    const free = these.filter((id) => s.later.some((m) => m.id === id));
+    s.later = s.later.filter((m) => !free.includes(m.id));
+    s.queue = s.queue.filter((id) => !free.includes(id));
+    return { ok: true, free, taken: these.filter((id) => !free.includes(id)) };
+  }
+  for (const id of these) write(s, { type: 'unqueue', id });
+  const answered = await got(s, { type: 'get', what: 'state' }, timing.fence);
+  if (!answered || s.closing) return { ok: true };
+  s.out.flush();
+  const taken = these.filter((id) => s.taken.has(id) || s.queue.includes(id));
+  return { ok: true, free: these.filter((id) => !taken.includes(id)), taken };
+}
+
 /** One line to a running session. An older program has nothing but the messages that wait. */
 const simple = (line) => (payload) => {
   const s = running(payload.chat);
@@ -721,6 +748,7 @@ function installChat() {
   handle('live:send', sendMessage);
   handle('live:command', runCommand);
   handle('live:interrupt', interrupt);
+  handle('live:takeBack', takeBack);
   handle('live:answer', answer);
   handle('live:set', set);
   handle('live:get', get);
@@ -731,9 +759,10 @@ function installChat() {
     refresh(typeof cwd === 'string' && cwd ? cwd : null, chatId(except) || null);
     return { ok: true };
   });
-  handle('live:close', ({ chat }) => {
-    const s = running(chat);
+  handle('live:close', ({ chat, force }) => {
+    const s = sessions.get(chatId(chat)); // also one that is closing and takes its time
     if (s) close(s, 'stopped');
+    if (s && force) setTimeout(() => s.proc && killTree(s.proc), timing.force);
     return { ok: true };
   });
 }

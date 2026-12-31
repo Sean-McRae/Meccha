@@ -8,6 +8,7 @@ use common::*;
 use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -36,6 +37,10 @@ fn the_desktop_outlives_every_end() {
 fn one_that_is_killed() {
     let Ok(at) = std::env::var("MECCHA_DESK_KILLED") else { return };
     let mut s = hands();
+    if at == "handing" {
+        s.call(json!({"action": "hold", "keys": "right", "seconds": 30, "window": "Desk game"}));
+        return;
+    }
     s.ok(json!({"action": "click", "target": "Greet", "window": "Desk test"}));
     if at == "holding" {
         println!("AT WORK");
@@ -84,6 +89,42 @@ fn left() -> Vec<String> {
     out
 }
 
+/// How far to the right the catcher is, of a thousand.
+#[cfg(not(target_os = "linux"))]
+fn catcher(s: &mut Session) -> i64 {
+    let p = s.ok(json!({"action": "screenshot", "window": "Desk game"})).shown.picture.unwrap();
+    let xs: Vec<i64> = p.rgb.chunks_exact(3).enumerate().filter(|(_, c)| c[0] < 100 && c[1] > 170 && c[2] < 120).map(|(i, _)| i as i64 % p.w as i64).collect();
+    assert!(xs.len() > 40, "the catcher is not in the picture");
+    xs.iter().sum::<i64>() / xs.len() as i64 * 1_000 / p.w as i64
+}
+
+/// A key handed to one window: a program that never hears it come up goes on
+/// as if it were held, and the other direction does nothing.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_key_handed_to_a_window_comes_up_when_it_is_killed() {
+    if !asked() {
+        return;
+    }
+    let _game = game(&["fall", &std::env::temp_dir().join("desk-game-killed.txt").to_string_lossy()]);
+    let mut s = hands();
+    s.ok(json!({"action": "wait", "window": "Desk game", "seconds": 60}));
+    let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "one_that_is_killed", "--nocapture"]).env("MECCHA_DESK_KILLED", "handing").spawn().unwrap();
+    let began = Instant::now();
+    while catcher(&mut s) < 800 {
+        assert!(began.elapsed() < Duration::from_secs(9), "the key never went down");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(1_500));
+    let before = catcher(&mut s);
+    s.ok(json!({"action": "hold", "keys": "left", "seconds": 0.5, "window": "Desk game"}));
+    let after = catcher(&mut s);
+    println!("KILLED with a key handed to a window: the catcher at {before}, then with the other key at {after}");
+    assert!(after < before - 100, "the first key is still down in the program");
+}
+
 #[test]
 fn nothing_stays_behind_when_it_is_killed() {
     if !asked() {
@@ -96,8 +137,33 @@ fn nothing_stays_behind_when_it_is_killed() {
         let at = if round % 4 == 3 { "holding" } else { "moving" };
         let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "one_that_is_killed", "--nocapture"]).env("MECCHA_DESK_KILLED", at).stdout(Stdio::piped()).spawn().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
-        assert!(lines.any(|l| l.contains("AT WORK")), "it did not begin");
-        let heard = std::thread::spawn(move || lines.collect::<Vec<_>>());
+        // What it does until then is told, with its time: on macOS that took
+        // minutes, and nobody saw why.
+        let began = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let heard = std::thread::spawn(move || {
+            for l in lines.by_ref() {
+                println!("  {} ms, the one to be killed: {l}", began.elapsed().as_millis());
+                if l.contains("AT WORK") {
+                    let _ = tx.send(());
+                    break;
+                }
+            }
+            drop(tx);
+            lines.collect::<Vec<_>>()
+        });
+        let mut begun = rx.recv_timeout(Duration::from_secs(20));
+        for _ in 0..2 {
+            if begun == Err(RecvTimeoutError::Timeout) {
+                stuck(child.id());
+                begun = rx.recv_timeout(Duration::from_secs(20));
+            }
+        }
+        if begun.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("it did not begin within {} s", began.elapsed().as_secs());
+        }
         std::thread::sleep(Duration::from_millis(300 + round * 137));
         let mut before = left();
         // It reads the desktop first, which takes long on a slow one.

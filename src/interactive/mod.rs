@@ -143,10 +143,16 @@ pub async fn run_one_interactive_turn(agent: &mut Agent, prompt: &str, verbose: 
             }
         }
         drop(run);
+        if interrupted {
+            agent.state.account.broken_off();
+        }
         if let Some(ends) = ends {
             // The last word of the turn, should it not have come to it. One
             // counts.
-            let end = end.unwrap_or_else(|| crate::agent::TurnResult::new(&crate::live::session(), "interrupted", false));
+            let end = end.unwrap_or_else(|| {
+                let account = agent.state.account.take();
+                crate::agent::TurnResult { account, ..crate::agent::TurnResult::new(&crate::live::session(), "interrupted", false) }
+            });
             let _ = ends.send(AgentEvent::Result(end));
         }
         drop(maybe_tx);

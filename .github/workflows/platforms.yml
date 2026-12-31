@@ -5,7 +5,7 @@ name: Platforms
 
 on:
   push:
-    branches: [main, ux-overhaul, "try/win**"]
+    branches: [main, "try/win**"]
   pull_request:
 
 permissions:

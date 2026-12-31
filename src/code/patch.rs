@@ -2,7 +2,7 @@
 //! OpenAI's coding models are trained on (add, delete, update and move,
 //! with `@@` context lines).
 //!
-//! Hunks are located with decreasing strictness, as Codex does: exact
+//! Hunks are located with decreasing strictness: exact
 //! lines, then ignoring trailing whitespace, then ignoring surrounding
 //! whitespace, then with typographic punctuation folded to ASCII. Every
 //! hunk of every file must apply before anything is written; then each file

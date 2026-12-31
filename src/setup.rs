@@ -215,6 +215,6 @@ mod tests {
     #[test]
     fn default_model_is_hidden() {
         assert_eq!(shown_model("default"), None);
-        assert_eq!(shown_model("claude-x"), Some("claude-x"));
+        assert_eq!(shown_model("model-x"), Some("model-x"));
     }
 }

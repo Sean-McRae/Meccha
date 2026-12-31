@@ -1,6 +1,6 @@
 //! Voice: microphone capture and live speech-to-text, everything below the
 //! screen. The interface (`/voice`, transcript, waveform) uses only what
-//! this file and [`script`] export; the contract is in docs/DESIGN.md,
+//! this file and [`script`] export; the contract is in docs/design/voice.md,
 //! "Voice engine".
 //!
 //! ```text

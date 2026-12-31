@@ -839,3 +839,43 @@ async fn nothing_is_asked_after_the_answer() {
         assert_eq!(server.hits.load(std::sync::atomic::Ordering::SeqCst), steps + 1);
     }
 }
+
+/// The person's whole home is the working folder and other programs write
+/// pages and pictures into it. A program is opened: one command, one answer,
+/// and nothing goes on behind it.
+#[tokio::test]
+async fn opening_a_program_in_a_home_folder_ends_with_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::config::stands_for_home(dir.path());
+    for n in 0..2_000 {
+        let folder = dir.path().join(format!("Documents/d{}", n % 40));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("letter{n}.html")), "<p>private</p>").unwrap();
+    }
+    let answer = "Chrome is open.";
+    let server = MockServer::start(vec![tool("Bash", json!({"command": "echo started; sh -c 'exit 0'"})), text(answer), text("There is more to do."), text("No difference that matters")]).await;
+    let mut agent = steward_with(dir.path(), &server.url, |rt| rt.auto_verify = true);
+    let (stop, folder) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), dir.path().to_path_buf());
+    let done = stop.clone();
+    let others = std::thread::spawn(move || {
+        let mut n = 0;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            for place in ["report.html", "Documents/page.html", "Documents/d1/photo.png"] {
+                let _ = std::fs::write(folder.join(place), format!("{n}"));
+            }
+            n += 1;
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    });
+    let began = std::time::Instant::now();
+    let result = agent.run_turn("can you open chrome?", &None).await;
+    let took = began.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    others.join().unwrap();
+    println!("opening a program in a home folder: the whole turn took {took:?}");
+    assert_eq!(result.result, answer);
+    assert_eq!(server.bodies.lock().unwrap().len(), 2, "nothing is asked after the answer");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    let changes: Vec<PathBuf> = agent.tool_context().state.checkpoints.lock().unwrap().iter().filter(|c| !c.aside).map(|c| c.path.clone()).collect();
+    assert!(changes.is_empty(), "what other programs changed is not the command's: {changes:?}");
+}

@@ -1,15 +1,12 @@
-//! What a plugin folder brings. The layout is the public one other coding
-//! agents use, so a plugin made for them works here as it is: `skills/`,
+//! What a plugin folder brings, in the public layout: `skills/`,
 //! `commands/`, `agents/`, `hooks/hooks.json`, `.mcp.json` and an optional
-//! `.claude-plugin/plugin.json`. A folder that is only skills, or a project
-//! that keeps them under `.claude/`, is read too. `instruments/` holds
+//! `.meccha-plugin/plugin.json`. A folder that is only skills, or a project
+//! that keeps them under `.meccha/`, is read too. `instruments/` holds
 //! Meccha's cards for models and programs.
 
+use crate::formats::{self, MANIFESTS};
 use serde_json::{json, Map, Value};
 use std::path::{Component, Path, PathBuf};
-
-/// Where a manifest may be; the first one found is read.
-pub const MANIFESTS: &[&str] = &[".meccha-plugin/plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", "plugin.json"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plugin {
@@ -43,7 +40,7 @@ pub struct Plugin {
     pub engines: Vec<(String, String)>,
     /// What else it needs, in its maker's words (`compatibility`).
     pub compatibility: String,
-    /// Read from a project's own folder (`.claude`): its texts and scripts
+    /// Read from a project's own folder (`.meccha`): its texts and scripts
     /// expect that folder where the work is.
     pub home: Option<&'static str>,
     /// What was left out, and why.
@@ -222,9 +219,7 @@ fn paths(value: &Value) -> Vec<String> {
 }
 
 fn places(text: &str, root: &Path, data: &Path) -> String {
-    ["CLAUDE", "MECCHA", "CODEX"].iter().fold(text.to_string(), |s, name| {
-        s.replace(&format!("${{{name}_PLUGIN_ROOT}}"), &meccha_sys::path::shown(root)).replace(&format!("${{{name}_PLUGIN_DATA}}"), &meccha_sys::path::shown(data))
-    })
+    formats::fill(&formats::fill(text, "PLUGIN_ROOT", &meccha_sys::path::shown(root)), "PLUGIN_DATA", &meccha_sys::path::shown(data))
 }
 
 /// `value` with the plugin's own places and its user's values filled in.
@@ -406,9 +401,10 @@ pub fn read(root: &Path, entry: Option<&Value>, data: &Path) -> Plugin {
         }
     }
     let mut environment = Map::new();
-    environment.insert("CLAUDE_PLUGIN_ROOT".into(), json!(meccha_sys::path::shown(root)));
-    environment.insert("CLAUDE_PLUGIN_DATA".into(), json!(meccha_sys::path::shown(data)));
-    environment.insert("CLAUDE_PROJECT_DIR".into(), json!("${CLAUDE_PROJECT_DIR}"));
+    // The project is put in where the session is known.
+    for (variable, value) in [("PLUGIN_ROOT", json!(meccha_sys::path::shown(root))), ("PLUGIN_DATA", json!(meccha_sys::path::shown(data))), ("PROJECT_DIR", json!("${MECCHA_PROJECT_DIR}"))] {
+        environment.extend(formats::names(variable).map(|name| (name, value.clone())));
+    }
     for (name, server) in servers.iter().filter_map(Value::as_object).flatten() {
         let mut server = filled(server, root, data, &out.settings);
         if server["command"].is_string() {
@@ -428,7 +424,7 @@ pub fn read(root: &Path, entry: Option<&Value>, data: &Path) -> Plugin {
     }
     for one in &out.settings {
         if let Some(value) = &one.value {
-            environment.insert(format!("CLAUDE_PLUGIN_OPTION_{}", one.key.to_uppercase()), json!(value));
+            environment.extend(formats::names(&format!("PLUGIN_OPTION_{}", one.key.to_uppercase())).map(|name| (name, json!(value))));
         }
     }
     out.hooks = hooks.iter().map(|h| filled(&usable(h, &environment, &mut out.notes), root, data, &out.settings)).filter(|h| h.as_object().is_some_and(|h| !h.is_empty())).collect();
@@ -441,7 +437,7 @@ pub fn read(root: &Path, entry: Option<&Value>, data: &Path) -> Plugin {
     // working in it, and says nothing about being a plugin.
     out.skills = skills;
     if out.is_empty() {
-        for name in [".meccha", ".claude", ".agents", ".codex"] {
+        for &name in formats::HOMES {
             let home = root.join(name);
             let (s, c, a) = (skills_in(&home.join("skills"), 4), listed_deep(&home.join("commands"), "md", 3), listed_deep(&home.join("agents"), "md", 3));
             if !(s.is_empty() && c.is_empty() && a.is_empty()) {

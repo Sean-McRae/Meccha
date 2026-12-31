@@ -11,6 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub mod whole;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub id: String,
@@ -72,7 +74,14 @@ struct Unfinished {
 /// Ends a reply that was cut off because the process ended.
 pub const REPLY_CUT: &str = "[The reply stops here: the session ended while it was being written.]";
 
+/// Ends a reply the person stopped.
+pub const REPLY_STOPPED: &str = "[The user stopped this reply here.]";
+
 impl Unfinished {
+    fn is_empty(&self) -> bool {
+        self.results.is_empty() && self.reply.is_empty() && self.begun.is_empty()
+    }
+
     fn note(&mut self, record: SessionRecord) {
         match record {
             SessionRecord::Result { blocks } => self.results.extend(blocks),
@@ -90,7 +99,7 @@ impl Unfinished {
     /// Put it at the end of `messages`, ahead of `next` (the message the log
     /// goes on with), unless that one holds it already.
     fn settle(&mut self, messages: &mut Vec<Message>, next: Option<&mut Message>) {
-        if self.results.is_empty() && self.reply.is_empty() && self.begun.is_empty() {
+        if self.is_empty() {
             return;
         }
         let Unfinished { mut results, reply, begun } = std::mem::take(self);
@@ -205,6 +214,10 @@ pub struct SessionInfo {
     /// ended before the model had answered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_reply: Option<String>,
+    /// It ends in the middle of a turn: stopped, cut off, or still running
+    /// somewhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -513,6 +526,7 @@ struct SessionScan {
     title: Option<String>,
     message_count: usize,
     last_reply: Option<String>,
+    unfinished: bool,
 }
 
 const MESSAGE_PREFIX: &str = "{\"type\":\"message\"";
@@ -529,9 +543,12 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
     let mut every_snapshot_counted = None;
     // The newest message, parsed once at the end.
     let mut newest = String::new();
+    // Something of a step stands behind it whose message never came.
+    let mut loose = false;
     for_each_line(path, |_, line| {
         if line.starts_with(MESSAGE_PREFIX) {
             count += 1;
+            loose = false;
             newest.clear();
             newest.push_str(line);
             if derived.is_none() && line.contains("\"role\":\"user\"") {
@@ -547,11 +564,13 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
         if line.starts_with(SNAPSHOT_PREFIX) {
             snapshot = Some(line.to_string());
             count = 0;
+            loose = false;
             return;
         }
         match serde_json::from_str::<SessionRecord>(line) {
             Ok(SessionRecord::Meta { meta: m }) if meta.is_none() => meta = Some(m),
             Ok(SessionRecord::Title { title: t }) => title = Some(t),
+            Ok(SessionRecord::Result { .. } | SessionRecord::Begun { .. } | SessionRecord::Piece { .. }) => loose = true,
             _ => {}
         }
     })?;
@@ -566,7 +585,18 @@ fn scan_session(path: &Path) -> Result<SessionScan> {
     let count = every_snapshot_counted.unwrap_or(count);
     let meta = meta.ok_or_else(|| anyhow!("session {} has no metadata record", path.display()))?;
     let title = title.or_else(|| meta.title.clone()).or(derived);
-    Ok(SessionScan { meta, title, message_count: count, last_reply: closing_reply(&newest) })
+    let unfinished = loose || stops_mid_turn(&newest);
+    Ok(SessionScan { meta, title, message_count: count, last_reply: closing_reply(&newest), unfinished })
+}
+
+/// Whether nothing answered this newest message, or it is a step whose
+/// results never came (as [`ended_mid_turn`] finds it in a loaded history), or
+/// a reply cut short.
+fn stops_mid_turn(line: &str) -> bool {
+    let Ok(SessionRecord::Message { message, .. }) = serde_json::from_str(line) else { return false };
+    message.role == "user"
+        || message.content.iter().any(|b| matches!(b, Block::ToolUse { .. }))
+        || [REPLY_CUT, REPLY_STOPPED].iter().any(|end| message.text().trim_end().ends_with(end))
 }
 
 /// The reply a session ended on: its newest message, when that is the
@@ -830,7 +860,7 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let Ok(SessionScan { meta, title, message_count, last_reply }) = scan_session(&path) else {
+            let Ok(SessionScan { meta, title, message_count, last_reply, unfinished }) = scan_session(&path) else {
                 continue;
             };
             if message_count == 0 {
@@ -852,6 +882,7 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                     parent_id: meta.parent_id,
                     path: path.to_string_lossy().to_string(),
                     last_reply,
+                    unfinished,
                 },
             ));
         }
@@ -1296,6 +1327,30 @@ mod tests {
         assert_eq!(messages.iter().map(|m| m.text()).collect::<Vec<_>>(), ["summary", "tail", "after the snapshot", "last"]);
         assert_eq!(list_sessions(Some(cwd)).unwrap()[0].message_count, 4);
         assert_eq!(list_sessions(Some(cwd)).unwrap()[0].title, "Original task");
+        let _ = fs::remove_dir_all(project_sessions_dir(cwd));
+    }
+
+    #[test]
+    fn a_listing_says_which_sessions_stopped_in_the_middle() {
+        let dir = tempdir().unwrap();
+        let cwd = dir.path();
+        let mut store = SessionStore::create(cwd, "m", Some("mid-1".into()), None, None).unwrap();
+        let unfinished = || list_sessions(Some(cwd)).unwrap()[0].unfinished;
+        store.append_message(&Message::user_text("go")).unwrap();
+        assert!(unfinished());
+        store.append_message(&tool_use("t1")).unwrap();
+        assert!(unfinished());
+        store.append_message(&Message::assistant_text("done")).unwrap();
+        assert!(!unfinished());
+        append_log_record(&store.path, &SessionRecord::Piece { text: "and".into(), over: false }).unwrap();
+        assert!(unfinished());
+        store.append_message(&Message::user_text("more")).unwrap();
+        store.append_message(&Message::assistant_text("all of it")).unwrap();
+        assert!(!unfinished());
+        store.append_message(&Message::user_text("and?")).unwrap();
+        store.append_message(&Message::assistant_text(format!("half\n\n{REPLY_STOPPED}"))).unwrap();
+        assert!(unfinished());
+        assert!(serde_json::to_value(&list_sessions(Some(cwd)).unwrap()[0]).unwrap()["unfinished"].as_bool().unwrap());
         let _ = fs::remove_dir_all(project_sessions_dir(cwd));
     }
 

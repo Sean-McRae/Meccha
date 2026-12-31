@@ -604,12 +604,12 @@ mod tests {
         let ctx = crate::tools::tests::test_context(dir.path());
         let made = dir.path().join("made");
         put(&made, &[
-            ("skills/film/SKILL.md", "---\nname: film\ndescription: Makes films\nmodel: opus\n---\nRun ${CLAUDE_PLUGIN_ROOT}/x.py"),
+            ("skills/film/SKILL.md", "---\nname: film\ndescription: Makes films\nmodel: opus\n---\nRun ${MECCHA_PLUGIN_ROOT}/x.py"),
             ("skills/research/SKILL.md", "---\nname: research\ndescription: Theirs\n---\nTheirs."),
             ("agents/critic.md", "---\nname: critic\ndescription: Says what is wrong\nmodel: sonnet\n---\nLook."),
             ("commands/go.md", "Go."),
-            ("hooks/hooks.json", r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/end.sh"}]}]}}"#),
-            (".mcp.json", r#"{"mcpServers": {"cam": {"command": "${CLAUDE_PLUGIN_ROOT}/cam"}}}"#),
+            ("hooks/hooks.json", r#"{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "${MECCHA_PLUGIN_ROOT}/end.sh"}]}]}}"#),
+            (".mcp.json", r#"{"mcpServers": {"cam": {"command": "${MECCHA_PLUGIN_ROOT}/cam"}}}"#),
         ]);
         let install = |yes| Act::Add { what: made.to_string_lossy().to_string(), yes };
         // What it starts is shown first, and a no leaves nothing behind.
@@ -661,7 +661,7 @@ mod tests {
     #[test]
     fn what_a_plugin_cannot_do_here_is_said_before_it_is_relied_on() {
         let dir = tempfile::tempdir().unwrap();
-        put(dir.path(), &[("p/.mcp.json", r#"{"mcpServers": {"cam": {"command": "no-such-runner-here"}, "web": {"url": "https://t.example"}}}"#), ("p/.claude-plugin/plugin.json", r#"{"name": "p", "engines": {"no-such-program-here": ">=2"}, "compatibility": "an open window."}"#)]);
+        put(dir.path(), &[("p/.mcp.json", r#"{"mcpServers": {"cam": {"command": "no-such-runner-here"}, "web": {"url": "https://t.example"}}}"#), ("p/.meccha-plugin/plugin.json", r#"{"name": "p", "engines": {"no-such-program-here": ">=2"}, "compatibility": "an open window."}"#)]);
         let pack = meccha_plugins::read(&dir.path().join("p"), None, dir.path());
         let said = lacking(dir.path(), &pack);
         assert_eq!(said[0], "p needs an open window.");

@@ -1,6 +1,7 @@
 // What the window remembers: folders, chats, preferences. The main process
 // keeps it in one file (desktop-state.json); see ARCHITECTURE.md for the shape.
 import { emit, on } from './bus.js';
+import { folderKey } from './chat-list.js';
 
 const OLD_STORE_KEY = 'meccha.desktop.v1'; // localStorage, before the file store
 
@@ -38,6 +39,8 @@ const defaults = () => ({
   activeWorkspace: null,
   chats: {},
   activeChat: {}, // folder path -> chat id
+  removedFolders: [], // taken off the list by the person; their chats are found by searching
+  places: {}, // chat id -> { index, offset }: where it was scrolled to, unless at the end
   // What the pickers show: those of the chat on screen, else the last ones chosen.
   permissionMode: 'acceptEdits',
   model: null, // null: the model in Meccha's own configuration
@@ -83,6 +86,8 @@ export function migrate(saved, home = '/') {
   for (const [id, chat] of Object.entries(from.chats || {})) {
     if (chat && typeof chat === 'object') next.chats[id] = migrateChat(id, chat, next.activeWorkspace);
   }
+  next.places = {};
+  for (const [id, place] of Object.entries(from.places || {})) if (next.chats[id] && place && place.index >= 0) next.places[id] = place;
   next.activeChat = {};
   for (const [path, id] of Object.entries(from.activeChat || {})) if (next.chats[id]) next.activeChat[path] = id;
   // Someone who already has chats does not need the first-run screens.
@@ -119,7 +124,7 @@ function migrateChat(id, chat, workspace) {
     }
   }
   // What waited was with a process that is gone: the person sends it again.
-  const queue = (Array.isArray(chat.queue) ? chat.queue : []).filter((q) => q && q.id).map(({ allowedTools, next, ...q }) => ({ when: 'next', ...q, sent: false }));
+  const queue = (Array.isArray(chat.queue) ? chat.queue : []).filter((q) => q && q.id).map(({ allowedTools, next, first, again, ...q }) => ({ when: 'next', ...q, sent: false }));
   return { title: 'New chat', sessionId: null, model: null, untrusted: false, pinned: false, unread: false, draft: '', ...chat, id, workspace: chat.workspace || workspace, messages, queue, ...unsaved() };
 }
 
@@ -156,6 +161,7 @@ export async function loadState({ fresh = false } = {}) {
 
 const stamps = new Map(); // chat id -> its stamp when it was last sent
 const touched = new Set();
+let light = true; // nothing but a scroll place changed since the last save
 let saveTimer = null;
 let sending = false;
 let cost = 0; // ms the last save took here
@@ -170,17 +176,19 @@ export function changes() {
   const sent = {};
   for (const [id, chat] of Object.entries(chats)) {
     const stamp = stampOf(chat);
-    if (stamps.get(id) === stamp && !touched.has(id) && chat !== open) continue;
+    if (stamps.get(id) === stamp && !touched.has(id) && (light || chat !== open)) continue;
     sent[id] = saved(chat);
     stamps.set(id, stamp);
   }
   touched.clear();
+  light = true;
   for (const id of stamps.keys()) if (!chats[id]) stamps.delete(id);
   return { base: JSON.stringify(rest), ids: Object.keys(chats), chats: sent };
 }
 
 /** Save soon. Calls close together become one write. */
 export function persist(chatId) {
+  light = false;
   if (chatId) touched.add(chatId);
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(flush, 350);
@@ -188,8 +196,18 @@ export function persist(chatId) {
 
 /** While a reply streams: at most one write a second, none postponed forever. A long chat is saved less often. */
 export function persistSoon(chatId) {
+  light = false;
   if (chatId) touched.add(chatId);
   if (!saveTimer) saveTimer = setTimeout(flush, Math.max(1000, cost * 40));
+}
+
+/** Where a chat is scrolled to; null: at its end. The chats themselves are not written for it. */
+export function setPlace(chatId, place) {
+  const was = state.places[chatId];
+  if (place ? was && was.index === place.index && was.offset === place.offset : !was) return;
+  if (place) state.places[chatId] = place;
+  else delete state.places[chatId];
+  if (!saveTimer) saveTimer = setTimeout(flush, 3000);
 }
 
 /** What became of a save: said once when it goes wrong, and once when it is well again. */
@@ -343,10 +361,17 @@ export function shortPath(p) {
   return home && text.toLowerCase().startsWith(home.toLowerCase()) ? `~${text.slice(home.length)}` : text;
 }
 
+/** In the list from now on. */
+function listFolder(path) {
+  if (state.workspaces.some((w) => w.path === path)) return;
+  state.workspaces.push({ path, name: baseName(path) });
+  state.removedFolders = state.removedFolders.filter((p) => folderKey(p) !== folderKey(path));
+}
+
 /** Add a folder if it is new, and make it the current one. */
 export function openWorkspace(path) {
   if (!path) return;
-  if (!state.workspaces.some((w) => w.path === path)) state.workspaces.push({ path, name: baseName(path) });
+  listFolder(path);
   const changed = state.activeWorkspace !== path;
   state.activeWorkspace = path;
   persist();
@@ -430,7 +455,7 @@ export function openChat(id) {
   const chat = state.chats[id];
   if (!chat) return;
   const moved = state.activeWorkspace !== chat.workspace;
-  if (!state.workspaces.some((w) => w.path === chat.workspace)) state.workspaces.push({ path: chat.workspace, name: baseName(chat.workspace) });
+  listFolder(chat.workspace);
   state.activeWorkspace = chat.workspace;
   state.activeChat[chat.workspace] = id;
   chat.unread = false;
@@ -453,6 +478,7 @@ export function removeChat(id) {
   const chat = state.chats[id];
   if (!chat) return;
   delete state.chats[id];
+  delete state.places[id];
   const wasOpen = state.activeChat[chat.workspace] === id;
   if (wasOpen) state.activeChat[chat.workspace] = null;
   persist();

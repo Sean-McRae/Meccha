@@ -198,6 +198,14 @@ const live = {
     queue$(chat);
     return { ok: true };
   },
+  liveTakeBack: async ({ chat, ids }) => {
+    const c = chats.get(chat);
+    if (!c) return { error: 'Nothing is running in this chat.' };
+    const free = ids.filter((id) => c.waiting.some((m) => m.id === id));
+    c.waiting = c.waiting.filter((m) => !ids.includes(m.id));
+    queue$(chat);
+    return { ok: true, free, taken: ids.filter((id) => !free.includes(id)) };
+  },
   liveInterrupt: async ({ chat }) => {
     const c = chats.get(chat);
     if (!c) return { error: 'Nothing is running in this chat.' };
@@ -345,8 +353,9 @@ contextBridge.exposeInMainWorld('meccha', {
   connectorsList: answer('connectorsList', { ok: true, items: [{ name: 'issues', status: 'connected', tools: 14, detail: '' }, { name: 'design', status: 'error', tools: 0, detail: 'The server closed the connection' }], configPath: 'C:\\Users\\Robin\\AppData\\Roaming\\meccha\\mcp.json' }),
   openConfig: answer('openConfig', true),
 
-  sessionsList: async (cwd) => later({ ok: true, sessions: (scene.sessions || {})[cwd] || [] }),
-  sessionsShow: answer('sessionsShow', { ok: true, session: { meta: { id: 's-1', title: 'Terminal session', model: 'sonata-large' }, messages: [{ role: 'user', content: 'What does this repo do?' }, { role: 'assistant', content: [{ type: 'text', text: 'It imports travel bookings.' }] }] } }),
+  sessionsList: async () => later((scene.answers && scene.answers.sessionsList) || { ok: true, sessions: Object.entries(scene.sessions || {}).flatMap(([cwd, list]) => list.map((s) => ({ cwd, ...s }))) }),
+  onSessionsChanged: on('sessions:changed'),
+  sessionsShow: answer('sessionsShow', { ok: true, whole: true, session: { meta: { id: 's-1', title: 'Terminal session', model: 'sonata-large' }, messages: [{ role: 'user', content: 'What does this repo do?' }, { role: 'assistant', content: [{ type: 'text', text: 'It imports travel bookings.' }] }] } }),
   folderTrust: answer('folderTrust', { ok: true }),
 
   folderTrusted: answer('folderTrusted', { ok: true, folders: [{ folder: 'C:\\code\\atlas', at: '2026-03-02 09:14' }, { folder: 'C:\\code\\harbor-site', at: '2026-02-11 17:40' }] }),

@@ -118,6 +118,17 @@
   margin-top: 34px;
 }
 
+.home-go-on {
+  display: flex;
+  justify-content: center;
+  margin-top: 16px;
+}
+
+.home-go-on > .btn {
+  min-width: 0;
+  max-width: 440px;
+}
+
 /* The sidebar beside it already lists them. */
 @media (min-width: 900px) {
   :root:not([data-sidebar='collapsed']) .home-recent {

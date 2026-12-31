@@ -28,6 +28,7 @@ enum Ask {
     Screens,
     Windows,
     Tree { window: u64, most: usize },
+    Again { window: u64, most: usize },
     Node { id: String },
     Under { window: u64, x: i32, y: i32, until: String },
     Focus,
@@ -61,6 +62,7 @@ fn answer(desk: &mut dyn Desk, ask: Ask) -> Result<Value> {
         Ask::Screens => value(desk.screens()?),
         Ask::Windows => value(desk.windows()?),
         Ask::Tree { window, most } => value(desk.tree(window, most)?),
+        Ask::Again { window, most } => value(desk.again(window, most)?),
         Ask::Node { id } => value(desk.node(&id)?),
         Ask::Under { window, x, y, until } => value(desk.under(window, x, y, &until)?),
         Ask::Focus => value(desk.focus()?),
@@ -232,6 +234,10 @@ impl Desk for Remote {
     }
     fn tree(&mut self, window: u64, most: usize) -> Result<Tree> {
         self.ask(&Ask::Tree { window, most })
+    }
+    fn again(&mut self, window: u64, most: usize) -> Result<Option<Tree>> {
+        // The PowerShell helper cannot: it is read as a whole then.
+        self.ask(&Ask::Again { window, most })
     }
     fn node(&mut self, id: &str) -> Result<Option<Node>> {
         self.ask(&Ask::Node { id: id.into() })

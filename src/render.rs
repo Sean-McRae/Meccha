@@ -477,6 +477,8 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
         if live {
             crate::live::events::also(&event);
         }
+        // Work on the answer, not a word to the person.
+        let checking = matches!(event, AgentEvent::Checking(_));
         match event {
             AgentEvent::Init {
                 session_id: id,
@@ -558,11 +560,15 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                 if opts.format == OutputFormat::StreamJson {
                     // Only echo real user prompts and tool result batches; the
                     // agent emits both kinds through this event.
+                    let mut content = content_blocks_to_json(&message.content);
+                    if crate::live::on() {
+                        crate::live::events::held_is_no_failure(&mut content);
+                    }
                     emit_stream_json(&serde_json::json!({
                         "type": "user",
                         "message": {
                             "role": "user",
-                            "content": content_blocks_to_json(&message.content),
+                            "content": content,
                         },
                         "session_id": session_id,
                         "parent_tool_use_id": null,
@@ -764,6 +770,7 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         "subtype": "status",
                         "status": "notice",
                         "message": message,
+                        "checking": checking,
                         "session_id": session_id,
                     }));
                 }
@@ -908,7 +915,7 @@ mod headless_tests {
 // Scrollback only ever receives finished blocks; everything still happening
 // (the spinner, a thinking preview, running tools and subagents, a partial
 // line of prose, the steering composer) lives in the live region at the
-// bottom of the screen (see `crate::input`). Grammar, per docs/DESIGN.md:
+// bottom of the screen (see `crate::input`). Grammar, per docs/design/transcript.md:
 //
 //   ● Verb(target)        tool call; bullet green on success, red on error
 //     ⎿  summary          one-line result, then an optional short preview

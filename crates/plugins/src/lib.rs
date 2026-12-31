@@ -4,6 +4,7 @@
 //! a plugin brings; it calls only `git`, to fetch.
 
 mod bundled;
+pub mod formats;
 mod git;
 mod market;
 mod plugin;
@@ -13,6 +14,7 @@ mod store;
 mod tests;
 
 pub use git::Place;
-pub use market::{parse as parse_market, Entry, Market, Source, MARKETS};
-pub use plugin::{engines, inside, read, Plugin, Setting, EVENTS, MANIFESTS};
+pub use formats::{MANIFESTS, MARKETS};
+pub use market::{parse as parse_market, Entry, Market, Source};
+pub use plugin::{engines, inside, read, Plugin, Setting, EVENTS};
 pub use store::{Found, Installed, Known, Store, Wanted, OWN};

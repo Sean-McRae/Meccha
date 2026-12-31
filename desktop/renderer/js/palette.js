@@ -4,7 +4,7 @@ import { state, prefs, setPref, currentChat, baseName, shortPath } from './state
 import { on } from './bus.js';
 import { action, allActions, everyAction, getAction, runAction } from './actions.js';
 import { commandPlaces, lineKind, placeOf } from './composer/lines.js';
-import { allSessionsIn, sessionsIn, refreshSessions } from './sessions.js';
+import { refreshSessions, sessionsEverywhere } from './sessions.js';
 import { isRunning } from './chat/engine.js';
 import { chatEntry, sessionEntry, shortTime } from './chat-list.js';
 import { createContentIndex, rank, pieces } from './palette-search.js';
@@ -26,7 +26,7 @@ const chatItems = () => Object.values(state.chats).map(chatEntry);
 
 const sessionItems = () => {
   const hidden = new Set(hiddenSessions());
-  return state.workspaces.flatMap((ws) => sessionsIn(ws.path).filter((s) => !hidden.has(s.id)).map((s) => sessionEntry(s, ws.path)));
+  return sessionsEverywhere().filter((s) => !hidden.has(s.id)).map((s) => sessionEntry(s, s.cwd));
 };
 
 const actionItems = () =>
@@ -260,7 +260,7 @@ function openPalette(scope = 'all') {
     else return;
     ev.preventDefault();
   });
-  // Sessions of folders nobody opened yet arrive while the palette is up.
+  // What a terminal saved meanwhile arrives while the palette is up.
   const off = on('sessions', () => {
     clearTimeout(timer);
     timer = setTimeout(() => draw({ keep: true }), 80);
@@ -289,12 +289,7 @@ function readAhead() {
     if (!index.fill(Object.values(state.chats))) setTimeout(turn, 4);
   };
   setTimeout(turn, 30);
-  (async () => {
-    for (const ws of state.workspaces) {
-      if (!palette) return;
-      if (!allSessionsIn(ws.path).length) await refreshSessions(ws.path).catch(() => {});
-    }
-  })();
+  refreshSessions();
 }
 
 // ── Shortcuts ────────────────────────────────────────────────────────────
@@ -308,6 +303,7 @@ function shortcutGroups() {
   const newline = prefs().sendKey === 'mod+enter' ? 'enter' : 'shift+enter';
   add('Writing', 'Send the message', prefs().sendKey === 'mod+enter' ? 'mod+enter' : 'enter');
   add('Writing', 'New line', newline);
+  add('Writing', 'Interrupt and send', 'mod+shift+enter');
   for (const a of everyAction()) if (a.keys) add(/^composer|^mode|^model/.test(a.id) ? 'Writing' : a.group || 'More', a.title, a.keys);
   add('List of chats', 'Move', ['up', 'down']);
   add('List of chats', 'Open', 'enter');

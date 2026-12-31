@@ -221,7 +221,7 @@ function workplace() {
 
 function start(place, model, options, stdin = 'ignore') {
   const env = { ...process.env };
-  for (const key of Object.keys(env)) if (/^(ANTHROPIC|OPENAI|MECCHA|CLAUDE)/i.test(key)) delete env[key];
+  for (const key of Object.keys(env)) if (/^(ANTHROPIC|OPENAI|MECCHA)/i.test(key)) delete env[key];
   Object.assign(env, { MECCHA_CONFIG_DIR: place.config, MECCHA_MACHINE_DIR: place.machine, MECCHA_UPDATE_URL: model.url, MECCHA_PACE: place.marks });
   if (place.programs) {
     const key = Object.keys(env).find((k) => /^path$/i.test(k)) ?? 'PATH';

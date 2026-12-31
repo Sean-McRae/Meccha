@@ -184,6 +184,23 @@ test('a message goes into the running reply, another waits, one is taken back', 
   assert.ok(!JSON.stringify(model.requests).includes('never'));
 });
 
+test('what waits is given back in one go, and what was taken in is not', async () => {
+  script = ({ ask: words, results }) => (words === 'start' && !results.length ? [{ tool: 'Bash', input: { command: 'node -e "setTimeout(()=>{},500)"' } }] : [{ text: `${words} `.repeat(30), pace: 30 }]);
+  await say('back', 'start', { mode: 'bypassPermissions' });
+  await until(() => events('back', 'assistant').length);
+  await ask('live:send', { chat: 'back', id: 'in', text: 'in', cwd: dir, when: 'now' });
+  await until(() => events('back', 'steered').length);
+  ask('live:send', { chat: 'back', id: 'b1', text: 'one', cwd: dir, when: 'next' });
+  await ask('live:send', { chat: 'back', id: 'b2', text: 'two', cwd: dir, when: 'next' });
+  assert.deepStrictEqual(await ask('live:takeBack', { chat: 'back', ids: ['in', 'b2', 'b1'] }), { ok: true, free: ['b2', 'b1'], taken: ['in'] });
+  await ask('live:send', { chat: 'back', id: 'b1', text: 'one', cwd: dir, when: 'next' });
+  assert.deepStrictEqual((await ask('live:takeBack', { chat: 'back', ids: ['b1'] })).free, ['b1']);
+  await until(() => events('back', 'result').length);
+  await wait(150);
+  assert.strictEqual(events('back', 'turn').length, 1);
+  assert.ok((await ask('live:takeBack', { chat: 'nobody', ids: ['x'] })).error);
+});
+
 test('stop ends the turn and what it ran; the process stays', async () => {
   fs.writeFileSync(path.join(dir, 'beat.js'), "setInterval(() => require('fs').appendFileSync('beat.txt', '.'), 50); setTimeout(() => process.exit(), 30000);");
   const beats = () => (fs.existsSync(path.join(dir, 'beat.txt')) ? fs.statSync(path.join(dir, 'beat.txt')).size : 0);

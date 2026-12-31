@@ -108,7 +108,7 @@
 {"in":{"type":"command","id":"p1","line":"/provider"}}
 {"out":{"type":"queue","ids":["p1"]}}
 {"out":{"type":"queue","ids":[]}}
-{"out":{"kind":"question","agent":null,"questions":[{"header":"Connect a provider","question":"Where should Meccha send prompts?","options":[{"label":"Anthropic API","description":"Claude models · needs an API key"},{"label":"OpenAI API","description":"GPT models · needs an API key"},{"label":"A server on this machine","description":"Ollama, LM Studio, llama.cpp, vLLM"},{"label":"Another server","description":"Any OpenAI- or Anthropic-compatible URL"}],"multi":false,"other":false}],"text":"Now: 127.0.0.1:1 · play-large","type":"ask","id":"a1"}}
+{"out":{"kind":"question","agent":null,"questions":[{"header":"Connect a provider","question":"Where should Meccha send prompts?","options":[{"label":"Anthropic API","description":"Online service · needs an API key"},{"label":"OpenAI API","description":"Online service · needs an API key"},{"label":"A server on this machine","description":"Ollama, LM Studio, llama.cpp, vLLM"},{"label":"Another server","description":"Any OpenAI- or Anthropic-compatible URL"}],"multi":false,"other":false}],"text":"Now: 127.0.0.1:1 · play-large","type":"ask","id":"a1"}}
 {"in":{"type":"answer","id":"a1","choice":"deny"}}
 {"out":{"type":"ask_closed","id":"a1","why":"answered"}}
 {"out":{"type":"output","id":"p1","markdown":"","done":true,"ok":true}}

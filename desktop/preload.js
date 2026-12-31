@@ -68,8 +68,9 @@ contextBridge.exposeInMainWorld('meccha', {
   openConfig: call('config:open'),
 
   // Sessions and trust
-  sessionsList: (cwd) => ipcRenderer.invoke('sessions:list', { cwd }),
+  sessionsList: call('sessions:list'),
   sessionsShow: (id, cwd) => ipcRenderer.invoke('sessions:show', { id, cwd }),
+  onSessionsChanged: on('sessions:changed'),
   folderTrusted: call('security:trusted'),
   folderRevoke: (dir) => ipcRenderer.invoke('security:revoke', { dir }),
   auditLog: call('security:audit'),
@@ -81,6 +82,7 @@ contextBridge.exposeInMainWorld('meccha', {
   liveAhead: call('live:ahead'),
   liveSend: call('live:send'),
   liveUnqueue: call('live:unqueue'),
+  liveTakeBack: call('live:takeBack'),
   liveInterrupt: call('live:interrupt'),
   liveAnswer: call('live:answer'),
   liveCommand: call('live:command'),

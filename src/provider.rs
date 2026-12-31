@@ -760,6 +760,9 @@ pub enum Delta {
     /// Characters of a tool call's arguments streamed so far in this piece
     /// (a long Write streams for minutes): progress, not content.
     ToolInput(usize),
+    /// The same piece itself, with the name of the call it belongs to: for
+    /// whoever breaks the reply off and hands back what there was of it.
+    Arguments(String, String),
     /// A tool call is whole while the reply goes on: the reply up to and with
     /// it. Only for a caller that goes on from a broken reply
     /// ([`CallOptions::goes_on`]): once told, it is never asked for again.
@@ -2458,7 +2461,7 @@ const OLD_CHECKS: [&str; 3] = ["<blind_judge>", "<held_against_the_best>", "<wha
 /// report, a decision about a held action. Nobody asked
 /// anything new, so the reasoning so far still counts.
 fn is_turn_context(block: &Block) -> bool {
-    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || OLD_CHECKS.iter().any(|open| text.starts_with(open)) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::GO_ON_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || crate::mission::is_notice(text))
+    matches!(block, Block::Text { text } if text.starts_with(TURN_CONTEXT_OPEN) || OLD_CHECKS.iter().any(|open| text.starts_with(open)) || text.starts_with(crate::first_look::OPEN) || text.starts_with("<agent-report ") || text.starts_with(crate::agent::CUT_OFF_OPEN) || text.starts_with(crate::agent::BROKEN_OFF_OPEN) || text.starts_with(crate::agent::REPORT_OPEN) || text.starts_with(crate::agent::GO_ON_OPEN) || text.starts_with(crate::agent::ONLY_THOUGHT_OPEN) || crate::mission::is_notice(text))
 }
 
 /// A message of its own that holds only what the harness said.

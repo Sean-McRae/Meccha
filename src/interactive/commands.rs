@@ -440,7 +440,7 @@ fn hook_facts(agent: &Agent) -> Vec<Value> {
     let mut from: Vec<(Value, String)> = loaded.setting_files.iter().map(|file| (config_page::read_json(Path::new(file)).get("hooks").cloned().unwrap_or_default(), file.clone())).collect();
     from.extend(loaded.plugins.iter().flat_map(|p| p.pack.hooks.iter().map(|hooks| (serde_json::from_str(&p.pack.fill(&hooks.to_string())).unwrap_or_default(), format!("plugin {}", p.name)))));
     let project = meccha_sys::path::shown(&agent.runtime.cwd).to_string();
-    let runs = |action: &Value| ["command", "url", "prompt"].iter().find_map(|k| action[*k].as_str()).unwrap_or("").replace("${CLAUDE_PROJECT_DIR}", &project);
+    let runs = |action: &Value| meccha_plugins::formats::fill(["command", "url", "prompt"].iter().find_map(|k| action[*k].as_str()).unwrap_or(""), "PROJECT_DIR", &project);
     let does = |matcher: &Value| (matcher["matcher"].clone(), matcher["hooks"].as_array().into_iter().flatten().map(runs).collect::<Vec<_>>());
     let mut events: Vec<&String> = agent.runtime.hooks.hooks.keys().collect();
     events.sort();

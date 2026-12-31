@@ -9,7 +9,7 @@ import { action } from '../actions.js';
 import { h } from '../ui/dom.js';
 import { icon } from '../ui/icon.js';
 import { focusComposer } from '../composer.js';
-import { page, segments } from './transcript.js';
+import { page, segments, SUMMED_UP } from './transcript.js';
 import { changesOf, describeStep, numberedLines, plural, shellResult, summarize } from './tools.js';
 import { parse } from './markdown.js';
 
@@ -157,6 +157,7 @@ function piecesOf(msg, { root = '', thinking = true } = {}) {
   for (const part of segments(msg.blocks, { thinking })) {
     if (part.type === 'said') out.push(...said(part.block));
     else if (part.type === 'text') out.push({ read: part.block.text });
+    else if (part.type === 'summary') out.push({ say: SUMMED_UP });
     else {
       const { lead, target, where } = summarize(part.blocks, root, { count: false });
       out.push({ say: [lead, target, where].filter(Boolean).join(' '), blocks: part.blocks });

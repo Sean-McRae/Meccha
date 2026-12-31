@@ -1022,7 +1022,7 @@ mod tests {
         assert_eq!(local.profile.matched, ["anthropic_compatible"], "how to speak to it is known, not what it is");
         assert_eq!(local.profile.sampling.temperature, Some(0.7));
         assert_eq!(local.profile.limits.window(), 32_768, "unknown and unprobed: the fallback, not 200k");
-        // A Claude model behind a gateway keeps the server's sampling.
+        // Such a model behind a gateway keeps the server's sampling.
         let gateway = registry("http://litellm.local:4000", Protocol::Openai).build("anthropic.claude-sonnet-4-5", None, None);
         assert_eq!(gateway.profile.sampling.mode, SamplingMode::ServerDefault);
         assert!(gateway.profile.sampling.exclusive_temperature_top_p);

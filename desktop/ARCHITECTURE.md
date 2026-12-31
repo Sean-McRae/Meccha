@@ -78,7 +78,8 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
-| `sessions` | path | the CLI's saved sessions of a folder were read |
+| `sessions` | | the CLI's saved sessions were read, of all folders at once, or could not be (`reading` in sessions.js) |
+| `joined` | `{ chatId, before }` | a chat got messages only the program had; `before` of them stand in front |
 | `mode`, `model` | | what the pickers show changed: another choice, another chat on screen, or the session changed it itself |
 | `autonomy` | | full autonomy went on or off, here or for every chat; `autonomy-refused`: the session said no; `autonomy-ends`: a mode that asks was chosen |
 | `prefs` | `{ key, value }` | a preference changed |
@@ -93,7 +94,8 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 
 `state` is saved as `desktop-state.json` (see `defaults()` and
 `DEFAULT_PREFS` in `state.js`). `state.hiddenSessions` holds ids of CLI
-sessions whose chat was deleted here; `prefs.paletteUsed` counts chosen actions,
+sessions whose chat was deleted here; `state.removedFolders` the folders taken
+off the list, `state.places` where each chat is scrolled to; `prefs.paletteUsed` counts chosen actions,
 `state.homeDrafts` keeps what was typed on each folder's home screen, and
 `prefs.fullAccessExplained` that full access was explained once,
 `prefs.autonomyExplained` that full autonomy was.
@@ -108,6 +110,7 @@ both and reach a running session at once.
 ```
 chat    { id, workspace, title, sessionId, model, messages[], queue[], untrusted, pinned, pinnedAt?,
           unread, draft, draftFiles[], fromCli?, createdAt, updatedAt,
+          whole?, seenAt?       all of a saved session was read; the state of its file that is known
           settings?: { mode, model, effort },   model and effort null: Meccha's own configuration
           asks[], live }                        not saved: they end with the process
 
@@ -122,6 +125,7 @@ reply   { role: 'assistant', blocks[], done, error, stopped, status, notes[], mo
           `why`: Meccha began this turn itself (a helper reported, a mission goes on)
 block   { type: 'text' | 'thinking', text, live? }
         { type: 'user', id, text, attachments, at }      a message that went into the running reply
+        { type: 'summary', text, at }                    Meccha summed up what stands above
         { type: 'tool', id, name, input, summary, result, startedAt, endedAt,
           status: running | ok | error | denied | stopped,
           tail?: ['last lines while it runs'],
@@ -132,7 +136,8 @@ block   { type: 'text' | 'thinking', text, live? }
 
 queue[] { id, text, attachments, when: now | next, sent }
           sent and `now`: goes into the running reply at its next step; sent and `next`: after it;
-          not sent (after a stop, an error or a restart): waits for the person
+          not sent (after a stop, an error or a restart): waits for the person;
+          first: goes as soon as the reply has ended; again: goes behind that one
 
 asks[]  { id, run, kind: permission | plan | question | input, agent, tool, toolUseId, input, title, warnings[],
           said, reason, always, text, questions[], prompt, secret, at, answering }
@@ -259,6 +264,8 @@ is listed under the reply (`chat/account.js`).
 | `stopTask(chatId, taskId)` | One background command or helper |
 | `get(chatId, what, { agent, cwd })` | `commands`, `state`, `models`, `agent` → `{ ok, data }`. `commands` also works without a chat (`null` with `cwd`) |
 | `unqueue(chatId, id)`, `sendQueued(chatId, id)` | Take back a message that waits (gives it back), send one now |
+| `interruptWith(chatId, id)` | End the reply and begin the next one with this waiting message. All that waits is taken back from the session first, then it is told to stop; when the turn has ended the message goes, and with its `turn` the others, in their order. `send` with `when: 'first'` does the same with a new one |
+| `endByForce(chatId)` | A step does not stop: its process ends. Offered 4 s after a stop (`msg.slow`) |
 | `isRunning`, `runningChats`, `queued` | as before |
 
 ## The bridge (`window.meccha`, preload.js)
@@ -299,7 +306,8 @@ something that can happen in normal use.
 | `liveOpen({ chat, cwd, sessionId, mode, model, effort })` | starts the chat's process, or does nothing when it runs. → `{ ok, run, full }`; `run` names this process |
 | `liveSend({ …the same, id, text, files, when })`, `liveCommand({ …, id, line })` | open it when needed. Failures: `{ error, failure?: { title, detail, action } }` |
 | `liveAnswer({ chat, run, id, choice, note, answers, text })` | only to the process that asked, only while it asks |
-| `liveUnqueue({ chat, id })`, `liveInterrupt({ chat })`, `liveSet({ chat, mode, model, effort })`, `liveStopTask({ chat, id })`, `liveClose({ chat })` | `{ ok }` or `{ error }` |
+| `liveTakeBack({ chat, ids })` | `{ ok, free, taken }`: the waiting messages the session has no more, and those it has begun with or takes in. Neither: it did not answer in time |
+| `liveUnqueue({ chat, id })`, `liveInterrupt({ chat })`, `liveSet({ chat, mode, model, effort })`, `liveStopTask({ chat, id })`, `liveClose({ chat, force })` | `{ ok }` or `{ error }` |
 | `liveShowWindow({ chat, window })` | brings a window forward that Meccha works in: a line `{"type":"show_window","id","window"}`, answered by a `got`. Only a click of the person calls it |
 | `liveRefresh({ cwd?, except? })` | what a session reads at its start has changed: idle ones begin anew with their next message, busy ones when they are done. `except`: the session that made the change |
 | `folderTrusted()`, `folderRevoke(dir)` | `{ ok, folders: [{ folder, at }] }`, `{ ok, error? }`: out of `meccha trust` |
@@ -349,6 +357,10 @@ the messages) or 300 ms (any of them): `LIMIT` in `main/playtest-measure.js`.
 `long` opens a chat of 2,000 messages (`MECCHA_PLAYTEST_MESSAGES`), scrolls it,
 writes, copies and searches in it, and fails when memory grows, a frame takes
 too long or a place stays empty.
+
+`jump` sends waiting messages at once: past a command, a helper, an open question,
+a step that does not stop and a program that ended, and at every moment around
+the end of a step; with the stand-in also what goes on after the answer.
 
 `first` (run with `--part=first` only) starts with nothing saved and an empty
 home folder, and goes from the welcome to the first permission.

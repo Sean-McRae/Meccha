@@ -415,8 +415,14 @@ pub async fn select(cwd: &Path, state: &AppState, session: &str, changed: &[Path
         return Vec::new();
     }
     let langs: HashSet<&str> = changed.iter().filter_map(|p| language_of(p)).collect();
+    // Begun in the home folder, the work is on the project the files are in.
+    let root = crate::around::project(cwd, &changed);
+    let cwd = root.as_path();
     let root = cwd.to_path_buf();
     let candidates: Vec<(PathBuf, &'static str, String)> = tokio::task::spawn_blocking(move || {
+        if crate::config::is_home_or_above(&root) {
+            return Vec::new();
+        }
         super::walk_files(&root, 30_000, |p| language_of(p).is_some_and(|l| langs.iter().any(|c| super::same_family(c, l))))
             .into_iter()
             .filter_map(|p| {

@@ -654,6 +654,41 @@
   padding: 4px 4px 0;
 }
 
+.summed-up {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0 12px;
+  margin: 6px 0;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  line-height: 24px;
+}
+
+.summed-up::before,
+.summed-up::after {
+  flex: 1;
+  height: 1px;
+  margin-top: 12px;
+  background: var(--line);
+  content: '';
+}
+
+.summed-up::after {
+  order: 1;
+}
+
+/* Opened, its words take the whole width under the line. */
+.summed-up > .disclosed {
+  display: contents;
+}
+
+.summed-up .reply-notes {
+  order: 2;
+  flex: 0 0 100%;
+  min-width: 0;
+}
+
 .said-clearer {
   max-width: 100%;
   padding: 6px 4px 0;

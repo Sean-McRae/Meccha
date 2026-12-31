@@ -1,0 +1,26 @@
+name: Something is wrong
+description: Meccha does not do what it should.
+body:
+  - type: markdown
+    attributes:
+      value: Leave out keys, passwords and private text. Report a security hole [in private](https://github.com/Sean-McRae/Meccha/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: The steps that lead there help most. Pictures are welcome.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      description: "`meccha version`, or Settings in the app, and your system."
+      placeholder: 0.24.0, desktop app, Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Model, and what `meccha doctor` says
+      description: If it has to do with the model or the connection.

@@ -1,6 +1,7 @@
 // The message box. One element for the home screen and for a chat: it keeps a
 // draft for each of them, and everything that can go with a message.
 import * as engine from './chat/engine.js';
+import { afterAnswer } from './chat/working.js';
 import { state, currentChat, prefs, setPref, baseName } from './state.js';
 import { on } from './bus.js';
 import { action, runAction } from './actions.js';
@@ -231,7 +232,7 @@ function hintText() {
   const full = hasContent();
   const sendKeys = keyParts(prefs().sendKey).join(IS_MAC ? '' : '+');
   if (voice.tone === 'info' && full) return `${voice.text}. ${sendKeys} sends.`;
-  if (full && replying() && lineNow().kind === 'message' && ((prefs().hintsSeen || {}).steer || 0) < 4) return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
+  if (full && replying() && lineNow().kind === 'message' && !afterAnswer(currentChat().messages.at(-1)) && ((prefs().hintsSeen || {}).steer || 0) < 4) return `Goes into the running work. ${keyParts('alt+enter').join(IS_MAC ? '' : '+')} sends it after this.`;
   if (input.value.trim() && prefs().sendKey === 'mod+enter') return `${sendKeys} sends`;
   return '';
 }
@@ -406,8 +407,14 @@ export function installComposer() {
       stop();
       return;
     }
-    if (ev.key !== 'Enter' || ev.shiftKey) return;
     const mod = IS_MAC ? ev.metaKey : ev.ctrlKey;
+    if (ev.key === 'Enter' && ev.shiftKey && mod) {
+      ev.preventDefault();
+      if (hasContent()) submit('first');
+      else queue.first();
+      return;
+    }
+    if (ev.key !== 'Enter' || ev.shiftKey) return;
     if (prefs().sendKey === 'mod+enter' && !mod && !ev.altKey) return;
     ev.preventDefault();
     submit(ev.altKey ? 'next' : 'now');

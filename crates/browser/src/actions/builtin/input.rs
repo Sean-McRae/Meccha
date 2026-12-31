@@ -15,7 +15,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::actions::registry::py_strip;
-use crate::input::heard::{has_moved, AtOnce, Heard, Meant, Put, NOT_TYPED};
+use crate::input::heard::{has_moved, AtOnce, Heard, Meant, Put, MOVED, NOT_TYPED};
 use crate::input::secret::{is_secret_node, DOTS};
 use crate::pyfmt::{py_json, py_str, truthy};
 use crate::traits::{ActionCtx, ActionResult, EnhancedNode, ParamKind, ParamSpec};
@@ -98,7 +98,9 @@ async fn input(ctx: &ActionCtx, p: Map<String, Value>) -> BuResult<ActionResult>
         let mut msg = format!("Typed {}", quoted(&text));
         let actual = metadata.as_mut().and_then(|m| m.remove("actual_value"));
         if let Some(actual) = actual.filter(|v| !v.is_null()) {
-            if actual.as_str() != Some(text.as_str()) {
+            if actual == "" && !text.is_empty() {
+                msg.push_str("\n\u{26a0}\u{fe0f} Note: the field is empty now. Either the page took the text out of it, or it never kept it: look at the page before you go on.");
+            } else if actual.as_str() != Some(text.as_str()) {
                 msg.push_str(&format!(
                     "\n\u{26a0}\u{fe0f} Note: the field's actual value {} differs from typed text {}. The page may have reformatted or autocompleted your input.",
                     quoted(&py_str(&actual)),
@@ -176,6 +178,9 @@ pub async fn on_type_text(
                 .map_err(|_| BuError::browser("the field did not answer in time; nothing was typed"))??;
             let page = &ctx.page;
             let heard = Heard::active(page.cdp(), &ctx.instance, page.session_id()).await;
+            if heard.is_none() && matches!(node.tag.as_str(), "input" | "textarea") && !something_has_the_focus(page).await {
+                return Err(moved(format!("{MOVED}typed: nothing has the keyboard after a click on the field. Look at the page as it is now and decide")));
+            }
             type_guarded(ctx, text, &heard).await?;
             Ok(None)
         }

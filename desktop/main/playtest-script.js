@@ -34,6 +34,12 @@ const scriptFor = (dir) => ({ ask, results }) => {
     if (!results.length) return [{ text: 'This needs a folder.' }, { tool: 'Bash', input: { command: 'node make.js made-by-playtest', description: 'Make a folder' } }];
     return [{ text: /said no|not allowed|denied/i.test(results[0]) ? 'WAS-REFUSED' : 'WAS-ALLOWED' }];
   }
+  if (said('long and dangerous')) {
+    // Answered no; there is no such remote in any case.
+    const lines = (word) => Array.from({ length: 40 }, (_, i) => `echo ${word} ${i + 1}`).join('\n');
+    if (!results.length) return [{ tool: 'Bash', input: { command: `${lines('before')}\ngit push --force nowhere main\n${lines('after')}`, description: 'Say a lot' } }];
+    return [{ text: /said no|not allowed|denied/i.test(results[0]) ? 'WAS-REFUSED' : 'WAS-ALLOWED' }];
+  }
   if (said('question')) {
     if (results.length) return [{ text: `CHOSEN: ${(/Red|Blue|The old one/.exec(results[0]) || ['nothing'])[0]}` }];
     return [{ tool: 'AskUserQuestion', input: { questions: [{ header: 'Boat', question: 'Which boat goes first?', multiSelect: false, options: [{ label: 'Red', description: 'The fast one' }, { label: 'Blue', description: 'The big one' }] }] } }];
@@ -80,6 +86,8 @@ const scriptFor = (dir) => ({ ask, results }) => {
   if (said('slow')) return [{ text: `${/slow (\w+)/.exec(ask)[1]}-START ${'and on it goes '.repeat(30)}${/slow (\w+)/.exec(ask)[1]}-END`, pace: 40 }];
   if (said('endless')) return results.length ? [{ text: LONG, pace: 60 }] : [{ text: 'STOP-ME: starting a command that runs for a minute.' }, { tool: 'Bash', input: { command: BEAT } }];
   if (said('after the stop')) return [{ text: 'AFTER-STOP-OK' }];
+  if (said('hangs')) return [{ text: 'HANGS-START' }, { wait: 9000 }, { text: 'HANGS-END' }];
+  if (said('checked')) return [{ text: 'CHECKED-ANSWER: the page is ready.', check: 60000 }];
   if (said('no key')) return [{ status: 401, body: '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}' }];
   return null;
 };
