@@ -458,12 +458,17 @@ fn decide_trust(cli: &Cli, cwd: &Path, can_ask: bool) -> Option<bool> {
     trust::ask(&config, cwd, &state, color)
 }
 
-/// `meccha trust [DIR] [--revoke] [--list]`.
-fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, color: bool) -> Result<i32> {
+/// `meccha trust [DIR] [--revoke] [--list [--json]]`.
+fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, json_out: bool, color: bool) -> Result<i32> {
     use crate::security::trust;
     let config = crate::config::config_dir();
     if list {
         let store = trust::load(&config);
+        if json_out {
+            let folders: Vec<Value> = store.folders.iter().map(|(folder, entry)| json!({"folder": folder, "trusted_at": entry.trusted_at, "exists": Path::new(folder).is_dir()})).collect();
+            cli_out::put(&format!("{}\n", json!({"folders": folders})));
+            return Ok(0);
+        }
         if store.folders.is_empty() {
             cli_out::put(&format!("{}\n", cli_out::muted("  No trusted folders", color)));
         }
@@ -486,7 +491,8 @@ fn run_trust(cli: &Cli, dir: Option<PathBuf>, revoke: bool, list: bool, color: b
         Some(dir) => resolve_user_path(&dir.to_string_lossy(), &std::env::current_dir()?),
         None => resolve_cwd(cli)?,
     };
-    if !dir.is_dir() {
+    // Trust in a folder that is gone can still be taken back.
+    if !dir.is_dir() && !revoke {
         return Err(anyhow!("{} is not a folder", dir.display()));
     }
     // Whether a folder's own settings, hooks and servers run is the user's
@@ -2288,7 +2294,7 @@ async fn run(mut cli: Cli) -> Result<i32> {
         Some(CliCommand::Trust { .. }) | Some(CliCommand::Audit { .. }) => {
             quiet_broken_pipes();
             return match command {
-                Some(CliCommand::Trust { dir, revoke, list }) => run_trust(&cli, dir, revoke, list, color),
+                Some(CliCommand::Trust { dir, revoke, list, json }) => run_trust(&cli, dir, revoke, list, json, color),
                 Some(CliCommand::Audit { verify, lines, json }) => run_audit(verify, lines, json, color),
                 _ => unreachable!(),
             };

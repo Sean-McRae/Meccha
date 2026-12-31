@@ -29,6 +29,7 @@ pub(crate) fn refresh_vocabulary(agent: &Agent, files: &[String]) {
 
 pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
     ("settings", "Microphone, language, and what happens when you finish"),
+    ("set <setting> <value>", "Change one of them: microphone, language, send or waveform"),
     ("off", "Turn voice off; ctrl+t does nothing again"),
 ];
 

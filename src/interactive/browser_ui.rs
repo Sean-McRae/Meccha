@@ -20,6 +20,7 @@ pub(crate) async fn browser_command(args: &str, color: bool) -> Result<()> {
                 None => "The browser forgets your logins when it closes.".to_string(),
             });
             let mut actions = vec![if kept.is_some() { page::action("Keep none in this session", "/browser private") } else { page::action("Keep them", "/browser keep") }];
+            actions.push(page::action("Always keep none", "/config set browser-sign-ins keep-none"));
             actions.push(page::action("Delete all of them", "/browser forget"));
             page::note("/browser private keeps none for the rest of this session, /browser keep keeps them again, /browser forget deletes them.");
             page::data("browser", json!({"keeps_logins": kept.is_some(), "folder": kept.as_ref().map(|dir| meccha_sys::path::shown(dir).to_string()), "actions": actions}));
@@ -31,7 +32,7 @@ pub(crate) async fn browser_command(args: &str, color: bool) -> Result<()> {
         "private" => {
             crate::tools::browser::close().await;
             kept::keep_logins_in(None);
-            out_ok_hint("Private browser for this session", "\"browser\": {\"keep_logins\": false} in config.json for always", color);
+            out_ok_hint("Private browser for this session", "/config set browser-sign-ins keep-none for always", color);
         }
         "keep" => {
             if kept::logins_kept_in().is_none() {

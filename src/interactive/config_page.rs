@@ -46,6 +46,7 @@ enum What {
     Sandbox,
     Review,
     Security,
+    Logins,
     Theme,
     Motion,
     ScreenReader,
@@ -61,6 +62,8 @@ enum What {
     Recheck,
     Memory,
 }
+
+pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[("set <setting> <value>", "Change one setting, by its name")];
 
 const ON_OFF: &[Opt] = &[Opt("true", "on", ""), Opt("false", "off", "")];
 const OFF_ON: &[Opt] = &[Opt("false", "off", ""), Opt("true", "on", "")];
@@ -118,6 +121,15 @@ const SETTINGS: &[Setting] = &[
         about: "",
     },
     Setting { section: "Safety", label: "Trust and secrets", what: What::Security, saved: Saved::ByCommand, options: &[], opens: Some(("/security", false)), about: "Whether this folder's own settings count, which hosts may be reached, known secrets" },
+    Setting {
+        section: "Safety",
+        label: "Browser sign-ins",
+        what: What::Logins,
+        saved: Saved::Config(&["browser", "keep_logins"]),
+        options: &[Opt("true", "keep", "Sites know you again next time; only you can read them"), Opt("false", "keep none", "The browser forgets every sign-in when it closes")],
+        opens: Some(("/browser", true)),
+        about: "",
+    },
     Setting { section: "Look", label: "Theme", what: What::Theme, saved: Saved::ByCommand, options: &[], opens: Some(("/appearance", true)), about: "Colours, light or dark, and the background, with a live preview" },
     Setting {
         section: "Look",
@@ -184,7 +196,7 @@ fn at<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(root, |v, key| v.get(key)).filter(|v| !v.is_null())
 }
 
-fn read_json(path: &Path) -> Value {
+pub(super) fn read_json(path: &Path) -> Value {
     std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null)
 }
 
@@ -243,6 +255,7 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::Review => json!(agent.runtime.auto_verify),
         What::LookFirst => json!(agent.runtime.app_config.look_first.unwrap_or(true)),
         What::Agents => crate::swarm::limit().to_value(),
+        What::Logins => json!(crate::browser::kept::logins_kept_in().is_some()),
         What::Questions => json!(settings.missions.deadline_secs(false)),
         What::Advisers => json!(settings.missions.collective()),
         What::Motion if crate::motion::is_default() => Value::Null,
@@ -303,6 +316,12 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Motion | What::ScreenReader => {
             crate::motion::settings_changed();
             return None;
+        }
+        What::Logins => {
+            // One that is open goes on as it was opened.
+            let keep = value.as_bool().unwrap_or(true);
+            crate::browser::kept::keep_logins_in(keep.then(crate::tools::browser::logins_dir));
+            return Some("Counts from the next browser that opens".to_string());
         }
         _ => {}
     }

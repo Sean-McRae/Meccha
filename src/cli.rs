@@ -371,6 +371,9 @@ pub enum CliCommand {
         /// List trusted folders
         #[arg(long)]
         list: bool,
+        /// With --list: print machine-readable JSON
+        #[arg(long, requires = "list")]
+        json: bool,
     },
     /// Show the security audit log, or check that nothing in it was changed
     Audit {

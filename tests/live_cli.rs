@@ -531,7 +531,7 @@ fn every_command_speaks_markdown_and_gives_its_facts() {
         ("/voice settings", ""), ("/notify", "notify"), ("/inbox", "inbox"), ("/inbox history", "inbox"), ("/inbox who", ""), ("/checkpoints", "checkpoints"), ("/rewind", "rewind"),
         ("/diff", "diff"), ("/sessions", "sessions"), ("/resume", ""), ("/doctor", "doctor"), ("/tasks", ""), ("/todos", "todos"), ("/subagents", ""), ("/org", ""), ("/mission", ""),
         ("/mission decisions", ""), ("/mission held", ""), ("/catchup", ""), ("/digest", ""), ("/transcript", ""), ("/workflow", ""), ("/memory index", ""), ("/memory open", ""),
-        ("/memory credit", ""), ("/provider now", ""), ("/undo", "restored"),
+        ("/memory credit", ""), ("/memory inbox", ""), ("/provider now", ""), ("/undo", "restored"),
     ];
     for (at, (command, kind)) in commands.iter().enumerate() {
         let (said, done) = live.command(&format!("c{at}"), command);
@@ -582,6 +582,60 @@ fn what_a_page_does_is_a_command_line() {
     assert_eq!(live.command("d3", &act("Conversation and files")).1["ok"], true);
     assert!(!folders.work.path().join("note.txt").exists());
     live.close();
+}
+
+#[test]
+fn what_helpers_propose_is_kept_only_when_the_person_says_so() {
+    let (url, _asked) = model(vec![text("Hello.")]);
+    let folders = folders(&url);
+    let place = folders.work.path().join(".meccha/memory");
+    let inbox = place.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let propose = |name: &str, value: &str| {
+        let proposal = json!({"by": "w-T1", "ts": "2026-12-30T10:00:00Z", "action": "claim", "input": {"key": name, "value": value}});
+        std::fs::write(inbox.join(format!("w-t1-{name}.json")), proposal.to_string()).unwrap();
+    };
+    propose("db.port", "5433");
+    propose("db.name", "shop");
+    let mut live = Live::start(&folders, FREE);
+    let (said, done) = live.command("a1", "/memory inbox");
+    is_clean("/memory inbox", &said);
+    let proposals = rows(&done["data"]["proposals"]).to_vec();
+    assert_eq!((done["data"]["kind"].as_str(), proposals.len()), (Some("memory_inbox"), 2), "{done}");
+    assert_eq!(live.command("a2", "/memory inbox").1["data"]["proposals"].as_array().unwrap().len(), 2, "looking keeps nothing");
+    let port = proposals.iter().find(|p| p["text"] == "db.port: 5433").unwrap_or_else(|| panic!("{done}"));
+    let name = proposals.iter().find(|p| p["text"] == "db.name: shop").unwrap();
+    assert_eq!(live.command("a3", "/memory accept 000000").1["ok"], false);
+    assert_eq!(live.command("a4", line(port, 0)).1["ok"], true);
+    assert_eq!(live.command("a5", line(name, 1)).1["ok"], true);
+    let (_, open) = live.command("a6", "/memory open");
+    let claims = rows(&open["data"]["claims"]);
+    assert_eq!(claims.iter().map(|c| c["key"].as_str().unwrap()).collect::<Vec<_>>(), ["db.port"], "{open}");
+    assert_eq!(open["data"]["proposals"], 0);
+    let (_, found) = live.command("a7", "/memory search port");
+    assert!(rows(&found["data"]["found"]).iter().any(|hit| hit["text"].as_str().unwrap().contains("5433")), "{found}");
+    live.close();
+}
+
+#[test]
+fn hooks_say_where_they_come_from_and_sign_ins_are_a_setting() {
+    let (url, _asked) = model(vec![text("Hello.")]);
+    let folders = folders(&url);
+    let hooks = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo checked"}]}]}});
+    std::fs::write(folders.config.path().join("settings.json"), hooks.to_string()).unwrap();
+    let mut live = Live::start(&folders, FREE);
+    let (said, done) = live.command("a1", "/hooks");
+    is_clean("/hooks", &said);
+    let hook = &rows(&done["data"]["list"])[0];
+    assert_eq!((hook["event"].as_str(), hook["matcher"].as_str(), hook["runs"].as_str()), (Some("PreToolUse"), Some("Bash"), Some("echo checked")), "{done}");
+    assert!(hook["from"].as_str().is_some_and(|from| from.ends_with("settings.json")), "{done}");
+    assert_eq!(live.command("a2", "/browser").1["data"]["keeps_logins"], true);
+    assert_eq!(live.command("a3", "/config set browser-sign-ins keep-none").1["ok"], true);
+    assert_eq!(live.command("a4", "/browser").1["data"]["keeps_logins"], false);
+    live.close();
+    let mut later = Live::start(&folders, FREE);
+    assert_eq!(later.command("b1", "/browser").1["data"]["keeps_logins"], false, "in later sessions too");
+    later.close();
 }
 
 /// The app looks for these words to know that this program can do it.

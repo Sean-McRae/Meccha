@@ -266,8 +266,21 @@ fn persons_words(theirs: &str, value: &str) -> Option<String> {
 /// Merge the inbox and log what happened. Shared with `/memory inbox` and
 /// consolidation.
 pub fn merge(ctx: &ToolContext) -> String {
+    let mut text = accept(ctx, &|_| true);
+    let skills = super::skills::pending_lines(&ctx.cwd);
+    if !skills.is_empty() {
+        if text.starts_with("The inbox is empty") {
+            text = String::from("No memory proposals to merge.");
+        }
+        text.push_str(&format!("\n\nLearned-skill proposals (Memory action=adopt_skill name=…, or /memory adopt <name>):\n{}", skills.join("\n")));
+    }
+    text
+}
+
+/// Merge the proposals whose files are `chosen`.
+pub fn accept(ctx: &ToolContext, chosen: &dyn Fn(&std::path::Path) -> bool) -> String {
     let root = project_root(&ctx.cwd);
-    let report = registers::merge_inbox(&root);
+    let report = registers::merge_chosen(&root, chosen);
     for line in &report.conflicts {
         log(ctx, "conflict", line.clone(), &[], Trust::Trusted);
     }
@@ -275,13 +288,6 @@ pub fn merge(ctx: &ToolContext) -> String {
     let mut text = format_merge(&report);
     if let Some(id) = id {
         text.push_str(&format!("\nLogged as ep:{id}; Memory action=unmerge id=ep:{id} reverses it."));
-    }
-    let skills = super::skills::pending_lines(&ctx.cwd);
-    if !skills.is_empty() {
-        if text.starts_with("The inbox is empty") {
-            text = String::from("No memory proposals to merge.");
-        }
-        text.push_str(&format!("\n\nLearned-skill proposals (Memory action=adopt_skill name=…, or /memory adopt <name>):\n{}", skills.join("\n")));
     }
     text
 }

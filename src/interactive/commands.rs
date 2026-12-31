@@ -164,7 +164,14 @@ pub(crate) const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("open", "Questions, dead ends, decisions, and claims"),
     ("search <words>", "Search notes and registers"),
     ("consolidate", "Merge learnings from this session"),
-    ("inbox", "Memory proposals from subagents"),
+    ("inbox", "What helpers propose to remember; nothing of it is kept before you say so"),
+    ("accept <id|all>", "Keep a proposal of the inbox"),
+    ("leave <id|all>", "Set a proposal of the inbox aside"),
+    ("read <id>", "Read one thing that is remembered"),
+    ("change <id> <words>", "Say something you asked for anew"),
+    ("move <id>", "Keep it for this project only, or everywhere"),
+    ("forget <id>", "Forget it"),
+    ("undo", "Take the last change back"),
     ("credit", "How checks went with each lesson, skill and note"),
     ("adopt <skill>", "Adopt a learned-skill proposal"),
 ];
@@ -324,6 +331,7 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 out_memory_text(&short_memory_paths(&views.join("\n\n"), &cwd, &config_dir), color);
                 write_out("\n");
                 out_note("This is what loads into a new session · /memory open lists every register", color);
+                page::data("memory_index", json!({"parts": views.iter().map(|view| short_memory_paths(view, &cwd, &config_dir)).collect::<Vec<_>>()}));
             }
         }
         "open" | "registers" => {
@@ -332,6 +340,7 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 out_note("No questions, dead ends, decisions or claims yet · the Memory tool records them", color);
             } else {
                 out_memory_text(&text, color);
+                page::data("memory_open", registers_facts(&root));
             }
         }
         "search" => {
@@ -347,6 +356,9 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 out_note(&format!("No memory matches \"{rest}\" · try other words, or /memory index for what is kept"), color);
             } else {
                 out_memory_text(&found, color);
+                let options = memory::search::Options { kinds: None, limit: 10, window: Default::default() };
+                let hits: Vec<Value> = memory::search::rank_corpus(&corpus, rest, &options).0.iter().map(|hit| json!({"id": hit.doc.id, "what": hit.doc.kind.replace('_', " "), "text": hit.snippet, "at": hit.doc.ts, "about": hit.doc.flags, "trusted": hit.doc.trust == memory::Trust::Trusted})).collect();
+                page::data("memory_search", json!({"words": rest, "found": hits}));
             }
         }
         "consolidate" => {
@@ -368,19 +380,33 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
                 Err(err) => out_err(&format!("Could not consolidate memory: {err:#}"), color),
             }
         }
-        "inbox" | "merge" => {
-            let text = memory::tool::merge(&agent.tool_context());
-            if text.starts_with("The inbox is empty") {
-                out_note("The inbox is empty · subagents' memory proposals land here", color);
-            } else {
-                out_memory_text(&text, color);
+        "inbox" => memory_inbox(&root, color),
+        "accept" | "leave" | "merge" => {
+            let all = rest.eq_ignore_ascii_case("all") || sub.eq_ignore_ascii_case("merge");
+            if rest.is_empty() && !all {
+                return out_usage(&format!("/memory {sub} <id|all> · /memory inbox lists them"), color);
             }
+            let chosen: Vec<PathBuf> = memory::registers::pending(&root).into_iter().map(|(path, _)| path).filter(|path| all || proposal_id(path) == rest).collect();
+            if chosen.is_empty() {
+                return out_err(&if all { "The inbox is empty".to_string() } else { format!("No proposal {rest} · /memory inbox lists them") }, color);
+            }
+            if sub.eq_ignore_ascii_case("leave") {
+                let left = chosen.iter().try_for_each(|path| memory::registers::leave(&root, path));
+                return match left {
+                    Ok(()) => out_ok(&format!("Left out {}", pluralize(chosen.len(), "proposal")), color),
+                    Err(err) => out_err(&format!("Could not set it aside: {err:#}"), color),
+                };
+            }
+            out_memory_text(&memory::tool::accept(&agent.tool_context(), &|path| chosen.iter().any(|c| c == path)), color);
         }
         "credit" => match memory::credit::report(&cwd, &memory::credit::project_skills(&cwd)) {
             Some(text) => {
                 out_memory_text(&text, color);
                 write_out("\n");
                 out_note(memory::credit::COARSE, color);
+                let entries = memory::credit::entries(&cwd, &memory::credit::project_skills(&cwd));
+                let facts: Vec<Value> = entries.iter().map(|e| json!({"id": e.id, "text": e.name, "from": e.source, "path": e.path, "record": e.tally.line(), "remove": e.tally.suggests_removal()})).collect();
+                page::data("memory_credit", json!({"entries": facts}));
             }
             None => out_note("No lessons, skills or notes in this project yet · # <lesson> remembers one thing", color),
         },
@@ -401,6 +427,83 @@ async fn memory_subcommand(agent: &mut Agent, args: &str, color: bool) {
         }
         _ => out_usage(&subcommand_usage("/memory", MEMORY_SUBCOMMANDS), color),
     }
+}
+
+/// Every hook with what it runs and the settings file, or the plugin, it
+/// comes from.
+fn hook_facts(agent: &Agent) -> Vec<Value> {
+    let loaded = &agent.runtime.loaded;
+    let mut from: Vec<(Value, String)> = loaded.setting_files.iter().map(|file| (config_page::read_json(Path::new(file)).get("hooks").cloned().unwrap_or_default(), file.clone())).collect();
+    from.extend(loaded.plugins.iter().flat_map(|p| p.pack.hooks.iter().map(|hooks| (serde_json::from_str(&p.pack.fill(&hooks.to_string())).unwrap_or_default(), format!("plugin {}", p.name)))));
+    let project = meccha_sys::path::shown(&agent.runtime.cwd).to_string();
+    let runs = |action: &Value| ["command", "url", "prompt"].iter().find_map(|k| action[*k].as_str()).unwrap_or("").replace("${CLAUDE_PROJECT_DIR}", &project);
+    let does = |matcher: &Value| (matcher["matcher"].clone(), matcher["hooks"].as_array().into_iter().flatten().map(runs).collect::<Vec<_>>());
+    let mut events: Vec<&String> = agent.runtime.hooks.hooks.keys().collect();
+    events.sort();
+    let mut out = Vec::new();
+    for event in events {
+        for matcher in &agent.runtime.hooks.hooks[event] {
+            let own = serde_json::to_value(matcher).unwrap_or_default();
+            let source = from.iter().find(|(hooks, _)| hooks[event.as_str()].as_array().is_some_and(|all| all.iter().any(|m| does(m) == does(&own)))).map(|(_, file)| file.clone());
+            for action in own["hooks"].as_array().into_iter().flatten() {
+                out.push(json!({"event": event, "matcher": matcher.matcher.as_deref().unwrap_or("*"), "runs": theme::reveal_controls(&runs(action)), "from": source}));
+            }
+        }
+    }
+    out
+}
+
+/// The name of a proposal in a command line.
+fn proposal_id(path: &Path) -> String {
+    page::id(&[&path.file_name().unwrap_or_default().to_string_lossy()])
+}
+
+/// `/memory inbox`: what waits for the person's word, each to be kept or
+/// left out. Looking changes nothing.
+fn memory_inbox(root: &Path, color: bool) {
+    let pending = crate::memory::registers::pending(root);
+    if pending.is_empty() {
+        return out_note("The inbox is empty · what helpers propose to remember lands here", color);
+    }
+    let about = |p: &crate::memory::registers::Proposal| match p.trust {
+        crate::memory::Trust::Trusted => format!("{} · {}", p.by, p.action.replace('_', " ")),
+        _ => format!("{} · {} · from something not trusted", p.by, p.action.replace('_', " ")),
+    };
+    let rows: Vec<Vec<String>> = pending.iter().map(|(path, p)| vec![theme::reveal_controls(&crate::memory::registers::proposed(p)), about(p), proposal_id(path)]).collect();
+    if live::on() {
+        page::heading("Proposed to remember", &pluralize(pending.len(), "proposal"));
+        page::table(&["What", "From", "Id"], &rows);
+        page::note("/memory accept <id> keeps one, /memory leave <id> sets it aside; `all` stands for every one.");
+        let facts: Vec<Value> = pending
+            .iter()
+            .map(|(path, p)| {
+                let id = proposal_id(path);
+                let actions = [page::action("Keep it", format!("/memory accept {id}")), page::action("Leave it out", format!("/memory leave {id}"))];
+                json!({"id": id, "what": p.action, "text": crate::memory::registers::proposed(p), "by": p.by, "at": p.ts, "trusted": p.trust == crate::memory::Trust::Trusted, "facts": p.input, "actions": actions})
+            })
+            .collect();
+        return page::data("memory_inbox", json!({"proposals": facts}));
+    }
+    out_heading("Proposed to remember", color);
+    let rows: Vec<(String, String, String)> = rows.into_iter().map(|row| (theme::paint_hex(theme::MUTED, &row[2], color), row[0].clone(), row[1].clone())).collect();
+    out_list(&rows, color);
+    write_out("\n");
+    out_note("/memory accept <id|all> keeps it · /memory leave <id|all> sets it aside", color);
+}
+
+/// The registers of `/memory open`.
+fn registers_facts(root: &Path) -> Value {
+    use crate::memory::registers as r;
+    let questions: Vec<Value> = r::questions(root).iter().map(|q| json!({"id": q.id, "text": q.text, "state": q.state, "open": q.is_open(), "evidence": q.evidence, "by": q.by})).collect();
+    let dead_ends: Vec<Value> = r::dead_ends(root).iter().map(|d| json!({"id": d.id, "tried": d.tried, "why": d.why})).collect();
+    let decisions: Vec<Value> = r::decisions(root).iter().map(|d| json!({"number": d.number, "title": d.title, "status": d.status, "path": root.join(&d.rel)})).collect();
+    let claims: Vec<Value> = r::claims(root).iter().map(|(key, c)| json!({"key": key, "value": c.value, "by": c.by, "at": c.ts, "sources": c.sources})).collect();
+    let conflicts: Vec<Value> = r::conflicts(root)
+        .iter()
+        .filter(|c| c.state == "open")
+        .map(|c| json!({"id": c.id, "key": c.key, "sides": c.sides.iter().map(|s| json!({"value": s.value, "by": s.by})).collect::<Vec<_>>()}))
+        .collect();
+    json!({"questions": questions, "dead_ends": dead_ends, "decisions": decisions, "claims": claims, "conflicts": conflicts, "proposals": r::pending(root).len(), "actions": [page::action("What helpers propose", "/memory inbox")]})
 }
 
 /// Take up a proposed skill, as the user. A folder they trusted stays so:
@@ -1574,7 +1677,7 @@ pub(crate) async fn handle_slash(
                 out_note("No MCP servers · configure them in .meccha/mcp.json", color);
             } else {
                 out_heading("MCP servers", color);
-                let facts = json!({"servers": statuses.iter().map(|s| json!({"name": s.name, "status": s.status, "tools": s.tools, "error": s.error})).collect::<Vec<_>>()});
+                let facts = json!({"servers": statuses.iter().map(|s| json!({"name": s.name, "status": s.status, "tools": s.tools, "tool_names": agent.runtime.mcp.tools_of(&s.name), "error": s.error})).collect::<Vec<_>>()});
                 let rows: Vec<(String, String, String)> = statuses
                     .into_iter()
                     .map(|status| {
@@ -1618,7 +1721,12 @@ pub(crate) async fn handle_slash(
                     })
                     .collect();
                 out_kv(&rows, color);
-                page::data("hooks", json!({"hooks": agent.runtime.hooks.hooks}));
+                let list = hook_facts(agent);
+                if live::on() {
+                    let cell = |hook: &Value, key: &str| hook[key].as_str().unwrap_or("").to_string();
+                    page::table(&["When", "For", "What runs", "From"], &list.iter().map(|h| vec![cell(h, "event"), cell(h, "matcher"), cell(h, "runs"), cell(h, "from")]).collect::<Vec<_>>());
+                }
+                page::data("hooks", json!({"hooks": agent.runtime.hooks.hooks, "list": list}));
             }
         }
         "todos" => {

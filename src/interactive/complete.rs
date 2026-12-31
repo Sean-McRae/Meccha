@@ -157,6 +157,7 @@ pub(crate) fn builtin_subcommands(command: &str) -> Subcommands {
         "/inbox" => super::inbox::SUBCOMMANDS,
         "/polish" => super::polish_ui::SUBCOMMANDS,
         "/voice" => super::voice_ui::SUBCOMMANDS,
+        "/config" => super::config_page::SUBCOMMANDS,
         "/browser" => super::browser_ui::SUBCOMMANDS,
         "/memory" => super::commands::MEMORY_SUBCOMMANDS,
         "/tasks" => super::commands::TASKS_SUBCOMMANDS,
@@ -1330,7 +1331,7 @@ mod tests {
     fn subcommand_tables_match_usage_and_signatures() {
         assert_eq!(
             subcommand_usage("/memory", super::super::commands::MEMORY_SUBCOMMANDS),
-            "/memory [index|open|search <words>|consolidate|inbox|credit|adopt <skill>]"
+            "/memory [index|open|search <words>|consolidate|inbox|accept <id|all>|leave <id|all>|read <id>|change <id> <words>|move <id>|forget <id>|undo|credit|adopt <skill>]"
         );
         // Every literal in a registry signature's `a|b|c` list has a row in
         // the dispatcher's table, so the two cannot drift apart.
