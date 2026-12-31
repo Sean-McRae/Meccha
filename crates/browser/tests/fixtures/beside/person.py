@@ -235,9 +235,11 @@ while True:
         me.look()
         if got != sent:
             wrong.append(f"{len(sent)} keys were typed and {len(got)} arrived")
-        print(json.dumps({"at": what, "keys": len(sent), "wrong": wrong}), flush=True)
+        said = json.dumps({"at": what, "keys": len(sent), "wrong": wrong})
         wrong, sent, got = [], "", ""
+        # Told only once they are back: what comes next is not mixed with it.
         me.front()
+        print(said, flush=True)
         if what == "end":
             break
     time.sleep(0.005)
