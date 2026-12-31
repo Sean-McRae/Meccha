@@ -2544,6 +2544,7 @@ pub(crate) mod tests {
             entries: Vec::new(),
             prompt: String::new(),
             session_dir: String::new(),
+            called: String::new(),
         }
     }
 
