@@ -1950,6 +1950,7 @@ impl Hands {
         self.allowed(run, &window, &step_said)?;
         let clear = yes(step, "clear") || yes(step, "replace");
         let (mut into, mut over) = (String::new(), false);
+        let named = place.as_ref().and_then(|p| p.line.as_ref()).map(|l| l.node.clone());
         if let Some(mut p) = place {
             self.enter(run, &mut p)?;
             into = p.line.as_ref().map(|l| format!(" into {}", self.brief(l))).unwrap_or_default();
@@ -1969,7 +1970,7 @@ impl Hands {
         if !over && !self.filled(run, &text, clear)? {
             self.aimed(run)?;
             if clear {
-                let field = if run.shared { self.held(run)? } else { run.field.clone() };
+                let field = if run.shared { self.held(run, named.as_deref())? } else { run.field.clone() };
                 self.emptied(run, field.as_deref())?;
             }
             if yes(step, "paste") && run.shared {
@@ -2087,11 +2088,16 @@ impl Hands {
     }
 
     /// The control that has the real keyboard. Some programs say so a moment
-    /// after a click only.
-    fn held(&mut self, run: &mut Run) -> Result<Option<String>> {
+    /// after a click only, and some of several: then it is the one meant.
+    fn held(&mut self, run: &mut Run, named: Option<&str>) -> Result<Option<String>> {
         let end = Instant::now() + Duration::from_millis(400);
         loop {
             let node = self.keyboard()?.node.map(|n| n.id);
+            if let Some(id) = named {
+                if self.desk.node(id)?.is_some_and(|n| n.focused) {
+                    return Ok(named.map(str::to_string));
+                }
+            }
             if node.is_some() || Instant::now() >= end {
                 return Ok(node);
             }

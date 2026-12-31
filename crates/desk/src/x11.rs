@@ -894,6 +894,11 @@ impl Desk for X11 {
 
     fn focus(&mut self) -> Result<Focus> {
         let window = self.active() as u64;
+        if std::env::var_os("MECCHA_DESK_TEST").is_some() {
+            let root = self.c.root;
+            let (keys, hint) = (self.c.ask(43, 0, &[]).map(|r| le32(&r, 8)), self.c.numbers(root, "_NET_ACTIVE_WINDOW"));
+            println!("    . the person's keys go to {keys:x?}, in use is {hint:x?}, taken for {window:x}");
+        }
         let node = self.tree(window, 2_000).ok().and_then(|t| t.nodes.into_iter().rev().find(|n| n.focused && n.role != "window"));
         Ok(Focus { window, secret: node.as_ref().is_some_and(|n| n.secret), node })
     }
