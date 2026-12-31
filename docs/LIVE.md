@@ -85,12 +85,16 @@ Every event of `--output-format stream-json` with partial messages (README,
 - `text` on any `ask` is Markdown: a plan as it was written, everything else so
   that it shows what is there.
 - `input`: something is to be typed, by `prompt`: a key a command needs, or a line
-  a program waits for that the Terminal tool hands over (`tool` `Terminal`, its
-  screen as `text`). The answer is `{"type":"answer","id":"…","text":"…"}`; for a
+  a program waits for: one that the Terminal tool hands over (`tool` `Terminal`,
+  its screen as `text`), or a command of the person's own after `!` (`tool` null,
+  the end of its output as `text`). The answer is `{"type":"answer","id":"…","text":"…"}`; for a
   program also `"keys":["ctrl+c"]` instead, named as the Terminal tool names them.
-  `choice` `deny` closes it with nothing typed, `stop` ends the turn as well. The
-  program may ask again with an `ask` of its own.
-- `secret` true on an `input`: show dots. What is typed goes to the program or into
+  `choice` `deny` closes it with nothing typed, `stop` ends the turn as well; a
+  command after `!` ends with both. The program may ask again with an `ask` of its
+  own, and when it goes on by itself the open one closes (`ask_closed`, `stopped`).
+- `secret` true on an `input`: show dots. It is true when the program names a
+  password or does not show what is typed, and also when that cannot be told (on
+  Windows, any program that reads key by key, as Git Bash does). What is typed goes to the program or into
   the settings and nowhere else: it is in no event, session file, log, error
   message or request to the model. A line that is no JSON is never quoted back.
 - An answer to an unknown or closed id changes nothing. Only an `answer` line

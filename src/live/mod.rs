@@ -11,6 +11,7 @@
 
 pub(crate) mod asks;
 pub(crate) mod beside;
+pub(crate) mod command;
 pub(crate) mod events;
 pub(crate) mod page;
 pub(crate) mod prompter;

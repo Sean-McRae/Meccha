@@ -845,6 +845,45 @@ fn a_program_asks_and_a_password_stays_with_it() {
     }
 }
 
+/// The person's own command asks, where nothing of its output is a terminal.
+#[test]
+fn a_command_of_theirs_asks_and_hears_the_answer() {
+    const SECRET: &str = "correct horse 8Yp";
+    let (url, _asked) = model(vec![text("Hello.")]);
+    let folders = folders(&url);
+    let mut live = Live::start(&folders, &[]);
+    let answer = |live: &mut Live, ask: &Value, text: &str| live.send(json!({"type": "answer", "id": ask["id"], "text": text}));
+    live.send(json!({"type": "command", "id": "c1", "line": "!read -r -p 'Name: ' n; read -r -s -p 'Password: ' p; echo; echo \"$n has ${#p}: $p\""}));
+    let ask = live.of("ask");
+    assert_eq!((&ask["kind"], &ask["prompt"], &ask["tool"]), (&json!("input"), &json!("Name:"), &Value::Null), "{ask}");
+    // A Unix terminal says that it shows this; there is no saying in Git Bash.
+    assert!(cfg!(windows) || ask["secret"] == false, "{ask}");
+    answer(&mut live, &ask, "Zoe");
+    let ask = live.of("ask");
+    assert_eq!((&ask["prompt"], &ask["secret"]), (&json!("Password:"), &json!(true)), "{ask}");
+    answer(&mut live, &ask, SECRET);
+    let (said, done) = live.output("c1");
+    assert!(said.contains("Zoe has 17: ••••") && done["ok"] == true, "{said}");
+    // Closing it with nothing typed ends the command.
+    live.send(json!({"type": "command", "id": "c2", "line": "!read -r -p 'Go on? ' x; echo went"}));
+    let ask = live.of("ask");
+    live.answer(&ask, "deny");
+    let (said, done) = live.output("c2");
+    assert!(said.contains("Interrupted") && !said.contains("went") && done["ok"] == false, "{said}");
+    // One that goes on by itself no longer asks.
+    live.send(json!({"type": "command", "id": "c3", "line": "!printf 'Ready? '; sleep 2; echo yes"}));
+    let ask = live.of("ask");
+    let closed = live.of("ask_closed");
+    assert_eq!(closed["id"], ask["id"]);
+    assert!(live.output("c3").0.contains("Ready? yes"));
+    let errors = live.errors.clone();
+    let said = live.close();
+    assert!(!said.iter().any(|event| event.to_string().contains(SECRET)) && !errors.lock().unwrap().contains(SECRET));
+    for (path, content) in files(folders.config.path()).into_iter().chain(files(folders.work.path())) {
+        assert!(!String::from_utf8_lossy(&content).contains(SECRET), "the password is in {path}");
+    }
+}
+
 #[test]
 fn two_helpers_ask_at_once_and_each_hears_its_own_answer() {
     let url = model_for_each(|asked| {

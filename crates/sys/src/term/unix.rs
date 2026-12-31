@@ -127,16 +127,6 @@ pub fn size(stream: Stream) -> Option<(usize, usize)> {
     })
 }
 
-/// A program in the terminal behind `fd` reads a line and does not show it:
-/// a password. (An editor of its own shows nothing by itself either, but
-/// reads key by key.)
-pub fn reads_unseen(fd: std::os::unix::io::RawFd) -> bool {
-    // SAFETY: a termios of our own, filled by the call.
-    let mut modes: libc::termios = unsafe { std::mem::zeroed() };
-    let known = unsafe { libc::tcgetattr(fd, &mut modes) } == 0;
-    known && modes.c_lflag & libc::ECHO == 0 && modes.c_lflag & libc::ICANON != 0
-}
-
 /// [`size`] of the terminal this program was started from, with every
 /// stream sent elsewhere.
 pub fn size_of_console() -> Option<(usize, usize)> {

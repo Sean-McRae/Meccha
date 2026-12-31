@@ -2205,6 +2205,8 @@ pub fn main() {
     crate::tools::sandbox::maybe_run_helper();
     #[cfg(windows)]
     meccha_sys::proc::run_helper();
+    #[cfg(windows)]
+    meccha_sys::keyboard::run_helper();
     meccha_sys::term::prepare_output();
     // Before any project settings change this process's environment.
     crate::voice::env::remember();
