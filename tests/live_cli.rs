@@ -1020,7 +1020,7 @@ fn a_camera_picture_is_sent_and_never_written() {
         all.lock().unwrap().push(request.to_string());
         seen.lock().unwrap().extend(request.split("\"data\":\"").skip(1).map(|rest| rest.split('"').next().unwrap().to_string()).filter(|data| data.starts_with("/9j/")));
         let look = json!({"live": "camera"});
-        let opens = json!({"live": "camera", "for": [{"name": "wave", "when": "a person waves"}]});
+        let opens = json!({"live": "camera", "for": [{"name": "wave", "when": "a person waves", "say": "hello"}]});
         let wants = [("heron opens the camera", vec![("Watch", opens)]), ("heron looks again", vec![("Watch", look.clone())]), ("heron works on", vec![("Watch", look), ("Bash", json!({"command": LONG}))]), ("heron rests", vec![])];
         let latest = wants.iter().filter_map(|(words, calls)| Some((request.rfind(words)?, calls))).max_by_key(|(at, _)| *at);
         match latest {
