@@ -3127,7 +3127,7 @@ impl Hands {
             return Reply { error: true, ..fine(text) };
         }
         let mut shown = Shown { what: what.clone(), pointer: run.pointer, app: run.program.clone(), window: run.window, ..Shown::default() };
-        if acts || act == "wait" {
+        if acts || waited {
             let w = self.current(&session).ok();
             // A list that ends with a wait is over when that is.
             if acts && !waited {
@@ -3165,7 +3165,7 @@ impl Hands {
         }
         shown.picture = picture;
         crate::mark("picture");
-        if !acts && act != "wait" {
+        if !acts && !waited {
             text.push_str(&self.told(&session));
         }
         run.watch.shown(&shown);
