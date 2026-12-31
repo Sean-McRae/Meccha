@@ -4672,7 +4672,8 @@ impl Agent {
         self.messages.push(user_message.clone());
         self.persist_message(&user_message);
         self.emit_tx(tx, AgentEvent::UserMessage(user_message));
-        self.state.memory.follows(self.messages.iter().any(|m| m.role == "assistant"));
+        // A summary stands for the answers before it: some keep no message.
+        self.state.memory.follows(self.messages.iter().any(|m| m.role == "assistant" || crate::compaction::is_summary(m)));
         crate::memory::episodes::record_user(&self.state, &self.runtime.cwd, &self.session_id, self.depth, request, false);
         // A message to a live mission steers it: in the decision log for
         // every agent.
@@ -8593,6 +8594,23 @@ pub(crate) mod tests {
         assert!(!has(&small), "the list the server has read stays as it is");
         small.history_rewritten();
         assert!(has(&small));
+    }
+
+    /// What the person says after an answer is a reply, also when the answer
+    /// only stands in a summary.
+    #[tokio::test]
+    async fn a_reply_after_a_summary_that_kept_no_message_counts_as_one() {
+        let followup = |history: Vec<Message>| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let server = MockServer::start(vec![Reply::Text("fine".into())]).await;
+            let mut agent = mock_agent(dir.path(), &server.url, 100_000);
+            agent.messages = history;
+            agent.run_turn("leave Sunday out", &None).await;
+            let all = crate::memory::episodes::read_all(&crate::memory::project_root(dir.path()));
+            all.iter().find(|e| e.kind == "user").unwrap().data["followup"].clone()
+        };
+        assert_eq!(followup(Vec::new()).await, false);
+        assert_eq!(followup(vec![Message::user_text(format!("{} the plan was made", crate::compaction::SUMMARY_OPEN))]).await, true);
     }
 
     /// Said where a request has outgrown the context and no mission holds it;
