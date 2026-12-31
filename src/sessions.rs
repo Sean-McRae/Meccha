@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub(crate) mod held;
 pub mod whole;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -218,6 +219,9 @@ pub struct SessionInfo {
     /// somewhere.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unfinished: bool,
+    /// Another process works in it now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub working: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -420,8 +424,10 @@ fn append_line(path: &Path, record: &impl Serialize) -> Result<()> {
     // Private to the user, with secrets as stand-ins (security, V7/U5).
     ensure_private(path);
     let text = serde_json::to_string(record)?;
-    crate::durable::append_line(path, &crate::security::secrets::redact_persisted(&text), false)
-        .with_context(|| format!("appending to {}", path.display()))
+    held::adds(path, || {
+        crate::durable::append_line(path, &crate::security::secrets::redact_persisted(&text), false)
+            .with_context(|| format!("appending to {}", path.display()))
+    })
 }
 
 /// Append-only message log of a subagent (no metadata record): message and
@@ -433,8 +439,8 @@ pub const SUBAGENT_LOG: &str = "transcript.jsonl";
 /// it and lost (`durable::append_line`).
 pub fn append_log_record(path: &Path, record: &SessionRecord) -> Result<()> {
     ensure_private(path);
-    crate::durable::append_line(path, &record_line(record)?, false)
-        .with_context(|| format!("appending to {}", path.display()))
+    let line = record_line(record)?;
+    held::adds(path, || crate::durable::append_line(path, &line, false).with_context(|| format!("appending to {}", path.display())))
 }
 
 /// A transcript is readable by this user only (V7): a new one is created
@@ -685,6 +691,7 @@ impl SessionStore {
         let path = session_file(cwd, &id);
         append_log_record(&path, &SessionRecord::Meta { meta: meta.clone() })
             .with_context(|| format!("creating session {}", path.display()))?;
+        held::reads(&path);
         Ok(Self { meta, path, resumed_mid_turn: false, not_logged: 0 })
     }
 
@@ -705,6 +712,7 @@ impl SessionStore {
             }
             candidate = found.ok_or_else(|| anyhow!("session '{id}' was not found"))?;
         }
+        held::reads(&candidate);
         let (meta, messages, _, _, logged) = parse_records(&candidate)?;
         Ok(Self::loaded(meta, candidate, messages, logged))
     }
@@ -742,6 +750,7 @@ impl SessionStore {
                 Ok(scan) if scan.message_count > 0 => {}
                 _ => continue,
             }
+            held::reads(&path);
             let Ok((meta, messages, _, _, logged)) = parse_records(&path) else {
                 continue;
             };
@@ -880,6 +889,7 @@ pub fn list_sessions(cwd_filter: Option<&Path>) -> Result<Vec<SessionInfo>> {
                     message_count,
                     model: meta.model,
                     parent_id: meta.parent_id,
+                    working: held::elsewhere(&path),
                     path: path.to_string_lossy().to_string(),
                     last_reply,
                     unfinished,

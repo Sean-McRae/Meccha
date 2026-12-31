@@ -15,7 +15,7 @@ import { draftKey, homeKey, moveDraft, readDraft, writeDraft } from './composer/
 import { createFiles, installDrop } from './composer/files.js';
 import { createMention } from './composer/mention.js';
 import { createAsks } from './composer/ask-view.js';
-import { createControlLine, createListenLine } from './composer/control-line.js';
+import { createControlLine, createElsewhereLine, createListenLine } from './composer/control-line.js';
 import { controlOf } from './activity.js';
 import { countUse, knownCommands, loadCommands } from './composer/commands.js';
 import { installHelp } from './composer/help.js';
@@ -24,6 +24,9 @@ import { createEditor } from './composer/editor.js';
 import { createQueue } from './composer/queue.js';
 import { filesGiven, isLongPaste, missingMarks, withMarks, withoutMarks, withPastes } from './composer/words.js';
 import { openInTerminal } from './chat/own-terminal.js';
+import { chatIdIn } from './chat-id.js';
+import { findById } from './sessions.js';
+import { goToId } from './chat-actions.js';
 import { modeChip, modelChip, nextMode } from './composer/pickers.js';
 import { openEarlier } from './composer/earlier.js';
 import { createListening, createMic, createVoiceCard } from './composer/voice-view.js';
@@ -137,6 +140,14 @@ let asWritten = false; // the person said: this is a message, whatever its first
 /** What Enter will make of what is written. With files it is always a message. */
 const lineNow = () => (asWritten || files.list().length ? { kind: 'message' } : lineKind(withoutMarks(input.value), knownCommands()));
 
+/** The box holds only the id of a chat, or the command that goes on with it in a terminal. */
+function chatNamed() {
+  if (asWritten || files.list().length) return null;
+  const named = chatIdIn(withoutMarks(input.value));
+  const found = named && findById(named.id);
+  return found || (named && named.sure ? named : null);
+}
+
 /** when: 'now' goes into the work that is running, 'next' waits for its end. */
 async function submit(when = 'now') {
   if (voice.active) {
@@ -149,6 +160,12 @@ async function submit(when = 'now') {
   if (key !== at || !hasContent()) return;
   const text = withoutMarks(input.value);
   const line = lineNow();
+  const chat = chatNamed();
+  if (chat) {
+    if (await goToId(chat.id)) writeDraft(at, { text: '' });
+    if (key === at) show();
+    return;
+  }
   if (line.kind === 'shell' && line.terminal && !runHere) {
     if (await openInTerminal(line.args, (currentChat() || {}).workspace || state.activeWorkspace) && key === at) replaceText(0, input.value.length, '');
     return;
@@ -303,6 +320,7 @@ export function installComposer() {
   const asks = createAsks({ input, type: (text) => replaceText(input.selectionStart, input.selectionEnd, text) });
   const control = createControlLine();
   const listen = createListenLine();
+  const elsewhere = createElsewhereLine();
   const queue = createQueue({ edit: (text, attachments) => fillComposer(text, attachments.length || files.list().length ? attachments : null) });
   const buttons = sendButtons();
   const attach = h('button.icon-btn', { type: 'button', dataset: { tip: 'Attach files or pictures', tipSide: 'top' }, onclick: () => runAction('composer.attach') }, icon('paperclip'));
@@ -315,7 +333,7 @@ export function installComposer() {
   const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), here, h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
   const box = h('div.composer-box', line, editor.el, files.el, input, tools, listening.el);
   const hint = h('div.composer-hint', { role: 'status' });
-  $('composer').append(h('div.composer-above', card.el, control.el, listen.el, asks.el, queue.el), box, hint);
+  $('composer').append(h('div.composer-above', card.el, elsewhere.el, control.el, listen.el, asks.el, queue.el), box, hint);
 
   installHelp((text) => fillComposer(text));
 
@@ -328,7 +346,8 @@ export function installComposer() {
     const now = lineNow();
     // Its list is read when the first "/" is there, wherever that came from.
     if (now.kind === 'command' && now.known === null) loadCommands();
-    const words = lineWords(now, baseName((currentChat() || {}).workspace || state.activeWorkspace));
+    const chat = chatNamed();
+    const words = chat ? { icon: 'history', text: chat.title ? `Opens “\u2068${chat.title}\u2069”, in ${baseName(chat.cwd)}` : 'Opens the chat with this id' } : lineWords(now, baseName((currentChat() || {}).workspace || state.activeWorkspace));
     const show = !!words && !voice.active;
     const next = show ? JSON.stringify([words, now.kind]) : '';
     if (next === drawnLine) return;

@@ -39,6 +39,9 @@ export function explainFailure(text, { address = '' } = {}) {
   const result = (title, detail, action) => ({ title, detail, ...(action ? { action } : {}), raw });
   const settings = 'settings.open';
 
+  if (/at work in this conversation in another window/i.test(raw)) {
+    return result('This chat is at work elsewhere', 'Another window or a terminal works on it, and two at once would get in each other’s way. Try again when it is done there, or stop it there.');
+  }
   if (/^session .*was not found/i.test(raw)) {
     return result('Meccha no longer remembers this chat', 'Its saved copy was removed from this computer. Send your message again to go on. Meccha will not know what was said before.');
   }

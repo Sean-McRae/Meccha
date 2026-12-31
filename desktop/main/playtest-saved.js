@@ -72,6 +72,43 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
   await call('engine.send', 'PLAY: hello a third time');
   check('and goes on again', (await until(`last.done && !last.error && chat.messages.length === 6`)) && heard().includes('hello from the terminal') && heard().includes('once more'), await get('last'));
 
+  // The id, as the terminal gives it: in the message box, in the search, in the program's own command.
+  const type = (text) => js(`(() => { const i = document.getElementById('input'); i.focus(); i.select(); document.execCommand('insertText', false, ${JSON.stringify(text)}); return i.value; })()`);
+  const enter = () => js(`document.getElementById('input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })); 1`);
+  const opened = `!!chat && chat.sessionId === ${JSON.stringify(id)}`;
+  const before8 = model.requests.length;
+  for (const words of [`meccha -r ${id.slice(0, 8)}`, `/resume ${id.slice(0, 8)}`, id, id.slice(0, 8)]) {
+    await call('startNewChat', project());
+    await until('!chat');
+    await type(words);
+    await until(`/^Opens/.test(document.querySelector('.composer-line').textContent.trim())`, 3000);
+    if (words.startsWith('meccha')) await shot('saved-3-id');
+    await enter();
+    check(`“${words.replace(id, 'the whole id').replace(id.slice(0, 8), 'ID')}” in the message box opens it`, (await until(opened, 5000)) && (await js(`document.getElementById('input').value`)) === '', await js(`[document.getElementById('input').value, document.querySelector('.composer-line').textContent]`));
+  }
+  check('and nothing of that was sent', model.requests.length === before8);
+  await call('startNewChat', project());
+  await js(`window.__meccha.runAction('palette.open'); 1`);
+  await until(`!!document.querySelector('.palette-field')`);
+  const look = (words) => js(`(() => { const f = document.querySelector('.palette-field'); f.value = ${JSON.stringify(words)}; f.dispatchEvent(new Event('input')); return document.querySelector('.palette-list').innerText; })()`);
+  check('an id nobody has is said to be none', /No chat with this id/.test(await look('meccha -r 00000000')));
+  check('in the search too', /Chat with this id/.test(await look(`meccha -r ${id.slice(0, 8)}`)), await js(`document.querySelector('.palette-list').innerText`));
+  await press(`document.querySelector('.palette-row')`);
+  check('and opens it', await until(opened));
+
+  // Taken off the list by mistake, and the time for Undo is over.
+  await call('runAction', 'chat.delete');
+  await until(`!chat && !${row('from the terminal')}`);
+  check('its folder does not say that there are none', await until(`document.querySelector('.side-list').innerText.includes('Show removed chats')`, 3000), await js(`document.querySelector('.side-list').innerText`));
+  await again();
+  await until(`m.sessions.reading.done`);
+  check('off the list it stays, also after a new start', !(await js(`!!${row('from the terminal')}`)));
+  await js(`window.__meccha.runAction('chat.removed'); 1`);
+  check('it stands under the removed chats', await until(`document.querySelector('.palette-list') && document.querySelector('.palette-list').innerText.includes('from the terminal')`), await js(`(document.querySelector('.palette-list') || {}).innerText`));
+  await shot('saved-4-removed');
+  await press(`document.querySelector('.palette-row')`);
+  check('and is whole again with one click', (await until(`${opened} && !!${row('from the terminal')} && ${page}.includes('a third time')`)), await get('chat'));
+
   // A long one, summed up in the middle.
   const talk = Array.from({ length: 400 }, (_, i) => (i % 2 ? answer(`Answer ${i}: the harbor is open.`) : said(`Question ${i}: is the harbor open?`)));
   const summary = { role: 'user', content: [{ type: 'text', text: '<conversation_summary>\nThis summary replaces earlier messages.\n\n## Summary\nThe harbor was open.\n</conversation_summary>' }], said: '' };
@@ -101,6 +138,10 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
 
   // Ended in the middle of a step: one button goes on.
   const cut = write(project(), [said('PLAY: hello after a crash'), { role: 'assistant', content: [{ type: 'text', text: 'I look.' }, { type: 'tool_use', id: 'c1', name: 'Read', input: { file_path: 'notes.txt' } }] }]);
+  await call('startNewChat', project());
+  // A program from before does not say which ones did not end.
+  if (whole) check('home offers to go on with it', await until(`/^Go on with “.*after a crash/.test(document.querySelector('.home-go-on').textContent.replace(/[\u2068\u2069]/g, ''))`), await js(`document.getElementById('main').innerText`));
+  else check('home has it among the recent ones', await until(`document.querySelector('.home-recent').textContent.includes('after a crash')`), await js(`document.getElementById('main').innerText`));
   await call('sessions.openSession', cut, project());
   const buttons = `[...document.querySelectorAll('.reply-stopped button, .reply-failure button')].map((b) => b.textContent)`;
   check('an unfinished one offers to go on, once', await until(`${buttons}.join() === 'Continue'`), await js(buttons));
@@ -112,6 +153,17 @@ async function saved({ win, js, call, get, until, shot, check, wait, project, mo
   if (whole) {
     const there = await cli.runCli(['-p', 'PLAY: hello from outside', '--resume', cut, '--cwd', project()], 40000);
     check('what a terminal adds comes to the screen by itself', there.ok && (await until(`${page}.includes('hello from outside') && chat.messages.length === 6`, 20000)), await get('chat.messages.length'));
+    // While it works there the window says so, and does not write into it as well.
+    const long = cli.runCli(['-p', 'PLAY: hangs', '--resume', cut, '--cwd', project()], 40000);
+    const line = `[...document.querySelectorAll('.control-line:not(.hidden)')].some((el) => el.textContent.startsWith('At work elsewhere'))`;
+    check('a chat at work in a terminal says so', await until(line, 8000));
+    await shot('saved-5-elsewhere');
+    await call('engine.send', 'PLAY: hello meanwhile');
+    check('and is not written into twice', await until(`last.done && last.failure && last.failure.title === 'This chat is at work elsewhere'`, 8000), await get('last'));
+    await long;
+    check('when it is done there, the line goes', await until(`!${line}`, 8000));
+    await call('engine.send', 'PLAY: hello afterwards');
+    check('and it goes on here with all of it', (await until(`last.done && !last.error && m.replyText().includes('HELLO-OK')`, 15000)) && heard().includes('HANGS-END'), heard().slice(-600));
   }
 
   // Taken off the list: the chats stay findable.

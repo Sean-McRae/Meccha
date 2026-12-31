@@ -209,6 +209,9 @@ impl TurnResult {
     }
 }
 
+/// Two at once would write into each other's steps.
+const IN_USE: &str = "Meccha is at work in this conversation in another window or terminal. Send this again when it is done there, or stop it there first. To go on beside it, begin a copy: --fork-session.";
+
 /// Marks the user's approval note among a call's context lines.
 const APPROVAL_NOTE: &str = "\u{1}approval-note:";
 
@@ -4217,6 +4220,21 @@ impl Agent {
         Box::pin(self.run_turn_unboxed(prompt, tx))
     }
 
+    /// The session is this process's for a turn, with what was said in it
+    /// elsewhere since it was read here. None while another works in it.
+    fn works_here(&mut self, tx: &Option<UnboundedSender<AgentEvent>>) -> Option<Option<crate::sessions::held::Working>> {
+        let Some(store) = self.session.as_ref().filter(|_| self.depth == 0) else { return Some(None) };
+        let (log, id) = (store.path.clone(), store.id().to_string());
+        let working = crate::sessions::held::Working::begin(&log)?;
+        if crate::sessions::held::went_on(&log) && self.unsaved.is_none() {
+            if let Ok((store, messages)) = SessionStore::open(&self.runtime.cwd, &id) {
+                self.load_session(store, messages);
+                self.emit_tx(tx, AgentEvent::Notice("This conversation went on in another window · it is read again".to_string()));
+            }
+        }
+        Some(Some(working))
+    }
+
     async fn run_turn_unboxed(
         &mut self,
         prompt: &str,
@@ -4242,6 +4260,17 @@ impl Agent {
         let instructions = typed.is_some() && prompt.trim_start().starts_with('<');
         let request = original.as_deref().unwrap_or(prompt);
         let said = typed.unwrap_or_else(|| request.to_string());
+        let _working = match self.works_here(tx) {
+            Some(working) => working,
+            None => {
+                let mut result = TurnResult::new(&self.session_id, "in_use", true);
+                result.result = IN_USE.to_string();
+                result.duration_ms = started.elapsed().as_millis() as u64;
+                self.emit_tx(tx, AgentEvent::Result(result.clone()));
+                self.event_tx = None;
+                return result;
+            }
+        };
         let mut api_ms = 0u64;
         let mut turns = 0usize;
         let mut model_usage: BTreeMap<String, Value> = BTreeMap::new();

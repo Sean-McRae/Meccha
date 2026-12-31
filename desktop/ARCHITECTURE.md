@@ -93,7 +93,8 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 
 `state` is saved as `desktop-state.json` (see `defaults()` and
 `DEFAULT_PREFS` in `state.js`). `state.hiddenSessions` holds ids of CLI
-sessions whose chat was deleted here; `state.removedFolders` the folders taken
+sessions whose chat was taken off the list here ("Removed chats" in the search
+brings them back); `state.removedFolders` the folders taken
 off the list, `state.places` where each chat is scrolled to; `prefs.paletteUsed` counts chosen actions,
 `state.homeDrafts` keeps what was typed on each folder's home screen, and
 `prefs.fullAccessExplained` that full access was explained once.

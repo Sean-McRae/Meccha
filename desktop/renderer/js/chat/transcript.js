@@ -15,6 +15,7 @@ import { markdownView, plainText } from './markdown.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
 import { workLine } from './working.js';
+import { worksElsewhere } from '../sessions.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
 import { commandText, commandView } from './command.js';
 
@@ -304,7 +305,7 @@ function replyView(msg, chat) {
     /** What stands under a finished reply. */
     end() {
       const last = isLast(msg);
-      const key = [last, msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, !!msg.meta].join('|');
+      const key = [last, last && worksElsewhere(chat), msg.stopped, msg.error, JSON.stringify(msg.failure || ''), (msg.denials || []).length, (msg.notes || []).length, !!msg.meta].join('|');
       if (key === endKey) return;
       endKey = key;
       footKey = '';
@@ -387,7 +388,8 @@ function* endingEls(msg, chat, last) {
   const answered = new Set(msg.blocks.filter((b) => b.decision).map((b) => b.id));
   const denials = (msg.denials || []).filter((d) => !answered.has(d.toolUseId));
   if (denials.length && last) yield denialsEl(denials, chat);
-  if (msg.stopped) {
+  // One that a terminal works on has not stopped: the line over the message box says so.
+  if (msg.stopped && !(last && worksElsewhere(chat))) {
     // What was asked is in the session, also when nothing of the answer is yet.
     const kept = msg.blocks.length || chat.sessionId;
     yield h(
@@ -951,6 +953,7 @@ export function installTranscript() {
     else show(chat);
   });
   on('message', onMessage);
+  on('sessions', () => touch(views[views.length - 1])); // a terminal began to work on it, or is done
   // Messages came in front or behind: the person stays where they were reading.
   on('joined', ({ chatId, before }) => {
     if (!shown || shown.id !== chatId) return;
