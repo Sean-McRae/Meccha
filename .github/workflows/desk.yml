@@ -47,7 +47,16 @@ jobs:
         shell: bash
         env:
           MECCHA_DESK_TEST: "1"
-        run: cargo test --locked -p meccha-desk --no-fail-fast --test press --test point --test moving --test real_window --test beside --test games -- --nocapture --test-threads=1
+        run: cargo test --locked -p meccha-desk --no-fail-fast --test press --test point --test moving --test real_window --test beside --test held --test games -- --nocapture --test-threads=1
+      - name: The eye on the whole desktop
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          cargo test --locked -p meccha-desk --test eye -- --nocapture --test-threads=1
+          # The games once more without it: what does it cost the hands?
+          MECCHA_DESK_TEST_BLIND=1 cargo test --locked -p meccha-desk --test games -- --nocapture --test-threads=1
       - name: The desktop outlives Meccha
         if: ${{ !cancelled() }}
         shell: bash
@@ -175,7 +184,8 @@ jobs:
           MECCHA_DESK_TEST: "1"
         run: |
           export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer" MECCHA_DESK_KEEPER="$PWD/target/debug/examples/keeper"
-          cargo test --locked -p meccha-desk --test ends -- --nocapture --test-threads=1
+          export MECCHA_DESK_GAME="$RUNNER_TEMP/DeskGame"
+          cargo test --locked -p meccha-desk --no-fail-fast --test still --test ends -- --nocapture --test-threads=1
       - name: A form in a browser
         if: ${{ !cancelled() }}
         # Chrome itself hangs on this machine and answers nobody; Electron below
@@ -185,6 +195,8 @@ jobs:
           MECCHA_DESK_TEST: "1"
         run: |
           export MECCHA_DESK_APP="$RUNNER_TEMP/DeskTest" MECCHA_DESK_POINTER="$PWD/target/debug/examples/pointer"
+          # What it waits for, while it answers nobody.
+          (sleep 30; for p in $(pgrep -x "Google Chrome"); do echo "WAITING, Chrome $p"; sudo -n /usr/bin/sample "$p" 2 -mayDie -file /dev/stdout | head -160; done) &
           cargo test --locked -p meccha-desk --test kinds -- --nocapture --test-threads=1 browser
       - name: A form in Electron
         if: ${{ !cancelled() }}
@@ -277,7 +289,15 @@ jobs:
           export MECCHA_DESK_GAME="python3|$GITHUB_WORKSPACE/crates/desk/tests/game.py"
           exec cargo test --locked -p meccha-desk --no-fail-fast "$@" --test-threads=1
           EOF
-          xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test press --test point --test moving --test real_window --test bookings --test beside --test games -- --nocapture
+          xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test press --test point --test moving --test real_window --test bookings --test beside --test held --test games -- --nocapture
+      - name: The eye on the whole desktop
+        if: ${{ !cancelled() }}
+        env:
+          MECCHA_DESK_TEST: "1"
+        run: |
+          xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test eye -- --nocapture
+          # The games once more without it: what does it cost the hands?
+          MECCHA_DESK_TEST_BLIND=1 xvfb-run -a -e /dev/stderr -s "-screen 0 1280x900x24 -fbdir $RUNNER_TEMP" dbus-run-session -- bash "$RUNNER_TEMP/desktop.sh" --test games -- --nocapture
       - name: The desktop outlives Meccha
         if: ${{ !cancelled() }}
         env:

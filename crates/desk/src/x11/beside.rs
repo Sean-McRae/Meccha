@@ -39,8 +39,9 @@ pub(super) struct Ours {
     /// Milliseconds from `base` on; 0: never.
     at: AtomicU64,
     theirs: AtomicU64,
-    /// The keys it holds, which the server repeats.
-    down: [AtomicU64; 4],
+    /// The keys it holds, which the server repeats, and of them those that
+    /// the person holds as well.
+    pub(super) keys: crate::keys::Both,
 }
 
 impl Ours {
@@ -50,19 +51,21 @@ impl Ours {
 
     pub(super) fn sends(&self, kind: u8, detail: u8) {
         self.at.store(self.now(), Ordering::Relaxed);
-        let (all, bit) = (&self.down[detail as usize / 64], 1 << (detail % 64));
         match kind {
-            2 => all.fetch_or(bit, Ordering::Relaxed),
-            3 => all.fetch_and(!bit, Ordering::Relaxed),
-            _ => 0,
-        };
+            2 => self.keys.holds(detail),
+            3 => drop(self.keys.lets(detail)),
+            _ => {}
+        }
     }
 
     /// An event of this kind came: 13 and 14 keys, 15 and 16 buttons, 17 the
     /// pointer; `xtest`: by the way that Meccha uses.
     fn came(&self, kind: u16, detail: u8, xtest: bool) {
         let at = self.at.load(Ordering::Relaxed);
-        let held = matches!(kind, 13 | 14) && self.down[detail as usize / 64].load(Ordering::Relaxed) >> (detail % 64) & 1 == 1;
+        let held = matches!(kind, 13 | 14) && self.keys.is_held(detail);
+        if matches!(kind, 13 | 14) && !xtest {
+            self.keys.came(detail, kind == 13);
+        }
         if !(xtest && (held || at > 0 && self.now() < at + 100)) {
             self.theirs.store(self.now(), Ordering::Relaxed);
         }
@@ -345,7 +348,7 @@ impl Heard {
     /// `idle`: for how many milliseconds nobody had touched them before.
     pub(super) fn listen(display: &str, idle: u64) -> Heard {
         let now = Instant::now();
-        let h = Heard { base: now.checked_sub(Duration::from_millis(idle)).unwrap_or(now), last: Arc::default(), pressed: Arc::default(), ours: Arc::default(), works: Arc::default(), sent: Arc::new(Ours { base: now, at: AtomicU64::new(0), theirs: AtomicU64::new(0), down: Default::default() }) };
+        let h = Heard { base: now.checked_sub(Duration::from_millis(idle)).unwrap_or(now), last: Arc::default(), pressed: Arc::default(), ours: Arc::default(), works: Arc::default(), sent: Arc::new(Ours { base: now, at: AtomicU64::new(0), theirs: AtomicU64::new(0), keys: Default::default() }) };
         let (base, last, pressed, ours, works, display) = (h.base, h.last.clone(), h.pressed.clone(), h.ours.clone(), h.works.clone(), display.to_string());
         let sent = h.sent.clone();
         let _ = std::thread::Builder::new().name("desk-person".into()).spawn(move || {

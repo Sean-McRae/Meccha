@@ -32,6 +32,9 @@ const STARTS: Duration = Duration::from_millis(2_000);
 const SPAN: Duration = Duration::from_millis(160);
 const MOST_SPAN: Duration = Duration::from_millis(280);
 const APART: f64 = 0.04;
+/// What changed once, right after an act of Meccha's own, and then stayed for
+/// this long was that act's doing and no motion.
+const ONCE: Duration = Duration::from_millis(70);
 /// A picture for the sheet every so many seconds, that wide at most.
 const FILM: f64 = 0.12;
 const THUMB: usize = 420;
@@ -247,22 +250,6 @@ fn thumb(p: &Picture, k: usize) -> Picture {
     Picture { w: w as u32, h: h as u32, rgb }
 }
 
-/// Exactly this size, without smoothing: quick.
-fn sized(p: Picture, w: u32, h: u32) -> Picture {
-    if (p.w, p.h) == (w, h) || p.w == 0 || p.h == 0 {
-        return p;
-    }
-    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
-    let across: Vec<usize> = (0..w as usize).map(|x| x * p.w as usize / w as usize * 3).collect();
-    for y in 0..h as usize {
-        let row = y * p.h as usize / h as usize * p.w as usize * 3;
-        for x in &across {
-            rgb.extend_from_slice(&p.rgb[row + x..row + x + 3]);
-        }
-    }
-    Picture { w, h, rgb }
-}
-
 /// Controls that send, buy, delete, confirm or are written in: each of them is
 /// an act of its own, decided on a fresh look.
 fn ordinary(n: &Node) -> bool {
@@ -335,7 +322,7 @@ impl Hands {
         if let Some(e) = failed {
             // One that ran before goes on or has ended: that is told too.
             let rest = if own { self.report(run, false).0 } else { String::new() };
-            return Reply { text: format!("{}\n{rest}{how}", sentence(&e)), error: true, quotes: true, shown: Shown { what, ..Shown::default() } };
+            return Reply { text: format!("{}\n{rest}{how}", sentence(&e)), error: true, quotes: true, shown: Shown { what, ..Shown::default() }, ..Reply::default() };
         }
         // The hands go on while the model waits for the answer, and after it.
         let away = self.playing.as_ref().map_or(0.0, |p| p.away.as_secs_f64());
@@ -356,10 +343,13 @@ impl Hands {
         if let Some(p) = &mut self.playing {
             p.looked = Instant::now();
         }
-        let text = and(text, &self.told(&session));
+        // What happened elsewhere; the order itself tells of its window.
+        let within = self.playing.as_ref().map(|p| (p.window.id, p.began));
+        let (before, now) = self.heard(run, within);
+        let text = and(text, &format!("{before}{now}"));
         let shown = Shown { what, picture, app: run.program.clone(), window: run.window, ..Shown::default() };
         run.watch.shown(&shown);
-        Reply { text, error: false, shown, quotes: true }
+        Reply { text, error: false, shown, quotes: true, ..Reply::default() }
     }
 
     /// Take an order: everything it may do is settled before it begins.
@@ -651,6 +641,7 @@ impl Hands {
 
     fn hand_out(&mut self, p: &mut Playing, steps: &[Step]) -> Result<()> {
         if p.shared {
+            self.unmixed(steps)?;
             self.ours = Some(Instant::now());
             let done = self.desk.input(steps);
             self.ours = Some(Instant::now());
@@ -777,13 +768,13 @@ impl Hands {
         let (x, y) = (place.x - p.inner.x, place.y - p.inner.y);
         if p.covered {
             if let Some(all) = self.desk.portrait(p.window.id)?.filter(|s| !s.plain()) {
-                return Ok(sized(all, w as u32, h as u32).cut(Rect::new(x, y, place.w, place.h)));
+                return Ok(all.sized(w as u32, h as u32).cut(Rect::new(x, y, place.w, place.h)));
             }
         }
         let on = |v: i32, long: i32, size: i32| (v as f64 * long as f64 / size as f64).round() as i32;
         let (l, t) = (on(x, p.area.w, w), on(y, p.area.h, h));
         let area = Rect::new(p.area.x + l, p.area.y + t, on(x + place.w, p.area.w, w) - l, on(y + place.h, p.area.h, h) - t);
-        Ok(sized(self.desk.capture(area)?, place.w as u32, place.h as u32))
+        Ok(self.desk.capture(area)?.sized(place.w as u32, place.h as u32))
     }
 
     fn pointed(&mut self, p: &Playing, x: i32, y: i32) {
@@ -832,7 +823,7 @@ impl Hands {
             Some(s) => s,
             None => self.desk.capture(p.area)?,
         };
-        let shot = sized(shot, p.inner.w as u32, p.inner.h as u32);
+        let shot = shot.sized(p.inner.w as u32, p.inner.h as u32);
         let heard = sounds(&p.session);
         let rings = heard.as_ref().is_some_and(|h| !h.is_empty());
         let eye = began.elapsed().as_secs_f64() * 1_000.0;
@@ -1016,20 +1007,30 @@ impl Hands {
 
     /// What moves, out of a few pictures taken within some moments, the first
     /// of them already. Gives the newest with it; `fit` makes them as the model
-    /// sees them.
-    pub(super) fn motion(&mut self, run: &Run, (began, first): (Instant, Picture), fit: impl Fn(Picture) -> Picture, next: &mut dyn FnMut(&mut Self) -> Result<Picture>) -> Result<(Picture, Moves)> {
+    /// sees them. `then`: the second one, where it was taken already. `once`:
+    /// what was seen to change may be over with that.
+    pub(super) fn motion(&mut self, run: &Run, (began, first): (Instant, Picture), then: Option<(Instant, Picture)>, once: bool, fit: impl Fn(Picture) -> Picture, next: &mut dyn FnMut(&mut Self) -> Result<Picture>) -> Result<(Picture, Moves)> {
         let mut last = first.clone();
         let mut all = vec![(0.0, fit(first))];
-        let mut fresh = 1;
+        let (mut fresh, mut changed) = (1, began);
+        if let Some((at, p)) = then {
+            all.push(((at - began).as_secs_f64(), fit(p.clone())));
+            (last, fresh, changed) = (p, 2, at);
+        }
         while began.elapsed() < SPAN || fresh < 3 && began.elapsed() < MOST_SPAN {
             if run.ask.stop.load(Ordering::Relaxed) {
                 return Err(STOPPED.into());
             }
             std::thread::sleep(Duration::from_millis(30));
             self.desk.next(Duration::from_millis(8));
-            let t = began.elapsed().as_secs_f64();
+            let at = Instant::now();
+            let t = (at - began).as_secs_f64();
             let now = next(self)?;
-            fresh += (now != last) as u32;
+            if now != last {
+                (fresh, changed) = (fresh + 1, at);
+            } else if once && fresh == 2 && at - changed >= ONCE {
+                return Ok((last, Moves::default()));
+            }
             last = now;
             all.push((t, fit(last.clone())));
         }
@@ -1042,6 +1043,10 @@ impl Hands {
     /// pictures and in words.
     pub(super) fn film(&mut self, run: &mut Run, step: &Value) -> Result<(String, Option<Picture>)> {
         let session = run.ask.session.clone();
+        if let Some(back) = num(step, "since") {
+            let window = get(step, &["window"]).map(|w| self.named(&session, w)).transpose()?;
+            return self.past(run, back, window, num(step, "from").unwrap_or(0.0).max(0.0) as usize);
+        }
         let window = match get(step, &["window"]) {
             Some(w) => self.named(&session, w)?,
             None => self.current(&session)?,
@@ -1076,7 +1081,7 @@ impl Hands {
             let all = self.desk.windows()?;
             let Some(w) = all.iter().find(|w| w.id == window.id) else { break };
             let (now, _) = self.window_picture(w, &all)?;
-            let now = sized(now, size.0, size.1).cut(region);
+            let now = now.sized(size.0, size.1).cut(region);
             let t = began.elapsed().as_secs_f64();
             looks += 1;
             let parts = now.changes(&last);
@@ -1099,8 +1104,12 @@ impl Hands {
         if spans.is_empty() {
             out.push_str("Nothing moved.\n");
         }
-        for (a, b, r) in spans.iter().take(12) {
+        let from = num(step, "from").unwrap_or(0.0).max(0.0) as usize;
+        for (a, b, r) in spans.iter().skip(from).take(40) {
             out.push_str(&format!("{a:.2} to {b:.2} s: changes in [{},{},{},{}]\n", r.x + region.x, r.y + region.y, r.w, r.h));
+        }
+        if spans.len() > from + 40 {
+            out.push_str(&format!("… {} more: watch fewer seconds, or a part of the window (region)\n", spans.len() - from - 40));
         }
         // As many as can be read, spread over all that moved.
         let most = 16.min(film.len());

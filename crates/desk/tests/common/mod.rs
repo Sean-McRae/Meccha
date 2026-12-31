@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use meccha_desk::hands::{Ask, Hands, Reply, Shared, Shown, Watch};
-use meccha_desk::{Act, Backend, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result as Got, Screen, Sent, Step, Tree, Window, WindowDo};
+use meccha_desk::{Act, Backend, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result as Got, Screen, Sent, Step, Stirred, Tree, Window, WindowDo};
 use std::collections::BTreeMap;
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -69,6 +69,13 @@ fn presses(steps: &[Step]) -> bool {
 /// When the last picture was begun and done.
 pub static TAKEN: Mutex<Option<(Instant, Instant)>> = Mutex::new(None);
 
+/// When something was last done to a program.
+pub static HANDED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn handed() {
+    *HANDED.lock().unwrap() = Some(Instant::now());
+}
+
 /// A desktop that is timed.
 pub struct Timed(Box<dyn Desk>);
 
@@ -90,6 +97,7 @@ macro_rules! timed {
                 }
                 let began = Instant::now();
                 let out = self.0.act(id, act);
+                handed();
                 println!("    . {act:?} on {id}: {out:?}, {} ms", began.elapsed().as_millis());
                 out
             }
@@ -99,6 +107,7 @@ macro_rules! timed {
                 }
                 let began = Instant::now();
                 let out = self.0.deliver(window, node, steps);
+                handed();
                 lap("deliver", began);
                 out
             }
@@ -108,6 +117,7 @@ macro_rules! timed {
                 }
                 let began = Instant::now();
                 let out = self.0.input(steps);
+                handed();
                 lap("input", began);
                 out
             }
@@ -131,11 +141,14 @@ timed! {
     screens() -> Got<Vec<Screen>>;
     windows() -> Got<Vec<Window>>;
     tree(window: u64, most: usize) -> Got<Tree>;
+    again(window: u64, most: usize) -> Got<Option<Tree>>;
     node(id: &str) -> Got<Option<Node>>;
     under(window: u64, x: i32, y: i32, until: &str) -> Got<Option<Vec<Node>>>;
     focus() -> Got<Focus>;
     capture(area: Rect) -> Got<Picture>;
     portrait(window: u64) -> Got<Option<Picture>>;
+    stirred(most: std::time::Duration) -> Stirred;
+    notices() -> Got<Vec<Window>>;
     glimpse(area: Rect) -> Got<Vec<u8>>;
     at(x: i32, y: i32) -> Got<Option<u64>>;
     pointer() -> Got<Pointer>;
@@ -160,7 +173,7 @@ pub struct Session(pub Hands);
 /// A call as Meccha makes it: orders go on between calls. What the "model"
 /// asks and is told is printed.
 pub fn call(session: &str, input: Value) -> Reply {
-    let ask = Ask { session: session.into(), input: input.clone(), sees: true, pointer: false, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None };
+    let ask = Ask { session: session.into(), input: input.clone(), sees: true, pointer: false, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), hold: Arc::default(), more: None };
     let began = Instant::now();
     let r = meccha_desk::worker::run(&backend(), ask, Box::new(All)).unwrap();
     if session == "model" {
@@ -204,7 +217,7 @@ impl Drop for App {
 }
 
 pub fn ask(input: Value) -> Ask {
-    Ask { session: "t".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None }
+    Ask { session: "t".into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), hold: Arc::default(), more: None }
 }
 
 /// The test window, or its twin with a name and a place of its own.
@@ -303,4 +316,14 @@ pub fn asked() -> bool {
         eprintln!("not asked for (MECCHA_DESK_TEST=1)");
     }
     yes
+}
+
+/// What a program that does not come on waits for, call by call: only macOS
+/// tells it without more tools.
+pub fn stuck(pid: u32) {
+    if cfg!(target_os = "macos") {
+        let out = std::process::Command::new("sudo").args(["-n", "/usr/bin/sample", &pid.to_string(), "2", "-mayDie", "-file", "/dev/stdout"]).output();
+        let out = out.map_or_else(|e| e.to_string(), |o| String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned());
+        println!("WAITING, process {pid}:\n{}", out.lines().take(160).collect::<Vec<_>>().join("\n"));
+    }
 }

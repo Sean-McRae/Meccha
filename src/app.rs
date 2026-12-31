@@ -2067,6 +2067,7 @@ fn apply_main_agent_option(agent: &mut Agent, cli: &Cli) -> Result<()> {
 }
 
 async fn run_session_end(agent: &Agent, reason: &str, verbose: bool) {
+    crate::tools::computer::forget(&agent.session_id);
     let outcome = agent
         .runtime
         .hooks
