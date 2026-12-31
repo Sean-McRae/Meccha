@@ -12,6 +12,7 @@ pub mod fs_tools;
 pub mod generate;
 pub mod listen;
 pub mod monitor;
+pub mod names;
 mod office;
 pub mod pages;
 pub mod picture;
@@ -1191,11 +1192,12 @@ pub fn execute_tool<'a>(ctx: &'a ToolContext, name: &'a str, input: &'a Value) -
 }
 
 async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> ToolOutcome {
-    let value = if input.is_object() {
+    let mut value = if input.is_object() {
         input.clone()
     } else {
         json!({})
     };
+    let unknown = names::leave_out_unknown(name, &mut value);
     // The security layer (src/security): a snapshot before a shell command
     // that may change files (rewind covers it), stand-ins swapped back for
     // real values in tools that act, and secrets in the output replaced by
@@ -1208,6 +1210,9 @@ async fn execute_tool_unboxed(ctx: &ToolContext, name: &str, input: &Value) -> T
         crate::security::rewind::after_bash(ctx);
     }
     crate::security::after_tool(&mut outcome);
+    if !unknown.is_empty() {
+        outcome.output.push_str(&format!("\n({name} takes no `{}`: left out of this call.)", unknown.join("`, `")));
+    }
     // Instructions, note pointers and error recall the call made relevant
     // (worked out before the call is recorded, so recall never cites it).
     let attached = crate::memory::jit::attachments(ctx, name, &value, &outcome);

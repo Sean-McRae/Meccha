@@ -61,6 +61,49 @@ fn a_file_that_may_not_be_read_is_not_uploaded_however_the_call_is_written() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `open` finds its file under any of these names.
+#[test]
+fn a_file_that_may_not_be_read_is_not_opened_on_the_desktop() {
+    let (_dir, cwd) = project();
+    let e = engine(&cwd, PermissionMode::BypassPermissions, json!({"deny": ["Read(private/**)"]}));
+    for field in ["name", "path", "url", "program", "text", "target"] {
+        for call in [json!({"action": "open", field: "private/pay.txt"}), json!({"action": "batch", "steps": [{"action": "wait", "seconds": 1}, {"action": "open", field: "private/pay.txt"}]})] {
+            assert!(matches!(e.check("Computer", &call), Decision::Deny(_)), "{call}");
+        }
+        let other = json!({"action": "open", field: "open.txt"});
+        assert!(!matches!(e.check("Computer", &other), Decision::Deny(_)), "{other}");
+    }
+    // Nor handed to a program that is opened, however that is written.
+    for (field, with) in [
+        ("args", json!(["private/pay.txt"])),
+        ("arguments", json!(["-n", "private/pay.txt"])),
+        ("args", json!("-n private/pay.txt")),
+        ("arguments", json!("'private/pay.txt'")),
+        ("args", json!(["--open=private/pay.txt"])),
+    ] {
+        let call = json!({"action": "open", "name": "editor", field: with});
+        assert!(matches!(e.check("Computer", &call), Decision::Deny(_)), "{call}");
+    }
+    // A folder that is opened shows what is in it: a rule on all of it holds,
+    // one on some of its files does not. A word that is typed opens nothing.
+    for (rule, refused) in [("Read(private/**)", true), ("Read(private/*.key)", false)] {
+        let e = engine(&cwd, PermissionMode::BypassPermissions, json!({"deny": [rule]}));
+        for call in [
+            json!({"action": "open", "name": "private"}),
+            json!({"action": "launch", "path": cwd.join("private").display().to_string()}),
+            json!({"action": "open", "name": "files", "arguments": ["private"]}),
+            json!({"action": "batch", "steps": [{"action": "open", "url": "private"}]}),
+        ] {
+            assert_eq!(matches!(e.check("Computer", &call), Decision::Deny(_)), refused, "{rule} {call}");
+        }
+        for call in [json!({"action": "open", "name": "."}), json!({"action": "type", "text": "private"})] {
+            assert!(!matches!(e.check("Computer", &call), Decision::Deny(_)), "{rule} {call}");
+        }
+    }
+    let click = json!({"action": "click", "target": "Save"});
+    assert!(!matches!(e.check("Computer", &click), Decision::Deny(_)), "{click}");
+}
+
 #[test]
 fn a_command_started_in_another_folder_reads_from_there() {
     let (_dir, cwd) = project();
@@ -122,6 +165,7 @@ const NOT_HERE: &[(&str, &str, &str)] = &[
     ("Debug", "name", "a variable"),
     ("DepSource", "name", "a package"),
     ("Browser", "to", "an element, or somebody"),
+    ("Browser", "from", "an element"),
 ];
 
 /// Every field of every tool that sounds as if it took a file, tried with
@@ -131,7 +175,7 @@ fn no_tool_takes_a_file_the_rules_do_not_see() {
     let (_dir, cwd) = project();
     let file = "private/pay.txt";
     let address = reqwest::Url::from_file_path(cwd.join(file)).unwrap().to_string();
-    let names = regex::Regex::new(r"(?i)(^|_)(path|paths|file|files|folder|dir|cwd|image|img|shot|picture|to|from|source|sources|trace|like|scene|reference|result|against|program|watch|url|uri|har|destination|input|fields|artifacts|focus)($|_)").unwrap();
+    let names = regex::Regex::new(r"(?i)(^|_)(patch|path|paths|file|files|folder|dir|cwd|image|img|shot|picture|to|from|source|sources|trace|like|scene|reference|result|against|program|watch|url|uri|har|destination|input|fields|artifacts|focus)($|_)").unwrap();
     let says = regex::Regex::new(r"(?i)\b(files?|folders?|paths?|director(y|ies))\b").unwrap();
     /// Every field with the way to it, and whether a list stands there.
     fn fields(schema: &Value, way: &[String], out: &mut Vec<(Vec<String>, Value)>) {
@@ -149,7 +193,7 @@ fn no_tool_takes_a_file_the_rules_do_not_see() {
         fields(&def.input_schema, &[], &mut all);
         for (way, about) in all {
             let name = way.last().unwrap();
-            if !names.is_match(name) && !says.is_match(about["description"].as_str().unwrap_or("")) {
+            if !names.is_match(name) && !says.is_match(about["description"].as_str().unwrap_or("")) && !files::may_name_a_file(&def.name, name) {
                 continue;
             }
             // Only what the field can hold: a number names no file.
@@ -160,7 +204,11 @@ fn no_tool_takes_a_file_the_rules_do_not_see() {
                     _ => ["string", "array", "object"].map(str::to_string).to_vec(),
                 }
             };
-            let text = if matches!(name.as_str(), "url" | "uri") { address.as_str() } else { file };
+            let text = match name.as_str() {
+                "url" | "uri" => address.as_str(),
+                "patch" => "*** Begin Patch\n*** Delete File: private/pay.txt\n*** End Patch",
+                _ => file,
+            };
             let mut values = Vec::new();
             for kind in kinds(&about).iter().filter(|_| about.get("enum").is_none()) {
                 match kind.as_str() {
@@ -188,6 +236,22 @@ fn no_tool_takes_a_file_the_rules_do_not_see() {
             asked.push(("Browser".into(), vec![name.to_string()], if name == "url" { vec![json!(address)] } else { vec![json!(file), json!({"Receipt": file})] }, vec![action.to_string()]));
         }
     }
+    // What an action of the browser takes that its list does not tell.
+    for (action, params) in crate::tools::names::declared() {
+        for name in params.into_iter().filter(|n| names.is_match(n)) {
+            asked.push(("Browser".into(), vec![name.to_string()], vec![json!(if name == "url" { address.as_str() } else { file })], vec![action.clone()]));
+        }
+    }
+    // Second names stand for what the first may hold; one of its own is asked
+    // by how it sounds.
+    for (tool, second, first) in crate::tools::names::BESIDE {
+        let same: Vec<_> = asked.iter().filter(|(t, way, ..)| t == tool && way.len() == 1 && way[0] == *first).map(|(t, _, values, actions)| (t.clone(), vec![second.to_string()], values.clone(), actions.clone())).collect();
+        if same.is_empty() && names.is_match(second) {
+            asked.push((tool.to_string(), vec![second.to_string()], vec![json!(file)], Vec::new()));
+        }
+        asked.extend(same);
+    }
+    assert!(asked.iter().any(|(t, way, ..)| t == "Computer" && way[0] == "arguments"));
     let mut wrong = Vec::new();
     for (tool, way, values, actions) in &asked {
         let field = way.join(".");

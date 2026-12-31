@@ -294,7 +294,7 @@ pub static EXT_TOOLS: &[ExtTool] = &[
         access: |i| crate::code::access("ApplyPatch", i),
         parallel: false,
         label: |i| {
-            let files = crate::code::patch::parse(i.get("patch").and_then(|v| v.as_str()).unwrap_or("")).map(|hunks| hunks.iter().flat_map(|h| h.paths()).collect::<Vec<_>>()).unwrap_or_default();
+            let files = crate::code::patch::parse(super::names::given("ApplyPatch", i, "patch").and_then(|v| v.as_str()).unwrap_or("")).map(|hunks| hunks.iter().flat_map(|h| h.paths()).collect::<Vec<_>>()).unwrap_or_default();
             ("Patch".into(), if files.len() > 3 { format!("{} · +{} more", files[..3].join(", "), files.len() - 3) } else { files.join(", ") })
         },
     },

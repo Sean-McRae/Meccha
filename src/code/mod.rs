@@ -172,7 +172,7 @@ pub fn edit_targets(name: &str, input: &Value, cwd: &Path) -> Option<Vec<PathBuf
         "SymbolEdit" => path("file_path").map(|p| vec![p]),
         // `apply_patch <<'EOF'` in Bash is an ApplyPatch.
         "Bash" => patch_targets(patch::from_shell_command(input.get("command").and_then(Value::as_str)?)?),
-        "ApplyPatch" => patch_targets(input.get("patch").and_then(Value::as_str)?),
+        "ApplyPatch" => patch_targets(crate::tools::names::given(name, input, "patch").and_then(Value::as_str)?),
         "Checkpoint" if input.get("action").and_then(Value::as_str) == Some("restore") && input.get("name").is_none() => path("file_path").map(|p| vec![p]),
         "AstGrep" if !is_read_only_call(name, input) => Some(vec![path("path").unwrap_or_else(|| cwd.to_path_buf())]),
         "Lsp" if !is_read_only_call(name, input) => None,
