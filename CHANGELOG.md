@@ -2,6 +2,11 @@
 
 All notable changes to Meccha, newest first.
 
+## Unreleased
+
+### Voice
+- **It says when the speech model is still loading.** The first time it can take most of a minute from a slow disk. Voice mode, dictation and listening say so after a moment; what you say meanwhile is kept.
+
 ## v0.25.0 (2026-12-31)
 
 ### Agent

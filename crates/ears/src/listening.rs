@@ -135,6 +135,8 @@ pub struct Heard {
     pub doubt: Option<&'static str>,
     /// How long after they were said words came, as [`Listening::late`].
     pub late: Option<f64>,
+    /// As [`Listening::loading`].
+    pub loading: Option<f64>,
 }
 
 impl Heard {
@@ -182,6 +184,8 @@ struct State {
     ended: Option<String>,
 
     words: Words,
+    /// Since when the recogniser is being loaded.
+    loads: Instant,
     waits: Backlog,
     /// Samples given to the recogniser's queue, and those it is done with.
     given: u64,
@@ -275,6 +279,7 @@ impl Listening {
             not_kept: None,
             ended: None,
             words: if options.words { Words::Loading } else { Words::Off },
+            loads: Instant::now(),
             waits: Backlog::new(&options.scratch),
             given: 0,
             done: 0,
@@ -496,6 +501,12 @@ impl Listening {
         self.shared.lock().typical()
     }
 
+    /// For how many seconds the speech model has been loading. Until it is
+    /// there no word can be written down, and all that is said is kept.
+    pub fn loading(&self) -> Option<f64> {
+        self.shared.lock().loading()
+    }
+
     /// Hear no more. What was heard is still there to be asked for.
     pub fn end(&self) {
         let mut state = self.shared.lock();
@@ -563,6 +574,7 @@ impl Listening {
             unsure,
             doubt,
             late: state.typical(),
+            loading: state.loading(),
         }
     }
 }
@@ -577,6 +589,10 @@ impl State {
                 self.late.pop_front();
             }
         }
+    }
+
+    fn loading(&self) -> Option<f64> {
+        matches!(self.words, Words::Loading).then(|| self.loads.elapsed().as_secs_f64())
     }
 
     fn typical(&self) -> Option<f64> {
@@ -1090,6 +1106,26 @@ mod tests {
         assert_eq!(heard.written, Written::Cannot(why));
         assert!(heard.sounds.unwrap().loudness().is_some());
         assert_eq!(heard.ended.as_deref(), Some("the tape is over"));
+    }
+
+    #[test]
+    fn who_waits_for_words_learns_that_the_model_still_loads() {
+        let (ready, waits) = std::sync::mpsc::channel::<()>();
+        let slow: Scribes = Box::new(move || {
+            let _ = waits.recv();
+            scribe()()
+        });
+        let l = play(vec![0.11, 0.0, 0.0], true, true, slow);
+        let early = l.heard(Duration::from_millis(100), &AtomicBool::new(false));
+        assert!(early.loading.is_some() && l.loading().is_some() && early.lines.is_empty());
+        drop(ready);
+        let mut lines = early.lines;
+        let until = Instant::now() + Duration::from_secs(20);
+        while lines.is_empty() && Instant::now() < until {
+            lines = l.heard(Duration::from_secs(1), &AtomicBool::new(false)).lines;
+        }
+        assert_eq!(lines.first().map(|l| l.text.as_str()), Some("word11."), "what was said meanwhile is kept");
+        assert_eq!(l.loading(), None);
     }
 
     #[test]

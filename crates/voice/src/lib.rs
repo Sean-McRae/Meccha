@@ -183,6 +183,8 @@ pub enum NoticeKind {
     SoundLost,
     /// What the computer plays is not known, and is heard as speech.
     LoudspeakerUnknown,
+    /// The speech model is not in memory yet; what is said meanwhile is kept.
+    Loading,
 }
 
 /// One 20 ms slice of sound for the waveform.

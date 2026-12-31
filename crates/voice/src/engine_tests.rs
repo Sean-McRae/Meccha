@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::capture::{Heard, Source};
-use super::engine::{Detector, Engine, Parts};
+use super::engine::{Detector, Engine, Parts, LOADS};
 use super::error::{ErrorKind, VoiceError};
 use super::live::Listener;
 use super::model::Error;
@@ -177,6 +177,24 @@ async fn words_said_while_the_model_loads_are_kept() {
     assert_eq!(states, [State::Preparing, State::Listening, State::Speech, State::Listening, State::Finishing]);
     assert_eq!(session.level_count(), 4 * LEVELS_PER_SECOND);
     assert!(!fake.open.load(SeqCst));
+}
+
+/// On a slow disk the first load took 39 s, and nothing said so.
+#[tokio::test]
+async fn a_model_that_takes_long_to_load_is_told_and_then_no_more() {
+    let fake = Fake { model_takes: LOADS + Duration::from_millis(700), ..Fake::default() };
+    let mut session = fake.start(Listen::default());
+    let mut told = Vec::new();
+    while told.len() < 2 {
+        match session.next().await.unwrap() {
+            Event::Notice(notice) => told.push(notice.map(|n| n.kind)),
+            Event::Failed(failure) => panic!("{failure:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(told, [Some(NoticeKind::Loading), None]);
+    session.stop();
+    assert_eq!(final_text(&rest(&mut session).await), "1 2");
 }
 
 #[tokio::test]

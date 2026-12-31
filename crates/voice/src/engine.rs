@@ -26,6 +26,9 @@ const TAIL: Duration = Duration::from_millis(250);
 /// Silence that may be the end: what was said so far is told
 /// ([`Event::SoFar`]). The last pass over the words begins then as well.
 const HALT: Duration = Duration::from_millis(250);
+/// The speech model takes longer than this to be there: that is said. From a
+/// slow disk the first time takes the better part of a minute.
+pub(super) const LOADS: Duration = Duration::from_secs(1);
 /// So many frames of speech are a word; fewer are the first moment of what
 /// this computer begins to play.
 const WORD: usize = 4;
@@ -86,6 +89,8 @@ struct Queue {
     drops: bool,
     /// When the last of it came.
     at: Option<Instant>,
+    /// The speech model is there.
+    ready: bool,
     /// The microphone is closed; nothing more will come.
     closed: bool,
     /// Why it closed, when nobody asked for that.
@@ -221,6 +226,7 @@ impl<P: Parts> Engine<P> {
     /// Records until stop, cancel, long silence, or a microphone that is gone
     /// for good. The microphone is closed when this returns or panics.
     fn record(&self, options: &Listen, out: &Output, queue: &Mutex<Queue>) -> Result<(), VoiceError> {
+        let began = Instant::now();
         // Its own voice first fades away, or the first words would be lost.
         while options.own.as_ref().is_some_and(|own| own.is_heard()) && !out.stopped() && !out.cancelled() {
             out.wait(Duration::from_millis(20));
@@ -235,6 +241,8 @@ impl<P: Parts> Engine<P> {
         let mut resampler = Resampler::new(source.rate());
         let mut echo = options.played.map(Echo::new);
         let mut unknown = false;
+        // The speech model takes its time, and what the microphone has.
+        let (mut loads, mut trouble) = (false, None);
         let mut deaf = Deaf::default();
         // Half of it is thrown away, and with a key held it is one thing.
         let mut spoilt = false;
@@ -320,8 +328,16 @@ impl<P: Parts> Engine<P> {
                 condition.hear(part, speaking, Instant::now());
             }
             levels.drain(..levels.len() - levels.len() % LEVEL);
-            if let Some(notice) = condition.change(Instant::now()) {
-                out.send(Event::Notice(notice));
+            let changed = condition.change(Instant::now());
+            let loading = began.elapsed() >= LOADS && !locked(queue).ready;
+            if changed.is_some() || loading != loads {
+                loads = loading;
+                trouble = changed.unwrap_or(trouble);
+                let waits = || Notice {
+                    kind: NoticeKind::Loading,
+                    message: "The speech model is still loading, which takes longest the first time. Go on speaking: your words are kept, and are here as soon as it is ready".into(),
+                };
+                out.send(Event::Notice(trouble.clone().or_else(|| loading.then(waits))));
             }
             frames.extend_from_slice(&new);
             let whole = frames.len() - frames.len() % FRAME;
@@ -382,7 +398,10 @@ impl<P: Parts> Engine<P> {
 
     fn recognize(&self, options: &Listen, out: &Output, queue: &Mutex<Queue>) {
         let mut dictation = match self.0.listener(options) {
-            Ok(listener) => Dictation::new(listener),
+            Ok(listener) => {
+                locked(queue).ready = true;
+                Dictation::new(listener)
+            }
             Err(error) => {
                 close(out, queue);
                 if !out.cancelled() {
