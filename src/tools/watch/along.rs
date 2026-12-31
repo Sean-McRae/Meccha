@@ -190,6 +190,8 @@ struct Standing {
     /// When something left or came back last: a look from before that is
     /// about how it was then.
     turned: f64,
+    /// What one look has seen that counts only when a second one sees it too.
+    once: HashMap<String, f64>,
 }
 
 impl Standing {
@@ -232,6 +234,12 @@ impl Standing {
         if (leads || e.after.is_some()) && at <= self.turned {
             return false;
         }
+        // Right after somebody has left, a look now and then says that they
+        // are back: they are when the next one says so as well.
+        if e.after.is_some() && self.can(wish, e) && *self.once.entry(e.name.clone()).or_insert(at) >= at {
+            return false;
+        }
+        self.once.remove(&e.name);
         let new = match &e.after {
             // A second look at the same moment finds it done already.
             Some(before) => self.on.remove(before).is_some(),
@@ -246,6 +254,7 @@ impl Standing {
 
     /// It is not there, or no more: the next time is news again.
     fn no(&mut self, wish: &Wish, e: &Awaited, at: f64) {
+        self.once.remove(&e.name);
         if !Self::leads(wish, e) && self.on.get(&e.name).is_some_and(|seen| *seen < at) {
             self.on.remove(&e.name);
         }
@@ -800,7 +809,8 @@ async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> 
             }
             lock(&news).insert(e.name.clone());
             let seen = lines(answer).first().map(|s| format!(" ({})", s.trim_end_matches('.'))).unwrap_or_default();
-            it.tells(it.began + Duration::from_secs_f64(job.turn.to), &format!("{}: {}{seen}", e.name, e.when), e.tell);
+            let quiet = if e.tell && !e.say.is_empty() { ". They are told so at once: write nothing about it unless there is something to do" } else { "" };
+            it.tells(it.began + Duration::from_secs_f64(job.turn.to), &format!("{}: {}{seen}{quiet}", e.name, e.when), e.tell);
         }
     };
     let content = context(it, job, beginning.as_ref(), question(asked));
@@ -817,7 +827,8 @@ async fn asks_about(it: &Arc<Along>, by: &By, job: &Job, asked: &[&Awaited]) -> 
                 let seen = || lines(&answer).first().map(|l| sentence(l)).filter(|l| begins(l).is_none()).unwrap_or_else(|| e.when.clone());
                 says(it, job, if say.is_empty() { seen() } else { say }, true);
             }
-            (Some(Plain::Yes), _) => {}
+            // Another look, at once, for what counts only with two.
+            (Some(Plain::Yes), _) => unsure |= lock(&it.notes).standing.once.contains_key(&e.name),
             (Some(Plain::No), _) => {
                 let mut notes = lock(&it.notes);
                 notes.standing.no(&job.wish, e, job.turn.to);
@@ -1555,7 +1566,11 @@ pub(super) mod tests {
         assert_eq!(requests(now.asked(&wish)), [[back], [wave]]);
         assert_eq!(requests(vec![left, wave]), [[left, wave]]);
         assert!(question(&[back]).contains("is this what is waited for: the same person is there") && question(&[back]).contains("somebody or something else is not it"));
-        assert!(now.yes(&wish, back, 9.0, false) && !now.yes(&wish, back, 9.1, false));
+        // One look is not enough for that, nor two with a no between them.
+        assert!(!now.yes(&wish, back, 6.0, false) && !now.yes(&wish, back, 6.0, false) && now.once.contains_key("back"));
+        now.no(&wish, back, 7.0);
+        assert!(!now.yes(&wish, back, 8.4, false) && names(&now) == ["back", "event3"]);
+        assert!(now.yes(&wish, back, 9.0, false) && now.once.is_empty() && !now.yes(&wish, back, 9.1, false));
         // A look from before they were back is no second going.
         assert!(!now.yes(&wish, left, 8.9, false));
         assert_eq!(names(&now), ["left", "event3"]);
