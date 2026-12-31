@@ -13,7 +13,7 @@ use super::{mark, registry, AppState, ToolContext, ToolOutcome};
 use crate::config::resolve_user_path;
 use crate::kept::{self, Shown};
 use crate::provider::ToolDef;
-use crate::voice::talk::mouth::{Mouth, System};
+use crate::voice::talk::mouth::{self, Mouth};
 use futures_util::future::BoxFuture;
 use meccha_watch::record::{self as film, Done, Hidden, Place, Recording, Step, STILL};
 use serde_json::{json, Value};
@@ -240,15 +240,17 @@ struct Spoken {
 /// Who speaks is not chosen here.
 fn spoken(sentence: &str) -> Result<Spoken, String> {
     /// Kept: beginning anew takes most of a second on some systems.
-    static MOUTH: Mutex<Option<System>> = Mutex::new(None);
+    static MOUTH: Mutex<Option<Box<dyn Mouth>>> = Mutex::new(None);
     let language = crate::voice::aloud::detect(sentence).unwrap_or("en");
     let (mut rate, mut sound) = (0, Vec::new());
-    lock(&MOUTH).get_or_insert_with(System::new).say(sentence, language, &mut |r: u32, piece: &[f32]| {
+    let mut mouth = lock(&MOUTH);
+    let mouth = mouth.get_or_insert_with(mouth::unhurried);
+    mouth.say(sentence, language, &mut |r: u32, piece: &[f32]| {
         rate = r;
         sound.extend_from_slice(piece);
         true
     }).map_err(|e| e.to_string())?;
-    if rate == 0 || sound.is_empty() { Err("the voice gave no sound".into()) } else { Ok(Spoken { rate, sound, by: "this computer's own voice".into() }) }
+    if rate == 0 || sound.is_empty() { Err("the voice gave no sound".into()) } else { Ok(Spoken { rate, sound, by: mouth.who() }) }
 }
 
 /// Seconds somebody needs to find what is shown close or marked.
