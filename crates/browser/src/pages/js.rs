@@ -185,7 +185,10 @@ pub async fn frame_world(
 /// refused it before any of it ran, so it can be sent again.
 pub fn as_body(code: &str, refused: &Value) -> Option<String> {
     let said = refused.pointer("/exception/description").and_then(Value::as_str)?;
-    (said.starts_with("SyntaxError: Illegal return statement") && refused.get("stackTrace").is_none())
+    let returns = || code.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$')).any(|w| w == "return");
+    // Whichever stands first is what the page names.
+    let body = said.starts_with("SyntaxError: Illegal return statement") || said.starts_with("SyntaxError: await is only valid") && returns();
+    (body && refused.get("stackTrace").is_none())
         .then(|| format!("(async () => {{\n{code}\n}})()"))
 }
 
