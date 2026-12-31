@@ -694,3 +694,57 @@
 .reply-why {
   padding: var(--s3) 0 2px;
 }
+
+/* ── Reading aloud ────────────────────────────────────────────────────── */
+
+::highlight(aloud) {
+  background-color: var(--selected);
+}
+
+.msg-foot > .aloud-btn[aria-pressed='true'] {
+  opacity: 1;
+}
+
+/* Beside "Jump to latest", which stands in the middle. */
+#aloud {
+  position: relative;
+  width: min(var(--reading), 100% - 40px);
+  height: 0;
+  margin: 0 auto;
+}
+
+.aloud-bar {
+  position: absolute;
+  right: 0;
+  bottom: var(--s3);
+  z-index: var(--z-panel);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--overlay);
+  box-shadow: var(--shadow-2);
+  font-size: var(--fs-small);
+}
+
+.aloud-bar[hidden],
+.aloud-marked[hidden] {
+  display: none;
+}
+
+.aloud-where {
+  min-width: 72px;
+  padding: 0 var(--s1);
+  color: var(--text-2);
+  text-align: center;
+}
+
+.aloud-marked {
+  position: fixed;
+  z-index: var(--z-menu);
+  border-color: var(--line-strong);
+  background: var(--overlay);
+  box-shadow: var(--shadow-2);
+}

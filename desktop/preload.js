@@ -110,6 +110,7 @@ contextBridge.exposeInMainWorld('meccha', {
   voiceStop: (id) => ipcRenderer.invoke('voice:stop', { id }),
   voiceCancel: (id) => ipcRenderer.invoke('voice:cancel', { id }),
   voiceSetMicrophone: (id) => ipcRenderer.invoke('voice:setMicrophone', { id }),
+  voiceSentences: call('voice:sentences'),
   onVoiceEvent: on('voice:event'),
   onVoiceDone: on('voice:done'),
   onVoiceProgress: on('voice:progress'),

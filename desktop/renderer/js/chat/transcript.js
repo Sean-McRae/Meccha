@@ -15,6 +15,7 @@ import { markdownView, plainText } from './markdown.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
 import { workLine } from './working.js';
+import { aloudButton } from '../aloud.js';
 import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
 import { commandText, commandView } from './command.js';
 
@@ -313,7 +314,7 @@ function replyView(msg, chat) {
         clear(extras).append(...[...endingEls(msg, chat, last)].filter(Boolean));
         foot.className = 'reply-foot msg-foot';
         foot.classList.toggle('last', last);
-        clear(foot).append(...[text ? copyButton(() => text, { tip: 'Copy reply' }) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
+        clear(foot).append(...[text ? copyButton(() => text, { tip: 'Copy reply' }) : null, text ? aloudButton(msg, el) : null, msg.meta || msg.model ? infoButton(msg) : null, timeEl(msg.endedAt || msg.startedAt)].filter(Boolean));
       });
     },
     tick(now) {

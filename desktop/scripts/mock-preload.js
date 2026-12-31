@@ -388,6 +388,7 @@ contextBridge.exposeInMainWorld('meccha', {
     downloading = false;
     return { ok: true };
   },
+  voiceSentences: async ({ blocks }) => ({ sentences: blocks.map((b, block) => { const say = b.runs.map((r) => r.text).join(''); return { block, from: 0, to: say.length, say, language: 'en' }; }) }),
   voiceDownloadCancel: async () => { downloading = false; return { ok: true }; },
   voiceStart: async ({ id }) => {
     const { state, offer } = (scene.answers || {}).voiceStatus || {};
