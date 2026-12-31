@@ -631,6 +631,48 @@ async fn an_open_question_outlives_a_restart() {
     assert_eq!(said(&ctx), None);
 }
 
+/// Notes what it is asked, and says no.
+#[derive(Default)]
+struct Notes(std::sync::Mutex<Vec<String>>);
+
+impl crate::ui::Prompter for Notes {
+    fn ask_permission(&self, _: &str, _: &Value, _: &str) -> crate::ui::PermissionChoice {
+        crate::ui::PermissionChoice::Allow
+    }
+    fn ask_question(&self, questions: &Value) -> Result<String, String> {
+        self.0.lock().unwrap().push(questions[0]["question"].as_str().unwrap_or("").to_string());
+        Ok("Question: x\nAnswer: No".into())
+    }
+}
+
+/// A "yes" that meant something else: the person sees which request it is.
+#[tokio::test]
+async fn a_question_about_an_earlier_request_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start(vec![]).await;
+    answers_with(&server, says(true, "http://shop.invalid", "unsaid", ""));
+    let agent = agent(dir.path(), &server.url, Some(Arc::new(Says("No", Default::default()))));
+    agent.runtime.provider.reach.in_line.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (notes, mut ctx) = (Arc::new(Notes::default()), agent.tool_context());
+    ctx.prompter = notes.clone();
+    let request = "Which holes does http://shop.invalid have?";
+    for (words, named) in [("yes", true), (request, false)] {
+        ctx.state.scope.refused.lock().unwrap().clear();
+        ctx.state.security.note_user(request);
+        if named {
+            drop(start(&ctx, "mock", request, &[]));
+            drop(start(&ctx, "mock", "What is the weather in Paris?", &[]));
+        }
+        let _judging = start(&ctx, "mock", words, &[]);
+        assert!(settled(&ctx, "Bash", &json!({"command": "python3 x.py"})).await.is_some());
+        let asked = notes.0.lock().unwrap().pop().unwrap();
+        assert_eq!(asked.contains(&format!("asked for earlier, which is still open: \"{request}\"")), named, "{asked}");
+        assert!(asked.contains("to look for a way into"), "{asked}");
+        let way = ctx.state.scope.way.lock().unwrap().clone();
+        assert!(matches!(&way, Some(Way::Stop(said)) if said.starts_with(UNTRIED) && said.contains(&format!("\"{request}\"")) == named), "{way:?}");
+    }
+}
+
 /// An answer that takes `wait` to come.
 fn late(wait: Duration, text: &str) -> Reply {
     let body = json!({"type": "message", "role": "assistant", "model": "mock", "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}}).to_string();

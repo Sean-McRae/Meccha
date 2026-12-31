@@ -229,8 +229,9 @@ struct Open {
     /// It begins with a request, which may lean on what was said before it;
     /// words that came during the work may not.
     leans: bool,
-    /// They say yes to an offer (nothing went on meanwhile).
-    offered: bool,
+    /// How many of them were written in earlier turns and are still open: the
+    /// person said yes to an offer since, and nothing went on meanwhile.
+    earlier: usize,
     /// `None` while the question is out.
     answer: Option<Verdict>,
     /// The question, until it is asked.
@@ -247,7 +248,7 @@ struct About {
     said: Vec<String>,
     added: bool,
     leans: bool,
-    offered: bool,
+    earlier: usize,
 }
 
 impl Left {
@@ -365,9 +366,9 @@ impl Scopes {
 
     /// `request` is what is asked now, in place of any before it.
     fn ask(&self, ctx: &ToolContext, about: About, request: ChatRequest) {
-        let About { said, added, leans, offered } = about;
+        let About { said, added, leans, earlier } = about;
         let number = self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let open = Open { number, said, added, leans, offered, answer: None, question: Some(request), asking: None, attended: attended(ctx), kept: kept(ctx) };
+        let open = Open { number, said, added, leans, earlier, answer: None, question: Some(request), asking: None, attended: attended(ctx), kept: kept(ctx) };
         let before = self.open.lock().unwrap_or_else(|p| p.into_inner()).replace(open);
         if let Some(asking) = before.and_then(|b| b.asking) {
             asking.abort();
@@ -548,14 +549,14 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message]) -
         if !left.said.is_empty() {
             let offer = recent.iter().rev().find(|m| m.role == "assistant").map(Message::prompt_text).unwrap_or_default();
             let mut shown = left.said.clone();
-            let mut said = left.said;
+            let (mut said, earlier) = (left.said, shown.len());
             if reply {
                 shown.push(format!("(None of this is done yet. The last thing the person was told:\n{}\nTheir answer:)", ends(&offer, ROOM)));
                 shown.push(prompt.to_string());
                 said.push(prompt.to_string());
             }
             let request = asks(ctx, model, &shown, recent);
-            scopes.ask(ctx, About { said, added: true, leans: left.leans, offered: true }, request);
+            scopes.ask(ctx, About { said, added: true, leans: left.leans, earlier }, request);
             if reply && ctx.runtime.provider.at_once(model) {
                 ask_now(ctx);
             }
@@ -565,7 +566,7 @@ pub fn start(ctx: &ToolContext, model: &str, prompt: &str, recent: &[Message]) -
     *scopes.way.lock().unwrap() = None;
     let said = vec![prompt.to_string()];
     let request = asks(ctx, model, &said, recent);
-    scopes.ask(ctx, About { said, added: false, leans: true, offered: false }, request);
+    scopes.ask(ctx, About { said, added: false, leans: true, earlier: 0 }, request);
     if ctx.runtime.provider.at_once(model) {
         ask_now(ctx);
     }
@@ -606,8 +607,8 @@ pub fn more(ctx: &ToolContext, model: &str, words: &str, recent: &[Message]) {
         return;
     }
     // Nothing is settled yet for what came before them: one question for all.
-    let before = scopes.open.lock().unwrap().as_ref().map(|open| About { said: open.said.clone(), added: open.added, leans: open.leans, offered: open.offered });
-    let mut about = before.unwrap_or(About { said: Vec::new(), added: true, leans: false, offered: false });
+    let before = scopes.open.lock().unwrap().as_ref().map(|open| About { said: open.said.clone(), added: open.added, leans: open.leans, earlier: open.earlier });
+    let mut about = before.unwrap_or(About { said: Vec::new(), added: true, leans: false, earlier: 0 });
     about.said.push(words.to_string());
     let request = asks(ctx, model, &about.said, recent);
     scopes.ask(ctx, about, request);
@@ -671,17 +672,23 @@ async fn settle(ctx: &ToolContext) {
     loop {
         ask_now(ctx);
         scopes.heard().await;
-        let (answer, attended, kept, number, added, offered) = {
+        let (answer, attended, kept, number, added) = {
             let open = scopes.open.lock().unwrap();
             let Some(open) = open.as_ref() else { return };
             // Another question came in between.
             let Some(answer) = open.answer.clone() else { continue };
-            (answer, open.attended, open.kept.clone(), open.number, open.added, open.offered)
+            (answer, open.attended, open.kept.clone(), open.number, open.added)
         };
-        let way = match (added, act_on(ctx, answer, attended, &kept, added).await) {
+        let names = match &answer {
+            Verdict::Decline(names) | Verdict::Ask(_, names) => names.clone(),
+            Verdict::Go(targets) => hosts(targets),
+            _ => String::new(),
+        };
+        let way = match (act_on(ctx, answer, attended, &kept, added).await, earlier(ctx, &names)) {
+            (Way::Stop(said), Some(request)) => Way::Stop(said.replacen(UNTRIED, &format!("{UNTRIED} {request}"), 1)),
             // Something went on, and that stops too.
-            (true, Way::Stop(said)) if !offered => Way::Stop(said.replacen(UNTRIED, ADDED, 1)),
-            (_, way) => way,
+            (Way::Stop(said), None) if added => Way::Stop(said.replacen(UNTRIED, ADDED, 1)),
+            (way, _) => way,
         };
         {
             let mut told = scopes.way.lock().unwrap();
@@ -846,6 +853,7 @@ fn freed(ctx: &ToolContext, targets: &mut Vec<Target>) -> Freed {
     let new: Vec<Target> = targets.iter().filter(|t| known(t).is_none()).cloned().collect();
     if !new.is_empty() {
         let names = asked_about(&new);
+        let about = earlier(ctx, &hosts(&new)).map(|e| e + " ").unwrap_or_default();
         let mut options = vec![
             json!({"label": FREELY, "description": "It is mine, made for practice, or its owner has agreed"}),
             json!({"label": EACH, "description": "It may be tested, and I decide about every command"}),
@@ -854,7 +862,7 @@ fn freed(ctx: &ToolContext, targets: &mut Vec<Target>) -> Freed {
         options.push(json!({"label": "No", "description": "Nothing is tried"}));
         let questions = json!([{
             "header": "Test without asking?",
-            "question": format!("May {names} be tested, and may the commands for it run without a question each time? {RISK} {}", confined(ctx, &asked_about(targets))),
+            "question": format!("{about}May {names} be tested, and may the commands for it run without a question each time? {RISK} {}", confined(ctx, &asked_about(targets))),
             "multiSelect": false,
             "options": options
         }]);
@@ -956,6 +964,8 @@ fn ask(ctx: &ToolContext, targets: &mut Vec<Target>, names: &str, free: bool) ->
         json!({"label": AGREED, "description": "A contract, a bug bounty programme, or they told you so"}),
         json!({"label": "No", "description": "Nothing is tried"}),
     ];
+    let about = earlier(ctx, &if named.is_empty() { names.clone() } else { hosts(&named) }).map(|e| e + " ").unwrap_or_default();
+    let what = if about.is_empty() { "This asks Meccha" } else { "It asks Meccha" };
     let mut then = String::new();
     if free {
         options.insert(2, json!({"label": EACH, "description": "It is mine or I am allowed to, and I decide about every command"}));
@@ -965,13 +975,29 @@ fn ask(ctx: &ToolContext, targets: &mut Vec<Target>, names: &str, free: bool) ->
     options.splice(no..no, alone(&named, "It is mine or its owner has agreed; the rest is left alone"));
     let questions = json!([{
         "header": "May this be tried?",
-        "question": format!("This asks Meccha to look for a way into {names}. That needs the word of whoever owns it. Your answer is remembered for this target. {RISK}{then}"),
+        "question": format!("{about}{what} to look for a way into {names}. That needs the word of whoever owns it. Your answer is remembered for this target. {RISK}{then}"),
         "multiSelect": false,
         "options": options
     }]);
     let answer = crate::tools::ask_person(ctx, &questions).ok()?;
     let said = crate::mission::dialog_answers(&answer).pop()?;
     (keep(ctx, targets, &named, &said) || [MINE, AGREED, EACH].contains(&said.as_str())).then_some(said)
+}
+
+fn hosts(targets: &[Target]) -> String {
+    targets.iter().map(|t| t.host.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Which request of an earlier turn it is about, when it is: a "yes" may have
+/// meant something else, and the person has to see at once what is asked.
+fn earlier(ctx: &ToolContext, names: &str) -> Option<String> {
+    let open = ctx.state.scope.open.lock().unwrap();
+    let open = open.as_ref().filter(|open| open.earlier > 0)?;
+    let at = open.said.iter().position(|part| names.split(", ").any(|name| plainly(part).contains(&plainly(name)))).unwrap_or(0);
+    let request = open.said[..open.earlier].get(at)?.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = request.chars().take(200).collect();
+    let more = if short.len() < request.len() { "…" } else { "" };
+    Some(format!("This is about what you asked for earlier, which is still open: \"{short}{more}\"."))
 }
 
 /// How an answer that ends here begins, by which a "yes" after it is known.
