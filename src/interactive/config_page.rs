@@ -66,6 +66,7 @@ enum What {
     OwnCursor,
     SharedMouse,
     Pictures,
+    PicturesLimit,
     Autonomy,
 }
 
@@ -160,9 +161,18 @@ const SETTINGS: &[Setting] = &[
         label: "Pictures it saw",
         what: What::Pictures,
         saved: Saved::Config(&["computer", "pictures"]),
-        options: &[Opt("30", "30 days", ""), Opt("90", "90 days", ""), Opt("\"keep\"", "keep", "Until you delete them")],
+        options: &[Opt("\"keep\"", "keep", "Until you delete them"), Opt("30", "30 days", "After the chat was last used"), Opt("90", "90 days", "After the chat was last used")],
         opens: None,
-        about: "How long the pictures of programs and pages stay after a chat was last used, for reports and guides; only you can read them",
+        about: "How long the pictures of programs and pages stay with the chat, for reports and guides; only you can read them, and what a report uses stays",
+    },
+    Setting {
+        section: "Computer",
+        label: "Pictures per chat",
+        what: What::PicturesLimit,
+        saved: Saved::Config(&["computer", "pictures_limit"]),
+        options: &[Opt("null", "no limit", ""), Opt("500", "500 MB", ""), Opt("2000", "2 GB", "")],
+        opens: None,
+        about: "When the pictures of one chat take more, the oldest go; what a report uses stays",
     },
     Setting { section: "Look", label: "Theme", what: What::Theme, saved: Saved::ByCommand, options: &[], opens: Some(("/appearance", true)), about: "Colours, light or dark, and the background, with a live preview" },
     Setting {
@@ -308,6 +318,7 @@ fn now(agent: &Agent, setting: &Setting, files: &Files) -> Value {
         What::OwnCursor => json!(crate::tools::computer::own_cursor(&agent.runtime.app_config)),
         What::SharedMouse => json!(crate::tools::computer::shared_mouse(&agent.runtime.app_config)),
         What::Pictures => crate::kept::days(&agent.runtime.app_config).map_or(json!("keep"), |d| json!(d)),
+        What::PicturesLimit => json!(crate::kept::limit(&agent.runtime.app_config)),
         What::Autonomy => json!(if agent.permissions.chose_full_autonomy() { "full" } else { "ask" }),
         // Fixed when the session starts: what is saved is what comes.
         What::Effort => files.decided(setting.saved).map(|(v, _)| v).unwrap_or(Value::Null),
@@ -378,11 +389,12 @@ fn apply(agent: &mut Agent, what: What, value: &Value) -> Option<String> {
         What::Sandbox => settings.sandbox.mode = text(),
         What::Review => runtime.auto_verify = value.as_bool().unwrap_or(true),
         What::LookFirst => runtime.app_config.look_first = value.as_bool(),
-        What::OwnCursor | What::SharedMouse | What::Pictures | What::Autonomy => {
+        What::OwnCursor | What::SharedMouse | What::Pictures | What::PicturesLimit | What::Autonomy => {
             let key = match what {
                 What::OwnCursor => "own_cursor",
                 What::SharedMouse => "shared_mouse",
                 What::Pictures => "pictures",
+                What::PicturesLimit => "pictures_limit",
                 _ => "autonomy",
             };
             let _ = crate::config::set_json_key(runtime.app_config.computer.get_or_insert(Value::Null), &[key], Some(value.clone()));
