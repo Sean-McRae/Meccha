@@ -443,11 +443,6 @@
   overflow-wrap: anywhere;
 }
 
-.details .details-note {
-  color: var(--text-3);
-  font-size: var(--fs-small);
-}
-
 .missing-path {
   margin-top: 10px;
   color: var(--text-3);

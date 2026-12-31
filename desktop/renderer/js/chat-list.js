@@ -47,7 +47,7 @@ export const PAGE = 5;
 /** How many rows a folder shows after "Show more": 5, 10, 20, 40… */
 export const nextLimit = (limit) => (limit < PAGE ? PAGE : limit * 2);
 
-export const sessionTitle = (s) => String((s && s.title) || '').trim().replace(/\s+/g, ' ') || 'Chat from the terminal';
+export const sessionTitle = (s) => String((s && s.title) || '').trim().replace(/\s+/g, ' ') || 'Untitled chat';
 
 export const chatEntry = (chat) => ({ kind: 'chat', key: chat.id, id: chat.id, title: chat.title || 'New chat', at: chat.updatedAt || 0, path: chat.workspace, chat });
 
@@ -55,7 +55,7 @@ export const sessionEntry = (session, path) => ({ kind: 'session', key: `session
 
 const newestFirst = (a, b) => b.at - a.at || (a.key < b.key ? -1 : 1);
 
-/** Chats and terminal sessions of one folder as one list, newest first. */
+/** Chats and saved sessions of one folder as one list, newest first. */
 export function mergeEntries(chats, sessions, path, hidden = []) {
   const gone = new Set(hidden);
   return [...chats.map(chatEntry), ...sessions.filter((s) => s && !gone.has(s.id)).map((s) => sessionEntry(s, path))].sort(newestFirst);

@@ -286,7 +286,7 @@ function fileLink(path, root, line) {
 }
 
 const label = (text) => h('div.work-step-label', text);
-const cleanOutput = (text) =>
+export const cleanOutput = (text) =>
   String(text || '')
     // eslint-disable-next-line no-control-regex
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b[@-_]/g, '')
@@ -838,6 +838,13 @@ export function workGroup({ root = '', open = false, onToggle = () => {} } = {})
 
   return {
     el,
+    /** Open it without anybody having asked for it: the page stays where it is. */
+    open() {
+      if (open) return;
+      open = true;
+      drawTail();
+      drawBody();
+    },
     update(nextBlocks, nextState) {
       const live = !!nextState.live;
       const nextKey = `${live}|${nextBlocks.map(stamp).join()}|${nextState.agents ? Object.values(nextState.agents).join() : ''}`;

@@ -104,7 +104,7 @@ module.exports = [
     size: '720x520',
     async run(s) {
       const hidden = `document.getElementById('panel').classList.contains('hidden')`;
-      const inert = `document.getElementById('stage').inert`;
+      const inert = `document.getElementById('chat-view').inert`;
       const inChat = `document.getElementById('chat-view').contains(document.activeElement)`;
       await s.js(`window.__meccha.runAction('composer.focus')`);
       await isTrue(s, inChat, 'The message box did not take the focus');
@@ -117,12 +117,6 @@ module.exports = [
       await s.js(`document.activeElement.blur()`);
       await s.key('Escape');
       await isTrue(s, `${hidden} && !${inert} && ${inChat}`, 'Esc did not close the panel and go back to the message box');
-      await s.key('j', ['control']);
-      await s.js(`window.__meccha.runAction('terminal.toggle')`);
-      await s.wait(500);
-      await isTrue(s, `${hidden} && !${inert} && !!document.activeElement.closest('.xterm')`, 'The terminal opened under the panel');
-      await s.js(`window.__meccha.runAction('terminal.toggle')`);
-      await s.wait(200);
       await s.key('j', ['control']);
       await isTrue(s, `${inert} && document.getElementById('panel').contains(document.activeElement)`, 'Opened again, the panel did not take the focus');
       // Taking the focus while the panel slides in must not pull the window along.

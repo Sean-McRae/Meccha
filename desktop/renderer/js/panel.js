@@ -12,9 +12,9 @@ import { showMenu, menuIsOpen } from './ui/menu.js';
 import { toast } from './ui/toast.js';
 import { openDialog } from './ui/dialog.js';
 import * as engine from './chat/engine.js';
+import { textBox } from './chat/tools.js';
 import { renderMarkdown } from './chat/markdown.js';
 import { drawMessages } from './chat/transcript.js';
-import { outputView } from './chat/output.js';
 import { viewEl, viewWords, followView } from './chat/view.js';
 import { messagesFromCli } from './sessions.js';
 import { activityOf, activitySignature, summaryOf, pathInfo, duration, count, contextOf, controlOf, helpersOf, livePlan, missionOf, screenOf, tasksOf, tokens } from './activity.js';
@@ -130,9 +130,7 @@ const KINDS = {
     look: (t) => [t.status, t.tail.join('\n')].join(),
     main: (t) => [mark(t.status), h('span.act-title.code', t.title), h('span.act-gap'), timeOf(t)],
     body: (t) => {
-      const out = outputView();
-      out.update(t.tail.join('\n'), { live: t.status === 'running' });
-      return h('div.act-body', h('pre.act-code.selectable', t.code), t.tail.some((l) => l.trim()) ? out.el : h('p.act-note', t.status === 'running' ? 'Nothing printed yet.' : 'No output.'));
+      return h('div.act-body', h('pre.act-code.selectable', t.code), t.tail.some((l) => l.trim()) ? textBox(t.tail.join('\n'), { max: 14, from: 'end' }) : h('p.act-note', t.status === 'running' ? 'Nothing printed yet.' : 'No output.'));
     },
     tool: (t) => (t.status === 'running' ? ['square', 'Stop this command', () => stopTask(t)] : null),
     menu: (t) => [
@@ -658,7 +656,7 @@ function giveFocusBack() {
  * in without scrolling: the panel is still sliding in from outside the window.
  */
 function cover() {
-  const chat = $('stage');
+  const chat = $('chat-view');
   const over = shown() && isOverlay();
   $('panel').classList.toggle('overlay', over);
   if (chat.inert === over) return;

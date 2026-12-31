@@ -16,7 +16,7 @@ import { markdownView, plainText } from './markdown.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
 import { workGroup, describeStep, formatDuration, plural } from './tools.js';
-import { commandView, setAnsiColours } from './output.js';
+import { commandText, commandView } from './command.js';
 
 let scroller;
 let column;
@@ -593,7 +593,7 @@ const touch = (view) => {
 /** Room for a message that is not built yet, close to what it will need. */
 function guess(msg) {
   const lines = (text) => String(text || '').split('\n').reduce((sum, l) => sum + 1 + Math.floor(l.length / 95), 0);
-  if (msg.role === 'command') return 60 + Math.min(20, lines(msg.text)) * 19;
+  if (msg.role === 'command') return 90 + Math.min(20, lines(commandText(msg))) * 22;
   if (msg.role === 'user') return 60 + Math.min(12, lines(msg.text)) * 24 + ((msg.attachments || []).length ? 90 : 0);
   return 70 + segments(msg.blocks).reduce((sum, s) => sum + (s.type === 'text' ? lines(s.block.text) * 25 : 34), 0);
 }
@@ -624,7 +624,7 @@ function fillWhenIdle() {
   );
 }
 
-const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg) : msg.role === 'command' ? commandView(msg) : replyView(msg, chat));
+const makeView = (msg, chat) => (msg.role === 'user' ? userView(msg) : msg.role === 'command' ? commandView(msg, chat) : replyView(msg, chat));
 
 /** Messages on their own, for a helper's conversation: all of them, drawn once. */
 export const drawMessages = (messages, chat) =>
@@ -818,8 +818,6 @@ export function installTranscript() {
     },
   });
 
-  setAnsiColours(document.documentElement.dataset.theme === 'dark');
-  on('theme', setAnsiColours);
 
   // Once every part has added its actions: what a failed reply offers depends on them.
   queueMicrotask(() => (shown && shown === currentChat() ? null : show(currentChat())));
@@ -837,7 +835,8 @@ export function installTranscript() {
   on('finished', ({ chatId, msg }) => {
     if (!shown || shown.id !== chatId) return;
     if (msg.role === 'command') {
-      spoken.textContent = msg.ok === false ? 'The command failed.' : 'The command is done.';
+      const said = plainText(commandText(msg)).slice(0, 1200);
+      spoken.textContent = `${msg.ok === false ? 'The command failed.' : 'The command is done.'} ${said}`;
       return;
     }
     const text = replyText(msg);

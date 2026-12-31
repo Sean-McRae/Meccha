@@ -119,7 +119,7 @@ module.exports = [
     await wait(450);
     await shot('2-open');
   } },
-  { name: 'side-900', size: '900x700', state: withChat(fixedDates), sessions, async run({ js, shot, wait }) { await wait(900); await shot(); await act(js, 'terminal.toggle'); await wait(600); await shot('terminal'); } },
+  { name: 'side-900', size: '900x700', state: withChat(fixedDates), sessions, async run({ js, shot, wait }) { await wait(900); await shot(); } },
   { name: 'side-wide', state: long(), prefs: { sidebarWidth: 420 }, size: '900x700', sessions },
   { name: 'side-update', state: base(), sessions, ...available, speed: 0.5, async run({ js, shot, wait, click, waitFor }) {
     await waitFor(`document.querySelector('.status-row:not(.hidden)')`);

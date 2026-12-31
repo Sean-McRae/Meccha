@@ -15,7 +15,6 @@ import { installPalette } from './palette.js';
 import { installHome } from './home.js';
 import { installComposer, focusComposer } from './composer.js';
 import { installPanel } from './panel.js';
-import { installTerminal } from './terminal.js';
 import { installSettings } from './settings.js';
 import { installOnboarding } from './onboarding.js';
 import { installUpdates, checkForUpdates } from './updates.js';
@@ -25,7 +24,7 @@ import { refreshSessions, refreshSessionsSoon } from './sessions.js';
 import { installTestHooks } from './testhooks.js';
 
 function installCoreActions() {
-  action({ id: 'chat.new', title: 'New chat', group: 'Chat', icon: 'square-pen', keys: 'mod+n', inTerminal: true, run: () => { startNewChat(); focusComposer(); } });
+  action({ id: 'chat.new', title: 'New chat', group: 'Chat', icon: 'square-pen', keys: 'mod+n', run: () => { startNewChat(); focusComposer(); } });
   action({ id: 'chat.stop', title: 'Stop the reply', group: 'Chat', icon: 'square', when: () => isRunning((currentChat() || {}).id), run: () => stop() });
 }
 
@@ -62,7 +61,6 @@ async function init() {
   installFind();
   installComposer();
   installPanel();
-  installTerminal();
   installSettings();
   installPalette();
   installOnboarding();
@@ -77,7 +75,6 @@ async function init() {
   on('busy', () => window.meccha.setBusy({ running: runningChats().length }).catch(() => {}));
   window.meccha.onAccessibility?.((enabled) => {
     appInfo.accessibility = enabled;
-    emit('prefs', { key: 'terminalScreenReader', value: state.prefs.terminalScreenReader });
   });
   window.meccha.onMenu(({ id }) => runAction(id));
   window.meccha.onWindowState(({ fullscreen, maximized, focused }) => {

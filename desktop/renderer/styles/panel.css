@@ -619,13 +619,13 @@
   padding-top: var(--s2);
 }
 
-.act-body > .out {
+.act-body > .box {
   margin-top: 0;
   border-top: 1px solid var(--line);
   border-radius: 0 0 var(--r-md) var(--r-md);
 }
 
-.act-code:has(+ .out) {
+.act-code:has(+ .box) {
   border-radius: var(--r-md) var(--r-md) 0 0;
 }
 

@@ -16,6 +16,7 @@ import { createMention } from './composer/mention.js';
 import { createAsks } from './composer/ask-view.js';
 import { createControlLine } from './composer/control-line.js';
 import { knownCommands, loadCommands } from './composer/commands.js';
+import { installHelp } from './composer/help.js';
 import { lineKind, lineWords, placeOf } from './composer/lines.js';
 import { createQueue } from './composer/queue.js';
 import { filesGiven, missingMarks, withMarks, withoutMarks } from './composer/words.js';
@@ -121,7 +122,6 @@ const hasContent = () => !!input.value.trim() || files.list().length > 0;
 const runningHere = () => engine.isRunning((currentChat() || {}).id);
 /** A reply is being written; not only a command that runs. */
 const replying = () => runningHere() && ((currentChat() || {}).messages || []).some((m) => m.role === 'assistant' && !m.done);
-const inTerminal = () => !!(currentChat() || {}).inTerminal;
 const stop = () => engine.stop();
 
 let asWritten = false; // the person said: this is a message, whatever its first sign
@@ -137,10 +137,6 @@ async function submit(when = 'now') {
   const at = key;
   await files.saved(); // a pasted picture may still be on its way to the disk
   if (key !== at || !hasContent()) return;
-  if (inTerminal()) {
-    toast('The terminal has this chat. Close it to write here. Your words are kept.', { action: { label: 'Close terminal', run: () => runAction('terminal.close') } });
-    return;
-  }
   const text = withoutMarks(input.value);
   const line = lineNow();
   const place = placeOf(line);
@@ -152,11 +148,12 @@ async function submit(when = 'now') {
   asWritten = false;
   writeDraft(key, { text: '', files: [] });
   redraw();
-  if (place) {
+  if (place && place.action) {
     runAction(place.action, ...(place.arg ? [place.arg] : []));
     return;
   }
-  if (line.kind === 'lesson') engine.command(text.trim());
+  if (place) engine.command(place.line);
+  else if (line.kind === 'lesson') engine.command(text.trim());
   else engine.send(text, { attachments, when, plain: line.kind === 'message' || line.known === false });
   if (from) glide(box, from);
   focusComposer();
@@ -288,8 +285,9 @@ export function installComposer() {
   const line = h('div.composer-line.hidden', lineMark, lineUsage, lineText, h('span.grow'), h('button.btn.quiet.sm', { type: 'button', onclick: () => { asWritten = true; redraw(); focusComposer(); } }, 'Send as a message'));
   const box = h('div.composer-box', line, files.el, input, tools, listening.el);
   const hint = h('div.composer-hint', { role: 'status' });
-  const away = h('div.notice.away.hidden', { role: 'status' }, icon('square-terminal', 16), h('span.grow', 'This chat is open in the terminal.'), h('button.btn.sm', { type: 'button', onclick: () => runAction('terminal.show') }, 'Show it'), h('button.btn.sm', { type: 'button', onclick: () => runAction('terminal.close') }, 'Go on here'));
-  $('composer').append(h('div.composer-above', card.el, control.el, asks.el, queue.el, away), box, hint);
+  $('composer').append(h('div.composer-above', card.el, control.el, asks.el, queue.el), box, hint);
+
+  installHelp((text) => fillComposer(text));
 
   const mention = createMention(input, box, replaceText, () => submit());
   const recall = createRecall();
@@ -316,7 +314,6 @@ export function installComposer() {
   redraw = () => {
     buttons.draw();
     drawLine();
-    away.classList.toggle('hidden', !inTerminal());
     const home = !currentChat();
     $('composer').classList.toggle('at-home', home);
     box.classList.toggle('listening', voice.active);
@@ -406,7 +403,7 @@ export function installComposer() {
   document.addEventListener('paste', (ev) => {
     if (voice.active || document.querySelector('dialog[open]')) return;
     const target = ev.target instanceof Element ? ev.target : null;
-    if (target && target !== input && target.closest('input, textarea, [contenteditable="true"], .xterm')) return;
+    if (target && target !== input && target.closest('input, textarea, [contenteditable="true"]')) return;
     const data = ev.clipboardData;
     if (!data) return;
     const text = data.getData('text/plain');

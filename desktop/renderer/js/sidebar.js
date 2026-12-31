@@ -72,13 +72,13 @@ function markOf(entry, open) {
 
 const MARKS = {
   asks: () => icon('circle-help', 14, 2),
-  session: () => icon('square-terminal', 14),
+  session: () => icon('history', 14),
   running: () => icon('circle-dashed', 14, 2),
   here: () => icon('circle-dashed', 14, 2),
   unread: () => h('span.side-dot'),
   failed: () => icon('triangle-alert', 14, 2),
 };
-const MARK_WORDS = { asks: 'Meccha asks you something', session: 'From the terminal', running: 'Meccha is working', here: 'Meccha is working', unread: 'New reply', failed: 'The reply ended with an error' };
+const MARK_WORDS = { asks: 'Meccha asks you something', session: 'Saved chat', running: 'Meccha is working', here: 'Meccha is working', unread: 'New reply', failed: 'The reply ended with an error' };
 
 function drawMark(el, mark) {
   el.dataset.mark = mark;
@@ -471,7 +471,7 @@ function applyCollapsed(collapsed, animate) {
   // The sidebar slides over the page (shell.css). The page gets its new width
   // at once and only glides to its new middle, so nothing reflows on the way.
   const by = (collapsed ? 1 : -1) * ui.side.offsetWidth;
-  slide($('stage'), by / 2);
+  slide($('chat-view'), by / 2);
   slide(document.querySelector('.topbar-lead'), by);
 }
 
@@ -585,7 +585,7 @@ function restartToUpdate() {
 function explainMissing() {
   openDialog({
     title: 'A part of Meccha is missing',
-    body: ['The program that does the work was not found, so chats and the terminal cannot start. Installing Meccha again puts it back. Your chats are kept.', appInfo.binary ? h('p.missing-path', 'Expected at ', h('span.mono.selectable', appInfo.binary)) : null].filter(Boolean),
+    body: ['The program that does the work was not found, so chats cannot start. Installing Meccha again puts it back. Your chats are kept.', appInfo.binary ? h('p.missing-path', 'Expected at ', h('span.mono.selectable', appInfo.binary)) : null].filter(Boolean),
     actions: [{ label: 'Close', autofocus: true }],
   });
 }

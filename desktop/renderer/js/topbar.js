@@ -1,5 +1,5 @@
-// The title bar: which chat is on screen and in which folder, its terminal and
-// the activity panel. Everything between the controls drags the window.
+// The title bar: which chat is on screen and in which folder, and the
+// activity panel. Everything between the controls drags the window.
 import { state, currentChat } from './state.js';
 import { on } from './bus.js';
 import { action, getAction, runAction } from './actions.js';
@@ -37,7 +37,6 @@ function render() {
   const changed = (info && info.changed) || 0;
   const tip = `${path.replace(/([\\/])/g, '$1\u200b')}${changed ? `\n${changed} ${changed === 1 ? 'file' : 'files'} changed since the last commit` : ''}`;
   if (ui.context.dataset.tip !== tip) ui.context.dataset.tip = tip;
-  ui.terminal.setAttribute('aria-pressed', String(!$('terminal-drawer').classList.contains('hidden')));
   ui.panel.setAttribute('aria-pressed', String(panelOpen));
   const known = getAction('panel.toggle');
   ui.panel.disabled = !!known && !canRun('panel.toggle');
@@ -88,7 +87,6 @@ function build() {
   const branchLabel = h('span.truncate');
   const branch = h('span.topbar-fact', icon('git-branch', 14), branchLabel);
   const context = h('div.topbar-context', folder, branch);
-  const terminal = h('button.icon-btn', { type: 'button', 'aria-pressed': 'false', dataset: { tip: 'Terminal of this chat', keys: 'ctrl+backquote' }, onclick: () => runAction('terminal.toggle') }, icon('square-terminal'));
   const panel = h('button.icon-btn', { type: 'button', 'aria-pressed': 'false', dataset: { tip: 'Activity', keys: 'mod+j' }, onclick: () => tryAction('panel.toggle') }, icon('panel-right'));
   $('topbar').append(
     h(
@@ -98,10 +96,9 @@ function build() {
       title,
       context
     ),
-    terminal,
     panel
   );
-  ui = { title, text, folder, folderName: folderLabel, branch, branchName: branchLabel, context, terminal, panel };
+  ui = { title, text, folder, folderName: folderLabel, branch, branchName: branchLabel, context, panel };
 }
 
 export function installTopbar() {
@@ -109,7 +106,7 @@ export function installTopbar() {
   action({ id: 'chat.rename', title: 'Rename chat', group: 'Chat', icon: 'pencil', when: () => !!currentChat(), run: rename });
   render();
   readGit(0);
-  for (const name of ['chats', 'chat', 'drawer', 'workspace']) on(name, renderSoon);
+  for (const name of ['chats', 'chat', 'workspace']) on(name, renderSoon);
   on('workspace', () => readGit());
   on('finished', () => readGit());
   on('panel', ({ open }) => {
