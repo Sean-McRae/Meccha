@@ -527,7 +527,8 @@ function openClosed() {
   for (const { work, line, n } of steps) {
     if (line.getAttribute('aria-expanded') !== 'true') line.click();
     const row = work.querySelectorAll(':scope > .work-body > .work-steps > .work-step')[n];
-    if (row && row.firstElementChild.getAttribute('aria-expanded') !== 'true') row.firstElementChild.click();
+    const head = row && row.querySelector(':scope > .work-step-head > .work-step-main');
+    if (head && head.getAttribute('aria-expanded') !== 'true') head.click();
     const detail = row ? row.lastElementChild : work.querySelector(':scope > .work-body');
     // Long output shows its first lines only: the words may be in the rest.
     if (readText(detail).text.search(words) < 0) for (const button of detail.querySelectorAll('.unfold, .diff-fold')) button.click();

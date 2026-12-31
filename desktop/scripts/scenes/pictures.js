@@ -101,7 +101,7 @@ module.exports = [
       const whole = await box();
       mouse('mouseMove', 300, 200);
       for (let i = 0; i < 4; i += 1) mouse('mouseWheel', 300, 200, { deltaX: 0, deltaY: 120, canScroll: true });
-      await s.wait(200);
+      await s.waitFor(`document.querySelector('.large-sheet').getBoundingClientRect().width > ${whole.width * 1.5}`, 3000);
       const near = await box();
       if (near.width < whole.width * 1.5) throw new Error(`The wheel made it ${near.width} wide instead of ${whole.width}`);
       const under = (b) => (300 - b.x) / b.width;
@@ -116,7 +116,7 @@ module.exports = [
       if (Math.round(moved.x - near.x) !== -100 || Math.round(moved.y - near.y) !== -60) throw new Error(`The drag moved it by ${moved.x - near.x}, ${moved.y - near.y}`);
       await must(s, `!!document.querySelector('dialog')`, 'A drag is no click');
       for (let i = 0; i < 9; i += 1) mouse('mouseWheel', 300, 200, { deltaX: 0, deltaY: -120, canScroll: true });
-      await s.wait(200);
+      await s.waitFor(`!document.querySelector('.large-stage.near')`, 3000);
       const back = await box();
       if (Math.abs(back.width - whole.width) > 1 || Math.abs(back.x - whole.x) > 1) throw new Error('All the way out it is whole and in the middle again');
       await s.js(`document.querySelector('[aria-label="Copy picture"]').click()`);
