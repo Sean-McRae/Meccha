@@ -812,9 +812,11 @@ pub async fn render_events(mut rx: UnboundedReceiver<AgentEvent>, opts: RenderOp
                         if live && (std::mem::replace(&mut told, true) || !crate::live::turn_open()) {
                             continue;
                         }
-                        emit_stream_json(&serde_json::to_value(&result).unwrap_or(serde_json::Value::Null));
+                        let result = serde_json::to_value(&result).unwrap_or(serde_json::Value::Null);
                         if live {
-                            crate::live::turn_ended();
+                            crate::live::say_result(&result);
+                        } else {
+                            emit_stream_json(&result);
                         }
                     }
                 }

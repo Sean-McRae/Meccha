@@ -204,8 +204,10 @@ impl Second {
 }
 
 impl Heard {
-    pub(super) fn listen(display: &str) -> Heard {
-        let h = Heard { base: Instant::now(), last: Arc::default(), pressed: Arc::default(), ours: Arc::default(), works: Arc::default() };
+    /// `idle`: for how many milliseconds nobody had touched them before.
+    pub(super) fn listen(display: &str, idle: u64) -> Heard {
+        let now = Instant::now();
+        let h = Heard { base: now.checked_sub(Duration::from_millis(idle)).unwrap_or(now), last: Arc::default(), pressed: Arc::default(), ours: Arc::default(), works: Arc::default() };
         let (base, last, pressed, ours, works, display) = (h.base, h.last.clone(), h.pressed.clone(), h.ours.clone(), h.works.clone(), display.to_string());
         let _ = std::thread::Builder::new().name("desk-person".into()).spawn(move || {
             let begin = || -> Result<Conn> {
@@ -255,7 +257,11 @@ impl Heard {
 impl X11 {
     pub(super) fn now(&mut self) -> Result<Person> {
         if self.heard.is_none() {
-            self.heard = Some(Heard::listen(&self.display));
+            // The server knows since when nobody was at work (XScreenSaver).
+            let saver = self.c.extension("MIT-SCREEN-SAVER")?;
+            let root = self.c.root;
+            let idle = saver.and_then(|op| self.c.ask(op, 1, &[root]).ok()).filter(|r| r.len() >= 16).map_or(0, |r| le32(&r, 12));
+            self.heard = Some(Heard::listen(&self.display, idle as u64));
         }
         if self.second.as_ref().is_some_and(|s| !s.guests.is_empty() && s.since.elapsed() > LENT) {
             self.take_back()?;

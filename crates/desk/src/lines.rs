@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 /// How the lines are written, for whoever writes them first.
 pub const GRAMMAR: &str = "\
-click 511,413 | click \"Save\" | click 12 (also double, right, hover; with ctrl)
+click 511,413 | click \"Save\" | click 12 (also double, right, hover; with ctrl; if same)
 type hello | type \"Name\": Ada | set \"Name\" = Ada | set \"Loud\" on
 key ctrl+s | key down x5 | hold shift 2
 drag 10,10 200,80 | scroll down 3 | scroll down 3 at \"List\"
@@ -63,6 +63,11 @@ pub fn step(line: &str) -> Result<Option<Value>> {
             if verb == "middle" {
                 put("action", json!("click"));
                 put("button", json!("middle"));
+            }
+            // Only where it still looks as in the latest picture.
+            if let Some(rest) = r.0.strip_suffix(" if same") {
+                put("if", json!("same"));
+                r.0 = rest.trim();
             }
             if let Some(at) = r.0.rfind(" with ").filter(|at| r.0[..*at].matches('"').count() % 2 == 0) {
                 put("with", json!(r.0[at + 6..].trim()));
@@ -296,6 +301,7 @@ mod tests {
         same("- click 511, 413", json!({"action": "click", "x": 511.0, "y": 413.0}));
         same("click \"Save\" with ctrl", json!({"action": "click", "target": "Save", "with": "ctrl"}));
         same("double [12]", json!({"action": "double", "target": 12}));
+        same("click 511,413 with ctrl if same", json!({"action": "click", "if": "same", "with": "ctrl", "x": 511.0, "y": 413.0}));
         same("click Save as copy", json!({"action": "click", "target": "Save as copy"}));
         same("type hello, \"you\"  there", json!({"action": "type", "text": "hello, \"you\"  there"}));
         same("type \"a\\nb\"", json!({"action": "type", "text": "a\nb"}));
@@ -320,7 +326,7 @@ mod tests {
         for wrong in ["fly 3", "click", "type", "drag 1,2"] {
             assert!(step(wrong).unwrap_err().contains("click \"Save\""), "{wrong}");
         }
-        assert_eq!(steps(GRAMMAR.replace(" (also double, right, hover; with ctrl)", "").replace(" | ", "\n").as_str()).unwrap().len(), 23);
+        assert_eq!(steps(GRAMMAR.replace(" (also double, right, hover; with ctrl; if same)", "").replace(" | ", "\n").as_str()).unwrap().len(), 23);
     }
 
     #[test]

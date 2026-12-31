@@ -105,7 +105,7 @@ pub fn hands() -> Session {
 impl Session {
     pub fn call(&mut self, input: Value) -> Reply {
         let began = Instant::now();
-        let ask = Ask { session: "t".into(), input: input.clone(), sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)) };
+        let ask = Ask { session: "t".into(), input: input.clone(), sees: true, pointer: true, shared: Shared::Idle, stop: Arc::new(AtomicBool::new(false)), more: None };
         let r = self.0.run(&ask, &mut All);
         println!("\n>>> {input}\n    {} ms{} ({})\n{}", began.elapsed().as_millis(), if r.error { ", an error" } else { "" }, laps(), r.text);
         r
