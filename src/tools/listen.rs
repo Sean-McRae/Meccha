@@ -27,8 +27,9 @@ const FREE: &str = "heard";
 const PEOPLE: &str = "people";
 const ALL: &str = "everything this computer plays";
 const OWN: &str = "Meccha's browser";
-/// So long without a sound is quiet, in seconds.
-const QUIET: f64 = 1.5;
+/// So long without a sound is quiet, in seconds: once the program has closed
+/// its sound, and while it may only be a pause.
+const QUIET: (f64, f64) = (1.5, 4.0);
 /// How long a call listens that says neither how long nor until when.
 const SECONDS: f64 = 10.0;
 /// How long it waits for something to begin at all, or for words.
@@ -338,7 +339,6 @@ enum End {
 /// Blocks until what is waited for has come.
 fn wait(ears: &Listening, until: &Until, seconds: Option<f64>, stop: &AtomicBool) -> End {
     let began = Instant::now();
-    let before = ears.last_heard();
     let limit = match until {
         Until::Time => Some(seconds.unwrap_or(SECONDS)),
         Until::Quiet => seconds,
@@ -351,8 +351,9 @@ fn wait(ears: &Listening, until: &Until, seconds: Option<f64>, stop: &AtomicBool
         }
         let came = match until {
             Until::Time => false,
-            Until::Quiet => ears.quiet_for().is_some_and(|q| q >= QUIET),
-            Until::Sound => ears.last_heard() != before,
+            Until::Quiet => ears.quiet_for().is_some_and(|q| q >= if ears.open() == Some(false) { QUIET.0 } else { QUIET.1 }),
+            // Also what came just before the question.
+            Until::Sound => ears.anything_new(),
             Until::Words(words) => ears.said(words),
         };
         if came {
@@ -463,7 +464,7 @@ async fn run_or(ctx: &ToolContext, input: &Value, desktop: Desktop) -> Result<To
         let at = asked.iter().position(|(s, c, name)| *s == session && *c == call && *name == it.name);
         at.and_then(|at| asked.remove(at)).is_some()
     };
-    let placed = json!({"action": "listen", PROGRAM: format!("{SOUND_OF}{}", it.name)});
+    let placed = json!({"action": "listen", PROGRAM: format!("{SOUND_OF}{}", it.name), PEOPLE: it.people});
     if !it.going {
         match ctx.permissions.check(TOOL, &placed) {
             Decision::Deny(why) => return Err(crate::ui::rule_denial_message(&why)),

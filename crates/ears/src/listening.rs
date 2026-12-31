@@ -265,6 +265,17 @@ impl Listening {
         self.shared.lock().loud
     }
 
+    /// Something was heard since the last [`Self::heard`].
+    pub fn anything_new(&self) -> bool {
+        let state = self.shared.lock();
+        state.loud.is_some_and(|at| at > state.told)
+    }
+
+    /// Whether the program has its sound open, where that is known.
+    pub fn open(&self) -> Option<bool> {
+        self.shared.lock().open
+    }
+
     /// How loud it is now, in dB below full.
     pub fn level(&self) -> f32 {
         self.shared.lock().level
@@ -641,6 +652,7 @@ mod tests {
         assert!(!first.silence() && first.sounds.is_some());
         let again = l.heard(Duration::from_secs(20), &AtomicBool::new(false));
         assert!(again.lines.is_empty() && again.from == first.to, "nothing is told twice");
+        assert!(!l.anything_new());
         assert!(l.quiet_for().unwrap() > 1.5, "{:?}", l.quiet_for());
     }
 
