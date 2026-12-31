@@ -30,6 +30,12 @@ pub struct Line {
     /// Something to type into or choose from.
     pub field: bool,
     pub away: bool,
+    /// The words it stands with, those of its row, and the control that says
+    /// the first of them.
+    pub with: Vec<String>,
+    pub head: String,
+    /// Others in the window are called the same.
+    pub alike: bool,
 }
 
 impl Line {
@@ -69,7 +75,7 @@ const FIELDS: &[&str] = &["checkbox", "switch", "radio button", "combo box", "te
 const LEFT_OUT: &[&str] = &["scroll bar", "title bar", "separator", "thumb", "caret", "tooltip"];
 const TEXTS: &[&str] = &["text", "label", "paragraph", "heading", "image", "static"];
 /// What holds parts that are read as one line.
-const ROWS: &[&str] = &["row", "list item", "tree item"];
+pub const ROWS: &[&str] = &["row", "list item", "tree item"];
 /// Named, these say what the controls below them are about.
 const PARTS: &[&str] = &["group", "tool bar", "list", "tree", "table", "menu", "menu bar", "tab list", "status bar", "window", "dialog", "progress bar"];
 
@@ -167,11 +173,116 @@ fn telling(own: &str) -> bool {
     own.chars().filter(|c| c.is_alphabetic()).count() >= 3 && !own.contains('-') && own.len() < 40 && !own.contains("Object") && !own.starts_with("Microsoft.")
 }
 
+/// The words of a node that only tells something.
+pub fn says(n: &Node) -> String {
+    let words = TEXTS.contains(&n.role.as_str());
+    if words || n.role == "cell" || n.role == "text box" && n.fixed {
+        squash(n.value.as_deref().filter(|v| !v.is_empty() && !words).unwrap_or(&n.name))
+    } else if ROWS.contains(&n.role.as_str()) {
+        squash(&n.name)
+    } else {
+        String::new()
+    }
+}
+
+/// What stands around the controls of a window.
+struct Around<'a> {
+    nodes: &'a [Node],
+    up: Vec<Option<usize>>,
+    /// Where what a node holds ends.
+    end: Vec<usize>,
+    /// The words inside a button are its own.
+    inside: Vec<bool>,
+    texts: Vec<usize>,
+}
+
+impl<'a> Around<'a> {
+    fn new(nodes: &'a [Node]) -> Around<'a> {
+        let mut a = Around { nodes, up: vec![None; nodes.len()], end: vec![nodes.len(); nodes.len()], inside: vec![false; nodes.len()], texts: Vec::new() };
+        let mut open: Vec<usize> = Vec::new();
+        for (i, n) in nodes.iter().enumerate() {
+            while let Some(&o) = open.last().filter(|&&o| nodes[o].depth >= n.depth) {
+                a.end[o] = i;
+                open.pop();
+            }
+            a.up[i] = open.last().copied();
+            let own = |p: &Node| WORKS.contains(&p.role.as_str()) && !ROWS.contains(&p.role.as_str()) && p.role != "cell" && p.role != "document";
+            a.inside[i] = a.up[i].is_some_and(|p| a.inside[p] || own(&nodes[p]));
+            open.push(i);
+            if !a.inside[i] && !n.away && !n.rect.empty() && TEXTS.contains(&n.role.as_str()) && !n.name.trim().is_empty() {
+                a.texts.push(i);
+            }
+        }
+        a
+    }
+
+    /// The words a control stands with, and the node of the first: those in
+    /// the nearest place around it that has any and holds no other like it,
+    /// else those on its line.
+    fn with(&self, i: usize) -> (Vec<String>, String) {
+        let me = &self.nodes[i];
+        let own = squash(&me.name);
+        let like = |j: usize| j != i && self.nodes[j].role == me.role && self.nodes[j].name == me.name;
+        let gather = |all: &mut dyn Iterator<Item = usize>| {
+            let mut out: (Vec<String>, String) = Default::default();
+            for j in all {
+                let said = says(&self.nodes[j]);
+                if said.is_empty() || said == own || out.0.contains(&said) || out.0.len() >= 6 {
+                    continue;
+                }
+                if out.0.is_empty() {
+                    out.1.clone_from(&self.nodes[j].id);
+                }
+                out.0.push(said);
+            }
+            out
+        };
+        let mut up = self.up[i];
+        while let Some(p) = up {
+            let whole = ["window", "dialog", "document", "list", "table", "tree", "menu", "menu bar", "tool bar", "tab list", "status bar"];
+            if whole.contains(&self.nodes[p].role.as_str()) || self.end[p] - p > 80 || (p + 1..self.end[p]).any(like) {
+                break;
+            }
+            let mut found = gather(&mut (p + 1..self.end[p]).filter(|j| !(i..self.end[i]).contains(j) && !self.inside[*j]));
+            if found.0.is_empty() {
+                found = gather(&mut std::iter::once(p));
+            }
+            if !found.0.is_empty() {
+                return found;
+            }
+            up = self.up[p];
+        }
+        if me.away || me.rect.empty() {
+            return Default::default();
+        }
+        let level = |o: &Node| (o.rect.y * 2 + o.rect.h - me.rect.y * 2 - me.rect.h).abs() <= me.rect.h.max(o.rect.h);
+        let mut on: Vec<usize> = self.texts.iter().copied().filter(|&j| level(&self.nodes[j]) && !(i..self.end[i]).contains(&j)).collect();
+        if on.is_empty() {
+            return Default::default();
+        }
+        // Between the others like it on the same line.
+        let beside: Vec<Rect> = (0..self.nodes.len()).filter(|&j| like(j) && !self.nodes[j].rect.empty() && level(&self.nodes[j])).map(|j| self.nodes[j].rect).collect();
+        let from = beside.iter().filter(|r| r.x < me.rect.x).map(|r| r.x + r.w).max().unwrap_or(i32::MIN);
+        let to = beside.iter().filter(|r| r.x > me.rect.x).map(|r| r.x).min().unwrap_or(i32::MAX);
+        on.retain(|&j| self.nodes[j].rect.x >= from && self.nodes[j].rect.x < to);
+        on.sort_by_key(|&j| self.nodes[j].rect.x);
+        // What is said before it is its own, what follows only where nothing is.
+        if on.first().is_some_and(|&j| self.nodes[j].rect.x < me.rect.x) {
+            on.retain(|&j| self.nodes[j].rect.x < me.rect.x);
+        }
+        gather(&mut on.into_iter())
+    }
+}
+
+/// These are told by their own name, or are a window's only one.
+const ALONE: &[&str] = &["menu item", "tab", "document", "column header", "calendar"];
+
 impl View {
     /// `number` gives a control the index it had before, or a new one.
     pub fn of(window: u64, tree: &Tree, number: &mut dyn FnMut(&Node) -> u32) -> View {
         let nodes = &tree.nodes;
         let mut view = View { window, cut: tree.cut, ..View::default() };
+        let around = Around::new(nodes);
         // (depth in the tree, depth as shown, its name)
         let mut above: Vec<(usize, usize, String)> = Vec::new();
         let mut said = vec![false; nodes.len()];
@@ -224,6 +335,13 @@ impl View {
                     continue;
                 }
             }
+            let (with, head) = if !works || ALONE.contains(&n.role.as_str()) {
+                Default::default()
+            } else if ROWS.contains(&n.role.as_str()) {
+                (cells.clone(), String::new())
+            } else {
+                around.with(i - 1)
+            };
             let line = Line {
                 index: works.then(|| number(n)),
                 depth,
@@ -236,6 +354,9 @@ impl View {
                 disabled: n.disabled,
                 field: n.secret || FIELDS.contains(&n.role.as_str()),
                 away: n.away,
+                with,
+                head,
+                alike: false,
             };
             if n.away {
                 view.away.push(Line { depth: 0, ..line });
@@ -243,6 +364,14 @@ impl View {
             }
             above.push((n.depth, depth, std::iter::once(name).chain(cells).collect::<Vec<_>>().join(" ")));
             view.lines.push(line);
+        }
+        let mut count: HashMap<(String, String), u32> = HashMap::new();
+        let mut all: Vec<&mut Line> = view.lines.iter_mut().chain(&mut view.away).filter(|l| l.index.is_some()).collect();
+        for l in &all {
+            *count.entry((l.role.clone(), l.name.clone())).or_default() += 1;
+        }
+        for l in &mut all {
+            l.alike = count.get(&(l.role.clone(), l.name.clone())).is_some_and(|n| *n > 1);
         }
         view
     }
@@ -621,6 +750,23 @@ pub(crate) mod tests {
             node(2, "button", "Share"),
         ]);
         assert_eq!(v.show(0, 5_000), "list \"Items\"\n  [1] list item \"Report.docx | 12 KB\" selected\n    [2] button \"Share\"\n");
+    }
+
+    #[test]
+    fn a_control_is_told_by_what_it_stands_with() {
+        let at = |mut n: Node, id: &str, x: i32, y: i32| {
+            (n.id, n.rect) = (id.into(), Rect::new(x, y, 80, 20));
+            n
+        };
+        // Each row in a pane of its own.
+        let row = |i: i32| [at(node(1, "pane", ""), &format!("p{i}"), 0, i * 30), at(node(2, "text", &format!("Request {i}")), &format!("t{i}"), 0, i * 30), at(node(2, "button", "Accept"), &format!("b{i}"), 200, i * 30), at(node(3, "text", "Accept"), &format!("c{i}"), 200, i * 30)];
+        let v = view([vec![node(0, "window", "Requests")], row(1).to_vec(), row(2).to_vec()].concat());
+        let told: Vec<_> = v.lines.iter().filter(|l| l.role == "button").map(|l| (l.with.join("|"), l.head.as_str(), l.alike)).collect();
+        assert_eq!(told, [("Request 1".to_string(), "t1", true), ("Request 2".to_string(), "t2", true)]);
+        // All side by side in the window, two to a line.
+        let flat = |i: i32, x: i32, y: i32| [at(node(1, "label", &format!("Request {i}")), &format!("t{i}"), x, y), at(node(1, "button", "Accept"), &format!("b{i}"), x + 100, y + 3)];
+        let v = view([vec![node(0, "window", "Requests")], flat(1, 0, 30).to_vec(), flat(2, 300, 30).to_vec(), flat(3, 0, 60).to_vec()].concat());
+        assert_eq!(v.lines.iter().filter(|l| l.role == "button").map(|l| l.with.join("|")).collect::<Vec<_>>(), ["Request 1", "Request 2", "Request 3"]);
     }
 
     #[test]

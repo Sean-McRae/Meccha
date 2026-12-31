@@ -277,7 +277,7 @@ fn name_of(p: &Press) -> &str {
 fn on_desk(presses: &[Press]) -> Option<Value> {
     let mut acts: Vec<&str> = Vec::new();
     presses.iter().flat_map(effects).for_each(|e| if !acts.contains(&e) { acts.push(e) });
-    let names: serde_json::Map<String, Value> = presses.iter().filter(|p| !name_of(p).is_empty() && !p.guess).map(|p| (p.at.clone(), json!(name_of(p)))).collect();
+    let names: serde_json::Map<String, Value> = presses.iter().filter(|p| !name_of(p).is_empty() && !p.guess).map(|p| (p.at.clone(), json!(if p.row.is_empty() { name_of(p).to_string() } else { format!("{} ({})", name_of(p), p.row) }))).collect();
     let mut out = serde_json::Map::new();
     if !acts.is_empty() {
         out.insert("acts".into(), json!(acts));
@@ -469,6 +469,10 @@ impl Watch for Guard {
             if known_by(had) != known_by(now) || !effects.is_empty() && had != now {
                 let is = if now.is_empty() { "something without a name".to_string() } else { format!("\"{now}\"") };
                 return Err(format!("what is there now is {is}, not \"{had}\" as when this was allowed. {look}"));
+            }
+            // The same button of another row.
+            if press.node != was.node && !press.row.is_empty() && !was.row.is_empty() && press.row != was.row {
+                return Err(format!("this \"{now}\" stands with \"{}\", not with \"{}\" as the one that was allowed. {look}", press.row, was.row));
             }
         }
         // The same button, and somebody else gets it.
@@ -942,6 +946,10 @@ mod tests {
             let why = guard(vec![press(was)]).press(&now).unwrap_err();
             assert!(why.contains(was) && why.contains("Nothing was pressed"), "{why}");
         }
+        let of = |row: &str| Press { row: row.into(), node: row.into(), ..press("Accept") };
+        assert!(guard(vec![of("Request 39")]).press(&of("Request 39")).is_ok());
+        let why = guard(vec![of("Request 39")]).press(&of("Request 40")).unwrap_err();
+        assert!(why.contains("stands with \"Request 40\", not with \"Request 39\""), "{why}");
         // A later step is judged by what it finds.
         let later = |name: &str| Press { first: false, ..press(name) };
         assert!(guard(vec![press("Next"), later("Next")]).press(&later("Back")).is_ok());

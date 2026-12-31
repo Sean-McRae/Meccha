@@ -42,6 +42,8 @@ pub struct Press {
     pub fields: Vec<(String, String)>,
     /// The control itself.
     pub node: String,
+    /// The row it stands in, where others in the window are called the same.
+    pub row: String,
 }
 
 /// Whether a press does something that is asked about.
@@ -163,6 +165,7 @@ impl Hands {
                 }
                 let now = self.desk.node(&line.node)?.map(|n| (squash(&n.name), squash(&n.help))).unwrap_or_default();
                 out.node = line.node.clone();
+                out.row = line.with.first().filter(|_| line.alike).cloned().unwrap_or_default();
                 out.names = match now {
                     // It has no name of its own: the words in it.
                     (name, _) if name.is_empty() => self.seen_in(w, known)?.view.lines.iter().find(|l| l.node == line.node).map_or_else(|| words_on(line), words_on),
@@ -196,6 +199,7 @@ impl Hands {
                     }
                     Some(top) => {
                         out.node = top.node.clone();
+                        out.row = top.with.first().filter(|_| top.alike).cloned().unwrap_or_default();
                         out.names = words_on(top);
                         let more = works[1..].iter().filter(|l| !QUIET.contains(&l.role.as_str()) && !TAKEN.contains(&l.role.as_str()));
                         out.names.extend(more.flat_map(|l| words_on(l)));
@@ -454,8 +458,14 @@ impl Hands {
     /// scrolled to.
     fn there(&mut self, session: &str, step: &Value, v: &Value, want: Want, opened: bool) -> Option<(Window, Line)> {
         if let Some(i) = as_index(v) {
-            let (window, line) = self.session(session).seen.get(&i).cloned()?;
-            return Some((self.windows(session).ok()?.into_iter().find(|w| w.id == window)?, line));
+            let s = self.session(session);
+            let (window, line) = s.meant.get(&i).or(s.seen.get(&i)).cloned()?;
+            let w = self.windows(session).ok()?.into_iter().find(|w| w.id == window)?;
+            if self.stands(&line).ok().flatten().is_some() {
+                return Some((w, line));
+            }
+            let now = same::resolve(&line, &self.seen(&w).ok()?.view).map(|l| Line { index: line.index, ..l });
+            return Some((w, now.unwrap_or(line)));
         }
         let q = squash(v.as_str()?);
         let w = match get(step, &["window"]) {
