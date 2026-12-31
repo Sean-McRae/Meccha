@@ -53,7 +53,7 @@ async function walk({ js, call, get, until, shot, check, wait, project, model })
   await call('engine.send', '/mission PLAY: mission');
   check('a mission shows what it wants', await until(`chat.live.mission && chat.live.mission.criteria.length === 1 && !m.idle()`, 30000), await get('chat.live'));
   await shot('21-mission');
-  check('and ends with its report', (await until('m.idle()', 60000)) && (await get(`/MISSION-DONE[^]*Mission report · met/.test(m.replyText())`)), await get('chat.messages'));
+  check('and ends with its report', (await until('m.idle()', 60000)) && (await get(`/MISSION-DONE[^]*Mission report · goal met/.test(m.replyText())`)), await get('chat.messages'));
   await shot('22-mission-report');
   check('its page is there', (await say('/mission')) && (await get('last.ok === true')), await get('last'));
   await say('/mission clear');
