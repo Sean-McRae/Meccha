@@ -1140,7 +1140,19 @@ fn what_a_mission_will_send_is_asked_at_its_start() {
     live.answer(&ask, "allow");
     soon("it goes on", || asked.lock().unwrap().len() >= 2);
     assert!(last(&asked).contains("in this mission you may send to Anna in Mail"), "{}", last(&asked));
-    live.close();
+    let may = json!([{"place": "Mail", "recipient": "Anna"}]);
+    assert_eq!(live.get("state")["mission"]["sends"], may);
+    let (_, facts) = live.command("c1", "/mission status");
+    assert_eq!(facts["data"]["sends"], may, "{facts}");
+    // Taken back beside the turn, which still runs.
+    live.send(json!({"type": "command", "id": "c2", "line": "/mission sending off"}));
+    live.until(|e| e["type"] == "output" && e["id"] == "c2" && e["done"] == true);
+    let mission = live.get("state")["mission"].take();
+    assert_eq!((&mission["sends"], &mission["phase"]), (&json!([]), &json!("active")));
+    std::thread::sleep(Duration::from_millis(600));
+    let said = live.close();
+    assert!(said.iter().any(|e| e["type"] == "state" && e["mission"]["sends"] == json!([])), "the change is told");
+    assert!(!said.iter().any(|e| e["type"] == "result" && e["subtype"] == "success"), "the turn ran on");
 }
 
 /// Killed in the middle of a mission: opened again, it says so and how it

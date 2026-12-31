@@ -3009,6 +3009,18 @@ impl Agent {
         self.of_live_mission(|mission, dir| crate::mission::grants::covers(mission, dir, name, placed).is_some()).unwrap_or(false)
     }
 
+    /// Whether this call was allowed by what the mission might send `before`
+    /// and the person has taken that back since.
+    fn taken_back(&self, before: &[(String, String)], name: &str, input: &Value) -> bool {
+        use crate::mission::grants;
+        let now = self.of_live_mission(grants::sends).unwrap_or_default();
+        if before.iter().all(|one| now.contains(one)) {
+            return false;
+        }
+        let placed = crate::tools::browser::placed(&self.session_id, name, input);
+        grants::covered(before, name, &placed).is_some() && grants::covered(&now, name, &placed).is_none() && self.permissions.check(name, &placed) != Decision::Allow
+    }
+
     /// What a call does outside the project, on the page it is for.
     fn effect_of(&self, name: &str, input: &Value) -> Option<String> {
         let placed = crate::tools::browser::placed(&self.session_id, name, input);
@@ -3689,6 +3701,7 @@ impl Agent {
             // One dialog at a time, then the calls they cover. The result of
             // a call on its own lands right under the header its dialog showed.
             let mut prepared = Vec::with_capacity(group.len());
+            let may_send = &self.of_live_mission(crate::mission::grants::sends).unwrap_or_default();
             for (id, name, input) in group {
                 let call = self.prepare_tool_call(tx, id, name, input).await;
                 let stop = call.stops_turn;
@@ -3723,6 +3736,7 @@ impl Agent {
                 async move {
                     match known {
                         Some(outcome) => outcome,
+                        None if self.taken_back(may_send, &name, &input) => ToolOutcome::err("Not run: just now the person took back that this mission sends without asking. If it is still right, make the call again; they are asked then."),
                         None => {
                             let (began, at, acts) = (Instant::now(), std::time::SystemTime::now(), ctx.state.runs.acts());
                             let outcome = crate::daemon::journal::run_journaled(&ctx, &id, &name, &input).await;
@@ -5473,6 +5487,7 @@ impl Agent {
                     mission.touch();
                     ("Mission stopped · final report below".to_string(), Some(report))
                 }
+                Control::Said(text) => (text.to_string(), None),
                 Control::OpenQuestions => return None,
             }
         };

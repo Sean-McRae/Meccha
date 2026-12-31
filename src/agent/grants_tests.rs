@@ -222,9 +222,21 @@ async fn sending_is_allowed_beforehand_once_for_a_place_and_its_people() {
             assert!(told.is_none_or(|t| t.contains("Held for the user")), "{answer:?} {call}");
         }
         if may {
-            // Another mission is another question, and it can be taken back.
-            agent.withdraw_sends();
-            assert!(agent.prepare_tool_call(&None, "toolu_1", "Computer", &press("Anna", json!([sends]))).await.pre_outcome.is_some());
+            // Taken back while a turn runs, it counts no more: neither for the
+            // next call nor for one that was allowed and has not begun.
+            let anna = press("Anna", json!([sends]));
+            let before = grants::sends(agent.state.mission.lock().unwrap().as_ref().unwrap(), &agent.session_dir);
+            assert!(!agent.taken_back(&before, "Computer", &anna));
+            assert_eq!(grants::take_back("sending on", &agent.state, Some(&agent.session_dir)), None);
+            assert!(grants::take_back("sending off", &agent.state, Some(&agent.session_dir)).is_some());
+            assert!(agent.taken_back(&before, "Computer", &anna) && !agent.taken_back(&before, "Computer", &press("Eve", json!([sends]))));
+            let told = agent.prepare_tool_call(&None, "toolu_1", "Computer", &anna).await.pre_outcome.map(|o| o.output).unwrap_or_default();
+            assert!(told.contains("Held for the user"), "{told}");
+            // Also after a restart, and it is not asked beforehand again.
+            let saved = crate::harness::SessionState::load(&agent.session_dir).mission.unwrap();
+            assert!(grants::sends(&saved, &agent.session_dir).is_empty());
+            let told = crate::tools::execute_tool(&agent.tool_context(), "GoalUpdate", &named).await;
+            assert!(told.output.contains("wants to be asked each time") && person.1.lock().unwrap().len() == 1, "{}", told.output);
         }
     }
 }

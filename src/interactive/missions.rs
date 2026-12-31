@@ -83,6 +83,7 @@ pub(crate) fn print_mission(agent: &Agent, color: bool) {
         shows::say(&shown);
         let mut facts = mission_facts(mission);
         facts["phase"] = json!(shown.face.stage);
+        facts["sends"] = json!(m::grants::sends_facts(mission, &agent.session_dir));
         facts["held"] = json!(crate::daemon::held::pending(&agent.session_dir).iter().map(held_facts).collect::<Vec<_>>());
         return page::data("mission", facts);
     }

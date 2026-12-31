@@ -898,8 +898,8 @@ impl SessionState {
             self.composer().messages.push_back(message);
             self.steers_notify.notify_one();
         } else if let Some(applied) = crate::mission::live_command(&expand_pastes(&message)) {
-            // `/mission pause|resume|stop|tighten` and `/answer` reach the
-            // running mission at once. Incomplete ones run after the turn,
+            // `/mission pause|resume|stop|tighten`, what it takes back and
+            // `/answer` reach the running mission at once. Incomplete ones run after the turn,
             // which prints how to use them.
             if applied.is_err() {
                 after(message);
