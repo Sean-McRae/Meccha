@@ -109,14 +109,18 @@ fn a_key_handed_to_a_window_comes_up_when_it_is_killed() {
     let _game = game(&["fall", &std::env::temp_dir().join("desk-game-killed.txt").to_string_lossy()]);
     let mut s = hands();
     s.ok(json!({"action": "wait", "window": "Desk game", "seconds": 60}));
-    let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "one_that_is_killed", "--nocapture"]).env("MECCHA_DESK_KILLED", "handing").spawn().unwrap();
+    // Killed also when this fails: it would hold its key into the next test.
+    let child = App(Command::new(std::env::current_exe().unwrap()).args(["--exact", "one_that_is_killed", "--nocapture"]).env("MECCHA_DESK_KILLED", "handing").spawn().unwrap());
     let began = Instant::now();
     while catcher(&mut s) < 800 {
-        assert!(began.elapsed() < Duration::from_secs(9), "the key never went down");
+        if began.elapsed() > Duration::from_secs(9) {
+            stuck(child.0.id());
+            stuck_by_name("replayd");
+            panic!("the key never went down");
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    child.kill().unwrap();
-    child.wait().unwrap();
+    drop(child);
     std::thread::sleep(Duration::from_millis(1_500));
     let before = catcher(&mut s);
     s.ok(json!({"action": "hold", "keys": "left", "seconds": 0.5, "window": "Desk game"}));
@@ -156,6 +160,7 @@ fn nothing_stays_behind_when_it_is_killed() {
         for _ in 0..2 {
             if begun == Err(RecvTimeoutError::Timeout) {
                 stuck(child.id());
+                stuck_by_name("replayd");
                 begun = rx.recv_timeout(Duration::from_secs(20));
             }
         }

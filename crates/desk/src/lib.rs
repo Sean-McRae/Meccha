@@ -36,6 +36,8 @@ mod moves;
 #[cfg(unix)]
 mod nix;
 pub mod order;
+#[cfg(any(target_os = "macos", test))]
+mod patience;
 pub mod picture;
 pub mod remote;
 mod sprite;
@@ -381,6 +383,18 @@ pub trait Desk {
     fn focus(&mut self) -> Result<Focus>;
     /// Whether the control did it. `false`: it cannot, use the mouse.
     fn act(&mut self, id: &str, act: &Act) -> Result<bool>;
+    /// Read what a closed submenu holds: its program may make that up only
+    /// then, so that it is no mere look. From then on it is among the controls
+    /// of the window. `false`: this is none that was left unread.
+    fn unfold(&mut self, id: &str) -> Result<bool> {
+        let _ = id;
+        Ok(false)
+    }
+    /// What the system did not do as it should since this was asked last, in
+    /// words for the agent.
+    fn trouble(&mut self) -> Option<String> {
+        None
+    }
     /// What a place on the desktop shows.
     fn capture(&mut self, area: Rect) -> Result<Picture>;
     /// A window by itself, also where others cover it, if the system can.

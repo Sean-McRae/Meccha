@@ -188,8 +188,9 @@ jobs:
           cargo test --locked -p meccha-desk --no-fail-fast --test still --test ends -- --nocapture --test-threads=1
       - name: A form in a browser
         if: ${{ !cancelled() }}
-        # Chrome itself hangs on this machine and answers nobody; Electron below
-        # is the same engine, and decides.
+        # Chrome hung on this machine once its Share menu was read, which asks
+        # the system what there is to share with. It is not read any more; until
+        # that is seen to help, Electron below, the same engine, decides.
         continue-on-error: true
         env:
           MECCHA_DESK_TEST: "1"
