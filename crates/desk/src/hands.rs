@@ -5637,6 +5637,8 @@ mod tests {
         call(&mut h, json!({"action": "screenshot", "window": "Letter"}));
         let r = call(&mut h, order(json!({"code": "if (follow(paddle, ball, 'left', 'right')) done('under it')", "look": 3})));
         assert!(!r.error && r.text.contains("is done") && r.text.contains("under it") && !r.text.contains("moveBy"), "{}", r.text);
+        // This desktop does not tell when a picture was drawn, and that is said.
+        assert!(r.text.contains("The last acts, in ms after their picture was asked for: at "), "{}", r.text);
         assert!(r.shown.picture.is_some());
         let s = fake.0.borrow();
         assert!(s.handed.contains(&Step::Press { key: "right".into() }) && s.steps.is_empty(), "{:?}", s.handed);
@@ -5789,6 +5791,28 @@ mod tests {
         assert_eq!((count(&press), count(&lets)), (1, 0));
         call(&mut h, hold("", "left"));
         assert_eq!((count(&press), count(&lets)), (1, 1), "what it may not use it lets go");
+    }
+
+    /// Two agents, one pair of hands: the one whose order has to give way
+    /// hears of it, once and at once; the other is told nothing.
+    #[test]
+    fn an_agent_hears_that_another_took_the_hands() {
+        static TOLD: std::sync::Mutex<Vec<(String, String, bool)>> = std::sync::Mutex::new(Vec::new());
+        super::on_events(|e| if e.order.starts_with("two hands") { TOLD.lock().unwrap().push((e.session.clone(), e.what.clone(), e.over)) });
+        let (mut h, fake) = desk();
+        fake.0.borrow_mut().takes = Some(Sent::Yes);
+        fake.0.borrow_mut().game = Some((100, 300));
+        let mut call = |session: &str, input: Value| h.run(&Ask { session: session.into(), input, sees: true, pointer: true, shared: Shared::Idle, stop: Arc::default(), hold: Arc::default(), more: None }, &mut Only(&["Writer", "Paint"]));
+        for who in ["fire", "water"] {
+            call(who, json!({"action": "screenshot", "window": "Letter"}));
+            let r = call(who, order(json!({"order": format!("two hands {who}"), "look": 0.05})));
+            assert!(!r.error, "{}", r.text);
+        }
+        let told = TOLD.lock().unwrap().clone();
+        assert!(matches!(told.as_slice(), [(who, what, true)] if who == "fire" && what.contains("another agent")), "{told:?}");
+        // Its own next order ends the one before without a word.
+        call("water", order(json!({"order": "two hands again", "look": 0.05})));
+        assert_eq!(TOLD.lock().unwrap().len(), 1);
     }
 
     /// Three rounds of a game that stops: the first two are told, each once and

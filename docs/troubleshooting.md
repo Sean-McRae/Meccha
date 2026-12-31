@@ -38,8 +38,7 @@ Nothing here helps? [Open an issue](https://github.com/Sean-McRae/Meccha/issues/
 - In desktop lists that change all the time, a press is often held back because the row has moved. Pausing or filtering the list first helps.
 - Real games in the browser are still played badly.
 - In a game, a button that looks just like the target and comes up in the moment of a click can still be pressed.
-- If Meccha itself is killed while it holds a key in one window on macOS or Windows, that key can stay down there until it is pressed once.
-- On the shared keyboard a key that you and Meccha hold at the same moment is let go for both.
+- When several agents want to play or work with keys at once, the newest order takes the hands. The one that has to give way is told, but two cannot play side by side yet.
 
 ### Models and context
 

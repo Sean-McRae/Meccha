@@ -35,7 +35,7 @@ Meccha's built-in tools are listed below. The core set is always offered; the he
 | `ListMcpResourcesTool`, `ReadMcpResourceTool` | List/read resources across connected MCP servers |
 | `FieldNotes` | Sourced, searchable notes on what a domain taught the agent (methods, tools, gotchas, key sources), kept across sessions |
 | `Consult` | Ask a stronger configured model with the current context (present only when a different model is configured) |
-| `ToolSearch` | Search tool names/descriptions or use `select:Name1,Name2` to load deferred tool schemas (built-in or MCP); a tool loaded in mid-session is called through it |
+| `ToolSearch` | Finds, in plain words, what Meccha can do and how it works: tools that are not in the list (built-in or MCP), what a person starts with a slash and how the agent does the same, and the documentation of this version. The best match comes whole and can be used at once, others in a line; where nothing fits it says so, and what to try instead. `select:Name1,Name2` gives exact names; a tool found in mid-session is called through it |
 | `Browser` | A real Chrome over CDP with a full set of endpoints and actions: `navigate`, `state` (the page as controls and text), `find`, `read`, `click`, `input`, `fill` (a whole form), `scroll`, keys, mouse and touch, tabs, frames, dialogs, uploads and downloads, `shot` (returned as an image), HAR, network log, `play` (timed input, answered with pictures); each action replies with what changed; `help {about}` explains any of them |
 | `History` | Search and quote the whole session log by citable id (`h:<session>:<n>`, `call:<id>`), including what compaction summarized |
 | `MemorySearch` | Search what Meccha remembers: notes, findings, dead ends, decisions, earlier sessions |

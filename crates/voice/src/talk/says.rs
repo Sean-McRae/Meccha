@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::super::play::{self, Speaker};
 use super::super::VoiceError;
 use super::mouth::Mouth;
+use super::own_voice::OwnVoice;
 
 /// Sound made ahead of what is heard, in seconds. More would be thrown away
 /// when the person cuts in.
@@ -78,11 +79,11 @@ impl Shared {
 pub struct Says(Arc<Shared>);
 
 impl Says {
-    pub fn new(mouth: Box<dyn Mouth>, opens: Opens, told: UnboundedSender<Told>) -> Says {
+    pub fn new(mouth: Box<dyn Mouth>, opens: Opens, told: UnboundedSender<Told>, own: Arc<OwnVoice>) -> Says {
         let shared = Arc::new(Shared::default());
         let (makes, plays) = (shared.clone(), shared.clone());
         super::super::spawn("voice-makes", move || make(&makes, mouth));
-        super::super::spawn("voice-plays", move || play(&plays, &opens, &told));
+        super::super::spawn("voice-plays", move || play(&plays, &opens, &told, &own));
         Says(shared)
     }
 
@@ -164,7 +165,7 @@ struct Now {
 /// is not made to its end yet.
 const LETTERS: f64 = 14.0;
 
-fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>) {
+fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>, own: &OwnVoice) {
     let mut speaker: Option<(u32, Box<dyn Speaker>)> = None;
     let mut now: Option<Now> = None;
     let mut busy = false;
@@ -177,6 +178,7 @@ fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>) {
             if let Some((_, speaker)) = &mut speaker {
                 speaker.silence();
             }
+            own.is_silenced();
             let heard = (cut.played - f64::from(play::AHEAD) / 1000.0).max(0.0);
             let whole = (cut.letters as f64 / LETTERS).max(cut.played).max(0.1);
             let _ = told.send(Told::Cut { id: cut.id, heard: (heard / whole) as f32 });
@@ -227,7 +229,11 @@ fn play(shared: &Shared, opens: &Opens, told: &UnboundedSender<Told>) {
                     if this.played == 0.0 {
                         let _ = told.send(Told::Begins(this.id));
                     }
-                    if let Err(error) = open.play(part) {
+                    // Before it can be heard, and after: to hand it on may take long.
+                    own.sounds();
+                    let played = open.play(part);
+                    own.sounds();
+                    if let Err(error) = played {
                         speaker = None;
                         fail(shared, &mut now, round, told, error);
                         break;
@@ -299,7 +305,7 @@ mod tests {
 
     fn says() -> (Says, UnboundedReceiver<Told>) {
         let (tell, told) = unbounded_channel();
-        (Says::new(Box::new(Quick), Box::new(|rate| Ok(Box::new(play::Nowhere::new(rate)))), tell), told)
+        (Says::new(Box::new(Quick), Box::new(|rate| Ok(Box::new(play::Nowhere::new(rate)))), tell, Arc::default()), told)
     }
 
     async fn next(told: &mut UnboundedReceiver<Told>) -> Told {

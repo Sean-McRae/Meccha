@@ -218,6 +218,8 @@ fn heard(line: &str) {
             if message.trim().is_empty() {
                 return notice("A message without text or files was ignored");
             }
+            // Written words interrupt it as well.
+            crate::voice_mode::hush();
             waiting::message(id, message, text("when") == "next");
         }
         "unqueue" => waiting::take_back(id.as_deref().unwrap_or("")),

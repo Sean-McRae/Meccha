@@ -243,9 +243,33 @@ async function serve(page) {
   return { url: `http://127.0.0.1:${server.address().port}/guide.html`, close: () => { server.closeAllConnections(); server.close(); } };
 }
 
+/// Settings and logs of a run lie in a folder of their own, never in what is
+/// kept (`--keep`): with a real model the key is among them. The folder goes
+/// when the run is over, and also when it fails or is broken off.
+const [settings, running] = [new Set(), new Set()];
+function ownConfig() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'meccha-measure-'));
+  settings.add(dir);
+  return dir;
+}
+function dropConfig(dir) {
+  // The key first: something else in the folder may still be held open.
+  for (const gone of [path.join(dir, 'config.json'), dir]) try { fs.rmSync(gone, { recursive: true, force: true, maxRetries: 5 }); } catch { /* looked at below */ }
+  if (fs.existsSync(path.join(dir, 'config.json'))) console.error(`Delete this yourself, it could not be: ${path.join(dir, 'config.json')}`);
+  settings.delete(dir);
+}
+function start(...how) {
+  const child = spawn(...how);
+  running.add(child);
+  child.on('exit', () => running.delete(child));
+  return child;
+}
+process.on('exit', () => { for (const child of running) child.kill('SIGKILL'); [...settings].forEach(dropConfig); });
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => process.exit(1));
+
 /// The next session in the same folder, which goes on where the last ended.
 const goOn = (dir, env, text) => new Promise((done) => {
-  const child = spawn(exe, ['-p', '--continue', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions', text], { cwd: dir, env, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  const child = start(exe, ['-p', '--continue', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions', text], { cwd: dir, env, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
   let out = '';
   child.stdout.on('data', (d) => (out += d));
   const late = setTimeout(() => child.kill(), minutes * 60_000);
@@ -255,8 +279,8 @@ const goOn = (dir, env, text) => new Promise((done) => {
 
 async function run(task, nth) {
   const base = fs.mkdtempSync(path.join(keep ? (fs.mkdirSync(keep, { recursive: true }), keep) : os.tmpdir(), `instinct-${task.id}-${nth}-`));
-  const [dir, cfg] = [path.join(base, 'work'), path.join(base, 'config')];
-  [dir, cfg].forEach((d) => fs.mkdirSync(d));
+  const [dir, cfg] = [path.join(base, 'work'), ownConfig()];
+  fs.mkdirSync(dir);
   for (const [name, text] of Object.entries(task.files ?? {})) fs.writeFileSync(path.join(dir, name), text);
   const guide = task.page ? await serve(task.page) : null;
   const at = (text) => text.replaceAll('GUIDE', guide?.url ?? '');
@@ -269,7 +293,7 @@ async function run(task, nth) {
   } else fs.copyFileSync(config, path.join(cfg, 'config.json'));
   // Of this shell only what a program needs to run, and keys where a real model wants one.
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^MECCHA/i.test(k) && !(standIn && /^(ANTHROPIC|OPENAI)/i.test(k))));
-  const child = spawn(exe, ['live', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions'], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
+  const child = start(exe, ['live', '--permission-mode', standIn ? 'acceptEdits' : 'bypassPermissions'], { cwd: dir, env: { ...env, MECCHA_CONFIG_DIR: cfg }, windowsHide: true });
   const all = 1 + (task.then?.length ?? 0) + (task.onward ? 1 : 0);
   let [began, first, end, problem] = [0, null, null, ''];
   child.stderr.on('data', (d) => (problem = (problem + d).slice(-400)));
@@ -316,6 +340,7 @@ async function run(task, nth) {
   const shows = standIn ? [] : Object.entries(task.shows ?? {}).map(([what, there]) => { try { return [what, !!there(dir)]; } catch { return [what, false]; } });
   const stray = steps.filter((s) => s.kind === 'call' && /^(Write|Edit)$/.test(s.name)).map((s) => JSON.parse(s.text).file_path ?? '').filter((f) => path.isAbsolute(f) && path.relative(fs.realpathSync(dir), f).startsWith('..') && path.relative(dir, f).startsWith('..'));
   const out = { id: task.id, field: task.field, none: !!task.none, ...judge(task, steps), right, shows: Object.fromEntries(shows), outside: stray, shown: shown.length, first: first && Math.round(first), ms: end && Math.round(end.ms), asked: model?.state.asked, aside: model?.state.aside, problem: end ? '' : problem, answer: end?.answer.slice(0, 600) };
+  dropConfig(cfg);
   if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch { /* still held by the system */ } }
   return out;
 }

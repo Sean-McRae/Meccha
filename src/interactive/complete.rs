@@ -90,6 +90,17 @@ pub(crate) struct SlashEntry {
     pub(crate) subcommands: Subcommands,
 }
 
+/// What a built-in command (`/undo`) does, in a line.
+pub(crate) fn about(command: &str) -> Option<&'static str> {
+    BUILTIN_COMMANDS.iter().find(|(_, usage, _)| usage.split_whitespace().next() == Some(command)).map(|(_, _, about)| *about)
+}
+
+/// The names of all built-in commands, without the slash.
+#[cfg(test)]
+pub(crate) fn command_names() -> impl Iterator<Item = &'static str> {
+    BUILTIN_COMMANDS.iter().filter_map(|(_, usage, _)| usage.split_whitespace().next()).map(|name| name.trim_start_matches('/')).collect::<std::collections::BTreeSet<_>>().into_iter()
+}
+
 /// A top-level command with this name is built in (`/inbox`).
 pub(crate) fn command_exists(name: &str) -> bool {
     BUILTIN_COMMANDS.iter().any(|(_, usage, _)| usage.split_whitespace().next() == Some(name))

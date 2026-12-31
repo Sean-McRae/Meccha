@@ -432,7 +432,20 @@ pub enum CliCommand {
 #[derive(Subcommand, Debug)]
 pub enum DaemonAction {
     /// Start the daemon in the background
-    Start,
+    Start {
+        /// Only if a mission waits to go on (what `at-login` starts)
+        #[arg(long)]
+        waiting: bool,
+    },
+    /// Start it whenever you sign in to this computer, while a mission waits: on or off
+    AtLogin {
+        /// on or off; without it, what is set
+        #[arg(value_parser = ["on", "off"])]
+        set: Option<String>,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop the daemon (missions resume when it starts again)
     Stop,
     /// Show the daemon, its missions and what they wait on

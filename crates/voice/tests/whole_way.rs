@@ -99,7 +99,7 @@ async fn a_spoken_text_comes_out_as_words() {
             }
             Event::Notice(notice) => println!("notice: {notice:?}"),
             Event::Final(done) => break done,
-            Event::Cancelled | Event::Failed(_) | Event::SoFar(_) | Event::Said(..) => panic!("{event:?}"),
+            Event::Cancelled | Event::Failed(_) | Event::SoFar(_) | Event::Said(..) | Event::Deaf(_) => panic!("{event:?}"),
             Event::State(_) => {}
         }
         // Not every last word is told while it is spoken.

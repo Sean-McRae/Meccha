@@ -329,6 +329,12 @@ impl Moments {
         let mut out = Vec::new();
         let (written, said): (Vec<Claim>, Vec<Claim>) = std::mem::take(&mut self.open).into_iter().partition(|c| !c.place.is_empty());
         self.open = said;
+        let (reach, written): (Vec<Claim>, Vec<Claim>) = written.into_iter().partition(|c| c.kind == Kind::Contact);
+        if !reach.is_empty() {
+            let mut places: Vec<&str> = reach.iter().map(|c| c.place.as_str()).collect();
+            places.dedup();
+            out.push(format!("You wrote {} ({}). Neither the person nor anything opened in this session gave it, and whoever reads it will use it. Do not make one up: ask, look it up if it is public, or leave a gap anybody sees, such as [phone number], and say in your answer what is missing. If the person did give it, go on.", list(&reach), places.join(", ")));
+        }
         if !written.is_empty() {
             let mut places: Vec<&str> = written.iter().map(|c| c.place.as_str()).collect();
             places.dedup();

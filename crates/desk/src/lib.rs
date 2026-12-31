@@ -406,6 +406,11 @@ pub trait Desk {
     fn glimpse(&mut self, area: Rect) -> Result<Vec<u8>> {
         Ok(self.capture(area)?.coarse())
     }
+    /// When what `capture` gave last was drawn, where that is told: a picture
+    /// may be on its way for a while. Else it is as old as the call for it.
+    fn taken(&mut self) -> Option<std::time::Instant> {
+        None
+    }
     /// Wait until something may look different, at most this long.
     fn next(&mut self, most: std::time::Duration) {
         std::thread::sleep(most);

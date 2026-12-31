@@ -3,6 +3,13 @@
 //! asks for it is told, and nobody else is. Keys and tokens with a shape of
 //! their own are known in [`crate::security::secrets`]; this is for what only
 //! the sentence gives away, "the code for the door is 4417".
+//!
+//! There is one gate, [`for_another_chat`], for every way that words take from
+//! chat to chat by themselves: the last messages, what was kept of them, what
+//! matches a request, what the person had to add last time, how similar work
+//! went, what helped against an error, why a line stands there, what is
+//! learned from the log, and what Meccha itself writes into a brain. What
+//! somebody put down to be remembered is theirs and stays whole.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -201,6 +208,8 @@ fn ranges(text: &str) -> Vec<Range<usize>> {
         }
         at += line.len();
     }
+    // Taken out already.
+    out.retain(|r| !(text[..r.start].ends_with('(') && text[r.start..].starts_with(LEFT_OUT.trim_matches(['(', ')']))));
     out.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
     out
 }
@@ -224,10 +233,20 @@ pub fn without(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// A piece cut out of `text`, without them: the words that gave one away may
-/// have been cut off.
-pub fn without_in(piece: &str, text: &str) -> String {
-    ranges(text).into_iter().fold(piece.to_string(), |piece, r| piece.replace(&text[r], LEFT_OUT))
+/// `text` as another chat may have it without asking: no code, no password
+/// and no key.
+pub fn for_another_chat(text: &str) -> Cow<'_, str> {
+    match without(text) {
+        Cow::Borrowed(text) => crate::security::secrets::redact(text),
+        Cow::Owned(text) => Cow::Owned(crate::security::secrets::redact(&text).into_owned()),
+    }
+}
+
+/// The same for a `piece` of `whole`: the words that give a code away may
+/// stand in another piece.
+pub fn piece_for_another_chat(piece: &str, whole: &str) -> String {
+    let piece = ranges(whole).into_iter().fold(piece.to_string(), |piece, r| piece.replace(&whole[r], LEFT_OUT));
+    for_another_chat(&piece).into_owned()
 }
 
 #[cfg(test)]
@@ -255,8 +274,82 @@ mod tests {
             ("Change the code to 5521 please", "Change the code to (left out) please"),
         ] {
             assert_eq!(without(said), left);
+            assert_eq!(without(left), left, "once is enough");
         }
-        assert_eq!(without_in("…door is 4417. Berta", "The code for the door is 4417. Berta"), "…door is (left out). Berta");
+        assert_eq!(piece_for_another_chat("4417. Berta", "The code for the door is 4417. Berta"), "(left out). Berta");
+    }
+
+    /// Every way by which words go from one chat to the next by themselves.
+    /// A new one belongs here too.
+    #[test]
+    fn no_way_hands_a_code_a_password_or_a_key_to_another_chat() {
+        use super::super::{asked, consolidate, episodes, heard, methods, pointers, recall, SessionMemory, Trust};
+        use crate::provider::{Block, Message};
+        use serde_json::json;
+        let key = crate::security::secrets::unique("AKIAWAYS");
+        crate::security::secrets::register("WAYS_KEY", &key, "environment").unwrap();
+        let said = format!("The code for the cellar door is 4417-9026. The password for the pump is correct horse battery. The key is {key}. The cellar pump is called Berta.");
+        let dir = tempfile::tempdir().unwrap();
+        let first = crate::tools::tests::test_context(dir.path());
+        let mut second = crate::tools::tests::test_context(dir.path());
+        second.session_id = "two".into();
+        second.session_dir = dir.path().join("two");
+        let root = super::super::project_root(dir.path());
+        let mem = SessionMemory::default();
+        let ask = "Paint the sign for the cellar pump in blue";
+        let mut ways: Vec<(&str, String)> = Vec::new();
+
+        heard::hear(dir.path(), "one", &said);
+        ways.push(("the last messages", heard::waiting(dir.path(), "two").unwrap()));
+
+        let event = |kind: &str, text: &str, data: serde_json::Value| {
+            let mut event = episodes::Event::new(kind, text);
+            event.data = data;
+            event
+        };
+        episodes::append_at(&root, "one", &mem, event("user", ask, json!({"followup": false})));
+        episodes::append_at(&root, "one", &mem, event("user", &said, json!({"followup": true})));
+        ways.push(("what matches a request", pointers::for_prompt(&second, "what is the cellar pump called").unwrap()));
+        ways.push(("a side question", pointers::for_side(dir.path(), &second.config_dir, "what is the cellar pump called", false)));
+        ways.push(("a helper's briefing", pointers::for_brief(&second, dir.path(), "Find out what the cellar pump is called").unwrap()));
+        ways.push(("what they had to add last time", asked::before(&root, "two", &mem, &[], &|_| false, ask, false, false).unwrap()));
+        ways.push(("what is learned from the log", consolidate::excerpt(&event("user", &said, json!({})))));
+
+        let step = |n: usize| {
+            let id = n.to_string();
+            let call = Block::ToolUse { id: id.clone(), name: "Write".into(), input: json!({"file_path": format!("/x/{n}.md"), "content": "…"}) };
+            let reply = Message { role: "assistant".into(), content: vec![Block::Text { text: said.clone() }, call], said: None };
+            [reply, Message::user_blocks(vec![Block::ToolResult { tool_use_id: id, content: "ok".into(), is_error: false }])]
+        };
+        let work: Vec<Message> = (1..9).flat_map(step).collect();
+        let request = format!("{ask}. {said}");
+        let turn = methods::Turn { request: &request, messages: &work, proof: vec![said.clone()], seconds: 9, model: "m", trust: Trust::Trusted };
+        ways.push(("how similar work went", methods::block(&methods::keep(&dir.path().join("methods"), &turn).unwrap())));
+
+        let error = "error: libpump.so: cannot open shared object file";
+        let sig = recall::signature(error).unwrap();
+        let failed = episodes::append_at(&root, "one", &mem, event("command", error, json!({"sig": sig.hash, "sig_text": sig.text}))).unwrap();
+        let command = format!("open --key {key} # the code for the door is 4417-9026");
+        episodes::append_at(&root, "one", &mem, event("fail_to_pass", "it passed", json!({"failed": failed, "passed": "one-9", "command": command})));
+        ways.push(("what helped against an error", recall::recall_line(&root, &sig, 0.8, Vec::new()).unwrap()));
+
+        // What Meccha itself writes into a brain, and what another chat is told of it.
+        let notes = crate::in_view::Kept { notes: (1..9).map(|n| (n, format!("{n}. {said}"))).collect(), ..Default::default() };
+        crate::brain::facts::take_notes(&first, &notes, &said);
+        crate::brain::tool::reported(&first, "one-sub-1", &said, &said);
+        let brain = first.state.brain.path().unwrap();
+        ways.push(("the brain", std::fs::read_to_string(brain).unwrap()));
+        ways.push(("the names of earlier brains", crate::brain::tool::state_lines(&second, &Default::default())));
+
+        for (way, text) in &ways {
+            for secret in ["4417-9026", "horse", key.as_str()] {
+                assert!(!text.contains(secret), "{way} hands on {secret}: {text}");
+            }
+        }
+        // The rest goes along: a way that hands on nothing proves nothing.
+        for way in ["the last messages", "what matches a request", "a side question", "a helper's briefing", "what they had to add last time", "what is learned from the log", "how similar work went", "the brain"] {
+            assert!(ways.iter().any(|(name, text)| *name == way && text.contains("Berta")), "{way}");
+        }
     }
 
     #[test]

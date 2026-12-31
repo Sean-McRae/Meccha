@@ -36,7 +36,7 @@ SOFTWARE.
 
 ## sonora
 
-Voice mode takes what the computer plays out of what the microphone hears with [sonora](https://github.com/dignifiedquire/sonora) 0.3.0, a Rust port of the audio processing of [WebRTC](https://webrtc.org).
+To take what the computer plays out of what the microphone hears (built in, and switched off in this version) there is [sonora](https://github.com/dignifiedquire/sonora) 0.3.0, a Rust port of the audio processing of [WebRTC](https://webrtc.org).
 
 ```
 Copyright (c) 2011, The WebRTC Project Authors. All rights reserved.
