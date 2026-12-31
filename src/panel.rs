@@ -261,6 +261,7 @@ pub fn activity_phrase(tool: &str, target: &str) -> String {
         "Browser" => target,
         "Agent" | "Task" => with("Delegating", target),
         "AgentWait" => with("Waiting for", target),
+        crate::tools::tell::TOOL => with("Writing to", target),
         "TodoWrite" => "Planning".to_string(),
         "MemorySearch" => with("Recalling", target),
         "History" => "Reading the session history".to_string(),

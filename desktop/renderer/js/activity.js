@@ -493,7 +493,7 @@ export function agentsOf(calls) {
     };
     const id = agent.session;
     if (id) byId.set(id, agent);
-    if (call.status === 'ok' && /^(?:Started|Queued) background agent|^Still at work after|^The person wrote to you while/.test(result)) {
+    if (call.status === 'ok' && /^(?:Started|Queued) background agent|^Still at work after|^(?:The person|Another agent) wrote to you while/.test(result)) {
       // Background helpers end with the reply that started them.
       const state = str((call.msg.agents || {})[id]);
       agent.status = call.msg.done ? (call.msg.stopped ? 'stopped' : 'ok') : state === 'queued' ? 'queued' : 'running';

@@ -52,6 +52,7 @@ All notable changes to Meccha, newest first.
 ### Agent
 - **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, with its files, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
 - **What Meccha learned in one folder is there in every other.** A way of working it wrote down while it learned is found, offered and opened from any folder, with where it comes from and how it was tried. One that speaks of a single project stays in that project. Learned from the web, it counts as information until you confirm it, in every folder.
+- **Agents talk to each other while they work.** The main agent, its helpers and theirs know who else is at work and on what, and can write to each other: a finding, a decision, a doubt. It is read before the next step, and an agent can wait for the answer while others use its place. If somebody ends without having read a word, whoever wrote it is told. On a question they share, each can write down its own view first; Meccha hands the views out only when all are there. You see every word in the chat. Agents that are to judge alone, such as the reviewer, hear nothing.
 - **A message you stop at once is not lost.** Stopped before the model had it, it is back in the message box, and the next one does not carry it along. Before, it stood in the chat as stopped and the model never knew of it.
 - **Stop counts from the moment you send**, also while Meccha is still starting. What you write after it goes out as usual.
 
