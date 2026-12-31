@@ -397,3 +397,54 @@ async fn a_tab_the_person_is_in_is_theirs() {
     assert_eq!(new.evaluate("document.cookie").await.unwrap(), "who=another");
     assert_eq!(person.met_with("after the place"), [""; 0]);
 }
+
+/// The page a link opens in a new tab is told where the visitor comes from,
+/// also where it is not Meccha that opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a screen and takes its focus"]
+async fn a_link_tells_where_it_came_from() {
+    let mut person = Person::sit_down();
+    let Some(desk) = Desk::open().await else { return };
+    let url = format!("{}/beside.html", desk.base);
+    desk.does("navigate", json!({"url": url})).await;
+    let from = desk.page().await;
+    let mut told = Vec::new();
+    for who in ["the person", "nobody hears of it"] {
+        if who == "the person" {
+            desk.does("show_window", json!({})).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            person.visits();
+            desk.is_entered().await;
+        } else {
+            // Chrome ends the extension's worker when it likes. The click
+            // starts it again, and Meccha is not there yet.
+            desk.does("mouse_click", json!({"x": 100, "y": 100})).await;
+            let session = match &*desk.inst().beside.as_ref().unwrap().worker.lock().await {
+                super::Worker::There(session) => session.clone(),
+                _ => panic!("no worker"),
+            };
+            let workers = json!({"filter": [{"type": "service_worker"}]});
+            let all = desk.inst().cdp().send("Target.getTargets", workers.clone(), None).await.unwrap();
+            let id = all["targetInfos"].as_array().unwrap().iter().find(|t| t["url"].as_str().unwrap().ends_with("/worker.js")).unwrap()["targetId"].clone();
+            desk.inst().cdp().send("Target.closeTarget", json!({"targetId": id}), None).await.unwrap();
+            let _ = desk.inst().cdp().send("Target.detachFromTarget", json!({"sessionId": session}), None).await;
+            let t0 = Instant::now();
+            while desk.inst().cdp().send("Target.getTargets", workers.clone(), None).await.unwrap()["targetInfos"].as_array().unwrap().iter().any(|t| t["targetId"] == id) {
+                assert!(t0.elapsed() < Duration::from_secs(10), "the worker does not end");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let before = desk.tabs();
+        for kind in ["mousePressed", "mouseReleased"] {
+            from.send("Input.dispatchMouseEvent", json!({"type": kind, "x": 490, "y": 220, "button": "left", "clickCount": 1})).await.unwrap();
+        }
+        let new = desk.opened(&before).await;
+        told.push((who, new.evaluate("[!!opener, document.referrer]").await.unwrap()));
+        person.met_with(who);
+        desk.does("switch", json!({"tab_id": crate::session::tab_id(from.target_id())})).await;
+        // The agent looks at it again after the person was there.
+        desk.inst().met(from.target_id(), true).await.unwrap();
+    }
+    let right = json!([false, url]);
+    assert!(told.iter().all(|(_, t)| *t == right), "{told:?}");
+}
