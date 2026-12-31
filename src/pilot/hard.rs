@@ -189,7 +189,22 @@ s.querySelector('button').onclick=()=>{s.querySelector('p').textContent='Confirm
     c.a.stop().await;
 }
 
-// Drawn anew five times a second, with rows pushed in above.
+/// The numbers a page has written into `did`.
+async fn done_so_far(c: &Counted) -> Vec<u64> {
+    let said = c.a.js("return 'did=' + JSON.stringify(did) + ';'").await;
+    let list = said.split("did=[").nth(1).and_then(|s| s.split(']').next()).unwrap_or_else(|| panic!("{said}")).to_string();
+    list.split(',').filter(|n| !n.is_empty()).map(|n| n.trim_matches(['"', '\\']).parse().unwrap()).collect()
+}
+
+/// Whose field a text went into, as the page has it.
+async fn noted(c: &Counted, row: u64) -> String {
+    let said = c.a.js(&format!("return 'is<' + (notes[{row}] || '') + '>; others: ' + Object.keys(notes).filter(k => k != {row} && notes[k])")).await;
+    assert!(said.contains("others: ") && !said.split("others: ").nth(1).unwrap().starts_with(|c: char| c.is_ascii_digit()), "a text landed in another field: {said}");
+    said.split("is<").nth(1).and_then(|s| s.split('>').next()).unwrap_or("").to_string()
+}
+
+// Drawn anew five times a second, with rows pushed in above. Every press and
+// every text goes where it was meant, or nowhere.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_page_that_changes_under_the_hands() {
     let page = "<h1>Queue</h1><div id=l></div><p id=o></p><script>let n=40,did=[];const draw=()=>{l.innerHTML='';for(let i=n;i>n-12;i--){const r=document.createElement('p');r.innerHTML='Request '+i+' <button>Accept</button> <input aria-label=\"Note '+i+'\">';\
@@ -198,25 +213,124 @@ const f=r.querySelector('input');f.value=(window.notes||={})[i]||'';f.oninput=()
     c.go("/").await;
     // Every sixth press falls into a redraw, whoever makes it: what comes of
     // it is seen, and it is made again.
-    let accept = |which: &'static str, want: &'static str| {
+    let accept = |which: u64, want: &'static [u64]| {
         let c = &c;
         async move {
-            for _ in 0..4 {
-                let out = c.call("click", json!({"target": which})).await;
-                if out.contains(want) {
+            for _ in 0..8 {
+                let out = c.call("click", json!({"target": format!("Accept Request {which}")})).await;
+                let did = done_so_far(c).await;
+                assert!(did.iter().all(|n| want.contains(n)), "another row was pressed: {did:?} {out}");
+                if did == want {
+                    assert!(out.contains(&format!("Clicked button \"Accept\" (Request {which})")) || out.contains("did not take it"), "{out}");
                     return;
                 }
-                assert!(!out.contains("accepted 4"), "another row was pressed: {out}");
                 assert!(!out.contains("Clicked"), "called done, and the page did not take it: {out}");
             }
             panic!("{which} was never accepted");
         }
     };
-    accept("Accept Request 38", "accepted 38").await;
-    c.call("input", json!({"target": "Note 39", "text": "call back"})).await;
-    accept("Accept Request 39", "accepted 38, 39").await;
+    accept(38, &[38]).await;
+    for _ in 0..8 {
+        let out = c.call("input", json!({"target": "Note 39", "text": "call back"})).await;
+        let has = noted(&c, 39).await;
+        if out.contains("Typed") {
+            assert_eq!(has, "call back", "{out}");
+            break;
+        }
+    }
+    assert_eq!(noted(&c, 39).await, "call back");
+    accept(39, &[38, 39]).await;
     let has = c.a.js("JSON.stringify([did, notes])").await;
     println!("a page that changes: {} calls; {has}", c.calls());
+    c.a.stop().await;
+}
+
+/// The page moves at the worst moment, each time once: as the mouse arrives,
+/// with the press itself, as the field gets the keyboard, in the middle of a
+/// text. Its rows are new ones, or the old ones with other texts in them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_neighbour_gets_neither_the_press_nor_the_text() {
+    let rows = |keep: bool| {
+        format!(
+            "<h1>Queue</h1><div id=l></div><script>let n=40,did=[],notes={{}},ps=[],moved=0;const l=document.querySelector('#l');\
+const draw=()=>{{if(!{keep})l.innerHTML='';for(let k=0;k<8;k++){{let r={keep}&&ps[k];if(!r){{r=document.createElement('p');r.innerHTML='<span></span> <button>Accept</button> <input>';ps[k]=r;l.append(r);\
+r.querySelector('button').onclick=()=>did.push(r.i);r.querySelector('input').oninput=e=>{{notes[r.i]=e.target.value}}}}r.i=n-k;r.querySelector('span').textContent='Request '+r.i;r.querySelector('input').value=notes[r.i]||''}}}};\
+draw();const on=new URLSearchParams(location.search).get('on');const once=()=>{{if(!moved++){{n++;draw()}}}};\
+if(on==='third')l.addEventListener('input',e=>{{if(e.target.value.length===3)setTimeout(once)}});else if(on)l.addEventListener(on,once,true)</script>"
+        )
+    };
+    let (new, same) = (rows(false), rows(true));
+    let Some(c) = Counted::on(&[("/new", &new), ("/same", &same)]).await else { return };
+    let line = |view: &str, row: u64, what: &str| -> u64 {
+        let after = view.split(&format!("Request {row}\n")).nth(1).unwrap_or_else(|| panic!("{view}"));
+        let line = after.lines().find(|l| l.contains(what)).unwrap();
+        line.trim().trim_start_matches('[').split(']').next().unwrap().parse().unwrap()
+    };
+    for page in ["/new", "/same"] {
+        for on in ["pointermove", "pointerdown", "mousedown"] {
+            for by in ["words", "index", "place"] {
+                let view = c.go(&format!("{page}?on={on}")).await;
+                let case = format!("{page} {on} {by}");
+                let out = match by {
+                    "words" => c.call("click", json!({"target": "Accept Request 39"})).await,
+                    "index" => c.call("click", json!({"index": line(&view, 39, "Accept")})).await,
+                    _ => {
+                        let at = c.a.js("const r = ps.find(p => p.i === 39).querySelector('button').getBoundingClientRect(); return 'x' + Math.round(r.x + r.width / 2) + 'y' + Math.round(r.y + r.height / 2) + 'z'").await;
+                        let at = regex::Regex::new(r"x(\d+)y(\d+)z").unwrap().captures(&at).unwrap();
+                        c.call("mouse_click", json!({"x": at[1].parse::<i64>().unwrap(), "y": at[2].parse::<i64>().unwrap()})).await
+                    }
+                };
+                let did = done_so_far(&c).await;
+                assert!(did.is_empty() || did == [39], "{case}: another row was pressed: {did:?} {out}");
+                // What moved before the press is found again by what it was
+                // called; a place has no name, so the agent looks.
+                if on == "pointermove" && by != "place" {
+                    assert!(did == [39] && out.contains("Clicked button \"Accept\" (Request 39)"), "{case}: {did:?} {out}");
+                }
+                if did.is_empty() {
+                    assert!(out.contains("nothing was pressed") && out.contains("\"Accept\" (Request 40)") || out.contains("did not take it"), "{case}: {out}");
+                }
+            }
+        }
+        for on in ["", "focusin", "third"] {
+            for by in ["index", "fill"] {
+                let view = c.go(&format!("{page}?on={on}")).await;
+                let case = format!("{page} {on} {by}");
+                let index = line(&view, 39, "textbox");
+                let out = match by {
+                    "index" => c.call("input", json!({"index": index, "text": "call back"})).await,
+                    _ => c.call("fill", json!({"fields": [{"index": index, "value": "call back"}]})).await,
+                };
+                assert_eq!(noted(&c, 39).await, "call back", "{case}: {out}");
+            }
+        }
+    }
+    c.a.stop().await;
+}
+
+/// The keyboard goes on by itself from a box that is full, and to an editor
+/// that a key opens; what takes it away gets nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_text_follows_the_keyboard_only_where_it_led() {
+    let code = "<p>Code</p><div id=c></div><script>for(let i=0;i<6;i++){const e=document.createElement('input');e.maxLength=1;e.ariaLabel='Digit '+(i+1);e.oninput=()=>e.nextElementSibling&&e.nextElementSibling.focus();document.querySelector('#c').append(e)}</script>";
+    let sheet = "<div id=cell role=gridcell tabindex=0 style='width:120px;height:30px;border:1px solid'>empty</div><script>cell.onkeydown=()=>{const e=document.createElement('input');e.id='ed';document.body.append(e);e.focus()}</script>";
+    let thief = "<label>Search <input id=s></label><label>Remark <input id=r></label><script>r.oninput=()=>{if(r.value.length===2)setTimeout(()=>s.focus())}</script>";
+    let Some(c) = Counted::on(&[("/code", code), ("/sheet", sheet), ("/thief", thief)]).await else { return };
+    let values = "return 'v=' + [...document.querySelectorAll('input')].map((e) => e.value).join('|') + ';'";
+    c.go("/code").await;
+    c.call("input", json!({"target": "Digit 1", "text": "482913"})).await;
+    let has = c.a.js(values).await;
+    assert!(has.contains("v=4|8|2|9|1|3;"), "{has}");
+    c.go("/sheet").await;
+    let at = c.a.js("cell.focus(); return document.activeElement.id").await;
+    let out = c.a.call("input", json!({"text": "total"})).await.output;
+    let has = c.a.js(values).await;
+    assert!(at.contains("cell") && has.contains("v=total;"), "{has} {out}");
+    c.go("/thief").await;
+    let out = c.a.call("input", json!({"target": "Remark", "text": "urgent", "clear": false})).await;
+    let has = c.a.js(values).await;
+    assert!(out.is_error && out.output.contains("2 of 6 characters went into \"Remark\"") && out.output.contains("\"Search\" has the keyboard now"), "{}", out.output);
+    assert!(has.contains("v=|ur;"), "{has}");
     c.a.stop().await;
 }
 

@@ -205,8 +205,21 @@ impl Drive<'_> {
 
     /// Set one field, whatever kind it is.
     async fn set(&self, target: &Value, value: &Value, notes: &mut Vec<String>) -> Outcome {
+        let (from, told) = (Instant::now(), notes.len());
+        self.judged.lock().unwrap().clear();
+        let meant = call("input", json!({"target": target, "text": as_text(value)}));
+        loop {
+            let o = self.set_once(target, value, notes).await;
+            if from.elapsed() > super::AGAIN || !super::unmoved(&meant, &o) {
+                return o;
+            }
+            notes.truncate(told);
+        }
+    }
+
+    async fn set_once(&self, target: &Value, value: &Value, notes: &mut Vec<String>) -> Outcome {
         let want = if as_index(target).is_some() { Want::Any } else { Want::Field };
-        let index = match self.meant(target, want).await {
+        let index = match self.now(target, want).await {
             Ok(i) => i,
             Err(e) => {
                 // `Plan: Team`, where Team is one of a group of choices.
@@ -459,6 +472,7 @@ impl Drive<'_> {
                 };
                 c.params.insert("steps".into(), parsed.into_iter().map(step).collect());
             }
+            self.state.ext::<crate::browser::input::heard::Meant>().clear();
             let mut o = self.send(&c).await;
             ran.iter().for_each(|action| watch.ground.after(action));
             // Its report is JSON text.

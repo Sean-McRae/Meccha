@@ -15,7 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-const PRESS_JS: &str = include_str!("press.js");
+/// `press.js` with what it takes from `who.js`.
+fn press_js() -> &'static str {
+    static ALL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| include_str!("press.js").replacen("WHO", super::heard::WHO_JS.trim(), 1))
+}
+
 const WORLD: &str = "meccha-press";
 /// Longest wait for a page to say what lies there.
 const ASK: Duration = Duration::from_millis(2_500);
@@ -61,6 +66,11 @@ pub struct Under {
     /// A press may do something there, and the page does not say what: a
     /// drawing, a picture without words, a frame that does not answer.
     pub unknown: bool,
+    /// The texts it stands with: its row's, its group's.
+    pub beside: Vec<String>,
+    /// Those that tell it from others like it, and whether there are any.
+    pub row: String,
+    pub among: bool,
     /// What a thing dropped there falls into.
     pub zones: Vec<String>,
     /// The controls before it, the nearest first; of a field that Enter is
@@ -329,7 +339,7 @@ async fn of_backend(cdp: &CdpClient, sid: &str, frame: &str, node: i64, how: &st
     let world = world(cdp, sid, frame).await?;
     let r = send(cdp, "DOM.resolveNode", json!({"backendNodeId": node, "executionContextId": world}), Some(sid)).await.ok()?;
     let object = r.pointer("/object/objectId")?.as_str()?.to_string();
-    let ask = json!({"objectId": object, "functionDeclaration": PRESS_JS, "arguments": [{"value": how}, {"value": at.0}, {"value": at.1}], "returnByValue": true});
+    let ask = json!({"objectId": object, "functionDeclaration": press_js(), "arguments": [{"value": how}, {"value": at.0}, {"value": at.1}], "returnByValue": true});
     let said = send(cdp, "Runtime.callFunctionOn", ask, Some(sid)).await.ok();
     let _ = send(cdp, "Runtime.releaseObject", json!({"objectId": object}), Some(sid)).await;
     read(&said?)
@@ -385,7 +395,7 @@ pub async fn of_node(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, fr
 pub async fn of_selector(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str, frame: &Value, selector: &Value) -> Option<Under> {
     within(async {
         let (sid, world) = super::frames::frame_world(cdp, inst, sid, frame, WORLD).await.ok()?;
-        let code = format!("({PRESS_JS}).call(document.querySelector({selector}), 'point', 0, 0)");
+        let code = format!("({}).call(document.querySelector({selector}), 'point', 0, 0)", press_js());
         read(&send(cdp, "Runtime.evaluate", json!({"expression": code, "contextId": world, "returnByValue": true}), Some(&sid)).await.ok()?)
     })
     .await
@@ -397,7 +407,7 @@ pub async fn focused(cdp: &CdpClient, inst: &Arc<BrowserInstance>, sid: &str) ->
     let ask = move |sid: String, also: &'static str| async move {
         let frame = inst.registry().by_session(&sid)?.target_id;
         let world = world(cdp, &sid, &frame).await?;
-        let code = format!("(() => {{ const e = {}; {also} return ({PRESS_JS}).call(e, 'keys', 0, 0); }})()", super::secret::FOCUSED_JS);
+        let code = format!("(() => {{ const e = {}; {also} return ({}).call(e, 'keys', 0, 0); }})()", super::secret::FOCUSED_JS, press_js());
         let ask = json!({"expression": code, "contextId": world, "returnByValue": true});
         send(cdp, "Runtime.evaluate", ask, Some(&sid)).await.ok()
     };
@@ -510,7 +520,7 @@ pub async fn in_script(inst: &Arc<BrowserInstance>, sid: &str, code: &str) -> Op
     within(async {
         let frame = inst.registry().by_session(sid)?.target_id;
         let world = world(cdp, sid, &frame).await?;
-        let code = format!("({PRESS_JS}).call(null, 'script', 0, 0, {})", json!(words));
+        let code = format!("({}).call(null, 'script', 0, 0, {})", press_js(), json!(words));
         read(&send(cdp, "Runtime.evaluate", json!({"expression": code, "contextId": world, "returnByValue": true}), Some(sid)).await.ok()?)
     })
     .await

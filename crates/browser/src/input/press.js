@@ -141,6 +141,13 @@
   if (how === 'keys' && out.field !== undefined) out.near.unshift(said(on));
   const first = sends(on.form || on.closest('form'));
   out.after = [...(first ? [first] : []), ...later.filter((e) => e !== first)].filter((e) => PRESSED.test(role(e))).slice(0, 12).map(said);
+  // What tells it from others like it.
+  if (how === 'point' || how === 'drop') {
+    const W = WHO, w = W.who(on);
+    out.beside = w.beside.map((p) => p.text).slice(0, 40);
+    out.row = W.row(w);
+    out.among = w.twin;
+  }
   for (const e of list) {
     if (out.fields.length >= 40) break;
     if (!/^(textbox|searchbox|combobox)$/.test(role(e))) continue;

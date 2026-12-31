@@ -13,7 +13,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::cursor;
-use crate::input::heard::{Heard, UNANSWERED};
+use crate::input::heard::{self, Heard, UNANSWERED};
 use crate::input::{mouse::TargetArgs, num::PyNum, reach::reach};
 use crate::net;
 use crate::net::downloads::{DownloadSignal, FileDownloaded};
@@ -562,7 +562,7 @@ pub async fn click_element_node_impl(ctx: &ActionCtx, node: &EnhancedNode) -> Bu
     match r {
         Err(e @ BuError::Browser { .. }) => Err(e),
         // Nothing is wrong with the element: it was not to be pressed.
-        Err(e) if crate::input::press::is_refused(e.message()) => {
+        Err(e) if crate::input::press::is_refused(e.message()) || heard::has_moved(e.message()) => {
             let why = e.message().trim_start_matches("Failed to click element: ").to_string();
             Err(BuError::browser_ltm(why.clone(), why))
         }
@@ -615,6 +615,15 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
             checkbox_oid = Some(oid);
         }
     }
+    // What is meant, before the page can move on.
+    let was = ctx.state.ext::<heard::Meant>().take(backend);
+    let heard = Heard::node(&s.cdp, &ctx.instance, &s.session_id, backend, was, false, false).await;
+    let still = || async {
+        match &heard {
+            Some(h) => h.still("pressed").await.map_err(|why| BuError::browser_ltm(why.clone(), why)),
+            None => Ok(()),
+        }
+    };
     let force = FORCE.try_with(|f| *f).unwrap_or(false);
     let mut at = if force { None } else { Some(ready(&s, node).await?) };
     // One that never holds still is pressed where it was last.
@@ -633,7 +642,8 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
             Still::Left => return Err(BuError::browser_ltm(LEFT.to_string(), LEFT.to_string())),
         }
     }
-    let Some(Place { x: cx, y: cy, oid, .. }) = at else {
+    still().await?;
+    let Some(Place { x: cx, y: cy, .. }) = at else {
         // Asked for: a click by script, which nothing on top can stop.
         return match js_click(&s, backend, "Failed to find DOM element based on backendNodeId, maybe page content changed?").await {
             Ok(()) => Ok(None),
@@ -653,14 +663,14 @@ async fn click_element_inner(ctx: &ActionCtx, node: &EnhancedNode) -> BuResult<O
         }
     }
     let result: BuResult<Option<Map<String, Value>>> = async {
-        let heard = Heard::on(&s.cdp, &s.session_id, &oid).await;
         let event = |kind: &str| json!({"type": kind, "x": cx, "y": cy, "button": "left", "clickCount": 1});
         let held = Duration::from_secs_f64(FRAME);
         let done = s.cdp.press_and_release(event("mousePressed"), event("mouseReleased"), held, &s.session_id, Duration::from_secs(5)).await?;
-        let answered = match heard {
-            Some(h) => h.taken(done).await.map_err(|why| BuError::browser_ltm(why.clone(), why))?,
-            None => done,
+        let (answered, row) = match heard {
+            Some(h) => h.taken(done).await.map(|t| (!t.unanswered, t.row)).map_err(|why| BuError::browser_ltm(why.clone(), why))?,
+            None => (done, String::new()),
         };
+        ctx.state.ext::<heard::Meant>().pressed(&row);
         if let (true, Some(pre), Some(oid)) = (is_toggle, pre_checked.as_ref().filter(|v| !v.is_null()), checkbox_oid.as_deref()) {
             let verify: BuResult<Value> = async {
                 // One that takes a moment is waited for, never clicked again:

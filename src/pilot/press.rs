@@ -88,6 +88,11 @@ pub struct Pressed {
     inner: bool,
     /// Into a field.
     field: bool,
+    /// What it stands with, what tells it from others like it, and whether
+    /// there are any.
+    beside: Vec<String>,
+    row: String,
+    among: bool,
 }
 
 /// What a call presses, and whether it does nothing beside writing and
@@ -169,7 +174,7 @@ fn told(how: How, u: &Under, does: &str, inner: bool, site: &str, wrote: &[(Stri
     let sends = all.iter().find(|(e, _)| *e == POSTS).map(|(_, by)| sending(if by.is_empty() { does } else { by }, site, &u.title, &pairs(&u.near), &fields));
     let mut kinds: Vec<&'static str> = Vec::new();
     all.iter().for_each(|(e, _)| if !kinds.contains(e) { kinds.push(*e) });
-    Pressed { how: Some(how), name, effects: kinds, sends, does: does.to_string(), unnamed: u.unknown, inner, field: u.field.is_some(), ..Pressed::default() }
+    Pressed { how: Some(how), name, effects: kinds, sends, does: does.to_string(), unnamed: u.unknown, inner, field: u.field.is_some(), beside: u.beside.clone(), row: u.row.clone(), among: u.among, ..Pressed::default() }
 }
 
 /// What a script presses and sends: the controls its words lead to, or else
@@ -646,6 +651,16 @@ fn known_by(name: &str) -> String {
     kept.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether what has the same name stands in another place than what was
+/// judged: another row, or most of what is written around it is new.
+fn elsewhere(was: &Pressed, now: &Pressed) -> bool {
+    // A clock runs on.
+    let clock = |t: &str| t.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b':' && w[2].is_ascii_digit());
+    let kept: Vec<&String> = was.beside.iter().filter(|t| !clock(t)).collect();
+    let lost = kept.iter().filter(|t| !now.beside.contains(t)).count();
+    if was.among || now.among { lost > 0 } else { lost * 2 > kept.len() }
+}
+
 const LOOK: &str = "Look at the page as it is now and decide";
 
 impl Guard {
@@ -683,6 +698,11 @@ impl Guard {
             if !part || !now.effects.is_empty() && had.name != now.name {
                 let is = if now.name.is_empty() { "something without a name".to_string() } else { format!("\"{}\"", now.name) };
                 return Err(format!("what is there now is {is}, not \"{}\" as when this was allowed. {LOOK}", had.name));
+            }
+            if !(had.effects.is_empty() && now.effects.is_empty()) && elsewhere(had, &now) {
+                let of = |p: &Pressed| if p.row.is_empty() { format!("\"{}\"", p.name) } else { format!("\"{}\" ({})", p.name, p.row) };
+                let is = if of(had) == of(&now) { format!("what is written beside {} has changed since this was allowed", of(&now)) } else { format!("what is there now is {}, not {} as when this was allowed", of(&now), of(had)) };
+                return Err(format!("{is}. {LOOK}"));
             }
         }
         if now.unnamed && now.effects.is_empty() && was().all(|w| w.does.trim().is_empty()) {

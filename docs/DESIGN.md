@@ -5017,9 +5017,42 @@ wherever an index goes: the name, optionally with its role, or with a word
 from its row (`Delete Invoice 47`). An exact name beats a prefix, which beats
 a part; two equal matches are never guessed between, they are listed. What is
 not in the last view is looked for in the whole live document, open shadow
-roots and same-origin frames included. An index whose element was rendered
-anew is resolved by role and name if exactly one element has them, and the
-reply says so.
+roots and same-origin frames included. An index stands for its element beside
+the texts it was shown with. Where the page has rendered it anew, or put the
+same element to use for another row, the one with that role and name beside
+those texts is taken, and the reply says so; if none stands with them, nothing
+is done.
+
+**Another row under the pointer** (`who.js`, `heard.js`). Chrome presses a
+place, and a row pushed in above puts another "Accept" there. What is meant is
+therefore marked when the action begins: its kind, its words, and what it
+stands with (the texts of its row, card or group; the largest box around it
+that holds no other like it). A listener in an isolated world, set up in every
+document before the page's own scripts, compares that at the event itself. If
+another thing lies there, `pointerdown`, `mousedown`, `mouseup` and `click` are
+stopped before the page gets them, and the answer is "the page moved, nothing
+was pressed: "Accept" (Request 40) is there now, not "Accept" (Request 39)". The
+same for every letter of `input` and `fill`: one that would go to another field
+goes nowhere. The keyboard may move on where the typing itself led it: from a
+box that is full, into an editor a key opened. Where the call named the element,
+it is looked for again for 2.5 s, since nothing was done; a place is the
+agent's to look at again. Texts that change several times within a third of a
+second (a clock) do not count. Looking costs well under a millisecond in the
+page and three short questions to Chrome per press.
+
+What stays open: a page that was open before Meccha came to it, or that has
+called `document.open`, may have listeners of its own that hear a press first
+(the answer says so for the first). For taps `touchstart` is only listened to
+while one is made, so a page's own window listener for it comes first there;
+the mouse events that follow are stopped all the same. In a frame of another
+site the listener is there too; a frame that slides in between the look and the
+press gets it unseen, and so does one in a page that turns or scales its
+frames. Two rows with exactly the same texts are the same to it. Between an
+agent's screenshot and its call by coordinates nothing is compared: what lies
+there when the call begins counts. Where a dragged thing is let go is looked at
+right before, not at the event. Dates, colours, sliders, native lists and files
+are set by script, a millisecond or so after the last look. `send_keys` and the
+raw key actions go to whatever has the keyboard.
 
 **Whether a click lands** (`ready.js`). Before a click: scrolled into view,
 the same box over two frames, enabled, and hit at one of several points, for

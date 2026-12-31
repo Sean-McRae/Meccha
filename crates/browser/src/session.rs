@@ -409,6 +409,7 @@ async fn prepare_target(
         steps.push(("Target.setAutoAttach", auto_attach));
         steps.push(("Page.enable", Value::Null));
         steps.push(("Page.setLifecycleEventsEnabled", json!({"enabled": true})));
+        steps.push(("Page.addScriptToEvaluateOnNewDocument", super::input::heard::at_start()));
     }
     if target.kind == "page" {
         steps.push(("Network.enable", Value::Null));

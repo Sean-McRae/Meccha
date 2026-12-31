@@ -37,7 +37,8 @@ use crate::browser::net;
 use crate::browser::pyfmt::truthy;
 use crate::browser::session::{BrowserInstance, Page};
 use crate::browser::traits::{EnhancedNode, IndexSource};
-use crate::browser::actions::builtin::click::Watched;
+use crate::browser::actions::builtin::click::{Watched, LEFT};
+use crate::browser::input::heard::{Meant, MOVED, MOVED_ON, UNANSWERED};
 use crate::tools::browser::{Call, Reply};
 use page::{Change, Line, View};
 use serde_json::{json, Map, Value};
@@ -142,6 +143,19 @@ fn on(v: &Value) -> bool {
     }
 }
 
+/// How long something the page keeps taking away is looked for again.
+const AGAIN: Duration = Duration::from_millis(2_500);
+
+/// Whether nothing was done because the page moved, or only a part of a text
+/// that is written over from its beginning; and the call names what it means,
+/// so that it can be looked for again. A place says nothing of what was there.
+fn unmoved(call: &Call, o: &Outcome) -> bool {
+    let Some(e) = o.body.get("error").and_then(Value::as_str) else { return false };
+    let named = |k: &str| call.params.get(k).is_some_and(|v| !v.is_null() && *v != 0);
+    let over = || call.params.get("clear").is_none_or(on) && !call.params.get("text").and_then(Value::as_str).unwrap_or("").contains('\n');
+    ["target", "index", "from", "index1"].iter().any(|k| named(k)) && (e.contains(LEFT) || e.contains(MOVED) || e.contains(MOVED_ON) && call.action == "input" && over())
+}
+
 /// One call's way through the browser.
 pub struct Drive<'a> {
     daemon: &'a Daemon,
@@ -152,6 +166,9 @@ pub struct Drive<'a> {
     /// Elements found outside the index in this call: each capture replaces
     /// the index, so they are put back after it.
     found: Mutex<Vec<(u64, EnhancedNode)>>,
+    /// What the agent's indices stood for when this step began: a look on the
+    /// way may find another thing under the same one.
+    judged: Mutex<BTreeMap<u64, aim::Seen>>,
     chooser: Mutex<Option<chooser::Chooser>>,
 }
 
@@ -217,7 +234,7 @@ pub async fn run(daemon: &Daemon, who: &str, call: &Call) -> Reply {
     let Some(inst) = daemon.state.instance() else {
         return Reply::error("no browser session".into());
     };
-    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default(), chooser: Mutex::default() };
+    let d = Drive { daemon, who, state: &daemon.state, inst, pilot: daemon.state.ext::<Pilot>(), found: Mutex::default(), judged: Mutex::default(), chooser: Mutex::default() };
     let mut call = call.clone();
     // `act {action, params}` is the action itself.
     if let (true, Some(Value::String(name))) = (call.action == "act", call.params.get("action").cloned()) {
@@ -547,12 +564,11 @@ impl Drive<'_> {
     /// One step. What the page takes away before it is pressed is looked for
     /// again as the agent meant it: nothing has been done by then.
     async fn step(&self, call: Call, notes: &mut Vec<String>) -> Outcome {
-        const AGAIN: Duration = Duration::from_millis(2_500);
         let (from, told) = (Instant::now(), notes.len());
+        self.judged.lock().unwrap().clear();
         loop {
             let o = self.step_once(call.clone(), notes).await;
-            let left = o.body.get("error").and_then(Value::as_str).is_some_and(|e| e.contains(crate::browser::actions::builtin::click::LEFT));
-            if !left || from.elapsed() > AGAIN {
+            if from.elapsed() > AGAIN || !unmoved(&call, &o) {
                 return o;
             }
             notes.truncate(told);
@@ -578,10 +594,11 @@ impl Drive<'_> {
                 let mut o = self.send(&call).await;
                 // What was hit by the name the page view gives it, not by its markup.
                 let line = call.params.get("index").and_then(aim::as_index).and_then(|i| self.line(i)).filter(|l| !l.name.is_empty());
+                let row = Some(self.state.ext::<Meant>().row()).filter(|r| !r.is_empty()).map_or(String::new(), |r| format!(" ({r})"));
                 if let (Some(l), Some(Value::String(said))) = (line, o.body.get_mut("extracted_content")) {
                     if let Some(desc) = said.strip_prefix("Clicked ") {
-                        let after = [". Automatically switched", crate::browser::input::heard::UNANSWERED].iter().find_map(|w| desc.find(w)).map_or("", |i| &desc[i..]);
-                        *said = format!("Clicked {} \"{}\"{after}", l.role, page::cap(&l.name, 80));
+                        let after = [". Automatically switched", UNANSWERED].iter().find_map(|w| desc.find(w)).map_or("", |i| &desc[i..]);
+                        *said = format!("Clicked {} \"{}\"{row}{after}", l.role, page::cap(&l.name, 80));
                     }
                 }
                 o

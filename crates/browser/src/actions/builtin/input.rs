@@ -15,6 +15,7 @@ use crate::actions::common::{
 use crate::actions::js;
 use crate::actions::model::{Field, ParamModel, Ty};
 use crate::actions::registry::py_strip;
+use crate::input::heard::{has_moved, Heard, Meant, NOT_TYPED};
 use crate::input::secret::{is_secret_node, DOTS};
 use crate::pyfmt::{py_json, py_str, truthy};
 use crate::traits::{ActionCtx, ActionResult, EnhancedNode, ParamKind, ParamSpec};
@@ -139,7 +140,9 @@ async fn type_where_the_focus_is(ctx: &ActionCtx, text: &str) -> BuResult<Action
     if secret {
         crate::input::secret::typed(&ctx.state, text);
     }
-    type_to_page(ctx, text).await?;
+    let page = &ctx.page;
+    let heard = Heard::active(page.cdp(), &ctx.instance, page.session_id()).await;
+    type_guarded(ctx, text, &heard).await?;
     let said = if secret { DOTS.to_string() } else { format!("'{text}'") };
     Ok(ActionResult::content(format!("Typed {said} where the focus was")))
 }
@@ -162,13 +165,39 @@ pub async fn on_type_text(
     }
     match input_text_element_node_impl(ctx, node, text, clear || text.is_empty()).await {
         Ok(m) => Ok(m),
-        // Its text is there; only the press after it was not made.
-        Err(e) if crate::input::press::is_refused(e.message()) => Err(e),
+        // Its text is there; only the press after it was not made. Or what
+        // is there now is another field.
+        Err(e) if told(&e) => Err(e),
+        // One that takes no keyboard by itself is pressed first, and whatever
+        // that gives the keyboard to is written in: nothing else.
         Err(_) => {
-            let _ = tokio::time::timeout(Duration::from_secs(10), click_element_node_impl(ctx, node)).await;
-            type_to_page(ctx, text).await?;
+            tokio::time::timeout(Duration::from_secs(10), click_element_node_impl(ctx, node))
+                .await
+                .map_err(|_| BuError::browser("the field did not answer in time; nothing was typed"))??;
+            let page = &ctx.page;
+            let heard = Heard::active(page.cdp(), &ctx.instance, page.session_id()).await;
+            type_guarded(ctx, text, &heard).await?;
             Ok(None)
         }
+    }
+}
+
+/// Whether an error says what the agent has to decide next.
+fn told(e: &BuError) -> bool {
+    crate::input::press::is_refused(e.message()) || has_moved(e.message()) || e.message().contains(NOT_TYPED)
+}
+
+fn moved(why: String) -> BuError {
+    BuError::browser_ltm(why.clone(), why)
+}
+
+/// [`type_to_page`], where the listener keeps the text out of another field
+/// than the one that is meant.
+async fn type_guarded(ctx: &ActionCtx, text: &str, heard: &Option<Heard>) -> BuResult<()> {
+    type_to_page(ctx, text).await?;
+    match heard {
+        Some(h) => h.written(text.chars().count()).await.map_err(moved),
+        None => Ok(()),
     }
 }
 
@@ -357,6 +386,7 @@ pub async fn input_text_element_node_impl(
     let s = session_for_node(ctx, node).await?;
     match input_inner(ctx, &s, node, text, clear).await {
         Ok(m) => Ok(m),
+        Err(e) if told(&e) => Err(e),
         Err(_) => Err(BuError::browser(format!(
             "Failed to input text into element: {}",
             node_repr(ctx, &s, node).await
@@ -366,6 +396,15 @@ pub async fn input_text_element_node_impl(
 
 async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text: &str, clear: bool) -> BuResult<Option<Map<String, Value>>> {
     let backend = node.backend_node_id;
+    // What is meant, before the page can move on.
+    let was = ctx.state.ext::<Meant>().take(backend);
+    let heard = Heard::node(&s.cdp, &ctx.instance, &s.session_id, backend, was, true, false).await;
+    let still = || async {
+        match &heard {
+            Some(h) => h.still("typed").await.map_err(moved),
+            None => Ok(()),
+        }
+    };
     if s.send("DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": backend})).await.is_ok() {
         sleep(0.01).await;
     }
@@ -391,9 +430,14 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
             focus_at = Some((cx, cy));
         }
     }
+    still().await?;
     focus_element_simple(s, backend, focus_at).await;
+    if let (Some(h), false) = (&heard, requires_direct_value_assignment(node)) {
+        h.focus().await.map_err(moved)?;
+    }
     if requires_direct_value_assignment(node) {
         tokio::time::sleep_until(lands).await;
+        still().await?;
         let decl = js::DIRECT_VALUE_SET.replace("__JSON_DUMPS_TEXT__", &py_json(&json!(text)));
         s.send(
             "Runtime.callFunctionOn",
@@ -403,6 +447,7 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
         return Ok(coords);
     }
     if clear {
+        still().await?;
         clear_text_field(s, &oid).await;
     }
     let contenteditable = matches!(node.attr("contenteditable"), Some("true") | Some(""))
@@ -439,8 +484,16 @@ async fn input_inner(ctx: &ActionCtx, s: &CdpSession, node: &EnhancedNode, text:
                 }
             }
         }
+        // A long text is not written to its end after the page has moved.
+        if let Some(h) = heard.as_ref().filter(|_| i % 32 == 31) {
+            h.written(text.chars().count()).await.map_err(moved)?;
+        }
         sleep(0.001).await;
     }
+    if let Some(h) = &heard {
+        h.written(text.chars().count()).await.map_err(moved)?;
+    }
+    drop(heard);
     // browser-use: DefaultActionWatchdog._trigger_framework_events (errors logged)
     let _ = s
         .send(
