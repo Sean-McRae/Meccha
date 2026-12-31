@@ -8,9 +8,12 @@ const facts = import('../renderer/js/forms/facts.js');
 test('rows are found in any list, with their names, states and what can be done', async () => {
   const { factLists, standsIn, typedOf } = await facts;
   const held = factLists({ kind: 'held', held: [{ id: 'H1', tool: 'Bash', target: 'npm publish', reason: 'Publishes outside', at: '2026-03-01T10:00:00Z', actions: [{ label: 'Approve', line: '/mission approve H1' }, { label: 'broken' }] }] });
-  assert.equal(held[0].heading, 'Waits for your yes');
+  assert.equal(held[0].heading, 'May Meccha do this?');
   assert.deepEqual([held[0].rows[0].title, held[0].rows[0].code, held[0].rows[0].detail], ['npm publish', true, 'Publishes outside']);
-  assert.deepEqual(held[0].rows[0].actions, [{ label: 'Approve', line: '/mission approve H1' }]);
+  assert.deepEqual(held[0].rows[0].actions, [{ label: 'Publish', line: '/mission approve H1' }]);
+  const { actionsOf } = await facts;
+  const answers = ['approve', 'always', 'deny'].map((word) => ({ label: 'Theirs', line: `/mission ${word} H1` }));
+  assert.deepEqual(actionsOf({ reason: 'Changes a cluster', actions: answers }).map((a) => a.label), ['Yes', 'Yes, and don’t ask again in this mission', 'No']);
   const unknown = factLists({ kind: 'something new', things: [{ name: 'One', status: 'in_progress' }] });
   assert.deepEqual([unknown[0].heading, unknown[0].rows[0].title, unknown[0].rows[0].state], ['', 'One', 'In progress']);
   assert.equal(standsIn({ kind: 'held', held: [{ target: 'npm publish', actions: [{ label: 'Approve', line: '/mission approve H1' }] }] }), true);

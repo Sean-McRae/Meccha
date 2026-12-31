@@ -74,6 +74,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `trust` | chatId | `chat.untrusted` changed |
 | `ask` | chatId | `chat.asks` changed: a question came, is being answered or is closed |
 | `live` | chatId | `chat.live` changed (at most 5 times a second per chat) |
+| `progress` | chatId | a running step said how far it is (`tool.tail`) |
 | `view` | `{ chatId, msg, toolId, view }` | Meccha looked at the screen or a page; the picture is also in `tool.views` |
 | `draft` | `{ chatId, text }` | put this in that chat's message box (a rewound prompt) |
 | `workspace` | path | another folder is current |
@@ -82,6 +83,7 @@ error }`, once per reason; it keeps trying) and when they can again (`{ ok: true
 | `prefs` | `{ key, value }` | a preference changed |
 | `theme` | dark? | light became dark or the reverse |
 | `voice` | voice | microphone state or its line of text changed |
+| `voice-levels` | voice | how loud it was: 0 to 1, one for every 20 ms since the last ones |
 | `update` | update | update state changed |
 | `provider` | | the model connection was changed in settings or onboarding |
 | `panel` | `{ open, focus? }` | the activity panel opened, closed or should show something |
@@ -275,7 +277,12 @@ something that can happen in normal use.
 | `voiceDownloadCancel()` | stops the download of the speech model |
 | `storeSaveNow(state)` | synchronous, only while the window closes |
 
-The rest (sessions, trust, updates, voice) is as it was.
+`voiceStart({ id, chat, cwd, sessionId, mode, model, effort })` lets the session of
+that chat listen (`dictate` in docs/LIVE.md), or the one that is started ahead for
+it; without a folder or a model the program listens by itself. `levels` in its
+answer says whether it tells how loud it is.
+
+The rest (sessions, trust, updates) is as it was.
 
 ## Looking at it
 
@@ -308,8 +315,12 @@ the messages) or 300 ms (any of them): `LIMIT` in `main/playtest-measure.js`.
 writes, copies and searches in it, and fails when memory grows, a frame takes
 too long or a place stays empty.
 
+`first` (run with `--part=first` only) starts with nothing saved and an empty
+home folder, and goes from the welcome to the first permission.
+
 The transcript builds only what is near the screen. Every other message is an
 empty element of the height it had or is likely to have, and what is far away
-goes back to that once scrolling rests. Whoever needs all of a chat (find, copy)
-asks for it with `page.whole()` or `page.fill()`; nothing else may count on a
-message being in the page.
+goes back to that once scrolling rests. Whoever needs all of a chat reads the
+messages themselves (find works their text out, copy writes them down) and builds
+the one it wants with `page.fill()`; nothing may count on a message being in the
+page.

@@ -14,7 +14,7 @@ import * as engine from './engine.js';
 import { markdownView, plainText } from './markdown.js';
 import { copyButton } from './highlight.js';
 import { giveWay } from './diff.js';
-import { workGroup, describeStep, formatDuration, plural } from './tools.js';
+import { workGroup, describeStep, formatDuration, isStepOpen, plural } from './tools.js';
 import { commandText, commandView } from './command.js';
 
 let scroller;
@@ -618,7 +618,6 @@ const KEPT = 4; // screens after which a message is room again
 const MANY = 120; // so many are built at most while the page keeps moving
 
 const built = new Set();
-let whole = false; // find.js looks through all of them
 let tidyTimer = null;
 
 function fill(view) {
@@ -692,7 +691,7 @@ function tidySoon() {
 /** What is far from the screen becomes room again, unless somebody is at it. */
 function tidy() {
   clearTimeout(tidyTimer);
-  if (!shown || whole || !scroller.clientHeight) return;
+  if (!shown || !scroller.clientHeight) return;
   const { top, bottom, height } = scroller.getBoundingClientRect();
   const marked = getSelection();
   const range = marked.rangeCount && !marked.isCollapsed ? marked.getRangeAt(0) : null;
@@ -832,17 +831,16 @@ export const page = {
   chat: () => shown,
   views: () => views,
   scroller: () => scroller,
-  /** Built, but laid out only when it comes near: a search builds thousands. */
+  /** The place of the message at the top edge. */
+  inSight: () => firstBelow(scroller.getBoundingClientRect().top),
+  /** Whether this step, or the run of steps that begins with it, was opened. */
+  isOpen: (block) => openGroups.has(block) || isStepOpen(block),
+  /** Built, but laid out only when it comes near. */
   fill(view) {
     if (view.filled) return;
     fill(view);
     view.el.classList.add('far');
     view.el.style.containIntrinsicHeight = `auto ${view.room}px`;
-  },
-  /** All of them are looked through: none is put away until this is over. */
-  whole(on) {
-    whole = on;
-    if (!on) tidySoon();
   },
   hold(on) {
     holdUntil = on ? Infinity : 0;

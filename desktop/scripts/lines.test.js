@@ -16,7 +16,8 @@ test('the list of a session is read in either form', async () => {
   const { commandList } = await load();
   const list = commandList({ commands: LISTED });
   assert.deepEqual([list[0].name, list[0].args, list[0].what], ['model', '[id]', 'Choose the model']);
-  assert.deepEqual(list[3].subs[1], { name: 'search <words>', what: 'Look for something' });
+  assert.deepEqual([list[0].takes, list[0].example], ['a name, if you like', '/model sonata']);
+  assert.deepEqual(list[3].subs[1], { name: 'search <words>', what: 'Look for something', word: 'search', takes: 'words', example: '/memory search dates' });
   assert.equal(list[6].skill, true);
   assert.deepEqual(commandList(null), []);
 });
@@ -25,6 +26,7 @@ test('a list without groups still tells commands and skills apart', async () => 
   const { commandList } = await import('../renderer/js/composer/lines.js');
   const list = commandList([{ name: 'compact', kind: 'command', argument_hint: '[what to keep]' }, { name: 'notes', kind: 'skill' }]);
   assert.deepEqual(list.map((c) => [c.name, c.args, c.group, c.skill]), [['compact', '[what to keep]', 'Commands', false], ['notes', '', 'Skills', true]]);
+  assert.equal(list[0].takes, 'what to keep, if you like');
 });
 
 test('"/" offers all of them by group, words narrow them', async () => {

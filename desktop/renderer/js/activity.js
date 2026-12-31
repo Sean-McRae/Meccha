@@ -555,6 +555,8 @@ export function sourcesOf(calls) {
 // ── What a live session says of itself ───────────────────────────────────
 
 const USES_COMPUTER = /^(Computer(Use)?|Screen|Desktop)$/i;
+/** It hears what the computer plays, and touches no window. */
+const onlyListens = ({ input }) => /^(listen|hear)$/i.test((input || {}).action || '') || (/^wait$/i.test((input || {}).action || '') && typeof input.until === 'string');
 const lastReply = (chat) => [...((chat && chat.messages) || [])].reverse().find((m) => m.role === 'assistant') || null;
 const viewsIn = (msg) => ((msg && msg.blocks) || []).flatMap((b) => (b.type === 'tool' && Array.isArray(b.views) ? b.views.map((view) => ({ view, block: b })) : []));
 
@@ -581,7 +583,7 @@ const WAITS = { pause: 'Waiting until you pause', window: 'Waiting: you are in t
 
 /** What the line above the message box says of Meccha's work beside the person. */
 export function controlWords({ app = '', wait = '', ask = null } = {}) {
-  if (ask) return 'Needs your mouse for a moment';
+  if (ask) return 'May Meccha use your mouse for a moment?';
   return WAITS[wait] || `Working in ${app || 'another window'}`;
 }
 
@@ -589,7 +591,7 @@ export function controlWords({ app = '', wait = '', ask = null } = {}) {
 export function controlOf(chat) {
   const msg = lastReply(chat);
   if (!msg || msg.done) return null;
-  const at = msg.blocks.findLastIndex((b) => b.type === 'tool' && (USES_COMPUTER.test(b.name) || (b.views || []).some((v) => v.source === 'computer')));
+  const at = msg.blocks.findLastIndex((b) => b.type === 'tool' && ((USES_COMPUTER.test(b.name) && !onlyListens(b)) || (b.views || []).some((v) => v.source === 'computer')));
   if (at < 0) return null;
   // Three steps of something else, and the computer is the person's again.
   if (msg.blocks[at].status !== 'running' && msg.blocks.slice(at + 1).filter((b) => b.type === 'tool').length > 2) return null;
@@ -597,6 +599,20 @@ export function controlOf(chat) {
   const last = views[views.length - 1];
   const { app, what, wait, window } = last || {};
   return { app: oneLine(app), what: oneLine(what), wait: msg.status === 'Stopping' ? 'stop' : WAITS[wait] ? wait : '', window: window || null };
+}
+
+/**
+ * What Meccha hears of this computer's sound just now: { names, what }, else
+ * null. The session names it; a step that listens says how far it is, in the
+ * words "Listening to Firefox · 0:12 · the last words".
+ */
+export function listeningOf(chat) {
+  const names = ((chat && chat.live && chat.live.listening) || []).map(oneLine).filter(Boolean);
+  const msg = lastReply(chat);
+  const step = msg && !msg.done && msg.blocks.findLast((b) => b.type === 'tool' && b.status === 'running' && (b.tail || []).some((line) => /^Listening to /.test(line)));
+  const [, said, what] = (step && /^Listening to (.+?) · (.*)$/.exec(oneLine(step.tail.findLast((line) => /^Listening to /.test(line))))) || [];
+  if (said && !names.includes(said)) names.push(said);
+  return names.length ? { names, what: what || '' } : null;
 }
 
 /** { share: 0..1, used, window } or null. */

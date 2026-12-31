@@ -98,14 +98,14 @@ export function formErrors(form, saved) {
   const { url, error } = readAddress(form.address);
   if (error) errors.address = error;
   if (form.keyMode === 'paste') {
-    if (!form.key.trim()) errors.key = (presetOf(url) || {}).keyPage ? 'Paste the key first.' : 'Paste the key, or choose “No key”.';
+    if (!form.key.trim()) errors.key = 'Paste the key first.';
     else if (/\s/.test(form.key.trim())) errors.key = 'A key has no spaces or line breaks in it.';
   }
   if (form.keyMode === 'keep' && url && saved && originOf(url) !== originOf(saved.baseUrl)) errors.key = `The saved key belongs to ${hostOf(url) === hostOf(saved.baseUrl) ? originOf(saved.baseUrl) : hostOf(saved.baseUrl)}. Add the key for this server.`;
   if (form.keyMode === 'env') {
     const name = form.env.trim().replace(/^\$/, '');
     if (!name) errors.env = 'Enter the name of the variable.';
-    else if (/^sk-/.test(name) || (name.length > 40 && /\d/.test(name) && /[a-z]/.test(name))) errors.env = 'This looks like a key itself. Choose “Paste a key” for it.';
+    else if (/^sk-/.test(name) || (name.length > 40 && /\d/.test(name) && /[a-z]/.test(name))) errors.env = 'This looks like a key itself. Paste it into the field for the key.';
     else if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) errors.env = 'A variable name has only letters, digits and underscores.';
   }
   return errors;
@@ -183,7 +183,7 @@ export function explainProblem(text, { address = '', model = '', env = '' } = {}
   }
   if (status(402) || /quota|billing|credit|insufficient/.test(t)) return { title: `${host} refused: the account has no credit left.`, hint: 'Check the account on the website of the server.' };
   if (status(429) || /rate.?limit|server is busy/.test(t)) return { title: `${host} is receiving too many requests.`, hint: 'The connection works. Wait a minute, then try again.' };
-  if (status(404) || status(405) || /not found|address does not fit|not as a model server/.test(t)) return { title: `${host} answers, but not at this address.`, hint: 'Many addresses end in /v1. If yours already does, try the other API style.', field: 'address' };
+  if (status(404) || status(405) || /not found|address does not fit|not as a model server/.test(t)) return { title: `${host} answers, but not at this address.`, hint: 'Many addresses end in /v1. If yours already does, try the other API style.', field: 'address', style: true };
   if (/\b5\d\d\b|overloaded|internal server|has a problem/.test(t)) return { title: `${host} has a problem of its own.`, hint: 'The connection is right. Try again in a moment.' };
   // Anything else that reads like words for a person is said as it is.
   const words = /^([A-Z][^{}<>]{8,160}?[.])\s+([A-Z][^{}<>]{4,300})$/s.exec(raw.trim());

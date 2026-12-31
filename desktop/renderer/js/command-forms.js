@@ -171,6 +171,95 @@ export const FORMS = {
   evolve: reply('make a skill from this chat'),
 };
 
+/**
+ * What a command takes, in words, and one example of it: [takes, example].
+ * One that stands alone is not here. scripts/parity.test.js holds this against
+ * the program's lists too.
+ */
+export const TAKES = {
+  model: ['a name, if you like', '/model sonata'],
+  config: ['what to look for, if you like', '/config notify'],
+  'config set': ['a setting and its value', '/config set browser-sign-ins keep-none'],
+  help: ['a command, if you like', '/help rewind'],
+  plan: ['what to plan, if you like', '/plan move the photos to one folder'],
+  diff: ['a file, if you like', '/diff notes.md'],
+  'diff since': ['a commit', '/diff since main'],
+  review: ['what to look at, if you like', '/review the error messages'],
+  undo: ['“force” to take it back although the file has changed since', '/undo force'],
+  rewind: ['how many messages back, if you like', '/rewind 2'],
+  ship: ['a message for the commit, if you like', '/ship Correct the dates'],
+  research: ['a question', '/research which heat pump suits an old house'],
+  verify: ['what to check, if you like', '/verify the import'],
+  spec: ['what it is about', '/spec a booking form'],
+  ux: ['what to look at, if you like', '/ux the start page'],
+  resume: ['the id of a chat, if you like', '/resume 3f2a9c'],
+  rename: ['a name', '/rename Garden plan'],
+  copy: ['which block of code, or “all”, if you like', '/copy 2'],
+  export: ['a file name, if you like', '/export garden.md'],
+  voice: ['“settings” or “off”, if you like', '/voice settings'],
+  'voice set': ['a setting and its value', '/voice set language German'],
+  mission: ['a goal, if you like', '/mission sort ten years of photos by trip'],
+  'mission edit': ['what to change and how, if you like', '/mission edit goal sort only the last year'],
+  'mission overrule': ['which decision, and what to do instead', '/mission overrule D1 keep both'],
+  'mission approve': ['which one', '/mission approve H1'],
+  'mission always': ['which one', '/mission always H1'],
+  'mission deny': ['which one', '/mission deny H1'],
+  'mission commands': ['“on” or “off”', '/mission commands on'],
+  'mission unattended': ['“on” or “off”', '/mission unattended off'],
+  'mission seal': ['a command that checks the work', '/mission seal npm test'],
+  inbox: ['what to do, if you like', '/inbox history'],
+  'inbox reply': ['which thread, and your answer', '/inbox reply t12 the blue one'],
+  'inbox approve': ['which one', '/inbox approve H1'],
+  'inbox deny': ['which one', '/inbox deny H1'],
+  'inbox press': ['which message, and what to choose', '/inbox press m14 keep'],
+  'inbox post': ['a helper, and what to say', '/inbox post @scout look at the export too'],
+  'inbox close': ['which thread', '/inbox close t12'],
+  'inbox reopen': ['which thread', '/inbox reopen t12'],
+  'inbox redeliver': ['a helper', '/inbox redeliver scout'],
+  catchup: ['how far back, if you like', '/catchup 2h'],
+  tasks: ['“stop” and which one, if you like', '/tasks stop b1'],
+  'tasks stop': ['which one', '/tasks stop b1'],
+  subagents: ['which helper, if you like', '/subagents 2'],
+  rules: ['“remove” and its number, if you like', '/rules remove 2'],
+  quick: ['what you want to know', '/quick what does this folder hold'],
+  answer: ['the question and your answer, if you like', '/answer Q1 the first one'],
+  digest: ['“all” for every mission', '/digest all'],
+  org: ['“start” or “journal”, if you like', '/org journal'],
+  'org start': ['“organized” or “discovery”, if you like', '/org start discovery'],
+  memory: ['what to do, if you like', '/memory search dates'],
+  'memory search': ['words', '/memory search dates'],
+  'memory accept': ['which one, or “all”', '/memory accept all'],
+  'memory leave': ['which one, or “all”', '/memory leave all'],
+  'memory read': ['which one', '/memory read 1a2b'],
+  'memory change': ['which one, and the new words', '/memory change 1a2b use tabs'],
+  'memory move': ['which one', '/memory move 1a2b'],
+  'memory forget': ['which one', '/memory forget 1a2b'],
+  'memory adopt': ['a skill', '/memory adopt release-notes'],
+  permissions: ['a mode, if you like', '/permissions plan'],
+  appearance: ['a theme, “light”, “dark” or “auto”, if you like', '/appearance dark'],
+  polish: ['“on”, “preview”, “off” or “plain”, if you like', '/polish preview'],
+  browser: ['“private”, “keep” or “forget”, if you like', '/browser private'],
+  plugins: ['“search”, “add” or “remove” and a name, if you like', '/plugins search maps'],
+  security: ['“trust”, “secrets” or “audit”, if you like', '/security audit'],
+  notify: ['“test” to try it', '/notify test'],
+  swarm: ['a number, or “auto”, if you like', '/swarm 4'],
+  learn: ['what to remember', '/learn dates are written day first'],
+  evolve: ['a name, if you like', '/evolve release-notes'],
+};
+
+/** "[what to keep]" → "what to keep, if you like": the same for a command nobody here knows. */
+export function inWords(usage) {
+  const parts = String(usage || '').match(/\[[^\]]*\]|<[^>]*>|[^\s[<]+/g) || [];
+  return parts
+    .map((part) => {
+      const names = part.replace(/^\[|\]$/g, '').replace(/[<>]/g, '').split('|').map((n) => n.trim()).filter(Boolean);
+      const words = names.length > 1 ? `${names.slice(0, -1).join(', ')} or ${names[names.length - 1]}` : names[0] || '';
+      return words && part[0] === '[' ? `${words}, if you like` : words;
+    })
+    .filter(Boolean)
+    .join(' ');
+}
+
 /** Other names, as the program knows them. */
 export const ALIASES = {
   commands: 'help', shortcuts: 'help', h: 'help',

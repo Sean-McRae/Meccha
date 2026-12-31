@@ -57,6 +57,10 @@
     "mac": {
       "category": "public.app-category.developer-tools",
       "icon": "build/icon-mac.png",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Meccha listens while you speak a message, and only after you press the microphone. Your words are put in the message box for you to read.",
+        "NSAudioCaptureUsageDescription": "Meccha can listen to what a program plays, for example to follow a video for you. This never uses the microphone."
+      },
       "target": [
         "dmg",
         "zip"

@@ -21,6 +21,28 @@ function table(text, name) {
 // What stands for a value of the person's in a usage, and is no word to type.
 const VALUES = new Set(['id', 'word', 'command', 'key', 'task', 'focus', 'n', 'name', 'goal', 'since', 'mode', 'path', 'message']);
 
+/** [['diff', '[mission|since <ref>|<path>]'], ['diff since', '<ref>'], …]: what each is followed by. */
+function usages() {
+  const complete = fs.readFileSync(path.join(SOURCE, 'complete.rs'), 'utf8');
+  return [
+    ...table(complete, 'BUILTIN_COMMANDS').map(([, usage]) => /^\/(\S+)\s*(.*)$/.exec(usage).slice(1)),
+    ...subs(complete).map(([name, usage]) => [`${name} ${usage.split(/\s+/)[0]}`, usage.split(/\s+/).slice(1).join(' ')]),
+  ];
+}
+
+/** [['memory', 'search <words>'], …] */
+function subs(complete) {
+  const arms = /fn builtin_subcommands[\s\S]*?match command \{([\s\S]*?)\n    \}/.exec(complete);
+  assert.ok(arms, 'builtin_subcommands is not where it was');
+  const out = [];
+  for (const [, names, where] of arms[1].matchAll(/((?:"\/[a-z]+"[ |]*)+)=>\s*([\w:]+)/g)) {
+    const parts = where.split('::');
+    const text = parts.length > 1 ? fs.readFileSync(path.join(SOURCE, `${parts[parts.length - 2]}.rs`), 'utf8') : complete;
+    for (const [, name] of names.matchAll(/"\/([a-z]+)"/g)) for (const [usage] of table(text, parts[parts.length - 1])) out.push([name, usage]);
+  }
+  return out;
+}
+
 /** 'diff', 'diff mission', …: every command, and each word one can give it. */
 function commands() {
   const complete = fs.readFileSync(path.join(SOURCE, 'complete.rs'), 'utf8');
@@ -34,15 +56,7 @@ function commands() {
       if (/^[a-z]+$/.test(word) && !(VALUES.has(word) && option.trim() === word)) all.add(`${name} ${word}`);
     }
   }
-  const arms = /fn builtin_subcommands[\s\S]*?match command \{([\s\S]*?)\n    \}/.exec(complete);
-  assert.ok(arms, 'builtin_subcommands is not where it was');
-  for (const [, names, where] of arms[1].matchAll(/((?:"\/[a-z]+"[ |]*)+)=>\s*([\w:]+)/g)) {
-    const parts = where.split('::');
-    const text = parts.length > 1 ? fs.readFileSync(path.join(SOURCE, `${parts[parts.length - 2]}.rs`), 'utf8') : complete;
-    for (const [, name] of names.matchAll(/"\/([a-z]+)"/g)) {
-      for (const [usage] of table(text, parts[parts.length - 1])) all.add(`${name} ${usage.split(/\s+/)[0]}`);
-    }
-  }
+  for (const [name, usage] of subs(complete)) all.add(`${name} ${usage.split(/\s+/)[0]}`);
   return all;
 }
 
@@ -55,6 +69,22 @@ test('every command of the program has a form, and no form is left over', async 
   assert.ok(known.size > 90, `only ${known.size} commands were read`);
   assert.deepEqual([...known].filter((name) => !FORMS[name]), [], 'commands without a form in renderer/js/command-forms.js');
   assert.deepEqual(Object.keys(FORMS).filter((name) => !known.has(name) && !UNLISTED.has(name)), [], 'forms of commands that do not exist');
+});
+
+test('what a command takes is said in words, with an example', async () => {
+  const { TAKES, inWords } = await forms;
+  const open = new Set(usages().filter(([, args]) => /[[<|]/.test(args)).map(([name]) => name));
+  assert.ok(open.size > 50, `only ${open.size} were read`);
+  assert.deepEqual([...open].filter((name) => !TAKES[name]), [], 'commands without words for what they take');
+  assert.deepEqual(Object.keys(TAKES).filter((name) => !open.has(name)), [], 'words for commands that take nothing');
+  for (const [name, [takes, example]] of Object.entries(TAKES)) {
+    assert.ok(takes && !/[[\]<>|]/.test(takes), name);
+    assert.ok(example.startsWith(`/${name} `), `${name}: ${example}`);
+  }
+  assert.equal(inWords('[private|keep|forget]'), 'private, keep or forget, if you like');
+  assert.equal(inWords('<id> <words>'), 'id words');
+  assert.equal(inWords('all'), 'all');
+  assert.equal(inWords(''), '');
 });
 
 test('the other names are those of the program', async () => {
