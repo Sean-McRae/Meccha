@@ -40,6 +40,9 @@ pub trait Listener {
     /// These words are the best guess at what the next clip holds, better
     /// than the previous result.
     fn expect(&mut self, _words: &[Word]) {}
+
+    /// Somebody reads along: use more of this machine.
+    fn hurry(&mut self, _on: bool) {}
 }
 
 const fn frames(milliseconds: usize) -> usize {
@@ -83,7 +86,7 @@ pub struct Along {
 
 impl Default for Along {
     fn default() -> Along {
-        Along { step: frames(200), opening: frames(450), near: (frames(6_000), frames(3_000)), halves: false }
+        Along { step: frames(200), opening: frames(450), near: (frames(4_000), frames(2_000)), halves: false }
     }
 }
 
@@ -106,6 +109,10 @@ impl<L: Listener + ?Sized> Listener for Box<L> {
 
     fn expect(&mut self, words: &[Word]) {
         (**self).expect(words)
+    }
+
+    fn hurry(&mut self, on: bool) {
+        (**self).hurry(on)
     }
 }
 
@@ -317,6 +324,11 @@ impl<L: Listener> Dictation<L> {
         self.times.first().map_or_else(|| seconds(self.gone + self.first_speech().unwrap_or(0)), |t| t.0)
     }
 
+    /// How long nobody has spoken since the open stretch, in seconds.
+    pub fn rests(&self) -> f64 {
+        self.last_speech().map_or(0.0, |last| seconds(self.speech.len() - 1 - last))
+    }
+
     /// The middle of the last pause in the open stretch.
     fn pause(&self) -> Option<usize> {
         let first = self.first_speech()?;
@@ -404,6 +416,7 @@ impl<L: Listener> Dictation<L> {
     /// Hears from frame `first` to `end`; the first `kept` words were said
     /// before that and stay.
     fn hear(&mut self, first: usize, end: usize, kept: usize) -> Result<(), Error> {
+        self.listener.hurry(self.along.is_some());
         let new = self.listener.transcribe(&self.sound[first * FRAME..end * FRAME], &self.speech[first..end])?;
         self.halved = false;
         let began = seconds(self.gone + first);
@@ -635,7 +648,7 @@ mod tests {
                 assert!(!text.contains("um"), "half a word: {text}");
                 if dictation.near.is_some() {
                     near += 1;
-                    assert!(dictation.listener.0.passes[passes..].iter().all(|p| *p <= along.near.0 + along.step), "{:?}", &dictation.listener.0.passes[passes..]);
+                    assert!(dictation.listener.0.passes[passes..].iter().all(|p| *p <= along.near.0 + along.step + pause), "{:?}", &dictation.listener.0.passes[passes..]);
                 }
                 let words: Vec<&str> = text.split_whitespace().collect();
                 assert_eq!(words, numbers(words.len()).split_whitespace().collect::<Vec<_>>());

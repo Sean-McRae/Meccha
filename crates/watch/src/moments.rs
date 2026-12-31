@@ -304,10 +304,12 @@ impl Moments {
             if m <= l || m < r || db(m) < -50.0 || m < most / 300.0 {
                 continue;
             }
-            // The true top lies between the steps of the spectrum.
-            let (a, b, c) = ((l + 1e-14).ln(), (m + 1e-14).ln(), (r + 1e-14).ln());
-            let bend = a - 2.0 * b + c;
-            let place = k as f32 + if bend.abs() > 1e-6 { (0.5 * (a - c) / bend).clamp(-0.5, 0.5) } else { 0.0 };
+            // The true top lies between the steps of the spectrum: how much
+            // the higher neighbour has of it says where, exactly so for this
+            // window.
+            let part = (l.max(r) / m).sqrt();
+            let off = ((2.0 * part - 1.0) / (part + 1.0)).clamp(0.0, 0.5);
+            let place = k as f32 + if r > l { off } else { -off };
             let (mut near, mut over) = (0.0f32, 0.0f32);
             for other in (k.saturating_sub(9)..=k + 9).filter(|o| *o > 0 && o.abs_diff(k) >= 4 && *o < SIZE / 2) {
                 let times = other as f32 / place;
@@ -470,7 +472,7 @@ mod tests {
         assert!((starts[0] - 0.503).abs() < 0.002 && (starts[1] - 1.003).abs() < 0.002, "{starts:?}");
         let pitches: Vec<f32> = all.iter().filter_map(|m| if let What::Tone { hz } = &m.0.what { Some(hz[..].iter().copied().fold(0.0, f32::max)) } else { None }).collect();
         assert_eq!(pitches.len(), 3, "{all:?}");
-        assert!(pitches.iter().zip([880.0, 880.0, 440.0]).all(|(p, hz)| (p - hz).abs() < 5.0), "{pitches:?}");
+        assert!(pitches.iter().zip([880.0, 880.0, 440.0]).all(|(p, hz)| (p - hz).abs() < 0.6), "{pitches:?}");
         let again: Vec<&What> = all.iter().map(|m| &m.0.what).filter(|w| matches!(w, What::Again { .. })).collect();
         assert!(matches!(again[..], [What::Again { times: 2, first }] if (first - 0.503).abs() < 0.002), "{again:?}");
         let lasted: Vec<f64> = all.iter().filter_map(|m| if let What::Stops { lasted } = m.0.what { Some(lasted) } else { None }).collect();
@@ -490,7 +492,7 @@ mod tests {
         let two: Vec<f32> = tone(697.0, 0.2, 0.1).iter().zip(tone(1209.0, 0.2, 0.1)).map(|(a, b)| a + b).collect();
         let sound = [nothing(0.4), two, nothing(0.1)].concat();
         let all = played(&sound, &sound);
-        assert!(all.iter().any(|m| matches!(&m.0.what, What::Tone { hz } if hz.len() == 2 && (hz[0] - 697.0).abs() < 5.0 && (hz[1] - 1209.0).abs() < 5.0)), "{all:?}");
+        assert!(all.iter().any(|m| matches!(&m.0.what, What::Tone { hz } if hz.len() == 2 && (hz[0] - 697.0).abs() < 1.0 && (hz[1] - 1209.0).abs() < 1.0)), "{all:?}");
     }
 
     #[test]

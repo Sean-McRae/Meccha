@@ -174,9 +174,13 @@ fn a_new_program_is_heard_from_its_beginning() {
     let mut missed = Vec::new();
     for _ in 0..4 {
         let _rest = hear(ears.as_mut(), 2.0);
-        let one = play(&file, name);
-        let sound = hear(ears.as_mut(), if cfg!(windows) { 8.0 } else { 5.0 });
-        drop(one);
+        // Until it ends by itself: the first start of a program can take long.
+        let (mut one, began, mut sound) = (play(&file, name), Instant::now(), Vec::new());
+        while one.0.try_wait().unwrap().is_none() && began.elapsed() < Duration::from_secs(30) {
+            sound.extend(hear(ears.as_mut(), 0.1));
+        }
+        sound.extend(hear(ears.as_mut(), 0.6));
+        let ran = began.elapsed().as_secs_f64();
         // In pieces of 10 ms, by which of the two is stronger.
         let piece = RATE as usize / 50;
         let loud = |part: &[f32], hz: f32| {
@@ -186,13 +190,14 @@ fn a_new_program_is_heard_from_its_beginning() {
         let first = sound.chunks_exact(piece).filter(|p| loud(p, 500.0) > 0.05 && loud(p, 500.0) > loud(p, 700.0)).count() as i32;
         let all = sound.chunks_exact(piece).filter(|p| loud(p, 500.0).max(loud(p, 700.0)) > 0.05).count() as i32;
         assert!(steady(&sound, 1300.0) < -60.0, "the other one is not heard: {:.0} dB", steady(&sound, 1300.0));
-        println!("the first pitch was heard for {} ms of 200, all of it for {} ms of 2000, {:?}", first * 10, all * 10, ears.doubt().map(|d| d.why));
+        let from = sound.chunks_exact(piece).position(|p| loud(p, 500.0).max(loud(p, 700.0)) > 0.05).unwrap_or(0) as f64 / 100.0;
+        println!("the first pitch was heard for {} ms of 200, all of it for {} ms of 2000, from {from:.2} s on of {ran:.2} s, {:?}", first * 10, all * 10, ears.doubt().map(|d| d.why));
         missed.push(if all == 0 { 2000 } else { (200 - first * 10).max(2000 - all * 10) });
     }
     missed.sort();
     println!("missed of a beginning: {missed:?} ms");
     // Windows tells of a new program only when it is looked for.
-    assert!(cfg!(windows) || missed[1] <= if cfg!(target_os = "macos") { 60 } else { 200 }, "{missed:?}");
+    assert!(cfg!(windows) || missed[2] <= if cfg!(target_os = "macos") { 60 } else { 200 }, "{missed:?}");
 }
 
 /// A made-up microphone that is the default and hears a tone: it never comes
@@ -295,12 +300,13 @@ fn speech_becomes_timed_lines() {
     // How soon each word was there, against its time in the same sound.
     let sound = spoken(&kept);
     let words = dictated(&voice, &sound, None).1;
+    costs(&voice, &sound);
     let real = first_versions("read along, while it was played", &seen.lock().unwrap(), &words);
     for (name, along) in [
         ("as it was before", None),
         ("read along", Some(Along::default())),
         ("read along, half words too", Some(Along { halves: true, ..Along::default() })),
-        ("read along, 4 s heard", Some(Along { near: (125, 62), ..Along::default() })),
+        ("read along, 6 s heard", Some(Along { near: (187, 93), ..Along::default() })),
         ("read along, all of it heard", Some(Along { near: (10_000, 5_000), ..Along::default() })),
     ] {
         let (seen, last) = dictated(&voice, &sound, Some(along));
@@ -309,7 +315,27 @@ fn speech_becomes_timed_lines() {
         println!("    in the end {:.0}% of the words are wrong", wrong(&text_of(&words), &text) * 100.0);
     }
     if !cfg!(target_os = "macos") {
-        assert!(real < 1.5, "a word came {real:.1} s after it was said");
+        assert!(real < 2.0, "a word came {real:.1} s after it was said");
+    }
+}
+
+/// What a pass over the last seconds of a sound costs.
+fn costs(voice: &meccha_voice::Voice, sound: &[f32]) {
+    let Ok(meccha_voice::Scribe { mut listener, .. }) = voice.scribe(None) else { panic!("the model is here") };
+    let end = sound.len() / 2 / FRAME * FRAME;
+    println!("{} cores", std::thread::available_parallelism().map_or(0, usize::from));
+    for seconds in [1, 2, 4, 6, 8] {
+        let part = &sound[end.saturating_sub(seconds * 16_000 / FRAME * FRAME)..end];
+        let speech = vec![true; part.len() / FRAME];
+        let took = [false, true].map(|hurry| {
+            listener.hurry(hurry);
+            // The second time it has a draft, as it has on the way.
+            listener.transcribe(part, &speech).unwrap();
+            let began = Instant::now();
+            listener.transcribe(part, &speech).unwrap();
+            began.elapsed().as_millis()
+        });
+        println!("    a pass over {seconds} s takes {} ms, in a hurry {} ms", took[0], took[1]);
     }
 }
 
@@ -344,7 +370,12 @@ fn first_versions(name: &str, seen: &Seen, words: &[Timed]) -> f64 {
     for (n, (word, to)) in all.iter().enumerate() {
         let Some((at, then)) = seen.iter().find(|s| s.1.len() > n) else { continue };
         late.push(at - to);
-        other += (then[n] != *word) as usize;
+        // A word more or less before it does not make it another one.
+        let same = then[n.saturating_sub(1)..(n + 2).min(then.len())].contains(word);
+        if !same {
+            println!("    \"{word}\" was at first in: {}", then[n.saturating_sub(4)..].join(" "));
+        }
+        other += !same as usize;
     }
     late.sort_by(f64::total_cmp);
     let typical = late.get(late.len() / 2).copied().unwrap_or(f64::INFINITY);

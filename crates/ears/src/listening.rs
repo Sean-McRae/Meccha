@@ -622,7 +622,9 @@ impl Shared {
             let speech: Vec<bool> = part.chunks_exact(FRAME).map(|f| detector(f) > SPEECH).collect();
             dictation.add(&part, &speech);
             dictation.work()?;
-            let upto = if over { Upto::End } else if asked { Upto::Pause } else { Upto::Closed };
+            // Who reads along wants to know what is final as soon as it is.
+            let rests = dictation.along.is_some() && dictation.rests() >= BREAK;
+            let upto = if over { Upto::End } else if asked || rests { Upto::Pause } else { Upto::Closed };
             let words = dictation.take(upto)?;
             let unfinished = if asked && !over { dictation.open()? } else { dictation.unfinished() };
             let mut state = self.lock();
@@ -672,6 +674,10 @@ impl Listener for Pen {
 
     fn expect(&mut self, words: &[Word]) {
         self.listener.expect(words)
+    }
+
+    fn hurry(&mut self, on: bool) {
+        self.listener.hurry(on)
     }
 }
 
@@ -873,7 +879,7 @@ mod tests {
         assert_eq!(starts(&heard.moments), [1, 4, 8]);
         let told = told.lock().unwrap();
         // The tape may have begun to play before anybody followed it.
-        assert!(starts(&heard.moments).ends_with(&starts(&told.0)) && told.1 > 0, "{told:?}");
+        assert!(!starts(&told.0).is_empty() && starts(&heard.moments).ends_with(&starts(&told.0)) && told.1 > 0, "{told:?}");
         assert!(!l.happened(|_| true) && !l.spoken());
     }
 
@@ -887,6 +893,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!l.said("word3") && !l.said("") && l.times_said("word33") == 1);
+        // Final without being asked for, once nobody speaks any more.
+        while l.words().lines.is_empty() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

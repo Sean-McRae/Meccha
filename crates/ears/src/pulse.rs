@@ -143,6 +143,11 @@ pub struct Pulse {
     began: Instant,
     /// By the number the server sends their sound under.
     open: HashMap<u32, Open>,
+    /// Streams that stay paused, one for each loudspeaker: no sound ever
+    /// comes from them. While one is there the server prepares sound in small
+    /// steps. Without it that is up to two seconds at once, and what a new
+    /// program plays first is gone before its stream can be repeated.
+    steps: HashMap<u32, Monitor>,
     /// Something changed: look again at this time.
     look: Option<Instant>,
 }
@@ -151,7 +156,7 @@ impl Pulse {
     pub fn open(target: &Target, env: Env) -> Result<Pulse> {
         let mut connection = connect(env)?;
         connection.ask(command::SUBSCRIBE, |w| w.u32(WATCH)).map_err(plain)?;
-        let mut pulse = Pulse { connection, target: target.clone(), mixer: Mixer::default(), began: Instant::now(), open: HashMap::new(), look: None };
+        let mut pulse = Pulse { connection, target: target.clone(), mixer: Mixer::default(), began: Instant::now(), open: HashMap::new(), steps: HashMap::new(), look: None };
         pulse.look()?;
         if pulse.open.is_empty() && *target == Target::Everything {
             return Err("This computer has no loudspeaker or headphones that Meccha could listen to".into());
@@ -182,11 +187,22 @@ impl Pulse {
             // It may have ended by itself.
             let _ = self.connection.ask(command::DELETE_RECORD_STREAM, |w| w.u32(channel));
         }
+        if self.target != Target::Everything {
+            self.steps.retain(|_, m| monitors.contains(m));
+            for monitor in &monitors {
+                if !self.steps.values().any(|m| m == monitor) {
+                    // Where it cannot be had, a beginning may be missed.
+                    if let Ok(channel) = self.repeat(monitor, None, true) {
+                        self.steps.insert(channel, monitor.clone());
+                    }
+                }
+            }
+        }
         for (of, monitor) in wanted {
             if self.open.values().any(|o| o.of == of && o.monitor == monitor) {
                 continue;
             }
-            match self.repeat(&monitor, of) {
+            match self.repeat(&monitor, of, false) {
                 Ok(channel) => {
                     self.open.insert(channel, Open { of, monitor, rest: Vec::new() });
                 }
@@ -200,7 +216,7 @@ impl Pulse {
 
     /// The one place that opens sound: a monitor's, or of what goes through
     /// it only one program's stream.
-    fn repeat(&mut self, monitor: &Monitor, of: Option<u32>) -> Result<u32> {
+    fn repeat(&mut self, monitor: &Monitor, of: Option<u32>, paused: bool) -> Result<u32> {
         let reply = self
             .connection
             .ask(command::CREATE_RECORD_STREAM, |w| {
@@ -209,7 +225,7 @@ impl Pulse {
                     .u32(NONE)
                     .string(Some(&monitor.name))
                     .u32(NONE) // the longest buffer the server allows
-                    .bool(false) // start at once
+                    .bool(paused)
                     .u32(RATE * CHANNELS as u32 * 4 / 1000 * PACKET)
                     .bool(false) // may remap channels
                     .bool(false) // may remix channels
@@ -261,6 +277,7 @@ impl Pulse {
                 let mut r = Reader(&payload);
                 if let Ok(channel) = r.u32().and_then(|_| r.u32()) {
                     self.open.remove(&channel);
+                    self.steps.remove(&channel);
                     self.mixer.remove(channel as u64);
                 }
                 self.look = Some(Instant::now());
@@ -270,6 +287,7 @@ impl Pulse {
                 let mut r = Reader(&payload);
                 if let Ok(channel) = r.u32().and_then(|_| r.u32()) {
                     self.open.remove(&channel);
+                    self.steps.remove(&channel);
                     self.mixer.remove(channel as u64);
                     let _ = self.connection.ask(command::DELETE_RECORD_STREAM, |w| w.u32(channel));
                 }

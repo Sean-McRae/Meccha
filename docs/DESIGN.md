@@ -3853,8 +3853,8 @@ late. Where the sound itself stopped coming (see above) nothing is said to
 have stopped, and a stop that was told already is taken back.
 
 **Reading along.** While somebody waits for words or reads along, the open
-stretch is heard again every 0.2 s, but only its last 3 to 6 s, from a gap
-between two words on. These words are a first version and marked as not
+stretch is heard again every 0.2 s, but only its last 2 to 4 s, from a gap
+between two words on, and on half of the cores instead of a third. These words are a first version and marked as not
 final; a word at the very end of the sound is left out until it is whole. A
 closed stretch is heard as a whole once more, so the final words are those
 one would have had without.
@@ -3872,7 +3872,10 @@ What to do about anything it hears is always the agent's next decision.
 once that uses sound, and takes up to half a second. So while a program is
 waited for there is a tap on all that are not there yet. What it gives is
 held back until it is known who came, and used only if that is the program
-alone; its own tap takes over then.
+alone; its own tap takes over then. PulseAudio prepares up to two seconds of
+sound at once, and what was prepared before a program's stream is repeated
+never comes. So one paused stream for each loudspeaker, which gives no sound,
+makes it work in small steps.
 
 **An hour costs time, not memory.** Measures are kept by the minute in short,
 words as text. Sound that waits for the recogniser lies in the session's
