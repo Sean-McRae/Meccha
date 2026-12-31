@@ -254,3 +254,79 @@ dialog.shortcuts {
     columns: 1;
   }
 }
+
+/* ── What one can ask for ─────────────────────────────────────────────── */
+
+dialog.help {
+  width: min(680px, calc(100vw - 48px));
+}
+
+.help-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  padding-top: var(--s2);
+}
+
+.help-lead {
+  color: var(--text-2);
+}
+
+.help-rows {
+  height: min(52vh, 460px);
+  margin-inline: -10px;
+  overflow-y: auto;
+}
+
+.help-rows h3 {
+  padding: 10px 10px 4px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+  font-weight: 500;
+}
+
+.help-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 2fr) 3fr;
+  gap: var(--s3);
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-ui);
+  text-align: left;
+}
+
+.help-row:hover {
+  background: var(--hover);
+}
+
+.help-row:active {
+  background: var(--selected);
+}
+
+.help-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.help-name {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.help-args {
+  color: var(--text-3);
+  font-weight: 400;
+}
+
+.help-what,
+.help-none {
+  color: var(--text-2);
+}
+
+.help-none {
+  padding: 10px;
+}

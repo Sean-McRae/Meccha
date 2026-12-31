@@ -118,14 +118,11 @@ module.exports = [
       await s.key('Escape');
       await isTrue(s, `${hidden} && !${inert} && ${inChat}`, 'Esc did not close the panel and go back to the message box');
       await s.key('j', ['control']);
-      await s.js(`window.__meccha.runAction('view.terminal')`);
-      await s.wait(400);
-      await isTrue(s, `!${inert}`, 'The chat stayed closed behind the terminal');
-      await s.key('1', ['control']);
-      await isTrue(s, `${inert} && document.getElementById('panel').contains(document.activeElement)`, 'Back in the chat the focus was lost');
+      await isTrue(s, `${inert} && document.getElementById('panel').contains(document.activeElement)`, 'Opened again, the panel did not take the focus');
       // Taking the focus while the panel slides in must not pull the window along.
       const { x, y } = await s.js(`document.getElementById('content').getBoundingClientRect().toJSON()`);
       if (x !== 0) throw new Error(`The page moved sideways by ${x}`);
+      await s.wait(120); // a click that comes with the opening is not meant for the chat
       for (const type of ['mouseDown', 'mouseUp']) s.win.webContents.sendInputEvent({ type, x: 8, y: Math.round(y) + 90, button: 'left', clickCount: 1 });
       await s.wait(150);
       await isTrue(s, `${hidden} && !${inert}`, 'A click on the chat did not close the panel');
@@ -148,10 +145,6 @@ module.exports = [
       const hidden = () => s.js(`document.getElementById('panel').classList.contains('hidden')`);
       await s.key('j', ['control']);
       if (await hidden()) throw new Error('Ctrl+J did not open the panel');
-      await s.js(`window.__meccha.runAction('view.terminal')`);
-      if (!(await hidden())) throw new Error('The panel of the chat is beside the terminal');
-      await s.js(`window.__meccha.runAction('view.chat')`);
-      if (await hidden()) throw new Error('The panel did not come back with the chat');
       await s.js(`document.querySelector('.act-item .act-main').focus()`);
       await s.key('Return');
       await s.wait(300);

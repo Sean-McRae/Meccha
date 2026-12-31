@@ -209,7 +209,7 @@
   top: 32px;
 }
 
-.act-row.found {
+:is(.act-row, .act-head).found {
   animation: found 1.4s var(--ease);
 }
 
@@ -544,3 +544,97 @@
   object-fit: contain;
 }
 
+
+/* ── The live session ─────────────────────────────────────────────────── */
+
+.panel-context {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 7px;
+  margin-right: 4px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.context-bar {
+  width: 34px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--press);
+}
+
+.context-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--text-3);
+  transform-origin: left;
+}
+
+.mission-goal {
+  padding: 2px 10px 6px;
+  font-weight: 500;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.act-list .act-label {
+  margin: var(--s2) 0 2px;
+  padding: 0 10px;
+}
+
+.mission-part > p:not(.act-label) {
+  padding: 2px 10px;
+  color: var(--text-2);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.mission-part.warn > .act-label {
+  color: var(--warn);
+}
+
+.act-section > .act-head > .act-head-side {
+  color: var(--text-3);
+}
+
+.act-screen {
+  padding: 2px 10px 0;
+}
+
+.act-screen > .view-small {
+  max-width: none;
+}
+
+.act-now {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+
+.act-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-top: var(--s2);
+}
+
+.act-body > .box {
+  margin-top: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 var(--r-md) var(--r-md);
+}
+
+.act-code:has(+ .box) {
+  border-radius: var(--r-md) var(--r-md) 0 0;
+}
+
+.dialog.helper {
+  width: min(860px, calc(100vw - 48px));
+  max-width: none;
+}
+
+.helper-talk {
+  max-height: calc(100vh - 220px);
+  overflow-y: auto;
+}

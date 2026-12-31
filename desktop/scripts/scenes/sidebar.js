@@ -119,7 +119,7 @@ module.exports = [
     await wait(450);
     await shot('2-open');
   } },
-  { name: 'side-900', size: '900x700', state: withChat(fixedDates), sessions, async run({ js, shot, wait }) { await wait(900); await shot(); await act(js, 'view.terminal'); await wait(500); await shot('terminal'); } },
+  { name: 'side-900', size: '900x700', state: withChat(fixedDates), sessions, async run({ js, shot, wait }) { await wait(900); await shot(); } },
   { name: 'side-wide', state: long(), prefs: { sidebarWidth: 420 }, size: '900x700', sessions },
   { name: 'side-update', state: base(), sessions, ...available, speed: 0.5, async run({ js, shot, wait, click, waitFor }) {
     await waitFor(`document.querySelector('.status-row:not(.hidden)')`);
@@ -357,11 +357,6 @@ module.exports = [
     await item('Delete');
     await wait(150);
     await is('deleting from the title goes to the message box', `!m.currentChat() && !!at.closest('#composer')`);
-
-    // Straight after the key: the terminal's own part is in terminal.js.
-    await js(`document.querySelector('[role=tab][aria-selected=true]').focus()`);
-    await is('an arrow stays on the tabs', `(at.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })), s.view === 'terminal' && document.activeElement.getAttribute('aria-label') === 'Terminal')`);
-    await js(`window.__meccha.setView('chat')`);
 
     await waitFor(`!document.querySelector('.status-row').classList.contains('hidden')`);
     await is('an update on offer is not shouted', `document.querySelector('.side-status [role=status]').textContent === ''`);

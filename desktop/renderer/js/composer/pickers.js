@@ -47,7 +47,7 @@ export function choosePermissionMode(mode) {
   });
 }
 
-/** The modes as menu rows, here and in the terminal's bar. */
+/** The modes as menu rows. */
 export const MODE_MENU_WIDTH = 380;
 export const modeItems = (done = () => {}) =>
   PERMISSION_MODES.map((m) => ({

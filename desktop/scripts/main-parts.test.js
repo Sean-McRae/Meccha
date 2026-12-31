@@ -28,7 +28,7 @@ const load = Module._load;
 Module._load = (name, ...rest) => (name === 'electron' ? electron : load(name, ...rest));
 
 const { score, best } = require('../main/fuzzy.js');
-const { chatArgs, joinDeltas } = require('../main/chat.js');
+const { onceArgs, joinDeltas } = require('../main/chat.js');
 const { COLORS } = require('../main/window.js');
 const { isPage } = require('../main/ipc.js');
 const provider = require('../main/provider.js');
@@ -50,10 +50,10 @@ test('only the app page may call', () => {
 });
 
 test('a prompt is never an argument, and no value can become an option', () => {
-  const args = chatArgs({ cwd: '--evil', sessionId: 'abc-1', permissionMode: 'plan', model: '--dangerous', effort: 'high', allowedTools: ['Bash(npm test)', '', 4], prompt: '-x' });
-  assert.deepStrictEqual(args.slice(5), ['--permission-mode=plan', '--model=--dangerous', '--effort=high', '--allowed-tools=Bash(npm test)', '--cwd=--evil', '--resume=abc-1']);
+  const args = onceArgs({ cwd: '--evil', sessionId: 'abc-1', mode: 'plan', model: '--dangerous', effort: 'high', prompt: '-x' });
+  assert.deepStrictEqual(args.slice(5), ['--permission-mode=plan', '--model=--dangerous', '--effort=high', '--cwd=--evil', '--resume=abc-1']);
   assert.ok(!args.includes('-x'));
-  assert.deepStrictEqual(chatArgs({ cwd: '/a', sessionId: '../x y', permissionMode: 'root', effort: 'huge' }).slice(5), ['--cwd=/a']);
+  assert.deepStrictEqual(onceArgs({ cwd: '/a', sessionId: '../x y', mode: 'root', effort: 'huge' }).slice(5), ['--cwd=/a']);
 });
 
 test('text of one frame travels as one event, in order', () => {

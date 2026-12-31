@@ -3,6 +3,7 @@
 // Saved sessions and trusted folders: the CLI is the source of truth.
 
 const cli = require('./cli.js');
+const { refresh } = require('./chat.js');
 const { handle } = require('./ipc.js');
 
 async function list({ cwd }) {
@@ -21,6 +22,7 @@ async function trust({ cwd }) {
   // Never the home folder in place of one that is gone.
   if (!cli.isDir(cwd)) return { ok: false, output: '', error: 'This folder is no longer there.' };
   const res = await cli.runCli(['trust', '--cwd', cwd], 15000);
+  if (res.ok) refresh(cwd); // a session reads the folder's settings at its start
   return { ok: res.ok, output: (res.stdout || res.stderr || '').trim(), error: res.ok ? null : res.error };
 }
 

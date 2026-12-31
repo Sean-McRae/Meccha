@@ -12,7 +12,6 @@ export function diagnostics(info, { status = '', userAgent = '', theme = '', pro
     ['System', `${systemName(info.platform)}${info.arch ? ` ${info.arch}` : ''}`],
     ['Electron', version('Electron')],
     ['Chrome', version('Chrome')],
-    ['Terminal', info.pty === false ? 'not available' : 'available'],
     ['Installed', info.isPackaged ? 'from an installer' : 'from source'],
     ['Updates', status],
     ['Theme', theme],

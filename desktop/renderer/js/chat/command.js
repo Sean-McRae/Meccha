@@ -1,0 +1,124 @@
+// What the person had done with a line of their own. "!npm test" is a work step
+// like Meccha's own: one line that opens into the command and its output.
+// "/memory" or "#lesson" stands where a message stands, and what comes of it is
+// written like a reply.
+import { foxWorking } from '../brand.js';
+import { h, clear } from '../ui/dom.js';
+import { icon } from '../ui/icon.js';
+import { fillComposer } from '../composer.js';
+import { copyButton } from './highlight.js';
+import { markdownView } from './markdown.js';
+import { cleanOutput, textBox, workGroup } from './tools.js';
+
+/** All a command said, as text. */
+export const commandText = (msg) => String(msg.markdown || cleanOutput(msg.text)).trimEnd();
+
+const isShell = (msg) => String(msg.line || '')[0] === '!';
+
+// Output may come as one code block: the box around it is ours.
+const unfenced = (text) => (/^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:\n\1)?\s*$/.exec(text) || [0, 0, text])[2];
+
+const status = (msg) => (!msg.done ? 'running' : msg.ok === false ? 'error' : 'ok');
+
+/** The same as a step of a reply. */
+export function shellStep(msg) {
+  const out = unfenced(commandText(msg));
+  return {
+    type: 'tool',
+    id: msg.id,
+    name: 'Bash',
+    input: { command: String(msg.line).slice(1).trim() },
+    status: status(msg),
+    result: msg.done ? out : '',
+    tail: msg.done || !out ? [] : out.split('\n'),
+    startedAt: msg.at,
+    endedAt: msg.endedAt || null,
+  };
+}
+
+const closed = new WeakSet(); // finished commands whose output the person put away
+
+function shellView(msg, root) {
+  let group = null;
+  const el = h('article.msg.command', { 'aria-label': 'Command' });
+  return {
+    el,
+    fill() {
+      // It was asked for by hand, so what came of it is open.
+      group = workGroup({ root, open: !!msg.done && !closed.has(msg), onToggle: (open) => (open ? closed.delete(msg) : closed.add(msg)) });
+      el.append(group.el);
+    },
+    update() {
+      const live = !msg.done;
+      group.update([shellStep(msg)], { live });
+      if (!live && !closed.has(msg)) group.open();
+    },
+    tick: (now) => group && !msg.done && group.tick(now),
+  };
+}
+
+const QUIET = { '#': 'Kept as a lesson.' };
+
+function pageView(msg) {
+  const line = String(msg.line || '');
+  const page = markdownView();
+  const plain = h('div');
+  const foot = h('div.reply-foot');
+  const el = h('article.msg.command', { 'aria-label': 'Command' });
+  let key = '';
+
+  /** A command that is named in the text can be taken from there. */
+  function offerCommands() {
+    for (const code of page.el.querySelectorAll('code')) {
+      const text = code.textContent.trim();
+      if (code.closest('pre, a, button') || !/^\/[a-z][\w-]*( [^\n]*)?$/.test(text)) continue;
+      const words = text.replace(/\s*[<[].*$/, '');
+      code.replaceWith(h('button.cmd-chip', { type: 'button', dataset: { tip: 'Put it in the message box' }, onclick: () => fillComposer(`${words} `) }, text));
+    }
+  }
+
+  return {
+    el,
+    fill() {
+      el.append(h('div.cmd-said', h('div.bubble', h('div.bubble-text.selectable', { dir: 'auto' }, line))), h('div.reply-body', page.el, plain), foot);
+    },
+    update() {
+      const text = commandText(msg);
+      const next = `${text.length}:${msg.done}:${msg.ok}`;
+      if (next === key) return;
+      key = next;
+      const failed = msg.done && msg.ok === false;
+      if (msg.markdown) page.update(msg.markdown, !msg.done);
+      clear(plain);
+      if (failed) plain.append(h('div.notice.danger', { role: 'alert' }, icon('circle-alert', 16), h('span', text ? 'This did not work.' : 'This did not work, and it did not say why.')));
+      // Words without a form of their own keep their lines.
+      if (!msg.markdown && text) plain.append(text.includes('\n') ? textBox(text, { max: 18, cls: 'wrap' }) : h('p.selectable', text));
+      if (msg.done && !text && !failed) plain.append(h('p.cmd-quiet', QUIET[line[0]] || 'Done.'));
+      if (msg.done) offerCommands();
+      foot.className = `reply-foot ${msg.done ? 'msg-foot' : 'working'}`;
+      clear(foot).append(...(msg.done ? (text ? [copyButton(() => commandText(msg), { tip: 'Copy' })] : []) : [h('span.work-mark', foxWorking(18)), h('span.work-words', 'One moment')]));
+    },
+    tick() {},
+  };
+}
+
+/** The message { role: 'command' }. */
+export function commandView(msg, chat) {
+  const view = isShell(msg) ? shellView(msg, (chat || {}).workspace || '') : pageView(msg);
+  return {
+    el: view.el,
+    msg,
+    filled: false,
+    fill() {
+      this.filled = true;
+      view.el.style.removeProperty('height');
+      view.fill();
+      view.update();
+    },
+    update() {
+      view.update();
+      return false;
+    },
+    tick: view.tick,
+  };
+}

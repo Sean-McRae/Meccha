@@ -157,7 +157,7 @@ async function nextUpdateStep() {
 
 export function installSettings() {
   installToasts();
-  action({ id: 'settings.open', title: 'Settings', group: 'App', icon: 'settings', keys: 'mod+comma', inTerminal: true, run: (page) => openSettings(page) });
+  action({ id: 'settings.open', title: 'Settings', group: 'App', icon: 'settings', keys: 'mod+comma', run: (page) => openSettings(page) });
   action({
     id: 'update.next',
     get title() {

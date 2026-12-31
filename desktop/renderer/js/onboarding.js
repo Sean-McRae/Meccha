@@ -1,7 +1,7 @@
 // The first run: a model to think with, a folder to work in, and how much
 // Meccha may do on its own. Esc leaves it at any point; nothing is lost, and
 // Settings has all of it.
-import { state, appInfo, modeInfo, setPref, setPermissionMode, openWorkspace, removeWorkspace, chatsIn, setView, baseName, shortPath } from './state.js';
+import { state, appInfo, modeInfo, setPref, setPermissionMode, openWorkspace, removeWorkspace, chatsIn, baseName, shortPath } from './state.js';
 import { action, getAction, runAction } from './actions.js';
 import { focusComposer } from './composer.js';
 import { foxMark } from './brand.js';
@@ -69,7 +69,6 @@ export function openOnboarding() {
   function finish() {
     finished = true;
     setPref('onboarded', true);
-    setView('chat');
     dialog.close();
   }
 

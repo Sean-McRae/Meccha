@@ -141,7 +141,7 @@ export function createProviderForm({ saved, draft = null, first = false, reveal 
   const keepKey = h('button.link', { type: 'button', onclick: () => { form.keyMode = 'keep'; form.key = ''; edited('key'); } }, 'Keep the saved key');
   const keyHelp = h('span');
   const keyField = field('key', 'Key', [keyMode, savedKey, keyBox], [keyHelp, keepKey, keyLink]);
-  const envField = field('env', 'Name of the variable', env, 'Set it for your account, then restart Meccha. A variable set only in a terminal is not seen here.');
+  const envField = field('env', 'Name of the variable', env, 'Set it for your account, then restart Meccha. One that only another program has is not seen here.');
   envField.classList.add('sub');
   const noValue = h('div.form-help.warn', icon('triangle-alert', 14), 'This variable has no value here yet.');
   const exposed = h('div.form-help.warn', icon('triangle-alert', 14), 'This address is not encrypted: others on the network could read the key. Use https:// if the server has it.');

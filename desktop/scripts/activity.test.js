@@ -226,3 +226,37 @@ test('a long chat is read quickly', async () => {
   activityOf(messages, { cwd: CWD });
   assert.ok(performance.now() - began < 60);
 });
+
+test('a live session: background commands, helpers, mission and how full it is', async () => {
+  const a = await load();
+  const live = {
+    context: { used: 124000, window: 200000 },
+    tasks: [{ id: 'bg_1', command: 'npm run build', status: 'exited 1', tail: ['x'] }, { id: 'bg_2', command: 'npm run dev', status: 'running', tail: ['ready'] }, { id: 'bg_3', command: 'sleep 5', status: 'exited 0' }],
+    agents: [{ id: 's-1', description: 'Check the tests', type: 'Explore', doing: 'Read a.ts', running: true }, { id: 's-2', description: 'Read the docs', summary: 'Short', running: false }],
+    mission: { goal: 'Ship it', phase: 'verify_all', criteria: [{ text: 'Tests pass', state: 'met' }, { text: 'It starts', state: 'open' }], next: 'Start it', blockers: [{ question: 'Which port?' }] },
+  };
+  assert.deepEqual(a.tasksOf(live).map((t) => [t.id, t.status]), [['bg_2', 'running'], ['bg_1', 'error'], ['bg_3', 'ok']]);
+  const helpers = a.helpersOf(live, [{ id: 't1', title: 'Read the docs', task: 'Read all', report: 'Long', status: 'ok' }, { id: 't2', title: 'Older', task: '', report: '', status: 'ok' }]);
+  assert.deepEqual(helpers.map((x) => [x.id, x.task, x.report]), [['s-1', '', ''], ['s-2', 'Read all', 'Long'], ['t2', '', '']]);
+  const m = a.missionOf(live);
+  assert.deepEqual([m.phase, m.done, m.criteria[1].status, m.next, m.blockers], ['verify all', 1, 'pending', ['Start it'], ['Which port?']]);
+  assert.equal(a.missionOf({ mission: null }), null);
+  assert.equal(a.contextOf(live).share, 0.62);
+  assert.equal(a.contextOf({ context: { used: 5, window: 0 } }), null);
+  assert.deepEqual([950, 1000, 12400, 1250000].map(a.tokens), ['950', '1k', '12k', '1.3M']);
+});
+
+test('the computer is in use only while the running reply uses it', async () => {
+  const { controlOf, screenOf } = await load();
+  const view = { source: 'computer', path: 'a.png', width: 10, height: 10, pointer: [1, 2], what: 'Click “Save”' };
+  const click = { type: 'tool', id: '1', name: 'Computer', status: 'ok', views: [view] };
+  const other = (id) => ({ type: 'tool', id, name: 'Read', status: 'ok' });
+  const chat = (blocks, done = false) => ({ messages: [{ role: 'user', text: 'x' }, { role: 'assistant', done, blocks }] });
+  assert.deepEqual(controlOf(chat([click])), { what: 'Click “Save”' });
+  assert.equal(controlOf(chat([click], true)), null);
+  assert.equal(controlOf(chat([click, other('2'), other('3'), other('4')])), null);
+  assert.equal(controlOf(chat([{ ...click, name: 'Browser', views: [{ ...view, source: 'browser' }] }])), null);
+  assert.equal(controlOf(null), null);
+  assert.deepEqual(screenOf(chat([click])), { view, live: true });
+  assert.equal(screenOf(chat([other('1')])), null);
+});

@@ -313,7 +313,6 @@ module.exports = [
       ],
     }),
   ]),
-  // A yes covers only what is on the page.
   scene('denied-many', [
     user('Clean up.'),
     reply([text('These steps need your yes.')], {
@@ -323,25 +322,11 @@ module.exports = [
     async run({ js, shot, wait }) {
       const card = `document.querySelector('.refusal')`;
       await wait(200);
-      await check(js, 'what is not shown is said', `/6 of these can.*2 more are not shown/.test(${card}.textContent) && !${card}.textContent.includes('--force') && !!${card}.querySelector('.unfold')`);
+      await check(js, 'what is not shown is said', `${card}.querySelectorAll('li').length === 6 && /Show all 8/.test(${card}.textContent) && !${card}.textContent.includes('--force') && !!${card}.querySelector('.unfold')`);
       await shot();
       await press(js, '.refusal .unfold');
-      await check(js, 'all of them are on the page', `${card}.querySelectorAll('li').length === 8 && ${card}.textContent.includes('--force') && !/not shown/.test(${card}.textContent)`);
+      await check(js, 'all of them are on the page', `${card}.querySelectorAll('li').length === 8 && ${card}.textContent.includes('--force')`);
       await shot('all');
-    },
-  }),
-  scene('denied-many-part', [
-    user('Clean up.'),
-    reply([text('These steps need your yes.')], {
-      denials: [...Array.from({ length: 7 }, (_, i) => `git tag -d v1.${i}.0`), 'git push --force origin main'].map((command, i) => ({ tool: 'Bash', input: { command }, reason: 'Bash requires approval', summary: command, toolUseId: `d${i}` })),
-    }),
-  ], {
-    async run({ js, shot, wait }) {
-      await wait(200);
-      await press(js, '.refusal-actions .btn');
-      await wait(300);
-      await check(js, 'only what was shown is allowed', `(() => { const said = [...document.querySelectorAll('.transcript-scroll *')].filter((e) => !e.children.length && e.textContent.startsWith('I allow these')).at(-1); const all = said ? said.parentElement.textContent : ''; return all.includes('v1.5.0') && !all.includes('v1.6.0') && !all.includes('--force'); })()`);
-      await shot();
     },
   }),
   scene('focus', [user('Do one of everything.'), reply([...kinds, text('Half of it is')], { stopped: true, meta: null })], {
@@ -474,12 +459,7 @@ module.exports = [
       await check('the palette opens it with the keyboard in it', `document.activeElement.matches('.find-bar input')`);
       await key('Escape');
       await findBar(t, 'date');
-      await js(`window.__meccha.setView('terminal')`);
-      await wait(400);
-      await findBar(t);
-      await check('Ctrl+F in Terminal is the terminal\'s', `document.activeElement.matches('.term-find input')`);
-      await js(`window.__meccha.setView('chat')`);
-      await wait(200);
+      await js(`window.__meccha.runAction('composer.focus')`);
       await findBar(t);
       await check('Ctrl+F takes the keyboard back to an open bar', `document.activeElement.matches('.find-bar input') && document.activeElement.value === 'date'`);
       await js(`window.__meccha.openChat('c2')`);

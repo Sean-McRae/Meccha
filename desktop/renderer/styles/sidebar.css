@@ -209,6 +209,11 @@
   background: var(--accent);
 }
 
+/* The one mark that waits for the person. */
+[data-mark='asks'] > svg {
+  color: var(--accent);
+}
+
 [data-mark='failed'] > svg {
   color: var(--danger);
 }
@@ -436,11 +441,6 @@
   min-width: 0;
   color: var(--text);
   overflow-wrap: anywhere;
-}
-
-.details .details-note {
-  color: var(--text-3);
-  font-size: var(--fs-small);
 }
 
 .missing-path {
