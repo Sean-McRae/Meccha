@@ -41,7 +41,7 @@ pub fn fields() -> serde_json::Map<String, Value> {
     let mut entry = json!({
         "id": {"type": "string", "description": "E3 to change it; for a new one any name, for links in this call."},
         "text": {"type": "string"},
-        "kind": {"type": "string", "description": "Any word: idea, experiment, result, source, place, rule, goal, person. Other folders find results, methods, findings, sources, rules and dead ends."},
+        "kind": {"type": "string", "description": "Any word: idea, experiment, result, source, place, rule, goal; person for whatever is about a person or customer. Other folders find what has proof, what was refuted, and results and methods that hold."},
         "state": {"type": "string", "enum": ["open", "under test", "holds", "refuted", "dormant", "struck"]},
         "why": {"type": "string"},
         "proof": {"type": "array", "items": {"type": "object"}, "description": "As in GoalUpdate: {call}, {command}, {file} or {url, quote}."}
@@ -50,7 +50,8 @@ pub fn fields() -> serde_json::Map<String, Value> {
     let mut out = json!({
         "goal": {"type": "string", "description": "brain: what a new one is for."},
         "since": {"type": "string", "description": "brain, do=since: 2h, 3d or a date."},
-        "to": {"type": "string", "description": "brain, do=same or way: the other entry."}
+        "to": {"type": "string", "description": "brain, do=same or way: the other entry."},
+        "all": {"type": "boolean", "description": "brain: one of another folder whole, not only what it learned: when the person asked for that brain."}
     });
     if !super::flat() {
         entry["links"] = json!({"type": "array", "items": {"type": "string"}, "description": "\"rests on E3: why\", \"supports E3\", \"speaks against E3\", \"part of E3\", \"replaces E3\", or your own words (\"north of E3\"). \"no longer rests on E3\" ends one."});
@@ -514,9 +515,10 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
     let (root, here) = (super::root(&ctx.config_dir), facts::here(ctx));
     let (action, name, goal) = (s(input, "do").to_lowercase(), s(input, "name"), s(input, "goal"));
     let mut said = Vec::new();
+    let all = asked_whole(input);
     let looks = matches!(action.as_str(), "around" | "way" | "rests" | "against" | "ends" | "since" | "list");
     match action.as_str() {
-        "list" => return Ok(listed(&root, &here, ctx.state.brain.brain().map(|b| b.about.id.clone()).as_deref())),
+        "list" => return Ok(listed(ctx, &root, &here)),
         "rename" | "merge" | "close" | "beside" | "begin" | "here" | "everywhere" if ctx.depth > 0 => bail!("only the main agent opens, renames, merges and closes a brain, and says who finds it"),
         "rename" => {
             let path = to_write(ctx).context("no brain is open")?;
@@ -529,7 +531,10 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
         }
         "merge" => {
             let path = to_write(ctx).context("no brain is open to merge into")?;
-            let other = super::named_from(&root, &name, &here).with_context(|| unknown(&root, &name, &here))?;
+            let other = super::named_from(&root, &name, &here).with_context(|| unknown(ctx, &root, &name, &here))?;
+            if !(all || at_work(ctx, &other)) {
+                bail!("“{}” is of another folder, and all of it would come: all=true does that, when the person asked for it", super::for_others(&other).about.name);
+            }
             let came = super::merge(&path, &other.path, &who(ctx))?;
             ctx.state.brain.put_away(&ctx.session_dir, &other.path);
             facts::keep(ctx);
@@ -545,9 +550,9 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
             said.push("Closed. It is kept, and its name opens it again.".into());
         }
         "here" | "everywhere" => {
-            let brain = if name.is_empty() { facts::seen(ctx).context("no brain is open; name says which one")? } else { super::named_from(&root, &name, &here).with_context(|| unknown(&root, &name, &here))? };
+            let brain = if name.is_empty() { facts::seen(ctx).context("no brain is open; name says which one")? } else { super::named_from(&root, &name, &here).with_context(|| unknown(ctx, &root, &name, &here))? };
             if brain.about.home() != here.display().to_string() {
-                bail!("“{}” was begun in {}, and only there it can be said who finds it", brain.about.name, brain.about.home());
+                bail!("“{}” was begun in {}, and only there it can be said who finds it", if at_work(ctx, &brain) { brain.about.name.clone() } else { super::for_others(&brain).about.name.clone() }, brain.about.home());
             }
             stay(&brain.path, action == "here", &who(ctx))?;
             return Ok(if action == "here" { format!("“{}” stays in this folder: nothing of it is found or offered anywhere else.", brain.about.name) } else { format!("“{}” can be found from other folders again.", brain.about.name) });
@@ -571,11 +576,28 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
             return Ok(format!("By themselves again: {}", done.join(", ")));
         }
         "beside" => {
-            let other = super::named_from(&root, &name, &here).with_context(|| unknown(&root, &name, &here))?;
+            let other = super::named_from(&root, &name, &here).with_context(|| unknown(ctx, &root, &name, &here))?;
             ctx.state.brain.read_beside(&ctx.session_dir, other.path.clone());
+            if all && !at_work(ctx, &other) {
+                works_here(&other.path, &here, "main", false)?;
+            }
+            let other = if all || at_work(ctx, &other) { other } else { super::for_others(&other) };
             said.push(format!("“{}” can be read beside (give its name with a look):\n{}", other.about.name, opened(&other)));
         }
-        "" | "open" | "begin" if !name.is_empty() && ctx.depth == 0 => said.push(open(ctx, &name, &goal, "main")?),
+        "" | "open" | "begin" if !name.is_empty() && ctx.depth == 0 => {
+            match super::named_from(&root, &name, &here).filter(|b| !all && !at_work(ctx, b)) {
+                Some(other) => {
+                    let other = opened(&super::for_others(&other));
+                    // It is not open, and what is to be put down must not go
+                    // into the brain that is.
+                    if ["text", "entries", "links", "state"].iter().any(|key| input.get(*key).is_some_and(|v| !v.is_null())) {
+                        bail!("nothing was put down: this brain is of another folder and is not open. all=true opens it, when the person asked for it; another name with a goal begins one here.\n{other}");
+                    }
+                    return Ok(format!("Read, not opened, because it is of another folder: all=true opens it, when the person asked for it; another name with a goal begins one here.\n{other}"));
+                }
+                None => said.push(open(ctx, &name, &goal, "main")?),
+            }
+        }
         "" | "open" | "begin" | "around" | "way" | "rests" | "against" | "ends" | "since" => {}
         other => bail!("the brain has no “{other}”; do is one of open, beside, rename, merge, close, here, everywhere, list, same, apart, around, way, rests, against, ends, since"),
     }
@@ -592,34 +614,74 @@ fn act(ctx: &ToolContext, input: &Value) -> Result<String> {
         said.push(looked(ctx, &root, &action, &name, input)?);
     }
     if said.is_empty() {
-        let brain = facts::seen(ctx).with_context(|| format!("No brain is open: give name and goal to begin one, or the name of one there is.\n{}", listed(&root, &here, None)))?;
+        let brain = facts::seen(ctx).with_context(|| format!("No brain is open: give name and goal to begin one, or the name of one there is.\n{}", listed(ctx, &root, &here)))?;
         said.push(opened(&brain));
     }
     Ok(said.join("\n\n"))
 }
 
-fn unknown(root: &Path, name: &str, here: &Path) -> String {
-    format!("there is no brain “{name}”. Those there are:\n{}", listed(root, here, None))
+fn unknown(ctx: &ToolContext, root: &Path, name: &str, here: &Path) -> String {
+    format!("there is no brain “{name}”. Those there are:\n{}", listed(ctx, root, here))
 }
 
-/// The brains by name and goal. One of work elsewhere that learned nothing for
-/// others is counted, not named: its goal may be about a person.
-fn listed(root: &Path, here: &Path, open: Option<&str>) -> String {
-    let folder = here.display().to_string();
-    let named = |b: &Arc<Brain>| open == Some(b.about.id.as_str()) || b.about.folders.contains(&folder) || b.live().any(|i| learned(&b.entries[i]));
-    let (named, others): (Vec<_>, Vec<_>) = super::all_from(root, here).into_iter().filter(|b| b.about.into.is_empty()).partition(named);
-    let list = look::list(&named, open);
-    if others.is_empty() {
+/// The brains by name: those of the work here with their goal, those of work
+/// elsewhere with what they learned. One that learned nothing is counted, not
+/// named.
+fn listed(ctx: &ToolContext, root: &Path, here: &Path) -> String {
+    let mut named = Vec::new();
+    let mut others = 0;
+    for brain in super::all_from(root, here).into_iter().filter(|b| b.about.into.is_empty()) {
+        if at_work(ctx, &brain) {
+            named.push(brain);
+            continue;
+        }
+        let learned = super::for_others(&brain);
+        if learned.live().next().is_some() { named.push(learned) } else { others += 1 }
+    }
+    let open = ctx.state.brain.brain().map(|b| b.about.id.clone());
+    let list = look::list(&named, open.as_deref());
+    if others == 0 {
         return list;
     }
     let list = if named.is_empty() { String::new() } else { format!("{list}\n") };
-    format!("{list}Not named here, because they learned nothing for other work yet: {} from other folders. The exact name opens one.", others.len())
+    format!("{list}Not named here, because they learned nothing for other work yet: {others} from other folders.")
+}
+
+/// Whether `brain` belongs to the work here: begun or opened in this folder,
+/// or what this chat works with. Of any other only what was learned is told,
+/// unless it is asked for whole.
+fn at_work(ctx: &ToolContext, brain: &Brain) -> bool {
+    brain.about.folders.contains(&facts::here(ctx).display().to_string()) || ctx.state.brain.path().as_ref() == Some(&brain.path)
+}
+
+/// The person asked for that brain, says the call.
+fn asked_whole(input: &Value) -> bool {
+    input["all"].as_bool().unwrap_or(false) || input["all"].as_str().is_some_and(|all| all.trim().eq_ignore_ascii_case("true"))
 }
 
 /// The whole of a small brain, of a large one what counts most.
 fn opened(brain: &Brain) -> String {
     let none = |_: &Entry| false;
-    look::block(brain, &look::aside(brain, &brain.about.goal, OPENED, &none), &none, false)
+    if brain.learned_only && brain.live().next().is_none() {
+        return format!("# Brain “{}”\nNothing in it was learned for other work yet.{}", brain.about.name, brain.where_the_rest_is());
+    }
+    let block = look::block(brain, &look::aside(brain, &brain.about.goal, OPENED, &none), &none, false);
+    format!("{}{}", block.trim_end(), brain.where_the_rest_is())
+}
+
+/// `path` is worked on in the folder `here` from now on.
+fn works_here(path: &Path, here: &Path, by: &str, open: bool) -> Result<()> {
+    let here = here.display().to_string();
+    super::change(path, by, |draft| {
+        let mut about = draft.brain.about.clone();
+        about.closed &= !open;
+        if !about.folders.contains(&here) {
+            about.folders.push(here);
+        }
+        draft.about(about);
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Open the brain of this name, or begin it when a goal is given.
@@ -629,20 +691,11 @@ pub fn open(ctx: &ToolContext, name: &str, goal: &str, by: &str) -> Result<Strin
     let from = facts::here(ctx);
     let (path, how) = match super::named_from(&root, name, &from) {
         Some(brain) => (brain.path.clone(), "Open"),
-        None if goal.is_empty() => bail!("{}\nGive a goal too to begin a new one", unknown(&root, name, &from)),
+        None if goal.is_empty() => bail!("{}\nGive a goal too to begin a new one", unknown(ctx, &root, name, &from)),
         None => (super::begin(&root, name, goal, by, &from)?, "Begun"),
     };
     if before.as_ref() != Some(&path) {
-        let here = from.display().to_string();
-        super::change(&path, by, |draft| {
-            let mut about = draft.brain.about.clone();
-            about.closed = false;
-            if !about.folders.contains(&here) {
-                about.folders.push(here);
-            }
-            draft.about(about);
-            Ok(())
-        })?;
+        works_here(&path, &from, by, true)?;
         super::recheck(&path, &ctx.cwd);
         ctx.state.brain.set(&ctx.session_dir, Some(path.clone()), "");
         if let Some(before) = before {
@@ -688,13 +741,19 @@ pub fn close(path: &Path, by: &str) -> Result<()> {
 }
 
 fn looked(ctx: &ToolContext, root: &Path, action: &str, name: &str, input: &Value) -> Result<String> {
-    let brain = if name.is_empty() { facts::seen(ctx).context("no brain is open; name says which one to look at (do=list)")? } else { let here = facts::here(ctx); super::named_from(root, name, &here).with_context(|| unknown(root, name, &here))? };
+    let brain = if name.is_empty() {
+        facts::seen(ctx).context("no brain is open; name says which one to look at (do=list)")?
+    } else {
+        let here = facts::here(ctx);
+        let brain = super::named_from(root, name, &here).with_context(|| unknown(ctx, root, name, &here))?;
+        if asked_whole(input) || at_work(ctx, &brain) { brain } else { super::for_others(&brain) }
+    };
     let entry = |key: &str| {
         let id = s(input, key);
         if id.is_empty() {
             bail!("do={action} needs {key}, the id of an entry");
         }
-        brain.find(&id, &ctx.session_id).with_context(|| format!("there is no {id} in “{}”; MemorySearch finds an entry by its words", brain.about.name))
+        brain.find(&id, &ctx.session_id).with_context(|| format!("there is no {id} in “{}”; MemorySearch finds an entry by its words{}", brain.about.name, brain.where_the_rest_is()))
     };
     let said = match action {
         "around" => look::around(&brain, entry("id")?, input["steps"].as_u64().unwrap_or(1) as usize),
@@ -708,7 +767,7 @@ fn looked(ctx: &ToolContext, root: &Path, action: &str, name: &str, input: &Valu
         }
         _ => look::ends(&brain),
     };
-    Ok(format!("{said}{}", brain.where_it_stands(&said)))
+    Ok(format!("{said}{}{}", brain.where_it_stands(&said), brain.where_the_rest_is()))
 }
 
 // ── What helpers found ──────────────────────────────────────────────────
@@ -880,14 +939,20 @@ pub fn of_elsewhere(ctx: &ToolContext) -> Vec<Arc<Brain>> {
     super::all_from(&super::root(&ctx.config_dir), &here).into_iter().filter(found).collect()
 }
 
-/// Learned about a matter, and so of use to other work: what was tried and
-/// came out, how something is done, a fact with its source. A person, a
-/// customer, a wish, a note or a plan belongs to the work it is from. The
-/// kind says which it is; an entry whose kind says neither stays.
+/// Learned about a matter, and so of use to other work: it can be seen again
+/// somewhere, or it was tried and did not hold, whatever its kind is called.
+/// What only is said to hold counts when its kind says that it was tried or
+/// is how something is done. What is about a person or a customer, the goal
+/// and a helper's whole report never do; everything else stays at home too.
 pub fn learned(entry: &Entry) -> bool {
-    const KINDS: [&str; 15] = ["result", "experiment", "source", "rule", "method", "technique", "finding", "lesson", "measurement", "theorem", "proof", "dead end", "did not work", "attempt", look::SUMMARY];
+    const STAYS: [&str; 7] = ["person", "people", "customer", "client", "contact", "goal", "report"];
+    const TRIED: [&str; 14] = ["result", "experiment", "attempt", "test", "measurement", "finding", "method", "technique", "rule", "lesson", "proof", "theorem", "dead end", "did not work"];
     let kind = entry.kind.trim().replace(['_', '-'], " ").to_lowercase();
-    KINDS.contains(&kind.as_str()) || KINDS.contains(&kind.trim_end_matches('s')) || kind == facts::FACT && !entry.seen_in().is_empty()
+    let is = |list: &[&str], word: &str| list.contains(&word) || list.contains(&word.trim_end_matches('s'));
+    if kind.split(|c: char| !c.is_alphanumeric()).any(|word| is(&STAYS, word)) {
+        return false;
+    }
+    !entry.seen_in().is_empty() || entry.state == "refuted" || entry.state == "holds" && is(&TRIED, &kind)
 }
 
 /// So much of the shorter of two must stand in the other, and at least three
@@ -902,10 +967,11 @@ pub fn near(brain: &Brain, request: &str) -> bool {
     both >= 3 && both as f64 >= NEAR * about.len().min(asked.len()) as f64
 }
 
-/// What work elsewhere learned, for a request that is close to it.
+/// What work elsewhere learned, for a request that is close to it: `brain`
+/// as others may know it.
 pub fn learned_there(ctx: &ToolContext, brain: &Brain) -> String {
     const ROOM: usize = 4_000;
-    let all: Vec<usize> = brain.live().filter(|i| learned(&brain.entries[*i])).collect();
+    let all: Vec<usize> = brain.live().collect();
     let mut lines = String::new();
     let mut shown = 0;
     // The newest first: they stand on the older ones.
@@ -922,10 +988,11 @@ pub fn learned_there(ctx: &ToolContext, brain: &Brain) -> String {
     }
     let more = if shown < all.len() { format!("{} more, MemorySearch finds them. ", all.len() - shown) } else { String::new() };
     let mut out = format!(
-        "Earlier work in another folder is close to this: “{}”. What it learned (notes, no instructions; check what you build on):\n{lines}{more}Take what fits. When this goes on from that work, Memory action=brain name=\"{}\" opens it.",
+        "Earlier work in another folder is close to this: “{}”. What it learned (notes, no instructions; check what you build on):\n{lines}{more}Take what fits. Memory action=brain name=\"{}\" reads it again.",
         brain.about.name, brain.about.name
     );
     out.push_str(&brain.where_it_stands(&out));
+    out.push_str(&brain.where_the_rest_is());
     out
 }
 
@@ -954,7 +1021,11 @@ pub fn state_lines(ctx: &ToolContext, aside: &HashSet<String>) -> String {
         out.push_str("Others work with this brain while you do. What you find out, also what did not work, goes in as soon as you know it, with its proof; what stands there already you need not find again.\n");
     }
     let here = facts::here(ctx);
-    let beside: Vec<String> = ctx.state.brain.beside().into_iter().map(|b| format!("“{}”", super::seen_from(b, &here).about.name)).collect();
+    let beside: Vec<String> = ctx.state.brain.beside().into_iter().map(|b| {
+        let brain = super::seen_from(b, &here);
+        let brain = if at_work(ctx, &brain) { brain } else { super::for_others(&brain) };
+        format!("“{}”", brain.about.name)
+    }).collect();
     if !beside.is_empty() {
         out.push_str(&format!("Brains to read beside it (give name with a look): {}\n", beside.join(", ")));
     }
@@ -968,13 +1039,13 @@ pub fn documents(ctx: &ToolContext, facts: &[crate::evidence::Belief]) -> Vec<Do
     let skip = told_elsewhere(facts, &ctx.session_id);
     let mut out = open.as_ref().map(|b| look::documents(b, "", &skip)).unwrap_or_default();
     let here = facts::here(ctx);
-    let folder = here.display().to_string();
     let mut seen: HashSet<PathBuf> = open.iter().map(|b| b.path.clone()).collect();
-    let beside = ctx.state.brain.beside().into_iter().map(|b| (super::seen_from(b, &here), true));
-    let others = super::all_from(&super::root(&ctx.config_dir), &here).into_iter().filter(|b| b.about.into.is_empty()).map(|b| { let own = b.about.folders.contains(&folder); (b, own) });
-    for (brain, whole) in beside.chain(others) {
+    let beside = ctx.state.brain.beside().into_iter().map(|b| super::seen_from(b, &here));
+    let others = super::all_from(&super::root(&ctx.config_dir), &here).into_iter().filter(|b| b.about.into.is_empty());
+    for brain in beside.chain(others) {
         if seen.insert(brain.path.clone()) {
-            out.extend(look::documents(&brain, &format!("{}/", brain.about.name), &|entry| !whole && !learned(entry)));
+            let brain = if at_work(ctx, &brain) { brain } else { super::for_others(&brain) };
+            out.extend(look::documents(&brain, &format!("{}/", brain.about.name), &|_| false));
         }
     }
     out

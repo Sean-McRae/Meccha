@@ -391,9 +391,27 @@ pub fn since(brain: &Brain, at: &str) -> String {
     lines.join("\n")
 }
 
+/// The newest that was learned, in few words. Text from outside is counted
+/// only: this stands where nobody looks for foreign text.
+pub fn gist(brain: &Brain) -> String {
+    let newest: Vec<usize> = brain.live().filter(|i| brain.entries[*i].trust != Trust::Untrusted).collect();
+    let told: Vec<String> = newest.iter().rev().take(2).map(|i| short(&brain.entries[*i].text, 100)).collect();
+    let more = brain.live().count() - told.len();
+    match (told.is_empty(), more) {
+        (true, _) => format!("{more} from sources outside"),
+        (_, 0) => told.join("; "),
+        _ => format!("{}; {more} more", told.join("; ")),
+    }
+}
+
 /// Which of the brains there are, for choosing one.
 pub fn list(brains: &[std::sync::Arc<Brain>], open: Option<&str>) -> String {
     let line = |b: &std::sync::Arc<Brain>| {
+        if b.learned_only {
+            let line = format!("- “{}” (work in another folder), learned: {}", b.about.name, gist(b));
+            let rest = b.where_it_stands(&line).replace('\n', " · ");
+            return format!("{line}{rest}");
+        }
         let count = |state: &str| b.live().filter(|i| b.entries[*i].state == state).count();
         let (holds, open_ends) = (count("holds"), count("open") + count("under test"));
         let mark = if open == Some(b.about.id.as_str()) { " (open now)" } else if b.about.stays { " (stays in this folder)" } else if b.about.closed { " (closed)" } else { "" };

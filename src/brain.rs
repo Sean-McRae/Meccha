@@ -18,7 +18,9 @@
 //!
 //! A brain has a home, the folder it was begun in. There it is whole. Seen
 //! from any other folder it is without the codes and passwords somebody put
-//! down in it ([`seen_from`]), and it says where they stand.
+//! down in it ([`seen_from`]), and it says where they stand. A folder where
+//! nobody asked for it sees what was learned, not what it was for
+//! ([`for_others`]).
 
 use crate::evidence::{Belief, Evidence, Trust};
 use anyhow::{bail, Context, Result};
@@ -86,6 +88,17 @@ impl About {
     /// The folder it was begun in.
     pub fn home(&self) -> &str {
         self.folders.first().map_or("", String::as_str)
+    }
+
+    /// What it is called where its name would tell its goal.
+    fn handle(&self) -> String {
+        format!("Work {}", self.id.rsplit('-').next().unwrap_or(""))
+    }
+
+    /// A mission's brain is named by the first words of its goal.
+    fn named_by_goal(&self) -> bool {
+        let name = self.name.trim_end_matches('…').trim_end();
+        !name.is_empty() && crate::memory::entries::short(&self.goal, usize::MAX).starts_with(name)
     }
 }
 
@@ -223,6 +236,9 @@ pub struct Brain {
     pub left_out: HashSet<usize>,
     /// The folder where all of it stands, when anything was left out.
     pub elsewhere: Option<String>,
+    /// Only what was learned is in here, and so many entries stand at home.
+    pub learned_only: bool,
+    pub rest: usize,
 }
 
 /// A link in the words the program understands, or as it was said.
@@ -539,6 +555,54 @@ impl Brain {
         out
     }
 
+    /// Only what was learned, without what the work was for. What the rest
+    /// made doubtful stays so.
+    fn only_learned(&self) -> Self {
+        let whole = |i: usize| self.place(&self.entries[i].id).unwrap_or(i);
+        let goes = |i: &usize| !self.entries[whole(*i)].gone && tool::learned(&self.entries[whole(*i)]) && tool::learned(&self.entries[*i]);
+        let kept: Vec<usize> = (0..self.entries.len()).filter(goes).collect();
+        let place: HashMap<usize, usize> = kept.iter().enumerate().map(|(new, old)| (*old, new)).collect();
+        // The task it came up in is as much the person's request as the goal.
+        let without_task = |entry: &Entry| Entry { task: String::new(), ..entry.clone() };
+        let mut out = Brain { path: self.path.clone(), about: self.about.clone(), rows: self.rows, updated: self.updated.clone(), top: self.top, elsewhere: self.elsewhere.clone(), learned_only: true, ..Default::default() };
+        if out.about.named_by_goal() {
+            out.about.name = out.about.handle();
+        }
+        out.about.goal.clear();
+        out.entries = kept.iter().map(|i| without_task(&self.entries[*i])).collect();
+        out.index = out.entries.iter().enumerate().map(|(i, e)| (e.id.clone(), i)).collect();
+        out.also = self.also.iter().filter_map(|(name, i)| Some((name.clone(), *place.get(i)?))).collect();
+        let mut links: HashMap<usize, usize> = HashMap::new();
+        for (i, link) in self.links.iter().enumerate() {
+            if out.index.contains_key(&link.from) && out.index.contains_key(&link.to) {
+                links.insert(i, out.links.len());
+                out.links.push(link.clone());
+            }
+        }
+        for (at, by, mark) in &self.history {
+            let mark = match mark {
+                Mark::Entry(i, old) => place.get(i).map(|i| Mark::Entry(*i, old.as_ref().filter(|old| tool::learned(old)).map(|old| Box::new(without_task(old))))),
+                Mark::Link(i) => links.get(i).map(|i| Mark::Link(*i)),
+            };
+            out.history.extend(mark.map(|mark| (at.clone(), by.clone(), mark)));
+        }
+        out.settle();
+        out.doubt = kept.iter().map(|i| self.doubt[*i].clone()).collect();
+        out.outside = kept.iter().map(|i| self.outside[*i].clone()).collect();
+        out.rest = self.live().count() - out.live().count();
+        out
+    }
+
+    /// How much more there is at home, for an answer that shows what was
+    /// learned.
+    pub fn where_the_rest_is(&self) -> String {
+        if self.rest == 0 {
+            return String::new();
+        }
+        let home = if self.about.home().is_empty() { "the folder it was begun in" } else { self.about.home() };
+        format!("\n{} more {} in “{}” at its home, {home}. all=true shows that too, without codes: for when the person asked for this brain.", self.rest, if self.rest == 1 { "entry stands" } else { "entries stand" }, self.about.name)
+    }
+
     /// Where the rest stands, for an answer in which something is left out.
     pub fn where_it_stands(&self, said: &str) -> String {
         match &self.elsewhere {
@@ -553,8 +617,29 @@ impl Brain {
     }
 }
 
-type Shown = HashMap<PathBuf, (Arc<Brain>, Arc<Brain>)>;
+/// By file and which view: what it was made of, and what was made.
+type Shown = HashMap<(PathBuf, bool), (Arc<Brain>, Arc<Brain>)>;
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+
+/// The view of `brain` that `make` makes, once for each state of it.
+fn view(brain: Arc<Brain>, learned: bool, make: fn(&Brain) -> Brain) -> Arc<Brain> {
+    let mut shown = SHOWN.lock().unwrap_or_else(|p| p.into_inner());
+    let shown = shown.get_or_insert_with(HashMap::new);
+    let key = (brain.path.clone(), learned);
+    if let Some((_, copy)) = shown.get(&key).filter(|(of, _)| Arc::ptr_eq(of, &brain)) {
+        return copy.clone();
+    }
+    let copy = Arc::new(make(&brain));
+    shown.insert(key, (brain, copy.clone()));
+    copy
+}
+
+/// What a folder where nobody asked for `brain` may know of it: what was
+/// learned, by its name, and not its goal, which is often the person's own
+/// request. `brain` as [`seen_from`] gives it.
+pub fn for_others(brain: &Arc<Brain>) -> Arc<Brain> {
+    if brain.learned_only { brain.clone() } else { view(brain.clone(), true, Brain::only_learned) }
+}
 
 /// `brain` as an agent in the folder `here` sees it: whole at home, without
 /// codes and passwords everywhere else, also where it was opened. Every way
@@ -563,14 +648,7 @@ pub fn seen_from(brain: Arc<Brain>, here: &Path) -> Arc<Brain> {
     if brain.about.home() == here.display().to_string() {
         return brain;
     }
-    let mut shown = SHOWN.lock().unwrap_or_else(|p| p.into_inner());
-    let shown = shown.get_or_insert_with(HashMap::new);
-    if let Some((_, copy)) = shown.get(&brain.path).filter(|(of, _)| Arc::ptr_eq(of, &brain)) {
-        return copy.clone();
-    }
-    let copy = Arc::new(brain.without_codes());
-    shown.insert(brain.path.clone(), (brain, copy.clone()));
-    copy
+    view(brain, false, Brain::without_codes)
 }
 
 // ── Reading and writing ─────────────────────────────────────────────────
@@ -611,7 +689,7 @@ fn pick(all: &[Arc<Brain>], name: &str) -> Option<Arc<Brain>> {
     // From another folder it has the name without what was left out.
     let short = crate::memory::codes::for_another_chat(name.trim()).to_lowercase();
     let name = name.trim().to_lowercase();
-    let is = |b: &&Arc<Brain>| b.about.into.is_empty() && (b.about.id == name || [&name, &short].contains(&&b.about.name.to_lowercase()));
+    let is = |b: &&Arc<Brain>| b.about.into.is_empty() && (b.about.id == name || b.about.handle().to_lowercase() == name || [&name, &short].contains(&&b.about.name.to_lowercase()));
     all.iter().find(|b| is(b) && !b.about.closed).or_else(|| all.iter().find(is)).cloned()
 }
 

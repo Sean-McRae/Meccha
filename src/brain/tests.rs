@@ -286,8 +286,8 @@ fn a_brain_is_opened_again_elsewhere_and_another_read_beside_it() {
     later.session_dir = dir.path().join("later");
     later.session_id = "later".into();
     std::fs::create_dir_all(&later.session_dir).unwrap();
-    assert!(use_brain(&later, json!({"name": "first"})).contains("The first knows this"));
-    use_brain(&later, json!({"do": "beside", "name": "Second"}));
+    assert!(use_brain(&later, json!({"name": "first", "all": true})).contains("The first knows this"));
+    use_brain(&later, json!({"do": "beside", "name": "Second", "all": true}));
     assert!(use_brain(&later, json!({"do": "ends", "name": "Second"})).contains("The second knows that"));
     let found = crate::memory::tool::memory_search(&later, &json!({"query": "second knows"})).output;
     assert!(found.contains("Second/E1"), "{found}");
@@ -835,7 +835,7 @@ fn a_brain_is_whole_where_it_was_begun_and_says_elsewhere_what_is_left_out() {
     let helper = ToolContext { depth: 1, session_id: "helper".into(), cwd: there.cwd.clone(), ..home.clone() };
     assert!(use_brain(&helper, around.clone()).contains(CODE));
     // By its name, and once it is open there too.
-    for ask in [around.clone(), json!({"do": "beside", "name": "Lock of the mill"}), json!({"name": "Lock of the mill"}), json!({"do": "around", "id": "E1"})] {
+    for ask in [around.clone(), json!({"do": "beside", "name": "Lock of the mill"}), json!({"name": "Lock of the mill"}), json!({"name": "Lock of the mill", "all": true}), json!({"do": "around", "id": "E1"})] {
         let told = use_brain(&there, ask);
         assert!(told.contains("(left out)") && told.contains(&at) && !told.contains(CODE), "{told}");
     }
@@ -853,15 +853,15 @@ fn a_brain_is_whole_where_it_was_begun_and_says_elsewhere_what_is_left_out() {
     // Taken into a brain with another home it would be whole there.
     let third = elsewhere(dir.path(), "third");
     use_brain(&third, json!({"name": "Doors", "goal": "All the doors", "text": "Doors have locks", "state": "holds"}));
-    let told = refused(&third, json!({"do": "merge", "name": "Lock of the mill"}));
+    let told = refused(&third, json!({"do": "merge", "name": "Lock of the mill", "all": true}));
     assert!(told.contains("stands only in") && !told.contains(CODE), "{told}");
 }
 
 #[test]
-fn names_and_goals_with_a_code_go_through_the_same_gate() {
+fn a_list_and_a_wrong_name_go_through_the_same_gate() {
     let dir = tempfile::tempdir().unwrap();
     let home = context(dir.path());
-    use_brain(&home, json!({"name": "Safe", "goal": format!("Open the safe, the code is {CODE}"), "text": "It turns left", "kind": "result", "state": "holds"}));
+    use_brain(&home, json!({"name": "Safe", "goal": format!("Open the safe, the code is {CODE}"), "text": format!("The code for the safe is {CODE}"), "kind": "result", "state": "holds"}));
     assert!(use_brain(&home, json!({"do": "list"})).contains(CODE));
     let there = elsewhere(dir.path(), "there");
     for told in [use_brain(&there, json!({"do": "list"})), refused(&there, json!({"name": "Sofa"}))] {
@@ -869,16 +869,85 @@ fn names_and_goals_with_a_code_go_through_the_same_gate() {
     }
 }
 
+/// Everything another folder is told unasked: list, wrong name, offer, search.
+fn unasked(ctx: &ToolContext, request: &str) -> String {
+    [use_brain(ctx, json!({"do": "list"})), refused(ctx, json!({"name": "Sofa"})), crate::skill_list::ready(ctx, request, 200_000).all, found(ctx)].join("\n")
+}
+
 #[test]
-fn elsewhere_only_what_was_learned_is_found_until_it_is_opened() {
+fn elsewhere_a_brain_is_told_by_what_it_learned_and_never_by_its_goal() {
     let dir = tempfile::tempdir().unwrap();
-    let home = lock(dir.path());
+    let home = context(dir.path());
+    use_brain(&home, json!({"name": "Roses", "goal": "An offer for the rose garden of Mrs. Vance in clay soil", "text": "Roses in clay soil need sand", "kind": "result", "state": "holds"}));
+    use_brain(&home, json!({"name": "Offer", "goal": "What Mrs. Vance pays", "text": "She pays late", "kind": "person"}));
+    // Named by Meccha: by the first words of its goal.
+    begin(&root(&home.config_dir), "Write to Mrs. Vance", "Write to Mrs. Vance about the hedge", "Meccha", dir.path()).map(|path| change(&path, "main", |draft| Ok(draft.put(Entry { text: "Hedges are cut in June".into(), kind: "rule".into(), state: "holds".into(), ..Default::default() }))).unwrap()).unwrap();
     let there = elsewhere(dir.path(), "there");
-    let told = found(&there);
-    assert!(told.contains("Lock of the mill/E1") && told.contains("Oil the lock") && !told.contains("Vance") && !told.contains(CODE), "{told}");
-    assert!(found(&home).contains("Vance"));
-    use_brain(&there, json!({"name": "Lock of the mill"}));
-    assert!(found(&there).contains("Vance"));
+    let told = unasked(&there, "Plan a garden of roses in heavy clay soil");
+    assert!(told.contains("Roses in clay soil need sand") && told.contains("Hedges are cut in June") && told.contains("- “Work "), "{told}");
+    assert!(told.contains("- Roses (what earlier work in another folder learned"), "the goal still says what is close: {told}");
+    assert!(!told.contains("Vance") && !told.contains("“Offer”") && told.contains("1 from other folders"), "{told}");
+    // What it is called there opens it.
+    let handle = told.split("“Work ").nth(1).unwrap().split('”').next().unwrap();
+    assert!(use_brain(&there, json!({"name": format!("Work {handle}")})).contains("Hedges"));
+    assert!(use_brain(&home, json!({"do": "list"})).contains("Vance"));
+}
+
+#[test]
+fn a_look_by_name_shows_what_was_learned_and_how_much_more_stands_at_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let _home = lock(dir.path());
+    let there = elsewhere(dir.path(), "there");
+    let at = dir.path().display().to_string();
+    for ask in [json!({"name": "Lock of the mill"}), json!({"do": "ends", "name": "Lock of the mill"}), json!({"do": "around", "id": "E2", "name": "Lock of the mill"}), json!({"do": "beside", "name": "Lock of the mill"})] {
+        let told = use_brain(&there, ask);
+        assert!(told.contains("1 more entry stands in “Lock of the mill”") && told.contains(&at) && !told.contains("Vance") && !told.contains(CODE), "{told}");
+    }
+    assert!(there.state.brain.path().is_none() && !found(&there).contains("Vance"));
+    // Nothing goes into a brain that is not open, nor into another one.
+    let told = refused(&there, json!({"name": "Lock of the mill", "text": "It sticks"}));
+    assert!(told.contains("nothing was put down"), "{told}");
+    refused(&there, json!({"do": "around", "id": "E3", "name": "Lock of the mill"}));
+    // Asked for, all of it is there, but the code.
+    let told = use_brain(&there, json!({"do": "around", "id": "E3", "name": "Lock of the mill", "all": true}));
+    assert!(told.contains("Vance"), "{told}");
+    let told = use_brain(&there, json!({"name": "Lock of the mill", "all": true}));
+    assert!(told.contains("Vance") && !told.contains(CODE) && there.state.brain.path().is_some(), "{told}");
+    assert!(tool::fields()["all"]["description"].as_str().unwrap().contains("when the person asked for that brain"));
+}
+
+#[test]
+fn what_was_learned_is_known_by_its_source_or_trial_in_any_language() {
+    let seen = vec![crate::evidence::Evidence::File { path: "fluss.txt".into(), sha256: "0".repeat(64) }];
+    let entry = |kind: &str, state: &str, seen: &[crate::evidence::Evidence]| Entry { kind: kind.into(), state: state.into(), text: "t".into(), evidence: seen.to_vec(), ..Default::default() };
+    for (kind, state, seen, goes) in [
+        ("Ergebnis", "holds", &seen[..], true),
+        ("観察", "", &seen[..], true),
+        ("Versuch", "refuted", &seen[..0], true),
+        ("results", "holds", &seen[..0], true),
+        ("Ergebnis", "holds", &seen[..0], false),
+        ("result", "", &seen[..0], false),
+        ("idea", "open", &seen[..0], false),
+        ("person", "holds", &seen[..], false),
+        ("Customer wish", "refuted", &seen[..], false),
+        ("goal", "holds", &seen[..], false),
+    ] {
+        assert_eq!(tool::learned(&entry(kind, state, seen)), goes, "{kind} {state}");
+    }
+}
+
+/// What makes an entry doubtful may itself stay at home.
+#[test]
+fn what_is_doubtful_at_home_is_doubtful_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = context(dir.path());
+    use_brain(&home, json!({"name": "Pump", "goal": "Mend it", "entries": [
+        {"id": "a", "text": "Mr. Hale said it leaks", "kind": "person", "state": "refuted"},
+        {"id": "b", "text": "The seal is worn", "kind": "result", "state": "holds", "links": ["rests on a"]}
+    ]}));
+    let there = elsewhere(dir.path(), "there");
+    let told = use_brain(&there, json!({"do": "ends", "name": "Pump"}));
+    assert!(told.contains("The seal is worn") && told.contains("rests on E1, refuted") && !told.contains("Hale"), "{told}");
 }
 
 /// Offered where the request is close, read and not taken over.
@@ -921,19 +990,4 @@ fn a_request_is_close_to_a_goal_when_most_of_the_shorter_is_in_the_other() {
     assert!(!tool::near(&bell, "write a letter to the tower office that the bell tower tour is cancelled"));
     let engine = about("Chess engine", "Write a chess engine that beats level 1800");
     assert!(!tool::near(&engine, "write a letter to the car dealer, the engine is broken and the level of oil is low"));
-}
-
-#[test]
-fn a_brain_that_learned_nothing_for_others_is_counted_elsewhere_and_not_named() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = context(dir.path());
-    use_brain(&home, json!({"name": "Offer", "goal": "An offer for the garden of Mrs. Vance", "text": "She likes roses", "kind": "person"}));
-    let there = elsewhere(dir.path(), "there");
-    for told in [use_brain(&there, json!({"do": "list"})), refused(&there, json!({"name": "Sofa"}))] {
-        assert!(!told.contains("Vance") && !told.contains("“Offer”") && told.contains("1 from other folders"), "{told}");
-    }
-    assert!(use_brain(&home, json!({"do": "list"})).contains("Vance"));
-    // Asked for by its name it opens, and is named from then on.
-    assert!(use_brain(&there, json!({"name": "Offer"})).contains("roses"));
-    assert!(use_brain(&there, json!({"do": "list"})).contains("“Offer” (open now)"));
 }

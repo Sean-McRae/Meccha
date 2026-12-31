@@ -150,7 +150,11 @@ pub fn of_mission(ctx: &ToolContext, mission: Option<&Mission>) -> Option<PathBu
         // The goal may have been worded anew.
         if !own.is_empty() && super::load(&path).is_some_and(|b| b.about.goal != goal) {
             let _ = super::change(&path, "Meccha", |draft| {
-                let about = super::About { goal: goal.to_string(), ..draft.brain.about.clone() };
+                let mut about = super::About { goal: goal.to_string(), ..draft.brain.about.clone() };
+                // Its name is the goal's first words, until somebody names it.
+                if about.name == crate::memory::entries::short(&draft.brain.about.goal, 60) {
+                    about.name = crate::memory::entries::short(&goal, 60);
+                }
                 draft.about(about);
                 Ok(())
             });

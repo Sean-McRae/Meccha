@@ -156,8 +156,9 @@ pub fn ready(ctx: &ToolContext, request: &str, window: usize) -> Ready {
             added = true;
         }
         for brain in crate::brain::tool::of_elsewhere(ctx).iter().filter(|b| crate::brain::tool::near(b, request)).take(BRAINS) {
-            let about = &brain.about;
-            rows.push_str(&format!("- {} (what earlier work in another folder learned; for a request close to it): {}\n", about.name.replace(": ", " "), about.goal.split_whitespace().collect::<Vec<_>>().join(" ")));
+            // Its goal, which may be a request about somebody, only judged that.
+            let brain = crate::brain::for_others(brain);
+            rows.push_str(&format!("- {} (what earlier work in another folder learned; for a request close to it): {}\n", brain.about.name.replace(": ", " "), crate::brain::look::gist(&brain)));
             added = true;
         }
     }
@@ -200,7 +201,7 @@ pub fn brain_named(ctx: &ToolContext, said: &str) -> Option<std::sync::Arc<crate
     if ctx.depth > 0 || ctx.state.brain.path().is_some() {
         return None;
     }
-    crate::brain::tool::of_here(ctx).into_iter().chain(crate::brain::tool::of_elsewhere(ctx)).find(|b| plain(&b.about.name) == plain(said))
+    crate::brain::tool::of_here(ctx).into_iter().chain(crate::brain::tool::of_elsewhere(ctx).iter().map(crate::brain::for_others)).find(|b| plain(&b.about.name) == plain(said))
 }
 
 /// Rows of what came later, in as much room as the list itself has half of.
