@@ -6,7 +6,7 @@
 //! the place where it is turned on.
 
 use crate::{run_in, run_out, Act, Button, Can, Desk, Focus, Node, Person, Picture, Pointer, Rect, Result, Screen, Sent, Step, Tree, Window, WindowDo};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CString};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -72,6 +72,7 @@ extern "C" {
     fn CGEventKeyboardGetUnicodeString(e: Ptr, most: usize, n: *mut usize, s: *mut u16);
     fn CGEventSetIntegerValueField(e: Ptr, field: u32, v: i64);
     fn CGEventSetFlags(e: Ptr, flags: u64);
+    fn CGEventSetLocation(e: Ptr, at: Point);
     fn CGEventPost(tap: u32, e: Ptr);
     fn CGEventPostToPid(pid: i32, e: Ptr);
     fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
@@ -92,6 +93,7 @@ extern "C" {
     fn AXUIElementCopyMultipleAttributeValues(e: Ptr, names: Ptr, options: u32, out: *mut Ptr) -> i32;
     fn AXUIElementSetAttributeValue(e: Ptr, name: Ptr, v: Ptr) -> i32;
     fn AXUIElementPerformAction(e: Ptr, name: Ptr) -> i32;
+    fn AXUIElementCopyElementAtPosition(app: Ptr, x: f32, y: f32, out: *mut Ptr) -> i32;
     fn AXUIElementGetPid(e: Ptr, pid: *mut i32) -> i32;
     fn AXUIElementSetMessagingTimeout(e: Ptr, seconds: f32) -> i32;
     fn AXValueGetTypeID() -> usize;
@@ -102,6 +104,15 @@ extern "C" {
 #[link(name = "Carbon", kind = "framework")]
 extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
+}
+
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(name: *const c_char) -> Ptr;
+    fn sel_registerName(name: *const c_char) -> Ptr;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
 const UTF8: u32 = 0x0800_0100;
@@ -205,6 +216,63 @@ fn symbol(name: &str) -> Option<*mut c_void> {
     (!p.is_null()).then_some(p)
 }
 
+/// A mouse event for one window alone. Its program believes it only when the
+/// event says itself which window it is for and where in it; those that
+/// AppKit makes do. `frame`: the window's place, `at`: that on the screen.
+fn window_event(kind: u32, at: Point, clicks: u8, window: u64, frame: Rect) -> Option<Cf> {
+    unsafe {
+        let class = c"NSEvent".as_ptr();
+        if objc_getClass(class).is_null() {
+            libc::dlopen(c"/System/Library/Frameworks/AppKit.framework/AppKit".as_ptr(), libc::RTLD_LAZY);
+        }
+        let class = objc_getClass(class);
+        if class.is_null() {
+            return None;
+        }
+        let make: unsafe extern "C" fn(Ptr, Ptr, usize, Point, usize, f64, isize, Ptr, isize, isize, f32) -> Ptr = std::mem::transmute(objc_msgSend as *const c_void);
+        let ask: unsafe extern "C" fn(Ptr, Ptr) -> Ptr = std::mem::transmute(objc_msgSend as *const c_void);
+        // AppKit counts from the bottom of the window.
+        let inside = Point { x: at.x - frame.x as f64, y: (frame.y + frame.h) as f64 - at.y };
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut now);
+        let now = now.tv_sec as f64 + now.tv_nsec as f64 / 1e9;
+        let pressed = if matches!(kind, 1 | 3 | 6 | 7 | 25 | 27) { 1.0 } else { 0.0 };
+        static COUNT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(1);
+        let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pool = objc_autoreleasePoolPush();
+        let say = sel_registerName(c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:".as_ptr());
+        let event = make(class, say, kind as usize, inside, 0, now, window as isize, std::ptr::null(), number, clicks as isize, pressed);
+        let out = if event.is_null() { None } else { Cf::share(ask(event, sel_registerName(c"CGEvent".as_ptr()))) };
+        objc_autoreleasePoolPop(pool);
+        out
+    }
+}
+
+/// Write into an event which window it is for, and where on the screen and
+/// in the window it happens.
+fn into_window(e: &Cf, at: Point, window: u64, frame: Rect) {
+    unsafe {
+        CGEventSetLocation(e.0, at);
+        for field in [51, 91, 92] {
+            CGEventSetIntegerValueField(e.0, field, window as i64);
+        }
+        if let Some(f) = symbol("CGEventSetWindowLocation") {
+            let f: unsafe extern "C" fn(Ptr, Point) = std::mem::transmute(f);
+            f(e.0, Point { x: at.x - frame.x as f64, y: at.y - frame.y as f64 });
+        }
+    }
+}
+
+/// Whether a program draws its window with AppKit's own controls, which are
+/// known to take what is handed to them; none that brings an engine along.
+fn native(pid: u32) -> bool {
+    let path = path_of(pid);
+    let Some(app) = path.split(".app/").next().filter(|a| a.len() < path.len()).map(|a| format!("{a}.app")) else { return !path.is_empty() };
+    let engines = ["electron", "chrom", "cef", "qt", "java", "jbr", "flutter", "xul", "unity", "mono"];
+    let inside = |dir: &str| std::fs::read_dir(format!("{app}/Contents/{dir}")).map(|d| d.flatten().map(|f| f.file_name().to_string_lossy().to_lowercase()).collect::<Vec<_>>()).unwrap_or_default();
+    ![inside("Frameworks"), inside("MacOS"), inside("PlugIns")].concat().iter().any(|f| engines.iter().any(|e| f.starts_with(e)) || f.contains("edge framework") || f.contains("brave browser framework"))
+}
+
 fn attribute(e: &Cf, name: &str) -> Option<Cf> {
     let mut out = std::ptr::null();
     let k = Cf::string(name);
@@ -299,7 +367,17 @@ pub struct Mac {
     held: Vec<String>,
     at: Point,
     /// What is posted goes to this program and window alone.
-    to: Option<(u32, u64)>,
+    to: Option<(u32, u64, Rect)>,
+    /// The window a click was last handed to, and where.
+    clicked: Option<(u64, i32, i32)>,
+    /// The entries of closed menus: what leads there; and by program when
+    /// they were read, for they are many.
+    entries: HashMap<u64, String>,
+    menus: HashMap<u32, (Instant, Vec<Node>)>,
+    natives: HashMap<u32, bool>,
+    /// Programs that did not answer: they show a question of
+    /// their own and say nothing before it is answered.
+    deaf: HashSet<u32>,
     /// Where a pointer of its own was left, there.
     beside: Point,
     own: Vec<u32>,
@@ -470,7 +548,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), deaf: HashSet::new(), beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -621,9 +699,130 @@ impl Mac {
 
     fn found(&mut self, id: u64) -> Result<(Window, Cf)> {
         self.trusted()?;
-        let w = self.windows()?.into_iter().find(|w| w.id == id).ok_or("that window is closed")?;
-        let e = self.element(&w).ok_or("macOS does not say what this window is")?;
-        Ok((w, e))
+        let w = self.there(id)?;
+        let e = if self.deaf.contains(&w.pid) && !self.answers(w.pid) { None } else { self.element(&w) };
+        match e {
+            Some(e) => Ok((w, e)),
+            None if self.answers(w.pid) => Err("macOS does not say what this window is".into()),
+            None => Err(format!("{} names no controls while it waits for an answer to its question: look with screenshot, and click or press keys there by x and y", w.program)),
+        }
+    }
+
+    fn there(&mut self, id: u64) -> Result<Window> {
+        self.windows()?.into_iter().find(|w| w.id == id).ok_or_else(|| "that window is closed".into())
+    }
+
+    /// Whether a program says anything of itself; asked with little patience.
+    fn answers(&mut self, pid: u32) -> bool {
+        let Some(a) = app(pid) else { return false };
+        unsafe { AXUIElementSetMessagingTimeout(a.0, 0.25) };
+        let is = attribute(&a, "AXRole").is_some();
+        if is {
+            self.deaf.remove(&pid);
+        } else {
+            self.deaf.insert(pid);
+        }
+        is
+    }
+
+    /// A mouse event at the place the pointer is at now.
+    fn mouse(&self, kind: u32, button: u32, clicks: u8) -> Ptr {
+        let e = match self.to {
+            Some((_, window, frame)) => window_event(kind, self.at, clicks, window, frame).inspect(|e| into_window(e, self.at, window, frame)),
+            None => None,
+        };
+        let e = match e {
+            Some(e) => {
+                let p = e.0;
+                std::mem::forget(e);
+                p
+            }
+            None => unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, self.at, button) },
+        };
+        if !e.is_null() {
+            unsafe {
+                if clicks > 0 {
+                    CGEventSetIntegerValueField(e, 1, clicks.into());
+                }
+                CGEventSetIntegerValueField(e, 3, button.into());
+            }
+        }
+        e
+    }
+
+    /// Press a button as a click handed to its window. The other way, asking
+    /// the button itself, leaves a program that then puts a question without
+    /// a word until it is answered. `false`: it has to be asked all the same.
+    fn pushed(&mut self, e: &Cf) -> bool {
+        if attribute(e, "AXRole").and_then(|r| r.text()).as_deref() != Some("AXButton") || attribute(e, "AXSubrole").is_some_and(|s| s.text().is_some_and(|s| s.contains("Close") || s.contains("Zoom") || s.contains("Minimize") || s.contains("FullScreen"))) {
+            return false;
+        }
+        let mut pid = 0;
+        unsafe { AXUIElementGetPid(e.0, &mut pid) };
+        let pid = pid as u32;
+        if !*self.natives.entry(pid).or_insert_with(|| native(pid)) || symbol("CGEventSetWindowLocation").is_none() {
+            return false;
+        }
+        let Some(window) = attribute(e, "AXWindow").as_ref().and_then(number_of) else { return false };
+        let place = |e: &Cf| attribute(e, "AXPosition").and_then(|v| v.point(1)).zip(attribute(e, "AXSize").and_then(|v| v.point(2))).map(|(a, s)| rect(a, s));
+        let Some(mut r) = place(e) else { return false };
+        if let Some((pane, ..)) = self.pane(e) {
+            let (x, y) = r.center();
+            if !pane.holds(x, y) {
+                self.bring(e);
+                r = place(e).unwrap_or(r);
+            }
+            r = r.meet(&pane);
+        }
+        let Ok(w) = self.there(window) else { return false };
+        let (x, y) = r.center();
+        if r.empty() || w.minimised || !w.rect.holds(x, y) {
+            return false;
+        }
+        // Whatever lies over it there in its own window would get the click.
+        let top = app(pid).and_then(|a| {
+            let mut out = std::ptr::null();
+            let r = unsafe { AXUIElementCopyElementAtPosition(a.0, x as f32, y as f32, &mut out) };
+            Cf::own(out).filter(|_| r == 0)
+        });
+        let mut up = top;
+        let mut found = false;
+        for _ in 0..6 {
+            let Some(t) = up else { break };
+            if unsafe { CFEqual(t.0, e.0) } != 0 {
+                found = true;
+                break;
+            }
+            up = attribute(&t, "AXParent");
+        }
+        let left = Button::Left;
+        found && self.deliver(window, None, &[Step::Move { x, y }, Step::Down { button: left, count: 1 }, Step::Up { button: left, count: 1 }]).is_ok()
+    }
+
+    /// The entries of closed menus, with what leads to them.
+    fn below(&mut self, menu: &Cf, path: &str, end: Instant, out: &mut Vec<Node>) {
+        let Some((_, items)) = self.read(menu, 1) else { return };
+        for i in items {
+            if Instant::now() > end {
+                return;
+            }
+            let Some((mut n, menus)) = self.read(&i, 1) else { continue };
+            if n.name.trim().is_empty() {
+                continue;
+            }
+            let path = format!("{path} > {}", n.name);
+            if !menus.is_empty() {
+                for m in menus {
+                    self.below(&m, &path, end, out);
+                }
+                continue;
+            }
+            (n.help, n.name) = (std::mem::take(&mut n.name), path.clone());
+            (n.rect, n.away) = (Rect::default(), true);
+            let id = self.number(&i);
+            self.entries.insert(id, path);
+            out.push(n);
+        }
     }
 
     fn post(&self, e: Ptr, flags: bool) -> Result<()> {
@@ -633,7 +832,7 @@ impl Mac {
                 CGEventSetFlags(e.0, self.held.iter().map(|k| flag(k)).fold(0, |a, b| a | b));
             }
             match self.to {
-                Some((pid, window)) => {
+                Some((pid, window, _)) => {
                     // The window under the pointer, and the one that takes it.
                     CGEventSetIntegerValueField(e.0, 91, window as i64);
                     CGEventSetIntegerValueField(e.0, 92, window as i64);
@@ -778,7 +977,7 @@ impl Desk for Mac {
             let (id, pid) = (n("kCGWindowNumber") as u64, n("kCGWindowOwnerPID") as u32);
             let program = d.at("kCGWindowOwnerName").and_then(|v| v.text()).unwrap_or_default();
             let mut title = d.at("kCGWindowName").and_then(|v| v.text()).unwrap_or_default();
-            if title.is_empty() && !popup {
+            if title.is_empty() && !popup && !self.deaf.contains(&pid) {
                 // Told only to who may see the screen; the program tells it too.
                 title = titles.entry(pid).or_insert_with(|| app(pid).and_then(|a| attribute(&a, "AXWindows")).map(|l| l.list().iter().filter_map(|w| Some((number_of(w)?, attribute(w, "AXTitle")?.text()?))).collect()).unwrap_or_default()).get(&id).cloned().unwrap_or_default();
             }
@@ -824,6 +1023,7 @@ impl Desk for Mac {
         let mut out = Tree::default();
         self.collect(&e, 0, w.rect, most, end, &mut out);
         // The menus of its program are at the top of the screen.
+        let mut closed = Vec::new();
         if let Some(bar) = app(w.pid).and_then(|a| attribute(&a, "AXMenuBar")) {
             if let Some((n, items)) = self.read(&bar, 0) {
                 out.nodes.push(n);
@@ -831,21 +1031,46 @@ impl Desk for Mac {
                     let Some((mut n, menus)) = self.read(i, 1) else { continue };
                     let open = attribute(i, "AXSelected").is_some_and(|s| s.yes());
                     n.open = Some(open);
-                    out.nodes.push(n);
                     if open {
+                        out.nodes.push(n);
                         for m in menus {
                             self.collect(&m, 2, w.rect, most, end, &mut out);
                         }
+                    } else {
+                        closed.push((n.name.clone(), menus));
+                        out.nodes.push(n);
                     }
                 }
             }
         }
+        // They seldom change; whether one can be used is asked when it is.
+        let known = self.menus.get(&w.pid).filter(|(t, _)| t.elapsed() < Duration::from_secs(20)).map(|(_, all)| all.clone());
+        let all = match known {
+            Some(all) => all,
+            None => {
+                let mut all = Vec::new();
+                let end = Instant::now() + Duration::from_millis(1_200);
+                for (name, menus) in closed {
+                    for m in menus {
+                        self.below(&m, &name, end, &mut all);
+                    }
+                }
+                self.menus.insert(w.pid, (Instant::now(), all.clone()));
+                all
+            }
+        };
+        out.nodes.extend(all);
         Ok(out)
     }
 
     fn node(&mut self, id: &str) -> Result<Option<Node>> {
         let Some(e) = id.parse().ok().and_then(|id: u64| self.by_id.get(&id)).cloned() else { return Ok(None) };
         let Some((mut n, _)) = self.read(&e, 0) else { return Ok(None) };
+        if let Some(path) = self.entries.get(&id.parse().unwrap_or(0)) {
+            (n.help, n.name) = (std::mem::take(&mut n.name), path.clone());
+            (n.rect, n.away) = (Rect::default(), true);
+            return Ok(Some(n));
+        }
         // In view: inside the window, and inside what scrolls around it.
         let mut up = attribute(&e, "AXParent");
         for _ in 0..40 {
@@ -876,7 +1101,20 @@ impl Desk for Mac {
         let Some(e) = id.parse().ok().and_then(|id: u64| self.by_id.get(&id)).cloned() else { return Ok(false) };
         let done = |r: i32| r == 0 || r == BUSY;
         Ok(match act {
-            Act::Press | Act::Toggle => done(perform(&e, "AXPress")),
+            Act::Press if self.pushed(&e) => true,
+            Act::Press | Act::Toggle => {
+                // It answers when all it leads to is done; that may be the
+                // person's answer to a question.
+                unsafe { AXUIElementSetMessagingTimeout(e.0, 0.8) };
+                let r = perform(&e, "AXPress");
+                unsafe { AXUIElementSetMessagingTimeout(e.0, 0.0) };
+                if r == BUSY {
+                    let mut pid = 0;
+                    unsafe { AXUIElementGetPid(e.0, &mut pid) };
+                    self.answers(pid as u32);
+                }
+                done(r)
+            }
             Act::Open(open) => {
                 let is = attribute(&e, "AXExpanded").map(|v| v.yes());
                 is == Some(*open) || is.is_some() && put(&e, "AXExpanded", &truth(*open)) == 0 || done(perform(&e, if *open { "AXPress" } else { "AXCancel" }))
@@ -933,43 +1171,48 @@ impl Desk for Mac {
     }
 
     fn takes(&mut self, window: u64, node: Option<&str>, step: &Step) -> Result<Sent> {
+        if let Step::MoveBy { .. } = step {
+            return Ok(Sent::No);
+        }
+        let w = self.there(window)?;
+        let kind = if *self.natives.entry(w.pid).or_insert_with(|| native(w.pid)) && symbol("CGEventSetWindowLocation").is_some() { Sent::Yes } else { Sent::Perhaps };
         if matches!(step, Step::Move { .. } | Step::Down { .. } | Step::Up { .. } | Step::Wheel { .. }) {
-            return Ok(Sent::Perhaps);
+            return Ok(kind);
         }
-        let (w, e) = self.found(window)?;
-        let Some(app) = app(w.pid) else { return Ok(Sent::No) };
-        // Keys reach a program, and there its window in front.
-        let is = |app: &Cf| attribute(app, "AXFocusedWindow").as_ref().and_then(number_of) == Some(window);
-        if !is(&app) {
-            put(&e, "AXMain", &truth(true));
-            put(&app, "AXFocusedWindow", &e);
-            if !is(&app) {
-                return Ok(Sent::No);
+        // Keys reach a program, and there what has them in the window it was
+        // last clicked in. Nothing is put in front for it: that would take
+        // the person's keyboard.
+        let clicked = self.clicked.filter(|c| c.0 == window);
+        let app = app(w.pid);
+        let field = app.as_ref().and_then(|a| attribute(a, "AXFocusedUIElement"));
+        let there = app.as_ref().and_then(|a| attribute(a, "AXFocusedWindow")).as_ref().and_then(number_of) == Some(window);
+        if let Some(id) = node.and_then(|id| id.parse::<u64>().ok()) {
+            let Some(want) = self.by_id.get(&id).cloned() else { return Ok(Sent::No) };
+            if there && field.as_ref().is_some_and(|f| unsafe { CFEqual(f.0, want.0) } != 0) {
+                return Ok(Sent::Perhaps);
             }
+            let place = attribute(&want, "AXPosition").and_then(|v| v.point(1)).zip(attribute(&want, "AXSize").and_then(|v| v.point(2))).map(|(a, s)| rect(a, s)).unwrap_or_default();
+            return Ok(if clicked.is_some_and(|(_, x, y)| place.holds(x, y)) { Sent::Perhaps } else { Sent::No });
         }
-        let field = attribute(&app, "AXFocusedUIElement");
-        if let Some(want) = node.and_then(|id| id.parse().ok()).and_then(|id: u64| self.by_id.get(&id)).cloned() {
-            let same = |f: &Option<Cf>| f.as_ref().is_some_and(|f| unsafe { CFEqual(f.0, want.0) } != 0);
-            if !same(&field) {
-                put(&want, "AXFocused", &truth(true));
-                if !same(&attribute(&app, "AXFocusedUIElement")) {
-                    return Ok(Sent::No);
-                }
-            }
-        } else if field.and_then(|f| self.read(&f, 0)).is_some_and(|n| n.0.secret) {
+        if field.and_then(|f| self.read(&f, 0)).is_some_and(|n| n.0.secret) {
             return Err("the keyboard is in a password field, and only the person types there. Ask them to fill it in, then go on".into());
         }
-        Ok(Sent::Perhaps)
+        Ok(if there || clicked.is_some() { Sent::Perhaps } else { Sent::No })
     }
 
     fn deliver(&mut self, window: u64, _: Option<&str>, steps: &[Step]) -> Result<()> {
-        let pid = match self.to {
-            Some((pid, w)) if w == window => pid,
-            _ => self.found(window)?.0.pid,
+        self.to = match self.to {
+            Some(to) if to.1 == window => Some(to),
+            _ => {
+                let w = self.there(window)?;
+                Some((w.pid, window, w.rect))
+            }
         };
-        self.to = Some((pid, window));
         let done = self.input(steps);
         self.beside = self.at;
+        if steps.iter().any(|s| matches!(s, Step::Down { .. })) {
+            self.clicked = Some((window, self.at.x as i32, self.at.y as i32));
+        }
         // What is held is let go of there as well.
         if self.down.is_empty() && self.held.is_empty() {
             self.to = None;
@@ -997,7 +1240,20 @@ impl Desk for Mac {
                         Some((Button::Middle, _)) => (27, 2),
                         None => (5, 0),
                     };
-                    self.post(unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, self.at, button) }, true)?;
+                    self.post(self.mouse(kind, button, 0), true)?;
+                }
+                Step::MoveBy { x, y } => {
+                    // How far, beside where to: a game that holds the pointer
+                    // goes by the first.
+                    self.at = Point { x: self.at.x + *x as f64, y: self.at.y + *y as f64 };
+                    let e = self.mouse(if self.down.is_empty() { 5 } else { 6 }, 0, 0);
+                    if !e.is_null() {
+                        unsafe {
+                            CGEventSetIntegerValueField(e, 4, *x as i64);
+                            CGEventSetIntegerValueField(e, 5, *y as i64);
+                        }
+                    }
+                    self.post(e, true)?;
                 }
                 Step::Down { button, count } | Step::Up { button, count } => {
                     let down = matches!(s, Step::Down { .. });
@@ -1009,11 +1265,7 @@ impl Desk for Mac {
                         (Button::Middle, true) => (25, 2),
                         (Button::Middle, false) => (26, 2),
                     };
-                    let e = unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, self.at, b) };
-                    if !e.is_null() {
-                        unsafe { CGEventSetIntegerValueField(e, 1, (*count).into()) };
-                    }
-                    self.post(e, true)?;
+                    self.post(self.mouse(kind, b, *count), true)?;
                     self.down.retain(|d| d.0 != *button);
                     if down {
                         self.down.push((*button, *count));
@@ -1021,7 +1273,13 @@ impl Desk for Mac {
                 }
                 Step::Wheel { down, right } => {
                     // In lines; a notch is three of them.
-                    self.post(unsafe { CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, -down * 3, -right * 3, 0) }, true)?;
+                    let e = Cf::own(unsafe { CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 2, -down * 3, -right * 3, 0) }).ok_or("macOS did not make the input")?;
+                    if let Some((_, window, frame)) = self.to {
+                        into_window(&e, self.at, window, frame);
+                    }
+                    let p = e.0;
+                    std::mem::forget(e);
+                    self.post(p, true)?;
                 }
                 Step::Press { key } => {
                     if flag(key) != 0 {

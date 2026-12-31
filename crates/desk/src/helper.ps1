@@ -492,6 +492,7 @@ public static class Desk {
                 held.RemoveAll(h => h.ContainsKey("down") && object.Equals(((Json)h["down"])["button"], a["button"])); if (down) held.Add(step);
                 break;
             }
+            case "moveby": Send(Mouse(I(a["x"]), I(a["y"]), 0, 1)); break;
             case "wheel": { int d = I(a["down"]), r = I(a["right"]); if (d != 0) Send(Mouse(0, 0, -d * 120, 0x800)); if (r != 0) Send(Mouse(0, 0, r * 120, 0x1000)); break; }
             case "press": { var k = Keys((string)a["key"], false); held.Add(step); Send(k); break; }
             case "let": { var k = Keys((string)a["key"], true); held.RemoveAll(h => h.ContainsKey("press") && object.Equals(((Json)h["press"])["key"], a["key"])); Send(k); break; }
