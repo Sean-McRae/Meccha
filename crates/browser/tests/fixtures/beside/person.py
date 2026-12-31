@@ -18,6 +18,17 @@ def note(what):
         wrong.append(what)
 
 
+class Attributes(ctypes.Structure):
+    """XWindowAttributes of Xlib.h; `map_state` 2: on screen."""
+    _fields_ = [(n, ctypes.c_int) for n in ("x", "y", "width", "height", "border_width", "depth")] + [
+        ("visual", ctypes.c_void_p), ("root", ctypes.c_ulong)] + [
+        (n, ctypes.c_int) for n in ("kind", "bit_gravity", "win_gravity", "backing_store")] + [
+        ("backing_planes", ctypes.c_ulong), ("backing_pixel", ctypes.c_ulong), ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong), ("map_installed", ctypes.c_int), ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long), ("your_event_mask", ctypes.c_long), ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int), ("screen", ctypes.c_void_p)]
+
+
 class X11:
     def __init__(self):
         from ctypes import byref, c_char, c_int, c_long, c_ulong, c_uint, c_void_p
@@ -60,6 +71,13 @@ class X11:
         x.XSelectInput(self.d, self.w, 1 | 1 << 16 | 1 << 17 | 1 << 21)
         x.XMapRaised(self.d, self.w)
         x.XSync(self.d, 0)
+        # A window that is not on screen yet cannot take the keys: asking for
+        # them ends the program. A window manager takes its time over it.
+        x.XGetWindowAttributes.argtypes = [c_void_p, c_ulong, c_void_p]
+        a, end = Attributes(), time.time() + 20
+        while not (x.XGetWindowAttributes(self.d, self.w, byref(a)) and a.map_state == 2):
+            assert time.time() < end, "the person's window never came on screen"
+            time.sleep(0.02)
         time.sleep(0.5)
         self.front()
 
