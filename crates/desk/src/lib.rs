@@ -409,6 +409,15 @@ pub trait Desk {
     fn beside(&self) -> bool {
         true
     }
+    /// Let go of what a Meccha that is gone was holding in a window: these
+    /// are the steps that do it, a button at `at`.
+    fn mend(&mut self, window: u64, at: (i32, i32), steps: &[Step]) -> Result<()> {
+        let mut all = steps.to_vec();
+        if steps.iter().any(|s| matches!(s, Step::Up { .. })) {
+            all.insert(0, Step::Move { x: at.0, y: at.1 });
+        }
+        self.deliver(window, None, &all)
+    }
     /// Whether what is handed to a window that takes it is known to get
     /// there. `false`: each press is judged by what comes of it.
     fn sure(&self) -> bool {

@@ -371,6 +371,8 @@ pub struct Mac {
     mine: crate::keys::Mine,
     /// Who lets go of it if Meccha is killed, once something was held.
     keeper: Option<Option<crate::keeper::Keeper>>,
+    /// The button that is down was moved since.
+    dragged: bool,
     at: Point,
     /// What is posted goes to this program and window alone.
     to: Option<(u32, u64, Rect)>,
@@ -562,19 +564,21 @@ fn who(own: &[u32]) -> String {
 
 impl Mac {
     /// Tell the one who outlives Meccha what is held down now: a key before
-    /// it is pressed, and after it is let go. What went to one program alone
-    /// is not the person's.
+    /// it is pressed, and after it is let go. A button that went to one
+    /// window alone counts once it is moved: a click is over sooner.
     fn owe(&mut self) {
         let mut all: Vec<Step> = Vec::new();
-        if self.to.is_none() {
-            all.extend(self.held.iter().map(|key| Step::Press { key: key.clone() }));
+        all.extend(self.held.iter().map(|key| Step::Press { key: key.clone() }));
+        self.dragged &= !self.down.is_empty();
+        if self.to.is_none() || self.dragged {
             all.extend(self.down.iter().map(|(button, count)| Step::Down { button: *button, count: *count }));
         }
+        let (window, at) = (self.to.map_or(0, |t| t.1), (self.at.x as i32, self.at.y as i32));
         if !all.is_empty() {
             self.keeper.get_or_insert_with(crate::keeper::Keeper::start);
         }
         if let Some(Some(keeper)) = &mut self.keeper {
-            keeper.holds(&all);
+            keeper.holds(window, at, &all);
         }
     }
 
@@ -583,7 +587,7 @@ impl Mac {
             unsafe { AXUIElementSetMessagingTimeout(all.0, 3.0) };
         }
         let names: Vec<Cf> = ASKED.iter().map(|n| Cf::string(n)).collect();
-        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
+        Ok(Mac { names: Cf::array(&names), els: HashMap::new(), by_id: HashMap::new(), next: 0, hidden: (None, Vec::new()), down: Vec::new(), held: Vec::new(), mine: Default::default(), keeper: None, at: Point::default(), to: None, clicked: None, entries: HashMap::new(), menus: HashMap::new(), natives: HashMap::new(), modal: HashMap::new(), deaf: HashSet::new(), posted: Default::default(), dragged: false, woken: HashSet::new(), heard: [None; 2], cursor: None, beside: Point::default(), own: own() })
     }
 
     /// Whether macOS lets us act; else what the person has to turn on.
@@ -1328,7 +1332,10 @@ impl Desk for Mac {
             }
         }
         let [idle, pressed] = self.heard.map(|h| Some(h.map_or(86_400_000, |h| h.elapsed().as_millis() as u64)));
-        let down = |key: u16| unsafe { CGEventSourceKeyState(1, key) };
+        // Any other key that is let go takes Shift and its like with it here:
+        // that one of Meccha's is up says nothing of the person.
+        let held: Vec<u16> = self.held.iter().filter(|k| flag(k) != 0).filter_map(|k| code(k)).collect();
+        let down = |key: u16| held.contains(&key) || unsafe { CGEventSourceKeyState(1, key) };
         // Neither Caps Lock nor fn. What is posted is known a while later.
         let key = Some(self.mine.other((0..127).filter(|k| !matches!(k, 57 | 63)), late, down));
         Ok(Person { window, idle, pressed, key, theirs: None, stop: down(53) && (down(59) || down(62)) && (down(58) || down(61)) && (down(56) || down(60)) })
@@ -1431,6 +1438,11 @@ impl Desk for Mac {
         for s in steps {
             match s {
                 Step::Move { x, y } => {
+                    if self.to.is_some() && !self.down.is_empty() && !self.dragged {
+                        // Where it went down.
+                        self.dragged = true;
+                        self.owe();
+                    }
                     self.at = Point { x: *x as f64, y: *y as f64 };
                     let (kind, button) = match self.down.first() {
                         Some((Button::Left, _)) => (6, 0),

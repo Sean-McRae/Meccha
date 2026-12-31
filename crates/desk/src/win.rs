@@ -337,11 +337,15 @@ impl Windows {
     /// Tell the one who outlives Meccha what is held down now: a key before
     /// it is pressed, and after it is let go.
     fn owe(&mut self) {
-        if !self.held.is_empty() {
+        // What is held in one window; one control has all of it.
+        let (window, at, all) = self.owes();
+        let all = if self.held.is_empty() { all } else { self.held.clone() };
+        let window = if self.held.is_empty() { window } else { 0 };
+        if !all.is_empty() {
             self.keeper.get_or_insert_with(crate::keeper::Keeper::start);
         }
         if let Some(Some(keeper)) = &mut self.keeper {
-            keeper.holds(&self.held);
+            keeper.holds(window, at, &all);
         }
     }
 
@@ -1213,6 +1217,12 @@ impl Desk for Windows {
 
     fn ready(&mut self, window: u64, node: &str) -> Result<()> {
         self.settle(hwnd(window), node);
+        Ok(())
+    }
+
+    fn mend(&mut self, window: u64, at: (i32, i32), steps: &[Step]) -> Result<()> {
+        self.takes_over(hwnd(window), at, steps);
+        self.let_go();
         Ok(())
     }
 
