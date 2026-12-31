@@ -4,6 +4,8 @@
 
 use super::*;
 use crate::dictate;
+use crate::voice::settings::{Settings as Voice, SPEEDS, SYSTEM};
+use crate::voice::talk::{mouth, natural};
 use crate::voice::{DownloadEvent, Microphone, ModelOffer, Readiness};
 
 // ── What the engine should know about this project ──────────────────────────
@@ -29,7 +31,7 @@ pub(crate) fn refresh_vocabulary(agent: &Agent, files: &[String]) {
 
 pub(crate) const SUBCOMMANDS: &[(&str, &str)] = &[
     ("settings", "Microphone, language, and what happens when you finish"),
-    ("set <setting> <value>", "Change one of them: microphone, language, send or waveform"),
+    ("set <setting> <value>", "Change one of them: microphone, language, voice, speed, send or waveform"),
     ("off", "Turn voice off; ctrl+t does nothing again"),
 ];
 
@@ -74,17 +76,37 @@ pub(crate) async fn fetched(color: bool) -> bool {
             return false;
         }
         Readiness::NeedsModel(offer) => {
-            if !offered(&offer, color) {
+            if !offered(&SPEECH, &offer, color) {
                 out_note("Nothing was downloaded", color);
                 return false;
             }
         }
     }
-    let got = download(color).await;
+    let got = download(&SPEECH, dictate::engine().download(), color).await;
     if got {
         dictate::downloaded();
     }
     got
+}
+
+/// They want Meccha's own voice as far as is known, do not have it, and were
+/// not asked yet.
+pub(crate) fn asks_for_voice() -> bool {
+    !dictate::settings().asked_voice && mouth::speaker(&Voice::load().unwrap_or_default()).is_some() && !natural::installed()
+}
+
+/// Meccha's own voice, offered once: without it this computer's voice speaks.
+pub(crate) async fn offer_voice(color: bool) {
+    if asks_for_voice() {
+        let _ = dictate::save("asked_voice", json!(true));
+        if !fetch_voice(color).await {
+            out_note("This computer's own voice speaks · /voice settings has the other one", color);
+        }
+    }
+}
+
+async fn fetch_voice(color: bool) -> bool {
+    natural::installed() || offered(&SPEAKING, &natural::offer(), color) && download(&SPEAKING, natural::download(), color).await
 }
 
 async fn start(color: bool) -> Result<()> {
@@ -106,13 +128,13 @@ async fn start(color: bool) -> Result<()> {
             return Ok(());
         }
         Readiness::NeedsModel(offer) => {
-            if !offered(&offer, color) {
+            if !offered(&SPEECH, &offer, color) {
                 out_note("Nothing was downloaded · /voice when you want it", color);
                 return Ok(());
             }
         }
     }
-    if download(color).await {
+    if download(&SPEECH, dictate::engine().download(), color).await {
         dictate::downloaded();
         dictate::save("on", json!(true))?;
         dictate::engine().warm_up();
@@ -130,18 +152,40 @@ fn megabytes(bytes: u64) -> String {
     }
 }
 
-/// Say what voice needs, and ask before anything is fetched.
-fn offered(offer: &ModelOffer, color: bool) -> bool {
+/// What can be fetched, in words.
+struct Wanted {
+    name: &'static str,
+    question: &'static str,
+    why: &'static str,
+    again: &'static str,
+}
+
+const SPEECH: Wanted = Wanted {
+    name: "the speech model",
+    question: "Download the speech model?",
+    why: "Speak instead of typing. Speech is recognized on this machine and no sound leaves it; the words go into your prompt for you to review.",
+    again: "/voice goes on from there",
+};
+
+const SPEAKING: Wanted = Wanted {
+    name: "the voice",
+    question: "Download a voice that sounds like a person?",
+    why: "Meccha speaks with it in English, on this machine and without the internet. Until then, and in every other language, this computer's own voice speaks.",
+    again: "/voice settings goes on from there",
+};
+
+/// Say what is needed, and ask before anything is fetched.
+fn offered(wanted: &'static Wanted, offer: &ModelOffer, color: bool) -> bool {
     let Some(mut dialog) = crate::select::Dialog::open(color) else { return false };
     let left = megabytes(offer.bytes.saturating_sub(offer.done));
     let yes = if offer.done > 0 { format!("Yes, download the remaining {left}") } else { format!("Yes, download {left}") };
     let mut spec = crate::select::SelectSpec::new(vec![crate::select::Choice::new(yes), crate::select::Choice::new("Not now").closes()], color);
     spec.title = Some("Voice".to_string());
-    spec.question = Some("Download the speech model?".to_string());
+    spec.question = Some(wanted.question.to_string());
     spec.hints = vec![("↑↓", "to navigate"), ("enter", "to select"), ("esc", "to cancel")];
     spec.opened_by_key = true;
     spec.body = Some(Box::new(|width| {
-        let mut rows = theme::wrap_plain("Speak instead of typing. Speech is recognized on this machine and no sound leaves it; the words go into your prompt for you to review.", width);
+        let mut rows = theme::wrap_plain(wanted.why, width);
         rows.push(String::new());
         let facts = [
             ("Model", offer.name.clone()),
@@ -163,22 +207,21 @@ fn offered(offer: &ModelOffer, color: bool) -> bool {
 
 /// `Downloading the speech model   42% · 62 of 148 MB · 9s · esc to pause`
 /// over a line that fills.
-fn downloading(done: u64, total: u64, started: std::time::Instant) -> (Working, State) {
+fn downloading(wanted: &Wanted, done: u64, total: u64, started: std::time::Instant) -> (Working, State) {
     let part = if total == 0 { 0.0 } else { (done as f32 / total as f32).min(1.0) };
     let amount = format!("{} of {}", megabytes(done).trim_end_matches(" MB").trim_end_matches(" GB"), megabytes(total));
     let facts = vec![format!("{}%", (part * 100.0).floor() as u64), amount];
-    let working = Working { started, facts, ..Working::new("Downloading the speech model", "esc to pause") };
+    let working = Working { started, facts, ..Working::new(format!("Downloading {}", wanted.name), "esc to pause") };
     (working, State::Filled { since: started, from: 0.0, to: part, at: std::time::Instant::now() })
 }
 
-/// Fetch the model with a progress row. True when it is ready to use.
-async fn download(color: bool) -> bool {
+/// Fetch it with a progress row. True when it is ready to use.
+async fn download(wanted: &Wanted, mut download: crate::voice::Download, color: bool) -> bool {
     let input = crate::input::TurnInput::start(true);
     let session = input.as_ref().map(|input| input.session());
     if live::on() {
-        page::note("Downloading the speech model.");
+        page::note(&format!("Downloading {}.", wanted.name));
     }
-    let mut download = dictate::engine().download();
     let started = std::time::Instant::now();
     let show = |(working, state): (Working, State)| {
         if live::on() {
@@ -202,7 +245,7 @@ async fn download(color: bool) -> bool {
                     Some(DownloadEvent::Progress { done, total }) => {
                         got = (done, total);
                         live::dictation::downloading(done, total);
-                        show(downloading(done, total, started));
+                        show(downloading(wanted, done, total, started));
                     }
                     Some(DownloadEvent::Checking) => show((Working { started, ..Working::new("Checking the download", "") }, State::Working { since: started })),
                     Some(DownloadEvent::Done) => break Ok(true),
@@ -217,7 +260,7 @@ async fn download(color: bool) -> bool {
     drop(input);
     match end {
         Ok(true) => return true,
-        Ok(false) => out_note(&format!("Stopped at {} of {} · /voice goes on from there", megabytes(got.0), megabytes(got.1)), color),
+        Ok(false) => out_note(&format!("Stopped at {} of {} · {}", megabytes(got.0), megabytes(got.1), wanted.again), color),
         Err(error) => out_err_hint(&error.message, &error.fix, color),
     }
     false
@@ -310,6 +353,9 @@ async fn set_voice(words: &str, color: bool) -> Result<()> {
     let done = match (setting, switch) {
         ("send", Some(on)) => dictate::save("send", json!(on))?,
         ("waveform", Some(on)) => dictate::save("animation", json!(on))?,
+        ("voice", _) if value == SYSTEM => dictate::save("speaks_as", json!(SYSTEM))?,
+        ("voice", _) if natural::speaker(value).is_some() => dictate::save("speaks_as", json!(natural::speaker(value).map(|v| v.name)))?,
+        ("speed", _) if value.parse::<f32>().is_ok_and(|n| SPEEDS.contains(&n)) => dictate::save("speed", json!(value.parse::<f64>().ok()))?,
         ("language", _) if value == "auto" => dictate::save("language", Value::Null)?,
         ("language", _) if language_code(value).is_some() => dictate::save("language", json!(language_code(value)))?,
         ("microphone", _) if value == "default" => dictate::save("microphone", Value::Null)?,
@@ -322,7 +368,7 @@ async fn set_voice(words: &str, color: bool) -> Result<()> {
             dictate::save("microphone", json!(mic.id))?
         }
         _ => {
-            out_usage("/voice set microphone <name>|default · language <name>|auto · send on|off · waveform on|off", color);
+            out_usage("/voice set microphone <name>|default · language <name>|auto · voice <name>|system · speed 0.5 to 3 · send on|off · waveform on|off", color);
             return Ok(());
         }
     };
@@ -334,6 +380,7 @@ async fn set_voice(words: &str, color: bool) -> Result<()> {
 /// The settings of a live session.
 async fn say_voice() -> Result<()> {
     let settings = dictate::settings();
+    let speaks = Voice::load().unwrap_or_default();
     let found = dictate::engine().microphones().await.unwrap_or_default();
     let on = |on: bool| if on { "on" } else { "off" };
     let language = settings.language.as_deref().map(language_name).unwrap_or_else(|| "Detect automatically".into());
@@ -343,22 +390,62 @@ async fn say_voice() -> Result<()> {
         ("Language", language.clone()),
         ("When you finish", if settings.send { "Send it" } else { "Leave it in the prompt to review" }.to_string()),
         ("Waveform", if settings.animation { "Moving" } else { "Off" }.to_string()),
+        ("Meccha speaks as", speaks_as(&speaks)),
+        ("How fast", format!("{}×", speaks.speed.unwrap_or(1.0))),
     ]);
-    page::note("/voice set microphone <name>, /voice set language <name>, /voice set send on and /voice set waveform off change them.");
+    page::note("/voice set microphone <name>, /voice set language <name>, /voice set voice <name>, /voice set speed 1.2, /voice set send on and /voice set waveform off change them.");
     let set = |label: &str, line: String| page::action(label, format!("/voice set {line}"));
+    let current = mouth::speaker(&speaks).map(|v| v.name);
+    let mut voices: Vec<Value> = natural::VOICES.iter().map(|v| json!({"name": v.name, "accent": v.accent, "current": current == Some(v.name), "actions": [set("Use", format!("voice {}", v.name))]})).collect();
+    voices.push(json!({"name": "This computer's own voice", "current": current.is_none(), "actions": [set("Use", format!("voice {SYSTEM}"))]}));
     let mut microphones = vec![json!({"name": "System default", "current": settings.microphone.is_none(), "actions": [set("Use", "microphone default".into())]})];
     microphones.extend(found.iter().map(|m| json!({"name": m.name, "muted": m.muted, "current": settings.microphone.as_deref() == Some(m.id.as_str()), "actions": [set("Use", format!("microphone {}", page::id(&[&m.id])))]})));
     let mut languages = vec![json!({"name": "Detect automatically", "current": settings.language.is_none(), "actions": [set("Use", "language auto".into())]})];
     languages.extend(LANGUAGES.iter().map(|(code, name)| json!({"name": name, "code": code, "current": settings.language.as_deref() == Some(*code), "actions": [set("Use", format!("language {code}"))]})));
     page::data("voice", json!({
         "on": settings.on, "language": settings.language, "send": settings.send, "waveform": settings.animation,
-        "microphones": microphones, "languages": languages,
+        "microphones": microphones, "languages": languages, "voices": voices, "speed": speaks.speed.unwrap_or(1.0).to_string(),
         "actions": [
             if settings.on { page::action("Turn voice off", "/voice off") } else { page::action("Turn voice on", "/voice on") },
             set(if settings.send { "Leave it in the prompt" } else { "Send it when you finish" }, format!("send {}", on(!settings.send))),
             set(if settings.animation { "No waveform" } else { "Show the waveform" }, format!("waveform {}", on(!settings.animation))),
         ],
     }));
+    Ok(())
+}
+
+/// Who speaks, and who does until that voice is there.
+fn speaks_as(settings: &Voice) -> String {
+    match mouth::speaker(settings) {
+        None => "This computer's own voice".to_string(),
+        Some(voice) if natural::installed() => format!("{} · English, {}", voice.name, voice.accent),
+        Some(voice) => format!("This computer's own voice · {} is not downloaded", voice.name),
+    }
+}
+
+/// Who speaks: with a voice of Meccha's that is not here yet, after a question.
+async fn choose_voice(color: bool) -> Result<()> {
+    let current = mouth::speaker(&Voice::load().unwrap_or_default()).map(|v| v.name);
+    let mut rows: Vec<(String, String)> = natural::VOICES.iter().map(|v| (v.name.to_string(), format!("{}, {}", if v.woman { "woman" } else { "man" }, v.accent))).collect();
+    rows.push(("This computer's own voice".to_string(), "Needs nothing, and speaks every other language in any case".to_string()));
+    let at = natural::VOICES.iter().position(|v| Some(v.name) == current).unwrap_or(rows.len() - 1);
+    let Picked::Chosen(index) = pick_with("Voice", Some("Who speaks English for Meccha? A voice of Meccha's own takes about 300 MB of memory while it is in use"), &rows, Some(at), color) else { return Ok(()) };
+    let name = natural::VOICES.get(index).map_or(SYSTEM, |v| v.name);
+    if name == SYSTEM || fetch_voice(color).await {
+        dictate::save("speaks_as", json!(name))?;
+        dictate::save("asked_voice", json!(true))?;
+    }
+    Ok(())
+}
+
+fn choose_speed(color: bool) -> Result<()> {
+    const CHOICES: [f64; 7] = [0.8, 1.0, 1.1, 1.2, 1.4, 1.7, 2.0];
+    let current = f64::from(Voice::load().unwrap_or_default().speed.unwrap_or(1.0));
+    let rows: Vec<(String, String)> = CHOICES.iter().map(|n| (format!("{n}×"), String::new())).collect();
+    let at = CHOICES.iter().position(|n| (n - current).abs() < 0.01);
+    if let Picked::Chosen(index) = pick_with("Voice", Some("How fast does it speak?"), &rows, at, color) {
+        dictate::save("speed", json!(CHOICES[index]))?;
+    }
     Ok(())
 }
 
@@ -374,12 +461,15 @@ async fn settings_menu(color: bool) -> Result<()> {
     let mut at = 0;
     loop {
         let settings = dictate::settings();
+        let speaks = Voice::load().unwrap_or_default();
         let found = engine.microphones().await.unwrap_or_default();
         let rows: Vec<(String, String)> = [
             ("Microphone", microphone_line(settings.microphone.as_deref(), &found)),
             ("Language", settings.language.as_deref().map(language_name).unwrap_or_else(|| "Detect automatically".into())),
             ("When you finish", if settings.send { "Send it" } else { "Leave it in the prompt to review" }.to_string()),
             ("Waveform", if settings.animation { "Moving" } else { "Off" }.to_string()),
+            ("Meccha speaks as", speaks_as(&speaks)),
+            ("How fast", format!("{}×", speaks.speed.unwrap_or(1.0))),
         ]
         .into_iter()
         .map(|(label, value)| (label.to_string(), value))
@@ -412,7 +502,9 @@ async fn settings_menu(color: bool) -> Result<()> {
                     dictate::save("send", json!(index == 1))?;
                 }
             }
-            _ => dictate::save("animation", json!(!settings.animation))?,
+            3 => dictate::save("animation", json!(!settings.animation))?,
+            4 => choose_voice(color).await?,
+            _ => choose_speed(color)?,
         }
     }
 }
@@ -503,7 +595,7 @@ mod tests {
     #[test]
     fn the_download_row_fits_and_counts() {
         let started = std::time::Instant::now();
-        let (working, state) = downloading(62_000_000, 148_000_000, started);
+        let (working, state) = downloading(&SPEECH, 62_000_000, 148_000_000, started);
         assert!(matches!(state, State::Filled { to, .. } if (0.41..0.42).contains(&to)));
         for width in [40, 60, 100] {
             let row = working.row(width, false, started).0;

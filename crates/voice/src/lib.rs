@@ -337,10 +337,8 @@ impl Voice {
     /// Fetches the model. Call it only after the person agreed to the
     /// offer. Dropping the result stops it; the bytes so far are kept.
     pub fn download(&self) -> Download {
-        let (tx, events) = mpsc::unbounded_channel();
         let backend = self.backend.clone();
-        spawn("voice-download", move || backend.download(&mut |event| tx.send(event).is_ok()));
-        Download { events }
+        Download::of(move |progress| backend.download(progress))
     }
 
     /// Opens the microphone and starts. Returns at once; problems arrive as
@@ -380,6 +378,13 @@ pub struct Download {
 }
 
 impl Download {
+    /// `fetch` runs on a thread of its own, until it is done or told to stop.
+    fn of(fetch: impl FnOnce(&mut dyn FnMut(DownloadEvent) -> bool) + Send + 'static) -> Download {
+        let (tx, events) = mpsc::unbounded_channel();
+        spawn("voice-download", move || fetch(&mut |event| tx.send(event).is_ok()));
+        Download { events }
+    }
+
     /// The next step; `None` after `Done` or `Failed`.
     pub async fn next(&mut self) -> Option<DownloadEvent> {
         self.events.recv().await

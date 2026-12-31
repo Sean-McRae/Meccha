@@ -28,7 +28,7 @@ const silent = `(() => {
   Object.defineProperty(window, 'speechSynthesis', { value: synth });
 })()`;
 
-const scene = (name, run) => ({ name: `aloud-${name}`, state: withChat([user('Why are the dates one day off?'), reply([text(answer)])]), sessions, run });
+const scene = (name, run) => ({ name: `aloud-${name}`, state: withChat([user('Why are the dates one day off?'), reply([text(answer)])]), sessions, speaks: { voice: 'system' }, run });
 const long = Array.from({ length: 60 }, (_, i) => [user(`And what about harbor ${i}?`), reply([text(`${answer}\n\n${`Harbor ${i} is open. `.repeat(60)}`)])]).flat();
 const reads = `CSS.highlights.get('aloud') && [...CSS.highlights.get('aloud')][0].toString()`;
 
@@ -84,6 +84,50 @@ module.exports = [
     await waitFor(`!!(${reads})`);
     await shot('2');
   }),
+  {
+    ...scene('own', async ({ js, waitFor }) => {
+      await js(silent);
+      await js(`window.starts = 0; { const start = AudioBufferSourceNode.prototype.start; AudioBufferSourceNode.prototype.start = function (at) { window.starts += 1; return start.call(this, at); }; } 1`);
+      await js(`document.querySelector('.aloud-btn').click(); 1`);
+      await waitFor(`/import/.test(${reads})`);
+      await waitFor(`document.querySelector('.aloud-bar').hidden`);
+      if (!(await js(`starts > 4 && !said.length`))) await js(`console.error('Not every sentence was said in the own voice: ' + starts + ' ' + said.length)`);
+    }),
+    speaks: {},
+  },
+  {
+    ...scene('offer', async ({ js, shot, waitFor }) => {
+      const press = (label) => `[...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.trim().startsWith('${label}')).click(); 1`;
+      await js(silent);
+      await js(`document.querySelector('.aloud-btn').click(); 1`);
+      await waitFor(`!!document.querySelector('dialog[open]')`);
+      await shot('1');
+      await js(press('Download'));
+      await waitFor(`/import/.test(${reads})`);
+      if (await js(`!said.length`)) await js(`console.error('Nothing speaks while the voice is being downloaded')`);
+      await waitFor(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('Everly speaks from now on'))`);
+      await shot('2');
+    }),
+    speaks: { downloaded: false, asked: false },
+  },
+  {
+    ...scene('speaker', async ({ js, shot, wait, waitFor, click }) => {
+      await js(silent);
+      await js(`import('./js/settings.js').then((m) => m.openSettings('voice', 'speaker')); 1`);
+      await waitFor(`!!document.querySelector('[data-setting="speaker"]')`);
+      await wait(300);
+      await shot('1');
+      await click('[data-setting="speaker"] .set-select');
+      await wait(250);
+      await shot('2');
+      await js(`window.__meccha.closeMenu(); [...document.querySelectorAll('dialog[open] button')].find((b) => b.textContent.trim() === 'Download').click(); 1`);
+      await waitFor(`+(document.querySelector('.progress-block') || document.body).getAttribute('aria-valuenow') >= 30`);
+      await shot('3');
+      await waitFor(`!document.querySelector('.progress-block') && !document.querySelector('[data-setting="speaker"] .btn[disabled]')`);
+      await shot('4');
+    }),
+    speaks: { downloaded: false },
+  },
   scene('settings', async ({ js, shot, wait, waitFor }) => {
     await js(silent);
     await js(`import('./js/settings.js').then((m) => m.openSettings('voice'))`);

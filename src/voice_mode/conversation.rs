@@ -7,7 +7,7 @@ use crate::dictate;
 use crate::{pace, presence};
 use crate::voice::aloud::{markdown::Reading, Sentence};
 use crate::voice::talk::hears::{self, Heard};
-use crate::voice::talk::mouth::{Mouth, System};
+use crate::voice::talk::mouth::{self, Mouth};
 use crate::voice::talk::own_voice::{Covered, OwnVoice};
 use crate::voice::talk::says::{Opens, Says, Told};
 use crate::voice::{capture::echo::Played, features::RATE, sound::Resampler};
@@ -143,7 +143,7 @@ fn voice() -> (Box<dyn Mouth>, Opens) {
     if cfg!(debug_assertions) && std::env::var_os("MECCHA_VOICE_SCRIPT").is_some() {
         return (Box::new(talk::mouth::Silent), Box::new(|rate| Ok(Box::new(play::Nowhere::new(rate)))));
     }
-    (Box::new(System::new()), Box::new(play::own))
+    (mouth::chosen(), Box::new(play::own))
 }
 
 /// Holds it until the end, whose event is returned.

@@ -322,7 +322,7 @@ fn a_problem_is_said_whole_at_any_width() {
 fn only_a_config_that_turned_voice_on_makes_the_key_work() {
     let config: crate::config::AppConfigFile = serde_json::from_str(r#"{"voice": {"microphone": " ", "language": "de", "send": true}}"#).unwrap();
     let settings = Settings::from_config(&config);
-    assert_eq!(settings, Settings { on: false, microphone: None, language: Some("de".into()), send: true, animation: true });
+    assert_eq!(settings, Settings { on: false, microphone: None, language: Some("de".into()), send: true, animation: true, asked_voice: false });
     assert_eq!(Settings::from_config(&Default::default()), Settings::default());
 }
 
